@@ -651,7 +651,7 @@ the capture environment is broken, not the corpus.
 Deterministic Falcon-1024 (`det1024`: state-proof signatures, native PQ
 accounts, the AVM `falcon_verify` opcode) is implemented in pure Rust in
 `crates/core/algo-falcon` with the vendored C library
-(`github.com/algorand/falcon` v0.1.0) kept as a selectable backend — the
+(`github.com/algorand/falcon` v0.2.0) kept as a selectable backend — the
 first registered intended divergence from go-algorand, `DIV-001` in
 `docs/DIVERGENCES.md` (Phase 21, epic #1926). Its acceptance test is a
 byte-level corpus that three independent generators must reproduce
@@ -711,7 +711,7 @@ construction, what go-algorand produces. The Go tool refuses to run unless
 - go-algorand `crypto/falconWrapper.go` — `GenerateFalconSigner`,
   `SignBytes`, `VerifyBytes`, `GetFixedLengthHashableRepresentation` (CT
   form), `IsSaltVersionEqual`
-- `crates/core/algo-falcon/falcon-c/deterministic.c` — `det1024` keygen /
+- `crates/core/algo-falcon/falcon-c/deterministic1024.c`, `deterministic512.c` — `det1024` keygen /
   sign / verify / CT conversion the corpus pins
 - `docs/DIVERGENCES.md` `DIV-001`, `docs/PHASE21_PROPOSAL.md`
 

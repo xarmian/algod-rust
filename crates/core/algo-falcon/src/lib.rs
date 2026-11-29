@@ -42,7 +42,7 @@
 //! # Backends
 //!
 //! DIVERGENCE DIV-001: go-algorand links the C library
-//! (`github.com/algorand/falcon` v0.1.0) through cgo; algod-rust implements the
+//! (`github.com/algorand/falcon` v0.2.0) through cgo; algod-rust implements the
 //! same algorithm in pure Rust and keeps the vendored C as a runtime-selectable
 //! backend ([`FalconBackend`], `config.json` `FalconBackend`). Both must be
 //! byte-identical — see `docs/DIVERGENCES.md` and
@@ -108,7 +108,7 @@ pub enum FalconBackend {
     /// The pure-Rust implementation (`src/rs/`).
     #[default]
     Rust,
-    /// The vendored C library (`falcon-c/`, github.com/algorand/falcon v0.1.0).
+    /// The vendored C library (`falcon-c/`, github.com/algorand/falcon v0.2.0).
     #[cfg(feature = "c-backend")]
     C,
 }
@@ -289,7 +289,8 @@ pub fn falcon_verify_code_with(
 // ---------------------------------------------------------------------------
 // Falcon-512 (go-algorand falcon v0.2.0, `Det512*`): the same deterministic
 // layer at n = 512, used by the `f5` signature scheme (#2546, go v5.1.0-beta).
-// Pure Rust only: the vendored C is falcon v0.1.0, which has no det512.
+// Both backends since #2633: the vendored C (falcon v0.2.0's
+// `deterministic512.c`) and the pure-Rust port, selected like Falcon-1024.
 // ---------------------------------------------------------------------------
 
 /// Size of a Falcon-512 public key in bytes (`cfalcon.Det512PublicKeySize`).
@@ -306,42 +307,85 @@ pub const FALCON_DET512_SIG_CT_SIZE: usize = rs::det512::SIG_CT_SIZE;
 /// [`falcon_verify_code`] for Falcon-512: `0` when the signature is valid,
 /// else its negative `FALCON_ERR_*` code; a wrong-size public key is an `Err`.
 pub fn falcon512_verify_code(pubkey: &[u8], sig: &[u8], data: &[u8]) -> Result<i32, FalconError> {
+    falcon512_verify_code_with(falcon_backend(), pubkey, sig, data)
+}
+
+/// [`falcon512_verify_code`] with an explicit backend.
+pub fn falcon512_verify_code_with(
+    backend: FalconBackend,
+    pubkey: &[u8],
+    sig: &[u8],
+    data: &[u8],
+) -> Result<i32, FalconError> {
     if pubkey.len() != FALCON_DET512_PUBKEY_SIZE {
         return Err(FalconError::InvalidPubkeySize(pubkey.len()));
     }
     if sig.len() < 2 || sig.len() > FALCON_DET512_SIG_COMPRESSED_MAXSIZE {
         return Ok(FALCON_ERR_BADSIG);
     }
-    Ok(rs::det512::verify_compressed_det(sig, pubkey, data))
+    Ok(match backend {
+        FalconBackend::Rust => rs::det512::verify_compressed_det(sig, pubkey, data),
+        #[cfg(feature = "c-backend")]
+        FalconBackend::C => backend::c::verify512(pubkey, sig, data),
+    })
 }
 
 /// Generate a Falcon-512 keypair `(pubkey, privkey)` from `seed`
 /// (`cfalcon.Det512GenerateKey`).
 pub fn falcon512_keygen(seed: &[u8]) -> Result<(Vec<u8>, Vec<u8>), FalconError> {
-    let mut rng = rs::shake256::Shake256::prng_from_seed(seed);
-    let mut pubkey = vec![0u8; FALCON_DET512_PUBKEY_SIZE];
-    let mut privkey = vec![0u8; FALCON_DET512_PRIVKEY_SIZE];
-    let rc = rs::det512::keygen(&mut rng, &mut privkey, &mut pubkey);
-    if rc != 0 {
-        return Err(FalconError::KeygenFailed(rc));
+    falcon512_keygen_with(falcon_backend(), seed)
+}
+
+/// [`falcon512_keygen`] with an explicit backend.
+pub fn falcon512_keygen_with(
+    backend: FalconBackend,
+    seed: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), FalconError> {
+    match backend {
+        FalconBackend::Rust => {
+            let mut rng = rs::shake256::Shake256::prng_from_seed(seed);
+            let mut pubkey = vec![0u8; FALCON_DET512_PUBKEY_SIZE];
+            let mut privkey = vec![0u8; FALCON_DET512_PRIVKEY_SIZE];
+            let rc = rs::det512::keygen(&mut rng, &mut privkey, &mut pubkey);
+            if rc != 0 {
+                return Err(FalconError::KeygenFailed(rc));
+            }
+            Ok((pubkey, privkey))
+        }
+        #[cfg(feature = "c-backend")]
+        FalconBackend::C => backend::c::keygen512(seed),
     }
-    Ok((pubkey, privkey))
 }
 
 /// Sign `data` with a Falcon-512 private key, producing a compressed-format
 /// signature (`Det512PrivateKey.SignCompressed`).
 pub fn falcon512_sign(privkey: &[u8], data: &[u8]) -> Result<Vec<u8>, FalconError> {
+    falcon512_sign_with(falcon_backend(), privkey, data)
+}
+
+/// [`falcon512_sign`] with an explicit backend.
+pub fn falcon512_sign_with(
+    backend: FalconBackend,
+    privkey: &[u8],
+    data: &[u8],
+) -> Result<Vec<u8>, FalconError> {
     if privkey.len() != FALCON_DET512_PRIVKEY_SIZE {
         return Err(FalconError::InvalidPrivkeySize(privkey.len()));
     }
-    let mut sig = vec![0u8; FALCON_DET512_SIG_COMPRESSED_MAXSIZE];
-    let mut sig_len = FALCON_DET512_SIG_COMPRESSED_MAXSIZE;
-    let rc = rs::det512::sign_compressed(&mut sig, &mut sig_len, privkey, data);
-    if rc != 0 {
-        return Err(FalconError::SignFailed(rc));
+    match backend {
+        FalconBackend::Rust => {
+            let mut sig = vec![0u8; FALCON_DET512_SIG_COMPRESSED_MAXSIZE];
+            let mut sig_len = FALCON_DET512_SIG_COMPRESSED_MAXSIZE;
+            let rc = rs::det512::sign_compressed(&mut sig, &mut sig_len, privkey, data);
+            if rc != 0 {
+                return Err(FalconError::SignFailed(rc));
+            }
+            sig.truncate(sig_len);
+            Ok(sig)
+        }
+        #[cfg(feature = "c-backend")]
+        FalconBackend::C => backend::c::sign512(privkey, data),
     }
-    sig.truncate(sig_len);
-    Ok(sig)
 }
 
 /// The f5 twin of `check_sig`: go's `Falcon512Signature` wrappers reject `len < 2`
@@ -360,21 +404,44 @@ fn check_sig512(sig: &[u8]) -> Result<(), FalconError> {
 pub fn falcon512_convert_compressed_to_ct(
     sig_compressed: &[u8],
 ) -> Result<[u8; FALCON_DET512_SIG_CT_SIZE], FalconError> {
+    falcon512_convert_compressed_to_ct_with(falcon_backend(), sig_compressed)
+}
+
+/// [`falcon512_convert_compressed_to_ct`] with an explicit backend.
+pub fn falcon512_convert_compressed_to_ct_with(
+    backend: FalconBackend,
+    sig_compressed: &[u8],
+) -> Result<[u8; FALCON_DET512_SIG_CT_SIZE], FalconError> {
     check_sig512(sig_compressed)?;
-    let mut sig_ct = [0u8; FALCON_DET512_SIG_CT_SIZE];
-    let rc = rs::det512::convert_compressed_to_ct(&mut sig_ct, sig_compressed);
-    if rc != 0 {
-        return Err(FalconError::ConvertToCtFailed(rc));
+    match backend {
+        FalconBackend::Rust => {
+            let mut sig_ct = [0u8; FALCON_DET512_SIG_CT_SIZE];
+            let rc = rs::det512::convert_compressed_to_ct(&mut sig_ct, sig_compressed);
+            if rc != 0 {
+                return Err(FalconError::ConvertToCtFailed(rc));
+            }
+            Ok(sig_ct)
+        }
+        #[cfg(feature = "c-backend")]
+        FalconBackend::C => backend::c::convert_compressed_to_ct512(sig_compressed),
     }
-    Ok(sig_ct)
 }
 
 /// The salt version embedded in a Falcon-512 signature
 /// (`Det512CompressedSignature.SaltVersion`, behind go's
 /// `Falcon512Signature.IsSaltVersionEqual`).
 pub fn falcon512_salt_version(sig: &[u8]) -> Result<u8, FalconError> {
+    falcon512_salt_version_with(falcon_backend(), sig)
+}
+
+/// [`falcon512_salt_version`] with an explicit backend.
+pub fn falcon512_salt_version_with(backend: FalconBackend, sig: &[u8]) -> Result<u8, FalconError> {
     check_sig512(sig)?;
-    let rc = rs::det512::get_salt_version(sig);
+    let rc = match backend {
+        FalconBackend::Rust => rs::det512::get_salt_version(sig),
+        #[cfg(feature = "c-backend")]
+        FalconBackend::C => backend::c::salt_version512(sig),
+    };
     if rc < 0 {
         return Err(FalconError::SaltVersionFailed(rc));
     }

@@ -52,7 +52,7 @@ consensus-compatible. It exists for three readers:
 
 | ID | Title | Area | Status | Since | Wire / consensus impact | algod-rust files | Upstream files | Proof |
 |---|---|---|---|---|---|---|---|---|
-| DIV-001 | Falcon-1024 `det1024` implemented in pure Rust; vendored C kept as a runtime-selectable backend (`config.json` `FalconBackend`) | crypto / state proofs / PQ accounts / AVM `falcon_verify` | landed | 2026-10-14 | none (bit-identical keys, signatures, verify decisions, CT conversion) | `crates/core/algo-falcon/`, `crates/node/algo-config/src/lib.rs` (`FalconBackend`), `bin/algod-rust/src/commands/node.rs`, `crates/tools/algokey-rust` | `crypto/falconWrapper.go`, module `github.com/algorand/falcon` v0.1.0 (`falcon.go`, `deterministic.c`, Pornin's reference C) | Go-generated vector corpus diffed in CI, per-function differential tests vs the vendored C, fuzz target (epic #1926) |
+| DIV-001 | Falcon-1024 `det1024` implemented in pure Rust; vendored C kept as a runtime-selectable backend (`config.json` `FalconBackend`) | crypto / state proofs / PQ accounts / AVM `falcon_verify` | landed | 2026-10-14 | none (bit-identical keys, signatures, verify decisions, CT conversion) | `crates/core/algo-falcon/`, `crates/node/algo-config/src/lib.rs` (`FalconBackend`), `bin/algod-rust/src/commands/node.rs`, `crates/tools/algokey-rust` | `crypto/falconWrapper.go`, module `github.com/algorand/falcon` v0.2.0 (`falcon.go`, `deterministic1024.c`, `deterministic512.c`, Pornin's reference C) | Go-generated vector corpus diffed in CI, per-function differential tests vs the vendored C, fuzz target (epic #1926) |
 | DIV-002 | `goal node pendingtxns` prints each pending transaction in the REST API's JSON form instead of Go's `encoding/json` dump of its decoded `SignedTxn` structs | goal-rust CLI output | landed | 2026-10-17 | none (client-side formatting of data the node already serves) | `crates/tools/goal-rust/src/cmd/node.rs` (`format_pending_txns`) | `cmd/goal/node.go` (`pendingTxnsCmd`), `libgoal/libgoal.go` (`GetParsedPendingTransactions`) | unit test of the exact text for the empty and non-empty pool, mock-node end-to-end test |
 | DIV-003 | `algo-abi` rejects ABI types whose encoded head size overflows `usize` at parse time, and caps zero-size array element expansion in `decode` | ABI type parsing / decoding (REST `abi:` box names, goal CLI) | landed | 2026-10-24 | none (no such type can be encoded; valid ARC-4 vectors byte-identical) | `crates/core/algo-abi/src/lib.rs` (`check_static_size`, `MAX_ZERO_SIZE_ELEMS`) | `github.com/algorand/avm-abi` `abi/abi_type.go` (`TypeOf`, `GetEncodedSize`), `abi/abi_encode.go` | `algo-abi` unit tests (overflow/huge-array/zero-size cases) plus the unchanged ARC-4 vector suite (#2057) |
 | DIV-004 | (retired) Map-form-only decoders of non-wire forms: the agreement codec's authenticated-form decoders and algokey's PQ key-file reader read only the map form, go also reads a struct sent as an array | none: every reader follows go v5.1.1 (map only; the array form only under go-codec's reflection decode) | retired | 2026-10-24 (narrowed 2026-11-18 by #2424, 2026-11-21 by #2426; retired 2026-11-21 by #2521) | none | none (the authenticated-form decoders were deleted; `crates/tools/algokey-rust/src/commands/pq/key.rs` reads the key file through `rmp_decode::struct_keys`) | `data/transactions/msgp_gen.go` (`SignedTxn.UnmarshalMsgWithState` struct-from-array branch), `cmd/algokey/msgp_gen.go` (`pqSigningMaterial`), algorand/msgp `msgp/read_bytes.go` | `docs/BYTES_DECODE_PARITY.md` "Issue #2065: final disposition", "Issue #2424", "Issue #2426", "Issue #2521"; `strict_unknown_fields_go_parity` (go v5.1.1 array-form rows of every wire entry point, all rejections, 100000-case fuzz); the `algokey` strict-decode fixture set (`the_key_file_decoder_matches_go_on_every_mutated_file`) |
@@ -76,9 +76,9 @@ stage 11 (#1937); epic
 `docs/falcon/FALCON_RUST_PORT.md`.
 
 **What go-algorand does.** `crypto/falconWrapper.go` wraps the Go module
-`github.com/algorand/falcon` v0.1.0, which is Thomas Pornin's reference
+`github.com/algorand/falcon` v0.2.0, which is Thomas Pornin's reference
 Falcon C implementation plus Algorand's deterministic `det1024` layer
-(`deterministic.c`: seed-derived keygen via SHAKE256, deterministic signing
+(`deterministic1024.c` / `deterministic512.c`: seed-derived keygen via SHAKE256, deterministic signing
 with a 1-byte salt version instead of a 40-byte random salt, header `0xBA`
 for compressed and `0xDA` for CT signatures, `FALCON_FPEMU=1` emulated
 floating point; `FALCON_KG_CHACHA20` is left disabled so key generation
@@ -87,7 +87,7 @@ samples directly from SHAKE256). The C is called through cgo.
 **What algod-rust does instead.** The same `det1024` algorithm is
 implemented in Rust (`crates/core/algo-falcon/src/rs/`), module for module
 after the C files (`shake.c`, `codec.c`, `fpr.h/.c`, `fft.c`, `vrfy.c`,
-`common.c`, `rng.c`, `sign.c`, `keygen.c`, `falcon.c`, `deterministic.c`).
+`common.c`, `rng.c`, `sign.c`, `keygen.c`, `falcon.c`, `deterministic1024.c`, `deterministic512.c`).
 The vendored C stays in the crate behind the cargo feature `c-backend`
 (default on) and is selectable at runtime through the algod-rust-only
 `config.json` field `FalconBackend` (`"rust"`, the default, or `"c"`), the
@@ -126,14 +126,15 @@ keygen and signing never reach them
 (`docs/falcon/FALCON_RUST_PORT.md`).
 
 Falcon-512 (`det512`, go `github.com/algorand/falcon` v0.2.0, the `f5`
-signature scheme, #2546) is pure Rust only: the vendored C is v0.1.0 and has
-no `det512`, so there is no C backend or C differential test for it. Parity is
-proven by `crates/core/algo-falcon/tests/fixtures/falcon/vectors512.jsonl`, generated by
+signature scheme, #2546) has both backends since #2633: the vendored C is
+falcon v0.2.0 (`deterministic1024.c`, `deterministic512.c`), and `FalconBackend`
+selects the backend for `f5` like for Falcon-1024. Parity is proven by
+`crates/core/algo-falcon/tests/fixtures/falcon/vectors512.jsonl`, generated by
 `tools/falcon-vector-capture` from go's `crypto.GenerateFalcon512Signer` (keys
-from seeds, signatures, verify verdicts, CT form and salt version) and diffed
-in CI like `vectors.jsonl`. The `FalconBackend: "c"` switch below therefore
-does not apply to Falcon-512: `f5` signing and verification always run the Rust
-code.
+from seeds, signatures, verify verdicts, CT form and salt version), replayed on
+both backends and diffed in CI like `vectors.jsonl`, and by the Rust-vs-C
+differential tests `tests/backend_parity512.rs` and (feature
+`c-internals-test`) `rs::det512::tests::matches_the_vendored_c_module_by_module`.
 
 **How to switch back.** `"FalconBackend": "c"` in `config.json`
 (requires a build with the default `c-backend` feature). `algokey-rust

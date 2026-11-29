@@ -18,13 +18,13 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Algorand's deterministic Falcon-1024 layer (`deterministic.c` /
+//! Algorand's deterministic Falcon-1024 layer (`deterministic1024.c` /
 //! `deterministic.h`): seed-derived keys, deterministic signing with a
 //! fixed versioned salt, the unsalted wire format (header `0xBA`, one salt
 //! version byte) and the compressed → CT conversion.
 //!
-//! Ported from `falcon-c/deterministic.c` (Copyright (c) Algorand, Inc.,
-//! MIT License, part of github.com/algorand/falcon v0.1.0), vendored
+//! Ported from `falcon-c/deterministic1024.c` (Copyright (c) Algorand, Inc.,
+//! MIT License, part of github.com/algorand/falcon v0.2.0), vendored
 //! verbatim under `crates/core/algo-falcon/falcon-c/`; the MIT notice is
 //! preserved in `falcon-c/LICENSE`.
 //!
@@ -125,6 +125,11 @@ pub(crate) fn convert_compressed_to_ct(sig_ct: &mut [u8], sig_compressed: &[u8])
     if v == 0 {
         return FALCON_ERR_SIZE;
     }
+    // falcon v0.2.0: reject trailing bytes, matching the exact-consumption
+    // check `falcon_verify` applies to compressed signatures.
+    if v != sig_compressed.len() - 2 {
+        return FALCON_ERR_BADSIG;
+    }
     sig_ct[0] = SIG_CT_HEADER;
     sig_ct[1] = sig_compressed[1];
     let v = trim_i16_encode(
@@ -222,6 +227,13 @@ mod tests {
         assert_eq!(convert_compressed_to_ct(&mut ct, &sig[..len]), 0);
         assert_eq!(ct[0], SIG_CT_HEADER);
         assert_eq!(ct[1], 0);
+        // falcon v0.2.0: a trailing byte is not converted (BADSIG).
+        let mut trailing = sig[..len].to_vec();
+        trailing.push(0);
+        assert_eq!(
+            convert_compressed_to_ct(&mut [0u8; SIG_CT_SIZE], &trailing),
+            FALCON_ERR_BADSIG
+        );
         // Signing is deterministic.
         let mut sig2 = [0u8; SIG_COMPRESSED_MAXSIZE];
         let mut len2 = 0usize;

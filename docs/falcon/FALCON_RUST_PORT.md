@@ -3,7 +3,7 @@
 Written for go-algorand developers and for anyone auditing parity. It
 describes exactly how algod-rust's pure-Rust deterministic Falcon-1024
 differs from — and stays byte-identical to — the C library go-algorand links
-through cgo (`github.com/algorand/falcon` v0.1.0, `crypto/falconWrapper.go`),
+through cgo (`github.com/algorand/falcon` v0.2.0, `crypto/falconWrapper.go`),
 how that identity is proven, how to regenerate the evidence, and how to port
 the result to Go if you want it. Register entry: `DIV-001` in
 [`docs/DIVERGENCES.md`](../DIVERGENCES.md); epic #1926 (Phase 21).

@@ -27,7 +27,7 @@
 //! `falcon-c/inner.h` (Copyright (c) 2017-2019 Falcon Project, MIT License,
 //! author Thomas Pornin), vendored verbatim under
 //! `crates/core/algo-falcon/falcon-c/` as part of github.com/algorand/falcon
-//! v0.1.0; the MIT notice is preserved in `falcon-c/LICENSE`.
+//! v0.2.0; the MIT notice is preserved in `falcon-c/LICENSE`.
 //!
 //! The PRNG is seeded with 56 bytes from a SHAKE256 context (a 48-byte key
 //! half plus an 8-byte little-endian block counter) and refills a 512-byte

@@ -20,7 +20,7 @@
 
 // Build script for compiling the vendored Falcon C library.
 //
-// The C sources come from github.com/algorand/falcon v0.1.0, which is
+// The C sources come from github.com/algorand/falcon v0.2.0, which is
 // Algorand's deterministic Falcon-1024 implementation (MIT licensed).
 //
 // Key build settings (matching the upstream config.h):
@@ -42,7 +42,8 @@ fn main() {
     let c_files = [
         "codec.c",
         "common.c",
-        "deterministic.c",
+        "deterministic1024.c",
+        "deterministic512.c",
         "falcon.c",
         "fft.c",
         "fpr.c",

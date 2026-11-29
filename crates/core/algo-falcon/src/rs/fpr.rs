@@ -25,7 +25,7 @@
 //! `falcon-c/fpr.c` (Copyright (c) 2017-2019 Falcon Project, MIT License,
 //! author Thomas Pornin), vendored verbatim under
 //! `crates/core/algo-falcon/falcon-c/` as part of github.com/algorand/falcon
-//! v0.1.0; the MIT notice is preserved in `falcon-c/LICENSE`.
+//! v0.2.0; the MIT notice is preserved in `falcon-c/LICENSE`.
 //!
 //! # Why this is bit-identical to the C build
 //!

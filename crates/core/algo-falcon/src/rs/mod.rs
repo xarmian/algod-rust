@@ -37,7 +37,8 @@
 //! | `vrfy.c`          | `vrfy`       | #1934    |
 //! | `common.c`        | `common`     | #1934    |
 //! | `falcon.c`        | `falcon`     | #1937    |
-//! | `deterministic.c` | `det1024`    | #1937    |
+//! | `deterministic1024.c` | `det1024` | #1937    |
+//! | `deterministic512.c` | `det512` | #2546    |
 //! | `rng.c`           | `rng`        | #1936    |
 //! | `sign.c`          | `sign`       | #1936    |
 //! | `keygen.c`        | `keygen`     | #1937    |
