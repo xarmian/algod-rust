@@ -505,10 +505,7 @@ async fn try_connect_inner(
     let closing = CancellationToken::new();
     let mut peer_cfg = config.peer_config.clone().unwrap_or_default();
     // Issue #2612: the frame follower under this connection's websocket
-    peer_cfg.read_progress = match ws_stream.get_ref() {
-        MaybeTlsStream::Plain(io) => io.progress(),
-        _ => None,
-    };
+    peer_cfg.read_progress = ws_stream.get_ref().progress();
     if peer_cfg.request_tracker.is_none() {
         peer_cfg.request_tracker = Some(Arc::new(RequestTracker::new()));
     }
@@ -613,43 +610,87 @@ async fn dial_with_header_cap(
     ),
     WsConnectError,
 > {
-    let scheme = request.uri().scheme_str().unwrap_or("ws");
-    if scheme != "ws" || max_header_bytes == 0 {
-        // `connect_async_with_config` with the TCP connect done here, so the stream
-        // has the transport type the peer is built on. It is not followed: a `wss`
-        // connection's bytes are TLS records, and a `ws` one without a header cap
-        // (a test setting) reads its handshake through the stream.
-        let host = request
-            .uri()
-            .host()
-            .ok_or_else(|| WsConnectError::TcpFailure("request URL has no host".to_string()))?
-            .to_string();
-        let port = request
-            .uri()
-            .port_u16()
-            .unwrap_or(if scheme == "wss" { 443 } else { 80 });
-        // a URL's IPv6 literal is bracketed, `connect` takes it bare
-        let bare_host = host.trim_start_matches('[').trim_end_matches(']');
-        let tcp = TcpStream::connect((bare_host, port))
-            .await
-            .map_err(|e| map_tungstenite_error(tokio_tungstenite::tungstenite::Error::Io(e)))?;
-        // the handshake's own bytes pass through this stream, so it is not followed
-        let io = crate::read_progress::ProgressIo::untracked(tcp);
-        return tokio_tungstenite::client_async_tls_with_config(request, io, Some(ws_config), None)
-            .await
-            .map_err(map_tungstenite_error);
-    }
+    dial_with_connector(
+        request,
+        ws_config,
+        max_header_bytes,
+        max_message_read_duration,
+        None,
+    )
+    .await
+}
 
+/// [`dial_with_header_cap`] with the TLS connector of a `wss://` dial given
+/// (`None`: the platform default, as tokio-tungstenite uses); a test gives one
+/// that trusts its self-signed server.
+///
+/// A `wss://` dial does its TLS handshake here, and the handshake response is
+/// read through the TLS stream like a `ws://` one, so the header cap covers it
+/// and the frame follower sits above the TLS layer (issue #2651).
+async fn dial_with_connector(
+    request: tokio_tungstenite::tungstenite::handshake::client::Request,
+    ws_config: WebSocketConfig,
+    max_header_bytes: usize,
+    max_message_read_duration: Duration,
+    tls: Option<tokio_native_tls::TlsConnector>,
+) -> Result<
+    (
+        tokio_tungstenite::WebSocketStream<crate::ws_peer::WsTransport>,
+        tokio_tungstenite::tungstenite::handshake::client::Response,
+    ),
+    WsConnectError,
+> {
+    use tokio_tungstenite::tungstenite::{error::TlsError, Error as TungError};
+
+    let scheme = request.uri().scheme_str().unwrap_or("ws").to_string();
     let host = request
         .uri()
         .host()
         .ok_or_else(|| WsConnectError::TcpFailure("request URL has no host".to_string()))?
         .to_string();
-    let port = request.uri().port_u16().unwrap_or(80);
+    let port = request
+        .uri()
+        .port_u16()
+        .unwrap_or(if scheme == "wss" { 443 } else { 80 });
+    // a URL's IPv6 literal is bracketed, `connect` takes it bare
+    let bare_host = host.trim_start_matches('[').trim_end_matches(']');
 
-    let mut tcp = TcpStream::connect((host.as_str(), port))
+    let tcp = TcpStream::connect((bare_host, port)).await.map_err(|e| {
+        // the capped dial has always reported a connect failure as `Io`
+        if max_header_bytes > 0 {
+            WsConnectError::Io(e)
+        } else {
+            map_tungstenite_error(TungError::Io(e))
+        }
+    })?;
+    let mut stream = if scheme == "wss" {
+        let connector = match tls {
+            Some(c) => c,
+            None => tokio_native_tls::TlsConnector::from(native_tls::TlsConnector::new().map_err(
+                |e| map_tungstenite_error(TungError::Tls(TlsError::Native(Box::new(e)))),
+            )?),
+        };
+        let tls_stream = connector
+            .connect(bare_host, tcp)
+            .await
+            .map_err(|e| map_tungstenite_error(TungError::Tls(TlsError::Native(Box::new(e)))))?;
+        MaybeTlsStream::NativeTls(tls_stream)
+    } else {
+        MaybeTlsStream::Plain(tcp)
+    };
+
+    if max_header_bytes == 0 {
+        // No header cap (a test setting): tungstenite reads its own handshake
+        // through the stream, so the bytes it may read ahead of the frames are
+        // not available to the follower and the connection is not followed.
+        return tokio_tungstenite::client_async_with_config(
+            request,
+            crate::read_progress::ProgressIo::untracked(stream),
+            Some(ws_config),
+        )
         .await
-        .map_err(WsConnectError::Io)?;
+        .map_err(map_tungstenite_error);
+    }
 
     // `generate_request` validates the mandatory WS headers are present
     // (`into_client_request()` already set them — see `build_gossip_url`'s
@@ -660,19 +701,19 @@ async fn dial_with_header_cap(
             .map_err(WsConnectError::Tungstenite)?;
     let accept_key = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
 
-    tokio::io::AsyncWriteExt::write_all(&mut tcp, &raw_request)
+    tokio::io::AsyncWriteExt::write_all(&mut stream, &raw_request)
+        .await
+        .map_err(WsConnectError::Io)?;
+    // a TLS stream may hold the request back until it is flushed
+    tokio::io::AsyncWriteExt::flush(&mut stream)
         .await
         .map_err(WsConnectError::Io)?;
 
-    let (response, leftover) = read_capped_response(&mut tcp, max_header_bytes).await?;
+    let (response, leftover) = read_capped_response(&mut stream, max_header_bytes).await?;
     verify_handshake_response(&response, &accept_key)?;
 
     let ws_stream = tokio_tungstenite::WebSocketStream::from_partially_read(
-        MaybeTlsStream::Plain(crate::read_progress::ProgressIo::new_after(
-            tcp,
-            max_message_read_duration,
-            &leftover,
-        )),
+        crate::read_progress::ProgressIo::new_after(stream, max_message_read_duration, &leftover),
         leftover,
         tokio_tungstenite::tungstenite::protocol::Role::Client,
         Some(ws_config),
@@ -694,8 +735,8 @@ async fn dial_with_header_cap(
 /// first TCP segment happens to carry both) — the `part` argument
 /// [`tokio_tungstenite::WebSocketStream::from_partially_read`] needs so
 /// those bytes aren't lost.
-async fn read_capped_response(
-    tcp: &mut TcpStream,
+async fn read_capped_response<S: tokio::io::AsyncRead + Unpin>(
+    tcp: &mut S,
     max_header_bytes: usize,
 ) -> Result<
     (
@@ -1411,6 +1452,114 @@ Sec-WebSocket-Accept: dGhlIHNhbXBsZSBub25jZQ==\r\n\
             "a non-upgrade 400 response should still fail the handshake for another reason"
         );
         server.await.unwrap();
+    }
+
+    /// Issue #2651: a `wss://` dial follows the websocket frames above the TLS
+    /// layer, so a message that starts and stalls is seen as in flight and its
+    /// read deadline passes (go `maxMessageReadDuration`); and an idle peer is
+    /// not.
+    #[tokio::test]
+    async fn wss_dial_follows_frames_above_tls() {
+        use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let server_config = tokio_rustls::rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    key_pair.serialize_der().into(),
+                ),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !req.ends_with(b"\r\n\r\n") {
+                let n = tls.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "client closed during the handshake");
+                req.extend_from_slice(&chunk[..n]);
+            }
+            let req = String::from_utf8(req).unwrap();
+            let key = req
+                .lines()
+                .find_map(|l| l.strip_prefix("sec-websocket-key: "))
+                .or_else(|| {
+                    req.lines()
+                        .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: "))
+                })
+                .unwrap()
+                .trim()
+                .to_string();
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                derive_accept_key(key.as_bytes())
+            );
+            tls.write_all(resp.as_bytes()).await.unwrap();
+            // the first 12 bytes of a 256-byte binary frame, then silence
+            let mut frame = vec![0x82, 126, 0x01, 0x00];
+            frame.extend_from_slice(&[b'X'; 8]);
+            tls.write_all(&frame).await.unwrap();
+            tls.flush().await.unwrap();
+            // keep the connection open until the client is done
+            let mut sink = [0u8; 64];
+            while tls.read(&mut sink).await.map(|n| n > 0).unwrap_or(false) {}
+        });
+
+        let connector = tokio_native_tls::TlsConnector::from(
+            native_tls::TlsConnector::builder()
+                .danger_accept_invalid_certs(true)
+                .danger_accept_invalid_hostnames(true)
+                .build()
+                .unwrap(),
+        );
+        let request = format!("wss://localhost:{}/v1/test-v1.0/gossip", addr.port())
+            .into_client_request()
+            .unwrap();
+        // the connection to `localhost` may resolve to ::1: dial the address
+        let request = {
+            let (mut parts, ()) = request.into_parts();
+            parts.uri = format!("wss://127.0.0.1:{}/v1/test-v1.0/gossip", addr.port())
+                .parse()
+                .unwrap();
+            tokio_tungstenite::tungstenite::handshake::client::Request::from_parts(parts, ())
+        };
+        let max = Duration::from_millis(600);
+        let (ws, _) = tokio::time::timeout(
+            Duration::from_secs(10),
+            dial_with_connector(
+                request,
+                WebSocketConfig::default(),
+                4096,
+                max,
+                Some(connector),
+            ),
+        )
+        .await
+        .expect("wss dial timed out")
+        .expect("wss dial");
+        let mut progress = ws.get_ref().progress().expect("a wss dial is followed");
+        // the read loop: it consumes the first frame header and then waits for
+        // the rest of the message, which never comes
+        let (_sink, mut stream) = futures_util::StreamExt::split(ws);
+        let reader = tokio::spawn(async move { futures_util::StreamExt::next(&mut stream).await });
+        // the frame the server wrote arrives after the handshake: the message
+        // is in flight, and its deadline passes
+        let t0 = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(10), progress.deadline_passed())
+            .await
+            .expect("the stalled message's read deadline must pass over wss");
+        assert!(t0.elapsed() >= max, "not before the read duration");
+        reader.abort();
+        server.abort();
     }
 
     // -----------------------------------------------------------------------

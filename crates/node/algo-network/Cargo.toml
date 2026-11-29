@@ -42,6 +42,8 @@ crossbeam-channel.workspace = true
 hickory-resolver.workspace = true
 regex.workspace = true
 tokio-rustls.workspace = true
+native-tls.workspace = true
+tokio-native-tls.workspace = true
 # HTTP client for the TxSyncer pull protocol's peer client (issue #774):
 # `TxSyncService`'s HTTP server already needed axum; the peer-side client
 # needs an HTTP client, and `reqwest` was already a vetted workspace
@@ -75,3 +77,5 @@ tower.workspace = true
 tracing-subscriber.workspace = true
 algo-consensus-crypto.workspace = true
 time.workspace = true
+# self-signed wss test server certificate (issue #2651); already in the tree via libp2p-tls
+rcgen.workspace = true
