@@ -140,6 +140,7 @@ fn open_resource_ledger(
     ledger_prefix: &Path,
     cfg: &algo_config::Local,
 ) -> anyhow::Result<SqliteLedger> {
+    crate::commands::participate::migrate_cold_data_files(ledger_prefix, cfg)?;
     let resolved = crate::commands::participate::resolve_resource_paths(ledger_prefix, cfg);
     for dir in [resolved.tracker_path.parent(), resolved.block_path.parent()]
         .into_iter()

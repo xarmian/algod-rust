@@ -660,6 +660,7 @@ pub fn replay_corpus(args: &ReplayCorpusArgs) -> anyhow::Result<ReplayResult> {
 
     // participate's ledger open + genesis seed, then node.rs's devmode flag.
     let ledger_path = args.data_dir.join(&genesis_id).join("ledger");
+    crate::commands::participate::migrate_cold_data_files(&ledger_path, &node_config)?;
     let resolved = resolve_resource_paths(&ledger_path, &node_config);
     for dir in [resolved.tracker_path.parent(), resolved.block_path.parent()]
         .into_iter()
