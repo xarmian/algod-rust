@@ -117,6 +117,9 @@ pub(crate) fn sign_compressed(
 
 /// `falcon_det1024_convert_compressed_to_ct`.
 pub(crate) fn convert_compressed_to_ct(sig_ct: &mut [u8], sig_compressed: &[u8]) -> i32 {
+    if sig_compressed.len() < 2 {
+        return FALCON_ERR_BADSIG;
+    }
     if sig_compressed[0] != SIG_COMPRESSED_HEADER {
         return FALCON_ERR_BADSIG;
     }
@@ -173,7 +176,9 @@ pub(crate) fn verify_compressed_det(sig: &[u8], pubkey: &[u8], data: &[u8]) -> i
 
 /// `falcon_det1024_get_salt_version`.
 pub(crate) fn get_salt_version(sig: &[u8]) -> i32 {
-    i32::from(sig[1])
+    // The C reads `sig[1]` unconditionally; go's wrapper answers 0 for a
+    // signature shorter than 2 bytes. Never index out of range.
+    sig.get(1).map_or(0, |&b| i32::from(b))
 }
 
 #[cfg(test)]
