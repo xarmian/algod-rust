@@ -5815,6 +5815,164 @@ pub(crate) fn resolve_resource_paths(
     }
 }
 
+/// go `config.CrashFilename` and its SQLite sidecars.
+const CRASH_DB_FILES: [&str; 3] = ["crash.sqlite", "crash.sqlite-shm", "crash.sqlite-wal"];
+/// go `config.StateProofFileName` and its SQLite sidecars. algod-rust keeps its
+/// state proof secrets inside the partkey database (see `StateproofDir`), so it
+/// writes no such file itself; a data directory a go node used may hold one.
+const STATEPROOF_DB_FILES: [&str; 3] = [
+    "stateproof.sqlite",
+    "stateproof.sqlite-shm",
+    "stateproof.sqlite-wal",
+];
+
+/// `filepath.Abs`: the absolute path with `.`/`..` removed lexically.
+fn abs_clean(p: &Path) -> std::io::Result<PathBuf> {
+    use std::path::Component;
+    let abs = std::path::absolute(p)?;
+    let mut out = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Ok(out)
+}
+
+/// go `util.MoveFile`: rename, or when that fails (another filesystem) copy to
+/// a temporary file next to the destination, rename that into place and remove
+/// the source.
+fn move_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if std::fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    let src_meta = std::fs::symlink_metadata(src)?;
+    if !src_meta.file_type().is_file() {
+        return Err(std::io::Error::other(format!(
+            "cannot move source file '{}': it is not a regular file",
+            src.display()
+        )));
+    }
+    if let Ok(dst_meta) = std::fs::symlink_metadata(dst) {
+        if dst_meta.is_dir() {
+            return Err(std::io::Error::other(format!(
+                "cannot move source file '{}' to destination '{}': destination is a directory",
+                src.display(),
+                dst.display()
+            )));
+        }
+    }
+    let mut tmp = dst.as_os_str().to_owned();
+    tmp.push(format!(".tmp-{}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let copied = std::fs::copy(src, &tmp).and_then(|_| std::fs::rename(&tmp, dst));
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::remove_file(src)
+}
+
+/// go `moveDirIfExists` (v5.1.1): move the `files` that exist in `srcdir` to
+/// `dstdir`. No file in `srcdir` means there is nothing to migrate (the files
+/// were moved by an earlier start); a file that already exists in `dstdir` is
+/// an error and nothing is moved.
+fn move_dir_if_exists(srcdir: &Path, dstdir: &Path, files: &[&str]) -> Result<(), String> {
+    if !files.iter().any(|f| std::fs::metadata(srcdir.join(f)).is_ok()) {
+        return Ok(());
+    }
+    for f in files {
+        let dst = dstdir.join(f);
+        if std::fs::metadata(&dst).is_ok() {
+            return Err(format!(
+                "destination file {} already exists, not overwriting",
+                dst.display()
+            ));
+        }
+    }
+    for f in files {
+        let src = srcdir.join(f);
+        if std::fs::metadata(&src).is_ok() {
+            move_file(&src, &dstdir.join(f)).map_err(|e| {
+                format!(
+                    "failed to move file {f} from {} to {}: {e}",
+                    srcdir.display(),
+                    dstdir.display()
+                )
+            })?;
+            info!(
+                file = %f,
+                from = %srcdir.display(),
+                to = %dstdir.display(),
+                "Moved DB file from ColdDataDir to HotDataDir"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The migration half of go's `Local.EnsureAndResolveGenesisDirs`
+/// (`config/localTemplate.go`, v5.1.1 #6732, issue #2642): with separate
+/// `HotDataDir` and `ColdDataDir` and no `StateproofDir` / `CrashDBDir`, the
+/// state proof and crash DB files move from the cold to the hot directory
+/// (state proof first, as in go). Run before the ledger and the crash DB are
+/// opened, by `node start` and `participate`. The directories are created, as
+/// go's `ensureAbsGenesisDir` does.
+pub(crate) fn migrate_cold_data_files(
+    ledger_path: &Path,
+    cfg: &algo_config::Local,
+) -> anyhow::Result<()> {
+    let prefix = algo_ledger::sqlite::derive_ledger_prefix(ledger_path);
+    let root_dir = prefix
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let dir_or = |cfg_val: &str| -> PathBuf {
+        if cfg_val.is_empty() {
+            root_dir.clone()
+        } else {
+            PathBuf::from(cfg_val)
+        }
+    };
+    let ensure = |p: PathBuf| -> anyhow::Result<PathBuf> {
+        let abs = abs_clean(&p)?;
+        std::fs::create_dir_all(&abs).map_err(|e| {
+            anyhow::anyhow!("failed to create resource directory {}: {}", abs.display(), e)
+        })?;
+        Ok(abs)
+    };
+    let hot = ensure(dir_or(&cfg.hot_data_dir))?;
+    let cold = ensure(dir_or(&cfg.cold_data_dir))?;
+    if hot == cold {
+        return Ok(());
+    }
+    if cfg.stateproof_dir.is_empty() {
+        move_dir_if_exists(&cold, &hot, &STATEPROOF_DB_FILES).map_err(|e| {
+            anyhow::anyhow!(
+                "error moving stateproof DB files from ColdDataDir {} to HotDataDir {}: {}",
+                cold.display(),
+                hot.display(),
+                e
+            )
+        })?;
+    }
+    if cfg.crash_db_dir.is_empty() {
+        move_dir_if_exists(&cold, &hot, &CRASH_DB_FILES).map_err(|e| {
+            anyhow::anyhow!(
+                "error moving crash DB files from ColdDataDir {} to HotDataDir {}: {}",
+                cold.display(),
+                hot.display(),
+                e
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// Open the participate node's ledger and apply every `config.json`-driven
 /// storage setting, exactly the way `run` does at startup. Factored out
 /// (issue #1616) so [`ParticipateAgreementControl::reload_ledger`] can
@@ -6920,6 +7078,7 @@ pub async fn run(
     // `HotDataDir`/`ColdDataDir`/`TrackerDBDir`/`BlockDBDir`/`CrashDBDir`)
     // before opening anything, so the tracker DB, block DB, and crash DB
     // each land in their configured location.
+    migrate_cold_data_files(ledger_path, &node_config)?;
     let resolved_paths = resolve_resource_paths(ledger_path, &node_config);
     for resolved_dir in [
         resolved_paths.tracker_path.parent(),
@@ -16056,6 +16215,99 @@ mod tests {
             PathBuf::from("/data/hot/crash.sqlite"),
             "crash DB must fall back to HotDataDir"
         );
+    }
+
+    /// Issue #2642: go v5.1.1's `EnsureAndResolveGenesisDirs` migration of the
+    /// crash and stateproof DB files from `ColdDataDir` to `HotDataDir`
+    /// (`moveDirIfExists`), on 5120 rows go generated
+    /// (`tools/config-dirs-oracle`): every subset of the six files in the cold
+    /// directory against every subset in the hot one (first run, restart, a
+    /// file in both is an error and moves nothing, state proof before crash),
+    /// and with `CrashDBDir` / `StateproofDir` set, one directory for both, and
+    /// neither configured.
+    #[test]
+    fn config_dirs_oracle_rows_match_go() {
+        use std::collections::BTreeMap;
+        const NAMES: [&str; 6] = [
+            "crash.sqlite",
+            "crash.sqlite-shm",
+            "crash.sqlite-wal",
+            "stateproof.sqlite",
+            "stateproof.sqlite-shm",
+            "stateproof.sqlite-wal",
+        ];
+        let rows = include_str!("../../tests/fixtures/config_dirs_migrate.jsonl");
+        let list = |dir: &Path| -> BTreeMap<String, String> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| {
+                    let e = e.unwrap();
+                    (
+                        e.file_name().to_string_lossy().into_owned(),
+                        std::fs::read_to_string(e.path()).unwrap(),
+                    )
+                })
+                .collect()
+        };
+        let mut n = 0;
+        for line in rows.lines() {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            let mode = row["mode"].as_str().unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            let root = abs_clean(tmp.path()).unwrap();
+            let mut cfg = algo_config::Local::default();
+            let (mut cold, mut hot) = (root.join("cold"), root.join("hot"));
+            match mode {
+                "split" | "crash_dir" | "stateproof_dir" => {
+                    cfg.hot_data_dir = hot.to_string_lossy().into_owned();
+                    cfg.cold_data_dir = cold.to_string_lossy().into_owned();
+                }
+                "same_dir" => {
+                    cfg.hot_data_dir = cold.to_string_lossy().into_owned();
+                    cfg.cold_data_dir = cold.to_string_lossy().into_owned();
+                    hot = cold.clone();
+                }
+                "root_only" => {
+                    cold = root.clone();
+                    hot = root.clone();
+                }
+                other => panic!("unknown mode {other}"),
+            }
+            if mode == "crash_dir" {
+                cfg.crash_db_dir = root.join("crashdir").to_string_lossy().into_owned();
+            }
+            if mode == "stateproof_dir" {
+                cfg.stateproof_dir = root.join("spdir").to_string_lossy().into_owned();
+            }
+            std::fs::create_dir_all(&cold).unwrap();
+            std::fs::create_dir_all(&hot).unwrap();
+            for (key, dir, tag) in [("cold_before", &cold, "c-"), ("hot_before", &hot, "h-")] {
+                for name in row[key].as_array().unwrap() {
+                    let name = name.as_str().unwrap();
+                    assert!(NAMES.contains(&name));
+                    std::fs::write(dir.join(name), format!("{tag}{name}")).unwrap();
+                }
+            }
+            let ledger_path = root.join("ledger");
+            let got = migrate_cold_data_files(&ledger_path, &cfg);
+            let want_err = row["error"].as_str().unwrap();
+            let got_err = match &got {
+                Ok(()) => String::new(),
+                Err(e) => e
+                    .to_string()
+                    .replace(&cold.to_string_lossy().into_owned(), "$COLD")
+                    .replace(&hot.to_string_lossy().into_owned(), "$HOT")
+                    .replace('\', "/"),
+            };
+            assert_eq!(got_err, want_err, "row {line}");
+            for (key, dir) in [("cold_after", &cold), ("hot_after", &hot)] {
+                let want: BTreeMap<String, String> =
+                    serde_json::from_value(row[key].clone()).unwrap();
+                assert_eq!(list(dir), want, "{key} of row {line}");
+            }
+            n += 1;
+        }
+        assert_eq!(n, 5120);
     }
 
     /// go's `TestEnsureAndResolveGenesisDirs_migrateRestart` (#2543): once the
