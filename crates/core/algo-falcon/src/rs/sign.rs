@@ -367,7 +367,16 @@ pub(crate) fn sign_dyn(
         if do_sign_dyn(&mut spc, sig, f, g, big_f, big_g, hm, logn) {
             break;
         }
+        #[cfg(test)]
+        SIGN_RESTARTS.with(|c| c.set(c.get() + 1));
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Failed attempts (restarts) of `sign_dyn` on this thread: lets the
+    /// corpus tests prove a (seed, message) really exercises the retry path.
+    pub(crate) static SIGN_RESTARTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Differential tests against the vendored C (`falcon_inner_sampler`,

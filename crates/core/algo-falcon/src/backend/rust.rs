@@ -72,9 +72,7 @@ pub(crate) fn sign(privkey: &[u8], data: &[u8]) -> Result<Vec<u8>, FalconError> 
 pub(crate) fn convert_compressed_to_ct(
     sig_compressed: &[u8],
 ) -> Result<[u8; FALCON_DET1024_SIG_CT_SIZE], FalconError> {
-    debug_assert!(
-        sig_compressed.len() >= 2 && sig_compressed.len() <= FALCON_DET1024_SIG_COMPRESSED_MAXSIZE
-    );
+    debug_assert!(sig_compressed.len() >= 2);
     let mut sig_ct = [0u8; FALCON_DET1024_SIG_CT_SIZE];
     let rc = det1024::convert_compressed_to_ct(&mut sig_ct, sig_compressed);
     if rc != 0 {

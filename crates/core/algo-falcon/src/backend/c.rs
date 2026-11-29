@@ -196,9 +196,7 @@ pub(crate) fn sign(privkey: &[u8], data: &[u8]) -> Result<Vec<u8>, FalconError> 
 pub(crate) fn convert_compressed_to_ct(
     sig_compressed: &[u8],
 ) -> Result<[u8; FALCON_DET1024_SIG_CT_SIZE], FalconError> {
-    debug_assert!(
-        sig_compressed.len() >= 2 && sig_compressed.len() <= FALCON_DET1024_SIG_COMPRESSED_MAXSIZE
-    );
+    debug_assert!(sig_compressed.len() >= 2);
     let mut sig_ct = [0u8; FALCON_DET1024_SIG_CT_SIZE];
     let rc = unsafe {
         falcon_det1024_convert_compressed_to_ct(
@@ -294,9 +292,7 @@ pub(crate) fn sign512(privkey: &[u8], data: &[u8]) -> Result<Vec<u8>, FalconErro
 pub(crate) fn convert_compressed_to_ct512(
     sig_compressed: &[u8],
 ) -> Result<[u8; FALCON_DET512_SIG_CT_SIZE], FalconError> {
-    assert!(
-        sig_compressed.len() >= 2 && sig_compressed.len() <= FALCON_DET512_SIG_COMPRESSED_MAXSIZE
-    );
+    assert!(sig_compressed.len() >= 2);
     let mut sig_ct = [0u8; FALCON_DET512_SIG_CT_SIZE];
     let rc = unsafe {
         falcon_det512_convert_compressed_to_ct(

@@ -223,3 +223,120 @@ differential approach (compare each module with the C through cgo while
 porting) is what made this port converge quickly. Mind the three
 floating-point rules above and the keygen randomness source; everything
 else is integer arithmetic with explicit wraparound.
+
+## Audit 2026-11-29: trailing bytes and malformed-input parity
+
+Issue #2658. Goal: every public Falcon function answers exactly as
+go-algorand v5.1.1 (`crypto/falconWrapper.go` over falcon v0.2.0's cgo layer)
+for malformed input, trailing bytes included, with go itself as the oracle.
+
+**Tooling.** `tools/falcon-oracle` (Go) runs
+`crates/core/algo-falcon/tests/fixtures/falcon/parity_cases.jsonl` through
+go's `crypto.VerifyFalcon1024/512`, `Falcon*Signature.
+GetFixedLengthHashableRepresentation` / `IsSaltVersionEqual` and `cfalcon`
+(keygen, sign, `SaltVersion`) and writes `parity_go.jsonl` (build/run command
+in its header). The input is produced by `src/corpus_parity.rs`, whose
+test-side coefficient encoder is independent of `rs::codec` (it can write
+negative zero, over-long unary runs, bodies past the compressed maximum, set
+padding bits). `cargo test -p algo-falcon --lib corpus_parity` replays go's
+answers against (a) the public API on each backend, (b) `rs::det*` directly
+and (c) the C symbols directly, so the C library's own length checks are
+compared with the port and not hidden behind `lib.rs` size pre-validation;
+accept/reject and the numeric `FALCON_ERR_*` code must both match.
+
+**Corpus (2771 verify/convert/salt cases, 3059 lines with blobs, keygen and
+sign records).** Per scheme (1024 and 512): valid signatures (3 keys x 10
+messages incl. 0, 1, 135/136/137, 271/272/273 and 10,000 bytes), wrong key /
+message, trailing zero/0xff/0x01/0x80 bytes of 1..257 bytes and of lengths
+landing on `SIG_COMPRESSED_MAXSIZE`, +1, +2 and 2x, every unused bit of the
+last byte set, truncations (0..len-12), all 256 header bytes, all 256 salt
+version bytes, the other scheme's signature and key, garbage of lengths
+0..40 / max-1..2x, all-zero coefficients, `-0` at four positions,
+coefficient magnitudes 2047 / 2048 / 2049 / 2175 / 2176 and unary runs of
+18, 40, 200 and unterminated, decodable bodies of length max-3..3074,
+public-key header byte 0..255, coefficient 0 / 1 / 12288 / 12289 / 12290 /
+16383 / 8191 at four positions, all-zero and all-0xff key bodies, key
+lengths 0, 1, 2, size+-1, 2x, and 23 norm-boundary signatures per scheme
+whose public key is *solved* so that `||(s1,s2)||^2` is exactly
+`l2bound-3 .. l2bound+3` (two draws each), `l2bound/2`, `2^31-1`, `2^31`,
+`2^32-1`, `2^32`, `2^32+1`, `2^32+l2bound` and `2^33+7` (the `is_short`
+saturation). Plus keygen from seeds of 0, 1, 31, 32, 33, 48 and 1000 bytes
+and 78 signing records per scheme (message lengths straddling the SHAKE256
+rate: 134..138, 271..273, 0, 1, 2, 1000, 4096).
+
+**Result.** Zero mismatches against go on every layer after the fix below.
+go answers by class (1024 / 512): verify ok 41 / 41, code -3 734 / 693,
+code -4 618 / 626, empty-signature (no code) 2 / 2, wrong key size 7 / 7;
+convert ok 629 / 629, code -2 316 / 287, code -4 452 / 448, len<2 5 / 5.
+
+**What the audit changed.** `lib.rs` pre-validated `2..=MAXSIZE` for
+`falcon_convert_compressed_to_ct` and `falcon_salt_version` (and the 512
+twins), but go's `ConvertToCT` rejects only `len < 2` and `SaltVersion()`
+answers `0` for `len < 2` and `sig[1]` for any other length. The two now
+mirror go exactly (a decodable body longer than the maximum converts, as in
+go and in C; a short signature has salt version 0). `rs::det1024/det512`
+`convert_compressed_to_ct` / `get_salt_version` also never index out of
+range now. This is not consensus-visible: a Falcon signature is bounded to
+1423 bytes at wire decode exactly as in go (`crypto/msgp_gen.go`
+`msgp.ErrOverflow`; `algo-types` `MerkleSignature`, `SaltedKeySig`, the
+logicsig decoder, `tests/falcon_sig_wire_bound_test.rs`), `verify` already
+matched go, and a signature shorter than two bytes is rejected later in both
+(go: leaf hashing `errInvalidNumberOfSignature`).
+
+**Structure-aware differential fuzz** (`structure_aware_fuzz`, Rust backend
+vs C backend through the public API; verify code, convert result and salt
+version must be equal). Mutations act on decoded coefficients and the public
+key polynomial and are re-encoded (norm placed at `l2bound +- 200` by
+solving the public key; +-1 / sign flip / `-0` / +-2047 / m>2047 / extra
+unary bits; random byte flips, truncation, appended zero or random bytes,
+last-byte padding bits; public key coefficients any 14-bit value; random
+well-formed bodies; random header and salt bytes). Default 3000 iterations
+per scheme; `FALCON_PARITY_FUZZ_ITERS`, `FALCON_PARITY_FUZZ_SEED`. The audit
+ran 1,000,000 iterations per scheme in release mode with zero differences.
+Per-scheme outcome histogram of the 1024 run (the 512 run is the same shape):
+verify code 0 / -3 / -4 = 100,152 / 472,504 / 427,344 of 1,000,000, with the
+`norm` kind reaching both accept (83,581) and reject -4 (83,086) and every
+other kind its error classes; convert ok / -2 / -4 and the two short-signature
+errors all occur. See the test output (`--nocapture`) for the full table.
+
+**Known-answer tests.** falcon v0.2.0's own `tests/test_deterministic1024_kat.h`
+and `test_deterministic512_kat.h` (512 compressed + 32 CT answers each,
+copied to `tests/fixtures/falcon/kat/`) are replayed bit for bit on both
+backends (`replay_falcon_known_answer_tests`: keygen from the `key-NNNN`
+seed, SHAKE256-derived message, signature bytes, salt version, verify, CT).
+
+**Signing retries.** `sign_dyn` restarts its Gaussian sampler when the
+candidate is too long (`rs::sign::SIGN_RESTARTS`, test-only counter).
+Searching 1.5M messages per scheme with a fixed key found 0 restarts for
+Falcon-1024 and 7 for Falcon-512 (about 5e-6 per signature); those seven
+(`RESTART_CASES`, `restart_cases_really_restart` proves each still
+restarts) are in the corpus as `sign restart` records and the go signature
+bytes (sha256, length) match on both backends. No Falcon-1024 restart case
+was found, so that path is covered by the Rust-vs-C `sign_dyn` differential
+tests only (`c-internals-test`).
+
+**Floating point.** The Rust port uses native `f64` on purpose (see
+"Floating point" above and `fpr_adversarial`); outside tests, `f64` appears only
+in `src/rs/fpr.rs` (the `Fpr` type and its bit-pattern constants); FFT, sampler
+and keygen go through `Fpr`.
+
+**Spec references** (Falcon specification v1.2; the deterministic variant is
+the Algorand "Deterministic Falcon" document, `falcon-det.pdf` in
+falcon v0.2.0): hash-to-point 3.7 (`HashToPointCoefficients`), signature
+verification and the norm bound `||(s1,s2)||^2 <= floor(beta^2)` 3.10
+(`falcon_is_short`, `l2bound`), encoding formats incl. the compressed
+signature coding 3.11 (`comp_encode` / `comp_decode`, exact consumption and
+zero padding bits), and Deterministic Falcon 2.3.2-3 for the fixed 40-byte
+salt `[version, logn, "FALCON_DET", 0...]`.
+
+**What is and is not proven.** Proven by go-generated rows: every verify
+accept/reject and code, every convert accept/reject/code/bytes, salt
+version, keygen and signing bytes for the corpus above. Proven Rust-vs-C
+only (the C is byte-identical to go's cgo layer, so this is evidence, not
+proof, for go): the 2,000,000-case fuzz. Not covered: `VerifyCTSignature`,
+`Coefficients`, `S1/S2Coefficients` and `HashToPointCoefficients` (not
+called by go-algorand outside tests).
+
+Regenerate: `REGEN_FALCON_PARITY_CORPUS=1 cargo test -p algo-falcon --lib
+corpus_parity::regen`, then `tools/falcon-oracle` (see its header), then
+`cargo test -p algo-falcon --lib corpus_parity`.

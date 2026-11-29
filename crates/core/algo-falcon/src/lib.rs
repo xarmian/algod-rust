@@ -65,6 +65,8 @@ use std::sync::OnceLock;
 mod backend;
 #[cfg(all(test, feature = "c-backend"))]
 mod c_internals;
+#[cfg(test)]
+mod corpus_parity;
 mod rs;
 
 // ---------------------------------------------------------------------------
@@ -388,12 +390,12 @@ pub fn falcon512_sign_with(
     }
 }
 
-/// The f5 twin of `check_sig`: go's `Falcon512Signature` wrappers reject `len < 2`
-/// themselves (`errInvalidNumberOfSignature`), and cfalcon's compressed maximum
-/// bounds the rest.
-fn check_sig512(sig: &[u8]) -> Result<(), FalconError> {
-    if sig.len() < 2 || sig.len() > FALCON_DET512_SIG_COMPRESSED_MAXSIZE {
-        return Err(FalconError::InvalidSignatureSize(sig.len()));
+/// go's `ConvertToCT` (1024 and 512) itself rejects only a signature shorter
+/// than two bytes (`signature too short: ErrConvertFail`); any longer input,
+/// whatever its length, is handed to the C library, which decides.
+fn check_convert_len(len: usize) -> Result<(), FalconError> {
+    if len < 2 {
+        return Err(FalconError::InvalidSignatureSize(len));
     }
     Ok(())
 }
@@ -412,7 +414,7 @@ pub fn falcon512_convert_compressed_to_ct_with(
     backend: FalconBackend,
     sig_compressed: &[u8],
 ) -> Result<[u8; FALCON_DET512_SIG_CT_SIZE], FalconError> {
-    check_sig512(sig_compressed)?;
+    check_convert_len(sig_compressed.len())?;
     match backend {
         FalconBackend::Rust => {
             let mut sig_ct = [0u8; FALCON_DET512_SIG_CT_SIZE];
@@ -436,7 +438,9 @@ pub fn falcon512_salt_version(sig: &[u8]) -> Result<u8, FalconError> {
 
 /// [`falcon512_salt_version`] with an explicit backend.
 pub fn falcon512_salt_version_with(backend: FalconBackend, sig: &[u8]) -> Result<u8, FalconError> {
-    check_sig512(sig)?;
+    if sig.len() < 2 {
+        return Ok(0);
+    }
     let rc = match backend {
         FalconBackend::Rust => rs::det512::get_salt_version(sig),
         #[cfg(feature = "c-backend")]
@@ -520,7 +524,7 @@ pub fn falcon_convert_compressed_to_ct_with(
     backend: FalconBackend,
     sig_compressed: &[u8],
 ) -> Result<[u8; FALCON_DET1024_SIG_CT_SIZE], FalconError> {
-    check_sig(sig_compressed)?;
+    check_convert_len(sig_compressed.len())?;
     match backend {
         FalconBackend::Rust => backend::rust::convert_compressed_to_ct(sig_compressed),
         #[cfg(feature = "c-backend")]
@@ -538,7 +542,11 @@ pub fn falcon_salt_version(sig: &[u8]) -> Result<u8, FalconError> {
 
 /// [`falcon_salt_version`] with an explicit backend.
 pub fn falcon_salt_version_with(backend: FalconBackend, sig: &[u8]) -> Result<u8, FalconError> {
-    check_sig(sig)?;
+    // go's `CompressedSignature.SaltVersion`: 0 when shorter than 2 bytes,
+    // otherwise `sig[1]`, for a signature of any length.
+    if sig.len() < 2 {
+        return Ok(0);
+    }
     match backend {
         FalconBackend::Rust => backend::rust::salt_version(sig),
         #[cfg(feature = "c-backend")]
@@ -988,10 +996,9 @@ mod tests {
             falcon512_convert_compressed_to_ct(&[]),
             Err(FalconError::InvalidSignatureSize(0))
         ));
-        assert!(matches!(
-            falcon512_salt_version(&[]),
-            Err(FalconError::InvalidSignatureSize(0))
-        ));
+        // go's `SaltVersion()`: 0 for a signature shorter than 2 bytes.
+        assert_eq!(falcon512_salt_version(&[]), Ok(0));
+        assert_eq!(falcon_salt_version(&[0xba]), Ok(0));
     }
 
     /// `TestFalconsFormatConversion`, f5: the CT form is deterministic,
