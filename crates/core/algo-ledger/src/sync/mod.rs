@@ -2588,7 +2588,23 @@ impl SyncOrchestrator {
         };
         let download_result = std::thread::scope(|scope| {
             for _ in 0..lookback_prefetch::PREFETCH_WORKERS {
-                scope.spawn(|| prefetch.run_worker(&fetch_unless_cancelled));
+                scope.spawn(|| {
+                    prefetch.run_worker(&|rnd: u64| {
+                        let result = fetch_unless_cancelled(rnd);
+                        if let Err(e) = &result {
+                            if !is_cancelled_error(e) {
+                                // Issue #2599: a failing prefetch worker
+                                // disables prefetching; say why.
+                                tracing::warn!(
+                                    round = rnd,
+                                    error = %e,
+                                    "lookback prefetch fetch failed; prefetching stops,                                      the sequential download fetches the rest"
+                                );
+                            }
+                        }
+                        result
+                    })
+                });
             }
             let result = crate::catchpoint::download_lookback_blocks_with_lookback(
                 round,
@@ -2620,6 +2636,18 @@ impl SyncOrchestrator {
                         }
                         Err(e) if is_cancelled_error(&e) => Err(CatchpointError::Cancelled),
                         Err(e) => {
+                            // Issue #2599: a lookback fetch that fails (and
+                            // is retried after a backoff) used to leave no
+                            // trace, so a catchup stalled for minutes on one
+                            // round (nightly aramidmain soak, 2026-11-27: 98
+                            // of 1001 blocks, then silence) could not be
+                            // diagnosed. Say which round fails and why.
+                            tracing::warn!(
+                                round = rnd,
+                                consecutive_failures = consecutive_fetch_failures.saturating_add(1),
+                                error = %e,
+                                "lookback block fetch failed"
+                            );
                             let delay_ms = retry_backoff_ms(consecutive_fetch_failures);
                             consecutive_fetch_failures =
                                 consecutive_fetch_failures.saturating_add(1);
