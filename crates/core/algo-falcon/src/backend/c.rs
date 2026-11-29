@@ -234,8 +234,8 @@ pub(crate) fn salt_version(sig: &[u8]) -> Result<u8, FalconError> {
 /// `falcon_det512_verify_compressed`: `0` when valid, else its `FALCON_ERR_*`
 /// code. Sizes are pre-validated by the caller.
 pub(crate) fn verify512(pubkey: &[u8], sig: &[u8], data: &[u8]) -> i32 {
-    debug_assert_eq!(pubkey.len(), FALCON_DET512_PUBKEY_SIZE);
-    debug_assert!(sig.len() >= 2 && sig.len() <= FALCON_DET512_SIG_COMPRESSED_MAXSIZE);
+    assert_eq!(pubkey.len(), FALCON_DET512_PUBKEY_SIZE);
+    assert!(sig.len() >= 2 && sig.len() <= FALCON_DET512_SIG_COMPRESSED_MAXSIZE);
     unsafe {
         falcon_det512_verify_compressed(
             sig.as_ptr() as *const c_void,
@@ -270,7 +270,7 @@ pub(crate) fn keygen512(seed: &[u8]) -> Result<(Vec<u8>, Vec<u8>), FalconError> 
 
 /// `falcon_det512_sign_compressed`. The private key size is pre-validated.
 pub(crate) fn sign512(privkey: &[u8], data: &[u8]) -> Result<Vec<u8>, FalconError> {
-    debug_assert_eq!(privkey.len(), FALCON_DET512_PRIVKEY_SIZE);
+    assert_eq!(privkey.len(), FALCON_DET512_PRIVKEY_SIZE);
     let mut sig = vec![0u8; FALCON_DET512_SIG_COMPRESSED_MAXSIZE];
     let mut sig_len: usize = FALCON_DET512_SIG_COMPRESSED_MAXSIZE;
     let rc = unsafe {
@@ -294,7 +294,7 @@ pub(crate) fn sign512(privkey: &[u8], data: &[u8]) -> Result<Vec<u8>, FalconErro
 pub(crate) fn convert_compressed_to_ct512(
     sig_compressed: &[u8],
 ) -> Result<[u8; FALCON_DET512_SIG_CT_SIZE], FalconError> {
-    debug_assert!(
+    assert!(
         sig_compressed.len() >= 2 && sig_compressed.len() <= FALCON_DET512_SIG_COMPRESSED_MAXSIZE
     );
     let mut sig_ct = [0u8; FALCON_DET512_SIG_CT_SIZE];
@@ -314,6 +314,6 @@ pub(crate) fn convert_compressed_to_ct512(
 /// `falcon_det512_get_salt_version`: reads `sig[1]`, so the caller's
 /// `sig.len() >= 2` validation makes this call sound.
 pub(crate) fn salt_version512(sig: &[u8]) -> i32 {
-    debug_assert!(sig.len() >= 2);
+    assert!(sig.len() >= 2);
     unsafe { falcon_det512_get_salt_version(sig.as_ptr() as *const c_void) }
 }

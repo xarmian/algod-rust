@@ -215,11 +215,11 @@ in the file's header in the later per-file-header sweep:
 > parameters for it, matching `github.com/algorand/go-sumhash`
 > (MIT License).
 
-### algorand/falcon v0.1.0 (MIT) — vendored C sources
+### algorand/falcon v0.2.0 (MIT) — vendored C sources
 
-The vendored Falcon-1024 C implementation under
+The vendored Falcon C implementation (Falcon-1024 and, since v0.2.0, Falcon-512: `deterministic1024.c`, `deterministic512.c`) under
 `crates/core/algo-falcon/falcon-c/` is taken verbatim from
-**`github.com/algorand/falcon` v0.1.0**. Unlike the Go wrapper module
+**`github.com/algorand/falcon` v0.2.0**. Unlike the Go wrapper module
 of the same name (which carries "This file is part of go-algorand"
 AGPL headers), the vendored C sources themselves are MIT-licensed: the
 original Falcon reference implementation is Copyright (c) 2017–2019

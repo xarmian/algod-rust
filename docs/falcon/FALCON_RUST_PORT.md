@@ -35,7 +35,8 @@ backend. The C stays in the crate behind the default-on cargo feature
 | `sign.c` | `rs/sign.rs` | Gaussian samplers, dynamic-tree ffSampling, sign_dyn |
 | `keygen.c` | `rs/keygen.rs`, `rs/keygen_tables.rs` | f/g sampling, big-integer RNS tower, NTRU solver |
 | `falcon.c` | `rs/falcon.rs` | key encoding, sign_dyn_finish (compressed), verify (compressed), error codes |
-| `deterministic.c` | `rs/det1024.rs` | Algorand's deterministic layer: seeded keygen, fixed salt, 0xBA/0xDA formats, CT conversion |
+| `deterministic1024.c` | `rs/det1024.rs` | Algorand's deterministic layer: seeded keygen, fixed salt, 0xBA/0xDA formats, CT conversion |
+| `deterministic512.c` | `rs/det512.rs` | the same layer at n = 512 (`f5`, #2546, C backend and differential tests #2633): 0xB9/0xD9 formats |
 | (FFI) | `backend/c.rs` | the original cgo-equivalent bindings, now one of two backends |
 
 Only what `det1024` reaches is ported: the expanded-key signing path
