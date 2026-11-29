@@ -300,9 +300,10 @@ enum WriteCommand {
 // ---------------------------------------------------------------------------
 
 /// The transport under an outbound websocket: the TCP stream (inside TLS for
-/// `wss`) with the frame follower that gives the per-message read deadline
-/// (go v5.1.1 `maxMessageReadDuration`, issue #2612).
-pub type WsTransport = MaybeTlsStream<ProgressIo<TcpStream>>;
+/// `wss`) under the frame follower that gives the per-message read deadline
+/// (go v5.1.1 `maxMessageReadDuration`, issues #2612, #2651). The follower
+/// sits above the TLS layer, so it sees websocket frames and not TLS records.
+pub type WsTransport = ProgressIo<MaybeTlsStream<TcpStream>>;
 
 type WsSink = SplitSink<WebSocketStream<WsTransport>, WsMessage>;
 type WsStream = SplitStream<WebSocketStream<WsTransport>>;

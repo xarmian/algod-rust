@@ -71,14 +71,11 @@ async fn outbound_pair() -> (PeerHandle, TcpStream) {
     });
     let tcp = TcpStream::connect(addr).await.unwrap();
     let (tap, progress) = ProgressTap::new(MAX, false);
-    let io = ProgressIo::with_tap(tcp, tap);
+    let io = ProgressIo::with_tap(tokio_tungstenite::MaybeTlsStream::Plain(tcp), tap);
     let progress = Some(progress);
-    let (ws, _) = tokio_tungstenite::client_async(
-        format!("ws://{addr}/"),
-        tokio_tungstenite::MaybeTlsStream::Plain(io),
-    )
-    .await
-    .unwrap();
+    let (ws, _) = tokio_tungstenite::client_async(format!("ws://{addr}/"), io)
+        .await
+        .unwrap();
     // the handshake is done: the server sends nothing until we do
     if let Some(p) = &progress {
         p.arm();
