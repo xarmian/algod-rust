@@ -5770,12 +5770,11 @@ pub(crate) struct ResolvedResourcePaths {
 /// `open_crash_db` produced: `<ledger_path>.tracker.sqlite`,
 /// `<ledger_path>.block.sqlite`, and `crash.sqlite` next to the ledger.
 ///
-/// Pure function: unlike go's `EnsureAndResolveGenesisDirs`, this does not
-/// create directories or move pre-existing DB files between old/new
-/// locations on a reconfigure — the caller must `create_dir_all` each
-/// resolved parent directory before opening, and an operator who changes
-/// these settings on an existing node is responsible for moving any
-/// existing files themselves.
+/// Pure function: it does not create directories or move files — the caller
+/// must `create_dir_all` each resolved parent directory before opening, and
+/// runs [`migrate_cold_data_files`] first for go's cold-to-hot move of the
+/// crash and stateproof DB files (issue #2642). Other files an operator
+/// relocates by reconfiguring stay where they are, as in go.
 pub(crate) fn resolve_resource_paths(
     ledger_path: &Path,
     cfg: &algo_config::Local,
@@ -5882,7 +5881,10 @@ fn move_file(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// were moved by an earlier start); a file that already exists in `dstdir` is
 /// an error and nothing is moved.
 fn move_dir_if_exists(srcdir: &Path, dstdir: &Path, files: &[&str]) -> Result<(), String> {
-    if !files.iter().any(|f| std::fs::metadata(srcdir.join(f)).is_ok()) {
+    if !files
+        .iter()
+        .any(|f| std::fs::metadata(srcdir.join(f)).is_ok())
+    {
         return Ok(());
     }
     for f in files {
@@ -5941,7 +5943,11 @@ pub(crate) fn migrate_cold_data_files(
     let ensure = |p: PathBuf| -> anyhow::Result<PathBuf> {
         let abs = abs_clean(&p)?;
         std::fs::create_dir_all(&abs).map_err(|e| {
-            anyhow::anyhow!("failed to create resource directory {}: {}", abs.display(), e)
+            anyhow::anyhow!(
+                "failed to create resource directory {}: {}",
+                abs.display(),
+                e
+            )
         })?;
         Ok(abs)
     };
@@ -16297,7 +16303,7 @@ mod tests {
                     .to_string()
                     .replace(&cold.to_string_lossy().into_owned(), "$COLD")
                     .replace(&hot.to_string_lossy().into_owned(), "$HOT")
-                    .replace('\', "/"),
+                    .replace('\\', "/"),
             };
             assert_eq!(got_err, want_err, "row {line}");
             for (key, dir) in [("cold_after", &cold), ("hot_after", &hot)] {
@@ -16312,8 +16318,9 @@ mod tests {
 
     /// go's `TestEnsureAndResolveGenesisDirs_migrateRestart` (#2543): once the
     /// crash DB lives in `HotDataDir`, resolving again (a node restart) finds it
-    /// there. `resolve_resource_paths` is a pure function with no migration step
-    /// to repeat, so a second resolution is identical and points at `HotDataDir`.
+    /// there. `resolve_resource_paths` is a pure path computation, so a second
+    /// resolution is identical and points at `HotDataDir`; the migration's own
+    /// restart case is a row of `config_dirs_oracle_rows_match_go`.
     #[test]
     fn resolving_again_after_a_restart_finds_the_crash_db_in_the_hot_dir() {
         let cfg = algo_config::Local {
