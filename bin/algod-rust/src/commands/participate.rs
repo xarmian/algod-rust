@@ -5923,7 +5923,10 @@ fn move_dir_if_exists(srcdir: &Path, dstdir: &Path, files: &[&str]) -> Result<()
 /// state proof and crash DB files move from the cold to the hot directory
 /// (state proof first, as in go). Run before the ledger and the crash DB are
 /// opened, by `node start` and `participate`. The directories are created, as
-/// go's `ensureAbsGenesisDir` does.
+/// go's `ensureAbsGenesisDir` does. Like [`resolve_resource_paths`], it works on
+/// the configured directories themselves, without go's `<dir>/<genesisID>`
+/// subdirectory: algod-rust's flat layout, which the oracle rows mirror (go's
+/// rows are generated with a genesis subdirectory and compared by file name).
 pub(crate) fn migrate_cold_data_files(
     ledger_path: &Path,
     cfg: &algo_config::Local,
