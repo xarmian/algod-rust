@@ -3,7 +3,7 @@
 Written for go-algorand developers and for anyone auditing parity. It
 describes exactly how algod-rust's pure-Rust deterministic Falcon-1024
 differs from — and stays byte-identical to — the C library go-algorand links
-through cgo (`github.com/algorand/falcon` v0.1.0, `crypto/falconWrapper.go`),
+through cgo (`github.com/algorand/falcon` v0.2.0, `crypto/falconWrapper.go`),
 how that identity is proven, how to regenerate the evidence, and how to port
 the result to Go if you want it. Register entry: `DIV-001` in
 [`docs/DIVERGENCES.md`](../DIVERGENCES.md); epic #1926 (Phase 21).
@@ -35,7 +35,8 @@ backend. The C stays in the crate behind the default-on cargo feature
 | `sign.c` | `rs/sign.rs` | Gaussian samplers, dynamic-tree ffSampling, sign_dyn |
 | `keygen.c` | `rs/keygen.rs`, `rs/keygen_tables.rs` | f/g sampling, big-integer RNS tower, NTRU solver |
 | `falcon.c` | `rs/falcon.rs` | key encoding, sign_dyn_finish (compressed), verify (compressed), error codes |
-| `deterministic.c` | `rs/det1024.rs` | Algorand's deterministic layer: seeded keygen, fixed salt, 0xBA/0xDA formats, CT conversion |
+| `deterministic1024.c` | `rs/det1024.rs` | Algorand's deterministic layer: seeded keygen, fixed salt, 0xBA/0xDA formats, CT conversion |
+| `deterministic512.c` | `rs/det512.rs` | the same layer at n = 512 (`f5`, #2546, C backend and differential tests #2633): 0xB9/0xD9 formats |
 | (FFI) | `backend/c.rs` | the original cgo-equivalent bindings, now one of two backends |
 
 Only what `det1024` reaches is ported: the expanded-key signing path

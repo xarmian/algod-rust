@@ -18,13 +18,13 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Algorand's deterministic Falcon-1024 layer (`deterministic.c` /
+//! Algorand's deterministic Falcon-512 layer (`deterministic512.c` /
 //! `deterministic.h`): seed-derived keys, deterministic signing with a
-//! fixed versioned salt, the unsalted wire format (header `0xBA`, one salt
+//! fixed versioned salt, the unsalted wire format (header `0xB9`, one salt
 //! version byte) and the compressed → CT conversion.
 //!
-//! Ported from `falcon-c/deterministic.c` (Copyright (c) Algorand, Inc.,
-//! MIT License, part of github.com/algorand/falcon v0.1.0), vendored
+//! Ported from `falcon-c/deterministic512.c` (Copyright (c) Algorand, Inc.,
+//! MIT License, part of github.com/algorand/falcon v0.2.0), vendored
 //! verbatim under `crates/core/algo-falcon/falcon-c/`; the MIT notice is
 //! preserved in `falcon-c/LICENSE`.
 //!
@@ -127,6 +127,11 @@ pub(crate) fn convert_compressed_to_ct(sig_ct: &mut [u8], sig_compressed: &[u8])
     if v == 0 {
         return FALCON_ERR_SIZE;
     }
+    // falcon v0.2.0: reject trailing bytes, matching the exact-consumption
+    // check `falcon_verify` applies to compressed signatures.
+    if v != sig_compressed.len() - 2 {
+        return FALCON_ERR_BADSIG;
+    }
     sig_ct[0] = SIG_CT_HEADER;
     sig_ct[1] = sig_compressed[1];
     let v = trim_i16_encode(
@@ -190,6 +195,56 @@ mod tests {
         assert!(s[12..].iter().all(|&b| b == 0));
     }
 
+    /// Differential test against the vendored C (`deterministic512.c`,
+    /// falcon v0.2.0; issue #2633): every module function, raw (before the
+    /// crate's size checks), on keys from several seeds, valid and corrupted
+    /// signatures, and short or oversized ones the dispatcher would filter.
+    #[cfg(feature = "c-internals-test")]
+    #[test]
+    fn matches_the_vendored_c_module_by_module() {
+        use crate::backend::c;
+        for s in 0u8..4 {
+            let seed = [s; 32];
+            let mut rng = Shake256::prng_from_seed(&seed);
+            let mut sk = [0u8; PRIVKEY_SIZE];
+            let mut pk = [0u8; PUBKEY_SIZE];
+            assert_eq!(keygen(&mut rng, &mut sk, &mut pk), 0);
+            let (c_pk, c_sk) = c::keygen512(&seed).unwrap();
+            assert_eq!((&pk[..], &sk[..]), (&c_pk[..], &c_sk[..]), "keygen {s}");
+            for msg in [&b""[..], b"m", &[7u8; 300][..]] {
+                let mut sig = [0u8; SIG_COMPRESSED_MAXSIZE];
+                let mut len = 0usize;
+                assert_eq!(sign_compressed(&mut sig, &mut len, &sk, msg), 0);
+                let c_sig = c::sign512(&c_sk, msg).unwrap();
+                assert_eq!(&sig[..len], &c_sig[..], "sign {s}");
+                assert_eq!(get_salt_version(&sig), c::salt_version512(&sig[..len]));
+                let mut ct = [0u8; SIG_CT_SIZE];
+                assert_eq!(convert_compressed_to_ct(&mut ct, &sig[..len]), 0);
+                assert_eq!(
+                    &ct[..],
+                    &c::convert_compressed_to_ct512(&c_sig).unwrap()[..]
+                );
+                // corrupted signatures get the same verdict and code
+                for i in (0..len).step_by(7) {
+                    let mut bad = sig[..len].to_vec();
+                    bad[i] ^= 0x20;
+                    assert_eq!(
+                        verify_compressed_det(&bad, &pk, msg),
+                        c::verify512(&pk, &bad, msg),
+                        "flip {i}"
+                    );
+                }
+                for cut in [2usize, len / 2, len - 1] {
+                    assert_eq!(
+                        verify_compressed_det(&sig[..cut], &pk, msg),
+                        c::verify512(&pk, &sig[..cut], msg),
+                        "cut {cut}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Pure-Rust end to end: keygen from a seed, sign, verify, CT convert,
     /// salt version; and the documented rejections.
     #[test]
@@ -220,6 +275,13 @@ mod tests {
         assert_eq!(convert_compressed_to_ct(&mut ct, &sig[..len]), 0);
         assert_eq!(ct[0], SIG_CT_HEADER);
         assert_eq!(ct[1], 0);
+        // falcon v0.2.0: a trailing byte is not converted (BADSIG).
+        let mut trailing = sig[..len].to_vec();
+        trailing.push(0);
+        assert_eq!(
+            convert_compressed_to_ct(&mut [0u8; SIG_CT_SIZE], &trailing),
+            FALCON_ERR_BADSIG
+        );
         // Signing is deterministic.
         let mut sig2 = [0u8; SIG_COMPRESSED_MAXSIZE];
         let mut len2 = 0usize;

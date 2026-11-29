@@ -26,7 +26,7 @@ build-toolchain one.
 Both columns run the **same algorithm** and produce **byte-identical output**:
 
 - **C**: `crates/core/algo-falcon/falcon-c/`, github.com/algorand/falcon
-  v0.1.0 (Pornin's reference Falcon + Algorand's `det1024` layer) — the code
+  v0.1.0 at measurement time (the tree has been v0.2.0 since #2633; the `det1024` signing and verifying code is unchanged) (Pornin's reference Falcon + Algorand's `det1024` layer) — the code
   go-algorand itself links through cgo — compiled by `build.rs` with
   `FALCON_FPEMU=1` (integer-emulated IEEE-754, no AVX2, no FMA), exactly the
   configuration go-algorand ships.
