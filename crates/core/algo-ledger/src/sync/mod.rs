@@ -2588,7 +2588,23 @@ impl SyncOrchestrator {
         };
         let download_result = std::thread::scope(|scope| {
             for _ in 0..lookback_prefetch::PREFETCH_WORKERS {
-                scope.spawn(|| prefetch.run_worker(&fetch_unless_cancelled));
+                scope.spawn(|| {
+                    prefetch.run_worker(&|rnd: u64| {
+                        let result = fetch_unless_cancelled(rnd);
+                        if let Err(e) = &result {
+                            if !is_cancelled_error(e) {
+                                // Issue #2599: a failing prefetch worker
+                                // disables prefetching; say why.
+                                tracing::warn!(
+                                    round = rnd,
+                                    error = %e,
+                                    "lookback prefetch fetch failed; prefetching stops,                                      the sequential download fetches the rest"
+                                );
+                            }
+                        }
+                        result
+                    })
+                });
             }
             let result = crate::catchpoint::download_lookback_blocks_with_lookback(
                 round,
@@ -2628,9 +2644,9 @@ impl SyncOrchestrator {
                             // diagnosed. Say which round fails and why.
                             tracing::warn!(
                                 round = rnd,
-                                consecutive_failures = consecutive_fetch_failures + 1,
+                                consecutive_failures = consecutive_fetch_failures.saturating_add(1),
                                 error = %e,
-                                "lookback block fetch failed, retrying after a backoff"
+                                "lookback block fetch failed"
                             );
                             let delay_ms = retry_backoff_ms(consecutive_fetch_failures);
                             consecutive_fetch_failures =
