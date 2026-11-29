@@ -146,6 +146,7 @@ jobs:
         run: |
           python3 ops/mainnet-soak/monitor.py self-test
           python3 ops/mainnet-soak/soak_workflow_test.py
+          python3 ops/mainnet-soak/catchpoint_label_test.py
 
       - name: Build algod-rust (release)
         run: cargo build --release --bin algod-rust
@@ -306,8 +307,20 @@ jobs:
               FILE_CODE="$(curl -s -m 8 -o /dev/null -w '%{http_code}' "$CANDIDATE$PROBE_PATH")" || true
               echo "==> probing $CANDIDATE (catchpoint file HTTP $FILE_CODE)"
               if [ "$FILE_CODE" = "200" ]; then
-                RELAY_URL="$CANDIDATE"
-                break
+                # Issue #2592: serving a file is not enough. The aramidmain
+                # relays serve different files for the same round, and the
+                # peer's `/v2/status` announces the label of only one of
+                # them; a node pointed at the other fails its fast catchup
+                # with `catchpoint hash mismatch`. Accept a relay only if
+                # its file's own header carries the announced label.
+                FILE_LABEL="$(python3 ops/mainnet-soak/catchpoint_label.py probe "$CANDIDATE" "$GENESIS_ID" "$PROBE_LABEL")"
+                LABEL_RC=$?
+                if [ "$LABEL_RC" = "0" ]; then
+                  echo "==> $CANDIDATE catchpoint file label matches the announced $PROBE_LABEL"
+                  RELAY_URL="$CANDIDATE"
+                  break
+                fi
+                echo "==> skipping $CANDIDATE: its catchpoint file label is '${FILE_LABEL:-unreadable}', the peer announced $PROBE_LABEL (rc=$LABEL_RC)"
               fi
               continue
             fi
@@ -325,7 +338,7 @@ jobs:
             fi
           done
           if [ -z "$RELAY_URL" ]; then
-            echo "fatal: none of the ${#SRV_RECORDS[@]} candidate relays answered over HTTP" >&2
+            echo "fatal: none of the ${#SRV_RECORDS[@]} candidate relays answered over HTTP${PROBE_PATH:+ with the announced catchpoint file label}" >&2
             exit 1
           fi
           echo "==> selected catchup peer: $RELAY_URL"
