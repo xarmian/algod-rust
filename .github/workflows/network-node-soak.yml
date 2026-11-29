@@ -313,8 +313,9 @@ jobs:
                 # them; a node pointed at the other fails its fast catchup
                 # with `catchpoint hash mismatch`. Accept a relay only if
                 # its file's own header carries the announced label.
-                FILE_LABEL="$(python3 ops/mainnet-soak/catchpoint_label.py probe "$CANDIDATE" "$GENESIS_ID" "$PROBE_LABEL")"
-                LABEL_RC=$?
+                # (the step runs under `bash -e`: a mismatch must not end it)
+                LABEL_RC=0
+                FILE_LABEL="$(python3 ops/mainnet-soak/catchpoint_label.py probe "$CANDIDATE" "$GENESIS_ID" "$PROBE_LABEL")" || LABEL_RC=$?
                 if [ "$LABEL_RC" = "0" ]; then
                   echo "==> $CANDIDATE catchpoint file label matches the announced $PROBE_LABEL"
                   RELAY_URL="$CANDIDATE"

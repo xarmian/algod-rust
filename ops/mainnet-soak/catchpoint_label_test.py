@@ -3,6 +3,7 @@
 # See the LICENSE-MIT file in the repository root for the full license text.
 """Tests of `catchpoint_label.py` (issue #2592) and of its wiring in the soak
 workflow's relay discovery."""
+import contextlib
 import io
 import os
 import tarfile
@@ -67,8 +68,38 @@ class FileLabelTest(unittest.TestCase):
         self.assertEqual(cl.base36(36), "10")
         self.assertEqual(int(cl.base36(23454000), 36), 23454000)
 
+    def test_a_dot_slash_member_name_is_accepted(self):
+        self.assertEqual(cl.file_label(tar_of([("./content.msgpack", content(LABEL_FI))])), LABEL_FI)
+
     def test_an_empty_label_never_matches(self):
         self.assertFalse(cl.labels_match("", ""))
+
+
+class ProbeCliTest(unittest.TestCase):
+    """Exit codes of `probe`: 0 match, 1 other label, 2 unreadable."""
+
+    def run_probe(self, head):
+        real = cl.fetch_head
+
+        def fake(relay, genesis, rnd, timeout=15.0):
+            if isinstance(head, Exception):
+                raise head
+            return head
+
+        cl.fetch_head = fake
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+                io.StringIO()
+            ):
+                return cl.main(["probe", "http://relay", "aramidmain-v1.0", LABEL_FI])
+        finally:
+            cl.fetch_head = real
+
+    def test_exit_codes(self):
+        self.assertEqual(self.run_probe(tar_of([("content.msgpack", content(LABEL_FI))])), 0)
+        self.assertEqual(self.run_probe(tar_of([("content.msgpack", content(LABEL_DE))])), 1)
+        self.assertEqual(self.run_probe(b"not a tar"), 2)
+        self.assertEqual(self.run_probe(OSError("connection refused")), 2)
 
 
 class RelayDiscoveryWiringTest(unittest.TestCase):
@@ -77,6 +108,9 @@ class RelayDiscoveryWiringTest(unittest.TestCase):
             text = f.read()
         self.assertIn("catchpoint_label.py probe", text)
         self.assertIn("catchpoint file label", text)
+        # the step runs under `bash -e`: the probe's non-zero exit must be
+        # captured, not left to end the step before the next relay is tried
+        self.assertRegex(text, r'catchpoint_label\.py probe [^\n]*\)" \|\| LABEL_RC=\$\?')
 
 
 if __name__ == "__main__":

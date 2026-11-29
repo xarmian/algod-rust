@@ -27,6 +27,7 @@ different one (prints it), 2 when no label could be read.
 """
 
 import io
+import os
 import string
 import sys
 import tarfile
@@ -87,7 +88,7 @@ def file_label(head: bytes):
     try:
         with tarfile.open(fileobj=io.BytesIO(head), mode="r:") as tar:
             for member in tar:
-                if member.name != HEADER_MEMBER:
+                if os.path.basename(member.name) != HEADER_MEMBER:
                     return None
                 handle = tar.extractfile(member)
                 return _str_after_key(handle.read()) if handle else None
