@@ -655,9 +655,14 @@ async fn dial_with_connector(
     // a URL's IPv6 literal is bracketed, `connect` takes it bare
     let bare_host = host.trim_start_matches('[').trim_end_matches(']');
 
-    let tcp = TcpStream::connect((bare_host, port))
-        .await
-        .map_err(|e| map_tungstenite_error(TungError::Io(e)))?;
+    let tcp = TcpStream::connect((bare_host, port)).await.map_err(|e| {
+        // the capped dial has always reported a connect failure as `Io`
+        if max_header_bytes > 0 {
+            WsConnectError::Io(e)
+        } else {
+            map_tungstenite_error(TungError::Io(e))
+        }
+    })?;
     let mut stream = if scheme == "wss" {
         let connector = match tls {
             Some(c) => c,

@@ -78,4 +78,4 @@ tracing-subscriber.workspace = true
 algo-consensus-crypto.workspace = true
 time.workspace = true
 # self-signed wss test server certificate (issue #2651); already in the tree via libp2p-tls
-rcgen = "0.13"
+rcgen.workspace = true
