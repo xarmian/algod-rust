@@ -2620,6 +2620,18 @@ impl SyncOrchestrator {
                         }
                         Err(e) if is_cancelled_error(&e) => Err(CatchpointError::Cancelled),
                         Err(e) => {
+                            // Issue #2599: a lookback fetch that fails (and
+                            // is retried after a backoff) used to leave no
+                            // trace, so a catchup stalled for minutes on one
+                            // round (nightly aramidmain soak, 2026-11-27: 98
+                            // of 1001 blocks, then silence) could not be
+                            // diagnosed. Say which round fails and why.
+                            tracing::warn!(
+                                round = rnd,
+                                consecutive_failures = consecutive_fetch_failures + 1,
+                                error = %e,
+                                "lookback block fetch failed, retrying after a backoff"
+                            );
                             let delay_ms = retry_backoff_ms(consecutive_fetch_failures);
                             consecutive_fetch_failures =
                                 consecutive_fetch_failures.saturating_add(1);
