@@ -37,7 +37,7 @@ See `docs/PHASE26_PROPOSAL.md`. Test-parity delta: 294 added / 91 removed /
 ## Epic-level acceptance criteria
 
 - [ ] No `phase:26` issue open.
-- [ ] `python3 scripts/phase17_parity_delta.py check --tag v5.1.1-stable --go-algorand ../go-algorand` exits 0.
+- [ ] `python3 scripts/phase17_parity_delta.py check --tag v5.1.1-stable --go-algorand ../go-algorand` exits 0 (partial = 0 except the 3 user-accepted named rows).
 - [ ] Full gate + live mixed-cluster against v5.1.1-stable Go nodes.
 - [ ] `docs/PHASE26_VALIDATION.md` written.
 - [ ] Close-out completeness re-check of the upstream releases page.

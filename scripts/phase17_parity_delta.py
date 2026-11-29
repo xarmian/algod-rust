@@ -28,7 +28,9 @@
 #   3. `check`   — the hard gate: every row links the pinned tag, every Go
 #                  test in the inventory has a row and vice versa, no row is
 #                  `unclassified`, and `not-implemented` / `missing-test` /
-#                  `partial` are all zero. Non-zero exit on any failure.
+#                  `partial` are all zero, except the named, user-accepted
+#                  rows in ACCEPTED_PARTIAL_ROWS (exactly those; any other
+#                  `partial` row fails). Non-zero exit on any failure.
 #                  This is what the algod-version-upgrade skill's Stage 7
 #                  runs before an upgrade epic may close.
 #
@@ -43,7 +45,6 @@
 #   scripts/phase17_parity_delta.py repin  --old-tag OLD --new-tag NEW \
 #       [--go-algorand ../go-algorand] [--new-tsv PATH] [--no-placeholders]
 #   scripts/phase17_parity_delta.py check  [--tag TAG] [--go-algorand ../go-algorand] \
-#       [--allow-partial N]
 #
 # Python 3.9+, no third-party dependencies. `report`/`repin`/`check`
 # regenerate the NEW inventory natively (same rules as
@@ -83,8 +84,22 @@ FINAL_STATUSES = [
 PLACEHOLDER_STATUS = "unclassified"
 ALL_STATUSES = FINAL_STATUSES + [PLACEHOLDER_STATUS]
 
+# The only `partial` rows the `check` gate tolerates. User decision
+# (Phase 26, issue #2557, 2026-11-29): these three Go tests need a real
+# `Service` Fuzzer+TopologyFilter harness and a deterministic single-threaded
+# agreement driver (multi-day), so they are accepted as documented `partial`
+# rows (not reclassified out-of-scope). Any other `partial` row fails the
+# gate; a listed row that gets closed is fine (the list is an allowance, not
+# a requirement). Notes: see each row in docs/phase17/parity_agreement.md.
+ACCEPTED_PARTIAL_ROWS = (
+    "TestUnstakedNetworkLinearGrowth",
+    "TestStakedNetworkQuadricGrowth",
+    "TestAgreementSynchronousFuture5_DynamicFilterRounds",
+)
+ACCEPTED_PARTIAL_AREA = "agreement"
+
 # Gap statuses that must be zero for the `check` gate to pass. `partial`
-# has its own threshold flag (default 0).
+# is handled separately via ACCEPTED_PARTIAL_ROWS.
 HARD_ZERO_STATUSES = ["not-implemented", "missing-test", PLACEHOLDER_STATUS]
 
 # (area stem, [package prefixes]) — first match wins, so more specific
@@ -711,8 +726,16 @@ def cmd_check(args: argparse.Namespace) -> int:
     for s in HARD_ZERO_STATUSES:
         if counts.get(s, 0):
             failures.append(f"{counts[s]} row(s) are `{s}` - must be 0")
-    if counts.get("partial", 0) > args.allow_partial:
-        failures.append(f"{counts['partial']} row(s) are `partial` - must be <= {args.allow_partial}")
+    accepted_partial: list[Row] = []
+    for r in rows:
+        if r.status != "partial":
+            continue
+        if r.name in ACCEPTED_PARTIAL_ROWS and r.path.name == f"parity_{ACCEPTED_PARTIAL_AREA}.md":
+            accepted_partial.append(r)
+        else:
+            failures.append(
+                f"{rel(r.path)}:{r.lineno}: {r.name} is `partial` and not one of the accepted rows {', '.join(ACCEPTED_PARTIAL_ROWS)} - must be closed"
+            )
 
     print(f"pin: {tag}; rows: {len(rows)}; inventory: {len(inventory)}")
     for s in ALL_STATUSES:
@@ -723,7 +746,12 @@ def cmd_check(args: argparse.Namespace) -> int:
         for f in failures:
             print(f"  - {f}")
         return 1
-    print("\nOK - parity map is pinned, complete, and gap-free")
+    if accepted_partial:
+        print("\naccepted `partial` rows (user decision, issue #2557; notes in each row):")
+        for r in accepted_partial:
+            print(f"  - {r.name}  ({rel(r.path)}:{r.lineno})")
+    suffix = " (except the accepted `partial` rows above)" if accepted_partial else ""
+    print(f"\nOK - parity map is pinned, complete, and gap-free{suffix}")
     return 0
 
 
@@ -754,7 +782,6 @@ def main(argv: list[str] | None = None) -> int:
     c = sub.add_parser("check", help="hard gate: pinned, complete, no gap rows")
     c.add_argument("--tag", help="expected pin (default: read from CLAUDE.md)")
     c.add_argument("--go-algorand", help="if given, also verify the checkout is at --tag and the TSV is fresh")
-    c.add_argument("--allow-partial", type=int, default=0, help="max `partial` rows tolerated (default 0)")
     c.set_defaults(func=cmd_check)
 
     args = ap.parse_args(argv)

@@ -100,7 +100,7 @@ and reuses it across binaries — re-runs are fast.
 
 ## Pinned Go version
 
-The repo references `go-algorand@v5.0.5-stable`. To bump:
+The repo references `go-algorand@v5.1.1-stable`. To bump:
 
 1. Update the `../go-algorand` checkout: `cd ../go-algorand && git
    checkout v<new>-stable`
