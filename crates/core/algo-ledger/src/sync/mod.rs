@@ -447,6 +447,13 @@ impl std::fmt::Display for ReplayStoppedEarly {
 /// (issue #1725); `0` hands off on any "peer lacks the block" answer.
 pub const DEFAULT_HANDOFF_MIN_LAG_ROUNDS: u64 = 64;
 
+/// Attempts the post-catchpoint replay makes for one round before it gives
+/// up (issue #2660). go fetches the rounds after the catchpoint round in its
+/// normal catchup service, whose `fetchAndWrite` retries every failed fetch
+/// of a round up to `catchupRetryLimit` = 500 times, ranking the failing peer
+/// down each time (go-algorand v5.1.1 `catchup/service.go` L47, L303-385).
+pub const REPLAY_FETCH_RETRY_LIMIT: u32 = 500;
+
 /// Environment variable overriding [`DEFAULT_HANDOFF_MIN_LAG_ROUNDS`]: a
 /// non-negative integer round count. Unset, empty or unparseable values use
 /// the default.
@@ -889,6 +896,11 @@ pub struct SyncOrchestrator {
     /// cancellation during the backoff), or it waits out real backoffs
     /// (issue #2121).
     lookback_retry_backoff: fn(u32) -> u64,
+    /// Delay before retrying a failed post-catchpoint replay fetch (issue
+    /// #2660), `lookback_retry_backoff_ms` by default. Test seam like
+    /// `lookback_retry_backoff`: a test driving `run_replay_blocks` against a
+    /// failing backend sets it to `|_| 0`.
+    replay_retry_backoff: fn(u32) -> u64,
     /// Parsed catchpoint label round (== `blocks_round`, the round of the
     /// block whose header digest anchors the label — used for block/lookback
     /// downloads, which need the actual block round, not the account
@@ -983,6 +995,7 @@ impl SyncOrchestrator {
             ledger_cut_over: false,
             cutover_backup_pre_catchup: false,
             lookback_retry_backoff: lookback_retry_backoff_ms,
+            replay_retry_backoff: lookback_retry_backoff_ms,
             catchpoint_round: None,
             cached_catchpoint_block: None,
             balances_round: None,
@@ -3192,6 +3205,9 @@ impl SyncOrchestrator {
         // backend, then applied sequentially to maintain round monotonicity.
         let batch_size = (self.config.concurrency * 2).max(1) as u64;
         let mut batch_start = start_round;
+        // Failed attempts at the current first missing round (issue #2660);
+        // reset whenever a batch makes progress.
+        let mut round_failures: u32 = 0;
 
         while batch_start <= target_round {
             // Check cancellation between batches.
@@ -3325,6 +3341,46 @@ impl SyncOrchestrator {
             // with a fully served batch is not a shortfall and is no verdict.
             let peer_lacks_block =
                 shortfall && matches!(&fetch_error, None | Some(AlgoError::NotFound(_)));
+            if served > 0 {
+                round_failures = 0;
+            }
+            // Issue #2660 (nightly mainnet soak 2026-11-29): a SHORT batch
+            // that is not the "peer cannot serve old rounds" hand-off below
+            // (any non-404 failure, or a 404 near the tip / under an explicit
+            // `end_round`) used to fail the whole catchpoint catchup on the
+            // first attempt -- live, a load-balanced REST peer answered one
+            // round with a transient 404 and a 429 from the `/v1` fallback,
+            // and the round it would have served a moment later killed an
+            // already applied catchpoint. go retries every failed block fetch
+            // (`catchup/service.go` `fetchAndWrite`: up to
+            // `catchupRetryLimit` attempts per round, peer ranked down each
+            // time), so retry the first missing round, after a backoff, from
+            // where the applied prefix ended. Once the budget is spent the
+            // last error surfaces with its class exactly as before (#1725).
+            let handoff = peer_lacks_block
+                && self.config.end_round.is_none()
+                && next_missing.saturating_add(self.config.handoff_min_lag_rounds) <= target_round;
+            if shortfall && !handoff {
+                round_failures = round_failures.saturating_add(1);
+                if round_failures < REPLAY_FETCH_RETRY_LIMIT {
+                    tracing::warn!(
+                        round = next_missing,
+                        attempt = round_failures,
+                        limit = REPLAY_FETCH_RETRY_LIMIT,
+                        error = ?fetch_error,
+                        "replay block fetch failed; retrying"
+                    );
+                    let delay_ms = (self.replay_retry_backoff)(round_failures - 1);
+                    if delay_ms > 0
+                        && sleep_unless_cancelled(Duration::from_millis(delay_ms), &self.cancel)
+                    {
+                        self.blocks_replayed = blocks_applied;
+                        return Err(self.handle_cancellation());
+                    }
+                    batch_start = next_missing;
+                    continue;
+                }
+            }
             if !peer_lacks_block {
                 if let Some(e) = fetch_error {
                     // Issue #1725: every other failure fails loudly with its
@@ -3350,12 +3406,11 @@ impl SyncOrchestrator {
             // A "peer lacks the block" answer fewer than the lag threshold
             // behind `target_round` is NOT a hand-off: `target_round` came
             // from the status endpoint, and the block peer commonly lags it
-            // by a few rounds, so that is retryable. Only a missing round
-            // farther than that from the target means the peer genuinely
-            // cannot serve old rounds.
-            if self.config.end_round.is_none()
-                && next_missing.saturating_add(self.config.handoff_min_lag_rounds) <= target_round
-            {
+            // by a few rounds, so that is retried above (issue #2660) and
+            // reaches here only once the retry budget is spent. Only a
+            // missing round farther than that from the target means the peer
+            // genuinely cannot serve old rounds.
+            if handoff {
                 tracing::warn!(
                     next_missing,
                     target_round,
@@ -7590,6 +7645,9 @@ mod tests {
         /// reached the backend). Replay is synchronous, so the test thread
         /// is the backend's thread.
         static RANGE_SAW_CANCEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// `WindowBackend::fetch_block_range` calls made on this thread
+        /// (reset by [`window_fixture`]).
+        static RANGE_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
 
     #[derive(Clone, Copy)]
@@ -7610,6 +7668,15 @@ mod tests {
         /// `fetch_block_range` serves EVERY block and still reports an error
         /// (a backend bug / odd peer): not a shortfall, so no hand-off.
         CompleteWithError(fn(u64) -> AlgoError),
+        /// Like `PrefixThenFail`, but only the first `failing_calls` range
+        /// fetches fail; later ones serve everything (issue #2660: a
+        /// load-balanced peer answering one round with a transient 404 + a
+        /// rate-limited 429 fallback, then serving it on the next attempt).
+        FlakyPrefix {
+            last: u64,
+            make: fn(u64) -> AlgoError,
+            failing_calls: u32,
+        },
     }
 
     /// What the parallel fetcher reports when the peer serves nothing.
@@ -7708,6 +7775,11 @@ mod tests {
             if cancel.is_cancelled() {
                 RANGE_SAW_CANCEL.with(|c| c.set(true));
             }
+            let call = RANGE_CALLS.with(|c| {
+                let n = c.get();
+                c.set(n + 1);
+                n
+            });
             let asked = end - start + 1;
             let all = || {
                 (start..=end)
@@ -7729,6 +7801,16 @@ mod tests {
                     make(asked),
                 ),
                 BatchMode::CompleteWithError(make) => BatchFetch::failed(all(), make(asked)),
+                BatchMode::FlakyPrefix {
+                    last,
+                    make,
+                    failing_calls,
+                } if end > last && call < failing_calls => BatchFetch::failed(
+                    (start..=last.min(end))
+                        .map(|r| (r, self.block(r)))
+                        .collect(),
+                    make(asked),
+                ),
                 _ => BatchFetch::complete(all()),
             }
         }
@@ -8010,7 +8092,8 @@ mod tests {
         let mut config = test_config(dir.join("ledger"), 1);
         config.catchpoint_label = Some(export_result.label.clone());
         configure(&mut config);
-        let orchestrator = SyncOrchestrator::with_backend(
+        RANGE_CALLS.with(|c| c.set(0));
+        let mut orchestrator = SyncOrchestrator::with_backend(
             config,
             WindowBackend {
                 source_file: path,
@@ -8024,6 +8107,8 @@ mod tests {
                 cancel_on_fetch,
             },
         );
+        // Failing replays retry (issue #2660); do not wait out real backoffs.
+        orchestrator.replay_retry_backoff = |_| 0;
         (orchestrator, dir)
     }
 
@@ -8304,10 +8389,63 @@ mod tests {
             .expect_err("a transient failure is not a hand-off");
         assert!(matches!(e, AlgoError::Network { .. }), "{e:?}");
         assert!(o.replay_stopped_early.is_none());
+        // Issue #2660: it surfaces only after go's `catchupRetryLimit`
+        // attempts at round 1326 (the first range call already counts).
+        assert_eq!(RANGE_CALLS.with(|c| c.get()), REPLAY_FETCH_RETRY_LIMIT);
         assert_eq!(o.final_round, WINDOW_BLOCKS_ROUND + 5);
         assert_eq!(o.blocks_replayed, 5);
         let ledger = crate::sqlite::SqliteLedger::open_with_prefix(&o.config.db_path).unwrap();
         assert_eq!(ledger.current_round().0, WINDOW_BLOCKS_ROUND + 5);
+        drop(ledger);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The error the mainnet soak's REST catchup peer produced for one round
+    /// (issue #2660, run 46267453051): a transient `404 page not found` from
+    /// `/v2/blocks` plus an HTTP 429 from the `/v1` block-service fallback,
+    /// which `RotatingBlockSource` classes as `Network`.
+    fn rate_limited(_: u64) -> AlgoError {
+        AlgoError::Network {
+            message: "block 1326: REST /v2/blocks failed (not found: GET \
+                      /v2/blocks/1326?format=msgpack: 404 page not found); /v1 \
+                      block-service fallback failed (unexpected HTTP status 429)"
+                .into(),
+        }
+    }
+
+    /// Issue #2660 (nightly mainnet soak 2026-11-29): after a verified
+    /// cutover the replay applied a served prefix, then ONE transient fetch
+    /// failure of the next round failed the whole live catchpoint catchup,
+    /// although the very next request would have served it. go never fails a
+    /// catchup on one failed block fetch: every block go downloads is
+    /// retried with the failing peer ranked down (`catchup/service.go`
+    /// `fetchAndWrite`, up to `catchupRetryLimit` = 500 attempts per round,
+    /// for the rounds after the catchpoint; `catchpointService.go`
+    /// `fetchBlock` for the rounds it downloads). The replay must retry the
+    /// failed round from where the served prefix ended and finish.
+    #[test]
+    fn replay_retries_a_transient_fetch_failure_instead_of_failing_the_catchup() {
+        let (mut o, dir) = window_orchestrator(
+            "flaky-prefix-retried",
+            BatchMode::FlakyPrefix {
+                last: WINDOW_BLOCKS_ROUND + 5,
+                make: rate_limited,
+                failing_calls: 3,
+            },
+            100,
+            None,
+            |c| c.concurrency = 8,
+        );
+        o.run_replay_blocks()
+            .expect("a transient fetch failure must be retried, not fail the catchup");
+        assert!(o.replay_stopped_early.is_none());
+        // The tip is `spend_round + tip_extra` = 1321 + 100.
+        let target = WINDOW_BLOCKS_ROUND + 1 + 100;
+        assert_eq!(o.final_round, target);
+        // 1 first attempt + 2 failed retries + the batches after them.
+        assert!(RANGE_CALLS.with(|c| c.get()) > 3);
+        let ledger = crate::sqlite::SqliteLedger::open_with_prefix(&o.config.db_path).unwrap();
+        assert_eq!(ledger.current_round().0, target);
         drop(ledger);
         let _ = std::fs::remove_dir_all(&dir);
     }
