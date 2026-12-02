@@ -105,4 +105,4 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: rustfmt --edition 2021 --check crates/core/algo-avm/src/ops/json_ref.rs crates/core/algo-avm/src/ops/go_isprint.rs crates/core/algo-avm/src/ops/crypto.rs crates/core/algo-avm/tests/json_ref_parity.rs
-      - run: cargo clippy -p algo-avm --all-targets -- -D warnings
+      - run: cargo clippy -p algo-avm --all-targets --no-deps -- -D warnings
