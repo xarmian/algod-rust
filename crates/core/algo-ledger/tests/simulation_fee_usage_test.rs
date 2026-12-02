@@ -148,14 +148,20 @@ fn build_inner_pay(receiver: &Address, amount: u64) -> Vec<u8> {
     code
 }
 
-/// itxn_begin; TypeEnum=appl; ApplicationID=id; itxn_submit (fee unset).
-fn build_inner_appl_call(app_id: u64) -> Vec<u8> {
+/// itxn_begin; TypeEnum=appl; ApplicationID=id; Accounts=accounts...;
+/// itxn_submit (fee unset). The callee may only assign accounts named in its
+/// own txn (go's `assignAccount`, issue #2669).
+fn build_inner_appl_call(app_id: u64, accounts: &[Address]) -> Vec<u8> {
     let mut code = Vec::new();
     code.push(0xb1); // itxn_begin
     code.extend(pushint(6)); // TypeEnum = appl
     code.extend([0xb2, 16]);
     code.extend(pushint(app_id)); // ApplicationID
     code.extend([0xb2, 24]);
+    for a in accounts {
+        code.extend(pushbytes(&a.0));
+        code.extend([0xb2, 28]); // Accounts
+    }
     code.push(0xb3); // itxn_submit
     code
 }
@@ -183,7 +189,7 @@ fn simulate_reports_fee_usage_recursively_over_nested_inner_txns() {
 
     // App A: inner appl call to App B, then approve.
     let mut a_code = vec![0x06];
-    a_code.extend(build_inner_appl_call(app_b));
+    a_code.extend(build_inner_appl_call(app_b, &[receiver]));
     a_code.extend(pushint(1));
     a_code.push(0x43);
     register_app(&mut state, Address([1u8; 32]), app_a, a_code);
@@ -197,7 +203,14 @@ fn simulate_reports_fee_usage_recursively_over_nested_inner_txns() {
     fund(&mut state, Address([2u8; 32]), 10_000_000);
 
     let request = SimulationRequest {
-        txn_groups: vec![vec![make_appl_txn(sender, app_a)]],
+        txn_groups: vec![vec![{
+            // App A assigns app B and the receiver (go's `assignApp` /
+            // `assignAccount`, issue #2669).
+            let mut t = make_appl_txn(sender, app_a);
+            t.txn.foreign_apps = Some(vec![app_b]);
+            t.txn.accounts = Some(vec![receiver]);
+            t
+        }]],
         allow_empty_signatures: true,
         ..Default::default()
     };

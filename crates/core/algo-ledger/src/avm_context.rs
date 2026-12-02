@@ -2241,6 +2241,53 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
         self.local_delta_seq.entry(addr).or_insert(next);
     }
 
+    /// Availability check of an `itxn_field` value, matching go-algorand's
+    /// `stackIntoTxnField` (`data/transactions/logic/eval.go`), which routes
+    /// these fields through `assignAccount` / `assignAsset` / `assignApp`
+    /// (issue #2669):
+    /// - account (`unavailable Account <addr>`): Sender, Receiver,
+    ///   CloseRemainderTo, AssetSender, AssetReceiver, AssetCloseTo,
+    ///   Accounts, FreezeAssetAccount. RekeyTo and ConfigAssetManager/
+    ///   Reserve/Freeze/Clawback use `sv.address()` only: no check.
+    /// - asset (`unavailable Asset <id> during assignment`): XferAsset,
+    ///   ConfigAsset, FreezeAsset, Assets.
+    /// - app (`unavailable App <id>`): ApplicationID, Applications.
+    ///
+    /// Runs after `validate_field_type`, so the value already has the
+    /// field's shape (32 bytes / uint64). The version gates live in the
+    /// availability helpers, like go's `availableAccount` /
+    /// `availableAsset` / `availableApp`.
+    fn check_itxn_field_availability(&self, field: u8, value: &TealValue) -> Result<(), AlgoError> {
+        match (field, value) {
+            (0 | 7 | 9 | 19 | 20 | 21 | 28 | 46, TealValue::Bytes(b)) => {
+                let Ok(addr) = <[u8; 32]>::try_from(b.as_slice()) else {
+                    return Ok(());
+                };
+                if !self.is_account_available(&addr) {
+                    return Err(AlgoError::Avm {
+                        message: format!("unavailable Account {}", Address(addr)),
+                    });
+                }
+            }
+            (17 | 33 | 45 | 48, TealValue::Uint(id)) => {
+                if !self.is_asset_available(*id) {
+                    return Err(AlgoError::Avm {
+                        message: format!("unavailable Asset {id} during assignment"),
+                    });
+                }
+            }
+            (24 | 50, TealValue::Uint(id)) => {
+                if !self.is_app_available(*id) {
+                    return Err(AlgoError::Avm {
+                        message: format!("unavailable App {id}"),
+                    });
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Core asset-reference resolution, matching go-algorand's
     /// `resolveAsset` (`data/transactions/logic/eval.go`) *before* its
     /// `AppForbidLowResources` low-id check (applied by the caller via
@@ -5013,6 +5060,16 @@ fn execute_inner_appl<L: LedgerStore>(
 /// `data/transactions/logic/opcodes.go`).
 const SHARED_RESOURCES_VERSION: u8 = 9;
 
+/// AVM version from which resources created earlier in the group are
+/// available (go-algorand's `createdResourcesVersion`,
+/// `data/transactions/logic/opcodes.go`).
+const CREATED_RESOURCES_VERSION: u8 = 6;
+
+/// go-algorand's `lastForbiddenResource` (`data/transactions/logic/eval.go`):
+/// the unnamed-resource fallback of `availableAsset`/`availableApp` only
+/// applies to ids above it.
+const LAST_FORBIDDEN_RESOURCE: u64 = 255;
+
 /// Accounts/assets/apps made available to the currently-executing
 /// transaction by its *sibling* transactions in the group, mirroring
 /// go-algorand's `resources` struct (`data/transactions/logic/resources.go`).
@@ -6487,17 +6544,23 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
     }
 
     fn itxn_field(&mut self, field: u8, value: TealValue) -> Result<(), AlgoError> {
+        if self.inner_building.is_empty() {
+            return Err(AlgoError::Avm {
+                message: "itxn_field without itxn_begin".to_string(),
+            });
+        }
+        // Type check first, then availability, then bounds -- matches go's
+        // `stackIntoTxnField` per-field order (e.g. `sv.Bytes == nil` checked
+        // before length/count bounds for `ApplicationArgs`; `assignAccount`/
+        // `assignAsset`/`assignApp` before the "too many foreign ..." count
+        // checks for `Accounts`/`Assets`/`Applications`).
+        InnerTxnBuilder::validate_field_type(field, &value, self.program_version)?;
+        self.check_itxn_field_availability(field, &value)?;
         let consensus = &self.consensus;
         let builder = self
             .inner_building
             .last_mut()
-            .ok_or_else(|| AlgoError::Avm {
-                message: "itxn_field without itxn_begin".to_string(),
-            })?;
-        // Type check first, then bounds -- matches go's `stackIntoTxnField`
-        // per-field order (e.g. `sv.Bytes == nil` checked before length/count
-        // bounds for `ApplicationArgs`).
-        InnerTxnBuilder::validate_field_type(field, &value, self.program_version)?;
+            .expect("checked non-empty above");
         builder.validate_field_bounds(consensus, field, &value)?;
         builder.set_field(field, value);
         Ok(())
@@ -7607,11 +7670,13 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
 
     // ---- Resource availability ----
 
+    /// Matches go-algorand's `availableAsset`
+    /// (`data/transactions/logic/eval.go`) check for check: no zero-id
+    /// special case (an id of 0 matches any `Access` entry whose `Asset` is
+    /// 0, exactly as go's `rr.Asset == aid` does), created-in-group assets
+    /// only from v6 (`createdResourcesVersion`), shared from v9, and the
+    /// unnamed fallback only above `lastForbiddenResource` (issue #2669).
     fn is_asset_available(&self, asset_id: u64) -> bool {
-        if asset_id == 0 {
-            return false;
-        }
-        // Check the current transaction's foreign assets array.
         let txn = &self.group[self.group_index].txn;
         // Named directly in `tx.Access` (AVM v10+). Matches go-algorand's
         // `availableAsset`'s `slices.ContainsFunc(Access, ...)` check.
@@ -7620,17 +7685,16 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                 return true;
             }
         }
+        // The current transaction's foreign assets array.
         if let Some(ref assets) = txn.foreign_assets {
             if assets.contains(&asset_id) {
                 return true;
             }
         }
-        // Check implied asset IDs from the transaction.
-        if txn.xaid == asset_id || txn.config_asset == asset_id || txn.freeze_asset == asset_id {
-            return true;
-        }
-        // Check assets created by inner transactions.
-        if self.created_assets.contains(&asset_id) {
+        // Created earlier in the group (v6+, go's `createdResourcesVersion`).
+        if self.program_version >= CREATED_RESOURCES_VERSION
+            && self.created_assets.contains(&asset_id)
+        {
             return true;
         }
         // Group-wide resource sharing (v9+): some other txn in the group
@@ -7649,21 +7713,21 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         // a named asset never spends capacity or gets reported as unnamed.
         // Mirrors `is_app_available`'s identical fallback just below
         // (issue #1413, the same gap as fixed for `is_app_available` in
-        // issue #1410 / PR #1412).
-        if self.unnamed_tracking.is_some() {
+        // issue #1410 / PR #1412). go: `aid > lastForbiddenResource &&
+        // cx.UnnamedResources != nil && ...`.
+        if asset_id > LAST_FORBIDDEN_RESOURCE && self.unnamed_tracking.is_some() {
             return self.unnamed_asset_available(asset_id);
         }
         false
     }
 
+    /// Matches go-algorand's `availableApp`
+    /// (`data/transactions/logic/eval.go`) check for check, in go's order:
+    /// no zero-id special case (an id of 0 matches any `Access` entry whose
+    /// `App` is 0, as go's `rr.App == aid` does), created-in-group apps only
+    /// from v6, the current app, shared from v9, and the unnamed fallback
+    /// only above `lastForbiddenResource` (issue #2669).
     fn is_app_available(&self, app_id: u64) -> bool {
-        if app_id == 0 {
-            return false;
-        }
-        // Current app is always available.
-        if app_id == self.app_id {
-            return true;
-        }
         // Named directly in `tx.Access` (AVM v10+). Matches go-algorand's
         // `availableApp`'s `slices.ContainsFunc(Access, ...)` check.
         let txn = &self.group[self.group_index].txn;
@@ -7672,14 +7736,19 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                 return true;
             }
         }
-        // Check the current transaction's foreign apps array.
+        // The current transaction's foreign apps array.
         if let Some(ref apps) = txn.foreign_apps {
             if apps.contains(&app_id) {
                 return true;
             }
         }
-        // Check apps created by inner transactions.
-        if self.created_apps.contains(&app_id) {
+        // Created earlier in the group (v6+, go's `createdResourcesVersion`).
+        if self.program_version >= CREATED_RESOURCES_VERSION && self.created_apps.contains(&app_id)
+        {
+            return true;
+        }
+        // The current app is always available.
+        if app_id == self.app_id {
             return true;
         }
         // Group-wide resource sharing (v9+): some other txn in the group
@@ -7696,8 +7765,9 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         // `ledger/simulation/resources.go`). Checked only after every named
         // path above has already failed, so a named app never spends
         // capacity or gets reported as unnamed. Mirrors
-        // `is_account_available`'s equivalent fallback just below.
-        if self.unnamed_tracking.is_some() {
+        // `is_account_available`'s equivalent fallback just below. go:
+        // `aid > lastForbiddenResource && cx.UnnamedResources != nil && ...`.
+        if app_id > LAST_FORBIDDEN_RESOURCE && self.unnamed_tracking.is_some() {
             return self.unnamed_app_available(app_id);
         }
         false
@@ -7729,8 +7799,11 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                 return true;
             }
         }
-        // Address of an app created earlier in the group.
-        if self.created_apps.iter().any(|&id| app_address(id) == *addr) {
+        // Address of an app created earlier in the group (v6+, go's
+        // `createdResourcesVersion`).
+        if self.program_version >= CREATED_RESOURCES_VERSION
+            && self.created_apps.iter().any(|&id| app_address(id) == *addr)
+        {
             return true;
         }
         // Group-wide resource sharing (v9+).
@@ -8184,6 +8257,18 @@ mod tests {
     }
 
     /// Helper: build a simple payment transaction.
+    /// The usual `make_pay_txn([10; 32], [20; 32], 5000)` current txn, also
+    /// naming `accounts` and `assets` so a program may assign them to
+    /// inner-txn fields (go's `assignAccount` / `assignAsset`, issue #2669).
+    fn pay_txn_naming(accounts: &[[u8; 32]], assets: &[u64]) -> SignedTransaction {
+        let mut txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        txn.txn.accounts = Some(accounts.iter().map(|a| Address(*a)).collect());
+        if !assets.is_empty() {
+            txn.txn.foreign_assets = Some(assets.to_vec());
+        }
+        txn
+    }
+
     fn make_pay_txn(sender: [u8; 32], receiver: [u8; 32], amount: u64) -> SignedTransaction {
         use serde_bytes::ByteBuf;
         SignedTransaction {
@@ -11669,7 +11754,13 @@ mod tests {
         );
 
         let sender = [10u8; 32];
-        let txn = make_appl_txn(sender, 42, vec![], vec![nester_app_id], vec![]);
+        let txn = make_appl_txn(
+            sender,
+            42,
+            vec![],
+            vec![nester_app_id, writer_app_id, reader_app_id],
+            vec![],
+        );
         let mut ctx = make_context(&mut store, vec![txn]);
         ctx.fee_sink = Address([0xFEu8; 32]);
         ctx.opcode_budget = 3000;
@@ -11678,6 +11769,11 @@ mod tests {
         ctx.itxn_begin().unwrap();
         ctx.itxn_field(16, TealValue::Uint(6)).unwrap(); // TypeEnum = appl
         ctx.itxn_field(24, TealValue::Uint(nester_app_id)).unwrap(); // ApplicationID
+
+        // The nester calls writer/reader: go's `assignApp` needs them in
+        // the nester's own `Applications` (#2669).
+        ctx.itxn_field(50, TealValue::Uint(writer_app_id)).unwrap();
+        ctx.itxn_field(50, TealValue::Uint(reader_app_id)).unwrap();
         ctx.itxn_submit().expect(
             "nested inner group must seed its own independent scratch record so the \
              nested reader's gload resolves the nested writer's real value",
@@ -11690,7 +11786,7 @@ mod tests {
 
     #[test]
     fn inner_txn_build_and_submit() {
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32]], &[]);
         let mut store = LedgerState::new();
 
         // Fund the app address (app_id=42) so inner pay can succeed.
@@ -11736,7 +11832,7 @@ mod tests {
     fn inner_txn_group() {
         use algo_types::{AssetHolding as AssetHoldingType, AssetParamsRecord};
 
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32]], &[77]);
         let mut store = LedgerState::new();
 
         // Fund the app address (app_id=42) so inner pay can succeed.
@@ -12622,7 +12718,6 @@ mod tests {
 
         ctx.itxn_begin().unwrap();
         ctx.itxn_field(16, TealValue::Uint(6)).unwrap(); // appl
-        ctx.itxn_field(24, TealValue::Uint(0)).unwrap(); // ApplicationID = 0 (create)
                                                          // Set approval and clear state programs on the inner txn.
         ctx.itxn_field(30, TealValue::Bytes(make_program(6, true)))
             .unwrap(); // ApprovalProgram
@@ -12747,7 +12842,7 @@ mod tests {
     fn inner_txn_id_is_computed_correctly() {
         // After itxn_submit, reading TxID (field 23) should return
         // the inner txn ID, not the regular txn ID.
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32]], &[]);
         let mut store = LedgerState::new();
 
         let app_addr = Address(app_address(42));
@@ -12858,7 +12953,7 @@ mod tests {
             store: &mut LedgerState,
             consensus: ConsensusParams,
         ) -> LedgerAvmContext<'_, LedgerState> {
-            let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+            let txn = pay_txn_naming(&[[30u8; 32]], &[]);
             let app_addr = Address(app_address(42));
             store.set_account(
                 &app_addr,
@@ -12999,7 +13094,7 @@ mod tests {
     fn inner_txn_id_varies_by_group_index() {
         // When submitting a group of inner txns, each should have a
         // distinct inner txn ID based on its offset.
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32]], &[]);
         let mut store = LedgerState::new();
 
         let app_addr = Address(app_address(42));
@@ -13071,6 +13166,9 @@ mod tests {
         let mut ctx = make_context(&mut store, vec![txn]);
         ctx.fee_sink = Address([0xFEu8; 32]);
         ctx.txn_counter = 300;
+        // Created resources are available from v6 (go's
+        // `createdResourcesVersion`).
+        ctx.set_program_version(6);
 
         // Asset doesn't exist yet.
         assert!(!ctx.is_asset_available(302));
@@ -13111,6 +13209,9 @@ mod tests {
         ctx.fee_sink = Address([0xFEu8; 32]);
         ctx.opcode_budget = 2000;
         ctx.txn_counter = 400;
+        // Created resources are available from v6 (go's
+        // `createdResourcesVersion`).
+        ctx.set_program_version(6);
 
         // App 402 doesn't exist yet (txn_counter will be 401 after increment,
         // then +1 gives new app ID 402).
@@ -13119,7 +13220,6 @@ mod tests {
         // Inner appl create.
         ctx.itxn_begin().unwrap();
         ctx.itxn_field(16, TealValue::Uint(6)).unwrap(); // appl
-        ctx.itxn_field(24, TealValue::Uint(0)).unwrap(); // create
         ctx.itxn_field(30, TealValue::Bytes(make_program(6, true)))
             .unwrap();
         ctx.itxn_field(31, TealValue::Bytes(make_program(6, true)))
@@ -13181,7 +13281,7 @@ mod tests {
             },
         );
 
-        let txn = make_appl_txn(sender, app_a, vec![], vec![], vec![]);
+        let txn = make_appl_txn(sender, app_a, vec![], vec![app_222], vec![]);
         let mut ctx = make_context(&mut store, vec![txn]);
         ctx.fee_sink = Address([0xFEu8; 32]);
         ctx.fee_credit = 50_000;
@@ -13282,7 +13382,7 @@ mod tests {
             },
         );
 
-        let txn = make_appl_txn(sender, app_a, vec![], vec![], vec![]);
+        let txn = make_appl_txn(sender, app_a, vec![], vec![app_222], vec![]);
         let mut ctx = make_context(&mut store, vec![txn]);
         ctx.fee_sink = Address([0xFEu8; 32]);
         ctx.fee_credit = 50_000;
@@ -13807,7 +13907,7 @@ mod tests {
     fn gitxn_reads_correct_fields_from_inner_group() {
         // Submit a group of 2 inner txns (pay + acfg create),
         // then use gitxn to read specific fields from each.
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32]], &[]);
         let mut store = LedgerState::new();
 
         let app_addr = Address(app_address(42));
@@ -13879,7 +13979,7 @@ mod tests {
             (seed >> 33) % m
         };
         for unify in [true, false] {
-            let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+            let txn = pay_txn_naming(&[[30u8; 32]], &[]);
             let mut store = LedgerState::new();
             store.set_account(
                 &Address(app_address(42)),
@@ -13950,7 +14050,7 @@ mod tests {
     fn inner_txn_ids_accumulate_across_submissions() {
         // Submit two separate inner txn groups. The IDs from the second
         // group should have offsets that account for the first group.
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32]], &[]);
         let mut store = LedgerState::new();
 
         let app_addr = Address(app_address(42));
@@ -14169,7 +14269,6 @@ mod tests {
         // Second inner: appl create
         ctx.itxn_next().unwrap();
         ctx.itxn_field(16, TealValue::Uint(6)).unwrap(); // appl
-        ctx.itxn_field(24, TealValue::Uint(0)).unwrap(); // create
         ctx.itxn_field(30, TealValue::Bytes(make_program(6, true)))
             .unwrap();
         ctx.itxn_field(31, TealValue::Bytes(make_program(6, true)))
@@ -14592,7 +14691,7 @@ mod tests {
         let creator_total_before = store.get_or_default_account(&app_addr).total_created_assets;
 
         let sender = [10u8; 32];
-        let txn = make_appl_txn(sender, 42, vec![], vec![], vec![]);
+        let txn = make_appl_txn(sender, 42, vec![Address([20u8; 32])], vec![], vec![]);
         {
             let mut ctx = make_context(&mut store, vec![txn]);
             ctx.fee_sink = Address([0xFEu8; 32]);
@@ -14649,7 +14748,7 @@ mod tests {
         let creator_total_before = store.get_or_default_account(&app_addr).total_created_apps;
 
         let sender = [10u8; 32];
-        let txn = make_appl_txn(sender, 42, vec![], vec![], vec![]);
+        let txn = make_appl_txn(sender, 42, vec![Address([20u8; 32])], vec![], vec![]);
         {
             let mut ctx = make_context(&mut store, vec![txn]);
             ctx.fee_sink = Address([0xFEu8; 32]);
@@ -14659,7 +14758,6 @@ mod tests {
             // Build inner group: [appl create, pay that fails].
             ctx.itxn_begin().unwrap();
             ctx.itxn_field(16, TealValue::Uint(6)).unwrap(); // TypeEnum = appl
-            ctx.itxn_field(24, TealValue::Uint(0)).unwrap(); // ApplicationID = 0 (create)
             ctx.itxn_field(30, TealValue::Bytes(make_program(6, true)))
                 .unwrap(); // ApprovalProgram
             ctx.itxn_field(31, TealValue::Bytes(make_program(6, true)))
@@ -14730,7 +14828,7 @@ mod tests {
         );
 
         let sender = [10u8; 32];
-        let txn = make_appl_txn(sender, 42, vec![], vec![], vec![500]);
+        let txn = make_appl_txn(sender, 42, vec![Address([20u8; 32])], vec![], vec![500]);
         {
             let mut ctx = make_context(&mut store, vec![txn]);
             ctx.fee_sink = Address([0xFEu8; 32]);
@@ -14808,7 +14906,13 @@ mod tests {
         );
 
         let sender = [10u8; 32];
-        let txn = make_appl_txn(sender, 42, vec![creator_addr], vec![100], vec![]);
+        let txn = make_appl_txn(
+            sender,
+            42,
+            vec![creator_addr, Address([20u8; 32])],
+            vec![100],
+            vec![],
+        );
         {
             let mut ctx = make_context(&mut store, vec![txn]);
             ctx.fee_sink = Address([0xFEu8; 32]);
@@ -15131,7 +15235,7 @@ mod tests {
         // the clawback source account's asset holding must be restored.
         use algo_types::{AssetHolding as AH, AssetParams as AP, AssetParamsRecord as APR};
 
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[50u8; 32], [60u8; 32], [70u8; 32]], &[88]);
         let mut store = LedgerState::new();
 
         let app_addr = Address(app_address(42));
@@ -15249,7 +15353,7 @@ mod tests {
     fn inner_txn_fee_deduction_errors_when_fee_sink_is_zero() {
         // When fee_sink is Address::ZERO, inner txn submission with fee > 0
         // should error rather than silently skipping fee deduction.
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32]], &[]);
         let mut store = LedgerState::new();
 
         let app_addr = Address(app_address(42));
@@ -15291,7 +15395,7 @@ mod tests {
     #[test]
     fn inner_txn_fees_properly_deducted_with_fee_sink_set() {
         // Verify that inner txn fees are deducted from sender and credited to fee_sink.
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32]], &[]);
         let mut store = LedgerState::new();
 
         let app_addr = Address(app_address(42));
@@ -15389,7 +15493,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32], [31u8; 32]], &[]);
         let mut ctx = make_context(&mut store, vec![txn]);
         ctx.fee_sink = fee_sink;
         ctx.fee_credit = 100_000;
@@ -15415,7 +15519,7 @@ mod tests {
     fn inner_group_failure_rolls_back_rewards_pool_and_rewards() {
         let mut store = LedgerState::new();
         let (app_addr, pool, fee_sink, target) = rewards_unit_setup(&mut store);
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32]], &[]);
         let mut ctx = make_context(&mut store, vec![txn]);
         ctx.fee_sink = fee_sink;
         ctx.fee_credit = 100_000;
@@ -15695,7 +15799,6 @@ mod tests {
 
         ctx.itxn_begin().unwrap();
         ctx.itxn_field(16, TealValue::Uint(6)).unwrap(); // TypeEnum = appl
-        ctx.itxn_field(24, TealValue::Uint(0)).unwrap(); // ApplicationID = 0 (create)
         ctx.itxn_field(30, TealValue::Bytes(make_program(6, true)))
             .unwrap(); // ApprovalProgram
         ctx.itxn_field(31, TealValue::Bytes(make_program(6, true)))
@@ -16297,7 +16400,7 @@ return";
         // When a program explicitly sets Fee=0 via `itxn_field`, the zero
         // should be preserved (not defaulted to MinTxnFee). This enables
         // fee pooling where the outer transaction overpays.
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32]], &[]);
         let mut store = LedgerState::new();
 
         // Fund the app address.
@@ -16589,14 +16692,20 @@ return";
     fn itxn_field_accounts_assets_applications_count_over_max_rejected() {
         let mut store = LedgerState::new();
         let mut ctx = make_itxn_bounds_ctx(&mut store);
+        // Every value assigned below must be *available* (go's
+        // `assignAccount`/`assignAsset`/`assignApp` run before the count
+        // check, issue #2669): the txn sender, an asset created in the
+        // group (v6+), and the current app (42).
+        let sender = vec![10u8; 32];
+        ctx.created_assets.push(7);
 
         let accts_max = ctx.consensus.max_app_txn_accounts;
-        for i in 0..accts_max {
-            ctx.itxn_field(28, TealValue::Bytes(vec![i as u8; 32]))
+        for _ in 0..accts_max {
+            ctx.itxn_field(28, TealValue::Bytes(sender.clone()))
                 .unwrap(); // Accounts
         }
         let err = ctx
-            .itxn_field(28, TealValue::Bytes(vec![0xAAu8; 32]))
+            .itxn_field(28, TealValue::Bytes(sender.clone()))
             .unwrap_err();
         assert!(
             err.to_string().contains("too many foreign accounts"),
@@ -16604,20 +16713,20 @@ return";
         );
 
         let assets_max = ctx.consensus.max_app_txn_foreign_assets;
-        for i in 0..assets_max {
-            ctx.itxn_field(48, TealValue::Uint(i as u64 + 1)).unwrap(); // Assets
+        for _ in 0..assets_max {
+            ctx.itxn_field(48, TealValue::Uint(7)).unwrap(); // Assets
         }
-        let err = ctx.itxn_field(48, TealValue::Uint(999)).unwrap_err();
+        let err = ctx.itxn_field(48, TealValue::Uint(7)).unwrap_err();
         assert!(
             err.to_string().contains("too many foreign assets"),
             "unexpected error: {err}"
         );
 
         let apps_max = ctx.consensus.max_app_txn_foreign_apps;
-        for i in 0..apps_max {
-            ctx.itxn_field(50, TealValue::Uint(i as u64 + 1)).unwrap(); // Applications
+        for _ in 0..apps_max {
+            ctx.itxn_field(50, TealValue::Uint(42)).unwrap(); // Applications
         }
-        let err = ctx.itxn_field(50, TealValue::Uint(999)).unwrap_err();
+        let err = ctx.itxn_field(50, TealValue::Uint(42)).unwrap_err();
         assert!(
             err.to_string().contains("too many foreign apps"),
             "unexpected error: {err}"
@@ -16954,11 +17063,16 @@ return";
 
         // AssetReceiver: a real 32-byte value passes the type/shape check
         // (go: "can't really tell if it's an address, so 32 bytes gets
-        // further" -- to "unavailable Account", a resource-availability
-        // concern this crate's itxn_field builder doesn't model at this
-        // layer, so we only assert the type check itself doesn't reject it).
-        ctx.itxn_field(20, TealValue::Bytes(vec![b'0'; 32]))
-            .unwrap();
+        // further") and then fails go's `assignAccount` availability check
+        // with "unavailable Account" (issue #2669).
+        let addr: [u8; 32] = *b"01234567890123456789012345678901";
+        let err = ctx
+            .itxn_field(20, TealValue::Bytes(addr.to_vec()))
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("AVM: unavailable Account {}", Address(addr))
+        );
 
         // AssetCloseTo: a base32 string *representation* of an address is
         // itself not 32 raw bytes -> not an address.
@@ -17009,10 +17123,360 @@ return";
         assert!(err.to_string().contains("is not a uint64"), "{err}");
     }
 
+    // ---- Issue #2669: itxn_field resource availability ----
+    //
+    // go's `stackIntoTxnField` (`data/transactions/logic/eval.go`) routes
+    // account/asset/app-valued fields through `assignAccount` /
+    // `assignAsset` / `assignApp`, which reject a value that is not
+    // available to the running program. The ports below assert go's exact
+    // error texts.
+
+    const SENDER_2669: [u8; 32] = [10u8; 32];
+    const APP_2669: u64 = 888;
+
+    /// An appl txn context for app 888 at `version`, inside `itxn_begin`.
+    fn itxn_avail_ctx(
+        store: &mut LedgerState,
+        txn: SignedTransaction,
+        version: u8,
+    ) -> LedgerAvmContext<'_, LedgerState> {
+        let mut ctx = make_context(store, vec![txn]);
+        ctx.app_id = APP_2669;
+        ctx.consensus = algo_types::consensus::consensus_params_for_version(
+            algo_types::consensus::CONSENSUS_V41,
+        )
+        .unwrap();
+        ctx.set_program_version(version);
+        ctx.itxn_begin().unwrap();
+        ctx
+    }
+
+    fn appl_2669(accounts: Vec<Address>, apps: Vec<u64>, assets: Vec<u64>) -> SignedTransaction {
+        make_appl_txn(SENDER_2669, APP_2669, accounts, apps, assets)
+    }
+
+    fn err_text(r: Result<(), AlgoError>) -> String {
+        r.unwrap_err().to_string()
+    }
+
+    /// Port of go's `TestApplCreation` (`evalAppTxn_test.go`) availability
+    /// and array-count assertions.
+    #[test]
+    fn itxn_field_availability_go_test_appl_creation_port() {
+        let zero = Address([0u8; 32]);
+        let max_accts;
+        // `int 31; itxn_field ApplicationID` -> "unavailable App 31".
+        {
+            let mut store = LedgerState::new();
+            let mut ctx = itxn_avail_ctx(&mut store, appl_2669(vec![], vec![], vec![]), 10);
+            assert_eq!(
+                err_text(ctx.itxn_field(24, TealValue::Uint(31))),
+                "AVM: unavailable App 31"
+            );
+            // `int 32; bzero; itxn_field Accounts` x3 -> "unavailable Account".
+            assert_eq!(
+                err_text(ctx.itxn_field(28, TealValue::Bytes(vec![0u8; 32]))),
+                format!("AVM: unavailable Account {zero}")
+            );
+            // `int 621; itxn_field Applications` -> "unavailable App 621".
+            assert_eq!(
+                err_text(ctx.itxn_field(50, TealValue::Uint(621))),
+                "AVM: unavailable App 621"
+            );
+            // `int 621; itxn_field Assets` -> "unavailable Asset 621".
+            assert_eq!(
+                err_text(ctx.itxn_field(48, TealValue::Uint(621))),
+                "AVM: unavailable Asset 621 during assignment"
+            );
+            max_accts = ctx.consensus.max_app_txn_accounts;
+        }
+        // tx.ForeignApps += 31, 621; tx.Accounts += zero; tx.ForeignAssets += 621.
+        let mut store = LedgerState::new();
+        let mut ctx = itxn_avail_ctx(
+            &mut store,
+            appl_2669(vec![zero], vec![31, 621], vec![621]),
+            10,
+        );
+        ctx.itxn_field(24, TealValue::Uint(31)).unwrap();
+        for _ in 0..max_accts {
+            ctx.itxn_field(28, TealValue::Bytes(vec![0u8; 32])).unwrap();
+        }
+        assert_eq!(
+            err_text(ctx.itxn_field(28, TealValue::Bytes(vec![0u8; 32]))),
+            "AVM: too many foreign accounts"
+        );
+        // Availability is checked before the count: an unavailable account
+        // over the limit reports the availability error.
+        let stranger = Address([0x77u8; 32]);
+        assert_eq!(
+            err_text(ctx.itxn_field(28, TealValue::Bytes(stranger.0.to_vec()))),
+            format!("AVM: unavailable Account {stranger}")
+        );
+        let max_apps = ctx.consensus.max_app_txn_foreign_apps;
+        for _ in 0..max_apps {
+            ctx.itxn_field(50, TealValue::Uint(621)).unwrap();
+        }
+        assert_eq!(
+            err_text(ctx.itxn_field(50, TealValue::Uint(621))),
+            "AVM: too many foreign apps"
+        );
+        assert_eq!(
+            err_text(ctx.itxn_field(50, TealValue::Uint(622))),
+            "AVM: unavailable App 622"
+        );
+        let max_assets = ctx.consensus.max_app_txn_foreign_assets;
+        for _ in 0..max_assets {
+            ctx.itxn_field(48, TealValue::Uint(621)).unwrap();
+        }
+        assert_eq!(
+            err_text(ctx.itxn_field(48, TealValue::Uint(621))),
+            "AVM: too many foreign assets"
+        );
+        assert_eq!(
+            err_text(ctx.itxn_field(48, TealValue::Uint(622))),
+            "AVM: unavailable Asset 622 during assignment"
+        );
+    }
+
+    /// Port of go's `TestAppAxfer` / `TestAppAssetOptIn` availability
+    /// assertions: XferAsset must be available; the app's own address,
+    /// the sender and `Accounts` entries are available.
+    #[test]
+    fn itxn_field_availability_go_test_app_axfer_port() {
+        let acct1 = Address([0x31u8; 32]);
+        let app_addr = app_address(APP_2669);
+        for version in [5u8, 6, 9, 10] {
+            // ForeignAssets = [6, 10]: asset 77 is unavailable.
+            let mut store = LedgerState::new();
+            let mut ctx = itxn_avail_ctx(
+                &mut store,
+                appl_2669(vec![acct1], vec![], vec![6, 10]),
+                version,
+            );
+            assert_eq!(
+                err_text(ctx.itxn_field(17, TealValue::Uint(77))),
+                "AVM: unavailable Asset 77 during assignment",
+                "v{version}"
+            );
+            // TestAppAssetOptIn: `int 25; itxn_field XferAsset` (25 not named).
+            assert_eq!(
+                err_text(ctx.itxn_field(17, TealValue::Uint(25))),
+                "AVM: unavailable Asset 25 during assignment",
+                "v{version}"
+            );
+            ctx.itxn_field(17, TealValue::Uint(10)).unwrap();
+            // global CurrentApplicationAddress / txn Sender / txn Accounts 1.
+            ctx.itxn_field(0, TealValue::Bytes(app_addr.to_vec()))
+                .unwrap();
+            ctx.itxn_field(20, TealValue::Bytes(SENDER_2669.to_vec()))
+                .unwrap();
+            ctx.itxn_field(20, TealValue::Bytes(acct1.0.to_vec()))
+                .unwrap();
+            ctx.itxn_field(21, TealValue::Bytes(SENDER_2669.to_vec()))
+                .unwrap();
+            ctx.itxn_field(19, TealValue::Bytes(acct1.0.to_vec()))
+                .unwrap();
+            // An address named nowhere is unavailable for every account field.
+            let stranger = Address([0x99u8; 32]);
+            for field in [0u8, 7, 9, 19, 20, 21, 28, 46] {
+                assert_eq!(
+                    err_text(ctx.itxn_field(field, TealValue::Bytes(stranger.0.to_vec()))),
+                    format!("AVM: unavailable Account {stranger}"),
+                    "field {field} v{version}"
+                );
+            }
+            // RekeyTo and the ConfigAsset address fields use `sv.address()`
+            // only: no availability check in go.
+            for field in [32u8, 41, 42, 43, 44] {
+                ctx.itxn_field(field, TealValue::Bytes(stranger.0.to_vec()))
+                    .unwrap_or_else(|e| panic!("field {field} v{version}: {e}"));
+            }
+            // ConfigAsset goes through assignAsset too.
+            assert_eq!(
+                err_text(ctx.itxn_field(33, TealValue::Uint(77))),
+                "AVM: unavailable Asset 77 during assignment"
+            );
+            ctx.itxn_field(33, TealValue::Uint(6)).unwrap();
+        }
+    }
+
+    /// Port of go's `TestAssetFreeze` availability assertion: `int 5000;
+    /// itxn_field FreezeAsset` -> "unavailable Asset 5000" until 5000 is in
+    /// ForeignAssets.
+    #[test]
+    fn itxn_field_availability_go_test_asset_freeze_port() {
+        let acct1 = Address([0x31u8; 32]);
+        let mut store = LedgerState::new();
+        let mut ctx = itxn_avail_ctx(&mut store, appl_2669(vec![acct1], vec![], vec![]), 5);
+        assert_eq!(
+            err_text(ctx.itxn_field(45, TealValue::Uint(5000))),
+            "AVM: unavailable Asset 5000 during assignment"
+        );
+        let mut store = LedgerState::new();
+        let mut ctx = itxn_avail_ctx(&mut store, appl_2669(vec![acct1], vec![], vec![5000]), 5);
+        ctx.itxn_field(45, TealValue::Uint(5000)).unwrap();
+        ctx.itxn_field(46, TealValue::Bytes(acct1.0.to_vec()))
+            .unwrap();
+    }
+
+    /// Port of go's `TestInnerApplLifecycle` call assertion: `int 5000;
+    /// itxn_field ApplicationID` -> "unavailable App 5000" until it is in
+    /// ForeignApps. The current app is always available.
+    #[test]
+    fn itxn_field_availability_go_test_inner_appl_lifecycle_port() {
+        let mut store = LedgerState::new();
+        let mut ctx = itxn_avail_ctx(&mut store, appl_2669(vec![], vec![], vec![]), 6);
+        assert_eq!(
+            err_text(ctx.itxn_field(24, TealValue::Uint(5000))),
+            "AVM: unavailable App 5000"
+        );
+        ctx.itxn_field(24, TealValue::Uint(APP_2669)).unwrap();
+        let mut store = LedgerState::new();
+        let mut ctx = itxn_avail_ctx(&mut store, appl_2669(vec![], vec![5000], vec![]), 6);
+        ctx.itxn_field(24, TealValue::Uint(5000)).unwrap();
+    }
+
+    /// Port of go's `TestCreateAndUse` axfer half: an asset created earlier
+    /// in the group is assignable to XferAsset only from v6
+    /// (`createdResourcesVersion`). The same gate covers created apps and
+    /// their addresses.
+    #[test]
+    fn itxn_field_availability_go_test_create_and_use_port() {
+        for version in [5u8, 6, 7] {
+            let mut store = LedgerState::new();
+            let mut ctx = itxn_avail_ctx(&mut store, appl_2669(vec![], vec![], vec![]), version);
+            ctx.created_assets.push(1001);
+            ctx.created_apps.push(2002);
+            let r_asset = ctx.itxn_field(17, TealValue::Uint(1001));
+            let r_app = ctx.itxn_field(24, TealValue::Uint(2002));
+            let r_addr = ctx.itxn_field(7, TealValue::Bytes(app_address(2002).to_vec()));
+            if version < 6 {
+                assert_eq!(
+                    err_text(r_asset),
+                    "AVM: unavailable Asset 1001 during assignment"
+                );
+                assert_eq!(err_text(r_app), "AVM: unavailable App 2002");
+                assert_eq!(
+                    err_text(r_addr),
+                    format!("AVM: unavailable Account {}", Address(app_address(2002)))
+                );
+            } else {
+                r_asset.unwrap();
+                r_app.unwrap();
+                r_addr.unwrap();
+            }
+        }
+    }
+
+    /// Port of go's `TestForeignAppAccountAccess`: the address of an app in
+    /// ForeignApps is assignable to Receiver only from v7
+    /// (`appAddressAvailableVersion`).
+    #[test]
+    fn itxn_field_availability_go_test_foreign_app_account_access_port() {
+        let addr = Address(app_address(111));
+        for version in [5u8, 6, 7, 8] {
+            let mut store = LedgerState::new();
+            let mut ctx = itxn_avail_ctx(&mut store, appl_2669(vec![], vec![111], vec![]), version);
+            let r = ctx.itxn_field(7, TealValue::Bytes(addr.0.to_vec()));
+            if version < 7 {
+                assert_eq!(err_text(r), format!("AVM: unavailable Account {addr}"));
+            } else {
+                r.unwrap();
+            }
+        }
+    }
+
+    /// Group resource sharing (v9, `sharedResourcesVersion`): an asset/app/
+    /// account another txn in the group named is assignable from v9 only.
+    #[test]
+    fn itxn_field_availability_group_sharing_gated_at_v9() {
+        let other = Address([0x55u8; 32]);
+        for version in [8u8, 9] {
+            let mut store = LedgerState::new();
+            let mut ctx = itxn_avail_ctx(&mut store, appl_2669(vec![], vec![], vec![]), version);
+            ctx.group_resources.shared_asas.insert(400);
+            ctx.group_resources.shared_apps.insert(500);
+            ctx.group_resources.shared_accounts.insert(other.0);
+            let r_asset = ctx.itxn_field(17, TealValue::Uint(400));
+            let r_app = ctx.itxn_field(24, TealValue::Uint(500));
+            let r_acct = ctx.itxn_field(7, TealValue::Bytes(other.0.to_vec()));
+            if version < 9 {
+                assert_eq!(
+                    err_text(r_asset),
+                    "AVM: unavailable Asset 400 during assignment"
+                );
+                assert_eq!(err_text(r_app), "AVM: unavailable App 500");
+                assert_eq!(
+                    err_text(r_acct),
+                    format!("AVM: unavailable Account {other}")
+                );
+            } else {
+                r_asset.unwrap();
+                r_app.unwrap();
+                r_acct.unwrap();
+            }
+        }
+    }
+
+    /// go's `availableAsset`/`availableApp` have no zero-id special case
+    /// and compare `rr.Asset == aid` / `rr.App == aid` over the whole
+    /// Access list, so id 0 is available exactly when some Access entry has
+    /// that slot zero (i.e. any entry of another kind). Derived from the go
+    /// source (not a go-executed row).
+    #[test]
+    fn itxn_field_availability_zero_ids_follow_go_access_semantics() {
+        // No Access list: 0 is unavailable.
+        let mut store = LedgerState::new();
+        let mut ctx = itxn_avail_ctx(&mut store, appl_2669(vec![], vec![], vec![]), 10);
+        assert_eq!(
+            err_text(ctx.itxn_field(24, TealValue::Uint(0))),
+            "AVM: unavailable App 0"
+        );
+        assert_eq!(
+            err_text(ctx.itxn_field(17, TealValue::Uint(0))),
+            "AVM: unavailable Asset 0 during assignment"
+        );
+        // Access list with an asset entry: App 0 matches it (rr.App == 0),
+        // Asset 0 does not.
+        let mut txn = appl_2669(vec![], vec![], vec![]);
+        txn.txn.access = Some(vec![ResourceRef {
+            asset: 99,
+            ..Default::default()
+        }]);
+        let mut store = LedgerState::new();
+        let mut ctx = itxn_avail_ctx(&mut store, txn, 10);
+        ctx.itxn_field(24, TealValue::Uint(0)).unwrap();
+        assert_eq!(
+            err_text(ctx.itxn_field(17, TealValue::Uint(0))),
+            "AVM: unavailable Asset 0 during assignment"
+        );
+        ctx.itxn_field(17, TealValue::Uint(99)).unwrap();
+    }
+
+    /// go's unnamed-resource fallback (`cx.UnnamedResources`) only applies
+    /// to ids above `lastForbiddenResource` (255) for assets and apps.
+    /// Derived from the go source (not a go-executed row).
+    #[test]
+    fn itxn_field_availability_unnamed_fallback_skips_low_ids() {
+        let mut store = LedgerState::new();
+        let mut ctx = itxn_avail_ctx(&mut store, appl_2669(vec![], vec![], vec![]), 10);
+        ctx.enable_unnamed_resource_tracking(Arc::new(NamedGroupResources::default()));
+        assert_eq!(
+            err_text(ctx.itxn_field(17, TealValue::Uint(255))),
+            "AVM: unavailable Asset 255 during assignment"
+        );
+        assert_eq!(
+            err_text(ctx.itxn_field(24, TealValue::Uint(255))),
+            "AVM: unavailable App 255"
+        );
+        ctx.itxn_field(17, TealValue::Uint(256)).unwrap();
+        ctx.itxn_field(24, TealValue::Uint(256)).unwrap();
+    }
+
     #[test]
     fn p1_2_itxn_field_fee_not_set_defaults_to_min() {
         // When a program does NOT set Fee, it should default to MinTxnFee.
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32]], &[]);
         let mut store = LedgerState::new();
 
         let app_addr = Address(app_address(42));
@@ -17048,7 +17512,7 @@ return";
     fn p1_2_itxn_field_fee_zero_uses_fee_credit() {
         // When fee=0 is explicitly set and fee_credit covers the shortfall,
         // the submission should succeed and deduct from fee_credit.
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32]], &[]);
         let mut store = LedgerState::new();
 
         let app_addr = Address(app_address(42));
@@ -17085,7 +17549,7 @@ return";
     fn p1_2_itxn_field_fee_zero_insufficient_credit_fails() {
         // When fee=0 is explicitly set but fee_credit is insufficient, submit
         // should fail.
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32]], &[]);
         let mut store = LedgerState::new();
 
         let app_addr = Address(app_address(42));
@@ -17338,13 +17802,12 @@ return";
         ctx.opcode_budget = 100_000; // generous budget
 
         // Submit 16 inner pay txns — should all succeed.
-        for i in 0..params::MAX_INNER_TRANSACTIONS {
+        for _ in 0..params::MAX_INNER_TRANSACTIONS {
             ctx.itxn_begin().unwrap();
             ctx.itxn_field(16, TealValue::Uint(1)).unwrap(); // TypeEnum = pay
-            let mut receiver = [0u8; 32];
-            receiver[0] = (i + 1) as u8;
-            ctx.itxn_field(7, TealValue::Bytes(receiver.to_vec()))
-                .unwrap(); // Receiver
+
+            // The txn sender: an available receiver (go's `assignAccount`, #2669).
+            ctx.itxn_field(7, TealValue::Bytes(vec![10u8; 32])).unwrap();
             ctx.itxn_field(8, TealValue::Uint(100)).unwrap(); // Amount
             ctx.itxn_submit().unwrap();
         }
@@ -17354,8 +17817,7 @@ return";
         // The 17th inner txn should fail — budget exhausted.
         ctx.itxn_begin().unwrap();
         ctx.itxn_field(16, TealValue::Uint(1)).unwrap(); // TypeEnum = pay
-        ctx.itxn_field(7, TealValue::Bytes([0xFFu8; 32].to_vec()))
-            .unwrap();
+        ctx.itxn_field(7, TealValue::Bytes(vec![10u8; 32])).unwrap();
         ctx.itxn_field(8, TealValue::Uint(100)).unwrap();
         let result = ctx.itxn_submit();
         assert!(
@@ -17392,13 +17854,11 @@ return";
         ctx.opcode_budget = 100_000;
 
         // Submit 16 inner txns — well within budget.
-        for i in 0..16 {
+        for _ in 0..16 {
             ctx.itxn_begin().unwrap();
             ctx.itxn_field(16, TealValue::Uint(1)).unwrap();
-            let mut receiver = [0u8; 32];
-            receiver[0] = (i + 1) as u8;
-            ctx.itxn_field(7, TealValue::Bytes(receiver.to_vec()))
-                .unwrap();
+            // The txn sender: an available receiver (go's `assignAccount`, #2669).
+            ctx.itxn_field(7, TealValue::Bytes(vec![10u8; 32])).unwrap();
             ctx.itxn_field(8, TealValue::Uint(100)).unwrap();
             ctx.itxn_submit().unwrap();
         }
@@ -17406,8 +17866,7 @@ return";
         // 17th should also succeed (budget is 32 for a 2-txn group).
         ctx.itxn_begin().unwrap();
         ctx.itxn_field(16, TealValue::Uint(1)).unwrap();
-        ctx.itxn_field(7, TealValue::Bytes([0xAAu8; 32].to_vec()))
-            .unwrap();
+        ctx.itxn_field(7, TealValue::Bytes(vec![10u8; 32])).unwrap();
         ctx.itxn_field(8, TealValue::Uint(100)).unwrap();
         ctx.itxn_submit().unwrap();
 
@@ -17442,8 +17901,8 @@ return";
         for i in 0..20u8 {
             ctx.itxn_begin().unwrap();
             ctx.itxn_field(16, TealValue::Uint(1)).unwrap();
-            ctx.itxn_field(7, TealValue::Bytes([i + 1; 32].to_vec()))
-                .unwrap();
+            // The txn sender: an available receiver (go's `assignAccount`, #2669).
+            ctx.itxn_field(7, TealValue::Bytes(vec![10u8; 32])).unwrap();
             ctx.itxn_field(8, TealValue::Uint(100)).unwrap();
             ctx.itxn_submit()
                 .unwrap_or_else(|e| panic!("inner txn {i} must fit the pooled budget: {e}"));
@@ -20788,18 +21247,20 @@ mod inner_group_id_tests {
     fn field(f: u8) -> Vec<u8> {
         vec![0xb2, f]
     }
-    fn pay_fields(recv: u8, amt: u8) -> Vec<u8> {
+    /// An inner pay of `amt` to the calling txn's sender. The receiver must
+    /// be *available* (go's `assignAccount`, #2669); `txn Sender` is, at
+    /// every depth. `_tag` only names the txn at the call site; the amounts
+    /// keep sibling txns distinct.
+    fn pay_fields(_tag: u8, amt: u8) -> Vec<u8> {
         let mut c = pushint(1);
         c.extend(field(16));
-        c.extend(pushbytes(&[recv; 32]));
+        c.extend([0x31, 0x00]); // txn Sender
         c.extend(field(7));
         c.extend(pushint(amt));
         c.extend(field(8));
         c
     }
-    fn appl_fields(app: u64) -> Vec<u8> {
-        let mut c = pushint(6);
-        c.extend(field(16));
+    fn push_varuint(c: &mut Vec<u8>, app: u64) {
         c.push(0x81);
         let mut x = app;
         loop {
@@ -20811,7 +21272,19 @@ mod inner_group_id_tests {
             }
             c.push(b | 0x80);
         }
+    }
+    /// The app id of the third-level app (`C`) some tests seed.
+    const C_APP: u64 = 300;
+    /// An inner call of `app`. It also names `C_APP` in the inner txn's
+    /// `Applications`, so a callee can in turn call `C_APP`: go's
+    /// `assignApp` requires the ApplicationID to be available (#2669).
+    fn appl_fields(app: u64) -> Vec<u8> {
+        let mut c = pushint(6);
+        c.extend(field(16));
+        push_varuint(&mut c, app);
         c.extend(field(24));
+        push_varuint(&mut c, C_APP);
+        c.extend(field(50)); // Applications
         c
     }
     /// One `itxn_submit` per entry; each entry is a list of per-txn fragments.
@@ -20870,6 +21343,10 @@ mod inner_group_id_tests {
                 first_valid: 100.into(),
                 last_valid: 200.into(),
                 application_id: A,
+                // Resources A's programs assign to inner txns must be
+                // available (go's `assignAccount`/`assignApp`, #2669).
+                accounts: Some(vec![Address([0x77; 32])]),
+                foreign_apps: Some(vec![B, C_APP]),
                 ..Default::default()
             },
             ..Default::default()

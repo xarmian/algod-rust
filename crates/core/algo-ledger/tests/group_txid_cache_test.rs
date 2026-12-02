@@ -79,6 +79,9 @@ fn call(app_id: u64) -> SignedTransaction {
             last_valid: Round(1000),
             application_id: app_id,
             group: [7u8; 32],
+            // App 0's inner Receiver must be available (go's
+            // `assignAccount`, #2669).
+            accounts: Some(vec![Address([0xBB; 32])]),
             ..Default::default()
         },
         has_genesis_id: true,

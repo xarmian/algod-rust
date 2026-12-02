@@ -58,7 +58,20 @@ fn app_address(app_id: u64) -> [u8; 32] {
     algo_ledger::avm_context::app_address(app_id)
 }
 
-/// Create a minimal appl SignedTransaction.
+/// Accounts the programs in this file assign to inner-txn account fields
+/// (Receiver, Sender, CloseRemainderTo, AssetSender, AssetReceiver,
+/// FreezeAssetAccount). go's `stackIntoTxnField` -> `assignAccount` rejects
+/// an unavailable account (issue #2669), so the outer app call names them.
+const NAMED_ACCOUNTS: [[u8; 32]; 8] = [
+    [0xAA; 32], [0xB1; 32], [0xB2; 32], [0xB3; 32], [0xBB; 32], [0xCC; 32], [0xDD; 32], [0xEE; 32],
+];
+/// Apps the programs in this file call (go's `assignApp`, issue #2669).
+const NAMED_APPS: [u64; 3] = [99, 200, 222];
+/// Assets the programs in this file move (go's `assignAsset`, issue #2669).
+const NAMED_ASSETS: [u64; 1] = [999];
+
+/// Create a minimal appl SignedTransaction naming `NAMED_ACCOUNTS`,
+/// `NAMED_APPS` and `NAMED_ASSETS`.
 fn make_appl_txn(sender: [u8; 32], app_id: u64) -> SignedTransaction {
     SignedTransaction {
         txn: Transaction {
@@ -69,6 +82,9 @@ fn make_appl_txn(sender: [u8; 32], app_id: u64) -> SignedTransaction {
             last_valid: 200.into(),
             application_id: app_id,
             on_completion: 0,
+            accounts: Some(NAMED_ACCOUNTS.iter().map(|a| Address(*a)).collect()),
+            foreign_apps: Some(NAMED_APPS.to_vec()),
+            foreign_assets: Some(NAMED_ASSETS.to_vec()),
             ..Default::default()
         },
         ..Default::default()
@@ -425,6 +441,10 @@ fn nested_inner_app_b_does_pay() {
     a_code.extend([0xb2, 16]);
     a_code.extend(pushint(app_b)); // ApplicationID
     a_code.extend([0xb2, 24]);
+    // B pays `receiver`: it must be in B's own Accounts (go's
+    // `assignAccount`, issue #2669).
+    a_code.extend(pushbytes(&receiver));
+    a_code.extend([0xb2, 28]); // itxn_field Accounts
     a_code.push(0xb3); // itxn_submit
     a_code.extend(pushint(1));
     a_code.push(0x43);
@@ -684,7 +704,9 @@ fn depth_limit_chain_of_8_succeeds() {
         code.push(0xb3); // itxn_submit
         code.extend(pushint(1));
         code.push(0x43);
-        let p = prog(6, &code);
+        // v9: `next_id` is available through the top-level txn's
+        // ForeignApps (go's group resource sharing; `assignApp`, #2669).
+        let p = prog(9, &code);
 
         seed_app_with_programs(
             &mut store,
@@ -697,7 +719,8 @@ fn depth_limit_chain_of_8_succeeds() {
     }
 
     let top_id = base_id;
-    let txn = make_appl_txn(sender, top_id);
+    let mut txn = make_appl_txn(sender, top_id);
+    txn.txn.foreign_apps = Some((base_id + 1..=leaf_id).collect());
     let mut ctx = make_context(&mut store, vec![txn], top_id);
     ctx.fee_sink = Address([0xFE; 32]);
     fund_account(ctx.store, Address([0xFE; 32]), 0);
@@ -750,7 +773,8 @@ fn depth_limit_9_fails() {
         code.push(0xb3);
         code.extend(pushint(1));
         code.push(0x43);
-        let p = prog(6, &code);
+        // v9: see `depth_limit_chain_of_8_succeeds`.
+        let p = prog(9, &code);
 
         seed_app_with_programs(
             &mut store,
@@ -763,7 +787,8 @@ fn depth_limit_9_fails() {
     }
 
     let top_id = base_id;
-    let txn = make_appl_txn(sender, top_id);
+    let mut txn = make_appl_txn(sender, top_id);
+    txn.txn.foreign_apps = Some((base_id + 1..=leaf_id).collect());
     let mut ctx = make_context(&mut store, vec![txn], top_id);
     ctx.fee_sink = Address([0xFE; 32]);
     fund_account(ctx.store, Address([0xFE; 32]), 0);
@@ -782,6 +807,8 @@ fn depth_limit_9_fails() {
 
     let result = run_with_context(6, &top_code, &mut ctx);
     assert!(is_failure(&result), "depth 9 should fail");
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("appl depth (8) exceeded"), "{err}");
 }
 
 // ===========================================================================
@@ -2651,6 +2678,8 @@ fn self_call_disallowed() {
 
     let result = run_with_context(6, &code, &mut ctx);
     assert!(is_failure(&result), "self-call should be disallowed");
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("attempt to self-call"), "{err}");
 }
 
 /// Indirect reentrancy is disallowed: mirrors go-algorand's
@@ -2710,6 +2739,10 @@ fn indirect_reentrancy_disallowed() {
     code.extend([0xb2, 16]);
     code.extend(pushint(middle_app_id)); // ApplicationID = 222
     code.extend([0xb2, 24]);
+    // go's TestIndirectReentrancy passes 888 down so app 222 may name it
+    // (`int 888; itxn_field Applications`; `assignApp`, #2669).
+    code.extend(pushint(top_app_id));
+    code.extend([0xb2, 50]); // itxn_field Applications
     code.push(0xb3); // itxn_submit
     code.extend(pushint(1));
     code.push(0x43);
@@ -2719,6 +2752,8 @@ fn indirect_reentrancy_disallowed() {
         is_failure(&result),
         "indirect reentrancy (888 -> 222 -> 888) should be disallowed"
     );
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("attempt to re-enter 888"), "{err}");
 }
 
 /// `app_global_get_ex` can read another app's global state (not just the
@@ -3159,8 +3194,8 @@ fn inner_app_creation() {
     a_code.push(0xb1); // itxn_begin
     a_code.extend(pushint(6)); // TypeEnum = appl
     a_code.extend([0xb2, 16]);
-    a_code.extend(pushint(0)); // ApplicationID = 0 (create)
-    a_code.extend([0xb2, 24]);
+    // ApplicationID left at its default 0 (create): go rejects `int 0;
+    // itxn_field ApplicationID` with "unavailable App 0" (#2669).
     // ApprovalProgram (field 30)
     a_code.extend(pushbytes(&new_app_approval));
     a_code.extend([0xb2, 30]);
@@ -3232,8 +3267,8 @@ fn created_app_paid_via_second_inner_txn() {
     a_code.push(0xb1); // itxn_begin
     a_code.extend(pushint(6)); // TypeEnum = appl
     a_code.extend([0xb2, 16]);
-    a_code.extend(pushint(0)); // ApplicationID = 0 (create)
-    a_code.extend([0xb2, 24]);
+    // ApplicationID left at its default 0 (create): go rejects `int 0;
+    // itxn_field ApplicationID` with "unavailable App 0" (#2669).
     a_code.extend(pushbytes(&new_app_approval)); // ApprovalProgram (field 30)
     a_code.extend([0xb2, 30]);
     a_code.extend(pushbytes(&new_app_clear)); // ClearStateProgram (field 31)
@@ -3457,8 +3492,8 @@ fn inner_created_app_is_callable_in_followup_txn() {
     a_code.push(0xb1); // itxn_begin
     a_code.extend(pushint(6)); // TypeEnum = appl
     a_code.extend([0xb2, 16]);
-    a_code.extend(pushint(0)); // ApplicationID = 0 (create)
-    a_code.extend([0xb2, 24]);
+    // ApplicationID left at its default 0 (create): go rejects `int 0;
+    // itxn_field ApplicationID` with "unavailable App 0" (#2669).
     a_code.extend(pushbytes(&new_app_approval));
     a_code.extend([0xb2, 30]);
     a_code.extend(pushbytes(&new_app_clear));
@@ -3602,7 +3637,9 @@ fn run_inner_group_of(
         }
         code.extend(pushint(1));
         code.extend([0xb2, 16]);
-        code.extend(pushbytes(&[0xB0 + i as u8; 32]));
+        // `txn Sender`: an available receiver (go's `assignAccount`, #2669);
+        // the amounts keep the siblings distinct.
+        code.extend([0x31, 0x00]);
         code.extend([0xb2, 7]);
         code.extend(pushint(100 + i as u64));
         code.extend([0xb2, 8]);
