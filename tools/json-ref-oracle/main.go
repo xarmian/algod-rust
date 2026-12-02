@@ -26,10 +26,12 @@
 // error text.
 //
 // Input: JSON lines {"json": <text>, "key": <key>, "type":
-// "JSONString"|"JSONUint64"|"JSONObject"}. Output: the same lines plus
-// "err" (go's error text, or null), "bytes" (the pushed byte value for
-// JSONString/JSONObject, or null) and "uint" (the pushed uint64 for
-// JSONUint64, or null). It writes
+// "JSONString"|"JSONUint64"|"JSONObject"}; a text or key that is not valid
+// UTF-8 is given hex-encoded as "json_hex" / "key_hex" instead (issue #2674).
+// Output: the same lines plus "err" (go's error text, or null), "bytes" (the
+// pushed byte value for JSONString/JSONObject, or null) and "uint" (the
+// pushed uint64 for JSONUint64, or null); a pushed value or error text that
+// is not valid UTF-8 is also given hex-encoded as "bytes_hex" / "err_hex". It writes
 // crates/core/algo-avm/tests/fixtures/json_ref_go.jsonl, which
 // tests/json_ref_parity.rs compares algod-rust's `json_ref` against.
 //
@@ -53,6 +55,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/algorand/go-algorand/protocol"
 )
@@ -183,12 +186,25 @@ func jsonRef(jsonText []byte, key string, expectedType string) (result, error) {
 }
 
 type row struct {
-	JSON  string  `json:"json"`
-	Key   string  `json:"key"`
-	Type  string  `json:"type"`
-	Err   *string `json:"err"`
-	Bytes *string `json:"bytes"`
-	Uint  *uint64 `json:"uint"`
+	JSON     string  `json:"json"`
+	JSONHex  string  `json:"json_hex,omitempty"`
+	Key      string  `json:"key"`
+	KeyHex   string  `json:"key_hex,omitempty"`
+	Type     string  `json:"type"`
+	Err      *string `json:"err"`
+	ErrHex   string  `json:"err_hex,omitempty"`
+	Bytes    *string `json:"bytes"`
+	BytesHex string  `json:"bytes_hex,omitempty"`
+	Uint     *uint64 `json:"uint"`
+}
+
+func fromHex(s string) []byte {
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bad hex:", err)
+		os.Exit(1)
+	}
+	return b
 }
 
 func main() {
@@ -206,14 +222,27 @@ func main() {
 			fmt.Fprintln(os.Stderr, "bad input line:", err)
 			os.Exit(1)
 		}
-		r.Err, r.Bytes, r.Uint = nil, nil, nil
-		res, err := jsonRef([]byte(r.JSON), r.Key, r.Type)
+		r.Err, r.Bytes, r.Uint, r.ErrHex, r.BytesHex = nil, nil, nil, "", ""
+		jsonText, key := []byte(r.JSON), r.Key
+		if r.JSONHex != "" {
+			jsonText = fromHex(r.JSONHex)
+		}
+		if r.KeyHex != "" {
+			key = string(fromHex(r.KeyHex))
+		}
+		res, err := jsonRef(jsonText, key, r.Type)
 		if err != nil {
 			s := err.Error()
 			r.Err = &s
+			if !utf8.ValidString(s) {
+				r.ErrHex = hex.EncodeToString([]byte(s))
+			}
 		} else if res.isBytes {
 			s := string(res.bytes)
 			r.Bytes = &s
+			if !utf8.Valid(res.bytes) {
+				r.BytesHex = hex.EncodeToString(res.bytes)
+			}
 		} else {
 			u := res.uint
 			r.Uint = &u
