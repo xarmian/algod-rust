@@ -1474,10 +1474,11 @@ fn inner_zero_fee_fails_without_fee_credit() {
     );
     let err_msg = format!("{}", result.unwrap_err());
     // Matches go-algorand's corrected message (PR #6693 "AVM: report actual
-    // inner group fee shortfall"): "group fee %s too small (needs %s more)",
-    // reporting the actual paid amount and the net shortfall still owed.
+    // inner group fee shortfall"): "group fee %s too small (needs %s more)
+    // for %d inner transactions", reporting the actual paid amount and the
+    // net shortfall still owed as `basics.MicroAlgos.String` (issue #2672).
     assert!(
-        err_msg.contains("group fee 0 too small (needs 1000 more)"),
+        err_msg.contains("group fee 0.0A too small (needs 1mA more) for 1 inner transactions"),
         "error should report actual paid amount and net shortfall: {}",
         err_msg
     );

@@ -3597,6 +3597,33 @@ mod tests {
         assert_eq!(m.stack[1], AvmValue::Uint64(1)); // exists
     }
 
+    /// go's `TestConveniences` (`box_test.go`): a box bigger than
+    /// `maxStringSize` can not be read whole, `box_get produced a too big`
+    /// (go's `step()` result-size check, issue #2672).
+    #[test]
+    fn test_box_get_too_big_box_fails_like_go() {
+        let mut ctx = TestStateContext::new(100);
+        ctx.boxes.insert(b"self".to_vec(), vec![0u8; 4098]);
+        let mut code = pushbytes_code(b"self");
+        code.push(0xbe); // box_get
+        let raw = prog(8, &code);
+        let program = bytecode::parse(&raw).unwrap();
+        let mut m = AvmMachine::new(program, ExecMode::Application, 20000);
+        let err = step_n(&mut m, &mut ctx, 2).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "AVM: box_get produced a too big (4098) byte-array"
+        );
+
+        // A 4096-byte box is still readable.
+        let mut ctx = TestStateContext::new(100);
+        ctx.boxes.insert(b"self".to_vec(), vec![0u8; 4096]);
+        let program = bytecode::parse(&raw).unwrap();
+        let mut m = AvmMachine::new(program, ExecMode::Application, 20000);
+        step_n(&mut m, &mut ctx, 2).unwrap();
+        assert_eq!(m.stack[0], AvmValue::Bytes(vec![0u8; 4096]));
+    }
+
     #[test]
     fn test_box_get_non_existing() {
         let mut ctx = TestStateContext::new(100);

@@ -1746,6 +1746,117 @@ fn scratch_stores_loads_v5() {
 // Big-integer byte math (b+, b-, b*, b/, b%, b|, b&, b^, b~, comparisons)
 // ===========================================================================
 
+/// The AVM message of a run that must fail.
+fn run_err(version: u8, code: &[u8]) -> String {
+    match run_pass(version, code) {
+        Err(algo_error::AlgoError::Avm { message }) => message,
+        other => panic!("v{version}: expected an AVM error, got {other:?}"),
+    }
+}
+
+/// `<a>; <b>; <op>; len; pushint <want>; ==`.
+fn bmath_len_program(a: &[u8], b: &[u8], op: u8, want: u64) -> Vec<u8> {
+    let mut code = pushbytes(a);
+    code.extend(pushbytes(b));
+    code.push(op);
+    code.push(0x15); // len
+    code.extend(pushint(want));
+    code.push(0x12); // ==
+    code
+}
+
+/// Port of go-algorand v5.1.1's `TestBytesMath` (eval_test.go) input and
+/// result limits, issue #2672. Before v14 (`fullByteMathVersion`) a byte-math
+/// input over 64 bytes fails with `math attempted on large byte-array`; from
+/// v14 inputs are unlimited and only a result over 4096 bytes fails, via
+/// go's `step()` check: `b+ produced a too big (4097) byte-array`.
+#[test]
+fn bytes_math_input_and_result_limits_ported_from_go_test_bytes_math() {
+    let effs = [0xffu8; 64];
+    // 64 byte long inputs are accepted, even if they produce longer outputs.
+    for v in 4..=14 {
+        assert!(run_pass(v, &bmath_len_program(&effs, &[0x10], 0xa0, 65)).unwrap());
+    }
+    // 4096 byte inputs that sum to a 4097 byte output fail, at every version.
+    let too_big = bmath_len_program(&[0xff; 4096], &[0x10], 0xa0, 4097);
+    for v in 4..=13 {
+        assert_eq!(
+            run_err(v, &too_big),
+            "math attempted on large byte-array",
+            "v{v}"
+        );
+    }
+    assert_eq!(
+        run_err(14, &too_big),
+        "b+ produced a too big (4097) byte-array"
+    );
+
+    // 65 byte inputs are not ok for b+ / b- until v14.
+    let mut eff65 = effs.to_vec();
+    eff65.push(0x00);
+    for op in [0xa0u8, 0xa1] {
+        let p = bmath_len_program(&eff65, &[0x10], op, 65);
+        for v in 4..=13 {
+            assert_eq!(
+                run_err(v, &p),
+                "math attempted on large byte-array",
+                "v{v} op {op:#x}"
+            );
+        }
+        assert!(run_pass(14, &p).unwrap(), "op {op:#x}");
+    }
+
+    // `int 65; bzero; byte 0x01; b/; byte 0x; ==`
+    let mut p = pushint(65);
+    p.push(0xaf); // bzero
+    p.extend(pushbytes(&[0x01]));
+    p.push(0xa2); // b/
+    p.extend(pushbytes(&[]));
+    p.push(0x12); // ==
+    for v in 4..=13 {
+        assert_eq!(run_err(v, &p), "math attempted on large byte-array", "v{v}");
+    }
+    assert!(run_pass(14, &p).unwrap());
+
+    // `byte 0x01; int 64; bzero; concat; byte 0x10; b%; byte 0x00; b==`
+    let mut p = pushbytes(&[0x01]);
+    p.extend(pushint(64));
+    p.push(0xaf); // bzero
+    p.push(0x50); // concat
+    p.extend(pushbytes(&[0x10]));
+    p.push(0xaa); // b%
+    p.extend(pushbytes(&[0x00]));
+    p.push(0xa8); // b==
+    for v in 4..=13 {
+        assert_eq!(run_err(v, &p), "math attempted on large byte-array", "v{v}");
+    }
+    assert!(run_pass(14, &p).unwrap());
+
+    // Even 128 byte outputs are ok; 65 byte b* inputs only from v14.
+    for v in 4..=14 {
+        assert!(run_pass(v, &bmath_len_program(&effs, &effs, 0xa3, 128)).unwrap());
+    }
+    let mut eff_ff = effs.to_vec();
+    eff_ff.push(0xff);
+    let p = bmath_len_program(&eff_ff, &[0xff], 0xa3, 66);
+    for v in 4..=13 {
+        assert_eq!(run_err(v, &p), "math attempted on large byte-array", "v{v}");
+    }
+    assert!(run_pass(14, &p).unwrap());
+
+    // v14 b* of two 2049-byte values has a 4098-byte product: the result check
+    // names the opcode, as go's `step()` does for any opcode.
+    let big = [0xffu8; 2049];
+    assert_eq!(
+        run_err(14, &bmath_len_program(&big, &big, 0xa3, 4098)),
+        "b* produced a too big (4098) byte-array"
+    );
+    // A 4096-byte b+ result is fine.
+    let mut a = vec![0x7fu8];
+    a.extend([0xff; 4095]);
+    assert!(run_pass(14, &bmath_len_program(&a, &[0x01], 0xa0, 4096)).unwrap());
+}
+
 #[test]
 fn bigint_b_add() {
     // b+ is v4: [0x01] + [0x02] = [0x03]

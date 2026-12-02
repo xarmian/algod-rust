@@ -1004,7 +1004,8 @@ fn build_inner_pay_with_note_and_fee(receiver: &[u8; 32], note_len: usize, fee: 
 /// 1000.7, rounds up to 1001) that pays only 1000 must fail — and the error
 /// must report the actual net shortfall (1, not the flat requirement),
 /// matching go-algorand's corrected message (PR #6693 "AVM: report actual
-/// inner group fee shortfall": `"group fee %s too small (needs %s more)"`).
+/// inner group fee shortfall": `"group fee %s too small (needs %s more) for
+/// %d inner transactions"`, amounts as `basics.MicroAlgos.String`, #2672).
 #[test]
 fn inner_group_usage_based_fee_shortfall_reports_net_amount() {
     let sender = [0xAA; 32];
@@ -1035,10 +1036,74 @@ fn inner_group_usage_based_fee_shortfall_reports_net_amount() {
     let err = result.unwrap_err();
     let msg = format!("{}", err);
     assert!(
-        msg.contains("group fee 1000 too small (needs 1 more)"),
+        msg.contains("group fee 1mA too small (needs 1uA more) for 1 inner transactions"),
         "expected the actual net shortfall (1), got: {}",
         msg
     );
+}
+
+/// Port of go-algorand's `TestInnerGroup` (`evalAppTxn_test.go`) fee-text
+/// cases, with go's test proto (`MinTxnFee` 1001, `MaxTxnNoteBytes` 500,
+/// `MaxAbsoluteTxnNoteBytes` 550) and its 401 fee credit. The default fees
+/// are 600 and 1001 (1601 in all); a 540-byte Note raises the second
+/// transaction's requirement to 1042, so the group needs 2043 and is 41 short
+/// after the credit. go: `group fee 1.601mA too small (needs 41uA more) for 2
+/// inner transactions` (issue #2672).
+#[test]
+fn inner_group_note_fee_shortfall_text_ported_from_go_test_inner_group() {
+    fn run(explicit_second_fee: Option<u64>) -> Result<bool, algo_error::AlgoError> {
+        let sender = [0xAA; 32];
+        let app_id = 888u64;
+        let mut store = LedgerState::new();
+        seed_app_approve(&mut store, app_id, Address([1u8; 32]));
+        fund_account(&mut store, Address(app_address(app_id)), 10_000_000);
+        fund_account(&mut store, Address(sender), 10_000_000);
+        let txn = make_appl_txn(sender, app_id);
+        let mut ctx = make_context(&mut store, vec![txn], app_id);
+        ctx.fee_sink = Address([0xFE; 32]);
+        fund_account(ctx.store, Address([0xFE; 32]), 0);
+        ctx.consensus.min_txn_fee = 1001;
+        ctx.consensus.max_txn_note_bytes = 500;
+        ctx.consensus.max_absolute_txn_note_bytes = 550;
+        ctx.fee_credit = 401;
+        ctx.fee_residue = 0;
+
+        let pay = |code: &mut Vec<u8>| {
+            code.extend(pushint(1));
+            code.extend([0xb2, 16]); // itxn_field TypeEnum (pay)
+            code.extend(pushint(500));
+            code.extend([0xb2, 8]); // itxn_field Amount
+            code.extend([0x31, 0x00]); // txn Sender
+            code.extend([0xb2, 7]); // itxn_field Receiver
+        };
+        let mut code = vec![0xb1]; // itxn_begin
+        pay(&mut code);
+        code.push(0xb6); // itxn_next
+        pay(&mut code);
+        code.extend(pushint(540));
+        code.push(0xaf); // bzero
+        code.extend([0xb2, 5]); // itxn_field Note
+        if let Some(fee) = explicit_second_fee {
+            code.extend(pushint(fee));
+            code.extend([0xb2, 1]); // itxn_field Fee
+        }
+        code.push(0xb3); // itxn_submit
+        code.extend(pushint(1));
+        code.push(0x43); // return
+        run_with_context(6, &code, &mut ctx)
+    }
+
+    let err = run(None).unwrap_err().to_string();
+    assert!(
+        err.contains("group fee 1.601mA too small (needs 41uA more) for 2 inner transactions"),
+        "{err}"
+    );
+    let err = run(Some(1041)).unwrap_err().to_string();
+    assert!(
+        err.contains("group fee 1.641mA too small (needs 1uA more) for 2 inner transactions"),
+        "{err}"
+    );
+    assert!(run(Some(1042)).unwrap(), "1042 covers the larger Note");
 }
 
 /// In isolation (fresh residue=0, no fee_credit), a group with usage=1_000_200
