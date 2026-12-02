@@ -25,10 +25,15 @@ pub mod go_codec_msgpack;
 pub mod hash;
 mod json_escape;
 mod logicsig_go;
+mod sp_prover;
 pub use json_escape::escape_json_like_go;
 pub use logicsig_go::{
     decode_logic_sig_args, decode_logicsig_go, decode_multisig_go, decode_signed_txn_go,
     decode_simulate_request_go, encode_logic_sig_args, GoLogicSig, LogicSigArgsError,
+};
+pub use sp_prover::{
+    canonical_encode_merkle_array_tree, canonical_encode_prover_persisted_fields,
+    canonical_encode_sp_prover,
 };
 
 #[cfg(any(test, feature = "test-hooks"))]
