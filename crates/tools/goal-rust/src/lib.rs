@@ -366,7 +366,9 @@ pub fn run() -> ExitCode {
         RootCommand::Node { cmd: None } => print_group_help(&["node"]),
         RootCommand::Protocols => cmd::info::run_protocols(),
         RootCommand::Report => cmd::info::run_report(cli_state::datadirs()),
-        RootCommand::Version { verbose } => cmd::ledger::run_version(verbose, cli_state::datadirs()),
+        RootCommand::Version { verbose } => {
+            cmd::ledger::run_version(verbose, cli_state::datadirs())
+        }
         RootCommand::Wallet { cmd: Some(c), .. } => groups::wallet::run(c),
         RootCommand::Wallet { cmd: None, default } => {
             cmd::wallet::run_root(default, cli_state::datadirs(), cli_state::kmddir())
@@ -383,7 +385,10 @@ mod tests {
         let argv = |s: &str| -> Vec<String> { s.split(' ').map(String::from).collect() };
         let seen = |s: &[&str]| -> Vec<String> { s.iter().map(|x| x.to_string()).collect() };
         assert_eq!(
-            in_argv_order(seen(&["/b", "/a"]), &argv("goal -d /a node lastround -d /b")),
+            in_argv_order(
+                seen(&["/b", "/a"]),
+                &argv("goal -d /a node lastround -d /b")
+            ),
             seen(&["/a", "/b"])
         );
         assert_eq!(

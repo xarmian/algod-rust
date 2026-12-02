@@ -3592,7 +3592,10 @@ mod tests {
         let part = json!({ "key": key });
 
         assert!(!is_partkey_registered(&json!({}), &part));
-        assert!(is_partkey_registered(&json!({ "participation": key }), &part));
+        assert!(is_partkey_registered(
+            &json!({ "participation": key }),
+            &part
+        ));
 
         // `[]byte` keys compare with `bytes.Equal`: absent and empty are equal.
         let empty_part = json!({ "key": { "vote-first-valid": 1 } });
@@ -3600,10 +3603,17 @@ mod tests {
             &json!({ "participation": { "vote-first-valid": 1, "vote-participation-key": "" } }),
             &empty_part
         ));
-        assert!(!is_partkey_registered(&json!({ "participation": key }), &empty_part));
+        assert!(!is_partkey_registered(
+            &json!({ "participation": key }),
+            &empty_part
+        ));
 
         let mutations: [(&str, &str, serde_json::Value); 5] = [
-            ("selection key", "selection-participation-key", json!("CQ==")),
+            (
+                "selection key",
+                "selection-participation-key",
+                json!("CQ=="),
+            ),
             ("vote key", "vote-participation-key", json!("CQ==")),
             ("first valid", "vote-first-valid", json!(11)),
             ("last valid", "vote-last-valid", json!(1001)),

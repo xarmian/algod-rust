@@ -122,7 +122,10 @@ fn compile_writes_tok_prints_address_and_needs_no_node() {
         "a.teal: ".len() + 58 + " (salted: ".len() + 58 + ")".len(),
         "{stdout}"
     );
-    assert!(stdout.contains(" (salted: ") && stdout.trim_end().ends_with(')'), "{stdout}");
+    assert!(
+        stdout.contains(" (salted: ") && stdout.trim_end().ends_with(')'),
+        "{stdout}"
+    );
     assert_eq!(
         std::fs::read(tmp.path().join("a.teal.tok")).unwrap(),
         vec![8, 0x81, 1, 0x43]
@@ -433,8 +436,10 @@ fn compile_assembles_non_utf8_source_like_go() {
     assert!(
         stdout.starts_with(
             "p.teal: MFCZLYTBNJYZALFOIWR6GTHRV7FRWIZPI3NSVBI4YHIUEF5FDYXVBDL354 (salted: "
-        ) && stdout.ends_with(")
-"),
+        ) && stdout.ends_with(
+            ")
+"
+        ),
         "{stdout}"
     );
     assert_eq!(

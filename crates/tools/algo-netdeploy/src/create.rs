@@ -86,12 +86,19 @@ impl Network {
 impl Network {
     /// go: `RelayDataDirs` -- the relay node directories, in creation order.
     pub fn relay_data_dirs(&self) -> Vec<PathBuf> {
-        self.cfg.relay_dirs.iter().map(|d| self.root_dir.join(d)).collect()
+        self.cfg
+            .relay_dirs
+            .iter()
+            .map(|d| self.root_dir.join(d))
+            .collect()
     }
 
     /// go: `NodeDataDirs` -- the non-relay node directories, by node name.
     pub fn node_data_dirs(&self) -> Vec<PathBuf> {
-        self.node_dirs.values().map(|d| self.root_dir.join(d)).collect()
+        self.node_dirs
+            .values()
+            .map(|d| self.root_dir.join(d))
+            .collect()
     }
 
     /// go: `GetNodeDir` -- the directory of the relay or node called `name`.
@@ -99,7 +106,13 @@ impl Network {
         self.node_dirs
             .get(name)
             .map(String::as_str)
-            .or_else(|| self.cfg.relay_dirs.iter().map(String::as_str).find(|d| *d == name))
+            .or_else(|| {
+                self.cfg
+                    .relay_dirs
+                    .iter()
+                    .map(String::as_str)
+                    .find(|d| *d == name)
+            })
             .map(|d| self.root_dir.join(d))
     }
 }
@@ -210,9 +223,13 @@ pub fn node_config_json(
 }
 
 fn copy_file(from: &Path, to: &Path) -> Result<(), CreateError> {
-    std::fs::copy(from, to)
-        .map(|_| ())
-        .map_err(|e| CreateError::Msg(format!("copying {} to {}: {e}", from.display(), to.display())))
+    std::fs::copy(from, to).map(|_| ()).map_err(|e| {
+        CreateError::Msg(format!(
+            "copying {} to {}: {e}",
+            from.display(),
+            to.display()
+        ))
+    })
 }
 
 fn dir_is_empty(dir: &Path) -> bool {
@@ -277,7 +294,8 @@ pub fn create_network_from_template(
         relay_dirs,
         template,
     };
-    let mut text = serde_json::to_string_pretty(&cfg).map_err(|e| CreateError::Msg(e.to_string()))?;
+    let mut text =
+        serde_json::to_string_pretty(&cfg).map_err(|e| CreateError::Msg(e.to_string()))?;
     text.push('\n');
     std::fs::write(root_dir.join(NETWORK_CONFIG_FILE), text)
         .map_err(|e| CreateError::Msg(format!("writing network.json: {e}")))?;
@@ -290,10 +308,17 @@ pub fn create_network_from_template(
     })
 }
 
-type NodeDirs = (Vec<String>, BTreeMap<String, String>, BTreeMap<String, bool>);
+type NodeDirs = (
+    Vec<String>,
+    BTreeMap<String, String>,
+    BTreeMap<String, bool>,
+);
 
 /// go: `createNodeDirectories`.
-fn create_node_directories(template: &NetworkTemplate, root: &Path) -> Result<NodeDirs, CreateError> {
+fn create_node_directories(
+    template: &NetworkTemplate,
+    root: &Path,
+) -> Result<NodeDirs, CreateError> {
     let genesis_file = root.join(GENESIS_FILE);
     let genesis_text = std::fs::read_to_string(&genesis_file)
         .map_err(|e| CreateError::Msg(format!("reading {}: {e}", genesis_file.display())))?;
@@ -396,7 +421,10 @@ mod tests {
         assert!(matches_root_key_filename("W", "W.rootkey"));
         assert!(!matches_root_key_filename("W", "W2.rootkey"));
         assert!(matches_part_key_filename("W", "W.0.10.partkey"));
-        assert!(matches_part_key_filename("My.Wallet", "My.Wallet.5.9.partkey"));
+        assert!(matches_part_key_filename(
+            "My.Wallet",
+            "My.Wallet.5.9.partkey"
+        ));
         assert!(!matches_part_key_filename("W", "W2.0.10.partkey"));
     }
 
@@ -421,7 +449,10 @@ mod tests {
             "Wallet1.0.40.partkey",
             "Wallet2.0.40.partkey",
         ] {
-            assert!(gdir.join(f).is_file(), "{f} copied into the node's genesis dir");
+            assert!(
+                gdir.join(f).is_file(),
+                "{f} copied into the node's genesis dir"
+            );
         }
         assert_eq!(net.node_dirs["Node"], "Node");
         assert!(net.cfg.relay_dirs.is_empty());
@@ -431,7 +462,15 @@ mod tests {
     #[test]
     fn network_json_round_trips_with_the_template() {
         let tmp = tempfile::tempdir().unwrap();
-        let net = create(tmp.path(), DEFAULT_TEMPLATE, &CreateOptions { name: "mynet".into(), ..Default::default() }).unwrap();
+        let net = create(
+            tmp.path(),
+            DEFAULT_TEMPLATE,
+            &CreateOptions {
+                name: "mynet".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let text = std::fs::read_to_string(tmp.path().join("net/network.json")).unwrap();
         let back: NetworkCfg = serde_json::from_str(&text).unwrap();
         assert_eq!(back, net.cfg);
@@ -446,7 +485,15 @@ mod tests {
     #[test]
     fn dev_mode_override_marks_the_genesis_and_keeps_one_node() {
         let tmp = tempfile::tempdir().unwrap();
-        let net = create(tmp.path(), DEFAULT_TEMPLATE, &CreateOptions { dev_mode_override: true, ..Default::default() }).unwrap();
+        let net = create(
+            tmp.path(),
+            DEFAULT_TEMPLATE,
+            &CreateOptions {
+                dev_mode_override: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(net.cfg.template.genesis.dev_mode);
         let genesis = std::fs::read_to_string(tmp.path().join("net/genesis.json")).unwrap();
         assert!(genesis.contains("\"devmode\": true"), "{genesis}");
@@ -463,13 +510,24 @@ mod tests {
         );
         let bad = DEFAULT_TEMPLATE.replace("\"Stake\": 20", "\"Stake\": 5");
         let e = create(tmp.path(), &bad, &CreateOptions::default()).unwrap_err();
-        assert!(e.to_string().starts_with("invalid template: Genesis account allocations must total 100"), "{e}");
+        assert!(
+            e.to_string()
+                .starts_with("invalid template: Genesis account allocations must total 100"),
+            "{e}"
+        );
     }
 
     #[test]
     fn node_config_matches_gos_private_network_settings() {
-        let relay = NodeConfig { name: "r".into(), is_relay: true, ..Default::default() };
-        let node = NodeConfig { name: "n".into(), ..Default::default() };
+        let relay = NodeConfig {
+            name: "r".into(),
+            is_relay: true,
+            ..Default::default()
+        };
+        let node = NodeConfig {
+            name: "n".into(),
+            ..Default::default()
+        };
         let r = node_config_json(&relay, 2, 1).unwrap();
         assert_eq!(r["GossipFanout"], 2);
         assert_eq!(r["EndpointAddress"], "127.0.0.1:0");
@@ -486,7 +544,8 @@ mod tests {
         // ConfigJSONOverride wins over everything above
         let over = NodeConfig {
             name: "o".into(),
-            config_json_override: r#"{"EndpointAddress": "0.0.0.0:8080", "EnableFollowMode": true}"#.into(),
+            config_json_override:
+                r#"{"EndpointAddress": "0.0.0.0:8080", "EnableFollowMode": true}"#.into(),
             ..Default::default()
         };
         let o = node_config_json(&over, 0, 1).unwrap();
@@ -505,10 +564,19 @@ mod tests {
         assert_eq!(net.cfg.relay_dirs, vec!["Relay"]);
         assert_eq!(net.node_dirs.keys().collect::<Vec<_>>(), ["N1"]);
         let gdir = tmp.path().join("net/N1/two-v1");
-        assert!(gdir.join("B.0.30.partkey").is_file(), "participation key copied");
-        assert!(!gdir.join("B.rootkey").exists(), "ParticipationOnly skips the root key");
+        assert!(
+            gdir.join("B.0.30.partkey").is_file(),
+            "participation key copied"
+        );
+        assert!(
+            !gdir.join("B.rootkey").exists(),
+            "ParticipationOnly skips the root key"
+        );
         assert!(tmp.path().join("net/Relay/two-v1/A.rootkey").is_file());
-        let cfg: Value = serde_json::from_str(&std::fs::read_to_string(tmp.path().join("net/Relay/config.json")).unwrap()).unwrap();
+        let cfg: Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join("net/Relay/config.json")).unwrap(),
+        )
+        .unwrap();
         assert_eq!(cfg["NetAddress"], "127.0.0.1:0");
     }
 
@@ -518,7 +586,11 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("net/Node")).unwrap();
         std::fs::write(tmp.path().join("net/Node/stale"), "x").unwrap();
         let e = create(tmp.path(), DEFAULT_TEMPLATE, &CreateOptions::default()).unwrap_err();
-        assert!(e.to_string().starts_with("duplicate node directory detected: "), "{e}");
+        assert!(
+            e.to_string()
+                .starts_with("duplicate node directory detected: "),
+            "{e}"
+        );
     }
 
     #[test]
@@ -530,7 +602,9 @@ mod tests {
             "Nodes": [{"Name": "Relay", "IsRelay": true, "Wallets": []},
                       {"Name": "N1", "Wallets": [{"Name": "W1"}]}]}"#;
         let mut sink: Vec<u8> = Vec::new();
-        let created = create_network_from_template(&root, json, &CreateOptions::default(), &mut sink).unwrap();
+        let created =
+            create_network_from_template(&root, json, &CreateOptions::default(), &mut sink)
+                .unwrap();
         let loaded = load_network(&root).unwrap();
         assert_eq!(loaded.name(), created.name());
         assert_eq!(loaded.relay_data_dirs(), vec![root.join("Relay")]);

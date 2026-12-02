@@ -1096,10 +1096,8 @@ pub(crate) fn solve_ntru_deepest(t: &mut [u32], logn_top: u32, f: &[i8], g: &[i8
         return false;
     }
     let q: u32 = 12289;
-    if zint_mul_small(t, fp_, len, q) != 0 || zint_mul_small(t, gp_, len, q) != 0 {
-        return false;
-    }
-    true
+    // Short-circuits like the C: `gp_` is not scaled once `fp_` overflowed.
+    zint_mul_small(t, fp_, len, q) == 0 && zint_mul_small(t, gp_, len, q) == 0
 }
 
 /// `solve_NTRU_intermediate`: lift the solution from depth `depth + 1` to

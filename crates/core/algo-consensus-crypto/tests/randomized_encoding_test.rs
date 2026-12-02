@@ -47,7 +47,7 @@ use algo_consensus_crypto::merklesig::{
     decode_state_proof_keys, FalconSigner, FalconVerifier, Secrets, Signature, SignerContext,
     Verifier, MERKLE_SIGNATURE_SCHEME_ROOT_SIZE,
 };
-use rand::{RngExt, Rng, SeedableRng};
+use rand::{Rng, RngExt, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use std::fmt::Debug;
 

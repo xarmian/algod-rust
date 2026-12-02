@@ -184,12 +184,18 @@ pub fn build_router<N: NodeInterface>(node: Arc<N>, tokens: TokenConfig) -> Rout
             get(handlers::get_application_boxes::<N>),
         )
         .route("/v2/blocks/{round}", get(handlers::get_block::<N>))
-        .route("/v2/blocks/{round}/hash", get(handlers::get_block_hash::<N>))
+        .route(
+            "/v2/blocks/{round}/hash",
+            get(handlers::get_block_hash::<N>),
+        )
         .route(
             "/v2/blocks/{round}/txids",
             get(handlers::get_block_txids::<N>),
         )
-        .route("/v2/blocks/{round}/logs", get(handlers::get_block_logs::<N>))
+        .route(
+            "/v2/blocks/{round}/logs",
+            get(handlers::get_block_logs::<N>),
+        )
         .route("/v2/transactions", post(handlers::raw_transaction::<N>))
         .route(
             "/v2/transactions/simulate",

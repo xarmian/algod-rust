@@ -120,7 +120,10 @@ pub struct NodeConfig {
     #[serde(rename = "P2PPeerID", skip_serializing_if = "String::is_empty")]
     pub p2p_peer_id: String,
     /// Raw JSON merged into `config.json` after the other modifications.
-    #[serde(rename = "ConfigJSONOverride", skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "ConfigJSONOverride",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub config_json_override: String,
     /// Semicolon separated peers to connect to; only for non-relays.
     #[serde(rename = "PeerList", skip_serializing_if = "String::is_empty")]
@@ -180,13 +183,13 @@ impl NetworkTemplate {
                 return invalid(format!("invalid Genesis account name '{w}'"));
             }
             if !wallet.stake.is_finite() {
-                return invalid(format!("non-finite stake on Genesis account {}", wallet.name));
-            }
-            if wallet.stake < 0.0 {
                 return invalid(format!(
-                    "negative stake on Genesis account {}",
+                    "non-finite stake on Genesis account {}",
                     wallet.name
                 ));
+            }
+            if wallet.stake < 0.0 {
+                return invalid(format!("negative stake on Genesis account {}", wallet.name));
             }
             total += wallet.stake;
             if !accounts.insert(wallet.name.to_uppercase()) {
@@ -244,8 +247,7 @@ impl NetworkTemplate {
         // At least one relay is required.
         if self.nodes.len() > 1 && self.relay_count() == 0 {
             return invalid(
-                "at least one relay is required when more than a single node presents"
-                    .to_string(),
+                "at least one relay is required when more than a single node presents".to_string(),
             );
         }
 
@@ -309,7 +311,10 @@ pub fn is_follow_mode(override_json: &str) -> bool {
     decode_override(override_json)
         .ok()
         .flatten()
-        .and_then(|m| m.get("EnableFollowMode").and_then(serde_json::Value::as_bool))
+        .and_then(|m| {
+            m.get("EnableFollowMode")
+                .and_then(serde_json::Value::as_bool)
+        })
         .unwrap_or(false)
 }
 
@@ -324,7 +329,10 @@ mod tests {
     }
 
     fn err_of(template: &NetworkTemplate) -> String {
-        template.validate().expect_err("must be invalid").to_string()
+        template
+            .validate()
+            .expect_err("must be invalid")
+            .to_string()
     }
 
     #[test]
@@ -334,7 +342,12 @@ mod tests {
         assert_eq!(tpl.genesis.network_name, "Default Network Template");
         assert_eq!(tpl.genesis.rewards_pool_balance, 0);
         assert_eq!(tpl.genesis.last_part_key_round, 30000);
-        let names: Vec<_> = tpl.genesis.wallets.iter().map(|w| w.name.as_str()).collect();
+        let names: Vec<_> = tpl
+            .genesis
+            .wallets
+            .iter()
+            .map(|w| w.name.as_str())
+            .collect();
         assert_eq!(names, ["Wallet1", "Wallet2", "Wallet3"]);
         assert!(tpl.genesis.wallets[0].online && !tpl.genesis.wallets[2].online);
         assert_eq!(tpl.nodes.len(), 1);
@@ -350,26 +363,43 @@ mod tests {
 
     #[test]
     fn stake_must_total_100_with_gos_messages() {
-        let tpl = t(r#"{"Genesis": {"Wallets": [{"Name": "A", "Stake": 60}, {"Name": "B", "Stake": 30}]}}"#);
+        let tpl = t(
+            r#"{"Genesis": {"Wallets": [{"Name": "A", "Stake": 60}, {"Name": "B", "Stake": 30}]}}"#,
+        );
         assert_eq!(
             err_of(&tpl),
             "invalid template: Genesis account allocations must total 100 (actual 90)"
         );
         // a rounding error just under 100 is forgiven
-        let tpl = t(r#"{"Genesis": {"Wallets": [{"Name": "A", "Stake": 33.33333333}, {"Name": "B", "Stake": 33.33333333}, {"Name": "C", "Stake": 33.33333334}]}}"#);
+        let tpl = t(
+            r#"{"Genesis": {"Wallets": [{"Name": "A", "Stake": 33.33333333}, {"Name": "B", "Stake": 33.33333333}, {"Name": "C", "Stake": 33.33333334}]}}"#,
+        );
         tpl.validate().expect("rounding is fine");
-        let tpl = t(r#"{"Genesis": {"Wallets": [{"Name": "A", "Stake": -1}, {"Name": "B", "Stake": 101}]}}"#);
-        assert_eq!(err_of(&tpl), "invalid template: negative stake on Genesis account A");
+        let tpl = t(
+            r#"{"Genesis": {"Wallets": [{"Name": "A", "Stake": -1}, {"Name": "B", "Stake": 101}]}}"#,
+        );
+        assert_eq!(
+            err_of(&tpl),
+            "invalid template: negative stake on Genesis account A"
+        );
     }
 
     #[test]
     fn wallet_names_are_unique_case_insensitively_and_belong_to_one_node() {
-        let tpl = t(r#"{"Genesis": {"Wallets": [{"Name": "a", "Stake": 50}, {"Name": "A", "Stake": 50}]}}"#);
-        assert_eq!(err_of(&tpl), "invalid template: duplicate Genesis account A");
+        let tpl = t(
+            r#"{"Genesis": {"Wallets": [{"Name": "a", "Stake": 50}, {"Name": "A", "Stake": 50}]}}"#,
+        );
+        assert_eq!(
+            err_of(&tpl),
+            "invalid template: duplicate Genesis account A"
+        );
         let tpl = t(r#"{"Genesis": {"Wallets": [{"Name": "W", "Stake": 100}]},
             "Nodes": [{"Name": "n1", "IsRelay": true, "Wallets": [{"Name": "W"}]},
                       {"Name": "n2", "Wallets": [{"Name": "w"}]}]}"#);
-        assert_eq!(err_of(&tpl), "invalid template: Wallet 'w' assigned to multiple nodes");
+        assert_eq!(
+            err_of(&tpl),
+            "invalid template: Wallet 'w' assigned to multiple nodes"
+        );
     }
 
     #[test]
@@ -382,10 +412,16 @@ mod tests {
         );
         let tpl = t(r#"{"Genesis": {"Wallets": [{"Name": "W", "Stake": 100}]},
             "Nodes": [{"Name": "r", "IsRelay": true, "PeerList": "1.2.3.4:4160"}]}"#);
-        assert_eq!(err_of(&tpl), "invalid template: relays may not have a peer list");
+        assert_eq!(
+            err_of(&tpl),
+            "invalid template: relays may not have a peer list"
+        );
         let tpl = t(r#"{"Genesis": {"Wallets": [{"Name": "W", "Stake": 100}]},
             "Nodes": [{"Name": "r", "IsRelay": true, "ConfigJSONOverride": "{\"EnableFollowMode\": true}"}]}"#);
-        assert_eq!(err_of(&tpl), "invalid template: follower nodes may not be relays");
+        assert_eq!(
+            err_of(&tpl),
+            "invalid template: follower nodes may not be relays"
+        );
         let tpl = t(r#"{"Genesis": {"Wallets": [{"Name": "W", "Stake": 100}]},
             "Nodes": [{"Name": "r", "ConfigJSONOverride": "{not json"}]}"#);
         assert!(err_of(&tpl).starts_with("invalid template: unable to decode ConfigJSONOverride: "));
@@ -398,23 +434,41 @@ mod tests {
         tpl.genesis.dev_mode = true;
         tpl.validate().expect("single node devmode");
         // two nodes: exactly one relay, the rest followers
-        let tpl = t(r#"{"Genesis": {"DevMode": true, "Wallets": [{"Name": "W", "Stake": 100}]},
-            "Nodes": [{"Name": "a", "IsRelay": true}, {"Name": "b", "IsRelay": true}]}"#);
-        assert_eq!(err_of(&tpl), "invalid template: devmode configurations may have at most one relay");
-        let tpl = t(r#"{"Genesis": {"DevMode": true, "Wallets": [{"Name": "W", "Stake": 100}]},
-            "Nodes": [{"Name": "a", "IsRelay": true}, {"Name": "b"}]}"#);
+        let tpl = t(
+            r#"{"Genesis": {"DevMode": true, "Wallets": [{"Name": "W", "Stake": 100}]},
+            "Nodes": [{"Name": "a", "IsRelay": true}, {"Name": "b", "IsRelay": true}]}"#,
+        );
+        assert_eq!(
+            err_of(&tpl),
+            "invalid template: devmode configurations may have at most one relay"
+        );
+        let tpl = t(
+            r#"{"Genesis": {"DevMode": true, "Wallets": [{"Name": "W", "Stake": 100}]},
+            "Nodes": [{"Name": "a", "IsRelay": true}, {"Name": "b"}]}"#,
+        );
         assert_eq!(
             err_of(&tpl),
             "invalid template: devmode configurations may only contain one relay and follower nodes"
         );
-        let tpl = t(r#"{"Genesis": {"DevMode": true, "Wallets": [{"Name": "W", "Stake": 100}]},
-            "Nodes": [{"Name": "a", "IsRelay": true}, {"Name": "b", "ConfigJSONOverride": "{\"EnableFollowMode\": true}"}]}"#);
+        let tpl = t(
+            r#"{"Genesis": {"DevMode": true, "Wallets": [{"Name": "W", "Stake": 100}]},
+            "Nodes": [{"Name": "a", "IsRelay": true}, {"Name": "b", "ConfigJSONOverride": "{\"EnableFollowMode\": true}"}]}"#,
+        );
         tpl.validate().expect("relay + follower");
     }
 
     #[test]
     fn node_names_cannot_leave_the_network_root_or_clobber_generated_files() {
-        for bad in ["../x", "a/b", "a\\b", "..", ".", "", "genesis.json", "network.json"] {
+        for bad in [
+            "../x",
+            "a/b",
+            "a\\b",
+            "..",
+            ".",
+            "",
+            "genesis.json",
+            "network.json",
+        ] {
             let json = format!(
                 r#"{{"Genesis": {{"Wallets": [{{"Name": "W", "Stake": 100}}]}}, "Nodes": [{{"Name": {}}}]}}"#,
                 serde_json::to_string(bad).unwrap()
@@ -454,7 +508,9 @@ mod tests {
 
     #[test]
     fn a_total_above_100_fails_validation_not_allocation() {
-        let tpl = t(r#"{"Genesis": {"Wallets": [{"Name": "A", "Stake": 60}, {"Name": "B", "Stake": 40.5}]}}"#);
+        let tpl = t(
+            r#"{"Genesis": {"Wallets": [{"Name": "A", "Stake": 60}, {"Name": "B", "Stake": 40.5}]}}"#,
+        );
         assert_eq!(
             err_of(&tpl),
             "invalid template: Genesis account allocations must total 100 (actual 100.5)"
@@ -474,9 +530,18 @@ mod tests {
     fn a_template_round_trips_in_gos_field_names() {
         let tpl = t(DEFAULT_TEMPLATE);
         let text = serde_json::to_string(&tpl).unwrap();
-        assert!(text.contains("\"NetworkName\":\"Default Network Template\""), "{text}");
-        assert!(text.contains("\"Wallets\":[{\"Name\":\"Wallet1\",\"Stake\":40.0,\"Online\":true}"), "{text}");
-        assert!(!text.contains("IsRelay"), "IsRelay is omitted when false (go omitempty)");
+        assert!(
+            text.contains("\"NetworkName\":\"Default Network Template\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"Wallets\":[{\"Name\":\"Wallet1\",\"Stake\":40.0,\"Online\":true}"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("IsRelay"),
+            "IsRelay is omitted when false (go omitempty)"
+        );
         assert_eq!(t(&text), tpl);
     }
 }

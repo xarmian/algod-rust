@@ -199,9 +199,7 @@ pub fn verify_peer_dial_arg(peers: &str) -> Result<(), String> {
 fn parse_host_or_url_or_multiaddr(addr: &str) -> Result<(), &'static str> {
     // a multiaddr starts with '/' but not '//' (scheme-relative URL)
     if addr.starts_with('/') && !addr.starts_with("//") {
-        const PROTOS: [&str; 8] = [
-            "ip4", "ip6", "dns", "dns4", "dns6", "dnsaddr", "tcp", "udp",
-        ];
+        const PROTOS: [&str; 8] = ["ip4", "ip6", "dns", "dns4", "dns6", "dnsaddr", "tcp", "udp"];
         let mut parts = addr.split('/').skip(1);
         let first_ok = parts.next().is_some_and(|p| PROTOS.contains(&p));
         let value_ok = parts.next().is_some_and(|v| !v.is_empty());
@@ -364,7 +362,9 @@ fn preflight_start(flags: &crate::groups::node::StartFlags) -> Result<(), String
         verify_peer_dial_arg(peers)?;
     }
     if flags.hosted {
-        return Err("Running algod hosted by algoh (-H) is not supported by algod-rust".to_string());
+        return Err(
+            "Running algod hosted by algoh (-H) is not supported by algod-rust".to_string(),
+        );
     }
     Ok(())
 }
@@ -653,7 +653,10 @@ pub fn run_wait(args: crate::groups::node::WaitArgs, cli_d: Vec<PathBuf>) -> Exi
 }
 
 /// Port of `pendingTxnsCmd` (`node.go:584-616`).
-pub fn run_pendingtxns(args: crate::groups::node::PendingTxnsArgs, cli_d: Vec<PathBuf>) -> ExitCode {
+pub fn run_pendingtxns(
+    args: crate::groups::node::PendingTxnsArgs,
+    cli_d: Vec<PathBuf>,
+) -> ExitCode {
     let dirs = match crate::data_dir::resolve_data_dirs(&cli_d) {
         Ok(d) => d,
         Err(e) => {
@@ -1653,7 +1656,10 @@ mod tests {
             "/dnsaddr/example.com",
             "1.2.3.4:4160;relay.example.com:4160",
         ] {
-            assert!(verify_peer_dial_arg(good).is_ok(), "{good} must be accepted");
+            assert!(
+                verify_peer_dial_arg(good).is_ok(),
+                "{good} must be accepted"
+            );
         }
         for bad in [
             "bogus",
@@ -1669,7 +1675,8 @@ mod tests {
         ] {
             let err = verify_peer_dial_arg(bad).expect_err(bad);
             assert!(
-                err.starts_with("Provided peer '") && err.contains("is not a valid peer address : "),
+                err.starts_with("Provided peer '")
+                    && err.contains("is not a valid peer address : "),
                 "{bad}: {err}"
             );
         }
@@ -1726,7 +1733,10 @@ mod tests {
     fn catchpoint_label_errors_use_gos_texts() {
         let hash = "2YMHX6VN6SNZXF5HD6JDBTVCA4F2AE4PHMEHLFL6Q2X7N3NQX4MA";
         // wrong shape and an over-long hash are go's sentinel
-        assert_eq!(parse_catchpoint_label("nohash"), Err(CatchpointLabelError::ParsingFailed));
+        assert_eq!(
+            parse_catchpoint_label("nohash"),
+            Err(CatchpointLabelError::ParsingFailed)
+        );
         assert_eq!(
             parse_catchpoint_label(&format!("1#{hash}AAAAAAAA")),
             Err(CatchpointLabelError::ParsingFailed)
@@ -1738,7 +1748,10 @@ mod tests {
         );
         assert_eq!(
             validate_catchpoint_args(&["99999999999999999999#AA".to_string()]),
-            Err("strconv.ParseUint: parsing \"99999999999999999999\": value out of range".to_string())
+            Err(
+                "strconv.ParseUint: parsing \"99999999999999999999\": value out of range"
+                    .to_string()
+            )
         );
         assert_eq!(
             validate_catchpoint_args(&["1#AB1".to_string()]),
@@ -1778,7 +1791,10 @@ mod tests {
     fn rejected_requests_read_like_gos_http_error() {
         use reqwest::StatusCode;
         assert_eq!(
-            http_error_text(StatusCode::BAD_REQUEST, r#"{"message":"no catchup in progress"}"#),
+            http_error_text(
+                StatusCode::BAD_REQUEST,
+                r#"{"message":"no catchup in progress"}"#
+            ),
             "HTTP 400 Bad Request: no catchup in progress"
         );
         assert_eq!(

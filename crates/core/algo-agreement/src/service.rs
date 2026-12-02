@@ -1963,7 +1963,10 @@ mod tests {
             (PROPOSAL_PAYLOAD_TAG, 0x501e3a),
             (VOTE_BUNDLE_TAG, 6 * 1024 * 1024),
         ] {
-            assert!(within_max_message_size(tag, &vec![0u8; max]), "{tag} at the limit");
+            assert!(
+                within_max_message_size(tag, &vec![0u8; max]),
+                "{tag} at the limit"
+            );
             assert!(
                 !within_max_message_size(tag, &vec![0u8; max + 1]),
                 "{tag} one byte over"

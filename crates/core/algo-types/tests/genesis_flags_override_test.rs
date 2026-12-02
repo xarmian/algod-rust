@@ -72,7 +72,10 @@ fn flags_lookup_follows_consensus_overrides_without_stale_cache() {
         },
     );
     // None entry (delete signal: no ApprovedUpgrades) hides a protocol.
-    overrides.insert(CONSENSUS_V15.to_string(), ConsensusParamsOverride::default());
+    overrides.insert(
+        CONSENSUS_V15.to_string(),
+        ConsensusParamsOverride::default(),
+    );
     install_consensus_overrides(&merge_consensus_protocols(
         built_in_consensus_protocols(),
         overrides,
@@ -88,7 +91,11 @@ fn flags_lookup_follows_consensus_overrides_without_stale_cache() {
             support_signed_txn_in_block: true
         })
     );
-    for v in KNOWN_PROTOCOL_VERSIONS.iter().copied().chain([NEW, "nonsense"]) {
+    for v in KNOWN_PROTOCOL_VERSIONS
+        .iter()
+        .copied()
+        .chain([NEW, "nonsense"])
+    {
         assert_agree(v);
     }
 }

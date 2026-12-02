@@ -104,7 +104,10 @@ fn algod_dash_d_starts_a_node_with_go_files_and_single_instance_guard() {
 
     // go's discovery files, written by the running daemon
     let net = wait_for(&dir.join("algod.net"), "algod.net");
-    assert!(net.contains(':'), "algod.net must hold host:port, got {net:?}");
+    assert!(
+        net.contains(':'),
+        "algod.net must hold host:port, got {net:?}"
+    );
     assert!(!wait_for(&dir.join("algod.token"), "algod.token").is_empty());
     assert_eq!(
         wait_for(&dir.join("algod.pid"), "algod.pid"),
@@ -307,14 +310,20 @@ fn algod_dash_d_runs_a_devmode_genesis_as_the_dev_node() {
     let pid = node.0.id();
     let net = wait_for(&dir.join("algod.net"), "algod.net");
     assert!(net.contains(':'), "{net:?}");
-    assert_eq!(wait_for(&dir.join("algod.pid"), "algod.pid"), pid.to_string());
+    assert_eq!(
+        wait_for(&dir.join("algod.pid"), "algod.pid"),
+        pid.to_string()
+    );
     assert!(dir.join("launcher-v1").is_dir());
 
     sigterm(pid);
     let mut node = node;
     let start = Instant::now();
     while node.0.try_wait().expect("wait").is_none() {
-        assert!(start.elapsed() < Duration::from_secs(60), "no exit within 60s of SIGTERM");
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "no exit within 60s of SIGTERM"
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(!dir.join("algod.pid").exists());

@@ -429,7 +429,11 @@ mod tests {
             r#"{"versions":[1,"#,
             r#"{"created-apps":[{"id":1,"params":{"approval-program":[1,"#,
         ] {
-            let ty = if body.contains("versions") { &VERSION } else { &ACCOUNT };
+            let ty = if body.contains("versions") {
+                &VERSION
+            } else {
+                &ACCOUNT
+            };
             assert!(
                 matches!(
                     super::decode_guarded(body.as_bytes(), ty, 1000),

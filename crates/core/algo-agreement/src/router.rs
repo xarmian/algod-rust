@@ -1032,7 +1032,10 @@ mod tests {
         keys
     }
 
-    fn rebuild_round_children(seeded: &HashMap<Period, PeriodRouter>, state_period: u64) -> Vec<Period> {
+    fn rebuild_round_children(
+        seeded: &HashMap<Period, PeriodRouter>,
+        state_period: u64,
+    ) -> Vec<Period> {
         let mut keys: Vec<Period> = seeded
             .keys()
             .copied()
@@ -1055,7 +1058,8 @@ mod tests {
             for child_round in 0..=max_round {
                 for arg in [0, child_round, state_round, max_round] {
                     let mut root = RootRouter::default();
-                    root.children.insert(Round(child_round), RoundRouter::default());
+                    root.children
+                        .insert(Round(child_round), RoundRouter::default());
                     let mut seeded = root.children.clone();
                     seeded.entry(Round(arg)).or_default();
                     let want = rebuild_root_children(&seeded, state_round);
@@ -1076,7 +1080,8 @@ mod tests {
             for child_period in 0..=6u64 {
                 for arg in [0, child_period, state_period, 6] {
                     let mut rr = RoundRouter::default();
-                    rr.children.insert(Period(child_period), PeriodRouter::default());
+                    rr.children
+                        .insert(Period(child_period), PeriodRouter::default());
                     let mut seeded = rr.children.clone();
                     seeded.entry(Period(arg)).or_default();
                     let want = rebuild_round_children(&seeded, state_period);
@@ -1106,7 +1111,8 @@ mod tests {
             let arg = next(max_round);
             let mut root = RootRouter::default();
             for _ in 0..1 + next(15) {
-                root.children.insert(Round(next(max_round)), RoundRouter::default());
+                root.children
+                    .insert(Round(next(max_round)), RoundRouter::default());
             }
             let mut seeded = root.children.clone();
             seeded.entry(Round(arg)).or_default();
@@ -1116,7 +1122,11 @@ mod tests {
                 ..Player::default()
             };
             root.update(&player, Round(arg), true);
-            assert_eq!(want, sorted_keys(&root.children), "state={state_round} arg={arg}");
+            assert_eq!(
+                want,
+                sorted_keys(&root.children),
+                "state={state_round} arg={arg}"
+            );
         }
     }
 

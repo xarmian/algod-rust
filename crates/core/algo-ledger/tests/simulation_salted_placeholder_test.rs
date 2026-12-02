@@ -347,7 +347,10 @@ fn unfunded_placeholder_sender_reports_overspend() {
     // go: `transaction <txid>: overspend (account <addr>, data {...}, tried to spend <A>)`
     assert!(m.starts_with("transaction "), "{m}");
     assert!(
-        m.contains(&format!(": overspend (account {}, data ", addr.to_algorand_string())),
+        m.contains(&format!(
+            ": overspend (account {}, data ",
+            addr.to_algorand_string()
+        )),
         "{m}"
     );
     assert!(m.contains(", tried to spend "), "{m}");

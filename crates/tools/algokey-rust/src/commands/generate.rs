@@ -52,7 +52,9 @@ pub fn run(args: GenerateArgs) -> ExitCode {
 /// `crypto/rand.Read` semantics (cryptographic randomness on every call).
 fn fresh_seed() -> Seed {
     let mut seed = [0u8; 32];
-    rand::rngs::SysRng.try_fill_bytes(&mut seed).expect("system entropy");
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut seed)
+        .expect("system entropy");
     seed
 }
 

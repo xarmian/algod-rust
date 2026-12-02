@@ -45,7 +45,9 @@ fn check(name: &str, decode: impl Fn(&[u8]) -> Result<algo_types::Block, algo_er
             .unwrap();
         match (decode(&body), row["reencoded"].as_str()) {
             (Ok(block), Some(go)) => {
-                let want = base64::engine::general_purpose::STANDARD.decode(go).unwrap();
+                let want = base64::engine::general_purpose::STANDARD
+                    .decode(go)
+                    .unwrap();
                 if canonical_encode_block(&block) != want {
                     failures.push(format!("depth {depth}: re-encode differs from go's"));
                 }

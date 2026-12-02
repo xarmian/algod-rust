@@ -43,7 +43,13 @@ pub struct StartArgs {
 
 pub fn run(cmd: KmdCmd) -> ExitCode {
     match cmd {
-        KmdCmd::Start(args) => crate::cmd::kmd::run_start(args, crate::cli_state::datadirs(), crate::cli_state::kmddir()),
-        KmdCmd::Stop => crate::cmd::kmd::run_stop(crate::cli_state::datadirs(), crate::cli_state::kmddir()),
+        KmdCmd::Start(args) => crate::cmd::kmd::run_start(
+            args,
+            crate::cli_state::datadirs(),
+            crate::cli_state::kmddir(),
+        ),
+        KmdCmd::Stop => {
+            crate::cmd::kmd::run_stop(crate::cli_state::datadirs(), crate::cli_state::kmddir())
+        }
     }
 }

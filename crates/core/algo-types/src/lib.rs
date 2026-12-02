@@ -64,19 +64,19 @@ pub use rmp_decode::{check_block_msgpack_depth, check_msgpack_depth, msgpack_val
 /// wire decoders in other crates (issue #2063); see `docs/BYTES_DECODE_PARITY.md`.
 pub mod go_msgp {
     pub use crate::rmp_decode::{
-        bounds, check_go_bytes_bound, decode_session, go_struct_order, no_matching_field_error,
+        bounds, check_go_bytes_bound, decode_session, go_struct_order, ls_max_signature_size,
+        max_sig_scheme_public_key_size, max_sig_scheme_signature_size, no_matching_field_error,
         read_address_go_compat, read_bytes_go_compat, read_fixed_array_into,
         read_fixed_bytes_go_compat, read_fixed_bytes_into_go_compat, read_go_array_header,
         read_key_bytes, read_map_len, read_slice_into, read_str_bytes, read_string, read_u64,
         read_u8_val, skip_value, struct_keys, struct_keys_with, DecodeSession, StructKeys,
-        EVAL_MAX_ARGS, MAX_LOGIC_SIG_ARG_SIZE, MAX_LOGIC_SIG_MAX_SIZE, MAX_MULTISIG,
-        max_sig_scheme_public_key_size, max_sig_scheme_signature_size, ls_max_signature_size,
-        ED25519_PUBLIC_KEY_SIZE, ED25519_SIGNATURE_SIZE, FALCON1024_MAX_SIGNATURE_SIZE,
+        ED25519_PUBLIC_KEY_SIZE, ED25519_SIGNATURE_SIZE, ENCODED_MAX_ACCOUNTS,
+        ENCODED_MAX_APPLICATION_ARGS, ENCODED_MAX_BOXES, ENCODED_MAX_FOREIGN_APPS,
+        ENCODED_MAX_FOREIGN_ASSETS, EVAL_MAX_ARGS, FALCON1024_MAX_SIGNATURE_SIZE,
         FALCON1024_PUBLIC_KEY_SIZE, FALCON512_MAX_SIGNATURE_SIZE, FALCON512_PUBLIC_KEY_SIZE,
-        MAX_VOTE_THRESHOLD, ENCODED_MAX_ACCOUNTS, ENCODED_MAX_APPLICATION_ARGS,
-        ENCODED_MAX_BOXES, ENCODED_MAX_FOREIGN_APPS, ENCODED_MAX_FOREIGN_ASSETS,
-        MAX_GENESIS_ID_LEN, MAX_HASH_DIGEST_SIZE, MAX_PROOF_PATH_LEN, MAX_REVEALS,
-        SHA256_SIZE, SUMHASH_DIGEST_SIZE, TX_TYPE_MAX_LEN,
+        MAX_GENESIS_ID_LEN, MAX_HASH_DIGEST_SIZE, MAX_LOGIC_SIG_ARG_SIZE, MAX_LOGIC_SIG_MAX_SIZE,
+        MAX_MULTISIG, MAX_PROOF_PATH_LEN, MAX_REVEALS, MAX_VOTE_THRESHOLD, SHA256_SIZE,
+        SUMHASH_DIGEST_SIZE, TX_TYPE_MAX_LEN,
     };
 }
 pub use rmp_decode::{

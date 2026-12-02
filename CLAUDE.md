@@ -368,8 +368,13 @@ Full Rust reimplementation of go-algorand — a production-grade Algorand node. 
 - **Harness pitfalls**: foreground builds with `timeout`; a background `cargo`
   next to another build deadlocks on the target lock (kill stray cargo/test
   processes); WSL `bash -c` breaks on a `$PATH` containing parentheses (use a
-  script file); never `cargo fmt --all` (pre-existing fmt diffs in
-  `goal-rust/src/cmd/{asset,clerk}.rs` are not ours); CRLF fixtures fail only
+  script file); the workspace is rustfmt-clean and CI's `Lint` workflow
+  (`lint.yml`, #2684) requires `cargo fmt --all -- --check` and
+  `cargo clippy --workspace --all-targets -- -D warnings` on every PR; a
+  generated `.rs` file gets `#[rustfmt::skip]` on its `mod` line (as
+  `arg_gate_table`, `type_track_table`, `simulate_request_schema`), and a
+  plain `rustfmt <file>` ignores that attribute, so format through
+  `cargo fmt -p <crate>`; CRLF fixtures fail only
   golden tests; a new dependency needs its hand-edited `Cargo.lock` entry (MSRV
   `--locked` check); `cargo-deny` RUSTSEC failures are fixed by bumping the
   locked crate (e.g. `url` 2.5.9); the "strict unknown-field parity" 403 clone

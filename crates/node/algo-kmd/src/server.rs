@@ -555,7 +555,10 @@ fn path_unescape(seg: &str) -> Vec<u8> {
     while i < b.len() {
         if b[i] == b'%' {
             let hex = |c: u8| (c as char).to_digit(16);
-            match (b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) {
+            match (
+                b.get(i + 1).copied().and_then(hex),
+                b.get(i + 2).copied().and_then(hex),
+            ) {
                 (Some(h), Some(l)) => {
                     out.push((h * 16 + l) as u8);
                     i += 3;
@@ -708,12 +711,14 @@ async fn versions_handler() -> Response {
     // trailing newline.
     let versions: Vec<String> = SUPPORTED_API_VERSIONS
         .iter()
-        .map(|v| format!("    {}", serde_json::to_string(v).expect("a string serializes")))
+        .map(|v| {
+            format!(
+                "    {}",
+                serde_json::to_string(v).expect("a string serializes")
+            )
+        })
         .collect();
-    let body = format!(
-        "{{\n  \"versions\": [\n{}\n  ]\n}}",
-        versions.join(",\n")
-    );
+    let body = format!("{{\n  \"versions\": [\n{}\n  ]\n}}", versions.join(",\n"));
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json")],
@@ -1240,7 +1245,9 @@ mod tests {
             let mut req = Request::builder()
                 .method(method)
                 .uri(path)
-                .body(axum::body::Body::from(row["body"].as_str().unwrap().to_string()))
+                .body(axum::body::Body::from(
+                    row["body"].as_str().unwrap().to_string(),
+                ))
                 .unwrap();
             match row["token"].as_str().unwrap() {
                 "ok" => {
@@ -1270,7 +1277,10 @@ mod tests {
             );
             let want_headers = row["headers"].as_object().unwrap();
             for name in HEADERS {
-                let got = resp.headers().get(name).map(|v| v.to_str().unwrap().to_string());
+                let got = resp
+                    .headers()
+                    .get(name)
+                    .map(|v| v.to_str().unwrap().to_string());
                 let want = want_headers
                     .iter()
                     .find(|(k, _)| k.eq_ignore_ascii_case(name))
@@ -1328,7 +1338,11 @@ mod tests {
             .unwrap();
         let resp = router.oneshot(unauthed).await.unwrap();
         assert_eq!(resp.status(), 401);
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "auth rejected: no callback");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "auth rejected: no callback"
+        );
     }
 
     /// go `makeWatchdogCallback`: with a timeout kmd stops itself once no
@@ -1357,7 +1371,10 @@ mod tests {
         assert_eq!(authed("/v1/wallet/info").await.unwrap().status(), 400);
         // ... so the server still answers at 1200 ms (> 900 ms after the start)
         tokio::time::sleep(StdDuration::from_millis(700)).await;
-        assert!(!handle.is_finished(), "stopped although a request reset the timer");
+        assert!(
+            !handle.is_finished(),
+            "stopped although a request reset the timer"
+        );
         assert_eq!(authed("/v1/wallet/info").await.unwrap().status(), 400);
         // ... and, with no request left, it stops by itself
         let stopped = tokio::time::timeout(StdDuration::from_secs(5), &mut handle).await;
@@ -1397,7 +1414,13 @@ mod tests {
         body: String,
     }
 
-    async fn call(router: &Router, method: &str, path: &str, token: Option<&str>, body: &str) -> Answer {
+    async fn call(
+        router: &Router,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: &str,
+    ) -> Answer {
         use tower::ServiceExt;
         let mut req = Request::builder()
             .method(method)
@@ -1505,7 +1528,10 @@ mod tests {
         )
         .await;
         assert_eq!(created.status, 200, "{}", created.body);
-        let wallet_id = json_of(&created)["wallet"]["id"].as_str().unwrap().to_string();
+        let wallet_id = json_of(&created)["wallet"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let init = call(
             &router,
             "POST",
@@ -1515,7 +1541,10 @@ mod tests {
         )
         .await;
         assert_eq!(init.status, 200, "{}", init.body);
-        let handle = json_of(&init)["wallet_handle_token"].as_str().unwrap().to_string();
+        let handle = json_of(&init)["wallet_handle_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let req = format!(r#"{{"wallet_handle_token":"{handle}"}}"#);
 
         let info = call(&router, "POST", "/v1/wallet/info", Some(&token), &req).await;
