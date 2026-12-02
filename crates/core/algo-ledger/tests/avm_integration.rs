@@ -1193,7 +1193,8 @@ fn itxn_basic_construction() {
 fn itxn_with_multiple_fields() {
     let sender = [0xAA; 32];
     let receiver = [0xBB; 32];
-    let txn = make_appl_txn(sender, 42);
+    // The inner Receiver must be available (go's `assignAccount`, #2669).
+    let txn = make_appl_txn_with_refs(sender, 42, vec![Address(receiver)], vec![]);
     let mut store = LedgerState::new();
     seed_app(&mut store);
 

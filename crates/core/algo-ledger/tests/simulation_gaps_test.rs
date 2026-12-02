@@ -224,11 +224,13 @@ fn max_depth_app_with_pc_trace() {
     let mut state = base_state();
     fund(&mut state, sender, 20_000_000);
 
-    // v8 program: on create (ApplicationID==0), just approve. Otherwise call
-    // `next_app` (an inner appl call carrying no args), then approve.
+    // v9 program: on create (ApplicationID==0), just approve. Otherwise call
+    // `next_app` (an inner appl call carrying no args), then approve. v9
+    // makes `next_app` available through the top-level txn's ForeignApps
+    // (go's group resource sharing; `assignApp`, issue #2669).
     let hop = |next_app: u64| {
         format!(
-            "#pragma version 8
+            "#pragma version 9
 txn ApplicationID
 bz end
 itxn_begin

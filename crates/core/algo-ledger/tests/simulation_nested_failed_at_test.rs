@@ -136,9 +136,11 @@ fn nested_two_levels_deep_inner_failure_reports_full_path() {
     let mut state = base_state();
     fund(&mut state, sender, 20_000_000);
 
+    // v9: App B sees App C through the top-level txn's ForeignApps (go's
+    // group resource sharing; `assignApp`, issue #2669).
     let hop = |next_app: u64| {
         format!(
-            "#pragma version 8
+            "#pragma version 9
 itxn_begin
 int appl
 itxn_field TypeEnum

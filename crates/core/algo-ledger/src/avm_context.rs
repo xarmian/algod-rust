@@ -8257,6 +8257,18 @@ mod tests {
     }
 
     /// Helper: build a simple payment transaction.
+    /// The usual `make_pay_txn([10; 32], [20; 32], 5000)` current txn, also
+    /// naming `accounts` and `assets` so a program may assign them to
+    /// inner-txn fields (go's `assignAccount` / `assignAsset`, issue #2669).
+    fn pay_txn_naming(accounts: &[[u8; 32]], assets: &[u64]) -> SignedTransaction {
+        let mut txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        txn.txn.accounts = Some(accounts.iter().map(|a| Address(*a)).collect());
+        if !assets.is_empty() {
+            txn.txn.foreign_assets = Some(assets.to_vec());
+        }
+        txn
+    }
+
     fn make_pay_txn(sender: [u8; 32], receiver: [u8; 32], amount: u64) -> SignedTransaction {
         use serde_bytes::ByteBuf;
         SignedTransaction {
@@ -11742,7 +11754,13 @@ mod tests {
         );
 
         let sender = [10u8; 32];
-        let txn = make_appl_txn(sender, 42, vec![], vec![nester_app_id], vec![]);
+        let txn = make_appl_txn(
+            sender,
+            42,
+            vec![],
+            vec![nester_app_id, writer_app_id, reader_app_id],
+            vec![],
+        );
         let mut ctx = make_context(&mut store, vec![txn]);
         ctx.fee_sink = Address([0xFEu8; 32]);
         ctx.opcode_budget = 3000;
@@ -11751,6 +11769,11 @@ mod tests {
         ctx.itxn_begin().unwrap();
         ctx.itxn_field(16, TealValue::Uint(6)).unwrap(); // TypeEnum = appl
         ctx.itxn_field(24, TealValue::Uint(nester_app_id)).unwrap(); // ApplicationID
+
+        // The nester calls writer/reader: go's `assignApp` needs them in
+        // the nester's own `Applications` (#2669).
+        ctx.itxn_field(50, TealValue::Uint(writer_app_id)).unwrap();
+        ctx.itxn_field(50, TealValue::Uint(reader_app_id)).unwrap();
         ctx.itxn_submit().expect(
             "nested inner group must seed its own independent scratch record so the \
              nested reader's gload resolves the nested writer's real value",
@@ -11763,7 +11786,7 @@ mod tests {
 
     #[test]
     fn inner_txn_build_and_submit() {
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32]], &[]);
         let mut store = LedgerState::new();
 
         // Fund the app address (app_id=42) so inner pay can succeed.
@@ -11809,7 +11832,7 @@ mod tests {
     fn inner_txn_group() {
         use algo_types::{AssetHolding as AssetHoldingType, AssetParamsRecord};
 
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32]], &[77]);
         let mut store = LedgerState::new();
 
         // Fund the app address (app_id=42) so inner pay can succeed.
@@ -12819,7 +12842,7 @@ mod tests {
     fn inner_txn_id_is_computed_correctly() {
         // After itxn_submit, reading TxID (field 23) should return
         // the inner txn ID, not the regular txn ID.
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32]], &[]);
         let mut store = LedgerState::new();
 
         let app_addr = Address(app_address(42));
@@ -12930,7 +12953,7 @@ mod tests {
             store: &mut LedgerState,
             consensus: ConsensusParams,
         ) -> LedgerAvmContext<'_, LedgerState> {
-            let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+            let txn = pay_txn_naming(&[[30u8; 32]], &[]);
             let app_addr = Address(app_address(42));
             store.set_account(
                 &app_addr,
@@ -13071,7 +13094,7 @@ mod tests {
     fn inner_txn_id_varies_by_group_index() {
         // When submitting a group of inner txns, each should have a
         // distinct inner txn ID based on its offset.
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32]], &[]);
         let mut store = LedgerState::new();
 
         let app_addr = Address(app_address(42));
@@ -13258,7 +13281,7 @@ mod tests {
             },
         );
 
-        let txn = make_appl_txn(sender, app_a, vec![], vec![], vec![]);
+        let txn = make_appl_txn(sender, app_a, vec![], vec![app_222], vec![]);
         let mut ctx = make_context(&mut store, vec![txn]);
         ctx.fee_sink = Address([0xFEu8; 32]);
         ctx.fee_credit = 50_000;
@@ -13359,7 +13382,7 @@ mod tests {
             },
         );
 
-        let txn = make_appl_txn(sender, app_a, vec![], vec![], vec![]);
+        let txn = make_appl_txn(sender, app_a, vec![], vec![app_222], vec![]);
         let mut ctx = make_context(&mut store, vec![txn]);
         ctx.fee_sink = Address([0xFEu8; 32]);
         ctx.fee_credit = 50_000;
@@ -13884,7 +13907,7 @@ mod tests {
     fn gitxn_reads_correct_fields_from_inner_group() {
         // Submit a group of 2 inner txns (pay + acfg create),
         // then use gitxn to read specific fields from each.
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32]], &[]);
         let mut store = LedgerState::new();
 
         let app_addr = Address(app_address(42));
@@ -13956,7 +13979,7 @@ mod tests {
             (seed >> 33) % m
         };
         for unify in [true, false] {
-            let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+            let txn = pay_txn_naming(&[[30u8; 32]], &[]);
             let mut store = LedgerState::new();
             store.set_account(
                 &Address(app_address(42)),
@@ -14027,7 +14050,7 @@ mod tests {
     fn inner_txn_ids_accumulate_across_submissions() {
         // Submit two separate inner txn groups. The IDs from the second
         // group should have offsets that account for the first group.
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32]], &[]);
         let mut store = LedgerState::new();
 
         let app_addr = Address(app_address(42));
@@ -14668,7 +14691,7 @@ mod tests {
         let creator_total_before = store.get_or_default_account(&app_addr).total_created_assets;
 
         let sender = [10u8; 32];
-        let txn = make_appl_txn(sender, 42, vec![], vec![], vec![]);
+        let txn = make_appl_txn(sender, 42, vec![Address([20u8; 32])], vec![], vec![]);
         {
             let mut ctx = make_context(&mut store, vec![txn]);
             ctx.fee_sink = Address([0xFEu8; 32]);
@@ -14725,7 +14748,7 @@ mod tests {
         let creator_total_before = store.get_or_default_account(&app_addr).total_created_apps;
 
         let sender = [10u8; 32];
-        let txn = make_appl_txn(sender, 42, vec![], vec![], vec![]);
+        let txn = make_appl_txn(sender, 42, vec![Address([20u8; 32])], vec![], vec![]);
         {
             let mut ctx = make_context(&mut store, vec![txn]);
             ctx.fee_sink = Address([0xFEu8; 32]);
@@ -14805,7 +14828,7 @@ mod tests {
         );
 
         let sender = [10u8; 32];
-        let txn = make_appl_txn(sender, 42, vec![], vec![], vec![500]);
+        let txn = make_appl_txn(sender, 42, vec![Address([20u8; 32])], vec![], vec![500]);
         {
             let mut ctx = make_context(&mut store, vec![txn]);
             ctx.fee_sink = Address([0xFEu8; 32]);
@@ -14883,7 +14906,13 @@ mod tests {
         );
 
         let sender = [10u8; 32];
-        let txn = make_appl_txn(sender, 42, vec![creator_addr], vec![100], vec![]);
+        let txn = make_appl_txn(
+            sender,
+            42,
+            vec![creator_addr, Address([20u8; 32])],
+            vec![100],
+            vec![],
+        );
         {
             let mut ctx = make_context(&mut store, vec![txn]);
             ctx.fee_sink = Address([0xFEu8; 32]);
@@ -15206,7 +15235,7 @@ mod tests {
         // the clawback source account's asset holding must be restored.
         use algo_types::{AssetHolding as AH, AssetParams as AP, AssetParamsRecord as APR};
 
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[50u8; 32], [60u8; 32], [70u8; 32]], &[88]);
         let mut store = LedgerState::new();
 
         let app_addr = Address(app_address(42));
@@ -15324,7 +15353,7 @@ mod tests {
     fn inner_txn_fee_deduction_errors_when_fee_sink_is_zero() {
         // When fee_sink is Address::ZERO, inner txn submission with fee > 0
         // should error rather than silently skipping fee deduction.
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32]], &[]);
         let mut store = LedgerState::new();
 
         let app_addr = Address(app_address(42));
@@ -15366,7 +15395,7 @@ mod tests {
     #[test]
     fn inner_txn_fees_properly_deducted_with_fee_sink_set() {
         // Verify that inner txn fees are deducted from sender and credited to fee_sink.
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32]], &[]);
         let mut store = LedgerState::new();
 
         let app_addr = Address(app_address(42));
@@ -15464,7 +15493,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32], [31u8; 32]], &[]);
         let mut ctx = make_context(&mut store, vec![txn]);
         ctx.fee_sink = fee_sink;
         ctx.fee_credit = 100_000;
@@ -15490,7 +15519,7 @@ mod tests {
     fn inner_group_failure_rolls_back_rewards_pool_and_rewards() {
         let mut store = LedgerState::new();
         let (app_addr, pool, fee_sink, target) = rewards_unit_setup(&mut store);
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32]], &[]);
         let mut ctx = make_context(&mut store, vec![txn]);
         ctx.fee_sink = fee_sink;
         ctx.fee_credit = 100_000;
@@ -16371,7 +16400,7 @@ return";
         // When a program explicitly sets Fee=0 via `itxn_field`, the zero
         // should be preserved (not defaulted to MinTxnFee). This enables
         // fee pooling where the outer transaction overpays.
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32]], &[]);
         let mut store = LedgerState::new();
 
         // Fund the app address.
@@ -17163,7 +17192,11 @@ return";
         }
         // tx.ForeignApps += 31, 621; tx.Accounts += zero; tx.ForeignAssets += 621.
         let mut store = LedgerState::new();
-        let mut ctx = itxn_avail_ctx(&mut store, appl_2669(vec![zero], vec![31, 621], vec![621]), 10);
+        let mut ctx = itxn_avail_ctx(
+            &mut store,
+            appl_2669(vec![zero], vec![31, 621], vec![621]),
+            10,
+        );
         ctx.itxn_field(24, TealValue::Uint(31)).unwrap();
         for _ in 0..max_accts {
             ctx.itxn_field(28, TealValue::Bytes(vec![0u8; 32])).unwrap();
@@ -17215,7 +17248,11 @@ return";
         for version in [5u8, 6, 9, 10] {
             // ForeignAssets = [6, 10]: asset 77 is unavailable.
             let mut store = LedgerState::new();
-            let mut ctx = itxn_avail_ctx(&mut store, appl_2669(vec![acct1], vec![], vec![6, 10]), version);
+            let mut ctx = itxn_avail_ctx(
+                &mut store,
+                appl_2669(vec![acct1], vec![], vec![6, 10]),
+                version,
+            );
             assert_eq!(
                 err_text(ctx.itxn_field(17, TealValue::Uint(77))),
                 "AVM: unavailable Asset 77 during assignment",
@@ -17229,11 +17266,16 @@ return";
             );
             ctx.itxn_field(17, TealValue::Uint(10)).unwrap();
             // global CurrentApplicationAddress / txn Sender / txn Accounts 1.
-            ctx.itxn_field(0, TealValue::Bytes(app_addr.to_vec())).unwrap();
-            ctx.itxn_field(20, TealValue::Bytes(SENDER_2669.to_vec())).unwrap();
-            ctx.itxn_field(20, TealValue::Bytes(acct1.0.to_vec())).unwrap();
-            ctx.itxn_field(21, TealValue::Bytes(SENDER_2669.to_vec())).unwrap();
-            ctx.itxn_field(19, TealValue::Bytes(acct1.0.to_vec())).unwrap();
+            ctx.itxn_field(0, TealValue::Bytes(app_addr.to_vec()))
+                .unwrap();
+            ctx.itxn_field(20, TealValue::Bytes(SENDER_2669.to_vec()))
+                .unwrap();
+            ctx.itxn_field(20, TealValue::Bytes(acct1.0.to_vec()))
+                .unwrap();
+            ctx.itxn_field(21, TealValue::Bytes(SENDER_2669.to_vec()))
+                .unwrap();
+            ctx.itxn_field(19, TealValue::Bytes(acct1.0.to_vec()))
+                .unwrap();
             // An address named nowhere is unavailable for every account field.
             let stranger = Address([0x99u8; 32]);
             for field in [0u8, 7, 9, 19, 20, 21, 28, 46] {
@@ -17273,7 +17315,8 @@ return";
         let mut store = LedgerState::new();
         let mut ctx = itxn_avail_ctx(&mut store, appl_2669(vec![acct1], vec![], vec![5000]), 5);
         ctx.itxn_field(45, TealValue::Uint(5000)).unwrap();
-        ctx.itxn_field(46, TealValue::Bytes(acct1.0.to_vec())).unwrap();
+        ctx.itxn_field(46, TealValue::Bytes(acct1.0.to_vec()))
+            .unwrap();
     }
 
     /// Port of go's `TestInnerApplLifecycle` call assertion: `int 5000;
@@ -17308,7 +17351,10 @@ return";
             let r_app = ctx.itxn_field(24, TealValue::Uint(2002));
             let r_addr = ctx.itxn_field(7, TealValue::Bytes(app_address(2002).to_vec()));
             if version < 6 {
-                assert_eq!(err_text(r_asset), "AVM: unavailable Asset 1001 during assignment");
+                assert_eq!(
+                    err_text(r_asset),
+                    "AVM: unavailable Asset 1001 during assignment"
+                );
                 assert_eq!(err_text(r_app), "AVM: unavailable App 2002");
                 assert_eq!(
                     err_text(r_addr),
@@ -17355,9 +17401,15 @@ return";
             let r_app = ctx.itxn_field(24, TealValue::Uint(500));
             let r_acct = ctx.itxn_field(7, TealValue::Bytes(other.0.to_vec()));
             if version < 9 {
-                assert_eq!(err_text(r_asset), "AVM: unavailable Asset 400 during assignment");
+                assert_eq!(
+                    err_text(r_asset),
+                    "AVM: unavailable Asset 400 during assignment"
+                );
                 assert_eq!(err_text(r_app), "AVM: unavailable App 500");
-                assert_eq!(err_text(r_acct), format!("AVM: unavailable Account {other}"));
+                assert_eq!(
+                    err_text(r_acct),
+                    format!("AVM: unavailable Account {other}")
+                );
             } else {
                 r_asset.unwrap();
                 r_app.unwrap();
@@ -17376,7 +17428,10 @@ return";
         // No Access list: 0 is unavailable.
         let mut store = LedgerState::new();
         let mut ctx = itxn_avail_ctx(&mut store, appl_2669(vec![], vec![], vec![]), 10);
-        assert_eq!(err_text(ctx.itxn_field(24, TealValue::Uint(0))), "AVM: unavailable App 0");
+        assert_eq!(
+            err_text(ctx.itxn_field(24, TealValue::Uint(0))),
+            "AVM: unavailable App 0"
+        );
         assert_eq!(
             err_text(ctx.itxn_field(17, TealValue::Uint(0))),
             "AVM: unavailable Asset 0 during assignment"
@@ -17410,7 +17465,10 @@ return";
             err_text(ctx.itxn_field(17, TealValue::Uint(255))),
             "AVM: unavailable Asset 255 during assignment"
         );
-        assert_eq!(err_text(ctx.itxn_field(24, TealValue::Uint(255))), "AVM: unavailable App 255");
+        assert_eq!(
+            err_text(ctx.itxn_field(24, TealValue::Uint(255))),
+            "AVM: unavailable App 255"
+        );
         ctx.itxn_field(17, TealValue::Uint(256)).unwrap();
         ctx.itxn_field(24, TealValue::Uint(256)).unwrap();
     }
@@ -17418,7 +17476,7 @@ return";
     #[test]
     fn p1_2_itxn_field_fee_not_set_defaults_to_min() {
         // When a program does NOT set Fee, it should default to MinTxnFee.
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32]], &[]);
         let mut store = LedgerState::new();
 
         let app_addr = Address(app_address(42));
@@ -17454,7 +17512,7 @@ return";
     fn p1_2_itxn_field_fee_zero_uses_fee_credit() {
         // When fee=0 is explicitly set and fee_credit covers the shortfall,
         // the submission should succeed and deduct from fee_credit.
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32]], &[]);
         let mut store = LedgerState::new();
 
         let app_addr = Address(app_address(42));
@@ -17491,7 +17549,7 @@ return";
     fn p1_2_itxn_field_fee_zero_insufficient_credit_fails() {
         // When fee=0 is explicitly set but fee_credit is insufficient, submit
         // should fail.
-        let txn = make_pay_txn([10u8; 32], [20u8; 32], 5000);
+        let txn = pay_txn_naming(&[[30u8; 32]], &[]);
         let mut store = LedgerState::new();
 
         let app_addr = Address(app_address(42));
@@ -17744,13 +17802,12 @@ return";
         ctx.opcode_budget = 100_000; // generous budget
 
         // Submit 16 inner pay txns — should all succeed.
-        for i in 0..params::MAX_INNER_TRANSACTIONS {
+        for _ in 0..params::MAX_INNER_TRANSACTIONS {
             ctx.itxn_begin().unwrap();
             ctx.itxn_field(16, TealValue::Uint(1)).unwrap(); // TypeEnum = pay
-            let mut receiver = [0u8; 32];
-            receiver[0] = (i + 1) as u8;
-            ctx.itxn_field(7, TealValue::Bytes(receiver.to_vec()))
-                .unwrap(); // Receiver
+
+            // The txn sender: an available receiver (go's `assignAccount`, #2669).
+            ctx.itxn_field(7, TealValue::Bytes(vec![10u8; 32])).unwrap();
             ctx.itxn_field(8, TealValue::Uint(100)).unwrap(); // Amount
             ctx.itxn_submit().unwrap();
         }
@@ -17760,8 +17817,7 @@ return";
         // The 17th inner txn should fail — budget exhausted.
         ctx.itxn_begin().unwrap();
         ctx.itxn_field(16, TealValue::Uint(1)).unwrap(); // TypeEnum = pay
-        ctx.itxn_field(7, TealValue::Bytes([0xFFu8; 32].to_vec()))
-            .unwrap();
+        ctx.itxn_field(7, TealValue::Bytes(vec![10u8; 32])).unwrap();
         ctx.itxn_field(8, TealValue::Uint(100)).unwrap();
         let result = ctx.itxn_submit();
         assert!(
@@ -17798,13 +17854,11 @@ return";
         ctx.opcode_budget = 100_000;
 
         // Submit 16 inner txns — well within budget.
-        for i in 0..16 {
+        for _ in 0..16 {
             ctx.itxn_begin().unwrap();
             ctx.itxn_field(16, TealValue::Uint(1)).unwrap();
-            let mut receiver = [0u8; 32];
-            receiver[0] = (i + 1) as u8;
-            ctx.itxn_field(7, TealValue::Bytes(receiver.to_vec()))
-                .unwrap();
+            // The txn sender: an available receiver (go's `assignAccount`, #2669).
+            ctx.itxn_field(7, TealValue::Bytes(vec![10u8; 32])).unwrap();
             ctx.itxn_field(8, TealValue::Uint(100)).unwrap();
             ctx.itxn_submit().unwrap();
         }
@@ -17812,8 +17866,7 @@ return";
         // 17th should also succeed (budget is 32 for a 2-txn group).
         ctx.itxn_begin().unwrap();
         ctx.itxn_field(16, TealValue::Uint(1)).unwrap();
-        ctx.itxn_field(7, TealValue::Bytes([0xAAu8; 32].to_vec()))
-            .unwrap();
+        ctx.itxn_field(7, TealValue::Bytes(vec![10u8; 32])).unwrap();
         ctx.itxn_field(8, TealValue::Uint(100)).unwrap();
         ctx.itxn_submit().unwrap();
 
@@ -17848,8 +17901,8 @@ return";
         for i in 0..20u8 {
             ctx.itxn_begin().unwrap();
             ctx.itxn_field(16, TealValue::Uint(1)).unwrap();
-            ctx.itxn_field(7, TealValue::Bytes([i + 1; 32].to_vec()))
-                .unwrap();
+            // The txn sender: an available receiver (go's `assignAccount`, #2669).
+            ctx.itxn_field(7, TealValue::Bytes(vec![10u8; 32])).unwrap();
             ctx.itxn_field(8, TealValue::Uint(100)).unwrap();
             ctx.itxn_submit()
                 .unwrap_or_else(|e| panic!("inner txn {i} must fit the pooled budget: {e}"));
@@ -21194,18 +21247,20 @@ mod inner_group_id_tests {
     fn field(f: u8) -> Vec<u8> {
         vec![0xb2, f]
     }
-    fn pay_fields(recv: u8, amt: u8) -> Vec<u8> {
+    /// An inner pay of `amt` to the calling txn's sender. The receiver must
+    /// be *available* (go's `assignAccount`, #2669); `txn Sender` is, at
+    /// every depth. `_tag` only names the txn at the call site; the amounts
+    /// keep sibling txns distinct.
+    fn pay_fields(_tag: u8, amt: u8) -> Vec<u8> {
         let mut c = pushint(1);
         c.extend(field(16));
-        c.extend(pushbytes(&[recv; 32]));
+        c.extend([0x31, 0x00]); // txn Sender
         c.extend(field(7));
         c.extend(pushint(amt));
         c.extend(field(8));
         c
     }
-    fn appl_fields(app: u64) -> Vec<u8> {
-        let mut c = pushint(6);
-        c.extend(field(16));
+    fn push_varuint(c: &mut Vec<u8>, app: u64) {
         c.push(0x81);
         let mut x = app;
         loop {
@@ -21217,7 +21272,19 @@ mod inner_group_id_tests {
             }
             c.push(b | 0x80);
         }
+    }
+    /// The app id of the third-level app (`C`) some tests seed.
+    const C_APP: u64 = 300;
+    /// An inner call of `app`. It also names `C_APP` in the inner txn's
+    /// `Applications`, so a callee can in turn call `C_APP`: go's
+    /// `assignApp` requires the ApplicationID to be available (#2669).
+    fn appl_fields(app: u64) -> Vec<u8> {
+        let mut c = pushint(6);
+        c.extend(field(16));
+        push_varuint(&mut c, app);
         c.extend(field(24));
+        push_varuint(&mut c, C_APP);
+        c.extend(field(50)); // Applications
         c
     }
     /// One `itxn_submit` per entry; each entry is a list of per-txn fragments.
@@ -21276,6 +21343,10 @@ mod inner_group_id_tests {
                 first_valid: 100.into(),
                 last_valid: 200.into(),
                 application_id: A,
+                // Resources A's programs assign to inner txns must be
+                // available (go's `assignAccount`/`assignApp`, #2669).
+                accounts: Some(vec![Address([0x77; 32])]),
+                foreign_apps: Some(vec![B, C_APP]),
                 ..Default::default()
             },
             ..Default::default()

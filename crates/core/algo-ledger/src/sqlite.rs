@@ -15514,8 +15514,12 @@ mod tests {
         let sender = Address([2u8; 32]);
         let fee_sink = Address([3u8; 32]);
         // Only ever touched by the approval program's inner payment --
-        // never the outer txn's sender/receiver/accounts-array.
-        let inner_receiver = Address([9u8; 32]);
+        // never the outer txn's sender/receiver/accounts-array. It is the
+        // address of an app in the outer txn's ForeignApps, which makes it
+        // available to the program (go's `assignAccount`, v7+, #2669)
+        // without naming it in the accounts array.
+        let foreign_app_id = 972u64;
+        let inner_receiver = Address(crate::avm_context::app_address(foreign_app_id));
         let app_id = 971u64;
 
         let mut ledger = crate::apply::pool_fixtures::funded_sqlite_ledger();
@@ -15597,6 +15601,7 @@ mod tests {
                 first_valid: Round(1),
                 last_valid: Round(1000),
                 application_id: app_id,
+                foreign_apps: Some(vec![foreign_app_id]),
                 ..Default::default()
             },
             ..Default::default()

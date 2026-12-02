@@ -13844,6 +13844,8 @@ return
         call.txn.sender = creator;
         call.txn.fee = 2_000;
         call.txn.application_id = app_id;
+        // go's `assignAccount`: the inner Receiver must be available (#2669).
+        call.txn.accounts = Some(vec![target]);
         apply_block_with_delta_mode(&mut state, &mk_block(3, vec![call]), ApplyMode::Execute)
             .expect("inner close-out must apply");
         let t = state
@@ -13986,6 +13988,8 @@ return
         call.txn.sender = creator;
         call.txn.fee = 2_000;
         call.txn.application_id = app_id;
+        // go's `assignAccount`: the inner Receiver must be available (#2669).
+        call.txn.accounts = Some(vec![target]);
         apply_block_with_delta_mode(&mut state, &mk_block(3, vec![call]), ApplyMode::Execute)
             .expect("inner pay must apply");
         let t = state.get_account(&target).unwrap();
@@ -14153,11 +14157,14 @@ return
             itxn_field TypeEnum
             int {b_id}
             itxn_field ApplicationID
+            byte 0x{target_hex}
+            itxn_field Accounts
             itxn_submit
             approve:
             int 1
             return
-"
+",
+            target_hex = issue_1731_hex(&target)
         );
         let d = apply_block_with_delta_mode(
             &mut state,
@@ -14174,6 +14181,9 @@ return
         let a_id = *d.creatables.keys().find(|k| **k != b_id).unwrap();
         let mut call = issue_1731_app_call(creator, a_id, 3_000);
         call.txn.foreign_apps = Some(vec![b_id]);
+        // A passes the target to B through the inner `Accounts` array; both
+        // assignments need it available (go's `assignAccount`, #2669).
+        call.txn.accounts = Some(vec![target]);
         apply_block_with_delta_mode(
             &mut state,
             &issue_1731_block(4, fee_sink, rewards_pool, vec![call], 6),
@@ -17529,6 +17539,8 @@ return
             Some(serde_bytes::ByteBuf::from(asset_id.to_be_bytes().to_vec())),
             Some(serde_bytes::ByteBuf::from(new_manager.0.to_vec())),
         ]);
+        // go's `assignAsset`: the inner ConfigAsset must be available (#2669).
+        call.txn.foreign_assets = Some(vec![asset_id]);
         let block3 = Block {
             round: Round(3),
             fee_sink,
@@ -17740,6 +17752,8 @@ return
             Some(serde_bytes::ByteBuf::from(app_addr.0.to_vec())),
             Some(serde_bytes::ByteBuf::from(app_addr.0.to_vec())),
         ]);
+        // go's `assignAsset`: the inner ConfigAsset must be available (#2669).
+        reassign.txn.foreign_assets = Some(vec![asset_id]);
         let block3 = Block {
             round: Round(3),
             fee_sink,
@@ -17777,6 +17791,7 @@ return
             Some(serde_bytes::ByteBuf::from(app_addr.0.to_vec())),
             Some(serde_bytes::ByteBuf::from(app_addr.0.to_vec())),
         ]);
+        nodice.txn.foreign_assets = Some(vec![asset_id]);
         let block4 = Block {
             round: Round(4),
             fee_sink,

@@ -1022,10 +1022,14 @@ fn test_inner_app_create_and_optin_composite_rekey_create_axfer() {
          int appl\n itxn_field TypeEnum\n\
          addr {helper_addr}\n itxn_field RekeyTo\n\
          int {helper_id}\n itxn_field ApplicationID\n\
+         txn Assets 0\n itxn_field Assets\n\
          itxn_submit\n\
          int 1\n"
     );
-    let create = appl_create(
+    // As in go's test: the create call names the helper and the asset, and
+    // passes the asset on to the helper (`txn Assets 0; itxn_field Assets`),
+    // since go's `assignApp`/`assignAsset` require both available (#2669).
+    let mut create = appl_create(
         creator,
         3_000, // 3x MinTxnFee, mirroring go's `Fee: 3 * proto.MinTxnFee`.
         app_id,
@@ -1033,8 +1037,9 @@ fn test_inner_app_create_and_optin_composite_rekey_create_axfer() {
         APPROVE_SRC,
         None,
         None,
-        None,
+        Some(vec![ASA_ID]),
     );
+    create.txn.foreign_apps = Some(vec![helper_id]);
     let block = minimal_block(fee_sink, 1, vec![create]);
     let results = apply_block_capturing_apply_data(&mut state, &block, ApplyMode::Execute)
         .expect("composite rekey+inner-create+axfer-optin flow must apply cleanly");
