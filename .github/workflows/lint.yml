@@ -25,7 +25,7 @@ name: Lint
 on:
   pull_request:
   push:
-    branches: [main, ci/lint-clippy-fmt]  # TEMP
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
