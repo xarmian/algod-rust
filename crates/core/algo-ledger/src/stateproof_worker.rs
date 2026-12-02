@@ -982,10 +982,6 @@ pub struct ProverEntry {
     pub voters_hdr: algo_types::BlockHeader,
 }
 
-/// go's `proversCacheLength` (`stateproof/worker.go:40`): a soft limit on the
-/// provers kept in memory, the rest are read from the `provers` table.
-pub const PROVERS_CACHE_LENGTH: u64 = 5;
-
 /// The `spProver` go's `persistProver` would write for `entry` (issue #2687).
 pub fn sp_prover_of(entry: &ProverEntry) -> algo_types::sp_prover::SpProver {
     use algo_types::sp_prover::{MerkleArrayTree, ProverPersistedFields, SpProver};
