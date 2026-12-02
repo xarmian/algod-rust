@@ -50,8 +50,9 @@
 //!   matches `ops/mixed-cluster/`'s topology (go-algorand relays speak the
 //!   WS gossip protocol) and keeps this pass's live-cluster verification
 //!   scope tractable.
-//! - No disk-persisted `provers` table (go's `stateproof/db.go`'s
-//!   `provers` table) -- see `StateProofRuntime`'s own doc comment for the
+//! - Signatures persist in go's `stateproof.sqlite` (issue #2681, schema,
+//!   migrations and location as go), but no serialized prover is written to
+//!   its `provers` table -- see `StateProofRuntime`'s own doc comment for the
 //!   in-memory-cache rationale.
 //! - `StateProofRuntime::try_build` always targets the full proven-weight
 //!   threshold rather than go's `AcceptableStateProofWeight` incremental
@@ -386,15 +387,33 @@ pub fn build_handler(
     (handler, runtime)
 }
 
-/// Open (creating if needed) the `sigs` table database at `path`, or an
-/// in-memory database when `path` is `None` (test/ephemeral use).
-pub fn open_sig_db(path: Option<&std::path::Path>) -> rusqlite::Result<rusqlite::Connection> {
-    let conn = match path {
-        Some(p) => rusqlite::Connection::open(p)?,
-        None => rusqlite::Connection::open_in_memory()?,
-    };
-    db::install_sigs_table(&conn)?;
-    Ok(conn)
+/// Open (creating if needed) the state-proof database `stateproof.sqlite` in
+/// `dir` the way go's `NewWorker` + `Worker.initDb` do
+/// (`stateproof/worker.go:78-135`): the deprecated `compactcert.sqlite` next
+/// to it is deleted first (errors ignored, as go's `os.Remove`), then the
+/// file is opened with go's `util/db` settings and schema migrations
+/// ([`db::open_state_proof_db`]). `None` opens an in-memory database
+/// (go's `inMemory` test mode).
+pub fn open_sig_db(dir: Option<&std::path::Path>) -> Result<rusqlite::Connection, db::OpenError> {
+    match dir {
+        Some(dir) => {
+            let _ = std::fs::remove_file(dir.join(db::DEPRECATED_COMPACT_CERT_FILE_NAME));
+            db::open_state_proof_db(Some(&dir.join(db::STATE_PROOF_FILE_NAME)))
+        }
+        None => db::open_state_proof_db(None),
+    }
+}
+
+/// go's `deleteStaleSigs` and `deleteStaleProver` (`stateproof/builder.go:576-606`):
+/// the rows of rounds before `retain_round` leave the `sigs` and `provers`
+/// tables; a failure is logged, as in go.
+fn delete_stale_db_rows(conn: &rusqlite::Connection, retain_round: u64) {
+    if let Err(e) = db::delete_pending_sigs_before_round(conn, retain_round) {
+        warn!(retain_round, error = %e, "stateproof: deleteStaleSigs");
+    }
+    if let Err(e) = db::delete_provers_before_round(conn, retain_round) {
+        warn!(retain_round, error = %e, "stateproof: deleteStaleProver");
+    }
 }
 
 /// The background loop body. Mirrors [`crate::commands::heartbeat_service`]'s
@@ -447,6 +466,9 @@ fn run_loop(
         };
         l.current_round().0
     };
+
+    // go `Worker.lastCleanupRound`.
+    let mut last_cleanup_round: u64 = 0;
 
     while !stop.load(Ordering::Relaxed) {
         let current = {
@@ -556,6 +578,16 @@ fn run_loop(
             if needed_round > 0 {
                 if let Ok(mut rt) = runtime.lock() {
                     rt.prune(needed_round);
+                }
+
+                // go `deleteProverData` (`stateproof/builder.go:552-574`):
+                // once per new `StateProofNextRound`, the `sigs` and
+                // `provers` rows below it leave the database file.
+                if interval != 0 && last_cleanup_round != needed_round {
+                    if let Ok(conn) = sig_conn.lock() {
+                        delete_stale_db_rows(&conn, needed_round);
+                    }
+                    last_cleanup_round = needed_round;
                 }
 
                 // 1c. Now that we know a state proof covering rounds before
@@ -708,6 +740,59 @@ mod tests {
     use algo_ledger::LedgerState;
     use algo_types::consensus::CONSENSUS_V41;
     use algo_types::{AccountData, AccountStatus, Address, BlockHeader};
+
+    /// Issue #2681 / go `NewWorker` + `initDb`: the worker's database is
+    /// `stateproof.sqlite` in the state-proof directory, the deprecated
+    /// `compactcert.sqlite` there is deleted, signatures survive a reopen,
+    /// and go's `deleteProverData` cleanup removes the `sigs` and `provers`
+    /// rows below the retained round.
+    #[test]
+    fn open_sig_db_persists_stateproof_sqlite_in_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("compactcert.sqlite"), b"old").unwrap();
+        let secrets = merklesig::Secrets::new(1, 1, 1).unwrap();
+        let sig = secrets.get_signer(1).sign_bytes(&[1u8; 32]).unwrap();
+        {
+            let conn = open_sig_db(Some(dir.path())).unwrap();
+            for round in [256u64, 512] {
+                db::add_pending_sig(
+                    &conn,
+                    round,
+                    &db::PendingSig {
+                        signer: Address([3u8; 32]),
+                        sig: sig.clone(),
+                        from_this_node: true,
+                    },
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO provers (round, prover) VALUES (?1, x'80')",
+                    [round as i64],
+                )
+                .unwrap();
+            }
+        }
+        assert!(!dir.path().join("compactcert.sqlite").exists());
+        assert!(dir.path().join("stateproof.sqlite").exists());
+
+        let conn = open_sig_db(Some(dir.path())).unwrap();
+        let mut rounds = db::get_signature_rounds(&conn, 1024, 1024).unwrap();
+        rounds.sort_unstable();
+        assert_eq!(rounds, vec![256, 512]);
+        delete_stale_db_rows(&conn, 512);
+        assert_eq!(
+            db::get_signature_rounds(&conn, 1024, 1024).unwrap(),
+            vec![512]
+        );
+        let provers: i64 = conn
+            .query_row("SELECT COUNT(*) FROM provers WHERE round < 512", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(provers, 0);
+        let pending = db::get_pending_sigs_for_round(&conn, 512).unwrap();
+        assert!(pending[0].from_this_node);
+    }
 
     fn tracking(voters_commitment: &[u8], total_weight: u64) -> Option<rmpv::Value> {
         let mut fields = Vec::new();

@@ -395,17 +395,10 @@ static DNS_BOOTSTRAP_ID: VersionedDefault<String> = VersionedDefault::new(&[
 static CATCHPOINT_DIR: VersionedDefault<String> = VersionedDefault::new(&[(31, || String::new())]);
 
 /// Go: `StateproofDir string` `version[31]:""` (`localTemplate.go:118`).
-/// **Documented no-op** (same pattern as `enable_ledger_service`):
-/// algod-rust persists state-proof signing secrets as rows inside the
-/// existing partkey `ErasableDb` file
-/// (`crates/core/algo-ledger/src/participation/stateproof_persist.rs`)
-/// rather than a separate stateproof-only database/directory, so there is
-/// no distinct location to redirect yet. Round-trips through `config.json`
-/// for forward compatibility; real wiring is deferred to whichever future
-/// issue splits stateproof persistence into its own storage location.
-/// Unaffected by issue #953's `HotDataDir`/`ColdDataDir` addition below —
-/// go falls `StateproofDir` back onto `HotDataDir`, but that fallback is
-/// meaningless here while this field itself stays a no-op.
+/// The directory of the state-proof worker's `stateproof.sqlite` (go
+/// `StateproofGenesisDir`, issue #2681); empty falls back to `HotDataDir`,
+/// as in go. The state-proof signing secrets stay in the participation
+/// database, as go keeps them in its participation registry.
 static STATEPROOF_DIR: VersionedDefault<String> = VersionedDefault::new(&[(31, || String::new())]);
 
 /// Go: `HotDataDir string` `version[31]:""` (`localTemplate.go:93`). Issue
