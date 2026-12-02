@@ -825,6 +825,79 @@ pub enum HandleSigError {
     Ledger(#[from] AlgoError),
     #[error(transparent)]
     InsertSig(#[from] InsertSigError),
+    /// Reading or writing the `sigs` table failed (go: the error
+    /// `getPendingSigsForRound` / `addPendingSig` returns from
+    /// `loadSignaturesIntoProver` / `handleSig`, answered with
+    /// `network.Ignore`).
+    #[error("sigs db: {0}")]
+    Db(#[from] rusqlite::Error),
+}
+
+/// Insert every signature the `sigs` table holds for the entry's round into
+/// a freshly created prover entry, without re-verifying them. Matches go's
+/// `Worker.loadSignaturesIntoProver` (`stateproof/builder.go:161-179`,
+/// v5.1.1): a failed read is returned (the entry is then not used), a
+/// signature that cannot be inserted is logged and skipped.
+fn load_signatures_into_prover(
+    conn: &rusqlite::Connection,
+    round: u64,
+    entry: &mut ProverEntry,
+) -> rusqlite::Result<()> {
+    let sigs = db::get_pending_sigs_for_round(conn, round)?;
+    for psig in sigs {
+        if let Err(e) = entry.collector.insert_sig(psig.signer, psig.sig, false) {
+            tracing::warn!(round, signer = %psig.signer, error = %e, "stateproof: loadSignaturesIntoProver: insertSig");
+        }
+    }
+    Ok(())
+}
+
+/// The rounds [`StateProofRuntime::init_provers`] builds provers for: every
+/// round with a stored signature up to the online-provers threshold, plus the
+/// latest state-proof round. Matches go's `Worker.getAllOnlineProverRounds`
+/// (`stateproof/builder.go:256-280`): no rounds while state proofs are
+/// disabled.
+fn all_online_prover_rounds<L: LedgerStore>(
+    store: &L,
+    conn: &rusqlite::Connection,
+    latest_round: u64,
+) -> Result<Vec<u64>, HandleSigError> {
+    let latest_hdr = store.get_block_header(latest_round)?.ok_or_else(|| {
+        ledger_err(format!(
+            "getAllOnlineProverRounds: no block header for round {latest_round}"
+        ))
+    })?;
+    let interval = consensus_params_for_version(&latest_hdr.current_protocol)
+        .map(|p| p.state_proof_interval)
+        .unwrap_or(0);
+    if interval == 0 {
+        return Ok(Vec::new());
+    }
+    let latest_state_proof_round = latest_round - latest_round % interval;
+    let threshold = online_provers_threshold(
+        crate::block_header::state_proof_next_round(&latest_hdr.state_proof_tracking),
+        interval,
+    );
+    Ok(db::get_signature_rounds(
+        conn,
+        threshold,
+        latest_state_proof_round,
+    )?)
+}
+
+/// Create the prover entry for `round` and fill it with the signatures the
+/// `sigs` table holds for it. Matches go's
+/// `Worker.loadOrCreateProverWithSignatures` (`stateproof/builder.go:116-126`)
+/// minus go's `provers`-table cache (algod-rust always rebuilds the prover
+/// from the ledger, see this section's doc comment).
+fn create_prover_entry_with_signatures<L: LedgerStore>(
+    store: &L,
+    conn: &rusqlite::Connection,
+    round: u64,
+) -> Result<ProverEntry, HandleSigError> {
+    let mut entry = create_prover_entry(store, round)?;
+    load_signatures_into_prover(conn, round, &mut entry)?;
+    Ok(entry)
 }
 
 /// Lazily-populated per-round prover cache plus submitted-round bookkeeping
@@ -843,15 +916,58 @@ impl StateProofRuntime {
         Self::default()
     }
 
-    /// Get (creating if needed) the prover entry for `round`.
-    fn ensure_prover<L: LedgerStore>(&mut self, store: &L, round: u64) -> Result<(), AlgoError> {
+    /// Get (creating if needed, with the round's stored signatures loaded
+    /// into it) the prover entry for `round`.
+    fn ensure_prover<L: LedgerStore>(
+        &mut self,
+        store: &L,
+        conn: &rusqlite::Connection,
+        round: u64,
+    ) -> Result<(), HandleSigError> {
         match self.provers.entry(round) {
             std::collections::btree_map::Entry::Occupied(_) => {}
             std::collections::btree_map::Entry::Vacant(v) => {
-                v.insert(create_prover_entry(store, round)?);
+                v.insert(create_prover_entry_with_signatures(store, conn, round)?);
             }
         }
         Ok(())
+    }
+
+    /// Rebuild the prover cache from the `sigs` table at startup: one entry,
+    /// with its stored signatures loaded, per round the table holds
+    /// signatures for up to the online-provers threshold plus the latest
+    /// state-proof round. Matches go's `Worker.initProvers` /
+    /// `getAllOnlineProverRounds` (`stateproof/builder.go:233-280`, v5.1.1):
+    /// a failed round lookup is logged and leaves the cache empty, a round
+    /// whose prover cannot be built is logged and skipped.
+    pub fn init_provers<L: LedgerStore>(
+        &mut self,
+        store: &L,
+        conn: &rusqlite::Connection,
+        latest_round: u64,
+    ) {
+        self.provers.clear();
+        let rounds = match all_online_prover_rounds(store, conn, latest_round) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = %e, "stateproof: initProvers: failed to load rounds");
+                return;
+            }
+        };
+        for round in rounds {
+            if self.provers.contains_key(&round) {
+                tracing::warn!(round, "stateproof: initProvers: round already present");
+                continue;
+            }
+            match create_prover_entry_with_signatures(store, conn, round) {
+                Ok(entry) => {
+                    self.provers.insert(round, entry);
+                }
+                Err(e) => {
+                    tracing::warn!(round, error = %e, "stateproof: initProvers: failed to load prover");
+                }
+            }
+        }
     }
 
     /// The message a round's prover is signing over, if a prover has been
@@ -909,9 +1025,18 @@ impl StateProofRuntime {
     /// A signature for a round already tracked in `self.provers` (including
     /// one this node signed itself) always skips this gate and is inserted
     /// directly, matching go's `if ok { ... }` fast path in `handleSig`.
+    ///
+    /// A newly created prover entry is first filled with the signatures
+    /// `conn`'s `sigs` table holds for the round (go's
+    /// `loadSignaturesIntoProver`), so a relayed copy of a stored signature
+    /// is [`SigOutcome::Ignore`] and never rewrites its row. A signature the
+    /// prover accepts is written to `conn` (`from_this_node` as given) before
+    /// [`SigOutcome::Broadcast`] is returned, as go's `handleSig` does with
+    /// `addPendingSig`.
     pub fn handle_sig<L: LedgerStore>(
         &mut self,
         store: &L,
+        conn: &rusqlite::Connection,
         sfa: &SigFromAddr,
         latest_round: u64,
         from_this_node: bool,
@@ -945,7 +1070,7 @@ impl StateProofRuntime {
                 }
             }
         }
-        self.ensure_prover(store, sfa.round)?;
+        self.ensure_prover(store, conn, sfa.round)?;
         let entry = self
             .provers
             .get_mut(&sfa.round)
@@ -954,10 +1079,22 @@ impl StateProofRuntime {
             .collector
             .insert_sig(sfa.signer_address, sfa.sig.clone(), true)
         {
-            Ok(()) => Ok(SigOutcome::Broadcast),
-            Err(InsertSigError::AlreadyPresent) => Ok(SigOutcome::Ignore),
-            Err(e) => Err(HandleSigError::InsertSig(e)),
+            Ok(()) => {}
+            Err(InsertSigError::AlreadyPresent) => return Ok(SigOutcome::Ignore),
+            Err(e) => return Err(HandleSigError::InsertSig(e)),
         }
+        // go `handleSig` (builder.go:427-434): only a signature the prover
+        // accepted is written, with `fromThisNode = sender == nil`.
+        db::add_pending_sig(
+            conn,
+            sfa.round,
+            &db::PendingSig {
+                signer: sfa.signer_address,
+                sig: sfa.sig.clone(),
+                from_this_node,
+            },
+        )?;
+        Ok(SigOutcome::Broadcast)
     }
 
     /// For every not-yet-submitted round (in ascending order) whose prover
@@ -1373,7 +1510,7 @@ mod tests {
         let store = store_with_header_at(5000, 2048);
         let mut runtime = StateProofRuntime::new();
         let outcome = runtime
-            .handle_sig(&store, &dummy_sfa(1024), 5000, false)
+            .handle_sig(&store, &fresh_db(), &dummy_sfa(1024), 5000, false)
             .unwrap();
         assert_eq!(outcome, SigOutcome::Ignore);
         assert!(!runtime.has_prover(1024));
@@ -1395,7 +1532,7 @@ mod tests {
         let store = store_with_header_at(latest_round, 1024);
         let mut runtime = StateProofRuntime::new();
         let outcome = runtime
-            .handle_sig(&store, &dummy_sfa(2048), latest_round, false)
+            .handle_sig(&store, &fresh_db(), &dummy_sfa(2048), latest_round, false)
             .unwrap();
         assert_eq!(outcome, SigOutcome::Ignore);
         assert!(
@@ -1415,7 +1552,7 @@ mod tests {
         let latest_round = 5120u64;
         let store = store_with_header_at(latest_round, 1024);
         let mut runtime = StateProofRuntime::new();
-        let result = runtime.handle_sig(&store, &dummy_sfa(2048), latest_round, true);
+        let result = runtime.handle_sig(&store, &fresh_db(), &dummy_sfa(2048), latest_round, true);
         assert!(
             result.is_err(),
             "own signature bypasses the spam gate and reaches create_prover_entry, \
@@ -1520,7 +1657,7 @@ mod tests {
             sig: secrets.get_signer(round).sign_bytes(&[0xAAu8; 32]).unwrap(),
         };
         let err = runtime
-            .handle_sig(&store, &forged, round, false)
+            .handle_sig(&store, &fresh_db(), &forged, round, false)
             .expect_err("forged signature must be rejected");
         assert!(matches!(
             err,
@@ -1545,7 +1682,7 @@ mod tests {
                 .unwrap(),
         };
         let err = runtime
-            .handle_sig(&store, &stranger, round, false)
+            .handle_sig(&store, &fresh_db(), &stranger, round, false)
             .expect_err("address not among this round's selected voters must be rejected");
         assert!(matches!(
             err,
@@ -1571,7 +1708,7 @@ mod tests {
             round,
             sig: secrets.get_signer(round).sign_bytes(&[0u8; 32]).unwrap(),
         };
-        let _ = runtime.handle_sig(&store, &warmup, round, false);
+        let _ = runtime.handle_sig(&store, &fresh_db(), &warmup, round, false);
         assert!(
             runtime.has_prover(round),
             "warmup call must create the prover entry"
@@ -1588,18 +1725,183 @@ mod tests {
             sig: secrets.get_signer(round).sign_bytes(&msg_hash).unwrap(),
         };
         let first = runtime
-            .handle_sig(&store, &sfa, round, false)
+            .handle_sig(&store, &fresh_db(), &sfa, round, false)
             .expect("first delivery of a validly-signed message must be accepted");
         assert_eq!(first, SigOutcome::Broadcast);
 
         let second = runtime
-            .handle_sig(&store, &sfa, round, false)
+            .handle_sig(&store, &fresh_db(), &sfa, round, false)
             .expect("redelivery of an already-gathered signature must not error");
         assert_eq!(
             second,
             SigOutcome::Ignore,
             "duplicate must be silently ignored"
         );
+    }
+
+    /// A validly signed `SigFromAddr` for `round` from `addr` (the message is
+    /// generated from the ledger, as go's `signStateProof` does).
+    fn valid_sfa(
+        store: &crate::state::LedgerState,
+        addr: Address,
+        secrets: &merklesig::Secrets,
+        round: u64,
+    ) -> SigFromAddr {
+        let msg = crate::stateproof_message::generate_state_proof_message(store, round).unwrap();
+        let msg_hash = crate::apply_stateproof::state_proof_message_hash(&msg);
+        SigFromAddr {
+            signer_address: addr,
+            round,
+            sig: secrets.get_signer(round).sign_bytes(&msg_hash).unwrap(),
+        }
+    }
+
+    fn stored_from_this_node(conn: &Connection, round: u64, addr: Address) -> Vec<bool> {
+        db::get_pending_sigs_for_round(conn, round)
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.signer == addr)
+            .map(|p| p.from_this_node)
+            .collect()
+    }
+
+    /// go's `TestWorkerLoadsProverAndSignatureUponMsgRecv`
+    /// (`stateproof/worker_test.go:1848`, issue #2679): a prover created for
+    /// a round that is not in memory is filled with the signatures the
+    /// `sigs` table holds (`loadSignaturesIntoProver`), so the stored
+    /// signature arriving again is `Ignore`; with no stored signature it is
+    /// accepted again; a prover that cannot be built is an error and is not
+    /// cached.
+    #[test]
+    fn handle_sig_loads_stored_signatures_into_a_new_prover() {
+        let (store, addr, secrets, round) = store_with_one_voter();
+        let conn = fresh_db();
+        let sfa = valid_sfa(&store, addr, &secrets, round);
+
+        let mut runtime = StateProofRuntime::new();
+        let first = runtime
+            .handle_sig(&store, &conn, &sfa, round, false)
+            .unwrap();
+        assert_eq!(first, SigOutcome::Broadcast);
+        assert_eq!(stored_from_this_node(&conn, round, addr), vec![false]);
+
+        // Drop the in-memory prover: the new one is loaded with the stored
+        // signature, so the same signature is a duplicate.
+        let mut runtime = StateProofRuntime::new();
+        let again = runtime
+            .handle_sig(&store, &conn, &sfa, round, false)
+            .unwrap();
+        assert_eq!(again, SigOutcome::Ignore);
+        assert!(runtime.has_prover(round));
+        assert_eq!(runtime.signed_weight(round), Some(5_000_000));
+
+        // A prover is created even when the table holds no signature.
+        conn.execute("DELETE FROM sigs", []).unwrap();
+        let mut runtime = StateProofRuntime::new();
+        let fresh = runtime
+            .handle_sig(&store, &conn, &sfa, round, false)
+            .unwrap();
+        assert_eq!(fresh, SigOutcome::Broadcast);
+        assert!(runtime.has_prover(round));
+
+        // A prover that cannot be built is an error and leaves no entry.
+        let latest_round = 5120u64;
+        let bare = store_with_header_at(latest_round, 1024);
+        let mut runtime = StateProofRuntime::new();
+        assert!(runtime
+            .handle_sig(&bare, &conn, &dummy_sfa(2048), latest_round, true)
+            .is_err());
+        assert!(!runtime.has_prover(2048));
+    }
+
+    /// Issue #2679 / go's `TestWorkerHandleSig`
+    /// (`stateproof/worker_test.go:773`): this node's own signature is
+    /// stored with `from_this_node = true`; a peer relaying it back, before
+    /// or after the prover is rebuilt from the `sigs` table, is `Ignore` and
+    /// leaves the row as it is (go never reaches `addPendingSig` for it).
+    #[test]
+    fn handle_sig_relayed_copy_of_own_signature_keeps_from_this_node() {
+        let (store, addr, secrets, round) = store_with_one_voter();
+        let conn = fresh_db();
+        let sfa = valid_sfa(&store, addr, &secrets, round);
+
+        let mut runtime = StateProofRuntime::new();
+        assert_eq!(
+            runtime
+                .handle_sig(&store, &conn, &sfa, round, true)
+                .unwrap(),
+            SigOutcome::Broadcast
+        );
+        assert_eq!(stored_from_this_node(&conn, round, addr), vec![true]);
+        assert_eq!(
+            runtime
+                .handle_sig(&store, &conn, &sfa, round, false)
+                .unwrap(),
+            SigOutcome::Ignore
+        );
+
+        let mut restarted = StateProofRuntime::new();
+        assert_eq!(
+            restarted
+                .handle_sig(&store, &conn, &sfa, round, false)
+                .unwrap(),
+            SigOutcome::Ignore
+        );
+        assert_eq!(stored_from_this_node(&conn, round, addr), vec![true]);
+    }
+
+    /// go's `TestWorkerHandleSigExceptionsDbError`
+    /// (`stateproof/worker_test.go:1566`): with the `sigs` table gone,
+    /// loading the round's signatures fails, the error is returned (go:
+    /// `network.Ignore` plus "no such table: sigs") and no prover is cached.
+    #[test]
+    fn handle_sig_returns_the_sigs_table_error() {
+        let (store, addr, secrets, round) = store_with_one_voter();
+        let conn = fresh_db();
+        conn.execute("DROP TABLE sigs", []).unwrap();
+        let sfa = valid_sfa(&store, addr, &secrets, round);
+
+        let mut runtime = StateProofRuntime::new();
+        let err = runtime
+            .handle_sig(&store, &conn, &sfa, round, false)
+            .expect_err("a sigs table error must be returned");
+        assert!(matches!(err, HandleSigError::Db(_)), "{err:?}");
+        assert!(err.to_string().contains("no such table: sigs"), "{err}");
+        assert!(!runtime.has_prover(round));
+    }
+
+    /// go's `TestWorkerInitOnlySignaturesInDatabase`
+    /// (`stateproof/worker_test.go:1784`) / `initProvers`: at startup a
+    /// prover is built for every round the `sigs` table holds signatures
+    /// for, with those signatures loaded; no stored signature, no prover.
+    #[test]
+    fn init_provers_rebuilds_provers_from_the_sigs_table() {
+        let (store, addr, secrets, round) = store_with_one_voter();
+        let conn = fresh_db();
+
+        let mut runtime = StateProofRuntime::new();
+        runtime.init_provers(&store, &conn, round);
+        assert!(!runtime.has_prover(round), "no stored signature, no prover");
+
+        let sfa = valid_sfa(&store, addr, &secrets, round);
+        assert_eq!(
+            runtime
+                .handle_sig(&store, &conn, &sfa, round, true)
+                .unwrap(),
+            SigOutcome::Broadcast
+        );
+
+        let mut restarted = StateProofRuntime::new();
+        restarted.init_provers(&store, &conn, round);
+        assert!(restarted.has_prover(round));
+        assert_eq!(restarted.signed_weight(round), Some(5_000_000));
+        assert_eq!(
+            restarted
+                .handle_sig(&store, &conn, &sfa, round, false)
+                .unwrap(),
+            SigOutcome::Ignore
+        );
+        assert_eq!(stored_from_this_node(&conn, round, addr), vec![true]);
     }
 
     /// go's `TestWorkerHandleSigIntervalZero` (`stateproof/worker_test.go:1644`):
@@ -1622,7 +1924,7 @@ mod tests {
 
         let mut runtime = StateProofRuntime::new();
         let outcome = runtime
-            .handle_sig(&store, &dummy_sfa(256), 300, false)
+            .handle_sig(&store, &fresh_db(), &dummy_sfa(256), 300, false)
             .unwrap();
         assert_eq!(outcome, SigOutcome::Ignore);
         assert!(!runtime.has_prover(256));
@@ -1637,7 +1939,7 @@ mod tests {
         let mut runtime = StateProofRuntime::new();
         // CONSENSUS_V41's interval is 256; round 300 is not a multiple.
         let outcome = runtime
-            .handle_sig(&store, &dummy_sfa(300), 5000, false)
+            .handle_sig(&store, &fresh_db(), &dummy_sfa(300), 5000, false)
             .unwrap();
         assert_eq!(outcome, SigOutcome::Ignore);
         assert!(!runtime.has_prover(300));
