@@ -144,6 +144,8 @@ fn runtime_signs_gathers_builds_and_verifies_a_real_state_proof() {
     // SigFromAddr round trip (msgpack encode/decode), exactly as a daemon
     // would receive it over gossip. ──
     let mut runtime = StateProofRuntime::new();
+    let sig_conn = rusqlite::Connection::open_in_memory().unwrap();
+    algo_ledger::stateproof_worker::db::install_sigs_table(&sig_conn).unwrap();
     assert!(
         runtime.message_for(STATE_PROOF_ROUND).is_none(),
         "no prover built until the first signature"
@@ -175,7 +177,7 @@ fn runtime_signs_gathers_builds_and_verifies_a_real_state_proof() {
         let wire = sfa.to_msgpack();
         let decoded = SigFromAddr::from_msgpack(&wire).unwrap();
         let outcome = runtime
-            .handle_sig(&store, &decoded, STATE_PROOF_ROUND, false)
+            .handle_sig(&store, &sig_conn, &decoded, STATE_PROOF_ROUND, false)
             .unwrap();
         assert_eq!(
             outcome,
@@ -193,6 +195,7 @@ fn runtime_signs_gathers_builds_and_verifies_a_real_state_proof() {
     let dup_outcome = runtime
         .handle_sig(
             &store,
+            &sig_conn,
             &SigFromAddr {
                 signer_address: *dup_addr,
                 round: STATE_PROOF_ROUND,

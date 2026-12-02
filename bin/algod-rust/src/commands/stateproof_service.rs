@@ -196,20 +196,14 @@ pub fn find_and_sign_eligible_rounds<L: LedgerStore>(
             db::sig_exists_in_db(sig_conn, round, addr).unwrap_or(false)
         });
 
+        // go `signStateProofMessage` (signer.go): every signature goes
+        // through `handleSig(sfa, nil)`, which inserts it into the prover and
+        // only then stores it (`from_this_node = true`); an error means it was
+        // not stored, and the signature is skipped.
         for sfa in sigs {
-            if let Err(e) = db::add_pending_sig(
-                sig_conn,
-                round,
-                &db::PendingSig {
-                    signer: sfa.signer_address,
-                    sig: sfa.sig.clone(),
-                    from_this_node: true,
-                },
-            ) {
-                warn!(round, signer = %sfa.signer_address, error = %e, "stateproof: failed to persist own signature");
-            }
-            if let Err(e) = runtime.handle_sig(store, &sfa, current.0, true) {
-                warn!(round, signer = %sfa.signer_address, error = %e, "stateproof: failed to insert own signature into runtime");
+            if let Err(e) = runtime.handle_sig(store, sig_conn, &sfa, current.0, true) {
+                warn!(round, signer = %sfa.signer_address, error = %e, "stateproof: handleSig of own signature");
+                continue;
             }
             info!(round, signer = %sfa.signer_address, "stateproof: signed state proof message");
             out.push(sfa);
@@ -302,9 +296,16 @@ impl MessageHandler for StateProofSigHandler {
             }
         };
 
+        // Lock order ledger -> sig_conn -> runtime, the same as `run_loop`.
+        // `handle_sig` stores an accepted signature (`from_this_node =
+        // false`) itself, as go's `handleSig` does.
         let outcome = {
             let ledger = match self.ledger.lock() {
                 Ok(l) => l,
+                Err(_) => return ignore_message(),
+            };
+            let conn = match self.sig_conn.lock() {
+                Ok(c) => c,
                 Err(_) => return ignore_message(),
             };
             let mut runtime = match self.runtime.lock() {
@@ -312,27 +313,11 @@ impl MessageHandler for StateProofSigHandler {
                 Err(_) => return ignore_message(),
             };
             let latest_round = ledger.current_round().0;
-            runtime.handle_sig(&*ledger, &sfa, latest_round, false)
+            runtime.handle_sig(&*ledger, &conn, &sfa, latest_round, false)
         };
 
         match outcome {
             Ok(SigOutcome::Broadcast) => {
-                if let Ok(conn) = self.sig_conn.lock() {
-                    if let Err(e) = db::add_pending_sig(
-                        &conn,
-                        sfa.round,
-                        &db::PendingSig {
-                            signer: sfa.signer_address,
-                            sig: sfa.sig.clone(),
-                            from_this_node: false,
-                        },
-                    ) {
-                        // `INSERT OR REPLACE` (go v5.1.1 `addPendingSig`):
-                        // an existing (round, signer) row is replaced, so
-                        // only a real database error lands here.
-                        debug!(round = sfa.round, signer = %sfa.signer_address, error = %e, "stateproof: could not persist gossiped signature");
-                    }
-                }
                 info!(round = sfa.round, signer = %sfa.signer_address, sender = %msg.sender, "stateproof: accepted signature from peer");
                 OutgoingMessage {
                     action: ForwardingPolicy::Broadcast,
@@ -360,7 +345,15 @@ pub fn build_handler(
     ledger: Arc<Mutex<SqliteLedger>>,
     sig_conn: Arc<Mutex<rusqlite::Connection>>,
 ) -> (TaggedMessageHandler, Arc<Mutex<StateProofRuntime>>) {
-    let runtime = Arc::new(Mutex::new(StateProofRuntime::new()));
+    // go `Worker.Start` runs `initProvers` before registering the handler:
+    // rebuild the provers of the rounds the `sigs` table holds signatures
+    // for, with those signatures loaded.
+    let mut initial = StateProofRuntime::new();
+    if let (Ok(l), Ok(conn)) = (ledger.lock(), sig_conn.lock()) {
+        let latest = l.current_round().0;
+        initial.init_provers(&*l, &conn, latest);
+    }
+    let runtime = Arc::new(Mutex::new(initial));
     let handler = TaggedMessageHandler {
         tag: Tag::StateProofSig,
         handler: Arc::new(StateProofSigHandler::new(
