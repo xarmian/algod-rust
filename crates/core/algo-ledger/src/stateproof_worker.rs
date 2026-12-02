@@ -67,7 +67,7 @@ use std::collections::BTreeMap;
 
 use algo_consensus_crypto::merklearray;
 use algo_consensus_crypto::merklesig;
-use algo_consensus_crypto::stateproof::{self as crypto_sp, MessageHash, Prover, StateProofError};
+use algo_consensus_crypto::stateproof::{self as crypto_sp, MessageHash, Prover};
 use algo_error::AlgoError;
 use algo_types::consensus::consensus_params_for_version;
 use algo_types::{Address, StateProofBody, StateProofMessage};
@@ -398,6 +398,14 @@ pub enum InsertSigError {
     /// `errSignatureVerification`).
     #[error("signature verification failed: {0}")]
     VerificationFailed(String),
+    /// The signature's Merkle proof cannot be used in a state proof: wrong
+    /// path length, tree depth above `MaxEncodedTreeDepth`, or a hash type
+    /// other than the Merkle signature scheme's (go v5.1.1:
+    /// `errSigProofRejected`). Peers that do not apply these checks relay
+    /// such signatures, so go answers it with `network.Ignore`, never
+    /// `Disconnect`.
+    #[error("signature Merkle proof rejected: {0}")]
+    SigProofRejected(String),
     /// Adding the signature to the underlying prover failed for a reason
     /// other than the above (go: `errFailedToAddSigAtPos`, plus the
     /// fallback "unknown error" arm of go's `handleSig`).
@@ -455,15 +463,17 @@ impl SigCollector {
             return Err(InsertSigError::AlreadyPresent);
         }
 
-        self.prover
-            .is_valid(pos, &sig, verify)
-            .map_err(|e| match e {
-                StateProofError::SignatureVerificationFailed { .. }
-                | StateProofError::SaltVersionMismatch => {
-                    InsertSigError::VerificationFailed(e.to_string())
-                }
-                other => InsertSigError::FailedToAdd(other.to_string()),
-            })?;
+        self.prover.is_valid(pos, &sig, verify).map_err(|e| {
+            // go v5.1.1 builder.go insertSig: ErrUnexpectedPathLength /
+            // ErrTreeDepthTooLarge / ErrInvalidHashType ->
+            // errSigProofRejected; every other IsValid error ->
+            // errSignatureVerification.
+            if e.is_sig_proof_rejection() {
+                InsertSigError::SigProofRejected(e.to_string())
+            } else {
+                InsertSigError::VerificationFailed(e.to_string())
+            }
+        })?;
 
         self.prover
             .add(pos, sig)
@@ -514,14 +524,15 @@ pub mod db {
         pub from_this_node: bool,
     }
 
-    /// Matches go's `addPendingSig` (`db.go:103`).
+    /// Matches go's `addPendingSig` (`db.go:103`), including v5.1.1's
+    /// `INSERT OR REPLACE` for an existing `(sprnd, signer)` row.
     pub fn add_pending_sig(
         conn: &Connection,
         round: u64,
         psig: &PendingSig,
     ) -> rusqlite::Result<()> {
         conn.execute(
-            "INSERT INTO sigs (sprnd, signer, sig, from_this_node) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT OR REPLACE INTO sigs (sprnd, signer, sig, from_this_node) VALUES (?1, ?2, ?3, ?4)",
             params![
                 round as i64,
                 psig.signer.0.as_slice(),
@@ -1257,7 +1268,7 @@ pub fn prune_confirmed_state_proof_keys(
 mod tests {
     use super::*;
     use algo_consensus_crypto::merklearray;
-    use algo_consensus_crypto::stateproof::{self, Participant};
+    use algo_consensus_crypto::stateproof::{self, Participant, StateProofError};
     use rusqlite::Connection;
 
     // ── Round eligibility ────────────────────────────────────────────
@@ -1906,6 +1917,51 @@ mod tests {
         assert!(matches!(err, InsertSigError::VerificationFailed(_)));
     }
 
+    /// go v5.1.1 `spProver.insertSig` (`stateproof/builder.go` L303-308):
+    /// `IsValid`'s Merkle-proof errors (`ErrUnexpectedPathLength`,
+    /// `ErrTreeDepthTooLarge`, `ErrInvalidHashType`) become
+    /// `errSigProofRejected`, not `errSignatureVerification`, with or without
+    /// signature verification, and the signature is not added.
+    #[test]
+    fn sig_collector_rejects_unusable_signature_merkle_proof() {
+        let round = 20u64;
+        let msg: MessageHash = [9u8; 32];
+        let (mut collector, secrets_list) = build_collector(round, msg, 2, 100);
+        let addr0 = Address([1u8; 32]);
+        let good = secrets_list[0].get_signer(round).sign_bytes(&msg).unwrap();
+
+        let mut long = good.clone();
+        long.proof.proof.path.push(vec![0u8; 64]);
+        let mut deep = good.clone();
+        deep.proof.proof.tree_depth = 17;
+        let mut sha = good.clone();
+        sha.proof.proof.hash_factory.hash_type = merklearray::HashType::Sha512_256;
+
+        for verify in [true, false] {
+            for bad in [&long, &deep] {
+                let err = collector
+                    .insert_sig(addr0, bad.clone(), verify)
+                    .expect_err("unusable Merkle proof");
+                assert!(
+                    matches!(err, InsertSigError::SigProofRejected(_)),
+                    "verify={verify}: {err:?}"
+                );
+            }
+        }
+        // The hash type is checked after the signature, so only an
+        // unverified (database-loaded) signature reaches that check.
+        let err = collector.insert_sig(addr0, sha, false).unwrap_err();
+        assert!(
+            matches!(err, InsertSigError::SigProofRejected(_)),
+            "{err:?}"
+        );
+        assert_eq!(collector.prover.signed_weight(), 0, "nothing was added");
+
+        // The honest signature from the same signer is still accepted.
+        collector.insert_sig(addr0, good, true).unwrap();
+        assert_eq!(collector.prover.signed_weight(), 100);
+    }
+
     #[test]
     fn sig_collector_end_to_end_builds_a_verifiable_proof() {
         let round = 30u64;
@@ -2206,18 +2262,31 @@ mod tests {
     }
 
     #[test]
-    fn db_unique_constraint_rejects_duplicate_signer_round() {
+    fn db_add_pending_sig_replaces_duplicate_signer_round() {
+        // go v5.1.1 `addPendingSig` (stateproof/db.go) is
+        // `INSERT OR REPLACE`: a second row for the same (sprnd, signer)
+        // replaces the first instead of failing on UNIQUE (sprnd, signer).
         let conn = fresh_db();
         let addr = Address([2u8; 32]);
-        let psig = db::PendingSig {
+        let first = db::PendingSig {
             signer: addr,
             sig: dummy_sig(),
             from_this_node: false,
         };
-        db::add_pending_sig(&conn, 256, &psig).unwrap();
-        let err = db::add_pending_sig(&conn, 256, &psig).unwrap_err();
-        // sqlite constraint violation, not a panic.
-        assert!(matches!(err, rusqlite::Error::SqliteFailure(_, _)));
+        db::add_pending_sig(&conn, 256, &first).unwrap();
+        let mut replacement_sig = dummy_sig();
+        replacement_sig.vector_commitment_index = 7;
+        let second = db::PendingSig {
+            signer: addr,
+            sig: replacement_sig,
+            from_this_node: true,
+        };
+        db::add_pending_sig(&conn, 256, &second).expect("INSERT OR REPLACE");
+        let rows = db::get_pending_sigs_for_round(&conn, 256).unwrap();
+        assert_eq!(rows.len(), 1, "still one row per (sprnd, signer)");
+        assert_eq!(rows[0].signer, addr);
+        assert!(rows[0].from_this_node);
+        assert_eq!(rows[0].sig.vector_commitment_index, 7);
     }
 
     #[test]

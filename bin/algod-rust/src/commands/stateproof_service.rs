@@ -327,9 +327,9 @@ impl MessageHandler for StateProofSigHandler {
                             from_this_node: false,
                         },
                     ) {
-                        // A unique-constraint failure here just means we'd
-                        // already stored this exact (round, signer) pair --
-                        // harmless; anything else is worth a log line.
+                        // `INSERT OR REPLACE` (go v5.1.1 `addPendingSig`):
+                        // an existing (round, signer) row is replaced, so
+                        // only a real database error lands here.
                         debug!(round = sfa.round, signer = %sfa.signer_address, error = %e, "stateproof: could not persist gossiped signature");
                     }
                 }
