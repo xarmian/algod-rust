@@ -102,3 +102,15 @@ jobs:
       - name: Run workspace doctests
         if: ${{ !cancelled() }}
         run: cargo test --workspace --doc
+
+  temp-clippy-2674:
+    name: TEMP clippy/fmt algo-avm (#2674, removed before merge)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt -p algo-avm -- --check
+      - run: cargo clippy -p algo-avm --all-targets -- -D warnings

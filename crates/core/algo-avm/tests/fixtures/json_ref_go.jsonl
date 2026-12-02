@@ -1627,423 +1627,423 @@
 {"json":"","json_hex":"7b0a22610962220a3a20312d322c20225c7530303631223a22c3c2a9227d","key":"","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
 {"json":"{ \"a\"\n:[],\"\\ud800\":\n\"\\ud800\",\".c\": \"x\ty\", null: {}}","key":"�","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
 {"json":"{\"a\tb\":{1: 1.,\n\"\\ud800\": \"\\u12\"x\",\"\":\"\\u00e9\",\n\"\\u0061\"\t: \"\\\\\"}}","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
-{"json":"\u0000{\"a\":1}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"\u0000{\"a\":1}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":" \u0000 {\"a\":1}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":" \u0000 {\"a\":1}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"\u0000\u0000{\"a\":1}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"\u0000\u0000{\"a\":1}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"\u0000null","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"\u0000null","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"null\u0000","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"null\u0000","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"\u0000 null","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"\u0000 null","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":" \u0000{\"a\":\"x\"}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":" \u0000{\"a\":\"x\"}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000\"x\"}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000\"x\"}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000\"x\"}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000 \"x\"}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000 \"x\"}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000 \"x\"}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000\t\"x\"}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000\t\"x\"}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000\t\"x\"}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000\u0000\"x\"}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000\u0000\"x\"}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000\u0000\"x\"}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000null}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000null}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000null}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u00007}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u00007}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u00007}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000 7}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000 7}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000 7}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000{\"b\":1}}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000{\"b\":1}}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000{\"b\":1}}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000 {\"b\":1}}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000 {\"b\":1}}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000 {\"b\":1}}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000[1]}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000[1]}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000[1]}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000 [1]}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000 [1]}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000 [1]}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000true}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000true}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000true}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000 }","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000 }","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000 }","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000\"\u0001\"}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000\"\u0001\"}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000\"\u0001\"}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000 01}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000 01}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000 01}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000-}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000-}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000-}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000+1}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000+1}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000+1}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000\u00007}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000\u00007}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000\u00007}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"a\":1}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"a\":1}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"a\":1}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"a\":1}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":1,\u0000\"b\":2}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":1,\u0000\"b\":2}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":1,\u0000\"b\":2}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":1,\u0000\"b\":2}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":1\u0000,\"b\":2}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":1\u0000,\"b\":2}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":1\u0000,\"b\":2}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":1\u0000,\"b\":2}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\"x\"\u0000}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\"x\"\u0000}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\"x\"\u0000}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\"x\"\u0000}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"12\":1}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"12\":1}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"12\":1}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"12\":1}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"a\":1,\"b\":2}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"a\":1,\"b\":2}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"a\":1,\"b\":2}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"a\":1,\"b\":2}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":1,\u0000\u0000\"b\":2}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":1,\u0000\u0000\"b\":2}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":1,\u0000\u0000\"b\":2}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":1,\u0000\u0000\"b\":2}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000 }","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000 }","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000 }","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000 }","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\"\u0000:1}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\"\u0000:1}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\"\u0000:1}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":[\u0000 1]}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":[\u0000 1]}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":[\u0000 1]}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":[\u0000 1]}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":[1\u0000,2]}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":[1\u0000,2]}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":[1\u0000,2]}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":[1\u0000,2]}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":[1,\u00002]}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":[1,\u00002]}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":[1,\u00002]}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":[1,\u00002]}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":{\u0000\"b\":1}}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":{\u0000\"b\":1}}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":{\u0000\"b\":1}}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":{\u0000\"b\":1}}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":{\"b\"\u0000:1}}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":{\"b\"\u0000:1}}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":{\"b\"\u0000:1}}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":{\"b\"\u0000:1}}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":{\"b\":\u00001}}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":{\"b\":\u00001}}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":{\"b\":\u00001}}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":{\"b\":\u00001}}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":[\u0000]}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":[\u0000]}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":[\u0000]}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":[\u0000]}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":{\u0000}}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":{\u0000}}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":{\u0000}}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":{\u0000}}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":1}\u0000","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":1}\u0000","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":1}\u0000","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":1}\u0000","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000\"x\u0000\"}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000\"x\u0000\"}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000\"x\u0000\"}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000\"x\u0000\"}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"a\"\u0000:\u00001\u0000}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"a\"\u0000:\u00001\u0000}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"a\"\u0000:\u00001\u0000}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"a\"\u0000:\u00001\u0000}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\u00001:2}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\u00001:2}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\u00001:2}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\u00001:2}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"a\":1,\"a\":2}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"a\":1,\"a\":2}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"a\":1,\"a\":2}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"a\":1,\"a\":2}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":1,\u0000\"a\":2}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":1,\u0000\"a\":2}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":1,\u0000\"a\":2}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":1,\u0000\"a\":2}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000nul}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000nul}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000nul}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":\u0000nul}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{[{\"x\"[\u0000null","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"1,","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{{\u0000{-,\u0000null","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\u00001 {true,null","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\"]\"x\"}\"x\"\"a\"1\"\u0000\"\"x\"1\u0000","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"}[,\u0000-\"b\"[\"b\"[\u0000\"","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{-\"b\"\"x\"-1\u0000{]\"a\"[","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\",\"x\"\"","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000true\"a\"\u0000","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{{} 1\u0000-","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"101\u0000\u0000 01\u0000{]\"a\"\"a\"\"{","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{:true}  \"a\"\"x\"\u0000\"a\"\u0000{\"b\"","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"b\"\u0000-null\"a\"[01\"a\"\u0000","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"null\"[\u0000\"","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{ } ","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{,]true\u0000\"\u0000\"a\"]","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"]\u000001\"b\"01 {{}\u0000}1{","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\"},:011\"a\"\"b\"\"a\"\"x\"","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{,\"a\"101\u0000null\"a\"\"b\"{-01:}","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"-\"a\"} ","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{,\"x\"\"b\"\"b\"]","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"b\" :{\"a\"null:  ,null","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{ 01\"b\"\u0000\"a\":,1\"a\"\"a\"\"x\"][","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{[\u0000 \"a\",:,:\"a\"\"x\"true","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{}]\"a\"1\u0000 [\"x\"01\"a\"","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{:,\u0000\"x\"nulltrue\"b\"\u0000","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{01[,","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\"{:}\"b\",\u0000{\u0000","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"\u00001}1 \u0000","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{}{true","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{ [\"a\"]\"b\"]","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"-\"\"a\"1:\"a\"0101\"\u0000","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{}\"]\u0000","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{{}\"b\"\"a\"}true{null","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\"\u0000\u0000\"b\":true","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{} \"a\"\"a\" 01","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"-null}01 -1null","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{],\u0000}1}1\u000001\"a\":{","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"  ,\u0000},null{null","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{ null{\"b\",\u0000\"b\"\u0000-\"x\"","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"\"b\"\"a\",\",\",null\"a\"\u0000","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{true:\u0000:","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":",\"null[}[-null\u0000\"a\"[\"x\"}\"a\"","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{1\u0000:\u000001\"b\" \u0000-\u0000 [1","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"\"x\"\u0000}\"b\"\"","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{:-:true\"a\"\"b\"{\"[101}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\"\u0000{\"\u0000\"a\"","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\"\u0000:-\"a\"\"x\"1null-","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\u00001-","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{ \"a\":","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{true\"x\"\"\"x\"","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"x\"\u0000\"b\"01}null-:true1\u0000\"]","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000,\"a\"1{\u0000","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"-{\"b\"","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"\u0000true\"a\"\"","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\"01]:\"}[\"a\"\u00001","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"]\"a\"\"-\"b\",\u0000:\"-","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"\"a\"]011\"b\"\u00001\"a\"\"b\"","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"][\"\"b\",\"a\"true\"a\"","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{{\"b\" \u0000\u0000\"b\":-}{[\"a\"[","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000[\"a\"\u0000,\"b\"01\"x\",\"x\"\"","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{01 \"\u0000\u0000-\"x\"","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\u000001\"a\"{","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{][\u0000\"a\"\u0000","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{[:}\"b\"null\"a\",,\u0000[]:01[","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\u00001}\"x\"\"a\"-nulltrue\"b\"","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{- \"a\"\u0000\"x\"101\"b\"[:]\"a\"","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{]\"a\"null}\"\"a\"[}\"b\"}}}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"b\"{]\"x\"-null}true\"b\"]\u0000{true,","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{:\"a\"null\u0000\"x\"]\u0000{,01nulltrue\"x\"","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{{\"]01\"b\"\"01true\"a\"","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"-01{}\"b\":]true","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{[}\u0000{true\"x\"\"b\"{\u0000[","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"b\"\u0000,\"\"\"b\"01}","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{,:\"x\":[null ","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000:[\u00001- ]\"a\"-\"] ","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"\"a\" \u0000\"x\"\u0000\"x\"\u0000","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\": ","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{null\"a\"\"a\"\"a\":[\"a\"\u0000-\u0000true-\"a\"{","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{null::true1,null{\"a\"\u0000\"","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"\"b\"\u0000]\"b\"\u0000\"a\"\u0000{1--null1","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"\u0000true\"b\"\"a\"\"a\"","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{1:\"a\"{\"a\"[,","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{1\"a\"true{null 01\u0000-[{\"x\"\"a\"","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\u000001-\"a\",]","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"\"x\"true\"a\"","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\"]]\"x\":\"b\"-","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{{\"a\"]true\u000001\"b\",null1\"a\"\u0000null ","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\"\"a\"\"a\"}\"a\"\"b\"]101","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000:\u0000\"x\"","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{}\"x\"\u0000\"a\"-\"a\"\u0000,}\"x\"1","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"\"a\"{\u0000 }true\"a\"[-\u000001","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"01[\"x\"  null{{01\"\"a\"\"b\"}","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"\"b\"}\"-01\u0000null \u0000 }","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{{]\u0000[","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"\"\"a\"true\u0000\u0000\"b\"{\"a\"]\"a\"","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"\"b\"::01\"b\"true],","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{-\u0000null\"a\"true, -","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"b\"-\"a\"-\"\"b\":01\u0000","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{null ,\"a\"null","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{true[:","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":":,\"1\u0000","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"truenull--:\u0000null\u0000\u0000{","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\"01}\u0000null\"a\"-\"a\"\"a\"true:}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{- \"a\"\"a\"\"null[\"-,\"a\"true","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"x\":\"a\"-]truetrue\"a\"\"a\"}:01","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"b\"true\u0000\u0000[","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":" -\"b\"\u0000:\"b\"","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"b\"nullnull\"x\"{\"b\"","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{[\u0000, ]\"x\" \"a\"\"x\"","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"a\"01null[true","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{]:\u0000\"a\"-\"b\"\"b\"\"x\"\u00001\"x\"\"-","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{:]\u0000\"[","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{]:null[true\u000001-","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{01 1true[\u0000\"b\"","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{]null{\"b\"\u0000:\u0000\"a\"","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{:\"a\"\u0000}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\u0000\"a\"}\u0000{} \"b\"-\"\"null","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"\"x\"01null\u0000,\"a\" \u0000-\"b\"]","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{1{null\u0000","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{-true[\"b\"\u0000\u0000, \"","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{01]1:","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{,[\"a\"01[,,\"b\"","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"\"x\",1true }1\"a\"","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{true\"b\"\u0000] true","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{}truetrue[:01\"b\"\"[\"b\"\u0000","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"-}[\"a\"true,\"b\"1\"true\"a\"null\"x\"]","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{{\"b\"\u000001,,,] \"\"a\"- ","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"\u00001\u0000\u0000{01null1","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"true-\"a\"\"a\"","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{{]\"a\"1\"a\"{","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"\u0000\u00001\"[","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"x\"{1\"x\"[{:\u0000\u0000]1\u0000{}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"\u0000\u0000- :\"x\"]01[1:","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{true\"b\"1\"x\"{nulltruenull\"01","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\"-1\u0000\"","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{[\"b\"\"nullnulltrue:\"x\"","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{:\"\"","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000{ \"b\"true\"b\"-\u0000","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"\u0000null{-\u0000\u0000\"a\"01\u0000-:11,","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{-\u0000-\u0000null011null\"{:01","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{1- }[\"a\"\"b\"","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{ ,}\u0000[]\u0000,[ [","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{} \"01\"x\"{\u00001true01{\u0000 \"a\"","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{:1{,]1","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"101]\"\"a\"\"x\"}null\"x\"::","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{[\"a\"\"x\"\"a\"\u0000\u0000]\"a\":}\":true","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{,null\u0000}\u0000{- truetrue\" ","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"\"a\"\"x\"-} null,\"a\"01","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"}\u0000null-[\u0000]\u0000{\u0000 ","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{nulltruenull\"\"b\"]true\"a\":,} {","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{1]\u0000[\u0000true-\u0000\"","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\"-::-\"","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{]-[01:","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{,\"a\"true[","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"01\u0000:{]\"x\"1}01[,\"x\",","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"\"x\"true\u0000true\"x\"]\u0000{{\u0000\"a\" \u0000","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"{} \u0000,-]}","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"} \"b\"01\u0000]\u0000-\u0000null\"a\"\"a\"\"a\"","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{}01\"x\"01\"[:\"x\"\u0000:","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{:{1[[null}\"a\"01","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{:\u00001nulltrue \"b\"}:","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"\"b\"]\"x\"\u0000","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"null101 null\"b\"","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"null\"]true { :\"x\"}null:","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":" true}\u0000true]\"a\"","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{-1\u0000-\"a\":\"a\"01","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{null\"a\":null1\u0000-:[1\u0000-[","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{{[true\"x\"\u0000null\"a\"\u0000\"","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{ -\u0000","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{ \u0000\",:]","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"\u0000\"a\"\"a\"\u0000","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{]\"a\"\"a\"}\u0000truetrue01\"b\"\"a\"\"a\"\"b\":","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000]}1\"a\"\"x\"truetrue\"b\"\"x\"]]\"x\"\"x\"","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{,-{01","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{null\"a\"\u0000\"b\"","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{]:-,true\"a\"\"01\"a\"{\"a\"","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"}\"x\" \u0000\u0000\"b\"\"\"a\"","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\"}- ,-nulltrue:\"a\"\u0000\"a\"","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{[]\"x\"]\"null[1:\u0000]-","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":" \u000001","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\"\"b\"1\"x\"01\u0000null\u00001:1\"a\"\"","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"x\"\"x\"  ::true\"b\",\"b\"}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{1{true","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"x\"\"true}\u000001:\"a\" ","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"b\"\"[:\"x\"01\"a\"\"x\"]\"b\" ","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":" [}null:nullnull[\u0000{1:\u000001","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":" -\"b\"\u0000\"\"x\"","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{}\"\"x\"-null\"b\"\"a\"","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"}[]-\"a\"","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{}\"b\"{\"b\"","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{[{{[]\u0000\"a\"","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{,\"a\"1null","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000[- {{1\u0000\"a\": \u0000,-","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"\u0000{\"a\"\"b\"\"b\"null,,}-","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{]\u0000\" ","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{,, \u0000\"\"x\"\u00001\"b\"true","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{01-]\"b\"","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\u0000}[","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000null,1,\"a\"]-\"a\"\"a\"\"]","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"x\" [true\u0000","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{,1}","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000:01\"x\"\u0000[[null","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"1\"x\"}\"a\" }","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"]\" ,}\"a\"\"x\"\u0000","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"a\" \u0000\"b\"true[\u0000","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{:{,:","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000,]{,}:true\"x\" \"a\"{-\"a\"","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"-\u0000 \u0000\"b\"[","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":",\u0000:1[\"x\"\"a\":\u0000\"x\" \"x\":","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{}011-{{ \u0000\"a\"","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{true\" ,[[\u0000]\"a\" null","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"b\"null\u0000\"x\"\"b\"01\"1}\u0000-,\"x\"\"a\"","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{:]\"x\"01{\"a\"null\"a\"\u0000[\"a\"]nulltrue","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"\"b\":]true[\"x\"","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{01\" \"a\"\u0000\u0000","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"\u0000 :01\u0000\u0000\"b\"\u0000true\"b\"\"b\"\"x\"[","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"null[true\"a\"}\"b\",]null\"b\"1\"b\",\"a\"","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\"[- [","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":" {\"b\"{01\"a\"\u0000\"011","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":" \u0000 -:\u0000}\"x\"\u0000\u0000{]","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":",[ :]\"a\"\u0000\u0000,\"x\"01[\u0000\u0000","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"\"a\" \u0000\"x\"1\"b\"\"a\"true]\"x\"}nulltrue","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"b\"\"x\"}\"a\"1 ]1}\u0000null:-:","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000[]]-\"a\"{\"b\",null\"x\"","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{null:\u0000true1-]01\u0000:\u0000\"a\"[\u0000","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\":null\"true}\"b\"\u0000[\u0000","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"]1\u0000[\u0000true\u0000","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{null\"a\"\"b\"","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{null]\"x\"\"\"1","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\"true:}\"a\",,\"b\"\u0000null]\"x\"null,","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{]-1\"b\"[\"x\"\"a\"true}\u00001","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{}-\"b\"\"x\"\"a\"::[\u0000 \u0000","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{1\"x\"\u0000","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"\"a\"1\"a\"\"a\"1]:","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{\u0000\"x\"\"\"x\"\"[01\"\"x\"1\"a\"\"x\"\"x\"\"b\"","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{ \u0000,\u0000true{]01","key":"b","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"{[ {,\"b\",]true{\u0000\u0000,\"b\"","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"a\"\"b\"\"x\"\"x\"01{{\"a\"\"b\"-{\"b\"}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{\"b\"}0101}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"::\u0000:\u0000true-\u00001\"a\"1  ","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"[\"x\",\u0000 01\"{\"a\",-:-]","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"true :\u0000},[","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"null\"b\"\"x\"1\u0000null1-\"","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"01{\"a\"null01\"x\"","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":null}
-{"json":"{:\u0000\u0000}null01-[\"a\"\u0000:\u0000","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\u00001 \"b\"\"x\":\"nulltrue,1] \u0000","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{[\"b\"true\"a\"","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
-{"json":"][null]]]","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
-{"json":"{\u00001\u0000\"a\"]\u0000\"]\"{null,","key":"a","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"\u0000{\"a\":1}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":1}
+{"json":"\u0000{\"a\":1}","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid character '\\x00' looking for beginning of value","bytes":null,"uint":null}
+{"json":" \u0000 {\"a\":1}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":1}
+{"json":" \u0000 {\"a\":1}","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid character '\\x00' looking for beginning of value","bytes":null,"uint":null}
+{"json":"\u0000\u0000{\"a\":1}","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"\u0000\u0000{\"a\":1}","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"\u0000null","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"\u0000null","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"null\u0000","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"null\u0000","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"\u0000 null","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"\u0000 null","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":" \u0000{\"a\":\"x\"}","key":"a","type":"JSONUint64","err":"json: cannot unmarshal string into Go value of type uint64","bytes":null,"uint":null}
+{"json":" \u0000{\"a\":\"x\"}","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid character '\\x00' looking for beginning of value","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000\"x\"}","key":"a","type":"JSONString","err":null,"bytes":"x","uint":null}
+{"json":"{\"a\":\u0000\"x\"}","key":"a","type":"JSONUint64","err":"json: cannot unmarshal string into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000\"x\"}","key":"a","type":"JSONObject","err":"json: cannot unmarshal string into Go value of type map[string]jsontext.Value","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000 \"x\"}","key":"a","type":"JSONString","err":null,"bytes":"x","uint":null}
+{"json":"{\"a\":\u0000 \"x\"}","key":"a","type":"JSONUint64","err":"json: cannot unmarshal string into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000 \"x\"}","key":"a","type":"JSONObject","err":"json: cannot unmarshal string into Go value of type map[string]jsontext.Value","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000\t\"x\"}","key":"a","type":"JSONString","err":null,"bytes":"x","uint":null}
+{"json":"{\"a\":\u0000\t\"x\"}","key":"a","type":"JSONUint64","err":"json: cannot unmarshal string into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000\t\"x\"}","key":"a","type":"JSONObject","err":"json: cannot unmarshal string into Go value of type map[string]jsontext.Value","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000\u0000\"x\"}","key":"a","type":"JSONString","err":"invalid character '\\x00' looking for beginning of value","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000\u0000\"x\"}","key":"a","type":"JSONUint64","err":"invalid character '\\x00' looking for beginning of value","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000\u0000\"x\"}","key":"a","type":"JSONObject","err":"invalid character '\\x00' looking for beginning of value","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000null}","key":"a","type":"JSONString","err":null,"bytes":"","uint":null}
+{"json":"{\"a\":\u0000null}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":0}
+{"json":"{\"a\":\u0000null}","key":"a","type":"JSONObject","err":null,"bytes":"null","uint":null}
+{"json":"{\"a\":\u00007}","key":"a","type":"JSONString","err":"json: cannot unmarshal number into Go value of type string","bytes":null,"uint":null}
+{"json":"{\"a\":\u00007}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":7}
+{"json":"{\"a\":\u00007}","key":"a","type":"JSONObject","err":"json: cannot unmarshal number into Go value of type map[string]jsontext.Value","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000 7}","key":"a","type":"JSONString","err":"json: cannot unmarshal number into Go value of type string","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000 7}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":7}
+{"json":"{\"a\":\u0000 7}","key":"a","type":"JSONObject","err":"json: cannot unmarshal number into Go value of type map[string]jsontext.Value","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000{\"b\":1}}","key":"a","type":"JSONString","err":"json: cannot unmarshal object into Go value of type string","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000{\"b\":1}}","key":"a","type":"JSONUint64","err":"json: cannot unmarshal object into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000{\"b\":1}}","key":"a","type":"JSONObject","err":null,"bytes":"{\"b\":1}","uint":null}
+{"json":"{\"a\":\u0000 {\"b\":1}}","key":"a","type":"JSONString","err":"json: cannot unmarshal object into Go value of type string","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000 {\"b\":1}}","key":"a","type":"JSONUint64","err":"json: cannot unmarshal object into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000 {\"b\":1}}","key":"a","type":"JSONObject","err":null,"bytes":" {\"b\":1}","uint":null}
+{"json":"{\"a\":\u0000[1]}","key":"a","type":"JSONString","err":"json: cannot unmarshal array into Go value of type string","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000[1]}","key":"a","type":"JSONUint64","err":"json: cannot unmarshal array into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000[1]}","key":"a","type":"JSONObject","err":"json: cannot unmarshal array into Go value of type map[string]jsontext.Value","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000 [1]}","key":"a","type":"JSONString","err":"json: cannot unmarshal array into Go value of type string","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000 [1]}","key":"a","type":"JSONUint64","err":"json: cannot unmarshal array into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000 [1]}","key":"a","type":"JSONObject","err":"json: cannot unmarshal array into Go value of type map[string]jsontext.Value","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000true}","key":"a","type":"JSONString","err":"json: cannot unmarshal bool into Go value of type string","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000true}","key":"a","type":"JSONUint64","err":"json: cannot unmarshal bool into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000true}","key":"a","type":"JSONObject","err":"json: cannot unmarshal bool into Go value of type map[string]jsontext.Value","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000}","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000}","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000}","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000 }","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000 }","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000 }","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000\"\u0001\"}","key":"a","type":"JSONString","err":"invalid character '\\x01' in string","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000\"\u0001\"}","key":"a","type":"JSONUint64","err":"invalid character '\\x01' in string","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000\"\u0001\"}","key":"a","type":"JSONObject","err":"invalid character '\\x01' in string","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000 01}","key":"a","type":"JSONString","err":"invalid character '1' after top-level value","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000 01}","key":"a","type":"JSONUint64","err":"invalid character '1' after top-level value","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000 01}","key":"a","type":"JSONObject","err":"invalid character '1' after top-level value","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000-}","key":"a","type":"JSONString","err":"unexpected end of JSON input","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000-}","key":"a","type":"JSONUint64","err":"unexpected end of JSON input","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000-}","key":"a","type":"JSONObject","err":"unexpected end of JSON input","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000+1}","key":"a","type":"JSONString","err":"invalid character '+' looking for beginning of value","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000+1}","key":"a","type":"JSONUint64","err":"invalid character '+' looking for beginning of value","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000+1}","key":"a","type":"JSONObject","err":"invalid character '+' looking for beginning of value","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000\u00007}","key":"a","type":"JSONString","err":"invalid character '\\x00' looking for beginning of value","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000\u00007}","key":"a","type":"JSONUint64","err":"invalid character '\\x00' looking for beginning of value","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000\u00007}","key":"a","type":"JSONObject","err":"invalid character '\\x00' looking for beginning of value","bytes":null,"uint":null}
+{"json":"{\u0000\"a\":1}","key":"a","type":"JSONString","err":"json: cannot unmarshal number into Go value of type string","bytes":null,"uint":null}
+{"json":"{\u0000\"a\":1}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":1}
+{"json":"{\u0000\"a\":1}","key":"a","type":"JSONObject","err":"json: cannot unmarshal number into Go value of type map[string]jsontext.Value","bytes":null,"uint":null}
+{"json":"{\u0000\"a\":1}","key":"b","type":"JSONUint64","err":"key b not found in JSON text","bytes":null,"uint":null}
+{"json":"{\"a\":1,\u0000\"b\":2}","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":1,\u0000\"b\":2}","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":1,\u0000\"b\":2}","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":1,\u0000\"b\":2}","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":1\u0000,\"b\":2}","key":"a","type":"JSONString","err":"json: cannot unmarshal number into Go value of type string","bytes":null,"uint":null}
+{"json":"{\"a\":1\u0000,\"b\":2}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":1}
+{"json":"{\"a\":1\u0000,\"b\":2}","key":"a","type":"JSONObject","err":"json: cannot unmarshal number into Go value of type map[string]jsontext.Value","bytes":null,"uint":null}
+{"json":"{\"a\":1\u0000,\"b\":2}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":2}
+{"json":"{\"a\":\"x\"\u0000}","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":\"x\"\u0000}","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":\"x\"\u0000}","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":\"x\"\u0000}","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000\"12\":1}","key":"a","type":"JSONString","err":"key a not found in JSON text","bytes":null,"uint":null}
+{"json":"{\u0000\"12\":1}","key":"a","type":"JSONUint64","err":"key a not found in JSON text","bytes":null,"uint":null}
+{"json":"{\u0000\"12\":1}","key":"a","type":"JSONObject","err":"key a not found in JSON text","bytes":null,"uint":null}
+{"json":"{\u0000\"12\":1}","key":"b","type":"JSONUint64","err":"key b not found in JSON text","bytes":null,"uint":null}
+{"json":"{\u0000\"a\":1,\"b\":2}","key":"a","type":"JSONString","err":"json: cannot unmarshal number into Go value of type string","bytes":null,"uint":null}
+{"json":"{\u0000\"a\":1,\"b\":2}","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":1}
+{"json":"{\u0000\"a\":1,\"b\":2}","key":"a","type":"JSONObject","err":"json: cannot unmarshal number into Go value of type map[string]jsontext.Value","bytes":null,"uint":null}
+{"json":"{\u0000\"a\":1,\"b\":2}","key":"b","type":"JSONUint64","err":null,"bytes":null,"uint":2}
+{"json":"{\"a\":1,\u0000\u0000\"b\":2}","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":1,\u0000\u0000\"b\":2}","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":1,\u0000\u0000\"b\":2}","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":1,\u0000\u0000\"b\":2}","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000}","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000}","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000}","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000}","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000 }","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000 }","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000 }","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000 }","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\"\u0000:1}","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\"\u0000:1}","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\"\u0000:1}","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":[\u0000 1]}","key":"a","type":"JSONString","err":"invalid character '\\x00' looking for beginning of value","bytes":null,"uint":null}
+{"json":"{\"a\":[\u0000 1]}","key":"a","type":"JSONUint64","err":"invalid character '\\x00' looking for beginning of value","bytes":null,"uint":null}
+{"json":"{\"a\":[\u0000 1]}","key":"a","type":"JSONObject","err":"invalid character '\\x00' looking for beginning of value","bytes":null,"uint":null}
+{"json":"{\"a\":[\u0000 1]}","key":"b","type":"JSONUint64","err":"key b not found in JSON text","bytes":null,"uint":null}
+{"json":"{\"a\":[1\u0000,2]}","key":"a","type":"JSONString","err":"invalid character '\\x00' after array element","bytes":null,"uint":null}
+{"json":"{\"a\":[1\u0000,2]}","key":"a","type":"JSONUint64","err":"invalid character '\\x00' after array element","bytes":null,"uint":null}
+{"json":"{\"a\":[1\u0000,2]}","key":"a","type":"JSONObject","err":"invalid character '\\x00' after array element","bytes":null,"uint":null}
+{"json":"{\"a\":[1\u0000,2]}","key":"b","type":"JSONUint64","err":"key b not found in JSON text","bytes":null,"uint":null}
+{"json":"{\"a\":[1,\u00002]}","key":"a","type":"JSONString","err":"invalid character '\\x00' looking for beginning of value","bytes":null,"uint":null}
+{"json":"{\"a\":[1,\u00002]}","key":"a","type":"JSONUint64","err":"invalid character '\\x00' looking for beginning of value","bytes":null,"uint":null}
+{"json":"{\"a\":[1,\u00002]}","key":"a","type":"JSONObject","err":"invalid character '\\x00' looking for beginning of value","bytes":null,"uint":null}
+{"json":"{\"a\":[1,\u00002]}","key":"b","type":"JSONUint64","err":"key b not found in JSON text","bytes":null,"uint":null}
+{"json":"{\"a\":{\u0000\"b\":1}}","key":"a","type":"JSONString","err":"invalid character '\\x00' looking for beginning of object key string","bytes":null,"uint":null}
+{"json":"{\"a\":{\u0000\"b\":1}}","key":"a","type":"JSONUint64","err":"invalid character '\\x00' looking for beginning of object key string","bytes":null,"uint":null}
+{"json":"{\"a\":{\u0000\"b\":1}}","key":"a","type":"JSONObject","err":"invalid character '\\x00' looking for beginning of object key string","bytes":null,"uint":null}
+{"json":"{\"a\":{\u0000\"b\":1}}","key":"b","type":"JSONUint64","err":"key b not found in JSON text","bytes":null,"uint":null}
+{"json":"{\"a\":{\"b\"\u0000:1}}","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":{\"b\"\u0000:1}}","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":{\"b\"\u0000:1}}","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":{\"b\"\u0000:1}}","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":{\"b\":\u00001}}","key":"a","type":"JSONString","err":"invalid character '\\x00' looking for beginning of value","bytes":null,"uint":null}
+{"json":"{\"a\":{\"b\":\u00001}}","key":"a","type":"JSONUint64","err":"invalid character '\\x00' looking for beginning of value","bytes":null,"uint":null}
+{"json":"{\"a\":{\"b\":\u00001}}","key":"a","type":"JSONObject","err":"invalid character '\\x00' looking for beginning of value","bytes":null,"uint":null}
+{"json":"{\"a\":{\"b\":\u00001}}","key":"b","type":"JSONUint64","err":"key b not found in JSON text","bytes":null,"uint":null}
+{"json":"{\"a\":[\u0000]}","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":[\u0000]}","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":[\u0000]}","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":[\u0000]}","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":{\u0000}}","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":{\u0000}}","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":{\u0000}}","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":{\u0000}}","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":1}\u0000","key":"a","type":"JSONString","err":"json: cannot unmarshal number into Go value of type string","bytes":null,"uint":null}
+{"json":"{\"a\":1}\u0000","key":"a","type":"JSONUint64","err":null,"bytes":null,"uint":1}
+{"json":"{\"a\":1}\u0000","key":"a","type":"JSONObject","err":"json: cannot unmarshal number into Go value of type map[string]jsontext.Value","bytes":null,"uint":null}
+{"json":"{\"a\":1}\u0000","key":"b","type":"JSONUint64","err":"key b not found in JSON text","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000\"x\u0000\"}","key":"a","type":"JSONString","err":"invalid character '\\x00' in string","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000\"x\u0000\"}","key":"a","type":"JSONUint64","err":"invalid character '\\x00' in string","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000\"x\u0000\"}","key":"a","type":"JSONObject","err":"invalid character '\\x00' in string","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000\"x\u0000\"}","key":"b","type":"JSONUint64","err":"key b not found in JSON text","bytes":null,"uint":null}
+{"json":"{\u0000\"a\"\u0000:\u00001\u0000}","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000\"a\"\u0000:\u00001\u0000}","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000\"a\"\u0000:\u00001\u0000}","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000\"a\"\u0000:\u00001\u0000}","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u00001:2}","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u00001:2}","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u00001:2}","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u00001:2}","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000\"a\":1,\"a\":2}","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text, duplicate keys not allowed","bytes":null,"uint":null}
+{"json":"{\u0000\"a\":1,\"a\":2}","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, duplicate keys not allowed","bytes":null,"uint":null}
+{"json":"{\u0000\"a\":1,\"a\":2}","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text, duplicate keys not allowed","bytes":null,"uint":null}
+{"json":"{\u0000\"a\":1,\"a\":2}","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, duplicate keys not allowed","bytes":null,"uint":null}
+{"json":"{\"a\":1,\u0000\"a\":2}","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":1,\u0000\"a\":2}","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":1,\u0000\"a\":2}","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":1,\u0000\"a\":2}","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000nul}","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000nul}","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000nul}","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":\u0000nul}","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{[{\"x\"[\u0000null","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"1,","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{{\u0000{-,\u0000null","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000\u00001 {true,null","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\"]\"x\"}\"x\"\"a\"1\"\u0000\"\"x\"1\u0000","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"}[,\u0000-\"b\"[\"b\"[\u0000\"","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{-\"b\"\"x\"-1\u0000{]\"a\"[","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\",\"x\"\"","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000true\"a\"\u0000","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{{} 1\u0000-","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"101\u0000\u0000 01\u0000{]\"a\"\"a\"\"{","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{:true}  \"a\"\"x\"\u0000\"a\"\u0000{\"b\"","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"b\"\u0000-null\"a\"[01\"a\"\u0000","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"null\"[\u0000\"","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{ } ","key":"b","type":"JSONUint64","err":"key b not found in JSON text","bytes":null,"uint":null}
+{"json":"{,]true\u0000\"\u0000\"a\"]","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"]\u000001\"b\"01 {{}\u0000}1{","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\"},:011\"a\"\"b\"\"a\"\"x\"","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{,\"a\"101\u0000null\"a\"\"b\"{-01:}","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"-\"a\"} ","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{,\"x\"\"b\"\"b\"]","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"b\" :{\"a\"null:  ,null","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{ 01\"b\"\u0000\"a\":,1\"a\"\"a\"\"x\"][","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{[\u0000 \"a\",:,:\"a\"\"x\"true","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{}]\"a\"1\u0000 [\"x\"01\"a\"","key":"a","type":"JSONObject","err":"key a not found in JSON text","bytes":null,"uint":null}
+{"json":"{:,\u0000\"x\"nulltrue\"b\"\u0000","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{01[,","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\"{:}\"b\",\u0000{\u0000","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"\u00001}1 \u0000","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{}{true","key":"b","type":"JSONUint64","err":"key b not found in JSON text","bytes":null,"uint":null}
+{"json":"{ [\"a\"]\"b\"]","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"-\"\"a\"1:\"a\"0101\"\u0000","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{}\"]\u0000","key":"b","type":"JSONUint64","err":"key b not found in JSON text","bytes":null,"uint":null}
+{"json":"{{}\"b\"\"a\"}true{null","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\"\u0000\u0000\"b\":true","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{} \"a\"\"a\" 01","key":"b","type":"JSONString","err":"key b not found in JSON text","bytes":null,"uint":null}
+{"json":"-null}01 -1null","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{],\u0000}1}1\u000001\"a\":{","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"  ,\u0000},null{null","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{ null{\"b\",\u0000\"b\"\u0000-\"x\"","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"\"b\"\"a\",\",\",null\"a\"\u0000","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{true:\u0000:","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":",\"null[}[-null\u0000\"a\"[\"x\"}\"a\"","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{1\u0000:\u000001\"b\" \u0000-\u0000 [1","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"\"x\"\u0000}\"b\"\"","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{:-:true\"a\"\"b\"{\"[101}","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\"\u0000{\"\u0000\"a\"","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\"\u0000:-\"a\"\"x\"1null-","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u00001-","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{ \"a\":","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{true\"x\"\"\"x\"","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000\"x\"\u0000\"b\"01}null-:true1\u0000\"]","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000,\"a\"1{\u0000","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"-{\"b\"","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{\"\u0000true\"a\"\"","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\"01]:\"}[\"a\"\u00001","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"]\"a\"\"-\"b\",\u0000:\"-","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"\"a\"]011\"b\"\u00001\"a\"\"b\"","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"][\"\"b\",\"a\"true\"a\"","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{{\"b\" \u0000\u0000\"b\":-}{[\"a\"[","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000[\"a\"\u0000,\"b\"01\"x\",\"x\"\"","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{01 \"\u0000\u0000-\"x\"","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u000001\"a\"{","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{][\u0000\"a\"\u0000","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{[:}\"b\"null\"a\",,\u0000[]:01[","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u00001}\"x\"\"a\"-nulltrue\"b\"","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{- \"a\"\u0000\"x\"101\"b\"[:]\"a\"","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{]\"a\"null}\"\"a\"[}\"b\"}}}","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"b\"{]\"x\"-null}true\"b\"]\u0000{true,","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{:\"a\"null\u0000\"x\"]\u0000{,01nulltrue\"x\"","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{{\"]01\"b\"\"01true\"a\"","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"-01{}\"b\":]true","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{[}\u0000{true\"x\"\"b\"{\u0000[","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"b\"\u0000,\"\"\"b\"01}","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{,:\"x\":[null ","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000:[\u00001- ]\"a\"-\"] ","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"\"a\" \u0000\"x\"\u0000\"x\"\u0000","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{\"a\": ","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{null\"a\"\"a\"\"a\":[\"a\"\u0000-\u0000true-\"a\"{","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{null::true1,null{\"a\"\u0000\"","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"\"b\"\u0000]\"b\"\u0000\"a\"\u0000{1--null1","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"\u0000true\"b\"\"a\"\"a\"","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{1:\"a\"{\"a\"[,","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{1\"a\"true{null 01\u0000-[{\"x\"\"a\"","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000\u000001-\"a\",]","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"\"x\"true\"a\"","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{\"a\"]]\"x\":\"b\"-","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{{\"a\"]true\u000001\"b\",null1\"a\"\u0000null ","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\"\"a\"\"a\"}\"a\"\"b\"]101","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000:\u0000\"x\"","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{}\"x\"\u0000\"a\"-\"a\"\u0000,}\"x\"1","key":"b","type":"JSONString","err":"key b not found in JSON text","bytes":null,"uint":null}
+{"json":"\"a\"{\u0000 }true\"a\"[-\u000001","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"01[\"x\"  null{{01\"\"a\"\"b\"}","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"\"b\"}\"-01\u0000null \u0000 }","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{{]\u0000[","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"\"\"a\"true\u0000\u0000\"b\"{\"a\"]\"a\"","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"\"b\"::01\"b\"true],","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{-\u0000null\"a\"true, -","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"b\"-\"a\"-\"\"b\":01\u0000","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{null ,\"a\"null","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{true[:","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":":,\"1\u0000","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"truenull--:\u0000null\u0000\u0000{","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{\"a\"01}\u0000null\"a\"-\"a\"\"a\"true:}","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{- \"a\"\"a\"\"null[\"-,\"a\"true","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"x\":\"a\"-]truetrue\"a\"\"a\"}:01","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000\"b\"true\u0000\u0000[","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":" -\"b\"\u0000:\"b\"","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{\"b\"nullnull\"x\"{\"b\"","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{[\u0000, ]\"x\" \"a\"\"x\"","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000\"a\"01null[true","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{]:\u0000\"a\"-\"b\"\"b\"\"x\"\u00001\"x\"\"-","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{:]\u0000\"[","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{]:null[true\u000001-","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{01 1true[\u0000\"b\"","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{]null{\"b\"\u0000:\u0000\"a\"","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{:\"a\"\u0000}","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000\u0000\"a\"}\u0000{} \"b\"-\"\"null","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"\"x\"01null\u0000,\"a\" \u0000-\"b\"]","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{1{null\u0000","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{-true[\"b\"\u0000\u0000, \"","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{01]1:","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{,[\"a\"01[,,\"b\"","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"\"x\",1true }1\"a\"","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{true\"b\"\u0000] true","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{}truetrue[:01\"b\"\"[\"b\"\u0000","key":"b","type":"JSONObject","err":"key b not found in JSON text","bytes":null,"uint":null}
+{"json":"-}[\"a\"true,\"b\"1\"true\"a\"null\"x\"]","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{{\"b\"\u000001,,,] \"\"a\"- ","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"\u00001\u0000\u0000{01null1","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{\u0000\"true-\"a\"\"a\"","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{{]\"a\"1\"a\"{","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"\u0000\u00001\"[","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{\"x\"{1\"x\"[{:\u0000\u0000]1\u0000{}","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"\u0000\u0000- :\"x\"]01[1:","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{true\"b\"1\"x\"{nulltruenull\"01","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\"-1\u0000\"","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{[\"b\"\"nullnulltrue:\"x\"","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{:\"\"","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000{ \"b\"true\"b\"-\u0000","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"\u0000null{-\u0000\u0000\"a\"01\u0000-:11,","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{-\u0000-\u0000null011null\"{:01","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{1- }[\"a\"\"b\"","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{ ,}\u0000[]\u0000,[ [","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{} \"01\"x\"{\u00001true01{\u0000 \"a\"","key":"a","type":"JSONUint64","err":"key a not found in JSON text","bytes":null,"uint":null}
+{"json":"{:1{,]1","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"101]\"\"a\"\"x\"}null\"x\"::","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{[\"a\"\"x\"\"a\"\u0000\u0000]\"a\":}\":true","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{,null\u0000}\u0000{- truetrue\" ","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"\"a\"\"x\"-} null,\"a\"01","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"}\u0000null-[\u0000]\u0000{\u0000 ","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{nulltruenull\"\"b\"]true\"a\":,} {","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{1]\u0000[\u0000true-\u0000\"","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\"-::-\"","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{]-[01:","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{,\"a\"true[","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"01\u0000:{]\"x\"1}01[,\"x\",","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"\"x\"true\u0000true\"x\"]\u0000{{\u0000\"a\" \u0000","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{\"{} \u0000,-]}","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"} \"b\"01\u0000]\u0000-\u0000null\"a\"\"a\"\"a\"","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{}01\"x\"01\"[:\"x\"\u0000:","key":"a","type":"JSONString","err":"key a not found in JSON text","bytes":null,"uint":null}
+{"json":"{:{1[[null}\"a\"01","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{:\u00001nulltrue \"b\"}:","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"\"b\"]\"x\"\u0000","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"null101 null\"b\"","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"null\"]true { :\"x\"}null:","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":" true}\u0000true]\"a\"","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{-1\u0000-\"a\":\"a\"01","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{null\"a\":null1\u0000-:[1\u0000-[","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{{[true\"x\"\u0000null\"a\"\u0000\"","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{ -\u0000","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{ \u0000\",:]","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"\u0000\"a\"\"a\"\u0000","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{]\"a\"\"a\"}\u0000truetrue01\"b\"\"a\"\"a\"\"b\":","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000]}1\"a\"\"x\"truetrue\"b\"\"x\"]]\"x\"\"x\"","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{,-{01","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{null\"a\"\u0000\"b\"","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{]:-,true\"a\"\"01\"a\"{\"a\"","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"}\"x\" \u0000\u0000\"b\"\"\"a\"","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{\"a\"}- ,-nulltrue:\"a\"\u0000\"a\"","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{[]\"x\"]\"null[1:\u0000]-","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":" \u000001","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{\"a\"\"b\"1\"x\"01\u0000null\u00001:1\"a\"\"","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"x\"\"x\"  ::true\"b\",\"b\"}","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{1{true","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000\"x\"\"true}\u000001:\"a\" ","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"b\"\"[:\"x\"01\"a\"\"x\"]\"b\" ","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":" [}null:nullnull[\u0000{1:\u000001","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":" -\"b\"\u0000\"\"x\"","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{}\"\"x\"-null\"b\"\"a\"","key":"a","type":"JSONObject","err":"key a not found in JSON text","bytes":null,"uint":null}
+{"json":"}[]-\"a\"","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{}\"b\"{\"b\"","key":"a","type":"JSONString","err":"key a not found in JSON text","bytes":null,"uint":null}
+{"json":"{[{{[]\u0000\"a\"","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{,\"a\"1null","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000[- {{1\u0000\"a\": \u0000,-","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"\u0000{\"a\"\"b\"\"b\"null,,}-","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{]\u0000\" ","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{,, \u0000\"\"x\"\u00001\"b\"true","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{01-]\"b\"","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000\u0000}[","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000null,1,\"a\"]-\"a\"\"a\"\"]","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"x\" [true\u0000","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{,1}","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000:01\"x\"\u0000[[null","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"1\"x\"}\"a\" }","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"]\" ,}\"a\"\"x\"\u0000","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{\u0000\"a\" \u0000\"b\"true[\u0000","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{:{,:","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000,]{,}:true\"x\" \"a\"{-\"a\"","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"-\u0000 \u0000\"b\"[","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":",\u0000:1[\"x\"\"a\":\u0000\"x\" \"x\":","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{}011-{{ \u0000\"a\"","key":"b","type":"JSONUint64","err":"key b not found in JSON text","bytes":null,"uint":null}
+{"json":"{true\" ,[[\u0000]\"a\" null","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"b\"null\u0000\"x\"\"b\"01\"1}\u0000-,\"x\"\"a\"","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{:]\"x\"01{\"a\"null\"a\"\u0000[\"a\"]nulltrue","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"\"b\":]true[\"x\"","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{01\" \"a\"\u0000\u0000","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"\u0000 :01\u0000\u0000\"b\"\u0000true\"b\"\"b\"\"x\"[","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"null[true\"a\"}\"b\",]null\"b\"1\"b\",\"a\"","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{\"a\"[- [","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":" {\"b\"{01\"a\"\u0000\"011","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":" \u0000 -:\u0000}\"x\"\u0000\u0000{]","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":",[ :]\"a\"\u0000\u0000,\"x\"01[\u0000\u0000","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"\"a\" \u0000\"x\"1\"b\"\"a\"true]\"x\"}nulltrue","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{\"b\"\"x\"}\"a\"1 ]1}\u0000null:-:","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u0000[]]-\"a\"{\"b\",null\"x\"","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{null:\u0000true1-]01\u0000:\u0000\"a\"[\u0000","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":null\"true}\"b\"\u0000[\u0000","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"]1\u0000[\u0000true\u0000","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{null\"a\"\"b\"","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{null]\"x\"\"\"1","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\"true:}\"a\",,\"b\"\u0000null]\"x\"null,","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{]-1\"b\"[\"x\"\"a\"true}\u00001","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{}-\"b\"\"x\"\"a\"::[\u0000 \u0000","key":"a","type":"JSONString","err":"key a not found in JSON text","bytes":null,"uint":null}
+{"json":"{1\"x\"\u0000","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"\"a\"1\"a\"\"a\"1]:","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{\u0000\"x\"\"\"x\"\"[01\"\"x\"1\"a\"\"x\"\"x\"\"b\"","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{ \u0000,\u0000true{]01","key":"b","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{[ {,\"b\",]true{\u0000\u0000,\"b\"","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\"\"b\"\"x\"\"x\"01{{\"a\"\"b\"-{\"b\"}","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"b\"}0101}","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"::\u0000:\u0000true-\u00001\"a\"1  ","key":"b","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"[\"x\",\u0000 01\"{\"a\",-:-]","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"true :\u0000},[","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"null\"b\"\"x\"1\u0000null1-\"","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"01{\"a\"null01\"x\"","key":"a","type":"JSONUint64","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{:\u0000\u0000}null01-[\"a\"\u0000:\u0000","key":"b","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\u00001 \"b\"\"x\":\"nulltrue,1] \u0000","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{[\"b\"true\"a\"","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"][null]]]","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{\u00001\u0000\"a\"]\u0000\"]\"{null,","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}

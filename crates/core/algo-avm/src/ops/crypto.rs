@@ -22,8 +22,6 @@
 //! ed25519verify_bare, ecdsa_verify, ecdsa_pk_decompress, ecdsa_pk_recover,
 //! base64_decode, json_ref, vrf_verify, falcon_verify.
 
-use std::collections::HashMap;
-
 use algo_error::AlgoError;
 use sha2::{Digest as Sha2Digest, Sha256, Sha512};
 use sha3::{Keccak256, Sha3_256};
@@ -33,6 +31,7 @@ use crate::context::AvmContext;
 use crate::fields::{Base64Encoding, EcdsaCurve, JSONRefType, VrfStandard};
 use crate::machine::{AvmMachine, AvmValue};
 use crate::ops::helpers::{be_lt, get_uint8};
+use crate::ops::json_ref;
 
 fn avm_err(msg: impl Into<String>) -> AlgoError {
     AlgoError::Avm {
@@ -194,503 +193,26 @@ pub fn op_base64_decode(
 // JSON ref
 // ---------------------------------------------------------------------------
 
-/// Parse a JSON object from bytes, rejecting duplicate keys and non-object values.
-///
-/// Matches Go's `parseJSON` which uses `protocol.DecodeJSON` that rejects
-/// duplicate keys, and only accepts top-level JSON objects.
-/// Returns raw byte slices from the original input for each key's value,
-/// preserving exact whitespace and nested key ordering (matching Go's
-/// `json.RawMessage` semantics).
-fn parse_json_object(json_text: &[u8]) -> Result<HashMap<String, Vec<u8>>, AlgoError> {
-    // First, check if the JSON text starts with '{' (after whitespace). An
-    // empty (or all-blank) text is go-codec's EOF, which go's `parseJSON`
-    // reports as plain `invalid json text`; any other first character is its
-    // `read map - expect char '{'` error (or a `null`, which decodes to an
-    // empty map and is then classified by `isPrimitiveJSON`), both reported
-    // as `only json object is allowed`.
-    let trimmed = json_text
-        .iter()
-        .copied()
-        .find(|&b| !b.is_ascii_whitespace());
-    match trimmed {
-        Some(b'{') => {}
-        None => return Err(avm_err(JSON_INVALID_TEXT)),
-        Some(_) => {
-            return Err(avm_err(
-                "error while parsing JSON text, invalid json text, only json object is allowed",
-            ));
-        }
-    }
-
-    // Validate as a JSON object using serde_json. serde_json's own string
-    // decoding treats an unpaired UTF-16 surrogate escape (`\uD800` with no
-    // matching low surrogate) as a hard parse error, but go's decoder does
-    // not (see `sanitize_unpaired_surrogates` below) — neutralize those
-    // escapes first so the *structural* validation below (which is the only
-    // thing this step is for) doesn't reject a document go would accept.
-    let sanitized = sanitize_unpaired_surrogates(json_text);
-    let value: serde_json::Value =
-        serde_json::from_slice(&sanitized).map_err(|_| avm_err(JSON_INVALID_TEXT))?;
-
-    match value {
-        serde_json::Value::Object(_) => {}
-        _ => {
-            return Err(avm_err(
-                "error while parsing JSON text, invalid json text, only json object is allowed",
-            ));
-        }
-    }
-
-    // Extract top-level keys and their raw byte ranges from the original input.
-    // This preserves exact whitespace and nested structure (matching Go's
-    // json.RawMessage behavior). go's `parseJSON` names only duplicate keys
-    // and non-objects; every other failure is plain `invalid json text`.
-    extract_top_level_entries(json_text).map_err(|e| match e {
-        AlgoError::Avm { ref message } if message == JSON_DUPLICATE_KEYS => e,
-        _ => avm_err(JSON_INVALID_TEXT),
-    })
-}
-
-/// go's `parseJSON` failure texts, prefixed by `opJSONRef`'s
-/// `error while parsing JSON text, %v`.
-const JSON_INVALID_TEXT: &str = "error while parsing JSON text, invalid json text";
-const JSON_DUPLICATE_KEYS: &str =
-    "error while parsing JSON text, invalid json text, duplicate keys not allowed";
-
-/// Rewrite every `\uXXXX` escape inside a JSON string literal that denotes an
-/// unpaired UTF-16 surrogate (a high surrogate `\uD800`-`\uDBFF` with no
-/// immediately-following low-surrogate escape, or a lone low surrogate
-/// `\uDC00`-`\uDFFF`) to `�`, leaving everything else byte-for-byte
-/// identical (each replacement is exactly 6 bytes, same as the escape it
-/// replaces).
-///
-/// This exists solely to let `serde_json`'s structural well-formedness check
-/// pass on documents go-algorand accepts: go's JSON scanner (the pre-decode
-/// syntax check `encoding/json.Unmarshal` runs first) only validates that a
-/// `\u` escape is followed by 4 hex digits — it does not check UTF-16
-/// surrogate pairing at all. Surrogate validity is purely a *decode-time*
-/// concern in go, handled leniently (replaced with U+FFFD, never an error;
-/// see `Unmarshal`'s doc comment in `encoding/json/decode.go`). `serde_json`,
-/// by contrast, rejects invalid pairing during its single-pass parse because
-/// a Rust `String`/`Value` cannot represent an unpaired surrogate. Since this
-/// function's output is used only for the structural check (the raw,
-/// unmodified bytes are still what's stored and returned to the AVM program),
-/// neutralizing just the surrogate-pairing signal here does not loosen any
-/// other validation — malformed escapes, non-hex `\u` digits, unescaped
-/// control characters, trailing commas, etc. are all still caught exactly as
-/// before.
-fn sanitize_unpaired_surrogates(bytes: &[u8]) -> Vec<u8> {
-    let len = bytes.len();
-    let mut out = Vec::with_capacity(len);
-    let mut i = 0;
-    let mut in_string = false;
-
-    while i < len {
-        let b = bytes[i];
-
-        if !in_string {
-            out.push(b);
-            if b == b'"' {
-                in_string = true;
-            }
-            i += 1;
-            continue;
-        }
-
-        if b == b'"' {
-            out.push(b);
-            in_string = false;
-            i += 1;
-            continue;
-        }
-
-        if b == b'\\' && i + 1 < len {
-            if bytes[i + 1] == b'u' {
-                if let Some(hi) = read_hex4(bytes, i + 2) {
-                    if is_high_surrogate(hi) {
-                        // A valid pair needs an immediately-following \u
-                        // escape decoding to a low surrogate.
-                        let paired = read_hex4(bytes, i + 8)
-                            .filter(|&lo| is_low_surrogate(lo))
-                            .is_some()
-                            && bytes.get(i + 6) == Some(&b'\\')
-                            && bytes.get(i + 7) == Some(&b'u');
-                        if paired {
-                            out.extend_from_slice(&bytes[i..i + 12]);
-                            i += 12;
-                        } else {
-                            out.extend_from_slice(b"\\uFFFD");
-                            i += 6;
-                        }
-                        continue;
-                    } else if is_low_surrogate(hi) {
-                        // A lone low surrogate is never valid on its own.
-                        out.extend_from_slice(b"\\uFFFD");
-                        i += 6;
-                        continue;
-                    } else {
-                        out.extend_from_slice(&bytes[i..i + 6]);
-                        i += 6;
-                        continue;
-                    }
-                }
-                // Malformed \u escape (not 4 hex digits) — pass the
-                // backslash+'u' through unchanged and let serde_json reject
-                // it as it did before.
-            }
-            // Any other escape (\\, \", \/, \b, \f, \n, \r, \t, or a
-            // malformed one) — pass the backslash and following byte
-            // through unchanged.
-            out.push(bytes[i]);
-            out.push(bytes[i + 1]);
-            i += 2;
-            continue;
-        }
-
-        out.push(b);
-        i += 1;
-    }
-
-    out
-}
-
-/// Parse exactly 4 ASCII hex digits starting at `pos`, returning `None` if
-/// out of range or not all hex digits (matches go's `getu4`).
-fn read_hex4(bytes: &[u8], pos: usize) -> Option<u32> {
-    let slice = bytes.get(pos..pos + 4)?;
-    if !slice.iter().all(u8::is_ascii_hexdigit) {
-        return None;
-    }
-    // `slice` is ASCII hex digits, so this is always valid UTF-8.
-    u32::from_str_radix(std::str::from_utf8(slice).ok()?, 16).ok()
-}
-
-fn is_high_surrogate(cp: u32) -> bool {
-    (0xD800..=0xDBFF).contains(&cp)
-}
-
-fn is_low_surrogate(cp: u32) -> bool {
-    (0xDC00..=0xDFFF).contains(&cp)
-}
-
-/// Decode a quoted JSON string literal (including the surrounding `"`s) into
-/// its content, matching go's `encoding/json` `unquoteBytes` semantics
-/// (`data/transactions/logic` relies on `json.Unmarshal` for the actual
-/// `json_ref` `JSONString` value decode): standard JSON escapes are decoded
-/// normally, and a `\uXXXX` escape that is an unpaired UTF-16 surrogate is
-/// replaced with U+FFFD instead of erroring (go never treats invalid
-/// surrogate pairing as a decode error — see `Unmarshal`'s doc comment).
-///
-/// The input is assumed to have already passed [`parse_json_object`]'s
-/// structural validation, so malformed escapes are not expected here; this
-/// still returns an error defensively rather than panicking if one is found.
-fn decode_json_string_lenient(quoted: &[u8]) -> Result<String, AlgoError> {
-    if quoted.len() < 2 || quoted[0] != b'"' || quoted[quoted.len() - 1] != b'"' {
-        return Err(avm_err("invalid json text, expected a string value"));
-    }
-    let inner = &quoted[1..quoted.len() - 1];
-    let s = std::str::from_utf8(inner)
-        .map_err(|_| avm_err("invalid json text, string is not valid UTF-8"))?;
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-
-    let mut out = String::with_capacity(len);
-    let mut i = 0;
-    while i < len {
-        if bytes[i] != b'\\' {
-            // Copy one full UTF-8 codepoint through unchanged.
-            let ch = s[i..]
-                .chars()
-                .next()
-                .ok_or_else(|| avm_err("invalid json text, invalid utf-8"))?;
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-
-        if i + 1 >= len {
-            return Err(avm_err("invalid json text, unterminated escape"));
-        }
-        match bytes[i + 1] {
-            b'"' => {
-                out.push('"');
-                i += 2;
-            }
-            b'\\' => {
-                out.push('\\');
-                i += 2;
-            }
-            b'/' => {
-                out.push('/');
-                i += 2;
-            }
-            b'b' => {
-                out.push('\u{8}');
-                i += 2;
-            }
-            b'f' => {
-                out.push('\u{c}');
-                i += 2;
-            }
-            b'n' => {
-                out.push('\n');
-                i += 2;
-            }
-            b'r' => {
-                out.push('\r');
-                i += 2;
-            }
-            b't' => {
-                out.push('\t');
-                i += 2;
-            }
-            b'u' => {
-                let hi = read_hex4(bytes, i + 2)
-                    .ok_or_else(|| avm_err("invalid json text, invalid unicode escape"))?;
-                i += 6;
-                if is_high_surrogate(hi) {
-                    let pair = if bytes.get(i) == Some(&b'\\') && bytes.get(i + 1) == Some(&b'u') {
-                        read_hex4(bytes, i + 2).filter(|&lo| is_low_surrogate(lo))
-                    } else {
-                        None
-                    };
-                    match pair {
-                        Some(lo) => {
-                            let cp = 0x10000 + (hi - 0xD800) * 0x400 + (lo - 0xDC00);
-                            out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                            i += 6;
-                        }
-                        None => out.push('\u{FFFD}'),
-                    }
-                } else if is_low_surrogate(hi) {
-                    // Lone low surrogate: replaced, matching go.
-                    out.push('\u{FFFD}');
-                } else {
-                    out.push(char::from_u32(hi).unwrap_or('\u{FFFD}'));
-                }
-            }
-            other => {
-                return Err(avm_err(format!(
-                    "invalid json text, invalid escape character: {}",
-                    other as char
-                )));
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Extract top-level key-value pairs from a JSON object, preserving raw byte
-/// ranges for values and rejecting duplicate keys.
-///
-/// The approach: use a byte-level state machine to walk the JSON, tracking
-/// nesting depth. At depth 1, we identify key strings and their corresponding
-/// values. We extract the exact bytes from the original input for each value.
-fn extract_top_level_entries(json_text: &[u8]) -> Result<HashMap<String, Vec<u8>>, AlgoError> {
-    use std::collections::HashSet;
-
-    let bytes = json_text;
-    let len = bytes.len();
-    let mut result = HashMap::new();
-    let mut seen_keys = HashSet::new();
-
-    // Find the opening '{' (skip whitespace).
-    let mut i = 0;
-    while i < len && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if i >= len || bytes[i] != b'{' {
-        return Err(avm_err(
-            "error while parsing JSON text, invalid json text, only json object is allowed",
-        ));
-    }
-    i += 1; // skip '{'
-
-    // Now we are inside the top-level object at depth 1.
-    loop {
-        // Skip whitespace.
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= len {
-            return Err(avm_err("invalid json text, unexpected end of input"));
-        }
-
-        // Check for closing '}'.
-        if bytes[i] == b'}' {
-            break;
-        }
-
-        // Expect a key string starting with '"'.
-        if bytes[i] != b'"' {
-            return Err(avm_err("invalid json text, expected key string"));
-        }
-
-        // Extract the key: parse the quoted string from bytes[i..].
-        let key_start = i; // points to opening '"'
-        let key_end = skip_json_string(bytes, i)?; // points past closing '"'
-        let key_slice = &bytes[key_start..key_end];
-        let key = decode_json_string_lenient(key_slice)?;
-
-        // Check for duplicate keys.
-        if !seen_keys.insert(key.clone()) {
-            return Err(avm_err(JSON_DUPLICATE_KEYS));
-        }
-
-        i = key_end;
-
-        // Skip whitespace, expect ':'.
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= len || bytes[i] != b':' {
-            return Err(avm_err("invalid json text, expected ':'"));
-        }
-        i += 1; // skip ':'
-
-        // Skip whitespace before value.
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= len {
-            return Err(avm_err("invalid json text, unexpected end of input"));
-        }
-
-        // Extract the raw value bytes.
-        let value_start = i;
-        let value_end = skip_json_value(bytes, i)?;
-        let raw_value = bytes[value_start..value_end].to_vec();
-        result.insert(key, raw_value);
-
-        i = value_end;
-
-        // Skip whitespace, expect ',' or '}'.
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= len {
-            return Err(avm_err("invalid json text, unexpected end of input"));
-        }
-        if bytes[i] == b',' {
-            i += 1; // skip comma, continue to next key
-        } else if bytes[i] == b'}' {
-            break;
-        } else {
-            return Err(avm_err("invalid json text, expected ',' or '}'"));
-        }
-    }
-
-    Ok(result)
-}
-
-/// Skip a JSON string starting at position `i` (which must point to the opening `"`).
-/// Returns the position just past the closing `"`.
-fn skip_json_string(bytes: &[u8], i: usize) -> Result<usize, AlgoError> {
-    debug_assert_eq!(bytes[i], b'"');
-    let mut j = i + 1;
-    loop {
-        if j >= bytes.len() {
-            return Err(avm_err("invalid json text, unterminated string"));
-        }
-        match bytes[j] {
-            b'\\' => {
-                j += 2; // skip escaped character
-            }
-            b'"' => {
-                return Ok(j + 1); // past closing quote
-            }
-            _ => {
-                j += 1;
-            }
-        }
-    }
-}
-
-/// Skip a JSON value starting at position `i`. Returns the position just past the value.
-/// Handles objects, arrays, strings, numbers, true, false, null.
-fn skip_json_value(bytes: &[u8], i: usize) -> Result<usize, AlgoError> {
-    if i >= bytes.len() {
-        return Err(avm_err("invalid json text, unexpected end of input"));
-    }
-    match bytes[i] {
-        b'"' => skip_json_string(bytes, i),
-        b'{' => skip_json_container(bytes, i, b'{', b'}'),
-        b'[' => skip_json_container(bytes, i, b'[', b']'),
-        b't' => skip_literal(bytes, i, b"true"),
-        b'f' => skip_literal(bytes, i, b"false"),
-        b'n' => skip_literal(bytes, i, b"null"),
-        // Numbers: digits, '-', '.', 'e', 'E', '+'
-        b'-' | b'0'..=b'9' => skip_json_number(bytes, i),
-        other => Err(avm_err(format!(
-            "invalid json text, unexpected character: {}",
-            other as char
-        ))),
-    }
-}
-
-/// Skip a JSON container (object or array) starting at position `i`.
-/// Correctly handles nested structures and strings.
-fn skip_json_container(bytes: &[u8], i: usize, open: u8, close: u8) -> Result<usize, AlgoError> {
-    debug_assert_eq!(bytes[i], open);
-    let mut depth = 1usize;
-    let mut j = i + 1;
-    while j < bytes.len() {
-        match bytes[j] {
-            b'"' => {
-                // Skip entire string.
-                j = skip_json_string(bytes, j)?;
-                continue;
-            }
-            c if c == open => {
-                depth += 1;
-            }
-            c if c == close => {
-                depth -= 1;
-                if depth == 0 {
-                    return Ok(j + 1);
-                }
-            }
-            _ => {}
-        }
-        j += 1;
-    }
-    Err(avm_err("invalid json text, unterminated container"))
-}
-
-/// Skip a literal (true, false, null) starting at position `i`.
-fn skip_literal(bytes: &[u8], i: usize, literal: &[u8]) -> Result<usize, AlgoError> {
-    let end = i + literal.len();
-    if end > bytes.len() || &bytes[i..end] != literal {
-        return Err(avm_err("invalid json text, unexpected token"));
-    }
-    Ok(end)
-}
-
-/// Skip a JSON number starting at position `i`.
-fn skip_json_number(bytes: &[u8], i: usize) -> Result<usize, AlgoError> {
-    let mut j = i;
-    // Consume: optional '-', digits, optional '.digits', optional 'e'/'E' [+-] digits
-    while j < bytes.len() {
-        match bytes[j] {
-            b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E' => j += 1,
-            _ => break,
-        }
-    }
-    if j == i {
-        return Err(avm_err("invalid json text, expected number"));
-    }
-    Ok(j)
+/// go's `parseJSON` (see `ops/json_ref.rs`), for the parity unit
+/// tests below that call it directly as go's jsonspec_test.go does.
+#[cfg(test)]
+fn parse_json_object(json_text: &[u8]) -> Result<json_ref::JsonObject, AlgoError> {
+    json_ref::parse_json(json_text).map_err(avm_err)
 }
 
 /// `json_ref` (0x5f): pop key (bytes) and JSON object (bytes) from stack.
 /// Immediate selects return type: 0=JSONString, 1=JSONUint64, 2=JSONObject.
 /// Dynamic cost: 25 + 2 * DivCeil(len_json, 7).
+///
+/// The text is parsed exactly as go-algorand does (go-codec's lenient JSON
+/// decoder, then encoding/json on the value that is read), see
+/// `ops/json_ref.rs` (issue #2674).
 pub fn op_json_ref(machine: &mut AvmMachine, instruction: &Instruction) -> Result<(), AlgoError> {
     let type_byte = get_uint8(instruction)?;
     let ref_type = JSONRefType::from_u8(type_byte)?;
 
     // Pop key (top of stack). go uses the bytes as a Go string, whatever
-    // they are: a key that is not UTF-8 is simply not found.
+    // they are: a key that is not UTF-8 is matched byte for byte.
     let key_bytes = machine.pop_bytes()?;
 
     // Pop JSON text (second on stack, now top after popping key).
@@ -700,83 +222,14 @@ pub fn op_json_ref(machine: &mut AvmMachine, instruction: &Instruction) -> Resul
     let cost = 25 + 2 * json_text.len().div_ceil(7);
     machine.charge_cost(cost as u64)?;
 
-    // Parse JSON object (rejects duplicates, non-objects).
-    let parsed = parse_json_object(&json_text)?;
-
-    // Look up the key. go's `isPrimitiveJSON` second look only changes the
-    // text for a non-object, which `parse_json_object` already rejected.
-    let raw_value = match std::str::from_utf8(&key_bytes)
-        .ok()
-        .and_then(|key| parsed.get(key))
-    {
-        Some(v) => v,
-        None => {
-            return Err(avm_err(format!(
-                "key {} not found in JSON text",
-                crate::limited_bytes::limited_bytes(&key_bytes)
-            )));
-        }
+    let ty = match ref_type {
+        JSONRefType::JSONString => json_ref::ValueType::String,
+        JSONRefType::JSONUint64 => json_ref::ValueType::Uint64,
+        JSONRefType::JSONObject => json_ref::ValueType::Object,
     };
-
-    // go decodes the value with `encoding/json.Unmarshal` (Go 1.27's,
-    // backed by json/v2, so `json.RawMessage` prints as
-    // `jsontext.Value`); the texts below are those of the go oracle,
-    // tests/fixtures/json_ref_go.jsonl (issue #2672). go-codec hands a
-    // `null` over as an empty RawMessage, which Unmarshal rejects as
-    // `unexpected end of JSON input`.
-    if raw_value.as_slice() == b"null" {
-        return Err(avm_err("unexpected end of JSON input"));
-    }
-    let kind = match raw_value.first() {
-        Some(b'"') => "string",
-        Some(b't' | b'f') => "bool",
-        Some(b'[') => "array",
-        Some(b'{') => "object",
-        _ => "number",
-    };
-    match ref_type {
-        JSONRefType::JSONString => {
-            if kind != "string" {
-                return Err(avm_err(format!(
-                    "json: cannot unmarshal {kind} into Go value of type string"
-                )));
-            }
-            // Parse the raw value as a JSON string, tolerating an unpaired
-            // UTF-16 surrogate escape the way go's json.Unmarshal does
-            // (replaced with U+FFFD rather than erroring).
-            let value = decode_json_string_lenient(raw_value)?;
-            machine.push(AvmValue::Bytes(value.into_bytes()))
-        }
-        JSONRefType::JSONUint64 => {
-            if kind != "number" {
-                return Err(avm_err(format!(
-                    "json: cannot unmarshal {kind} into Go value of type uint64"
-                )));
-            }
-            // go: `strconv.ParseUint(literal, 10, 64)`, so only plain digits
-            // that fit (no sign, fraction or exponent, even `-0` or `1.0`).
-            let value = std::str::from_utf8(raw_value)
-                .ok()
-                .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|s| s.parse::<u64>().ok())
-                .ok_or_else(|| {
-                    avm_err(format!(
-                        "json: cannot unmarshal number {} into Go value of type uint64",
-                        String::from_utf8_lossy(raw_value)
-                    ))
-                })?;
-            machine.push(AvmValue::Uint64(value))
-        }
-        JSONRefType::JSONObject => {
-            if kind != "object" {
-                return Err(avm_err(format!(
-                    "json: cannot unmarshal {kind} into Go value of type map[string]jsontext.Value"
-                )));
-            }
-            // Push the raw JSON bytes for the nested object (already
-            // validated with the whole text).
-            machine.push(AvmValue::Bytes(raw_value.clone()))
-        }
+    match json_ref::json_ref(&json_text, &key_bytes, ty).map_err(avm_err)? {
+        json_ref::Decoded::Bytes(b) => machine.push(AvmValue::Bytes(b)),
+        json_ref::Decoded::Uint(u) => machine.push(AvmValue::Uint64(u)),
     }
 }
 
@@ -2313,9 +1766,8 @@ mod tests {
     /// (`[1, 2, 3]`), and a bare number (`2`) -- all three are classified as
     /// "primitive" (i.e. not a JSON object) by go's helper. algod-rust has
     /// no standalone `isPrimitiveJSON`-equivalent function to unit-test
-    /// directly (`parse_json_object` folds the "is this a JSON object at
-    /// all" check into a single leading-`{`/serde_json::Value::Object
-    /// check instead), so this exercises the same input end to end through
+    /// directly (`ops/json_ref.rs` consults it only after a successful
+    /// parse), so this exercises the same input end to end through
     /// `json_ref`. Of go's three cases, `test_json_ref_reject_array` and
     /// `test_json_ref_reject_number` above already cover the array and
     /// number cases; this adds the one still missing: `null`.
@@ -2620,20 +2072,10 @@ mod tests {
 
     #[test]
     fn test_parse_json_object_nested_dup_ok() {
-        // Duplicate keys in nested objects are fine at the top level.
-        // Go's parseJSON decodes into map[interface{}]json.RawMessage
-        // which only checks top-level keys. Nested duplicate detection
-        // depends on serde_json (which does reject them), but Go's
-        // json.RawMessage does not parse nested values.
-        // Our implementation only checks top-level keys, so nested
-        // duplicates pass the top-level check. However, serde_json
-        // validation (used for the initial parse) may reject them.
-        // For consistency with Go's behavior at the AVM level,
-        // we accept nested duplicates since Go's json.RawMessage
-        // does not recurse.
+        // Duplicate keys in nested objects are fine: go's parseJSON decodes
+        // into map[interface{}]json.RawMessage, which only checks top-level
+        // keys, and go-codec only walks the nested value.
         let json = br#"{"a": {"x": 1, "x": 2}}"#;
-        // Note: serde_json silently overwrites nested duplicates,
-        // and our raw extraction doesn't check nested keys.
         assert!(parse_json_object(json).is_ok());
     }
 
