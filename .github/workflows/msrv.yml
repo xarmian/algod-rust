@@ -94,15 +94,3 @@ jobs:
         run: |
           cargo "+${MSRV}" --version
           cargo "+${MSRV}" check --workspace --all-targets --locked
-
-  temp-clippy-2674:
-    name: TEMP clippy/fmt algo-avm (#2674, removed before merge)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - run: rustfmt --edition 2021 --check crates/core/algo-avm/src/ops/json_ref.rs crates/core/algo-avm/src/ops/go_isprint.rs crates/core/algo-avm/src/ops/crypto.rs crates/core/algo-avm/tests/json_ref_parity.rs
-      - run: cargo clippy -p algo-avm --all-targets --no-deps -- -D warnings -A clippy::needless_range_loop
