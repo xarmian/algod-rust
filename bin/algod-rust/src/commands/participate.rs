@@ -5744,6 +5744,9 @@ pub(crate) struct ResolvedResourcePaths {
     pub(crate) tracker_path: PathBuf,
     pub(crate) block_path: PathBuf,
     pub(crate) crash_path: PathBuf,
+    /// go `ResolvedGenesisDirs.StateproofGenesisDir`: where the state-proof
+    /// worker keeps `stateproof.sqlite` (issue #2681).
+    pub(crate) stateproof_dir: PathBuf,
 }
 
 /// Resolve where the tracker DB, block DB, and agreement crash-recovery DB
@@ -5797,6 +5800,8 @@ pub(crate) fn resolve_resource_paths(
     let tracker_dir = dir_or(&cfg.tracker_db_dir, &hot_dir);
     let block_dir = dir_or(&cfg.block_db_dir, &cold_dir);
     let crash_dir = dir_or(&cfg.crash_db_dir, &hot_dir);
+    // go: `StateproofDir`, else `HotDataDir` (`config/localTemplate.go:954-961`).
+    let stateproof_dir = dir_or(&cfg.stateproof_dir, &hot_dir);
 
     let prefix_in = |dir: &Path| -> PathBuf {
         match &basename {
@@ -5809,14 +5814,15 @@ pub(crate) fn resolve_resource_paths(
         tracker_path: algo_ledger::sqlite::tracker_path_for_prefix(&prefix_in(&tracker_dir)),
         block_path: algo_ledger::sqlite::block_path_for_prefix(&prefix_in(&block_dir)),
         crash_path: crash_dir.join("crash.sqlite"),
+        stateproof_dir,
     }
 }
 
 /// go `config.CrashFilename` and its SQLite sidecars.
 const CRASH_DB_FILES: [&str; 3] = ["crash.sqlite", "crash.sqlite-shm", "crash.sqlite-wal"];
-/// go `config.StateProofFileName` and its SQLite sidecars. algod-rust keeps its
-/// state proof secrets inside the partkey database (see `StateproofDir`), so it
-/// writes no such file itself; a data directory a go node used may hold one.
+/// go `config.StateProofFileName` and its SQLite sidecars: the state-proof
+/// worker's signature database (issue #2681), opened in
+/// [`ResolvedResourcePaths::stateproof_dir`].
 const STATEPROOF_DB_FILES: [&str; 3] = [
     "stateproof.sqlite",
     "stateproof.sqlite-shm",
@@ -7091,6 +7097,7 @@ pub async fn run(
         resolved_paths.tracker_path.parent(),
         resolved_paths.block_path.parent(),
         resolved_paths.crash_path.parent(),
+        Some(resolved_paths.stateproof_dir.as_path()),
     ]
     .into_iter()
     .flatten()
@@ -7770,12 +7777,20 @@ pub async fn run(
     // service must not silently be in by default. See
     // `crate::commands::stateproof_service`'s module doc comment for the
     // full opt-in rationale.
+    // The signature database is `stateproof.sqlite` in the resolved
+    // state-proof directory (issue #2681, go `NewWorker`/`initDb`). As in
+    // go's `Worker.Start`, a database that cannot be opened (not a database,
+    // a newer schema) is logged and the worker does not start; the node
+    // still runs.
     let stateproof_sig_conn = if node_config.enable_state_proof_worker {
-        Some(Arc::new(std::sync::Mutex::new(
-            crate::commands::stateproof_service::open_sig_db(None).map_err(|e| {
-                anyhow::anyhow!("failed to open state-proof signature database: {e}")
-            })?,
-        )))
+        match crate::commands::stateproof_service::open_sig_db(Some(&resolved_paths.stateproof_dir))
+        {
+            Ok(conn) => Some(Arc::new(std::sync::Mutex::new(conn))),
+            Err(e) => {
+                warn!(error = %e, "state-proof worker not started");
+                None
+            }
+        }
     } else {
         None
     };
@@ -16192,6 +16207,7 @@ mod tests {
             PathBuf::from("/data/ledger.block.sqlite")
         );
         assert_eq!(resolved.crash_path, PathBuf::from("/data/crash.sqlite"));
+        assert_eq!(resolved.stateproof_dir, PathBuf::from("/data"));
     }
 
     /// TDD anchor for issue #953, mirroring go-algorand's
@@ -16223,6 +16239,25 @@ mod tests {
             PathBuf::from("/data/hot/crash.sqlite"),
             "crash DB must fall back to HotDataDir"
         );
+        assert_eq!(
+            resolved.stateproof_dir,
+            PathBuf::from("/data/hot"),
+            "stateproof.sqlite must fall back to HotDataDir"
+        );
+    }
+
+    /// Issue #2681: `StateproofDir`, when set, is where `stateproof.sqlite`
+    /// lives (go `StateproofGenesisDir`), whatever `HotDataDir` says.
+    #[test]
+    fn resolve_resource_paths_honors_stateproof_dir() {
+        let cfg = algo_config::Local {
+            hot_data_dir: "/data/hot".to_string(),
+            cold_data_dir: "/data/cold".to_string(),
+            stateproof_dir: "/data/sp".to_string(),
+            ..Default::default()
+        };
+        let resolved = super::resolve_resource_paths(Path::new("/data/ledger"), &cfg);
+        assert_eq!(resolved.stateproof_dir, PathBuf::from("/data/sp"));
     }
 
     /// Issue #2642: go v5.1.1's `EnsureAndResolveGenesisDirs` migration of the
@@ -16481,6 +16516,7 @@ mod tests {
                 tracker_path: algo_ledger::sqlite::tracker_path_for_prefix(&ledger_path),
                 block_path: algo_ledger::sqlite::block_path_for_prefix(&ledger_path),
                 crash_path: tmp_dir.join("crash.sqlite"),
+                stateproof_dir: tmp_dir.clone(),
             },
             node_config: algo_config::Local::default(),
             crash_db_path: tmp_dir.join("crash.sqlite"),

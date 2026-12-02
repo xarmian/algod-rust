@@ -508,10 +508,142 @@ pub mod db {
     const CREATE_SIGS_IDX: &str =
         "CREATE INDEX IF NOT EXISTS sigs_from_this_node ON sigs (from_this_node)";
 
+    /// Matches go's `createProverTable` (`db.go:51`). algod-rust writes no
+    /// rows (it rebuilds a round's prover from the ledger, see the runtime
+    /// section's doc comment); go's `loadOrCreateProver` does the same when a
+    /// round has no row, so the file is interchangeable either way.
+    const CREATE_PROVER_TABLE: &str = "CREATE TABLE IF NOT EXISTS provers (
+        round INTEGER PRIMARY KEY NOT NULL,
+        prover BLOB NOT NULL
+    )";
+
+    /// go `config.StateProofFileName` (`config/config.go:75`).
+    pub const STATE_PROOF_FILE_NAME: &str = "stateproof.sqlite";
+
+    /// The database go's `NewWorker` deletes from the state-proof directory
+    /// (`stateproof/worker.go:80-81`).
+    pub const DEPRECATED_COMPACT_CERT_FILE_NAME: &str = "compactcert.sqlite";
+
+    /// go `busy` (`util/db/dbutil.go:61`): the `_busy_timeout` of every
+    /// `util/db` accessor, in milliseconds.
+    pub const BUSY_TIMEOUT_MS: u64 = 5000;
+
     /// Install the `sigs` table (idempotent). Matches go's
     /// `dbSchemaUpgrade0` (`db.go:64`).
     pub fn install_sigs_table(conn: &Connection) -> rusqlite::Result<()> {
         conn.execute_batch(&format!("{CREATE_SIGS_TABLE}; {CREATE_SIGS_IDX};"))
+    }
+
+    /// go's `dbSchemaUpgrade1` (`db.go:74`): the `provers` table.
+    fn install_provers_table(conn: &Connection) -> rusqlite::Result<()> {
+        conn.execute_batch(CREATE_PROVER_TABLE)
+    }
+
+    /// go's migrations list in `makeStateProofDB` (`db.go:80-84`); the
+    /// schema version (`PRAGMA user_version`) is its length.
+    const MIGRATIONS: [fn(&Connection) -> rusqlite::Result<()>; 2] =
+        [install_sigs_table, install_provers_table];
+
+    /// The schema version [`make_state_proof_db`] brings a database to
+    /// (go: `len(migrations)`).
+    pub const SCHEMA_VERSION: i32 = MIGRATIONS.len() as i32;
+
+    /// go `util/db` `Initialize`'s errors (`util/db/initialize.go`), with
+    /// go's texts.
+    #[derive(Debug, thiserror::Error)]
+    pub enum InitError {
+        /// go `ErrUnableToRead`: `PRAGMA user_version` could not be read.
+        #[error("unable to read database")]
+        UnableToRead,
+        /// go `ErrUnknownVersion`: the file is from a newer binary.
+        #[error("database schema version is {current}, but algod only supports up to {supported}")]
+        UnknownVersion { current: i32, supported: i32 },
+        /// go `ErrUpgradeFailure`: migration `to` (or its version bump)
+        /// failed; `from` is the version the database had.
+        #[error("failed to upgrade database from schema {from} to {to}")]
+        UpgradeFailure { from: i32, to: i32 },
+        /// The surrounding transaction could not begin or commit.
+        #[error("{0}")]
+        Sqlite(#[from] rusqlite::Error),
+    }
+
+    /// Errors of [`open_state_proof_db`], worded as go's `Worker.initDb`
+    /// (`stateproof/worker.go:122-135`) reports them.
+    #[derive(Debug, thiserror::Error)]
+    pub enum OpenError {
+        /// go `db.MakeAccessor` failed (also a file that is not a database:
+        /// go's `_journal_mode=wal` connect parameter reads its header).
+        #[error("spw.initDb(): cannot load state proof data: {0}")]
+        Access(#[from] rusqlite::Error),
+        /// go `makeStateProofDB` failed.
+        #[error("spw.initDb(): makeStateProofDB failed: unable to initialize participation registry database: {0}")]
+        Init(#[from] InitError),
+    }
+
+    /// go `db.Initialize(accessor, migrations)` for the state-proof
+    /// database (`makeStateProofDB`, `db.go:79-91`, and
+    /// `util/db/initialize.go`): in one `BEGIN IMMEDIATE` transaction (go
+    /// accessors open with `_txlock=immediate`), read `user_version`, refuse a
+    /// version above [`SCHEMA_VERSION`], run every missing migration and bump
+    /// `user_version` after each. Any error rolls the whole transaction back.
+    pub fn make_state_proof_db(conn: &mut Connection) -> Result<(), InitError> {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let db_version: i32 = tx
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|_| InitError::UnableToRead)?;
+        if db_version > SCHEMA_VERSION {
+            return Err(InitError::UnknownVersion {
+                current: db_version,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        for i in db_version..SCHEMA_VERSION {
+            let upgrade_failure = |_| InitError::UpgradeFailure {
+                from: db_version,
+                to: i,
+            };
+            MIGRATIONS[i as usize](&tx).map_err(upgrade_failure)?;
+            tx.execute_batch(&format!("PRAGMA user_version = {}", i + 1))
+                .map_err(upgrade_failure)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Open the state-proof database at `path` (creating it if needed) the
+    /// way go's `Worker.initDb` does (`stateproof/worker.go:122-135`):
+    /// `db.MakeAccessor(path, false, false)` -- `_busy_timeout=5000`,
+    /// `_journal_mode=wal`, `_synchronous=full` re-applied by
+    /// `SetSynchronousMode(Full, fullfsync=true)` (`util/db/dbutil.go`;
+    /// `PRAGMA fullfsync=true` only on darwin) -- then [`make_state_proof_db`].
+    /// `None` opens an in-memory database (go's `inMemory` test mode). A
+    /// file that is not a database, or one from a newer schema, is an error
+    /// and is left as it is, as in go.
+    pub fn open_state_proof_db(path: Option<&std::path::Path>) -> Result<Connection, OpenError> {
+        let mut conn = match path {
+            Some(p) => Connection::open(p)?,
+            None => Connection::open_in_memory()?,
+        };
+        conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS))?;
+        if path.is_some() {
+            conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+        }
+        conn.execute_batch("PRAGMA synchronous = 2")?;
+        // go's `enableFullfsyncStatements` is non-empty only on darwin.
+        #[cfg(target_os = "macos")]
+        conn.execute_batch("PRAGMA fullfsync = true")?;
+        make_state_proof_db(&mut conn)?;
+        Ok(conn)
+    }
+
+    /// Matches go's `deleteProvers` (`db.go:241-245`): every `provers` row
+    /// before (not including) `round`.
+    pub fn delete_provers_before_round(conn: &Connection, round: u64) -> rusqlite::Result<()> {
+        conn.execute(
+            "DELETE FROM provers WHERE round < ?1",
+            params![round as i64],
+        )?;
+        Ok(())
     }
 
     /// A signature pending inclusion in a state proof, as stored on disk.
@@ -696,12 +828,14 @@ pub mod db {
 // `StateProof` once ready (mirroring `tryBroadcast`, `builder.go:641`).
 //
 // Deliberately simplified relative to go's `Worker`:
-// - No disk-persisted `provers` table (go's `stateproof/db.go`'s `provers`
-//   table, `persistProver`/`getProver`) -- [`StateProofRuntime`] is
-//   in-memory only, rebuilt from the `sigs` table (this module's `db`
-//   submodule) and the ledger's own voters-snapshot persistence on daemon
-//   restart. A restart therefore re-verifies every already-gathered
-//   signature once (cheap) rather than trusting a cached prover object.
+// - No prover rows in the `provers` table (go's `stateproof/db.go`
+//   `persistProver`/`getProver`; the table itself is created, so the
+//   `stateproof.sqlite` file has go's schema) -- [`StateProofRuntime`] is
+//   in-memory only, rebuilt from the persisted `sigs` table (this module's
+//   `db` submodule) and the ledger's own voters-snapshot persistence on
+//   daemon restart, as go's `loadOrCreateProver` does for a round without a
+//   row. A restart therefore re-verifies every already-gathered signature
+//   once (cheap) rather than trusting a cached prover object.
 // - [`StateProofRuntime::try_build`] always targets the *final*,
 //   full-`ProvenWeight` proof rather than go's `AcceptableStateProofWeight`
 //   incremental schedule (`stateproof/verify/stateproof.go`), which lets a
@@ -1955,6 +2089,237 @@ mod tests {
             SigOutcome::Ignore
         );
         assert_eq!(stored_from_this_node(&conn, round, addr), vec![true]);
+    }
+
+    /// Issue #2681: the signature database is the `stateproof.sqlite` file, so a signature
+    /// gathered before the process stops (connection and runtime dropped) is
+    /// loaded by `init_provers` after it (go `Worker.Start` ->
+    /// `initDb`/`initProvers`), keeps its `from_this_node` flag, and the
+    /// rebuilt prover still produces the round's state proof.
+    #[test]
+    fn state_proof_db_file_survives_a_restart() {
+        let (store, addr, secrets, round) = store_with_one_voter();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(db::STATE_PROOF_FILE_NAME);
+        let sfa = valid_sfa(&store, addr, &secrets, round);
+
+        {
+            let conn = db::open_state_proof_db(Some(&path)).unwrap();
+            let mut runtime = StateProofRuntime::new();
+            runtime.init_provers(&store, &conn, round);
+            assert!(!runtime.has_prover(round));
+            assert_eq!(
+                runtime
+                    .handle_sig(&store, &conn, &sfa, round, true)
+                    .unwrap(),
+                SigOutcome::Broadcast
+            );
+        }
+
+        let conn = db::open_state_proof_db(Some(&path)).unwrap();
+        assert_eq!(stored_from_this_node(&conn, round, addr), vec![true]);
+        let mut restarted = StateProofRuntime::new();
+        restarted.init_provers(&store, &conn, round);
+        assert!(restarted.has_prover(round));
+        assert_eq!(restarted.signed_weight(round), Some(5_000_000));
+        assert_eq!(
+            restarted
+                .handle_sig(&store, &conn, &sfa, round, false)
+                .unwrap(),
+            SigOutcome::Ignore
+        );
+        let built = restarted.try_build();
+        assert_eq!(built.len(), 1, "the reloaded prover builds the proof");
+        assert_eq!(built[0].0, round);
+    }
+
+    fn user_version(conn: &Connection) -> i32 {
+        conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn schema_names(conn: &Connection) -> Vec<(String, String)> {
+        let mut stmt = conn
+            .prepare("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name")
+            .unwrap();
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    /// Issue #2681: a new file gets go's schema (`makeStateProofDB`: `sigs`
+    /// with its index, `provers`, `user_version` 2) and go's `util/db`
+    /// accessor settings (WAL, `synchronous=FULL`, 5 s busy timeout);
+    /// reopening it runs no migration.
+    #[test]
+    fn state_proof_db_file_has_gos_schema_and_pragmas() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(db::STATE_PROOF_FILE_NAME);
+        let conn = db::open_state_proof_db(Some(&path)).unwrap();
+        assert_eq!(user_version(&conn), 2);
+        assert_eq!(db::SCHEMA_VERSION, 2);
+        assert_eq!(
+            schema_names(&conn),
+            vec![
+                ("index".to_string(), "sigs_from_this_node".to_string()),
+                ("table".to_string(), "provers".to_string()),
+                ("table".to_string(), "sigs".to_string()),
+            ]
+        );
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        let sync: i64 = conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sync, 2);
+        let busy: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(busy, 5000);
+        drop(conn);
+
+        let again = db::open_state_proof_db(Some(&path)).unwrap();
+        assert_eq!(user_version(&again), 2);
+    }
+
+    /// go's `TestDbSchemaUpgrade1` (`stateproof/db_test.go:52`): a database
+    /// at schema version 1 (only `sigs`) has no `provers` table; opening it
+    /// migrates it to version 2 and keeps its signatures.
+    #[test]
+    fn state_proof_db_migrates_a_version_1_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(db::STATE_PROOF_FILE_NAME);
+        {
+            let conn = Connection::open(&path).unwrap();
+            db::install_sigs_table(&conn).unwrap();
+            conn.execute_batch("PRAGMA user_version = 1").unwrap();
+            db::add_pending_sig(
+                &conn,
+                0,
+                &db::PendingSig {
+                    signer: Address([7u8; 32]),
+                    sig: dummy_sig(),
+                    from_this_node: true,
+                },
+            )
+            .unwrap();
+            let err = conn
+                .execute(
+                    "INSERT OR REPLACE INTO provers (round,prover) VALUES (0, x'00')",
+                    [],
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("no such table: provers"), "{err}");
+        }
+        let conn = db::open_state_proof_db(Some(&path)).unwrap();
+        assert_eq!(user_version(&conn), 2);
+        conn.execute(
+            "INSERT OR REPLACE INTO provers (round,prover) VALUES (0, x'00')",
+            [],
+        )
+        .unwrap();
+        let sigs = db::get_pending_sigs_for_round(&conn, 0).unwrap();
+        assert_eq!(sigs.len(), 1);
+        assert!(sigs[0].from_this_node);
+    }
+
+    /// Issue #2681: go's `db.Initialize` refuses a schema newer than it
+    /// knows (`ErrUnknownVersion`) and a file that is not a database cannot
+    /// be opened; `Worker.Start` then logs and does not start. Neither file
+    /// is changed.
+    #[test]
+    fn state_proof_db_rejects_a_newer_schema_and_a_corrupt_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(db::STATE_PROOF_FILE_NAME);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA user_version = 3").unwrap();
+        }
+        let err = db::open_state_proof_db(Some(&path)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "spw.initDb(): makeStateProofDB failed: unable to initialize participation \
+             registry database: database schema version is 3, but algod only supports up to 2"
+        );
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(user_version(&conn), 3);
+        assert!(schema_names(&conn).is_empty());
+        drop(conn);
+
+        let corrupt = dir.path().join("corrupt.sqlite");
+        let garbage = vec![0xA5u8; 4096];
+        std::fs::write(&corrupt, &garbage).unwrap();
+        let err = db::open_state_proof_db(Some(&corrupt)).unwrap_err();
+        assert!(matches!(err, db::OpenError::Access(_)), "{err:?}");
+        assert!(
+            err.to_string()
+                .starts_with("spw.initDb(): cannot load state proof data: "),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&corrupt).unwrap(), garbage);
+    }
+
+    /// Issue #2681: a file laid out with go v5.1.1's DDL (`stateproof/db.go`'s
+    /// statements verbatim, `user_version` 2, a row inserted with go's
+    /// `addPendingSig` statement and `provers` rows; built here, not by a go
+    /// binary) opens without migration and its signature loads;
+    /// `delete_provers_before_round` is go's `deleteProvers`.
+    #[test]
+    fn state_proof_db_opens_a_go_layout_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(db::STATE_PROOF_FILE_NAME);
+        let sig = dummy_sig();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS sigs (
+		sprnd integer,
+		signer blob,
+		sig blob,
+		from_this_node integer,
+		UNIQUE (sprnd, signer));
+CREATE INDEX IF NOT EXISTS sigs_from_this_node ON sigs (from_this_node);
+CREATE TABLE IF NOT EXISTS provers (
+    	round INTEGER PRIMARY KEY NOT NULL,
+    	prover BLOB NOT NULL
+    );
+PRAGMA user_version = 2;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO sigs (sprnd, signer, sig, from_this_node) VALUES (?, ?, ?, ?)",
+                rusqlite::params![256i64, [9u8; 32].as_slice(), sig.to_msgpack(), false],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO provers (round,prover) VALUES (?,?)",
+                rusqlite::params![256i64, [0x80u8].as_slice()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO provers (round,prover) VALUES (?,?)",
+                rusqlite::params![512i64, [0x80u8].as_slice()],
+            )
+            .unwrap();
+        }
+        let conn = db::open_state_proof_db(Some(&path)).unwrap();
+        assert_eq!(user_version(&conn), 2);
+        let sigs = db::get_pending_sigs_for_round(&conn, 256).unwrap();
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].signer, Address([9u8; 32]));
+        assert!(!sigs[0].from_this_node);
+        assert_eq!(sigs[0].sig.to_msgpack(), sig.to_msgpack());
+
+        db::delete_provers_before_round(&conn, 512).unwrap();
+        let rounds: Vec<i64> = conn
+            .prepare("SELECT round FROM provers")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rounds, vec![512]);
     }
 
     /// go's `TestWorkerHandleSigIntervalZero` (`stateproof/worker_test.go:1644`):
