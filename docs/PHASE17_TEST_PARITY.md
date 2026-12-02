@@ -82,9 +82,9 @@ so the tables below never drift from what `main` actually covers.
 
 | status | count | share |
 |---|---|---|
-| `matched-1:1` | 1,328 | 39% |
+| `matched-1:1` | 1,329 | 39% |
 | `matched-1:many` | 1,003 | 30% |
-| `out-of-scope` | 766 | 23% |
+| `out-of-scope` | 765 | 23% |
 | `matched-many:1` | 299 | 9% |
 | `partial` | 3 | 0% |
 | `not-implemented` | 0 | 0% |
@@ -109,7 +109,7 @@ were triaged into tracked issues.
 | Agreement protocol (`agreement`) | [parity_agreement.md](phase17/parity_agreement.md) | 345 | 172 | 71 | 89 | 3 | 0 | 0 | 10 |
 | e2e integration (`test/e2e-go`) | [parity_e2e.md](phase17/parity_e2e.md) | 195 | 80 | 45 | 3 | 0 | 0 | 0 | 67 |
 | Networking (`network`, `network/p2p`, ...) | [parity_network.md](phase17/parity_network.md) | 276 | 120 | 100 | 12 | 0 | 0 | 0 | 44 |
-| Crypto (`crypto`, `crypto/stateproof`, ...) | [parity_crypto.md](phase17/parity_crypto.md) | 295 | 156 | 44 | 26 | 0 | 0 | 0 | 69 |
+| Crypto (`crypto`, `crypto/stateproof`, ...) | [parity_crypto.md](phase17/parity_crypto.md) | 295 | 157 | 44 | 26 | 0 | 0 | 0 | 68 |
 | Daemon/node/rpcs (`daemon/algod`, `node`, `rpcs`) | [parity_daemon_node.md](phase17/parity_daemon_node.md) | 196 | 78 | 106 | 1 | 0 | 0 | 0 | 11 |
 | Data structures (`data/basics`, `data/bookkeeping`, ...) | [parity_data_misc.md](phase17/parity_data_misc.md) | 291 | 154 | 47 | 45 | 0 | 0 | 0 | 45 |
 | Config/stateproof/protocol | [parity_config_proto_sp.md](phase17/parity_config_proto_sp.md) | 121 | 34 | 41 | 4 | 0 | 0 | 0 | 42 |
@@ -117,5 +117,5 @@ were triaged into tracked issues.
 | Tools/CLI (`tools/*`, `cmd/*`, ...) | [parity_tools_cmd.md](phase17/parity_tools_cmd.md) | 191 | 73 | 22 | 7 | 0 | 0 | 0 | 89 |
 | Logging (`logging/*`) | [parity_logging.md](phase17/parity_logging.md) | 41 | 0 | 0 | 0 | 0 | 0 | 0 | 41 |
 | Catchup (`catchup`) | [parity_catchup.md](phase17/parity_catchup.md) | 57 | 31 | 22 | 0 | 0 | 0 | 0 | 4 |
-| **Total** | | **3,399** | **1328** | **1003** | **299** | **3** | **0** | **0** | **766** |
+| **Total** | | **3,399** | **1329** | **1003** | **299** | **3** | **0** | **0** | **765** |
 

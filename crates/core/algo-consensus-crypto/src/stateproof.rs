@@ -160,6 +160,39 @@ pub enum StateProofError {
     /// count can satisfy the verification inequality. Matches go's
     /// `ErrNegativeNumOfRevealsEquation`.
     NegativeNumOfRevealsEquation,
+    /// `IsValid`: the signature's Merkle proof declares a `TreeDepth` above
+    /// `merklearray.MaxEncodedTreeDepth`. Matches go's
+    /// `checkSignatureProofPath` (`proofPathLength.go`, `v5.1.1-stable`)
+    /// returning `ErrTreeDepthTooLarge`.
+    SigProofTreeDepthTooLarge { pos: u64, tree_depth: u8 },
+    /// `IsValid`: the signature's Merkle proof does not carry exactly
+    /// `TreeDepth` path elements. Matches go's `checkSignatureProofPath`
+    /// returning `ErrUnexpectedPathLength` (`v5.1.1-stable`).
+    SigProofUnexpectedPathLength {
+        pos: u64,
+        path_len: usize,
+        tree_depth: u8,
+    },
+    /// `IsValid`: the signature's Merkle proof is not hashed with the Merkle
+    /// signature scheme's hash function (Sumhash). Matches go's
+    /// `Prover.IsValid` returning `ErrInvalidHashType` (`v5.1.1-stable`).
+    SigProofInvalidHashType { pos: u64 },
+}
+
+impl StateProofError {
+    /// Whether this is one of the errors go's `spProver.insertSig`
+    /// (`stateproof/builder.go`, `v5.1.1-stable`) turns into
+    /// `errSigProofRejected`: `errors.Is` `ErrUnexpectedPathLength`,
+    /// `ErrTreeDepthTooLarge` or `ErrInvalidHashType`. Only the
+    /// `IsValid` variants can reach `insertSig`.
+    pub fn is_sig_proof_rejection(&self) -> bool {
+        matches!(
+            self,
+            Self::SigProofTreeDepthTooLarge { .. }
+                | Self::SigProofUnexpectedPathLength { .. }
+                | Self::SigProofInvalidHashType { .. }
+        )
+    }
 }
 
 impl std::fmt::Display for StateProofError {
@@ -229,6 +262,23 @@ impl std::fmt::Display for StateProofError {
             Self::NegativeNumOfRevealsEquation => write!(
                 f,
                 "state proof creation failed: weights will not be able to satisfy the verification equation"
+            ),
+            Self::SigProofTreeDepthTooLarge { pos, tree_depth } => write!(
+                f,
+                "prover.IsValid: position = {pos}: tree depth is too large: signature proof TreeDepth {tree_depth}, maximum {}",
+                merklearray::MAX_ENCODED_TREE_DEPTH
+            ),
+            Self::SigProofUnexpectedPathLength {
+                pos,
+                path_len,
+                tree_depth,
+            } => write!(
+                f,
+                "prover.IsValid: position = {pos}: unexpected number of Merkle path elements: signature proof has {path_len} path elements for TreeDepth {tree_depth}"
+            ),
+            Self::SigProofInvalidHashType { pos } => write!(
+                f,
+                "prover.IsValid: position = {pos}: state proof uses an unexpected hash algorithm"
             ),
         }
     }
@@ -315,6 +365,41 @@ pub struct StateProof {
     /// array elements.
     pub reveals: BTreeMap<u64, Reveal>,
     pub positions_to_reveal: Vec<u64>,
+}
+
+impl StateProof {
+    /// Matches go's msgp-generated `StateProof.MsgIsZero`: every field is
+    /// its zero value (maps and slices are zero when empty).
+    pub fn is_zero(&self) -> bool {
+        fn proof_is_zero(p: &Proof) -> bool {
+            p.path.is_empty() && p.hash_factory.is_zero() && p.tree_depth == 0
+        }
+        self.sig_commit.is_empty()
+            && self.signed_weight == 0
+            && proof_is_zero(&self.sig_proofs)
+            && proof_is_zero(&self.part_proofs)
+            && self.merkle_signature_salt_version == 0
+            && self.reveals.is_empty()
+            && self.positions_to_reveal.is_empty()
+    }
+}
+
+/// Matches go's `StateProof.String()` (`crypto/stateproof/structs.go`,
+/// `v5.1.1-stable`): `StateProof: {}` for the zero value, otherwise
+/// `StateProof: {<SigCommit hex>, <SignedWeight>, <len(PositionsToReveal)>}`.
+impl std::fmt::Display for StateProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_zero() {
+            return write!(f, "StateProof: {{}}");
+        }
+        write!(
+            f,
+            "StateProof: {{{}, {}, {}}}",
+            hex::encode(&self.sig_commit),
+            self.signed_weight,
+            self.positions_to_reveal.len()
+        )
+    }
 }
 
 // ── buildCommittableSignature (committableSignatureSlot.go) ────────────
@@ -913,6 +998,24 @@ impl Prover {
             return Err(StateProofError::PositionWithZeroWeight { pos });
         }
 
+        // go v5.1.1 `checkSignatureProofPath` (proofPathLength.go): the
+        // proof an honest signer produces, exactly TreeDepth path elements.
+        // Runs whether or not the signature itself is verified.
+        let proof = &sig.proof.proof;
+        if proof.tree_depth as usize > merklearray::MAX_ENCODED_TREE_DEPTH {
+            return Err(StateProofError::SigProofTreeDepthTooLarge {
+                pos,
+                tree_depth: proof.tree_depth,
+            });
+        }
+        if proof.path.len() != proof.tree_depth as usize {
+            return Err(StateProofError::SigProofUnexpectedPathLength {
+                pos,
+                path_len: proof.path.len(),
+                tree_depth: proof.tree_depth,
+            });
+        }
+
         if verify_sig {
             sig.validate_salt_version(MERKLE_SIGNATURE_SCHEME_SALT_VERSION)
                 .map_err(|_| StateProofError::SaltVersionMismatch)?;
@@ -921,6 +1024,13 @@ impl Prover {
                     pos,
                     reason: e.to_string(),
                 })?;
+        }
+
+        // go v5.1.1 `Prover.IsValid`: the proof must use the Merkle
+        // signature scheme's hash function
+        // (`merklesignature.MerkleSignatureSchemeHashFunction`, Sumhash).
+        if proof.hash_factory.hash_type != merklearray::HashType::Sumhash {
+            return Err(StateProofError::SigProofInvalidHashType { pos });
         }
         Ok(())
     }
@@ -2260,6 +2370,154 @@ mod tests {
             .is_valid(0, &sig, true)
             .expect_err("zero-weight participant must be rejected");
         assert_eq!(err, StateProofError::PositionWithZeroWeight { pos: 0 });
+    }
+
+    /// go v5.1.1 `Prover.IsValid` + `checkSignatureProofPath`
+    /// (`crypto/stateproof/prover.go` L111-113, `proofPathLength.go`
+    /// L78-88): the signature's Merkle proof must carry exactly TreeDepth
+    /// path elements with TreeDepth <= MaxEncodedTreeDepth, checked whether
+    /// or not the signature is verified, after the zero-weight check.
+    #[test]
+    fn prover_is_valid_checks_signature_proof_path() {
+        let round = 0u64;
+        let msg = [8u8; 32];
+        let (secrets_list, participants, part_tree) = build_prover_participants(2, round, 100);
+        let prover = Prover::make_prover(msg, round, 50, participants.clone(), part_tree, 0)
+            .expect("make_prover");
+        let good = secrets_list[0]
+            .get_signer(round)
+            .sign_bytes(&msg)
+            .expect("sign");
+        let depth = good.proof.proof.tree_depth;
+        assert_eq!(good.proof.proof.path.len(), depth as usize);
+        prover.is_valid(0, &good, true).expect("honest signature");
+        prover.is_valid(0, &good, false).expect("honest signature");
+
+        for verify in [true, false] {
+            // One path element too many.
+            let mut long = good.clone();
+            long.proof.proof.path.push(vec![0u8; 64]);
+            let err = prover.is_valid(0, &long, verify).unwrap_err();
+            assert_eq!(
+                err,
+                StateProofError::SigProofUnexpectedPathLength {
+                    pos: 0,
+                    path_len: depth as usize + 1,
+                    tree_depth: depth,
+                }
+            );
+            assert!(err.is_sig_proof_rejection());
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "prover.IsValid: position = 0: unexpected number of Merkle path elements: \
+                     signature proof has {} path elements for TreeDepth {depth}",
+                    depth + 1
+                )
+            );
+
+            // TreeDepth not matching the path (one element short).
+            let mut short = good.clone();
+            short.proof.proof.tree_depth = depth + 1;
+            let err = prover.is_valid(0, &short, verify).unwrap_err();
+            assert_eq!(
+                err,
+                StateProofError::SigProofUnexpectedPathLength {
+                    pos: 0,
+                    path_len: depth as usize,
+                    tree_depth: depth + 1,
+                }
+            );
+
+            // TreeDepth above MaxEncodedTreeDepth wins over the length check.
+            let mut deep = good.clone();
+            deep.proof.proof.tree_depth = (merklearray::MAX_ENCODED_TREE_DEPTH + 1) as u8;
+            let err = prover.is_valid(0, &deep, verify).unwrap_err();
+            assert_eq!(
+                err,
+                StateProofError::SigProofTreeDepthTooLarge {
+                    pos: 0,
+                    tree_depth: 17
+                }
+            );
+            assert!(err.is_sig_proof_rejection());
+            assert_eq!(
+                err.to_string(),
+                "prover.IsValid: position = 0: tree depth is too large: \
+                 signature proof TreeDepth 17, maximum 16"
+            );
+
+            // A full MaxEncodedTreeDepth path with that depth passes the path
+            // check (the signature itself then fails verification).
+            let mut max = good.clone();
+            max.proof.proof.tree_depth = merklearray::MAX_ENCODED_TREE_DEPTH as u8;
+            max.proof.proof.path = vec![vec![0u8; 64]; merklearray::MAX_ENCODED_TREE_DEPTH];
+            let res = prover.is_valid(0, &max, verify);
+            if verify {
+                assert!(matches!(
+                    res,
+                    Err(StateProofError::SignatureVerificationFailed { pos: 0, .. })
+                ));
+            } else {
+                res.expect("path check passes at MaxEncodedTreeDepth");
+            }
+        }
+
+        // The zero-weight check comes first, as in go.
+        let mut zero = participants;
+        zero[0].weight = 0;
+        let (_, _, tree2) = build_prover_participants(2, round, 100);
+        let prover0 = Prover::make_prover(msg, round, 50, zero, tree2, 0).expect("make_prover");
+        let mut long = good.clone();
+        long.proof.proof.path.push(vec![0u8; 64]);
+        assert_eq!(
+            prover0.is_valid(0, &long, false).unwrap_err(),
+            StateProofError::PositionWithZeroWeight { pos: 0 }
+        );
+    }
+
+    /// go v5.1.1 `Prover.IsValid` (`crypto/stateproof/prover.go` L125-127):
+    /// after the (optional) signature check, the signature's Merkle proof
+    /// must use `merklesignature.MerkleSignatureSchemeHashFunction`.
+    #[test]
+    fn prover_is_valid_rejects_non_sumhash_signature_proof() {
+        let round = 0u64;
+        let msg = [9u8; 32];
+        let (secrets_list, participants, part_tree) = build_prover_participants(2, round, 100);
+        let prover =
+            Prover::make_prover(msg, round, 50, participants, part_tree, 0).expect("make_prover");
+        let mut sig = secrets_list[0]
+            .get_signer(round)
+            .sign_bytes(&msg)
+            .expect("sign");
+        sig.proof.proof.hash_factory.hash_type = merklearray::HashType::Sha512_256;
+        // Without signature verification (signatures reloaded from the
+        // node's own database) the hash-type check is what rejects it.
+        let err = prover.is_valid(0, &sig, false).unwrap_err();
+        assert_eq!(err, StateProofError::SigProofInvalidHashType { pos: 0 });
+        assert!(err.is_sig_proof_rejection());
+        assert_eq!(
+            err.to_string(),
+            "prover.IsValid: position = 0: state proof uses an unexpected hash algorithm"
+        );
+        // With verification, the Merkle proof no longer verifies under the
+        // commitment, which go reports first (errSignatureVerification).
+        let err = prover.is_valid(0, &sig, true).unwrap_err();
+        assert!(!err.is_sig_proof_rejection(), "{err:?}");
+    }
+
+    /// Matches go's `TestStateProofString` (`crypto/stateproof/prover_test.go`,
+    /// `v5.1.1-stable`).
+    #[test]
+    fn state_proof_string_matches_go() {
+        assert_eq!(StateProof::default().to_string(), "StateProof: {}");
+        let s = StateProof {
+            sig_commit: vec![0x01, 0xab],
+            signed_weight: 100,
+            positions_to_reveal: vec![1, 2, 3],
+            ..Default::default()
+        };
+        assert_eq!(s.to_string(), "StateProof: {01ab, 100, 3}");
     }
 
     #[test]
