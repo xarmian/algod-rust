@@ -12,7 +12,7 @@ P2P_INTEROP_CLUSTER := ops/mixed-cluster-p2p
 P2P_INTEROP_1V1_CLUSTER := ops/mixed-cluster-p2p-1v1
 
 .PHONY: build test fmt fmt-check clippy lint deny ci clean coverage coverage-lcov
-.PHONY: arg-gate-table
+.PHONY: arg-gate-table phase17-parity
 .PHONY: validate-api-up validate-api-down validate-api-status validate-api-logs validate-api
 .PHONY: replay-mainnet replay-testnet replay-stateful replay-mainnet-stateful replay-mainnet-1k
 .PHONY: avm-replay avm-replay-mainnet
@@ -68,7 +68,12 @@ arg-gate-table:
 type-track-table:
 	python3 scripts/gen_type_track_table.py --check
 
-lint: fmt-check clippy divergences arg-gate-table type-track-table
+## The Phase 17 test-parity map is pinned, gap-free and links only existing Rust tests (issue #2678).
+phase17-parity:
+	python3 scripts/phase17_parity_delta_test.py
+	python3 scripts/phase17_parity_delta.py check
+
+lint: fmt-check clippy divergences arg-gate-table type-track-table phase17-parity
 
 deny:
 	cargo deny check

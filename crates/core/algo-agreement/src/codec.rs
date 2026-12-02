@@ -1578,6 +1578,50 @@ mod tests {
         assert_eq!(keys, vec!["p", "p1s", "p2", "p2s", "ps", "s"]);
     }
 
+    /// Standalone randomized round-trip for go's `crypto.OneTimeSignature`
+    /// (`TestMarshalUnmarshalOneTimeSignature` /
+    /// `TestRandomizedEncodingOneTimeSignature`, `crypto/msgp_gen_test.go`)
+    /// through the codec the `unauthenticatedVote.Sig` / bundle `sig` wire
+    /// fields use: `encode_one_time_signature` and the go-msgp decoder
+    /// `one_time_signature_into`. 1000 randomized instances, matching go's
+    /// `protocol.RunEncodingTest`; like go's `MarshalUnmarshal` test, nothing
+    /// may be left over after the decode. (Restored for #2678 after #2523
+    /// removed the old decoder this test used.)
+    #[test]
+    fn one_time_signature_standalone_randomized_roundtrip() {
+        use rand::{Rng, SeedableRng};
+        use rand_chacha::ChaCha20Rng;
+
+        let mut rng = ChaCha20Rng::seed_from_u64(0x0751_5300);
+        for i in 0..1000 {
+            let mut original = make_zero_sig();
+            rng.fill_bytes(&mut original.sig);
+            rng.fill_bytes(&mut original.pk);
+            rng.fill_bytes(&mut original.pk_sig_old);
+            rng.fill_bytes(&mut original.pk2);
+            rng.fill_bytes(&mut original.pk1_sig);
+            rng.fill_bytes(&mut original.pk2_sig);
+
+            let encoded = encode_one_time_signature(&original);
+            let mut rd: &[u8] = &encoded;
+            let mut decoded = make_nonzero_sig();
+            one_time_signature_into(&mut rd, &mut decoded).expect("decode should succeed");
+            assert!(rd.is_empty(), "iteration {i}: {} bytes left over", rd.len());
+
+            assert_eq!(decoded.sig, original.sig, "iteration {i}: sig mismatch");
+            assert_eq!(decoded.pk, original.pk, "iteration {i}: pk mismatch");
+            assert_eq!(decoded.pk_sig_old, original.pk_sig_old, "iteration {i}");
+            assert_eq!(decoded.pk2, original.pk2, "iteration {i}: pk2 mismatch");
+            assert_eq!(decoded.pk1_sig, original.pk1_sig, "iteration {i}");
+            assert_eq!(decoded.pk2_sig, original.pk2_sig, "iteration {i}");
+            assert_eq!(
+                encode_one_time_signature(&decoded),
+                encoded,
+                "iteration {i}"
+            );
+        }
+    }
+
     // ── Credential encoding tests ────────────────────────────────────────
 
     #[test]

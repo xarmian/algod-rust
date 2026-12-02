@@ -30,7 +30,12 @@
 #                  `unclassified`, and `not-implemented` / `missing-test` /
 #                  `partial` are all zero, except the named, user-accepted
 #                  rows in ACCEPTED_PARTIAL_ROWS (exactly those; any other
-#                  `partial` row fails). Non-zero exit on any failure.
+#                  `partial` row fails), and every Rust test a row links
+#                  exists: the linked file at its path (line anchors are
+#                  ignored) and each test named in the link text defined in
+#                  it (`fn name`, a `mod name` test module, a
+#                  macro-generated `foo!(name, ..)` test, or the
+#                  `tests/name.rs` binary). Non-zero exit on any failure.
 #                  This is what the algod-version-upgrade skill's Stage 7
 #                  runs before an upgrade epic may close.
 #
@@ -662,6 +667,91 @@ def cmd_repin(args: argparse.Namespace) -> int:
 
 
 # ----------------------------------------------------------------------------
+# Rust-test link integrity (issue #2678)
+# ----------------------------------------------------------------------------
+
+# A Markdown link inside a row's Rust-tests cell.
+MD_LINK_RE = re.compile(r"\[(?P<text>[^\]]*)\]\((?P<url>[^)\s]+)\)")
+# Links to this repo's own blob on GitHub resolve to the working tree.
+REPO_BLOB_PREFIX = "https://github.com/xarmian/algod-rust/blob/main/"
+# A Rust test name named in a link text: snake_case with at least one `_`
+# (so prose words such as "and" or "see" are not mistaken for names).
+RUST_TEST_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*_[a-z0-9_]*$")
+
+
+def rust_tests_cell(line: str) -> str:
+    """The second cell of a parity row (the Rust tests), between the Go link
+    cell and the status cell."""
+    m = ROW_LINK_RE.match(line)
+    if not m:
+        return ""
+    start = m.end()
+    sm = STATUS_RE.search(line[start - 1 :])
+    return line[start : start - 1 + sm.start()] if sm else line[start:]
+
+
+def rust_names_in_link_text(text: str) -> list[str]:
+    """Rust test names a link text names: `a`, `a / b / c`, `a, b`,
+    `` `mod::a` ``, `a()`; the last `::` segment of a path."""
+    toks = [t for t in re.split(r"[\s/,+]+", text) if t]
+    names = []
+    for tok in toks:
+        tok = tok.strip("`()").split("::")[-1]
+        if tok.endswith("()"):
+            tok = tok[:-2]
+        # A lone identifier is a test name even without `_` (`basics`).
+        if RUST_TEST_NAME_RE.match(tok) or (len(toks) == 1 and re.match(r"^[a-z][a-z0-9_]*$", tok)):
+            names.append(tok)
+    return names
+
+
+def defines_rust_test(src: str, name: str, target: Path) -> bool:
+    """`fn name`, `mod name` (a test module), a macro-generated test
+    (`some_test!(name, ...)`), or the integration-test binary itself
+    (`tests/name.rs`)."""
+    if target.stem == name:
+        return True
+    e = re.escape(name)
+    return re.search(r"\b(?:fn|mod)\s+" + e + r"\b|\w!\s*[(\[{]\s*" + e + r"\b", src) is not None
+
+
+def check_rust_test_links(rows_files: list[Path]) -> list[str]:
+    """Every Rust test a parity row links must exist: the linked file at the
+    linked path (line anchors are ignored) and, for a `.rs` file, each test
+    name in the link text defined in that file."""
+    failures: list[str] = []
+    cache: dict[Path, str] = {}
+    for p in rows_files:
+        if not p.exists():
+            continue
+        for lineno, line in enumerate(p.read_text(encoding="utf-8").splitlines(), start=1):
+            if not ROW_LINK_RE.match(line):
+                continue
+            for lm in MD_LINK_RE.finditer(rust_tests_cell(line)):
+                text, url = lm.group("text"), lm.group("url")
+                if url.startswith(REPO_BLOB_PREFIX):
+                    target = REPO_ROOT / url[len(REPO_BLOB_PREFIX) :].split("#")[0]
+                elif "://" in url:
+                    continue
+                else:
+                    target = (p.parent / url.split("#")[0]).resolve()
+                if not target.is_relative_to(REPO_ROOT):
+                    failures.append(f"{rel(p)}:{lineno}: [{text}]({url}): link points outside the repository")
+                    continue
+                if not target.exists():
+                    failures.append(f"{rel(p)}:{lineno}: [{text}]({url}): linked file does not exist")
+                    continue
+                if target.is_dir() or target.suffix != ".rs":
+                    continue
+                if target not in cache:
+                    cache[target] = target.read_text(encoding="utf-8", errors="replace")
+                for name in rust_names_in_link_text(text):
+                    if not defines_rust_test(cache[target], name, target):
+                        failures.append(f"{rel(p)}:{lineno}: [{text}]({url}): no test `{name}` in {rel(target)}")
+    return failures
+
+
+# ----------------------------------------------------------------------------
 # Subcommand: check
 # ----------------------------------------------------------------------------
 
@@ -715,6 +805,9 @@ def cmd_check(args: argparse.Namespace) -> int:
     for t in inventory:
         if t.key not in row_keys:
             failures.append(f"no parity row for {t.file} {t.name} (area parity_{area_for_package(t.package)}.md)")
+
+    # Every linked Rust test exists where the row says it is (issue #2678).
+    failures.extend(check_rust_test_links(parity_files()))
 
     # Stray OLD-tag links anywhere under docs/phase17 (notes/prose) or the index.
     for p in list(PHASE17_DIR.glob("*.md")) + [SUMMARY_PATH]:

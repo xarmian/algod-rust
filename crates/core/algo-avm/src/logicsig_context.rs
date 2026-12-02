@@ -1071,6 +1071,99 @@ mod tests {
         assert_eq!(unaccounted(&many, &all), None, "all of EvalMaxArgs");
     }
 
+    /// go's `TestUnaccountedArg` (`data/transactions/logic/eval_test.go`)
+    /// end to end: each row's program is assembled and run as a LogicSig at
+    /// every version from its minimum to the assembler maximum, must
+    /// approve, and the context then reports go's unaccounted index. go also
+    /// runs every row with its blank args as both `[]byte{}` and `nil`; the
+    /// args reach algod-rust's evaluator as `Vec<u8>`, where both are the
+    /// same empty vector, so the one run covers both. Issue #2678.
+    #[test]
+    fn unaccounted_arg_programs_match_go_at_every_version() {
+        use crate::assembler::assemble_string;
+        use crate::eval::run_logicsig_program;
+        use crate::group::GroupBudget;
+        use crate::opcode::MAX_AVM_VERSION;
+
+        let loop_255 =
+            "int 0; loop: dup; args; pop; int 1; +; dup; int 255; <; bnz loop; pop; int 1";
+        let many: Vec<&str> = vec![""; 255];
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(&str, u8, &str, Vec<&str>, Option<usize>)> = vec![
+            ("none supplied", 1, "int 1", vec![], None),
+            ("all read", 1, "arg 0; arg 1; ==", vec!["a", "a"], None),
+            (
+                "unread above",
+                1,
+                "arg 0; len; int 1; ==",
+                vec!["a", "b"],
+                Some(1),
+            ),
+            (
+                "empty above",
+                1,
+                "arg 0; len; int 1; ==",
+                vec!["a", ""],
+                Some(1),
+            ),
+            (
+                "empty holes below",
+                1,
+                "arg 2; len; int 1; ==",
+                vec!["", "", "x"],
+                None,
+            ),
+            (
+                "filled hole below",
+                1,
+                "arg 2; len; int 1; ==",
+                vec!["j", "", "x"],
+                Some(0),
+            ),
+            ("empty arg read", 1, "arg 0; len; !", vec![""], None),
+            (
+                "same arg twice",
+                1,
+                "arg 0; arg 0; ==",
+                vec!["x", "y"],
+                Some(1),
+            ),
+            (
+                "dynamic access",
+                5,
+                "int 0; args; int 1; args; !=",
+                vec!["x", "y"],
+                None,
+            ),
+            ("all of EvalMaxArgs", 5, loop_255, many, None),
+        ];
+
+        let group = vec![make_pay_stxn([0x10; 32])];
+        let params = ConsensusParams {
+            logic_sig_version: MAX_AVM_VERSION as u64,
+            ..ConsensusParams::default()
+        };
+        for (name, min_ver, source, args, want) in rows {
+            for v in min_ver..=MAX_AVM_VERSION {
+                let program = assemble_string(&format!("#pragma version {v}\n{source}\n"))
+                    .unwrap_or_else(|e| panic!("{name} v{v}: assemble: {e:?}"))
+                    .program;
+                let mut ctx = LogicSigAvmContext::new(
+                    &group,
+                    0,
+                    &program,
+                    args.iter().map(|a| a.as_bytes().to_vec()).collect(),
+                    params.clone(),
+                );
+                let mut budget = GroupBudget::for_logicsig(1);
+                let pass = run_logicsig_program(&program, &mut ctx, &mut budget)
+                    .unwrap_or_else(|e| panic!("{name} v{v}: eval: {e}"));
+                assert!(pass, "{name} v{v}: must approve");
+                assert_eq!(ctx.unaccounted_arg(), want, "{name} v{v}");
+            }
+        }
+    }
+
     #[test]
     fn failed_arg_read_does_not_mark_the_index() {
         let group = vec![make_pay_stxn([0x10; 32])];

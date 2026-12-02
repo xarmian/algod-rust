@@ -1327,4 +1327,202 @@ mod tests {
             .expect("wrapped sum equals the threshold");
         assert_eq!(ok.total_weight, t);
     }
+
+    // ── Randomized msgpack round-trips of the verified forms ────────────
+    //
+    // go's `TestMarshalUnmarshalvote` / `TestRandomizedEncodingvote` /
+    // `TestMarshalUnmarshalbundle` / `TestRandomizedEncodingbundle`
+    // (`agreement/msgp_gen_test.go`) check that the verified `vote` and
+    // `bundle` survive their encoder losslessly. go only encodes these
+    // forms into its own crash state; algod-rust's crash state
+    // (`persistence::encode`) writes them with `rmp_serde::to_vec_named`,
+    // so that is the encoding round-tripped here (not go's bytes: the go-msgp
+    // codec of these forms had no production caller and was removed by
+    // #2523). Issue #2678.
+
+    /// Deterministic generator (no dependence on `rand`'s API).
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0
+        }
+        fn bytes<const N: usize>(&mut self) -> [u8; N] {
+            let mut out = [0u8; N];
+            for b in out.iter_mut() {
+                *b = (self.next_u64() >> 56) as u8;
+            }
+            out
+        }
+        fn ots(&mut self) -> OneTimeSignature {
+            OneTimeSignature {
+                sig: self.bytes(),
+                pk: self.bytes(),
+                pk_sig_old: self.bytes(),
+                pk2: self.bytes(),
+                pk1_sig: self.bytes(),
+                pk2_sig: self.bytes(),
+            }
+        }
+        fn proposal_value(&mut self) -> ProposalValue {
+            ProposalValue {
+                original_period: Period(self.next_u64()),
+                original_proposer: Address(self.bytes()),
+                block_digest: Digest(self.bytes()),
+                encoding_digest: Digest(self.bytes()),
+            }
+        }
+        fn vote(&mut self) -> Vote {
+            use crate::credential::{Credential, HashableCredential};
+            Vote {
+                raw_vote: RawVote {
+                    sender: Address(self.bytes()),
+                    round: Round(self.next_u64()),
+                    period: Period(self.next_u64()),
+                    step: Step(self.next_u64()),
+                    proposal: self.proposal_value(),
+                },
+                cred: Credential {
+                    weight: self.next_u64(),
+                    vrf_out: Digest(self.bytes()),
+                    domain_separation_enabled: self.next_u64() & 1 == 1,
+                    hashable: HashableCredential {
+                        raw_out: self.bytes(),
+                        member: Address(self.bytes()),
+                        iter: self.next_u64(),
+                    },
+                    proof: self.bytes(),
+                },
+                sig: self.ots(),
+                validated_at: std::time::Duration::from_nanos(self.next_u64()),
+            }
+        }
+        fn bundle(&mut self) -> Bundle {
+            let n_votes = (self.next_u64() % 4) as usize;
+            let n_equiv = (self.next_u64() % 3) as usize;
+            let u = UnauthenticatedBundle {
+                round: Round(self.next_u64()),
+                period: Period(self.next_u64()),
+                step: Step(self.next_u64()),
+                proposal: self.proposal_value(),
+                votes: (0..n_votes)
+                    .map(|_| VoteAuthenticator {
+                        sender: Address(self.bytes()),
+                        cred: UnauthenticatedCredential {
+                            proof: self.bytes(),
+                        },
+                        sig: self.ots(),
+                    })
+                    .collect(),
+                equivocation_votes: (0..n_equiv)
+                    .map(|_| EquivocationVoteAuthenticator {
+                        sender: Address(self.bytes()),
+                        cred: UnauthenticatedCredential {
+                            proof: self.bytes(),
+                        },
+                        sigs: [self.ots(), self.ots()],
+                        proposals: [self.proposal_value(), self.proposal_value()],
+                    })
+                    .collect(),
+            };
+            Bundle {
+                u,
+                votes: (0..n_votes + n_equiv).map(|_| self.vote()).collect(),
+                total_weight: self.next_u64(),
+            }
+        }
+    }
+
+    fn assert_votes_equal(a: &Vote, b: &Vote) {
+        assert_eq!(a.raw_vote, b.raw_vote);
+        assert_eq!(a.cred, b.cred);
+        assert_eq!(a.sig.sig, b.sig.sig);
+        assert_eq!(a.sig.pk, b.sig.pk);
+        assert_eq!(a.sig.pk_sig_old, b.sig.pk_sig_old);
+        assert_eq!(a.sig.pk2, b.sig.pk2);
+        assert_eq!(a.sig.pk1_sig, b.sig.pk1_sig);
+        assert_eq!(a.sig.pk2_sig, b.sig.pk2_sig);
+        assert_eq!(a.validated_at, b.validated_at);
+    }
+
+    #[test]
+    fn vote_randomized_msgpack_roundtrip() {
+        let mut rng = Lcg(0x766f_7465);
+        for i in 0..200 {
+            let v = rng.vote();
+            let bytes = rmp_serde::to_vec_named(&v).expect("msgpack serialize");
+            let back: Vote = rmp_serde::from_slice(&bytes).expect("msgpack decode");
+            assert_votes_equal(&back, &v);
+            assert_eq!(
+                rmp_serde::to_vec_named(&back).unwrap(),
+                bytes,
+                "iteration {i}: re-encoding differs"
+            );
+        }
+        // The zero-valued vote too (go's MarshalUnmarshal starts from it).
+        let zero = Vote {
+            validated_at: std::time::Duration::ZERO,
+            ..Lcg(0).vote()
+        };
+        let bytes = rmp_serde::to_vec_named(&zero).unwrap();
+        let back: Vote = rmp_serde::from_slice(&bytes).unwrap();
+        assert_votes_equal(&back, &zero);
+    }
+
+    #[test]
+    fn bundle_randomized_msgpack_roundtrip() {
+        let mut rng = Lcg(0x6275_6e64_6c65);
+        for i in 0..200 {
+            let b = rng.bundle();
+            let bytes = rmp_serde::to_vec_named(&b).expect("msgpack serialize");
+            let back: Bundle = rmp_serde::from_slice(&bytes).expect("msgpack decode");
+            assert_eq!(back.total_weight, b.total_weight);
+            assert_eq!(back.u.round, b.u.round);
+            assert_eq!(back.u.period, b.u.period);
+            assert_eq!(back.u.step, b.u.step);
+            assert_eq!(back.u.proposal, b.u.proposal);
+            assert_eq!(back.u.votes.len(), b.u.votes.len());
+            for (x, y) in back.u.votes.iter().zip(&b.u.votes) {
+                assert_eq!(x.sender, y.sender);
+                assert_eq!(x.cred.proof, y.cred.proof);
+                assert_eq!(x.sig.sig, y.sig.sig);
+            }
+            assert_eq!(
+                back.u.equivocation_votes.len(),
+                b.u.equivocation_votes.len()
+            );
+            for (x, y) in back
+                .u
+                .equivocation_votes
+                .iter()
+                .zip(&b.u.equivocation_votes)
+            {
+                assert_eq!(x.sender, y.sender);
+                assert_eq!(x.proposals, y.proposals);
+                assert_eq!(x.sigs[1].pk2_sig, y.sigs[1].pk2_sig);
+            }
+            assert_eq!(back.votes.len(), b.votes.len());
+            for (x, y) in back.votes.iter().zip(&b.votes) {
+                assert_votes_equal(x, y);
+            }
+            assert_eq!(
+                rmp_serde::to_vec_named(&back).unwrap(),
+                bytes,
+                "iteration {i}: re-encoding differs"
+            );
+        }
+        let empty = Bundle {
+            u: UnauthenticatedBundle::default(),
+            votes: Vec::new(),
+            total_weight: 0,
+        };
+        let bytes = rmp_serde::to_vec_named(&empty).unwrap();
+        let back: Bundle = rmp_serde::from_slice(&bytes).unwrap();
+        assert!(back.votes.is_empty() && back.u.votes.is_empty());
+        assert_eq!(rmp_serde::to_vec_named(&back).unwrap(), bytes);
+    }
 }
