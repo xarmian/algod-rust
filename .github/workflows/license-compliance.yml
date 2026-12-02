@@ -41,6 +41,12 @@ name: License Compliance
 #                          (tests/fixtures/go_op_types.jsonl); a stale table
 #                          fails. scripts/gen_type_track_table.py --check, pure
 #                          Python.
+#   phase17-parity-map   - issue #2678: the Phase 17 go-algorand <-> algod-rust
+#                          test-parity map is pinned, complete and gap-free, and
+#                          every Rust test a row links exists (file at the
+#                          linked path, test name defined in it).
+#                          scripts/phase17_parity_delta.py check (without
+#                          --go-algorand: no go checkout), pure Python.
 
 on:
   pull_request:
@@ -161,3 +167,17 @@ jobs:
 
       - name: Check type_track_table.rs against go's type dump
         run: python3 scripts/gen_type_track_table.py --check
+
+  phase17-parity-map:
+    name: Phase 17 Parity Map Integrity
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check the parity map and its Rust test links
+        run: |
+          python3 scripts/phase17_parity_delta_test.py
+          python3 scripts/phase17_parity_delta.py check

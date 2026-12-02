@@ -2975,6 +2975,21 @@ mod tests {
         assert_eq!(v43, expected);
     }
 
+    /// go `TestConsensusLatestVersion` (`config/config_test.go`): the
+    /// current consensus version is a known version and approves no
+    /// upgrade (the latest version has nowhere to upgrade to). Unlike the
+    /// per-version tests above, this holds whatever version is current.
+    #[test]
+    fn consensus_current_version_is_known_and_approves_no_upgrade() {
+        assert!(KNOWN_PROTOCOL_VERSIONS.contains(&CONSENSUS_CURRENT_VERSION));
+        let latest = consensus_params_for_version(CONSENSUS_CURRENT_VERSION)
+            .expect("ConsensusCurrentVersion must be a known version");
+        assert_eq!(
+            latest.approved_upgrade, None,
+            "the latest consensus version must not approve any upgrade"
+        );
+    }
+
     #[test]
     fn test_v43_is_current_and_future_derives_from_it() {
         assert_eq!(CONSENSUS_CURRENT_VERSION, CONSENSUS_V43);
