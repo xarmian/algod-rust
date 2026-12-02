@@ -114,8 +114,8 @@ impl SpProver {
     }
 
     fn decode_into(rd: &mut &[u8], s: &mut Self) -> Result<()> {
-        let mut keys = rmp_decode::struct_keys(rd, s, "stateproof.spProver")?;
-        while let Some(key) = keys.next(rd)? {
+        for _ in 0..map_fields(rd, s)? {
+            let key = rmp_decode::read_key_bytes(rd)?;
             match key {
                 b"prv" => rmp_decode::read_pointer_into(
                     rd,
@@ -163,8 +163,8 @@ impl ProverPersistedFields {
     /// go `stateproof.Prover.UnmarshalMsg` (`crypto/stateproof/msgp_gen.go`):
     /// the persisted fields, decoded into the value already there.
     fn decode_into(rd: &mut &[u8], s: &mut Self) -> Result<()> {
-        let mut keys = rmp_decode::struct_keys(rd, s, "stateproof.Prover")?;
-        while let Some(key) = keys.next(rd)? {
+        for _ in 0..map_fields(rd, s)? {
+            let key = rmp_decode::read_key_bytes(rd)?;
             match key {
                 b"data" => rmp_decode::read_fixed_bytes_into_go_compat(rd, &mut s.data)?,
                 b"rnd" => s.round = rmp_decode::read_u64(rd)?,
@@ -195,8 +195,8 @@ impl ProverPersistedFields {
 impl MerkleArrayTree {
     /// go `merklearray.Tree.UnmarshalMsg` (`crypto/merklearray/msgp_gen.go`).
     fn decode_into(rd: &mut &[u8], s: &mut Self) -> Result<()> {
-        let mut keys = rmp_decode::struct_keys(rd, s, "merklearray.Tree")?;
-        while let Some(key) = keys.next(rd)? {
+        for _ in 0..map_fields(rd, s)? {
+            let key = rmp_decode::read_key_bytes(rd)?;
             match key {
                 b"lvls" => {
                     rmp_decode::read_slice_into(
@@ -223,6 +223,20 @@ impl MerkleArrayTree {
         }
         Ok(())
     }
+}
+
+/// The field count of a go struct (`msgp.ReadMapHeaderBytes` in a generated
+/// `UnmarshalMsg`): nil resets `s` to its zero value and has no fields, a map
+/// its entries, anything else (an array included, msgp 1.1.66) is an error.
+fn map_fields<T: Default>(rd: &mut &[u8], s: &mut T) -> Result<u32> {
+    if rmp_decode::try_read_nil(rd) {
+        *s = T::default();
+        return Ok(0);
+    }
+    rmp::decode::read_map_len(rd).map_err(|e| algo_error::AlgoError::Codec {
+        source: format!("msgp: read map header: {e}").into(),
+        context: "sp_prover".into(),
+    })
 }
 
 /// go `crypto.GenericDigest.UnmarshalMsg`: at most `MaxHashDigestSize`
