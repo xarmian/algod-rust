@@ -1044,7 +1044,8 @@ fn inner_group_usage_based_fee_shortfall_reports_net_amount() {
 
 /// Port of go-algorand's `TestInnerGroup` (`evalAppTxn_test.go`) fee-text
 /// cases, with go's test proto (`MinTxnFee` 1001, `MaxTxnNoteBytes` 500,
-/// `MaxAbsoluteTxnNoteBytes` 550) and its 401 fee credit. The default fees
+/// `MaxAbsoluteTxnNoteBytes` 550, `PerByteTxnSurcharge` 1000) and its 401
+/// fee credit. The default fees
 /// are 600 and 1001 (1601 in all); a 540-byte Note raises the second
 /// transaction's requirement to 1042, so the group needs 2043 and is 41 short
 /// after the credit. go: `group fee 1.601mA too small (needs 41uA more) for 2
@@ -1065,6 +1066,7 @@ fn inner_group_note_fee_shortfall_text_ported_from_go_test_inner_group() {
         ctx.consensus.min_txn_fee = 1001;
         ctx.consensus.max_txn_note_bytes = 500;
         ctx.consensus.max_absolute_txn_note_bytes = 550;
+        ctx.consensus.per_byte_txn_surcharge = 1000;
         ctx.fee_credit = 401;
         ctx.fee_residue = 0;
 
