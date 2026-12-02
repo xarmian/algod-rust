@@ -46,9 +46,8 @@ pub const SCHEMA_ID: &str = "v1";
 
 /// go: `defaultSinkAddr`.
 pub const DEFAULT_SINK_ADDR: [u8; 32] = [
-    0x07, 0xda, 0xcb, 0x4b, 0x6d, 0x9e, 0xd1, 0x41, 0xb1, 0x75, 0x76, 0xbd, 0x45, 0x9a, 0xe6,
-    0x42, 0x1d, 0x48, 0x6d, 0xa3, 0xd4, 0xef, 0x22, 0x47, 0xc4, 0x09, 0xa3, 0x96, 0xb8, 0x2e,
-    0xa2, 0x21,
+    0x07, 0xda, 0xcb, 0x4b, 0x6d, 0x9e, 0xd1, 0x41, 0xb1, 0x75, 0x76, 0xbd, 0x45, 0x9a, 0xe6, 0x42,
+    0x1d, 0x48, 0x6d, 0xa3, 0xd4, 0xef, 0x22, 0x47, 0xc4, 0x09, 0xa3, 0x96, 0xb8, 0x2e, 0xa2, 0x21,
 ];
 /// go: `defaultPoolAddr` (all 0xff).
 pub const DEFAULT_POOL_ADDR: [u8; 32] = [0xff; 32];
@@ -215,8 +214,12 @@ pub fn write_root_key(path: &Path, seed: &[u8; 32]) -> Result<[u8; 32], GenError
         buf
     };
     let _ = std::fs::remove_file(path);
-    let conn = rusqlite::Connection::open(path)
-        .map_err(|e| GenError::Msg(format!("couldn't open root DB accessor {}: {e}", path.display())))?;
+    let conn = rusqlite::Connection::open(path).map_err(|e| {
+        GenError::Msg(format!(
+            "couldn't open root DB accessor {}: {e}",
+            path.display()
+        ))
+    })?;
     conn.execute_batch("create table RootAccount (\n       data blob --*  msgpack encoding of RootAccount.secrets\n);")
         .map_err(|e| GenError::Msg(format!("ImportRoot: failed to install database: {e}")))?;
     conn.execute("insert into RootAccount values (?)", [&blob])
@@ -226,17 +229,35 @@ pub fn write_root_key(path: &Path, seed: &[u8; 32]) -> Result<[u8; 32], GenError
 
 /// go: `loadRootKey` -- the account address of an existing root key file.
 pub fn read_root_key_address(path: &Path) -> Result<[u8; 32], GenError> {
-    let conn = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| GenError::Msg(format!("couldn't load existing root file {}: {e}", path.display())))?;
+    let conn =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| {
+                GenError::Msg(format!(
+                    "couldn't load existing root file {}: {e}",
+                    path.display()
+                ))
+            })?;
     let blob: Vec<u8> = conn
         .query_row("SELECT data FROM RootAccount", [], |row| row.get(0))
-        .map_err(|e| GenError::Msg(format!("could not restore existing root file {}: {e}", path.display())))?;
+        .map_err(|e| {
+            GenError::Msg(format!(
+                "could not restore existing root file {}: {e}",
+                path.display()
+            ))
+        })?;
     let mut rd: &[u8] = &blob;
-    let value = rmpv::decode::read_value(&mut rd)
-        .map_err(|e| GenError::Msg(format!("could not restore existing root file {}: {e}", path.display())))?;
-    let map = value
-        .as_map()
-        .ok_or_else(|| GenError::Msg(format!("could not restore existing root file {}", path.display())))?;
+    let value = rmpv::decode::read_value(&mut rd).map_err(|e| {
+        GenError::Msg(format!(
+            "could not restore existing root file {}: {e}",
+            path.display()
+        ))
+    })?;
+    let map = value.as_map().ok_or_else(|| {
+        GenError::Msg(format!(
+            "could not restore existing root file {}",
+            path.display()
+        ))
+    })?;
     for (k, v) in map {
         if k.as_str() == Some("SignatureVerifier") {
             if let Some(bytes) = v.as_slice() {
@@ -274,7 +295,10 @@ fn make_wallet(
     first: u64,
     last: u64,
     dilution: u64,
-    counters: &(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize),
+    counters: &(
+        std::sync::atomic::AtomicUsize,
+        std::sync::atomic::AtomicUsize,
+    ),
     log: &std::sync::Mutex<&mut (dyn Write + Send)>,
 ) -> Result<WalletKeys, GenError> {
     use std::sync::atomic::Ordering;
@@ -403,8 +427,12 @@ pub fn generate_genesis_files(
     log: &mut (dyn Write + Send),
 ) -> Result<Generated, GenError> {
     let (proto, params, mut allocation) = setup_allocations(genesis)?;
-    std::fs::create_dir_all(out_dir)
-        .map_err(|e| GenError::Msg(format!("couldn't make output directory '{}': {e}", out_dir.display())))?;
+    std::fs::create_dir_all(out_dir).map_err(|e| {
+        GenError::Msg(format!(
+            "couldn't make output directory '{}': {e}",
+            out_dir.display()
+        ))
+    })?;
 
     let fee_sink = parse_address(&genesis.fee_sink, DEFAULT_SINK_ADDR)?;
     let rewards_pool = parse_address(&genesis.rewards_pool, DEFAULT_POOL_ADDR)?;
@@ -431,8 +459,10 @@ pub fn generate_genesis_files(
             * 2;
         let next = std::sync::atomic::AtomicUsize::new(0);
         let failed = std::sync::atomic::AtomicBool::new(false);
-        let slots: Vec<std::sync::Mutex<Option<Result<WalletKeys, GenError>>>> =
-            allocation.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        let slots: Vec<std::sync::Mutex<Option<Result<WalletKeys, GenError>>>> = allocation
+            .iter()
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
         std::thread::scope(|scope| {
             for _ in 0..workers.min(allocation.len().max(1)) {
                 scope.spawn(|| loop {
@@ -441,7 +471,9 @@ pub fn generate_genesis_files(
                         return;
                     }
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(alloc) = allocation.get(i) else { return };
+                    let Some(alloc) = allocation.get(i) else {
+                        return;
+                    };
                     let r = make_wallet(out_dir, alloc, first, last, dilution, &counters, &log);
                     if r.is_err() {
                         failed.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -524,7 +556,10 @@ pub fn generate_genesis_files(
     );
     g.insert("network".into(), json!(genesis.network_name));
     g.insert("proto".into(), json!(proto));
-    g.insert("rwd".into(), json!(Address(rewards_pool).to_algorand_string()));
+    g.insert(
+        "rwd".into(),
+        json!(Address(rewards_pool).to_algorand_string()),
+    );
     // (go omits a zero timestamp: its genesis.json has no "timestamp" key)
 
     let genesis_path = out_dir.join("genesis.json");
@@ -602,7 +637,10 @@ mod tests {
     #[test]
     fn go_file_names() {
         assert_eq!(root_key_filename("Wallet1"), "Wallet1.rootkey");
-        assert_eq!(part_key_filename("Wallet1", 0, 30000), "Wallet1.0.30000.partkey");
+        assert_eq!(
+            part_key_filename("Wallet1", 0, 30000),
+            "Wallet1.0.30000.partkey"
+        );
     }
 
     #[test]
@@ -631,13 +669,20 @@ mod tests {
             stakes
                 .iter()
                 .enumerate()
-                .map(|(i, s)| Allocation { name: format!("W{i}"), stake: *s, online: false })
+                .map(|(i, s)| Allocation {
+                    name: format!("W{i}"),
+                    stake: *s,
+                    online: false,
+                })
                 .collect()
         };
         // short by 2: first two wallets get +1
         let mut a = mk(&[10, 10, 10]);
         fixup_round_off(&mut a, 1, 32).unwrap();
-        assert_eq!(a.iter().map(|x| x.stake).collect::<Vec<_>>(), vec![11, 11, 10]);
+        assert_eq!(
+            a.iter().map(|x| x.stake).collect::<Vec<_>>(),
+            vec![11, 11, 10]
+        );
         // over by 2: removed from wallets above the minimum
         let mut a = mk(&[10, 10, 10]);
         fixup_round_off(&mut a, 1, 28).unwrap();
@@ -645,7 +690,11 @@ mod tests {
         // over, but every wallet is at the minimum: go spins forever, this errors
         let mut a = mk(&[5, 5]);
         let e = fixup_round_off(&mut a, 5, 8).unwrap_err();
-        assert!(e.to_string().starts_with("Amounts don't add up to TotalMoney - off by "), "{e}");
+        assert!(
+            e.to_string()
+                .starts_with("Amounts don't add up to TotalMoney - off by "),
+            "{e}"
+        );
     }
 
     #[test]
@@ -659,11 +708,12 @@ mod tests {
         // not a sqlite database at all
         std::fs::write(&part, b"this is not a database").unwrap();
         let e = generate_genesis_files(&genesis, tmp.path(), &mut log).unwrap_err();
-        assert!(
-            e.to_string().contains("existing participation file"),
-            "{e}"
+        assert!(e.to_string().contains("existing participation file"), "{e}");
+        assert_eq!(
+            std::fs::read(&part).unwrap(),
+            b"this is not a database",
+            "the file is not destroyed"
         );
-        assert_eq!(std::fs::read(&part).unwrap(), b"this is not a database", "the file is not destroyed");
     }
 
     #[test]
@@ -674,16 +724,29 @@ mod tests {
         let mut log: Vec<u8> = Vec::new();
         generate_genesis_files(&genesis, tmp.path(), &mut log).unwrap();
         // swap B's partkey in as A's
-        std::fs::copy(tmp.path().join("B.0.30.partkey"), tmp.path().join("A.0.30.partkey")).unwrap();
+        std::fs::copy(
+            tmp.path().join("B.0.30.partkey"),
+            tmp.path().join("A.0.30.partkey"),
+        )
+        .unwrap();
         let e = generate_genesis_files(&genesis, tmp.path(), &mut log).unwrap_err();
-        assert!(e.to_string().contains("belongs to a different account"), "{e}");
+        assert!(
+            e.to_string().contains("belongs to a different account"),
+            "{e}"
+        );
     }
 
     #[test]
     fn default_addresses_are_used_for_empty_and_zero() {
-        assert_eq!(parse_address("", DEFAULT_SINK_ADDR).unwrap(), DEFAULT_SINK_ADDR);
+        assert_eq!(
+            parse_address("", DEFAULT_SINK_ADDR).unwrap(),
+            DEFAULT_SINK_ADDR
+        );
         let zero = Address([0u8; 32]).to_algorand_string();
-        assert_eq!(parse_address(&zero, DEFAULT_POOL_ADDR).unwrap(), DEFAULT_POOL_ADDR);
+        assert_eq!(
+            parse_address(&zero, DEFAULT_POOL_ADDR).unwrap(),
+            DEFAULT_POOL_ADDR
+        );
         let other = Address([5u8; 32]).to_algorand_string();
         assert_eq!(parse_address(&other, DEFAULT_POOL_ADDR).unwrap(), [5u8; 32]);
         assert!(parse_address("not an address", DEFAULT_POOL_ADDR).is_err());
@@ -700,7 +763,10 @@ mod tests {
         let mut log: Vec<u8> = Vec::new();
         let gen = generate_genesis_files(&genesis, &out, &mut log).unwrap();
         assert_eq!(gen.root_keys_created, 3);
-        assert_eq!(gen.part_keys_created, 2, "only the two online wallets get partkeys");
+        assert_eq!(
+            gen.part_keys_created, 2,
+            "only the two online wallets get partkeys"
+        );
         for w in ["Wallet1", "Wallet2", "Wallet3"] {
             assert!(out.join(root_key_filename(w)).is_file(), "{w} rootkey");
         }
@@ -709,7 +775,8 @@ mod tests {
         assert!(!out.join("Wallet3.0.50.partkey").exists());
 
         let text = std::fs::read_to_string(&gen.genesis_path).unwrap();
-        let parsed = algo_ledger::genesis::parse_genesis_json(&text).expect("the node can parse it");
+        let parsed =
+            algo_ledger::genesis::parse_genesis_json(&text).expect("the node can parse it");
         assert_eq!(parsed.network, "unitnet");
         assert_eq!(parsed.id, "v1");
         assert_eq!(parsed.alloc.len(), 5, "pool, sink, three wallets");
@@ -717,7 +784,11 @@ mod tests {
         // the pool holds the minimum balance (RewardsPoolBalance 0) and the sink too
         let params = consensus_params_for_version(CONSENSUS_CURRENT_VERSION).unwrap();
         assert_eq!(total, TOTAL_MONEY + 2 * params.min_balance);
-        let online: Vec<_> = parsed.alloc.iter().filter(|a| a.state.onl == Some(1)).collect();
+        let online: Vec<_> = parsed
+            .alloc
+            .iter()
+            .filter(|a| a.state.onl == Some(1))
+            .collect();
         assert_eq!(online.len(), 2);
         for a in online {
             assert!(a.state.vote.is_some() && a.state.sel.is_some());

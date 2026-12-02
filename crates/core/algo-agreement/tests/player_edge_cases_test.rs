@@ -1728,7 +1728,10 @@ fn player_ignores_stale_cert_bundle() {
                 ActionType::Ensure,
                 ActionType::Relay,
             ] {
-                assert!(!has_action_type(&machine, forbidden), "{what}: {forbidden:?}");
+                assert!(
+                    !has_action_type(&machine, forbidden),
+                    "{what}: {forbidden:?}"
+                );
             }
             assert_eq!(machine.player().round, r, "{what}");
             assert_eq!(machine.player().period, p, "{what}");

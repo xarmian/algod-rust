@@ -103,7 +103,11 @@ fn block_ts(v: &rmpv::Value) -> Option<i64> {
         .find(|(k, _)| k.as_str() == Some("block"))?
         .1
         .as_map()?;
-    block.iter().find(|(k, _)| k.as_str() == Some("ts"))?.1.as_i64()
+    block
+        .iter()
+        .find(|(k, _)| k.as_str() == Some("ts"))?
+        .1
+        .as_i64()
 }
 
 /// Both nodes seal their own block for the (identical) transaction at their
@@ -632,5 +636,8 @@ fn block_ts_tolerance_accepts_small_skew_only() {
     assert!(block_ts_within(&body(1792285394), &body(1792285395), 10));
     assert!(block_ts_within(&body(1792285395), &body(1792285394), 10));
     assert!(!block_ts_within(&body(1792285394), &body(1792285420), 10));
-    assert!(!block_ts_within(&rmpv::Value::Nil, &body(1), 10), "no ts: not tolerated");
+    assert!(
+        !block_ts_within(&rmpv::Value::Nil, &body(1), 10),
+        "no ts: not tolerated"
+    );
 }

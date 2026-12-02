@@ -48,7 +48,7 @@ use algo_codec::{
     StateProofVerificationContext,
 };
 use algo_types::{AccountData, AccountStatus, Address, BlockHeader, StateSchema, TealValue};
-use rand::{RngExt, Rng, SeedableRng};
+use rand::{Rng, RngExt, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 
 /// Root of the trackerdb fixture corpus, relative to the crate manifest.

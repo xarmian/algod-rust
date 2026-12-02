@@ -194,7 +194,14 @@ fn cases() -> Vec<(&'static str, Vec<&'static str>)> {
         ),
         (
             "account renewpartkey",
-            vec!["account", "renewpartkey", "-a", ADDR, "--roundLastValid", "9"],
+            vec![
+                "account",
+                "renewpartkey",
+                "-a",
+                ADDR,
+                "--roundLastValid",
+                "9",
+            ],
         ),
         (
             "account renewallpartkeys",
@@ -297,10 +304,7 @@ fn cases() -> Vec<(&'static str, Vec<&'static str>)> {
             "app call",
             vec!["app", "call", "--app-id", "1", "--from", ADDR],
         ),
-        (
-            "app read",
-            vec!["app", "read", "--app-id", "1", "--global"],
-        ),
+        ("app read", vec!["app", "read", "--app-id", "1", "--global"]),
         ("app box list", vec!["app", "box", "list", "--app-id", "1"]),
         // node.go, ledger.go, commands.go
         ("node status", vec!["node", "status"]),
@@ -394,8 +398,14 @@ const CONSENSUS_CASES: &[(&str, &str)] = &[
     ("bool field string", r#"{"v":{"PaymentTxnEnabled":"true"}}"#),
     ("int field", r#"{"v":{"MaxAppProgramLen":"x"}}"#),
     ("int field negative", r#"{"v":{"MaxAppProgramLen":-5}}"#),
-    ("uint32 overflow", r#"{"v":{"MaxAssetDecimals":5000000000}}"#),
-    ("uint32 max", r#"{"v":{"MaxAssetDecimals":4294967295,"MaxTimestampIncrement":-9}}"#),
+    (
+        "uint32 overflow",
+        r#"{"v":{"MaxAssetDecimals":5000000000}}"#,
+    ),
+    (
+        "uint32 max",
+        r#"{"v":{"MaxAssetDecimals":4294967295,"MaxTimestampIncrement":-9}}"#,
+    ),
     ("duration", r#"{"v":{"AgreementFilterTimeout":"1s"}}"#),
     ("payset commit", r#"{"v":{"PaysetCommit":"x"}}"#),
     ("micros", r#"{"v":{"PerByteTxnSurcharge":"x"}}"#),
@@ -404,7 +414,10 @@ const CONSENSUS_CASES: &[(&str, &str)] = &[
     ("payouts string", r#"{"v":{"Payouts":"x"}}"#),
     ("payouts field", r#"{"v":{"Payouts":{"Percent":"x"}}}"#),
     ("bonus field", r#"{"v":{"Bonus":{"BaseRound":true}}}"#),
-    ("first error wins", r#"{"v":{"MinTxnFee":"a","MaxTxnLife":"b"}}"#),
+    (
+        "first error wins",
+        r#"{"v":{"MinTxnFee":"a","MaxTxnLife":"b"}}"#,
+    ),
     ("type error then syntax", r#"{"v":{"MinTxnFee":"a"},"w":}"#),
     ("ok", r#"{"v":{"MinTxnFee":5,"ApprovedUpgrades":{"w":0}}}"#),
 ];

@@ -394,7 +394,6 @@ fn goal_rust_without_kmd() -> (tempfile::TempDir, PathBuf) {
     (bin, copy)
 }
 
-
 #[test]
 fn account_list_renders_notparticipating_as_excluded() {
     let (_t, dd, kmd_dir) = setup_data_dir();

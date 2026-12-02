@@ -79,10 +79,11 @@ pub struct LaunchPlan {
 /// `$ALGORAND_DATA`), `-v`, "data directory not specified", genesis load,
 /// `-G`, "data directory does not appear to be valid".
 pub fn plan(args: &AlgodArgs, algorand_data_env: Option<&str>) -> Result<Outcome, String> {
-    let data_dir = args
-        .data_dir
-        .clone()
-        .or_else(|| algorand_data_env.filter(|v| !v.is_empty()).map(PathBuf::from));
+    let data_dir = args.data_dir.clone().or_else(|| {
+        algorand_data_env
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
 
     if args.version {
         return Ok(Outcome::Print(format!(
@@ -653,7 +654,9 @@ mod tests {
     fn a_second_instance_on_one_data_dir_is_refused_like_go() {
         let dir = tempfile::tempdir().expect("tempdir");
         let first = InstanceGuard::acquire(dir.path()).expect("first");
-        let err = InstanceGuard::acquire(dir.path()).err().expect("second must fail");
+        let err = InstanceGuard::acquire(dir.path())
+            .err()
+            .expect("second must fail");
         assert_eq!(
             err,
             "failed to lock algod.lock; is an instance of algod already running in this data directory?"
@@ -671,6 +674,9 @@ mod tests {
             let text = std::fs::read_to_string(&pid_path).expect("pid file");
             assert_eq!(text.trim(), std::process::id().to_string());
         }
-        assert!(!pid_path.exists(), "algod.pid must go away with the process");
+        assert!(
+            !pid_path.exists(),
+            "algod.pid must go away with the process"
+        );
     }
 }

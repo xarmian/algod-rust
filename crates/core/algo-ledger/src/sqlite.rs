@@ -4383,7 +4383,9 @@ impl SqliteLedger {
             }
             // Best effort: a reader may hold the WAL; the next checkpoint
             // (SQLite's own auto-checkpoint included) makes it durable anyway.
-            let _ = self.conn.query_row("PRAGMA main.wal_checkpoint(PASSIVE)", [], |_| Ok(()));
+            let _ = self
+                .conn
+                .query_row("PRAGMA main.wal_checkpoint(PASSIVE)", [], |_| Ok(()));
         }
         Ok(())
     }
@@ -7755,7 +7757,10 @@ fn recover_staged_archive(conn: &Connection) -> rusqlite::Result<usize> {
         "DELETE FROM algod_rust_staged_archive WHERE seq <= ?1",
         params![max_seq],
     )?;
-    tracing::info!(writes = n, "moved staged block archive rows to the block file");
+    tracing::info!(
+        writes = n,
+        "moved staged block archive rows to the block file"
+    );
     Ok(n)
 }
 
@@ -7823,20 +7828,23 @@ impl PendingArchive {
             let kind: i64 = r.get(0)?;
             let rnd: i64 = r.get(1)?;
             let seq: i64 = r.get(7)?;
-            Ok((seq, match kind {
-                0 => ArchiveOp::Block {
-                    round: rnd,
-                    proto: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    hdr: r.get::<_, Option<Vec<u8>>>(3)?.unwrap_or_default(),
-                    blk: r.get::<_, Option<Vec<u8>>>(4)?.unwrap_or_default(),
-                    insert_ignore: r.get::<_, i64>(6)? != 0,
+            Ok((
+                seq,
+                match kind {
+                    0 => ArchiveOp::Block {
+                        round: rnd,
+                        proto: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                        hdr: r.get::<_, Option<Vec<u8>>>(3)?.unwrap_or_default(),
+                        blk: r.get::<_, Option<Vec<u8>>>(4)?.unwrap_or_default(),
+                        insert_ignore: r.get::<_, i64>(6)? != 0,
+                    },
+                    1 => ArchiveOp::Cert {
+                        round: rnd,
+                        cert: r.get::<_, Option<Vec<u8>>>(5)?.unwrap_or_default(),
+                    },
+                    _ => ArchiveOp::Prune { below: rnd },
                 },
-                1 => ArchiveOp::Cert {
-                    round: rnd,
-                    cert: r.get::<_, Option<Vec<u8>>>(5)?.unwrap_or_default(),
-                },
-                _ => ArchiveOp::Prune { below: rnd },
-            }))
+            ))
         })?;
         let mut ops = Vec::new();
         for row in rows {
@@ -8569,7 +8577,6 @@ impl SqliteLedger {
         data.map(|d| decode_account_data(&d)).transpose()
     }
 
-
     fn set_account_sql(&mut self, addr: &Address, account: AccountData) {
         let old = self.get_account(addr);
         // Issue #960: record this address as touched this block so
@@ -9259,7 +9266,9 @@ impl LedgerStore for SqliteLedger {
             Some(_) => self.rewards_level_at(round),
             None if self.read_pool.is_none() || round == 0 => Ok(self.rewards_level()),
             None => Err(AlgoError::Ledger {
-                message: format!("no block header at committed round {round} to read its rewards level from"),
+                message: format!(
+                    "no block header at committed round {round} to read its rewards level from"
+                ),
             }),
         }
     }
@@ -11260,7 +11269,10 @@ mod tests {
             t.elapsed() < std::time::Duration::from_millis(200),
             "another step must take the ledger lock while the export wait is pending"
         );
-        assert!(waiter.join().unwrap(), "the export finished within the wait");
+        assert!(
+            waiter.join().unwrap(),
+            "the export finished within the wait"
+        );
         assert_eq!(
             ledger.lock().unwrap().last_catchpoint_label().unwrap(),
             "7#OFFLOCK",
@@ -11286,7 +11298,9 @@ mod tests {
             "an abandoned wait leaves the export observable for a later call"
         );
         assert!(wait_for_pending_catchpoint_export_off_lock(
-            &SqliteLedger::open_in_memory().map(std::sync::Mutex::new).unwrap(),
+            &SqliteLedger::open_in_memory()
+                .map(std::sync::Mutex::new)
+                .unwrap(),
             std::time::Duration::from_millis(1)
         ));
     }
@@ -19370,18 +19384,18 @@ mod tests {
             fail_rollback_count: _,         // test-only injection flag
             current_round: _,               // ChainSnapshot
             earliest_round: _,              // not block-scoped (see above)
-            undo: _,         // memory-only journal, validated lazily against current_round
-            undo_capture: _, // idem
-            rewards_level: _,               // ChainSnapshot
-            rewards_rate: _,                // ChainSnapshot
-            rewards_residue: _,             // ChainSnapshot
+            undo: _,            // memory-only journal, validated lazily against current_round
+            undo_capture: _,    // idem
+            rewards_level: _,   // ChainSnapshot
+            rewards_rate: _,    // ChainSnapshot
+            rewards_residue: _, // ChainSnapshot
             rewards_recalculation_round: _, // ChainSnapshot
-            fee_sink: _,                    // ChainSnapshot
-            rewards_pool: _,                // ChainSnapshot
-            genesis_id: _,                  // only set by genesis population, never inside a block
-            genesis_hash: _,                // only set by genesis population, never inside a block
-            protocol: _,                    // ChainSnapshot
-            txn_counter: _,                 // ChainSnapshot
+            fee_sink: _,        // ChainSnapshot
+            rewards_pool: _,    // ChainSnapshot
+            genesis_id: _,      // only set by genesis population, never inside a block
+            genesis_hash: _,    // only set by genesis population, never inside a block
+            protocol: _,        // ChainSnapshot
+            txn_counter: _,     // ChainSnapshot
             savepoint_counter: _,
             in_block: _,
             read_cache: _,    // dropped at every block boundary and rollback
@@ -19486,7 +19500,11 @@ mod reprepare_tests {
         ledger
     }
 
-    fn run_once(st: &mut rusqlite::Statement<'_>, addr: Vec<u8>, round: Option<i64>) -> Option<Vec<u8>> {
+    fn run_once(
+        st: &mut rusqlite::Statement<'_>,
+        addr: Vec<u8>,
+        round: Option<i64>,
+    ) -> Option<Vec<u8>> {
         match round {
             Some(r) => st.query_row(params![addr, r], |row| row.get(0)),
             None => st.query_row(params![addr], |row| row.get(0)),
@@ -19549,7 +19567,9 @@ mod reprepare_tests {
             };
             let plan = rows.join(" | ");
             assert!(
-                plan.contains("SEARCH onlineaccounts USING INDEX sqlite_autoindex_onlineaccounts_1"),
+                plan.contains(
+                    "SEARCH onlineaccounts USING INDEX sqlite_autoindex_onlineaccounts_1"
+                ),
                 "{sql}: {plan}"
             );
             assert!(!plan.contains("TEMP B-TREE"), "{sql}: sorts: {plan}");

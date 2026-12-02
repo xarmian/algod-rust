@@ -909,7 +909,9 @@ mod tests {
             ),
             "{error:?}"
         );
-        assert!(error.to_string().starts_with("transaction already in ledger: "));
+        assert!(error
+            .to_string()
+            .starts_with("transaction already in ledger: "));
     }
 
     /// The same for a lease an earlier group of the pending block holds.

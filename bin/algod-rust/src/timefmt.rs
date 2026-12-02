@@ -92,25 +92,52 @@ mod tests {
     use super::*;
 
     fn at(secs: i64, nanos: u32) -> OffsetDateTime {
-        OffsetDateTime::from_unix_timestamp(secs).unwrap().replace_nanosecond(nanos).unwrap()
+        OffsetDateTime::from_unix_timestamp(secs)
+            .unwrap()
+            .replace_nanosecond(nanos)
+            .unwrap()
     }
 
     // 1_700_000_000 = 2023-11-14T22:13:20Z. Expected strings were produced
     // by chrono 0.4 before the swap.
     #[test]
     fn rfc3339_auto_matches_chrono() {
-        assert_eq!(rfc3339_auto(at(1_700_000_000, 0)), "2023-11-14T22:13:20+00:00");
-        assert_eq!(rfc3339_auto(at(1_700_000_000, 120_000_000)), "2023-11-14T22:13:20.120+00:00");
-        assert_eq!(rfc3339_auto(at(1_700_000_000, 123_456_000)), "2023-11-14T22:13:20.123456+00:00");
-        assert_eq!(rfc3339_auto(at(1_700_000_000, 123_456_789)), "2023-11-14T22:13:20.123456789+00:00");
-        assert_eq!(rfc3339_auto(at(0, 5)), "1970-01-01T00:00:00.000000005+00:00");
+        assert_eq!(
+            rfc3339_auto(at(1_700_000_000, 0)),
+            "2023-11-14T22:13:20+00:00"
+        );
+        assert_eq!(
+            rfc3339_auto(at(1_700_000_000, 120_000_000)),
+            "2023-11-14T22:13:20.120+00:00"
+        );
+        assert_eq!(
+            rfc3339_auto(at(1_700_000_000, 123_456_000)),
+            "2023-11-14T22:13:20.123456+00:00"
+        );
+        assert_eq!(
+            rfc3339_auto(at(1_700_000_000, 123_456_789)),
+            "2023-11-14T22:13:20.123456789+00:00"
+        );
+        assert_eq!(
+            rfc3339_auto(at(0, 5)),
+            "1970-01-01T00:00:00.000000005+00:00"
+        );
     }
 
     #[test]
     fn millis_z_matches_chrono() {
-        assert_eq!(rfc3339_millis_z(at(1_700_000_000, 0)), "2023-11-14T22:13:20.000Z");
-        assert_eq!(rfc3339_millis_z(at(1_700_000_000, 123_999_999)), "2023-11-14T22:13:20.123Z");
-        assert_eq!(compact_millis_z(at(1_700_000_000, 123_999_999)), "20231114T221320.123Z");
+        assert_eq!(
+            rfc3339_millis_z(at(1_700_000_000, 0)),
+            "2023-11-14T22:13:20.000Z"
+        );
+        assert_eq!(
+            rfc3339_millis_z(at(1_700_000_000, 123_999_999)),
+            "2023-11-14T22:13:20.123Z"
+        );
+        assert_eq!(
+            compact_millis_z(at(1_700_000_000, 123_999_999)),
+            "20231114T221320.123Z"
+        );
     }
 
     #[test]

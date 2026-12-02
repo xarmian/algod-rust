@@ -3156,7 +3156,7 @@ fn wellformed_and_group_error_texts_match_go() {
                 // and `verify_logicsig_errors`): go prints the AVM's own error
                 // and the byte offset `pc` of its `EvalError` (`err=/ 0.
                 // Details: pc=5`, issue #2200).
-                                let rust_framed = split_frame(&text).0;
+                let rust_framed = split_frame(&text).0;
                 if text != want || rust_framed != row.verify_framed {
                     mismatches.push(format!(
                         "{} (REST path)\n  go:   {}\n  rust: {}",
@@ -4888,7 +4888,10 @@ fn the_live_lease_table_gives_the_snapshot_verdict() {
 /// The txids of `len` payset transactions of `eval` from `start`, hashed as
 /// the txtail records them (what a smuggled-in group carries).
 fn carried_txids(eval: &SimpleBlockEvaluator, start: usize, len: usize) -> Vec<algo_types::Digest> {
-    algo_codec::payset_txids_with_rule(&eval.included_txns[start..start + len], &eval.genesis_rule())
+    algo_codec::payset_txids_with_rule(
+        &eval.included_txns[start..start + len],
+        &eval.genesis_rule(),
+    )
 }
 
 /// Admission hands every group's txids (hashed once for `checkDup`) to the
@@ -4989,7 +4992,10 @@ fn carried_txids_equal_the_rehash_for_transactions_without_genesis_fields() {
         algo_codec::block_txids_with_rule(&block, &eval.genesis_rule())
     );
     assert_eq!(
-        eval.generate_block(&[]).expect("generate_block").payset.len(),
+        eval.generate_block(&[])
+            .expect("generate_block")
+            .payset
+            .len(),
         admitted
     );
 }
@@ -5193,7 +5199,10 @@ fn go_rejection_decides_framing_from_the_type_not_the_text() {
     ));
 
     // An UNframed typed min-balance rejection is framed once, tag kept.
-    let out = super::go_rejection(&txid, algo_error::min_balance_rejected("ADDR", 50, 100_000, 0));
+    let out = super::go_rejection(
+        &txid,
+        algo_error::min_balance_rejected("ADDR", 50, 100_000, 0),
+    );
     assert_eq!(
         out.to_string(),
         "transaction TXID: account ADDR balance 50 below min 100000 (0 assets)"

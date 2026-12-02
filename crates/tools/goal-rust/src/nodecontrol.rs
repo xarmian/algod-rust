@@ -272,7 +272,9 @@ fn open_log(path: &Path) -> Option<File> {
         Err(e) => {
             eprintln!(
                 "error creating file for capturing {}: {e}",
-                path.file_name().and_then(|n| n.to_str()).unwrap_or("output")
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("output")
             );
             None
         }
@@ -540,7 +542,14 @@ mod tests {
         assert_eq!(
             nc.algod_args(&all),
             vec![
-                "-d", "/data", "-t", "false", "-p", "1.2.3.4:4160", "-l", "0.0.0.0:8080"
+                "-d",
+                "/data",
+                "-t",
+                "false",
+                "-p",
+                "1.2.3.4:4160",
+                "-l",
+                "0.0.0.0:8080"
             ]
         );
         let multi = NodeController::with_program(
@@ -548,7 +557,10 @@ mod tests {
             PathBuf::from("algod-rust"),
             vec!["algod".into()],
         );
-        assert_eq!(multi.algod_args(&StartArgs::default()), vec!["algod", "-d", "/data"]);
+        assert_eq!(
+            multi.algod_args(&StartArgs::default()),
+            vec!["algod", "-d", "/data"]
+        );
     }
 
     #[test]
@@ -580,9 +592,19 @@ mod tests {
     #[test]
     fn interpreter_launches_are_judged_by_the_command_they_run() {
         let line = |parts: &[&str]| parts.join("\0").into_bytes();
-        assert!(cmdline_is_algod(&line(&["sh", "-c", "/opt/algod/bin/algod -d /data"])));
-        assert!(cmdline_is_algod(&line(&["env", "FOO=1", "algod", "-d", "/d"])));
-        assert!(!cmdline_is_algod(&line(&["bash", "-c", "tail -f /algod/data/node.log"])));
+        assert!(cmdline_is_algod(&line(&[
+            "sh",
+            "-c",
+            "/opt/algod/bin/algod -d /data"
+        ])));
+        assert!(cmdline_is_algod(&line(&[
+            "env", "FOO=1", "algod", "-d", "/d"
+        ])));
+        assert!(!cmdline_is_algod(&line(&[
+            "bash",
+            "-c",
+            "tail -f /algod/data/node.log"
+        ])));
     }
 
     #[test]
@@ -621,7 +643,11 @@ mod tests {
             line(&["/bin/sh", "/tmp/algod-fake", "-d", "/data"]),
             line(&["sh", "-e", "/opt/algod", "-d", "/d"]),
         ] {
-            assert!(cmdline_is_algod(&yes), "{:?}", String::from_utf8_lossy(&yes));
+            assert!(
+                cmdline_is_algod(&yes),
+                "{:?}",
+                String::from_utf8_lossy(&yes)
+            );
         }
         for no in [
             // the checkout path and the test name both contain "algod"
@@ -814,7 +840,10 @@ mod tests {
             assert_eq!(nc.stop_algod(), Err(StopError::Killed));
             // give the kernel a moment to reap
             std::thread::sleep(Duration::from_millis(200));
-            assert!(!data.join("algod.pid").exists(), "pid file removed after SIGKILL");
+            assert!(
+                !data.join("algod.pid").exists(),
+                "pid file removed after SIGKILL"
+            );
             let _ = pid;
         }
 
@@ -837,7 +866,8 @@ mod tests {
             let data = tmp.path().join("data");
             fs::create_dir(&data).unwrap();
             fs::write(data.join("algod.net"), "stale-from-a-previous-run\n").unwrap();
-            let mut nc = NodeController::with_program(&data, fake_daemon(tmp.path(), false), Vec::new());
+            let mut nc =
+                NodeController::with_program(&data, fake_daemon(tmp.path(), false), Vec::new());
             // healthy only once the daemon has rewritten algod.net
             nc.healthy = Box::new(|d| {
                 fs::read_to_string(d.join("algod.net")).is_ok_and(|t| t.trim() == "127.0.0.1:1")

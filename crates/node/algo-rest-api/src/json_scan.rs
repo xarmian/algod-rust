@@ -266,7 +266,10 @@ mod tests {
         };
         assert_eq!(items[0], Node::Bool(true));
         assert_eq!(items[1], Node::Null);
-        assert_eq!(obj(&items[2])[0].after_colon, text.find(r#""d":"#).unwrap() + 4);
+        assert_eq!(
+            obj(&items[2])[0].after_colon,
+            text.find(r#""d":"#).unwrap() + 4
+        );
     }
 
     #[test]
@@ -299,8 +302,19 @@ mod tests {
     #[test]
     fn invalid_json_is_none() {
         for bad in [
-            "", "{", "[1,]", r#"{"a":1,}"#, r#"{"a" 1}"#, r#"{a:1}"#, "tru", "01x", r#""abc"#,
-            r#"{"a":1} x"#, r#""\x""#, "\"\u{1}\"", r#""\ud83d""#,
+            "",
+            "{",
+            "[1,]",
+            r#"{"a":1,}"#,
+            r#"{"a" 1}"#,
+            r#"{a:1}"#,
+            "tru",
+            "01x",
+            r#""abc"#,
+            r#"{"a":1} x"#,
+            r#""\x""#,
+            "\"\u{1}\"",
+            r#""\ud83d""#,
         ] {
             assert!(parse_ordered(bad).is_none(), "{bad:?}");
         }

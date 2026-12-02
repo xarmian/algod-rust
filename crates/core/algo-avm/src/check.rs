@@ -465,7 +465,10 @@ mod tests {
             assert!(super::static_check(&program, super::ExecMode::LogicSig).is_none());
             let parsed = crate::bytecode::parse(&program).unwrap();
             let mut m = AvmMachine::new(parsed, ExecMode::LogicSig, 1000);
-            assert!(m.run(&mut crate::context::NullContext).unwrap(), "{op:#x} {cond}");
+            assert!(
+                m.run(&mut crate::context::NullContext).unwrap(),
+                "{op:#x} {cond}"
+            );
         }
     }
 

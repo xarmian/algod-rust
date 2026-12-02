@@ -6907,8 +6907,10 @@ mod tests {
     #[test]
     fn adjust_connection_limits_matches_go_on_every_oracle_row() {
         const ROWS: &str = include_str!("../tests/fixtures/adjust_connection_limits.jsonl");
-        let u = |v: &serde_json::Value, k: &str| v[k].as_u64().unwrap_or_else(|| panic!("{k}: {v}"));
-        let i = |v: &serde_json::Value, k: &str| v[k].as_i64().unwrap_or_else(|| panic!("{k}: {v}"));
+        let u =
+            |v: &serde_json::Value, k: &str| v[k].as_u64().unwrap_or_else(|| panic!("{k}: {v}"));
+        let i =
+            |v: &serde_json::Value, k: &str| v[k].as_i64().unwrap_or_else(|| panic!("{k}: {v}"));
         let mut n = 0;
         for line in ROWS.lines() {
             let row: serde_json::Value = serde_json::from_str(line).unwrap();
@@ -6928,9 +6930,21 @@ mod tests {
                 Some(p2p_net),
             );
             assert_eq!(updated, row["updated"].as_bool().unwrap(), "{row}");
-            assert_eq!(cfg.rest_connections_soft_limit, u(&row, "soft_out"), "{row}");
-            assert_eq!(cfg.rest_connections_hard_limit, u(&row, "hard_out"), "{row}");
-            assert_eq!(cfg.incoming_connections_limit, i(&row, "incoming_out"), "{row}");
+            assert_eq!(
+                cfg.rest_connections_soft_limit,
+                u(&row, "soft_out"),
+                "{row}"
+            );
+            assert_eq!(
+                cfg.rest_connections_hard_limit,
+                u(&row, "hard_out"),
+                "{row}"
+            );
+            assert_eq!(
+                cfg.incoming_connections_limit,
+                i(&row, "incoming_out"),
+                "{row}"
+            );
             assert_eq!(
                 cfg.p2p_hybrid_incoming_connections_limit,
                 i(&row, "p2p_incoming_out"),
@@ -7240,8 +7254,14 @@ mod tests {
     fn falcon_backend_defaults_to_rust_and_round_trips() {
         let cfg = Local::default();
         assert_eq!(cfg.falcon_backend, "rust");
-        assert_eq!(Local::default_at_version(0).falcon_backend, cfg.falcon_backend);
-        assert_eq!(Local::default_at_version(27).falcon_backend, cfg.falcon_backend);
+        assert_eq!(
+            Local::default_at_version(0).falcon_backend,
+            cfg.falcon_backend
+        );
+        assert_eq!(
+            Local::default_at_version(27).falcon_backend,
+            cfg.falcon_backend
+        );
 
         let loaded = Local::load_from_str(r#"{"FalconBackend": "c"}"#).expect("loads");
         assert_eq!(loaded.falcon_backend, "c");
@@ -7251,7 +7271,10 @@ mod tests {
 
         let minimized = cfg.to_json_minimized().expect("serializes");
         assert!(!minimized.contains("FalconBackend"), "{minimized}");
-        assert_eq!(crate::algocfg::get_property(&cfg, "FalconBackend").unwrap(), cfg.falcon_backend);
+        assert_eq!(
+            crate::algocfg::get_property(&cfg, "FalconBackend").unwrap(),
+            cfg.falcon_backend
+        );
         let mut edited = cfg.clone();
         crate::algocfg::set_property(&mut edited, "FalconBackend", "c").unwrap();
         assert_eq!(edited.falcon_backend, "c");

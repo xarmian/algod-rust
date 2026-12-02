@@ -1845,8 +1845,7 @@ mod tests {
     #[test]
     fn clap_takes_every_flag_of_gos() {
         // Flags go's command reads that goal-rust's does not have yet.
-        const GAPS: &[&str] = &[
-        ];
+        const GAPS: &[&str] = &[];
         let mut missing = Vec::new();
         for (cmd, _) in clap_commands() {
             for f in flags_of(cmd, false) {

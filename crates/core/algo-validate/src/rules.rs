@@ -3397,7 +3397,10 @@ mod tests {
         assert!(validate_transaction_wellformed(&txn, false, &params, None).is_ok());
         txn.access = Some(vec![algo_types::ResourceRef::default()]);
         let e = validate_transaction_wellformed(&txn, false, &params, None).unwrap_err();
-        assert!(e.to_string().contains("non-zero fields for type appl"), "{e}");
+        assert!(
+            e.to_string().contains("non-zero fields for type appl"),
+            "{e}"
+        );
     }
 
     #[test]

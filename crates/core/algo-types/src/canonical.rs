@@ -41,7 +41,7 @@ use serde_bytes::ByteBuf;
 use crate::{
     Address, AssetParams, BoxRef, FalconVerifier, HashFactory, HeartbeatProof, HeartbeatTxnFields,
     HoldingRef, LocalsRef, LogicSig, MerkleProof, MerkleSignature, MerkleSignatureVerifier,
-    MultisigSig, MultisigSubsig, SaltedKeySig, Participant, ResourceRef, Reveal, SigSlotCommit,
+    MultisigSig, MultisigSubsig, Participant, ResourceRef, Reveal, SaltedKeySig, SigSlotCommit,
     SignedTransaction, StateProofBody, StateProofMessage, StateSchema, Transaction,
 };
 

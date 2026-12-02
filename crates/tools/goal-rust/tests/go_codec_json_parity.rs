@@ -42,9 +42,10 @@
 
 use base64::Engine as _;
 use goal_rust::go_codec_json::{
-    decode, Ty, ACCOUNT, ACCOUNT_APPLICATIONS_INFORMATION, ACCOUNT_ASSET, ACCOUNT_ASSETS_INFORMATION, APPLICATION, ASSET,
-    CATCHPOINT_RESPONSE, NODE_STATUS, PARTICIPATION_KEYS, PENDING_TRANSACTION, POST_PARTICIPATION,
-    POST_TRANSACTIONS, SUPPLY, TRANSACTION_PARAMETERS, VERSION,
+    decode, Ty, ACCOUNT, ACCOUNT_APPLICATIONS_INFORMATION, ACCOUNT_ASSET,
+    ACCOUNT_ASSETS_INFORMATION, APPLICATION, ASSET, CATCHPOINT_RESPONSE, NODE_STATUS,
+    PARTICIPATION_KEYS, PENDING_TRANSACTION, POST_PARTICIPATION, POST_TRANSACTIONS, SUPPLY,
+    TRANSACTION_PARAMETERS, VERSION,
 };
 
 const FIXTURE: &str = include_str!("fixtures/go_codec_json_decode.jsonl");
@@ -80,11 +81,9 @@ fn go_printed(v: &serde_json::Value) -> serde_json::Value {
             &algo_types::raw_text::decode(s),
         )),
         Value::Array(a) => Value::Array(a.iter().map(go_printed).collect()),
-        Value::Object(m) => Value::Object(
-            m.iter()
-                .map(|(k, v)| (k.clone(), go_printed(v)))
-                .collect(),
-        ),
+        Value::Object(m) => {
+            Value::Object(m.iter().map(|(k, v)| (k.clone(), go_printed(v))).collect())
+        }
         other => other.clone(),
     }
 }

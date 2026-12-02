@@ -65,11 +65,25 @@ mod tests {
 
     #[test]
     fn rfc3339_auto_matches_chrono() {
-        let at = |n| OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap().replace_nanosecond(n).unwrap();
+        let at = |n| {
+            OffsetDateTime::from_unix_timestamp(1_700_000_000)
+                .unwrap()
+                .replace_nanosecond(n)
+                .unwrap()
+        };
         assert_eq!(rfc3339_auto(at(0)), "2023-11-14T22:13:20+00:00");
-        assert_eq!(rfc3339_auto(at(120_000_000)), "2023-11-14T22:13:20.120+00:00");
-        assert_eq!(rfc3339_auto(at(123_456_000)), "2023-11-14T22:13:20.123456+00:00");
-        assert_eq!(rfc3339_auto(at(123_456_789)), "2023-11-14T22:13:20.123456789+00:00");
+        assert_eq!(
+            rfc3339_auto(at(120_000_000)),
+            "2023-11-14T22:13:20.120+00:00"
+        );
+        assert_eq!(
+            rfc3339_auto(at(123_456_000)),
+            "2023-11-14T22:13:20.123456+00:00"
+        );
+        assert_eq!(
+            rfc3339_auto(at(123_456_789)),
+            "2023-11-14T22:13:20.123456789+00:00"
+        );
         assert!(now_rfc3339().ends_with("+00:00"));
     }
 }

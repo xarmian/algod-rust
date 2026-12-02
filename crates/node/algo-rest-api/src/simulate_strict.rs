@@ -911,11 +911,7 @@ mod tests {
             ),
         ];
         for (name, body) in bodies {
-            assert_eq!(
-                rejection(&body),
-                Some(GO_MSGPACK_REJECTION),
-                "{name}"
-            );
+            assert_eq!(rejection(&body), Some(GO_MSGPACK_REJECTION), "{name}");
         }
     }
 
@@ -937,7 +933,10 @@ mod tests {
         let body = request(
             vec![st.clone(), st.clone()],
             vec![],
-            vec![("round", Value::from(77u64)), ("allow-empty-signatures", Value::Boolean(true))],
+            vec![
+                ("round", Value::from(77u64)),
+                ("allow-empty-signatures", Value::Boolean(true)),
+            ],
         );
         let d = decode(&body).expect("decodes");
         assert_eq!(d.request.round, Some(77));
@@ -950,7 +949,8 @@ mod tests {
         let mut want = Vec::new();
         rmpv::encode::write_value(&mut want, &st).unwrap();
         assert_eq!(d.raw_txns[0][0], want);
-        let back: SignedTransaction = rmp_serde::from_slice(&d.raw_txns[0][0]).expect("typed decode");
+        let back: SignedTransaction =
+            rmp_serde::from_slice(&d.raw_txns[0][0]).expect("typed decode");
         assert_eq!(back.txn.txn_type, "pay");
         assert_eq!(back.sig, [7u8; 64]);
     }
@@ -974,7 +974,11 @@ mod tests {
             vec![],
             vec![("extra-opcode-budget", Value::from(-5i64))],
         );
-        assert_eq!(rejection(&neg_budget), None, "a signed int is a valid Go int");
+        assert_eq!(
+            rejection(&neg_budget),
+            None,
+            "a signed int is a valid Go int"
+        );
         let mut out = Vec::new();
         let not_a_map_group = map(vec![("txn-groups", Value::Array(vec![Value::from(5u64)]))]);
         rmpv::encode::write_value(&mut out, &not_a_map_group).unwrap();
@@ -1234,13 +1238,28 @@ mod tests {
 
     #[test]
     fn json_text_keys_stay_text_and_other_strings_are_bytes() {
-        assert_eq!(convert(r#""pay""#, "type", ""), Some(Value::String("pay".into())));
-        assert_eq!(convert(r#""My Asset""#, "an", ""), Some(Value::String("My Asset".into())));
-        assert_eq!(convert(r#""AQID""#, "note", ""), Some(Value::Binary(vec![1, 2, 3])));
+        assert_eq!(
+            convert(r#""pay""#, "type", ""),
+            Some(Value::String("pay".into()))
+        );
+        assert_eq!(
+            convert(r#""My Asset""#, "an", ""),
+            Some(Value::String("My Asset".into()))
+        );
+        assert_eq!(
+            convert(r#""AQID""#, "note", ""),
+            Some(Value::Binary(vec![1, 2, 3]))
+        );
         // asset-params letters are addresses only under `apar`
         let addr = format!("\"{}\"", crate::block_json::address_to_base32(&[9u8; 32]));
-        assert_eq!(convert(&addr, "m", "apar"), Some(Value::Binary(vec![9u8; 32])));
-        assert_eq!(convert(r#""AQID""#, "m", ""), Some(Value::Binary(vec![1, 2, 3])));
+        assert_eq!(
+            convert(&addr, "m", "apar"),
+            Some(Value::Binary(vec![9u8; 32]))
+        );
+        assert_eq!(
+            convert(r#""AQID""#, "m", ""),
+            Some(Value::Binary(vec![1, 2, 3]))
+        );
     }
 
     /// The decoder shares `block_json`'s key tables with the encoder: every
@@ -1251,7 +1270,11 @@ mod tests {
         let bytes = [0x5Au8; 32];
         let text = format!("\"{}\"", crate::block_json::address_to_base32(&bytes));
         for key in crate::block_json::ADDRESS_KEYS {
-            assert_eq!(convert(&text, key, ""), Some(Value::Binary(bytes.to_vec())), "{key}");
+            assert_eq!(
+                convert(&text, key, ""),
+                Some(Value::Binary(bytes.to_vec())),
+                "{key}"
+            );
         }
         for key in crate::block_json::APAR_ADDRESS_KEYS {
             assert_eq!(
@@ -1271,14 +1294,22 @@ mod tests {
 
     #[test]
     fn json_that_is_not_go_form_is_not_go_form() {
-        let not_go = |text: &str| matches!(parse_json_request(text.as_bytes()), JsonSimulate::NotGoForm);
+        let not_go =
+            |text: &str| matches!(parse_json_request(text.as_bytes()), JsonSimulate::NotGoForm);
         // an address with a bad checksum, bytes that are not base64, a float
         let bad_addr = "A".repeat(58);
-        assert!(not_go(&format!(r#"{{"txn-groups":[{{"txns":[{{"txn":{{"snd":"{bad_addr}"}}}}]}}]}}"#)));
-        assert!(not_go(r#"{"txn-groups":[{"txns":[{"sig":"not base64!"}]}]}"#));
+        assert!(not_go(&format!(
+            r#"{{"txn-groups":[{{"txns":[{{"txn":{{"snd":"{bad_addr}"}}}}]}}]}}"#
+        )));
+        assert!(not_go(
+            r#"{"txn-groups":[{"txns":[{"sig":"not base64!"}]}]}"#
+        ));
         assert!(not_go(r#"{"txn-groups":[{"txns":[{"txn":{"amt":1.5}}]}]}"#));
         // bytes as an array of numbers is go-codec's too (issue #2477)
-        assert!(!not_go(&format!(r#"{{"txn-groups":[{{"txns":[{{"sig":{:?}}}]}}]}}"#, vec![0u8; 64])));
+        assert!(!not_go(&format!(
+            r#"{{"txn-groups":[{{"txns":[{{"sig":{:?}}}]}}]}}"#,
+            vec![0u8; 64]
+        )));
         assert!(not_go("[]"));
         assert!(not_go("not json"));
     }
@@ -1290,30 +1321,114 @@ mod tests {
     #[test]
     fn unknown_keys_get_gos_offset_and_text() {
         let samples: &[(&str, usize, &str)] = &[
-            (r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"z":1}]}]}"#, 50, "z"),
-            (r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"zzz":1}]}]}"#, 52, "zzz"),
-            (r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"zzzzzzzz":1}]}]}"#, 57, "zzzzzzzz"),
-            (r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"zzz":"hello"}]}]}"#, 52, "zzz"),
-            (r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"zzz":1234567890}]}]}"#, 52, "zzz"),
-            (r#"{ "txn-groups" : [ { "txns" : [ { "txn" : { "type" : "pay" } , "zzz" : 1 } ] } ] }"#, 70, "zzz"),
-            (r#"{"txn-groups":[{"txns":[{"zzz":1,"txn":{"type":"pay"}}]}]}"#, 31, "zzz"),
-            (r#"{"zzz":1,"txn-groups":[{"txns":[{"txn":{"type":"pay"}}]}]}"#, 7, "zzz"),
-            (r#"{"txn-groups":[{"zzz":1,"txns":[{"txn":{"type":"pay"}}]}]}"#, 22, "zzz"),
-            (r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"}}]}],"zzz":1}"#, 56, "zzz"),
-            (r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"lsig":{"l":"BoEB","zzz":1}}]}]}"#, 71, "zzz"),
-            (r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"msig":{"subsig":[{"pk":"AAAA","zzz":1}],"thr":1,"v":1}}]}]}"#, 83, "zzz"),
-            (r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"pqsig":{"sch":"ZjE=","zzz":1}}]}]}"#, 74, "zzz"),
-            (r#"{"txn-groups":[{"txns":[{"hgi":true,"txn":{"type":"pay"}}]}]}"#, 31, "hgi"),
-            (r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"}}]}],"exec-trace-config":{"zzz":true}}"#, 77, "zzz"),
-            (r#"{"txn-groups":[{"txns":[{"txn":{"type":"acfg","apar":{"zzz":1}}}]}]}"#, 60, "zzz"),
+            (
+                r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"z":1}]}]}"#,
+                50,
+                "z",
+            ),
+            (
+                r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"zzz":1}]}]}"#,
+                52,
+                "zzz",
+            ),
+            (
+                r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"zzzzzzzz":1}]}]}"#,
+                57,
+                "zzzzzzzz",
+            ),
+            (
+                r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"zzz":"hello"}]}]}"#,
+                52,
+                "zzz",
+            ),
+            (
+                r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"zzz":1234567890}]}]}"#,
+                52,
+                "zzz",
+            ),
+            (
+                r#"{ "txn-groups" : [ { "txns" : [ { "txn" : { "type" : "pay" } , "zzz" : 1 } ] } ] }"#,
+                70,
+                "zzz",
+            ),
+            (
+                r#"{"txn-groups":[{"txns":[{"zzz":1,"txn":{"type":"pay"}}]}]}"#,
+                31,
+                "zzz",
+            ),
+            (
+                r#"{"zzz":1,"txn-groups":[{"txns":[{"txn":{"type":"pay"}}]}]}"#,
+                7,
+                "zzz",
+            ),
+            (
+                r#"{"txn-groups":[{"zzz":1,"txns":[{"txn":{"type":"pay"}}]}]}"#,
+                22,
+                "zzz",
+            ),
+            (
+                r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"}}]}],"zzz":1}"#,
+                56,
+                "zzz",
+            ),
+            (
+                r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"lsig":{"l":"BoEB","zzz":1}}]}]}"#,
+                71,
+                "zzz",
+            ),
+            (
+                r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"msig":{"subsig":[{"pk":"AAAA","zzz":1}],"thr":1,"v":1}}]}]}"#,
+                83,
+                "zzz",
+            ),
+            (
+                r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"pqsig":{"sch":"ZjE=","zzz":1}}]}]}"#,
+                74,
+                "zzz",
+            ),
+            (
+                r#"{"txn-groups":[{"txns":[{"hgi":true,"txn":{"type":"pay"}}]}]}"#,
+                31,
+                "hgi",
+            ),
+            (
+                r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"}}]}],"exec-trace-config":{"zzz":true}}"#,
+                77,
+                "zzz",
+            ),
+            (
+                r#"{"txn-groups":[{"txns":[{"txn":{"type":"acfg","apar":{"zzz":1}}}]}]}"#,
+                60,
+                "zzz",
+            ),
             // the first unknown key in stream order, not the last
-            (r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay","aaa":1,"bbb":2}}]}],"ccc":3}"#, 51, "aaa"),
-            (r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"}},{"txn":{"type":"pay"},"zzz":1}]}]}"#, 75, "zzz"),
+            (
+                r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay","aaa":1,"bbb":2}}]}],"ccc":3}"#,
+                51,
+                "aaa",
+            ),
+            (
+                r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"}},{"txn":{"type":"pay"},"zzz":1}]}]}"#,
+                75,
+                "zzz",
+            ),
             // the key is reported with its escapes decoded
-            (r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"zAz":1}]}]}"#, 52, "zAz"),
+            (
+                r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"zAz":1}]}]}"#,
+                52,
+                "zAz",
+            ),
             // python's json.dumps spacing
-            (r#"{"txn-groups": [{"txns": [{"txn": {"type": "pay"}, "zzz": 1}]}]}"#, 57, "zzz"),
-            (r#"{"txn-groups": [{"txns": [{"txn": {"type": "pay", "zzz": 1}}]}]}"#, 56, "zzz"),
+            (
+                r#"{"txn-groups": [{"txns": [{"txn": {"type": "pay"}, "zzz": 1}]}]}"#,
+                57,
+                "zzz",
+            ),
+            (
+                r#"{"txn-groups": [{"txns": [{"txn": {"type": "pay", "zzz": 1}}]}]}"#,
+                56,
+                "zzz",
+            ),
         ];
         for (text, pos, key) in samples {
             let u = unknown_of(text);
@@ -1330,7 +1445,10 @@ mod tests {
     #[test]
     fn a_clean_go_form_body_has_no_unknown_field() {
         let body = json_request(&[go_json_stxn_text()], "");
-        assert!(matches!(parse_json_request(&body), JsonSimulate::Decoded(_)));
+        assert!(matches!(
+            parse_json_request(&body),
+            JsonSimulate::Decoded(_)
+        ));
         // a missing sender is not an unknown field, and go-codec enforces no
         // required field: go decodes the body (issue #2477)
         assert!(matches!(
