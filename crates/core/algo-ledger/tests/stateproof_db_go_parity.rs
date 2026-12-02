@@ -259,6 +259,9 @@ fn normalized(got: &SpProver) -> SpProver {
     sp_prover_of(&prover_entry_of(got.clone()).unwrap())
 }
 
+/// A `sigs` row: sprnd, signer, sig, from_this_node, the column types.
+type SigRow = (i64, Vec<u8>, Vec<u8>, i64, String);
+
 /// Issue #2687 criterion (a): algod-rust opens the go-written file and reads
 /// the same schema, signatures and provers go does.
 #[test]
@@ -279,7 +282,7 @@ fn go_written_file_reads_back_like_go() {
              FROM sigs ORDER BY sprnd, signer",
         )
         .unwrap();
-    let rows: Vec<(i64, Vec<u8>, Vec<u8>, i64, String)> = stmt
+    let rows: Vec<SigRow> = stmt
         .query_map([], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })

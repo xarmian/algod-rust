@@ -2281,12 +2281,14 @@ mod tests {
     }
 
     /// go's `TestWorkerLoadsProverAndSignatureUponMsgRecv`
-    /// (`stateproof/worker_test.go:1848`, issue #2679): a prover created for
-    /// a round that is not in memory is filled with the signatures the
-    /// `sigs` table holds (`loadSignaturesIntoProver`), so the stored
-    /// signature arriving again is `Ignore`; with no stored signature it is
-    /// accepted again; a prover that cannot be built is an error and is not
-    /// cached.
+    /// (`stateproof/worker_test.go:1848`, issues #2679 / #2687): once the
+    /// prover of a round is created (and written to the `provers` table),
+    /// the ledger is made unable to build it; a prover that is not in memory
+    /// is then read from the table and filled with the signatures the `sigs`
+    /// table holds (`loadSignaturesIntoProver`), so the stored signature
+    /// arriving again is `Ignore`; with no stored signature it is accepted
+    /// again; with the `provers` row deleted too, the prover cannot be built,
+    /// which is an error and leaves no entry.
     #[test]
     fn handle_sig_loads_stored_signatures_into_a_new_prover() {
         let (store, addr, secrets, round) = store_with_one_voter();
@@ -2300,33 +2302,35 @@ mod tests {
         assert_eq!(first, SigOutcome::Broadcast);
         assert_eq!(stored_from_this_node(&conn, round, addr), vec![false]);
 
-        // Drop the in-memory prover: the new one is loaded with the stored
+        // go: `s.keysForVoters = []` -- the ledger cannot create the prover.
+        let bare = store_with_header_at(round, 0);
+
+        // Drop the in-memory prover: it is loaded from disk with the stored
         // signature, so the same signature is a duplicate.
         let mut runtime = StateProofRuntime::new();
         let again = runtime
-            .handle_sig(&store, &conn, &sfa, round, false)
+            .handle_sig(&bare, &conn, &sfa, round, false)
             .unwrap();
         assert_eq!(again, SigOutcome::Ignore);
         assert!(runtime.has_prover(round));
         assert_eq!(runtime.signed_weight(round), Some(5_000_000));
 
-        // A prover is created even when the table holds no signature.
-        conn.execute("DELETE FROM sigs", []).unwrap();
+        // A prover is loaded even when the table holds no signature.
+        conn.execute("DELETE  from sigs", []).unwrap();
         let mut runtime = StateProofRuntime::new();
         let fresh = runtime
-            .handle_sig(&store, &conn, &sfa, round, false)
+            .handle_sig(&bare, &conn, &sfa, round, false)
             .unwrap();
         assert_eq!(fresh, SigOutcome::Broadcast);
         assert!(runtime.has_prover(round));
 
-        // A prover that cannot be built is an error and leaves no entry.
-        let latest_round = 5120u64;
-        let bare = store_with_header_at(latest_round, 1024);
+        // Without its `provers` row it cannot be built: an error, no entry.
+        conn.execute("DELETE  from provers", []).unwrap();
         let mut runtime = StateProofRuntime::new();
         assert!(runtime
-            .handle_sig(&bare, &conn, &dummy_sfa(2048), latest_round, true)
+            .handle_sig(&bare, &conn, &sfa, round, false)
             .is_err());
-        assert!(!runtime.has_prover(2048));
+        assert!(!runtime.has_prover(round));
     }
 
     /// Issue #2679 / go's `TestWorkerHandleSig`
@@ -4350,13 +4354,16 @@ PRAGMA user_version = 2;",
         verify_persisted_provers(&restarted, &conn);
     }
 
-    /// go's `OnPrepareVoterCommit` (builder.go:57-112): every state-proof
-    /// round in the committed range gets a `provers` row (round 256 has no
+    /// go's `TestWorkerCreatesProversOnCommit` (`worker_test.go:1915`) /
+    /// `OnPrepareVoterCommit` (builder.go:57-112): no row before the commit,
+    /// then every state-proof round in the committed range gets a `provers`
+    /// row (round 256 has no
     /// voters and is skipped), an existing row is left as it is.
     #[test]
     fn on_prepare_voter_commit_persists_each_state_proof_round_once() {
         let (store, _addr, _secrets) = store_with_voters_until(1024, 1100);
         let conn = fresh_db();
+        assert!(!db::prover_exist_in_db(&conn, 512).unwrap());
         StateProofRuntime::on_prepare_voter_commit(&store, &conn, 0, 1100);
         let rounds: Vec<i64> = conn
             .prepare("SELECT round FROM provers ORDER BY round")
