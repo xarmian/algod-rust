@@ -202,14 +202,20 @@ pub fn op_base64_decode(
 /// preserving exact whitespace and nested key ordering (matching Go's
 /// `json.RawMessage` semantics).
 fn parse_json_object(json_text: &[u8]) -> Result<HashMap<String, Vec<u8>>, AlgoError> {
-    // First, check if the JSON text starts with '{' (after whitespace).
+    // First, check if the JSON text starts with '{' (after whitespace). An
+    // empty (or all-blank) text is go-codec's EOF, which go's `parseJSON`
+    // reports as plain `invalid json text`; any other first character is its
+    // `read map - expect char '{'` error (or a `null`, which decodes to an
+    // empty map and is then classified by `isPrimitiveJSON`), both reported
+    // as `only json object is allowed`.
     let trimmed = json_text
         .iter()
         .copied()
         .find(|&b| !b.is_ascii_whitespace());
     match trimmed {
         Some(b'{') => {}
-        _ => {
+        None => return Err(avm_err(JSON_INVALID_TEXT)),
+        Some(_) => {
             return Err(avm_err(
                 "error while parsing JSON text, invalid json text, only json object is allowed",
             ));
@@ -223,8 +229,8 @@ fn parse_json_object(json_text: &[u8]) -> Result<HashMap<String, Vec<u8>>, AlgoE
     // escapes first so the *structural* validation below (which is the only
     // thing this step is for) doesn't reject a document go would accept.
     let sanitized = sanitize_unpaired_surrogates(json_text);
-    let value: serde_json::Value = serde_json::from_slice(&sanitized)
-        .map_err(|e| avm_err(format!("invalid json text, {e}")))?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&sanitized).map_err(|_| avm_err(JSON_INVALID_TEXT))?;
 
     match value {
         serde_json::Value::Object(_) => {}
@@ -237,9 +243,19 @@ fn parse_json_object(json_text: &[u8]) -> Result<HashMap<String, Vec<u8>>, AlgoE
 
     // Extract top-level keys and their raw byte ranges from the original input.
     // This preserves exact whitespace and nested structure (matching Go's
-    // json.RawMessage behavior).
-    extract_top_level_entries(json_text)
+    // json.RawMessage behavior). go's `parseJSON` names only duplicate keys
+    // and non-objects; every other failure is plain `invalid json text`.
+    extract_top_level_entries(json_text).map_err(|e| match e {
+        AlgoError::Avm { ref message } if message == JSON_DUPLICATE_KEYS => e,
+        _ => avm_err(JSON_INVALID_TEXT),
+    })
 }
+
+/// go's `parseJSON` failure texts, prefixed by `opJSONRef`'s
+/// `error while parsing JSON text, %v`.
+const JSON_INVALID_TEXT: &str = "error while parsing JSON text, invalid json text";
+const JSON_DUPLICATE_KEYS: &str =
+    "error while parsing JSON text, invalid json text, duplicate keys not allowed";
 
 /// Rewrite every `\uXXXX` escape inside a JSON string literal that denotes an
 /// unpaired UTF-16 surrogate (a high surrogate `\uD800`-`\uDBFF` with no
@@ -518,9 +534,7 @@ fn extract_top_level_entries(json_text: &[u8]) -> Result<HashMap<String, Vec<u8>
 
         // Check for duplicate keys.
         if !seen_keys.insert(key.clone()) {
-            return Err(avm_err(
-                "error while parsing JSON text, invalid json text, duplicate keys not allowed",
-            ));
+            return Err(avm_err(JSON_DUPLICATE_KEYS));
         }
 
         i = key_end;
@@ -675,10 +689,9 @@ pub fn op_json_ref(machine: &mut AvmMachine, instruction: &Instruction) -> Resul
     let type_byte = get_uint8(instruction)?;
     let ref_type = JSONRefType::from_u8(type_byte)?;
 
-    // Pop key (top of stack).
+    // Pop key (top of stack). go uses the bytes as a Go string, whatever
+    // they are: a key that is not UTF-8 is simply not found.
     let key_bytes = machine.pop_bytes()?;
-    let key =
-        String::from_utf8(key_bytes).map_err(|_| avm_err("json_ref: key is not valid UTF-8"))?;
 
     // Pop JSON text (second on stack, now top after popping key).
     let json_text = machine.pop_bytes()?;
@@ -690,41 +703,78 @@ pub fn op_json_ref(machine: &mut AvmMachine, instruction: &Instruction) -> Resul
     // Parse JSON object (rejects duplicates, non-objects).
     let parsed = parse_json_object(&json_text)?;
 
-    // Look up the key.
-    let raw_value = match parsed.get(&key) {
+    // Look up the key. go's `isPrimitiveJSON` second look only changes the
+    // text for a non-object, which `parse_json_object` already rejected.
+    let raw_value = match std::str::from_utf8(&key_bytes)
+        .ok()
+        .and_then(|key| parsed.get(key))
+    {
         Some(v) => v,
         None => {
-            // Check if the input is a primitive (null, true, false, number, string, array).
-            // parseJSON would have already rejected arrays/primitives, but we follow Go's
-            // behavior: if key not found, double-check isPrimitive for null handling.
             return Err(avm_err(format!(
                 "key {} not found in JSON text",
-                crate::limited_bytes::limited_bytes(key.as_bytes())
+                crate::limited_bytes::limited_bytes(&key_bytes)
             )));
         }
     };
 
+    // go decodes the value with `encoding/json.Unmarshal` (Go 1.27's,
+    // backed by json/v2, so `json.RawMessage` prints as
+    // `jsontext.Value`); the texts below are those of the go oracle,
+    // tests/fixtures/json_ref_go.jsonl (issue #2672). go-codec hands a
+    // `null` over as an empty RawMessage, which Unmarshal rejects as
+    // `unexpected end of JSON input`.
+    if raw_value.as_slice() == b"null" {
+        return Err(avm_err("unexpected end of JSON input"));
+    }
+    let kind = match raw_value.first() {
+        Some(b'"') => "string",
+        Some(b't' | b'f') => "bool",
+        Some(b'[') => "array",
+        Some(b'{') => "object",
+        _ => "number",
+    };
     match ref_type {
         JSONRefType::JSONString => {
+            if kind != "string" {
+                return Err(avm_err(format!(
+                    "json: cannot unmarshal {kind} into Go value of type string"
+                )));
+            }
             // Parse the raw value as a JSON string, tolerating an unpaired
             // UTF-16 surrogate escape the way go's json.Unmarshal does
             // (replaced with U+FFFD rather than erroring).
-            let value = decode_json_string_lenient(raw_value)
-                .map_err(|e| avm_err(format!("json_ref JSONString: {e}")))?;
+            let value = decode_json_string_lenient(raw_value)?;
             machine.push(AvmValue::Bytes(value.into_bytes()))
         }
         JSONRefType::JSONUint64 => {
-            // Parse the raw value as a uint64.
-            let value: u64 = serde_json::from_slice(raw_value)
-                .map_err(|e| avm_err(format!("json_ref JSONUint64: {e}")))?;
+            if kind != "number" {
+                return Err(avm_err(format!(
+                    "json: cannot unmarshal {kind} into Go value of type uint64"
+                )));
+            }
+            // go: `strconv.ParseUint(literal, 10, 64)`, so only plain digits
+            // that fit (no sign, fraction or exponent, even `-0` or `1.0`).
+            let value = std::str::from_utf8(raw_value)
+                .ok()
+                .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or_else(|| {
+                    avm_err(format!(
+                        "json: cannot unmarshal number {} into Go value of type uint64",
+                        String::from_utf8_lossy(raw_value)
+                    ))
+                })?;
             machine.push(AvmValue::Uint64(value))
         }
         JSONRefType::JSONObject => {
-            // Verify the value is a JSON object.
-            let _: serde_json::Map<String, serde_json::Value> =
-                serde_json::from_slice(raw_value)
-                    .map_err(|e| avm_err(format!("json_ref JSONObject: {e}")))?;
-            // Push the raw JSON bytes for the nested object.
+            if kind != "object" {
+                return Err(avm_err(format!(
+                    "json: cannot unmarshal {kind} into Go value of type map[string]jsontext.Value"
+                )));
+            }
+            // Push the raw JSON bytes for the nested object (already
+            // validated with the whole text).
             machine.push(AvmValue::Bytes(raw_value.clone()))
         }
     }
@@ -1453,7 +1503,7 @@ fn mimc_bn254(data: &[u8]) -> Result<Vec<u8>, AlgoError> {
     type Fr = ark_bn254::Fr;
 
     let constants = mimc_derive_constants::<Fr>(110);
-    let elements = parse_field_elements::<Fr>(data)?;
+    let elements = parse_field_elements::<Fr>(data, "mimc")?;
     let h = mimc_miyaguchi_preneel::<Fr>(&elements, &constants);
     let bytes = h.into_bigint().to_bytes_be();
     // Pad/truncate to 32 bytes
@@ -1469,7 +1519,7 @@ fn mimc_bls12_381(data: &[u8]) -> Result<Vec<u8>, AlgoError> {
     type Fr = ark_bls12_381::Fr;
 
     let constants = mimc_derive_constants::<Fr>(111);
-    let elements = parse_field_elements::<Fr>(data)?;
+    let elements = parse_field_elements::<Fr>(data, "mimc")?;
     let h = mimc_miyaguchi_preneel::<Fr>(&elements, &constants);
     let bytes = h.into_bigint().to_bytes_be();
     let mut out = vec![0u8; 32];
@@ -1483,7 +1533,12 @@ fn mimc_bls12_381(data: &[u8]) -> Result<Vec<u8>, AlgoError> {
 /// The 32-byte chunk width is the opcode's *encoding* (go-algorand's `mimc`
 /// consumes 32-byte big-endian words), not a property of the field: every
 /// chunk must be numerically below the field modulus, whatever its width.
-fn parse_field_elements<F: ark_ff::PrimeField>(data: &[u8]) -> Result<Vec<F>, AlgoError> {
+///
+/// A chunk at or above the modulus fails as go's `opMimc` / `opPoseidon2`
+/// do: `invalid <op> input %w`, wrapping gnark-crypto's
+/// `errInvalidEncoding` (`invalid fr.Element encoding`) with no separator
+/// (issue #2672).
+fn parse_field_elements<F: ark_ff::PrimeField>(data: &[u8], op: &str) -> Result<Vec<F>, AlgoError> {
     use ark_ff::BigInteger;
     let mut elements = Vec::with_capacity(data.len() / 32);
     // Numeric range check against the field modulus (any width), then the
@@ -1494,7 +1549,9 @@ fn parse_field_elements<F: ark_ff::PrimeField>(data: &[u8]) -> Result<Vec<F>, Al
     // Whole 32-byte elements only (a short tail is ignored, as `chunks_exact`).
     for chunk in data.as_chunks::<32>().0 {
         if !be_lt(chunk, &modulus) {
-            return Err(avm_err("invalid mimc input: element exceeds modulus"));
+            return Err(avm_err(format!(
+                "invalid {op} input invalid fr.Element encoding"
+            )));
         }
         elements.push(F::from_be_bytes_mod_order(chunk));
     }
@@ -1639,7 +1696,7 @@ fn poseidon2_merkle_damgard<F: ark_ff::PrimeField>(
 ) -> Result<Vec<u8>, AlgoError> {
     use ark_ff::BigInteger;
 
-    let elements = parse_field_elements::<F>(data)?;
+    let elements = parse_field_elements::<F>(data, "poseidon2")?;
 
     let mut state = F::zero();
     for right in elements {
@@ -5023,7 +5080,11 @@ mod tests {
         // From go-algorand TestMimc: 32 bytes > BN254 Fr modulus should fail
         let result =
             mimc_bn254_direct("73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000002");
-        assert!(result.is_err(), "should reject element > modulus");
+        // go (TestMimc): `invalid mimc input` + gnark's encoding error.
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "AVM: invalid mimc input invalid fr.Element encoding"
+        );
     }
 
     #[test]
@@ -5084,12 +5145,12 @@ mod tests {
         use ark_bls12_381::Fq;
         let mut chunk = [0u8; 32];
         chunk[31] = 7;
-        let got = super::parse_field_elements::<Fq>(&chunk).expect("small value is valid");
+        let got = super::parse_field_elements::<Fq>(&chunk, "mimc").expect("small value is valid");
         assert_eq!(got, vec![Fq::from(7u64)]);
         // 2^256 - 1 is below the 381-bit Fq modulus, so it is valid there...
-        assert!(super::parse_field_elements::<Fq>(&[0xff; 32]).is_ok());
+        assert!(super::parse_field_elements::<Fq>(&[0xff; 32], "mimc").is_ok());
         // ...but not for the 254-bit BN254 Fr.
-        assert!(super::parse_field_elements::<ark_bn254::Fr>(&[0xff; 32]).is_err());
+        assert!(super::parse_field_elements::<ark_bn254::Fr>(&[0xff; 32], "mimc").is_err());
     }
 
     /// The modulus boundary of the MiMC input check (a numeric comparison
@@ -5115,7 +5176,10 @@ mod tests {
         // This is actually BLS12-381 Fr modulus which is > BN254 Fr modulus
         let result =
             mimc_bn254_direct("30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000002");
-        assert!(result.is_err(), "should reject element >= BN254 Fr modulus");
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "AVM: invalid mimc input invalid fr.Element encoding"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -5170,7 +5234,12 @@ mod tests {
         let result = poseidon2_bn254_direct(
             "73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000002",
         );
-        assert!(result.is_err(), "should reject element >= BN254 Fr modulus");
+        // go (TestPoseidon2): `invalid poseidon2 input` + gnark's encoding
+        // error, `%w` with no separator (issue #2672).
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "AVM: invalid poseidon2 input invalid fr.Element encoding"
+        );
     }
 
     #[test]
@@ -5218,9 +5287,9 @@ mod tests {
         let result = poseidon2_bls12_direct(
             "73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000002",
         );
-        assert!(
-            result.is_err(),
-            "should reject element >= BLS12-381 Fr modulus"
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "AVM: invalid poseidon2 input invalid fr.Element encoding"
         );
     }
 

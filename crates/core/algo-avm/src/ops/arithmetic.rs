@@ -1100,7 +1100,9 @@ mod tests {
         m.push(AvmValue::Uint64(0)).unwrap();
         m.push(AvmValue::Uint64(10)).unwrap();
         m.push(AvmValue::Uint64(0)).unwrap();
-        assert!(op_divw(&mut m, &instr).is_err());
+        // go TestDivw: `divw 0`.
+        let err = op_divw(&mut m, &instr).unwrap_err();
+        assert_eq!(err.to_string(), "AVM: divw 0");
     }
 
     #[test]
@@ -1111,7 +1113,38 @@ mod tests {
         m.push(AvmValue::Uint64(2)).unwrap();
         m.push(AvmValue::Uint64(0)).unwrap();
         m.push(AvmValue::Uint64(1)).unwrap();
-        assert!(op_divw(&mut m, &instr).is_err());
+        // go TestDivw asserts `divw overflow`; go's full text is
+        // `divw overflow: %d <= %d` (divisor, high word).
+        let err = op_divw(&mut m, &instr).unwrap_err();
+        assert_eq!(err.to_string(), "AVM: divw overflow: 1 <= 2");
+    }
+
+    /// The remaining TestDivw cases: `int 2; int 1; int 1; divw` (hi == y)
+    /// overflows; `int 1; int 2; int 2; divw` (hi < y) succeeds.
+    #[test]
+    fn test_divw_overflow_equal_high_word_and_ok_below() {
+        let instr = dummy_instruction();
+        let mut m = make_machine();
+        m.push(AvmValue::Uint64(2)).unwrap();
+        m.push(AvmValue::Uint64(1)).unwrap();
+        m.push(AvmValue::Uint64(1)).unwrap();
+        let err = op_divw(&mut m, &instr).unwrap_err();
+        assert_eq!(err.to_string(), "AVM: divw overflow: 1 <= 2");
+
+        let mut m = make_machine();
+        m.push(AvmValue::Uint64(1)).unwrap();
+        m.push(AvmValue::Uint64(2)).unwrap();
+        m.push(AvmValue::Uint64(2)).unwrap();
+        op_divw(&mut m, &instr).unwrap();
+        assert_eq!(m.pop_uint().unwrap(), (1u64 << 63) + 1);
+
+        // `int 0; int 90; int 30; divw` == 3
+        let mut m = make_machine();
+        m.push(AvmValue::Uint64(0)).unwrap();
+        m.push(AvmValue::Uint64(90)).unwrap();
+        m.push(AvmValue::Uint64(30)).unwrap();
+        op_divw(&mut m, &instr).unwrap();
+        assert_eq!(m.pop_uint().unwrap(), 3);
     }
 
     // ---- Edge cases ----

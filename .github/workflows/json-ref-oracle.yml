@@ -1,0 +1,84 @@
+# Copyright (c) 2026 Algod DAO
+# SPDX-License-Identifier: MIT
+# See the LICENSE-MIT file in the repository root for the full license text.
+
+name: json_ref go oracle drift check
+
+# Issue #2672. `json_ref` error texts come from go's encoding/json and
+# go-codec, and they depend on the Go toolchain (go-algorand 2a81aed60 changed
+# TestOpJSONRef's expectations when moving to Go 1.27). This job builds
+# tools/json-ref-oracle inside a go-algorand checkout of the pin with the
+# toolchain that checkout pins (its go.mod `toolchain` line), reruns it on the
+# committed fixture and fails when go's answer differs from the committed one.
+# The generated file is uploaded as an artifact either way, so a new corpus row
+# is added by committing it with null answers and copying the artifact back.
+# crates/core/algo-avm/tests/json_ref_parity.rs replays the same fixture
+# through algod-rust's json_ref. Only go-algorand's protocol package is
+# imported, so no libsodium build is needed.
+
+on:
+  pull_request:
+    paths:
+      - "tools/json-ref-oracle/**"
+      - "crates/core/algo-avm/tests/fixtures/json_ref_go.jsonl"
+      - ".github/workflows/json-ref-oracle.yml"
+  push:
+    branches: [main]
+    paths:
+      - "tools/json-ref-oracle/**"
+      - "crates/core/algo-avm/tests/fixtures/json_ref_go.jsonl"
+      - ".github/workflows/json-ref-oracle.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: json-ref-oracle-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GO_ALGORAND_REV: "v5.1.1-stable"
+
+jobs:
+  oracle-drift-check:
+    name: Regenerate json_ref fixture from go-algorand and diff
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Clone go-algorand
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$GO_ALGORAND_REV" \
+            https://github.com/algorand/go-algorand.git \
+            "$RUNNER_TEMP/go-algorand"
+
+      - name: Install the Go toolchain go-algorand pins
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: ${{ runner.temp }}/go-algorand/go.mod
+
+      - name: Build the oracle and diff against the committed fixture
+        run: |
+          set -euo pipefail
+          GA="$RUNNER_TEMP/go-algorand"
+          # the exact toolchain of go.mod's `toolchain` line (go1.27.4 at the pin)
+          GOTOOLCHAIN="$(awk '$1 == "toolchain" {print $2}' "$GA/go.mod")"
+          export GOTOOLCHAIN
+          mkdir -p "$GA/cmd/json-ref-oracle"
+          cp tools/json-ref-oracle/main.go "$GA/cmd/json-ref-oracle/"
+          (cd "$GA" && go version && go build -o "$RUNNER_TEMP/json-ref-oracle" ./cmd/json-ref-oracle)
+          FIX=crates/core/algo-avm/tests/fixtures/json_ref_go.jsonl
+          mkdir -p "$RUNNER_TEMP/out"
+          timeout 60 "$RUNNER_TEMP/json-ref-oracle" < "$FIX" > "$RUNNER_TEMP/out/json_ref_go.jsonl"
+          diff -u "$FIX" "$RUNNER_TEMP/out/json_ref_go.jsonl" || {
+            echo "::error::$FIX is stale -- copy the json_ref_go.jsonl artifact of this run over it"
+            exit 1
+          }
+
+      - name: Upload the go output
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: json_ref_go
+          path: ${{ runner.temp }}/out/json_ref_go.jsonl

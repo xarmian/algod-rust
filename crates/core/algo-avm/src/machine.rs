@@ -472,6 +472,7 @@ impl AvmMachine {
 
         // Dispatch to opcode handler.
         ops::dispatch(self, instr, ctx)?;
+        self.check_produced_sizes(instr)?;
 
         // If the handler didn't change the PC (no branch), advance by 1.
         if !self.finished && self.pc == old_pc {
@@ -599,8 +600,10 @@ impl AvmMachine {
             }
         }
 
-        // Dispatch to opcode handler.
-        let result = ops::dispatch(self, instr, ctx);
+        // Dispatch to opcode handler. go's `step()` runs its result-size
+        // check before the tracer's `AfterOpcode`, which gets that error.
+        let result =
+            ops::dispatch(self, instr, ctx).and_then(|()| self.check_produced_sizes(instr));
 
         // Tracer: after opcode (with error if any).
         match &result {
@@ -762,6 +765,43 @@ impl AvmMachine {
     /// length-costed opcodes the cost computed from the stack
     /// ([`crate::cost14`], go's `deets.Cost(program, pc, stack)`). `None` when
     /// the handler charges its own dynamic cost.
+    /// go's `step()` (`data/transactions/logic/eval.go`), after an opcode
+    /// succeeds: each value it returned (the top `len(spec.Return.Types)`
+    /// stack entries) must be at most `maxStringSize` bytes, else
+    /// `<op> produced a too big (<n>) byte-array`. At every version; this is
+    /// what bounds `b+`/`b*` on v14's unlimited inputs and `box_get` on a
+    /// box bigger than 4096 bytes.
+    ///
+    /// `stack_pushes` equals go's return count for every opcode go checks
+    /// here. The `-1` (dynamic) entries are go's `trusted` opcodes (`dupn`,
+    /// `pushbytess`, `pushints`, ...), which go skips, and the pure movers
+    /// `dig`/`cover`/`uncover`, which only reorder values that were checked
+    /// when they were produced.
+    #[inline]
+    fn check_produced_sizes(&self, instr: &Instruction) -> Result<(), AlgoError> {
+        let Some(spec) = self.resolve_cost_spec(instr.opcode, instr.sub_opcode) else {
+            return Ok(());
+        };
+        let Ok(n) = usize::try_from(spec.stack_pushes) else {
+            return Ok(());
+        };
+        let first = self.stack.len().saturating_sub(n);
+        for value in &self.stack[first..] {
+            if let AvmValue::Bytes(b) = value {
+                if b.len() > opcode::MAX_STRING_SIZE {
+                    return Err(AlgoError::Avm {
+                        message: format!(
+                            "{} produced a too big ({}) byte-array",
+                            spec.name,
+                            b.len()
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn instruction_cost(&self, instr: &Instruction) -> Option<u64> {
         let spec = self.resolve_cost_spec(instr.opcode, instr.sub_opcode)?;
         match opcode::effective_cost(spec, self.version) {
