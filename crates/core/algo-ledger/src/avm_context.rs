@@ -2294,48 +2294,13 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
     /// [`Self::check_forbidden_low_resource`], matching go's `defer`).
     fn resolve_asset_unchecked(&self, index: u64) -> Result<u64, AlgoError> {
         let txn = &self.current_txn().txn;
-        // Direct reference (go-algorand `asaReference`, AVM v4+): a value that
-        // names an *available* asset is the asset ID itself, checked before
-        // slot interpretation. With unnamed-resource tracking enabled
-        // (simulation `allow_unnamed_resources`), every asset is available and
-        // the access is recorded at the querying opcode.
-        if index != 0 {
-            let in_foreign = txn
-                .foreign_assets
-                .as_deref()
-                .is_some_and(|assets| assets.contains(&index));
-            // Named directly in `tx.Access` (AVM v10+) -- matches go's
-            // `availableAsset`'s `slices.ContainsFunc(Access, ...)` check.
-            let in_access = txn
-                .access
-                .as_deref()
-                .is_some_and(|access| access.iter().any(|rr| rr.asset == index));
-            // Group-wide resource sharing (v9+): some other txn in the group
-            // mentioned this asset. Matches go's `availableAsset`'s
-            // `cx.version >= sharedResourcesVersion` branch.
-            let shared = self.program_version >= SHARED_RESOURCES_VERSION
-                && self.group_resources.shared_asas.contains(&index);
-            if in_foreign
-                || in_access
-                || shared
-                || txn.xaid == index
-                || txn.config_asset == index
-                || txn.freeze_asset == index
-                || self.created_assets.contains(&index)
-            {
-                return Ok(index);
-            }
-            // Unnamed-resource relaxation (simulation `allow_unnamed_resources`),
-            // capacity-gated: matches go's `availableAsset`'s final fallback
-            // to `cx.UnnamedResources.AvailableAsset` (`ResourceTracker.addAsset`,
-            // `ledger/simulation/resources.go`) -- once the group's asset/
-            // total-ref capacity is exhausted the opcode itself fails (issue
-            // #1005), not just the *reporting* (issue #970). Checked only
-            // after every named path above has already failed, so a named
-            // asset never spends capacity or gets reported as unnamed.
-            if self.unnamed_tracking.is_some() && self.unnamed_asset_available(index) {
-                return Ok(index);
-            }
+        // Direct reference: go's `resolveAsset` first asks `availableAsset`
+        // (named in `Access`/`ForeignAssets`, created earlier in the group
+        // from v6, shared from v9, simulate's unnamed fallback above 255) --
+        // exactly `is_asset_available`, with no zero special case (issue
+        // #2670).
+        if self.is_asset_available(index) {
+            return Ok(index);
         }
         // Matches go's `resolveAsset` slot lookup: `ForeignAssets` is indexed
         // 0-based (`ForeignAssets[ref]`), unlike `ForeignApps`/`Accounts`/
@@ -2370,49 +2335,15 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
     /// `AppForbidLowResources` low-id check (applied by the caller via
     /// [`Self::check_forbidden_low_resource`], matching go's `defer`).
     fn resolve_app_unchecked(&self, index: u64) -> Result<u64, AlgoError> {
-        if index == 0 {
+        // go's `resolveApp`: `ref == 0 || ref == appID` is the current app,
+        // then `availableApp` (`is_app_available`: v6 created gate, v9
+        // sharing, unnamed fallback above 255; issue #2670), then the slots.
+        if index == 0 || index == self.app_id {
             return Ok(self.app_id);
         }
         let txn = &self.current_txn().txn;
-        // Direct reference (go-algorand `appReference`, AVM v4+): a value that
-        // names an *available* app is the app ID itself, checked before slot
-        // interpretation. With unnamed-resource tracking enabled, every app is
-        // available and the access is recorded at the querying opcode.
-        {
-            let in_foreign = txn
-                .foreign_apps
-                .as_deref()
-                .is_some_and(|apps| apps.contains(&index));
-            // Named directly in `tx.Access` (AVM v10+) -- matches go's
-            // `availableApp`'s `slices.ContainsFunc(Access, ...)` check.
-            let in_access = txn
-                .access
-                .as_deref()
-                .is_some_and(|access| access.iter().any(|rr| rr.app == index));
-            // Group-wide resource sharing (v9+), matching go's `availableApp`'s
-            // `cx.version >= sharedResourcesVersion` branch.
-            let shared = self.program_version >= SHARED_RESOURCES_VERSION
-                && self.group_resources.shared_apps.contains(&index);
-            if in_foreign
-                || in_access
-                || shared
-                || index == self.app_id
-                || txn.application_id == index
-                || self.created_apps.contains(&index)
-            {
-                return Ok(index);
-            }
-            // Unnamed-resource relaxation (simulation `allow_unnamed_resources`),
-            // capacity-gated: matches go's `availableApp`'s final fallback
-            // to `cx.UnnamedResources.AvailableApp` (`ResourceTracker.addApp`,
-            // `ledger/simulation/resources.go`) -- once the group's app/
-            // total-ref capacity is exhausted the opcode itself fails (issue
-            // #1005), not just the *reporting* (issue #970). Checked only
-            // after every named path above has already failed, so a named
-            // app never spends capacity or gets reported as unnamed.
-            if self.unnamed_tracking.is_some() && self.unnamed_app_available(index) {
-                return Ok(index);
-            }
+        if self.is_app_available(index) {
+            return Ok(index);
         }
         let apps = txn.foreign_apps.as_deref().unwrap_or(&[]);
         let i = (index - 1) as usize;
@@ -6684,14 +6615,18 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
             // #6693 "AVM: report actual inner group fee shortfall": the
             // error used to just state the flat need, now it reports
             // `groupFee.SubSaturate(groupPaid)` further reduced by
-            // `cx.FeeCredit`).
+            // `cx.FeeCredit`). go (`eval.go`, v5.1.1 11f6cc2ea) formats both
+            // amounts with `basics.MicroAlgos.String` (`1.601mA`, `41uA`)
+            // and names the group size (issue #2672).
             let shortfall = group_fee - group_paid;
             if self.fee_credit < shortfall {
                 let net_shortfall = shortfall - self.fee_credit;
                 return Err(AlgoError::Avm {
                     message: format!(
-                        "group fee {} too small (needs {} more)",
-                        group_paid, net_shortfall
+                        "group fee {} too small (needs {} more) for {} inner transactions",
+                        algo_validate::fee::format_micro_algos(group_paid),
+                        algo_validate::fee::format_micro_algos(net_shortfall),
+                        num_subtxns
                     ),
                 });
             }
@@ -9691,6 +9626,48 @@ mod tests {
         // A direct-reference resolve (the id itself, named via Access) must
         // succeed even though it's not in a legacy `ForeignAssets` array.
         assert_eq!(ctx.resolve_asset(1050).unwrap(), 1050);
+    }
+
+    /// Issue #2670: go's `resolveAsset` / `resolveApp` take a direct reference
+    /// only through `availableAsset` / `availableApp`, so an asset or app
+    /// created earlier in the group is a direct reference only from v6
+    /// (`createdResourcesVersion`), and simulate's unnamed fallback only covers
+    /// ids above 255 (`lastForbiddenResource`).
+    #[test]
+    fn resolve_direct_reference_uses_go_availability_gates() {
+        let sender = [10u8; 32];
+        let txn = make_appl_txn(sender, 1042, vec![], vec![], vec![]);
+        let mut store = LedgerState::new();
+        let mut ctx = make_context(&mut store, vec![txn]);
+        ctx.created_assets.push(5000);
+        ctx.created_apps.push(6000);
+
+        ctx.set_program_version(5);
+        assert_eq!(
+            ctx.resolve_asset(5000).unwrap_err().to_string(),
+            "AVM: unavailable Asset 5000"
+        );
+        assert_eq!(
+            ctx.resolve_app(6000).unwrap_err().to_string(),
+            "AVM: unavailable App 6000"
+        );
+        ctx.set_program_version(6);
+        assert_eq!(ctx.resolve_asset(5000).unwrap(), 5000);
+        assert_eq!(ctx.resolve_app(6000).unwrap(), 6000);
+
+        // Unnamed fallback (simulate `allow_unnamed_resources`): not for 255.
+        ctx.set_program_version(9);
+        ctx.enable_unnamed_resource_tracking(Arc::new(NamedGroupResources::default()));
+        assert_eq!(
+            ctx.resolve_asset(255).unwrap_err().to_string(),
+            "AVM: unavailable Asset 255"
+        );
+        assert_eq!(
+            ctx.resolve_app(255).unwrap_err().to_string(),
+            "AVM: unavailable App 255"
+        );
+        assert_eq!(ctx.resolve_asset(256).unwrap(), 256);
+        assert_eq!(ctx.resolve_app(256).unwrap(), 256);
     }
 
     #[test]
