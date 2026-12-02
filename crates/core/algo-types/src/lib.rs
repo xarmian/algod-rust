@@ -39,6 +39,7 @@ pub(crate) mod rmp_decode;
 mod round;
 pub mod serde_bytes_array;
 pub mod signed_txn_size;
+pub mod sp_prover;
 mod transaction;
 pub mod txtail;
 

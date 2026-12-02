@@ -1,0 +1,157 @@
+# Copyright (c) 2026 Algod DAO
+# SPDX-License-Identifier: MIT
+# See the LICENSE-MIT file in the repository root for the full license text.
+
+name: stateproof.sqlite go oracle interchange check
+
+# Issue #2687: the state-proof worker database `stateproof.sqlite` must be the
+# same file in go-algorand v5.1.1-stable and algod-rust. This job builds
+# tools/stateproof-db-oracle inside a go-algorand checkout of the pin (its
+# oracle_export.go goes into go's stateproof package to reach the unexported
+# db/builder code), and
+#   1. lets go write the file twice and checks the two dumps are equal
+#      (the fixed inputs are deterministic),
+#   2. diffs go's dump of it, and go's dump of the committed go-written file,
+#      against the committed go_written.dump.json,
+#   3. diffs go's decode verdicts on hand-built spProver encodings against the
+#      committed prover_decode_go.jsonl,
+#   4. lets algod-rust write the file (stateproof_db_go_parity.rs, env
+#      STATEPROOF_DB_RUST_OUT) and diffs go's dump of it against the committed
+#      rust_written.dump.json.
+# crates/core/algo-ledger/tests/stateproof_db_go_parity.rs reads the committed
+# files. Outputs are uploaded as an artifact and the go-written file is also
+# printed base64-encoded to the log (artifact downloads can fail with 503).
+# go-algorand's crypto package needs the vendored libsodium fork (CLAUDE.md).
+
+on:
+  pull_request:
+    paths:
+      - "tools/stateproof-db-oracle/**"
+      - "crates/core/algo-ledger/tests/fixtures/stateproof_db/**"
+      - "crates/core/algo-ledger/tests/stateproof_db_go_parity.rs"
+      - "crates/core/algo-ledger/src/stateproof_worker.rs"
+      - "crates/core/algo-types/src/sp_prover.rs"
+      - "crates/core/algo-codec/src/sp_prover.rs"
+      - ".github/workflows/stateproof-db-oracle.yml"
+  push:
+    branches: [main]
+    paths:
+      - "tools/stateproof-db-oracle/**"
+      - "crates/core/algo-ledger/tests/fixtures/stateproof_db/**"
+      - "crates/core/algo-ledger/tests/stateproof_db_go_parity.rs"
+      - "crates/core/algo-ledger/src/stateproof_worker.rs"
+      - "crates/core/algo-types/src/sp_prover.rs"
+      - "crates/core/algo-codec/src/sp_prover.rs"
+      - ".github/workflows/stateproof-db-oracle.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: stateproof-db-oracle-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GO_ALGORAND_REV: "v5.1.1-stable"
+  FIX: crates/core/algo-ledger/tests/fixtures/stateproof_db
+
+jobs:
+  oracle-interchange:
+    name: go <-> algod-rust stateproof.sqlite interchange
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Clone go-algorand
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$GO_ALGORAND_REV" \
+            https://github.com/algorand/go-algorand.git \
+            "$RUNNER_TEMP/go-algorand"
+
+      - name: Install the Go toolchain go-algorand pins
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: ${{ runner.temp }}/go-algorand/go.mod
+          cache: false
+
+      - name: Build go-algorand's libsodium fork and the oracle
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake libtool build-essential sqlite3
+          GA="$RUNNER_TEMP/go-algorand"
+          GOTOOLCHAIN="$(awk '$1 == "toolchain" {print $2}' "$GA/go.mod")"
+          export GOTOOLCHAIN
+          (cd "$GA" && make libsodium)
+          mkdir -p "$GA/cmd/stateproof-db-oracle"
+          cp tools/stateproof-db-oracle/main.go "$GA/cmd/stateproof-db-oracle/"
+          cp tools/stateproof-db-oracle/oracle_export.go "$GA/stateproof/zz_oracle_export.go"
+          (cd "$GA" && go version && go build -o "$RUNNER_TEMP/stateproof-db-oracle" ./cmd/stateproof-db-oracle)
+
+      - name: go writes and reads stateproof.sqlite
+        run: |
+          set -euo pipefail
+          O="$RUNNER_TEMP/stateproof-db-oracle"
+          OUT="$RUNNER_TEMP/out"
+          mkdir -p "$OUT" "$RUNNER_TEMP/a" "$RUNNER_TEMP/b"
+          "$O" write "$RUNNER_TEMP/a/stateproof.sqlite"
+          "$O" write "$RUNNER_TEMP/b/stateproof.sqlite"
+          ls -la "$RUNNER_TEMP/a" "$RUNNER_TEMP/b"
+          # the accessor was closed: the WAL is checkpointed into the main file
+          test ! -e "$RUNNER_TEMP/a/stateproof.sqlite-wal"
+          cp "$RUNNER_TEMP/a/stateproof.sqlite" "$OUT/go_written.sqlite"
+          "$O" dump "$RUNNER_TEMP/a/stateproof.sqlite" > "$OUT/go_written.dump.json"
+          "$O" dump "$RUNNER_TEMP/b/stateproof.sqlite" > "$OUT/go_written_again.dump.json"
+          diff -u "$OUT/go_written.dump.json" "$OUT/go_written_again.dump.json"
+          cmp "$RUNNER_TEMP/a/stateproof.sqlite" "$RUNNER_TEMP/b/stateproof.sqlite" \
+            && echo "go writes byte-identical files" || echo "::notice::the two go-written files differ byte-wise (dumps are equal)"
+          "$O" decode > "$OUT/prover_decode_go.jsonl"
+          sqlite3 "$OUT/go_written.sqlite" .dump
+          cat "$OUT/go_written.dump.json"
+          cat "$OUT/prover_decode_go.jsonl"
+          echo "--- go_written.sqlite base64 ---"
+          base64 -w0 "$OUT/go_written.sqlite"; echo
+          echo "--- end ---"
+
+      - name: Diff go's output against the committed fixtures
+        run: |
+          set -euo pipefail
+          O="$RUNNER_TEMP/stateproof-db-oracle"
+          OUT="$RUNNER_TEMP/out"
+          diff -u "$FIX/go_written.dump.json" "$OUT/go_written.dump.json"
+          diff -u "$FIX/prover_decode_go.jsonl" "$OUT/prover_decode_go.jsonl"
+          mkdir -p "$RUNNER_TEMP/committed"
+          cp "$FIX/go_written.sqlite" "$RUNNER_TEMP/committed/stateproof.sqlite"
+          "$O" dump "$RUNNER_TEMP/committed/stateproof.sqlite" > "$OUT/committed_go_written.dump.json"
+          diff -u "$FIX/go_written.dump.json" "$OUT/committed_go_written.dump.json"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: stateproof-db-oracle
+
+      - name: algod-rust writes stateproof.sqlite, go reads it
+        run: |
+          set -euo pipefail
+          O="$RUNNER_TEMP/stateproof-db-oracle"
+          OUT="$RUNNER_TEMP/out"
+          mkdir -p "$RUNNER_TEMP/rust"
+          STATEPROOF_DB_RUST_OUT="$RUNNER_TEMP/rust/stateproof.sqlite" \
+            cargo test -p algo-ledger --test stateproof_db_go_parity -- --exact write_the_rust_written_file --nocapture
+          ls -la "$RUNNER_TEMP/rust"
+          test ! -e "$RUNNER_TEMP/rust/stateproof.sqlite-wal"
+          "$O" dump "$RUNNER_TEMP/rust/stateproof.sqlite" > "$OUT/rust_written.dump.json"
+          cat "$OUT/rust_written.dump.json"
+          diff -u "$FIX/rust_written.dump.json" "$OUT/rust_written.dump.json"
+
+      - name: Upload the outputs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: stateproof_db_oracle
+          path: ${{ runner.temp }}/out/

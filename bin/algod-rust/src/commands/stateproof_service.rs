@@ -50,10 +50,10 @@
 //!   matches `ops/mixed-cluster/`'s topology (go-algorand relays speak the
 //!   WS gossip protocol) and keeps this pass's live-cluster verification
 //!   scope tractable.
-//! - Signatures persist in go's `stateproof.sqlite` (issue #2681, schema,
-//!   migrations and location as go), but no serialized prover is written to
-//!   its `provers` table -- see `StateProofRuntime`'s own doc comment for the
-//!   in-memory-cache rationale.
+//! - Signatures and serialized provers persist in go's `stateproof.sqlite`
+//!   (issues #2681 / #2687: schema, migrations, location and the `provers`
+//!   rows as go writes them), so a restarted node reads its provers back
+//!   instead of rebuilding them from the ledger.
 //! - `StateProofRuntime::try_build` always targets the full proven-weight
 //!   threshold rather than go's `AcceptableStateProofWeight` incremental
 //!   schedule -- strictly safe, just potentially slower to produce the very
@@ -173,12 +173,25 @@ pub fn find_and_sign_eligible_rounds<L: LedgerStore>(
             continue;
         }
 
-        let message = match generate_state_proof_message(store, round) {
-            Ok(m) => m,
+        // go `getStateProofMessage` (signer.go): the message of the round's
+        // stored prover, else one generated from the ledger.
+        let stored = match db::get_message(sig_conn, round) {
+            Ok(m) => Some(m),
+            Err(db::GetProverError::NotFound { .. }) => None,
             Err(e) => {
-                warn!(round, error = %e, "stateproof: failed to build state proof message");
-                continue;
+                tracing::error!(round, error = %e, "stateproof: getStateProofMessage: error while fetching prover from DB");
+                None
             }
+        };
+        let message = match stored {
+            Some(m) => m,
+            None => match generate_state_proof_message(store, round) {
+                Ok(m) => m,
+                Err(e) => {
+                    warn!(round, error = %e, "stateproof: failed to build state proof message");
+                    continue;
+                }
+            },
         };
         let msg_hash = algo_ledger::apply_stateproof::state_proof_message_hash(&message);
 
@@ -467,6 +480,26 @@ fn run_loop(
         l.current_round().0
     };
 
+    // go's voters tracker calls `OnPrepareVoterCommit(oldBase, newBase)` for
+    // every committed range; this loop passes the rounds the ledger gained
+    // since its last pass, starting one state-proof interval back so that
+    // the latest state-proof round at startup is covered (issue #2687).
+    let mut voters_commit_base: u64 = {
+        let l = match ledger.lock() {
+            Ok(l) => l,
+            Err(_) => return,
+        };
+        let latest = l.current_round().0;
+        let interval = l
+            .get_block_header(latest)
+            .ok()
+            .flatten()
+            .and_then(|h| consensus_params_for_version(&h.current_protocol))
+            .map(|p| p.state_proof_interval)
+            .unwrap_or(0);
+        latest.saturating_sub(interval)
+    };
+
     // go `Worker.lastCleanupRound`.
     let mut last_cleanup_round: u64 = 0;
 
@@ -478,6 +511,21 @@ fn run_loop(
             };
             l.current_round()
         };
+
+        // 0. Persist the provers of the state-proof rounds the ledger gained
+        // (go `OnPrepareVoterCommit`).
+        if current.0 > voters_commit_base {
+            let l = match ledger.lock() {
+                Ok(l) => l,
+                Err(_) => break,
+            };
+            let conn = match sig_conn.lock() {
+                Ok(c) => c,
+                Err(_) => break,
+            };
+            StateProofRuntime::on_prepare_voter_commit(&*l, &conn, voters_commit_base, current.0);
+            voters_commit_base = current.0;
+        }
 
         // 1. Sign any newly-eligible rounds and broadcast the results.
         let sigs = {
@@ -575,21 +623,22 @@ fn run_loop(
         {
             // `needed_round` was already computed above for the rebroadcast
             // step (1a) -- reuse it rather than re-reading the same header.
-            if needed_round > 0 {
+            // go `deleteProverData` (`stateproof/builder.go:552-573`): nothing
+            // while state proofs are off; otherwise `trimProversCache` on every
+            // pass and, once per new `StateProofNextRound`, the `sigs` and
+            // `provers` rows below it leave the database file.
+            if interval != 0 && needed_round != 0 {
                 if let Ok(mut rt) = runtime.lock() {
-                    rt.prune(needed_round);
+                    rt.trim_provers_cache(interval, needed_round);
                 }
-
-                // go `deleteProverData` (`stateproof/builder.go:552-574`):
-                // once per new `StateProofNextRound`, the `sigs` and
-                // `provers` rows below it leave the database file.
-                if interval != 0 && last_cleanup_round != needed_round {
+                if last_cleanup_round != needed_round {
                     if let Ok(conn) = sig_conn.lock() {
                         delete_stale_db_rows(&conn, needed_round);
                     }
                     last_cleanup_round = needed_round;
                 }
-
+            }
+            if needed_round > 0 {
                 // 1c. Now that we know a state proof covering rounds before
                 // `needed_round` has been CONFIRMED ACCEPTED on-chain (this
                 // is the ledger's own committed `StateProofNextRound`

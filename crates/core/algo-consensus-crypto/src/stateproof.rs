@@ -1219,6 +1219,35 @@ impl Prover {
     pub fn alloc_sigs(&mut self) {
         self.sigs = vec![ProverSigSlot::default(); self.participants.len()];
     }
+
+    /// A prover rebuilt from its persisted fields, as go's `getProver`
+    /// (`stateproof/db.go:192-213`) gets one: `ProverPersistedFields` decoded
+    /// as stored (`ln_proven_weight` is not recomputed), then `AllocSigs`, so
+    /// no signature is present yet (issue #2687).
+    pub fn from_persisted_fields(
+        data: MessageHash,
+        round: u64,
+        participants: Vec<Participant>,
+        part_tree: merklearray::Tree,
+        ln_proven_weight: u64,
+        proven_weight: u64,
+        strength_target: u64,
+    ) -> Self {
+        let mut p = Self {
+            data,
+            round,
+            participants,
+            part_tree,
+            ln_proven_weight,
+            proven_weight,
+            strength_target,
+            sigs: Vec::new(),
+            signed_weight: 0,
+            cached_proof: None,
+        };
+        p.alloc_sigs();
+        p
+    }
 }
 
 #[cfg(test)]

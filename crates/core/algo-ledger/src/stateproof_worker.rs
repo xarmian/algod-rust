@@ -49,8 +49,10 @@
 //! - **Signature gathering** ([`SigCollector`]) — mirrors `builder.go`'s
 //!   `spProver.insertSig`, wrapping `Prover` with the `AddrToPos` map real
 //!   voters snapshots provide.
-//! - **Persistence** (the `db` submodule) — mirrors `db.go`'s `sigs` table
-//!   schema and queries exactly, via `rusqlite`.
+//! - **Persistence** (the `db` submodule) — mirrors `db.go`'s `sigs` and
+//!   `provers` tables, schema and queries exactly, via `rusqlite`; a prover
+//!   row is go's msgp encoding of `spProver` (`algo_types::sp_prover`,
+//!   issue #2687).
 //!
 //! It deliberately does **not** wire these pieces into a live background
 //! service inside `bin/algod-rust` that runs automatically, listens on the
@@ -494,28 +496,20 @@ pub mod db {
     use super::*;
     use rusqlite::{params, Connection, OptionalExtension};
 
-    /// Matches go's `createSigsTable` (`db.go:41`): at most one signature
-    /// per `(sprnd, signer)` pair (`UNIQUE (sprnd, signer)`).
-    const CREATE_SIGS_TABLE: &str = "CREATE TABLE IF NOT EXISTS sigs (
-        sprnd INTEGER,
-        signer BLOB,
-        sig BLOB,
-        from_this_node INTEGER,
-        UNIQUE (sprnd, signer)
-    )";
+    /// go's `createSigsTable` (`db.go:41-46`), byte for byte (SQLite keeps
+    /// the statement text in `sqlite_master`, so the schema of a file
+    /// algod-rust creates reads back exactly as go's, issue #2687): at most
+    /// one signature per `(sprnd, signer)` pair.
+    const CREATE_SIGS_TABLE: &str = "CREATE TABLE IF NOT EXISTS sigs (\n\t\tsprnd integer,\n\t\tsigner blob,\n\t\tsig blob,\n\t\tfrom_this_node integer,\n\t\tUNIQUE (sprnd, signer))";
 
     /// Matches go's `createSigsIdx` (`db.go:48`).
     const CREATE_SIGS_IDX: &str =
         "CREATE INDEX IF NOT EXISTS sigs_from_this_node ON sigs (from_this_node)";
 
-    /// Matches go's `createProverTable` (`db.go:51`). algod-rust writes no
-    /// rows (it rebuilds a round's prover from the ledger, see the runtime
-    /// section's doc comment); go's `loadOrCreateProver` does the same when a
-    /// round has no row, so the file is interchangeable either way.
-    const CREATE_PROVER_TABLE: &str = "CREATE TABLE IF NOT EXISTS provers (
-        round INTEGER PRIMARY KEY NOT NULL,
-        prover BLOB NOT NULL
-    )";
+    /// go's `createProverTable` (`db.go:51-54`), byte for byte: one row per
+    /// state-proof round, the go msgp encoding of its `spProver`
+    /// ([`persist_prover`], issue #2687).
+    const CREATE_PROVER_TABLE: &str = "CREATE TABLE IF NOT EXISTS provers (\n    \tround INTEGER PRIMARY KEY NOT NULL,\n    \tprover BLOB NOT NULL\n    )";
 
     /// go `config.StateProofFileName` (`config/config.go:75`).
     pub const STATE_PROOF_FILE_NAME: &str = "stateproof.sqlite";
@@ -644,6 +638,128 @@ pub mod db {
             params![round as i64],
         )?;
         Ok(())
+    }
+
+    /// go's `persistProver` (`db.go:187-190`): `INSERT OR REPLACE` the round's
+    /// row with go's msgp encoding of `spProver`.
+    pub fn persist_prover(
+        conn: &Connection,
+        round: u64,
+        prover: &algo_types::sp_prover::SpProver,
+    ) -> rusqlite::Result<()> {
+        conn.execute(
+            "INSERT OR REPLACE INTO provers (round,prover) VALUES (?1,?2)",
+            params![round as i64, algo_codec::canonical_encode_sp_prover(prover)],
+        )?;
+        Ok(())
+    }
+
+    /// Why [`get_prover`] / [`get_message`] returned no value, worded as go's
+    /// `getProver` / `getMessage` (`db.go:192-231`). `NotFound` is go's
+    /// `sql.ErrNoRows` case, the one `loadOrCreateProver` and
+    /// `getStateProofMessage` do not log.
+    #[derive(Debug, thiserror::Error)]
+    pub enum GetProverError {
+        #[error(
+            "{op}: prover for round {round} not found in the database: sql: no rows in result set"
+        )]
+        NotFound { op: &'static str, round: u64 },
+        #[error("{op}: prover for round {round} not found in the database: {source}")]
+        Sqlite {
+            op: &'static str,
+            round: u64,
+            source: rusqlite::Error,
+        },
+        #[error("{op}: prover for round {round} failed to decode: {message}")]
+        Decode {
+            op: &'static str,
+            round: u64,
+            message: String,
+        },
+        #[error("getProver: prover for round {round} is corrupted")]
+        Corrupted { round: u64 },
+    }
+
+    /// go's `row.Scan(&rawProver)` into a `[]byte` (`database/sql`
+    /// `convertAssign`): a blob or text as its bytes, an integer as its
+    /// decimal text.
+    fn read_prover_blob(
+        conn: &Connection,
+        op: &'static str,
+        round: u64,
+    ) -> Result<Vec<u8>, GetProverError> {
+        let raw = conn
+            .query_row(
+                "SELECT prover FROM provers WHERE round=?1",
+                params![round as i64],
+                |row| {
+                    Ok(match row.get_ref(0)? {
+                        rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => {
+                            Some(b.to_vec())
+                        }
+                        rusqlite::types::ValueRef::Integer(i) => Some(i.to_string().into_bytes()),
+                        rusqlite::types::ValueRef::Real(_) | rusqlite::types::ValueRef::Null => {
+                            None
+                        }
+                    })
+                },
+            )
+            .optional()
+            .map_err(|source| GetProverError::Sqlite { op, round, source })?;
+        match raw {
+            None => Err(GetProverError::NotFound { op, round }),
+            Some(None) => Err(GetProverError::Decode {
+                op,
+                round,
+                message: "unsupported column type".into(),
+            }),
+            Some(Some(b)) => Ok(b),
+        }
+    }
+
+    /// go's `getProver` (`db.go:192-213`): the round's row decoded with go's
+    /// msgp rules; a row without a prover (`Prover == nil`) is corrupted.
+    /// The returned value always has `prover: Some(..)`; go's `AllocSigs`
+    /// happens when it becomes a runtime prover (no signature is stored in
+    /// the row).
+    pub fn get_prover(
+        conn: &Connection,
+        round: u64,
+    ) -> Result<algo_types::sp_prover::SpProver, GetProverError> {
+        let raw = read_prover_blob(conn, "getProver", round)?;
+        let sp =
+            algo_types::sp_prover::SpProver::decode(&raw).map_err(|e| GetProverError::Decode {
+                op: "getProver: getProver",
+                round,
+                message: e.to_string(),
+            })?;
+        if sp.prover.is_none() {
+            return Err(GetProverError::Corrupted { round });
+        }
+        Ok(sp)
+    }
+
+    /// go's `getMessage` (`db.go:215-231`): only the message of the round's
+    /// stored prover (a row without a prover still has one).
+    pub fn get_message(conn: &Connection, round: u64) -> Result<StateProofMessage, GetProverError> {
+        let raw = read_prover_blob(conn, "getMessage", round)?;
+        algo_types::sp_prover::SpProver::decode(&raw)
+            .map(|sp| sp.message)
+            .map_err(|e| GetProverError::Decode {
+                op: "getMessage",
+                round,
+                message: e.to_string(),
+            })
+    }
+
+    /// go's `proverExistInDB` (`db.go:233-242`).
+    pub fn prover_exist_in_db(conn: &Connection, round: u64) -> rusqlite::Result<bool> {
+        let exists: i64 = conn.query_row(
+            "SELECT EXISTS ( SELECT 1 FROM provers WHERE round=?1 )",
+            params![round as i64],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
     }
 
     /// A signature pending inclusion in a state proof, as stored on disk.
@@ -827,15 +943,15 @@ pub mod db {
 // `Worker.handleSig`, `builder.go:343`), and building the final
 // `StateProof` once ready (mirroring `tryBroadcast`, `builder.go:641`).
 //
+// Provers are persisted like go's (issue #2687): a prover created from the
+// ledger is written to the `provers` table (go's `loadOrCreateProver` and
+// `OnPrepareVoterCommit`, [`StateProofRuntime::on_prepare_voter_commit`]), a
+// prover that is not in memory is read back from it before the ledger is
+// asked ([`StateProofRuntime::init_provers`], `handle_sig`), and at most go's
+// `proversCacheLength` provers stay in memory
+// ([`StateProofRuntime::trim_provers_cache`]).
+//
 // Deliberately simplified relative to go's `Worker`:
-// - No prover rows in the `provers` table (go's `stateproof/db.go`
-//   `persistProver`/`getProver`; the table itself is created, so the
-//   `stateproof.sqlite` file has go's schema) -- [`StateProofRuntime`] is
-//   in-memory only, rebuilt from the persisted `sigs` table (this module's
-//   `db` submodule) and the ledger's own voters-snapshot persistence on
-//   daemon restart, as go's `loadOrCreateProver` does for a round without a
-//   row. A restart therefore re-verifies every already-gathered signature
-//   once (cheap) rather than trusting a cached prover object.
 // - [`StateProofRuntime::try_build`] always targets the *final*,
 //   full-`ProvenWeight` proof rather than go's `AcceptableStateProofWeight`
 //   incremental schedule (`stateproof/verify/stateproof.go`), which lets a
@@ -857,14 +973,119 @@ fn muldiv_u64_u32(a: u64, b: u32, d: u64) -> Option<u64> {
     u64::try_from(product / (d as u128)).ok()
 }
 
-/// One state-proof round's in-memory prover state plus the message it was
-/// built to sign, mirroring go's `spProver` (`builder.go:45`) minus the
-/// `VotersHdr` field (not needed by this simplified implementation's
-/// `try_build`, which skips go's `AcceptableStateProofWeight` schedule --
-/// see this section's doc comment) and disk persistence.
+/// One state-proof round's in-memory prover state, go's `spProver`
+/// (`builder.go:43-53`): the prover and `AddrToPos` (the [`SigCollector`]),
+/// the voters header and the message it signs.
 pub struct ProverEntry {
     pub collector: SigCollector,
     pub message: StateProofMessage,
+    pub voters_hdr: algo_types::BlockHeader,
+}
+
+/// The `spProver` go's `persistProver` would write for `entry` (issue #2687).
+pub fn sp_prover_of(entry: &ProverEntry) -> algo_types::sp_prover::SpProver {
+    use algo_types::sp_prover::{MerkleArrayTree, ProverPersistedFields, SpProver};
+    let p = &entry.collector.prover;
+    let tree = &p.part_tree;
+    SpProver {
+        prover: Some(ProverPersistedFields {
+            data: p.data,
+            round: p.round,
+            participants: p
+                .participants
+                .iter()
+                .map(|part| algo_types::Participant {
+                    pk: Some(algo_types::MerkleSignatureVerifier {
+                        commitment: part.pk.commitment,
+                        key_lifetime: part.pk.key_lifetime,
+                    }),
+                    weight: part.weight,
+                })
+                .collect(),
+            parttree: Some(MerkleArrayTree {
+                levels: tree
+                    .levels
+                    .iter()
+                    .map(|layer| {
+                        Some(
+                            layer
+                                .iter()
+                                .map(|d| Some(ByteBuf::from(d.clone())))
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+                num_of_elements: tree.num_of_elements,
+                hash: algo_types::HashFactory {
+                    hash_type: tree.hash.hash_type as u16,
+                },
+                is_vector_commitment: tree.is_vector_commitment,
+            }),
+            ln_proven_weight: p.ln_proven_weight,
+            proven_weight: p.proven_weight,
+            strength_target: p.strength_target,
+        }),
+        addr_to_pos: entry.collector.addr_to_pos.clone(),
+        voters_hdr: entry.voters_hdr.clone(),
+        message: entry.message.clone(),
+    }
+}
+
+/// The runtime prover of a stored `spProver` (go's `getProver` result after
+/// `AllocSigs`): no signature yet. An error when it has no prover (go: a
+/// corrupted row) or a hash type algod-rust's Merkle code does not know.
+pub fn prover_entry_of(sp: algo_types::sp_prover::SpProver) -> Result<ProverEntry, String> {
+    let persisted = sp
+        .prover
+        .ok_or_else(|| "the stored spProver has no prover".to_string())?;
+    let tree = persisted.parttree.unwrap_or_default();
+    let hash = merklearray::HashType::from_u16(tree.hash.hash_type)
+        .map(merklearray::HashFactory::new)
+        .ok_or_else(|| format!("unknown hash type {}", tree.hash.hash_type))?;
+    let part_tree = merklearray::Tree {
+        levels: tree
+            .levels
+            .into_iter()
+            .map(|layer| {
+                layer
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|d| d.map(|b| b.into_vec()).unwrap_or_default())
+                    .collect()
+            })
+            .collect(),
+        num_of_elements: tree.num_of_elements,
+        hash,
+        is_vector_commitment: tree.is_vector_commitment,
+    };
+    let participants = persisted
+        .participants
+        .into_iter()
+        .map(|part| {
+            let pk = part.pk.unwrap_or_default();
+            crypto_sp::Participant {
+                pk: merklesig::Verifier {
+                    commitment: pk.commitment,
+                    key_lifetime: pk.key_lifetime,
+                },
+                weight: part.weight,
+            }
+        })
+        .collect();
+    let prover = Prover::from_persisted_fields(
+        persisted.data,
+        persisted.round,
+        participants,
+        part_tree,
+        persisted.ln_proven_weight,
+        persisted.proven_weight,
+        persisted.strength_target,
+    );
+    Ok(ProverEntry {
+        collector: SigCollector::new(prover, sp.addr_to_pos),
+        message: sp.message,
+        voters_hdr: sp.voters_hdr,
+    })
 }
 
 /// Build a fresh [`ProverEntry`] for `round`, mirroring go's `createProver`
@@ -910,11 +1131,22 @@ fn create_prover_entry<L: LedgerStore>(store: &L, round: u64) -> Result<ProverEn
             "create_prover_entry: no block header for voters round {voters_round}"
         ))
     })?;
+    // go `verify.GetProvenWeight` and `createProver` read the weight threshold
+    // and the strength target from the voters header's protocol
+    // (`builder.go:211-225`); the strength target is persisted (`str`).
+    let voters_params = consensus_params_for_version(&voters_hdr.current_protocol)
+        .filter(|p| p.state_proof_interval != 0)
+        .ok_or_else(|| {
+            ledger_err(format!(
+                "create_prover_entry: state proofs are not enabled for the voters header's protocol '{}'",
+                voters_hdr.current_protocol
+            ))
+        })?;
     let online_total_weight =
         crate::block_header::state_proof_online_total_weight(&voters_hdr.state_proof_tracking);
     let proven_weight = muldiv_u64_u32(
         online_total_weight,
-        params.state_proof_weight_threshold,
+        voters_params.state_proof_weight_threshold,
         1u64 << 32,
     )
     .ok_or_else(|| ledger_err("create_prover_entry: overflow computing provenWeight"))?;
@@ -928,13 +1160,14 @@ fn create_prover_entry<L: LedgerStore>(store: &L, round: u64) -> Result<ProverEn
         proven_weight,
         participants,
         tree,
-        params.state_proof_strength_target,
+        voters_params.state_proof_strength_target,
     )
     .map_err(|e| ledger_err(format!("create_prover_entry: {e}")))?;
 
     Ok(ProverEntry {
         collector: SigCollector::new(prover, addr_to_pos),
         message,
+        voters_hdr,
     })
 }
 
@@ -1055,18 +1288,46 @@ fn all_online_prover_rounds<L: LedgerStore>(
     )?)
 }
 
-/// Create the prover entry for `round` and fill it with the signatures the
-/// `sigs` table holds for it. Matches go's
-/// `Worker.loadOrCreateProverWithSignatures` (`stateproof/builder.go:116-126`)
-/// minus go's `provers`-table cache (algod-rust always rebuilds the prover
-/// from the ledger, see this section's doc comment).
-fn create_prover_entry_with_signatures<L: LedgerStore>(
+/// go's `Worker.loadOrCreateProver` (`stateproof/builder.go:128-159`): the
+/// round's prover from the `provers` table; failing that (no row: silently,
+/// any other error: logged) it is created from the ledger and written to the
+/// table, a write error only logged.
+fn load_or_create_prover<L: LedgerStore>(
     store: &L,
     conn: &rusqlite::Connection,
     round: u64,
 ) -> Result<ProverEntry, HandleSigError> {
-    let mut entry = create_prover_entry(store, round)?;
-    load_signatures_into_prover(conn, round, &mut entry)?;
+    match db::get_prover(conn, round) {
+        Ok(sp) => match prover_entry_of(sp) {
+            Ok(entry) => return Ok(entry),
+            Err(e) => {
+                tracing::error!(round, error = %e, "stateproof: loadOrCreateProver: error while fetching builder from DB");
+            }
+        },
+        Err(db::GetProverError::NotFound { .. }) => {}
+        Err(e) => {
+            tracing::error!(round, error = %e, "stateproof: loadOrCreateProver: error while fetching builder from DB");
+        }
+    }
+
+    let entry = create_prover_entry(store, round)?;
+    if let Err(e) = db::persist_prover(conn, round, &sp_prover_of(&entry)) {
+        tracing::error!(round, error = %e, "stateproof: loadOrCreateProver: failed to insert prover into database");
+    }
+    Ok(entry)
+}
+
+/// go's `Worker.loadOrCreateProverWithSignatures`
+/// (`stateproof/builder.go:114-126`): [`load_or_create_prover`], then the
+/// signatures the `sigs` table holds for the prover's round.
+fn load_or_create_prover_with_signatures<L: LedgerStore>(
+    store: &L,
+    conn: &rusqlite::Connection,
+    round: u64,
+) -> Result<ProverEntry, HandleSigError> {
+    let mut entry = load_or_create_prover(store, conn, round)?;
+    let prover_round = entry.collector.prover.round;
+    load_signatures_into_prover(conn, prover_round, &mut entry)?;
     Ok(entry)
 }
 
@@ -1086,8 +1347,8 @@ impl StateProofRuntime {
         Self::default()
     }
 
-    /// Get (creating if needed, with the round's stored signatures loaded
-    /// into it) the prover entry for `round`.
+    /// Get (loading or creating it if needed, with the round's stored
+    /// signatures loaded into it) the prover entry for `round`.
     fn ensure_prover<L: LedgerStore>(
         &mut self,
         store: &L,
@@ -1097,7 +1358,7 @@ impl StateProofRuntime {
         match self.provers.entry(round) {
             std::collections::btree_map::Entry::Occupied(_) => {}
             std::collections::btree_map::Entry::Vacant(v) => {
-                v.insert(create_prover_entry_with_signatures(store, conn, round)?);
+                v.insert(load_or_create_prover_with_signatures(store, conn, round)?);
             }
         }
         Ok(())
@@ -1129,7 +1390,7 @@ impl StateProofRuntime {
                 tracing::warn!(round, "stateproof: initProvers: round already present");
                 continue;
             }
-            match create_prover_entry_with_signatures(store, conn, round) {
+            match load_or_create_prover_with_signatures(store, conn, round) {
                 Ok(entry) => {
                     self.provers.insert(round, entry);
                 }
@@ -1326,14 +1587,82 @@ impl StateProofRuntime {
         out
     }
 
-    /// Discard cached provers/submitted-markers below `retain_round` --
-    /// mirrors go's `trimProversCache`/`deleteStaleProver` retention
-    /// (simplified: no special-cased "keep the latest round too" slot,
-    /// since this runtime has no historical-replay path that would need
-    /// it).
-    pub fn prune(&mut self, retain_round: u64) {
-        self.provers.retain(|&r, _| r >= retain_round);
-        self.submitted.retain(|&r| r >= retain_round);
+    /// The rounds of the provers held in memory, ascending.
+    pub fn prover_rounds(&self) -> Vec<u64> {
+        self.provers.keys().copied().collect()
+    }
+
+    /// The `spProver` of the in-memory prover of `round`.
+    pub fn sp_prover(&self, round: u64) -> Option<algo_types::sp_prover::SpProver> {
+        self.provers.get(&round).map(sp_prover_of)
+    }
+
+    /// go's `trimProversCache` (`stateproof/builder.go:622-645`): keep in
+    /// memory only the provers from `state_proof_next_round` up to the
+    /// online-provers threshold, plus the latest one; the others stay on disk
+    /// and are read back when needed. The submitted-round markers below
+    /// `state_proof_next_round` go too.
+    pub fn trim_provers_cache(&mut self, interval: u64, state_proof_next_round: u64) {
+        let max_prover_round = self.provers.keys().next_back().copied().unwrap_or(0);
+        let threshold = online_provers_threshold(state_proof_next_round, interval);
+        self.provers.retain(|&r, _| {
+            !(r < state_proof_next_round || (threshold < r && r < max_prover_round))
+        });
+        self.submitted.retain(|&r| r >= state_proof_next_round);
+    }
+
+    /// go's `Worker.OnPrepareVoterCommit` (`stateproof/builder.go:55-112`):
+    /// for every state-proof round in `(old_base, new_base]` without a
+    /// `provers` row, create the prover from the ledger and write it. A
+    /// round whose prover cannot be created is logged and skipped. go runs
+    /// this from the voters tracker's commit (before old voters are
+    /// dropped); algod-rust's service loop runs it for the rounds the ledger
+    /// gained since its last pass.
+    pub fn on_prepare_voter_commit<L: LedgerStore>(
+        store: &L,
+        conn: &rusqlite::Connection,
+        old_base: u64,
+        new_base: u64,
+    ) {
+        for round in old_base.saturating_add(1)..=new_base {
+            let hdr = match store.get_block_header(round) {
+                Ok(Some(h)) => h,
+                Ok(None) => {
+                    tracing::error!(
+                        round,
+                        "stateproof: OnPrepareVoterCommit: could not fetch round header"
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    tracing::error!(round, error = %e, "stateproof: OnPrepareVoterCommit: could not fetch round header");
+                    continue;
+                }
+            };
+            let interval = consensus_params_for_version(&hdr.current_protocol)
+                .map(|p| p.state_proof_interval)
+                .unwrap_or(0);
+            if interval == 0 || !round.is_multiple_of(interval) {
+                continue;
+            }
+            match db::prover_exist_in_db(conn, round) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(round, error = %e, "stateproof: OnPrepareVoterCommit: could not check prover existence, assuming it doesn't exist");
+                }
+            }
+            let entry = match create_prover_entry(store, round) {
+                Ok(e) => e,
+                Err(e) => {
+                    tracing::warn!(round, error = %e, "stateproof: OnPrepareVoterCommit: could not create prover");
+                    continue;
+                }
+            };
+            if let Err(e) = db::persist_prover(conn, round, &sp_prover_of(&entry)) {
+                tracing::error!(round, error = %e, "stateproof: OnPrepareVoterCommit: could not persist prover");
+            }
+        }
     }
 }
 
@@ -1952,12 +2281,14 @@ mod tests {
     }
 
     /// go's `TestWorkerLoadsProverAndSignatureUponMsgRecv`
-    /// (`stateproof/worker_test.go:1848`, issue #2679): a prover created for
-    /// a round that is not in memory is filled with the signatures the
-    /// `sigs` table holds (`loadSignaturesIntoProver`), so the stored
-    /// signature arriving again is `Ignore`; with no stored signature it is
-    /// accepted again; a prover that cannot be built is an error and is not
-    /// cached.
+    /// (`stateproof/worker_test.go:1848`, issues #2679 / #2687): once the
+    /// prover of a round is created (and written to the `provers` table),
+    /// the ledger is made unable to build it; a prover that is not in memory
+    /// is then read from the table and filled with the signatures the `sigs`
+    /// table holds (`loadSignaturesIntoProver`), so the stored signature
+    /// arriving again is `Ignore`; with no stored signature it is accepted
+    /// again; with the `provers` row deleted too, the prover cannot be built,
+    /// which is an error and leaves no entry.
     #[test]
     fn handle_sig_loads_stored_signatures_into_a_new_prover() {
         let (store, addr, secrets, round) = store_with_one_voter();
@@ -1971,33 +2302,35 @@ mod tests {
         assert_eq!(first, SigOutcome::Broadcast);
         assert_eq!(stored_from_this_node(&conn, round, addr), vec![false]);
 
-        // Drop the in-memory prover: the new one is loaded with the stored
+        // go: `s.keysForVoters = []` -- the ledger cannot create the prover.
+        let bare = store_with_header_at(round, 0);
+
+        // Drop the in-memory prover: it is loaded from disk with the stored
         // signature, so the same signature is a duplicate.
         let mut runtime = StateProofRuntime::new();
         let again = runtime
-            .handle_sig(&store, &conn, &sfa, round, false)
+            .handle_sig(&bare, &conn, &sfa, round, false)
             .unwrap();
         assert_eq!(again, SigOutcome::Ignore);
         assert!(runtime.has_prover(round));
         assert_eq!(runtime.signed_weight(round), Some(5_000_000));
 
-        // A prover is created even when the table holds no signature.
-        conn.execute("DELETE FROM sigs", []).unwrap();
+        // A prover is loaded even when the table holds no signature.
+        conn.execute("DELETE  from sigs", []).unwrap();
         let mut runtime = StateProofRuntime::new();
         let fresh = runtime
-            .handle_sig(&store, &conn, &sfa, round, false)
+            .handle_sig(&bare, &conn, &sfa, round, false)
             .unwrap();
         assert_eq!(fresh, SigOutcome::Broadcast);
         assert!(runtime.has_prover(round));
 
-        // A prover that cannot be built is an error and leaves no entry.
-        let latest_round = 5120u64;
-        let bare = store_with_header_at(latest_round, 1024);
+        // Without its `provers` row it cannot be built: an error, no entry.
+        conn.execute("DELETE  from provers", []).unwrap();
         let mut runtime = StateProofRuntime::new();
         assert!(runtime
-            .handle_sig(&bare, &conn, &dummy_sfa(2048), latest_round, true)
+            .handle_sig(&bare, &conn, &sfa, round, false)
             .is_err());
-        assert!(!runtime.has_prover(2048));
+        assert!(!runtime.has_prover(round));
     }
 
     /// Issue #2679 / go's `TestWorkerHandleSig`
@@ -2625,9 +2958,9 @@ PRAGMA user_version = 2;",
     /// gathers more signatures (peers stop broadcasting for an
     /// already-superseded round) -- so without pruning, `try_build` stays
     /// wedged on the stale round forever, even once a LATER round's prover
-    /// has gathered full weight. `prune(retain_round)` (fed by the ledger's
-    /// own `StateProofNextRound`, exactly like go's
-    /// `OnPrepareVoterCommit`/`trimProversCache`) is what breaks the wedge.
+    /// has gathered full weight. `trim_provers_cache` (fed by the ledger's
+    /// own `StateProofNextRound`, like go's `trimProversCache`) is what
+    /// breaks the wedge.
     #[test]
     fn try_build_is_wedged_by_a_stale_round_until_pruned() {
         let mut rt = StateProofRuntime::new();
@@ -2653,6 +2986,7 @@ PRAGMA user_version = 2;",
             ProverEntry {
                 collector: early_collector,
                 message: StateProofMessage::default(),
+                voters_hdr: algo_types::BlockHeader::default(),
             },
         );
 
@@ -2673,6 +3007,7 @@ PRAGMA user_version = 2;",
             ProverEntry {
                 collector: late_collector,
                 message: StateProofMessage::default(),
+                voters_hdr: algo_types::BlockHeader::default(),
             },
         );
 
@@ -2686,8 +3021,9 @@ PRAGMA user_version = 2;",
 
         // The ledger reports round 32 as the next one still needed (i.e.
         // round 16's real proof already landed on-chain via another
-        // signer) -- prune discards the now-moot round-16 entry.
-        rt.prune(32);
+        // signer) -- go's trimProversCache (interval 16) discards the
+        // now-moot round-16 entry.
+        rt.trim_provers_cache(16, 32);
         assert!(!rt.provers.contains_key(&16), "stale round must be pruned");
         assert!(
             rt.provers.contains_key(&32),
@@ -3072,9 +3408,7 @@ PRAGMA user_version = 2;",
     // ── DB persistence ───────────────────────────────────────────────
 
     fn fresh_db() -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
-        db::install_sigs_table(&conn).unwrap();
-        conn
+        db::open_state_proof_db(None).unwrap()
     }
 
     fn dummy_sig() -> merklesig::Signature {
@@ -3662,6 +3996,421 @@ PRAGMA user_version = 2;",
             .unwrap()
             .expect("key for round 600 should still exist");
         assert!(restored.state_proof_secrets.is_some());
+    }
+
+    // ── Prover persistence (issue #2687, go stateproof/db.go + builder.go) ──
+
+    fn count_provers(conn: &Connection) -> i64 {
+        conn.query_row("SELECT count(1) FROM provers", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// go's `TestProversDB` (`stateproof/db_test.go:217`): 100 provers (an
+    /// empty non-nil `Prover` with `Round = i`) are written, `deleteProvers(35)`
+    /// leaves 65, round 34 is then `sql.ErrNoRows` and round 35 reads back.
+    #[test]
+    fn provers_db_persist_delete_and_get() {
+        use algo_types::sp_prover::{ProverPersistedFields, SpProver};
+        let conn = fresh_db();
+        for i in 0..100u64 {
+            let sp = SpProver {
+                prover: Some(ProverPersistedFields {
+                    round: i,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            db::persist_prover(&conn, i, &sp).unwrap();
+        }
+        assert_eq!(count_provers(&conn), 100);
+        db::delete_provers_before_round(&conn, 35).unwrap();
+        assert_eq!(count_provers(&conn), 100 - 35);
+        let err = db::get_prover(&conn, 34).unwrap_err();
+        assert!(
+            matches!(err, db::GetProverError::NotFound { round: 34, .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "getProver: prover for round 34 not found in the database: sql: no rows in result set"
+        );
+        let got = db::get_prover(&conn, 35).unwrap();
+        assert_eq!(got.prover.unwrap().round, 35);
+    }
+
+    /// go's `TestDbProverAlreadyExists` (`stateproof/db_test.go:273`): writing
+    /// the same round twice replaces the row, and the persisted fields read
+    /// back equal each time.
+    #[test]
+    fn db_prover_already_exists_is_replaced() {
+        use algo_types::sp_prover::{ProverPersistedFields, SpProver};
+        let conn = fresh_db();
+        let mut fields = ProverPersistedFields {
+            round: 2,
+            ..Default::default()
+        };
+        fields.data[3] = 5;
+        let sp = SpProver {
+            prover: Some(fields.clone()),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            db::persist_prover(&conn, 2, &sp).unwrap();
+            let out = db::get_prover(&conn, 2).unwrap();
+            assert_eq!(out.prover.as_ref(), Some(&fields));
+            assert_eq!(count_provers(&conn), 1);
+        }
+    }
+
+    /// go's `getProver` / `getMessage` on a row without a prover: the prover
+    /// is corrupted (go's error text), its message still reads.
+    #[test]
+    fn db_get_prover_reports_a_row_without_prover_as_corrupted() {
+        use algo_types::sp_prover::SpProver;
+        let conn = fresh_db();
+        let sp = SpProver {
+            message: StateProofMessage {
+                first_attested_round: 1,
+                last_attested_round: 256,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        db::persist_prover(&conn, 256, &sp).unwrap();
+        let err = db::get_prover(&conn, 256).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "getProver: prover for round 256 is corrupted"
+        );
+        assert_eq!(db::get_message(&conn, 256).unwrap(), sp.message);
+        assert!(matches!(
+            db::get_message(&conn, 512).unwrap_err(),
+            db::GetProverError::NotFound { .. }
+        ));
+        conn.execute(
+            "INSERT OR REPLACE INTO provers (round,prover) VALUES (768, x'c1')",
+            [],
+        )
+        .unwrap();
+        let err = db::get_prover(&conn, 768).unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("getProver: getProver: prover for round 768 failed to decode: "),
+            "{err}"
+        );
+        assert!(db::prover_exist_in_db(&conn, 768).unwrap());
+        assert!(!db::prover_exist_in_db(&conn, 1024).unwrap());
+    }
+
+    /// Issue #2687 TDD anchor (go `loadOrCreateProver`, builder.go:128-159): a
+    /// prover created for a round is written to the `provers` table, and
+    /// after a restart it is read back from there even though the ledger can
+    /// no longer build it; its stored signature is loaded into it and the
+    /// proof builds.
+    #[test]
+    fn persisted_prover_is_loaded_when_the_ledger_cannot_build_it() {
+        let (store, addr, secrets, round) = store_with_one_voter();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(db::STATE_PROOF_FILE_NAME);
+        let sfa = valid_sfa(&store, addr, &secrets, round);
+
+        let written = {
+            let conn = db::open_state_proof_db(Some(&path)).unwrap();
+            let mut runtime = StateProofRuntime::new();
+            assert_eq!(
+                runtime
+                    .handle_sig(&store, &conn, &sfa, round, true)
+                    .unwrap(),
+                SigOutcome::Broadcast
+            );
+            assert!(db::prover_exist_in_db(&conn, round).unwrap());
+            let written = runtime.sp_prover(round).unwrap();
+            assert_eq!(db::get_prover(&conn, round).unwrap(), written);
+            written
+        };
+
+        // The ledger after the restart has only the latest header: no voters
+        // snapshot and no headers to build round 512's prover from.
+        let bare = store_with_header_at(round, 0);
+        assert!(create_prover_entry(&bare, round).is_err());
+        let conn = db::open_state_proof_db(Some(&path)).unwrap();
+        let mut restarted = StateProofRuntime::new();
+        restarted.init_provers(&bare, &conn, round);
+        assert!(restarted.has_prover(round), "loaded from the provers table");
+        assert_eq!(restarted.sp_prover(round).unwrap(), written);
+        assert_eq!(restarted.signed_weight(round), Some(5_000_000));
+        assert_eq!(
+            restarted
+                .handle_sig(&bare, &conn, &sfa, round, false)
+                .unwrap(),
+            SigOutcome::Ignore
+        );
+        let built = restarted.try_build();
+        assert_eq!(built.len(), 1, "the loaded prover builds the proof");
+        assert_eq!(built[0].0, round);
+    }
+
+    /// go's `loadOrCreateProver`: a row that does not decode, or has no
+    /// prover, is logged and the prover is created from the ledger and the
+    /// row replaced.
+    #[test]
+    fn a_bad_prover_row_is_rebuilt_from_the_ledger_and_replaced() {
+        let (store, addr, secrets, round) = store_with_one_voter();
+        let conn = fresh_db();
+        for bad in [&[0xc1u8][..], &[0x80u8][..]] {
+            conn.execute(
+                "INSERT OR REPLACE INTO provers (round,prover) VALUES (?1, ?2)",
+                rusqlite::params![round as i64, bad],
+            )
+            .unwrap();
+            let mut runtime = StateProofRuntime::new();
+            let sfa = valid_sfa(&store, addr, &secrets, round);
+            assert_eq!(
+                runtime
+                    .handle_sig(&store, &conn, &sfa, round, false)
+                    .unwrap(),
+                SigOutcome::Broadcast
+            );
+            assert_eq!(
+                db::get_prover(&conn, round).unwrap(),
+                runtime.sp_prover(round).unwrap()
+            );
+            conn.execute("DELETE FROM sigs", []).unwrap();
+        }
+    }
+
+    const SP_INTERVAL: u64 = 256;
+
+    /// A ledger whose one online voter signs state-proof rounds 512,
+    /// 768, ..., `last_sp_round` (go's `newWorkerStubs` with
+    /// `advanceRoundsWithoutStateProof`: no state proof is ever confirmed, so
+    /// every header carries `StateProofNextRound = 512`), with headers up to
+    /// `latest`.
+    fn store_with_voters_until(
+        last_sp_round: u64,
+        latest: u64,
+    ) -> (crate::state::LedgerState, Address, merklesig::Secrets) {
+        let params = consensus_params_for_version(algo_types::consensus::CONSENSUS_V41).unwrap();
+        let mut store = crate::state::LedgerState::new();
+        let secrets = merklesig::Secrets::new(512, last_sp_round, SP_INTERVAL).expect("mss keygen");
+        let addr = Address([1u8; 32]);
+        store.set_account(
+            &addr,
+            algo_types::AccountData {
+                micro_algos: 5_000_000,
+                status: algo_types::AccountStatus::Online,
+                vote_first_valid: 0,
+                vote_last_valid: last_sp_round + 1000,
+                state_proof_id: Some(secrets.get_verifier().commitment),
+                ..Default::default()
+            },
+        );
+        let mut voters = BTreeMap::new();
+        let mut voters_round = SP_INTERVAL;
+        // every state-proof round's header carries the voters (and online
+        // weight) of the next proof, as a real ledger's does
+        while voters_round <= last_sp_round {
+            let snapshot = voters_round - params.state_proof_voters_lookback;
+            crate::voters_tracker::record_voters_snapshot(&mut store, snapshot, 0, &params)
+                .unwrap();
+            voters.insert(
+                voters_round,
+                store.get_voters_snapshot(snapshot).unwrap().unwrap(),
+            );
+            voters_round += SP_INTERVAL;
+        }
+        for r in SP_INTERVAL..=latest {
+            let mut tracking = vec![(rmpv::Value::from("n"), rmpv::Value::from(512u64))];
+            if let Some((root, total)) = voters.get(&r) {
+                tracking.push((rmpv::Value::from("v"), rmpv::Value::Binary(root.to_vec())));
+                tracking.push((rmpv::Value::from("t"), rmpv::Value::from(*total)));
+            }
+            let hdr = algo_types::BlockHeader {
+                round: algo_types::Round(r),
+                current_protocol: algo_types::consensus::CONSENSUS_V41.to_string(),
+                genesis_hash: [0xABu8; 32],
+                txn256: [(r % 256) as u8; 32],
+                state_proof_tracking: Some(rmpv::Value::Map(vec![(
+                    rmpv::Value::from(0u64),
+                    rmpv::Value::Map(tracking),
+                )])),
+                ..algo_types::BlockHeader::default()
+            };
+            let bytes = algo_codec::canonical_encode_block_header(&hdr);
+            store
+                .put_block(r, &hdr.current_protocol, &bytes, &[])
+                .unwrap();
+        }
+        (store, addr, secrets)
+    }
+
+    const EXPECTED_STATE_PROOFS: u64 = PROVERS_CACHE_LENGTH + 1;
+
+    /// The first half of go's `TestWorkerCacheAndDiskAfterRestart` /
+    /// `TestWorkerInitOnlySignaturesInDatabase` (`worker_test.go:1726-1846`):
+    /// the node signs `proversCacheLength + 1` state-proof rounds (512 ..
+    /// 1792) while no state proof is confirmed, the builder trims the cache
+    /// after each round, and the chain stops half an interval later. go then
+    /// holds `proversCacheLength` provers in memory (the four up to the
+    /// online threshold 1280 and the latest, 1792) and all six on disk, and
+    /// the signatures `broadcastSigs` would select cover five rounds.
+    fn sign_rounds_until_the_cache_is_full() -> (
+        crate::state::LedgerState,
+        Connection,
+        tempfile::TempDir,
+        std::path::PathBuf,
+        u64,
+    ) {
+        let last_sp_round = 512 + SP_INTERVAL * (EXPECTED_STATE_PROOFS - 1);
+        let latest = last_sp_round + SP_INTERVAL / 2;
+        let (store, addr, secrets) = store_with_voters_until(last_sp_round, latest);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(db::STATE_PROOF_FILE_NAME);
+        let conn = db::open_state_proof_db(Some(&path)).unwrap();
+
+        let mut runtime = StateProofRuntime::new();
+        let mut round = 512;
+        while round <= last_sp_round {
+            let sfa = valid_sfa(&store, addr, &secrets, round);
+            assert_eq!(
+                runtime
+                    .handle_sig(&store, &conn, &sfa, round, true)
+                    .unwrap(),
+                SigOutcome::Broadcast
+            );
+            runtime.trim_provers_cache(SP_INTERVAL, 512);
+            round += SP_INTERVAL;
+        }
+
+        assert_eq!(
+            runtime.prover_rounds(),
+            vec![512, 768, 1024, 1280, 1792],
+            "go: len(w.provers) == proversCacheLength"
+        );
+        assert_eq!(count_provers(&conn), EXPECTED_STATE_PROOFS as i64);
+        let threshold = online_provers_threshold(512, SP_INTERVAL);
+        let round_sigs = db::get_pending_sigs(
+            &conn,
+            threshold,
+            256 + SP_INTERVAL * EXPECTED_STATE_PROOFS,
+            false,
+        )
+        .unwrap();
+        assert_eq!(round_sigs.len() as u64, PROVERS_CACHE_LENGTH);
+        drop(runtime);
+        (store, conn, dir, path, latest)
+    }
+
+    /// go's `verifyPersistedProvers`: every prover in memory equals its row.
+    fn verify_persisted_provers(runtime: &StateProofRuntime, conn: &Connection) {
+        for round in runtime.prover_rounds() {
+            let from_disk = db::get_prover(conn, round).unwrap();
+            assert_eq!(
+                from_disk.prover,
+                runtime.sp_prover(round).unwrap().prover,
+                "round {round}"
+            );
+        }
+    }
+
+    /// go's `TestWorkerCacheAndDiskAfterRestart` (`worker_test.go:1726`):
+    /// after a restart with a ledger that cannot build any prover, the
+    /// provers of the rounds the `sigs` table names are read from the
+    /// `provers` table: `proversCacheLength` in memory, all six rows kept,
+    /// each equal to its row (and holding its signature again).
+    #[test]
+    fn worker_cache_and_disk_after_restart() {
+        let (_store, conn, _dir, path, latest) = sign_rounds_until_the_cache_is_full();
+        drop(conn);
+
+        // go: `s.keysForVoters = []` -- no prover can be created any more.
+        let bare = store_with_header_at(latest, 512);
+        let conn = db::open_state_proof_db(Some(&path)).unwrap();
+        let mut restarted = StateProofRuntime::new();
+        restarted.init_provers(&bare, &conn, latest);
+        assert_eq!(restarted.prover_rounds(), vec![512, 768, 1024, 1280, 1792]);
+        assert_eq!(count_provers(&conn), EXPECTED_STATE_PROOFS as i64);
+        verify_persisted_provers(&restarted, &conn);
+        for round in restarted.prover_rounds() {
+            assert_eq!(restarted.signed_weight(round), Some(5_000_000));
+        }
+    }
+
+    /// go's `TestWorkerInitOnlySignaturesInDatabase` (`worker_test.go:1784`):
+    /// with the `provers` rows deleted, the restart creates the provers of
+    /// the rounds the `sigs` table names from the ledger and writes them:
+    /// `proversCacheLength` in memory and on disk, each equal to its row.
+    #[test]
+    fn worker_init_only_signatures_in_database() {
+        let (store, conn, _dir, path, latest) = sign_rounds_until_the_cache_is_full();
+        conn.execute("DELETE  from provers", []).unwrap();
+        drop(conn);
+
+        let conn = db::open_state_proof_db(Some(&path)).unwrap();
+        let mut restarted = StateProofRuntime::new();
+        restarted.init_provers(&store, &conn, latest);
+        assert_eq!(restarted.prover_rounds(), vec![512, 768, 1024, 1280, 1792]);
+        assert_eq!(count_provers(&conn), PROVERS_CACHE_LENGTH as i64);
+        verify_persisted_provers(&restarted, &conn);
+    }
+
+    /// go's `TestWorkerCreatesProversOnCommit` (`worker_test.go:1915`) /
+    /// `OnPrepareVoterCommit` (builder.go:57-112): no row before the commit,
+    /// then every state-proof round in the committed range gets a `provers`
+    /// row (round 256 has no
+    /// voters and is skipped), an existing row is left as it is.
+    #[test]
+    fn on_prepare_voter_commit_persists_each_state_proof_round_once() {
+        let (store, _addr, _secrets) = store_with_voters_until(1024, 1100);
+        let conn = fresh_db();
+        assert!(!db::prover_exist_in_db(&conn, 512).unwrap());
+        StateProofRuntime::on_prepare_voter_commit(&store, &conn, 0, 1100);
+        let rounds: Vec<i64> = conn
+            .prepare("SELECT round FROM provers ORDER BY round")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rounds, vec![512, 768, 1024]);
+        let first = db::get_prover(&conn, 768).unwrap();
+        assert_eq!(first.prover.as_ref().unwrap().round, 768);
+        assert_eq!(first.voters_hdr.round.0, 512);
+
+        // An existing row is not rewritten.
+        conn.execute("UPDATE provers SET prover = x'80' WHERE round = 768", [])
+            .unwrap();
+        StateProofRuntime::on_prepare_voter_commit(&store, &conn, 700, 1100);
+        assert!(matches!(
+            db::get_prover(&conn, 768).unwrap_err(),
+            db::GetProverError::Corrupted { round: 768 }
+        ));
+    }
+
+    /// go's `trimProversCache` (builder.go:622-645): provers below
+    /// `StateProofNextRound` and those between the online threshold and the
+    /// latest one leave memory.
+    #[test]
+    fn trim_provers_cache_keeps_the_online_window_and_the_latest() {
+        let mut rt = StateProofRuntime::new();
+        for round in [256u64, 512, 768, 1024, 1280, 1536, 1792, 2048] {
+            let (collector, _) = build_collector(round, [1u8; 32], 1, 100);
+            rt.provers.insert(
+                round,
+                ProverEntry {
+                    collector,
+                    message: StateProofMessage::default(),
+                    voters_hdr: algo_types::BlockHeader::default(),
+                },
+            );
+        }
+        rt.mark_submitted(256);
+        rt.mark_submitted(512);
+        rt.trim_provers_cache(256, 512);
+        // threshold = 512 + 3*256 = 1280
+        assert_eq!(rt.prover_rounds(), vec![512, 768, 1024, 1280, 2048]);
+        assert!(!rt.is_submitted(256));
+        assert!(rt.is_submitted(512));
     }
 
     #[test]
