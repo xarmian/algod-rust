@@ -2241,6 +2241,53 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
         self.local_delta_seq.entry(addr).or_insert(next);
     }
 
+    /// Availability check of an `itxn_field` value, matching go-algorand's
+    /// `stackIntoTxnField` (`data/transactions/logic/eval.go`), which routes
+    /// these fields through `assignAccount` / `assignAsset` / `assignApp`
+    /// (issue #2669):
+    /// - account (`unavailable Account <addr>`): Sender, Receiver,
+    ///   CloseRemainderTo, AssetSender, AssetReceiver, AssetCloseTo,
+    ///   Accounts, FreezeAssetAccount. RekeyTo and ConfigAssetManager/
+    ///   Reserve/Freeze/Clawback use `sv.address()` only: no check.
+    /// - asset (`unavailable Asset <id> during assignment`): XferAsset,
+    ///   ConfigAsset, FreezeAsset, Assets.
+    /// - app (`unavailable App <id>`): ApplicationID, Applications.
+    ///
+    /// Runs after `validate_field_type`, so the value already has the
+    /// field's shape (32 bytes / uint64). The version gates live in the
+    /// availability helpers, like go's `availableAccount` /
+    /// `availableAsset` / `availableApp`.
+    fn check_itxn_field_availability(&self, field: u8, value: &TealValue) -> Result<(), AlgoError> {
+        match (field, value) {
+            (0 | 7 | 9 | 19 | 20 | 21 | 28 | 46, TealValue::Bytes(b)) => {
+                let Ok(addr) = <[u8; 32]>::try_from(b.as_slice()) else {
+                    return Ok(());
+                };
+                if !self.is_account_available(&addr) {
+                    return Err(AlgoError::Avm {
+                        message: format!("unavailable Account {}", Address(addr)),
+                    });
+                }
+            }
+            (17 | 33 | 45 | 48, TealValue::Uint(id)) => {
+                if !self.is_asset_available(*id) {
+                    return Err(AlgoError::Avm {
+                        message: format!("unavailable Asset {id} during assignment"),
+                    });
+                }
+            }
+            (24 | 50, TealValue::Uint(id)) => {
+                if !self.is_app_available(*id) {
+                    return Err(AlgoError::Avm {
+                        message: format!("unavailable App {id}"),
+                    });
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Core asset-reference resolution, matching go-algorand's
     /// `resolveAsset` (`data/transactions/logic/eval.go`) *before* its
     /// `AppForbidLowResources` low-id check (applied by the caller via
@@ -5013,6 +5060,16 @@ fn execute_inner_appl<L: LedgerStore>(
 /// `data/transactions/logic/opcodes.go`).
 const SHARED_RESOURCES_VERSION: u8 = 9;
 
+/// AVM version from which resources created earlier in the group are
+/// available (go-algorand's `createdResourcesVersion`,
+/// `data/transactions/logic/opcodes.go`).
+const CREATED_RESOURCES_VERSION: u8 = 6;
+
+/// go-algorand's `lastForbiddenResource` (`data/transactions/logic/eval.go`):
+/// the unnamed-resource fallback of `availableAsset`/`availableApp` only
+/// applies to ids above it.
+const LAST_FORBIDDEN_RESOURCE: u64 = 255;
+
 /// Accounts/assets/apps made available to the currently-executing
 /// transaction by its *sibling* transactions in the group, mirroring
 /// go-algorand's `resources` struct (`data/transactions/logic/resources.go`).
@@ -6487,17 +6544,23 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
     }
 
     fn itxn_field(&mut self, field: u8, value: TealValue) -> Result<(), AlgoError> {
+        if self.inner_building.is_empty() {
+            return Err(AlgoError::Avm {
+                message: "itxn_field without itxn_begin".to_string(),
+            });
+        }
+        // Type check first, then availability, then bounds -- matches go's
+        // `stackIntoTxnField` per-field order (e.g. `sv.Bytes == nil` checked
+        // before length/count bounds for `ApplicationArgs`; `assignAccount`/
+        // `assignAsset`/`assignApp` before the "too many foreign ..." count
+        // checks for `Accounts`/`Assets`/`Applications`).
+        InnerTxnBuilder::validate_field_type(field, &value, self.program_version)?;
+        self.check_itxn_field_availability(field, &value)?;
         let consensus = &self.consensus;
         let builder = self
             .inner_building
             .last_mut()
-            .ok_or_else(|| AlgoError::Avm {
-                message: "itxn_field without itxn_begin".to_string(),
-            })?;
-        // Type check first, then bounds -- matches go's `stackIntoTxnField`
-        // per-field order (e.g. `sv.Bytes == nil` checked before length/count
-        // bounds for `ApplicationArgs`).
-        InnerTxnBuilder::validate_field_type(field, &value, self.program_version)?;
+            .expect("checked non-empty above");
         builder.validate_field_bounds(consensus, field, &value)?;
         builder.set_field(field, value);
         Ok(())
@@ -7607,11 +7670,13 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
 
     // ---- Resource availability ----
 
+    /// Matches go-algorand's `availableAsset`
+    /// (`data/transactions/logic/eval.go`) check for check: no zero-id
+    /// special case (an id of 0 matches any `Access` entry whose `Asset` is
+    /// 0, exactly as go's `rr.Asset == aid` does), created-in-group assets
+    /// only from v6 (`createdResourcesVersion`), shared from v9, and the
+    /// unnamed fallback only above `lastForbiddenResource` (issue #2669).
     fn is_asset_available(&self, asset_id: u64) -> bool {
-        if asset_id == 0 {
-            return false;
-        }
-        // Check the current transaction's foreign assets array.
         let txn = &self.group[self.group_index].txn;
         // Named directly in `tx.Access` (AVM v10+). Matches go-algorand's
         // `availableAsset`'s `slices.ContainsFunc(Access, ...)` check.
@@ -7620,17 +7685,16 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                 return true;
             }
         }
+        // The current transaction's foreign assets array.
         if let Some(ref assets) = txn.foreign_assets {
             if assets.contains(&asset_id) {
                 return true;
             }
         }
-        // Check implied asset IDs from the transaction.
-        if txn.xaid == asset_id || txn.config_asset == asset_id || txn.freeze_asset == asset_id {
-            return true;
-        }
-        // Check assets created by inner transactions.
-        if self.created_assets.contains(&asset_id) {
+        // Created earlier in the group (v6+, go's `createdResourcesVersion`).
+        if self.program_version >= CREATED_RESOURCES_VERSION
+            && self.created_assets.contains(&asset_id)
+        {
             return true;
         }
         // Group-wide resource sharing (v9+): some other txn in the group
@@ -7649,21 +7713,21 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         // a named asset never spends capacity or gets reported as unnamed.
         // Mirrors `is_app_available`'s identical fallback just below
         // (issue #1413, the same gap as fixed for `is_app_available` in
-        // issue #1410 / PR #1412).
-        if self.unnamed_tracking.is_some() {
+        // issue #1410 / PR #1412). go: `aid > lastForbiddenResource &&
+        // cx.UnnamedResources != nil && ...`.
+        if asset_id > LAST_FORBIDDEN_RESOURCE && self.unnamed_tracking.is_some() {
             return self.unnamed_asset_available(asset_id);
         }
         false
     }
 
+    /// Matches go-algorand's `availableApp`
+    /// (`data/transactions/logic/eval.go`) check for check, in go's order:
+    /// no zero-id special case (an id of 0 matches any `Access` entry whose
+    /// `App` is 0, as go's `rr.App == aid` does), created-in-group apps only
+    /// from v6, the current app, shared from v9, and the unnamed fallback
+    /// only above `lastForbiddenResource` (issue #2669).
     fn is_app_available(&self, app_id: u64) -> bool {
-        if app_id == 0 {
-            return false;
-        }
-        // Current app is always available.
-        if app_id == self.app_id {
-            return true;
-        }
         // Named directly in `tx.Access` (AVM v10+). Matches go-algorand's
         // `availableApp`'s `slices.ContainsFunc(Access, ...)` check.
         let txn = &self.group[self.group_index].txn;
@@ -7672,14 +7736,19 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                 return true;
             }
         }
-        // Check the current transaction's foreign apps array.
+        // The current transaction's foreign apps array.
         if let Some(ref apps) = txn.foreign_apps {
             if apps.contains(&app_id) {
                 return true;
             }
         }
-        // Check apps created by inner transactions.
-        if self.created_apps.contains(&app_id) {
+        // Created earlier in the group (v6+, go's `createdResourcesVersion`).
+        if self.program_version >= CREATED_RESOURCES_VERSION && self.created_apps.contains(&app_id)
+        {
+            return true;
+        }
+        // The current app is always available.
+        if app_id == self.app_id {
             return true;
         }
         // Group-wide resource sharing (v9+): some other txn in the group
@@ -7696,8 +7765,9 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         // `ledger/simulation/resources.go`). Checked only after every named
         // path above has already failed, so a named app never spends
         // capacity or gets reported as unnamed. Mirrors
-        // `is_account_available`'s equivalent fallback just below.
-        if self.unnamed_tracking.is_some() {
+        // `is_account_available`'s equivalent fallback just below. go:
+        // `aid > lastForbiddenResource && cx.UnnamedResources != nil && ...`.
+        if app_id > LAST_FORBIDDEN_RESOURCE && self.unnamed_tracking.is_some() {
             return self.unnamed_app_available(app_id);
         }
         false
@@ -7729,8 +7799,11 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                 return true;
             }
         }
-        // Address of an app created earlier in the group.
-        if self.created_apps.iter().any(|&id| app_address(id) == *addr) {
+        // Address of an app created earlier in the group (v6+, go's
+        // `createdResourcesVersion`).
+        if self.program_version >= CREATED_RESOURCES_VERSION
+            && self.created_apps.iter().any(|&id| app_address(id) == *addr)
+        {
             return true;
         }
         // Group-wide resource sharing (v9+).
@@ -12622,7 +12695,6 @@ mod tests {
 
         ctx.itxn_begin().unwrap();
         ctx.itxn_field(16, TealValue::Uint(6)).unwrap(); // appl
-        ctx.itxn_field(24, TealValue::Uint(0)).unwrap(); // ApplicationID = 0 (create)
                                                          // Set approval and clear state programs on the inner txn.
         ctx.itxn_field(30, TealValue::Bytes(make_program(6, true)))
             .unwrap(); // ApprovalProgram
@@ -13071,6 +13143,9 @@ mod tests {
         let mut ctx = make_context(&mut store, vec![txn]);
         ctx.fee_sink = Address([0xFEu8; 32]);
         ctx.txn_counter = 300;
+        // Created resources are available from v6 (go's
+        // `createdResourcesVersion`).
+        ctx.set_program_version(6);
 
         // Asset doesn't exist yet.
         assert!(!ctx.is_asset_available(302));
@@ -13111,6 +13186,9 @@ mod tests {
         ctx.fee_sink = Address([0xFEu8; 32]);
         ctx.opcode_budget = 2000;
         ctx.txn_counter = 400;
+        // Created resources are available from v6 (go's
+        // `createdResourcesVersion`).
+        ctx.set_program_version(6);
 
         // App 402 doesn't exist yet (txn_counter will be 401 after increment,
         // then +1 gives new app ID 402).
@@ -13119,7 +13197,6 @@ mod tests {
         // Inner appl create.
         ctx.itxn_begin().unwrap();
         ctx.itxn_field(16, TealValue::Uint(6)).unwrap(); // appl
-        ctx.itxn_field(24, TealValue::Uint(0)).unwrap(); // create
         ctx.itxn_field(30, TealValue::Bytes(make_program(6, true)))
             .unwrap();
         ctx.itxn_field(31, TealValue::Bytes(make_program(6, true)))
@@ -14169,7 +14246,6 @@ mod tests {
         // Second inner: appl create
         ctx.itxn_next().unwrap();
         ctx.itxn_field(16, TealValue::Uint(6)).unwrap(); // appl
-        ctx.itxn_field(24, TealValue::Uint(0)).unwrap(); // create
         ctx.itxn_field(30, TealValue::Bytes(make_program(6, true)))
             .unwrap();
         ctx.itxn_field(31, TealValue::Bytes(make_program(6, true)))
@@ -14659,7 +14735,6 @@ mod tests {
             // Build inner group: [appl create, pay that fails].
             ctx.itxn_begin().unwrap();
             ctx.itxn_field(16, TealValue::Uint(6)).unwrap(); // TypeEnum = appl
-            ctx.itxn_field(24, TealValue::Uint(0)).unwrap(); // ApplicationID = 0 (create)
             ctx.itxn_field(30, TealValue::Bytes(make_program(6, true)))
                 .unwrap(); // ApprovalProgram
             ctx.itxn_field(31, TealValue::Bytes(make_program(6, true)))
@@ -15695,7 +15770,6 @@ mod tests {
 
         ctx.itxn_begin().unwrap();
         ctx.itxn_field(16, TealValue::Uint(6)).unwrap(); // TypeEnum = appl
-        ctx.itxn_field(24, TealValue::Uint(0)).unwrap(); // ApplicationID = 0 (create)
         ctx.itxn_field(30, TealValue::Bytes(make_program(6, true)))
             .unwrap(); // ApprovalProgram
         ctx.itxn_field(31, TealValue::Bytes(make_program(6, true)))
