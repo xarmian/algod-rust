@@ -6914,13 +6914,15 @@ mod tests {
         let mut n = 0;
         for line in ROWS.lines() {
             let row: serde_json::Value = serde_json::from_str(line).unwrap();
-            let mut cfg = Local::default();
-            cfg.enable_p2p = row["enable_p2p"].as_bool().unwrap();
-            cfg.enable_p2p_hybrid_mode = row["hybrid"].as_bool().unwrap();
-            cfg.rest_connections_soft_limit = u(&row, "soft");
-            cfg.rest_connections_hard_limit = u(&row, "hard");
-            cfg.incoming_connections_limit = i(&row, "incoming");
-            cfg.p2p_hybrid_incoming_connections_limit = i(&row, "p2p_incoming");
+            let mut cfg = Local {
+                enable_p2p: row["enable_p2p"].as_bool().unwrap(),
+                enable_p2p_hybrid_mode: row["hybrid"].as_bool().unwrap(),
+                rest_connections_soft_limit: u(&row, "soft"),
+                rest_connections_hard_limit: u(&row, "hard"),
+                incoming_connections_limit: i(&row, "incoming"),
+                p2p_hybrid_incoming_connections_limit: i(&row, "p2p_incoming"),
+                ..Local::default()
+            };
             let net = row["net"].as_str().unwrap();
             let p2p_net = row["p2p_net"].as_str().unwrap();
             let updated = cfg.adjust_connection_limits(

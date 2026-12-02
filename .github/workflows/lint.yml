@@ -76,6 +76,4 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: cargo clippy
-        run: |
-          # TEMP discovery
-          cargo clippy --workspace --all-targets --message-format=short 2>&1 | grep -E 'warning|error' | sort -u
+        run: cargo clippy --workspace --all-targets -- -D warnings

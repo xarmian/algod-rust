@@ -184,10 +184,7 @@ fn should_escape(c: u8, mode: Enc) -> bool {
         },
         _ => {}
     }
-    if mode == Enc::Fragment && matches!(c, b'!' | b'(' | b')' | b'*') {
-        return false;
-    }
-    true
+    !(mode == Enc::Fragment && matches!(c, b'!' | b'(' | b')' | b'*'))
 }
 
 fn unhex(c: u8) -> u8 {

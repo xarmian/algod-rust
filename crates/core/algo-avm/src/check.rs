@@ -377,13 +377,14 @@ pub fn static_check(program: &[u8], mode: ExecMode) -> Option<String> {
         }
         // go: a branch target inside the instruction just walked is not an
         // instruction boundary (reported at the pc AFTER the instruction).
-        for p in pc + 1..next.min(len + 1) {
-            if t.targets[p] {
-                return fail(
-                    next,
-                    format!("branch target {p} is not an aligned instruction"),
-                );
-            }
+        let first = pc + 1;
+        let end = next.min(len + 1).max(first);
+        if let Some(off) = t.targets[first..end].iter().position(|&b| b) {
+            let p = first + off;
+            return fail(
+                next,
+                format!("branch target {p} is not an aligned instruction"),
+            );
         }
         pc = next;
     }
