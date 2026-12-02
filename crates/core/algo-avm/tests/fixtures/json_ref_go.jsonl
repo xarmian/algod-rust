@@ -1,0 +1,180 @@
+{"json":"{\"key0\": 0,\"key1\": \"algo\",\"key2\":{\"key3\": \"teal\", \"key4\":3}, \"key5\": 18446744073709551615 }","key":"key0","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": 0,\"key1\": \"algo\",\"key2\":{\"key3\": \"teal\", \"key4\":3}, \"key5\": 18446744073709551615 }","key":"key5","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": 0,\"key1\": \"algo\",\"key2\":{\"key3\": \"teal\", \"key4\":3}, \"key5\": 18446744073709551615 }","key":"key1","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": 0,\"key1\": \"algo\",\"key2\":{\"key3\": \"teal\", \"key4\": 3}, \"key5\": 18446744073709551615 }","key":"key1","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": 0,\"key1\": \"algo\",\"key2\":{\"key3\": \"teal\", \"key4\": {\"key40\": 10}}, \"key5\": 18446744073709551615 }","key":"key2","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"key3\": \"teal\", \"key4\": {\"key40\": 10}}","key":"key4","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"key40\": 10}","key":"key40","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"key3\": \"teal\", \"key4\": {\"key40\": 10}}","key":"key3","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": 0,\"key1\": \"algo\",\"key2\":{\"key3\": \"\\\"teal\\\"\", \"key4\": {\"key40\": 10}}, \"key5\": 18446744073709551615 }","key":"key2","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"key3\": \"\\\"teal\\\"\", \"key4\": {\"key40\": 10}}","key":"key3","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"key3\": \" teal \", \"key4\": {\"key40\": 10}}","key":"key3","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": 0,\"key1\": \"algo\",\"key2\":{\"key3\": \"teal\", \"key4\": {\"key40\": 10, \"key40\": \"10\"}}, \"key5\": 18446744073709551615 }","key":"key2","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"key3\": \"teal\", \"key4\": {\"key40\": 10, \"key40\": \"10\"}}","key":"key4","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"rawId\": \"responseId\",\"id\": \"0\",\"response\": {\"attestationObject\": \"based64url_encoded_buffer\",\"clientDataJSON\":  \" based64url_encoded_client_data\"},\"getClientExtensionResults\": {},\"type\": \"public-key\"}","key":"response","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"rawId\": \"responseId\",\"id\": \"0\",\"response\": {\"attestationObject\": \"based64url_encoded_buffer\",\"clientDataJSON\":  \" based64url_encoded_client_data\"},\"getClientExtensionResults\": {},\"type\": \"public-key\"}","key":"response","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"attestationObject\": \"based64url_encoded_buffer\",\"clientDataJSON\":  \" based64url_encoded_client_data\"}","key":"clientDataJSON","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"rawID\": \"responseId\",\"id\": \"0\",\"response\": {\"attestationObject\": \"based64url_encoded_buffer\",\"clientDataJSON\":  \" based64url_encoded_client_data\"},\"getClientExtensionResults\": {},\"type\": \"public-key\"}","key":"rawID","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"maxSafeInt\": 9007199254740991}","key":"maxSafeInt","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"maxUint64\": 18446744073709551615}","key":"maxUint64","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"maxUint64\": 18446744073709551616, \"smallUint64\": 0}","key":"smallUint64","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": 1 }","key":"key0","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": [1] }","key":"key0","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": {\"key1\":1} }","key":"key0","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": \"1\" }","key":"key0","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": [\"1\"] }","key":"key0","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": {\"key1\":1} }","key":"key0","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": [1]}","key":"key0","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": 1}","key":"key0","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": true }","key":"key0","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": false }","key":"key0","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": true }","key":"key0","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": null }","key":"key0","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": null }","key":"key0","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": null }","key":"key0","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": \"1\"}","key":"key0","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": 1,\"key1\": \"algo\",\"key2\":{\"key3\": \"teal\", \"key4\": [1,2,3]} }","key":"key3","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": 1,\"key1\": \"algo\",\"key2\":{\"key3\": \"teal\", \"key4\": [1,2,3]}}","key":"key2","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"key3\": \"teal\", \"key4\": [1,2,3]}","key":"key5","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": -0,\"key1\": 2.5,\"key2\": -3}","key":"key0","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": -0,\"key1\": 2.5,\"key2\": -3}","key":"key1","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": -0,\"key1\": 2.5,\"key2\": -3}","key":"key2","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": 1e10,\"key1\": 2.5,\"key2\": -3}","key":"key0","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": 0.2e-2,\"key1\": 2.5,\"key2\": -3}","key":"key0","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": 1.0,\"key1\": 2.5,\"key2\": -3}","key":"key0","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": 1.0,\"key1\": 2.5,\"key2\": -3}","key":"key1","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": 1.0,\"key1\": 2.5,\"key2\": -3}","key":"key2","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": 18446744073709551616}","key":"key0","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": 1,}","key":"key0","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": 1, \"key0\": \"3\"}","key":"key0","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"key0\": 0,\"key1\": \"algo\",\"key2\":{\"key3\": \"teal\", \"key4\": {\"key40\": 10, \"key40\": \"should fail!\"}}}","key":"key2","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"key3\": \"teal\", \"key4\": {\"key40\": 10, \"key40\": \"should fail!\"}}","key":"key4","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"key40\": 10, \"key40\": \"should fail!\"}","key":"key40","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"[1,2,3]","key":"key","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"2","key":"key","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"null","key":"key","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"true","key":"key","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"\"sometext\"","key":"key","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{noquotes: \"shouldn't work\"}","key":"noquotes","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"tooBig\": 18446744073709551616}","key":"tooBig","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": \"s\"}","key":"k","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": \"s\"}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": \"s\"}","key":"k","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": \"\"}","key":"k","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": \"\"}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": \"\"}","key":"k","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": 1}","key":"k","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": 1}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": 1}","key":"k","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": 0}","key":"k","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": 0}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": 0}","key":"k","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": -1}","key":"k","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": -1}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": -1}","key":"k","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": 1.5}","key":"k","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": 1.5}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": 1.5}","key":"k","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": 1e2}","key":"k","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": 1e2}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": 1e2}","key":"k","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": 1E2}","key":"k","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": 1E2}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": 1E2}","key":"k","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": -0}","key":"k","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": -0}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": -0}","key":"k","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": true}","key":"k","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": true}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": true}","key":"k","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": false}","key":"k","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": false}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": false}","key":"k","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": null}","key":"k","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": null}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": null}","key":"k","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": []}","key":"k","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": []}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": []}","key":"k","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": [1]}","key":"k","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": [1]}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": [1]}","key":"k","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": {}}","key":"k","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": {}}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": {}}","key":"k","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": {\"a\":1}}","key":"k","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": {\"a\":1}}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": {\"a\":1}}","key":"k","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": { \"a\" : [ 1 , 2 ] }}","key":"k","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": { \"a\" : [ 1 , 2 ] }}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": { \"a\" : [ 1 , 2 ] }}","key":"k","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\":   7  }","key":"k","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\":   7  }","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\":   7  }","key":"k","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": 18446744073709551615}","key":"k","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": 18446744073709551615}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": 18446744073709551615}","key":"k","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": 18446744073709551616}","key":"k","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": 18446744073709551616}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": 18446744073709551616}","key":"k","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": 99999999999999999999999999}","key":"k","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": 99999999999999999999999999}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": 99999999999999999999999999}","key":"k","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": \"é\"}","key":"k","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": \"é\"}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": \"é\"}","key":"k","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": \"\\ud800\"}","key":"k","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": \"\\ud800\"}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": \"\\ud800\"}","key":"k","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": \"😀\"}","key":"k","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": \"😀\"}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": \"😀\"}","key":"k","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": \"a\\nb\"}","key":"k","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": \"a\\nb\"}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": \"a\\nb\"}","key":"k","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": \"\\/\"}","key":"k","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": \"\\/\"}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"k\": \"\\/\"}","key":"k","type":"JSONObject","err":null,"bytes":null,"uint":null}
+{"json":"","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"   ","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\":1} x","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\":1}{","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\":","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\":1","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\"}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\" 1}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{1: 2}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\":1,\"a\":2}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\": tru}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\": nul}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\": 01}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\": 1.}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\": .5}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\": +1}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\": -}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\": \"x\ty\"}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\": \"x\\qy\"}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\": \"unterminated}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\":[1,2}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\":{\"b\":1]}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"[","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\":1}\n","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":" \n{\"a\":1} ","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\":1,\"b\":{\"c\":1,\"c\":2}}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\":1,\"b\":[{\"c\":1,\"c\":2}]}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\":\"\\u12\"}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{'a':1}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\":1e}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\":1e+}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\":-01}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\":0x10}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\":Infinity}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\":NaN}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\":1}//c","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\":true,\"a\":true}","key":"a","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a\":1}","key":"b","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"a key that is long\":1}","key":"a key that is longer than sixteen","type":"JSONString","err":null,"bytes":null,"uint":null}
+{"json":"{\"kéy\":1}","key":"kéy","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"tab\\tkey\":1}","key":"tab\tkey","type":"JSONUint64","err":null,"bytes":null,"uint":null}
+{"json":"{\"\":1}","key":"","type":"JSONUint64","err":null,"bytes":null,"uint":null}
