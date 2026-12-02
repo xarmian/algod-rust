@@ -13,7 +13,6 @@ default = ["falcon-c-backend"]
 falcon-c-backend = ["algo-falcon/c-backend"]
 
 [dependencies]
-algo-abi.workspace = true
 algo-codec.workspace = true
 algo-consensus-crypto.workspace = true
 algo-error.workspace = true

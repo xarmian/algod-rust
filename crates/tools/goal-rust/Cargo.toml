@@ -42,11 +42,15 @@ tokio = { workspace = true }
 reqwest = { workspace = true }
 hyper = { workspace = true }
 rand = { workspace = true }
-rpassword = "7"
 thiserror = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+# `wallet_token::read_password_from_stdin` off unix (unix reads the terminal
+# with libc directly).
+[target.'cfg(not(unix))'.dependencies]
+rpassword = "7"
 
 [dev-dependencies]
 algo-codec = { workspace = true }

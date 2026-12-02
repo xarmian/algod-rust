@@ -148,7 +148,6 @@ num-bigint = "0.5"
 # ML-DSA (FIPS 204) verification for the AVM `mldsa_verify` opcode (v14, #2575)
 ml-dsa = { version = "0.1.2", default-features = false }
 num-traits = "0.2"
-statrs = "0.19"
 
 # Elliptic curves (for AVM ec_* opcodes)
 ark-ff = "0.6"
