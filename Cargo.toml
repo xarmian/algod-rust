@@ -170,7 +170,7 @@ zstd = "0.14"
 tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
 # the same TLS stack tokio-tungstenite dials `wss://` with, driven by us so the frame follower sits above it (issue #2651)
 native-tls = "0.2"
-rcgen = "0.13"
+rcgen = "0.14"
 tokio-native-tls = "0.3"
 futures-util = "0.3"
 parking_lot = "0.13"

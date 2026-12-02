@@ -1462,14 +1462,14 @@ Sec-WebSocket-Accept: dGhlIHNhbXBsZSBub25jZQ==\r\n\
     async fn wss_dial_follows_frames_above_tls() {
         use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 
-        let rcgen::CertifiedKey { cert, key_pair } =
+        let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let server_config = tokio_rustls::rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert.der().clone()],
                 tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(
-                    key_pair.serialize_der().into(),
+                    signing_key.serialize_der().into(),
                 ),
             )
             .unwrap();
