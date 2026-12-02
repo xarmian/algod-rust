@@ -182,8 +182,8 @@ func oracleProver(signers []oracleSigner) (spProver, error) {
 		BlockHeadersCommitment: bhc,
 		VotersCommitment:       tree.Root(),
 		LnProvenWeight:         lnProvenWeight,
-		FirstAttestedRound:     uint64(oracleVotersRound) + 1,
-		LastAttestedRound:      uint64(oracleRound),
+		FirstAttestedRound:     oracleVotersRound + 1,
+		LastAttestedRound:      oracleRound,
 	}
 
 	var res spProver
@@ -552,12 +552,12 @@ func marr(elems ...[]byte) []byte {
 	return o
 }
 
-func mu(v uint64) []byte    { return msgp.AppendUint64(nil, v) }
-func mi(v int64) []byte     { return msgp.AppendInt64(nil, v) }
-func mbin(b []byte) []byte  { return msgp.AppendBytes(nil, b) }
-func mstr(s string) []byte  { return msgp.AppendString(nil, s) }
-func mnil() []byte          { return msgp.AppendNil(nil) }
-func mbool(v bool) []byte   { return msgp.AppendBool(nil, v) }
+func mu(v uint64) []byte   { return msgp.AppendUint64(nil, v) }
+func mi(v int64) []byte    { return msgp.AppendInt64(nil, v) }
+func mbin(b []byte) []byte { return msgp.AppendBytes(nil, b) }
+func mstr(s string) []byte { return msgp.AppendString(nil, s) }
+func mnil() []byte         { return msgp.AppendNil(nil) }
+func mbool(v bool) []byte  { return msgp.AppendBool(nil, v) }
 func fill(n int, v byte) []byte {
 	b := make([]byte, n)
 	for i := range b {
