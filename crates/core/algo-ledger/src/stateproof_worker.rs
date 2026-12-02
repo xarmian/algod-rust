@@ -804,18 +804,17 @@ fn create_prover_entry<L: LedgerStore>(store: &L, round: u64) -> Result<ProverEn
     })
 }
 
-/// Outcome of [`StateProofRuntime::handle_sig`], mirroring the two
-/// dispositions of go's `network.ForwardingPolicy` this daemon actually
-/// needs (`Worker.handleSig`, `builder.go:343`): a genuinely new, valid
-/// signature should be gossiped onward; anything already known is safe to
-/// silently drop. (Go's third disposition, `Disconnect`, is left to the
-/// caller: the gossip-handling layer decides what to do with a
-/// cryptographically invalid or off-voters-list signature, since that's a
-/// network-policy decision, not an algorithmic one.)
+/// A forwarding policy of go's `network.ForwardingPolicy` as
+/// `Worker.handleSig` (`stateproof/builder.go:349-435`, v5.1.1) returns it.
+/// [`StateProofRuntime::handle_sig`] returns `Ok(Broadcast)` or `Ok(Ignore)`
+/// (go: the policy with a nil error); an error carries its own policy,
+/// [`HandleSigError::forwarding_policy`] (go: the policy returned next to
+/// the error), which is the only way to get `Disconnect`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SigOutcome {
     Broadcast,
     Ignore,
+    Disconnect,
 }
 
 /// Errors from [`StateProofRuntime::handle_sig`].
@@ -831,6 +830,43 @@ pub enum HandleSigError {
     /// `network.Ignore`).
     #[error("sigs db: {0}")]
     Db(#[from] rusqlite::Error),
+    /// go: `handleSig: StateProofInterval is 0 for round %d` (the latest
+    /// round), answered with `Disconnect`.
+    #[error("handleSig: StateProofInterval is 0 for round {0}")]
+    IntervalZero(u64),
+    /// go: `handleSig: round %d is not a multiple of SP interval %d`,
+    /// answered with `Disconnect`.
+    #[error("handleSig: round {round} is not a multiple of SP interval {interval}")]
+    NotOnInterval { round: u64, interval: u64 },
+    /// go: `handleSig: latest round is smaller than given round %d`,
+    /// answered with `Ignore` (the sender may be ahead while this node
+    /// recovers).
+    #[error("handleSig: latest round is smaller than given round {0}")]
+    RoundAfterLatest(u64),
+}
+
+impl HandleSigError {
+    /// The policy go's `handleSig` returns with this error
+    /// (`stateproof/builder.go:349-435`, v5.1.1): `Disconnect` for a
+    /// signature round on no state-proof interval (interval 0, or not a
+    /// multiple of it) and for `insertSig`'s `errAddressNotInVoters` /
+    /// `errSignatureVerification`; `Ignore` for everything else (ledger or
+    /// prover errors, a round above the latest, `errSigProofRejected`,
+    /// `errFailedToAddSigAtPos`, a `sigs` table error).
+    pub fn forwarding_policy(&self) -> SigOutcome {
+        match self {
+            HandleSigError::IntervalZero(_)
+            | HandleSigError::NotOnInterval { .. }
+            | HandleSigError::InsertSig(InsertSigError::AddressNotInVoters)
+            | HandleSigError::InsertSig(InsertSigError::VerificationFailed(_)) => {
+                SigOutcome::Disconnect
+            }
+            HandleSigError::Ledger(_)
+            | HandleSigError::Db(_)
+            | HandleSigError::RoundAfterLatest(_)
+            | HandleSigError::InsertSig(_) => SigOutcome::Ignore,
+        }
+    }
 }
 
 /// Insert every signature the `sigs` table holds for the entry's round into
@@ -1008,12 +1044,14 @@ impl StateProofRuntime {
     /// - a round the ledger has already produced a state proof for
     ///   (`sfa.round < state_proof_next_round`) is silently ignored -- go's
     ///   "already have a complete state proof in ledger" case;
-    /// - a round that isn't a nonzero multiple of the state-proof interval
-    ///   is silently ignored (go disconnects the sender for this; this
-    ///   runtime leaves policing malicious peers to the gossip layer, same
-    ///   as the existing `InsertSigError` cases);
-    /// - a round beyond the ledger tip is silently ignored (go: "avoiding
-    ///   an inspection in DB in case we haven't reached the round");
+    /// - a latest header that cannot be read is an error (go: `Ignore`);
+    /// - state proofs disabled (interval 0, also for an unknown protocol, go's
+    ///   zero `ConsensusParams`) or a round that isn't a multiple of the
+    ///   interval is [`HandleSigError::IntervalZero`] /
+    ///   [`HandleSigError::NotOnInterval`] (go: `Disconnect`);
+    /// - a round beyond the ledger tip is [`HandleSigError::RoundAfterLatest`]
+    ///   (go: `Ignore`, "avoiding an inspection in DB in case we haven't
+    ///   reached the round");
     /// - and, only for `from_this_node == false` (go: `sender != nil`),
     ///   [`meets_broadcast_policy`] must pass -- this is the anti-spam gate
     ///   that keeps an externally-gossiped signature for a round far ahead
@@ -1042,32 +1080,44 @@ impl StateProofRuntime {
         from_this_node: bool,
     ) -> Result<SigOutcome, HandleSigError> {
         if !self.provers.contains_key(&sfa.round) {
-            if let Some(latest_hdr) = store.get_block_header(latest_round)? {
-                let state_proof_next_round =
-                    crate::block_header::state_proof_next_round(&latest_hdr.state_proof_tracking);
-                if sfa.round < state_proof_next_round {
-                    // Already have a complete state proof in the ledger for
-                    // this round -- nothing to gather.
-                    return Ok(SigOutcome::Ignore);
-                }
-                if let Some(params) = consensus_params_for_version(&latest_hdr.current_protocol) {
-                    if params.state_proof_interval == 0
-                        || !sfa.round.is_multiple_of(params.state_proof_interval)
-                        || sfa.round > latest_round
-                    {
-                        return Ok(SigOutcome::Ignore);
-                    }
-                    if !from_this_node
-                        && !meets_broadcast_policy(
-                            sfa.round,
-                            latest_round,
-                            params.state_proof_interval,
-                            state_proof_next_round,
-                        )
-                    {
-                        return Ok(SigOutcome::Ignore);
-                    }
-                }
+            // go handleSig (builder.go:358-408), in go's order.
+            let latest_hdr = store.get_block_header(latest_round)?.ok_or_else(|| {
+                ledger_err(format!(
+                    "handleSig: no block header for round {latest_round}"
+                ))
+            })?;
+            let state_proof_next_round =
+                crate::block_header::state_proof_next_round(&latest_hdr.state_proof_tracking);
+            if sfa.round < state_proof_next_round {
+                // Already have a complete state proof in the ledger for
+                // this round -- nothing to gather.
+                return Ok(SigOutcome::Ignore);
+            }
+            // An unknown protocol is go's zero `ConsensusParams`: interval 0.
+            let interval = consensus_params_for_version(&latest_hdr.current_protocol)
+                .map(|p| p.state_proof_interval)
+                .unwrap_or(0);
+            if interval == 0 {
+                return Err(HandleSigError::IntervalZero(latest_round));
+            }
+            if !sfa.round.is_multiple_of(interval) {
+                return Err(HandleSigError::NotOnInterval {
+                    round: sfa.round,
+                    interval,
+                });
+            }
+            if sfa.round > latest_round {
+                return Err(HandleSigError::RoundAfterLatest(sfa.round));
+            }
+            if !from_this_node
+                && !meets_broadcast_policy(
+                    sfa.round,
+                    latest_round,
+                    interval,
+                    state_proof_next_round,
+                )
+            {
+                return Ok(SigOutcome::Ignore);
             }
         }
         self.ensure_prover(store, conn, sfa.round)?;
@@ -1663,6 +1713,7 @@ mod tests {
             err,
             HandleSigError::InsertSig(InsertSigError::VerificationFailed(_))
         ));
+        assert_eq!(err.forwarding_policy(), SigOutcome::Disconnect);
     }
 
     /// go's `TestWorkerHandleSigAddrsNotInTopN` (`stateproof/worker_test.go:1483`):
@@ -1688,6 +1739,7 @@ mod tests {
             err,
             HandleSigError::InsertSig(InsertSigError::AddressNotInVoters)
         ));
+        assert_eq!(err.forwarding_policy(), SigOutcome::Disconnect);
     }
 
     /// go's `TestWorkerHandleSigAlreadyIn` (`stateproof/worker_test.go:1527`):
@@ -1866,6 +1918,7 @@ mod tests {
             .handle_sig(&store, &conn, &sfa, round, false)
             .expect_err("a sigs table error must be returned");
         assert!(matches!(err, HandleSigError::Db(_)), "{err:?}");
+        assert_eq!(err.forwarding_policy(), SigOutcome::Ignore);
         assert!(err.to_string().contains("no such table: sigs"), "{err}");
         assert!(!runtime.has_prover(round));
     }
@@ -1910,7 +1963,7 @@ mod tests {
     /// exercised through `handle_sig` itself rather than the standalone
     /// `is_eligible_signing_round` helper.
     #[test]
-    fn handle_sig_ignores_signature_when_state_proofs_disabled_via_full_handler() {
+    fn handle_sig_disconnects_signature_when_state_proofs_disabled_via_full_handler() {
         let mut store = crate::state::LedgerState::new();
         let hdr = algo_types::BlockHeader {
             round: algo_types::Round(300),
@@ -1923,10 +1976,15 @@ mod tests {
             .unwrap();
 
         let mut runtime = StateProofRuntime::new();
-        let outcome = runtime
+        let err = runtime
             .handle_sig(&store, &fresh_db(), &dummy_sfa(256), 300, false)
-            .unwrap();
-        assert_eq!(outcome, SigOutcome::Ignore);
+            .expect_err("interval 0 is an error");
+        assert!(matches!(err, HandleSigError::IntervalZero(300)), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "handleSig: StateProofInterval is 0 for round 300"
+        );
+        assert_eq!(err.forwarding_policy(), SigOutcome::Disconnect);
         assert!(!runtime.has_prover(256));
     }
 
@@ -1934,15 +1992,131 @@ mod tests {
     /// a signature for a round that isn't an exact multiple of the active
     /// `StateProofInterval` is rejected, exercised through `handle_sig`.
     #[test]
-    fn handle_sig_ignores_signature_for_round_not_on_interval_via_full_handler() {
+    fn handle_sig_disconnects_signature_for_round_not_on_interval_via_full_handler() {
         let store = store_with_header_at(5000, 0);
         let mut runtime = StateProofRuntime::new();
         // CONSENSUS_V41's interval is 256; round 300 is not a multiple.
-        let outcome = runtime
+        let err = runtime
             .handle_sig(&store, &fresh_db(), &dummy_sfa(300), 5000, false)
-            .unwrap();
-        assert_eq!(outcome, SigOutcome::Ignore);
+            .expect_err("a round off the interval is an error");
+        assert_eq!(
+            err.to_string(),
+            "handleSig: round 300 is not a multiple of SP interval 256"
+        );
+        assert_eq!(err.forwarding_policy(), SigOutcome::Disconnect);
         assert!(!runtime.has_prover(300));
+    }
+
+    /// go's `TestWorkerHandleSigRoundNotInLedger`
+    /// (`stateproof/worker_test.go:1447`): a round above the latest is
+    /// `Ignore` with "latest round is smaller than given round".
+    #[test]
+    fn handle_sig_ignores_a_round_above_the_latest_with_an_error() {
+        let store = store_with_header_at(5000, 0);
+        let mut runtime = StateProofRuntime::new();
+        let err = runtime
+            .handle_sig(&store, &fresh_db(), &dummy_sfa(5120), 5000, false)
+            .expect_err("a round above the latest is an error");
+        assert!(
+            err.to_string()
+                .contains("latest round is smaller than given round 5120"),
+            "{err}"
+        );
+        assert_eq!(err.forwarding_policy(), SigOutcome::Ignore);
+        assert!(!runtime.has_prover(5120));
+    }
+
+    /// go's `TestWorkerHandleSigCantMakeProver`
+    /// (`stateproof/worker_test.go:1599`): a peer's signature for a round
+    /// whose prover cannot be built from the ledger (here: no voters data)
+    /// is `Ignore` with the ledger error, and no prover is cached.
+    #[test]
+    fn handle_sig_ignores_when_the_prover_cannot_be_built() {
+        let store = store_with_header_at(512, 0);
+        let mut runtime = StateProofRuntime::new();
+        let err = runtime
+            .handle_sig(&store, &fresh_db(), &dummy_sfa(512), 512, false)
+            .expect_err("the prover cannot be built");
+        assert!(matches!(err, HandleSigError::Ledger(_)), "{err:?}");
+        assert_eq!(err.forwarding_policy(), SigOutcome::Ignore);
+        assert!(!runtime.has_prover(512));
+    }
+
+    /// go `handleSig` (builder.go:361-364): the latest header cannot be
+    /// read -> `Ignore` with the error; an unknown protocol is go's zero
+    /// `ConsensusParams` (interval 0) -> `Disconnect`.
+    #[test]
+    fn handle_sig_policy_for_a_missing_header_and_an_unknown_protocol() {
+        let mut runtime = StateProofRuntime::new();
+        let empty = crate::state::LedgerState::new();
+        let err = runtime
+            .handle_sig(&empty, &fresh_db(), &dummy_sfa(512), 600, false)
+            .expect_err("no latest header");
+        assert!(matches!(err, HandleSigError::Ledger(_)), "{err:?}");
+        assert_eq!(err.forwarding_policy(), SigOutcome::Ignore);
+
+        let mut store = crate::state::LedgerState::new();
+        let hdr = algo_types::BlockHeader {
+            round: algo_types::Round(600),
+            current_protocol: "https://example.invalid/unknown-protocol".to_string(),
+            ..algo_types::BlockHeader::default()
+        };
+        let bytes = algo_codec::canonical_encode_block_header(&hdr);
+        store
+            .put_block(600, &hdr.current_protocol, &bytes, &[])
+            .unwrap();
+        let err = runtime
+            .handle_sig(&store, &fresh_db(), &dummy_sfa(512), 600, false)
+            .expect_err("unknown protocol");
+        assert!(matches!(err, HandleSigError::IntervalZero(600)), "{err:?}");
+        assert_eq!(err.forwarding_policy(), SigOutcome::Disconnect);
+    }
+
+    /// go `handleSig` (builder.go:415-432), one row per `insertSig` /
+    /// `addPendingSig` outcome: `errAddressNotInVoters` and
+    /// `errSignatureVerification` disconnect, `errSigProofRejected`,
+    /// `errFailedToAddSigAtPos` and a `sigs` table error are ignored.
+    #[test]
+    fn handle_sig_error_forwarding_policy_per_class() {
+        let cases = [
+            (
+                HandleSigError::InsertSig(InsertSigError::AddressNotInVoters),
+                SigOutcome::Disconnect,
+            ),
+            (
+                HandleSigError::InsertSig(InsertSigError::VerificationFailed("x".into())),
+                SigOutcome::Disconnect,
+            ),
+            (
+                HandleSigError::InsertSig(InsertSigError::SigProofRejected("x".into())),
+                SigOutcome::Ignore,
+            ),
+            (
+                HandleSigError::InsertSig(InsertSigError::FailedToAdd("x".into())),
+                SigOutcome::Ignore,
+            ),
+            (
+                HandleSigError::InsertSig(InsertSigError::AlreadyPresent),
+                SigOutcome::Ignore,
+            ),
+            (
+                HandleSigError::Db(rusqlite::Error::InvalidQuery),
+                SigOutcome::Ignore,
+            ),
+            (HandleSigError::Ledger(ledger_err("x")), SigOutcome::Ignore),
+            (HandleSigError::RoundAfterLatest(1), SigOutcome::Ignore),
+            (HandleSigError::IntervalZero(1), SigOutcome::Disconnect),
+            (
+                HandleSigError::NotOnInterval {
+                    round: 1,
+                    interval: 2,
+                },
+                SigOutcome::Disconnect,
+            ),
+        ];
+        for (err, want) in cases {
+            assert_eq!(err.forwarding_policy(), want, "{err:?}");
+        }
     }
 
     /// Mirrors go's `TestRoundDownToMultipleOf`

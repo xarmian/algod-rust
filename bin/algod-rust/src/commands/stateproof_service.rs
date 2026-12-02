@@ -63,7 +63,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use algo_ledger::participation::ParticipationStore;
 use algo_ledger::stateproof_message::generate_state_proof_message;
@@ -253,9 +253,12 @@ pub fn find_and_broadcast_pending_sigs(
 /// [`SigFromAddr`], inserts it into the shared [`StateProofRuntime`], and
 /// persists it (marked `from_this_node = false`) on acceptance. Mirrors the
 /// insertion half of go's `Worker.handleSigMessage`/`handleSig`
-/// (`worker.go:312`, `builder.go:343`) -- see this module's doc comment for
-/// what's out of scope (the `Disconnect` forwarding-policy nuances around
-/// stalled-chain recovery, `meetsBroadcastPolicy`).
+/// (`builder.go:318-435`), including go's reply per outcome: `Broadcast`
+/// for an accepted signature, `Disconnect` for a message that does not
+/// decode and for the error classes [`HandleSigError::forwarding_policy`]
+/// maps to it, `Ignore` otherwise.
+///
+/// [`HandleSigError::forwarding_policy`]: algo_ledger::stateproof_worker::HandleSigError::forwarding_policy
 pub struct StateProofSigHandler {
     ledger: Arc<Mutex<SqliteLedger>>,
     runtime: Arc<Mutex<StateProofRuntime>>,
@@ -277,11 +280,33 @@ impl StateProofSigHandler {
 }
 
 fn ignore_message() -> OutgoingMessage {
+    reply(ForwardingPolicy::Ignore, Vec::new())
+}
+
+fn reply(action: ForwardingPolicy, payload: Vec<u8>) -> OutgoingMessage {
     OutgoingMessage {
-        action: ForwardingPolicy::Ignore,
+        action,
         tag: Tag::StateProofSig,
-        payload: Vec::new(),
+        payload,
         topics: None,
+    }
+}
+
+/// The reply go's `handleSigMessage` (`stateproof/builder.go:318-332`,
+/// v5.1.1) sends for a `handleSig` result: its forwarding policy, the error
+/// only logged. `Broadcast` relays `data`.
+fn reply_for(
+    outcome: &Result<SigOutcome, algo_ledger::stateproof_worker::HandleSigError>,
+    data: Vec<u8>,
+) -> OutgoingMessage {
+    let policy = match outcome {
+        Ok(o) => *o,
+        Err(e) => e.forwarding_policy(),
+    };
+    match policy {
+        SigOutcome::Broadcast => reply(ForwardingPolicy::Broadcast, data),
+        SigOutcome::Ignore => ignore_message(),
+        SigOutcome::Disconnect => reply(ForwardingPolicy::Disconnect, Vec::new()),
     }
 }
 
@@ -291,8 +316,10 @@ impl MessageHandler for StateProofSigHandler {
         let sfa = match SigFromAddr::from_msgpack(&msg.data) {
             Ok(s) => s,
             Err(e) => {
-                debug!(sender = %msg.sender, error = %e, "stateproof: failed to decode incoming StateProofSig");
-                return ignore_message();
+                // go handleSigMessage: a message that does not decode
+                // disconnects the sender.
+                warn!(sender = %msg.sender, error = %e, "stateproof: handleSigMessage: decode");
+                return reply(ForwardingPolicy::Disconnect, Vec::new());
             }
         };
 
@@ -316,22 +343,16 @@ impl MessageHandler for StateProofSigHandler {
             runtime.handle_sig(&*ledger, &conn, &sfa, latest_round, false)
         };
 
-        match outcome {
+        match &outcome {
             Ok(SigOutcome::Broadcast) => {
                 info!(round = sfa.round, signer = %sfa.signer_address, sender = %msg.sender, "stateproof: accepted signature from peer");
-                OutgoingMessage {
-                    action: ForwardingPolicy::Broadcast,
-                    tag: Tag::StateProofSig,
-                    payload: msg.data,
-                    topics: None,
-                }
             }
-            Ok(SigOutcome::Ignore) => ignore_message(),
+            Ok(_) => {}
             Err(e) => {
-                debug!(round = sfa.round, signer = %sfa.signer_address, error = %e, "stateproof: rejected incoming signature");
-                ignore_message()
+                warn!(round = sfa.round, signer = %sfa.signer_address, sender = %msg.sender, error = %e, "stateproof: handleSigMessage");
             }
         }
+        reply_for(&outcome, msg.data)
     }
 }
 
@@ -833,6 +854,108 @@ mod tests {
             &mut next_round,
         );
         assert!(sigs2.is_empty());
+    }
+
+    fn incoming(data: Vec<u8>) -> IncomingMessage {
+        IncomingMessage {
+            tag: Tag::StateProofSig,
+            data,
+            sender: "1.2.3.4:4160".to_string(),
+            received_at: 0,
+            peer: None,
+            sender_routing_addr: None,
+        }
+    }
+
+    fn handler_over_empty_ledger() -> StateProofSigHandler {
+        let ledger = Arc::new(Mutex::new(
+            SqliteLedger::open_in_memory().expect("in-memory ledger"),
+        ));
+        let sig_conn = Arc::new(Mutex::new(open_sig_db(None).unwrap()));
+        StateProofSigHandler::new(
+            ledger,
+            Arc::new(Mutex::new(StateProofRuntime::new())),
+            sig_conn,
+        )
+    }
+
+    /// go's `TestWorkerHandleSigCorrupt` (`stateproof/worker_test.go:1689`,
+    /// issue #2683): a message that does not decode disconnects the sender.
+    #[tokio::test]
+    async fn handler_disconnects_a_message_that_does_not_decode() {
+        let mut data = SigFromAddr {
+            signer_address: Address([1u8; 32]),
+            round: 256,
+            sig: merklesig::Signature::default(),
+        }
+        .to_msgpack();
+        data[0] = 55;
+        let out = handler_over_empty_ledger().handle(incoming(data)).await;
+        assert_eq!(out.action, ForwardingPolicy::Disconnect);
+        assert!(out.payload.is_empty());
+    }
+
+    /// go `handleSig` (builder.go:361-364): a decodable signature the node
+    /// cannot place (no latest header) is ignored, not disconnected.
+    #[tokio::test]
+    async fn handler_ignores_a_signature_when_the_latest_header_is_missing() {
+        let data = SigFromAddr {
+            signer_address: Address([1u8; 32]),
+            round: 256,
+            sig: merklesig::Signature::default(),
+        }
+        .to_msgpack();
+        let out = handler_over_empty_ledger().handle(incoming(data)).await;
+        assert_eq!(out.action, ForwardingPolicy::Ignore);
+    }
+
+    /// go `handleSigMessage` (builder.go:318-332): the reply carries
+    /// `handleSig`'s policy; only `Broadcast` relays the payload.
+    #[test]
+    fn reply_for_maps_each_outcome_to_gos_policy() {
+        use algo_ledger::stateproof_worker::{HandleSigError, InsertSigError};
+        let data = vec![1u8, 2, 3];
+        let out = reply_for(&Ok(SigOutcome::Broadcast), data.clone());
+        assert_eq!(out.action, ForwardingPolicy::Broadcast);
+        assert_eq!(out.payload, data);
+        assert_eq!(
+            reply_for(&Ok(SigOutcome::Ignore), data.clone()).action,
+            ForwardingPolicy::Ignore
+        );
+        let cases = [
+            (
+                HandleSigError::InsertSig(InsertSigError::AddressNotInVoters),
+                ForwardingPolicy::Disconnect,
+            ),
+            (
+                HandleSigError::InsertSig(InsertSigError::VerificationFailed("x".into())),
+                ForwardingPolicy::Disconnect,
+            ),
+            (
+                HandleSigError::NotOnInterval {
+                    round: 300,
+                    interval: 256,
+                },
+                ForwardingPolicy::Disconnect,
+            ),
+            (
+                HandleSigError::IntervalZero(1),
+                ForwardingPolicy::Disconnect,
+            ),
+            (
+                HandleSigError::InsertSig(InsertSigError::SigProofRejected("x".into())),
+                ForwardingPolicy::Ignore,
+            ),
+            (
+                HandleSigError::RoundAfterLatest(1),
+                ForwardingPolicy::Ignore,
+            ),
+        ];
+        for (err, want) in cases {
+            let out = reply_for(&Err(err), data.clone());
+            assert_eq!(out.action, want);
+            assert!(out.payload.is_empty());
+        }
     }
 
     #[test]
