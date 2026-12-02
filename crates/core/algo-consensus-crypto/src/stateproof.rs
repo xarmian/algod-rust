@@ -392,10 +392,14 @@ impl std::fmt::Display for StateProof {
         if self.is_zero() {
             return write!(f, "StateProof: {{}}");
         }
+        // go's `%v` of a `crypto.GenericDigest` is its lowercase hex.
+        write!(f, "StateProof: {{")?;
+        for b in &self.sig_commit {
+            write!(f, "{b:02x}")?;
+        }
         write!(
             f,
-            "StateProof: {{{}, {}, {}}}",
-            hex::encode(&self.sig_commit),
+            ", {}, {}}}",
             self.signed_weight,
             self.positions_to_reveal.len()
         )

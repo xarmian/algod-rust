@@ -67,7 +67,7 @@ use std::collections::BTreeMap;
 
 use algo_consensus_crypto::merklearray;
 use algo_consensus_crypto::merklesig;
-use algo_consensus_crypto::stateproof::{self as crypto_sp, MessageHash, Prover, StateProofError};
+use algo_consensus_crypto::stateproof::{self as crypto_sp, MessageHash, Prover};
 use algo_error::AlgoError;
 use algo_types::consensus::consensus_params_for_version;
 use algo_types::{Address, StateProofBody, StateProofMessage};
@@ -1268,7 +1268,7 @@ pub fn prune_confirmed_state_proof_keys(
 mod tests {
     use super::*;
     use algo_consensus_crypto::merklearray;
-    use algo_consensus_crypto::stateproof::{self, Participant};
+    use algo_consensus_crypto::stateproof::{self, Participant, StateProofError};
     use rusqlite::Connection;
 
     // ── Round eligibility ────────────────────────────────────────────
