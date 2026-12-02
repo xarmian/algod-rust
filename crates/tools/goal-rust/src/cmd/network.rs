@@ -32,7 +32,8 @@ use algo_netdeploy::DEFAULT_NETWORK_TEMPLATE;
 use crate::groups::network::{CreateArgs, PregenArgs, StartArgs};
 
 /// `messages.go`.
-const INFO_NETWORK_ALREADY_EXISTS: &str = "Network Root Directory '{}' already exists and is not empty";
+const INFO_NETWORK_ALREADY_EXISTS: &str =
+    "Network Root Directory '{}' already exists and is not empty";
 const ERROR_CREATE_NETWORK: &str = "Error creating private network: ";
 const INFO_NETWORK_CREATED: &str = "Network {} created under {}";
 const ERROR_LOADING_NETWORK: &str = "Error loading deployed network: ";
@@ -124,11 +125,17 @@ pub fn run_create(rootdir: Option<PathBuf>, args: CreateArgs) -> ExitCode {
         Ok(n) => n,
         Err(e) => {
             if args.noclean {
-                println!(" ** failed ** - Preserving network rootdir '{}'", root.display());
+                println!(
+                    " ** failed ** - Preserving network rootdir '{}'",
+                    root.display()
+                );
             } else {
                 // don't leave a partial network directory if create failed
                 if let Err(rm) = std::fs::remove_dir_all(&root) {
-                    eprintln!("warning: could not remove the partial network at {}: {rm}", root.display());
+                    eprintln!(
+                        "warning: could not remove the partial network at {}: {rm}",
+                        root.display()
+                    );
                 }
             }
             return fail(format!("{ERROR_CREATE_NETWORK}{e}"));
@@ -173,11 +180,18 @@ fn import_root_keys(network: &algo_netdeploy::create::Network) -> Result<(), Str
             .start(crate::kmdcontrol::DEFAULT_KMD_TIMEOUT_SECS)
             .map_err(|e| format!("failed to start kmd for node {name}: {e}"))?;
         let code = crate::cmd::account::run_importrootkey(
-            ImportRootKeyArgs { unencrypted: true, wallet: None },
+            ImportRootKeyArgs {
+                unencrypted: true,
+                wallet: None,
+            },
             vec![node_dir],
             Some(kmd_dir),
         );
-        let stopped = if we_started { controller.stop().map(|_| ()) } else { Ok(()) };
+        let stopped = if we_started {
+            controller.stop().map(|_| ())
+        } else {
+            Ok(())
+        };
         if code != ExitCode::SUCCESS {
             return Err(format!("failed to import the root keys of node {name}"));
         }
@@ -220,10 +234,7 @@ fn relay_peer_address(listening: &str) -> String {
 
 /// The `-p` of a non-relay node (go: `startNodes`): every relay's address
 /// joined with `;`, or just the relays its template `PeerList` names.
-fn node_peer_arg(
-    peer_list: &str,
-    relays: &[(String, String)],
-) -> Result<Option<String>, String> {
+fn node_peer_arg(peer_list: &str, relays: &[(String, String)]) -> Result<Option<String>, String> {
     if peer_list.is_empty() {
         let all: Vec<&str> = relays.iter().map(|(_, a)| a.as_str()).collect();
         return Ok((!all.is_empty()).then(|| all.join(";")));
@@ -239,7 +250,9 @@ fn node_peer_arg(
 }
 
 fn dir_name(dir: &Path) -> String {
-    dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+    dir.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default()
 }
 
 fn start_one(dir: &Path, peer: Option<String>) -> Result<(), String> {
@@ -271,7 +284,11 @@ fn running_relay_addresses(network: &algo_netdeploy::create::Network) -> Vec<Str
     network
         .relay_data_dirs()
         .iter()
-        .filter_map(|d| crate::nodecontrol::NodeController::new(d).listening_address().ok())
+        .filter_map(|d| {
+            crate::nodecontrol::NodeController::new(d)
+                .listening_address()
+                .ok()
+        })
         .map(|a| relay_peer_address(&a))
         .collect()
 }
@@ -411,7 +428,11 @@ pub fn run_pregen(rootdir: Option<PathBuf>, args: PregenArgs) -> ExitCode {
     if rootdir.is_some_and(|r| !r.as_os_str().is_empty()) {
         return fail("This command does not take a network directory as an argument. Use --pregendir flag instead.");
     }
-    let Some(pregen) = args.pregendir.as_deref().filter(|p| !p.as_os_str().is_empty()) else {
+    let Some(pregen) = args
+        .pregendir
+        .as_deref()
+        .filter(|p| !p.as_os_str().is_empty())
+    else {
         return fail("Error: required flag(s) \"pregendir\" not set");
     };
     let pregen = absolute(pregen);
@@ -450,13 +471,21 @@ mod tests {
 
     #[test]
     fn relay_addresses_are_loopback_when_the_relay_listens_everywhere() {
-        assert_eq!(relay_peer_address("127.0.0.1:4161
-"), "127.0.0.1:4161");
+        assert_eq!(
+            relay_peer_address(
+                "127.0.0.1:4161
+"
+            ),
+            "127.0.0.1:4161"
+        );
         assert_eq!(relay_peer_address("http://10.1.2.3:4160"), "10.1.2.3:4160");
         assert_eq!(relay_peer_address("0.0.0.0:4161"), "127.0.0.1:4161");
         assert_eq!(relay_peer_address("[::]:4161"), "127.0.0.1:4161");
         assert_eq!(relay_peer_address(":4161"), "127.0.0.1:4161");
-        assert_eq!(relay_peer_address("relay.example:4161"), "relay.example:4161");
+        assert_eq!(
+            relay_peer_address("relay.example:4161"),
+            "relay.example:4161"
+        );
     }
 
     #[test]
@@ -465,9 +494,18 @@ mod tests {
             ("R1".to_string(), "127.0.0.1:1".to_string()),
             ("R2".to_string(), "127.0.0.1:2".to_string()),
         ];
-        assert_eq!(node_peer_arg("", &relays).unwrap().as_deref(), Some("127.0.0.1:1;127.0.0.1:2"));
-        assert_eq!(node_peer_arg("R2", &relays).unwrap().as_deref(), Some("127.0.0.1:2"));
-        assert_eq!(node_peer_arg("R2;R1", &relays).unwrap().as_deref(), Some("127.0.0.1:2;127.0.0.1:1"));
+        assert_eq!(
+            node_peer_arg("", &relays).unwrap().as_deref(),
+            Some("127.0.0.1:1;127.0.0.1:2")
+        );
+        assert_eq!(
+            node_peer_arg("R2", &relays).unwrap().as_deref(),
+            Some("127.0.0.1:2")
+        );
+        assert_eq!(
+            node_peer_arg("R2;R1", &relays).unwrap().as_deref(),
+            Some("127.0.0.1:2;127.0.0.1:1")
+        );
         assert_eq!(node_peer_arg("", &[]).unwrap(), None);
         assert_eq!(
             node_peer_arg("Nope", &relays).unwrap_err(),

@@ -1161,7 +1161,7 @@ mod tests {
     /// pair, rather than a single hand-picked scenario.
     #[test]
     fn encode_eval_delta_randomized_roundtrip() {
-        use rand::{RngExt, Rng, SeedableRng};
+        use rand::{Rng, RngExt, SeedableRng};
         use rand_chacha::ChaCha20Rng;
 
         fn gen_bytes(rng: &mut ChaCha20Rng, min_len: usize, max_len: usize) -> Vec<u8> {

@@ -61,7 +61,7 @@ use algo_types::go_msgp::{
     bounds, max_sig_scheme_public_key_size, max_sig_scheme_signature_size, EVAL_MAX_ARGS,
     MAX_LOGIC_SIG_ARG_SIZE, MAX_MULTISIG,
 };
-use algo_types::{LogicSig, MultisigSig, MultisigSubsig, AddressSalt, SaltedKeySig};
+use algo_types::{AddressSalt, LogicSig, MultisigSig, MultisigSubsig, SaltedKeySig};
 use serde_bytes::ByteBuf;
 
 mod signedtxn;
@@ -235,7 +235,10 @@ mod logic_sig_args_tests {
             vec![some(&[]); 255],
             vec![None, some(&[9])],
         ] {
-            assert_eq!(decode_logic_sig_args(&encode_logic_sig_args(&args)).unwrap(), args);
+            assert_eq!(
+                decode_logic_sig_args(&encode_logic_sig_args(&args)).unwrap(),
+                args
+            );
         }
         assert!(encode_logic_sig_args(&[]).is_empty());
         assert!(decode_logic_sig_args(&[]).unwrap().is_empty());
@@ -245,17 +248,29 @@ mod logic_sig_args_tests {
     #[test]
     fn insists_on_the_exact_encoding() {
         let canonical = encode_logic_sig_args(&[some(&[1, 2, 3])]);
-        assert_eq!(decode_logic_sig_args(&canonical).unwrap(), vec![some(&[1, 2, 3])]);
+        assert_eq!(
+            decode_logic_sig_args(&canonical).unwrap(),
+            vec![some(&[1, 2, 3])]
+        );
         // An empty array spells no arguments, which must be spelled as no bytes.
-        assert_eq!(decode_logic_sig_args(&[0x90]), Err(LogicSigArgsError::NotCanonical));
+        assert_eq!(
+            decode_logic_sig_args(&[0x90]),
+            Err(LogicSigArgsError::NotCanonical)
+        );
         // Trailing bytes are not part of the arguments either.
         let mut trailing = canonical.clone();
         trailing.push(0);
-        assert_eq!(decode_logic_sig_args(&trailing), Err(LogicSigArgsError::NotCanonical));
+        assert_eq!(
+            decode_logic_sig_args(&trailing),
+            Err(LogicSigArgsError::NotCanonical)
+        );
         // array16 spelling of a length that fits in a fixarray.
         let mut wide = vec![0xdc, 0x00, 0x01];
         wide.extend_from_slice(&canonical[1..]);
-        assert_eq!(decode_logic_sig_args(&wide), Err(LogicSigArgsError::NotCanonical));
+        assert_eq!(
+            decode_logic_sig_args(&wide),
+            Err(LogicSigArgsError::NotCanonical)
+        );
         assert!(matches!(
             decode_logic_sig_args(&[0xc1]),
             Err(LogicSigArgsError::Msgp(_))
@@ -266,9 +281,15 @@ mod logic_sig_args_tests {
     #[test]
     fn bounds_are_the_logicsig_arg_limits() {
         let too_many = encode_logic_sig_args(&vec![some(&[]); 256]);
-        assert!(matches!(decode_logic_sig_args(&too_many), Err(LogicSigArgsError::Msgp(_))));
+        assert!(matches!(
+            decode_logic_sig_args(&too_many),
+            Err(LogicSigArgsError::Msgp(_))
+        ));
         let too_big = encode_logic_sig_args(&[some(&[0u8; 4097])]);
-        assert!(matches!(decode_logic_sig_args(&too_big), Err(LogicSigArgsError::Msgp(_))));
+        assert!(matches!(
+            decode_logic_sig_args(&too_big),
+            Err(LogicSigArgsError::Msgp(_))
+        ));
     }
 }
 
@@ -956,12 +977,17 @@ impl PqState {
                         b"sch" => scheme(b, &mut self.scheme, "Scheme")?,
                         b"slt" => self.salt = salt(b, "Salt")?,
                         b"pk" => {
-                            self.public_key =
-                                read_bounded_bytes(b, max_sig_scheme_public_key_size(), "PublicKey")?.0
+                            self.public_key = read_bounded_bytes(
+                                b,
+                                max_sig_scheme_public_key_size(),
+                                "PublicKey",
+                            )?
+                            .0
                         }
                         b"sig" => {
                             self.signature =
-                                read_bounded_bytes(b, max_sig_scheme_signature_size(), "Signature")?.0
+                                read_bounded_bytes(b, max_sig_scheme_signature_size(), "Signature")?
+                                    .0
                         }
                         other => return no_field(other.to_vec()),
                     }

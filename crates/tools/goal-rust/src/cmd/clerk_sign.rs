@@ -116,11 +116,7 @@ pub fn authorize_with_program(
     let args: Vec<Option<Vec<u8>>> = lsig
         .args
         .as_ref()
-        .map(|a| {
-            a.iter()
-                .map(|e| e.as_ref().map(|b| b.to_vec()))
-                .collect()
-        })
+        .map(|a| a.iter().map(|e| e.as_ref().map(|b| b.to_vec())).collect())
         .unwrap_or_default();
     stx.lsig = None;
     stx.pqsig = Some(algo_types::SaltedKeySig {

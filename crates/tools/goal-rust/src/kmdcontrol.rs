@@ -165,8 +165,7 @@ impl KmdController {
 
     /// Is `kmd.pid` the pid of a live kmd?
     fn kmd_alive(&self) -> bool {
-        read_kmd_pid(&self.data_dir)
-            .is_ok_and(|pid| process_alive(pid) && looks_like(pid, "kmd"))
+        read_kmd_pid(&self.data_dir).is_ok_and(|pid| process_alive(pid) && looks_like(pid, "kmd"))
     }
 
     /// go: `StartKMD`. `Ok(true)` means "already running".
@@ -309,7 +308,9 @@ fn open_log_append(path: &Path) -> Option<File> {
         Err(e) => {
             eprintln!(
                 "error creating file for capturing {}: {e}",
-                path.file_name().and_then(|n| n.to_str()).unwrap_or("output")
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("output")
             );
             None
         }
@@ -402,7 +403,12 @@ mod tests {
     fn the_pid_must_be_positive() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(read_kmd_pid(tmp.path()).is_err());
-        for (text, ok) in [("12\n", true), ("0\n", false), ("-3\n", false), ("x\n", false)] {
+        for (text, ok) in [
+            ("12\n", true),
+            ("0\n", false),
+            ("-3\n", false),
+            ("x\n", false),
+        ] {
             fs::write(tmp.path().join("kmd.pid"), text).unwrap();
             assert_eq!(read_kmd_pid(tmp.path()).is_ok(), ok, "{text:?}");
         }
@@ -411,7 +417,10 @@ mod tests {
     #[test]
     fn a_relative_data_dir_is_refused_like_go() {
         let nc = controller(Path::new("relative/kmd"));
-        assert_eq!(nc.start(0), Err("kmd data dir must be absolute path".to_string()));
+        assert_eq!(
+            nc.start(0),
+            Err("kmd data dir must be absolute path".to_string())
+        );
     }
 
     #[test]
@@ -433,7 +442,11 @@ mod tests {
                 let req = String::from_utf8_lossy(&buf[..n]).to_string();
                 let ok = req.starts_with("GET /versions ")
                     && req.contains(&format!("X-KMD-API-Token: {expected_token}"));
-                let status = if ok { "HTTP/1.1 200 OK" } else { "HTTP/1.1 401 Unauthorized" };
+                let status = if ok {
+                    "HTTP/1.1 200 OK"
+                } else {
+                    "HTTP/1.1 401 Unauthorized"
+                };
                 let _ = write!(s, "{status}\r\nContent-Length: 0\r\n\r\n");
             }
         });
@@ -513,7 +526,10 @@ mod tests {
             fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
             let mut nc = KmdController::with_program(&kmd_dir, script, Vec::new());
             nc.healthy = Box::new(|_| false);
-            assert_eq!(nc.start(0), Err("kmd exited before we could contact it".to_string()));
+            assert_eq!(
+                nc.start(0),
+                Err("kmd exited before we could contact it".to_string())
+            );
         }
 
         #[test]
@@ -521,9 +537,13 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let kmd_dir = tmp.path().join("kmd-v0.5");
             let script = tmp.path().join("kmd-mute");
-            fs::write(&script, "#!/bin/sh
+            fs::write(
+                &script,
+                "#!/bin/sh
 exec sleep 30
-").unwrap();
+",
+            )
+            .unwrap();
             fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
             let mut nc = KmdController::with_program(&kmd_dir, script, Vec::new())
                 .with_start_wait(Duration::from_millis(500));
@@ -543,9 +563,8 @@ exec sleep 30
             // the other kmd only answers after a few probes, i.e. after the
             // exit code 4 of our own child has been seen
             let probes = std::sync::atomic::AtomicUsize::new(0);
-            nc.healthy = Box::new(move |_| {
-                probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 3
-            });
+            nc.healthy =
+                Box::new(move |_| probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 3);
             assert_eq!(nc.start(0), Ok(true));
         }
 
@@ -571,7 +590,11 @@ exec sleep 30
             fs::set_permissions(&kmd_dir, fs::Permissions::from_mode(0o700)).unwrap();
             fs::write(kmd_dir.join("kmd.pid"), "2147483646\n").unwrap();
             let nc = nc_with(&kmd_dir, fake_kmd(tmp.path(), false));
-            assert_eq!(nc.stop(), Ok(true), "a stale pid is `not running`, not `stopped`");
+            assert_eq!(
+                nc.stop(),
+                Ok(true),
+                "a stale pid is `not running`, not `stopped`"
+            );
             assert!(!kmd_dir.join("kmd.pid").exists());
             fs::write(kmd_dir.join("kmd.pid"), "2147483646\n").unwrap();
             assert_eq!(nc.start(0), Ok(false), "stale pid does not mean running");

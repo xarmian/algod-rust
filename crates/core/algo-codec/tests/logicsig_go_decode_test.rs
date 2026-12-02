@@ -247,8 +247,14 @@ fn rejections_carry_go_msgp_error_text() {
     let text = |name: &str| decode_logicsig_go(&by_name[name]).unwrap_err().text();
     for (name, want) in [
         // an `errWrapped` wraps again: one " at " per level
-        ("subsig unknown key", "Unknown field: zzz at Subsigs/0 at Msig"),
-        ("msig 256 subsigs", "msgp: length overflow: 256 > 255 at Subsigs at Msig"),
+        (
+            "subsig unknown key",
+            "Unknown field: zzz at Subsigs/0 at Msig",
+        ),
+        (
+            "msig 256 subsigs",
+            "msgp: length overflow: 256 > 255 at Subsigs at Msig",
+        ),
         // go v5.1: a struct is a map; an array is `ReadMapHeaderBytes`'s TypeError
         (
             "subsig as array of three",
@@ -265,12 +271,21 @@ fn rejections_carry_go_msgp_error_text() {
             "msgp: attempted to decode type \"str\" with method for \"map\" at Msig/Subsigs/0",
         ),
         // an `UintBelowZero` replaces it
-        ("msig v negative", "msgp: attempted to cast int -1 to unsigned at Msig"),
-        ("pqsig salt negative", "msgp: attempted to cast int -1 to unsigned at SKsig"),
+        (
+            "msig v negative",
+            "msgp: attempted to cast int -1 to unsigned at Msig",
+        ),
+        (
+            "pqsig salt negative",
+            "msgp: attempted to cast int -1 to unsigned at SKsig",
+        ),
         // `ErrShortBytes` never gets one
         ("l truncated", "msgp: too few bytes left to read object"),
         ("reserved marker", "msgp: unrecognized type prefix 0xc1"),
-        ("pqsig pk 16001", "msgp: length overflow: 16001 > 16000 at SKsig"),
+        (
+            "pqsig pk 16001",
+            "msgp: length overflow: 16001 > 16000 at SKsig",
+        ),
     ] {
         assert_eq!(String::from_utf8(text(name)).unwrap(), want, "{name}");
     }

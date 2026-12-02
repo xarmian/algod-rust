@@ -1839,7 +1839,11 @@ fn txn_has_no_signature(stx: &SignedTransaction) -> bool {
 /// proxy signature.
 fn is_placeholder_pqsig(stx: &SignedTransaction) -> bool {
     match &stx.pqsig {
-        Some(pq) if !pq.blank() && pq.signature.is_empty() && pq.scheme != algo_types::SIG_SCHEME_LOGIC_SIG => {
+        Some(pq)
+            if !pq.blank()
+                && pq.signature.is_empty()
+                && pq.scheme != algo_types::SIG_SCHEME_LOGIC_SIG =>
+        {
             !stx.has_non_pq_signature()
         }
         _ => false,

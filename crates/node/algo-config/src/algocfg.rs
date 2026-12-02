@@ -84,8 +84,8 @@ pub fn get_property(cfg: &Local, name: &str) -> Result<String, ConfigError> {
 pub fn set_property(cfg: &mut Local, name: &str, value: &str) -> Result<(), ConfigError> {
     let mut full = to_full_value(cfg)?;
     let current = field_value(cfg, name)?;
-    let new_value = parse_go_style(&current, value)
-        .map_err(|reason| ConfigError::InvalidPropertyValue {
+    let new_value =
+        parse_go_style(&current, value).map_err(|reason| ConfigError::InvalidPropertyValue {
             name: name.to_string(),
             value: value.to_string(),
             reason,
@@ -102,12 +102,13 @@ pub fn set_property(cfg: &mut Local, name: &str, value: &str) -> Result<(), Conf
 pub fn reset_property(cfg: &mut Local, name: &str) -> Result<(), ConfigError> {
     let mut full = to_full_value(cfg)?;
     let default_full = to_full_value(&Local::default())?;
-    let default_value = default_full
-        .get(name)
-        .cloned()
-        .ok_or_else(|| ConfigError::UnknownProperty {
-            name: name.to_string(),
-        })?;
+    let default_value =
+        default_full
+            .get(name)
+            .cloned()
+            .ok_or_else(|| ConfigError::UnknownProperty {
+                name: name.to_string(),
+            })?;
     set_field(&mut full, name, default_value)?;
     *cfg = from_full_value(full)?;
     Ok(())
@@ -215,7 +216,8 @@ pub fn profile_names() -> BTreeMap<&'static str, Profile> {
     m.insert(
         "participation",
         Profile {
-            description: "Participate in consensus or simply ensure chain health by validating blocks.",
+            description:
+                "Participate in consensus or simply ensure chain health by validating blocks.",
             apply: |cfg| cfg,
         },
     );
@@ -234,7 +236,8 @@ pub fn profile_names() -> BTreeMap<&'static str, Profile> {
     m.insert(
         "wsRelay",
         Profile {
-            description: "Relay consensus messages across the ws network and support recent catchup.",
+            description:
+                "Relay consensus messages across the ws network and support recent catchup.",
             apply: |mut cfg| {
                 cfg.max_block_history_lookback = 22_000;
                 cfg.catchpoint_file_history_length = 3;
@@ -549,7 +552,10 @@ mod tests {
 
     #[test]
     fn participation_profile_is_identity() {
-        assert_eq!(config_for_profile("participation").unwrap(), Local::default());
+        assert_eq!(
+            config_for_profile("participation").unwrap(),
+            Local::default()
+        );
     }
 
     #[test]

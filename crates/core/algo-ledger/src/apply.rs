@@ -2745,7 +2745,10 @@ pub(crate) fn apply_block_impl_probe<L: crate::store_trait::LedgerStore>(
     // pool) and reused for the block's txtail row below (issue #2127).
     let run_check_dup = validate || probe.as_ref().is_some_and(|p| p.request.check_dup);
     debug_assert!(
-        run_check_dup || probe.as_ref().is_none_or(|p| p.request.block_dups.is_none()),
+        run_check_dup
+            || probe
+                .as_ref()
+                .is_none_or(|p| p.request.block_dups.is_none()),
         "ProbeRequest::block_dups is only honoured with checkDup on"
     );
     let (checkdup, checked_txtail) = if run_check_dup {

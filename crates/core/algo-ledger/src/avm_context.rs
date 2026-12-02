@@ -2269,19 +2269,15 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
                     });
                 }
             }
-            (17 | 33 | 45 | 48, TealValue::Uint(id)) => {
-                if !self.is_asset_available(*id) {
-                    return Err(AlgoError::Avm {
-                        message: format!("unavailable Asset {id} during assignment"),
-                    });
-                }
+            (17 | 33 | 45 | 48, TealValue::Uint(id)) if !self.is_asset_available(*id) => {
+                return Err(AlgoError::Avm {
+                    message: format!("unavailable Asset {id} during assignment"),
+                });
             }
-            (24 | 50, TealValue::Uint(id)) => {
-                if !self.is_app_available(*id) {
-                    return Err(AlgoError::Avm {
-                        message: format!("unavailable App {id}"),
-                    });
-                }
+            (24 | 50, TealValue::Uint(id)) if !self.is_app_available(*id) => {
+                return Err(AlgoError::Avm {
+                    message: format!("unavailable App {id}"),
+                });
             }
             _ => {}
         }

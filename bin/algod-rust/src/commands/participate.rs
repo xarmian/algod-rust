@@ -4134,9 +4134,7 @@ impl algo_pool::traits::BlockEvaluator for SimpleBlockEvaluator {
                     let txid = txids
                         .get(i)
                         .map(|d| d.to_string())
-                        .unwrap_or_else(|| {
-                            algo_types::Digest(compute_txid(&stib.txn)).to_string()
-                        });
+                        .unwrap_or_else(|| algo_types::Digest(compute_txid(&stib.txn)).to_string());
                     // `AlgoError::Codec`'s Display prints only its context;
                     // the decoder's text ("missing required field ...") is
                     // the source.
@@ -11444,10 +11442,9 @@ mod tests {
     #[test]
     fn cow_overlay_and_ledger_side_dups_agree_on_text_and_tag() {
         use algo_error::AlgoError;
-        let consensus = algo_types::consensus::consensus_params_for_version(
-            algo_types::CONSENSUS_V41,
-        )
-        .expect("v41");
+        let consensus =
+            algo_types::consensus::consensus_params_for_version(algo_types::CONSENSUS_V41)
+                .expect("v41");
         let sender = Address([1; 32]);
         let lease = [0xBB; 32];
         let gh = [0x6E; 32];
@@ -13137,7 +13134,8 @@ mod tests {
         let stx = make_signed_pay(&key, &sender, &receiver, 100, 1000, 100);
         let err = eval.transaction_group(&[stx]).unwrap_err();
         assert!(
-            err.to_string().contains("block does not have space for transaction"),
+            err.to_string()
+                .contains("block does not have space for transaction"),
             "expected go's ErrNoSpace, got: {err}"
         );
     }
@@ -13183,7 +13181,8 @@ mod tests {
         };
         let err = eval.transaction_group(&[stx2]).unwrap_err();
         assert!(
-            err.to_string().contains("block does not have space for transaction"),
+            err.to_string()
+                .contains("block does not have space for transaction"),
             "expected go's ErrNoSpace, got: {err}"
         );
     }

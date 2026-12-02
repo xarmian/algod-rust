@@ -43,7 +43,7 @@ use algo_ledger::{
 };
 use algo_types::consensus::{consensus_params_for_version, CONSENSUS_V42};
 use algo_types::{
-    canonical_address_salt, AccountStatus, Address, Block, SaltedKeySig, Round, SignedTransaction,
+    canonical_address_salt, AccountStatus, Address, Block, Round, SaltedKeySig, SignedTransaction,
     SIG_SCHEME_FALCON1024,
 };
 use algo_validate::block::validate_block;

@@ -97,9 +97,9 @@ fn msgp_raw_bytes<E: serde::de::Error>(value: rmpv::Value) -> Result<Vec<u8>, E>
 
 // The str-preserving re-encoders live in `algo-codec` (shared with the
 // canonical `dt` writer, issue #1705); re-exported here for the catchpoint code.
-pub(crate) use algo_codec::write_value_str_preserving;
 #[cfg(test)]
 use algo_codec::write_str_marker_and_bytes;
+pub(crate) use algo_codec::write_value_str_preserving;
 
 /// `serde` adapter for a Go `msgp.Raw` field.
 fn deserialize_msgp_raw<'de, D>(deserializer: D) -> Result<ByteBuf, D::Error>

@@ -365,7 +365,8 @@ fn run_send_inner(
                 Some(consensus) => match s.pqsig.as_ref().filter(|p| p.scheme == *b"ls") {
                     // an `ls`-scheme proof carries its program in the SaltedKeySig
                     Some(sksig) => {
-                        algo_validate::sksig_logicsig_sanity_check(&s, sksig, &consensus).map(|_| ())
+                        algo_validate::sksig_logicsig_sanity_check(&s, sksig, &consensus)
+                            .map(|_| ())
                     }
                     None => algo_validate::logicsig_sanity_check(&s, &resolved.lsig, &consensus),
                 },
@@ -787,8 +788,9 @@ fn run_sign_inner(
             // of its two addresses the program authorizes from is read off it.
             clerk_sign::authorize_with_program(stxn, lsig.clone(), args.salted)?;
             match stxn.pqsig.clone().filter(|p| p.scheme == *b"ls") {
-                Some(sksig) => algo_validate::sksig_logicsig_sanity_check(stxn, &sksig, &consensus)
-                    .map(|_| ()),
+                Some(sksig) => {
+                    algo_validate::sksig_logicsig_sanity_check(stxn, &sksig, &consensus).map(|_| ())
+                }
                 None => algo_validate::logicsig_sanity_check(stxn, &lsig, &consensus),
             }
             .map_err(|e| format!("{}: txn[{idx}] error {e}", args.infile.display()))?;
@@ -902,37 +904,37 @@ fn run_tealsign_inner(args: TealsignArgs) -> Result<(), String> {
     // go v5.1's `lsig`: the program authorizing `stxn` and its arguments, which
     // an `ls`-scheme SKsig carries instead of `stxn.Lsig`.
     let mut lsig_of_stxn = algo_types::LogicSig::default();
-    let program_hash: [u8; 32] =
-        if let Some(path) = args.lsig_txn.as_ref() {
-            let bytes = std::fs::read(path)
-                .map_err(|e| format!("Cannot read file {}: {e}", path.display()))?;
-            // Go's tealsign reads `--lsig-txn` as a SINGLE SignedTxn via
-            // `protocol.Decode` (tealsign.go:131) — trailing txns in the file
-            // are ignored, and `--set-lsig-arg-idx` rewrites only that first
-            // txn (`protocol.Encode(&stxn)`, tealsign.go:222). We mirror that:
-            // decode the stream and take the first txn.
-            let stxns = decode_signed_txn_stream(&bytes)
-                .map_err(|e| format!("Cannot decode transactions from {}: {e}", path.display()))?;
-            let stxn = stxns.into_iter().next().ok_or_else(|| {
-                format!("Cannot decode transactions from {}: empty", path.display())
-            })?;
-            lsig_of_stxn = tealsign_lsig(&stxn)
-                .map_err(|e| format!("Cannot decode transactions from {}: {e}", path.display()))?;
-            if lsig_of_stxn.logic.is_empty() {
-                return Err(
-                    "The transaction's logic sig contains no program. Can't compute program hash"
-                        .to_string(),
-                );
-            }
-            let h = clerk_sign::hash_program(&lsig_of_stxn.logic);
-            lsig_stxn = Some(stxn);
-            h
-        } else {
-            let addr_str = args.contract_addr.as_deref().unwrap_or_default();
-            Address::from_algorand_string(addr_str)
-                .map_err(|e| format!("Cannot parse contract address: {e}"))?
-                .0
-        };
+    let program_hash: [u8; 32] = if let Some(path) = args.lsig_txn.as_ref() {
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("Cannot read file {}: {e}", path.display()))?;
+        // Go's tealsign reads `--lsig-txn` as a SINGLE SignedTxn via
+        // `protocol.Decode` (tealsign.go:131) — trailing txns in the file
+        // are ignored, and `--set-lsig-arg-idx` rewrites only that first
+        // txn (`protocol.Encode(&stxn)`, tealsign.go:222). We mirror that:
+        // decode the stream and take the first txn.
+        let stxns = decode_signed_txn_stream(&bytes)
+            .map_err(|e| format!("Cannot decode transactions from {}: {e}", path.display()))?;
+        let stxn = stxns
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("Cannot decode transactions from {}: empty", path.display()))?;
+        lsig_of_stxn = tealsign_lsig(&stxn)
+            .map_err(|e| format!("Cannot decode transactions from {}: {e}", path.display()))?;
+        if lsig_of_stxn.logic.is_empty() {
+            return Err(
+                "The transaction's logic sig contains no program. Can't compute program hash"
+                    .to_string(),
+            );
+        }
+        let h = clerk_sign::hash_program(&lsig_of_stxn.logic);
+        lsig_stxn = Some(stxn);
+        h
+    } else {
+        let addr_str = args.contract_addr.as_deref().unwrap_or_default();
+        Address::from_algorand_string(addr_str)
+            .map_err(|e| format!("Cannot parse contract address: {e}"))?
+            .0
+    };
 
     // 3. Resolve the data to sign: exactly one of --data-file / --data-b64 /
     //    --data-b32 / --sign-txid (tealsign.go:158-194).
@@ -2664,8 +2666,7 @@ fn run_rawsend_inner(args: RawsendArgs, cli_d: Vec<PathBuf>) -> Result<ExitCode,
         .map_err(|e| format!("Error processing command: {e}"))?;
     for txid in &pending {
         loop {
-            let txn = match crate::algod_txn::pending_transaction_information(&rt, &algod, txid)
-            {
+            let txn = match crate::algod_txn::pending_transaction_information(&rt, &algod, txid) {
                 Ok(t) => t,
                 Err(e) => {
                     txn_errors.insert(txid.clone(), e.clone());
@@ -2767,10 +2768,8 @@ fn write_new_file(path: &Path, data: &[u8]) -> Result<(), String> {
 pub(crate) fn build_algod_client_for_dir(
     dd: &Path,
 ) -> Result<algo_rest_client::AlgodClient, String> {
-    let (base, token) = crate::goal_client::ensure_algod_endpoint(
-        dd,
-        crate::goal_client::ClientType::Algod,
-    )?;
+    let (base, token) =
+        crate::goal_client::ensure_algod_endpoint(dd, crate::goal_client::ClientType::Algod)?;
     Ok(algo_rest_client::AlgodClient::new(&base, &token))
 }
 
@@ -3456,7 +3455,9 @@ mod tests {
 
     #[test]
     fn resolve_send_lsig_none_without_source() {
-        assert!(resolve_send_lsig(None, None, None, &[], false).unwrap().is_none());
+        assert!(resolve_send_lsig(None, None, None, &[], false)
+            .unwrap()
+            .is_none());
     }
 
     #[test]

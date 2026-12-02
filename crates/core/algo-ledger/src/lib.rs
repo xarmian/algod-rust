@@ -42,25 +42,25 @@ pub mod heartbeat;
 pub mod heartbeat_builder;
 pub mod knock_index;
 pub mod lease;
+pub mod locked_base;
 pub mod merkle_cache;
 pub mod merkle_committer;
 pub mod merkle_page;
 pub mod merkle_trie;
 pub mod params;
 pub mod participation;
-pub mod locked_base;
 pub mod pending_overlay;
 #[cfg(test)]
 mod pending_overlay_differential_test;
 pub mod proposal_eval;
 pub mod proposal_validator;
+pub(crate) mod read_cache;
 pub mod read_pool;
 pub(crate) mod recording_store;
 pub mod rewards;
 pub mod shadow_execute;
 pub mod simulation;
 pub mod sqlite;
-pub(crate) mod read_cache;
 pub mod state;
 pub mod state_delta;
 pub mod stateproof_message;
@@ -76,11 +76,11 @@ pub mod voters_tracker;
 
 pub use apply::{
     apply_acfg, apply_afrz, apply_axfer, apply_block, apply_block_capturing_apply_data,
-    apply_generated_block_capturing_apply_data_with_delta, apply_block_capturing_group_deltas,
-    apply_block_validating, apply_block_with_comparison, apply_block_with_delta,
-    apply_block_with_delta_mode, apply_block_with_mode, apply_keyreg, apply_pay, apply_transaction,
-    apply_transaction_with_budget, apply_transaction_with_tracer, ApplyContext, ApplyData,
-    ApplyMode, BoxBudgetState, GroupCreatedResources, GroupInfo, InnerApplyData,
+    apply_block_capturing_group_deltas, apply_block_validating, apply_block_with_comparison,
+    apply_block_with_delta, apply_block_with_delta_mode, apply_block_with_mode,
+    apply_generated_block_capturing_apply_data_with_delta, apply_keyreg, apply_pay,
+    apply_transaction, apply_transaction_with_budget, apply_transaction_with_tracer, ApplyContext,
+    ApplyData, ApplyMode, BoxBudgetState, GroupCreatedResources, GroupInfo, InnerApplyData,
 };
 pub use archive_replay::{replay_archived_tail, ArchiveReplay};
 pub use avm_context::{type_enum, GroupTxidCache, LedgerAvmContext};
@@ -106,11 +106,11 @@ pub use heartbeat_builder::{
 };
 pub use lease::LeaseTable;
 pub use params::min_balance;
+pub use read_pool::{LazyReadPool, LedgerReadPool, PoolRead, PoolReader, ResourceReads};
 pub use rewards::{
     apply_rewards, compute_pending_rewards, next_rewards_state, normalized_online_balance,
     RewardsState, REWARD_UNITS,
 };
-pub use read_pool::{LazyReadPool, LedgerReadPool, PoolRead, PoolReader, ResourceReads};
 pub use sqlite::{
     block_path_for_prefix, derive_ledger_prefix, ledger_exists, open_ledger_connection,
     open_ledger_connection_with_sync_mode, remove_ledger_files, tracker_path_for_prefix,

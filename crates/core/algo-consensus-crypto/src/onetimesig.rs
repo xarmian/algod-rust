@@ -41,7 +41,7 @@
 //! These match go-algorand's `protocol.OneTimeSigKey1` / `OneTimeSigKey2`.
 
 use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
-use rand::{RngExt, Rng};
+use rand::{Rng, RngExt};
 use zeroize::Zeroize;
 
 // ── Domain separation prefixes ─────────────────────────────────────────────
@@ -719,14 +719,9 @@ pub fn verify_one_time_signature(
         Ok(vk) => vk,
         Err(_) => return false,
     };
-    if vk_offset
+    vk_offset
         .verify(msg, &ed25519_dalek::Signature::from_bytes(&sig.sig))
-        .is_err()
-    {
-        return false;
-    }
-
-    true
+        .is_ok()
 }
 
 // ── Canonical msgpack serialization ────────────────────────────────────────

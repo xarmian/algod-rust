@@ -32,7 +32,7 @@ use algo_ledger::simulation::{SimulationRequest, Simulator, SimulatorError};
 use algo_ledger::{LedgerState, LedgerStore};
 use algo_types::consensus::CONSENSUS_V42;
 use algo_types::{
-    canonical_address_salt, AccountData, Address, LogicSig, AddressSalt, SaltedKeySig,
+    canonical_address_salt, AccountData, Address, AddressSalt, LogicSig, SaltedKeySig,
     SignedTransaction, Transaction, SIG_SCHEME_FALCON1024,
 };
 

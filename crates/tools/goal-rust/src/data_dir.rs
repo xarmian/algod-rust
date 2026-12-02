@@ -668,6 +668,9 @@ mod tests {
         let expected = format!("open {}: ", dir.path().join("algod.net").display());
         assert!(e.starts_with(&expected), "{e}");
         assert!(!e.contains("os error"), "{e}");
-        assert!(e[expected.len()..].chars().next().unwrap().is_lowercase(), "{e}");
+        assert!(
+            e[expected.len()..].chars().next().unwrap().is_lowercase(),
+            "{e}"
+        );
     }
 }

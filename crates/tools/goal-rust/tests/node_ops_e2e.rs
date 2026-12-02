@@ -113,7 +113,11 @@ fn catchup_posts_the_label_with_min_and_stays_quiet_when_the_node_echoes_it() {
     let (port, seen) = mock(|_, _| (200, format!(r#"{{"catchup-message": "{LABEL}"}}"#)));
     let dir = data_dir(port);
     let out = goal(dir.path(), &["catchup", LABEL, "--min", "50"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(out.stdout.is_empty(), "echoed label prints nothing");
     let lines = seen.lock().unwrap().clone();
     assert_eq!(
@@ -149,10 +153,16 @@ fn catchup_abort_deletes_the_running_catchpoint_and_is_a_no_op_otherwise() {
     });
     let dir = data_dir(port);
     let out = goal(dir.path(), &["catchup", "--abort"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let lines = seen.lock().unwrap().clone();
     assert!(
-        lines.iter().any(|l| l == "DELETE /v2/catchup/1%23ABC HTTP/1.1"),
+        lines
+            .iter()
+            .any(|l| l == "DELETE /v2/catchup/1%23ABC HTTP/1.1"),
         "{lines:?}"
     );
 
@@ -169,8 +179,9 @@ fn catchup_rejects_bad_and_multiple_labels_like_go() {
     let dir = tempfile::tempdir().unwrap();
     let out = goal(dir.path(), &["catchup", "not-a-label"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr)
-        .contains("The provided catchpoint is not a valid one"));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("The provided catchpoint is not a valid one")
+    );
     let out = goal(dir.path(), &["catchup", LABEL, LABEL]);
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr)
@@ -197,7 +208,11 @@ fn pendingtxns_asks_for_msgpack_with_the_cap_and_prints_go_s_header() {
     let (port, seen) = mock(move |_, _| (200, body.clone()));
     let dir = data_dir(port);
     let out = goal(dir.path(), &["pendingtxns", "-m", "3"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "Pending Transactions (Truncated max=3, Total in pool=0): \nNone\n"
@@ -238,7 +253,11 @@ fn wait_succeeds_as_soon_as_the_round_advances() {
     let (port, _) = mock(|_, n| (200, status(100 + n as u64, "")));
     let dir = data_dir(port);
     let out = goal(dir.path(), &["wait", "-w", "10"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]

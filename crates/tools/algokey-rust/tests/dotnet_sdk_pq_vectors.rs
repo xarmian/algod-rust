@@ -100,11 +100,25 @@ fn import(dir: &Path, backend: &str, mnemonic: &str) -> (KeyFile, String) {
     let keyfile = dir.join("key");
     let _ = std::fs::remove_file(&keyfile);
     let out = Command::new(ALGOKEY)
-        .args(["--falcon-backend", backend, "salted", "import", "-S", "falcon-1024", "-m", mnemonic, "-k"])
+        .args([
+            "--falcon-backend",
+            backend,
+            "salted",
+            "import",
+            "-S",
+            "falcon-1024",
+            "-m",
+            mnemonic,
+            "-k",
+        ])
         .arg(&keyfile)
         .output()
         .expect("run algokey-rust");
-    assert!(out.status.success(), "import failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "import failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let address = stdout
         .lines()
@@ -113,7 +127,10 @@ fn import(dir: &Path, backend: &str, mnemonic: &str) -> (KeyFile, String) {
         .trim()
         .to_string();
     let bytes = std::fs::read(&keyfile).expect("key file");
-    (rmp_serde::from_slice(&bytes).expect("key file msgpack"), address)
+    (
+        rmp_serde::from_slice(&bytes).expect("key file msgpack"),
+        address,
+    )
 }
 
 #[test]
@@ -121,9 +138,23 @@ fn the_vectors_have_the_expected_shape() {
     let accounts = accounts();
     assert_eq!(accounts.len(), 50);
     for a in &accounts {
-        assert_eq!(a.mnemonic.split_whitespace().count(), 25, "24 words + checksum word");
-        assert_eq!(STANDARD.decode(&a.public_key).unwrap().len(), 1793, "{}", a.address);
-        assert_eq!(STANDARD.decode(&a.private_key).unwrap().len(), 2305, "{}", a.address);
+        assert_eq!(
+            a.mnemonic.split_whitespace().count(),
+            25,
+            "24 words + checksum word"
+        );
+        assert_eq!(
+            STANDARD.decode(&a.public_key).unwrap().len(),
+            1793,
+            "{}",
+            a.address
+        );
+        assert_eq!(
+            STANDARD.decode(&a.private_key).unwrap().len(),
+            2305,
+            "{}",
+            a.address
+        );
     }
 }
 
@@ -156,7 +187,11 @@ fn the_golden_mnemonic_derives_the_public_key_salt_and_address_algokey_printed()
     for backend in backends() {
         let (kf, address) = import(dir.path(), backend, GOLDEN_MNEMONIC);
         assert_eq!(kf.public.salt, 0, "{backend}");
-        assert_eq!(STANDARD.encode(&kf.public.public_key), GOLDEN_PUBLIC_KEY_B64, "{backend}");
+        assert_eq!(
+            STANDARD.encode(&kf.public.public_key),
+            GOLDEN_PUBLIC_KEY_B64,
+            "{backend}"
+        );
         assert_eq!(address, GOLDEN_ADDRESS, "{backend}");
     }
 }
@@ -165,14 +200,18 @@ fn the_golden_mnemonic_derives_the_public_key_salt_and_address_algokey_printed()
 /// re-encoded (the fixture's map is already canonical, key-sorted msgpack).
 fn unsigned_txn_of(stxn: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let value = rmpv::decode::read_value(&mut &stxn[..]).expect("stxn msgpack");
-    let rmpv::Value::Map(entries) = value else { panic!("stxn is not a map") };
+    let rmpv::Value::Map(entries) = value else {
+        panic!("stxn is not a map")
+    };
     let mut txn = None;
     let mut pk = None;
     for (k, v) in entries {
         match k.as_str() {
             Some("txn") => txn = Some(v),
             Some("pqsig") => {
-                let rmpv::Value::Map(sig) = v else { panic!("pqsig is not a map") };
+                let rmpv::Value::Map(sig) = v else {
+                    panic!("pqsig is not a map")
+                };
                 for (sk, sv) in sig {
                     if sk.as_str() == Some("pk") {
                         pk = sv.as_slice().map(<[u8]>::to_vec);
@@ -192,7 +231,11 @@ fn sign_and_compare(n: usize) {
     let (unsigned, pk) = unsigned_txn_of(&expected);
 
     // all three were signed with the golden key
-    assert_eq!(STANDARD.encode(&pk), GOLDEN_PUBLIC_KEY_B64, "signed-{n}: embedded public key");
+    assert_eq!(
+        STANDARD.encode(&pk),
+        GOLDEN_PUBLIC_KEY_B64,
+        "signed-{n}: embedded public key"
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let txfile = dir.path().join("tx.unsigned");
@@ -205,7 +248,14 @@ fn sign_and_compare(n: usize) {
     verify_vector(n, &expected, &unsigned, &pk);
 }
 
-fn sign_with(backend: &str, n: usize, unsigned: &[u8], txfile: &Path, outfile: &Path, expected: &[u8]) {
+fn sign_with(
+    backend: &str,
+    n: usize,
+    unsigned: &[u8],
+    txfile: &Path,
+    outfile: &Path,
+    expected: &[u8],
+) {
     // `algokey salted sign` reads a SignedTransaction file that holds only `txn`
     // (what `goal clerk send --outfile` writes unsigned)
     let mut envelope = Vec::new();
@@ -215,13 +265,27 @@ fn sign_with(backend: &str, n: usize, unsigned: &[u8], txfile: &Path, outfile: &
     std::fs::write(txfile, &envelope).unwrap();
     let _ = std::fs::remove_file(outfile);
     let out = Command::new(ALGOKEY)
-        .args(["--falcon-backend", backend, "salted", "sign", "-m", GOLDEN_MNEMONIC, "-S", "falcon-1024", "-t"])
+        .args([
+            "--falcon-backend",
+            backend,
+            "salted",
+            "sign",
+            "-m",
+            GOLDEN_MNEMONIC,
+            "-S",
+            "falcon-1024",
+            "-t",
+        ])
         .arg(txfile)
         .arg("-o")
         .arg(outfile)
         .output()
         .expect("run algokey-rust");
-    assert!(out.status.success(), "sign failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "sign failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     let signed = std::fs::read(outfile).unwrap();
     assert_eq!(
@@ -229,18 +293,25 @@ fn sign_with(backend: &str, n: usize, unsigned: &[u8], txfile: &Path, outfile: &
         expected.len(),
         "{backend} signed-{n}: length differs from the vector"
     );
-    assert_eq!(signed, expected, "{backend} signed-{n}: signed transaction is not bit-identical");
+    assert_eq!(
+        signed, expected,
+        "{backend} signed-{n}: signed transaction is not bit-identical"
+    );
 }
 
 fn verify_vector(n: usize, expected: &[u8], unsigned: &[u8], pk: &[u8]) {
     let value = rmpv::decode::read_value(&mut &expected[..]).unwrap();
-    let rmpv::Value::Map(entries) = value else { unreachable!() };
+    let rmpv::Value::Map(entries) = value else {
+        unreachable!()
+    };
     let sig = entries
         .into_iter()
         .find(|(k, _)| k.as_str() == Some("pqsig"))
         .map(|(_, v)| v)
         .unwrap();
-    let rmpv::Value::Map(sig) = sig else { unreachable!() };
+    let rmpv::Value::Map(sig) = sig else {
+        unreachable!()
+    };
     let sig_bytes = sig
         .into_iter()
         .find(|(k, _)| k.as_str() == Some("sig"))

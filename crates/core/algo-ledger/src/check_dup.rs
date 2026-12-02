@@ -98,7 +98,8 @@ pub type SharedBlockDups = std::sync::Arc<std::sync::Mutex<BlockDups>>;
 /// many for a block that is being abandoned), so the poison is ignored
 /// rather than turning every later admission into a panic.
 pub fn lock_dups(dups: &SharedBlockDups) -> std::sync::MutexGuard<'_, BlockDups> {
-    dups.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    dups.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// A point [`BlockDups::rollback_to`] can return to.

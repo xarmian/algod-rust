@@ -28,33 +28,32 @@ mod logicsig_go;
 pub use json_escape::escape_json_like_go;
 pub use logicsig_go::{
     decode_logic_sig_args, decode_logicsig_go, decode_multisig_go, decode_signed_txn_go,
-    decode_simulate_request_go,
-    encode_logic_sig_args, GoLogicSig, LogicSigArgsError,
+    decode_simulate_request_go, encode_logic_sig_args, GoLogicSig, LogicSigArgsError,
 };
 
 #[cfg(any(test, feature = "test-hooks"))]
 pub use canonical::payset_txid_hash_runs;
 
 pub use canonical::{
-    block_txids_with_rule, build_txtail_from_block, payset_txids_with_rule, build_txtail_from_block_with_rule,
-    build_txtail_from_block_with_txids,
-    canonical_encode_account_application_model, canonical_encode_account_asset_model,
-    canonical_encode_account_data, canonical_encode_app_local_state, canonical_encode_app_params,
-    canonical_encode_asset_holding, canonical_encode_base_account_data,
-    canonical_encode_base_online_account_data, canonical_encode_block,
-    canonical_encode_block_header, canonical_encode_block_header_from_block,
-    canonical_encode_block_header_response, canonical_encode_ledgercore_account_data,
-    canonical_encode_logicsig, canonical_encode_multisig, canonical_encode_multisig_subsig,
-    canonical_encode_online_round_params_data, canonical_encode_resources_data,
-    canonical_encode_signed_transaction, canonical_encode_signed_txn_in_block,
-    canonical_encode_signed_txn_in_block_into,
-    canonical_encode_transaction_with_genesis_into,
+    block_txids_with_rule, build_txtail_from_block, build_txtail_from_block_with_rule,
+    build_txtail_from_block_with_txids, canonical_encode_account_application_model,
+    canonical_encode_account_asset_model, canonical_encode_account_data,
+    canonical_encode_app_local_state, canonical_encode_app_params, canonical_encode_asset_holding,
+    canonical_encode_base_account_data, canonical_encode_base_online_account_data,
+    canonical_encode_block, canonical_encode_block_header,
+    canonical_encode_block_header_from_block, canonical_encode_block_header_response,
+    canonical_encode_ledgercore_account_data, canonical_encode_logicsig, canonical_encode_multisig,
+    canonical_encode_multisig_subsig, canonical_encode_online_round_params_data,
+    canonical_encode_resources_data, canonical_encode_signed_transaction,
+    canonical_encode_signed_txn_in_block, canonical_encode_signed_txn_in_block_into,
     canonical_encode_signed_txn_with_ad, canonical_encode_state_proof_body,
     canonical_encode_state_proof_message, canonical_encode_state_proof_verification_context,
     canonical_encode_state_schema, canonical_encode_teal_key_value, canonical_encode_transaction,
-    canonical_encode_tx_group, canonical_encode_txtail_round, canonical_encode_txtail_round_lease,
+    canonical_encode_transaction_with_genesis_into, canonical_encode_tx_group,
+    canonical_encode_txtail_round, canonical_encode_txtail_round_lease,
     canonical_encode_unauthenticated_proposal, decode_state_proof_verification_context,
-    resource_flags, signed_txn_in_block_encoded_len, write_str_marker_and_bytes, write_value_str_preserving, BaseOnlineAccountData,
+    payset_txids_with_rule, resource_flags, signed_txn_in_block_encoded_len,
+    write_str_marker_and_bytes, write_value_str_preserving, BaseOnlineAccountData,
     OnlineRoundParamsData, ResourcesData, StateProofVerificationContext,
 };
 pub use digest::{

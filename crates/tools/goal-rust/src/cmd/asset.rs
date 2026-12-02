@@ -1017,7 +1017,6 @@ fn run_freeze_inner(args: FreezeArgs, wallet: Option<String>) -> Result<ExitCode
 // asset info
 // ---------------------------------------------------------------------------
 
-
 /// `asset info [--assetid id | --unitname s] [--creator addr]`.
 ///
 /// Mirrors Go's `infoAssetCmd` (`asset.go:748-827`).

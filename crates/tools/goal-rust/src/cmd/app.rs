@@ -1373,7 +1373,10 @@ fn populate_method_call_txn_args(
         // program) is not.
         if stxn.sig != [0u8; 64]
             || stxn.msig.as_ref().is_some_and(|m| !m.blank())
-            || stxn.pqsig.as_ref().is_some_and(|p| !p.blank() && !is_ls_scheme(p))
+            || stxn
+                .pqsig
+                .as_ref()
+                .is_some_and(|p| !p.blank() && !is_ls_scheme(p))
         {
             return Err(format!("Transaction from {path} has already been signed"));
         }
@@ -2272,18 +2275,29 @@ mod tests {
                 ..Default::default()
             };
             let path = dir.path().join(name);
-            std::fs::write(&path, algo_codec::canonical_encode_signed_transaction(&stxn)).unwrap();
+            std::fs::write(
+                &path,
+                algo_codec::canonical_encode_signed_transaction(&stxn),
+            )
+            .unwrap();
             path.display().to_string()
         };
         let key = write("key.stxn", *b"f1");
-        let err = populate_method_call_txn_args(&[TransactionType::Pay], std::slice::from_ref(&key))
-            .unwrap_err();
-        assert_eq!(err, format!("Transaction from {key} has already been signed"));
+        let err =
+            populate_method_call_txn_args(&[TransactionType::Pay], std::slice::from_ref(&key))
+                .unwrap_err();
+        assert_eq!(
+            err,
+            format!("Transaction from {key} has already been signed")
+        );
 
         let ls = write("ls.stxn", *b"ls");
         let ok = populate_method_call_txn_args(&[TransactionType::Pay], &[ls]).unwrap();
         assert_eq!(ok.len(), 1);
-        assert!(arg_has_logicsig(&ok[0]), "the ls proof is kept in the group");
+        assert!(
+            arg_has_logicsig(&ok[0]),
+            "the ls proof is kept in the group"
+        );
     }
 
     // --- method resolution ---

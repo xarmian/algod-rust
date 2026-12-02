@@ -567,13 +567,11 @@ impl LedgerReadPool {
             _ => return PoolRead::Fallback,
         }
         let data = self.with_conn(|c| {
-            c.prepare_cached(
-                crate::sqlite::ONLINE_ACCOUNT_AT_ROUND_SQL,
-            )?
-            .query_row(params![addr.0.as_slice(), round as i64], |row| {
-                row.get::<_, Vec<u8>>(0)
-            })
-            .optional()
+            c.prepare_cached(crate::sqlite::ONLINE_ACCOUNT_AT_ROUND_SQL)?
+                .query_row(params![addr.0.as_slice(), round as i64], |row| {
+                    row.get::<_, Vec<u8>>(0)
+                })
+                .optional()
         });
         let mut acct = match data {
             Ok(None) => return PoolRead::Found(None),
