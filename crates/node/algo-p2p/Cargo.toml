@@ -44,9 +44,9 @@ sha2.workspace = true
 blake2.workspace = true
 rmp-serde.workspace = true
 rmp.workspace = true
-void = "1"
 
 [dev-dependencies]
+void = "1"
 tempfile = "3"
 hex.workspace = true
 tokio-util = { workspace = true, features = ["compat"] }
