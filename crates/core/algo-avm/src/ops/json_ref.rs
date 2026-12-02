@@ -162,10 +162,7 @@ fn full_rune(b: &[u8], i: usize) -> bool {
             return true;
         }
     }
-    if n > 2 && !(0x80..=0xBF).contains(&b[i + 2]) {
-        return true;
-    }
-    false
+    n > 2 && !(0x80..=0xBF).contains(&b[i + 2])
 }
 
 /// The runes of `b` as Go's `range` over a string yields them.
