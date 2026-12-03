@@ -1214,13 +1214,9 @@ fn circulation_in_snapshot(
             }
             online
         }
-        None => {
-            let online: Option<i64> = c
-                .prepare_cached("SELECT online FROM accounttotals WHERE id = ''")?
-                .query_row([], |row| row.get(0))
-                .optional()?;
-            online.unwrap_or(0).max(0) as u64
-        }
+        // Issue #2701: a round outside the history is an error in go
+        // (`roundParamsOffset`); the locked path reports it.
+        None => return Ok(None),
     };
 
     // The ledger's current protocol is the committed tip block's.

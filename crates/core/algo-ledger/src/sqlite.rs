@@ -6608,8 +6608,8 @@ impl SqliteLedger {
     }
 
     /// Returns the total online stake to report as "circulation" at `round`:
-    /// the per-round snapshot from [`Self::online_supply_at_round`] if one is
-    /// recorded, else the current aggregate online stake ([`Self::online_stake`]),
+    /// the per-round snapshot from [`Self::online_supply_at_round`] (an error
+    /// when the round has none, as go's `roundParamsOffset`, issue #2701),
     /// minus the stake behind participation keys that will have expired by
     /// `vote_rnd` when the current protocol's `exclude_expired_circulation`
     /// is set.
@@ -6644,10 +6644,18 @@ impl SqliteLedger {
     /// public REST endpoint must never 500 over bookkeeping skew between
     /// two otherwise-correct internal figures.
     pub fn online_circulation_at_round(&self, round: u64, vote_rnd: u64) -> Result<u64, AlgoError> {
-        let total = if let Some(supply) = self.online_supply_at_round(round)? {
-            supply
-        } else {
-            self.online_stake()?
+        // Issue #2701: no fallback. go's `onlineCirculation` -> `onlineTotals`
+        // -> `roundParamsOffset` returns a `RoundOffsetError` for a round
+        // outside the retained online-round-params window
+        // (`ledger/acctonline.go`); answering with the current aggregate
+        // instead weighed sortition against the wrong total.
+        let Some(total) = self.online_supply_at_round(round)? else {
+            return Err(AlgoError::Ledger {
+                message: format!(
+                    "online circulation: round {round} is not in the online round params \
+                     history (go: RoundOffsetError)"
+                ),
+            });
         };
         self.exclude_expired_from_total(total, round, vote_rnd)
     }
@@ -12814,20 +12822,25 @@ mod tests {
         );
     }
 
-    /// Without a per-round snapshot, `online_circulation_at_round` falls back
-    /// to the current aggregate online stake -- the only data available for a
-    /// live (non-catchpoint-imported) node.
+    /// Issue #2701: without a per-round snapshot (a round outside the retained
+    /// online round params history) go's `onlineCirculation` returns
+    /// `roundParamsOffset`'s `RoundOffsetError` (`ledger/acctonline.go`); it
+    /// never substitutes the current aggregate.
     #[test]
-    fn online_circulation_at_round_falls_back_to_current_aggregate() {
+    fn online_circulation_at_round_errors_outside_the_history_like_go() {
         let mut ledger = SqliteLedger::open_in_memory().unwrap();
         ledger
             .put_account_totals_seed(5_500_000, 0, 0, 0, 0, 0)
             .unwrap();
+        ledger.put_online_supply_at_round(201, 4_000_000).unwrap();
 
+        assert!(
+            ledger.online_circulation_at_round(200, 200).is_err(),
+            "no snapshot recorded for round 200 -> an error, as in go, not the current aggregate",
+        );
         assert_eq!(
-            ledger.online_circulation_at_round(200, 200).unwrap(),
-            5_500_000,
-            "no snapshot recorded for round 200 -> fall back to the current aggregate",
+            ledger.online_circulation_at_round(201, 201).unwrap(),
+            4_000_000
         );
     }
 
@@ -13242,6 +13255,7 @@ mod tests {
         ledger
             .put_account_totals_seed(5_000_000, 0, 0, 0, 0, 0)
             .unwrap();
+        ledger.put_online_supply_at_round(50, 5_000_000).unwrap();
 
         // Issue #1654: the exclusion is historical (as of `round`), so the
         // accounts' online history rows must exist, not just accountbase.
@@ -13289,6 +13303,8 @@ mod tests {
         ledger
             .put_account_totals_seed(5_000_000, 0, 0, 0, 0, 0)
             .unwrap();
+        ledger.put_online_supply_at_round(50, 5_000_000).unwrap();
+        ledger.put_online_supply_at_round(70, 5_000_000).unwrap();
         let acct = AccountData {
             micro_algos: 1_000_000,
             status: AccountStatus::Online,
@@ -13319,6 +13335,8 @@ mod tests {
         ledger
             .put_account_totals_seed(5_000_000, 0, 0, 0, 0, 0)
             .unwrap();
+        ledger.put_online_supply_at_round(0, 5_000_000).unwrap();
+        ledger.put_online_supply_at_round(50, 5_000_000).unwrap();
         let expired_addr = Address([23u8; 32]);
         ledger.set_account(
             &expired_addr,
@@ -13369,6 +13387,7 @@ mod tests {
         ledger
             .put_account_totals_seed(1_000_000, 0, 0, 0, 0, 0)
             .unwrap();
+        ledger.put_online_supply_at_round(50, 1_000_000).unwrap();
         let expired_addr = Address([24u8; 32]);
         let expired_acct = AccountData {
             micro_algos: 4_000_000, // > the 1,000,000 aggregate total above
