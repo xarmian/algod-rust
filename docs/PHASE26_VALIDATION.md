@@ -1,6 +1,6 @@
 # Phase 26 Validation — go-algorand v5.1.1-stable Parity
 
-_Status: **in progress, NOT complete** (2026-11-29)._
+_Status: **in progress, NOT complete** (2026-12-03)._
 
 Phase 26 moves algod-rust's parity target from go-algorand `v5.0.5-stable`
 to `v5.1.1-stable` (tags in range: `v5.1.0-beta`, `v5.1.1-beta`,
@@ -13,18 +13,18 @@ Tracking epic: [#2559](https://github.com/xarmian/algod-rust/issues/2559)
 
 ## Why this phase is not declared complete
 
-- Issue [#2602](https://github.com/xarmian/algod-rust/issues/2602) (live
-  mixed-cluster verification of go v5.1.1 payload deferral and held payloads,
-  split from #2552) is `phase:26` and **open**: it needs Docker, which was not
-  available in the session that wrote this document. The epic's criteria
-  "No `phase:26` issue is open" and "Live mixed-cluster soak and dual-node REST
-  conformance green against go `v5.1.1-stable`" are therefore **not met** and
-  no live evidence is claimed here. The mixed-cluster and dual-node rows in the
-  table below are pending #2602 and the nightly workflows, not verified.
+- Issue [#2694](https://github.com/xarmian/algod-rust/issues/2694)
+  (`phase:26`, **open**) carries the live mixed-cluster checks that were
+  appended to #2602 for other items (#2543, #2544, #2545, #2546, #2551,
+  #2554, #2609): `future`-consensus clusters, P2P stream/identity limits,
+  hostile array-form injection, follow-soak canonical-encoding drops. None of
+  them has been run live; the epic criterion "No `phase:26` issue is open" is
+  therefore **not met**.
+- [#2602](https://github.com/xarmian/algod-rust/issues/2602) (payload
+  deferral, split from #2552) is proven live, see
+  [Live mixed-cluster evidence (#2602)](#live-mixed-cluster-evidence-2602).
 - The final `check` run and the epic close-out completeness re-check
-  (releases page, `TAGS_IN_RANGE`) must be repeated when #2602 closes.
-- #2557 and #2558 (this document's PR) close the test-parity residual and the
-  pin sweep; #2559 and #2602 stay open.
+  (releases page, `TAGS_IN_RANGE`) must be repeated when #2694 closes.
 
 ## Criteria and evidence
 
@@ -38,7 +38,7 @@ Tracking epic: [#2559](https://github.com/xarmian/algod-rust/issues/2559)
 | `RequireLogicSigArgAccess` (#2548) | PR #2570. |
 | AVM v14 (#2549, #2572-#2576) | PRs #2577 (`falcon_verify` immediate), #2578 (full byte math, length costs, `bmodexp`), #2579 (`mldsa_verify`), #2580 (varint branches, v14 rows). |
 | TEAL corpus parity re-run (#2550) | PR #2581 (v14 carve-out dropped from the synthetic stages). |
-| Agreement (#2552) | PRs #2591, #2593, #2600, #2601, #2603. Live verification is split to **#2602 (open)**. |
+| Agreement (#2552) | PRs #2591, #2593, #2600, #2601, #2603. Live verification #2602: PR #2692 and the runs in [Live mixed-cluster evidence (#2602)](#live-mixed-cluster-evidence-2602). |
 | State-proof path lengths, hex printing (#2553, #2564) | PR #2582. |
 | Network: DNSSEC, P2P, deadlines (#2554, #2612, #2618, #2651) | PRs #2613, #2614, #2615, #2616, #2617, #2649, #2650, #2652. |
 | Verified-txn cache, pool, tx handler (#2551, #2621, #2624, #2626) | PRs #2619, #2620, #2622, #2623, #2625, #2627, #2628, #2629. |
@@ -49,7 +49,74 @@ Tracking epic: [#2559](https://github.com/xarmian/algod-rust/issues/2559)
 | Removed Go tests (91) | Their rows are gone (rows = inventory = 3397). `docs/phase26/test_parity_delta.md` lists them (mostly the `PQ*` tests, e.g. `cmd/algokey/pq_test.go`, replaced by the SigScheme tests). The Rust types are `SaltedKeySig` (the wire key stays `pqsig`, as in go `logicsig.go`); replacement coverage is in the PRs of #2546/#2547/#2556 above. The remaining `PQSig`-named Rust identifiers/test files were spot-checked (they sit over `SaltedKeySig`), not audited one by one. |
 | Test parity gate (#2557) | `python3 scripts/phase17_parity_delta.py check --tag v5.1.1-stable --go-algorand ../go-algorand` (go checkout at `v5.1.1-stable`): pin v5.1.1-stable; rows 3397 = inventory 3397; matched-1:1 1326, matched-1:many 1003, matched-many:1 299, partial 3, out-of-scope 766; `not-implemented` = `missing-test` = `unclassified` = 0; prints the 3 accepted rows and `OK - parity map is pinned, complete, and gap-free (except the accepted partial rows above)`. |
 | No new `DIV-` entries | `scripts/check_divergences.py` unchanged; DIV-001 only gained Falcon-512 evidence (#2634). |
-| Live dual-node REST conformance / mixed-cluster soak vs go v5.1.1 | **Pending (#2602, nightly workflows).** Not verified by this document. |
+| Live dual-node REST conformance / mixed-cluster soak vs go v5.1.1 | Mixed-cluster soak: green, see [Live mixed-cluster evidence (#2602)](#live-mixed-cluster-evidence-2602). Dual-node REST conformance (`validate-api.yml`, go `v5.1.1-stable` vs algod-rust from the same genesis): green on `main`, [run 46996507111](https://github.com/xarmian/algod-rust/actions/runs/46996507111). The other live items are **pending (#2694)**. |
+
+## Live mixed-cluster evidence (#2602)
+
+Harness: PR #2692 (`ops/mixed-cluster/scripts/payload_deferral.py`, wired
+into `consensus-conformance.sh`; the Rust node runs with
+`algo_agreement=debug`; algod-rust now logs go's tracer lines `pipelined
+block for`, `block assembled for`, `block committable for`, `rejected block
+for`). The nightly `consensus-cluster.yml` had been red since 2026-11-24 on
+`malformed-proposal/go-rejected-payload`: go v5.1.1 drops a corrupted
+payload undecoded in `decodePayloadIfWanted` (its encoding digest matches no
+proposal-value), so it can no longer log `rejected block for <digest>`; PR
+#2692 accepts go's deferral texts, `not-adopted` stays the gate.
+
+Cluster: `ops/mixed-cluster`, 3 go-algorand `v5.1.1-stable` relays (30 %
+stake each, proposing) + 1 algod-rust participation node (10 %), WS gossip,
+fresh genesis (netroot purged, `block_ts_catch_up.detected=false`), a forced
+period change (go-node-3 paused 25 s before the soak), then restart/rejoin
+and the negative-injection suite.
+
+| Run | Build | What it proved |
+|---|---|---|
+| [47074138801](https://github.com/xarmian/algod-rust/actions/runs/47074138801) (branch of PR #2692) | PR #2692 head | 78 checks, 0 failed (1 `warn`: `go_no_deferral_failures`, go DEBUG off). 300 rounds (2-301), 2.62 s/round; algod-rust proposed 27 committed blocks (z = -0.58). Every Go node logged `block assembled for` all 27 Rust-proposed rounds. algod-rust assembled 347 Go payloads; 337 Go payloads pipelined by algod-rust for the **next round**, 9 by Go nodes. Rounds reached period 2 (round 1) on both sides. 0 `dropping proposal that failed to decode`, 0 Rust deferral failures among 7,977 ignored messages (1,120 `... wants a payload` honest duplicates, on average about 3.7 per round, about one per relaying peer). |
+| [47080401993](https://github.com/xarmian/algod-rust/actions/runs/47080401993) (`main` 60214a0f, rich workload, seed 1674) | main | 81 checks, 0 failed (the same 1 `warn`). 300 rounds with transactions (144 non-empty blocks, 152 txns; 14 Rust-proposed non-empty blocks), byte-for-byte block comparison of all four nodes clean, fork-free, certs authenticate under both verifiers. Go nodes assembled all 29 Rust-proposed rounds; algod-rust assembled 331 Go payloads and pipelined 339 for the next round; period-1 round 2 on both sides; 0 decode drops, 0 deferral failures among 7,951 ignored messages. |
+| [47074197422](https://github.com/xarmian/algod-rust/actions/runs/47074197422) (`mixed-cluster-gossip-topology.yml`, branch of PR #2692) | PR #2692 head | **algod-rust as relay**: in `rust-relay`, go-node-3 (30 %) has algod-rust as its only peer. go-node-1/2 assembled go-node-3's payloads (7 each) and go-node-3 assembled the others' payloads, all of them relayed by algod-rust after its deferred decode; go-node-3 pipelined algod-rust's own payload for the next round 9 times. 0 decode drops. |
+
+Criteria of #2602:
+
+1. Fresh-genesis cluster of go v5.1.1 and algod-rust proposers/relays
+   committing N rounds with next-round pipelined payloads and a forced period
+   change: **met** (both cluster runs, plus the relay run).
+2. No `dropping proposal that failed to decode` / deferral-failure ignores on
+   the algod-rust side; go peers do not drop algod-rust proposals: **met**.
+   The go side is proven by go's own INFO lines: go v5.1.1 decodes a payload
+   only after its encoding digest matched a waiting proposal-value, and every
+   Go node logged `block assembled for` every Rust-proposed committed block.
+   Go's own deferral ignore texts are DEBUG and were not enabled on the soak
+   (`go_no_deferral_failures` is `warn`, no evidence either way).
+3. Recorded here: **met**.
+
+Further checks on the downloaded artifacts of both cluster runs (not gates
+of the harness):
+
+- Every `ignoring filtered message` reason of the Rust log, digits and
+  addresses normalised: vote/bundle filters (`had already sent a vote`,
+  `filtered vote from bad round`, `proposalSeeker.accept: credential ... is
+  not less than`, premature/stale vote, a `next` bottom bundle that `failed to
+  cause a significant state change`) and benign payload ignores
+  (`... wants a payload`, `no accepting blockAssembler found on
+  payloadVerified`, `proposal verification cancelled`, both also in go's
+  logs). No codec/decode error and no deferral failure.
+- Every Go-proposed committed round (273 and 271) has an algod-rust `block
+  assembled for` that round with that proposer.
+- algod-rust committed every Go-proposed round `with pre-validated block`
+  (274 / 272 lines, rounds 1-301 incl. round 1) and its own rounds `with
+  block` (27 / 29, = its committed proposals); no block-fetch fallback. The
+  `WS block fetch failed ... requested block is not available` warnings
+  (168 / 84) are all in the first minute, for rounds not yet produced, before
+  the node's first round started.
+
+Held payloads (a payload only a not-yet-started period wants,
+`ProposalStore::resume_held`): **the logs cannot show it either way**. The
+payload trace lines do not carry the `held` flag (go's do not either) and a
+held payload's `period` is unset. In run 47080401993 one payload was
+pipelined at player period 0 with `object_period=0` and assembled at period
+1, and two period > 0 blocks were assembled with no pipelined line; both fit
+the held path but are not proof. That path stays covered by
+`tools/payload-store-oracle` and the real-Service multi-node tests of #2552.
 
 ## Test parity delta
 
