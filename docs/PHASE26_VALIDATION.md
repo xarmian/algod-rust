@@ -13,18 +13,23 @@ Tracking epic: [#2559](https://github.com/xarmian/algod-rust/issues/2559)
 
 ## Why this phase is not declared complete
 
-- Issue [#2694](https://github.com/xarmian/algod-rust/issues/2694)
-  (`phase:26`, **open**) carries the live mixed-cluster checks that were
-  appended to #2602 for other items (#2543, #2544, #2545, #2546, #2551,
-  #2554, #2609): `future`-consensus clusters, P2P stream/identity limits,
-  hostile array-form injection, follow-soak canonical-encoding drops. None of
-  them has been run live; the epic criterion "No `phase:26` issue is open" is
+- Issue [#2698](https://github.com/xarmian/algod-rust/issues/2698)
+  (`phase:26`, **open**) carries the live checks a stock go v5.1.1 +
+  algod-rust cluster cannot show (hostile P2P peers, two peers behind one IP,
+  WS identity challenge, P2P catchpoint from a bootstrap relay, a server-side
+  array-form injector, a validly signed grouped heartbeat, a key registered
+  mid-run, a full pool); the epic criterion "No `phase:26` issue is open" is
   therefore **not met**.
-- [#2602](https://github.com/xarmian/algod-rust/issues/2602) (payload
-  deferral, split from #2552) is proven live, see
-  [Live mixed-cluster evidence (#2602)](#live-mixed-cluster-evidence-2602).
+- [#2694](https://github.com/xarmian/algod-rust/issues/2694) (the live items
+  appended to #2602) is closed with the runs in
+  [Live mixed-cluster evidence (#2694)](#live-mixed-cluster-evidence-2694);
+  [#2602](https://github.com/xarmian/algod-rust/issues/2602) is proven live,
+  see [Live mixed-cluster evidence (#2602)](#live-mixed-cluster-evidence-2602).
+- [#2697](https://github.com/xarmian/algod-rust/issues/2697) (found while
+  reading the mainnet soaks for #2694): algod-rust fails OTS verification on
+  1-2 relayed proposal votes per mainnet soak run.
 - The final `check` run and the epic close-out completeness re-check
-  (releases page, `TAGS_IN_RANGE`) must be repeated when #2694 closes.
+  (releases page, `TAGS_IN_RANGE`) must be repeated when #2698 closes.
 
 ## Criteria and evidence
 
@@ -49,7 +54,7 @@ Tracking epic: [#2559](https://github.com/xarmian/algod-rust/issues/2559)
 | Removed Go tests (91) | Their rows are gone (rows = inventory = 3397). `docs/phase26/test_parity_delta.md` lists them (mostly the `PQ*` tests, e.g. `cmd/algokey/pq_test.go`, replaced by the SigScheme tests). The Rust types are `SaltedKeySig` (the wire key stays `pqsig`, as in go `logicsig.go`); replacement coverage is in the PRs of #2546/#2547/#2556 above. The remaining `PQSig`-named Rust identifiers/test files were spot-checked (they sit over `SaltedKeySig`), not audited one by one. |
 | Test parity gate (#2557) | `python3 scripts/phase17_parity_delta.py check --tag v5.1.1-stable --go-algorand ../go-algorand` (go checkout at `v5.1.1-stable`): pin v5.1.1-stable; rows 3397 = inventory 3397; matched-1:1 1326, matched-1:many 1003, matched-many:1 299, partial 3, out-of-scope 766; `not-implemented` = `missing-test` = `unclassified` = 0; prints the 3 accepted rows and `OK - parity map is pinned, complete, and gap-free (except the accepted partial rows above)`. |
 | No new `DIV-` entries | `scripts/check_divergences.py` unchanged; DIV-001 only gained Falcon-512 evidence (#2634). |
-| Live dual-node REST conformance / mixed-cluster soak vs go v5.1.1 | Mixed-cluster soak: green, see [Live mixed-cluster evidence (#2602)](#live-mixed-cluster-evidence-2602). Dual-node REST conformance (`validate-api.yml`, go `v5.1.1-stable` vs algod-rust from the same genesis): green on `main`, [run 46996507111](https://github.com/xarmian/algod-rust/actions/runs/46996507111). The other live items are **pending (#2694)**. |
+| Live dual-node REST conformance / mixed-cluster soak vs go v5.1.1 | Mixed-cluster soak: green, see [Live mixed-cluster evidence (#2602)](#live-mixed-cluster-evidence-2602). Dual-node REST conformance (`validate-api.yml`, go `v5.1.1-stable` vs algod-rust from the same genesis): green on `main`, [run 46996507111](https://github.com/xarmian/algod-rust/actions/runs/46996507111). The #2694 items: see [Live mixed-cluster evidence (#2694)](#live-mixed-cluster-evidence-2694); the hostile-peer / special-config remainder is **pending (#2698)**. |
 
 ## Live mixed-cluster evidence (#2602)
 
@@ -117,6 +122,62 @@ pipelined at player period 0 with `object_period=0` and assembled at period
 1, and two period > 0 blocks were assembled with no pipelined line; both fit
 the held path but are not proof. That path stays covered by
 `tools/payload-store-oracle` and the real-Service multi-node tests of #2552.
+
+## Live mixed-cluster evidence (#2694)
+
+Harness: PR #2696. `workload.py`'s rich workload ends its first pass with a
+`phase26` scenario (`ops/mixed-cluster/scripts/phase26_probes.py` builds the
+groups `goal` cannot); every refusal is posted to go-node-1 and to the
+algod-rust node and needs the same status and normalised message from both,
+plus a go-side check that the probe reached its rule, else a
+`workload_divergence` fails `rich_workload`. `negative-conformance.sh` gained
+`array-form-TX/-AV/-PP/-VB` (`algo-agreement-fuzz --case array-form`): the same
+bytes to go-node-1 and to the algod-rust listener, same answer required, then
+liveness of both and the same block hash at a later round.
+`consensus-cluster.yml` gained `consensus_override` (`vfuture` installs
+`docker/config/vfuture-consensus.json`, go's `future` params with
+`MaxTxnBytesPerBlock` 4096, on all four nodes).
+
+**Harness bug found and fixed (PR #2696).** `ops/mixed-cluster/scripts/start.sh`
+ran `goal network create` with `algorand/algod:5.0.1-stable`. That command
+writes a `consensus.json` with every protocol into each node directory, so the
+Go v5.1.1 relays ran go v5.0.1's `future` params (no `AllowGroupedHeartbeats`,
+no Falcon-512 / ed25519 / ls schemes, ...) while algod-rust ran v5.1.1's. The
+probes caught it on the first branch run
+([47094974724](https://github.com/xarmian/algod-rust/actions/runs/47094974724):
+go answered `heartbeat transaction may not be grouped ...` and `signature
+scheme not enabled`, algod-rust answered as v5.1.1 `future` requires). Every
+remaining `algorand/algod:5.0.1-stable` image (mixed-cluster, 3rust, docker/
+compose files, stress bootstrap, the gossip-topology workflow) now is
+`5.1.1-stable`. Consequence for older evidence: the WS mixed-cluster runs
+before PR #2696 (including the #2602 runs above) had both node types on
+`future` but with different param tables; the payload-deferral evidence is
+agreement-level (no consensus parameter involved) and stands. The P2P harness
+already used 5.1.1.
+
+Runs (cluster: 3 go v5.1.1 relays 30 % each + algod-rust 10 %, WS gossip,
+fresh genesis, genesis protocol `future` (block header `proto: future`),
+300-round rich soak seed 1674, restart and negative stages):
+
+| Run | Build | Result |
+|---|---|---|
+| [47099530398](https://github.com/xarmian/algod-rust/actions/runs/47099530398) | PR #2696 head (tree = main 2d9c6900), `consensus_override=none` | 101 checks, 0 failed (1 known `warn`, go DEBUG off). 300 rounds, algod-rust proposed 28 committed blocks (z = -0.38); 167 workload steps, 0 divergences, byte-for-byte block comparison clean. |
+| [47105821795](https://github.com/xarmian/algod-rust/actions/runs/47105821795) | main 2d9c6900, `consensus_override=vfuture` (`installing consensus override ... on all 4 nodes`) | 101 checks, 0 failed (same `warn`). 300 rounds, 31 Rust-proposed committed blocks (z = 0.19), fork-free; 168 workload steps, 146 non-empty rounds compared byte for byte, 0 divergences; all 21 phase26 steps ok. |
+| [47105840518](https://github.com/xarmian/algod-rust/actions/runs/47105840518) | main 2d9c6900, `mixed-cluster-gossip-topology.yml` | go-relay and rust-relay topologies, 3 runs each, `all 9 pairs ok` (TX both directions). In rust-relay (go-node-3's only peer is algod-rust) go-node-3 assembled 44 / 47 / 43 blocks and pipelined 48 / 44 / 45 payloads that algod-rust relayed; algod-rust logged 0 decode drops and 0 non-canonical TX drops. |
+| mainnet-node-soak [46147618992](https://github.com/xarmian/algod-rust/actions/runs/46147618992), [46267453051](https://github.com/xarmian/algod-rust/actions/runs/46267453051), [46451245840](https://github.com/xarmian/algod-rust/actions/runs/46451245840), [46762338055](https://github.com/xarmian/algod-rust/actions/runs/46762338055), [47030904557](https://github.com/xarmian/algod-rust/actions/runs/47030904557) | nightly `main` after PR #2622 (merged 2026-11-28 05:11 UTC) | WS follow on mainnet, about 2.3 h each: 0 `TX message did not re-encode to its own canonical form`, 0 `handler requested disconnect`; the 36-43 peer drops per run are the performance monitor (33-39), clique resolution during catchup (4) and one relay dropped after a vote that failed OTS verification (#2697). 46267453051 failed on a catchpoint REST 404 before follow, not on gossip. Lag p99 1 round. |
+
+Per item (numbering of #2694):
+
+| # | Item | Verdict |
+|---|---|---|
+| 1 | #2544 / PR #2604 grouped heartbeats, `CheckTxnGroup` | **Proven** (both runs): `[appl, hb]` gets past CheckTxnGroup on both node types and is refused only by the batch verifier (`At least one signature didn't pass verification`, the fake proof), i.e. both apply `AllowGroupedHeartbeats`; `[appl, hb without seed]` gets the same `... tx.HbSeed is empty` from both; a duplicate transaction in a group gets `transactionGroup: duplicate transaction: [1] repeats [0]` from both. A *valid* grouped heartbeat committed needs an OTS heartbeat signer: #2698. |
+| 2 | #2545 / PR #2605 generate-only cross-type lookup, pool retry undo | **Proven** for the guard: an app call looking up the app id its sender holds as local state as an asset is refused at admission by both with the same `TransactionPool.Remember: transaction <id>: cannot look up <addr>'s app <id> as an asset`; the same call from an account holding nothing there is admitted and committed (control). "Never affects validation" needs a proposer that includes such a transaction (not possible with honest nodes; covered by the PR's tests). Pool failed-retry undo needs a full pool: #2698. |
+| 3 | #2554 / #2616 / #2617 network | **Partly proven**: algod-rust as relay forwards PPs and TX that go accepts (rust-relay topology, 0 decode drops; `ppzstd` negotiated, so raw and zstd PPs both reach go; which one was sent and the `MsgDigestSkip` filter messages are not logged); restart scenarios (graceful, SIGKILL, restart as proposer) rejoin go peers over WS and P2P (nightly p2p-consensus-soak [47025841485](https://github.com/xarmian/algod-rust/actions/runs/47025841485)). Not shown by a stock cluster: the WS identity exchange is off in the cluster (`identity exchange skipped (no signing key configured)`), go never opens > 2 gossip / > 32 HTTP streams or stalls a handshake, every container has its own IP, and no P2P catchpoint download from a bootstrap relay runs: #2698. |
+| 4 | #2551 / PR #2622 WS non-canonical TX disconnect | **Proven**: five mainnet follow soaks since the merge (table above), stable WS peer set, no canonical-form disconnect. Optional go v5.0.x relay check: not run. |
+| 5 | #2551 / PR #2623 pool skips `generate_block` without a key | **Proven** for the steady state: in run 47099530398 algod-rust assembled a proposal in 262 of the 300 soak rounds; the 38 rounds without one match sortition at 10 % stake (expected e^-2 x 300 = 40.6); go assembled every committed Rust proposal (#2602 evidence) and blocks compare byte for byte. Own absent/expired entries: no account is `IncentiveEligible` and no key expires in the cluster, so go and algod-rust list nobody (vacuous). Key installed mid-run: #2698. |
+| 6 | #2543 future cluster with `vfuture-consensus.json` | **Proven**: run 47105821795 (override on all four nodes) and run 47099530398 (go's built-in v5.1.1 `future`, now that the network is created with 5.1.1) agree on every block, rich workload included. |
+| 7 | #2546 SigScheme registry | **Proven** (both runs): falcon-512 and ed25519 salted accounts, LogicSigs delegated by falcon-1024 / falcon-512 / ed25519 accounts (`algokey salted sign-program`) and an ls-scheme account (`goal clerk send --from-program --salted`) each paid once through go-node-1 and once through algod-rust, all 12 committed and compared byte for byte (falcon-1024 direct payments are the existing `pq` scenario). Rejections identical on both: an unpaid falcon-512 surcharge (`TransactionPool.Remember: txgroup with 1mA fees is less than 2mA (usage=2.000000 * base=1mA)`) and a rejecting ls program (`... rejected by logic`). |
+| 8 | #2609 / #2426 array form of a struct | **Proven on the gossip entry points** (both runs): TX, AV and VB array forms make go-node-1 and algod-rust both disconnect the injector; the PP array form is dropped by both without a disconnect (both defer payload decoding); both keep committing the same blocks. Block-service / catchup and tx-sync *responses* need a server-side injector: #2698. |
 
 ## Test parity delta
 
