@@ -77,6 +77,11 @@ on:
         description: "Rich workload seed (schedule is a pure function of it)"
         default: "1674"
         required: false
+      consensus_override:
+        description: "none = go v5.1.1's built-in `future` params; vfuture = install docker/config/vfuture-consensus.json as consensus.json on all four nodes (issue #2694, #2543)"
+        type: choice
+        options: [none, vfuture]
+        default: none
 
 concurrency:
   # Never run two clusters at once: they'd collide on host ports
@@ -316,7 +321,17 @@ jobs:
           WORKLOAD: ${{ needs.plan.outputs.workload }}
           WORKLOAD_SEED: ${{ needs.plan.outputs.seed }}
           GO_ALGORAND_DIR: ${{ runner.temp }}/go-algorand-src
-        run: make consensus-cluster-test RESTART_SCENARIOS=1 NEGATIVE_CASES=1
+          CONSENSUS_OVERRIDE: ${{ github.event.inputs.consensus_override || 'none' }}
+        run: |
+          set -euo pipefail
+          # Issue #2694: start.sh (PHASE6_CONSENSUS_OVERRIDE) copies the file
+          # into every node's data dir before any node starts.
+          case "$CONSENSUS_OVERRIDE" in
+            none) ;;
+            vfuture) export PHASE6_CONSENSUS_OVERRIDE="$GITHUB_WORKSPACE/docker/config/vfuture-consensus.json" ;;
+            *) echo "unknown consensus_override '$CONSENSUS_OVERRIDE'" >&2; exit 1 ;;
+          esac
+          make consensus-cluster-test RESTART_SCENARIOS=1 NEGATIVE_CASES=1
 
       # ── Diagnostics + artifacts ───────────────────────────────────
       - name: Collect container logs on failure
