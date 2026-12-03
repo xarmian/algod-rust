@@ -19513,6 +19513,7 @@ mod tests {
             pre_mutations: _, // cleared by rollback
             trie_cache_target: _,
             lru_cache_disabled: _,
+            max_acct_lookback: _, // node config, not block-scoped
             delta_cache: _,
             group_delta_tracer: _,
             devmode_chain: _,          // node-lifetime config, set once at open
