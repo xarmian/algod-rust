@@ -19,6 +19,7 @@ import urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import phase26_probes as p26  # noqa: E402
 import workload as wl  # noqa: E402
 
 ADDR = "A" * 58
@@ -140,6 +141,73 @@ class FakeEnv:
         pass
 
 
+class Phase26Env(FakeEnv):
+    """FakeEnv for the phase26 scenario (issue #2694): payments built into a
+    signed file are admitted (200), the neg.stxn bodies and the hand-built
+    groups are refused (400) with the message go v5.1.1 gives; `rust_text`
+    overrides the Rust node's message for one op."""
+
+    GO_TEXT = {
+        "p26_cross_type_lookup": "TransactionPool.Remember: transaction T: cannot look up X's app {app} as an asset",
+        "p26_f5_fee_below_scheme_min": "TransactionPool.Remember: txgroup had 1000 in fees, which is less than 2000",
+        "p26_ls_program_rejects": "transaction T: rejected by logic",
+        "p26_grouped_heartbeat_appl": "At least one signature didn't pass verification",
+        "p26_grouped_heartbeat_empty_seed": "transaction T: tx.HbSeed is empty",
+        "p26_duplicate_txn_group": "transactionGroup: duplicate transaction: [1] repeats [0]",
+    }
+
+    def __init__(self, rust_text=None, **kw):
+        kw.setdefault("post_status", {"go-node-1": 200, "rust-node-4": 200})
+        super().__init__(**kw)
+        self.last_file = None
+        self.rust_text = rust_text or {}
+        self.current_op = None
+        self.crafted = {}
+
+    def sh(self, cmd, timeout=180):
+        if "goal clerk send --from-program" in cmd and "p26_false" in cmd:
+            self.current_op = "p26_ls_program_rejects"
+        elif "--fee 1000 -o p26_neg.txn" in cmd:
+            self.current_op = "p26_f5_fee_below_scheme_min"
+        elif "goal app call" in cmd and "neg.stxn" in cmd:
+            self.current_op = "p26_cross_type_lookup"
+        return super().sh(cmd, timeout)
+
+    def goal(self, args, timeout=180):
+        if args.startswith("clerk compile"):
+            self.cmds.append("goal {} -d /algod/data".format(args))
+            return 0, "/tmp/w/p26_true.teal: {} (salted: {})\n".format("H" * 58, "S" * 58)
+        return super().goal(args, timeout)
+
+    def rest_json(self, path, node="go-node-1"):
+        if path == "/v2/transactions/params":
+            self.rest_calls.append((node, path))
+            return {"min-fee": 1000, "last-round": self.round, "genesis-hash": base64.b64encode(bytes(32)).decode()}
+        return super().rest_json(path, node)
+
+    def fetch_file_b64(self, path):
+        self.last_file = path
+        return super().fetch_file_b64(path)
+
+    def post_txn(self, node, raw):
+        op = None
+        if raw != b"signed-bytes":  # a hand-built phase26_probes group
+            if self.round not in self.crafted:
+                self.crafted[self.round] = {
+                    case["build"](max(self.round, 1), self.round + 500, bytes(32)): name
+                    for name, case in p26.CASES.items()}
+            op = self.crafted[self.round].get(raw)
+        elif self.last_file and self.last_file.endswith("neg.stxn"):
+            op = self.current_op
+        if op is None:
+            return super().post_txn(node, raw)
+        self.posts.append((node, raw))
+        text = self.GO_TEXT[op].format(app=self.app)
+        if node == "rust-node-4" and op in self.rust_text:
+            text = self.rust_text[op]
+        return 400, json.dumps({"message": text})
+
+
 def make(env=None, seed=1, **kw):
     out = io.StringIO()
     w = wl.Workload(env or FakeEnv(), out, seed, funder=ADDR, **kw)
@@ -214,7 +282,10 @@ class ScenarioTest(unittest.TestCase):
 
     def test_every_scenario_runs_against_a_cooperative_node(self):
         for name in wl.SCENARIO_ORDER:
-            env = FakeEnv(post_status={"go-node-1": 200, "rust-node-4": 200} if name == "pq" else None)
+            if name == "phase26":
+                env = Phase26Env()
+            else:
+                env = FakeEnv(post_status={"go-node-1": 200, "rust-node-4": 200} if name == "pq" else None)
             w, out = make(env)
             w.actors = {k: ("%s" % k) * 58 for k in "ABCD"}
             w.scenario = name
@@ -982,6 +1053,85 @@ class LeftoversTest(unittest.TestCase):
         w, out = make(env)
         self.assertIsNone(w.pq_confirmed_round(txid(1), "go-node-1", polls=4))
         self.assertEqual(env.sleeps, 3)
+
+
+class Phase26ScenarioTest(unittest.TestCase):
+    """Issue #2694: the phase-26 live checks on the `future` cluster."""
+
+    def run_p26(self, env):
+        w, out = make(env)
+        w.actors = {k: ("%s" % k) * 58 for k in "ABCD"}
+        w.scenario = "phase26"
+        w.sc_phase26()
+        recs = records(out)
+        steps = {}
+        for r in recs:
+            if r["kind"] == "workload_step":
+                steps.setdefault(r["op"], []).append(r)
+        return w, recs, steps
+
+    def test_runs_once_in_the_first_pass_and_never_in_the_random_mix(self):
+        self.assertEqual(wl.SCENARIO_ORDER[-1], "phase26")
+        self.assertEqual(wl.SCENARIO_WEIGHTS["phase26"], 0)
+        a, _ = make(seed=9)
+        plan = a.plan(300)
+        self.assertEqual(plan.count("phase26"), 1)
+
+    def test_phase26_alone_can_still_be_planned(self):
+        a, _ = make(seed=9, only=["phase26"])
+        self.assertEqual(a.plan(3), ["phase26"] * 3)
+
+    def test_every_check_runs_and_passes_against_cooperative_nodes(self):
+        env = Phase26Env()
+        w, recs, steps = self.run_p26(env)
+        self.assertEqual([r for r in recs if r["kind"] in ("workload_abort", "workload_divergence")], [])
+        for op in list(p26.CASES) + ["p26_cross_type_lookup", "p26_f5_fee_below_scheme_min", "p26_ls_program_rejects"]:
+            self.assertEqual([(s["outcome"], s["ok"]) for s in steps[op]], [("rejected", True)], op)
+            for sub in steps[op][0]["submissions"]:
+                self.assertIn("message", sub)
+        for prefix in ("p26_f5", "p26_ed", "p26_dl_f1", "p26_dl_f5", "p26_dl_ed", "p26_ls"):
+            for node in ("go-node-1", "rust-node-4"):
+                op = "{}_pay_via_{}".format(prefix, node)
+                self.assertEqual([(s["outcome"], s["ok"]) for s in steps[op]], [("confirmed", True)], op)
+        self.assertEqual([(s["outcome"], s["ok"]) for s in steps["p26_cross_type_control"]], [("confirmed", True)])
+        self.assertEqual(w.counters["unexpected"], 0)
+
+    def test_commands_use_the_scheme_tools(self):
+        env = Phase26Env()
+        self.run_p26(env)
+        cmds = "\n".join(env.cmds)
+        for scheme in ("falcon-512", "ed25519", "falcon-1024"):
+            self.assertIn("algokey salted generate -S " + scheme, cmds)
+        self.assertEqual(cmds.count("algokey salted sign-program"), 3)
+        self.assertEqual(cmds.count(" -L /tmp/w/p26_dl_"), 6)
+        self.assertIn("--from-program /tmp/w/p26_true.teal --salted", cmds)
+        # the ls account is funded at the address goal clerk compile printed
+        self.assertIn("-t " + "S" * 58, cmds)
+        self.assertIn("--foreign-asset 101", cmds)
+
+    def test_a_different_rust_message_is_a_divergence(self):
+        env = Phase26Env(rust_text={"p26_cross_type_lookup": "TransactionPool.Remember: something else"})
+        w, recs, steps = self.run_p26(env)
+        divs = [r for r in recs if r["kind"] == "workload_divergence"]
+        self.assertEqual([d["op"] for d in divs], ["p26_cross_type_lookup"])
+        self.assertIn("message go=", divs[0]["problems"][0])
+        self.assertEqual(w.counters["submit_divergence"], 1)
+
+    def test_go_not_reaching_the_rule_is_a_divergence_even_when_both_agree(self):
+        # A protocol without AllowGroupedHeartbeats: both refuse the grouping.
+        env = Phase26Env()
+        env.GO_TEXT = dict(Phase26Env.GO_TEXT, p26_grouped_heartbeat_appl=p26.HEARTBEAT_IN_RESOURCE_GROUP)
+        _, recs, _ = self.run_p26(env)
+        divs = [r for r in recs if r["kind"] == "workload_divergence"]
+        self.assertEqual([d["op"] for d in divs], ["p26_grouped_heartbeat_appl"])
+
+    def test_an_aborted_part_does_not_skip_the_others(self):
+        env = Phase26Env(fail=("app create",))
+        _, recs, steps = self.run_p26(env)
+        aborts = [r for r in recs if r["kind"] == "workload_abort"]
+        self.assertEqual([a["scenario"] for a in aborts], ["phase26/p26_cross_type"])
+        self.assertIn("p26_ls_pay_via_rust-node-4", steps)
+        self.assertIn("p26_duplicate_txn_group", steps)
 
 
 if __name__ == "__main__":

@@ -47,6 +47,15 @@
 #                            does not disconnect either, #2431), commit the
 #                            same block as go at that round and keep making
 #                            rounds. Opt-in (CASES=unknown-field-proposal-rust).
+#   7 array-form-TX / -AV / -PP / -VB
+#                            the array form of the struct a TX / AV / PP / VB
+#                            message carries (issue #2694, from #2609/#2426;
+#                            go v5.1.1's msgp decoders refuse it), sent to
+#                            go-node-1 AND to the algod-rust node's listener.
+#                            Both must answer alike (both disconnect the
+#                            injector or both keep it), both keep committing,
+#                            and they agree on the block hash of a later
+#                            round. No message of these is ever valid.
 #
 # Both unknown-field cases also require algod-rust's own decoder to refuse the
 # bytes for the unknown key itself, not a msgp allocbound (#2427) or a repeated
@@ -93,10 +102,12 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/ports.sh"  # PHASE6_HOST_PORT_BASE -> PHASE6_*_PORT (issue #1956)
 # shellcheck source=unknown_field_proposal.sh
 source "$HERE/unknown_field_proposal.sh"  # ufp_* checks (issues #2394, #2398)
+# shellcheck source=array_form.sh
+source "$HERE/array_form.sh"  # afp_* checks (issue #2694)
 ROOT="$(cd "$HERE/.." && pwd)"
 REPO_ROOT="$(cd "$ROOT/../.." && pwd)"
 
-CASES="${CASES:-bad-vrf-proof wrong-committee-weight wrong-ots-domain malformed-proposal}"
+CASES="${CASES:-bad-vrf-proof wrong-committee-weight wrong-ots-domain malformed-proposal $AFP_CASES}"
 SKIP_START="${SKIP_START:-0}"
 KEEP_CLUSTER="${KEEP_CLUSTER:-0}"
 OBSERVE_SECS="${OBSERVE_SECS:-20}"
@@ -538,8 +549,82 @@ run_case() {  # run_case <case>
     fi
 }
 
+# Issue #2694: one array-form case = the same bytes to go-node-1 and to the
+# algod-rust node, compared.
+run_array_form_case() {  # run_array_form_case <case>
+    local case="$1" tag side gossip container since report rc d
+    tag="$(afp_tag "$case")"
+    echo
+    echo "==> case: $case"
+    local before rust_before
+    before="$(go_max_round)"
+    rust_before="$(node_round "$PHASE6_RUST_PORT")"
+    local answers=()
+    for side in go rust; do
+        if [ "$side" = "go" ]; then
+            gossip="$TARGET_GOSSIP"; container="$TARGET_CONTAINER"
+        else
+            gossip="$RUST_GOSSIP"; container="$RUST_CONTAINER"
+        fi
+        since="$(date +%s)"
+        report="$OUT_DIR/$case.$side.report.json"
+        rc=0
+        "$FUZZ"             --case array-form             --array-tag "$tag"             --node "$TARGET_REST"             --token "$ALGOD_TOKEN"             --gossip "$gossip"             --genesis-id "$GENESIS_ID"             --partkey "$PARTKEY_HOST"             --observe-secs "$OBSERVE_SECS"             --out "$OUT_DIR_HOST/$case.$side.report.json" > "$OUT_DIR/$case.$side.injector.log" 2>&1 || rc=$?
+        sleep 3
+        docker logs --since "$since" "$container" > "$OUT_DIR/$case.$side.node.log" 2>&1 || true
+        if [ ! -s "$report" ]; then
+            record "$case" "$side-injector" fail "injector produced no report (exit $rc); see $OUT_DIR/$case.$side.injector.log"
+            FAILED=1
+            return
+        fi
+        d="$(python3 -c "import json,sys;print(json.load(sys.stdin).get('disconnected'))" < "$report" | tr -d '')"
+        answers+=("$d")
+        record "$case" "$side-answer" info "$container: disconnected=$d (exit $rc)"
+        if grep -Eqi 'panic:|panicked at|fatal error:' "$OUT_DIR/$case.$side.node.log"; then
+            record "$case" "$side-no-crash" fail "$container log contains a panic"
+            FAILED=1
+        fi
+    done
+    if afp_same_answer "${answers[0]}" "${answers[1]}"; then
+        record "$case" "same-answer" pass "go-node-1 disconnected=${answers[0]}, algod-rust disconnected=${answers[1]}"
+    else
+        record "$case" "same-answer" fail "go-node-1 disconnected=${answers[0]} but algod-rust disconnected=${answers[1]}"
+        FAILED=1
+    fi
+    # both keep committing, and agree on the block of a later round
+    local after="" rust_after="" ok=0 dl=$(( $(date +%s) + HEALTH_TIMEOUT ))
+    while [ "$(date +%s)" -lt "$dl" ]; do
+        after="$(go_max_round)"
+        rust_after="$(node_round "$PHASE6_RUST_PORT")"
+        if [[ "$after" =~ ^[0-9]+$ ]] && [[ "$rust_after" =~ ^[0-9]+$ ]] && [[ "$rust_before" =~ ^[0-9]+$ ]]             && [ "$after" -ge $(( before + HEALTH_ROUNDS )) ] && [ "$rust_after" -ge $(( rust_before + HEALTH_ROUNDS )) ]; then
+            ok=1; break
+        fi
+        sleep 2
+    done
+    if [ "$ok" = "1" ]; then
+        record "$case" "liveness" pass "go quorum $before -> $after, algod-rust $rust_before -> $rust_after"
+        local r go_hash rust_hash
+        r=$(( rust_after < after ? rust_after : after ))
+        go_hash="$(block_hash "$PHASE6_GO1_PORT" "$r")"
+        rust_hash="$(block_hash "$PHASE6_RUST_PORT" "$r")"
+        if afp_same_block "$go_hash" "$rust_hash"; then
+            record "$case" "same-block" pass "round $r: both committed $go_hash"
+        else
+            record "$case" "same-block" fail "round $r: go-node-1 '$go_hash' vs algod-rust '$rust_hash'"
+            FAILED=1
+        fi
+    else
+        record "$case" "liveness" fail "go quorum $before -> $after, algod-rust $rust_before -> $rust_after: not $HEALTH_ROUNDS rounds within ${HEALTH_TIMEOUT}s"
+        FAILED=1
+    fi
+}
+
 for case in $CASES; do
-    run_case "$case"
+    if afp_is_case "$case"; then
+        run_array_form_case "$case"
+    else
+        run_case "$case"
+    fi
 done
 
 # ── summary ────────────────────────────────────────────────────────────

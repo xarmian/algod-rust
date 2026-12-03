@@ -805,7 +805,7 @@ consensus-cluster-restart: ## Run the #471 restart/rejoin scenarios against a RU
 
 consensus-cluster-negative: ## Run the #472 negative conformance suite (up + inject 4 bad messages + down)
 	cargo build -p algo-agreement-fuzz
-	CASES=$(or $(CASES),bad-vrf-proof wrong-committee-weight wrong-ots-domain malformed-proposal) \
+	CASES=$(or $(CASES),bad-vrf-proof wrong-committee-weight wrong-ots-domain malformed-proposal array-form-TX array-form-AV array-form-PP array-form-VB) \
 	SKIP_START=$(or $(SKIP_START),0) \
 	KEEP_CLUSTER=$(or $(KEEP_CLUSTER),0) \
 		$(PHASE6_CLUSTER)/scripts/negative-conformance.sh
@@ -819,6 +819,7 @@ consensus-cluster-analyzer: ## Unit-test the #470 soak-analyzer logic (no Docker
 	python3 $(PHASE6_CLUSTER)/scripts/stateproof_check_test.py
 	python3 $(PHASE6_CLUSTER)/scripts/blockcompare_test.py
 	python3 $(PHASE6_CLUSTER)/scripts/workload_test.py
+	python3 $(PHASE6_CLUSTER)/scripts/phase26_probes_test.py
 	python3 $(PHASE6_CLUSTER)/scripts/pq_evidence_test.py
 	python3 $(PHASE6_CLUSTER)/scripts/unknown_field_parity_test.py
 	python3 $(PHASE6_CLUSTER)/scripts/upgradeprop_check_test.py
@@ -835,6 +836,7 @@ consensus-cluster-analyzer: ## Unit-test the #470 soak-analyzer logic (no Docker
 	bash $(PHASE6_CLUSTER)/scripts/ports_shell_test.sh
 	bash $(PHASE6_CLUSTER)/scripts/tx_gossip_topology_shell_test.sh
 	bash $(PHASE6_CLUSTER)/scripts/unknown_field_proposal_shell_test.sh
+	bash $(PHASE6_CLUSTER)/scripts/array_form_shell_test.sh
 	python3 ops/mixed-cluster-p2p/scripts/archival_wiring_test.py
 	bash ops/mixed-cluster-p2p/scripts/verify_soak_cert_latest_shell_test.sh
 	bash $(PHASE6_CLUSTER)/scripts/restart_rejoin_kill_shell_test.sh

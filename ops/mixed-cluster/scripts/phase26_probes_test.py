@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Algod DAO
+# SPDX-License-Identifier: MIT
+# See the LICENSE-MIT file in the repository root for the full license text.
+
+"""Unit tests for phase26_probes.py (issue #2694).  No cluster needed.
+
+    python3 ops/mixed-cluster/scripts/phase26_probes_test.py
+"""
+import hashlib
+import json
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ed25519_py as ed  # noqa: E402
+import phase26_probes as p26  # noqa: E402
+
+GH = bytes([3]) * 32
+
+
+def split_msgpack_maps(data):
+    """Split back-to-back top-level SignedTxn maps (only the shapes enc()
+    writes) into [(key, raw value bytes)] lists."""
+    out, i = [], 0
+
+    def skip(i):
+        b = data[i]
+        if b < 0x80:
+            return i + 1
+        if 0x80 <= b <= 0x8F:
+            n, i = b - 0x80, i + 1
+            for _ in range(2 * n):
+                i = skip(i)
+            return i
+        if 0x90 <= b <= 0x9F:
+            n, i = b - 0x90, i + 1
+            for _ in range(n):
+                i = skip(i)
+            return i
+        if 0xA0 <= b <= 0xBF:
+            return i + 1 + (b - 0xA0)
+        if b in (0xC2, 0xC3):
+            return i + 1
+        if b == 0xC4:
+            return i + 2 + data[i + 1]
+        if b == 0xC5:
+            return i + 3 + int.from_bytes(data[i + 1:i + 3], "big")
+        if b == 0xCC:
+            return i + 2
+        if b == 0xCD:
+            return i + 3
+        if b == 0xCE:
+            return i + 5
+        if b == 0xCF:
+            return i + 9
+        raise ValueError("unexpected byte 0x{:02x}".format(b))
+
+    while i < len(data):
+        j = skip(i)
+        out.append(data[i:j])
+        i = j
+    return out
+
+
+class Encoding(unittest.TestCase):
+    def test_integers_use_the_shortest_form(self):
+        self.assertEqual(p26.enc(0), b"\x00")
+        self.assertEqual(p26.enc(127), b"\x7f")
+        self.assertEqual(p26.enc(128), b"\xcc\x80")
+        self.assertEqual(p26.enc(1000), b"\xcd\x03\xe8")
+        self.assertEqual(p26.enc(70000), b"\xce\x00\x01\x11\x70")
+        self.assertEqual(p26.enc(1 << 40), b"\xcf" + (1 << 40).to_bytes(8, "big"))
+
+    def test_maps_are_sorted_by_key(self):
+        self.assertEqual(p26.enc({"snd": 1, "amt": 2}), b"\x82\xa3amt\x02\xa3snd\x01")
+
+    def test_bytes_and_bool(self):
+        self.assertEqual(p26.enc(b"ab"), b"\xc4\x02ab")
+        self.assertEqual(p26.enc(True), b"\xc3")
+        self.assertEqual(p26.enc([1, 2]), b"\x92\x01\x02")
+
+    def test_payment_encoding_matches_the_hand_written_one_in_sig_failure_parity(self):
+        # sig_failure_parity.py's payment (amt 1000, fee 1000, fv 1, lv 1000,
+        # rcv 2*32, snd 1*32, gh 3*32) was checked against go on the live
+        # cluster (issue #1969); the generic encoder must produce the same bytes.
+        import sig_failure_parity as sfp  # noqa: PLC0415
+        txn = {"amt": 1000, "fee": 1000, "fv": 1, "gh": GH, "lv": 1000, "rcv": bytes([2]) * 32,
+               "snd": bytes([1]) * 32, "type": "pay"}
+        self.assertEqual(p26.enc(txn), sfp._txn_msgpack())
+
+
+class Groups(unittest.TestCase):
+    def test_txid_is_sha512_256_of_tx_prefix(self):
+        txn = p26.payment(5, 10, GH)
+        self.assertEqual(p26.txid(txn), hashlib.new("sha512_256", b"TX" + p26.enc(txn)).digest())
+
+    def test_group_id_hashes_the_group_less_txids(self):
+        a, b = p26.payment(5, 10, GH), p26.app_call(5, 10, GH)
+        want = hashlib.new("sha512_256", b"TG" + p26.enc({"txlist": [p26.txid(a), p26.txid(b)]})).digest()
+        self.assertEqual(p26.group_id([a, b]), want)
+        grouped = p26.with_group([a, b])
+        self.assertTrue(all(t["grp"] == want for t in grouped))
+        # with_group is idempotent: the id ignores an existing grp
+        self.assertEqual(p26.group_id(grouped), want)
+
+    def test_every_body_is_validly_signed_and_grouped(self):
+        for name, case in p26.CASES.items():
+            raw = case["build"](5, 10, GH)
+            parts = split_msgpack_maps(raw)
+            self.assertEqual(len(parts), 2, name)
+            gids = set()
+            for part in parts:
+                # map {"sig": bin64, "txn": map}: re-encode the txn the builder signed
+                self.assertTrue(part.startswith(b"\x82\xa3sig\xc4\x40"), name)
+                sig = part[7:71]
+                self.assertEqual(part[71:75], b"\xa3txn", name)
+                txn_bytes = part[75:]
+                expected_sig = ed.sign(p26.SENDER_SEED, b"TX" + txn_bytes)
+                self.assertEqual(sig, expected_sig, name)
+                i = txn_bytes.index(b"\xa3grp\xc4\x20") + 6
+                gids.add(txn_bytes[i:i + 32])
+            self.assertEqual(len(gids), 1, name)
+
+    def test_grouped_heartbeat_pairs_an_app_call_with_a_heartbeat(self):
+        raw = p26.grouped_heartbeat_appl(5, 10, GH)
+        self.assertIn(b"\xa4type\xa4appl", raw)
+        self.assertIn(b"\xa4type\xa2hb", raw)
+        self.assertIn(b"\xa2sd\xc4\x20", raw)
+
+    def test_empty_seed_heartbeat_has_no_seed(self):
+        self.assertNotIn(b"\xa2sd", p26.grouped_heartbeat_empty_seed(5, 10, GH))
+
+    def test_duplicate_group_repeats_the_same_signed_txn(self):
+        parts = split_msgpack_maps(p26.duplicate_group(5, 10, GH))
+        self.assertEqual(parts[0], parts[1])
+
+
+class Compare(unittest.TestCase):
+    def answer(self, status, message):
+        return status, json.dumps({"message": message})
+
+    def test_identical_answers_pass(self):
+        case = p26.CASES["p26_grouped_heartbeat_appl"]
+        a = self.answer(400, p26.BATCH_FAILED)
+        self.assertEqual(p26.compare(a, a, case["go_check"], case["go_want"]), [])
+
+    def test_the_round_of_the_pending_block_is_ignored(self):
+        self.assertEqual(p26.compare(self.answer(400, "x round 12 y"), self.answer(400, "x round 13 y")), [])
+
+    def test_a_different_status_or_message_is_a_problem(self):
+        self.assertEqual(len(p26.compare(self.answer(400, "a"), self.answer(200, "a"))), 1)
+        self.assertEqual(len(p26.compare(self.answer(400, "a"), self.answer(400, "b"))), 1)
+
+    def test_go_refusing_the_grouping_means_the_probe_did_not_reach_the_rule(self):
+        # On a protocol without AllowGroupedHeartbeats both nodes would answer
+        # errHeartbeatInResourceGroup: identical, but not the vFuture rule.
+        case = p26.CASES["p26_grouped_heartbeat_appl"]
+        a = self.answer(400, p26.HEARTBEAT_IN_RESOURCE_GROUP)
+        problems = p26.compare(a, a, case["go_check"], case["go_want"])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("expected", problems[0])
+
+    def test_go_checks_accept_the_wrapped_go_texts(self):
+        seed = p26.CASES["p26_grouped_heartbeat_empty_seed"]["go_check"]
+        dup = p26.CASES["p26_duplicate_txn_group"]["go_check"]
+        self.assertTrue(seed("transaction ABC: tx.HbSeed is empty"))
+        self.assertTrue(dup("transactionGroup: duplicate transaction: [1] repeats [0]"))
+        self.assertFalse(dup("transactionGroup: incomplete group: X != Y"))
+
+    def test_message_of_reads_the_json_message_or_the_raw_text(self):
+        self.assertEqual(p26.message_of('{"message":"m"}'), "m")
+        self.assertEqual(p26.message_of(" plain \n"), "plain")
+
+
+if __name__ == "__main__":
+    unittest.main()

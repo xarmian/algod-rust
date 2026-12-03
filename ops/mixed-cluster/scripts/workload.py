@@ -52,6 +52,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import phase26_probes as p26  # noqa: E402
 import ports  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -90,6 +91,29 @@ PQ_CONFIRM_POLLS = 45
 WAIT_TIMEOUT_RE = re.compile(r"still pending as of round|timeout waiting for round|timeout after \d+s:")
 WAIT_TIMEOUT_CONFIRM_POLLS = 10
 
+# Issue #2694: phase-26 (go-algorand v5.1.1) live checks on the `future`
+# cluster.  `goal clerk compile` appends the program's ls-scheme address.
+SALTED_PROGRAM_ADDR_RE = re.compile(r"\(salted: ([A-Z2-7]{58})\)")
+P26_TRUE_TEAL = "#pragma version 10\nint 1\n"
+P26_FALSE_TEAL = "#pragma version 10\nint 0\n"
+# Looks up the sender's holding of the asset id in Assets[0]; called with the
+# app's own id there, so an opted-in sender holds that id as an APP.  go
+# v5.1.1's generate-only check (ledger/eval/eval.go roundCowBase.noteMiss)
+# refuses such a transaction while generating (pool admission, proposing)
+# with "cannot look up <addr>'s app <id> as an asset".
+P26_CROSS_TYPE_TEAL = (
+    "#pragma version 10\n"
+    "txn ApplicationID\nbz ok\n"
+    "txn OnCompletion\nint OptIn\n==\nbnz ok\n"
+    "txn Sender\ntxna Assets 0\nasset_holding_get AssetBalance\npop\npop\n"
+    "ok:\nint 1\n"
+)
+# Direct salted-account payments for the schemes sc_pq (falcon-1024) does not
+# cover, and the schemes that delegate a LogicSig (`algokey salted
+# sign-program`).
+P26_DIRECT_SCHEMES = (("f5", "falcon-512"), ("ed", "ed25519"))
+P26_DELEGATING_SCHEMES = (("f1", "falcon-1024"), ("f5", "falcon-512"), ("ed", "ed25519"))
+
 # Order of the first pass.  Every scenario runs once, in this order, before
 # the seeded random mix starts, so even a 20-round smoke covers each op.
 # Stop submitting this many rounds before the soak's last round so the final
@@ -107,8 +131,12 @@ SCENARIO_ORDER = (
     "account_close",
     "app_close_delete",
     "pq",
+    "phase26",
 )
+# phase26 (issue #2694) runs once, in the first pass: weight 0 keeps it out of
+# the random mix, and leaves every other scenario's draw unchanged.
 SCENARIO_WEIGHTS = {
+    "phase26": 0,
     "pay": 3,
     "min_balance": 2,
     "asset": 2,
@@ -420,9 +448,11 @@ class Workload:
             raise ScenarioAbort("{} did not {}: {}".format(op, expect, out[-200:]))
         return parsed, rec
 
-    def negative(self, op, build_cmd, out_file):
+    def negative(self, op, build_cmd, out_file, compare_text=False, go_check=None, go_want=""):
         """Build a signed txn (or group) in the container and submit it to a
-        Go node and the Rust node.  Both must reject it."""
+        Go node and the Rust node.  Both must reject it.  With compare_text
+        (issue #2694) both must also answer the same status and message, and
+        go's message must satisfy go_check."""
         self.gate()
         rc, out = self.env.sh(build_cmd)
         if rc != 0:
@@ -435,24 +465,36 @@ class Workload:
         rc, b64 = self.env.fetch_file_b64(out_file)
         if rc != 0 or not b64:
             raise ScenarioAbort("could not read " + out_file)
-        raw = base64.b64decode(b64)
+        self.submit_to_both(op, base64.b64decode(b64), compare_text, go_check, go_want)
+
+    def submit_to_both(self, op, raw, compare_text=False, go_check=None, go_want=""):
+        """POST `raw` to a Go node and the Rust node; both must reject it."""
+        answers = [(node, self.env.post_txn(node, raw)) for node in NEGATIVE_TARGETS]
         subs = []
-        for node in NEGATIVE_TARGETS:
-            status, body = self.env.post_txn(node, raw)
-            subs.append({"node": node, "status": status, "body": body[-160:]})
+        for node, (status, body) in answers:
+            sub = {"node": node, "status": status, "body": body[-160:]}
+            if compare_text:
+                sub["message"] = p26.message_of(body)[:400]
+            subs.append(sub)
         rejected = [s["status"] != 200 and s["status"] != 0 for s in subs]
         connect_err = any(s["status"] == 0 for s in subs)
         outcome = "rejected" if all(rejected) else "confirmed"
         rec = self.record_step(op, outcome, "rejected", {}, json.dumps(subs), submissions=subs)
-        if connect_err or any(rejected) != all(rejected):
+        problems = []
+        if compare_text and not connect_err:
+            problems = p26.compare(answers[0][1], answers[1][1], go_check, go_want)
+        if connect_err or any(rejected) != all(rejected) or problems:
             self.counters["submit_divergence"] += 1
             rec["submit_divergence"] = True
-            self.emit({
+            div = {
                 "kind": "workload_divergence",
                 "seq": rec["seq"],
                 "op": op,
                 "submissions": subs,
-            })
+            }
+            if problems:
+                div["problems"] = problems
+            self.emit(div)
 
     def goal_must(self, args):
         rc, out = self.env.goal(args)
@@ -917,15 +959,30 @@ class Workload:
         self.seq_pq = getattr(self, "seq_pq", 0) + 1
         dest = self.actors[self.rng.choice(sorted(self.actors))]
         fee = self.pq_fee()
-        for node in ("go-node-1", "rust-node-4"):
-            op = "pq_pay_via_" + node
-            unsigned = "{}/pq{}-{}.txn".format(WORK_DIR, self.seq_pq, node)
-            signed = "{}/pq{}-{}.stxn".format(WORK_DIR, self.seq_pq, node)
-            self.gate()
+        self.pay_through_each_node("pq_pay_via_", "pq{}".format(self.seq_pq),
+                                   self.salted_signer(key, pq, dest, fee))
+
+    def salted_signer(self, key, addr, dest, fee):
+        """make_signed for pay_through_each_node: an unsigned payment from a
+        salted-key account, then `algokey salted sign` with its key file."""
+        def make_signed(op, unsigned, signed):
             rc, out = self.env.goal("clerk send -f {} -t {} -a {} --fee {} --note {} -o {}".format(
-                pq, dest, PQ_PAY_AMOUNT, fee, self.note(op), unsigned))
+                addr, dest, PQ_PAY_AMOUNT, fee, self.note(op), unsigned))
             if rc == 0:
                 rc, out = self.env.sh("algokey salted sign -k {} -t {} -o {}".format(key, unsigned, signed))
+            return rc, out
+        return make_signed
+
+    def pay_through_each_node(self, op_prefix, file_tag, make_signed):
+        """One payment submitted through go-node-1 and another through the
+        Rust node (REST); `make_signed(op, unsigned, signed)` writes the
+        signed transaction in the container.  Both must be committed."""
+        for node in ("go-node-1", "rust-node-4"):
+            op = op_prefix + node
+            unsigned = "{}/{}-{}.txn".format(WORK_DIR, file_tag, node)
+            signed = "{}/{}-{}.stxn".format(WORK_DIR, file_tag, node)
+            self.gate()
+            rc, out = make_signed(op, unsigned, signed)
             if rc != 0:
                 self.record_step(op, "error", "confirmed", {}, "build/sign failed (rc={}): {}".format(rc, out),
                                  submissions=[])
@@ -950,6 +1007,153 @@ class Workload:
             if not rec["ok"]:
                 raise ScenarioAbort("{} was not committed: {}".format(op, json.dumps(subs)[-200:]))
 
+    # -- phase 26 (go-algorand v5.1.1) live checks, issue #2694 -----------
+
+    def put_text(self, name, text):
+        """Write a small text file into the container's work dir."""
+        path = "{}/{}".format(WORK_DIR, name)
+        b64 = base64.b64encode(text.encode()).decode()
+        rc, out = self.env.sh("mkdir -p {} && echo {} | base64 -d > {}".format(WORK_DIR, b64, path))
+        if rc != 0:
+            raise ScenarioAbort("cannot write {}: {}".format(path, out[-200:]))
+        return path
+
+    def salted_account(self, tag, scheme):
+        """A funded salted-key account of `scheme` (algokey salted generate),
+        created on first use: (key file, address)."""
+        accounts = self.__dict__.setdefault("salted_accounts", {})
+        if tag not in accounts:
+            key = "{}/{}.key".format(WORK_DIR, tag)
+            rc, out = self.env.sh("mkdir -p {} && algokey salted generate -S {} -k {}".format(WORK_DIR, scheme, key))
+            m = PQ_ADDR_RE.search(out) if rc == 0 else None
+            if not m:
+                raise ScenarioAbort("algokey salted generate -S {} failed (rc={}): {}".format(scheme, rc, out[-200:]))
+            accounts[tag] = (key, m.group(1))
+            self.fund(m.group(1), 2000000)
+        key, addr = accounts[tag]
+        self.ensure_balance(addr, 1000000)
+        return key, addr
+
+    def sc_phase26(self):
+        """Issue #2694: the go-algorand v5.1.1 rules a `future` cluster can
+        show through REST, each compared Go node vs Rust node:
+
+        * #2544: a heartbeat grouped with an app call passes CheckTxnGroup
+          (AllowGroupedHeartbeats) and fails only on its (fake) proof; a
+          heartbeat without a seed fails wellFormed; a duplicate txn in a
+          group is refused; same status and message from both nodes;
+        * #2545: an app call that looks up an id its sender holds as an app
+          as an asset is refused at admission (generate-only check, go text
+          `cannot look up ... as an asset`); a sender that holds nothing
+          there is admitted and committed;
+        * #2546: falcon-512 and ed25519 salted accounts, LogicSigs delegated
+          by falcon-1024 / falcon-512 / ed25519 accounts and an ls-scheme
+          (salted program) account each pay once through a Go node and once
+          through the Rust node, all committed (blockcompare then checks
+          every node applied them alike); a falcon-512 payment without the
+          scheme's extra min fee and a rejecting ls program are refused with
+          the same message by both nodes.
+
+        Each part runs even when an earlier one aborts."""
+        for part in (self.p26_crafted_groups, self.p26_cross_type, self.p26_sig_schemes):
+            try:
+                part()
+            except ScenarioAbort as e:
+                self.abort("phase26/" + part.__name__, str(e))
+
+    def p26_crafted_groups(self):
+        params = self.env.rest_json("/v2/transactions/params")
+        gh = base64.b64decode(params["genesis-hash"])
+        cur = int(params["last-round"])
+        first, last = max(cur, 1), cur + 500
+        for name, case in p26.CASES.items():
+            self.gate()
+            self.submit_to_both(name, case["build"](first, last, gh), compare_text=True,
+                                go_check=case["go_check"], go_want=case["go_want"])
+
+    def p26_cross_type(self):
+        a, b, c = self.actors["A"], self.actors["B"], self.actors["C"]
+        self.ensure_balance(a, 5000000)
+        self.ensure_balance(b, 2000000)
+        self.ensure_balance(c, 2000000)
+        approval = self.put_text("p26_cross_type.teal", P26_CROSS_TYPE_TEAL)
+        clear = self.put_text("p26_true.teal", P26_TRUE_TEAL)
+        parsed, _ = self.run(
+            "p26_cross_type_app_create",
+            "app create --creator {} --approval-prog {} --clear-prog {} --global-ints 0 --global-byteslices 0 "
+            "--local-ints 0 --local-byteslices 0".format(a, approval, clear),
+            must=True,
+        )
+        app = parsed["app_id"]
+        if app is None:
+            raise ScenarioAbort("app id not parsed")
+        self.run("p26_cross_type_optin", "app optin --app-id {} --from {}".format(app, b), must=True)
+        # C holds nothing at that id: an ordinary miss, admitted and committed.
+        self.app_call("p26_cross_type_control", app, c, [], "--foreign-asset {}".format(app))
+        # B holds the id as an app (local state): refused while generating.
+        self.negative(
+            "p26_cross_type_lookup",
+            "cd {w} && goal app call --app-id {app} --from {b} --foreign-asset {app} --fee 2000 "
+            "-s -o neg.stxn -d {dd} 2>&1".format(w=WORK_DIR, app=app, b=b, dd=DATA_DIR),
+            WORK_DIR + "/neg.stxn",
+            compare_text=True,
+            go_check=lambda m: "cannot look up" in m and "'s app {} as an asset".format(app) in m,
+            go_want="... cannot look up <sender>'s app {} as an asset".format(app),
+        )
+
+    def p26_sig_schemes(self):
+        dest = self.actors["B"]
+        fee = self.pq_fee()
+        for tag, scheme in P26_DIRECT_SCHEMES:
+            key, addr = self.salted_account("p26_" + tag, scheme)
+            self.pay_through_each_node("p26_{}_pay_via_".format(tag), "p26_" + tag,
+                                       self.salted_signer(key, addr, dest, fee))
+        true_teal = self.put_text("p26_true.teal", P26_TRUE_TEAL)
+        true_tok = "{}/p26_true.tok".format(WORK_DIR)
+        rc, out = self.env.goal("clerk compile {} -o {}".format(true_teal, true_tok))
+        m = SALTED_PROGRAM_ADDR_RE.search(out) if rc == 0 else None
+        if not m:
+            raise ScenarioAbort("goal clerk compile printed no salted address (rc={}): {}".format(rc, out[-200:]))
+        ls_addr = m.group(1)
+        for tag, scheme in P26_DELEGATING_SCHEMES:
+            key, addr = self.salted_account("p26_dl_" + tag, scheme)
+            lsig = "{}/p26_dl_{}.lsig".format(WORK_DIR, tag)
+            rc, out = self.env.sh("algokey salted sign-program -k {} -p {} -o {}".format(key, true_tok, lsig))
+            if rc != 0:
+                raise ScenarioAbort("algokey salted sign-program ({}) failed: {}".format(tag, out[-200:]))
+
+            def delegated(op, unsigned, signed, addr=addr, lsig=lsig):
+                return self.env.goal("clerk send -f {} -t {} -a {} --fee {} --note {} -L {} -o {}".format(
+                    addr, dest, PQ_PAY_AMOUNT, fee, self.note(op), lsig, signed))
+            self.pay_through_each_node("p26_dl_{}_pay_via_".format(tag), "p26_dl_" + tag, delegated)
+        self.fund(ls_addr, 2000000)
+
+        def salted_program(op, unsigned, signed):
+            return self.env.goal("clerk send --from-program {} --salted -t {} -a {} --fee {} --note {} -o {}".format(
+                true_teal, dest, PQ_PAY_AMOUNT, fee, self.note(op), signed))
+        self.pay_through_each_node("p26_ls_pay_via_", "p26_ls", salted_program)
+        # Rejections: the falcon-512 surcharge (one extra min fee) unpaid, and
+        # an ls program that rejects.
+        key, addr = self.salted_account("p26_f5", "falcon-512")
+        self.negative(
+            "p26_f5_fee_below_scheme_min",
+            "cd {w} && goal clerk send -f {a} -t {d} -a 1 --fee 1000 -o p26_neg.txn -d {dd} 2>&1 && "
+            "algokey salted sign -k {k} -t p26_neg.txn -o neg.stxn 2>&1".format(
+                w=WORK_DIR, a=addr, d=dest, dd=DATA_DIR, k=key),
+            WORK_DIR + "/neg.stxn",
+            compare_text=True,
+        )
+        false_teal = self.put_text("p26_false.teal", P26_FALSE_TEAL)
+        self.negative(
+            "p26_ls_program_rejects",
+            "cd {w} && goal clerk send --from-program {p} --salted -t {d} -a 1 -o neg.stxn -d {dd} 2>&1".format(
+                w=WORK_DIR, p=false_teal, d=dest, dd=DATA_DIR),
+            WORK_DIR + "/neg.stxn",
+            compare_text=True,
+            go_check=lambda m: "rejected by logic" in m,
+            go_want="... rejected by logic ...",
+        )
+
     SCENARIOS = {
         "pay": sc_pay,
         "min_balance": sc_min_balance,
@@ -961,6 +1165,7 @@ class Workload:
         "account_close": sc_account_close,
         "app_close_delete": sc_app_close_delete,
         "pq": sc_pq,
+        "phase26": sc_phase26,
     }
 
     # -- driver ---------------------------------------------------------
@@ -971,6 +1176,8 @@ class Workload:
         names = list(self.only or SCENARIO_ORDER)
         pool = sorted(self.only or SCENARIO_WEIGHTS)
         weights = [SCENARIO_WEIGHTS.get(n, 1) for n in pool]
+        if not any(weights):  # e.g. --scenarios phase26 alone
+            weights = [1] * len(pool)
         while len(names) < count:
             names.append(rng.choices(pool, weights)[0])
         return names[:count]
