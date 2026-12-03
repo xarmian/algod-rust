@@ -71,8 +71,8 @@ and the negative-injection suite.
 
 | Run | Build | What it proved |
 |---|---|---|
-| [47074138801](https://github.com/xarmian/algod-rust/actions/runs/47074138801) (branch of PR #2692) | PR #2692 head | 78/78 checks. 300 rounds (2-301), 2.62 s/round; algod-rust proposed 27 committed blocks (z = -0.58). Every Go node logged `block assembled for` all 27 Rust-proposed rounds. algod-rust assembled 347 Go payloads; 337 Go payloads pipelined by algod-rust for the **next round**, 9 by Go nodes. Rounds reached period 2 (round 1) on both sides. 0 `dropping proposal that failed to decode`, 0 Rust deferral failures among 7,977 ignored messages (1,120 `... wants a payload` honest duplicates, about 3.7 per round = one per relaying peer, no spike). |
-| [47080401993](https://github.com/xarmian/algod-rust/actions/runs/47080401993) (`main` 60214a0f, rich workload, seed 1674) | main | 81/81 checks. 300 rounds with transactions (144 non-empty blocks, 152 txns; 14 Rust-proposed non-empty blocks), byte-for-byte block comparison of all four nodes clean, fork-free, certs authenticate under both verifiers. Go nodes assembled all 29 Rust-proposed rounds; algod-rust assembled 331 Go payloads and pipelined 339 for the next round; period-1 round 2 on both sides; 0 decode drops, 0 deferral failures among 7,951 ignored messages. |
+| [47074138801](https://github.com/xarmian/algod-rust/actions/runs/47074138801) (branch of PR #2692) | PR #2692 head | 78 checks, 0 failed (1 `warn`: `go_no_deferral_failures`, go DEBUG off). 300 rounds (2-301), 2.62 s/round; algod-rust proposed 27 committed blocks (z = -0.58). Every Go node logged `block assembled for` all 27 Rust-proposed rounds. algod-rust assembled 347 Go payloads; 337 Go payloads pipelined by algod-rust for the **next round**, 9 by Go nodes. Rounds reached period 2 (round 1) on both sides. 0 `dropping proposal that failed to decode`, 0 Rust deferral failures among 7,977 ignored messages (1,120 `... wants a payload` honest duplicates, on average about 3.7 per round, about one per relaying peer). |
+| [47080401993](https://github.com/xarmian/algod-rust/actions/runs/47080401993) (`main` 60214a0f, rich workload, seed 1674) | main | 81 checks, 0 failed (the same 1 `warn`). 300 rounds with transactions (144 non-empty blocks, 152 txns; 14 Rust-proposed non-empty blocks), byte-for-byte block comparison of all four nodes clean, fork-free, certs authenticate under both verifiers. Go nodes assembled all 29 Rust-proposed rounds; algod-rust assembled 331 Go payloads and pipelined 339 for the next round; period-1 round 2 on both sides; 0 decode drops, 0 deferral failures among 7,951 ignored messages. |
 | [47074197422](https://github.com/xarmian/algod-rust/actions/runs/47074197422) (`mixed-cluster-gossip-topology.yml`, branch of PR #2692) | PR #2692 head | **algod-rust as relay**: in `rust-relay`, go-node-3 (30 %) has algod-rust as its only peer. go-node-1/2 assembled go-node-3's payloads (7 each) and go-node-3 assembled the others' payloads, all of them relayed by algod-rust after its deferred decode; go-node-3 pipelined algod-rust's own payload for the next round 9 times. 0 decode drops. |
 
 Criteria of #2602:
@@ -89,9 +89,33 @@ Criteria of #2602:
    (`go_no_deferral_failures` is `warn`, no evidence either way).
 3. Recorded here: **met**.
 
-Not observed live: a held payload (a payload for a period the node has not
-started, `ProposalStore::resume_held`). The run logs no payload with
-`object_period` above the node's period; that path stays covered by
+Further checks on the downloaded artifacts of both cluster runs (not gates
+of the harness):
+
+- Every `ignoring filtered message` reason of the Rust log, digits and
+  addresses normalised: vote/bundle filters (`had already sent a vote`,
+  `filtered vote from bad round`, `proposalSeeker.accept: credential ... is
+  not less than`, premature/stale vote, a `next` bottom bundle that `failed to
+  cause a significant state change`) and benign payload ignores
+  (`... wants a payload`, `no accepting blockAssembler found on
+  payloadVerified`, `proposal verification cancelled`, both also in go's
+  logs). No codec/decode error and no deferral failure.
+- Every Go-proposed committed round (273 and 271) has an algod-rust `block
+  assembled for` that round with that proposer.
+- algod-rust committed every Go-proposed round `with pre-validated block`
+  (274 / 272 lines, rounds 1-301 incl. round 1) and its own rounds `with
+  block` (27 / 29, = its committed proposals); no block-fetch fallback. The
+  `WS block fetch failed ... requested block is not available` warnings
+  (168 / 84) are all in the first minute, for rounds not yet produced, before
+  the node's first round started.
+
+Held payloads (a payload only a not-yet-started period wants,
+`ProposalStore::resume_held`): **the logs cannot show it either way**. The
+payload trace lines do not carry the `held` flag (go's do not either) and a
+held payload's `period` is unset. In run 47080401993 one payload was
+pipelined at player period 0 with `object_period=0` and assembled at period
+1, and two period > 0 blocks were assembled with no pipelined line; both fit
+the held path but are not proof. That path stays covered by
 `tools/payload-store-oracle` and the real-Service multi-node tests of #2552.
 
 ## Test parity delta
