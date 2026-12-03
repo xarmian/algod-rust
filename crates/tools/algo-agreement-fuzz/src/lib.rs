@@ -705,6 +705,100 @@ pub fn rust_rejects_for_unknown_key(injected_pp: &[u8]) -> Result<String, FuzzEr
 }
 
 // ---------------------------------------------------------------------------
+// Array form of a struct (issue #2694, from #2609 / #2426)
+// ---------------------------------------------------------------------------
+
+/// The gossip tags `array-form` injects: a transaction group, a vote, a
+/// proposal payload and a vote bundle.
+pub const ARRAY_FORM_TAGS: [&str; 4] = ["TX", "AV", "PP", "VB"];
+
+/// A message of `tag`, written as a msgpack map with the wire keys of the go
+/// struct it stands for (`SignedTxn`, `unauthenticatedVote`,
+/// `transmittedPayload`, `unauthenticatedBundle`).
+fn struct_map_for(tag: &str, sender: [u8; 32], round: u64) -> Result<rmpv::Value, FuzzError> {
+    use rmpv::Value;
+    let s = |k: &str| Value::from(k);
+    let rv = Value::Map(vec![
+        (s("per"), Value::from(0u64)),
+        (s("rnd"), Value::from(round)),
+        (s("snd"), Value::Binary(sender.to_vec())),
+        (s("step"), Value::from(1u64)),
+    ]);
+    Ok(match tag {
+        "TX" => Value::Map(vec![
+            (s("sig"), Value::Binary(vec![7; 64])),
+            (
+                s("txn"),
+                Value::Map(vec![
+                    (s("amt"), Value::from(1000u64)),
+                    (s("fee"), Value::from(1000u64)),
+                    (s("fv"), Value::from(round)),
+                    (s("lv"), Value::from(round + 10)),
+                    (s("rcv"), Value::Binary(vec![2; 32])),
+                    (s("snd"), Value::Binary(sender.to_vec())),
+                    (s("type"), s("pay")),
+                ]),
+            ),
+        ]),
+        "AV" => Value::Map(vec![
+            (
+                s("cred"),
+                Value::Map(vec![(s("pf"), Value::Binary(vec![9; 80]))]),
+            ),
+            (s("r"), rv),
+            (
+                s("sig"),
+                Value::Map(vec![(s("s"), Value::Binary(vec![8; 64]))]),
+            ),
+        ]),
+        "PP" => Value::Map(vec![
+            (s("oper"), Value::from(0u64)),
+            (s("oprop"), Value::Binary(sender.to_vec())),
+            (s("rnd"), Value::from(round)),
+            (s("seedproof"), Value::Binary(vec![9; 80])),
+        ]),
+        "VB" => Value::Map(vec![
+            (s("per"), Value::from(0u64)),
+            (s("rnd"), Value::from(round)),
+            (s("step"), Value::from(2u64)),
+        ]),
+        other => {
+            return Err(FuzzError::PreconditionViolated(format!(
+                "array-form has no message for tag {other}"
+            )))
+        }
+    })
+}
+
+/// The top-level map of `map_bytes` written as a msgpack array of its values,
+/// in key order: the "array form" of the struct the map encodes. go-algorand
+/// v5.1.1's generated msgp decoders refuse it (`msgp: attempted to decode type
+/// "array" with method for "map"`, the `map` -2 rows of the go-generated
+/// `strict_decode` fixtures).
+pub fn to_array_form(map_bytes: &[u8]) -> Result<Vec<u8>, FuzzError> {
+    use rmpv::Value;
+    let bad = |m: &str| FuzzError::PreconditionViolated(format!("not a msgpack map: {m}"));
+    let v = rmpv::decode::read_value(&mut &map_bytes[..]).map_err(|e| bad(&e.to_string()))?;
+    let Value::Map(entries) = v else {
+        return Err(bad("top level is not a map"));
+    };
+    let arr = Value::Array(entries.into_iter().map(|(_, v)| v).collect());
+    let mut out = Vec::new();
+    rmpv::encode::write_value(&mut out, &arr).map_err(|e| bad(&e.to_string()))?;
+    Ok(out)
+}
+
+/// The bytes the `array-form` case puts on the wire for `tag`: the array form
+/// of a [`struct_map_for`] message.
+pub fn array_form_message(tag: &str, sender: [u8; 32], round: u64) -> Result<Vec<u8>, FuzzError> {
+    let map = struct_map_for(tag, sender, round)?;
+    let mut bytes = Vec::new();
+    rmpv::encode::write_value(&mut bytes, &map)
+        .map_err(|e| FuzzError::PreconditionViolated(e.to_string()))?;
+    to_array_form(&bytes)
+}
+
+// ---------------------------------------------------------------------------
 // Small helpers shared with the binary
 // ---------------------------------------------------------------------------
 
@@ -1546,5 +1640,48 @@ mod unknown_field_tests {
     #[test]
     fn a_non_map_payload_is_refused() {
         assert!(with_unknown_field(&[0x01]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod array_form_tests {
+    use super::*;
+
+    #[test]
+    fn a_map_becomes_the_array_of_its_values_in_key_order() {
+        // {"a": 1, "b": "x"} -> [1, "x"]
+        let map = [0x82, 0xa1, b'a', 0x01, 0xa1, b'b', 0xa1, b'x'];
+        assert_eq!(to_array_form(&map).unwrap(), vec![0x92, 0x01, 0xa1, b'x']);
+    }
+
+    #[test]
+    fn a_non_map_is_refused() {
+        assert!(to_array_form(&[0x92, 0x01, 0x02]).is_err());
+        assert!(to_array_form(&[]).is_err());
+    }
+
+    #[test]
+    fn every_tag_gets_a_top_level_array_with_one_element_per_struct_field() {
+        let want_len = [("TX", 2u8), ("AV", 3), ("PP", 4), ("VB", 3)];
+        for (tag, n) in want_len {
+            assert!(ARRAY_FORM_TAGS.contains(&tag));
+            let b = array_form_message(tag, [5; 32], 42).unwrap();
+            assert_eq!(b[0], 0x90 | n, "{tag}: fixarray of {n}");
+            // the whole buffer is exactly one msgpack value
+            let mut rd = &b[..];
+            rmpv::decode::read_value(&mut rd).unwrap();
+            assert!(rd.is_empty(), "{tag}: trailing bytes");
+        }
+    }
+
+    #[test]
+    fn algod_rust_refuses_the_array_form_of_a_compound_message() {
+        let b = array_form_message("PP", [5; 32], 42).unwrap();
+        assert!(codec::decode_compound_message(&b).is_err());
+    }
+
+    #[test]
+    fn an_unknown_tag_is_refused() {
+        assert!(array_form_message("MI", [0; 32], 1).is_err());
     }
 }

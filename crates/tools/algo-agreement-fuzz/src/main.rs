@@ -65,7 +65,7 @@ use serde::Serialize;
 )]
 struct Cli {
     /// Which negative case to inject.
-    #[arg(long, value_parser = ["bad-vrf-proof", "wrong-committee-weight", "wrong-ots-domain", "malformed-proposal"])]
+    #[arg(long, value_parser = ["bad-vrf-proof", "wrong-committee-weight", "wrong-ots-domain", "malformed-proposal", "array-form"])]
     case: String,
 
     /// algod REST endpoint of the target Go node.
@@ -145,6 +145,12 @@ struct Cli {
     #[arg(long, default_value = "bad-payset-commitment",
           value_parser = ["bad-payset-commitment", "bad-prev-block-hash", "bad-genesis-hash", "bad-seed-proof", "proposer-mismatch", "unknown-field"])]
     proposal_fault: String,
+
+    /// Which gossip tag `array-form` sends the array form of a struct on
+    /// (issue #2694, from #2609 / #2426): `TX` (a `SignedTxn`), `AV` (a vote),
+    /// `PP` (a proposal payload) or `VB` (a bundle).
+    #[arg(long, default_value = "TX", value_parser = ["TX", "AV", "PP", "VB"])]
+    array_tag: String,
 
     /// Write a JSON report here.
     #[arg(long)]
@@ -425,6 +431,7 @@ async fn main() -> Result<()> {
 
     let report = match cli.case.as_str() {
         "malformed-proposal" => run_malformed_proposal(&cli, &algod, &transport).await?,
+        "array-form" => run_array_form(&cli, sender, target, &transport).await?,
         _ => {
             let fault = parse_vote_fault(&cli.case)?;
             run_vote_case(
@@ -458,7 +465,13 @@ async fn main() -> Result<()> {
             report.round
         );
     }
-    if !cli.dry_run && report.disconnected == Some(false) && report.tag == "AV" {
+    // `array-form` only records the receiver's answer: the shell driver compares
+    // go's with algod-rust's (issue #2694).
+    if !cli.dry_run
+        && report.disconnected == Some(false)
+        && report.tag == "AV"
+        && cli.case != "array-form"
+    {
         bail!(
             "go-algorand did NOT disconnect after a {} vote — this may be a real \
              conformance finding; inspect the node log",
@@ -720,6 +733,61 @@ async fn run_vote_case(
 /// Capturing rather than assembling is deliberate: the injector has no ledger,
 /// so the only way to obtain a payload that is valid in every respect *except*
 /// the injected fault is to take one an honest proposer just produced.
+/// Issue #2694 (from #2609 / #2426): send the array form of the struct a
+/// `--array-tag` message carries and record whether the receiver closed the
+/// connection. The shell driver runs it against a go-algorand node and the
+/// algod-rust node and requires the same answer from both, then that both
+/// keep committing the same blocks.
+async fn run_array_form(
+    cli: &Cli,
+    sender: Address,
+    target: Round,
+    transport: &Transport,
+) -> Result<Report> {
+    let tag = match cli.array_tag.as_str() {
+        "TX" => Tag::Transaction,
+        "AV" => Tag::AgreementVote,
+        "PP" => Tag::ProposalPayload,
+        "VB" => Tag::VoteBundle,
+        other => bail!("unsupported --array-tag {other}"),
+    };
+    let bytes = algo_agreement_fuzz::array_form_message(&cli.array_tag, sender.0, target.0)?;
+    let mut report = Report {
+        case: format!("array-form/{}", cli.array_tag),
+        tag: cli.array_tag.clone(),
+        sender: sender.to_algorand_string(),
+        round: target.0,
+        period: 0,
+        step: 0,
+        committee_weight: 0,
+        baseline_hex: None,
+        injected_hex: hex::encode(&bytes),
+        differing_byte_count: None,
+        expected_go_error: String::new(),
+        disconnected: None,
+        elapsed_ms: None,
+        frames_received: None,
+        honest_block_digest: None,
+        injected_block_digest: None,
+        committed_block_digest: None,
+        corrupted_block_adopted: None,
+        rust_decode_error: None,
+        dry_run: cli.dry_run,
+    };
+    if cli.dry_run {
+        return Ok(report);
+    }
+    let outcome = transport
+        .with_observe(cli.observe_secs)
+        .inject_one(tag, bytes)
+        .await?;
+    tracing::info!(?outcome, "array-form injection complete");
+    report.disconnected = Some(outcome.disconnected);
+    report.elapsed_ms = Some(outcome.elapsed_ms);
+    report.frames_received = Some(outcome.frames_received);
+    Ok(report)
+}
+
 async fn run_malformed_proposal(cli: &Cli, algod: &Algod, transport: &Transport) -> Result<Report> {
     use algo_agreement::codec;
 
