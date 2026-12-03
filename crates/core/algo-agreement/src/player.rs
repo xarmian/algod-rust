@@ -1113,12 +1113,91 @@ impl Player {
         };
         if ce.encoding_digests.is_empty() {
             return Err(format!(
-                "proposalStore: no proposal-value from period {} proposer {:?} wants a payload",
+                "proposalStore: no proposal-value from period {} proposer {} wants a payload",
                 deferred.original_period.0, deferred.original_proposer
             ));
         }
         crate::payload_deferral::decode_deferred_payload(deferred, &ce.encoding_digests)
             .map_err(|e| e.0)
+    }
+
+    /// Logs the proposalManager's verdict on a payload like go's
+    /// `tracer.logProposalManagerResult` (agreement/trace.go): a rejected
+    /// payload at DEBUG and a malformed one at WARN ("rejected block for (r,
+    /// p): err"), a pipelined one ("pipelined block for (r, p): <nil>"), an
+    /// accepted one ("block assembled for H at (r, p)") and a committable one
+    /// ("block committable for H at (r, p)") at INFO, with go's logspec
+    /// fields (Round/Period of the player, the payload's Sender and Hash, the
+    /// pipelined ObjectRound/ObjectPeriod). The mixed-cluster analyzer reads
+    /// these lines from both implementations (issue #2602).
+    fn trace_payload_result(&self, up: &crate::proposal::UnauthenticatedProposal, output: &Event) {
+        let (rnd, per, step) = (self.round.0, self.period.0, self.step.0);
+        match output {
+            Event::PayloadProcessed(ep) if ep.t == EventType::PayloadRejected => {
+                let err = ep.err.as_ref().map(|e| e.to_string()).unwrap_or_default();
+                tracing::debug!(
+                    kind = "BlockRejected",
+                    round = rnd,
+                    period = per,
+                    step,
+                    hash = %up.block_digest(),
+                    "rejected block for ({rnd}, {per}): {err}"
+                );
+            }
+            Event::Filtered(fe) if fe.t == EventType::PayloadMalformed => {
+                let err = fe.err.as_ref().map(|e| e.to_string()).unwrap_or_default();
+                tracing::warn!(
+                    kind = "BlockRejected",
+                    round = rnd,
+                    period = per,
+                    step,
+                    hash = %up.block_digest(),
+                    "rejected block for ({rnd}, {per}): {err}"
+                );
+            }
+            Event::PayloadProcessed(ep) if ep.t == EventType::PayloadPipelined => {
+                tracing::info!(
+                    kind = "BlockPipelined",
+                    round = rnd,
+                    period = per,
+                    step,
+                    sender = %up.original_proposer,
+                    hash = %up.block_digest(),
+                    object_round = ep.round.0,
+                    object_period = ep.period.0,
+                    "pipelined block for ({}, {}): <nil>",
+                    ep.round.0,
+                    ep.period.0
+                );
+            }
+            Event::PayloadProcessed(ep) if ep.t == EventType::PayloadAccepted => {
+                let hash = ep.proposal.block_digest;
+                tracing::info!(
+                    kind = "BlockAssembled",
+                    round = rnd,
+                    period = per,
+                    sender = %ep.proposal.original_proposer,
+                    hash = %hash,
+                    object_round = rnd,
+                    object_period = ep.proposal.original_period.0,
+                    "block assembled for {hash} at ({rnd}, {per})"
+                );
+            }
+            Event::Committable(ce) => {
+                let hash = ce.proposal.block_digest;
+                tracing::info!(
+                    kind = "BlockCommittable",
+                    round = rnd,
+                    period = per,
+                    sender = %ce.proposal.original_proposer,
+                    hash = %hash,
+                    object_round = rnd,
+                    object_period = ce.proposal.original_period.0,
+                    "block committable for {hash} at ({rnd}, {per})"
+                );
+            }
+            _ => {}
+        }
     }
 
     /// Handle a message event (vote, proposal, or bundle).
@@ -1185,6 +1264,10 @@ impl Player {
                     Period(0),
                     Step(0),
                     params,
+                );
+                self.trace_payload_result(
+                    &delegated_e.message_event.input.unauthenticated_proposal,
+                    &ef,
                 );
 
                 match ef.event_type() {
