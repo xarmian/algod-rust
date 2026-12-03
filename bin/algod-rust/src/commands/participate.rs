@@ -6054,6 +6054,10 @@ pub(crate) fn open_and_configure_participate_ledger(
     // doc comment), so this is a no-op at go's default and only extends
     // the window when the operator explicitly asks for more than 320.
     sqlite_ledger.set_delta_cache_window(node_config.max_acct_lookback as usize);
+    // Issue #2697: go prunes the online-account history from its tracker
+    // base `committedRound - MaxAcctLookback`, so it answers the balance
+    // round of a slightly late proposal vote; keep the same horizon.
+    sqlite_ledger.set_max_acct_lookback(node_config.max_acct_lookback);
 
     // `OptimizeAccountsDatabaseOnStartup` (issue #749): run SQLite `VACUUM`
     // on the accounts DB once, mirroring go's

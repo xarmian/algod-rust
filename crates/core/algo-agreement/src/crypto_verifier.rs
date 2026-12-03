@@ -766,16 +766,61 @@ fn verify_vote_impl<L: LedgerReader>(
                 cancelled: false,
             }
         }
-        Err(e) => CryptoVoteVerifyResult {
-            vote: None,
-            message: request.message.clone(),
-            task_index: request.task_index,
-            err: Some(crate::events::SerializableError::new(format!(
-                "vote verification failed: {e}"
-            ))),
-            cancelled: false,
-        },
+        Err(e) => {
+            if e == crate::vote::VoteError::OtsVerificationFailed {
+                log_ots_failure(ledger, uv, request.round, &params);
+            }
+            CryptoVoteVerifyResult {
+                vote: None,
+                message: request.message.clone(),
+                task_index: request.task_index,
+                err: Some(crate::events::SerializableError::new(format!(
+                    "vote verification failed: {e}"
+                ))),
+                cancelled: false,
+            }
+        }
     }
+}
+
+/// Issue #2697: everything needed to replay a vote that failed the OTS check
+/// offline -- the record used (an all-zero VoteID is the empty record of an
+/// account not online at the balance round), the OTS id, the ledger tip, and
+/// the signed bytes and signature.
+fn log_ots_failure<L: LedgerReader>(
+    ledger: &L,
+    uv: &UnauthenticatedVote,
+    round: Round,
+    params: &VoteVerifyParams,
+) {
+    let rv = &uv.raw_vote;
+    let kd = if params.vote_key_dilution > 0 {
+        params.vote_key_dilution
+    } else {
+        params.consensus_params.default_key_dilution
+    };
+    let id = algo_consensus_crypto::one_time_id_for_round(rv.round.0, kd);
+    let s = &uv.sig;
+    warn!(
+        event = "vote_ots_failed",
+        round = round.0,
+        balance_round = crate::lookback::balance_round(round, &params.consensus_params).0,
+        ledger_next_round = ledger.next_round().0,
+        empty_record = params.vote_id == [0u8; 32],
+        vote_id = %hex::encode(params.vote_id),
+        vote_first_valid = params.vote_first_valid.0,
+        vote_last_valid = params.vote_last_valid.0,
+        key_dilution = params.vote_key_dilution,
+        batch = id.batch,
+        offset = id.offset,
+        raw_vote = %hex::encode(crate::hashable::Hashable::to_be_hashed(rv)),
+        sig_s = %hex::encode(s.sig),
+        sig_p = %hex::encode(s.pk),
+        sig_p2 = %hex::encode(s.pk2),
+        sig_p1s = %hex::encode(s.pk1_sig),
+        sig_p2s = %hex::encode(s.pk2_sig),
+        "vote OTS verification failed (replay data)"
+    );
 }
 
 /// Verify a proposal via the BlockValidator.

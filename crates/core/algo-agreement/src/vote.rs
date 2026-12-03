@@ -1624,4 +1624,89 @@ mod tests {
             .expect("v41 params"),
         }
     }
+
+    fn hex_array<const N: usize>(s: &str) -> [u8; N] {
+        hex::decode(s).expect("hex").try_into().expect("hex length")
+    }
+
+    /// Issue #2697: a real mainnet vote. Cert vote index 4 of block 67451092
+    /// (`GET /v2/blocks/67451092?format=msgpack`, `cert.vote[4]`), sender
+    /// 3YIIMZRD4UVBXWQKCROQW5KRWGS6KPK6F6C2B6GYGANPMBLGJ5HYOQVP4E, whose
+    /// record at the balance round 67450772 has VoteID
+    /// `sbjtnPiMg8O4E5FcH+sJKlur8NH2iOJW6RwSUUbvrfU=`, VoteKeyDilution 1767,
+    /// VoteFirstValid 65124012, VoteLastValid 68244012 (unchanged since its
+    /// keyreg). go certified the block, so go accepts this vote. algod-rust
+    /// failed it with "OTS signature verification failed" in mainnet soak
+    /// 46451245840 because the online-account history had been pruned below
+    /// the balance round and the lookup returned the empty record; the
+    /// signature itself verifies, as this test pins (the zero credential
+    /// below then fails the VRF check, as in [`signed_vote_baseline`]).
+    #[test]
+    fn mainnet_cert_vote_passes_ots_with_its_record_and_fails_with_the_empty_one() {
+        let rv = RawVote {
+            sender: Address(hex_array(
+                "de10866623e52a1bda0a145d0b7551b1a5e53d5e2f85a0f8d8301af605664f4f",
+            )),
+            round: Round(67_451_092),
+            period: Period(0),
+            step: CERT,
+            proposal: ProposalValue {
+                original_period: Period(0),
+                original_proposer: Address(hex_array(
+                    "261ab95e592dc700853f042fbecab4f624c434cb2e66ea395f26328b1be0408e",
+                )),
+                block_digest: Digest(hex_array(
+                    "9ad330821e98afbf4b4c180ba1693405126eebff419f77ca44485861f6e03570",
+                )),
+                encoding_digest: Digest(hex_array(
+                    "be7b4ac84154f4e1257026773788136f7b492130ea7852b9a1465a6a0348f96c",
+                )),
+            },
+        };
+        let sig = OneTimeSignature {
+            sig: hex_array(
+                "14f23f9d6967a86da89e9ae24be47fd721da331ebbc4466bcc5df1df62f2af64\
+                 607358f6c3382534d5e02c47b124d1bd7f4e0fb19047e3fe6b41fe572870ea02",
+            ),
+            pk: hex_array("5e0d02d731cdf09c424533ac1cc8523e4a0c89c277ae88b3be6a5e129c843106"),
+            pk_sig_old: [0u8; 64],
+            pk2: hex_array("c84c984d2ff31f4f695e16ef79f4a99b1aca3363c5420f9077c28193c433ca2a"),
+            pk1_sig: hex_array(
+                "918d6f0b5f86398b55fde34568d38635a7ce8bc5f47def345f48894172c04af6\
+                 9b4c3413c3d699e71254fd6dc4517c6e6ea0d592739236941085f8ab5bdc9800",
+            ),
+            pk2_sig: hex_array(
+                "a7f05f00ffe47097c76ba6044a18e28abdd7ad99cba204a1b8992f318894448f\
+                 68b76eee636feb6db11f525da81377f38e14ef0a5fc66d6258040afbe4aadc0d",
+            ),
+        };
+        let uv = UnauthenticatedVote {
+            raw_vote: rv,
+            cred: UnauthenticatedCredential::new([0u8; 80]),
+            sig,
+        };
+
+        let mut params = make_verify_params(Round(67_451_092));
+        params.vote_id =
+            hex_array("b1b8ed9cf88c83c3b813915c1feb092a5babf0d1f688e256e91c125146efadf5");
+        params.vote_key_dilution = 1767;
+        params.vote_first_valid = Round(65_124_012);
+        params.vote_last_valid = Round(68_244_012);
+        let err = uv.verify(&params).unwrap_err();
+        assert!(
+            matches!(err, VoteError::CredentialVerificationFailed(_)),
+            "the real record must clear the OTS check; got {err:?}"
+        );
+
+        // The empty record a pruned history lookup returns (go's empty
+        // `OnlineAccountData`): zero VoteID, dilution and validity.
+        params.vote_id = [0u8; 32];
+        params.vote_key_dilution = 0;
+        params.vote_first_valid = Round(0);
+        params.vote_last_valid = Round(0);
+        assert_eq!(
+            uv.verify(&params).unwrap_err(),
+            VoteError::OtsVerificationFailed
+        );
+    }
 }

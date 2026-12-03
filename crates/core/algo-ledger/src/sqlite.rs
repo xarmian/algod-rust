@@ -315,6 +315,11 @@ pub const DEFAULT_LEDGER_SYNCHRONOUS_MODE: i64 = 2;
 // DIVERGENCE DIV-008: journal_size_limit on the tracker, go sets none (issue #2206).
 pub const DEFAULT_TRACKER_WAL_SIZE_LIMIT: i64 = 64 * 1024 * 1024;
 
+/// go's `config.Local.MaxAcctLookback` default (`localTemplate.go`,
+/// `version[23]:"4"`): the online-history retention lag, see
+/// `SqliteLedger::set_max_acct_lookback` (issue #2697).
+pub const DEFAULT_MAX_ACCT_LOOKBACK: u64 = 4;
+
 /// `PRAGMA main.journal_size_limit` on a tracker-writing connection. A
 /// negative value would mean "no limit" in SQLite and silently disable the
 /// protection, so it is rejected.
@@ -2611,6 +2616,13 @@ pub struct SqliteLedger {
     /// alongside `trie_cache_target` at `load_trie` time and to any trie
     /// set via `enable_trie` / `rebuild_trie_from_db`.
     lru_cache_disabled: bool,
+    /// go's `config.Local.MaxAcctLookback` (default 4): how far go's tracker
+    /// `dbRound` trails the latest round (`produceCommittingTask`:
+    /// `newBase := committedRound - dcr.lookback`). The online-account
+    /// history (`onlineaccounts`) and the online-supply tail
+    /// (`onlineroundparamstail`) are pruned from that lagging base, see
+    /// [`Self::online_history_forget_before`] (issue #2697).
+    max_acct_lookback: u64,
     /// In-memory rolling window of recent [`crate::state_delta::StateDelta`]s,
     /// keyed by round. Populated by [`Self::apply_block_caching_delta`] (used
     /// by the live sync driver in `bin/algod-rust`) and served by the REST API
@@ -3509,6 +3521,7 @@ impl SqliteLedger {
             pre_mutations: Vec::new(),
             trie_cache_target: None,
             lru_cache_disabled: false,
+            max_acct_lookback: DEFAULT_MAX_ACCT_LOOKBACK,
             delta_cache: crate::delta_cache::DeltaCache::with_default_window(),
             group_delta_tracer: None,
             devmode_chain: false,
@@ -4220,6 +4233,42 @@ impl SqliteLedger {
     pub fn set_delta_cache_window(&mut self, window_size: usize) {
         self.delta_cache
             .set_window_size(window_size.max(crate::delta_cache::DEFAULT_WINDOW_SIZE));
+    }
+
+    /// Set go's `config.Local.MaxAcctLookback` for the online-history
+    /// retention (issue #2697, see [`Self::online_history_forget_before`]).
+    pub fn set_max_acct_lookback(&mut self, max_acct_lookback: u64) {
+        self.max_acct_lookback = max_acct_lookback;
+    }
+
+    /// The round before which `onlineaccounts` / `onlineroundparamstail`
+    /// history is pruned after committing `round` (issue #2697).
+    ///
+    /// go (`ledger/acctonline.go` `prepareCommit`):
+    /// `onlineAccountsForgetBefore = (newBase + 1).SubSaturate(MaxBalLookback)`
+    /// with `newBase = committedRound - MaxAcctLookback`
+    /// (`produceCommittingTask`), and `lookupOnlineAccountData` answers every
+    /// round `>= dbRound + 1 - MaxBalLookback` (`roundParamsOffset`). go's
+    /// agreement verifies period-0 proposal votes up to `credentialRoundLag`
+    /// rounds old (`proposalUsefulForCredentialHistory`), so a vote for round
+    /// `latest - 3` needs the record at `latest - 323`, which go always still
+    /// has. Pruning from `newBase = round` (the old code) deleted it: an
+    /// account with a later row in the gap (a proposer's payout, a payment)
+    /// then read as "not online", and the vote failed "OTS signature
+    /// verification failed" against an empty VoteID (mainnet soaks 46451245840,
+    /// 46762338055, 47030904557).
+    ///
+    /// algod-rust commits synchronously, so its `newBase` is `round -
+    /// MaxAcctLookback`. A lookback of 0 or 1 keeps `round - MaxBalLookback`
+    /// (issue #529: the commit must not prune the round it was about to
+    /// serve).
+    fn online_history_forget_before(&self, round: u64) -> u64 {
+        let max_bal_lookback = algo_types::consensus::consensus_params_for_version(&self.protocol)
+            .map(|p| p.max_bal_lookback)
+            .unwrap_or(crate::catchpoint::writer::DEFAULT_MAX_BAL_LOOKBACK);
+        round.saturating_sub(
+            max_bal_lookback.saturating_add(self.max_acct_lookback.max(1).saturating_sub(1)),
+        )
     }
 
     /// Apply the configured `trie_cache_target` (or
@@ -6321,10 +6370,12 @@ impl SqliteLedger {
     /// synchronously for every round with no such lag, so `newBase` here
     /// *is* `round`; reusing go's formula verbatim prunes the exact
     /// lookback round in the same commit that would have served it
-    /// (issue #529). Using `round.saturating_sub(MaxBalLookback)` (one
-    /// round earlier than go's literal formula) keeps `round -
-    /// MaxBalLookback` -- the exact round queried -- alive without
-    /// retaining more history than that. This crate's catchpoint export
+    /// (issue #529). Issue #2697: go's `newBase` is in fact
+    /// `committedRound - MaxAcctLookback`, so the horizon is now
+    /// [`Self::online_history_forget_before`]
+    /// (`round + 1 - MaxAcctLookback - MaxBalLookback`, never later than
+    /// `round - MaxBalLookback`), shared with the `onlineaccounts` pruning.
+    /// This crate's catchpoint export
     /// (`ExportOptions::online_horizon_round`, `catchpoint/writer.rs`)
     /// keeps go's literal formula, which is correct there since a
     /// catchpoint always describes an already-durable round.
@@ -6339,10 +6390,9 @@ impl SqliteLedger {
         let online = self.online_stake()?;
         self.put_online_supply_at_round(round, online)?;
 
-        let max_bal_lookback = algo_types::consensus::consensus_params_for_version(&self.protocol)
-            .map(|p| p.max_bal_lookback)
-            .unwrap_or(crate::catchpoint::writer::DEFAULT_MAX_BAL_LOOKBACK);
-        let forget_before = round.saturating_sub(max_bal_lookback);
+        // Issue #2697: the same horizon as `onlineaccounts` (go prunes both
+        // with `onlineAccountsForgetBefore`).
+        let forget_before = self.online_history_forget_before(round);
         self.prune_online_supply_before(forget_before)
     }
 
@@ -6372,12 +6422,10 @@ impl SqliteLedger {
     ///   `BaseOnlineAccountData`), unless the previous row was already such
     ///   a marker (both old and new are offline: nothing changed, skip).
     ///
-    /// Round-window retention reuses the exact
-    /// `round.saturating_sub(max_bal_lookback)` formula and rationale as
-    /// [`Self::record_online_supply_snapshot`] (issue #529): this crate
-    /// commits synchronously with no deferred-commit lag, so the "one round
-    /// earlier than go's literal formula" adjustment is required for the
-    /// same reason there.
+    /// Round-window retention is [`Self::online_history_forget_before`],
+    /// shared with [`Self::record_online_supply_snapshot`] (issues #529,
+    /// #2697): go's horizon is computed from its lagging tracker base
+    /// `committedRound - MaxAcctLookback`.
     fn record_online_account_history(&mut self) -> Result<(), AlgoError> {
         let round = self.current_round.0;
         let touched = std::mem::take(&mut self.pending_online_touched);
@@ -6436,10 +6484,7 @@ impl SqliteLedger {
             }
         }
 
-        let max_bal_lookback = algo_types::consensus::consensus_params_for_version(&self.protocol)
-            .map(|p| p.max_bal_lookback)
-            .unwrap_or(crate::catchpoint::writer::DEFAULT_MAX_BAL_LOOKBACK);
-        let forget_before = round.saturating_sub(max_bal_lookback);
+        let forget_before = self.online_history_forget_before(round);
         self.prune_online_account_history_before(forget_before)
     }
 
@@ -13487,6 +13532,71 @@ mod tests {
             target_round,
             max_bal_lookback,
         );
+    }
+
+    /// Issue #2697 (mainnet soaks 46451245840 / 46762338055 / 47030904557):
+    /// go's online history is pruned from its lagging tracker base
+    /// `committedRound - MaxAcctLookback` (`produceCommittingTask`,
+    /// `onlineAccountsForgetBefore = (newBase + 1) - MaxBalLookback`), so with
+    /// the tip at `C` go still answers `LookupAgreement(bal)` for every
+    /// `bal >= C + 1 - MaxAcctLookback - MaxBalLookback` -- the balance round
+    /// of a period-0 proposal vote 3 rounds old, which go's agreement still
+    /// verifies (`proposalUsefulForCredentialHistory`). The mainnet shape: the
+    /// voter has a row at or before `bal` and a newer one in
+    /// `(bal, C - MaxBalLookback)` (it proposed right after `bal` and got a
+    /// payout). Pruning from `C` itself kept only the newer row, so the
+    /// lookup at `bal` read "not online" and the vote failed OTS.
+    #[test]
+    fn commit_block_keeps_online_history_for_go_max_acct_lookback_window() {
+        let mut ledger = SqliteLedger::open_in_memory().unwrap();
+        ledger.set_protocol(algo_types::consensus::CONSENSUS_V41.to_string());
+        let max_bal_lookback = 320u64;
+        let addr = Address([0x2a; 32]);
+        let online = |micro_algos: u64| AccountData {
+            micro_algos,
+            status: AccountStatus::Online,
+            vote_id: Some([1u8; 32]),
+            selection_id: Some([2u8; 32]),
+            vote_first_valid: 1,
+            vote_last_valid: 100_000,
+            vote_key_dilution: 1767,
+            ..Default::default()
+        };
+
+        // Vote round R = C - 3; its balance round bal = R - 320 = 12.
+        let tip = 12 + max_bal_lookback + DEFAULT_MAX_ACCT_LOOKBACK - 1;
+        let bal = tip + 1 - DEFAULT_MAX_ACCT_LOOKBACK - max_bal_lookback;
+        assert_eq!(bal, 12);
+        for r in 1..=tip {
+            ledger.begin_block().unwrap();
+            ledger.set_current_round(Round(r));
+            ledger
+                .put_account_totals_seed(1_000_000, 0, 0, 0, 0, 0)
+                .unwrap();
+            if r == 10 {
+                ledger.set_account(&addr, online(10_000_000));
+            }
+            if r == 13 {
+                // The proposer payout right after the balance round.
+                ledger.set_account(&addr, online(10_000_010));
+            }
+            ledger.commit_block().unwrap();
+        }
+
+        let rec = ledger
+            .get_online_account_at_round(&addr, bal)
+            .unwrap()
+            .expect("go still serves the record at the balance round of a vote 3 rounds old");
+        assert_eq!(rec.micro_algos, 10_000_000);
+        assert_eq!(rec.vote_id, Some([1u8; 32]));
+        assert_eq!(rec.vote_key_dilution, 1767);
+        assert!(
+            ledger.online_supply_at_round(bal).unwrap().is_some(),
+            "the online-supply tail (circulation) shares the horizon"
+        );
+        // Below go's window the tail is gone, as in go
+        // (`AccountsPruneOnlineRoundParams(onlineAccountsForgetBefore)`).
+        assert_eq!(ledger.online_supply_at_round(bal - 1).unwrap(), None);
     }
 
     /// Issue #960: a normal (non-catchpoint) block commit must append a
