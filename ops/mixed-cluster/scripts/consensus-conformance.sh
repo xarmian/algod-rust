@@ -560,6 +560,38 @@ else
     record "go_accepts_rust_votes" fail "no Go node logged VoteAccepted for the Rust account"
 fi
 
+# -- 6b. Payload deferral (go v5.1.1 payloadDeferral.go) — issue #2602 --
+# Both sides decode a proposal payload only once a proposal-value waits for
+# its encoding digest. payload_deferral.py reads both implementations' own
+# log lines: Go nodes assembled every Rust-proposed block, algod-rust
+# assembled Go payloads, no Rust "dropping proposal that failed to decode",
+# no deferral failure (encoding-digest / prefix / malformed-txn) on either
+# side, next-round pipelining seen, a block assembled at a period > 0.
+# The Rust payload ignores are DEBUG: the nightly sets
+# PHASE6_RUST_LOG=...,algo_agreement=debug (otherwise that check is info).
+echo "==> payload deferral evidence (issue #2602)"
+PD_GO_ARGS=()
+for c in "${GO_CONTAINERS[@]}"; do
+    PD_GO_ARGS+=(--go-log "$OUT_DIR/$c.log")
+done
+python3 "$HERE/payload_deferral.py" --rust-account "$RUST_ACCOUNT" \
+    --rust-log "$RUST_LOG" "${PD_GO_ARGS[@]}" --soak "$SOAK_JSONL" \
+    --json-out "$OUT_DIR/payload_deferral.json" > "$OUT_DIR/payload_deferral.log" 2>&1 || true
+cat "$OUT_DIR/payload_deferral.log" || true
+if [ -s "$OUT_DIR/payload_deferral.json" ]; then
+    while IFS=$'\t' read -r name status detail; do
+        [ -n "$name" ] && record "$name" "$status" "$detail"
+    done < <(python3 -c "
+import json, sys
+s = json.load(open(sys.argv[1], encoding='utf-8'))
+for c in s['checks']:
+    status = {'pass': 'pass', 'fail': 'fail'}.get(c['status'], 'warn')
+    print('payload_deferral_{}\t{}\t{}'.format(c['name'], status, c['detail']))
+" "$OUT_DIR/payload_deferral.json")
+else
+    record "payload_deferral" fail "payload_deferral.py produced no JSON — see $OUT_DIR/payload_deferral.log"
+fi
+
 # -- 7. Optional hard gate on period advancement ------------------------
 if [ "$REQUIRE_NEXT_STEP" = "1" ]; then
     if grep -qE 'attested to .* at \([0-9]+, [1-9][0-9]*, ' "$RUST_LOG"; then

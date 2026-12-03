@@ -95,6 +95,11 @@ env:
   GO_ALGORAND_REV: "v5.1.1-stable"
   # start.sh: reuse the image built by the buildx step below.
   PHASE6_SKIP_BUILD: "1"
+  # Issue #2602: algo_agreement=debug makes the Rust node log every ignored
+  # agreement message ("ignoring filtered message" err=...), which
+  # payload_deferral.py needs to gate payload-deferral failures at zero.
+  # The rest is docker-compose.yml's default.
+  PHASE6_RUST_LOG: "info,algod_rust=debug,algo_network=debug,algo_agreement=debug"
   # Named volume run-in-docker.sh keeps its go-algorand clone + libsodium
   # build in (must match SRC_VOLUME's default there).
   CERT_AUTH_VOLUME: algod-rust-goalgo-src

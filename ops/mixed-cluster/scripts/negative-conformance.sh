@@ -462,9 +462,27 @@ run_case() {  # run_case <case>
             FAILED=1
         fi
 
+        # go v5.1.1 defers decoding a payload until a proposal-value waits for
+        # its encoding digest (agreement/payloadDeferral.go,
+        # player.decodePayloadIfWanted, issue #2602). A corrupted block has
+        # another encoding digest, so go drops it BEFORE the proposalMachine
+        # and logs one of the two deferral texts inside its DEBUG "emit
+        # actions" line, never "rejected block for <digest>". Neither text
+        # names the block digest; "wants a payload" is also what every
+        # duplicate of the honest payload gets, so it is reported as info and
+        # not-adopted stays the gate.
+        local injected_period injected_sender
+        injected_period="$(report_field period)"
+        injected_sender="$(report_field sender)"
         if [ -n "$injected_digest" ] && grep -F "$injected_digest" "$log" | grep -qF "rejected block for"; then
             record "$case" "go-rejected-payload" pass \
                 "node logged 'rejected block for' against our payload digest $injected_digest"
+        elif [ "$raised" = "1" ] && grep -qF "payload encoding matches no proposal-value waiting for a payload" "$log"; then
+            record "$case" "go-rejected-payload" pass \
+                "go deferred our payload and dropped it undecoded: 'payload encoding matches no proposal-value waiting for a payload'"
+        elif [ "$raised" = "1" ] && grep -qF "no proposal-value from period $injected_period proposer $injected_sender wants a payload" "$log"; then
+            record "$case" "go-rejected-payload" info \
+                "go deferred our payload undecoded: 'no proposal-value from period $injected_period proposer $injected_sender wants a payload' (also logged for honest duplicates, so not attributable; relying on not-adopted)"
         elif [ "$raised" = "1" ]; then
             record "$case" "go-rejected-payload" fail \
                 "no 'rejected block for' line carrying digest $injected_digest (see $log)"

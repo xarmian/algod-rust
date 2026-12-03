@@ -146,11 +146,16 @@ fn deferred_payload_no_proposal_value_waits_for_is_ignored() {
 
     send_payload(&mut machine, received(&wire_of(&payload)));
 
-    assert!(
-        ignored_with(&machine, "wants a payload"),
-        "trace:\n{}",
-        machine.trace()
+    // go's text, with the proposer as basics.Address prints it (the
+    // checksummed base32 form): the mixed-cluster analyzer matches the same
+    // line in both implementations' logs (issue #2602)
+    let proposer = payload.original_proposer.to_string();
+    assert_eq!(proposer.len(), 58, "{proposer}");
+    let want = format!(
+        "proposalStore: no proposal-value from period {} proposer {proposer} wants a payload",
+        payload.original_period.0
     );
+    assert!(ignored_with(&machine, &want), "trace:\n{}", machine.trace());
     assert!(!verifies_payload(&machine, r));
 }
 
