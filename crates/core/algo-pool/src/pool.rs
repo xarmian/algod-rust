@@ -244,6 +244,9 @@ fn corrupted_evaluator_error() -> AlgoError {
 /// Whether an evaluator error is "the block is full": go's
 /// `ledgercore.ErrNoSpace` (`block does not have space for transaction`), which
 /// the pool answers by starting another pending block.
+/// go `ledgercore.ErrNoSpace.Error()`.
+const NO_SPACE_TEXT: &str = "block does not have space for transaction";
+
 fn is_no_space_text(text: &str) -> bool {
     text.contains("does not have space for transaction")
         || text.contains("no space")
@@ -263,6 +266,13 @@ fn pool_error_from_evaluator(e: &AlgoError) -> PoolError {
     }
     let detail = e.avm_eval_detail();
     let message = e.to_string();
+    // go's `ledgercore.ErrNoSpace` reaches `Remember` unwrapped (issue #2698:
+    // go `TransactionPool.Remember: block does not have space for
+    // transaction`, algod-rust had `... TransactionPool.ingest: ledger error:
+    // ...`).
+    if !matches!(e, AlgoError::Rejected { .. }) && message.ends_with(NO_SPACE_TEXT) {
+        return PoolError::NoSpace;
+    }
     // The evaluator reports a refused transaction as the typed `Rejected`
     // (go's `transaction <txid>: ...` text, issue #1776; go's typed
     // `checkDup` errors, issue #2127): map the type, never the text.
@@ -4936,6 +4946,35 @@ mod tests {
                 total: 0,
             }))
         }
+    }
+
+    /// Issue #2698 (live, go v5.1.1 mixed cluster): a group larger than the
+    /// block is refused with go's unwrapped `ErrNoSpace` text, after the
+    /// pool's retry, and the refused retries leave the fee threshold alone.
+    #[test]
+    fn an_oversized_group_is_refused_with_go_no_space_text() {
+        let unit = algo_codec::canonical_encode_signed_transaction(&make_test_txn(0)).len();
+        let ledger = Arc::new(SizedLedger {
+            log: Arc::new(SizedLog::default()),
+            max_bytes: unit - 1,
+        });
+        let pool = TransactionPool::new(PoolConfig::default(), ledger);
+        recompute(&pool, false);
+        for i in 0..3u8 {
+            let err = pool
+                .remember(vec![make_test_txn(i)])
+                .expect_err("larger than the block");
+            assert_eq!(
+                err.to_string(),
+                "TransactionPool.Remember: block does not have space for transaction"
+            );
+            assert_eq!(
+                crate::error::classify_pool_error(&err),
+                crate::error::PoolErrorTag::NoSpace
+            );
+        }
+        assert_eq!(pool.mu.lock().num_pending_whole_blocks, 0);
+        assert_eq!(pool.fee_per_byte(), 0);
     }
 
     /// go `TestPoolBlockGeneration` (v5.1.1): over a block that holds ten of

@@ -206,3 +206,88 @@ def compare(go, rust, go_check=None, go_want=""):
     if go_check is not None and not go_check(message_of(go[1])):
         problems.append("go answered {!r}, expected {}".format(message_of(go[1])[:300], go_want))
     return problems
+
+
+# -- #2545 / PR #2605: the pool's failed-retry undo (issue #2698 item 8) ----
+#
+# go v5.1.1 `addToPendingBlockEvaluator` (data/pools/transactionPool.go):
+# on `ledgercore.ErrNoSpace` it counts another pending whole block, clears
+# the evaluator's byte count and retries once; when the retry fails too, it
+# undoes both. A group larger than `MaxTxnBytesPerBlock` takes exactly that
+# path (ErrNoSpace on both attempts, ledger/eval/eval.go). The count is not
+# exposed, but the fee-per-byte threshold is (`/v2/transactions/params`
+# `fee`): it is refreshed on every admission check (`computeFeePerByte`,
+# `max(multiplier, 1) * factor^(count-1)` once count > 1) and the multiplier
+# grows at the next block when count >= 2. Without the undo, three refused
+# oversized groups leave count = 3: the next admission check stores fee 4
+# and the next block sets the multiplier to 1. With it, a quiet pool keeps
+# fee 0 throughout.
+#
+# A TxPoolSize flood cannot drive this: `checkPendingQueueSize` refuses a
+# full pool before the evaluator is reached.
+
+NO_SPACE = "block does not have space for transaction"
+# Each member of the oversized group: a payment with a note this long.
+OVERSIZED_NOTE_LEN = 1000
+# A signed payment with such a note encodes to more bytes than this
+# (the note alone is 1000 plus its key; sig 64, snd/rcv 32 each, gh 32).
+MIN_NOTED_PAY_BYTES = 1100
+POOL_RETRY_ATTEMPTS = 3
+POOL_RETRY_NODES = ("go-node-1", "rust-node-4")
+
+
+def block_limit(consensus_text, proto):
+    """`MaxTxnBytesPerBlock` of `proto` in a go `consensus.json`, or None."""
+    try:
+        return int(json.loads(consensus_text)[proto]["MaxTxnBytesPerBlock"])
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def oversized_group_size(limit, max_group=16):
+    """How many noted payments surely exceed `limit` bytes together (at
+    least 2, so it is a group), or None when a group cannot (go's built-in
+    `future` allows 5 MB blocks: only a small-block override can)."""
+    if not limit or limit <= 0:
+        return None
+    k = max(2, limit // MIN_NOTED_PAY_BYTES + 1)
+    return k if k <= max_group else None
+
+
+def oversized_note(i):
+    """Member i's note: distinct per member (no duplicate txn in the group)."""
+    head = "p26-pool-retry-{}-".format(i)
+    return head + "x" * (OVERSIZED_NOTE_LEN - len(head))
+
+
+def pool_retry_problems(attempts, admitted, fees):
+    """Problems of one pool-retry probe.
+
+    attempts: [(go (status, body), rust (status, body))] for each post of the
+      oversized group; both must refuse with go's ErrNoSpace text.
+    admitted: {stage: {node: (status, body)}} of the measuring payments (one
+      per node and stage, posted right after the attempts ("after") and after
+      the next block ("next_block")); each must be admitted.
+    fees: {stage: {node: fee}} read from /v2/transactions/params right after
+      each stage's measuring payment; each must be 0 (a quiet pool; the
+      caller checked the baseline) and go and the Rust node must agree."""
+    problems = []
+    for i, (go, rust) in enumerate(attempts):
+        for p in compare(go, rust, lambda m: NO_SPACE in m, "... " + NO_SPACE):
+            problems.append("attempt {}: {}".format(i, p))
+    for stage in ("after", "next_block"):
+        for node in POOL_RETRY_NODES:
+            ans = admitted.get(stage, {}).get(node)
+            if ans is None or ans[0] != 200:
+                problems.append("{}: measuring payment via {} not admitted: {}".format(
+                    stage, node, None if ans is None else "{} {}".format(ans[0], message_of(ans[1])[:200])))
+        got = fees.get(stage, {})
+        for node in POOL_RETRY_NODES:
+            fee = got.get(node)
+            if fee != 0:
+                problems.append("{}: fee-per-byte on {} is {} (want 0: a refused group left its pending-block "
+                                "count behind)".format(stage, node, fee))
+        if len(set(got.get(n) for n in POOL_RETRY_NODES)) > 1:
+            problems.append("{}: fee-per-byte go={} rust={}".format(
+                stage, got.get("go-node-1"), got.get("rust-node-4")))
+    return problems

@@ -1134,5 +1134,110 @@ class Phase26ScenarioTest(unittest.TestCase):
         self.assertIn("p26_duplicate_txn_group", steps)
 
 
+class PoolRetryEnv(FakeEnv):
+    """Issue #2698 item 8: a small-block cluster. The oversized group is
+    refused with ErrNoSpace, measuring payments are admitted, and each
+    refused group raises a node's pending-block count when `leaky` names it
+    (go's pool before v5.1.1), which shows in the fee it reports."""
+
+    def __init__(self, limit=4096, leaky=(), round_steps=None, **kw):
+        super().__init__(**kw)
+        self.limit = limit
+        self.leaky = set(leaky)
+        self.count = {"go-node-1": 0, "rust-node-4": 0}
+        self.fee = {"go-node-1": 0, "rust-node-4": 0}
+        # current_round() answers, consumed one per call; then constant.
+        self.round_steps = list(round_steps or [])
+
+    def sh(self, cmd, timeout=180):
+        if cmd.startswith("cat ") and cmd.endswith("/consensus.json"):
+            self.cmds.append(cmd)
+            if self.limit is None:
+                return 1, "cat: no such file"
+            return 0, json.dumps({"future": {"MaxTxnBytesPerBlock": self.limit}})
+        return super().sh(cmd, timeout)
+
+    def rest_json(self, path, node="go-node-1"):
+        if path == "/v2/status":
+            return {"last-round": self.round, "last-version": "future"}
+        if path == "/v2/transactions/params":
+            return {"min-fee": 1000, "fee": self.fee[node], "last-round": self.round}
+        return super().rest_json(path, node)
+
+    def fetch_file_b64(self, path):
+        return 0, base64.b64encode(path.encode()).decode()
+
+    def post_txn(self, node, raw):
+        self.posts.append((node, raw))
+        if raw.endswith(b"_big.stxn"):
+            if node in self.leaky:
+                self.count[node] += 1
+            return 400, json.dumps({"message": "TransactionPool.Remember: " + p26.NO_SPACE})
+        c = self.count[node]
+        self.fee[node] = 2 ** (c - 1) if c > 1 else 0
+        return 200, json.dumps({"txId": txid(900 + len(self.posts))})
+
+    def current_round(self):
+        if self.round_steps:
+            self.round = self.round_steps.pop(0)
+        return self.round
+
+
+class PoolRetryTest(unittest.TestCase):
+    def run_probe(self, env):
+        w, out = make(env)
+        w.actors = {k: ("%s" % k) * 58 for k in "ABCD"}
+        w.scenario = "phase26"
+        w.p26_pool_retry()
+        return w, records(out)
+
+    def test_go_like_nodes_pass(self):
+        env = PoolRetryEnv(round_steps=[10, 10, 11])
+        w, recs = self.run_probe(env)
+        steps = [r for r in recs if r["kind"] == "workload_step" and r["op"] == "p26_pool_retry_undo"]
+        self.assertEqual([(s["outcome"], s["ok"]) for s in steps], [("confirmed", True)])
+        self.assertEqual([r for r in recs if r["kind"] == "workload_divergence"], [])
+        obs = [r for r in recs if r["kind"] == "workload_p26_pool_retry"][0]
+        self.assertEqual(obs["group_size"], 4)
+        self.assertEqual(len(obs["attempts"]), 3)
+        # 3 oversized posts + 2 measuring payments, to each node
+        self.assertEqual(sum(1 for n, raw in env.posts if raw.endswith(b"_big.stxn")), 6)
+        self.assertEqual(len(env.posts), 10)
+        build = [c for c in env.cmds if "goal clerk group" in c][0]
+        self.assertEqual(build.count("--note p26-pool-retry-"), 4)
+        self.assertEqual(build.count(" -s -o "), 4)
+
+    def test_a_leaky_rust_pool_is_a_divergence(self):
+        env = PoolRetryEnv(leaky=("rust-node-4",), round_steps=[10, 10, 11])
+        w, recs = self.run_probe(env)
+        divs = [r for r in recs if r["kind"] == "workload_divergence"]
+        self.assertEqual([d["op"] for d in divs], ["p26_pool_retry_undo"])
+        self.assertTrue(any("rust-node-4 is 4" in p for p in divs[0]["problems"]), divs[0]["problems"])
+        self.assertEqual(w.counters["unexpected"], 1)
+
+    def test_a_try_that_straddles_a_block_is_repeated(self):
+        env = PoolRetryEnv(round_steps=[10, 11, 12, 12, 13])
+        w, recs = self.run_probe(env)
+        tries = [r for r in recs if r["kind"] == "workload_p26_pool_retry"]
+        self.assertEqual([t["try"] for t in tries], [0, 1])
+        self.assertEqual(tries[0]["straddled"], [10, 11])
+        self.assertEqual(w.counters["unexpected"], 0)
+
+    def test_every_try_straddling_is_a_failed_step(self):
+        env = PoolRetryEnv(round_steps=list(range(10, 40)))
+        w, recs = self.run_probe(env)
+        steps = [r for r in recs if r["kind"] == "workload_step"]
+        self.assertEqual([(s["op"], s["ok"]) for s in steps if s["op"] == "p26_pool_retry_undo"],
+                         [("p26_pool_retry_undo", False)])
+
+    def test_skipped_without_a_small_block_override(self):
+        for limit in (None, 5 * 1024 * 1024):
+            env = PoolRetryEnv(limit=limit)
+            w, recs = self.run_probe(env)
+            self.assertEqual([r["part"] for r in recs if r["kind"] == "workload_skip"], ["p26_pool_retry"])
+            self.assertEqual(env.posts, [])
+            self.assertEqual(w.seq, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
