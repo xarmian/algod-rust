@@ -231,6 +231,21 @@ pub trait BlockFetcher: Send + Sync {
     /// per-peer timeout from `GossipBlockSource`, and `HttpBlockFetcher`
     /// uses a 30-second default.
     fn fetch_block(&self, round: Round) -> Result<FetchedBlockCert, FetchError>;
+
+    /// The fetcher one periodic catchup pass uses for all its rounds, or
+    /// `None` to use `self`.
+    ///
+    /// go builds one peer selector per pass (`ps := createPeerSelector(s.net)`,
+    /// `catchup/service.go:535`) and every `fetchAndWrite` of the pass shares
+    /// it, so the failures of one round count against the peer for all the
+    /// others, and once no class has a peer left the pass ends with
+    /// `errCatchupNoPeer` (`:337-340`). A network fetcher returns a fetcher
+    /// holding such a selector: each `fetch_block` of it is one request to
+    /// one peer, and [`FetchError::NoPeersAvailable`] once the selector is
+    /// exhausted (issue #2710).
+    fn pass_fetcher(&self) -> Option<Arc<dyn BlockFetcher>> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1357,8 +1372,12 @@ impl CatchupService {
     /// `catchupRetryLimit`), giving up early once peers have said "no such
     /// block" more than `no_block_threshold` times
     /// (`errNoBlockForRoundThreshold`, the tip) and at once when there are no
-    /// peers (`errCatchupNoPeer`). The fetcher rotates peers inside each
-    /// attempt. A transient error therefore no longer ends the whole pass.
+    /// peers (`errCatchupNoPeer`). With a network fetcher every attempt is
+    /// one request through the pass's peer selector
+    /// ([`BlockFetcher::pass_fetcher`]), which ends the pass with
+    /// `NoPeersAvailable` once a failing peer has used up its class's
+    /// tolerance (issue #2710). A transient error therefore no longer ends
+    /// the whole pass.
     ///
     /// Beyond go's count bound this is also bounded by wall time
     /// (`wall_bound` of consecutive transport failures), so one persistently
@@ -1519,6 +1538,11 @@ impl CatchupService {
         let mut exit_reason = SyncExitReason::Done;
         let start_round = ledger.next_round();
         let parallel_blocks = parallel_blocks.clamp(1, Self::MAX_PARALLEL_BLOCKS);
+        // One peer selector for the whole pass, shared by every round
+        // (go: `ps := createPeerSelector(s.net)`, `catchup/service.go:535`;
+        // issue #2710).
+        let pass_fetcher = fetcher.pass_fetcher();
+        let fetcher = pass_fetcher.as_ref().unwrap_or(fetcher);
 
         // Shared dispatch counter (next round any idle worker should try
         // next) and a stop flag any thread can raise once a permanent
@@ -4264,6 +4288,85 @@ mod tests {
             SyncExitReason::NoBlock,
             "the pass should stop because the peer has nothing past round 10"
         );
+    }
+
+    /// A network fetcher's pass: like go's per-pass peer selector with one
+    /// peer whose answers never decode, the first `budget` requests fail and
+    /// then it has no peer left.
+    struct ExhaustingPass {
+        /// This pass's requests.
+        used: AtomicU64,
+        /// Every pass's requests.
+        requests: Arc<AtomicU64>,
+        budget: u64,
+    }
+
+    impl BlockFetcher for ExhaustingPass {
+        fn fetch_block(&self, _round: Round) -> Result<FetchedBlockCert, FetchError> {
+            if self.used.fetch_add(1, Ordering::SeqCst) >= self.budget {
+                return Err(FetchError::NoPeersAvailable);
+            }
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            Err(FetchError::NetworkError("cannot decode block".into()))
+        }
+    }
+
+    /// Hands out an [`ExhaustingPass`] per pass and must never be asked itself.
+    struct PassScopedFetcher {
+        passes: AtomicU64,
+        base_calls: AtomicU64,
+        requests: Arc<AtomicU64>,
+    }
+
+    impl BlockFetcher for PassScopedFetcher {
+        fn fetch_block(&self, _round: Round) -> Result<FetchedBlockCert, FetchError> {
+            self.base_calls.fetch_add(1, Ordering::SeqCst);
+            Err(FetchError::NetworkError(
+                "the pass must use its pass fetcher".into(),
+            ))
+        }
+
+        fn pass_fetcher(&self) -> Option<Arc<dyn BlockFetcher>> {
+            self.passes.fetch_add(1, Ordering::SeqCst);
+            Some(Arc::new(ExhaustingPass {
+                used: AtomicU64::new(0),
+                requests: Arc::clone(&self.requests),
+                budget: 4,
+            }))
+        }
+    }
+
+    /// Issue #2710: every round of one pass is fetched through the same pass
+    /// fetcher (go's one `createPeerSelector` per `pipelinedFetch`,
+    /// `catchup/service.go:535`), and the pass ends `NoPeer` as soon as it
+    /// has no peer left (`errCatchupNoPeer`, `:337-340`, `:584-587`) instead
+    /// of retrying each of its rounds up to `catchupRetryLimit` times. The
+    /// next pass gets a fresh one.
+    #[test]
+    fn a_pass_fetches_every_round_through_one_pass_fetcher_and_ends_without_peers() {
+        let ledger = Arc::new(PermissiveCatchupLedger {
+            inner: MockCatchupLedger::new(Round(0)),
+        });
+        let ledger_dyn: Arc<dyn CatchupLedger> = ledger.clone();
+        let fetcher = Arc::new(PassScopedFetcher {
+            passes: AtomicU64::new(0),
+            base_calls: AtomicU64::new(0),
+            requests: Arc::new(AtomicU64::new(0)),
+        });
+        let fetcher_dyn: Arc<dyn BlockFetcher> = fetcher.clone();
+        let shutdown_rx = never_shutdown();
+
+        let exit = CatchupService::sync_range(&ledger_dyn, &fetcher_dyn, &shutdown_rx, 16);
+        assert_eq!(exit, SyncExitReason::NoPeer);
+        assert_eq!(fetcher.passes.load(Ordering::SeqCst), 1);
+        assert_eq!(fetcher.base_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fetcher.requests.load(Ordering::SeqCst), 4);
+        assert_eq!(ledger.next_round(), Round(1));
+
+        let exit = CatchupService::sync_range(&ledger_dyn, &fetcher_dyn, &shutdown_rx, 16);
+        assert_eq!(exit, SyncExitReason::NoPeer);
+        assert_eq!(fetcher.passes.load(Ordering::SeqCst), 2);
+        assert_eq!(fetcher.requests.load(Ordering::SeqCst), 8);
     }
 
     /// Issue #2165: go's `pipelinedFetch` is ONE continuous pipeline that
