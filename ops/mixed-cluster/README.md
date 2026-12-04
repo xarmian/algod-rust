@@ -230,6 +230,17 @@ participation key (`netroot/Wallet1.*.partkey`), the workload adds go's acceptin
 LogicSig sender and the group, and both nodes must then report the account's
 `last-heartbeat` as the second heartbeat's round.
 
+`MIDRUN_PARTKEY=1` (`consensus-cluster.yml` input `midrun_partkey`, issue #2698
+item 7) adds a stage after the soak: `scripts/midrun_partkey.py` creates a new
+account, installs a participation key for it on the running algod-rust node only
+(`POST /v2/participation`; go-node-1 must not list it), takes it online and
+IncentiveEligible (`goal account changeonlinestatus --partkeyfile ... --fee
+2000000`) and follows it 150 rounds past the 320-round lookback. It passes when
+blocks proposed by the account were committed after activation, no header lists
+it or the node's boot account as absent or expired, go-node-1 and algod-rust
+report the same account state at the same round, and both have the same final
+block hash.
+
 ## Verifying a soak (TASK-88 + TASK-95)
 
 After a soak, run the verifier to assert no forks occurred across the

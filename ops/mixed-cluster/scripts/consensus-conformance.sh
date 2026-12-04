@@ -62,6 +62,11 @@
 #                         SIGKILL, restart-as-proposer)      (default 0)
 #   RESTART_MODE          which restart scenarios to run:
 #                         graceful|kill|proposer|all       (default all)
+#   MIDRUN_PARTKEY        1 = also run the issue #2698 item 7 stage after
+#                         the soak: a key installed on the running Rust
+#                         node for a new IncentiveEligible account, followed
+#                         MIDRUN_PARTKEY_MARGIN (150) rounds past the
+#                         320-round lookback (midrun_partkey.py) (default 0)
 #   NEGATIVE_CASES        1 = also run the issue #472 negative stage
 #                         (inject one malformed agreement message per
 #                         case and assert Go rejects it)    (default 0)
@@ -599,6 +604,26 @@ if [ "$REQUIRE_NEXT_STEP" = "1" ]; then
     else
         record "period_advancement_required" fail \
             "no period > 0 vote from the Rust node (REQUIRE_NEXT_STEP=1)"
+    fi
+fi
+
+# -- 7a. (opt-in) participation key registered mid-run — issue #2698 ---
+# A new account goes online (IncentiveEligible) with a key installed on the
+# running algod-rust node only; followed MIDRUN_PARTKEY_MARGIN rounds past
+# the 320-round lookback (about 25 min). Runs before the restart stage so the
+# node is never restarted between installing the key and using it.
+if [ "${MIDRUN_PARTKEY:-0}" = "1" ]; then
+    echo "==> mid-run participation key (issue #2698 item 7)"
+    midrun_rc=0
+    python3 "$HERE/midrun_partkey.py" --out "$OUT_DIR/midrun_partkey.json" \
+        --rust-account "$RUST_ACCOUNT" --margin "${MIDRUN_PARTKEY_MARGIN:-150}" \
+        > "$OUT_DIR/midrun_partkey.log" 2>&1 || midrun_rc=$?
+    tail -5 "$OUT_DIR/midrun_partkey.log" || true
+    if [ "$midrun_rc" -eq 0 ]; then
+        record "midrun_partkey" pass "$(tail -1 "$OUT_DIR/midrun_partkey.log")"
+    else
+        record "midrun_partkey" fail \
+            "midrun_partkey.py exited $midrun_rc — see $OUT_DIR/midrun_partkey.log / midrun_partkey.json"
     fi
 fi
 

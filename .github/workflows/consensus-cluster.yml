@@ -82,6 +82,11 @@ on:
         type: choice
         options: [none, vfuture]
         default: none
+      midrun_partkey:
+        description: "yes = after the soak, install a participation key on the running algod-rust node for a new IncentiveEligible account and follow it past the 320-round lookback (issue #2698 item 7, ~25 min)"
+        type: choice
+        options: ["no", "yes"]
+        default: "no"
 
 concurrency:
   # Never run two clusters at once: they'd collide on host ports
@@ -129,6 +134,7 @@ jobs:
           IN_ROUNDS: ${{ github.event.inputs.rounds }}
           IN_WORKLOAD: ${{ github.event.inputs.workload }}
           IN_SEED: ${{ github.event.inputs.seed }}
+          IN_MIDRUN: ${{ github.event.inputs.midrun_partkey }}
         run: |
           set -euo pipefail
           workload=plain
@@ -151,6 +157,11 @@ jobs:
           # stages and verifiers. Plain nightly keeps its 120 min stop; a
           # long or rich run gets at least 240 (GitHub's cap is 360).
           need=$(( (rounds * 3 + 59) / 60 + 75 ))
+          # Issue #2698 item 7: (320 lookback + 150 margin) rounds at ~3 s,
+          # plus the block scan.
+          if [ "${IN_MIDRUN:-no}" = "yes" ]; then
+            need=$(( need + 40 ))
+          fi
           timeout=120
           if [ "$rounds" -gt 400 ] || [ "$workload" = "rich" ]; then
             timeout=240
@@ -322,6 +333,7 @@ jobs:
           WORKLOAD_SEED: ${{ needs.plan.outputs.seed }}
           GO_ALGORAND_DIR: ${{ runner.temp }}/go-algorand-src
           CONSENSUS_OVERRIDE: ${{ github.event.inputs.consensus_override || 'none' }}
+          MIDRUN_PARTKEY: ${{ github.event.inputs.midrun_partkey == 'yes' && '1' || '0' }}
         run: |
           set -euo pipefail
           # Issue #2694: start.sh (PHASE6_CONSENSUS_OVERRIDE) copies the file

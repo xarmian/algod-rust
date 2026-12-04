@@ -6617,6 +6617,21 @@ fn restore_partkey_file(path: &Path) -> anyhow::Result<algo_ledger::participatio
     result
 }
 
+/// A handle on the participation registry at `partkey_path` for the REST
+/// `/v2/participation*` endpoints (issue #2698 item 7).
+fn rest_participation_store(
+    partkey_path: &Path,
+) -> anyhow::Result<Arc<std::sync::Mutex<ParticipationStore>>> {
+    let store = ParticipationStore::open(partkey_path).map_err(|e| {
+        anyhow::anyhow!(
+            "failed to open the participation key store for the REST API at {}: {}",
+            partkey_path.display(),
+            e
+        )
+    })?;
+    Ok(Arc::new(std::sync::Mutex::new(store)))
+}
+
 /// Import go-algorand `.partkey` files (the single-account
 /// `ParticipationAccount` schema written by `goal network create` /
 /// `algokey part generate`) into the multi-key participation *registry*
@@ -8396,6 +8411,12 @@ pub async fn run(
             // `start_catchup` outright on an archival node, matching go's
             // `node.config.Archival` guard in `node/node.go`.
             .with_archival(node_config.archival);
+        // Issue #2698 item 7: go's algod serves `/v2/participation*` (list,
+        // get, install a key on the running node) on a participation node;
+        // `participate` answered "not implemented". A handle on the same
+        // registry the agreement reads each round, so an installed key is
+        // used from the round its account's keyreg takes effect.
+        adapter = adapter.with_participation_store(rest_participation_store(partkey_path)?);
         if let Some(p2p) = &p2p_transport {
             adapter = adapter.with_p2p_network(p2p.clone() as Arc<dyn algo_network::GossipNode>);
         }
@@ -11234,6 +11255,33 @@ mod tests {
             "error should name the offending file, got: {err}"
         );
         assert!(store.get_all().expect("get_all").is_empty());
+    }
+
+    /// Issue #2698 item 7: a key installed through the REST handle is seen by
+    /// the registry handle the agreement reads.
+    #[test]
+    fn rest_participation_store_shares_the_agreement_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partkeys.sqlite");
+        let agreement = ParticipationStore::open(&path).expect("agreement handle");
+        let rest = rest_participation_store(&path).expect("rest handle");
+        let mut db = algo_ledger::erasable_db::ErasableDb::open(dir.path().join("k.sqlite"))
+            .expect("partkey db");
+        algo_ledger::participation::fill_db_with_participation_keys(
+            &mut db,
+            Address([0x2a; 32]),
+            Round(1),
+            Round(100),
+            10,
+        )
+        .expect("fill");
+        let part = restore_participation(&db).expect("restore");
+        rest.lock().unwrap().insert(&part).expect("install");
+        let seen = agreement
+            .get_for_voting_round(Round(50), Round(50))
+            .expect("query");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].account, Address([0x2a; 32]));
     }
 
     /// An empty file is a distinct failure mode (an interrupted copy);
