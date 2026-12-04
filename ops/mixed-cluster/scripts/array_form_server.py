@@ -157,7 +157,9 @@ def make_payments(n, tag):
         if env.goal("wallet list")[0] == 0:
             break
         time.sleep(2)
-    funder = wl.ADDR_RE.search(env.goal("account list")[1]).group(0)
+    # Wallet1, the genesis funder (see midrun_partkey.py), else the first listed
+    funder = (wl.genesis_funder(os.path.join(ROOT, "netroot", "genesis.json"))
+              or wl.ADDR_RE.search(env.goal("account list")[1]).group(0))
     out = []
     for i in range(n):
         f = "{}/afp-{}-{}.stxn".format(wl.WORK_DIR, tag, i)

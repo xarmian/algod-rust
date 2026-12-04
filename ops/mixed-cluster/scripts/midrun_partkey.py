@@ -250,10 +250,14 @@ def main(argv=None):
         if env.goal("wallet list")[0] == 0:
             break
         time.sleep(2)
-    m = wl.ADDR_RE.search(env.goal("account list")[1])
-    if not m:
-        return finish(["cannot discover the funder in go-node-1's wallet"])
-    funder = m.group(0)
+    # Wallet1, the genesis funder: after a rich workload go-node-1's wallet
+    # also lists drained actor accounts, and `account list` order is not fixed
+    funder = wl.genesis_funder(os.path.join(a.netroot, "genesis.json"))
+    if not funder:
+        m = wl.ADDR_RE.search(env.goal("account list")[1])
+        if not m:
+            return finish(["cannot discover the funder in go-node-1's wallet"])
+        funder = m.group(0)
     rc, out = env.goal("account new")
     mm = wl.NEW_ACCOUNT_RE.search(out)
     if rc != 0 or not mm:

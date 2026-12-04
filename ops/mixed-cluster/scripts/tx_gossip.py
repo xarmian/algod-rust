@@ -59,6 +59,15 @@ WORK_DIR = "/tmp/w"
 ADDR_RE = re.compile(r"\b[A-Z2-7]{58}\b")
 
 
+def pick_funder(account_list_output, genesis_funder):
+    """Wallet1 (the genesis funder) when `goal account list` lists it, else
+    the first listed address (None when there is none)."""
+    if genesis_funder and genesis_funder in account_list_output:
+        return genesis_funder
+    m = ADDR_RE.search(account_list_output)
+    return m.group(0) if m else None
+
+
 class CheckError(Exception):
     pass
 
@@ -263,6 +272,8 @@ class ClusterNet:
         self.workload = workload
         self.env = workload.Env()
         self.funder = None
+        self.genesis_funder = workload.genesis_funder(
+            os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "netroot", "genesis.json"))
         self.notes = {}  # raw signed payment -> its note
         self._executor = None
 
@@ -384,7 +395,10 @@ class ClusterNet:
         m = ADDR_RE.search(out)
         if rc != 0 or not m:
             raise CheckError("cannot discover the funder account: " + out[-300:])
-        self.funder = m.group(0)
+        # Prefer Wallet1 (the genesis funder) when it is listed: after a rich
+        # workload the wallet also holds drained actor accounts and the list
+        # order is not fixed (issue #2698, run 47384244178).
+        self.funder = pick_funder(out, getattr(self, "genesis_funder", None))
 
     def build(self, source, i):
         """A signed zero-amount self-payment of the funder, distinct per (source, i)
