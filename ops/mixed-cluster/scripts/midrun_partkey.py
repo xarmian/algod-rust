@@ -283,7 +283,8 @@ def main(argv=None):
     txn = keyreg_txn(info, address_bytes(account), cur, cur + 500, base64.b64decode(params["genesis-hash"]),
                      GO_ONLINE_FEE)
     unsigned = "{}/midrun-keyreg.txn".format(wl.WORK_DIR)
-    b64 = base64.b64encode(p26.enc(txn)).decode()
+    # goal reads a file of SignedTxn records: the unsigned one is {"txn": ...}
+    b64 = base64.b64encode(p26.enc({"txn": txn})).decode()
     rc, out = env.sh("echo {} | base64 -d > {u} && goal clerk sign -i {u} -o {u}.s -d {dd} && "
                      "goal clerk rawsend -f {u}.s -d {dd} 2>&1".format(b64, u=unsigned, dd=wl.DATA_DIR))
     keyreg_round = lj.committed_round(out)
