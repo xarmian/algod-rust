@@ -175,6 +175,15 @@ pub trait CatchupLedger: Send + Sync {
     fn apply_stall_failed_digest(&self) -> Option<algo_types::Digest> {
         None
     }
+
+    /// `SeedLookback` of the consensus protocol of the ledger's last round:
+    /// a catchup pass starts with this many rounds in flight (go
+    /// `pipelinedFetch`, `catchup/service.go:520-524`; `sync` reads it from
+    /// `s.ledger.ConsensusParams(pr)`, `:746-752`). The default is go's
+    /// fallback when the params cannot be read: 2.
+    fn seed_lookback(&self) -> u64 {
+        2
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -748,6 +757,42 @@ impl CatchupService {
         fetcher: Arc<dyn BlockFetcher>,
         parallel_blocks: u64,
     ) -> Self {
+        Self::start_inner(
+            cert_rx,
+            ledger,
+            fetcher,
+            parallel_blocks,
+            Self::ROUND_TIME_ESTIMATE,
+        )
+    }
+
+    /// [`Self::start_with_parallelism`] with a shorter `roundTimeEstimate`,
+    /// so a test can watch the periodic cadence without waiting 17 s a tick.
+    #[cfg(test)]
+    fn start_with_round_time_estimate(
+        cert_rx: Receiver<PendingUnmatchedCertificate>,
+        ledger: Arc<dyn CatchupLedger>,
+        fetcher: Arc<dyn BlockFetcher>,
+        parallel_blocks: u64,
+        round_time_estimate: Duration,
+    ) -> Self {
+        Self::start_inner(
+            cert_rx,
+            ledger,
+            fetcher,
+            parallel_blocks,
+            round_time_estimate,
+        )
+    }
+
+    fn start_inner(
+        cert_rx: Receiver<PendingUnmatchedCertificate>,
+        ledger: Arc<dyn CatchupLedger>,
+        fetcher: Arc<dyn BlockFetcher>,
+        parallel_blocks: u64,
+        round_time_estimate: Duration,
+    ) -> Self {
+        let _ = round_time_estimate;
         let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded::<()>(1);
         let (trigger_tx, trigger_rx) =
             crossbeam_channel::unbounded::<crossbeam_channel::Sender<SyncExitReason>>();
@@ -1145,6 +1190,9 @@ impl CatchupService {
     /// `agreement.DeadlineTimeout()` (`roundTimeEstimate`); 4s is that
     /// value for the default filter timeout.
     const PERIODIC_SYNC_INTERVAL: Duration = Duration::from_secs(4);
+
+    /// go's `roundTimeEstimate`.
+    const ROUND_TIME_ESTIMATE: Duration = Duration::from_secs(4);
 
     /// Upper bound on the number of fetch workers (`CatchupParallelBlocks`;
     /// the window of rounds ahead of the apply cursor is
@@ -2961,6 +3009,203 @@ mod tests {
         );
 
         svc.stop();
+    }
+
+    // -- Issue #2718: go's periodicSync cadence and pipelinedFetch ramp --
+
+    /// go's `roundTimeEstimate` is `agreement.DefaultDeadlineTimeout()`
+    /// (`catchup/service.go:155`) = `BigLambda + SmallLambda`
+    /// (`agreement/types.go:53`) = 15 s + 2 s (`config/consensus.go:1695-1696`).
+    #[test]
+    fn round_time_estimate_is_go_big_lambda_plus_small_lambda() {
+        assert_eq!(CatchupService::ROUND_TIME_ESTIMATE, Duration::from_secs(17));
+    }
+
+    /// Counts passes: with no peer at all every pass is one `fetch_block`
+    /// (one worker) that ends it at once.
+    struct NoPeerFetcher {
+        calls: AtomicU64,
+    }
+
+    impl BlockFetcher for NoPeerFetcher {
+        fn fetch_block(&self, _round: Round) -> Result<FetchedBlockCert, FetchError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(FetchError::NoPeersAvailable)
+        }
+    }
+
+    /// Issue #2718: a stuck ledger is resynced once every `roundTimeEstimate`
+    /// (go `periodicSync`, `catchup/service.go:663-705`: the startup `sync()`,
+    /// then `time.After(sleepDuration)` with `sleepDuration ==
+    /// roundTimeEstimate` → `sync()`), not on a fixed 4 s two-tick cadence.
+    /// With an estimate of 300 ms, 1.5 s holds the startup pass and about
+    /// four more.
+    #[test]
+    fn a_stuck_ledger_is_resynced_every_round_time_estimate() {
+        let (_tx, rx) = crossbeam_channel::bounded::<PendingUnmatchedCertificate>(1);
+        let ledger: Arc<dyn CatchupLedger> = Arc::new(PermissiveCatchupLedger {
+            inner: MockCatchupLedger::new(Round(0)),
+        });
+        let fetcher = Arc::new(NoPeerFetcher {
+            calls: AtomicU64::new(0),
+        });
+        let fetcher_dyn: Arc<dyn BlockFetcher> = fetcher.clone();
+        let mut svc = CatchupService::start_with_round_time_estimate(
+            rx,
+            ledger,
+            fetcher_dyn,
+            1,
+            Duration::from_millis(300),
+        );
+        thread::sleep(Duration::from_millis(1_500));
+        svc.stop();
+        let passes = fetcher.calls.load(Ordering::SeqCst);
+        assert!(
+            (4..=6).contains(&passes),
+            "one startup pass plus one per 300 ms estimate, got {passes}"
+        );
+    }
+
+    /// Issue #2718: while the ledger keeps advancing (agreement is live) the
+    /// periodic path never syncs: each advance re-arms the timer with a random
+    /// `sleepDuration < roundTimeEstimate` (`catchup/service.go:670-676`), and
+    /// that shorter timer only re-arms to the full estimate
+    /// (`:685-688`), so a sync needs a full estimate without any advance.
+    #[test]
+    fn an_advancing_ledger_is_never_resynced() {
+        let (_tx, rx) = crossbeam_channel::bounded::<PendingUnmatchedCertificate>(1);
+        let ledger = Arc::new(PermissiveCatchupLedger {
+            inner: MockCatchupLedger::new(Round(0)),
+        });
+        let ledger_dyn: Arc<dyn CatchupLedger> = ledger.clone();
+        let fetcher = Arc::new(NoPeerFetcher {
+            calls: AtomicU64::new(0),
+        });
+        let fetcher_dyn: Arc<dyn BlockFetcher> = fetcher.clone();
+        let mut svc = CatchupService::start_with_round_time_estimate(
+            rx,
+            ledger_dyn,
+            fetcher_dyn,
+            1,
+            Duration::from_millis(600),
+        );
+        thread::sleep(Duration::from_millis(100));
+        let after_startup = fetcher.calls.load(Ordering::SeqCst);
+        // One round every 250 ms (< the 600 ms estimate) for 2.5 s.
+        for round in 1..=10u64 {
+            thread::sleep(Duration::from_millis(250));
+            ledger
+                .inner
+                .ensure_block(&make_valid_empty_block(round), &make_cert(round));
+        }
+        svc.stop();
+        assert_eq!(after_startup, 1, "the startup pass");
+        assert_eq!(
+            fetcher.calls.load(Ordering::SeqCst),
+            after_startup,
+            "no resync while the ledger advances"
+        );
+    }
+
+    /// A ledger whose consensus `SeedLookback` is go's 2.
+    struct SeedLookbackTwoLedger {
+        inner: MockCatchupLedger,
+    }
+
+    impl CatchupLedger for SeedLookbackTwoLedger {
+        fn next_round(&self) -> Round {
+            self.inner.next_round()
+        }
+        fn ensure_block(&self, block: &Block, cert: &Certificate) {
+            self.inner.ensure_block(block, cert)
+        }
+        fn authenticate_block(&self, _block: &Block, _cert: &Certificate) -> Result<(), String> {
+            Ok(())
+        }
+        fn seed_lookback(&self) -> u64 {
+            2
+        }
+    }
+
+    /// Serves rounds `1..=up_to` after `delay`, recording how many fetches
+    /// had started when the first one finished.
+    struct FirstWindowFetcher {
+        up_to: u64,
+        delay: Duration,
+        calls: AtomicU64,
+        first_done: AtomicBool,
+        started_before_first_done: AtomicU64,
+    }
+
+    impl BlockFetcher for FirstWindowFetcher {
+        fn fetch_block(&self, round: Round) -> Result<FetchedBlockCert, FetchError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if !self.first_done.load(Ordering::SeqCst) {
+                self.started_before_first_done
+                    .fetch_max(n, Ordering::SeqCst);
+            }
+            if round.0 > self.up_to {
+                return Err(FetchError::NoBlockForRound { round });
+            }
+            thread::sleep(self.delay);
+            self.first_done.store(true, Ordering::SeqCst);
+            Ok(FetchedBlockCert {
+                block: make_valid_empty_block(round.0),
+                cert: Some(make_cert(round.0)),
+                raw_payset_blobs: None,
+            })
+        }
+    }
+
+    /// Issue #2718: a pass starts with `limitedParallelRequests =
+    /// max(1, seedLookback)` rounds in flight (go `pipelinedFetch`,
+    /// `catchup/service.go:520-524`, launch loop `:554-576`), not with every
+    /// `CatchupParallelBlocks` worker: 8 workers, seedLookback 2, and only 2
+    /// requests before the first block is in.
+    #[test]
+    fn a_pass_starts_with_seed_lookback_rounds_in_flight() {
+        let ledger: Arc<dyn CatchupLedger> = Arc::new(SeedLookbackTwoLedger {
+            inner: MockCatchupLedger::new(Round(0)),
+        });
+        let fetcher = Arc::new(FirstWindowFetcher {
+            up_to: 4,
+            delay: Duration::from_millis(400),
+            calls: AtomicU64::new(0),
+            first_done: AtomicBool::new(false),
+            started_before_first_done: AtomicU64::new(0),
+        });
+        let fetcher_dyn: Arc<dyn BlockFetcher> = fetcher.clone();
+        let exit = CatchupService::sync_range(&ledger, &fetcher_dyn, &never_shutdown(), 8);
+        assert_eq!(exit, SyncExitReason::NoBlock);
+        assert_eq!(ledger.next_round(), Round(5));
+        assert_eq!(
+            fetcher.started_before_first_done.load(Ordering::SeqCst),
+            2,
+            "go's first window is seedLookback rounds"
+        );
+    }
+
+    /// Issue #2718: once blocks complete within 1 s of each other the window
+    /// opens to the full `max(parallelBlocks, seedLookback)` (go
+    /// `catchup/service.go:520`, `:593-594`).
+    #[test]
+    fn fast_blocks_open_the_full_window() {
+        let ledger: Arc<dyn CatchupLedger> = Arc::new(SeedLookbackTwoLedger {
+            inner: MockCatchupLedger::new(Round(0)),
+        });
+        let fetcher = Arc::new(ConcurrencyTrackingFetcher::new(
+            60,
+            Duration::from_millis(30),
+        ));
+        let fetcher_dyn: Arc<dyn BlockFetcher> = fetcher.clone();
+        let exit = CatchupService::sync_range(&ledger, &fetcher_dyn, &never_shutdown(), 8);
+        assert_eq!(exit, SyncExitReason::NoBlock);
+        assert_eq!(ledger.next_round(), Round(61));
+        assert!(
+            fetcher.max_concurrent() > 2,
+            "the window must open past seedLookback, max {}",
+            fetcher.max_concurrent()
+        );
     }
 
     /// A fetcher that answers one designated "cert round" instantly with a
