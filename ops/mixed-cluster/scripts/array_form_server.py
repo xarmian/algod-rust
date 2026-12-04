@@ -47,9 +47,6 @@ GO_IMAGE = "algorand/algod:5.1.1-stable"
 RUST_IMAGE = "algod-rust-phase6:local"
 PROXY_IMAGE = "python:3.12-alpine"
 TXSYNC_INTERVAL_S = 5
-# rounds behind go-node-1 that still count as caught up (a client reads its
-# round a moment after the tip was read)
-CATCHUP_TOLERANCE = 10
 
 
 # -- pure verdict --------------------------------------------------------------
@@ -231,6 +228,11 @@ def main(argv=None):
         json.dump(cfg, f)
     with open(os.path.join(work, "rust", "config.json"), "w", encoding="utf-8") as f:
         json.dump({"TxSyncIntervalSeconds": TXSYNC_INTERVAL_S}, f)
+    # algod-rust reads its REST tokens from --data-dir (start.sh does the same
+    # for rust-node-4); without them it makes random ones
+    for name in ("algod.token", "algod.admin.token"):
+        with open(os.path.join(work, "rust", name), "w", encoding="utf-8") as f:
+            f.write(TOKEN)
     if os.path.exists(os.path.join(netroot, "Node5Go", "consensus.json")):
         shutil.copy(os.path.join(netroot, "Node5Go", "consensus.json"), os.path.join(work, "rust", "consensus.json"))
     set_mode(work, blocks="array", txsync="pass")
@@ -274,9 +276,13 @@ def main(argv=None):
         obs["txids"] = {"array": {c: t for c, (t, _) in files.items()}, "map": {c: t for c, (t, _) in maps.items()}}
         set_mode(work, blocks="pass", txsync="pass")
 
+        # the control: in pass mode both clients get past the tip of the
+        # moment the proxy was switched (the chain keeps moving meanwhile)
+        tip0 = last_round("phase6-go-node-1") or 0
+        obs["pass_mode_tip"] = tip0
+
         def caught_up():
-            tip = last_round("phase6-go-node-1") or 0
-            return all((last_round(CLIENTS[c]) or 0) >= tip - CATCHUP_TOLERANCE for c in CLIENTS)
+            return all((last_round(CLIENTS[c]) or 0) >= tip0 for c in CLIENTS)
         caught = bool(wait(caught_up, a.catchup_s))
         for c, (_, raw) in files.items():
             with open(os.path.join(work, "txsync.{}.stxn".format(ips[c])), "wb") as f:
