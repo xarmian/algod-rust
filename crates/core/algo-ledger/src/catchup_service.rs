@@ -4294,16 +4294,19 @@ mod tests {
     /// peer whose answers never decode, the first `budget` requests fail and
     /// then it has no peer left.
     struct ExhaustingPass {
+        /// This pass's requests.
+        used: AtomicU64,
+        /// Every pass's requests.
         requests: Arc<AtomicU64>,
         budget: u64,
     }
 
     impl BlockFetcher for ExhaustingPass {
         fn fetch_block(&self, _round: Round) -> Result<FetchedBlockCert, FetchError> {
-            if self.requests.fetch_add(1, Ordering::SeqCst) >= self.budget {
-                self.requests.fetch_sub(1, Ordering::SeqCst);
+            if self.used.fetch_add(1, Ordering::SeqCst) >= self.budget {
                 return Err(FetchError::NoPeersAvailable);
             }
+            self.requests.fetch_add(1, Ordering::SeqCst);
             Err(FetchError::NetworkError("cannot decode block".into()))
         }
     }
@@ -4326,6 +4329,7 @@ mod tests {
         fn pass_fetcher(&self) -> Option<Arc<dyn BlockFetcher>> {
             self.passes.fetch_add(1, Ordering::SeqCst);
             Some(Arc::new(ExhaustingPass {
+                used: AtomicU64::new(0),
                 requests: Arc::clone(&self.requests),
                 budget: 4,
             }))
