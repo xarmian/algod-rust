@@ -107,6 +107,14 @@ pub enum PoolError {
     #[error("transaction already in ledger: {0}")]
     AlreadyInLedger(Digest),
 
+    /// The block evaluator found no room for the group in the pending
+    /// block, even after the pool started another one: go's
+    /// `ledgercore.ErrNoSpace`, which `addToPendingBlockEvaluator` returns
+    /// unwrapped (so `Remember` answers `TransactionPool.Remember: block does
+    /// not have space for transaction`, issue #2698).
+    #[error("block does not have space for transaction")]
+    NoSpace,
+
     /// Wraps an inner error from the block evaluator.
     #[error("TransactionPool.ingest: {0}")]
     Evaluator(String),
@@ -394,6 +402,7 @@ pub fn classify_pool_error(err: &PoolError) -> PoolErrorTag {
         PoolError::InBlockOnlyField { .. } => PoolErrorTag::NotWell,
         PoolError::DuplicateTxn(_) => PoolErrorTag::TxId,
         PoolError::AlreadyInLedger(_) => PoolErrorTag::TxId,
+        PoolError::NoSpace => PoolErrorTag::NoSpace,
         PoolError::Evaluator(msg) => classify_evaluator_message(msg),
         PoolError::EvaluatorWithDetail(msg, _) => classify_evaluator_message(msg),
         PoolError::TxnRejected { class, message, .. } => match class.unframed() {
