@@ -2051,6 +2051,7 @@ impl P2pTransport {
     /// [`P2pTransport::multiplexer`] (via [`GossipNode::register_handlers`])
     /// — register handlers immediately after this returns, mirroring the
     /// WS-gossip node's own "register before traffic can arrive" ordering.
+    #[cfg_attr(not(test), allow(dead_code))] // production starts with the hook (issue #2720)
     pub async fn start(cfg: P2pTransportConfig) -> Result<Self, anyhow::Error> {
         Self::start_with_identity_dedup_hook(cfg, None).await
     }
