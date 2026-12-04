@@ -624,6 +624,9 @@ if [ "${MIDRUN_PARTKEY:-0}" = "1" ]; then
     else
         record "midrun_partkey" fail \
             "midrun_partkey.py exited $midrun_rc — see $OUT_DIR/midrun_partkey.log / midrun_partkey.json"
+    fi
+fi
+
 # -- 7a2. netidentity on, drop and redial — issue #2698 item 3 ----------
 # With PHASE6_PUBLIC_ADDRESS=1 (start.sh) the Go relays and algod-rust run
 # go's netidentity exchange; identity_rejoin.py restarts go-node-1, then

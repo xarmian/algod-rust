@@ -6654,9 +6654,8 @@ fn ws_only_identity(public_address: &str) -> Option<(ed25519_dalek::SigningKey, 
 /// The two schemas are not interchangeable: `restore_participation` reads
 /// shape (1), `ParticipationStore::insert` writes shape (2). Without this
 /// bridge the only way to get a Go-generated key into a Rust participation
-/// node is the REST admin `POST /v2/participation` endpoint, which
-/// `participate` does not expose (it never calls
-/// `.with_participation_store()`).
+/// node is the REST admin `POST /v2/participation` endpoint (served since
+/// issue #2698, see [`rest_participation_store`]).
 ///
 /// Re-importing an already-present key is a no-op rather than an error, so
 /// a container that restarts against a persistent volume converges instead
