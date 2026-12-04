@@ -28,9 +28,10 @@ after activation (go validated proposals made with the new key, which only
 algod-rust holds); no header lists the new account or the node's boot
 account as absent (`partupdabs`) or expired (`partupdrmv`); go-node-1 and the
 algod-rust node report the same account state (online, IncentiveEligible,
-LastProposed, LastHeartbeat, voting key) at the same round; the algod-rust
-key record's `last-block-proposal` is past activation; and both nodes have
-the same block hash at the final round.
+LastProposed, LastHeartbeat, voting key) at the same round; and both nodes
+have the same block hash at the final round. The algod-rust key record
+(GET /v2/participation/<id>) is recorded, not judged: no go node holds the
+key to compare it with.
 
 Usage (cluster running): midrun_partkey.py --out midrun_partkey.json
     [--rust-account ADDR] [--percent 10] [--margin 150]
@@ -117,9 +118,6 @@ def problems_of(s):
             out.append("account not IncentiveEligible: the keyreg did not pay GoOnlineFee")
         if (go.get("last-proposed") or 0) < act:
             out.append("last-proposed {} < activation {}".format(go.get("last-proposed"), act))
-    key = s.get("rust_key") or {}
-    if (key.get("last-block-proposal") or 0) < act:
-        out.append("algod-rust key last-block-proposal {} < activation {}".format(key.get("last-block-proposal"), act))
     hashes = s.get("final_hashes") or {}
     if not hashes.get(GO_NODE) or hashes.get(GO_NODE) != hashes.get(RUST_NODE):
         out.append("block hash at round {}: {}".format(s.get("final_round"), hashes))

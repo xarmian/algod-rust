@@ -238,8 +238,8 @@ IncentiveEligible (`goal account changeonlinestatus --partkeyfile ... --fee
 2000000`) and follows it 150 rounds past the 320-round lookback. It passes when
 blocks proposed by the account were committed after activation, no header lists
 it or the node's boot account as absent or expired, go-node-1 and algod-rust
-report the same account state at the same round, and the key record's
-`last-block-proposal` is past activation.
+report the same account state at the same round, and both have the same final
+block hash.
 
 ## Verifying a soak (TASK-88 + TASK-95)
 

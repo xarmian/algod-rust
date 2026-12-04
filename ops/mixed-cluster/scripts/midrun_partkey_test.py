@@ -109,10 +109,10 @@ class Verdict(unittest.TestCase):
         self.assertTrue(any("want Online" in x for x in p))
         self.assertTrue(any("IncentiveEligible" in x for x in p))
 
-    def test_rust_key_record_must_show_a_proposal_after_activation(self):
+    def test_rust_key_record_is_not_judged(self):
         s = good_summary()
         s["rust_key"] = {}
-        self.assertTrue(any("last-block-proposal None" in p for p in mp.problems_of(s)))
+        self.assertEqual(mp.problems_of(s), [])
 
     def test_final_hash_mismatch_fails(self):
         s = good_summary()
