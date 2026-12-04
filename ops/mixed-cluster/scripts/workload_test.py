@@ -163,6 +163,23 @@ class Phase26Env(FakeEnv):
         self.rust_text = rust_text or {}
         self.current_op = None
         self.crafted = {}
+        # Issue #2698 item 6: the valid grouped heartbeat.
+        self.hb_round = None
+        self.hb_calls = []
+        self.hb_status = {"go-node-1": 200, "rust-node-4": 200}
+        self.hb_seen = None  # last-heartbeat the accounts endpoint reports; default: the real one
+
+    HB = {"address": "W" * 58, "address_b64": base64.b64encode(bytes([1]) * 32).decode(),
+          "vote_id_b64": base64.b64encode(bytes([2]) * 32).decode(), "key_dilution": 10,
+          "seed_b64": base64.b64encode(bytes([3]) * 32).decode(),
+          "proof": {k: base64.b64encode(bytes([4]) * n).decode()
+                    for k, n in (("s", 64), ("p", 32), ("p2", 32), ("p1s", 64), ("p2s", 64))},
+          "sender_b64": base64.b64encode(bytes([5]) * 32).decode(),
+          "lsig_program_b64": base64.b64encode(bytes([0x0B, 0x31, 0x20])).decode()}
+
+    def hb_proof(self, last_valid, seed_b64):
+        self.hb_calls.append((last_valid, seed_b64))
+        return 0, "noise" + chr(10) + json.dumps(self.HB) + chr(10)
 
     def sh(self, cmd, timeout=180):
         if "goal clerk send --from-program" in cmd and "p26_false" in cmd:
@@ -183,6 +200,12 @@ class Phase26Env(FakeEnv):
         if path == "/v2/transactions/params":
             self.rest_calls.append((node, path))
             return {"min-fee": 1000, "last-round": self.round, "genesis-hash": base64.b64encode(bytes(32)).decode()}
+        if path.startswith("/v2/blocks/"):
+            self.rest_calls.append((node, path))
+            return {"block": {"seed": base64.b64encode(bytes([9]) * 32).decode()}}
+        if path.endswith("?exclude=all"):
+            seen = self.hb_round if self.hb_seen is None else self.hb_seen.get(node, self.hb_round)
+            return {"round": self.round + 10, "last-heartbeat": seen}
         return super().rest_json(path, node)
 
     def fetch_file_b64(self, path):
@@ -191,6 +214,10 @@ class Phase26Env(FakeEnv):
 
     def post_txn(self, node, raw):
         op = None
+        if b"p26_hb_grouped_valid_via_" in raw:
+            self.posts.append((node, raw))
+            self.hb_round = self.round + 1  # what the pending endpoint reports
+            return self.hb_status[node], json.dumps({"txId": txid(900 + len(self.posts))})
         if raw != b"signed-bytes":  # a hand-built phase26_probes group
             if self.round not in self.crafted:
                 self.crafted[self.round] = {
@@ -1116,6 +1143,37 @@ class Phase26ScenarioTest(unittest.TestCase):
         self.assertEqual([d["op"] for d in divs], ["p26_cross_type_lookup"])
         self.assertIn("message go=", divs[0]["problems"][0])
         self.assertEqual(w.counters["submit_divergence"], 1)
+
+    def test_valid_grouped_heartbeat_is_committed_through_each_node(self):
+        env = Phase26Env()
+        w, recs, steps = self.run_p26(env)
+        for node in ("go-node-1", "rust-node-4"):
+            op = "p26_hb_grouped_valid_via_" + node
+            self.assertEqual([(s["outcome"], s["ok"]) for s in steps[op]], [("confirmed", True)], op)
+            self.assertEqual(len(steps[op][0]["txids"]), 2)
+        self.assertEqual([(s["outcome"], s["ok"]) for s in steps["p26_hb_last_heartbeat"]], [("confirmed", True)])
+        # signed for last-valid = first-valid + 10, with the first-valid block's seed
+        self.assertEqual(len(env.hb_calls), 2)
+        self.assertEqual(env.hb_calls[0][1], base64.b64encode(bytes([9]) * 32).decode())
+        hb_posts = [n for n, raw in env.posts if b"p26_hb_grouped_valid_via_" in raw]
+        self.assertEqual(hb_posts, ["go-node-1", "rust-node-4"])
+
+    def test_a_heartbeat_refused_by_the_rust_node_fails_the_step(self):
+        env = Phase26Env()
+        env.hb_status = {"go-node-1": 200, "rust-node-4": 400}
+        w, recs, steps = self.run_p26(env)
+        self.assertEqual([(s["outcome"], s["ok"]) for s in steps["p26_hb_grouped_valid_via_rust-node-4"]],
+                         [("rejected", False)])
+        aborts = [r for r in recs if r["kind"] == "workload_abort"]
+        self.assertEqual([a["scenario"] for a in aborts], ["phase26/p26_valid_heartbeat"])
+
+    def test_a_different_last_heartbeat_is_a_divergence(self):
+        env = Phase26Env()
+        env.hb_seen = {"rust-node-4": 3}
+        w, recs, steps = self.run_p26(env)
+        divs = [r for r in recs if r["kind"] == "workload_divergence"]
+        self.assertEqual([d["op"] for d in divs], ["p26_hb_last_heartbeat"])
+        self.assertIn("rust-node-4 reports last-heartbeat 3", divs[0]["problems"][0])
 
     def test_go_not_reaching_the_rule_is_a_divergence_even_when_both_agree(self):
         # A protocol without AllowGroupedHeartbeats: both refuse the grouping.

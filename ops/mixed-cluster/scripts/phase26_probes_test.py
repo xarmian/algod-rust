@@ -7,6 +7,7 @@
 
     python3 ops/mixed-cluster/scripts/phase26_probes_test.py
 """
+import base64
 import hashlib
 import json
 import os
@@ -172,6 +173,54 @@ class Compare(unittest.TestCase):
     def test_message_of_reads_the_json_message_or_the_raw_text(self):
         self.assertEqual(p26.message_of('{"message":"m"}'), "m")
         self.assertEqual(p26.message_of(" plain \n"), "plain")
+
+
+class ValidHeartbeat(unittest.TestCase):
+    """Issue #2698 item 6: [app create, heartbeat from algo-hb-proof]."""
+
+    HB = {"address": "X", "address_b64": base64.b64encode(bytes([1]) * 32).decode(),
+          "vote_id_b64": base64.b64encode(bytes([2]) * 32).decode(), "key_dilution": 10,
+          "seed_b64": base64.b64encode(bytes([3]) * 32).decode(),
+          "proof": {k: base64.b64encode(bytes([4]) * n).decode()
+                    for k, n in (("s", 64), ("p", 32), ("p2", 32), ("p1s", 64), ("p2s", 64))},
+          "sender_b64": base64.b64encode(bytes([5]) * 32).decode(),
+          "lsig_program_b64": base64.b64encode(bytes([0x0B, 0x31, 0x20])).decode()}
+    LSIG_HEAD = bytes([0x82, 0xA4]) + b"lsig" + bytes([0x81, 0xA1]) + b"l" + bytes([0xC4, 3, 0x0B, 0x31, 0x20,
+                                                                                    0xA3]) + b"txn"
+
+    def test_address_matches_go(self):
+        # go basics.Address{}.String()
+        self.assertEqual(p26.address(bytes(32)), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY5HFKQ")
+
+    def test_heartbeat_fields_come_from_the_proof_json_and_carry_no_fee(self):
+        hb = p26.heartbeat_from_proof(5, 15, GH, self.HB)
+        self.assertNotIn("fee", hb)
+        self.assertEqual(hb["snd"], bytes([5]) * 32)
+        self.assertEqual(hb["hb"]["a"], bytes([1]) * 32)
+        self.assertEqual(hb["hb"]["vid"], bytes([2]) * 32)
+        self.assertEqual(hb["hb"]["sd"], bytes([3]) * 32)
+        self.assertEqual(hb["hb"]["kd"], 10)
+        self.assertEqual(sorted(hb["hb"]["prf"]), ["p", "p1s", "p2", "p2s", "s"])
+
+    def test_the_group_is_signed_grouped_and_its_txids_reported(self):
+        raw, txids = p26.valid_grouped_heartbeat(5, 15, GH, self.HB, 20000, b"note")
+        parts = split_msgpack_maps(raw)
+        self.assertEqual(len(parts), 2)
+        appl = parts[0]
+        self.assertTrue(appl.startswith(bytes([0x82, 0xA3]) + b"sig" + bytes([0xC4, 0x40])))
+        txn_bytes = appl[75:]
+        self.assertEqual(appl[7:71], ed.sign(p26.HB_APPL_SEED, b"TX" + txn_bytes))
+        self.assertIn(bytes([0xA4]) + b"apap" + bytes([0xC4, 3, 0x0A, 0x81, 0x01]), txn_bytes)
+        self.assertIn(bytes([0xA4]) + b"note" + bytes([0xC4, 4]) + b"note", txn_bytes)
+        # the heartbeat is authorized by the LogicSig, not a signature
+        self.assertTrue(parts[1].startswith(self.LSIG_HEAD))
+        hb_bytes = parts[1][len(self.LSIG_HEAD):]
+        grp = bytes([0xA3]) + b"grp" + bytes([0xC4, 0x20])
+        gids = {b[b.index(grp) + 6:][:32] for b in (txn_bytes, hb_bytes)}
+        self.assertEqual(len(gids), 1)
+        want = [base64.b32encode(hashlib.new("sha512_256", b"TX" + b).digest()).decode().rstrip("=")
+                for b in (txn_bytes, hb_bytes)]
+        self.assertEqual(txids, want)
 
 
 class PoolRetry(unittest.TestCase):

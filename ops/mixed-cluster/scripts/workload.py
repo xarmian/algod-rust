@@ -38,6 +38,7 @@ Usage:
 
 import argparse
 import base64
+import glob
 import hashlib
 import json
 import os
@@ -52,12 +53,18 @@ import urllib.request
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ed25519_py as ed  # noqa: E402
 import phase26_probes as p26  # noqa: E402
 import ports  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 WORKLOAD_DIR = os.path.join(ROOT, "workload")
+NETROOT = os.path.join(ROOT, "netroot")
+# Issue #2698 item 6: the heartbeat signer, built by `cargo build -p
+# algo-agreement-fuzz` (consensus-cluster-test does).
+HB_PROOF_BIN = os.environ.get(
+    "HB_PROOF_BIN", os.path.join(os.path.dirname(os.path.dirname(ROOT)), "target", "debug", "algo-hb-proof"))
 
 GO_CONTAINER = "phase6-go-node-1"
 DATA_DIR = "/algod/data"
@@ -268,6 +275,18 @@ class Env:
             return e.code, e.read().decode("utf-8", "replace")
         except (urllib.error.URLError, OSError) as e:
             return 0, "connect error: {}".format(e)
+
+    def hb_proof(self, last_valid, seed_b64):
+        """(rc, output) of algo-hb-proof on Wallet1's partkey (issue #2698)."""
+        keys = sorted(glob.glob(os.path.join(NETROOT, "Wallet1.*.partkey")))
+        if not keys:
+            return 1, "no Wallet1 partkey under " + NETROOT
+        if not os.path.exists(HB_PROOF_BIN):
+            return 1, "heartbeat signer not built: " + HB_PROOF_BIN
+        p = subprocess.run([HB_PROOF_BIN, "--partkey", keys[0], "--last-valid", str(last_valid),
+                            "--seed-b64", seed_b64], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=120, check=False)
+        return p.returncode, p.stdout.decode("utf-8", "replace")
 
     def fetch_file_b64(self, path: str):
         rc, out = self.sh("base64 -w0 {}".format(path))
@@ -1058,6 +1077,10 @@ class Workload:
           scheme's extra min fee and a rejecting ls program are refused with
           the same message by both nodes.
 
+        * #2544 (issue #2698 item 6): a VALID heartbeat (signed with go-node-1's
+          participation key by algo-hb-proof) grouped with an app creation is
+          committed through each node type, and both report the same
+          last-heartbeat afterwards, see p26_valid_heartbeat;
         * #2545 (issue #2698 item 8): a group larger than a block, refused
           by both nodes with go's ErrNoSpace, must not leave the pool's
           pending whole-block count raised (fee-per-byte stays 0 on both),
@@ -1065,7 +1088,8 @@ class Workload:
           consensus override.
 
         Each part runs even when an earlier one aborts."""
-        for part in (self.p26_crafted_groups, self.p26_cross_type, self.p26_sig_schemes, self.p26_pool_retry):
+        for part in (self.p26_crafted_groups, self.p26_cross_type, self.p26_sig_schemes, self.p26_valid_heartbeat,
+                     self.p26_pool_retry):
             try:
                 part()
             except ScenarioAbort as e:
@@ -1163,6 +1187,66 @@ class Workload:
             go_check=lambda m: "rejected by logic" in m,
             go_want="... rejected by logic ...",
         )
+
+    def hb_proof(self, last_valid, seed_b64):
+        """algo-hb-proof's JSON for go-node-1's account (Wallet1's genesis
+        participation key in netroot/)."""
+        rc, out = self.env.hb_proof(last_valid, seed_b64)
+        if rc != 0:
+            raise ScenarioAbort("algo-hb-proof failed (rc={}): {}".format(rc, out[-300:]))
+        return json.loads(out.strip().splitlines()[-1])
+
+    def p26_valid_heartbeat(self):
+        """Issue #2698 item 6 (#2544 / PR #2604): a heartbeat for go-node-1's
+        account, signed with its participation key (algo-hb-proof), grouped
+        with an app creation, is submitted once through go-node-1 and once
+        through the Rust node. Both must be committed, and both nodes must
+        then report the account's last-heartbeat as the round of the second
+        one (go `apply.Heartbeat` sets LastHeartbeat = round)."""
+        appl_sender = p26.address(ed.public_key(p26.HB_APPL_SEED))
+        self.ensure_balance(appl_sender, 2000000)
+        last_round = None
+        hb_addr = None
+        for node in ("go-node-1", "rust-node-4"):
+            self.gate()
+            op = "p26_hb_grouped_valid_via_" + node
+            params = self.env.rest_json("/v2/transactions/params")
+            gh = base64.b64decode(params["genesis-hash"])
+            first = int(params["last-round"])
+            last = first + p26.HB_LIFETIME
+            seed_b64 = self.env.rest_json("/v2/blocks/{}".format(first))["block"]["seed"]
+            hb = self.hb_proof(last, seed_b64)
+            hb_addr = hb["address"]
+            fee = 20 * int(params.get("min-fee") or 1000)
+            raw, txids = p26.valid_grouped_heartbeat(first, last, gh, hb, fee, self.note(op).encode())
+            status, body = self.pq_post(node, raw)
+            subs = [{"node": node, "status": status, "body": body[-160:]}]
+            rnd = self.pq_confirmed_round(txids[0], node) if status == 200 else None
+            outcome = "confirmed" if rnd is not None else "rejected"
+            rec = self.record_step(op, outcome, "confirmed", {"txids": txids, "round": rnd}, json.dumps(subs),
+                                   submissions=subs)
+            if not rec["ok"]:
+                raise ScenarioAbort("{} was not committed: {}".format(op, json.dumps(subs)[-300:]))
+            last_round = rnd
+        # Both nodes past the last heartbeat's round: the same LastHeartbeat.
+        views = {}
+        for _ in range(30):
+            views = {}
+            for node in ("go-node-1", "rust-node-4"):
+                info = self.env.rest_json("/v2/accounts/{}?exclude=all".format(hb_addr), node=node)
+                views[node] = (int(info.get("round") or 0), info.get("last-heartbeat"))
+            if all(r >= last_round for r, _ in views.values()):
+                break
+            self.env.sleep(1)
+        problems = ["{} reports last-heartbeat {} at round {}, want {}".format(n, hb_round, r, last_round)
+                    for n, (r, hb_round) in views.items() if hb_round != last_round]
+        rec = self.record_step("p26_hb_last_heartbeat", "error" if problems else "confirmed", "confirmed", {},
+                               json.dumps({"views": views, "problems": problems}))
+        if problems:
+            self.counters["submit_divergence"] += 1
+            rec["submit_divergence"] = True
+            self.emit({"kind": "workload_divergence", "seq": rec["seq"], "op": "p26_hb_last_heartbeat",
+                       "submissions": [], "problems": problems})
 
     def fee_per_byte(self, node):
         """The pool's stored fee-per-byte threshold (`fee` of

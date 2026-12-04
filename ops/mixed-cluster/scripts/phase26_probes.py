@@ -24,6 +24,7 @@ of the `future` cluster and requires the same status and message from both
 named after (`CASES[name]["go_check"]`). Pure functions: no cluster needed,
 see phase26_probes_test.py.
 """
+import base64
 import hashlib
 import json
 import os
@@ -291,3 +292,48 @@ def pool_retry_problems(attempts, admitted, fees):
             problems.append("{}: fee-per-byte go={} rust={}".format(
                 stage, got.get("go-node-1"), got.get("rust-node-4")))
     return problems
+
+
+# -- #2544 / PR #2604: a VALID heartbeat grouped with an app call (issue
+# #2698 item 6) ----------------------------------------------------------
+#
+# `algo-hb-proof` (crates/tools/algo-agreement-fuzz/src/bin) signs the block
+# seed of the heartbeat's first-valid round with a participation key file,
+# as go's heartbeat service does; this builds [app create, hb]: the app
+# creation pays both fees, the heartbeat is sent by go's accepting LogicSig.
+# Before AllowGroupedHeartbeats the group is refused by CheckTxnGroup; with
+# it, it must be committed and set the account's LastHeartbeat.
+
+HB_APPL_SEED = bytes([0x27]) * 32
+# "#pragma version 10\nint 1" assembled: version byte, pushint 1.
+TRUE_PROGRAM_V10 = bytes([0x0A, 0x81, 0x01])
+HB_LIFETIME = 10  # go heartbeat/service.go hbLifetime
+
+
+def address(pk):
+    """go basics.Address.String(): base32(pk || last 4 bytes of sha512/256(pk))."""
+    return base64.b32encode(pk + sha512_256(pk)[-4:]).decode().rstrip("=")
+
+
+def txid_str(txn):
+    return base64.b32encode(txid(txn)).decode().rstrip("=")
+
+
+def heartbeat_from_proof(first, last, genesis_hash, hb):
+    """The heartbeat transaction for algo-hb-proof's JSON `hb`."""
+    d = base64.b64decode
+    return {
+        "fv": first, "gh": genesis_hash, "lv": last, "snd": d(hb["sender_b64"]), "type": "hb",
+        "hb": {"a": d(hb["address_b64"]), "kd": int(hb["key_dilution"]),
+               "prf": {k: d(v) for k, v in hb["proof"].items()},
+               "sd": d(hb["seed_b64"]), "vid": d(hb["vote_id_b64"])},
+    }
+
+
+def valid_grouped_heartbeat(first, last, genesis_hash, hb, fee, note, seed=HB_APPL_SEED):
+    """(POST body, [appl txid, hb txid]) of [app create, valid heartbeat]."""
+    appl = dict(header("appl", first, last, genesis_hash, seed=seed, fee=fee),
+                apap=TRUE_PROGRAM_V10, apsu=TRUE_PROGRAM_V10, note=note)
+    g = with_group([appl, heartbeat_from_proof(first, last, genesis_hash, hb)])
+    lsig = {"lsig": {"l": base64.b64decode(hb["lsig_program_b64"])}, "txn": g[1]}
+    return enc(sign(g[0], seed)) + enc(lsig), [txid_str(t) for t in g]

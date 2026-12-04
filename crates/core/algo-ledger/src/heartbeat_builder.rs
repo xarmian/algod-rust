@@ -70,7 +70,10 @@ pub const HB_LIFETIME: u64 = 10;
 /// constant must keep producing signable messages for).
 const HB_SEED_PREFIX: &[u8] = b"SD";
 
-fn accepting_program() -> &'static [u8] {
+/// The assembled accepting LogicSig program heartbeats are sent with (go
+/// `heartbeat/service.go` `acceptingByteCode`); public so the harness's
+/// heartbeat signer (`algo-hb-proof`, issue #2698) sends the same bytes.
+pub fn accepting_program() -> &'static [u8] {
     static PROGRAM: OnceLock<Vec<u8>> = OnceLock::new();
     PROGRAM
         .get_or_init(|| {

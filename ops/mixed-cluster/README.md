@@ -222,6 +222,13 @@ space for transaction`), then each node must admit a payment and report
 fee-per-byte 0 (`/v2/transactions/params` `fee`), again after the next block;
 a pool that keeps the pending whole-block count of a refused group reports 4,
 then 1. Each try is a `workload_p26_pool_retry` record.
+`phase26` also commits a *valid* heartbeat grouped with an app creation through
+each node type (issue #2698 item 6, go v5.1.1 `AllowGroupedHeartbeats`):
+`algo-hb-proof` (built with `cargo build -p algo-agreement-fuzz`; `HB_PROOF_BIN`
+overrides the path) signs the first-valid block's seed with go-node-1's
+participation key (`netroot/Wallet1.*.partkey`), the workload adds go's accepting
+LogicSig sender and the group, and both nodes must then report the account's
+`last-heartbeat` as the second heartbeat's round.
 
 ## Verifying a soak (TASK-88 + TASK-95)
 
