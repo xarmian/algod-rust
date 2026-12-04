@@ -48,8 +48,18 @@
 
 use libp2p::StreamProtocol;
 
-/// Go: `network/p2p/http.go`'s `algorandP2pHTTPProtocol`.
+/// Go: `network/p2p/http.go`'s `algorandP2pHTTPProtocol`. In go this is only
+/// the name of the HTTP handler in libp2phttp's well-known protocol map
+/// (mounted at `/`), not a stream protocol: requests travel on
+/// [`LIBP2P_HTTP_PROTOCOL`] streams.
 pub const ALGORAND_HTTP_PROTOCOL: StreamProtocol = StreamProtocol::new("/algorand-http/1.0.0");
+
+/// The stream protocol HTTP over libp2p travels on (issue #2707): go-libp2p's
+/// `libp2phttp.ProtocolIDForMultistreamSelect`. go's server listens on it
+/// (`libp2phttp` `streamHostListen`), go's client opens it
+/// (`p2pHTTPRoundTripper.RoundTrip`, `network/p2p/http.go`) and go caps it per
+/// peer (`httpStreamsInboundPerPeer`, `network/p2p/p2p.go`).
+pub const LIBP2P_HTTP_PROTOCOL: StreamProtocol = StreamProtocol::new("/http/1.1");
 
 #[cfg(test)]
 mod tests {
@@ -58,5 +68,7 @@ mod tests {
     #[test]
     fn protocol_matches_go_constant() {
         assert_eq!(ALGORAND_HTTP_PROTOCOL.as_ref(), "/algorand-http/1.0.0");
+        // go-libp2p v0.47.0 `libp2phttp.ProtocolIDForMultistreamSelect`
+        assert_eq!(LIBP2P_HTTP_PROTOCOL.as_ref(), "/http/1.1");
     }
 }

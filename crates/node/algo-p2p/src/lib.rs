@@ -73,7 +73,7 @@ pub use host::{
     MessageValidationResult, P2pBehaviour, P2pBehaviourEvent, P2pHost, P2pHostConfig,
     DHT_LOOKUP_TIMEOUT, DIAL_TIMEOUT,
 };
-pub use httpproto::ALGORAND_HTTP_PROTOCOL;
+pub use httpproto::{ALGORAND_HTTP_PROTOCOL, LIBP2P_HTTP_PROTOCOL};
 pub use identity::{
     get_or_create_keypair, to_identity_signing_key, IdentityConfig, DEFAULT_PRIV_KEY_FILENAME,
 };

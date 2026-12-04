@@ -86,7 +86,7 @@ use algo_p2p::{
     handshake_v1_outbound, libp2p_stream, read_frame, resolve_dht_mode, should_initiate_stream,
     write_frame, DispatchError, IdentityConfig, IdentityTracker, LogLevel, MessageValidationResult,
     P2pBehaviourEvent, P2pHost, P2pHostConfig, PeerMetaHeaders, StreamManager,
-    ALGORAND_HTTP_PROTOCOL, ALGORAND_WS_PROTOCOL_V1, ALGORAND_WS_PROTOCOL_V22,
+    ALGORAND_WS_PROTOCOL_V1, ALGORAND_WS_PROTOCOL_V22, LIBP2P_HTTP_PROTOCOL,
 };
 use async_trait::async_trait;
 use hyper_util::rt::TokioIo;
@@ -1925,8 +1925,9 @@ pub struct P2pTransport {
     /// against. Set via [`Self::set_identity_dedup_hook`].
     identity_dedup_hook: Arc<Mutex<Option<Arc<dyn IdentityDedupHook>>>>,
     /// HTTP handlers registered via [`GossipNode::register_http_handler`],
-    /// served over inbound `/algorand-http/1.0.0` streams (issue #1024) —
-    /// the P2P-transport counterpart of [`algo_p2p::ALGORAND_HTTP_PROTOCOL`]
+    /// served over inbound `/http/1.1` streams (issue #1024, #2707: go's
+    /// libp2phttp stream protocol; [`algo_p2p::ALGORAND_HTTP_PROTOCOL`] is
+    /// only the name it is mounted under)
     /// go's `rpcs.LedgerService`/`rpcs.BlockService` register against via
     /// `HTTPServer.RegisterHTTPHandler` (`network/p2p/http.go`). Rebuilt
     /// (via [`Router::nest`]) on every `register_http_handler` call and
@@ -2210,7 +2211,8 @@ impl P2pTransport {
         // is what actually wires up the protocol handler on the shared swarm
         // behaviour.
         let mut incoming_http_streams =
-            stream_control.accept(ALGORAND_HTTP_PROTOCOL).map_err(|e| {
+            // go serves HTTP over libp2p on `/http/1.1` (libp2phttp), issue #2707.
+            stream_control.accept(LIBP2P_HTTP_PROTOCOL).map_err(|e| {
                 anyhow::anyhow!("failed to register algorand-http stream acceptor: {e}")
             })?;
         let http_stream_control = stream_control.clone();
@@ -3374,7 +3376,8 @@ impl P2pTransport {
     pub async fn open_http_stream(&self, peer: PeerId) -> Result<P2pRawStream, anyhow::Error> {
         self.http_stream_control
             .clone()
-            .open_stream(peer, ALGORAND_HTTP_PROTOCOL)
+            // go's client opens `/http/1.1` (`p2pHTTPRoundTripper`), issue #2707.
+            .open_stream(peer, LIBP2P_HTTP_PROTOCOL)
             .await
             .map_err(|e| anyhow::anyhow!("failed to open P2P HTTP stream to {peer}: {e}"))
     }
@@ -5234,6 +5237,7 @@ mod tests {
     /// broader catchpoint-over-HTTP test above.
     #[tokio::test]
     async fn p2p_http_server_reachable_with_non_routable_net_address() {
+        // (see also `http_is_served_on_go_libp2phttp_stream_protocol` below)
         use libp2p::futures::AsyncWriteExt;
 
         // Go: `cfg.NetAddress = ":0"` — no host, so go binds an
@@ -5289,6 +5293,51 @@ mod tests {
             response_str.ends_with("hello"),
             "expected the handler's fixed \"hello\" body, got: {response_str}"
         );
+    }
+
+    /// Issue #2707: go's HTTP-over-libp2p client (`p2pHTTPRoundTripper`)
+    /// opens a `/http/1.1` stream (go-libp2p `libp2phttp`) and writes the
+    /// request onto it; algod-rust must serve that stream protocol.
+    #[tokio::test]
+    async fn http_is_served_on_go_libp2phttp_stream_protocol() {
+        use libp2p::futures::AsyncWriteExt;
+
+        let (listener, dialer) = connected_pair().await;
+        let handler_router = Router::new().route("/test", axum::routing::get(|| async { "hello" }));
+        GossipNode::register_http_handler(&listener, "/", handler_router);
+        let listener_peer_id = listener.peer_id();
+
+        let go_http = libp2p::StreamProtocol::new("/http/1.1");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut stream = loop {
+            match dialer
+                .http_stream_control
+                .clone()
+                .open_stream(listener_peer_id, go_http.clone())
+                .await
+            {
+                Ok(stream) => break stream,
+                Err(e) if tokio::time::Instant::now() < deadline => {
+                    tracing::debug!(error = %e, "retrying /http/1.1 stream open");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => panic!("algod-rust does not serve /http/1.1 streams: {e}"),
+            }
+        };
+        let request = b"GET /test HTTP/1.1\r\nHost: p2p\r\nConnection: close\r\n\r\n";
+        stream.write_all(request).await.expect("write HTTP request");
+        stream.flush().await.expect("flush HTTP request");
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
+            .await
+            .expect("reading the HTTP response should not time out")
+            .expect("read HTTP response");
+        let response_str = String::from_utf8_lossy(&response);
+        assert!(
+            response_str.starts_with("HTTP/1.1 200"),
+            "got: {response_str}"
+        );
+        assert!(response_str.ends_with("hello"), "got: {response_str}");
     }
 
     /// End-to-end proof for issue #1127, mirroring go-algorand's
