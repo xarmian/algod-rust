@@ -51,7 +51,7 @@ use algo_network::block_fetcher::{
 use algo_network::gossip_node::UnicastPeer;
 use algo_network::peer_ranker::{
     create_peer_selector, ClassBasedPeerSelector, PeerClassKind, PeerSelector, PeersRetriever,
-    PEER_RANK_DOWNLOAD_FAILED,
+    PEER_RANK_DOWNLOAD_FAILED, PEER_RANK_NO_BLOCK_FOR_ROUND,
 };
 use algo_network::tag::Tag;
 
@@ -312,44 +312,56 @@ impl GossipBlockSource {
         peer: &dyn UnicastPeer,
         round: Round,
     ) -> std::result::Result<(BlockResponse, Vec<u8>), PeerFetchFailure> {
-        let topics = make_block_request_topics(round.0);
-
-        // Send the request and await the response, bounded by this call's
-        // own configured timeout (not the peer's connection-level
-        // default). `request_with_timeout` handles cleanup of pending
-        // tracker state on expiry.
-        let response_topics = peer
-            .request_with_timeout(Tag::UniEnsBlockReq, topics, self.config.request_timeout)
-            .await
-            .map_err(|e| PeerFetchFailure {
-                error: AlgoError::Network {
-                    message: format!(
-                        "WS block request failed for round {} from peer {}: {}",
-                        round,
-                        peer.get_address(),
-                        e
-                    ),
-                },
-                answered: false,
-            })?;
-
-        // Parse the response topics to get raw block+cert bytes.
-        let data = parse_block_response(&response_topics)
-            .map_err(|e| classify_parse_error(round, peer.get_address(), e))?;
-
-        // Decode block+cert from their raw msgpack bytes. decode_block_cert
-        // borrows the data, so we can move block_data into the return tuple
-        // afterward — avoiding a clone.
-        let response =
-            decode_block_cert(&data.block_data, &data.cert_data, round).map_err(|error| {
-                PeerFetchFailure {
-                    error: cannot_decode_block(round, peer.get_address(), error),
-                    answered: true,
-                }
-            })?;
-        Ok((response, data.block_data))
+        fetch_from_peer(peer, round, self.config.request_timeout).await
     }
+}
 
+/// [`GossipBlockSource::fetch_from_peer`] with an explicit per-request
+/// timeout, shared with [`CatchupFetchPass`].
+async fn fetch_from_peer(
+    peer: &dyn UnicastPeer,
+    round: Round,
+    request_timeout: Duration,
+) -> std::result::Result<(BlockResponse, Vec<u8>), PeerFetchFailure> {
+    let topics = make_block_request_topics(round.0);
+
+    // Send the request and await the response, bounded by this call's
+    // own configured timeout (not the peer's connection-level
+    // default). `request_with_timeout` handles cleanup of pending
+    // tracker state on expiry.
+    let response_topics = peer
+        .request_with_timeout(Tag::UniEnsBlockReq, topics, request_timeout)
+        .await
+        .map_err(|e| PeerFetchFailure {
+            error: AlgoError::Network {
+                message: format!(
+                    "WS block request failed for round {} from peer {}: {}",
+                    round,
+                    peer.get_address(),
+                    e
+                ),
+            },
+            answered: false,
+        })?;
+
+    // Parse the response topics to get raw block+cert bytes.
+    let data = parse_block_response(&response_topics)
+        .map_err(|e| classify_parse_error(round, peer.get_address(), e))?;
+
+    // Decode block+cert from their raw msgpack bytes. decode_block_cert
+    // borrows the data, so we can move block_data into the return tuple
+    // afterward — avoiding a clone.
+    let response =
+        decode_block_cert(&data.block_data, &data.cert_data, round).map_err(|error| {
+            PeerFetchFailure {
+                error: cannot_decode_block(round, peer.get_address(), error),
+                answered: true,
+            }
+        })?;
+    Ok((response, data.block_data))
+}
+
+impl GossipBlockSource {
     /// Fetch a block with retry/failover across available peers, returning
     /// both the decoded [`BlockResponse`] and the raw block msgpack bytes.
     ///
@@ -526,37 +538,114 @@ pub enum PassFetchError {
     Failed(AlgoError),
 }
 
-/// The peer selector of one catchup pass.
+/// The peer selector of one catchup pass, shared by every round the pass
+/// fetches.
+///
+/// go's `pipelinedFetch` makes ONE selector per pass
+/// (`ps := createPeerSelector(s.net)`, `catchup/service.go:535`) and hands it
+/// to every `fetchAndWrite` of the pass (`:571`). Each `fetchAndWrite`
+/// attempt asks it for one peer (`getNextPeer`, `:337`), makes one request
+/// (`innerFetch`, `:346`) and ranks the peer by the outcome (`:356-376`,
+/// `:427-428`). A failing peer therefore exhausts its class's tolerance
+/// (`classBasedPeerSelector.go:61-67`, `:107`) and `getNextPeer` fails, which
+/// ends the pass (`errCatchupNoPeer`, `service.go:337-340`, `:584-587`)
+/// until the next one (issue #2710). [`Self::fetch_block`] is one such
+/// attempt; a new pass is a new `CatchupFetchPass`.
 pub struct CatchupFetchPass {
+    /// go's `net.GetPeers`, re-read on every attempt (`refreshAvailablePeers`).
+    peer_addrs: Arc<GossipPeersRetriever>,
+    selector: StdMutex<ClassBasedPeerSelector>,
+    /// go's `CatchupGossipBlockFetchTimeoutSec` (`universalFetcher.go:133`).
     request_timeout: Duration,
 }
 
 impl CatchupFetchPass {
-    /// A fresh pass.
+    /// A fresh pass: go's `createPeerSelector` (`catchup/service.go:930-959`).
     pub fn new(request_timeout: Duration) -> Self {
-        Self { request_timeout }
+        let peer_addrs = Arc::new(GossipPeersRetriever {
+            addrs: StdMutex::new(Vec::new()),
+        });
+        let selector = StdMutex::new(create_peer_selector(
+            peer_addrs.clone() as Arc<dyn PeersRetriever>
+        ));
+        Self {
+            peer_addrs,
+            selector,
+            request_timeout,
+        }
     }
 
-    /// One attempt for `round` against `peers`.
+    /// One attempt of go's `fetchAndWrite` loop for `round`: pick the
+    /// best-ranked of the connected `peers`, ask it once and rank it by the
+    /// answer.
     pub async fn fetch_block(
         &self,
         peers: Vec<Arc<dyn UnicastPeer>>,
         round: Round,
     ) -> std::result::Result<(BlockResponse, Vec<u8>), PassFetchError> {
-        if peers.is_empty() {
+        *self
+            .peer_addrs
+            .addrs
+            .lock()
+            .expect("peer address list lock poisoned") =
+            peers.iter().map(|p| p.get_address().to_string()).collect();
+        // go: `psp, getPeerErr := peerSelector.getNextPeer()` (`service.go:337`)
+        let psp = self
+            .selector
+            .lock()
+            .expect("peer selector lock poisoned")
+            .get_next_peer()
+            .map_err(|_| PassFetchError::NoPeer)?;
+        let Some(peer) = peers.iter().find(|p| p.get_address() == psp.peer_id) else {
+            // The selector refreshed from this very list, so it only names
+            // a listed peer; treat the impossible case as go's no-peer.
             return Err(PassFetchError::NoPeer);
+        };
+        let started = Instant::now();
+        match fetch_from_peer(peer.as_ref(), round, self.request_timeout).await {
+            Ok(fetched) => {
+                // go: `peerDownloadDurationToRank` + `rankPeer` (`service.go:427-428`)
+                let mut selector = self.selector.lock().expect("peer selector lock poisoned");
+                let rank = selector.peer_download_duration_to_rank(&psp, started.elapsed());
+                selector.rank_peer(&psp, rank);
+                Ok(fetched)
+            }
+            Err(PeerFetchFailure { error, .. }) => {
+                // go: `failureRank := peerRankDownloadFailed`, or
+                // `peerRankNoBlockForRound` for a `noBlockForRoundError`
+                // (`service.go:356-359`); `rankPeer(psp, failureRank)` (`:376`).
+                // An undecodable or wrong-round block is a failed download.
+                let no_block = matches!(error, AlgoError::NotFound(_));
+                let rank = if no_block {
+                    PEER_RANK_NO_BLOCK_FOR_ROUND
+                } else {
+                    PEER_RANK_DOWNLOAD_FAILED
+                };
+                if no_block {
+                    debug!(
+                        round = %round,
+                        peer = peer.get_address(),
+                        "peer has no block for the round"
+                    );
+                } else {
+                    warn!(
+                        round = %round,
+                        peer = peer.get_address(),
+                        error = %error,
+                        "catchup block fetch failed, ranking peer down"
+                    );
+                }
+                self.selector
+                    .lock()
+                    .expect("peer selector lock poisoned")
+                    .rank_peer(&psp, rank);
+                Err(if no_block {
+                    PassFetchError::NoBlockForRound(error)
+                } else {
+                    PassFetchError::Failed(error)
+                })
+            }
         }
-        let source = GossipBlockSource::with_config(
-            peers,
-            GossipBlockSourceConfig {
-                request_timeout: self.request_timeout,
-                ..Default::default()
-            },
-        );
-        source.fetch_with_retry(round).await.map_err(|e| match e {
-            e @ AlgoError::NotFound(_) => PassFetchError::NoBlockForRound(e),
-            e => PassFetchError::Failed(e),
-        })
     }
 }
 
@@ -1133,8 +1222,14 @@ mod tests {
 
         let pass = CatchupFetchPass::new(Duration::from_secs(4));
         let (attempts, no_peer) = drive_fetch_and_write(&pass, &peers, 1).await;
-        assert!(no_peer, "the pass must run out of peers, not retry {attempts} times");
-        assert_eq!(attempts, 4, "tolerance 3: the fourth failure disables the class");
+        assert!(
+            no_peer,
+            "the pass must run out of peers, not retry {attempts} times"
+        );
+        assert_eq!(
+            attempts, 4,
+            "tolerance 3: the fourth failure disables the class"
+        );
         assert_eq!(peer.request_count(), 4);
 
         // The other rounds of the same pass share the selector: no request.
@@ -1197,7 +1292,10 @@ mod tests {
             assert!(failed(pass.fetch_block(peers.clone(), Round(r)).await));
         }
         // a success takes one off: two more failures fit before the fourth
-        let (resp, _) = pass.fetch_block(peers.clone(), Round(1)).await.expect("served");
+        let (resp, _) = pass
+            .fetch_block(peers.clone(), Round(1))
+            .await
+            .expect("served");
         assert_eq!(resp.block.round.0, 1);
         assert!(failed(pass.fetch_block(peers.clone(), Round(14)).await));
         assert!(failed(pass.fetch_block(peers.clone(), Round(15)).await));

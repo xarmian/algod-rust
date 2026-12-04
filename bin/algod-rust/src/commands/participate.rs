@@ -420,7 +420,16 @@ async fn fetch_block_via_unicast_peers(
                     round, e
                 )),
             })?;
+    Ok(fetched_block_cert(round, response, raw_block_data))
+}
 
+/// Build the catchup service's [`FetchedBlockCert`] from a decoded gossip
+/// block response and the raw block bytes it was decoded from.
+fn fetched_block_cert(
+    round: Round,
+    response: algo_types::BlockResponse,
+    raw_block_data: Vec<u8>,
+) -> FetchedBlockCert {
     // Extract raw payset blobs from the wire-format block bytes.
     // These are used for payset commitment verification, avoiding
     // re-encoding from typed structs which may lose unknown fields.
@@ -448,11 +457,78 @@ async fn fetch_block_via_unicast_peers(
     // those tags, rather than rmp_serde which expects Rust field
     // names.
     let cert = fetched_certificate(round, response.cert);
-    Ok(FetchedBlockCert {
+    FetchedBlockCert {
         block: response.block,
         cert,
         raw_payset_blobs,
-    })
+    }
+}
+
+/// Where a catchup pass gets its connected unicast peers: go's
+/// `net.GetPeers`, re-read on every `getNextPeer`
+/// (`catchup/peerSelector.go:457-511`).
+#[derive(Clone)]
+enum UnicastPeerSource {
+    Ws(Arc<WebsocketNetwork>),
+    P2p(Arc<P2pTransport>),
+}
+
+impl UnicastPeerSource {
+    async fn peers(&self) -> Vec<Arc<dyn algo_network::gossip_node::UnicastPeer>> {
+        match self {
+            Self::Ws(ws) => ws.get_unicast_peers().await,
+            Self::P2p(p2p) => p2p.unicast_peers(),
+        }
+    }
+}
+
+/// The fetcher of one periodic catchup pass ([`BlockFetcher::pass_fetcher`]):
+/// every `fetch_block` is one request to the peer the pass's selector picks,
+/// so a peer whose answers fail (an undecodable block included) is dropped
+/// from the pass after its class's tolerance, and the pass ends with
+/// [`FetchError::NoPeersAvailable`], go's `errCatchupNoPeer`
+/// (`catchup/service.go:337-340`, issue #2710). Before this every
+/// `fetch_block` built a new `GossipBlockSource`, and so a new selector,
+/// and one undecodable peer was asked about 170 times a second.
+struct UnicastPassFetcher {
+    source: UnicastPeerSource,
+    rt_handle: tokio::runtime::Handle,
+    pass: algo_rest_client::CatchupFetchPass,
+}
+
+impl UnicastPassFetcher {
+    fn new(
+        source: UnicastPeerSource,
+        rt_handle: tokio::runtime::Handle,
+        catchup_gossip_block_fetch_timeout: Duration,
+    ) -> Self {
+        Self {
+            source,
+            rt_handle,
+            pass: algo_rest_client::CatchupFetchPass::new(catchup_gossip_block_fetch_timeout),
+        }
+    }
+}
+
+impl BlockFetcher for UnicastPassFetcher {
+    fn fetch_block(&self, round: Round) -> Result<FetchedBlockCert, FetchError> {
+        // SAFETY: see `GossipBlockFetcher::fetch_block` — same
+        // background-thread / `block_on` constraint applies here.
+        self.rt_handle.block_on(async {
+            let peers = self.source.peers().await;
+            match self.pass.fetch_block(peers, round).await {
+                Ok((response, raw)) => Ok(fetched_block_cert(round, response, raw)),
+                Err(algo_rest_client::PassFetchError::NoPeer) => Err(FetchError::NoPeersAvailable),
+                // go: `noBlockForRoundError` (`universalFetcher.go:179-182`)
+                Err(algo_rest_client::PassFetchError::NoBlockForRound(_)) => {
+                    Err(FetchError::NoBlockForRound { round })
+                }
+                Err(algo_rest_client::PassFetchError::Failed(e)) => Err(FetchError::NetworkError(
+                    format!("block fetch failed for round {round}: {e}"),
+                )),
+            }
+        })
+    }
 }
 
 /// Turn a fetched response's certificate (`rmpv::Value`, go codec tags)
@@ -506,6 +582,14 @@ impl BlockFetcher for GossipBlockFetcher {
                 .await
         })
     }
+
+    fn pass_fetcher(&self) -> Option<Arc<dyn BlockFetcher>> {
+        Some(Arc::new(UnicastPassFetcher::new(
+            UnicastPeerSource::Ws(Arc::clone(&self.ws_network)),
+            self.rt_handle.clone(),
+            self.catchup_gossip_block_fetch_timeout,
+        )))
+    }
 }
 
 /// A concrete [`BlockFetcher`] that fetches blocks from peers via the P2P
@@ -534,6 +618,14 @@ impl BlockFetcher for P2pBlockFetcher {
                 .await
         })
     }
+
+    fn pass_fetcher(&self) -> Option<Arc<dyn BlockFetcher>> {
+        Some(Arc::new(UnicastPassFetcher::new(
+            UnicastPeerSource::P2p(Arc::clone(&self.p2p_transport)),
+            self.rt_handle.clone(),
+            self.catchup_gossip_block_fetch_timeout,
+        )))
+    }
 }
 
 /// Tries `primary`, falling back to `secondary` only if `primary` fails.
@@ -560,6 +652,16 @@ impl BlockFetcher for FallbackBlockFetcher {
                 self.secondary.fetch_block(round)
             }
         }
+    }
+
+    /// Each transport's pass fetcher, so both keep their peer ranking for the
+    /// whole pass (issue #2710).
+    fn pass_fetcher(&self) -> Option<Arc<dyn BlockFetcher>> {
+        let pass = |f: &Arc<dyn BlockFetcher>| f.pass_fetcher().unwrap_or_else(|| Arc::clone(f));
+        Some(Arc::new(FallbackBlockFetcher {
+            primary: pass(&self.primary),
+            secondary: pass(&self.secondary),
+        }))
     }
 }
 
