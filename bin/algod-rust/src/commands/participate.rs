@@ -6632,6 +6632,20 @@ fn rest_participation_store(
     Ok(Arc::new(std::sync::Mutex::new(store)))
 }
 
+/// go `wsNetwork.setup` / `NewIdentityChallengeScheme` (issue #2704): a
+/// non-empty `PublicAddress` gives a WS-only node a fresh random identity key
+/// and that address as its only dedup name; an empty one gives no identity.
+fn ws_only_identity(public_address: &str) -> Option<(ed25519_dalek::SigningKey, Vec<String>)> {
+    if public_address.is_empty() {
+        return None;
+    }
+    let seed: [u8; 32] = rand::random();
+    Some((
+        ed25519_dalek::SigningKey::from_bytes(&seed),
+        vec![public_address.to_string()],
+    ))
+}
+
 /// Import go-algorand `.partkey` files (the single-account
 /// `ParticipationAccount` schema written by `goal network create` /
 /// `algokey part generate`) into the multi-key participation *registry*
@@ -8136,6 +8150,31 @@ pub async fn run(
         }
         _ => gossip_node.clone() as Arc<dyn GossipNode>,
     };
+
+    // Issue #2704: a WS-only node with a `PublicAddress` takes part in go's
+    // netidentity exchange (go `wsNetwork.setup`: a fresh random key,
+    // `NetIdentityDedupNames(PublicAddress)` and one live peer per verified
+    // identity); without one it stays out of it, as go. Before
+    // `gossip_node.start()`, like the hybrid wiring above.
+    if matches!(network_mode, NetworkMode::WsOnly) {
+        if let Some((key, names)) = ws_only_identity(&node_config.public_address) {
+            let coordinator = Arc::new(dual_gossip_node::HybridIdentityCoordinator::new(
+                key.clone(),
+            ));
+            gossip_node.set_identity(
+                key,
+                Arc::new(dual_gossip_node::LegIdentityDedupHook::new(
+                    coordinator,
+                    dual_gossip_node::IdentityLeg::Ws,
+                )),
+            );
+            gossip_node.set_identity_addresses(names);
+            info!(
+                public_address = %node_config.public_address,
+                "netidentity exchange enabled (PublicAddress set)"
+            );
+        }
+    }
 
     // -----------------------------------------------------------------------
     // 3b. Construct the local tx broadcaster.
@@ -11282,6 +11321,21 @@ mod tests {
             .expect("query");
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].account, Address([0x2a; 32]));
+    }
+
+    /// Issue #2704: go's `NewIdentityChallengeScheme` only with a
+    /// PublicAddress.
+    #[test]
+    fn ws_only_identity_follows_public_address() {
+        assert!(ws_only_identity("").is_none());
+        let (a, names) = ws_only_identity("relay.example:4160").expect("identity");
+        assert_eq!(names, vec!["relay.example:4160".to_string()]);
+        let (b, _) = ws_only_identity("relay.example:4160").expect("identity");
+        assert_ne!(
+            a.verifying_key(),
+            b.verifying_key(),
+            "a fresh random key each time, as go's NewIdentityChallengeScheme"
+        );
     }
 
     /// An empty file is a distinct failure mode (an interrupted copy);
