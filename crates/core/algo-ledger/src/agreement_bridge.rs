@@ -1213,6 +1213,13 @@ impl crate::catchup_service::CatchupLedger for AgreementLedgerBridge {
         <Self as LedgerReader>::next_round(self)
     }
 
+    /// go `sync` (`catchup/service.go:746-752`): `SeedLookback` of the
+    /// protocol of `s.ledger.LastRound()`, 2 when the params cannot be read.
+    fn seed_lookback(&self) -> u64 {
+        let last = Round(<Self as LedgerReader>::next_round(self).0.saturating_sub(1));
+        <Self as LedgerReader>::consensus_params(self, last).map_or(2, |p| p.seed_lookback)
+    }
+
     fn ensure_block(&self, block: &algo_types::Block, cert: &Certificate) {
         // Delegate to the LedgerWriter implementation.
         <Self as LedgerWriter>::ensure_block(self, block, cert);

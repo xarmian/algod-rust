@@ -762,6 +762,14 @@ of 4, because with concurrency there is something for a slow round to idle. A
 worker whose round is fetched takes the next round while an earlier one is
 still slow, up to that window.
 
+The window opens the way go's does (#2718): a pass starts with
+`max(1, seedLookback)` rounds (go `limitedParallelRequests`,
+`catchup/service.go:520-524`), refills to the full window above only after a
+block completes within `uncapParallelDownloadRate` (1 s) of the previous one,
+and back to `seedLookback` after a slower one (`:590-597`; the previous
+completion time outlives the pass, as go's `prevBlockFetchTime`). Only the
+full window's size differs from go.
+
 Once ANY round's fetch has finally failed (normally the network tip: the
 lowest probing round out of attempts, or a higher round that gave up at once
 because a lower one is probing; the apply loop stops the pass at the first
