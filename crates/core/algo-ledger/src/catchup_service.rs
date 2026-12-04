@@ -5664,7 +5664,15 @@ mod tests {
         let (trigger_tx, trigger_rx) = crossbeam_channel::unbounded::<SyncWaiter>();
         let syncing = Arc::new(AtomicI64::new(0));
         let handle = thread::spawn(move || {
-            CatchupService::run_loop(shutdown_rx, trigger_rx, ledger_dyn, fetcher, syncing, 8)
+            CatchupService::run_loop(
+                shutdown_rx,
+                trigger_rx,
+                ledger_dyn,
+                fetcher,
+                syncing,
+                8,
+                CatchupService::ROUND_TIME_ESTIMATE,
+            )
         });
         // The startup pass finds nothing and ends; then open the peer and
         // ask for a sync.
@@ -5940,6 +5948,7 @@ mod tests {
                 &trigger_rx,
                 &syncing,
                 4,
+                &std::sync::Mutex::new(None),
                 Vec::new(),
             )
         });
@@ -6011,7 +6020,15 @@ mod tests {
         let syncing = Arc::new(AtomicI64::new(0));
         // One fetch slot: the only tip prober is the worker for round 11.
         let handle = thread::spawn(move || {
-            CatchupService::run_loop(shutdown_rx, trigger_rx, ledger_dyn, fetcher_dyn, syncing, 1)
+            CatchupService::run_loop(
+                shutdown_rx,
+                trigger_rx,
+                ledger_dyn,
+                fetcher_dyn,
+                syncing,
+                1,
+                CatchupService::ROUND_TIME_ESTIMATE,
+            )
         });
         // The startup pass applied 1..=10 and is probing round 11 (2nd probe).
         probe_rx.recv_timeout(Duration::from_secs(10)).unwrap();
