@@ -31,6 +31,7 @@ Usage (cluster running with PHASE6_PUBLIC_ADDRESS=1): identity_rejoin.py --out i
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -54,8 +55,16 @@ def exchanges_with(log_text, relay):
     return sum(1 for line in log_text.splitlines() if SUCCEEDED in line and relay in line)
 
 
+GO_RELAY_REMOTE = re.compile(r'"remote":"go-node-[0-9]:4161"')
+
+
 def duplicate_lines(log_text):
-    return [line.strip()[:300] for line in log_text.splitlines() if any(d in line for d in DUPLICATES)]
+    """Duplicate-identity refusals, except go relays deduplicating each other:
+    two relays that list each other both dial, and go keeps one of the two
+    connections ("peer deduplicated before adding ...", remote a go relay) -
+    that is the dedup working between go nodes, not a stale identity."""
+    return [line.strip()[:300] for line in log_text.splitlines()
+            if any(d in line for d in DUPLICATES) and not GO_RELAY_REMOTE.search(line)]
 
 
 def lockstep(rounds, tolerance=5):

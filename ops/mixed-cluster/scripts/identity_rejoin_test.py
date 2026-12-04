@@ -47,6 +47,13 @@ class Parsing(unittest.TestCase):
         self.assertEqual(len(ir.duplicate_lines(text)), 3)
         self.assertEqual(ir.duplicate_lines(RUST_LOG), [])
 
+    def test_go_relays_deduplicating_each_other_is_not_a_refusal(self):
+        line = ('{"level":"warning","msg":"peer deduplicated before adding because the identity is already known",'
+                '"remote":"go-node-1:4161"}')
+        self.assertEqual(ir.duplicate_lines(line), [])
+        rust = line.replace("go-node-1:4161", "172.18.0.5:41234")
+        self.assertEqual(len(ir.duplicate_lines(rust)), 1)
+
     def test_lockstep(self):
         self.assertTrue(ir.lockstep({"a": 10, "b": 15}))
         self.assertFalse(ir.lockstep({"a": 10, "b": 16}))

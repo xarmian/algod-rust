@@ -7864,6 +7864,31 @@ pub async fn run(
     // -------------------------------------------------------------------
     pool.on_new_block(&algo_types::Block::default(), &HashSet::new());
 
+    // Issue #2704: a WS-only node with a `PublicAddress` takes part in go's
+    // netidentity exchange (go `wsNetwork.setup`: a fresh random key,
+    // `NetIdentityDedupNames(PublicAddress)` and one live peer per verified
+    // identity); without one it stays out of it, as go. Before
+    // `gossip_node.start_arc()`, so the very first dials carry it.
+    if matches!(network_mode, NetworkMode::WsOnly) {
+        if let Some((key, names)) = ws_only_identity(&node_config.public_address) {
+            let coordinator = Arc::new(dual_gossip_node::HybridIdentityCoordinator::new(
+                key.clone(),
+            ));
+            gossip_node.set_identity(
+                key,
+                Arc::new(dual_gossip_node::LegIdentityDedupHook::new(
+                    coordinator,
+                    dual_gossip_node::IdentityLeg::Ws,
+                )),
+            );
+            gossip_node.set_identity_addresses(names);
+            info!(
+                public_address = %node_config.public_address,
+                "netidentity exchange enabled (PublicAddress set)"
+            );
+        }
+    }
+
     // Start the network (listener + mesh). TX-tag handler is already
     // wired AND the pool has its evaluator, so inbound transactions
     // cannot slip past during the startup window.
@@ -8149,31 +8174,6 @@ pub async fn run(
         }
         _ => gossip_node.clone() as Arc<dyn GossipNode>,
     };
-
-    // Issue #2704: a WS-only node with a `PublicAddress` takes part in go's
-    // netidentity exchange (go `wsNetwork.setup`: a fresh random key,
-    // `NetIdentityDedupNames(PublicAddress)` and one live peer per verified
-    // identity); without one it stays out of it, as go. Before
-    // `gossip_node.start()`, like the hybrid wiring above.
-    if matches!(network_mode, NetworkMode::WsOnly) {
-        if let Some((key, names)) = ws_only_identity(&node_config.public_address) {
-            let coordinator = Arc::new(dual_gossip_node::HybridIdentityCoordinator::new(
-                key.clone(),
-            ));
-            gossip_node.set_identity(
-                key,
-                Arc::new(dual_gossip_node::LegIdentityDedupHook::new(
-                    coordinator,
-                    dual_gossip_node::IdentityLeg::Ws,
-                )),
-            );
-            gossip_node.set_identity_addresses(names);
-            info!(
-                public_address = %node_config.public_address,
-                "netidentity exchange enabled (PublicAddress set)"
-            );
-        }
-    }
 
     // -----------------------------------------------------------------------
     // 3b. Construct the local tx broadcaster.
