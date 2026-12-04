@@ -28,6 +28,7 @@ Usage (cluster running from start.sh): array_form_server.py --out afp-server.jso
 """
 
 import argparse
+import base64
 import json
 import os
 import shutil
@@ -46,6 +47,9 @@ GO_IMAGE = "algorand/algod:5.1.1-stable"
 RUST_IMAGE = "algod-rust-phase6:local"
 PROXY_IMAGE = "python:3.12-alpine"
 TXSYNC_INTERVAL_S = 5
+# rounds behind go-node-1 that still count as caught up (a client reads its
+# round a moment after the tip was read)
+CATCHUP_TOLERANCE = 10
 
 
 # -- pure verdict --------------------------------------------------------------
@@ -208,7 +212,8 @@ def main(argv=None):
     net = network_of("phase6-go-node-1")
     genesis_id = open(os.path.join(netroot, ".phase6-genesis-id"), encoding="utf-8").read().strip()
     params = curl_json("phase6-go-node-1", "/v2/transactions/params")
-    genesis_hash = params["genesis-hash"]
+    # algod-rust's --genesis-hash is hex; REST gives base64
+    genesis_hash = base64.b64decode(params["genesis-hash"]).hex()
     for c in [PROXY] + list(CLIENTS.values()):
         sh(["docker", "rm", "-f", c])
     shutil.rmtree(work, ignore_errors=True)
@@ -271,7 +276,7 @@ def main(argv=None):
 
         def caught_up():
             tip = last_round("phase6-go-node-1") or 0
-            return all((last_round(CLIENTS[c]) or 0) >= tip - 3 for c in CLIENTS)
+            return all((last_round(CLIENTS[c]) or 0) >= tip - CATCHUP_TOLERANCE for c in CLIENTS)
         caught = bool(wait(caught_up, a.catchup_s))
         for c, (_, raw) in files.items():
             with open(os.path.join(work, "txsync.{}.stxn".format(ips[c])), "wb") as f:

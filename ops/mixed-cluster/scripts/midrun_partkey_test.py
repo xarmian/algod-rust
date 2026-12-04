@@ -162,5 +162,31 @@ First offset:      90
         self.assertTrue(p26.enc(t))  # canonically encodable
 
 
+class ConfirmedRound(unittest.TestCase):
+    class Env:
+        def __init__(self, rounds):
+            self.rounds = list(rounds)
+            self.paths = []
+
+        def rest_json(self, path, node="go-node-1"):
+            self.paths.append(path)
+            return {"confirmed-round": self.rounds.pop(0) if self.rounds else 0}
+
+    TIMEOUT = chr(10).join([
+        "Issued transaction from account X, txid ABCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNOPQRST (fee 1000)",
+        "Transaction ABCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNOPQRST still pending as of round 161", ""])
+
+    def test_a_wait_timeout_is_resolved_on_the_ledger(self):
+        env = self.Env([0, 163])
+        mp.time.sleep = lambda s: None
+        self.assertEqual(mp.confirmed_round(env, self.TIMEOUT), 163)
+        self.assertTrue(env.paths[0].endswith("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNOPQRST"))
+
+    def test_a_real_refusal_is_not_polled(self):
+        env = self.Env([163])
+        self.assertIsNone(mp.confirmed_round(env, "Couldn't broadcast tx: overspend"))
+        self.assertEqual(env.paths, [])
+
+
 if __name__ == "__main__":
     unittest.main()

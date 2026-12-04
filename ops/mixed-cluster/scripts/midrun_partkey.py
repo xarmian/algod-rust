@@ -163,6 +163,25 @@ def problems_of(s):
 
 # -- cluster I/O ------------------------------------------------------------
 
+def confirmed_round(env, goal_output, polls=30):
+    """goal gave up waiting ("still pending as of round N" / "timeout waiting
+    for round") although it submitted: the round the transaction it printed
+    was committed in, polled on go-node-1, else None."""
+    import workload as wl  # noqa: PLC0415
+    ids = wl.TXID_RE.findall(goal_output or "")
+    if not ids or not wl.WAIT_TIMEOUT_RE.search(goal_output):
+        return None
+    for _ in range(polls):
+        try:
+            info = env.rest_json("/v2/transactions/pending/{}".format(ids[-1]))
+            if int(info.get("confirmed-round") or 0) > 0:
+                return int(info["confirmed-round"])
+        except Exception:  # noqa: BLE001 - keep polling
+            pass
+        time.sleep(2)
+    return None
+
+
 def http(node, path, data=None, ports=None, token=None):
     """(status, body text) of one REST call; status 0 on a connect error."""
     import workload as wl  # noqa: PLC0415 - sibling; keeps the pure helpers importable alone
@@ -244,8 +263,8 @@ def main(argv=None):
     supply = env.rest_json("/v2/ledger/supply")
     amount = lj.stake_amount(supply["total-money"], a.percent)
     rc, out = env.goal("clerk send -f {} -t {} -a {}".format(funder, account, amount))
-    summary["fund_round"] = lj.committed_round(out)
-    if rc != 0 or summary["fund_round"] is None:
+    summary["fund_round"] = lj.committed_round(out) or confirmed_round(env, out)
+    if summary["fund_round"] is None:
         return finish(["funding the new account failed: " + out[-300:]])
 
     # 2. the key, installed on the algod-rust node only
@@ -287,8 +306,8 @@ def main(argv=None):
     b64 = base64.b64encode(p26.enc({"txn": txn})).decode()
     rc, out = env.sh("echo {} | base64 -d > {u} && goal clerk sign -i {u} -o {u}.s -d {dd} && "
                      "goal clerk rawsend -f {u}.s -d {dd} 2>&1".format(b64, u=unsigned, dd=wl.DATA_DIR))
-    keyreg_round = lj.committed_round(out)
-    if rc != 0 or keyreg_round is None:
+    keyreg_round = lj.committed_round(out) or confirmed_round(env, out)
+    if keyreg_round is None:
         return finish(["going online failed: " + out[-300:]])
     lookback = lj.balance_lookback(lj.consensus_params(a.netroot))
     activation = lj.activation_round(keyreg_round, lookback)
