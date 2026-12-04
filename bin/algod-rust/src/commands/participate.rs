@@ -11265,7 +11265,7 @@ mod tests {
         let path = dir.path().join("partkeys.sqlite");
         let agreement = ParticipationStore::open(&path).expect("agreement handle");
         let rest = rest_participation_store(&path).expect("rest handle");
-        let mut db = algo_ledger::erasable_db::ErasableDb::open(&dir.path().join("k.sqlite"))
+        let mut db = algo_ledger::erasable_db::ErasableDb::open(dir.path().join("k.sqlite"))
             .expect("partkey db");
         algo_ledger::participation::fill_db_with_participation_keys(
             &mut db,
