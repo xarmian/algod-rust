@@ -8,7 +8,14 @@
 `default` is the historical topology: the three Go relays peer with each other
 and the Rust participation node dials all three. Nothing changes for it.
 
-The two opt-in topologies isolate one Go PARTICIPATION node (go-node-3, 30 % of
+`shared-ip` (issue #2698 item 2) puts go-node-3 in go-node-2's network
+namespace (docker-compose.shared-ip.yml): the two Go relays have ONE IP and
+listen on 4161 / 4162 (REST 8080 / 8081). The Rust node dials all three, so
+two of its peers are behind one IP: go v5.1.1 keys the agreement proposal
+queue by the connection IP (`proposalSource` = `RoutingAddr`), and so must
+algod-rust (issue #2705).
+
+The two isolating topologies below isolate one Go PARTICIPATION node (go-node-3, 30 % of
 the stake) so that its only link to the rest of the cluster is one relay:
 
   rust-relay   go-node-3 dials only rust-node-4's WS-gossip listener (:4162),
@@ -35,9 +42,13 @@ import os
 import sys
 from collections import namedtuple
 
-TOPOLOGIES = ("default", "rust-relay", "go-relay")
+TOPOLOGIES = ("default", "rust-relay", "go-relay", "shared-ip")
 
-Plan = namedtuple("Plan", "name peers go3_net_address rust_force_relay sources")
+# go3_endpoint: go-node-3's REST EndpointAddress; compose_extra: the compose
+# file layered over docker-compose.yml (empty: none).
+Plan = namedtuple("Plan", "name peers go3_net_address rust_force_relay sources go3_endpoint compose_extra",
+                  defaults=("0.0.0.0:8080", ""))
+SHARED_GO3_PORT = "4162"  # go-node-3's NetAddress port inside go-node-2's namespace
 
 GO_PORT = "4161"        # the Go relays' NetAddress
 RUST_PORT = "4162"      # rust-node-4's --listen-address (WS gossip)
@@ -69,6 +80,15 @@ def plan(name):
              "go-node-3": ["go-node-1:4161"],
              "rust-node-4": ["go-node-1:4161", "go-node-2:4161"]},
             "", False, ("go-node-3", "go-node-1", "rust-node-4"))
+    if name == "shared-ip":
+        return Plan(
+            name,
+            {"go-node-1": ["go-node-2:4161", "go-node-2:" + SHARED_GO3_PORT],
+             "go-node-2": ["go-node-1:4161", "127.0.0.1:" + SHARED_GO3_PORT],
+             "go-node-3": ["go-node-1:4161", "127.0.0.1:4161"],
+             "rust-node-4": ["go-node-1:4161", "go-node-2:4161", "go-node-2:" + SHARED_GO3_PORT]},
+            "0.0.0.0:" + SHARED_GO3_PORT, False, ("go-node-1", "rust-node-4"),
+            "0.0.0.0:8081", "docker-compose.shared-ip.yml")
     raise ValueError("unknown topology {!r}: want {}".format(name, ", ".join(TOPOLOGIES)))
 
 
@@ -83,6 +103,8 @@ def env_lines(p):
         "PHASE6_RUST_PEERS=" + ",".join(p.peers["rust-node-4"]),
         "PHASE6_GO3_NET_ADDRESS=" + p.go3_net_address,
         "PHASE6_RUST_FORCE_RELAY=" + ("1" if p.rust_force_relay else "0"),
+        "PHASE6_GO3_ENDPOINT=" + p.go3_endpoint,
+        "PHASE6_COMPOSE_EXTRA=" + p.compose_extra,
     ]
 
 

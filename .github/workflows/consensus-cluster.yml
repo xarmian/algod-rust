@@ -97,6 +97,11 @@ on:
         type: choice
         options: ["no", "yes"]
         default: "no"
+      topology:
+        description: "default = the stock peer graph; shared-ip = go-node-3 in go-node-2's network namespace, so two of algod-rust's peers share one IP (issue #2698 item 2)"
+        type: choice
+        options: [default, shared-ip]
+        default: default
 
 concurrency:
   # Never run two clusters at once: they'd collide on host ports
@@ -346,6 +351,7 @@ jobs:
           MIDRUN_PARTKEY: ${{ github.event.inputs.midrun_partkey == 'yes' && '1' || '0' }}
           ARRAY_FORM_SERVER: ${{ github.event.inputs.array_form_server == 'yes' && '1' || '0' }}
           PHASE6_PUBLIC_ADDRESS: ${{ github.event.inputs.public_address == 'yes' && '1' || '0' }}
+          PHASE6_TOPOLOGY: ${{ github.event.inputs.topology || 'default' }}
         run: |
           set -euo pipefail
           # Issue #2694: start.sh (PHASE6_CONSENSUS_OVERRIDE) copies the file

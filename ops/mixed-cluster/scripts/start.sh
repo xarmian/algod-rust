@@ -46,7 +46,7 @@ ROOT="$(cd "$HERE/.." && pwd)"
 # go-node-3's NetAddress and whether the Rust node force-relays gossip.
 PHASE6_TOPOLOGY="${PHASE6_TOPOLOGY:-default}"
 if ! TOPOLOGY_ENV="$(python3 "$HERE/topology.py" env "$PHASE6_TOPOLOGY" | tr -d '\r')"; then
-    echo "error: PHASE6_TOPOLOGY='$PHASE6_TOPOLOGY' is not a topology (default, rust-relay, go-relay)" >&2
+    echo "error: PHASE6_TOPOLOGY='$PHASE6_TOPOLOGY' is not a topology (default, rust-relay, go-relay, shared-ip)" >&2
     exit 1
 fi
 while IFS= read -r topo_line; do
@@ -195,7 +195,11 @@ for node in Node1 Node2 Node3 Node4Rust Node5Go; do
         NET_ADDRESS="0.0.0.0:4161"
     fi
     NODE_HOST_PATH="$(host_path "$NETROOT/$node")"
-    CFG_KVS=("NetAddress=$NET_ADDRESS" "EndpointAddress=0.0.0.0:8080" "DNSBootstrapID=")
+    ENDPOINT_ADDRESS="0.0.0.0:8080"
+    # shared-ip topology (issue #2698 item 2): go-node-3 shares go-node-2's
+    # network namespace, so its REST listener needs its own port.
+    [ "$node" = "Node3" ] && ENDPOINT_ADDRESS="${PHASE6_GO3_ENDPOINT:-0.0.0.0:8080}"
+    CFG_KVS=("NetAddress=$NET_ADDRESS" "EndpointAddress=$ENDPOINT_ADDRESS" "DNSBootstrapID=")
     # Issue #2698 item 3: PHASE6_PUBLIC_ADDRESS=1 gives each Go relay its
     # PublicAddress (the name peers dial it by), which turns on go's
     # netidentity exchange (wsNetwork.setup). Cleared otherwise, so a
@@ -418,6 +422,12 @@ fi
 
 # -- 5. Start the Go nodes, then the Rust node -----------------------------
 cd "$ROOT"
+# A topology with its own compose layer (shared-ip): every compose call below
+# sees both files.
+if [ -n "${PHASE6_COMPOSE_EXTRA:-}" ]; then
+    export COMPOSE_FILE="docker-compose.yml:$PHASE6_COMPOSE_EXTRA"
+    echo "==> compose files: $COMPOSE_FILE"
+fi
 export PHASE6_GENESIS_ID="$GENESIS_ID"
 
 echo "==> docker compose up -d go-node-1 go-node-2 go-node-3"

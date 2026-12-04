@@ -1,0 +1,34 @@
+# Copyright (c) 2026 Algod DAO
+# SPDX-License-Identifier: MIT
+# See the LICENSE-MIT file in the repository root for the full license text.
+
+# Issue #2698 item 2: the `shared-ip` topology (scripts/topology.py). Layered
+# over docker-compose.yml by start.sh (COMPOSE_FILE) when
+# PHASE6_TOPOLOGY=shared-ip: go-node-3 runs in go-node-2's network
+# namespace, so the two Go relays have one IP. go-node-3 listens on 4162
+# (gossip) and 8081 (REST, published through go-node-2), the Rust node dials
+# go-node-2:4161 and go-node-2:4162, and its proposal queue must count them
+# as one source, like go v5.1.1 (`proposalSource` = the connection IP).
+
+services:
+  go-node-2:
+    ports:
+      - "127.0.0.1:${PHASE6_GO3_PORT:-4003}:8081"
+
+  go-node-3:
+    network_mode: "service:go-node-2"
+    networks: !reset []
+    ports: !reset []
+    depends_on:
+      - go-node-2
+    healthcheck:
+      test:
+        - CMD
+        - curl
+        - -f
+        - -H
+        - "X-Algo-API-Token: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        - http://localhost:8081/v2/status
+      interval: 5s
+      timeout: 3s
+      retries: 30

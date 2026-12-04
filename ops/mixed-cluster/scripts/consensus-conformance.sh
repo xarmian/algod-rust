@@ -393,6 +393,19 @@ for c in "${GO_CONTAINERS[@]}"; do
     docker logs --since "$LOG_SINCE" "$c" > "$OUT_DIR/$c.log" 2>&1 || true
 done
 
+# -- 3b. shared-ip topology: one proposal-queue source per IP (#2698) ---
+# go-node-2 and go-node-3 share one IP (PHASE6_TOPOLOGY=shared-ip); the Rust
+# node must queue their proposal payloads under that one IP, as go v5.1.1
+# (`proposalSource` = the connection IP, issue #2705).
+if [ "${PHASE6_TOPOLOGY:-default}" = "shared-ip" ]; then
+    ip_of() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1" 2>/dev/null; }
+    if python3 "$HERE/shared_ip_check.py" "$RUST_LOG" --go1-ip "$(ip_of phase6-go-node-1)"             --go2-ip "$(ip_of phase6-go-node-2)" --out "$OUT_DIR/shared_ip.json" > "$OUT_DIR/shared_ip.log" 2>&1; then
+        record "shared_ip_proposal_source" pass "$(tail -1 "$OUT_DIR/shared_ip.log")"
+    else
+        record "shared_ip_proposal_source" fail "$(tail -1 "$OUT_DIR/shared_ip.log")"
+    fi
+fi
+
 # -- 4. Analyze: proposer share, step coverage, cadence, lag ------------
 echo "==> analyze.py (proposer share, step coverage, cadence)"
 analyze_rc=0
