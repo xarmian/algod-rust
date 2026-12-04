@@ -690,6 +690,25 @@ for c in s['checks']:
     fi
 fi
 
+# -- 7c2. (opt-in) server-side array-form injection — issue #2698 item 5 -
+# A proxy in front of go-node-1 answers block and tx-sync requests of two
+# fresh client nodes (go v5.1.1 and algod-rust, the proxy their only peer)
+# with the array form of the struct; both must refuse it like go, and take
+# the map form (array_form_server.py). About 10 minutes.
+if [ "${ARRAY_FORM_SERVER:-0}" = "1" ]; then
+    echo "==> server-side array-form injection (issue #2698 item 5)"
+    afs_rc=0
+    python3 "$HERE/array_form_server.py" --out "$OUT_DIR/array_form_server.json"         > "$OUT_DIR/array_form_server.log" 2>&1 || afs_rc=$?
+    tail -8 "$OUT_DIR/array_form_server.log" || true
+    mkdir -p "$OUT_DIR/array_form_server"
+    cp "$ROOT/netroot/afp/"*.log "$ROOT/netroot/afp/requests.jsonl" "$OUT_DIR/array_form_server/" 2>/dev/null || true
+    if [ "$afs_rc" -eq 0 ]; then
+        record "array_form_server" pass "$(tail -1 "$OUT_DIR/array_form_server.log")"
+    else
+        record "array_form_server" fail             "array_form_server.py exited $afs_rc — see $OUT_DIR/array_form_server.log / array_form_server.json"
+    fi
+fi
+
 # -- 7d. TX gossip reaches every node, both directions — issue #2154 ----
 # Payments submitted to go-node-1 must appear in the pools of the other three
 # nodes (the Rust participation node included: #2150), and payments submitted

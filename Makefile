@@ -821,6 +821,8 @@ consensus-cluster-analyzer: ## Unit-test the #470 soak-analyzer logic (no Docker
 	python3 $(PHASE6_CLUSTER)/scripts/workload_test.py
 	python3 $(PHASE6_CLUSTER)/scripts/phase26_probes_test.py
 	python3 $(PHASE6_CLUSTER)/scripts/midrun_partkey_test.py
+	python3 $(PHASE6_CLUSTER)/scripts/array_form_proxy_test.py
+	python3 $(PHASE6_CLUSTER)/scripts/array_form_server_test.py
 	python3 $(PHASE6_CLUSTER)/scripts/pq_evidence_test.py
 	python3 $(PHASE6_CLUSTER)/scripts/unknown_field_parity_test.py
 	python3 $(PHASE6_CLUSTER)/scripts/upgradeprop_check_test.py
