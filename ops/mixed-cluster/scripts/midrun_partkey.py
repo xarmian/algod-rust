@@ -15,8 +15,10 @@ algod-rust node and follows it past the balance lookback:
   2. `algokey part generate` makes a participation key for it, which is
      installed on the algod-rust node only (POST /v2/participation); no go
      node holds it (go-node-1's GET /v2/participation must not list it);
-  3. `goal account changeonlinestatus --partkeyfile ... --fee 2000000` takes
-     the account online and IncentiveEligible (go's Payouts.GoOnlineFee), so
+  3. a keyreg built from `algokey part info` (`goal account
+     changeonlinestatus` would look the key up in go-node-1's own registry),
+     fee 2000000, signed by go-node-1's wallet, takes the account online and
+     IncentiveEligible (go's Payouts.GoOnlineFee), so
      go's absenteeism and expiry rules watch it (LastHeartbeat = keyreg round
      + lookback);
   4. once the chain is --margin rounds past the activation round (keyreg +
@@ -38,6 +40,7 @@ Usage (cluster running): midrun_partkey.py --out midrun_partkey.json
 """
 
 import argparse
+import base64
 import json
 import os
 import subprocess
@@ -50,6 +53,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import late_join as lj  # noqa: E402
+import phase26_probes as p26  # noqa: E402
 
 GO_ONLINE_FEE = 2_000_000  # go config Payouts.GoOnlineFee (IncentiveEligible)
 GO_NODE = "go-node-1"
@@ -61,6 +65,39 @@ PART_FIELDS = ("vote-participation-key", "selection-participation-key", "vote-fi
 
 
 # -- pure helpers (unit-tested in midrun_partkey_test.py) -------------------
+
+def parse_part_info(text):
+    """`algokey part info` output -> the keyreg fields, or None."""
+    want = {"VRF public key": "selkey", "Voting public key": "votekey", "State proof key": "sprfkey",
+            "First round": "votefst", "Last round": "votelst", "Key dilution": "votekd"}
+    out = {}
+    for line in text.splitlines():
+        name, _, val = line.partition(":")
+        key = want.get(name.strip())
+        if key:
+            val = val.strip()
+            out[key] = int(val) if key in ("votefst", "votelst", "votekd") else val
+    need = ("selkey", "votekey", "votefst", "votelst", "votekd")
+    return out if all(k in out for k in need) else None
+
+
+def address_bytes(addr):
+    """The 32 public-key bytes of an Algorand address."""
+    raw = base64.b32decode(addr + "=" * (-len(addr) % 8))
+    if len(raw) != 36:
+        raise ValueError("not an address: " + addr)
+    return raw[:32]
+
+
+def keyreg_txn(info, sender, first, last, genesis_hash, fee):
+    """An online keyreg for the keys in `info` (parse_part_info)."""
+    txn = {"fee": fee, "fv": first, "gh": genesis_hash, "lv": last, "snd": sender, "type": "keyreg",
+           "selkey": base64.b64decode(info["selkey"]), "votekey": base64.b64decode(info["votekey"]),
+           "votefst": info["votefst"], "votelst": info["votelst"], "votekd": info["votekd"]}
+    if info.get("sprfkey"):
+        txn["sprfkey"] = base64.b64decode(info["sprfkey"])
+    return txn
+
 
 def scan_headers(headers, watched):
     """headers: [(round, block header dict from /v2/blocks/<r>)].
@@ -232,8 +269,23 @@ def main(argv=None):
     go_keys = get_json(GO_NODE, "/v2/participation") or []
     summary["go_holds_key"] = any(k.get("address") == account for k in go_keys)
 
-    # 3. online + IncentiveEligible, with the key file's keys
-    rc, out = env.goal("account changeonlinestatus --partkeyfile {} --fee {}".format(keyfile, GO_ONLINE_FEE))
+    # 3. online + IncentiveEligible, with the key file's keys. `goal account
+    # changeonlinestatus` looks the key up in go-node-1's own registry, which
+    # must not hold it, so the keyreg is built from `algokey part info` and
+    # signed by go-node-1's wallet (the account's spending key).
+    rc, info_text = env.sh("algokey part info --keyfile {} 2>&1".format(keyfile))
+    info = parse_part_info(info_text) if rc == 0 else None
+    if info is None:
+        return finish(["algokey part info failed: " + info_text[-300:]])
+    summary["key"] = info
+    params = env.rest_json("/v2/transactions/params")
+    cur = int(params["last-round"])
+    txn = keyreg_txn(info, address_bytes(account), cur, cur + 500, base64.b64decode(params["genesis-hash"]),
+                     GO_ONLINE_FEE)
+    unsigned = "{}/midrun-keyreg.txn".format(wl.WORK_DIR)
+    b64 = base64.b64encode(p26.enc(txn)).decode()
+    rc, out = env.sh("echo {} | base64 -d > {u} && goal clerk sign -i {u} -o {u}.s -d {dd} && "
+                     "goal clerk rawsend -f {u}.s -d {dd} 2>&1".format(b64, u=unsigned, dd=wl.DATA_DIR))
     keyreg_round = lj.committed_round(out)
     if rc != 0 or keyreg_round is None:
         return finish(["going online failed: " + out[-300:]])

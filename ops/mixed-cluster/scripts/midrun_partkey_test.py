@@ -126,5 +126,41 @@ class Verdict(unittest.TestCase):
         self.assertEqual(s, before)
 
 
+class Keyreg(unittest.TestCase):
+    INFO = """Parent address:    AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY5HFKQ
+VRF public key:    AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
+Voting public key: AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=
+State proof key:   AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw==
+State proof key lifetime:   256
+First round:       90
+Last round:        100090
+Key dilution:      317
+First batch:       0
+First offset:      90
+"""
+
+    def test_parse_part_info(self):
+        info = mp.parse_part_info(self.INFO)
+        self.assertEqual((info["votefst"], info["votelst"], info["votekd"]), (90, 100090, 317))
+        self.assertTrue(info["selkey"].startswith("AQEB"))
+        self.assertIsNone(mp.parse_part_info("error: no such file"))
+
+    def test_address_bytes(self):
+        self.assertEqual(mp.address_bytes("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY5HFKQ"), bytes(32))
+        with self.assertRaises(ValueError):
+            mp.address_bytes("AAAA")
+
+    def test_keyreg_txn(self):
+        t = mp.keyreg_txn(mp.parse_part_info(self.INFO), bytes([7]) * 32, 5, 505, bytes(32), 2000000)
+        self.assertEqual(t["type"], "keyreg")
+        self.assertEqual(t["fee"], 2000000)
+        self.assertEqual(t["selkey"], bytes([1]) * 32)
+        self.assertEqual(t["votekey"], bytes([2]) * 32)
+        self.assertEqual(t["sprfkey"], bytes([3]) * 64)
+        self.assertEqual((t["votefst"], t["votelst"], t["votekd"]), (90, 100090, 317))
+        import phase26_probes as p26  # noqa: PLC0415
+        self.assertTrue(p26.enc(t))  # canonically encodable
+
+
 if __name__ == "__main__":
     unittest.main()
