@@ -5803,34 +5803,6 @@ mod tests {
         server_net.stop().await;
     }
 
-    /// Go: `TestPeeringIncorrectDeduplicationName` (`network/wsNetwork_test.go:1755`)
-    /// — "if the receiver can't match the Address in the challenge to its
-    /// PublicAddress, identities aren't exchanged, but peering continues."
-    /// go constructs this by giving the *receiving* side a `PublicAddress`
-    /// that doesn't match the address the dialer actually used to reach it
-    /// (`"no:3333"` vs. its real bound address), so
-    /// `identityChallengePublicKeyScheme.VerifyRequestAndAttachResponse`'s
-    /// address-consistency check fails and the receiver skips attaching a
-    /// response, even though it does have identity wired up.
-    ///
-    /// This crate's equivalent check lives in
-    /// `identity::verify_challenge_and_respond` (called from
-    /// `gossip_upgrade_handler`): it verifies the challenge's embedded
-    /// `public_address` (the address the *dialer* claims it dialed) against
-    /// [`WebsocketNetwork::own_addresses`] (the relay's configured
-    /// `net_address` plus its actual bound `listen_addr`) and returns
-    /// `IdentityError::AddressNotMatched` on a mismatch — which
-    /// `gossip_upgrade_handler` treats as "skip identity, but let the
-    /// connection through" (its `Err(e) => { ...; None }` arm), exactly
-    /// mirroring go's "peering continues" outcome.
-    ///
-    /// Reproduced here with a real dialer that has identity configured but
-    /// reaches the relay through a hostname alias (`localhost:<port>`)
-    /// instead of the relay's actual bound address (`127.0.0.1:<port>`) —
-    /// a real, live "the name the dialer claims doesn't match who actually
-    /// answered" mismatch, the same shape as go's inconsistent
-    /// `PublicAddress`, without needing this crate to support a
-    /// `PublicAddress`-style config override just to construct it.
     /// Issue #2704: with dedup names set (go `NetIdentityDedupNames(
     /// PublicAddress)`), a challenge naming one of them is answered even
     /// though it is not the bound address, and one naming only the bound
@@ -5869,6 +5841,72 @@ mod tests {
         server_net.stop().await;
     }
 
+    /// Issue #2705: a peer dialed by host name is routed by the IP of its
+    /// connection (go `wsPeer.ipAddr()`), and the messages read from it carry
+    /// that routing address.
+    #[tokio::test]
+    async fn a_peer_dialed_by_name_is_routed_by_its_connection_ip() {
+        use crate::connect::try_connect;
+
+        let (server_net, _captured) = start_capturing_relay("testnet-v1.0").await;
+        let (addr, _) = server_net.address();
+        let port = addr.rsplit(':').next().expect("port");
+        let handle = try_connect(
+            &format!("localhost:{port}"),
+            &ConnectConfig {
+                genesis_id: "testnet-v1.0".to_string(),
+                ..ConnectConfig::default()
+            },
+        )
+        .await
+        .expect("peering");
+        let routing = Peer::routing_addr(&handle).to_vec();
+        // localhost is 127.0.0.1 or ::1 (go: the low 4 bytes, 0.0.0.1)
+        assert!(
+            routing == vec![127, 0, 0, 1] || routing == vec![0, 0, 0, 1],
+            "routed by the connection's IP, not the name: {routing:?}"
+        );
+        assert_eq!(handle.sender().routing_addr(), routing.as_slice());
+        let msg = crate::message::IncomingMessage::with_peer(
+            Tag::ProposalPayload,
+            vec![1],
+            "localhost".to_string(),
+            0,
+            Arc::new(handle.sender()),
+        );
+        assert_eq!(msg.sender_routing_addr, Some(routing));
+        handle.close();
+        server_net.stop().await;
+    }
+
+    /// Go: `TestPeeringIncorrectDeduplicationName` (`network/wsNetwork_test.go:1755`)
+    /// — "if the receiver can't match the Address in the challenge to its
+    /// PublicAddress, identities aren't exchanged, but peering continues."
+    /// go constructs this by giving the *receiving* side a `PublicAddress`
+    /// that doesn't match the address the dialer actually used to reach it
+    /// (`"no:3333"` vs. its real bound address), so
+    /// `identityChallengePublicKeyScheme.VerifyRequestAndAttachResponse`'s
+    /// address-consistency check fails and the receiver skips attaching a
+    /// response, even though it does have identity wired up.
+    ///
+    /// This crate's equivalent check lives in
+    /// `identity::verify_challenge_and_respond` (called from
+    /// `gossip_upgrade_handler`): it verifies the challenge's embedded
+    /// `public_address` (the address the *dialer* claims it dialed) against
+    /// [`WebsocketNetwork::own_addresses`] (the relay's configured
+    /// `net_address` plus its actual bound `listen_addr`) and returns
+    /// `IdentityError::AddressNotMatched` on a mismatch — which
+    /// `gossip_upgrade_handler` treats as "skip identity, but let the
+    /// connection through" (its `Err(e) => { ...; None }` arm), exactly
+    /// mirroring go's "peering continues" outcome.
+    ///
+    /// Reproduced here with a real dialer that has identity configured but
+    /// reaches the relay through a hostname alias (`localhost:<port>`)
+    /// instead of the relay's actual bound address (`127.0.0.1:<port>`) —
+    /// a real, live "the name the dialer claims doesn't match who actually
+    /// answered" mismatch, the same shape as go's inconsistent
+    /// `PublicAddress`, without needing this crate to support a
+    /// `PublicAddress`-style config override just to construct it.
     #[tokio::test]
     async fn incorrect_dedup_name_skips_identity_but_peering_continues() {
         use crate::connect::try_connect;

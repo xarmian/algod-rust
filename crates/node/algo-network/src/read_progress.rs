@@ -361,6 +361,11 @@ impl<S> ProgressIo<S> {
         Self { io, tap: None }
     }
 
+    /// The wrapped stream (e.g. to read the connection's peer address).
+    pub fn get_ref(&self) -> &S {
+        &self.io
+    }
+
     /// The handle the read loops wait on, or `None` for an untracked stream.
     pub fn progress(&self) -> Option<ReadProgress> {
         self.tap.as_ref().map(|tap| ReadProgress {

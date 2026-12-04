@@ -506,6 +506,9 @@ async fn try_connect_inner(
     let mut peer_cfg = config.peer_config.clone().unwrap_or_default();
     // Issue #2612: the frame follower under this connection's websocket
     peer_cfg.read_progress = ws_stream.get_ref().progress();
+    // Issue #2705: the connection's IP is the peer's routing address (go
+    // `wsPeer.ipAddr()`), whatever name it was dialed by.
+    peer_cfg.socket_ip = socket_ip_of(ws_stream.get_ref().get_ref());
     if peer_cfg.request_tracker.is_none() {
         peer_cfg.request_tracker = Some(Arc::new(RequestTracker::new()));
     }
@@ -952,6 +955,16 @@ fn filter_ascii(s: &str, max_len: usize) -> String {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// The remote IP of the TCP connection under a dialed websocket (go
+/// `conn.RemoteAddr()`); `None` for a TLS stream, whose socket this crate does
+/// not reach (the address string is parsed instead).
+fn socket_ip_of(stream: &MaybeTlsStream<TcpStream>) -> Option<std::net::IpAddr> {
+    match stream {
+        MaybeTlsStream::Plain(tcp) => tcp.peer_addr().ok().map(|a| a.ip()),
+        _ => None,
+    }
+}
 
 #[cfg(test)]
 mod tests {

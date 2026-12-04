@@ -118,13 +118,17 @@ impl IncomingMessage {
         received_at: i64,
         peer: Arc<PeerSender>,
     ) -> Self {
+        // The peer's routing address, when known (issue #2705: the proposal
+        // queue keys by it, go `proposalSource`).
+        let routing = peer.routing_addr();
+        let sender_routing_addr = (!routing.is_empty()).then(|| routing.to_vec());
         Self {
             tag,
             data,
             sender,
             received_at,
             peer: Some(peer),
-            sender_routing_addr: None,
+            sender_routing_addr,
         }
     }
 }

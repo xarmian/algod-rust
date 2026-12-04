@@ -371,6 +371,12 @@ pub struct WsPeerConfig {
     /// connection a dialer opens with this config (a test knob; the dialer reads
     /// it, [`WsPeer`] does not).
     pub max_message_read_duration: Option<Duration>,
+    /// The IP of the TCP connection under an outbound peer (go
+    /// `wsPeer.ipAddr()`, `conn.RemoteAddr()`), set by the dialer. Its routing
+    /// address keys the agreement proposal queue (go v5.1.1 `proposalSource`),
+    /// so a peer dialed by host name must not be keyed by the name (issue
+    /// #2705). `None` falls back to parsing the remote address string.
+    pub socket_ip: Option<std::net::IpAddr>,
 }
 
 /// Shared identity state: `(verified public key if any, verified flag)`.
@@ -537,6 +543,7 @@ impl WsPeer {
         let request_tracker = self.config.request_tracker;
         let network_metrics = self.config.network_metrics;
         let origin_address = self.config.origin_address;
+        let socket_ip = self.config.socket_ip;
         let read_progress = self.config.read_progress;
         let request_timeout = self
             .config
@@ -555,11 +562,17 @@ impl WsPeer {
 
         // Create a shareable PeerSender that the read loop can attach to
         // IncomingMessages so that handlers can respond to the peer.
+        // go `wsPeer.RoutingAddr()`: the connection's IP (issue #2705).
+        let routing_addr = compute_routing_addr(
+            socket_ip.or_else(|| parse_remote_ip(&remote_addr)),
+            origin_address.as_deref(),
+        );
         let peer_sender = Arc::new(PeerSender {
             send_high_prio: self.send_high_prio_tx.clone(),
             send_bulk: self.send_bulk_tx.clone(),
             closing: closing.clone(),
             remote_addr: remote_addr.clone(),
+            routing_addr: routing_addr.clone(),
         });
 
         // Stateful vote compression negotiation: `features` is already the
@@ -620,9 +633,6 @@ impl WsPeer {
             remote_addr.clone(),
         ));
 
-        let routing_addr =
-            compute_routing_addr(parse_remote_ip(&remote_addr), origin_address.as_deref());
-
         PeerHandle {
             send_high_prio: self.send_high_prio_tx,
             send_bulk: self.send_bulk_tx,
@@ -661,9 +671,19 @@ pub struct PeerSender {
     closing: CancellationToken,
     /// Remote address of the peer (e.g. "1.2.3.4:4160").
     remote_addr: String,
+    /// The peer's routing address (go `RoutingAddr`, see
+    /// [`Peer::routing_addr`]); empty when unknown. Carried onto the
+    /// messages read from the peer (issue #2705).
+    routing_addr: Vec<u8>,
 }
 
 impl PeerSender {
+    /// The peer's routing address (go `wsPeer.RoutingAddr()`); empty when
+    /// unknown.
+    pub fn routing_addr(&self) -> &[u8] {
+        &self.routing_addr
+    }
+
     /// Send a message on the bulk (normal priority) channel.
     #[allow(clippy::result_large_err)]
     pub fn send(&self, msg: OutgoingMessage) -> Result<(), PeerError> {
@@ -847,6 +867,7 @@ impl PeerHandle {
             send_bulk: self.send_bulk.clone(),
             closing: self.closing.clone(),
             remote_addr: self.remote_addr.clone(),
+            routing_addr: self.routing_addr.clone(),
         }
     }
 
@@ -982,6 +1003,11 @@ impl PeerHandle {
             "inbound: vpack vote compression negotiated for this connection"
         );
 
+        // go `wsPeer.RoutingAddr()` (origin address, else the connection IP),
+        // carried onto every message read from this peer (issue #2705).
+        let routing_addr =
+            compute_routing_addr(parse_remote_ip(&remote_addr), origin_address.as_deref());
+        let read_routing_addr = routing_addr.clone();
         let read_closing = closing.clone();
         let read_addr = remote_addr.clone();
         let read_outgoing_filter = outgoing_filter.clone();
@@ -1257,7 +1283,8 @@ impl PeerHandle {
                                         sender: read_addr.clone(),
                                         received_at: now_ns,
                                         peer: None,
-                                        sender_routing_addr: None,
+                                        sender_routing_addr: (!read_routing_addr.is_empty())
+                                            .then(|| read_routing_addr.clone()),
                                     };
                                     if incoming_tx.send(incoming).await.is_err() {
                                         break;
@@ -1376,9 +1403,6 @@ impl PeerHandle {
         let keepalive_handle = tokio::spawn(async move {
             keepalive_closing.cancelled().await;
         });
-
-        let routing_addr =
-            compute_routing_addr(parse_remote_ip(&remote_addr), origin_address.as_deref());
 
         PeerHandle {
             send_high_prio: send_high_prio_tx,
@@ -2717,7 +2741,12 @@ async fn read_loop_with_progress<St>(
                     .unwrap_or_default()
                     .as_nanos() as i64;
 
-                let incoming_msg = IncomingMessage::new(tag, payload, remote_addr.clone(), now_ns);
+                let mut incoming_msg =
+                    IncomingMessage::new(tag, payload, remote_addr.clone(), now_ns);
+                if !peer_sender.routing_addr().is_empty() {
+                    incoming_msg =
+                        incoming_msg.with_routing_addr(peer_sender.routing_addr().to_vec());
+                }
 
                 // Dispatch to the incoming channel.
                 //
@@ -3395,6 +3424,7 @@ mod tests {
             send_bulk: bulk_tx,
             closing,
             remote_addr: "test-peer".to_string(),
+            routing_addr: Vec::new(),
         })
     }
 
