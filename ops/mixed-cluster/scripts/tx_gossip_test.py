@@ -458,5 +458,16 @@ class ParsingTest(unittest.TestCase):
         self.assertEqual(tg.pending_state(0, 0), "absent")
 
 
+class PickFunder(unittest.TestCase):
+    A, W = "A" * 58, "W" * 58
+
+    def test_genesis_funder_preferred_when_listed(self):
+        out = " ".join(["[offline]", self.A, "1 microAlgos", "[online]", self.W, "9 microAlgos"])
+        self.assertEqual(tg.pick_funder(out, self.W), self.W)
+        self.assertEqual(tg.pick_funder(out, None), self.A)
+        self.assertEqual(tg.pick_funder(out, "Z" * 58), self.A)
+        self.assertIsNone(tg.pick_funder("no accounts", self.W))
+
+
 if __name__ == "__main__":
     unittest.main()
