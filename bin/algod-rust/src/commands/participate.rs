@@ -6617,6 +6617,21 @@ fn restore_partkey_file(path: &Path) -> anyhow::Result<algo_ledger::participatio
     result
 }
 
+/// A handle on the participation registry at `partkey_path` for the REST
+/// `/v2/participation*` endpoints (issue #2698 item 7).
+fn rest_participation_store(
+    partkey_path: &Path,
+) -> anyhow::Result<Arc<std::sync::Mutex<ParticipationStore>>> {
+    let store = ParticipationStore::open(partkey_path).map_err(|e| {
+        anyhow::anyhow!(
+            "failed to open the participation key store for the REST API at {}: {}",
+            partkey_path.display(),
+            e
+        )
+    })?;
+    Ok(Arc::new(std::sync::Mutex::new(store)))
+}
+
 /// Import go-algorand `.partkey` files (the single-account
 /// `ParticipationAccount` schema written by `goal network create` /
 /// `algokey part generate`) into the multi-key participation *registry*
@@ -6634,21 +6649,6 @@ fn restore_partkey_file(path: &Path) -> anyhow::Result<algo_ledger::participatio
 /// of crash-looping on the `UNIQUE(participationID)` constraint.
 ///
 /// Returns the number of keys newly inserted.
-/// A handle on the participation registry at `partkey_path` for the REST
-/// `/v2/participation*` endpoints (issue #2698 item 7).
-fn rest_participation_store(
-    partkey_path: &Path,
-) -> anyhow::Result<Arc<std::sync::Mutex<ParticipationStore>>> {
-    let store = ParticipationStore::open(partkey_path).map_err(|e| {
-        anyhow::anyhow!(
-            "failed to open the participation key store for the REST API at {}: {}",
-            partkey_path.display(),
-            e
-        )
-    })?;
-    Ok(Arc::new(std::sync::Mutex::new(store)))
-}
-
 fn import_go_partkeys(store: &ParticipationStore, paths: &[PathBuf]) -> anyhow::Result<usize> {
     let mut inserted = 0usize;
     for path in paths {
@@ -11257,9 +11257,6 @@ mod tests {
         assert!(store.get_all().expect("get_all").is_empty());
     }
 
-    /// An empty file is a distinct failure mode (an interrupted copy);
-    /// SQLite would happily open it as a blank database, so
-    /// `restore_partkey_file` short-circuits on zero length.
     /// Issue #2698 item 7: a key installed through the REST handle is seen by
     /// the registry handle the agreement reads.
     #[test]
@@ -11287,6 +11284,9 @@ mod tests {
         assert_eq!(seen[0].account, Address([0x2a; 32]));
     }
 
+    /// An empty file is a distinct failure mode (an interrupted copy);
+    /// SQLite would happily open it as a blank database, so
+    /// `restore_partkey_file` short-circuits on zero length.
     #[test]
     fn restore_partkey_file_rejects_an_empty_file() {
         let dir = tempfile::tempdir().unwrap();
