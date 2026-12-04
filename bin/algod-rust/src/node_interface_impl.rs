@@ -8135,16 +8135,24 @@ err
         );
     }
 
-    /// `get_supply` on an unseeded ledger returns zeros rather than erroring —
-    /// matching the ledger getters' `Ok(0)` for a missing totals row.
+    /// `get_supply` on a ledger that never committed its genesis round has no
+    /// online-round-params snapshot for the balance round, so it fails like go
+    /// (issue #2701): `GetSupply` returns `internalError` when
+    /// `OnlineCirculation(brnd, latest)` fails
+    /// (`daemon/algod/api/server/v2/handlers.go` L1009-1012), and go's
+    /// `onlineCirculation` fails with `RoundOffsetError` for a round outside
+    /// the history (`ledger/acctonline.go` `roundParamsOffset`).
     #[tokio::test]
-    async fn get_supply_zero_for_unseeded_ledger() {
+    async fn get_supply_errors_for_unseeded_ledger_like_go() {
         let adapter = make_adapter();
-        let supply = adapter.get_supply().await.expect("supply ok");
-        assert_eq!(supply.round, 0);
-        assert_eq!(supply.total_money, 0);
-        assert_eq!(supply.online_money, 0);
-        assert_eq!(supply.online_stake, 0);
+        let Err(err) = adapter.get_supply().await else {
+            panic!("no round-0 snapshot -> OnlineCirculation error, as in go");
+        };
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("Internal") && msg.contains("online circulation"),
+            "expected an internal online-circulation error, got {msg}"
+        );
     }
 
     /// `online-stake` (go-algorand v4.6.0-stable, issue #508) reports the

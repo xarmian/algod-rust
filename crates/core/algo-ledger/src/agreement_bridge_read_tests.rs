@@ -189,6 +189,9 @@ fn circulation_bridge_ledger() -> (tempfile::TempDir, Arc<Mutex<SqliteLedger>>) 
     let mut l = SqliteLedger::open_with_prefix(&dir.path().join("ledger")).unwrap();
     l.set_protocol(algo_types::consensus::CONSENSUS_V41.to_string());
     l.put_account_totals_seed(9_000_000, 0, 0, 0, 0, 0).unwrap();
+    // The genesis round's snapshot (a node's round-0 commit writes it;
+    // go keeps round-0 params): circulation has no fallback (#2701).
+    l.put_online_supply_at_round(0, 9_000_000).unwrap();
     let online = |micro_algos, vote_last_valid| AccountData {
         micro_algos,
         status: AccountStatus::Online,
