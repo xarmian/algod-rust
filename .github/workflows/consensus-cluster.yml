@@ -84,6 +84,9 @@ on:
         default: none
       midrun_partkey:
         description: "yes = after the soak, install a participation key on the running algod-rust node for a new IncentiveEligible account and follow it past the 320-round lookback (issue #2698 item 7, ~25 min)"
+        type: choice
+        options: ["no", "yes"]
+        default: "no"
       array_form_server:
         description: "yes = after the negative stage, a proxy answers two fresh client nodes' (go v5.1.1, algod-rust) block and tx-sync requests with the array form of the struct (issue #2698 item 5, ~10 min)"
         type: choice

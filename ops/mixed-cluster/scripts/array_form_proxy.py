@@ -11,8 +11,10 @@ the catchup fetcher (`catchup/universalFetcher.go`, `rpcs.EncodedBlockCert`)
 and the tx-sync client (`rpcs/httpTxSync.go`, `txSyncResponse`) included.
 This proxy sits between a client node and a real relay:
 
-  * a WebSocket upgrade (gossip) is piped to the relay byte for byte, so the
-    client sees a normal peer;
+  * a WebSocket upgrade (gossip) is piped to the relay, so the client sees a
+    normal peer; in `blocks: array` mode the relay's catchup block responses
+    on it (`TS` topics `blockData`, go wsFetcherClient) carry the Block in
+    array form, everything else passes byte for byte;
   * `GET /v1/<genesis>/block/<round>` is fetched from the relay and, in
     `blocks: array` mode, its top-level map (`{"block", "cert"}`) is
     re-written as the array of its values, in key order (what go v5.0.5's
@@ -136,6 +138,139 @@ def txsync_body(stxn, array):
     return array_header(1) + (to_array_form(stxn) if array else stxn)
 
 
+# -- websocket: the catchup block response over gossip ------------------------
+#
+# A node also fetches catchup blocks from a connected relay over the gossip
+# websocket (go `catchup/universalFetcher.go` wsFetcherClient, algod-rust
+# GossipBlockSource): the relay answers a `TS` message whose topics carry
+# `blockData` (the Block) and `certData`; go re-encodes them as
+# `PreEncodedBlockCert` and decodes that with the generated decoder. In
+# `blocks: array` mode the relay's `blockData` is rewritten into the array
+# form of the Block. Relay-to-client frames are unmasked; a fragmented or
+# non-binary frame is passed through untouched.
+
+def uvarint(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def read_uvarint(data, i):
+    n = shift = 0
+    while True:
+        b = data[i]
+        i += 1
+        n |= (b & 0x7F) << shift
+        if not b & 0x80:
+            return n, i
+        shift += 7
+        if shift > 63:
+            raise ValueError("uvarint too long")
+
+
+def decode_topics(data):
+    """go `network.UnmarshallTopics`: [(key bytes, value bytes)]."""
+    n, i = read_uvarint(data, 0)
+    out = []
+    for _ in range(n):
+        kl, i = read_uvarint(data, i)
+        key = data[i:i + kl]
+        i += kl
+        vl, i = read_uvarint(data, i)
+        val = data[i:i + vl]
+        i += vl
+        if len(key) != kl or len(val) != vl:
+            raise ValueError("truncated topics")
+        out.append((key, val))
+    return out
+
+
+def encode_topics(topics):
+    return uvarint(len(topics)) + b"".join(uvarint(len(k)) + k + uvarint(len(v)) + v for k, v in topics)
+
+
+def rewrite_block_response(payload):
+    """The `TS` message `payload` with its `blockData` in array form, or None
+    when it is not a block response."""
+    if payload[:2] != b"TS":
+        return None
+    try:
+        topics = decode_topics(payload[2:])
+    except (ValueError, IndexError):
+        return None
+    if not any(k == b"blockData" for k, _ in topics):
+        return None
+    try:
+        topics = [(k, to_array_form(v) if k == b"blockData" else v) for k, v in topics]
+    except (ValueError, IndexError):
+        return None
+    return b"TS" + encode_topics(topics)
+
+
+def ws_frame(opcode, payload, fin=True):
+    """An unmasked (server-to-client) websocket frame."""
+    head = bytes([(0x80 if fin else 0) | opcode])
+    n = len(payload)
+    if n < 126:
+        head += bytes([n])
+    elif n <= 0xFFFF:
+        head += bytes([126]) + n.to_bytes(2, "big")
+    else:
+        head += bytes([127]) + n.to_bytes(8, "big")
+    return head + payload
+
+
+class WsRelay:
+    """Relay-to-client byte stream: the HTTP 101 head passes through, then
+    each complete frame, rewritten when `rewrite_on()` and it is a block
+    response (`on_rewrite()` is called for each)."""
+
+    def __init__(self, rewrite_on, on_rewrite=lambda: None):
+        self.buf = b""
+        self.head_done = False
+        self.rewrite_on = rewrite_on
+        self.on_rewrite = on_rewrite
+
+    def feed(self, chunk):
+        self.buf += chunk
+        out = b""
+        if not self.head_done:
+            end = self.buf.find(b"\r\n\r\n")
+            if end < 0:
+                return out
+            out, self.buf, self.head_done = self.buf[:end + 4], self.buf[end + 4:], True
+        while len(self.buf) >= 2:
+            b0, b1 = self.buf[0], self.buf[1]
+            n, i = b1 & 0x7F, 2
+            if n == 126:
+                if len(self.buf) < 4:
+                    break
+                n, i = int.from_bytes(self.buf[2:4], "big"), 4
+            elif n == 127:
+                if len(self.buf) < 10:
+                    break
+                n, i = int.from_bytes(self.buf[2:10], "big"), 10
+            if b1 & 0x80:
+                i += 4  # masked (not expected from a relay): passed through as is
+            if len(self.buf) < i + n:
+                break
+            frame, self.buf = self.buf[:i + n], self.buf[i + n:]
+            fin, opcode, masked = b0 & 0x80, b0 & 0x0F, b1 & 0x80
+            if fin and opcode == 2 and not masked and frame[i:i + 2] == b"TS" and self.rewrite_on():
+                new = rewrite_block_response(frame[i:])
+                if new is not None:
+                    self.on_rewrite()
+                    frame = ws_frame(2, new)
+            out += frame
+        return out
+
+
 def read_mode(directory):
     try:
         with open(os.path.join(directory, "mode.json"), encoding="utf-8") as f:
@@ -230,12 +365,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         t = threading.Thread(target=pump_up, daemon=True)
         t.start()
+        relay = WsRelay(lambda: read_mode(self.directory)["blocks"] == "array",
+                        lambda: self.record("ws-block-array", 0))
         try:
             while True:
                 chunk = up.recv(65536)
                 if not chunk:
                     break
-                self.connection.sendall(chunk)
+                out = relay.feed(chunk)
+                if out:
+                    self.connection.sendall(out)
         except OSError:
             pass
         finally:

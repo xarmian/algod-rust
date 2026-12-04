@@ -254,7 +254,11 @@ def main(argv=None):
         # A. array-form blocks
         time.sleep(a.phase_a_s)
         log = read_log(work)
-        obs["phase_a"] = {c: {"round": last_round(CLIENTS[c]), "array_blocks": requests_by(log, ips[c], "block-array")}
+        obs["phase_a"] = {c: {"round": last_round(CLIENTS[c]),
+                              "array_blocks": requests_by(log, ips[c], "block-array")
+                              + requests_by(log, ips[c], "ws-block-array"),
+                              "http_array_blocks": requests_by(log, ips[c], "block-array"),
+                              "ws_array_blocks": requests_by(log, ips[c], "ws-block-array")}
                           for c in CLIENTS}
         print("A:", json.dumps(obs["phase_a"]), flush=True)
 

@@ -75,6 +75,71 @@ class Msgpack(unittest.TestCase):
             self.assertEqual(afp.read_mode(d), {"blocks": "array", "txsync": "pass"})
 
 
+BLOCK = p26.enc({"rnd": 7, "gh": bytes(32)})
+CERT = p26.enc({"rnd": 7})
+
+
+def block_response():
+    """A relay's `TS` answer to a catchup block request (go topicBlockBytes
+    plus the request hash network.Respond adds)."""
+    return b"TS" + afp.encode_topics([(b"blockData", BLOCK), (b"certData", CERT), (b"RequestHash", bytes(32))])
+
+
+class Websocket(unittest.TestCase):
+    def test_uvarint_round_trip(self):
+        for n in (0, 1, 127, 128, 300, 1 << 40):
+            self.assertEqual(afp.read_uvarint(afp.uvarint(n), 0), (n, len(afp.uvarint(n))))
+
+    def test_topics_round_trip(self):
+        t = [(b"a", b""), (b"blockData", BLOCK)]
+        self.assertEqual(afp.decode_topics(afp.encode_topics(t)), t)
+        with self.assertRaises((ValueError, IndexError)):
+            afp.decode_topics(afp.encode_topics(t)[:-1])
+
+    def test_block_response_rewritten_other_messages_not(self):
+        new = afp.rewrite_block_response(block_response())
+        topics = dict(afp.decode_topics(new[2:]))
+        self.assertEqual(topics[b"blockData"], afp.to_array_form(BLOCK))
+        self.assertEqual(topics[b"certData"], CERT)
+        self.assertIsNone(afp.rewrite_block_response(b"AV" + BLOCK))
+        self.assertIsNone(afp.rewrite_block_response(b"TS" + afp.encode_topics([(b"latest", bytes(8))])))
+
+    def test_frame_lengths(self):
+        for n in (0, 125, 126, 65535, 65536):
+            f = afp.ws_frame(2, bytes(n))
+            self.assertEqual(f[0], 0x82)
+            self.assertEqual(len(f) - n, 2 if n < 126 else 4 if n <= 65535 else 10)
+
+    def test_relay_rewrites_split_frames_after_the_head(self):
+        rewrites = []
+        relay = afp.WsRelay(lambda: True, lambda: rewrites.append(1))
+        head = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n"
+        vote = afp.ws_frame(2, b"AV" + bytes(300))
+        resp = afp.ws_frame(2, block_response())
+        ping = afp.ws_frame(9, b"")
+        stream = head + vote + resp + ping
+        out = b"".join(relay.feed(stream[i:i + 7]) for i in range(0, len(stream), 7))
+        want = head + vote + afp.ws_frame(2, afp.rewrite_block_response(block_response())) + ping
+        self.assertEqual(out, want)
+        self.assertEqual(rewrites, [1])
+
+    def test_relay_passes_everything_when_off(self):
+        relay = afp.WsRelay(lambda: False)
+        stream = b"HTTP/1.1 101 x\r\n\r\n" + afp.ws_frame(2, block_response())
+        self.assertEqual(relay.feed(stream), stream)
+
+    def test_fragmented_frames_pass(self):
+        relay = afp.WsRelay(lambda: True)
+        frag = afp.ws_frame(2, block_response(), fin=False)
+        stream = b"HTTP/1.1 101 x\r\n\r\n" + frag
+        self.assertEqual(relay.feed(stream), stream)
+
+
+CRLF2 = bytes([13, 10, 13, 10])
+UPGRADE = (b"GET /v1/net/gossip HTTP/1.1" + CRLF2[:2] + b"Host: x" + CRLF2[:2] + b"Upgrade: websocket"
+           + CRLF2[:2] + b"Connection: Upgrade" + CRLF2)
+
+
 class FakeRelay(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -85,7 +150,8 @@ class FakeRelay(http.server.BaseHTTPRequestHandler):
         if self.headers.get("Upgrade", "").lower() == "websocket":
             self.connection.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n")
             data = self.rfile.read1(100)
-            self.connection.sendall(b"echo:" + data)
+            # a block response and an echo, as websocket frames
+            self.connection.sendall(afp.ws_frame(2, block_response()) + afp.ws_frame(2, b"echo:" + data))
             self.close_connection = True
             return
         if "/block/" in self.path:
@@ -187,9 +253,26 @@ class EndToEnd(unittest.TestCase):
         self.assertTrue(got.startswith(b"HTTP/1.1 101"))
         s.sendall(b"ping")
         rest = got.split(b"\r\n\r\n", 1)[1]
-        while not rest.endswith(b"ping"):
+        want = afp.ws_frame(2, block_response()) + afp.ws_frame(2, b"echo:ping")
+        while len(rest) < len(want):
             rest += s.recv(100)
-        self.assertEqual(rest, b"echo:ping")
+        self.assertEqual(rest, want)
+        s.close()
+
+    def test_websocket_block_response_in_array_mode(self):
+        self.mode(blocks="array")
+        s = socket.create_connection(self.proxy.server_address, timeout=10)
+        s.sendall(UPGRADE)
+        got = b""
+        while CRLF2 not in got:
+            got += s.recv(100)
+        s.sendall(b"ping")
+        rest = got.split(CRLF2, 1)[1]
+        want = afp.ws_frame(2, afp.rewrite_block_response(block_response())) + afp.ws_frame(2, b"echo:ping")
+        while len(rest) < len(want):
+            rest += s.recv(100)
+        self.assertEqual(rest, want)
+        self.assertEqual([r["action"] for r in self.log()], ["websocket", "ws-block-array"])
         s.close()
 
 
