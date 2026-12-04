@@ -2052,6 +2052,21 @@ impl P2pTransport {
     /// — register handlers immediately after this returns, mirroring the
     /// WS-gossip node's own "register before traffic can arrive" ordering.
     pub async fn start(cfg: P2pTransportConfig) -> Result<Self, anyhow::Error> {
+        Self::start_with_identity_dedup_hook(cfg, None).await
+    }
+
+    /// [`Self::start`] with the cross-transport duplicate-identity hook in
+    /// place before the transport listens or dials (issue #2720): go's
+    /// `NewHybridP2PNetwork` creates the shared identity tracker first and
+    /// hands it to `NewP2PNetwork` at construction
+    /// (`identityOpts{tracker: identityTracker}`,
+    /// `network/hybridNetwork.go:50`, `:66`), so no connection is ever
+    /// established without it. [`Self::set_identity_dedup_hook`] after
+    /// `start` leaves the first connections unclaimed.
+    pub async fn start_with_identity_dedup_hook(
+        cfg: P2pTransportConfig,
+        identity_dedup_hook: Option<Arc<dyn IdentityDedupHook>>,
+    ) -> Result<Self, anyhow::Error> {
         let identity_cfg = IdentityConfig {
             private_key_path: cfg.private_key_path.clone(),
             data_dir: cfg.data_dir.clone(),
@@ -2252,11 +2267,10 @@ impl P2pTransport {
         let stream_generation: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
         let identity_tracker: Arc<Mutex<IdentityTracker<PeerId, ConnectionId>>> =
             Arc::new(Mutex::new(IdentityTracker::new()));
-        // Issue #1445: cross-transport dedup hook, `None` until
-        // `set_identity_dedup_hook` is called (e.g. by `participate.rs`'s
-        // `Hybrid`-mode construction).
+        // Issue #1445: cross-transport dedup hook; a Hybrid node passes it
+        // to `start_with_identity_dedup_hook` (issue #2720), `None` otherwise.
         let identity_dedup_hook: Arc<Mutex<Option<Arc<dyn IdentityDedupHook>>>> =
-            Arc::new(Mutex::new(None));
+            Arc::new(Mutex::new(identity_dedup_hook));
         // `EnableGossipService` (issue #1442): peers whose libp2p connection
         // to us was inbound (they dialed us) while our own gossip service
         // is disabled — mirrors go's `streamManager.allowIncomingGossip`
@@ -3271,6 +3285,7 @@ impl P2pTransport {
     /// that `algo_network::WebsocketNetwork::set_identity` is wired to for
     /// the WS leg — both consulting the same shared claim table is what
     /// makes cross-transport dedup work at all.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_identity_dedup_hook(&self, hook: Arc<dyn IdentityDedupHook>) {
         *self
             .identity_dedup_hook

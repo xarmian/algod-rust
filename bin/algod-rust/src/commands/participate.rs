@@ -8069,6 +8069,13 @@ pub async fn run(
     // is armed (`start_hybrid_ws_leg` below), as go's `NewHybridP2PNetwork`
     // configures it before `Start`.
     let hybrid_ws_leg = matches!(network_mode, NetworkMode::Hybrid) && p2p_active;
+    // Issue #2720: go's `NewHybridP2PNetwork` creates the identity tracker
+    // both legs share before either exists (`identityTracker :=
+    // NewIdentityTracker()`, `network/hybridNetwork.go:50`) and gives it to
+    // the P2P network at construction (`:66`) and to the WS network
+    // (`:71-75`), all before `Start` (`:209`).
+    let hybrid_identity =
+        hybrid_ws_leg.then(|| Arc::new(dual_gossip_node::HybridIdentityCoordinator::new_tracker()));
 
     // Start the network (listener + mesh). TX-tag handler is already
     // wired AND the pool has its evaluator, so inbound transactions
@@ -8117,63 +8124,74 @@ pub async fn run(
             .or_else(|| ledger_path.parent().map(Path::to_path_buf));
 
         let transport = Arc::new(
-            P2pTransport::start(P2pTransportConfig {
-                network_id: network.to_string(),
-                listen_multiaddr,
-                bootstrap_peers,
-                persist_peer_id: resolved_p2p.persist_peer_id,
-                data_dir: p2p_data_dir,
-                // `config.json`'s `P2PPrivateKeyLocation` (issue #768): a
-                // custom path override for the P2P peer-ID private key file,
-                // alongside the existing `--p2p-persist-peer-id` flag. Empty
-                // (go's default) means "use the data-dir-derived default".
-                private_key_path: (!node_config.p2p_private_key_location.is_empty())
-                    .then(|| PathBuf::from(&node_config.p2p_private_key_location)),
-                enable_dht_providers: node_config.enable_dht_providers,
-                dht_mode: node_config.dht_mode.clone(),
-                // Issue #952: fed to `algo_p2p::derive_conn_limits`/
-                // `derive_algorand_gossipsub_params` via `P2pHostConfig`,
-                // mirroring the exact same `GossipFanout`/
-                // `IsListenServer`/`IncomingConnectionsLimit` inputs go's
-                // `MakeHost`/`makePubSub` derive their own connection-manager/
-                // resource-manager/gossipsub-mesh tuning from — the same
-                // `resolve_gossip_fanout`/`is_listen_server` already computed
-                // above for `net_config` (go shares one `cfg.GossipFanout`
-                // across both the WS and P2P transports).
-                gossip_fanout: resolve_gossip_fanout(&node_config, is_listen_server, peers.len())
-                    as i64,
-                incoming_connections_limit: resolved_net.incoming_connections_limit as i64,
-                is_listen_server,
-                // Issue #1221: mirrors go's `P2PNetwork`'s own
-                // `relayMessages := cfg.IsListenServer() || cfg.ForceRelayMessages`
-                // (`network/p2pNetwork.go:245`) — the same
-                // `is_listen_server`/`force_relay_messages` inputs already
-                // computed above for the WS transport's `net_config.relay_messages`
-                // (issue #748), just combined the way the P2P transport's
-                // own `wantTXGossip` seeding expects (unlike the WS field,
-                // never gated on `ws_active` — a P2P-only node's `relayMessages`
-                // doesn't depend on whether the WS stack is even running).
-                relay_messages: is_listen_server || node_config.force_relay_messages,
-                force_fetch_transactions: node_config.force_fetch_transactions,
-                // Issue #1239: wires go's `EnableVoteCompression` through to
-                // this transport's vote-compression feature negotiation —
-                // same `node_config` field `net_config.enable_vote_compression`
-                // below wires for the WS transport.
-                enable_vote_compression: node_config.enable_vote_compression,
-                // Issue #1442: mirrors go's `node.Capabilities()`
-                // (`node/node.go:449`), which only advertises `p2p.Gossip`
-                // when `EnableGossipService` is true — gates this
-                // transport's own DHT Gossip-capability advertisement the
-                // same way, independent of `is_listen_server` above.
-                enable_gossip_service: node_config.enable_gossip_service,
-                // Issue #1443: never disabled for a real node — this
-                // production start path always offers V22 first, falling
-                // back to legacy V1 only when a peer doesn't support it.
-                // `disable_v22_protocol` exists purely as a
-                // `TestP2PMetainfoV1vsV22`-parity test hook (mirrors go's
-                // own test-only `disableV22Protocol` package var).
-                disable_v22_protocol: false,
-            })
+            P2pTransport::start_with_identity_dedup_hook(
+                P2pTransportConfig {
+                    network_id: network.to_string(),
+                    listen_multiaddr,
+                    bootstrap_peers,
+                    persist_peer_id: resolved_p2p.persist_peer_id,
+                    data_dir: p2p_data_dir,
+                    // `config.json`'s `P2PPrivateKeyLocation` (issue #768): a
+                    // custom path override for the P2P peer-ID private key file,
+                    // alongside the existing `--p2p-persist-peer-id` flag. Empty
+                    // (go's default) means "use the data-dir-derived default".
+                    private_key_path: (!node_config.p2p_private_key_location.is_empty())
+                        .then(|| PathBuf::from(&node_config.p2p_private_key_location)),
+                    enable_dht_providers: node_config.enable_dht_providers,
+                    dht_mode: node_config.dht_mode.clone(),
+                    // Issue #952: fed to `algo_p2p::derive_conn_limits`/
+                    // `derive_algorand_gossipsub_params` via `P2pHostConfig`,
+                    // mirroring the exact same `GossipFanout`/
+                    // `IsListenServer`/`IncomingConnectionsLimit` inputs go's
+                    // `MakeHost`/`makePubSub` derive their own connection-manager/
+                    // resource-manager/gossipsub-mesh tuning from — the same
+                    // `resolve_gossip_fanout`/`is_listen_server` already computed
+                    // above for `net_config` (go shares one `cfg.GossipFanout`
+                    // across both the WS and P2P transports).
+                    gossip_fanout: resolve_gossip_fanout(
+                        &node_config,
+                        is_listen_server,
+                        peers.len(),
+                    ) as i64,
+                    incoming_connections_limit: resolved_net.incoming_connections_limit as i64,
+                    is_listen_server,
+                    // Issue #1221: mirrors go's `P2PNetwork`'s own
+                    // `relayMessages := cfg.IsListenServer() || cfg.ForceRelayMessages`
+                    // (`network/p2pNetwork.go:245`) — the same
+                    // `is_listen_server`/`force_relay_messages` inputs already
+                    // computed above for the WS transport's `net_config.relay_messages`
+                    // (issue #748), just combined the way the P2P transport's
+                    // own `wantTXGossip` seeding expects (unlike the WS field,
+                    // never gated on `ws_active` — a P2P-only node's `relayMessages`
+                    // doesn't depend on whether the WS stack is even running).
+                    relay_messages: is_listen_server || node_config.force_relay_messages,
+                    force_fetch_transactions: node_config.force_fetch_transactions,
+                    // Issue #1239: wires go's `EnableVoteCompression` through to
+                    // this transport's vote-compression feature negotiation —
+                    // same `node_config` field `net_config.enable_vote_compression`
+                    // below wires for the WS transport.
+                    enable_vote_compression: node_config.enable_vote_compression,
+                    // Issue #1442: mirrors go's `node.Capabilities()`
+                    // (`node/node.go:449`), which only advertises `p2p.Gossip`
+                    // when `EnableGossipService` is true — gates this
+                    // transport's own DHT Gossip-capability advertisement the
+                    // same way, independent of `is_listen_server` above.
+                    enable_gossip_service: node_config.enable_gossip_service,
+                    // Issue #1443: never disabled for a real node — this
+                    // production start path always offers V22 first, falling
+                    // back to legacy V1 only when a peer doesn't support it.
+                    // `disable_v22_protocol` exists purely as a
+                    // `TestP2PMetainfoV1vsV22`-parity test hook (mirrors go's
+                    // own test-only `disableV22Protocol` package var).
+                    disable_v22_protocol: false,
+                },
+                hybrid_identity.as_ref().map(|identity| {
+                    Arc::new(dual_gossip_node::LegIdentityDedupHook::new(
+                        Arc::clone(identity),
+                        dual_gossip_node::IdentityLeg::P2p,
+                    )) as Arc<dyn algo_network::IdentityDedupHook>
+                }),
+            )
             .await
             .map_err(|e| anyhow::anyhow!("failed to start P2P transport: {e}"))?,
         );
@@ -8257,7 +8275,6 @@ pub async fn run(
         None
     };
 
-    let mut hybrid_identity_coordinator = None;
     // The `GossipNode` traffic-routing traffic (outbound local tx,
     // agreement proposals/votes/bundles) should flow over: WS-gossip only
     // (`WsOnly`), the P2P transport only (`P2pOnly`), or both
@@ -8265,17 +8282,17 @@ pub async fn run(
     let p2p_active_gossip_node: Arc<dyn GossipNode> = match (&network_mode, &p2p_transport) {
         (NetworkMode::P2pOnly, Some(p2p)) => p2p.clone() as Arc<dyn GossipNode>,
         (NetworkMode::Hybrid, Some(p2p)) => {
-            let dual = dual_gossip_node::DualGossipNode::new(
+            let dual = dual_gossip_node::DualGossipNode::with_identity(
                 gossip_node.clone() as Arc<dyn GossipNode>,
                 p2p.clone() as Arc<dyn GossipNode>,
-                // Issue #1133: reuse the P2P transport's own identity key
-                // as the signer for the WS leg's netidentity challenges,
-                // so a peer connecting over both transports presents the
-                // same verified key on each and can be recognized as a
-                // duplicate — mirroring go's `NewHybridP2PNetwork` signing
-                // its WS network's identity scheme with
-                // `p2pnet.PeerIDSigner()`.
-                p2p.identity_signing_key(),
+                // The table the P2P leg already has (issue #2720); the WS
+                // leg signs with the P2P key (issue #1133, go
+                // `p2pnet.PeerIDSigner()`) in `start_hybrid_ws_leg`.
+                Arc::clone(
+                    hybrid_identity
+                        .as_ref()
+                        .expect("a Hybrid node with a P2P transport has an identity table"),
+                ),
             )
             // Issue #1441: drive the WS-priority/P2P-fallback hybrid mesh
             // scheduler at go's own `GossipFanout` target — matching
@@ -8300,14 +8317,9 @@ pub async fn run(
             // over both transports get deduped to one logical connection
             // (go's `TestHybridNetwork_DuplicateConn`), rather than the
             // coordinator only being exercised by `dual_gossip_node`'s own
-            // unit tests. The WS leg gets it in `start_hybrid_ws_leg` below,
-            // before the WS network starts (issue #2716).
-            let identity_coordinator = dual.identity_arc();
-            p2p.set_identity_dedup_hook(Arc::new(dual_gossip_node::LegIdentityDedupHook::new(
-                identity_coordinator.clone(),
-                dual_gossip_node::IdentityLeg::P2p,
-            )));
-            hybrid_identity_coordinator = Some(identity_coordinator);
+            // unit tests. The P2P leg got it at start (issue #2720), the WS
+            // leg gets it in `start_hybrid_ws_leg` below, before the WS
+            // network starts (issue #2716).
 
             Arc::new(dual)
         }
@@ -8321,9 +8333,11 @@ pub async fn run(
             start_hybrid_ws_leg(
                 &gossip_node,
                 p2p,
-                hybrid_identity_coordinator
-                    .take()
-                    .expect("a Hybrid node with a P2P transport has a DualGossipNode"),
+                Arc::clone(
+                    hybrid_identity
+                        .as_ref()
+                        .expect("a Hybrid node with a P2P transport has an identity table"),
+                ),
                 &node_config.public_address,
                 rest_opts.data_dir.clone(),
             )
