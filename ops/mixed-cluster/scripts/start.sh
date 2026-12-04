@@ -196,6 +196,19 @@ for node in Node1 Node2 Node3 Node4Rust Node5Go; do
     fi
     NODE_HOST_PATH="$(host_path "$NETROOT/$node")"
     CFG_KVS=("NetAddress=$NET_ADDRESS" "EndpointAddress=0.0.0.0:8080" "DNSBootstrapID=")
+    # Issue #2698 item 3: PHASE6_PUBLIC_ADDRESS=1 gives each Go relay its
+    # PublicAddress (the name peers dial it by), which turns on go's
+    # netidentity exchange (wsNetwork.setup). Cleared otherwise, so a
+    # REUSE_NETROOT=1 config.json cannot carry a stale value.
+    case "$node" in
+        Node1|Node2|Node3)
+            if [ "${PHASE6_PUBLIC_ADDRESS:-0}" = "1" ] && [ -n "$NET_ADDRESS" ]; then
+                CFG_KVS+=("PublicAddress=go-node-${node#Node}:4161")
+            else
+                CFG_KVS+=("PublicAddress=")
+            fi
+            ;;
+    esac
     # Issue #1674: a non-archival go-algorand node prunes blocks older than
     # ~MaxTxnLife (1000) rounds, which breaks any post-hoc verification
     # (fork detector, block-byte comparison) of a long soak. Opt in per run.
@@ -311,6 +324,25 @@ cfg.update({
 })
 print(json.dumps(cfg))
 " "$EXISTING_CFG" "$CATCHPOINT_INTERVAL" | tr -d '\r' > "$RUST_DATA_DIR/config.json"
+fi
+
+# -- 4d2. PublicAddress of the Rust node (issue #2698 item 3, #2704) ------
+# PHASE6_PUBLIC_ADDRESS=1: rust-node-4 gets the name its 4162 listener is
+# reached by, so it takes part in go's netidentity exchange like the Go
+# relays above. Otherwise the key is removed. Merged with any config.json
+# written above.
+if [ "${PHASE6_PUBLIC_ADDRESS:-0}" = "1" ] || [ -f "$RUST_DATA_DIR/config.json" ]; then
+    EXISTING_CFG="{}"
+    [ -f "$RUST_DATA_DIR/config.json" ] && EXISTING_CFG="$(cat "$RUST_DATA_DIR/config.json")"
+    python3 -c "
+import json, sys
+cfg = json.loads(sys.argv[1])
+cfg.pop('PublicAddress', None)
+if sys.argv[2] == '1':
+    cfg['PublicAddress'] = 'rust-node-4:4162'
+print(json.dumps(cfg))
+" "$EXISTING_CFG" "${PHASE6_PUBLIC_ADDRESS:-0}" | tr -d '\r' > "$RUST_DATA_DIR/config.json"
+    [ "${PHASE6_PUBLIC_ADDRESS:-0}" = "1" ] && echo "==> PublicAddress set on the Go relays and rust-node-4 (netidentity on)"
 fi
 
 # -- 4e. Archival Rust node (issue #1777) ----------------------------------
