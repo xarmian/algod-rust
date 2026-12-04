@@ -6748,6 +6748,75 @@ fn ws_only_identity(public_address: &str) -> Option<(ed25519_dalek::SigningKey, 
     ))
 }
 
+/// go `NetIdentityDedupNames(cfg.PublicAddress, p2pnet.PeerID().String())`
+/// (`network/hybridNetwork.go:72`, `network/netidentity.go`): the names a
+/// Hybrid node's WS leg answers identity challenges for, empty ones dropped.
+fn hybrid_identity_names(public_address: &str, peer_id: &str) -> Vec<String> {
+    [public_address, peer_id]
+        .into_iter()
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Start the WS gossip network (listener + mesh) and write go's
+/// `algod-listen.net` when a listener is open; the returned guard removes
+/// the file when the node stops.
+async fn start_ws_gossip(
+    gossip_node: &Arc<WebsocketNetwork>,
+    data_dir: Option<PathBuf>,
+) -> anyhow::Result<ListenNetFileGuard> {
+    gossip_node
+        .start_arc()
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to start gossip network: {}", e))?;
+
+    let (addr, listening) = gossip_node.address();
+    // Issue #2002: go's `algod-listen.net`, only when a listener is open.
+    let listen_net_file = if listening {
+        data_dir.map(|dir| (dir, addr.clone()))
+    } else {
+        None
+    };
+    if let Some((dir, listen_addr)) = &listen_net_file {
+        write_listen_net_file(dir, listen_addr);
+    }
+    if listening {
+        info!(address = %addr, "gossip network listening");
+    } else {
+        info!("gossip network started (no listener)");
+    }
+    Ok(ListenNetFileGuard(listen_net_file))
+}
+
+/// The WS leg of a Hybrid node, as go's `NewHybridP2PNetwork`
+/// (`network/hybridNetwork.go:66-80`) builds it before `Start` (`:209`):
+/// the identity scheme signs with the P2P key (`p2pnet.peerIDSigner()`),
+/// answers for `NetIdentityDedupNames(PublicAddress, PeerID)` and shares the
+/// identity tracker with the P2P leg. All of it is set BEFORE the WS
+/// network starts, so its very first dials carry the netidentity challenge
+/// (issue #2716; the WS-only twin was #2704).
+async fn start_hybrid_ws_leg(
+    gossip_node: &Arc<WebsocketNetwork>,
+    p2p: &P2pTransport,
+    coordinator: Arc<dual_gossip_node::HybridIdentityCoordinator>,
+    public_address: &str,
+    data_dir: Option<PathBuf>,
+) -> anyhow::Result<ListenNetFileGuard> {
+    gossip_node.set_identity(
+        p2p.identity_signing_key(),
+        Arc::new(dual_gossip_node::LegIdentityDedupHook::new(
+            coordinator,
+            dual_gossip_node::IdentityLeg::Ws,
+        )),
+    );
+    gossip_node.set_identity_addresses(hybrid_identity_names(
+        public_address,
+        &p2p.peer_id().to_string(),
+    ));
+    start_ws_gossip(gossip_node, data_dir).await
+}
+
 /// Import go-algorand `.partkey` files (the single-account
 /// `ParticipationAccount` schema written by `goal network create` /
 /// `algokey part generate`) into the multi-key participation *registry*
@@ -7991,30 +8060,24 @@ pub async fn run(
         }
     }
 
+    // Issue #1189: `DisableNetworking` also gates the libp2p P2P transport,
+    // not just the WS-gossip stack — same `networking_active` precedence as
+    // `ws_active` above.
+    let p2p_active = networking_active(network_mode.p2p_active(), node_config.disable_networking);
+    // Issue #2716: a Hybrid node's WS leg signs its identity with the P2P
+    // key, so it starts only once the P2P transport is up and the identity
+    // is armed (`start_hybrid_ws_leg` below), as go's `NewHybridP2PNetwork`
+    // configures it before `Start`.
+    let hybrid_ws_leg = matches!(network_mode, NetworkMode::Hybrid) && p2p_active;
+
     // Start the network (listener + mesh). TX-tag handler is already
     // wired AND the pool has its evaluator, so inbound transactions
     // cannot slip past during the startup window.
-    gossip_node
-        .start_arc()
-        .await
-        .map_err(|e| anyhow::anyhow!("failed to start gossip network: {}", e))?;
-
-    let (addr, listening) = gossip_node.address();
-    // Issue #2002: go's `algod-listen.net`, only when a listener is open.
-    let listen_net_file = if listening {
-        rest_opts.data_dir.clone().map(|dir| (dir, addr.clone()))
-    } else {
+    let ws_listen_net_file_guard = if hybrid_ws_leg {
         None
-    };
-    if let Some((dir, listen_addr)) = &listen_net_file {
-        write_listen_net_file(dir, listen_addr);
-    }
-    let _listen_net_file_guard = ListenNetFileGuard(listen_net_file);
-    if listening {
-        info!(address = %addr, "gossip network listening");
     } else {
-        info!("gossip network started (no listener)");
-    }
+        Some(start_ws_gossip(&gossip_node, rest_opts.data_dir.clone()).await?)
+    };
 
     // -----------------------------------------------------------------------
     // 3a-p2p. Bring up the libp2p P2P transport (#542), alongside
@@ -8032,10 +8095,6 @@ pub async fn run(
     // below (a `DualGossipNode` fan-out in `Hybrid` mode) — see
     // `crate::commands::dual_gossip_node`'s module doc comment.
     // -----------------------------------------------------------------------
-    // Issue #1189: `DisableNetworking` also gates the libp2p P2P transport,
-    // not just the WS-gossip stack — same `networking_active` precedence as
-    // `ws_active` above.
-    let p2p_active = networking_active(network_mode.p2p_active(), node_config.disable_networking);
     let p2p_transport: Option<Arc<P2pTransport>> = if p2p_active {
         let listen_multiaddr = resolved_p2p
             .listen_address
@@ -8198,21 +8257,7 @@ pub async fn run(
         None
     };
 
-    // Issue #2150: tell the transports whether this node participates, so a
-    // participation node subscribes to `TX` gossip (go `IsParticipating`).
-    // Shares the startup `part_store` handle (unused after the key listing
-    // above) rather than opening another connection.
-    let participation_node_info = install_participation_node_info(
-        Arc::new(Mutex::new(part_store)) as Arc<dyn LiveKeySource>,
-        ledger
-            .lock()
-            .expect("ledger lock poisoned")
-            .current_round()
-            .0,
-        &gossip_node,
-        p2p_transport.as_ref(),
-    );
-
+    let mut hybrid_identity_coordinator = None;
     // The `GossipNode` traffic-routing traffic (outbound local tx,
     // agreement proposals/votes/bundles) should flow over: WS-gossip only
     // (`WsOnly`), the P2P transport only (`P2pOnly`), or both
@@ -8255,27 +8300,53 @@ pub async fn run(
             // over both transports get deduped to one logical connection
             // (go's `TestHybridNetwork_DuplicateConn`), rather than the
             // coordinator only being exercised by `dual_gossip_node`'s own
-            // unit tests. Must happen before `gossip_node`/`p2p` are
-            // started (both `.start()` calls happen later, below), so no
-            // live connection is ever accepted/dialed before identity
-            // exchange is armed.
+            // unit tests. The WS leg gets it in `start_hybrid_ws_leg` below,
+            // before the WS network starts (issue #2716).
             let identity_coordinator = dual.identity_arc();
-            gossip_node.set_identity(
-                p2p.identity_signing_key(),
-                Arc::new(dual_gossip_node::LegIdentityDedupHook::new(
-                    identity_coordinator.clone(),
-                    dual_gossip_node::IdentityLeg::Ws,
-                )),
-            );
             p2p.set_identity_dedup_hook(Arc::new(dual_gossip_node::LegIdentityDedupHook::new(
-                identity_coordinator,
+                identity_coordinator.clone(),
                 dual_gossip_node::IdentityLeg::P2p,
             )));
+            hybrid_identity_coordinator = Some(identity_coordinator);
 
             Arc::new(dual)
         }
         _ => gossip_node.clone() as Arc<dyn GossipNode>,
     };
+
+    // Issue #2716: the Hybrid node's WS leg starts now, its identity armed.
+    let ws_listen_net_file_guard = match (ws_listen_net_file_guard, &p2p_transport) {
+        (Some(guard), _) => guard,
+        (None, Some(p2p)) => {
+            start_hybrid_ws_leg(
+                &gossip_node,
+                p2p,
+                hybrid_identity_coordinator
+                    .take()
+                    .expect("a Hybrid node with a P2P transport has a DualGossipNode"),
+                &node_config.public_address,
+                rest_opts.data_dir.clone(),
+            )
+            .await?
+        }
+        (None, None) => unreachable!("the WS leg is deferred only with a P2P transport"),
+    };
+    let _listen_net_file_guard = ws_listen_net_file_guard;
+
+    // Issue #2150: tell the transports whether this node participates, so a
+    // participation node subscribes to `TX` gossip (go `IsParticipating`).
+    // Shares the startup `part_store` handle (unused after the key listing
+    // above) rather than opening another connection.
+    let participation_node_info = install_participation_node_info(
+        Arc::new(Mutex::new(part_store)) as Arc<dyn LiveKeySource>,
+        ledger
+            .lock()
+            .expect("ledger lock poisoned")
+            .current_round()
+            .0,
+        &gossip_node,
+        p2p_transport.as_ref(),
+    );
 
     // -----------------------------------------------------------------------
     // 3b. Construct the local tx broadcaster.
@@ -10331,6 +10402,107 @@ mod tests {
             WebsocketNetworkConfig::default(),
             Arc::new(Phonebook::new(0, Duration::from_secs(60))),
         ))
+    }
+
+    /// Issue #2716: go `NetIdentityDedupNames(PublicAddress, PeerID)`.
+    #[test]
+    fn hybrid_identity_names_are_public_address_and_peer_id() {
+        assert_eq!(
+            hybrid_identity_names("relay.example:4160", "12D3KooWPeer"),
+            vec!["relay.example:4160".to_string(), "12D3KooWPeer".to_string()]
+        );
+        assert_eq!(
+            hybrid_identity_names("", "12D3KooWPeer"),
+            vec!["12D3KooWPeer".to_string()]
+        );
+    }
+
+    /// Issue #2716: a Hybrid node's WS leg has its identity before it starts,
+    /// as go's `NewHybridP2PNetwork` builds it before `Start`
+    /// (`network/hybridNetwork.go:66-80`, `:209`). Its FIRST dial (made by
+    /// the start itself; no `request_connect_outgoing`, no redial) carries
+    /// the netidentity challenge, signed with the P2P key: the relay, which
+    /// runs the exchange, verifies it and claims that key. In `run` the WS
+    /// network started before the P2P transport and got its identity after
+    /// both, so the first dials had none (#2711 fixed the WS-only twin).
+    #[tokio::test]
+    async fn hybrid_ws_leg_first_dial_carries_the_p2p_identity() {
+        use crate::commands::p2p_transport::P2pTransportConfig;
+        use dual_gossip_node::{HybridIdentityCoordinator, IdentityLeg, LegIdentityDedupHook};
+
+        // The relay: WS with its own identity and dedup claim table.
+        let relay = Arc::new(WebsocketNetwork::new(
+            WebsocketNetworkConfig {
+                genesis_id: "t-v1".into(),
+                network_id: "t".into(),
+                net_address: Some("127.0.0.1:0".into()),
+                mesh_interval: Duration::from_secs(3600),
+                ..Default::default()
+            },
+            Arc::new(Phonebook::new(0, Duration::from_secs(60))),
+        ));
+        let relay_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let relay_claims = Arc::new(HybridIdentityCoordinator::new(relay_key.clone()));
+        relay.set_identity(
+            relay_key,
+            Arc::new(LegIdentityDedupHook::new(
+                relay_claims.clone(),
+                IdentityLeg::Ws,
+            )),
+        );
+        relay.start_arc().await.expect("relay start");
+        let (relay_addr, listening) = relay.address();
+        assert!(listening);
+
+        // The Hybrid node: P2P transport up first, then its WS leg.
+        let p2p = P2pTransport::start(P2pTransportConfig {
+            network_id: "t".into(),
+            listen_multiaddr: None,
+            bootstrap_peers: vec![],
+            persist_peer_id: false,
+            data_dir: None,
+            private_key_path: None,
+            enable_dht_providers: false,
+            dht_mode: String::new(),
+            gossip_fanout: 4,
+            incoming_connections_limit: -1,
+            is_listen_server: false,
+            relay_messages: false,
+            force_fetch_transactions: false,
+            enable_vote_compression: true,
+            enable_gossip_service: true,
+            disable_v22_protocol: false,
+        })
+        .await
+        .expect("P2P transport starts");
+        let phonebook = Arc::new(Phonebook::new(10, Duration::from_secs(60)));
+        phonebook.replace_peer_list(&[relay_addr], "t", RELAY_ROLE);
+        let ws = Arc::new(WebsocketNetwork::new(
+            WebsocketNetworkConfig {
+                genesis_id: "t-v1".into(),
+                network_id: "t".into(),
+                gossip_fanout: 2,
+                mesh_interval: Duration::from_secs(3600),
+                ..Default::default()
+            },
+            phonebook,
+        ));
+        let coordinator = Arc::new(HybridIdentityCoordinator::new(p2p.identity_signing_key()));
+        let _guard = start_hybrid_ws_leg(&ws, &p2p, coordinator, "", None)
+            .await
+            .expect("WS leg starts");
+
+        let node_key = p2p.identity_signing_key().verifying_key();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while relay_claims.claimant(&node_key).is_none() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            relay_claims.claimant(&node_key).is_some(),
+            "the relay never verified the Hybrid node's P2P key on its first WS dial \
+             (relay peers: {})",
+            relay.peer_count().await
+        );
     }
 
     /// The production wiring registers the oracle on the WS transport and
