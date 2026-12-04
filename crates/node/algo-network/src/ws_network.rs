@@ -745,6 +745,13 @@ pub struct WebsocketNetwork {
     /// still runs and is reflected on the resulting peer, it's just never
     /// claimed against a shared tracker).
     identity_dedup_hook: Arc<std::sync::Mutex<Option<Arc<dyn IdentityDedupHook>>>>,
+    /// go's identity dedup names (`NetIdentityDedupNames(PublicAddress)`,
+    /// issue #2704): when set via [`Self::set_identity_addresses`], an
+    /// inbound identity challenge is answered only if the address it claims
+    /// to have dialed is one of these, as go's
+    /// `VerifyRequestAndAttachResponse`; empty keeps [`Self::own_addresses`]'
+    /// configured/bound addresses.
+    identity_addresses: std::sync::Mutex<Vec<String>>,
 }
 
 impl WebsocketNetwork {
@@ -820,6 +827,7 @@ impl WebsocketNetwork {
             network_metrics: Arc::new(crate::metrics::NetworkTagMetrics::new()),
             identity_signing_key: Arc::new(std::sync::Mutex::new(None)),
             identity_dedup_hook: Arc::new(std::sync::Mutex::new(None)),
+            identity_addresses: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -847,6 +855,19 @@ impl WebsocketNetwork {
             .expect("identity_dedup_hook mutex poisoned") = Some(hook);
     }
 
+    /// Set go's identity dedup names (issue #2704): a WS node with a
+    /// `PublicAddress` answers an identity challenge only when the address
+    /// the dialer claims is that `PublicAddress` (go `wsNetwork.setup`'s
+    /// `NewIdentityChallengeScheme(NetIdentityDedupNames(PublicAddress))`),
+    /// not its listen address. Empty restores [`Self::own_addresses`]'
+    /// configured/bound addresses.
+    pub fn set_identity_addresses(&self, addresses: Vec<String>) {
+        *self
+            .identity_addresses
+            .lock()
+            .expect("identity_addresses mutex poisoned") = addresses;
+    }
+
     /// Free outgoing throttle slots (go's `wn.throttledOutgoingConnections`,
     /// read under `peersLock` by go's test helper `availableThrottleSlots`).
     pub fn available_throttle_slots(&self) -> i32 {
@@ -862,6 +883,14 @@ impl WebsocketNetwork {
     /// `net_address` of `"host:0"` (ephemeral port, common in tests) never
     /// matches what a real dialer used to reach us.
     fn own_addresses(&self) -> Vec<String> {
+        let names = self
+            .identity_addresses
+            .lock()
+            .expect("identity_addresses mutex poisoned")
+            .clone();
+        if !names.is_empty() {
+            return names;
+        }
         let mut addrs = Vec::new();
         if let Some(a) = &self.config.net_address {
             addrs.push(a.clone());
@@ -5770,6 +5799,82 @@ mod tests {
             "peering must still succeed even though no identity exchange happened"
         );
 
+        handle.close();
+        server_net.stop().await;
+    }
+
+    /// Issue #2704: with dedup names set (go `NetIdentityDedupNames(
+    /// PublicAddress)`), a challenge naming one of them is answered even
+    /// though it is not the bound address, and one naming only the bound
+    /// address is not (go matches the dedup names alone).
+    #[tokio::test]
+    async fn identity_addresses_replace_the_bound_address_for_the_match() {
+        use crate::connect::try_connect;
+
+        let (server_net, _captured) = start_capturing_relay("testnet-v1.0").await;
+        let (addr, _) = server_net.address();
+        let port = addr.rsplit(':').next().expect("port").to_string();
+        let public = format!("localhost:{port}");
+        server_net.set_identity(
+            ed25519_dalek::SigningKey::from_bytes(&[21u8; 32]),
+            Arc::new(CountingDedupHook::default()),
+        );
+        server_net.set_identity_addresses(vec![public.clone()]);
+        let dial = |seed: u8| ConnectConfig {
+            genesis_id: "testnet-v1.0".to_string(),
+            our_identity_key: Some(ed25519_dalek::SigningKey::from_bytes(&[seed; 32])),
+            ..ConnectConfig::default()
+        };
+
+        let by_public = try_connect(&public, &dial(22)).await.expect("peering");
+        assert!(
+            by_public.identity_verified(),
+            "a challenge naming the PublicAddress must be answered"
+        );
+        let by_bound = try_connect(&addr, &dial(23)).await.expect("peering");
+        assert!(
+            !by_bound.identity_verified(),
+            "with a PublicAddress, the bound address is not a dedup name"
+        );
+        by_public.close();
+        by_bound.close();
+        server_net.stop().await;
+    }
+
+    /// Issue #2705: a peer dialed by host name is routed by the IP of its
+    /// connection (go `wsPeer.ipAddr()`), and the messages read from it carry
+    /// that routing address.
+    #[tokio::test]
+    async fn a_peer_dialed_by_name_is_routed_by_its_connection_ip() {
+        use crate::connect::try_connect;
+
+        let (server_net, _captured) = start_capturing_relay("testnet-v1.0").await;
+        let (addr, _) = server_net.address();
+        let port = addr.rsplit(':').next().expect("port");
+        let handle = try_connect(
+            &format!("localhost:{port}"),
+            &ConnectConfig {
+                genesis_id: "testnet-v1.0".to_string(),
+                ..ConnectConfig::default()
+            },
+        )
+        .await
+        .expect("peering");
+        let routing = Peer::routing_addr(&handle).to_vec();
+        // localhost is 127.0.0.1 or ::1 (go: the low 4 bytes, 0.0.0.1)
+        assert!(
+            routing == vec![127, 0, 0, 1] || routing == vec![0, 0, 0, 1],
+            "routed by the connection's IP, not the name: {routing:?}"
+        );
+        assert_eq!(handle.sender().routing_addr(), routing.as_slice());
+        let msg = crate::message::IncomingMessage::with_peer(
+            Tag::ProposalPayload,
+            vec![1],
+            "localhost".to_string(),
+            0,
+            Arc::new(handle.sender()),
+        );
+        assert_eq!(msg.sender_routing_addr, Some(routing));
         handle.close();
         server_net.stop().await;
     }

@@ -132,11 +132,9 @@ fn routing_addr_of(addr: &str) -> Vec<u8> {
         .or_else(|_| addr.parse::<IpAddr>())
         .ok();
     match ip {
-        Some(IpAddr::V4(v4)) => v4.octets().to_vec(),
-        Some(IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
-            Some(v4) => v4.octets().to_vec(),
-            None => v6.octets().to_vec(),
-        },
+        // go `routingAddr`: IPv4 (also embedded in IPv6) is 4 bytes, any other
+        // IPv6 address its top 8 bytes (issue #2705).
+        Some(ip) => crate::ws_peer::routing_addr_for_ip(ip),
         None => addr.as_bytes().to_vec(),
     }
 }
@@ -387,12 +385,16 @@ struct ProposalForwarder {
 #[async_trait]
 impl MessageHandler for ProposalForwarder {
     async fn handle(&self, msg: IncomingMessage) -> OutgoingMessage {
+        // go `proposalSource`: the sender's `RoutingAddr()`, the transport's
+        // (the connection IP) when it supplied one (issue #2705).
+        let peer_ref = PeerRef::of_message(&msg);
+        let source = proposal_source(&peer_ref.routing);
+        tracing::debug!(source = %source, sender = %msg.sender, "proposal payload queued");
         let sender_peer: Option<Arc<dyn Peer>> = if !msg.sender.is_empty() {
-            Some(Arc::new(PeerRef::of_message(&msg)))
+            Some(Arc::new(peer_ref))
         } else {
             None
         };
-        let source = proposal_source(&routing_addr_of(&msg.sender));
         let agreement_msg = Message {
             handle: Some(Arc::new(MessageMetadata { sender_peer })),
             data: msg.data.clone(),
@@ -1279,6 +1281,47 @@ mod tests {
         assert_eq!(bridge.message_counters().dropped("proposal"), 0);
     }
 
+    /// Issue #2705: two peers dialed by name on two ports but behind one IP
+    /// (the transport's routing address) are one proposal-queue source, as
+    /// go keys by `wsPeer.RoutingAddr()`, not by the dialed name.
+    #[tokio::test]
+    async fn peers_behind_one_ip_dialed_by_name_share_a_turn() {
+        let gossip = Arc::new(MockGossipNode::new());
+        let bridge =
+            AgreementNetworkBridge::with_defaults(gossip, tokio::runtime::Handle::current());
+        let forwarder = ProposalForwarder {
+            queue: bridge.proposals.clone(),
+            counters: bridge.message_counters.clone(),
+        };
+        for (sender, ip, data) in [
+            ("go-node-2:4161", [10, 0, 0, 2], "a0"),
+            ("go-node-2:4162", [10, 0, 0, 2], "a1"),
+            ("go-node-1:4161", [10, 0, 0, 1], "b0"),
+        ] {
+            forwarder
+                .handle(
+                    IncomingMessage::new(
+                        Tag::ProposalPayload,
+                        data.as_bytes().to_vec(),
+                        sender.to_string(),
+                        0,
+                    )
+                    .with_routing_addr(ip.to_vec()),
+                )
+                .await;
+        }
+        let rx = bridge.messages(&AgreementTag(PROPOSAL_PAYLOAD_TAG));
+        let got: Vec<String> = (0..3)
+            .map(|_| {
+                let m = rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("queued proposal");
+                String::from_utf8(m.data).unwrap()
+            })
+            .collect();
+        assert_eq!(got, ["a0", "b0", "a1"]);
+    }
+
     /// A full proposal queue drops the oldest value of the source with the
     /// most waiting (go `FairQueue.Offer`) and counts both a drop and a handle
     /// (go `processProposalMessage`).
@@ -1326,7 +1369,13 @@ mod tests {
     fn routing_addr_is_the_ip_not_the_connection() {
         assert_eq!(routing_addr_of("10.0.0.1:1111"), vec![10, 0, 0, 1]);
         assert_eq!(routing_addr_of("10.0.0.1:2222"), vec![10, 0, 0, 1]);
-        assert_eq!(routing_addr_of("[::1]:80").len(), 16);
+        // go `routingAddr`: a zero top 10 bytes is IPv4-embedded (low 4),
+        // other IPv6 keeps its top 8 bytes (issue #2705).
+        assert_eq!(routing_addr_of("[::1]:80"), vec![0, 0, 0, 1]);
+        assert_eq!(
+            routing_addr_of("[2001:db8:1:2:3:4:5:6]:80"),
+            vec![0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 2]
+        );
         assert_eq!(routing_addr_of("[::ffff:10.0.0.1]:80"), vec![10, 0, 0, 1]);
         assert_eq!(routing_addr_of("peer-id"), b"peer-id".to_vec());
     }
