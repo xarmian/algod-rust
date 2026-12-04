@@ -748,8 +748,14 @@ impl CatchupService {
         if nanos == 0 {
             return Duration::ZERO;
         }
-        // go's RandUint63: a uniform 63-bit value.
-        Duration::from_nanos((rand::random::<u64>() >> 1) % nanos)
+        // go's RandUint63, a uniform 63-bit value. `RandomState` keys come
+        // from the OS RNG (no extra dependency in this crate); hashing
+        // nothing with a fresh one yields such a value.
+        use std::hash::{BuildHasher, Hasher};
+        let random = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        Duration::from_nanos((random >> 1) % nanos)
     }
 
     /// Create and start a new `CatchupService`.
