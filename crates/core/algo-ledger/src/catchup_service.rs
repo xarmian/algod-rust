@@ -658,6 +658,7 @@ impl CatchupService {
     /// Run one periodic pass for the service thread: answer every `sync_now`
     /// waiter (the one that triggered it and any that arrived meanwhile) with
     /// the pass's exit reason.
+    #[allow(clippy::too_many_arguments)] // the pass state plus go's prevBlockFetchTime
     fn run_pass(
         ledger: &Arc<dyn CatchupLedger>,
         fetcher: &Arc<dyn BlockFetcher>,
@@ -1277,6 +1278,7 @@ impl CatchupService {
     /// [`CatchupLedger::authenticate_block`]. A peer that cannot supply a
     /// certificate, or supplies one that does not carry a quorum for the
     /// block, is not trusted and the pass stops.
+    #[allow(clippy::too_many_arguments)] // the pass state plus go's prevBlockFetchTime
     fn sync_pass(
         ledger: &Arc<dyn CatchupLedger>,
         fetcher: &Arc<dyn BlockFetcher>,
