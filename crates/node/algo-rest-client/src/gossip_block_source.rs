@@ -510,6 +510,57 @@ impl GossipBlockSource {
 }
 
 // ---------------------------------------------------------------------------
+// CatchupFetchPass: one catchup pass's peer selector (issue #2710)
+// ---------------------------------------------------------------------------
+
+/// Why one [`CatchupFetchPass::fetch_block`] attempt failed.
+#[derive(Debug)]
+pub enum PassFetchError {
+    /// The pass's peer selector has no peer left to ask (go's
+    /// `errCatchupNoPeer`): the pass ends.
+    NoPeer,
+    /// The peer answered that it does not have the round (go's
+    /// `noBlockForRoundError`).
+    NoBlockForRound(AlgoError),
+    /// Any other failure (transport, timeout, undecodable or wrong block).
+    Failed(AlgoError),
+}
+
+/// The peer selector of one catchup pass.
+pub struct CatchupFetchPass {
+    request_timeout: Duration,
+}
+
+impl CatchupFetchPass {
+    /// A fresh pass.
+    pub fn new(request_timeout: Duration) -> Self {
+        Self { request_timeout }
+    }
+
+    /// One attempt for `round` against `peers`.
+    pub async fn fetch_block(
+        &self,
+        peers: Vec<Arc<dyn UnicastPeer>>,
+        round: Round,
+    ) -> std::result::Result<(BlockResponse, Vec<u8>), PassFetchError> {
+        if peers.is_empty() {
+            return Err(PassFetchError::NoPeer);
+        }
+        let source = GossipBlockSource::with_config(
+            peers,
+            GossipBlockSourceConfig {
+                request_timeout: self.request_timeout,
+                ..Default::default()
+            },
+        );
+        source.fetch_with_retry(round).await.map_err(|e| match e {
+            e @ AlgoError::NotFound(_) => PassFetchError::NoBlockForRound(e),
+            e => PassFetchError::Failed(e),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Conversion helpers
 // ---------------------------------------------------------------------------
 
@@ -706,6 +757,9 @@ mod tests {
         /// If `true`, every request fails with `ConnectionClosed` regardless
         /// of `responses`, simulating a consistently unreliable peer.
         always_fail: bool,
+        /// If set, every request is answered with these `(block, cert)`
+        /// topic values, whatever the round (never consumed).
+        always_answer: Option<(Vec<u8>, Vec<u8>)>,
     }
 
     enum MockResponse {
@@ -727,7 +781,14 @@ mod tests {
                 responses: Mutex::new(std::collections::HashMap::new()),
                 request_count: AtomicUsize::new(0),
                 always_fail: false,
+                always_answer: None,
             }
+        }
+
+        /// Answers every request with `block_data` / `cert_data`.
+        fn always_answering(mut self, block_data: Vec<u8>, cert_data: Vec<u8>) -> Self {
+            self.always_answer = Some((block_data, cert_data));
+            self
         }
 
         fn with_success(self, round: u64, block_data: Vec<u8>, cert_data: Vec<u8>) -> Self {
@@ -795,6 +856,12 @@ mod tests {
 
             if self.always_fail {
                 return Err(PeerError::ConnectionClosed);
+            }
+            if let Some((block_data, cert_data)) = &self.always_answer {
+                return Ok(Topics::from_vec(vec![
+                    Topic::new(BLOCK_DATA_KEY, block_data.clone()),
+                    Topic::new(CERT_DATA_KEY, cert_data.clone()),
+                ]));
             }
 
             // Extract the round from the request topics.
@@ -1016,6 +1083,129 @@ mod tests {
             err.contains("length 8535 exceeds the allocation bound 4096"),
             "the decoder's own detail is kept: {err}"
         );
+    }
+
+    /// Drive one go `fetchAndWrite` loop (`catchup/service.go:304-388`) for
+    /// `round` through `pass`: attempt after attempt, up to
+    /// `catchupRetryLimit` (500), until the pass's selector has no peer left.
+    /// Returns the number of attempts that reached a peer and whether the
+    /// loop ended on `NoPeer`.
+    async fn drive_fetch_and_write(
+        pass: &CatchupFetchPass,
+        peers: &[Arc<dyn UnicastPeer>],
+        round: u64,
+    ) -> (usize, bool) {
+        let mut attempts = 0;
+        for _ in 0..500 {
+            match pass.fetch_block(peers.to_vec(), Round(round)).await {
+                Err(PassFetchError::NoPeer) => return (attempts, true),
+                Err(PassFetchError::Failed(_)) | Err(PassFetchError::NoBlockForRound(_)) => {
+                    attempts += 1
+                }
+                Ok(_) => panic!("round {round} must not decode"),
+            }
+        }
+        (attempts, false)
+    }
+
+    /// Issue #2710: a peer whose block answers never decode (the array form
+    /// of the `block` struct) is asked at go's pace. go keeps ONE peer
+    /// selector for the whole pass (`ps := createPeerSelector(s.net)`,
+    /// `catchup/service.go:535`); each failed attempt ranks the peer
+    /// `peerRankDownloadFailed` (`:356`, `:376`), which counts as a class
+    /// failure (`classBasedPeerSelector.go:61-63`); the fourth failure exceeds
+    /// the `PeersConnectedOut` tolerance 3 (`service.go:936`), so
+    /// `getNextPeer` skips that class while the empty classes are not yet
+    /// disabled and returns `errPeerSelectorNoPeerPoolsAvailable`
+    /// (`classBasedPeerSelector.go:106-134`); `fetchAndWrite` returns
+    /// `errCatchupNoPeer` (`service.go:337-340`) and the pass ends. algod-rust
+    /// built a new selector (5 attempts) for every fetch and asked the peer
+    /// about 170 times a second.
+    #[tokio::test]
+    async fn a_pass_stops_asking_an_undecodable_peer_at_the_class_tolerance() {
+        // A msgpack array (fixarray of one) where go decodes a map.
+        let array_block = vec![0x91, 0x01];
+        let peer = Arc::new(
+            MockPeer::new("phase6-afp-proxy:4161")
+                .always_answering(array_block, make_cert_msgpack_for_round(1)),
+        );
+        let peers = vec![peer.clone() as Arc<dyn UnicastPeer>];
+
+        let pass = CatchupFetchPass::new(Duration::from_secs(4));
+        let (attempts, no_peer) = drive_fetch_and_write(&pass, &peers, 1).await;
+        assert!(no_peer, "the pass must run out of peers, not retry {attempts} times");
+        assert_eq!(attempts, 4, "tolerance 3: the fourth failure disables the class");
+        assert_eq!(peer.request_count(), 4);
+
+        // The other rounds of the same pass share the selector: no request.
+        let (attempts, no_peer) = drive_fetch_and_write(&pass, &peers, 2).await;
+        assert!(no_peer);
+        assert_eq!(attempts, 0);
+        assert_eq!(peer.request_count(), 4);
+
+        // The next pass (go: the next `pipelinedFetch`) starts afresh.
+        let next = CatchupFetchPass::new(Duration::from_secs(4));
+        let (attempts, no_peer) = drive_fetch_and_write(&next, &peers, 1).await;
+        assert!(no_peer);
+        assert_eq!(attempts, 4);
+        assert_eq!(peer.request_count(), 8);
+    }
+
+    /// Issue #2710: a "no such block" answer ranks the peer
+    /// `peerRankNoBlockForRound` (`catchup/service.go:357-359`), which counts
+    /// as a class failure as well (`rank >= peerRankNoBlockForRound`,
+    /// `classBasedPeerSelector.go:61`), so a pass at the tip of a one-peer
+    /// node also ends after four answers.
+    #[tokio::test]
+    async fn no_block_answers_also_end_the_pass_at_the_class_tolerance() {
+        let peer = Arc::new(MockPeer::new("relay:4161"));
+        let peers = vec![peer.clone() as Arc<dyn UnicastPeer>];
+        let pass = CatchupFetchPass::new(Duration::from_secs(4));
+        let first = pass.fetch_block(peers.clone(), Round(9)).await;
+        assert!(
+            matches!(first, Err(PassFetchError::NoBlockForRound(_))),
+            "one peer's not-available answer is go's noBlockForRoundError: {first:?}"
+        );
+        let (attempts, no_peer) = drive_fetch_and_write(&pass, &peers, 9).await;
+        assert!(no_peer);
+        assert_eq!(attempts + 1, 4);
+        assert_eq!(peer.request_count(), 4);
+    }
+
+    /// Issue #2710: a successful download ranks the peer by its download
+    /// time (`service.go:427-428`), which takes one failure off the class
+    /// (`classBasedPeerSelector.go:64-67`), so a peer that serves blocks is
+    /// never dropped from the pass by occasional failures.
+    #[tokio::test]
+    async fn a_success_takes_a_failure_off_the_class() {
+        let mut peer = MockPeer::new("relay:4161").with_success(
+            1,
+            make_block_msgpack(1),
+            make_cert_msgpack_for_round(1),
+        );
+        for r in 11..=15u64 {
+            peer = peer.with_request_error(r, PeerError::ConnectionClosed);
+        }
+        let peer = Arc::new(peer);
+        let peers = vec![peer.clone() as Arc<dyn UnicastPeer>];
+        let pass = CatchupFetchPass::new(Duration::from_secs(4));
+        let failed = |r: std::result::Result<(BlockResponse, Vec<u8>), PassFetchError>| {
+            matches!(r, Err(PassFetchError::Failed(_)))
+        };
+        // three failures: the class is at its tolerance, still enabled
+        for r in 11..=13u64 {
+            assert!(failed(pass.fetch_block(peers.clone(), Round(r)).await));
+        }
+        // a success takes one off: two more failures fit before the fourth
+        let (resp, _) = pass.fetch_block(peers.clone(), Round(1)).await.expect("served");
+        assert_eq!(resp.block.round.0, 1);
+        assert!(failed(pass.fetch_block(peers.clone(), Round(14)).await));
+        assert!(failed(pass.fetch_block(peers.clone(), Round(15)).await));
+        assert!(matches!(
+            pass.fetch_block(peers.clone(), Round(16)).await,
+            Err(PassFetchError::NoPeer)
+        ));
+        assert_eq!(peer.request_count(), 6);
     }
 
     /// Direct port of go's `TestUGetBlockWs` (`catchup/universalFetcher_test.go`):

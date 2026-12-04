@@ -32,7 +32,8 @@ mod types;
 pub use catchpoint_download::{CatchpointDownloadConfig, CatchpointDownloader, DownloadProgress};
 pub use client::{AlgodClient, ClientConfig};
 pub use gossip_block_source::{
-    cannot_decode_block, decode_block_cert, GossipBlockSource, GossipBlockSourceConfig,
+    cannot_decode_block, decode_block_cert, CatchupFetchPass, GossipBlockSource,
+    GossipBlockSourceConfig, PassFetchError,
 };
 pub use http_block_fetcher::{HttpBlockFetchError, HttpBlockFetcher, BLOCK_RESPONSE_CONTENT_TYPE};
 pub use http_over_stream::{
