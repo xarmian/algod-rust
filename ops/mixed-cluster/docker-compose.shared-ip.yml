@@ -17,6 +17,10 @@ services:
 
   go-node-3:
     network_mode: "service:go-node-2"
+    # the image's entrypoint writes EndpointAddress 0.0.0.0:$ALGOD_PORT, and
+    # 8080 is go-node-2's in the shared namespace
+    environment:
+      - ALGOD_PORT=8081
     networks: !reset []
     ports: !reset []
     depends_on:
