@@ -113,6 +113,10 @@ P26_CROSS_TYPE_TEAL = (
 # sign-program`).
 P26_DIRECT_SCHEMES = (("f5", "falcon-512"), ("ed", "ed25519"))
 P26_DELEGATING_SCHEMES = (("f1", "falcon-1024"), ("f5", "falcon-512"), ("ed", "ed25519"))
+# Issue #2698 item 8: tries of the pool-retry probe (a try that straddles a
+# block proves nothing), and the poll budget (x 0.25 s) for the next block.
+P26_POOL_RETRY_TRIES = 3
+P26_NEXT_BLOCK_POLLS = 120
 
 # Order of the first pass.  Every scenario runs once, in this order, before
 # the seeded random mix starts, so even a 20-round smoke covers each op.
@@ -1054,8 +1058,14 @@ class Workload:
           scheme's extra min fee and a rejecting ls program are refused with
           the same message by both nodes.
 
+        * #2545 (issue #2698 item 8): a group larger than a block, refused
+          by both nodes with go's ErrNoSpace, must not leave the pool's
+          pending whole-block count raised (fee-per-byte stays 0 on both),
+          see p26_pool_retry; skipped unless the cluster runs a small-block
+          consensus override.
+
         Each part runs even when an earlier one aborts."""
-        for part in (self.p26_crafted_groups, self.p26_cross_type, self.p26_sig_schemes):
+        for part in (self.p26_crafted_groups, self.p26_cross_type, self.p26_sig_schemes, self.p26_pool_retry):
             try:
                 part()
             except ScenarioAbort as e:
@@ -1153,6 +1163,114 @@ class Workload:
             go_check=lambda m: "rejected by logic" in m,
             go_want="... rejected by logic ...",
         )
+
+    def fee_per_byte(self, node):
+        """The pool's stored fee-per-byte threshold (`fee` of
+        /v2/transactions/params), or None when the node cannot answer."""
+        try:
+            return int(self.env.rest_json("/v2/transactions/params", node=node)["fee"])
+        except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def p26_pool_retry(self):
+        """Issue #2698 item 8 (#2545 / PR #2605), see phase26_probes'
+        pool-retry notes: a group larger than MaxTxnBytesPerBlock is posted
+        POOL_RETRY_ATTEMPTS times to go-node-1 and the Rust node (both must
+        answer go's ErrNoSpace text), then a measuring payment per node is
+        admitted and each node's fee-per-byte read, again after the next
+        block: 0 on both, or the refused group left its pending-block count
+        behind. Only a small-block override (consensus_override=vfuture,
+        4096 bytes) lets a group exceed a block; otherwise this records a
+        workload_skip."""
+        rc, text = self.env.sh("cat {}/consensus.json".format(DATA_DIR))
+        try:
+            proto = self.env.rest_json("/v2/status").get("last-version") or "future"
+        except (urllib.error.URLError, OSError, ValueError, AttributeError):
+            proto = "future"
+        limit = p26.block_limit(text if rc == 0 else "", proto)
+        k = p26.oversized_group_size(limit)
+        if k is None:
+            self.emit({"kind": "workload_skip", "scenario": self.scenario, "part": "p26_pool_retry",
+                       "reason": "MaxTxnBytesPerBlock of {} is {}: no group can exceed a block "
+                                 "(needs consensus_override=vfuture)".format(proto, limit),
+                       "t_utc": utc_now()})
+            return
+        a, b = self.actors["A"], self.actors["B"]
+        self.ensure_balance(a, 3000000)
+        for attempt in range(P26_POOL_RETRY_TRIES):
+            if self.p26_pool_retry_once(a, b, k, limit, attempt):
+                return
+        self.record_step("p26_pool_retry_undo", "error", "confirmed", {},
+                         "every try straddled a block (the recompute resets the count): no verdict")
+
+    def p26_pool_retry_once(self, a, b, k, limit, attempt):
+        """One try; False when a block landed between the oversized posts and
+        the first fee read (that recompute resets the count, so the try
+        proves nothing and is repeated)."""
+        self.gate()
+        tag = "p26pr{}".format(attempt)
+        members = ["{}_{}.txn".format(tag, i) for i in range(k)]
+        parts = ["cd {}".format(WORK_DIR)]
+        for i, fn in enumerate(members):
+            parts.append("goal clerk send -f {} -t {} -a 1 --note {} -o {} -d {}".format(
+                a, b, p26.oversized_note(i), fn, DATA_DIR))
+        parts.append("cat {} > {}_c.txn".format(" ".join(members), tag))
+        parts.append("goal clerk group -i {t}_c.txn -o {t}_g.txn -d {dd}".format(t=tag, dd=DATA_DIR))
+        parts.append("goal clerk sign -i {t}_g.txn -o {t}_big.stxn -d {dd}".format(t=tag, dd=DATA_DIR))
+        measuring = {}
+        for stage in ("after", "next_block"):
+            for node in p26.POOL_RETRY_NODES:
+                fn = "{}_m_{}_{}.stxn".format(tag, stage, node)
+                measuring.setdefault(stage, {})[node] = fn
+                parts.append("goal clerk send -f {} -t {} -a 1 --note {} -s -o {} -d {}".format(
+                    a, b, self.note("{}-{}-{}".format(tag, stage, node)), fn, DATA_DIR))
+        rc, out = self.env.sh(" && ".join(parts) + " 2>&1")
+        if rc != 0:
+            raise ScenarioAbort("building the pool-retry transactions failed: " + out[-200:])
+        bodies = {}
+        for name in ["{}_big.stxn".format(tag)] + [fn for s in measuring.values() for fn in s.values()]:
+            rc, b64 = self.env.fetch_file_b64("{}/{}".format(WORK_DIR, name))
+            if rc != 0 or not b64:
+                raise ScenarioAbort("could not read " + name)
+            bodies[name] = base64.b64decode(b64)
+        big = bodies["{}_big.stxn".format(tag)]
+        nodes = p26.POOL_RETRY_NODES
+        baseline = {n: self.fee_per_byte(n) for n in nodes}
+        r0 = self.env.current_round()
+        attempts = [tuple(self.env.post_txn(n, big) for n in nodes) for _ in range(p26.POOL_RETRY_ATTEMPTS)]
+        admitted = {"after": {n: self.env.post_txn(n, bodies[measuring["after"][n]]) for n in nodes}}
+        fees = {"after": {n: self.fee_per_byte(n) for n in nodes}}
+        r1 = self.env.current_round()
+        if r0 is None or r1 != r0:
+            self.emit({"kind": "workload_p26_pool_retry", "try": attempt, "straddled": [r0, r1], "t_utc": utc_now()})
+            return False
+        for _ in range(P26_NEXT_BLOCK_POLLS):
+            cur = self.env.current_round()
+            if cur is not None and cur > r1:
+                break
+            self.env.sleep(0.25)
+        admitted["next_block"] = {n: self.env.post_txn(n, bodies[measuring["next_block"][n]]) for n in nodes}
+        fees["next_block"] = {n: self.fee_per_byte(n) for n in nodes}
+        problems = p26.pool_retry_problems(attempts, admitted, fees)
+        if any(v != 0 for v in baseline.values()):
+            problems.append("baseline fee-per-byte not 0 (pool not quiet): {}".format(baseline))
+        obs = {
+            "kind": "workload_p26_pool_retry", "try": attempt, "round": r0, "block_limit": limit,
+            "group_size": k, "baseline": baseline, "fees": fees,
+            "attempts": [[{"status": s, "message": p26.message_of(t)[:200]} for s, t in pair] for pair in attempts],
+            "admitted": {st: {n: {"status": s, "message": p26.message_of(t)[:200]} for n, (s, t) in d.items()}
+                         for st, d in admitted.items()},
+            "problems": problems, "t_utc": utc_now(),
+        }
+        self.emit(obs)
+        rec = self.record_step("p26_pool_retry_undo", "error" if problems else "confirmed", "confirmed", {},
+                               json.dumps({"fees": fees, "problems": problems}))
+        if problems:
+            self.counters["submit_divergence"] += 1
+            rec["submit_divergence"] = True
+            self.emit({"kind": "workload_divergence", "seq": rec["seq"], "op": "p26_pool_retry_undo",
+                       "submissions": obs["attempts"], "problems": problems})
+        return True
 
     SCENARIOS = {
         "pay": sc_pay,

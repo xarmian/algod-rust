@@ -214,7 +214,14 @@ from LogicSigs delegated by falcon-1024 / falcon-512 / ed25519 accounts and from
 an ls-scheme (salted program) account. `consensus-cluster.yml`'s
 `consensus_override=vfuture` input installs `docker/config/vfuture-consensus.json`
 (go's `future` params with `MaxTxnBytesPerBlock` 4096) on all four nodes through
-`PHASE6_CONSENSUS_OVERRIDE`.
+`PHASE6_CONSENSUS_OVERRIDE`. With that override (and only then; otherwise a
+`workload_skip` record) `phase26` also runs the pool-retry probe (issue #2698
+item 8, go v5.1.1's failed-retry undo): a group larger than a 4096-byte block is
+posted three times to both nodes (both must answer go's `block does not have
+space for transaction`), then each node must admit a payment and report
+fee-per-byte 0 (`/v2/transactions/params` `fee`), again after the next block;
+a pool that keeps the pending whole-block count of a refused group reports 4,
+then 1. Each try is a `workload_p26_pool_retry` record.
 
 ## Verifying a soak (TASK-88 + TASK-95)
 

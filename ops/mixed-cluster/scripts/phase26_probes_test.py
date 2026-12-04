@@ -174,5 +174,84 @@ class Compare(unittest.TestCase):
         self.assertEqual(p26.message_of(" plain \n"), "plain")
 
 
+class PoolRetry(unittest.TestCase):
+    """Issue #2698 item 8: the pool failed-retry undo probe."""
+
+    NS = json.dumps({"message": "TransactionPool.Remember: " + p26.NO_SPACE})
+    OK = (200, json.dumps({"txId": "T"}))
+
+    def clean(self):
+        attempts = [((400, self.NS), (400, self.NS))] * p26.POOL_RETRY_ATTEMPTS
+        admitted = {st: {n: self.OK for n in p26.POOL_RETRY_NODES} for st in ("after", "next_block")}
+        fees = {st: {n: 0 for n in p26.POOL_RETRY_NODES} for st in ("after", "next_block")}
+        return attempts, admitted, fees
+
+    def test_block_limit_reads_the_protocol(self):
+        text = json.dumps({"future": {"MaxTxnBytesPerBlock": 4096}})
+        self.assertEqual(p26.block_limit(text, "future"), 4096)
+        self.assertIsNone(p26.block_limit(text, "other"))
+        self.assertIsNone(p26.block_limit("", "future"))
+        self.assertIsNone(p26.block_limit("not json", "future"))
+
+    def test_the_vfuture_override_allows_an_oversized_group(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..",
+                            "docker", "config", "vfuture-consensus.json")
+        with open(path, encoding="utf-8") as f:
+            limit = p26.block_limit(f.read(), "future")
+        k = p26.oversized_group_size(limit)
+        self.assertEqual(k, 4)
+        self.assertGreater(k * p26.MIN_NOTED_PAY_BYTES, limit)
+
+    def test_group_size_bounds(self):
+        self.assertIsNone(p26.oversized_group_size(None))
+        self.assertIsNone(p26.oversized_group_size(0))
+        # go's built-in 5 MB blocks: no 16-member group of noted payments fills one.
+        self.assertIsNone(p26.oversized_group_size(5 * 1024 * 1024))
+        self.assertEqual(p26.oversized_group_size(500), 2)
+        self.assertEqual(p26.oversized_group_size(2200), 3)
+
+    def test_notes_are_distinct_and_within_go_limits(self):
+        notes = [p26.oversized_note(i) for i in range(16)]
+        self.assertEqual(len(set(notes)), 16)
+        self.assertTrue(all(len(n) == p26.OVERSIZED_NOTE_LEN for n in notes))
+        self.assertLessEqual(p26.OVERSIZED_NOTE_LEN, 1024)  # MaxTxnNoteBytes
+
+    def test_clean_run_has_no_problem(self):
+        self.assertEqual(p26.pool_retry_problems(*self.clean()), [])
+
+    def test_a_leaked_pending_block_count_is_caught(self):
+        attempts, admitted, fees = self.clean()
+        fees["after"]["rust-node-4"] = 4  # count 3 left behind: 2^(3-1)
+        problems = p26.pool_retry_problems(attempts, admitted, fees)
+        self.assertTrue(any("after: fee-per-byte on rust-node-4 is 4" in p for p in problems), problems)
+        self.assertTrue(any("go=0 rust=4" in p for p in problems), problems)
+
+    def test_a_leak_seen_only_after_the_block_is_caught(self):
+        attempts, admitted, fees = self.clean()
+        fees["next_block"] = {"go-node-1": 1, "rust-node-4": 1}  # multiplier grew on both
+        problems = p26.pool_retry_problems(attempts, admitted, fees)
+        self.assertEqual(len(problems), 2, problems)
+
+    def test_an_unreadable_fee_is_a_problem(self):
+        attempts, admitted, fees = self.clean()
+        fees["after"]["go-node-1"] = None
+        self.assertTrue(p26.pool_retry_problems(attempts, admitted, fees))
+
+    def test_a_refused_measuring_payment_is_a_problem(self):
+        attempts, admitted, fees = self.clean()
+        admitted["after"]["go-node-1"] = (400, json.dumps({"message": "fee too small"}))
+        problems = p26.pool_retry_problems(attempts, admitted, fees)
+        self.assertEqual(problems, ["after: measuring payment via go-node-1 not admitted: 400 fee too small"])
+
+    def test_answers_must_match_and_be_no_space(self):
+        attempts, admitted, fees = self.clean()
+        other = json.dumps({"message": "overspend"})
+        attempts[1] = ((400, self.NS), (400, other))
+        attempts[2] = ((400, other), (400, other))
+        problems = p26.pool_retry_problems(attempts, admitted, fees)
+        self.assertTrue(problems[0].startswith("attempt 1: message go="), problems)
+        self.assertTrue(problems[-1].startswith("attempt 2: go answered 'overspend'"), problems)
+
+
 if __name__ == "__main__":
     unittest.main()
