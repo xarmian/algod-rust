@@ -602,6 +602,23 @@ if [ "$REQUIRE_NEXT_STEP" = "1" ]; then
     fi
 fi
 
+# -- 7a2. netidentity on, drop and redial — issue #2698 item 3 ----------
+# With PHASE6_PUBLIC_ADDRESS=1 (start.sh) the Go relays and algod-rust run
+# go's netidentity exchange; identity_rejoin.py restarts go-node-1, then
+# algod-rust, and needs a completed exchange after each redial and no
+# duplicate-identity refusal on any node. Before the restart stage.
+if [ "${PHASE6_PUBLIC_ADDRESS:-0}" = "1" ]; then
+    echo "==> netidentity drop/redial (issue #2698 item 3)"
+    ident_rc=0
+    python3 "$HERE/identity_rejoin.py" --out "$OUT_DIR/identity_rejoin.json"         > "$OUT_DIR/identity_rejoin.log" 2>&1 || ident_rc=$?
+    tail -5 "$OUT_DIR/identity_rejoin.log" || true
+    if [ "$ident_rc" -eq 0 ]; then
+        record "identity_rejoin" pass "$(tail -1 "$OUT_DIR/identity_rejoin.log")"
+    else
+        record "identity_rejoin" fail             "identity_rejoin.py exited $ident_rc — see $OUT_DIR/identity_rejoin.log / identity_rejoin.json"
+    fi
+fi
+
 # -- 7b. (opt-in) restart / rejoin scenarios — issue #471 ---------------
 # Off by default: each scenario takes the Rust node down and waits for it
 # to catch back up, which adds minutes and is a *different* property from

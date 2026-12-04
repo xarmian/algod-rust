@@ -82,6 +82,11 @@ on:
         type: choice
         options: [none, vfuture]
         default: none
+      public_address:
+        description: "yes = PublicAddress on the Go relays and algod-rust (go's netidentity exchange on) and the drop/redial identity stage (issue #2698 item 3)"
+        type: choice
+        options: ["no", "yes"]
+        default: "no"
 
 concurrency:
   # Never run two clusters at once: they'd collide on host ports
@@ -322,6 +327,7 @@ jobs:
           WORKLOAD_SEED: ${{ needs.plan.outputs.seed }}
           GO_ALGORAND_DIR: ${{ runner.temp }}/go-algorand-src
           CONSENSUS_OVERRIDE: ${{ github.event.inputs.consensus_override || 'none' }}
+          PHASE6_PUBLIC_ADDRESS: ${{ github.event.inputs.public_address == 'yes' && '1' || '0' }}
         run: |
           set -euo pipefail
           # Issue #2694: start.sh (PHASE6_CONSENSUS_OVERRIDE) copies the file
