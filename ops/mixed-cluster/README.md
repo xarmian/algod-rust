@@ -882,3 +882,16 @@ snapshot first and verifies only the snapshot's own newest N rounds (N=1 is
 exact); `late_join.py` uses it and retries until a cert that carries the late
 joiner's vote verifies under both the Rust and go-algorand verifiers (exit 3 if
 none does). Unit tests: `python3 ops/mixed-cluster/scripts/late_join_test.py`.
+
+### Server-side array-form injection (issue #2698 item 5)
+
+`ARRAY_FORM_SERVER=1` (`consensus-cluster.yml` input `array_form_server`) runs
+`scripts/array_form_server.py` after the negative stage: `scripts/array_form_proxy.py`
+(a `python:3.12-alpine` container on the cluster network) relays to go-node-1 and is
+the only peer of two fresh client nodes, a go v5.1.1 one and an algod-rust one. In
+`blocks: array` mode it answers catchup block requests, over HTTP (`{block, cert}`)
+and over the gossip websocket (`TS` topics `blockData`), with the array form of the
+struct; both clients must stay at round 0. In pass mode both must catch up, then
+each client's tx-sync request is answered with its own valid payment in array form
+(must reach neither pool) and in map form (must reach both). The proxy's
+`requests.jsonl` and the client logs are copied to `array_form_server/`.

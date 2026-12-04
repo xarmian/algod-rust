@@ -87,6 +87,11 @@ on:
         type: choice
         options: ["no", "yes"]
         default: "no"
+      array_form_server:
+        description: "yes = after the negative stage, a proxy answers two fresh client nodes' (go v5.1.1, algod-rust) block and tx-sync requests with the array form of the struct (issue #2698 item 5, ~10 min)"
+        type: choice
+        options: ["no", "yes"]
+        default: "no"
 
 concurrency:
   # Never run two clusters at once: they'd collide on host ports
@@ -334,6 +339,7 @@ jobs:
           GO_ALGORAND_DIR: ${{ runner.temp }}/go-algorand-src
           CONSENSUS_OVERRIDE: ${{ github.event.inputs.consensus_override || 'none' }}
           MIDRUN_PARTKEY: ${{ github.event.inputs.midrun_partkey == 'yes' && '1' || '0' }}
+          ARRAY_FORM_SERVER: ${{ github.event.inputs.array_form_server == 'yes' && '1' || '0' }}
         run: |
           set -euo pipefail
           # Issue #2694: start.sh (PHASE6_CONSENSUS_OVERRIDE) copies the file
