@@ -5180,6 +5180,25 @@ impl algo_pool::traits::BlockEvaluator for SimpleBlockEvaluator {
     }
 }
 
+/// Whether go serves the HTTP block route: `EnableBlockService` from
+/// `config.json`, or a `NetAddress`, which go's `enrichNetworkingConfig`
+/// (`config/config.go:170-172`) turns into `EnableBlockService = true`
+/// (issue #2745). In P2P-only mode go's `NetAddress` is the P2P listen
+/// address; otherwise it is the WS listen address.
+fn go_enables_block_service(
+    enable_block_service: bool,
+    p2p_only: bool,
+    ws_listen_address: Option<&str>,
+    p2p_listen_address: Option<&str>,
+) -> bool {
+    let net_address = if p2p_only {
+        p2p_listen_address
+    } else {
+        ws_listen_address
+    };
+    enable_block_service || net_address.is_some_and(|a| !a.is_empty())
+}
+
 /// The HTTP routers a P2P node serves over `/algorand-http/1.0.0`
 /// (`/http/1.1`), as go's `node/node.go:300-302` registers them on the P2P
 /// network (issue #2745): `MakeBlockService` adds `/v1/{genesisID}/block/
@@ -5192,11 +5211,14 @@ fn p2p_http_routers(
     catchpoint_service: Option<&CatchpointService>,
     tx_sync_service: &algo_network::TxSyncService,
 ) -> Vec<axum::Router> {
-    let _ = (enable_block_service, block_service, tx_sync_service);
     let mut routers = Vec::with_capacity(3);
+    if enable_block_service {
+        routers.push(block_service.http_router());
+    }
     if let Some(service) = catchpoint_service {
         routers.push(service.http_router());
     }
+    routers.push(tx_sync_service.http_router());
     routers
 }
 
@@ -7670,6 +7692,15 @@ pub async fn run(
         network_mode.ws_listener_active(),
         node_config.disable_networking,
     );
+    // Issue #2745: go's block route gate, from the addresses as configured
+    // (before `EnableGossipService` drops the WS listener below: go's
+    // `NetAddress` side effect does not depend on it).
+    let serve_block_route = go_enables_block_service(
+        node_config.enable_block_service,
+        resolved_p2p.enable_p2p && !resolved_p2p.enable_p2p_hybrid_mode,
+        listen_address,
+        resolved_p2p.listen_address.as_deref(),
+    );
     let effective_listen_address = if ws_active {
         listen_address.map(|s| s.to_string())
     } else {
@@ -8454,7 +8485,7 @@ pub async fn run(
         // fetch blocks and pull transactions from this node over
         // `/http/1.1`.
         for router in p2p_http_routers(
-            node_config.enable_block_service,
+            serve_block_route,
             &block_service,
             catchpoint_service.as_ref(),
             &tx_sync_service,
@@ -9332,6 +9363,41 @@ mod tests {
             tx_sync_status, 404,
             "the tx service is registered either way"
         );
+    }
+
+    #[test]
+    fn block_route_follows_go_net_address_side_effect() {
+        // config.json flag alone
+        assert!(go_enables_block_service(true, true, None, None));
+        // P2P-only: go's NetAddress is the P2P listen address
+        assert!(go_enables_block_service(
+            false,
+            true,
+            None,
+            Some("/ip4/0.0.0.0/tcp/4160")
+        ));
+        assert!(!go_enables_block_service(
+            false,
+            true,
+            Some("0.0.0.0:4160"),
+            None
+        ));
+        // WS / hybrid: go's NetAddress is the WS listen address
+        assert!(go_enables_block_service(
+            false,
+            false,
+            Some("0.0.0.0:4160"),
+            None
+        ));
+        assert!(!go_enables_block_service(
+            false,
+            false,
+            None,
+            Some("/ip4/0.0.0.0/tcp/4160")
+        ));
+        // no NetAddress, no flag
+        assert!(!go_enables_block_service(false, true, None, Some("")));
+        assert!(!go_enables_block_service(false, false, None, None));
     }
 
     // ── Issue #2006: catchup source from the gossip phonebook ───────────

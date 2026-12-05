@@ -2411,7 +2411,9 @@ pub struct Local {
     /// config-parity field alone (issue #748). The field still round-trips
     /// through `config.json` for forward compatibility. `EnableGossipService`/
     /// `EnableGossipBlockService` below are the fields actually wired to
-    /// gate real behavior.
+    /// gate real behavior. On the P2P transport the block route does follow
+    /// go: `participate` serves it there when this is true or a
+    /// `NetAddress` is set (go's `enrichNetworkingConfig`), issue #2745.
     #[serde(
         rename = "EnableBlockService",
         default = "default_enable_block_service"
