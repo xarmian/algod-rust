@@ -6498,6 +6498,35 @@ fn catchup_urls_from_relay_addresses(addresses: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The live catchpoint catchup source: `(url, extra catchpoint-file URLs,
+/// token)` (issues #2006, #2741).
+///
+/// - `--catchup-url`, with its token.
+/// - Otherwise the WS phonebook's relays (`ws_relay_urls`, already turned into
+///   URLs by [`catchup_urls_from_relay_addresses`]): the first is the catchup
+///   peer, the rest extra catchpoint-file candidates; no token (the
+///   `--catchup-peer-token` belongs to the peer the operator named).
+/// - Otherwise, on a node with a P2P transport, an empty URL: catch up from the
+///   P2P network's own peers over `/http/1.1`, as go's catchpoint service does
+///   on a P2P network (`makeCatchpointPeerSelector` over the P2P phonebook).
+/// - Otherwise none (no live catchup).
+fn select_live_catchup_source(
+    explicit_url: Option<String>,
+    explicit_token: &str,
+    mut ws_relay_urls: Vec<String>,
+    p2p_active: bool,
+) -> (Option<String>, Vec<String>, String) {
+    if let Some(url) = explicit_url {
+        return (Some(url), Vec::new(), explicit_token.to_string());
+    }
+    if !ws_relay_urls.is_empty() {
+        let first = ws_relay_urls.remove(0);
+        return (Some(first), ws_relay_urls, String::new());
+    }
+    let _ = p2p_active;
+    (None, Vec::new(), String::new())
+}
+
 /// CLI overrides for the networking `config.json` fields wired into
 /// `algo-network` (issue #748). Each `None` means "not explicitly passed
 /// on the CLI" — the loaded `algo_config::Local` value applies instead
@@ -8659,25 +8688,26 @@ pub async fn run(
     // like go which catches up over its gossip connections, so
     // `POST /v2/catchup` (and the image's `FAST_CATCHUP=1`) works on every
     // node started by `algod -d`.
-    let catchup_token_for_derived_peer = String::new();
-    let (catchup_url, extra_catchup_urls, catchup_token) = match catchup_opts.url.clone() {
-        Some(url) => (Some(url), Vec::new(), catchup_opts.token.clone()),
-        None if ws_active => {
-            let mut urls = catchup_urls_from_relay_addresses(
-                &phonebook.get_addresses(DEFAULT_CATCHUP_PEER_CANDIDATES, RELAY_ROLE),
-            );
-            if urls.is_empty() {
-                (None, Vec::new(), String::new())
-            } else {
-                let first = urls.remove(0);
-                info!(peer = %first, extra = urls.len(), "catchup source taken from the gossip phonebook");
-                // (the `--catchup-peer-token` belongs to the peer the operator
-                // named, not to relays picked from DNS)
-                (Some(first), urls, catchup_token_for_derived_peer)
-            }
-        }
-        None => (None, Vec::new(), String::new()),
+    let ws_relay_urls = if catchup_opts.url.is_none() && ws_active {
+        catchup_urls_from_relay_addresses(
+            &phonebook.get_addresses(DEFAULT_CATCHUP_PEER_CANDIDATES, RELAY_ROLE),
+        )
+    } else {
+        Vec::new()
     };
+    let (catchup_url, extra_catchup_urls, catchup_token) = select_live_catchup_source(
+        catchup_opts.url.clone(),
+        &catchup_opts.token,
+        ws_relay_urls,
+        p2p_transport.is_some(),
+    );
+    match catchup_url.as_deref() {
+        Some("") => info!("catchup source: the P2P network's peers (no --catchup-url)"),
+        Some(url) if catchup_opts.url.is_none() => {
+            info!(peer = %url, extra = extra_catchup_urls.len(), "catchup source taken from the gossip phonebook")
+        }
+        _ => {}
+    }
     let catchup_manager = match catchup_url.as_deref() {
         Some(url) if !node_config.archival => {
             let live_catchup_params = crate::live_catchup::LiveCatchupParams {
@@ -9179,6 +9209,60 @@ mod tests {
             ]
         );
         assert!(catchup_urls_from_relay_addresses(&[]).is_empty());
+    }
+
+    // ── Issue #2741: live catchup source on a P2P node ──────────────────
+    #[test]
+    fn explicit_catchup_url_wins_with_its_token() {
+        assert_eq!(
+            select_live_catchup_source(
+                Some("http://peer:8080".into()),
+                "tok",
+                vec!["http://r1:4160".into()],
+                true
+            ),
+            (
+                Some("http://peer:8080".to_string()),
+                Vec::new(),
+                "tok".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn ws_phonebook_relays_are_the_source_without_a_token() {
+        assert_eq!(
+            select_live_catchup_source(
+                None,
+                "tok",
+                vec!["http://r1:4160".into(), "http://r2:4160".into()],
+                true
+            ),
+            (
+                Some("http://r1:4160".to_string()),
+                vec!["http://r2:4160".to_string()],
+                String::new()
+            )
+        );
+    }
+
+    /// go catches up from its P2P phonebook peers over `/http/1.1`
+    /// (`makeCatchpointPeerSelector`), so a P2P node with no `--catchup-url`
+    /// and no WS relay still has a live catchup source: the P2P network.
+    #[test]
+    fn a_p2p_node_without_catchup_url_catches_up_from_the_p2p_network() {
+        assert_eq!(
+            select_live_catchup_source(None, "tok", Vec::new(), true),
+            (Some(String::new()), Vec::new(), String::new())
+        );
+    }
+
+    #[test]
+    fn a_ws_only_node_without_relays_has_no_live_catchup() {
+        assert_eq!(
+            select_live_catchup_source(None, "tok", Vec::new(), false),
+            (None, Vec::new(), String::new())
+        );
     }
 
     use super::*;
