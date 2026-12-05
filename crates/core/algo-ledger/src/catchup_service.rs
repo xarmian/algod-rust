@@ -6484,6 +6484,7 @@ mod tests {
                 &trigger_rx,
                 &syncing,
                 4,
+                false,
                 &std::sync::Mutex::new(None),
                 Vec::new(),
             )
