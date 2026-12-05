@@ -58,7 +58,7 @@ fn account_nob_i64(account: &AccountData) -> i64 {
 /// when every participation-key field is at its zero value, i.e. this
 /// `onlineaccounts` row represents an offline marker rather than a real
 /// online snapshot.
-fn is_voting_empty(account: &AccountData) -> bool {
+pub(crate) fn is_voting_empty(account: &AccountData) -> bool {
     account.vote_id.is_none()
         && account.selection_id.is_none()
         && account.state_proof_id.is_none()
@@ -5710,7 +5710,19 @@ impl SqliteLedger {
             return;
         }
 
-        let previous = self.catchpoint_worker.take();
+        // A finished previous thread is joined here, so its label is
+        // recorded now; a running one is joined by the new thread, which
+        // then returns the newest label of the two.
+        let mut previous = self.catchpoint_worker.take();
+        if previous.as_ref().is_some_and(|h| h.is_finished()) {
+            match previous.take().map(|h| h.join()) {
+                Some(Ok(label)) => self.record_joined_catchpoint_label(label),
+                Some(Err(e)) => {
+                    tracing::warn!("automatic catchpoint export thread panicked: {e:?}")
+                }
+                None => {}
+            }
+        }
         let dir = cfg.dir.clone();
         let history_length = cfg.file_history_length;
         let first_stage_opts = crate::catchpoint::ExportOptions {

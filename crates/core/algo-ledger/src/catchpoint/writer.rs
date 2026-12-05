@@ -411,7 +411,7 @@ pub fn export_catchpoint_first_stage(
         Vec::new()
     };
     let online_round_params = if opts.include_online_data {
-        read_online_round_params(conn)?
+        read_online_round_params(conn, opts.online_horizon_round())?
     } else {
         Vec::new()
     };
@@ -512,6 +512,25 @@ pub fn finish_catchpoint_file(
             &first.online_round_params_hash,
         ),
     };
+
+    // go `ledgercore.MakeLabel` logs the label's inputs the same way, so the
+    // two nodes' components can be compared from their logs.
+    let b32 = |d: &[u8]| data_encoding::BASE32_NOPAD.encode(d);
+    tracing::info!(
+        label = %label,
+        round = blocks_round,
+        accounts_round = first.balances_round,
+        block_digest = %b32(block_header_digest),
+        accounts_digest = %b32(&first.balances_root),
+        spver_digest = %first.sp_hash.map(|h| b32(&h)).unwrap_or_default(),
+        onlineaccts_digest = %b32(&first.online_accounts_hash),
+        onlineroundparams_digest = %b32(&first.online_round_params_hash),
+        totals = ?first.totals,
+        accounts = first.total_accounts,
+        online_accounts = first.total_online_accounts,
+        online_round_params = first.total_online_round_params,
+        "creating a catchpoint label"
+    );
 
     // --- Stage 2: repack with the header first ----------------------------
     let header = CatchpointFileHeader {
@@ -889,23 +908,32 @@ fn repack_into<W: Write>(
 /// Read `onlineaccounts` ordered by `(address, updround)`, applying go's
 /// horizon normalization, and return the canonically-encoded records.
 ///
-/// Go rewrites `UpdateRound` to 0 for the oldest row of an address when that
-/// row is older than the `MaxBalLookback` horizon, so that every node produces
-/// the same verification hash regardless of how it acquired its history. See
-/// `catchpointOnlineAccountsIterWrapper.GetItem` in
+/// With a `horizon`, the rows are first reduced to what go's tracker holds
+/// at the accounts round, whose commit ran `OnlineAccountsDelete(horizon)`
+/// (`onlineAccountsDelete`, `ledger/store/trackerdb/sqlitedriver/accountsV2.go`;
+/// go's `MakeOrderedOnlineAccountsIter` applies the same delete when its
+/// table holds more history): of the rows older than the horizon, only the
+/// newest one of an address is kept, and not even that one when its voting
+/// data is empty. algod-rust keeps `MaxAcctLookback` more rounds of history
+/// than that (issue #2697), so this matters (issue #2748).
+///
+/// Go then rewrites `UpdateRound` to 0 for the oldest row of an address when
+/// that row is older than the `MaxBalLookback` horizon, so that every node
+/// produces the same verification hash regardless of how it acquired its
+/// history. See `catchpointOnlineAccountsIterWrapper.GetItem` in
 /// `../go-algorand/ledger/catchpointfilewriter.go`.
 fn read_online_accounts(
     conn: &Connection,
     horizon: Option<u64>,
 ) -> Result<Vec<Vec<u8>>, CatchpointError> {
     let mut stmt = conn.prepare(
-        "SELECT address, updround, normalizedonlinebalance, votelastvalid, data \
-         FROM onlineaccounts ORDER BY address, updround",
+        "SELECT address, updround, normalizedonlinebalance, votelastvalid, data          FROM onlineaccounts ORDER BY address, updround",
     )?;
     let mut rows = stmt.query([])?;
 
-    let mut out = Vec::new();
-    let mut prev_address: Option<[u8; 32]> = None;
+    let mut kept: Vec<OnlineAccountRow> = Vec::new();
+    // Index in `kept` of the newest pre-horizon row of the current address.
+    let mut pending_horizon_row: Option<usize> = None;
 
     while let Some(row) = rows.next()? {
         let address: Vec<u8> = row.get(0)?;
@@ -922,11 +950,38 @@ fn read_online_accounts(
         }
         let mut addr = [0u8; 32];
         addr.copy_from_slice(&address);
+        let updround = updround as u64;
 
-        let mut updround = updround as u64;
+        if let Some(h) = horizon {
+            let same_address = kept.last().is_some_and(|r| r.address == addr);
+            if !same_address {
+                drop_voting_empty_horizon_row(&mut kept, pending_horizon_row.take())?;
+            }
+            if updround < h {
+                // go deletes every pre-horizon row but the newest one.
+                if let Some(i) = pending_horizon_row.take() {
+                    kept.truncate(i);
+                }
+                pending_horizon_row = Some(kept.len());
+            }
+        }
+        kept.push(OnlineAccountRow {
+            address: addr,
+            updround,
+            nob: nob as u64,
+            vlv: vlv as u64,
+            data,
+        });
+    }
+    drop_voting_empty_horizon_row(&mut kept, pending_horizon_row.take())?;
+
+    let mut out = Vec::with_capacity(kept.len());
+    let mut prev_address: Option<[u8; 32]> = None;
+    for row in kept {
+        let mut updround = row.updround;
         if let Some(horizon) = horizon {
             if updround < horizon {
-                let first_row_for_address = prev_address != Some(addr);
+                let first_row_for_address = prev_address != Some(row.address);
                 if first_row_for_address {
                     updround = 0;
                 } else {
@@ -934,25 +989,63 @@ fn read_online_accounts(
                     // pre-horizon ("horizon") row per address.
                     return Err(CatchpointError::ImportError(format!(
                         "bad online account data: multiple horizon rows for {}",
-                        hex::encode(addr)
+                        hex::encode(row.address)
                     )));
                 }
             }
         }
-        prev_address = Some(addr);
+        prev_address = Some(row.address);
 
         out.push(encode_online_account_record(
-            &address, updround, nob as u64, vlv as u64, &data,
+            &row.address,
+            updround,
+            row.nob,
+            row.vlv,
+            &row.data,
         ));
     }
 
     Ok(out)
 }
 
-/// Read `onlineroundparamstail` ordered by `rnd`, canonically encoded.
-fn read_online_round_params(conn: &Connection) -> Result<Vec<Vec<u8>>, CatchpointError> {
-    let mut stmt = conn.prepare("SELECT rnd, data FROM onlineroundparamstail ORDER BY rnd")?;
-    let mut rows = stmt.query([])?;
+/// One `onlineaccounts` row.
+struct OnlineAccountRow {
+    address: [u8; 32],
+    updround: u64,
+    nob: u64,
+    vlv: u64,
+    data: Vec<u8>,
+}
+
+/// go `onlineAccountsDelete`: the newest pre-horizon row of an address (at
+/// `index`, the address's first row in `kept`) is deleted too when its
+/// voting data is empty.
+fn drop_voting_empty_horizon_row(
+    kept: &mut Vec<OnlineAccountRow>,
+    index: Option<usize>,
+) -> Result<(), CatchpointError> {
+    let Some(i) = index else {
+        return Ok(());
+    };
+    let account = crate::sqlite::decode_online_account_data(&kept[i].data)
+        .map_err(|e| CatchpointError::ImportError(e.to_string()))?;
+    if crate::sqlite::is_voting_empty(&account) {
+        kept.remove(i);
+    }
+    Ok(())
+}
+
+/// Read `onlineroundparamstail` ordered by `rnd`, canonically encoded. With
+/// a `horizon`, rows before it are left out, as go's tracker has pruned them
+/// at the accounts round (`AccountsPruneOnlineRoundParams(forgetBefore)`,
+/// `ledger/acctonline.go`; issue #2748).
+fn read_online_round_params(
+    conn: &Connection,
+    horizon: Option<u64>,
+) -> Result<Vec<Vec<u8>>, CatchpointError> {
+    let mut stmt =
+        conn.prepare("SELECT rnd, data FROM onlineroundparamstail WHERE rnd >= ?1 ORDER BY rnd")?;
+    let mut rows = stmt.query([horizon.unwrap_or(0) as i64])?;
 
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
@@ -1241,5 +1334,103 @@ mod atomic_write_tests {
             !temp_path.exists(),
             "no write-temp file should survive a successful repack, found {temp_path:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod online_horizon_tests {
+    //! Issue #2748: the online tables of a catchpoint are those of go's
+    //! tracker at the accounts round, after its commit ran
+    //! `OnlineAccountsDelete(horizon)` / `AccountsPruneOnlineRoundParams(horizon)`.
+    use super::*;
+
+    fn online(updround_tag: u64) -> Vec<u8> {
+        let acct = algo_types::AccountData {
+            micro_algos: 1_000 + updround_tag,
+            vote_id: Some([1u8; 32]),
+            selection_id: Some([2u8; 32]),
+            vote_first_valid: 1,
+            vote_last_valid: 10_000,
+            vote_key_dilution: 100,
+            ..Default::default()
+        };
+        crate::sqlite::encode_online_account_data(&acct)
+    }
+
+    fn offline() -> Vec<u8> {
+        crate::sqlite::encode_online_account_data(&algo_types::AccountData {
+            micro_algos: 5,
+            ..Default::default()
+        })
+    }
+
+    fn db(rows: &[([u8; 32], u64, Vec<u8>)], params_rounds: &[u64]) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE onlineaccounts (address BLOB, updround INTEGER, \
+             normalizedonlinebalance INTEGER, votelastvalid INTEGER, data BLOB); \
+             CREATE TABLE onlineroundparamstail (rnd INTEGER, data BLOB);",
+        )
+        .unwrap();
+        for (addr, updround, data) in rows {
+            conn.execute(
+                "INSERT INTO onlineaccounts VALUES (?1, ?2, 7, 10000, ?3)",
+                rusqlite::params![addr.as_slice(), *updround as i64, data],
+            )
+            .unwrap();
+        }
+        for rnd in params_rounds {
+            conn.execute(
+                "INSERT INTO onlineroundparamstail VALUES (?1, ?2)",
+                rusqlite::params![*rnd as i64, vec![0x80u8]],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    #[test]
+    fn online_tables_are_cut_to_go_tracker_contents_at_the_horizon() {
+        let a = [0xaa; 32];
+        let b = [0xbb; 32];
+        let c = [0xcc; 32];
+        let conn = db(
+            &[
+                // a: two pre-horizon rows (only the newest is kept, as 0),
+                // then one inside the window.
+                (a, 3, online(3)),
+                (a, 50, online(50)),
+                (a, 200, online(200)),
+                // b: newest pre-horizon row is offline -> dropped entirely.
+                (b, 10, online(10)),
+                (b, 60, offline()),
+                // c: offline pre-horizon row, then a row inside the window.
+                (c, 70, offline()),
+                (c, 150, online(150)),
+            ],
+            &[70, 80, 81, 82],
+        );
+        // balances_round 400 -> horizon (400 + 1) - 320 = 81.
+        let horizon = Some(81);
+        let got = read_online_accounts(&conn, horizon).unwrap();
+        let want = vec![
+            encode_online_account_record(&a, 0, 7, 10_000, &online(50)),
+            encode_online_account_record(&a, 200, 7, 10_000, &online(200)),
+            encode_online_account_record(&c, 150, 7, 10_000, &online(150)),
+        ];
+        assert_eq!(got, want);
+
+        let params = read_online_round_params(&conn, horizon).unwrap();
+        assert_eq!(
+            params,
+            vec![
+                encode_online_round_params_record(81, &[0x80]),
+                encode_online_round_params_record(82, &[0x80]),
+            ]
+        );
+
+        // No horizon: everything, as stored.
+        assert_eq!(read_online_accounts(&conn, None).unwrap().len(), 7);
+        assert_eq!(read_online_round_params(&conn, None).unwrap().len(), 4);
     }
 }
