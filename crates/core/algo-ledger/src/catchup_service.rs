@@ -6133,6 +6133,8 @@ mod tests {
                 8,
                 CatchupService::ROUND_TIME_ESTIMATE,
                 CatchupService::DEFAULT_FAILURE_PEER_REFRESH_RATE,
+                true,
+                false,
             )
         });
         // The startup pass finds nothing and ends; then open the peer and
@@ -6490,6 +6492,8 @@ mod tests {
                 1,
                 CatchupService::ROUND_TIME_ESTIMATE,
                 CatchupService::DEFAULT_FAILURE_PEER_REFRESH_RATE,
+                true,
+                false,
             )
         });
         // The startup pass applied 1..=10 and is probing round 11 (2nd probe).
