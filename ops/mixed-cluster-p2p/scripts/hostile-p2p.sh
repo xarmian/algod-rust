@@ -116,7 +116,11 @@ docker run -d --name "$RUST_C" --network "$NET" --ip "$RUST_IP" \
 # go's peer ID (network/p2pNetwork.go: "P2P host created: peer ID %s")
 GO_ID=""
 for _ in $(seq 1 60); do
-    GO_ID="$(docker logs "$GO_C" 2>&1 | grep -o 'P2P host created: peer ID [A-Za-z0-9]*' | head -1 | awk '{print $NF}')"
+    # (no `head`: under pipefail its early exit SIGPIPEs the writers and
+    # fails the assignment)
+    GO_LOG="$(docker logs "$GO_C" 2>&1 || true)"
+    GO_ID="$(printf '%s
+' "$GO_LOG" | grep -o 'P2P host created: peer ID [A-Za-z0-9]*' | awk 'NR == 1 {print $NF}' || true)"
     [ -n "$GO_ID" ] && break
     sleep 2
 done
