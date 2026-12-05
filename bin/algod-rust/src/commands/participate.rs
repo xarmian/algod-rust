@@ -6523,7 +6523,9 @@ fn select_live_catchup_source(
         let first = ws_relay_urls.remove(0);
         return (Some(first), ws_relay_urls, String::new());
     }
-    let _ = p2p_active;
+    if p2p_active {
+        return (Some(String::new()), Vec::new(), String::new());
+    }
     (None, Vec::new(), String::new())
 }
 
@@ -8676,10 +8678,12 @@ pub async fn run(
         reload_in_flight: std::sync::atomic::AtomicBool::new(false),
     });
 
-    // Live catchpoint-catchup mode (issue #940): only meaningful with a REST
-    // peer to fetch the catchpoint/blocks from — see `CatchupPeerOptions`'s
+    // Live catchpoint-catchup mode (issue #940): needs a peer to fetch the
+    // catchpoint/blocks from — see `CatchupPeerOptions`'s
     // doc comment for why `participate` needs this explicitly (unlike
-    // `node start --follow`, which already has one). Also skipped on an
+    // `node start --follow`, which already has one). On a P2P node with no
+    // such peer that is the P2P network itself, over `/http/1.1` (issue
+    // #2741, `select_live_catchup_source`). Also skipped on an
     // archival node, mirroring go's own refusal
     // (`AlgorandFullNode.StartCatchup`) and `node.rs`'s `--follow` wiring.
     //
