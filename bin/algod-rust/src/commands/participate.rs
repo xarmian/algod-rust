@@ -633,6 +633,13 @@ impl BlockFetcher for GossipBlockFetcher {
             )),
         )))
     }
+
+    /// go `WebsocketNetwork.RequestConnectOutgoing` (issue #2724).
+    fn request_connect_outgoing(&self, replace: bool) {
+        // SAFETY: see `fetch_block` — called from the catchup thread.
+        self.rt_handle
+            .block_on(self.ws_network.request_connect_outgoing(replace));
+    }
 }
 
 /// A concrete [`BlockFetcher`] that fetches blocks from peers via the P2P
@@ -670,6 +677,13 @@ impl BlockFetcher for P2pBlockFetcher {
             None,
         )))
     }
+
+    /// go `P2PNetwork.RequestConnectOutgoing` (issue #2724).
+    fn request_connect_outgoing(&self, replace: bool) {
+        // SAFETY: see `GossipBlockFetcher::fetch_block`.
+        self.rt_handle
+            .block_on(self.p2p_transport.request_connect_outgoing(replace));
+    }
 }
 
 /// Tries `primary`, falling back to `secondary` only if `primary` fails.
@@ -706,6 +720,16 @@ impl BlockFetcher for FallbackBlockFetcher {
             primary: pass(&self.primary),
             secondary: pass(&self.secondary),
         }))
+    }
+
+    /// go `HybridP2PNetwork.RequestConnectOutgoing`
+    /// (`network/hybridNetwork.go:192-197`): both legs at once, returning
+    /// when both are done (issue #2724).
+    fn request_connect_outgoing(&self, replace: bool) {
+        std::thread::scope(|scope| {
+            scope.spawn(|| self.primary.request_connect_outgoing(replace));
+            self.secondary.request_connect_outgoing(replace);
+        });
     }
 }
 
@@ -1021,11 +1045,14 @@ impl ParticipateAgreementControl {
             _ => ws_block_fetcher,
         };
         let catchup_ledger: Arc<dyn algo_ledger::CatchupLedger> = catchup_bridge;
-        let catchup_service = CatchupService::start_with_parallelism(
+        let catchup_service = CatchupService::start_with_config(
             cert_rx,
             catchup_ledger,
             block_fetcher,
             self.catchup_parallel_blocks,
+            // go's `CatchupFailurePeerRefreshRate` (`catchup/service.go:720`,
+            // issue #2724).
+            self.node_config.catchup_failure_peer_refresh_rate,
         );
         info!("catchup service (re)started");
 
