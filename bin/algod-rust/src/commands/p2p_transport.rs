@@ -560,13 +560,8 @@ fn spawn_ws_peer(
     drop(guard);
     drop(displaced);
     if should_unprotect {
-        // Go unprotects the peer in the connection manager here
-        // (`n.host.ConnManager().Unprotect`) once neither a live stream nor
-        // another in-flight attempt remains — `libp2p-connection-limits`
-        // (this crate's connection-manager equivalent, see
-        // `algo_p2p::conn_limits`'s module doc comment) has no
-        // protect/unprotect tag concept to release, so this is a no-op
-        // beyond the diagnostic below.
+        // `end_peer_attempt` has unprotected the peer (go
+        // `ConnManager().Unprotect`, issue #2739).
         tracing::trace!(%peer_id, "P2P algorand-ws stream attempt settled with no in-flight/live stream remaining");
     }
 
@@ -1779,6 +1774,7 @@ fn redial_disconnected_bootstrap_peers(
     local_peer_id: PeerId,
     backoff_state: &mut std::collections::HashMap<PeerId, RedialBackoff>,
     redial_attempts: &AtomicUsize,
+    stream_peers: &StreamPeers,
 ) {
     if targets.is_empty() {
         return;
@@ -1808,6 +1804,12 @@ fn redial_disconnected_bootstrap_peers(
             continue;
         }
         tracing::debug!(%peer_id, addr = %addr, "P2P: redialing disconnected bootstrap peer");
+        // go `serviceImpl.dialNode` protects the peer before dialing it
+        // (issue #2739).
+        stream_peers
+            .lock()
+            .expect("stream_peers mutex poisoned")
+            .protect(peer_id);
         if let Err(e) = host.dial(addr.clone()) {
             tracing::debug!(%peer_id, error = %e, "P2P: bootstrap peer redial attempt failed to start");
         }
@@ -2618,14 +2620,19 @@ impl P2pTransport {
             // once the last connection has closed.
             let mut bootstrap_redial_targets = bootstrap_redial_targets;
             let mut stop_acks: Vec<tokio::sync::oneshot::Sender<()>> = Vec::new();
-            // The peers this node dials for gossip: its bootstrap peers and the
-            // peers its DHT Gossip-capability lookups discover (go's
-            // `DialPeersUntilTargetCount` set). `closeWithoutStream` only ever
-            // closes these, never a connection opened for an HTTP fetch.
-            let mut gossip_dialed: std::collections::HashSet<PeerId> = bootstrap_redial_targets
-                .iter()
-                .map(|(_, peer)| *peer)
-                .collect();
+            // The peers this node dials for gossip are protected (go
+            // `serviceImpl.dialNode` -> `ConnManager().Protect(peer, cnmgrTag)`):
+            // its bootstrap peers, dialed by `P2pTransport::start`, and the
+            // peers its DHT Gossip-capability lookups discover. A stream
+            // attempt that ends without a stream unprotects the peer, and
+            // `closeWithoutStream` only ever closes protected peers (issue
+            // #2739).
+            {
+                let mut guard = sp_for_task.lock().expect("stream_peers mutex poisoned");
+                for (_, peer) in &bootstrap_redial_targets {
+                    guard.protect(*peer);
+                }
+            }
             // Tracks this task's own in-flight DHT queries so the
             // `event = host.next_event()` arm below can recognize their
             // results as they stream in, without ever blocking this select
@@ -2677,30 +2684,58 @@ impl P2pTransport {
                     // `redial_disconnected_bootstrap_peers` doc comment).
                     _ = bootstrap_redial_interval.tick() => {
                         // go v5.1.1 `DialPeersUntilTargetCount` ->
-                        // `closeWithoutStream`: a connection we dialed that has
-                        // not set up a gossip stream in time gives its place to
-                        // another peer.
-                        let dialed: Vec<PeerId> = {
+                        // `closeWithoutStream`: a protected connection we dialed
+                        // that has not set up a gossip stream in time gives its
+                        // place to another peer.
+                        let outbound: Vec<PeerId> = {
                             let is_dialer = connection_is_dialer_for_task
                                 .lock()
                                 .expect("connection_is_dialer mutex poisoned");
                             cp.lock()
                                 .expect("connected_peers mutex poisoned")
                                 .iter()
-                                .filter(|p| {
-                                    is_dialer.get(*p).copied().unwrap_or(false)
-                                        && gossip_dialed.contains(*p)
-                                })
+                                .filter(|p| is_dialer.get(*p).copied().unwrap_or(false))
                                 .copied()
                                 .collect()
                         };
-                        let stale = sp_for_task
-                            .lock()
-                            .expect("stream_peers mutex poisoned")
-                            .close_without_stream(&dialed, Instant::now(), STREAM_SETUP_TIMEOUT);
+                        let (stale, retrigger) = {
+                            let mut guard = sp_for_task
+                                .lock()
+                                .expect("stream_peers mutex poisoned");
+                            let dialed = guard.protected_of(&outbound);
+                            let stale = guard.close_without_stream(&dialed, Instant::now(), STREAM_SETUP_TIMEOUT);
+                            // go: a phonebook peer already connected outbound but
+                            // not protected (its stream attempt ended without a
+                            // stream) is protected again and gets a new attempt
+                            // (issue #2739); one closed in this pass is not.
+                            let phonebook: Vec<PeerId> = bootstrap_redial_targets
+                                .iter()
+                                .map(|(_, peer)| *peer)
+                                .collect();
+                            let retrigger = guard.retrigger(&phonebook, &outbound, &stale);
+                            for peer_id in &retrigger {
+                                guard.begin_peer_attempt(*peer_id);
+                            }
+                            (stale, retrigger)
+                        };
                         for peer_id in stale {
                             tracing::info!(%peer_id, "P2P: no gossip stream after {STREAM_SETUP_TIMEOUT:?}, closing the connection");
                             host.disconnect_peer(peer_id);
+                        }
+                        for peer_id in retrigger {
+                            tracing::debug!(%peer_id, "P2P: connected phonebook peer has no gossip stream, opening one");
+                            tokio::spawn(dial_ws_stream(
+                                peer_id,
+                                stream_control.clone(),
+                                disable_v22_protocol,
+                                our_ws_headers.clone(),
+                                our_features,
+                                Arc::clone(&mux),
+                                Arc::clone(&sp_for_task),
+                                Arc::clone(&gen_counter_for_task),
+                                cmd_tx_for_task.clone(),
+                                true,
+                            ));
                         }
                         redial_disconnected_bootstrap_peers(
                             &mut host,
@@ -2709,6 +2744,7 @@ impl P2pTransport {
                             local_peer_id,
                             &mut bootstrap_backoff_state,
                             &bootstrap_redial_attempts_for_task,
+                            &sp_for_task,
                         );
                     }
                     event = host.next_event() => {
@@ -2768,7 +2804,10 @@ impl P2pTransport {
                                     // needed here beyond that.
                                     match host.dial_peer(peer_id) {
                                         Ok(()) => {
-                                            gossip_dialed.insert(peer_id);
+                                            sp_for_task
+                                                .lock()
+                                                .expect("stream_peers mutex poisoned")
+                                                .protect(peer_id);
                                             tracing::info!(%peer_id, "P2P: dialing peer discovered via DHT Gossip-capability lookup")
                                         }
                                         Err(e) => tracing::debug!(%peer_id, error = %e, "P2P: skipped dialing DHT-discovered peer"),
@@ -3041,6 +3080,7 @@ impl P2pTransport {
                                     local_peer_id,
                                     &mut bootstrap_backoff_state,
                                     &bootstrap_redial_attempts_for_task,
+                                    &sp_for_task,
                                 );
                                 if !stop_acks.is_empty()
                                     && cp.lock().expect("connected_peers mutex poisoned").is_empty()
@@ -3187,6 +3227,7 @@ impl P2pTransport {
                                     local_peer_id,
                                     &mut bootstrap_backoff_state,
                                     &bootstrap_redial_attempts_for_task,
+                                    &sp_for_task,
                                 );
                             }
                             Some(P2pCommand::DisconnectPeer(peer_id)) => {

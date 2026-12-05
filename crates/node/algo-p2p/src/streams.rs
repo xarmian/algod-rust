@@ -41,9 +41,9 @@
 //!
 //! - **In-flight attempt counting** (`beginPeerAttempt`/`endPeerAttempt`):
 //!   tracks how many concurrent stream-open/accept attempts are running for
-//!   a peer, and reports (via a `bool` return, mirroring go's
-//!   `shouldUnprotect` local) whether the connection-manager "protect this
-//!   peer" tag should now be released — only once neither a live stream nor
+//!   a peer, and releases the peer's "protect" tag (go's `cnmgrTag`, kept
+//!   here as [`StreamManager::protect`]/[`StreamManager::is_protected`],
+//!   issue #2739) — only once neither a live stream nor
 //!   any in-flight attempt remains for that peer, and (per
 //!   `TestStream_ConcurrentBadAttemptsUnprotectOnce`) exactly once even if
 //!   several concurrent attempts fail together.
@@ -88,7 +88,7 @@
 //! `Disconnected`, `Connected`, `dispatch`, `logDispatchError`),
 //! `network/p2p/streams_test.go`, `network/p2p/streams_stale_test.go`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use libp2p::PeerId;
@@ -224,6 +224,10 @@ pub struct StreamManager<S> {
     /// When `close_without_stream` first saw each connection dialed for gossip
     /// without a gossip stream (go `noStreamSince`).
     no_stream_since: HashMap<PeerId, std::time::Instant>,
+    /// The peers protected with go's `cnmgrTag`: dialed for gossip and not yet
+    /// released by a stream attempt that ended without a stream, or by
+    /// `close_without_stream` (go `ConnManager().Protect`/`Unprotect`).
+    protected: HashSet<PeerId>,
 }
 
 impl<S> Default for StreamManager<S> {
@@ -239,7 +243,63 @@ impl<S> StreamManager<S> {
             inflight: HashMap::new(),
             routing: HashMap::new(),
             no_stream_since: HashMap::new(),
+            protected: HashSet::new(),
         }
+    }
+
+    /// go `ConnManager().Protect(peer, cnmgrTag)`: `remote` was dialed for
+    /// gossip (`serviceImpl.dialNode`, or a mesh pass re-protecting a
+    /// connected phonebook peer).
+    pub fn protect(&mut self, remote: PeerId) {
+        self.protected.insert(remote);
+    }
+
+    /// go `ConnManager().Unprotect(peer, cnmgrTag)`.
+    pub fn unprotect(&mut self, remote: &PeerId) {
+        self.protected.remove(remote);
+    }
+
+    /// go `ConnManager().IsProtected(peer, cnmgrTag)`.
+    pub fn is_protected(&self, remote: &PeerId) -> bool {
+        self.protected.contains(remote)
+    }
+
+    /// go `DialPeersUntilTargetCount`'s `dialed`: of the peers this node has an
+    /// outbound connection to, those still protected. This is what
+    /// [`Self::close_without_stream`] is given.
+    pub fn protected_of(&self, outbound: &[PeerId]) -> Vec<PeerId> {
+        outbound
+            .iter()
+            .filter(|p| self.protected.contains(*p))
+            .copied()
+            .collect()
+    }
+
+    /// go `DialPeersUntilTargetCount`'s re-trigger: a phonebook peer this node
+    /// already has an outbound connection to that is not protected (its stream
+    /// attempt ended without a stream, or the connection was made by another
+    /// component) is protected again and gets a new stream attempt. Returns the
+    /// peers to start an attempt for; `closed` (this pass's
+    /// `close_without_stream` result) are skipped like go's `closed` map. A peer
+    /// that already has a stream is protected without a new attempt (go
+    /// `handleConnected`'s "already have a stream" return).
+    pub fn retrigger(
+        &mut self,
+        phonebook: &[PeerId],
+        outbound: &[PeerId],
+        closed: &[PeerId],
+    ) -> Vec<PeerId> {
+        let mut out = Vec::new();
+        for peer in phonebook {
+            if closed.contains(peer) || !outbound.contains(peer) || self.protected.contains(peer) {
+                continue;
+            }
+            self.protected.insert(*peer);
+            if !self.streams.contains_key(peer) {
+                out.push(*peer);
+            }
+        }
+        out
     }
 
     /// go v5.1.1 `closeWithoutStream`: of `dialed`, the peers whose connection
@@ -268,6 +328,9 @@ impl<S> StreamManager<S> {
                 seen.insert(*peer, since);
                 continue;
             }
+            // go unprotects the peer under the same lock, so a stream the
+            // remote opens afterwards finds it unprotected
+            self.protected.remove(peer);
             closed.push(*peer);
         }
         self.no_stream_since = seen;
@@ -301,10 +364,10 @@ impl<S> StreamManager<S> {
     }
 
     /// Record that a stream-open/accept attempt for `remote` has finished
-    /// (successfully or not). Returns `true` if the caller should now
-    /// release its connection-manager "protect this peer" tag — mirroring
-    /// go's `shouldUnprotect` local: true only once neither a live stream
-    /// nor any other in-flight attempt remains for `remote`.
+    /// (successfully or not). Returns `true`, and unprotects `remote` (see
+    /// [`Self::protect`]), once neither a live stream nor any other in-flight
+    /// attempt remains for it — go's `shouldUnprotect` local, followed by
+    /// `ConnManager().Unprotect` (issue #2739).
     ///
     /// Calling this exactly once per matching [`begin_peer_attempt`] call
     /// (as every go call site does, via `defer n.endPeerAttempt(...)`)
@@ -321,7 +384,13 @@ impl<S> StreamManager<S> {
             }
             None => {}
         }
-        !self.streams.contains_key(&remote) && !self.inflight.contains_key(&remote)
+        let should_unprotect =
+            !self.streams.contains_key(&remote) && !self.inflight.contains_key(&remote);
+        if should_unprotect {
+            // go: `n.host.ConnManager().Unprotect(remotePeer, cnmgrTag)`
+            self.protected.remove(&remote);
+        }
+        should_unprotect
     }
 
     /// Whether a live stream is currently tracked for `remote`.
@@ -676,5 +745,93 @@ mod tests {
         let mut expected = vec![(a, "stream-a"), (b, "stream-b")];
         expected.sort_by_key(|(p, _)| *p);
         assert_eq!(collected, expected);
+    }
+
+    // -----------------------------------------------------------------
+    // cnmgr protection (issue #2739)
+    // -----------------------------------------------------------------
+
+    /// go `endPeerAttempt`: an attempt that ends with no stream and no other
+    /// attempt in flight unprotects the peer, so `closeWithoutStream` (which
+    /// only sees protected peers) keeps the connection.
+    #[test]
+    fn failed_attempt_unprotects_so_close_without_stream_keeps_the_connection() {
+        use std::time::{Duration, Instant};
+        let timeout = Duration::from_secs(30);
+        let mut sm: StreamManager<&str> = StreamManager::new();
+        let remote = peer(1);
+        sm.protect(remote);
+        sm.begin_peer_attempt(remote);
+        assert!(sm.end_peer_attempt(remote));
+        assert!(!sm.is_protected(&remote), "a failed attempt unprotects");
+        let t0 = Instant::now();
+        let dialed = sm.protected_of(&[remote]);
+        assert!(dialed.is_empty());
+        sm.close_without_stream(&dialed, t0, timeout);
+        let dialed = sm.protected_of(&[remote]);
+        assert!(sm
+            .close_without_stream(&dialed, t0 + timeout, timeout)
+            .is_empty());
+    }
+
+    /// An attempt that installs a stream, or ends while another is in flight,
+    /// keeps the protection.
+    #[test]
+    fn attempt_with_a_stream_or_a_sibling_keeps_the_protection() {
+        let mut sm: StreamManager<&str> = StreamManager::new();
+        let remote = peer(1);
+        sm.protect(remote);
+        sm.begin_peer_attempt(remote);
+        sm.begin_peer_attempt(remote);
+        assert!(!sm.end_peer_attempt(remote));
+        assert!(sm.is_protected(&remote));
+        sm.set_stream(remote, "s");
+        assert!(!sm.end_peer_attempt(remote));
+        assert!(sm.is_protected(&remote));
+    }
+
+    /// go `closeWithoutStream`: a protected connection with no attempt (the
+    /// remote has the lower peer ID and never opens the stream) is closed after
+    /// the timeout, and the peer is unprotected.
+    #[test]
+    fn close_without_stream_closes_and_unprotects_a_protected_peer_with_no_attempt() {
+        use std::time::{Duration, Instant};
+        let timeout = Duration::from_secs(30);
+        let mut sm: StreamManager<&str> = StreamManager::new();
+        let remote = peer(1);
+        sm.protect(remote);
+        let t0 = Instant::now();
+        let dialed = sm.protected_of(&[remote]);
+        assert!(sm.close_without_stream(&dialed, t0, timeout).is_empty());
+        assert!(sm.is_protected(&remote));
+        let dialed = sm.protected_of(&[remote]);
+        assert_eq!(
+            sm.close_without_stream(&dialed, t0 + timeout, timeout),
+            vec![remote]
+        );
+        assert!(!sm.is_protected(&remote), "closeWithoutStream unprotects");
+    }
+
+    /// go `DialPeersUntilTargetCount`: a connected outbound phonebook peer that
+    /// is not protected is protected again and gets a new attempt; one closed
+    /// in this pass, one not connected outbound, one still protected, and one
+    /// with a stream do not get an attempt.
+    #[test]
+    fn retrigger_reprotects_connected_unprotected_phonebook_peers() {
+        let mut sm: StreamManager<&str> = StreamManager::new();
+        let (a, b, c, d, e) = (peer(1), peer(2), peer(3), peer(4), peer(5));
+        sm.protect(c);
+        sm.set_stream(d, "s");
+        let phonebook = [a, b, c, d, e];
+        let outbound = [a, b, c, d];
+        let got = sm.retrigger(&phonebook, &outbound, &[b]);
+        assert_eq!(got, vec![a]);
+        assert!(sm.is_protected(&a));
+        assert!(!sm.is_protected(&b), "closed this pass: not re-protected");
+        assert!(
+            sm.is_protected(&d),
+            "a peer with a stream is protected again"
+        );
+        assert!(!sm.is_protected(&e), "not connected: left to the redial");
     }
 }
