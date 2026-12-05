@@ -32,6 +32,9 @@
 //!   this tool, a known identity). With `--grind`, a new key is the lowest or
 //!   highest of `N` random ones, so the harness can pick which side of a peer-ID
 //!   comparison (go `streamManager.Connected`) the hostile peer is on.
+//!   `--pem` writes the new key in go's format instead (PEM PKCS#8, go
+//!   `network/p2p/peerID.go`), so a go node can be given a known identity
+//!   too (issue #2698 item 4).
 //! - `streams --target M --protocol gossip|http --count N --hold-secs S`: dial
 //!   `M`, open `N` streams of `/algorand-ws/2.2.0` or `/http/1.1` at once,
 //!   never send a byte on them, and record when the node ends each one (a
@@ -80,6 +83,10 @@ enum Cmd {
         lowest: bool,
         #[arg(long)]
         highest: bool,
+        /// Write the new key as go does (`peerIDPrivKey.key`, PEM PKCS#8)
+        /// rather than libp2p's protobuf encoding. Needs `--grind`.
+        #[arg(long)]
+        pem: bool,
     },
     /// Open `count` streams of one protocol to `target` and never use them.
     Streams {
@@ -139,6 +146,32 @@ fn grind_keypair(tries: u32, highest: bool) -> libp2p::identity::Keypair {
         }
     }
     best
+}
+
+/// go's P2P key file (`network/p2p/peerID.go` `writePrivateKeyToFile`): a PEM
+/// `PRIVATE KEY` block holding `x509.MarshalPKCS8PrivateKey` of the Ed25519
+/// key (RFC 8410), which go's `loadPrivateKeyFromFile` reads back.
+fn go_pem_private_key(keypair: &libp2p::identity::Keypair) -> Result<String> {
+    use base64::Engine as _;
+    let ed = keypair
+        .clone()
+        .try_into_ed25519()
+        .map_err(|e| anyhow!("not an Ed25519 key: {e}"))?;
+    let secret = ed.secret();
+    let mut der = vec![
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ];
+    der.extend_from_slice(secret.as_ref());
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&der);
+    let mut out = String::from("-----BEGIN PRIVATE KEY-----\n");
+    // go's pem.Encode wraps the base64 at 64 columns
+    for line in b64.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(line)?);
+        out.push('\n');
+    }
+    out.push_str("-----END PRIVATE KEY-----\n");
+    Ok(out)
 }
 
 fn target_peer(addr: &Multiaddr) -> Result<PeerId> {
@@ -358,8 +391,19 @@ async fn main() -> Result<()> {
             grind,
             lowest,
             highest,
+            pem,
         } => {
             let path = dir.join(algo_p2p::DEFAULT_PRIV_KEY_FILENAME);
+            if pem {
+                if grind == 0 || lowest == highest || path.exists() {
+                    bail!("--pem makes a new key: it needs --grind with --lowest or --highest and no existing {}", path.display());
+                }
+                let keypair = grind_keypair(grind, highest);
+                std::fs::create_dir_all(&dir)?;
+                std::fs::write(&path, go_pem_private_key(&keypair)?)?;
+                println!("{}", keypair.public().to_peer_id());
+                return Ok(());
+            }
             if grind > 0 && !path.exists() {
                 if lowest == highest {
                     bail!("--grind needs --lowest or --highest");
@@ -403,4 +447,24 @@ async fn main() -> Result<()> {
     std::fs::write(&out, &text).with_context(|| format!("writing {}", out.display()))?;
     println!("{text}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// go v5.1.1's file for the seed 1..=32 (`ed25519.NewKeyFromSeed`,
+    /// `x509.MarshalPKCS8PrivateKey`, `pem.Encode`, as
+    /// `network/p2p/peerID.go` `writePrivateKeyToFile` writes it).
+    #[test]
+    fn pem_key_file_is_byte_identical_to_go() {
+        let mut seed: Vec<u8> = (1..=32).collect();
+        let keypair = libp2p::identity::Keypair::ed25519_from_bytes(&mut seed).unwrap();
+        assert_eq!(
+            go_pem_private_key(&keypair).unwrap(),
+            "-----BEGIN PRIVATE KEY-----\n\
+             MC4CAQAwBQYDK2VwBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g\n\
+             -----END PRIVATE KEY-----\n"
+        );
+    }
 }

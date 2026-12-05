@@ -34,6 +34,7 @@ P2P_INTEROP_1V1_CLUSTER := ops/mixed-cluster-p2p-1v1
 .PHONY: p2p-interop-up p2p-interop-down p2p-interop-test p2p-interop-status
 .PHONY: p2p-interop-consensus-test p2p-interop-soak p2p-interop-soak-test
 .PHONY: p2p-interop-verify p2p-interop-restart p2p-interop-negative p2p-interop-hostile
+.PHONY: p2p-interop-catchpoint
 .PHONY: p2p-interop-1v1-up p2p-interop-1v1-down p2p-interop-1v1-status p2p-interop-1v1-soak-test
 .PHONY: phase6-cluster-up phase6-cluster-down phase6-cluster-status
 .PHONY: consensus-analyzer-test consensus-negative-test
@@ -834,6 +835,7 @@ consensus-cluster-analyzer: ## Unit-test the #470 soak-analyzer logic (no Docker
 	python3 $(PHASE6_CLUSTER)/scripts/payload_deferral_test.py
 	python3 $(PHASE6_CLUSTER)/scripts/topology_test.py
 	python3 $(P2P_INTEROP_CLUSTER)/scripts/hostile_p2p_test.py
+	python3 $(P2P_INTEROP_CLUSTER)/scripts/catchpoint_p2p_test.py
 	python3 $(PHASE6_CLUSTER)/scripts/ed25519_py_test.py
 	python3 $(PHASE6_CLUSTER)/scripts/cert_window_test.py
 	python3 $(PHASE6_CLUSTER)/scripts/rust_config_merge_test.py
@@ -946,6 +948,10 @@ p2p-interop-restart: ## Run the #596 restart/rejoin scenarios against a RUNNING 
 p2p-interop-hostile: ## Issue #2698 item 1: hostile libp2p peer vs a go and an algod-rust P2P node of a RUNNING P2P cluster
 	cargo build -p algo-agreement-fuzz --bin algo-p2p-hostile
 	$(P2P_INTEROP_CLUSTER)/scripts/hostile-p2p.sh
+
+p2p-interop-catchpoint: ## Issue #2698 item 4: P2P catchpoint catchup from a go and an algod-rust relay without gossip, on a RUNNING P2P cluster
+	cargo build -p algo-agreement-fuzz --bin algo-p2p-hostile
+	$(P2P_INTEROP_CLUSTER)/scripts/catchpoint-p2p.sh
 
 p2p-interop-negative: ## Run the #597 negative conformance suite against a RUNNING P2P cluster (inject 4 bad messages over /algorand-ws/2.2.0)
 	cargo build -p algo-agreement-fuzz
