@@ -29,7 +29,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use algo_network::errors::PeerError;
-use algo_network::gossip_node::UnicastPeer;
 use algo_network::peer_role::RELAY_ROLE;
 use algo_network::phonebook::Phonebook;
 use algo_network::tag::Tag;
