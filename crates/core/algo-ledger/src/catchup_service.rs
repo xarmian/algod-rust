@@ -538,13 +538,9 @@ impl std::fmt::Debug for WorkerSpawner {
 struct FetchPolicy {
     /// go's `errNoBlockForRoundThreshold`.
     no_block_threshold: u32,
-    /// Pause between attempts after a transport error / timeout.
-    retry_backoff: Duration,
-    /// Pause between "no block" answers: go's `followLatestBackoff`.
+    /// Pause after a "no block" answer in follow mode: go's
+    /// `followLatestBackoff`.
     no_block_backoff: Duration,
-    /// Consecutive transport failures of one round after which the worker
-    /// gives up and the pass ends, so the service loop regains control.
-    wall_bound: Duration,
     /// How a fetch worker thread is started.
     spawner: WorkerSpawner,
     /// go's `s.followLatest` (`EnableFollowMode`).
@@ -557,9 +553,7 @@ impl Default for FetchPolicy {
     fn default() -> Self {
         Self {
             no_block_threshold: 5,
-            retry_backoff: Duration::from_millis(100),
             no_block_backoff: Duration::from_millis(100),
-            wall_bound: Duration::from_secs(30),
             spawner: WorkerSpawner(Arc::new(|builder, body| builder.spawn(body))),
             follow_latest: false,
             retry_limit: CatchupService::CATCHUP_RETRY_LIMIT,
@@ -577,13 +571,12 @@ struct PassCtx {
     /// fetch failure): the pass is in its tip-probe / exit phase and no
     /// longer takes `sync_now` requests.
     tip_seen: AtomicBool,
-    /// Rounds currently probing the tip; only the lowest keeps retrying.
-    probing: std::sync::Mutex<std::collections::BTreeSet<u64>>,
     /// The round the apply loop waits for next (its cursor), for the workers'
     /// tip gate (issue #2204).
     applied: AtomicU64,
     /// A round's fetch FINALLY failed (its worker returned an error result:
-    /// retries exhausted, or given up because a lower round is probing): the
+    /// retries exhausted, or a peer's "no block" count passed the
+    /// threshold): the
     /// apply loop stops the pass at the first failed round, so no round far
     /// beyond it is worth claiming (the workers' tip gate). Unlike `tip_seen`,
     /// one transient "no block" answer that a later attempt resolves does not
@@ -628,7 +621,6 @@ impl PassCtx {
             policy,
             window_limit: AtomicU64::new(u64::MAX),
             tip_seen: AtomicBool::new(false),
-            probing: std::sync::Mutex::new(Default::default()),
             applied: AtomicU64::new(0),
             fetch_failed: AtomicBool::new(false),
             claim_lock: std::sync::Mutex::new(()),
@@ -647,7 +639,6 @@ impl PassCtx {
     /// `round - seedLookback` (`s.ledger.WaitMem(r.SubSaturate(seedLookback))`,
     /// `:568-571`; round 0 is always there), or the pass stops. `false`: the
     /// pass stopped.
-    #[allow(dead_code)] // RED (#2729): not called yet.
     fn wait_for_lookback(
         &self,
         ledger: &dyn CatchupLedger,
@@ -1686,8 +1677,8 @@ impl CatchupService {
     /// is ever requested and the pass ends `Done` once it is applied. For an
     /// offline replay of a corpus whose last round is known (`bench
     /// replay-corpus`, issue #2342), where the unbounded pass would spend
-    /// go's tip probe (`followLatestBackoff`, five 100 ms pauses) after the
-    /// last block. A live node never calls this: its pass has no end but the
+    /// go's tip probe (each peer's seven "no block" answers) after the last
+    /// block. A live node never calls this: its pass has no end but the
     /// tip, and the probe policy stays go's.
     pub fn sync_range_to(
         ledger: &Arc<dyn CatchupLedger>,
@@ -1710,28 +1701,23 @@ impl CatchupService {
     }
 
     /// Fetch one round for the pass's worker, retrying like go's
-    /// `fetchAndWrite`: up to [`Self::CATCHUP_RETRY_LIMIT`] attempts (go's
-    /// `catchupRetryLimit`), giving up early once peers have said "no such
-    /// block" more than `no_block_threshold` times
-    /// (`errNoBlockForRoundThreshold`, the tip) and at once when there are no
-    /// peers (`errCatchupNoPeer`). With a network fetcher every attempt is
-    /// one request through the pass's peer selector
-    /// ([`BlockFetcher::pass_fetcher`]), which ends the pass with
-    /// `NoPeersAvailable` once a failing peer has used up its class's
-    /// tolerance (issue #2710). A transient error therefore no longer ends
-    /// the whole pass.
+    /// `fetchAndWrite` (`catchup/service.go:290-388`, issue #2729):
     ///
-    /// Beyond go's count bound this is also bounded by wall time
-    /// (`wall_bound` of consecutive transport failures), so one persistently
-    /// failing round cannot keep the single service thread inside a pass for
-    /// minutes (500 attempts of timeout + backoff).
-    ///
-    /// Tip probing: go sleeps `followLatestBackoff` (100 ms) between
-    /// "no block" answers, and so does this. Only the lowest round that has
-    /// seen a "no block" keeps probing; a worker for a higher round gives up
-    /// at once (it cannot succeed before the lower one), so a window of N
-    /// workers sends about `N + threshold` requests at the tip, not
-    /// `N * threshold`.
+    /// - up to `retry_limit` attempts (go's `catchupRetryLimit`);
+    /// - at once [`FetchError::NoPeersAvailable`] when the pass's peer
+    ///   selector has no peer left (`errCatchupNoPeer`, `:337-340`): with a
+    ///   network fetcher every attempt is one request through that selector
+    ///   ([`BlockFetcher::pass_fetcher`]), which drops a failing peer after its
+    ///   class's tolerance (issue #2710);
+    /// - a "no block" answer counts against the peer that gave it, and the
+    ///   round ends once that peer's count is already above
+    ///   `errNoBlockForRoundThreshold` (`:365-369`); in follow mode it is not
+    ///   counted and the worker pauses `followLatestBackoff` instead
+    ///   (`:362-364`);
+    /// - after any failure the worker waits until the ledger has round
+    ///   `round - seedLookback` (go's `lookbackComplete`, `:378-386`), then
+    ///   retries at once. A round within `seedLookback` of the ledger retries
+    ///   straight away; one further ahead makes one request and waits.
     fn fetch_round_with_retries(
         fetcher: &dyn BlockFetcher,
         ledger: &dyn CatchupLedger,
@@ -1739,63 +1725,36 @@ impl CatchupService {
         stop: &AtomicBool,
         ctx: &PassCtx,
     ) -> Result<FetchedBlockCert, FetchError> {
-        // RED (#2729): main's behaviour.
-        let _ = (
-            ledger,
-            ctx.policy.follow_latest,
-            ctx.policy.retry_limit,
-            &ctx.lookback_waiters,
-        );
-        struct ProbeGuard<'a>(&'a PassCtx, u64);
-        impl Drop for ProbeGuard<'_> {
-            fn drop(&mut self) {
-                if let Ok(mut set) = self.0.probing.lock() {
-                    set.remove(&self.1);
-                }
-            }
-        }
-        let _guard = ProbeGuard(ctx, round.0);
         let policy = &ctx.policy;
-        let mut no_block = 0u32;
+        // go: `peerErrors := map[network.Peer]int{}` (`:301`)
+        let mut peer_errors: HashMap<Option<String>, u32> = HashMap::new();
         let mut last = FetchError::Timeout;
-        let mut failing_since: Option<std::time::Instant> = None;
-        for _ in 0..Self::CATCHUP_RETRY_LIMIT {
+        for _ in 0..policy.retry_limit {
             // Stopped, or past an unsupported round the apply loop will stop at.
             if stop.load(Ordering::SeqCst) || round.0 > ctx.window_limit.load(Ordering::SeqCst) {
                 return Err(FetchError::NetworkError("catchup pass stopping".into()));
             }
-            match fetcher.fetch_block(round) {
+            let (result, peer) = fetcher.fetch_block_attempt(round);
+            match result {
                 Ok(b) => return Ok(b),
                 Err(FetchError::NoPeersAvailable) => return Err(FetchError::NoPeersAvailable),
-                Err(e @ FetchError::NoBlockForRound { .. }) => {
-                    ctx.tip_seen.store(true, Ordering::SeqCst);
-                    no_block += 1;
-                    if no_block > policy.no_block_threshold {
-                        return Err(e);
-                    }
-                    let lowest = |ctx: &PassCtx| {
-                        ctx.probing.lock().map_or(true, |mut set| {
-                            set.insert(round.0);
-                            set.iter().next() == Some(&round.0)
-                        })
-                    };
-                    if !lowest(ctx) {
-                        return Err(e);
-                    }
-                    thread::sleep(policy.no_block_backoff);
-                    // A lower round may have started probing meanwhile.
-                    if !lowest(ctx) {
-                        return Err(e);
-                    }
-                    last = e;
-                }
                 Err(e) => {
-                    last = e;
-                    let since = *failing_since.get_or_insert_with(std::time::Instant::now);
-                    if since.elapsed() >= policy.wall_bound {
-                        return Err(last);
+                    if matches!(e, FetchError::NoBlockForRound { .. }) {
+                        ctx.tip_seen.store(true, Ordering::SeqCst);
+                        if policy.follow_latest {
+                            thread::sleep(policy.no_block_backoff);
+                        } else {
+                            let count = peer_errors.entry(peer).or_insert(0);
+                            if *count > policy.no_block_threshold {
+                                return Err(e);
+                            }
+                            *count += 1;
+                        }
                     }
-                    thread::sleep(policy.retry_backoff);
+                    last = e;
+                    if !ctx.wait_for_lookback(ledger, round, stop) {
+                        return Err(FetchError::NetworkError("catchup pass stopping".into()));
+                    }
                 }
             }
         }
@@ -1964,9 +1923,8 @@ impl CatchupService {
                         return;
                     }
                     // Tip gate (issue #2204): once ANY round's fetch has finally
-                    // failed (the tip; a higher round that gave up at once
-                    // because a lower one is probing counts, pinned by issue
-                    // #2237's test), do not claim a round
+                    // failed (the tip, a higher round's failure included,
+                    // issue #2237), do not claim a round
                     // more than the started workers' number beyond the apply
                     // cursor, as go's window (go stops launching fetches after
                     // the first failure): already claimed rounds stay claimed,
@@ -2024,8 +1982,7 @@ impl CatchupService {
                     if matches!(&outcome, FetchOutcome::Fetch(r) if r.is_err()) {
                         ctx.tip_seen.store(true, Ordering::SeqCst);
                         // ANY round's final failure engages the tip gate, a
-                        // higher round that gave up at once because a lower one
-                        // is probing included: the apply loop stops the pass at
+                        // higher round's included: the apply loop stops the pass at
                         // the first round with a failed result, so even if the
                         // lower round later succeeds, the pass ends at the
                         // higher one and nothing beyond it can be used.
@@ -2397,11 +2354,15 @@ impl CatchupService {
                 }
                 next_apply += 1;
                 ctx.applied.store(next_apply, Ordering::SeqCst);
-                // Gated workers exist only once `fetch_failed` is set. Both
-                // sides are SeqCst: a worker that sets the flag after this
-                // check reads `applied` afterwards and sees this store; one
-                // that was gated before it is woken here.
-                if ctx.fetch_failed.load(Ordering::SeqCst) {
+                // Gated workers exist only once `fetch_failed` is set, and
+                // workers wait for their lookback round only while counted in
+                // `lookback_waiters`. All are SeqCst: a worker that sets the
+                // flag or joins the count after this check reads `applied`
+                // afterwards and sees this store; one that waited before it
+                // is woken here.
+                if ctx.fetch_failed.load(Ordering::SeqCst)
+                    || ctx.lookback_waiters.load(Ordering::SeqCst) > 0
+                {
                     ctx.notify_progress();
                 }
                 // The window slides: the applied round leaves it, and it is
@@ -2776,6 +2737,16 @@ impl CatchupService {
                         "catchup service: successfully fetched and committed block"
                     );
                     return SyncExitReason::Done;
+                }
+                Err(FetchError::NoPeersAvailable) => {
+                    // go `fetchRound` (`catchup/service.go:804-816`): no peer
+                    // to ask, so ask the network for new ones and try again,
+                    // with no pause (issue #2729).
+                    debug!(
+                        round = %target_round,
+                        "catchup service: no peer for the certificate's block, requesting connections"
+                    );
+                    fetcher.request_connect_outgoing(true);
                 }
                 Err(e) => {
                     // Mirror Go's pattern: NoBlockForRound is a normal
@@ -5731,7 +5702,6 @@ mod tests {
         let fetcher_dyn: Arc<dyn BlockFetcher> = fetcher.clone();
         let policy = FetchPolicy {
             no_block_backoff: Duration::from_millis(1),
-            retry_backoff: Duration::from_millis(1),
             ..FetchPolicy::default()
         };
         let window = CatchupService::fetch_window(4) as usize;
@@ -5886,120 +5856,6 @@ mod tests {
             8,
             "rounds 1..=8 are claimed first, and the gate allows nothing beyond cursor (1) + 8 - 1"
         );
-    }
-
-    /// A higher round that gives up at once because a lower round is probing
-    /// still engages the tip gate (issue #2237). Round 1 returns "no block"
-    /// once, which registers it in the pass's `probing` set, and its next call
-    /// is held; the backoff and threshold are so large that it never gives up
-    /// during the test. Rounds 2..=4 report "no block" only after round 1 is
-    /// parked, so each sees round 1 as the lowest probing round and gives up
-    /// at once. The only way `fetch_failed` can engage is therefore a HIGHER
-    /// round's failure (the apply loop stops the pass at the first failed
-    /// round whatever round 1 does). While round 1 is held nothing beyond
-    /// `cursor + workers` (4) may be requested. Narrowing the flag to the
-    /// lowest probing round's final failure lets the workers claim up to the
-    /// window (8) while round 1 is held, and this test fails.
-    #[test]
-    fn a_higher_round_giving_up_at_once_engages_the_tip_gate_before_the_probing_round_fails() {
-        #[derive(Default)]
-        struct State {
-            /// Distinct rounds the fetcher has been asked for.
-            seen: std::collections::BTreeSet<u64>,
-            /// Round 1 is inside its second (held) call, so registered as probing.
-            round_one_parked: bool,
-            /// Rounds above 1 whose "no block" answer has been returned.
-            gave_up: std::collections::BTreeSet<u64>,
-            released: bool,
-        }
-        struct HoldRoundOne {
-            state: std::sync::Mutex<State>,
-            cv: std::sync::Condvar,
-            round_one_calls: AtomicU64,
-        }
-        impl HoldRoundOne {
-            fn wait_while(&self, cond: impl FnMut(&mut State) -> bool, what: &str) {
-                let guard = self.state.lock().unwrap();
-                let (_g, t) = self
-                    .cv
-                    .wait_timeout_while(guard, Duration::from_secs(30), cond)
-                    .unwrap();
-                assert!(!t.timed_out(), "timed out waiting for {what}");
-            }
-        }
-        impl BlockFetcher for HoldRoundOne {
-            fn fetch_block(&self, round: Round) -> Result<FetchedBlockCert, FetchError> {
-                self.state.lock().unwrap().seen.insert(round.0);
-                self.cv.notify_all();
-                if round.0 == 1 {
-                    if self.round_one_calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                        // First answer: "no block", which registers round 1 as
-                        // probing before its retry.
-                        return Err(FetchError::NoBlockForRound { round });
-                    }
-                    {
-                        let mut st = self.state.lock().unwrap();
-                        st.round_one_parked = true;
-                        self.cv.notify_all();
-                    }
-                    self.wait_while(|st| !st.released, "round 1 to be released");
-                    // Released: end the pass at once.
-                    return Err(FetchError::NoPeersAvailable);
-                }
-                // A higher round misses only once round 1 is parked, i.e.
-                // registered as the lowest probing round.
-                self.wait_while(|st| !st.round_one_parked, "round 1 to be parked");
-                self.state.lock().unwrap().gave_up.insert(round.0);
-                self.cv.notify_all();
-                Err(FetchError::NoBlockForRound { round })
-            }
-        }
-
-        let (ledger, ledger_dyn) = permissive_ledger();
-        let fetcher = Arc::new(HoldRoundOne {
-            state: std::sync::Mutex::new(State::default()),
-            cv: std::sync::Condvar::new(),
-            round_one_calls: AtomicU64::new(0),
-        });
-        let fetcher_dyn: Arc<dyn BlockFetcher> = fetcher.clone();
-        let policy = FetchPolicy {
-            no_block_backoff: Duration::from_millis(1),
-            no_block_threshold: u32::MAX,
-            ..FetchPolicy::default()
-        };
-        let pass =
-            thread::spawn(move || sync_range_with_policy(&ledger_dyn, &fetcher_dyn, 4, policy));
-        // Rounds 1..=4 are the workers' first claims. Wait for round 1 to be
-        // held and rounds 2..=4 to have given up (distinct rounds, so retries
-        // cannot satisfy it), then a short settle for any claim that a
-        // missing gate would let through.
-        fetcher.wait_while(
-            |st| {
-                !(st.round_one_parked
-                    && (1..=4).all(|r| st.seen.contains(&r))
-                    && (2..=4).all(|r| st.gave_up.contains(&r)))
-            },
-            "rounds 1..=4 to be requested and rounds 2..=4 to give up",
-        );
-        thread::sleep(Duration::from_millis(100));
-        let highest = *fetcher
-            .state
-            .lock()
-            .unwrap()
-            .seen
-            .iter()
-            .next_back()
-            .unwrap();
-        assert_eq!(
-            highest, 4,
-            "a higher round that gave up at once must engage the tip gate while round 1 is \
-             still probing: nothing beyond cursor + workers may be requested"
-        );
-        fetcher.state.lock().unwrap().released = true;
-        fetcher.cv.notify_all();
-        let exit = finishes_within(Duration::from_secs(60), move || pass.join().unwrap());
-        assert_ne!(exit, SyncExitReason::Done);
-        assert_eq!(ledger.next_round(), Round(1));
     }
 
     /// Issue #2243: the tip gate cannot be engaged between a worker's read of
@@ -6220,109 +6076,6 @@ mod tests {
             Round(13),
             "one worker still catches up"
         );
-    }
-
-    /// A higher round gives up at once while a lower one is registered as
-    /// probing, and the lower one then succeeds (issue #2204). Deterministic:
-    /// round 4's worker misses only once round 3 is REGISTERED in the pass's
-    /// `probing` set (observed through the shared context, not guessed), so
-    /// its `lowest()` check always sees round 3; round 3 is let through only
-    /// after round 4 has returned.
-    #[test]
-    fn a_higher_round_gives_up_at_once_while_a_lower_one_is_registered_as_probing() {
-        struct ProbeOrderFetcher {
-            ctx: Arc<PassCtx>,
-            miss3: AtomicBool,
-            four_done: std::sync::Mutex<bool>,
-            four_done_cv: std::sync::Condvar,
-        }
-        impl BlockFetcher for ProbeOrderFetcher {
-            fn fetch_block(&self, round: Round) -> Result<FetchedBlockCert, FetchError> {
-                match round.0 {
-                    3 if !self.miss3.swap(true, Ordering::SeqCst) => {
-                        Err(FetchError::NoBlockForRound { round })
-                    }
-                    3 => {
-                        // The retry: only after round 4 has given up.
-                        let mut done = self.four_done.lock().unwrap();
-                        while !*done {
-                            let (g, t) = self
-                                .four_done_cv
-                                .wait_timeout(done, Duration::from_secs(30))
-                                .unwrap();
-                            done = g;
-                            assert!(!t.timed_out(), "round 4 never returned");
-                        }
-                        Ok(FetchedBlockCert {
-                            block: make_valid_empty_block(3),
-                            cert: Some(make_cert(3)),
-                            raw_payset_blobs: None,
-                        })
-                    }
-                    4 => {
-                        // Miss only once round 3 is registered as probing.
-                        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-                        while !self.ctx.probing.lock().unwrap().contains(&3) {
-                            assert!(
-                                std::time::Instant::now() < deadline,
-                                "round 3 never registered as probing"
-                            );
-                            thread::sleep(Duration::from_millis(1));
-                        }
-                        Err(FetchError::NoBlockForRound { round })
-                    }
-                    other => panic!("unexpected round {other}"),
-                }
-            }
-        }
-
-        let policy = FetchPolicy {
-            no_block_backoff: Duration::from_millis(20),
-            ..FetchPolicy::default()
-        };
-        let ctx = Arc::new(PassCtx::new(policy));
-        let fetcher = Arc::new(ProbeOrderFetcher {
-            ctx: Arc::clone(&ctx),
-            miss3: AtomicBool::new(false),
-            four_done: std::sync::Mutex::new(false),
-            four_done_cv: std::sync::Condvar::new(),
-        });
-        let stop = Arc::new(AtomicBool::new(false));
-        let (_ledger, ledger_dyn) = permissive_ledger();
-        let three = {
-            let ledger_dyn = ledger_dyn.clone();
-            let (fetcher, ctx, stop) = (Arc::clone(&fetcher), Arc::clone(&ctx), Arc::clone(&stop));
-            thread::spawn(move || {
-                CatchupService::fetch_round_with_retries(
-                    fetcher.as_ref(),
-                    ledger_dyn.as_ref(),
-                    Round(3),
-                    &stop,
-                    &ctx,
-                )
-            })
-        };
-        let four = {
-            let (fetcher, ctx, stop) = (Arc::clone(&fetcher), Arc::clone(&ctx), Arc::clone(&stop));
-            thread::spawn(move || {
-                CatchupService::fetch_round_with_retries(
-                    fetcher.as_ref(),
-                    ledger_dyn.as_ref(),
-                    Round(4),
-                    &stop,
-                    &ctx,
-                )
-            })
-        };
-        // Round 4 gave up at once (a single attempt, no probing of its own).
-        assert!(matches!(
-            four.join().unwrap(),
-            Err(FetchError::NoBlockForRound { .. })
-        ));
-        *fetcher.four_done.lock().unwrap() = true;
-        fetcher.four_done_cv.notify_all();
-        // ... and round 3, the lowest, then succeeded.
-        assert!(three.join().unwrap().is_ok());
     }
 
     /// Round 3 misses once and then succeeds, round 4 is missing for good
@@ -6771,7 +6524,10 @@ mod tests {
                 if n == 2 {
                     let _ = self.second_probe.send(());
                 }
-                n >= 7
+                // go quits on a peer's seventh "no block" answer
+                // (`errNoBlockForRoundThreshold`, issue #2729): the block
+                // appears only after the probing pass gave up.
+                n >= 8
             } else {
                 round.0 <= 20
             };
@@ -6857,12 +6613,18 @@ mod tests {
         }
     }
 
-    /// At the tip only the lowest missing round keeps probing, with go's
-    /// 100 ms pause: about `window + threshold` requests, not
-    /// `window * (threshold + 1)`.
+    /// At the tip (issue #2729, go `fetchAndWrite`, `catchup/service.go:
+    /// 365-386`): a round whose lookback round (`r - seedLookback`) is in the
+    /// ledger retries at once until the peer's seventh "no block" answer; a
+    /// round further ahead asks once and waits for its lookback round, which
+    /// never comes, until the pass stops. With a lookback of 2 and the ledger
+    /// at 20, rounds 21 and 22 probe, and the rest ask once each.
     #[test]
-    fn the_tip_probe_is_not_multiplied_by_the_window() {
-        let (ledger, ledger_dyn) = permissive_ledger();
+    fn at_the_tip_only_rounds_within_the_lookback_keep_probing() {
+        let ledger = Arc::new(SeedLookbackTwoLedger {
+            inner: MockCatchupLedger::new(Round(0)),
+        });
+        let ledger_dyn: Arc<dyn CatchupLedger> = ledger.clone();
         let fetcher = Arc::new(TipProbeCountingFetcher {
             up_to: 20,
             beyond: AtomicU64::new(0),
@@ -6876,24 +6638,23 @@ mod tests {
         assert_eq!(exit, SyncExitReason::NoBlock);
         assert_eq!(ledger.next_round(), Round(21));
         let beyond = fetcher.beyond.load(Ordering::SeqCst);
-        // Past the tip the workers' gate keeps the claims within
-        // `parallel_blocks` of the apply cursor (go's window), not the larger
-        // fetch-ahead window (issue #2204): 8 workers each ask once; the lowest
-        // asks `threshold + 1` times. Without the gate this count was 21.
+        // Round 21: seven answers. Round 22 at most seven (the pass stops when
+        // 21 fails). The tip gate keeps the other claims within the 8 workers
+        // of the cursor: at most six more single requests.
         assert!(
-            beyond <= 8 + 6 + 4,
-            "{beyond} tip probe requests for 8 workers (multiplied would be 48)"
+            (7..=7 + 7 + 6).contains(&beyond),
+            "{beyond} tip probe requests"
         );
         assert!(
-            started.elapsed() >= Duration::from_millis(400),
-            "the probe must pause between attempts like go's followLatestBackoff"
+            started.elapsed() < Duration::from_secs(5),
+            "no pause between the probes outside follow mode"
         );
     }
 
     /// Issue #2342: a pass bounded at a known last round (an offline replay)
-    /// never requests a round past it, so it never probes a tip and never
-    /// sleeps `no_block_backoff`; it ends `Done` as soon as the last round is
-    /// applied. The unbounded pass above is unchanged.
+    /// never requests a round past it, so it never probes a tip; it ends
+    /// `Done` as soon as the last round is applied. The unbounded pass above
+    /// is unchanged.
     #[test]
     fn a_bounded_pass_ends_at_its_last_round_without_a_tip_probe() {
         let (ledger, ledger_dyn) = permissive_ledger();
@@ -7041,10 +6802,11 @@ mod tests {
         );
     }
 
-    /// A round that fails persistently ends the pass within the wall-time
-    /// bound instead of after 500 attempts.
+    /// A round that fails persistently ends the pass after go's
+    /// `catchupRetryLimit` attempts (`catchup/service.go:313-331`), retried at
+    /// once while its lookback round is in the ledger (issue #2729).
     #[test]
-    fn a_persistently_failing_round_ends_the_pass_within_the_wall_bound() {
+    fn a_persistently_failing_round_ends_the_pass_at_the_retry_limit() {
         struct SlowFailing {
             calls: AtomicU64,
         }
@@ -7052,7 +6814,6 @@ mod tests {
             fn fetch_block(&self, round: Round) -> Result<FetchedBlockCert, FetchError> {
                 if round.0 >= 3 {
                     self.calls.fetch_add(1, Ordering::SeqCst);
-                    thread::sleep(Duration::from_millis(20));
                     return Err(FetchError::Timeout);
                 }
                 Ok(FetchedBlockCert {
@@ -7068,19 +6829,18 @@ mod tests {
         });
         let fetcher_dyn: Arc<dyn BlockFetcher> = fetcher.clone();
         let policy = FetchPolicy {
-            retry_backoff: Duration::from_millis(10),
-            wall_bound: Duration::from_millis(300),
+            retry_limit: 50,
             ..FetchPolicy::default()
         };
-        let started = std::time::Instant::now();
         let exit = finishes_within(Duration::from_secs(10), move || {
             sync_range_with_policy(&ledger_dyn, &fetcher_dyn, 4, policy)
         });
         assert_eq!(exit, SyncExitReason::NoBlock);
         assert_eq!(ledger.next_round(), Round(3));
-        assert!(started.elapsed() < Duration::from_secs(5));
-        // 4 workers x ~300 ms / 30 ms per attempt; nowhere near 4 x 500.
-        assert!(fetcher.calls.load(Ordering::SeqCst) < 100);
+        // Round 3 makes all 50 attempts; the other workers' rounds at most 50
+        // each, within the tip gate's bound.
+        let calls = fetcher.calls.load(Ordering::SeqCst);
+        assert!((50..=8 * 50).contains(&calls), "{calls} attempts");
     }
 
     /// Only round `bad` needs an unsupported protocol (non-monotone, unlike
@@ -7123,6 +6883,8 @@ mod tests {
             fn fetch_block(&self, round: Round) -> Result<FetchedBlockCert, FetchError> {
                 if round.0 > self.bad {
                     self.beyond.fetch_add(1, Ordering::SeqCst);
+                    // A slow failure: go retries at once (issue #2729).
+                    thread::sleep(Duration::from_millis(5));
                     return Err(FetchError::NetworkError("down".into()));
                 }
                 if round.0 == 1 {
@@ -7148,10 +6910,7 @@ mod tests {
             bad: 3,
         });
         let fetcher_dyn: Arc<dyn BlockFetcher> = fetcher.clone();
-        let policy = FetchPolicy {
-            retry_backoff: Duration::from_millis(5),
-            ..FetchPolicy::default()
-        };
+        let policy = FetchPolicy::default();
         let exit = finishes_within(Duration::from_secs(20), move || {
             sync_range_with_policy(&ledger_dyn, &fetcher_dyn, 8, policy)
         });
