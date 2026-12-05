@@ -474,10 +474,36 @@ enum UnicastPeerSource {
 }
 
 impl UnicastPeerSource {
-    async fn peers(&self) -> Vec<Arc<dyn algo_network::gossip_node::UnicastPeer>> {
+    /// go's `net.GetPeers(class)` for every class of `createPeerSelector`
+    /// (`catchup/service.go:930-959`). On WS (`network/wsNetwork.go:531-575`)
+    /// the connections split by direction and the phonebook's relay and
+    /// archival addresses are fetched over HTTP (issue #2723). The P2P leg
+    /// reports its connections as outgoing, as before.
+    async fn peers(&self) -> algo_rest_client::PassPeers {
         match self {
-            Self::Ws(ws) => ws.get_unicast_peers().await,
-            Self::P2p(p2p) => p2p.unicast_peers(),
+            Self::Ws(ws) => {
+                let addrs = |option: algo_network::gossip_node::PeerOption| -> Vec<String> {
+                    ws.get_peers(&[option])
+                        .iter()
+                        .map(|p| p.get_address().to_string())
+                        .collect()
+                };
+                let incoming = addrs(algo_network::gossip_node::PeerOption::PeersConnectedIn);
+                let (incoming, outgoing): (Vec<_>, Vec<_>) = ws
+                    .get_unicast_peers()
+                    .await
+                    .into_iter()
+                    .partition(|p| incoming.iter().any(|a| a == p.get_address()));
+                algo_rest_client::PassPeers {
+                    outgoing,
+                    incoming,
+                    relays: addrs(algo_network::gossip_node::PeerOption::PeersPhonebookRelays),
+                    archival: addrs(
+                        algo_network::gossip_node::PeerOption::PeersPhonebookArchivalNodes,
+                    ),
+                }
+            }
+            Self::P2p(p2p) => algo_rest_client::PassPeers::outgoing(p2p.unicast_peers()),
         }
     }
 }
@@ -497,15 +523,23 @@ struct UnicastPassFetcher {
 }
 
 impl UnicastPassFetcher {
+    /// `http`: the genesis ID and go's `CatchupHTTPBlockFetchTimeoutSec`
+    /// for the phonebook classes (issue #2723); `None` leaves them empty.
     fn new(
         source: UnicastPeerSource,
         rt_handle: tokio::runtime::Handle,
         catchup_gossip_block_fetch_timeout: Duration,
+        http: Option<(String, Duration)>,
     ) -> Self {
+        let pass = algo_rest_client::CatchupFetchPass::new(catchup_gossip_block_fetch_timeout);
+        let pass = match http {
+            Some((genesis_id, timeout)) => pass.with_http(genesis_id, timeout),
+            None => pass,
+        };
         Self {
             source,
             rt_handle,
-            pass: algo_rest_client::CatchupFetchPass::new(catchup_gossip_block_fetch_timeout),
+            pass,
         }
     }
 }
@@ -516,7 +550,7 @@ impl BlockFetcher for UnicastPassFetcher {
         // background-thread / `block_on` constraint applies here.
         self.rt_handle.block_on(async {
             let peers = self.source.peers().await;
-            match self.pass.fetch_block(peers, round).await {
+            match self.pass.fetch_block_from(peers, round).await {
                 Ok((response, raw)) => Ok(fetched_block_cert(round, response, raw)),
                 Err(algo_rest_client::PassFetchError::NoPeer) => Err(FetchError::NoPeersAvailable),
                 // go: `noBlockForRoundError` (`universalFetcher.go:179-182`)
@@ -569,6 +603,11 @@ struct GossipBlockFetcher {
     ws_network: Arc<WebsocketNetwork>,
     rt_handle: tokio::runtime::Handle,
     catchup_gossip_block_fetch_timeout: Duration,
+    /// The genesis ID of go's block-service path `/v1/{genesisID}/block/..`
+    /// (`rpcs.FormatBlockQuery`), for the phonebook relays (issue #2723).
+    genesis_id: String,
+    /// go's `CatchupHTTPBlockFetchTimeoutSec` (`universalFetcher.go:233`).
+    catchup_http_block_fetch_timeout: Duration,
 }
 
 impl BlockFetcher for GossipBlockFetcher {
@@ -588,6 +627,10 @@ impl BlockFetcher for GossipBlockFetcher {
             UnicastPeerSource::Ws(Arc::clone(&self.ws_network)),
             self.rt_handle.clone(),
             self.catchup_gossip_block_fetch_timeout,
+            Some((
+                self.genesis_id.clone(),
+                self.catchup_http_block_fetch_timeout,
+            )),
         )))
     }
 }
@@ -624,6 +667,7 @@ impl BlockFetcher for P2pBlockFetcher {
             UnicastPeerSource::P2p(Arc::clone(&self.p2p_transport)),
             self.rt_handle.clone(),
             self.catchup_gossip_block_fetch_timeout,
+            None,
         )))
     }
 }
@@ -953,6 +997,12 @@ impl ParticipateAgreementControl {
             ws_network: self.gossip_node.clone(),
             rt_handle: self.rt_handle.clone(),
             catchup_gossip_block_fetch_timeout: self.catchup_gossip_block_fetch_timeout,
+            genesis_id: self.resolved_genesis_id.clone(),
+            // go: `CatchupHTTPBlockFetchTimeoutSec` is an `int` of seconds;
+            // a negative override is clamped like the gossip one.
+            catchup_http_block_fetch_timeout: Duration::from_secs(
+                self.node_config.catchup_http_block_fetch_timeout_sec.max(0) as u64,
+            ),
         });
         let block_fetcher: Arc<dyn BlockFetcher> = match (&self.network_mode, &self.p2p_transport) {
             (NetworkMode::P2pOnly, Some(p2p)) => Arc::new(P2pBlockFetcher {
