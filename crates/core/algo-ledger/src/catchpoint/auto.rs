@@ -636,7 +636,8 @@ mod tests {
     fn calculate_first_stage_rounds_matches_go_table() {
         // (old_base, offset, reenable round, interval, lookback) ->
         // (has first stage, has several, offset)
-        let cases: [(u64, u64, u64, u64, u64, bool, bool, u64); 20] = [
+        type Case = (u64, u64, u64, u64, u64, bool, bool, u64);
+        let cases: [Case; 20] = [
             (0, 6, 1, 10, 3, false, false, 6),
             (0, 7, 1, 10, 3, true, false, 7),
             (0, 16, 1, 10, 3, true, false, 7),
