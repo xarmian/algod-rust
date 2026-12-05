@@ -2237,7 +2237,7 @@ pub async fn run(
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The tests drive no shutdown: their backends get a token nobody fires.
@@ -3526,7 +3526,7 @@ mod tests {
     /// `listener`, mirroring `p2p_transport.rs`'s own `connected_pair` test
     /// helper (kept private to that module, so duplicated here in miniature
     /// rather than exported cross-module for one test).
-    async fn connected_p2p_pair() -> (P2pTransport, P2pTransport) {
+    pub(crate) async fn connected_p2p_pair() -> (P2pTransport, P2pTransport) {
         use crate::commands::p2p_transport::P2pTransportConfig;
         use libp2p::multiaddr::Protocol;
 
