@@ -526,6 +526,19 @@ impl TxSyncer {
     /// `stop()`), install a fresh one so the new task is not born
     /// already-cancelled.
     pub fn start(&self) {
+        self.start_after(std::future::ready(()));
+    }
+
+    /// [`Self::start`], but no sync round runs before `can_start` completes:
+    /// go's `TxSyncer.Start(canStart)` (`rpcs/txSyncer.go:73-95`), which the
+    /// node calls with the catchup service's `InitialSyncDone`
+    /// (`node/node.go:425`, issue #2732). The first round runs one
+    /// `sync_interval` after that. The seen-cache rotation is not gated: in go
+    /// it belongs to the transaction handler.
+    pub fn start_after<F>(&self, can_start: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
         let mut state = self
             .lifecycle
             .lock()
@@ -576,6 +589,11 @@ impl TxSyncer {
             rotate_ticker.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
             rotate_ticker.tick().await;
 
+            // go: `select { case <-ctx.Done(): return; case <-canStart: }`
+            // before the sync loop (`rpcs/txSyncer.go:79-83`).
+            let mut can_start = std::pin::pin!(can_start);
+            let mut started = false;
+
             loop {
                 select! {
                     biased;
@@ -583,11 +601,16 @@ impl TxSyncer {
                         debug!("TxSyncer loop cancelled");
                         return;
                     }
+                    () = &mut can_start, if !started => {
+                        started = true;
+                        // The first round waits a full interval from here.
+                        ticker.reset();
+                    }
                     _ = rotate_ticker.tick() => {
                         seen.rotate();
                         debug!("TxSyncer seen-cache rotated (scheduled)");
                     }
-                    _ = ticker.tick() => {
+                    _ = ticker.tick(), if started => {
                         // Race the sync round against cancellation too.
                         // Otherwise `stop()` can stall up to the peer's
                         // full `sync_timeout` (30 s by default) waiting
@@ -1143,6 +1166,52 @@ mod tests {
     }
 
     // ── TxSyncer lifecycle ──────────────────────────────────────
+
+    /// Counts the rounds that asked for a peer.
+    struct CountingPeerSource {
+        rounds: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl PeerSource for CountingPeerSource {
+        fn sample_peer(&self) -> Option<Arc<dyn TxSyncPeerClient>> {
+            self.rounds
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            None
+        }
+    }
+
+    /// Issue #2732: go's `TxSyncer.Start(canStart)` runs no sync before
+    /// `canStart` closes (`rpcs/txSyncer.go:79-83`); the node passes the
+    /// catchup service's `InitialSyncDone` (`node/node.go:425`).
+    #[tokio::test]
+    async fn txsyncer_runs_no_round_before_it_may_start() {
+        let rounds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let syncer = TxSyncer::new(
+            TxSyncerConfig {
+                sync_interval: Duration::from_millis(20),
+                ..TxSyncerConfig::default()
+            },
+            Arc::new(FakePool(Vec::new())),
+            Arc::new(CountingPeerSource {
+                rounds: rounds.clone(),
+            }),
+            Arc::new(NoOpSolicitedTxHandler),
+        );
+        let (may_start, can_start) = tokio::sync::oneshot::channel::<()>();
+        syncer.start_after(async move {
+            let _ = can_start.await;
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            rounds.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no round before the initial sync is done"
+        );
+        may_start.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(rounds.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        syncer.stop().await;
+    }
 
     #[tokio::test]
     async fn txsyncer_start_stop_is_idempotent() {

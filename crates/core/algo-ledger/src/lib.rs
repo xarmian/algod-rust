@@ -137,6 +137,7 @@ pub use agreement_key_manager::AgreementKeyManagerBridge;
 pub use apply_stall::{ApplyStall, ApplyStallTracker, StallTransition};
 pub use catchup_service::{
     BlockFetcher, CatchupConfig, CatchupLedger, CatchupService, FetchError, FetchedBlockCert,
+    InitialSyncHook,
 };
 pub use proposal_validator::{
     agreement_block_validator, agreement_block_validator_with_cache, PayoutCheckingValidator,

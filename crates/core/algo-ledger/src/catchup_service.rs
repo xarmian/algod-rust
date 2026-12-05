@@ -469,6 +469,12 @@ impl Default for CatchupConfig {
     }
 }
 
+/// Called once the catchup service's first periodic sync has returned: go's
+/// `close(s.InitialSyncDone)` (`catchup/service.go:760-766`, or `Stop`,
+/// `:178-180`). go's node starts its transaction syncer on it
+/// (`node/node.go:425`, issue #2732).
+pub type InitialSyncHook = Box<dyn FnOnce() + Send + 'static>;
+
 /// What one periodic-sync timeout tick should do (see
 /// [`CatchupService::periodic_tick_action`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -980,7 +986,34 @@ impl CatchupService {
         fetcher: Arc<dyn BlockFetcher>,
         config: CatchupConfig,
     ) -> Self {
-        Self::start_inner(cert_rx, ledger, fetcher, config, Self::ROUND_TIME_ESTIMATE)
+        Self::start_inner(
+            cert_rx,
+            ledger,
+            fetcher,
+            config,
+            Self::ROUND_TIME_ESTIMATE,
+            None,
+        )
+    }
+
+    /// [`Self::start_with_config`], calling `initial_sync_done` once the first
+    /// periodic sync has returned, or when the service stops before one did
+    /// (go's `InitialSyncDone`, issue #2732).
+    pub fn start_with_initial_sync_hook(
+        cert_rx: Receiver<PendingUnmatchedCertificate>,
+        ledger: Arc<dyn CatchupLedger>,
+        fetcher: Arc<dyn BlockFetcher>,
+        config: CatchupConfig,
+        initial_sync_done: InitialSyncHook,
+    ) -> Self {
+        Self::start_inner(
+            cert_rx,
+            ledger,
+            fetcher,
+            config,
+            Self::ROUND_TIME_ESTIMATE,
+            Some(initial_sync_done),
+        )
     }
 
     /// [`Self::start_with_parallelism`] with a shorter `roundTimeEstimate`,
@@ -1005,6 +1038,7 @@ impl CatchupService {
                 follow_latest: false,
             },
             round_time_estimate,
+            None,
         )
     }
 
@@ -1014,6 +1048,7 @@ impl CatchupService {
         fetcher: Arc<dyn BlockFetcher>,
         config: CatchupConfig,
         round_time_estimate: Duration,
+        initial_sync_done: Option<InitialSyncHook>,
     ) -> Self {
         let CatchupConfig {
             parallel_blocks,
@@ -1069,6 +1104,7 @@ impl CatchupService {
                     sync_enabled,
                     disable_networking,
                     follow_latest,
+                    initial_sync_done,
                 );
             })
             .expect("failed to spawn catchup-service thread");
@@ -1170,12 +1206,25 @@ impl CatchupService {
         sync_enabled: bool,
         disable_networking: bool,
         follow_latest: bool,
+        initial_sync_done: Option<InitialSyncHook>,
     ) {
         info!("catchup service started");
+        // go's `InitialSyncDone`: closed when the first `sync()` returns,
+        // unless it stopped for ledger operations (`suspendForLedgerOps`,
+        // `catchup/service.go:756-766`), or by `Stop` (`:178-180`).
+        let initial_sync_done = std::cell::RefCell::new(initial_sync_done);
+        let close_initial_sync = |reason: Option<SyncExitReason>| {
+            if reason == Some(SyncExitReason::BehindDeltas) {
+                return;
+            }
+            if let Some(hook) = initial_sync_done.borrow_mut().take() {
+                hook();
+            }
+        };
         // go's `s.prevBlockFetchTime`, a `Service` field: it outlives a pass.
         let prev_block_fetch_time = std::sync::Mutex::new(None);
         let pass = |waiters: Vec<SyncWaiter>| {
-            Self::run_pass(
+            let reason = Self::run_pass(
                 &ledger,
                 &fetcher,
                 &shutdown_rx,
@@ -1185,7 +1234,9 @@ impl CatchupService {
                 follow_latest,
                 &prev_block_fetch_time,
                 waiters,
-            )
+            );
+            close_initial_sync(Some(reason));
+            reason
         };
 
         // go's `periodicSync` asks the network for a mesh pass, waits for it
@@ -1206,6 +1257,7 @@ impl CatchupService {
             // `stop()`'s join forever).
             info!("catchup service exiting");
             Self::answer_stopping(&trigger_rx);
+            close_initial_sync(None);
             return;
         }
 
@@ -1345,6 +1397,7 @@ impl CatchupService {
         }
 
         Self::answer_stopping(&trigger_rx);
+        close_initial_sync(None);
         info!("catchup service exiting");
     }
 
@@ -3530,6 +3583,77 @@ mod tests {
         assert_eq!(events, "cCP", "one mesh request, then the startup pass");
     }
 
+    /// Issue #2732: go closes `InitialSyncDone` once the first `sync()`
+    /// returns (`catchup/service.go:760-766`), and its node starts the
+    /// transaction syncer on it (`node/node.go:425`). It is closed by `Stop`
+    /// when no sync ever ran (`:178-180`), e.g. with `DisableNetworking`.
+    #[test]
+    fn the_initial_sync_hook_fires_once_the_first_sync_returns() {
+        let (_tx, rx) = crossbeam_channel::bounded::<PendingUnmatchedCertificate>(1);
+        let ledger: Arc<dyn CatchupLedger> = Arc::new(PermissiveCatchupLedger {
+            inner: MockCatchupLedger::new(Round(0)),
+        });
+        let fetcher = Arc::new(SlowConnectFetcher {
+            events: Mutex::new(String::new()),
+        });
+        let fetcher_dyn: Arc<dyn BlockFetcher> = fetcher.clone();
+        let fired = Arc::new(Mutex::new(String::new()));
+        let hook_fired = Arc::clone(&fired);
+        let hook_events = Arc::clone(&fetcher);
+        let mut svc = CatchupService::start_inner(
+            rx,
+            ledger,
+            fetcher_dyn,
+            CatchupConfig {
+                parallel_blocks: 1,
+                ..CatchupConfig::default()
+            },
+            Duration::from_secs(60),
+            Some(Box::new(move || {
+                // What the startup pass had done when the hook ran.
+                let seen = hook_events.events.lock().unwrap().clone();
+                hook_fired.lock().unwrap().push_str(&seen);
+                hook_fired.lock().unwrap().push('!');
+            })),
+        );
+        thread::sleep(Duration::from_millis(600));
+        assert_eq!(
+            fired.lock().unwrap().as_str(),
+            "cCP!",
+            "the hook runs once, after the startup mesh request and pass"
+        );
+        svc.stop();
+        assert_eq!(fired.lock().unwrap().as_str(), "cCP!", "and only once");
+
+        // No sync ever runs: the hook fires when the service stops.
+        let (_tx, rx) = crossbeam_channel::bounded::<PendingUnmatchedCertificate>(1);
+        let ledger: Arc<dyn CatchupLedger> = Arc::new(PermissiveCatchupLedger {
+            inner: MockCatchupLedger::new(Round(0)),
+        });
+        let fired = Arc::new(AtomicU64::new(0));
+        let hook_fired = Arc::clone(&fired);
+        let mut svc = CatchupService::start_inner(
+            rx,
+            ledger,
+            Arc::new(NoPeerFetcher {
+                calls: AtomicU64::new(0),
+            }),
+            CatchupConfig {
+                parallel_blocks: 1,
+                disable_networking: true,
+                ..CatchupConfig::default()
+            },
+            Duration::from_secs(60),
+            Some(Box::new(move || {
+                hook_fired.fetch_add(1, Ordering::SeqCst);
+            })),
+        );
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(fired.load(Ordering::SeqCst), 0, "no sync has run");
+        svc.stop();
+        assert_eq!(fired.load(Ordering::SeqCst), 1, "Stop closes it");
+    }
+
     /// Records every fetch (`P`) and every mesh request (`C`/`R`).
     struct CountingFetcher {
         events: Mutex<String>,
@@ -3567,6 +3691,7 @@ mod tests {
             fetcher_dyn,
             config,
             Duration::from_millis(100),
+            None,
         );
         if offer_cert {
             cert_tx.send(make_pending_cert(1)).unwrap();
@@ -6208,6 +6333,7 @@ mod tests {
                 true,
                 false,
                 false,
+                None,
             )
         });
         // The startup pass finds nothing and ends; then open the peer and
@@ -6572,6 +6698,7 @@ mod tests {
                 true,
                 false,
                 false,
+                None,
             )
         });
         // The startup pass applied 1..=10 and is probing round 11 (2nd probe).
