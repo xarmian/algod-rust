@@ -35,7 +35,10 @@ pub use gossip_block_source::{
     cannot_decode_block, decode_block_cert, CatchupFetchPass, GossipBlockSource,
     GossipBlockSourceConfig, PassFetchError, PassPeers,
 };
-pub use http_block_fetcher::{HttpBlockFetchError, HttpBlockFetcher, BLOCK_RESPONSE_CONTENT_TYPE};
+pub use http_block_fetcher::{
+    block_path, fetch_block_over_stream, HttpBlockFetchError, HttpBlockFetcher,
+    BLOCK_RESPONSE_CONTENT_TYPE,
+};
 pub use http_over_stream::{
     build_get_request, build_head_request, read_http_response_head, write_request,
     AsyncDuplexStream, BoxedDuplexStream, HttpPeerTransport, RawHttpResponseHead,

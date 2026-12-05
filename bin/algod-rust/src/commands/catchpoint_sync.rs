@@ -162,6 +162,10 @@ fn worst_case_round_time(
 /// defaults to 4 s, and a Voi/Algorand block fits well within 10 s.
 const DEFAULT_BLOCK_PEER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// go's `CatchupHTTPBlockFetchTimeoutSec` default (4 s), for a block fetched
+/// over libp2p `/http/1.1` by a P2P-only backend (issue #2741).
+const P2P_BLOCK_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
 /// A real [`SyncBackend`] implementation backed by [`AlgodClient`] and a
 /// [`RankedCatchpointSource`].
 ///
@@ -190,6 +194,10 @@ struct AlgodSyncBackend {
     /// Block fetcher rotating across `algod_url` and the extra candidate
     /// peers (issue #2095); shared (`Arc`) with the parallel range fetcher.
     blocks: Arc<RotatingBlockSource>,
+    /// `false` for a P2P-only backend ([`AlgodSyncBackend::p2p_only`], issue
+    /// #2741): there is no REST peer, so the network round and catchpoint
+    /// discovery are not available from it.
+    rest: bool,
 }
 
 /// Builds the ranked catchpoint-download source shared by
@@ -299,6 +307,52 @@ impl AlgodSyncBackend {
                 extra_catchpoint_peer_urls,
                 DEFAULT_BLOCK_PEER_TIMEOUT,
             )),
+            rest: true,
+        }
+    }
+
+    /// A backend with no REST peer (issue #2741): go's catchpoint catchup on a
+    /// P2P network fetches the catchpoint file (`ledgerFetcher`) and the blocks
+    /// (`universalBlockFetcher`, `HTTPPeer` branch) from the network's own
+    /// peers (`makeCatchpointPeerSelector`: `PeersPhonebookRelays`, then
+    /// `PeersPhonebookArchivalNodes`) over HTTP on libp2p `/http/1.1`. Here the
+    /// candidates are the peers `p2p_transport` is connected to when the
+    /// backend is built (a fresh backend is built for every catchup run, see
+    /// [`Self::with_catchpoint_peers_and_p2p`]); a node's bootstrap relays are
+    /// among them. The network round is not known (`get_current_round` is
+    /// `NotFound`, so the orchestrator stops at the catchpoint round and the
+    /// node's catchup service continues, as go's catchpoint service hands
+    /// over after the catchpoint's blocks).
+    fn p2p_only(
+        p2p_transport: &Arc<P2pTransport>,
+        genesis_id: &str,
+        download_config: algo_rest_client::CatchpointDownloadConfig,
+        ledger_download_retry_attempts: usize,
+        network: Option<&str>,
+        cancel: CancellationToken,
+    ) -> Self {
+        let catchpoint_source = RankedCatchpointSource::new(&[], download_config)
+            .with_ledger_download_retry_attempts(ledger_download_retry_attempts);
+        push_connected_p2p_peers(&catchpoint_source, p2p_transport);
+        let http_transport: Arc<dyn HttpPeerTransport> =
+            Arc::new(P2pHttpPeerTransport::new(Arc::clone(p2p_transport)));
+        let peers: Vec<String> = p2p_transport
+            .get_peers(&[])
+            .iter()
+            .map(|p| p.get_address().to_string())
+            .collect();
+        Self {
+            client: AlgodClient::new("http://127.0.0.1:0", ""),
+            catchpoint_source,
+            runtime: BlockingRuntime::current(cancel),
+            network: network.map(str::to_string),
+            blocks: Arc::new(RotatingBlockSource::over_stream(
+                &peers,
+                http_transport,
+                genesis_id,
+                P2P_BLOCK_FETCH_TIMEOUT,
+            )),
+            rest: false,
         }
     }
 
@@ -408,6 +462,10 @@ struct BlockPeer {
     /// no `/v2/*` routes at all). `None` until
     /// [`RotatingBlockSource::enable_block_service`].
     http: Option<HttpBlockFetcher>,
+    /// HTTP over libp2p `/http/1.1` to the peer `url` names (a peer ID) and
+    /// the genesis ID of the block path (issue #2741). When set, the block is
+    /// fetched only this way (go `HTTPFetcher` on a P2P `HTTPPeer`).
+    stream: Option<(Arc<dyn HttpPeerTransport>, String)>,
 }
 
 /// A [`BlockSource`] that rotates across several candidate peers (issue
@@ -438,6 +496,31 @@ impl RotatingBlockSource {
                 url: u.to_string(),
                 token: token.to_string(),
                 http: None,
+                stream: None,
+            })
+            .collect();
+        Self {
+            peers,
+            timeout,
+            preferred: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Peers reached by HTTP over a stream transport (libp2p `/http/1.1`,
+    /// issue #2741), each named by its peer ID.
+    fn over_stream(
+        peer_ids: &[String],
+        transport: Arc<dyn HttpPeerTransport>,
+        genesis_id: &str,
+        timeout: std::time::Duration,
+    ) -> Self {
+        let peers = peer_ids
+            .iter()
+            .map(|id| BlockPeer {
+                url: id.clone(),
+                token: String::new(),
+                http: None,
+                stream: Some((Arc::clone(&transport), genesis_id.to_string())),
             })
             .collect();
         Self {
@@ -471,6 +554,27 @@ impl RotatingBlockSource {
     /// `decode_block_response` accepts.
     async fn fetch_from(&self, idx: usize, retries: u32, round: u64) -> Result<Vec<u8>, AlgoError> {
         let peer = &self.peers[idx];
+        if let Some((transport, genesis_id)) = &peer.stream {
+            return algo_rest_client::fetch_block_over_stream(
+                transport.as_ref(),
+                &peer.url,
+                genesis_id,
+                round,
+                self.timeout,
+            )
+            .await
+            .map_err(|e| {
+                let message = format!("block {round} over P2P /http/1.1 from {}: {e}", peer.url);
+                if matches!(
+                    e,
+                    algo_rest_client::HttpBlockFetchError::BlockNotAvailable { .. }
+                ) {
+                    AlgoError::NotFound(message)
+                } else {
+                    AlgoError::Network { message }
+                }
+            });
+        }
         let client = AlgodClient::with_config(
             &peer.url,
             &peer.token,
@@ -510,6 +614,11 @@ impl RotatingBlockSource {
     async fn fetch_raw(&self, round: u64) -> Result<Vec<u8>, AlgoError> {
         use std::sync::atomic::Ordering;
         let total = self.peers.len();
+        if total == 0 {
+            return Err(AlgoError::Network {
+                message: format!("block {round}: no peer to fetch it from"),
+            });
+        }
         let start = self.preferred.load(Ordering::Relaxed) % total;
         // With a single peer there is nobody to rotate to, so keep the
         // client's own retries; with several, one bounded attempt per peer.
@@ -616,6 +725,13 @@ impl SyncBackend for AlgodSyncBackend {
     }
 
     fn get_current_round(&self) -> Result<u64, AlgoError> {
+        if !self.rest {
+            // No REST peer (P2P-only, issue #2741): the orchestrator stops at
+            // the catchpoint round on `NotFound` (issue #1654).
+            return Err(AlgoError::NotFound(
+                "P2P-only catchup: no peer reports the network round".to_string(),
+            ));
+        }
         self.runtime.block_on(async {
             let status = self.client.get_status().await?;
             Ok(status.last_round)
@@ -623,6 +739,9 @@ impl SyncBackend for AlgodSyncBackend {
     }
 
     fn discover_catchpoint(&self) -> Result<Option<String>, AlgoError> {
+        if !self.rest {
+            return Ok(None);
+        }
         self.runtime.block_on(discover_catchpoint_with_fallback(
             &self.client,
             self.network.as_deref(),
@@ -904,6 +1023,20 @@ pub(crate) fn build_algod_sync_backend(
     genesis_id: &str,
     cancel: &CancellationToken,
 ) -> impl SyncBackend {
+    // Issue #2741: no REST peer, only the P2P network (go catches up from its
+    // P2P peers over `/http/1.1`).
+    if algod_url.is_empty() {
+        if let Some(transport) = p2p_transport {
+            return AlgodSyncBackend::p2p_only(
+                transport,
+                genesis_id,
+                download_config,
+                ledger_download_retry_attempts,
+                network,
+                cancel.clone(),
+            );
+        }
+    }
     AlgodSyncBackend::with_catchpoint_peers_and_p2p(
         algod_url,
         algod_token,
@@ -3546,6 +3679,92 @@ mod tests {
         // (not built here, but the code path `None` exercises above) stays
         // completely unaffected by anything `dialer`'s connection did.
         assert_eq!(listener.connected_peer_count(), 1);
+    }
+
+    /// Issue #2741: a P2P-only backend (no REST URL) fetches blocks from the
+    /// connected P2P peers over HTTP on libp2p `/http/1.1`, at go's block path
+    /// `/v1/{genesis}/block/{round_base36}`; a 404 there is `NotFound`; the
+    /// network round is `NotFound` (stop at the catchpoint round) and there
+    /// is no catchpoint discovery.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn p2p_only_backend_fetches_blocks_over_http_from_p2p_peers() {
+        use algo_network::GossipNode;
+        let (listener, dialer) = connected_p2p_pair().await;
+        let dialer = Arc::new(dialer);
+        let router = axum::Router::new().route(
+            "/v1/test-genesis/block/{round}",
+            axum::routing::get(
+                |axum::extract::Path(round): axum::extract::Path<String>| async move {
+                    if round == "z" {
+                        (
+                            axum::http::StatusCode::OK,
+                            [(
+                                "Content-Type",
+                                algo_rest_client::BLOCK_RESPONSE_CONTENT_TYPE,
+                            )],
+                            vec![7u8, 8, 9],
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::NOT_FOUND,
+                            [("X-Latest-Round", "35")],
+                            Vec::new(),
+                        )
+                    }
+                },
+            ),
+        );
+        GossipNode::register_http_handler(&listener, "/", router);
+
+        let backend = AlgodSyncBackend::p2p_only(
+            &dialer,
+            "test-genesis",
+            algo_rest_client::CatchpointDownloadConfig::default(),
+            algo_rest_client::RankedCatchpointSource::DEFAULT_LEDGER_DOWNLOAD_RETRY_ATTEMPTS,
+            None,
+            no_cancel(),
+        );
+        assert_eq!(
+            backend.catchpoint_source.peer_count(),
+            1,
+            "the connected P2P peer is the catchpoint candidate"
+        );
+        // round 35 is "z" in base 36
+        assert_eq!(
+            backend
+                .get_block_raw_bytes(35)
+                .await
+                .expect("block over /http/1.1"),
+            vec![7u8, 8, 9]
+        );
+        assert!(matches!(
+            backend.get_block_raw_bytes(36).await,
+            Err(AlgoError::NotFound(_))
+        ));
+        assert!(matches!(
+            backend.get_current_round(),
+            Err(AlgoError::NotFound(_))
+        ));
+        assert_eq!(backend.discover_catchpoint().unwrap(), None);
+
+        // `build_algod_sync_backend` with no URL and a P2P transport is this
+        // backend
+        let built = build_algod_sync_backend(
+            "",
+            "",
+            &[],
+            Some(&dialer),
+            algo_rest_client::CatchpointDownloadConfig::default(),
+            algo_rest_client::RankedCatchpointSource::DEFAULT_LEDGER_DOWNLOAD_RETRY_ATTEMPTS,
+            None,
+            "test-genesis",
+            &no_cancel(),
+        );
+        assert!(matches!(
+            built.get_current_round(),
+            Err(AlgoError::NotFound(_))
+        ));
+        assert_eq!(built.discover_catchpoint().unwrap(), None);
     }
 
     /// Issue #1650: the live catchup peer is commonly a relay's gossip port,

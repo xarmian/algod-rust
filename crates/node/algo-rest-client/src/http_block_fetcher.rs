@@ -119,6 +119,17 @@ pub enum HttpBlockFetchError {
     /// A transport-level or reqwest error.
     #[error("HTTP error: {0}")]
     HttpError(#[from] reqwest::Error),
+
+    /// An error on an HTTP-over-stream exchange (HTTP over libp2p `/http/1.1`,
+    /// issue #2741): opening the stream, writing the request or reading the
+    /// response.
+    #[error("HTTP over stream: {0}")]
+    Stream(String),
+
+    /// The request did not complete within the timeout (go
+    /// `CatchupHTTPBlockFetchTimeoutSec`).
+    #[error("block request timed out after {0:?}")]
+    Timeout(Duration),
 }
 
 // ---------------------------------------------------------------------------
@@ -305,6 +316,138 @@ impl HttpBlockFetcher {
         }
 
         Ok(body)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Block fetch over an HTTP-over-stream transport (issue #2741)
+// ---------------------------------------------------------------------------
+
+/// The `/v1/{genesis_id}/block/{round_base36}` path (go
+/// `rpcs.FormatBlockQuery` with an empty root URL).
+pub fn block_path(genesis_id: &str, round: u64) -> String {
+    format!("/v1/{}/block/{}", genesis_id, format_round_base36(round))
+}
+
+/// go `HTTPFetcher.getBlockBytes` for an `HTTPPeer` whose client is HTTP over
+/// libp2p (`/http/1.1`, `p2pHTTPRoundTripper`): one stream per request, a GET
+/// of [`block_path`], the whole exchange bounded by `timeout`
+/// (`CatchupHTTPBlockFetchTimeoutSec`). Same answers as
+/// [`HttpBlockFetcher::fetch_block`]: 404 is
+/// [`HttpBlockFetchError::BlockNotAvailable`] (with `X-Latest-Round`), any
+/// other non-200 is an error, the single `Content-Type` must be the block
+/// type, and the body is capped at go's `fetcherMaxBlockBytes`.
+pub async fn fetch_block_over_stream(
+    transport: &dyn crate::http_over_stream::HttpPeerTransport,
+    peer: &str,
+    genesis_id: &str,
+    round: u64,
+    timeout: Duration,
+) -> Result<Vec<u8>, HttpBlockFetchError> {
+    match tokio::time::timeout(
+        timeout,
+        fetch_block_over_stream_inner(transport, peer, genesis_id, round),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(HttpBlockFetchError::Timeout(timeout)),
+    }
+}
+
+async fn fetch_block_over_stream_inner(
+    transport: &dyn crate::http_over_stream::HttpPeerTransport,
+    peer: &str,
+    genesis_id: &str,
+    round: u64,
+) -> Result<Vec<u8>, HttpBlockFetchError> {
+    use crate::http_over_stream::{read_http_response_head, write_request};
+
+    let path = block_path(genesis_id, round);
+    debug!(round, peer, path = %path, "fetching block via HTTP over P2P");
+    let stream_err = |e: algo_error::AlgoError| HttpBlockFetchError::Stream(e.to_string());
+    let mut stream = transport.open_stream(peer).await.map_err(stream_err)?;
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {peer}\r\nUser-Agent: {USER_AGENT_VALUE}\r\n\
+         Connection: close\r\n\r\n"
+    );
+    write_request(&mut stream, request.as_bytes())
+        .await
+        .map_err(stream_err)?;
+    let head = read_http_response_head(&mut stream)
+        .await
+        .map_err(stream_err)?;
+
+    let mut body = head.prefetched_body.clone();
+
+    match head.status {
+        200 => {}
+        404 => {
+            let latest_round = head
+                .headers
+                .get("x-latest-round")
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            return Err(HttpBlockFetchError::BlockNotAvailable { latest_round });
+        }
+        status => {
+            let _ = read_rest(&mut stream, &mut body, 512).await;
+            let text = String::from_utf8_lossy(&body)
+                .chars()
+                .take(512)
+                .collect::<String>();
+            return Err(HttpBlockFetchError::UnexpectedStatus {
+                status,
+                url: path,
+                body: text,
+            });
+        }
+    }
+
+    let content_type = head
+        .headers
+        .get("content-type")
+        .map(String::as_str)
+        .unwrap_or("");
+    if content_type != BLOCK_RESPONSE_CONTENT_TYPE
+        && content_type != BLOCK_RESPONSE_CONTENT_TYPE_OLD
+    {
+        return Err(HttpBlockFetchError::InvalidContentType {
+            got: content_type.to_string(),
+        });
+    }
+    if let Some(len) = head.content_length() {
+        if len > MAX_BLOCK_BYTES as u64 {
+            return Err(HttpBlockFetchError::ResponseTooLarge);
+        }
+    }
+    read_rest(&mut stream, &mut body, MAX_BLOCK_BYTES).await?;
+    if let Some(len) = head.content_length() {
+        body.truncate(usize::try_from(len).unwrap_or(usize::MAX));
+    }
+    Ok(body)
+}
+
+/// Read `stream` to its end into `body`, failing once more than `cap` bytes
+/// are held (go `rpcs.ResponseBytes`' limit).
+async fn read_rest(
+    stream: &mut crate::http_over_stream::BoxedDuplexStream,
+    body: &mut Vec<u8>,
+    cap: usize,
+) -> Result<(), HttpBlockFetchError> {
+    use tokio::io::AsyncReadExt;
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        if body.len() > cap {
+            return Err(HttpBlockFetchError::ResponseTooLarge);
+        }
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|e| HttpBlockFetchError::Stream(e.to_string()))?;
+        if n == 0 {
+            return Ok(());
+        }
+        body.extend_from_slice(&chunk[..n]);
     }
 }
 
@@ -635,5 +778,115 @@ mod tests {
         let err = HttpBlockFetchError::ResponseTooLarge;
         let msg = format!("{err}");
         assert!(msg.contains("too large"));
+    }
+
+    // -- over an HTTP-over-stream transport (issue #2741) --
+
+    struct CannedTransport {
+        response: Vec<u8>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::http_over_stream::HttpPeerTransport for CannedTransport {
+        async fn open_stream(
+            &self,
+            _peer: &str,
+        ) -> algo_error::Result<crate::http_over_stream::BoxedDuplexStream> {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (client, mut server) = tokio::io::duplex(1 << 20);
+            let response = self.response.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = server.read(&mut buf).await.unwrap_or(0);
+                // the request go's p2pHTTPRoundTripper would send
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                assert!(request.starts_with("GET /v1/g/block/"), "{request}");
+                let _ = server.write_all(&response).await;
+                let _ = server.shutdown().await;
+            });
+            Ok(Box::new(client))
+        }
+    }
+
+    fn canned(response: &[u8]) -> CannedTransport {
+        CannedTransport {
+            response: response.to_vec(),
+        }
+    }
+
+    #[test]
+    fn block_path_matches_go_format_block_query() {
+        assert_eq!(
+            block_path("testnet-v1.0", 1000),
+            "/v1/testnet-v1.0/block/rs"
+        );
+    }
+
+    #[tokio::test]
+    async fn over_stream_returns_the_block_body() {
+        let t = canned(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/x-algorand-block-v1\r\n\
+              Content-Length: 5\r\n\r\nhello",
+        );
+        let got = fetch_block_over_stream(&t, "peer", "g", 7, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(got, b"hello");
+    }
+
+    #[tokio::test]
+    async fn over_stream_404_is_block_not_available_with_latest_round() {
+        let t =
+            canned(b"HTTP/1.1 404 Not Found\r\nX-Latest-Round: 41\r\nContent-Length: 0\r\n\r\n");
+        let err = fetch_block_over_stream(&t, "peer", "g", 99, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            HttpBlockFetchError::BlockNotAvailable {
+                latest_round: Some(41)
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn over_stream_wrong_content_type_is_refused() {
+        let t =
+            canned(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nhi");
+        let err = fetch_block_over_stream(&t, "peer", "g", 1, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            HttpBlockFetchError::InvalidContentType { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn over_stream_other_status_is_an_error() {
+        let t = canned(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\noops");
+        let err = fetch_block_over_stream(&t, "peer", "g", 1, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            HttpBlockFetchError::UnexpectedStatus { status: 500, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn over_stream_oversized_content_length_is_refused() {
+        let t = canned(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-algorand-block-v1\r\n\
+                 Content-Length: {}\r\n\r\n",
+                MAX_BLOCK_BYTES + 1
+            )
+            .as_bytes(),
+        );
+        let err = fetch_block_over_stream(&t, "peer", "g", 1, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HttpBlockFetchError::ResponseTooLarge));
     }
 }
