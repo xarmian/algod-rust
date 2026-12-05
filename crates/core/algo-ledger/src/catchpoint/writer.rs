@@ -227,17 +227,14 @@ pub struct ExportOptions {
     ///
     /// A go-produced catchpoint holds state at `balances_round`, and a
     /// consumer reaches `blocks_round` by replaying the stored blocks
-    /// `(balances_round, blocks_round]`. algod-rust's own exporter
-    /// (`SqliteLedger::maybe_spawn_automatic_catchpoint`, issue #1463) has
-    /// no historical account source, so it embeds the *live* snapshot --
-    /// already at `blocks_round` -- while stamping go's round numbers
-    /// (issue #1054). The two shapes are indistinguishable from
-    /// `content.msgpack` (go's strict decoder rejects unknown header
-    /// fields, so none can be added), so `Some(round)` writes an extra
+    /// `(balances_round, blocks_round]`. A caller that exports a later
+    /// state while stamping go's round numbers sets `Some(round)`: an extra
     /// [`super::parser::STATE_ROUND_MARKER_FILENAME`] tar entry (go's
-    /// catchpoint accessor ignores unknown sections) that tells an
-    /// algod-rust importer not to replay the window. `None` (the default)
-    /// writes go's exact entry set.
+    /// catchpoint accessor ignores unknown sections) tells an algod-rust
+    /// importer not to replay the window. `None` (the default) writes go's
+    /// exact entry set. Automatic catchpoints (`SqliteLedger`) are made in
+    /// go's two stages and use `None` since issue #2748; algod-rust still
+    /// imports files with the marker that older versions wrote.
     pub state_round: Option<u64>,
 }
 
@@ -314,20 +311,76 @@ pub fn export_catchpoint_file(
     out_path: &Path,
     opts: &ExportOptions,
 ) -> Result<ExportResult, CatchpointError> {
+    // The on-disk file-format version comes from the same two consensus
+    // gates go-algorand's `createCatchpoint` consults (issue #752), in
+    // `export_catchpoint_first_stage`; see `select_catchpoint_file_version`.
+    let stage1_path = stage1_path_for(out_path);
+    let first = export_catchpoint_first_stage(conn, &stage1_path, opts)?;
+    finish_catchpoint_file(
+        &stage1_path,
+        &first,
+        opts.blocks_round,
+        &opts.block_header_digest,
+        opts.gzip,
+        opts.state_round,
+        out_path,
+    )
+}
+
+/// What go's `catchpointTracker.finishFirstStage` records at the accounts
+/// round (`catchpointfirststageinfo`): every label component but the block
+/// digest, and the data file's counts. The account state they come from is
+/// that of [`Self::balances_round`]; the catchpoint itself is finished
+/// `CatchpointLookback` rounds later by [`finish_catchpoint_file`] (go:
+/// `finishCatchpoint`), with that round's block digest (issue #2748).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CatchpointFirstStage {
+    /// The on-disk file-format version (V6/V7/V8).
+    pub file_version: u64,
+    /// The accounts round the data was taken at.
+    pub balances_round: u64,
+    /// Balances Merkle trie root at `balances_round`.
+    pub balances_root: [u8; 32],
+    /// `accounttotals` at `balances_round`.
+    pub totals: AccountTotals,
+    /// State-proof verification hash (V7+).
+    pub sp_hash: Option<[u8; 32]>,
+    /// Online accounts verification hash (V8).
+    pub online_accounts_hash: [u8; 32],
+    /// Online round params verification hash (V8).
+    pub online_round_params_hash: [u8; 32],
+    /// Rows in `accountbase`.
+    pub total_accounts: u64,
+    /// `balances.N.msgpack` entries in the data file.
+    pub total_chunks: u64,
+    /// Rows in `kvstore`.
+    pub total_kvs: u64,
+    /// Exported `onlineaccounts` rows.
+    pub total_online_accounts: u64,
+    /// Exported `onlineroundparamstail` rows.
+    pub total_online_round_params: u64,
+    /// Largest stage-1 entry (go: `biggestChunkLen`).
+    pub biggest_chunk_len: u64,
+}
+
+/// The first stage of a catchpoint (go: `catchpointTracker.finishFirstStage`
+/// + `generateCatchpointData`): the label components and the data file
+/// (`stage1_path`, a tar of the SP context and the balances chunks) from the
+/// tracker state `conn` holds, which must be that of `opts.balances_round`.
+/// `opts.blocks_round` and `opts.block_header_digest` are not used.
+pub fn export_catchpoint_first_stage(
+    conn: &Connection,
+    stage1_path: &Path,
+    opts: &ExportOptions,
+) -> Result<CatchpointFirstStage, CatchpointError> {
     if opts.accounts_per_chunk == 0 || opts.max_resources_per_chunk == 0 {
         return Err(CatchpointError::ImportError(
             "accounts_per_chunk and max_resources_per_chunk must be non-zero".to_string(),
         ));
     }
-
-    // Select the on-disk file-format version from the same two consensus
-    // gates go-algorand's `createCatchpoint` consults (issue #752). All
-    // three formats (V6/V7/V8) are real, version-appropriate content: see
-    // `select_catchpoint_file_version`'s doc.
     let file_version =
         select_catchpoint_file_version(opts.enable_sp_contexts, opts.include_online_data)?;
-
-    if let Some(parent) = out_path.parent() {
+    if let Some(parent) = stage1_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
@@ -335,10 +388,10 @@ pub fn export_catchpoint_file(
 
     // --- Label components -------------------------------------------------
     //
-    // Go computes these in `finishFirstStage` before the file is published:
-    // the balances Merkle root, the SP verification hash (V7+ only -- V6
-    // predates state proofs entirely, go: `MakeCatchpointLabelMakerV6` takes
-    // no SP-verification input), and (V8+) the online-accounts /
+    // Go computes these in `finishFirstStage`, at the accounts round: the
+    // balances Merkle root, the totals, the SP verification hash (V7+ only
+    // -- V6 predates state proofs entirely, go: `MakeCatchpointLabelMakerV6`
+    // takes no SP-verification input), and (V8+) the online-accounts /
     // online-round-params verification hashes.
     let balances_root = rebuild_trie_from_db(conn)?;
     let totals = read_account_totals(conn)?;
@@ -370,43 +423,10 @@ pub fn export_catchpoint_file(
     let online_accounts_hash = hash_records(b"OA", &online_accounts);
     let online_round_params_hash = hash_records(b"ORP", &online_round_params);
 
-    // Use the version-appropriate label maker (go:
-    // `CatchpointLabelMakerV6`/`V7`/`Current`) -- each successive version
-    // extends the previous one's hash input by one more component, so
-    // using the wrong maker for a given file version silently produces a
-    // label that won't match what `verify_catchpoint` reconstructs on
-    // import (see issue #766's regression test for the V7 case this
-    // caught).
-    let label = match file_version {
-        CATCHPOINT_FILE_VERSION_V6 => make_catchpoint_label_v6(
-            opts.blocks_round,
-            &opts.block_header_digest,
-            &balances_root,
-            &totals,
-        ),
-        CATCHPOINT_FILE_VERSION_V7 => make_catchpoint_label_v7(
-            opts.blocks_round,
-            &opts.block_header_digest,
-            &balances_root,
-            &totals,
-            &sp_hash.expect("V7 always builds the SP-verification hash"),
-        ),
-        _ => make_catchpoint_label_v8(
-            opts.blocks_round,
-            &opts.block_header_digest,
-            &balances_root,
-            &totals,
-            &sp_hash.expect("V8 always builds the SP-verification hash"),
-            &online_accounts_hash,
-            &online_round_params_hash,
-        ),
-    };
-
     // --- Stage 1: chunks into a scratch tar -------------------------------
-    let stage1_path = stage1_path_for(out_path);
     let stage1 = StageOneStats::write(
         conn,
-        &stage1_path,
+        stage1_path,
         opts,
         sp_blob.as_deref(),
         &online_accounts,
@@ -415,35 +435,102 @@ pub fn export_catchpoint_file(
     let stage1 = match stage1 {
         Ok(s) => s,
         Err(e) => {
-            let _ = std::fs::remove_file(&stage1_path);
+            let _ = std::fs::remove_file(stage1_path);
             return Err(e);
         }
     };
 
-    // --- Stage 2: repack with the header first ----------------------------
-    let header = CatchpointFileHeader {
-        version: file_version,
+    Ok(CatchpointFirstStage {
+        file_version,
         balances_round: opts.balances_round,
-        blocks_round: opts.blocks_round,
-        totals: totals.clone(),
+        balances_root,
+        totals,
+        sp_hash,
+        online_accounts_hash,
+        online_round_params_hash,
         total_accounts: count_accounts(conn)?,
         total_chunks: stage1.total_chunks,
         total_kvs: stage1.total_kvs,
         total_online_accounts: online_accounts.len() as u64,
         total_online_round_params: online_round_params.len() as u64,
+        biggest_chunk_len: stage1.biggest_chunk_len,
+    })
+}
+
+/// Finish a catchpoint from its first stage (go:
+/// `catchpointTracker.finishCatchpoint` + `createCatchpoint`): make the label
+/// with the block digest of `blocks_round`, then write the published file,
+/// the header first and the stage-1 entries after it. `stage1_path` is
+/// removed.
+pub fn finish_catchpoint_file(
+    stage1_path: &Path,
+    first: &CatchpointFirstStage,
+    blocks_round: u64,
+    block_header_digest: &[u8; 32],
+    gzip: bool,
+    state_round: Option<u64>,
+    out_path: &Path,
+) -> Result<ExportResult, CatchpointError> {
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    // Use the version-appropriate label maker (go:
+    // `CatchpointLabelMakerV6`/`V7`/`Current`) -- each successive version
+    // extends the previous one's hash input by one more component, so
+    // using the wrong maker for a given file version silently produces a
+    // label that won't match what `verify_catchpoint` reconstructs on
+    // import (see issue #766's regression test for the V7 case this
+    // caught).
+    let sp_hash = || {
+        first.sp_hash.ok_or_else(|| {
+            CatchpointError::ImportError("a V7+ first stage has no SP verification hash".into())
+        })
+    };
+    let label = match first.file_version {
+        CATCHPOINT_FILE_VERSION_V6 => make_catchpoint_label_v6(
+            blocks_round,
+            block_header_digest,
+            &first.balances_root,
+            &first.totals,
+        ),
+        CATCHPOINT_FILE_VERSION_V7 => make_catchpoint_label_v7(
+            blocks_round,
+            block_header_digest,
+            &first.balances_root,
+            &first.totals,
+            &sp_hash()?,
+        ),
+        _ => make_catchpoint_label_v8(
+            blocks_round,
+            block_header_digest,
+            &first.balances_root,
+            &first.totals,
+            &sp_hash()?,
+            &first.online_accounts_hash,
+            &first.online_round_params_hash,
+        ),
+    };
+
+    // --- Stage 2: repack with the header first ----------------------------
+    let header = CatchpointFileHeader {
+        version: first.file_version,
+        balances_round: first.balances_round,
+        blocks_round,
+        totals: first.totals.clone(),
+        total_accounts: first.total_accounts,
+        total_chunks: first.total_chunks,
+        total_kvs: first.total_kvs,
+        total_online_accounts: first.total_online_accounts,
+        total_online_round_params: first.total_online_round_params,
         catchpoint: label.clone(),
-        block_header_digest: serde_bytes::ByteBuf::from(opts.block_header_digest.to_vec()),
+        block_header_digest: serde_bytes::ByteBuf::from(block_header_digest.to_vec()),
     };
     let header_bytes = encode_catchpoint_file_header(&header);
 
-    let repack = repack(
-        &stage1_path,
-        out_path,
-        &header_bytes,
-        opts.gzip,
-        opts.state_round,
-    );
-    let _ = std::fs::remove_file(&stage1_path);
+    let repack = repack(stage1_path, out_path, &header_bytes, gzip, state_round);
+    let _ = std::fs::remove_file(stage1_path);
     repack?;
 
     let file_size = std::fs::metadata(out_path)?.len();
@@ -451,15 +538,15 @@ pub fn export_catchpoint_file(
     Ok(ExportResult {
         path: out_path.to_path_buf(),
         label,
-        balances_root,
-        total_accounts: header.total_accounts,
-        total_chunks: stage1.total_chunks,
-        total_kvs: stage1.total_kvs,
-        total_online_accounts: online_accounts.len() as u64,
-        total_online_round_params: online_round_params.len() as u64,
+        balances_root: first.balances_root,
+        total_accounts: first.total_accounts,
+        total_chunks: first.total_chunks,
+        total_kvs: first.total_kvs,
+        total_online_accounts: first.total_online_accounts,
+        total_online_round_params: first.total_online_round_params,
         // Go's `biggestChunkLen` covers the stage-1 entries only (it sizes the
         // repack copy buffer), so `content.msgpack` is deliberately excluded.
-        biggest_chunk_len: stage1.biggest_chunk_len,
+        biggest_chunk_len: first.biggest_chunk_len,
         file_size,
     })
 }

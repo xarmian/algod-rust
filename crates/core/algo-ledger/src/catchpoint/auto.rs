@@ -46,33 +46,26 @@
 //! written) and `-1` means "unlimited" (matches
 //! `config.Local.CatchpointFileHistoryLength`'s doc comment).
 //!
-//! # Crash-safety vs. go's persisted first-stage/unfinished-catchpoints
-//! # tables (issue #1080)
+//! # Two stages (issue #2748)
 //!
-//! Go additionally persists a `CatchpointStateWritingFirstStageInfo` flag
-//! and an `unfinishedcatchpoints` table (`ledger/store/trackerdb/sqlitedriver/catchpoint.go`)
-//! so that a restart can detect and *redo* an interrupted first-stage or
-//! second-stage generation (`ledger/catchpointtracker.go`'s
-//! `finishFirstStageAfterCrash` / `finishCatchpointsAfterCrash`). That
-//! machinery exists because go splits generation into two stages that run
-//! at different rounds (`CatchpointLookback` rounds apart) and persists an
-//! intermediate artifact between them; algod-rust's `maybe_spawn_automatic_catchpoint`
-//! has no such split -- it recomputes everything in one shot, synchronously
-//! triggered by `round % interval == 0`, from already-committed and durable
-//! ledger state -- so there is no intermediate cross-round artifact for a
-//! persisted table to protect, and porting go's schema verbatim would track
-//! state that no code path here ever needs to resume. That part of the gap
-//! is architectural and out of scope.
+//! Like go, a catchpoint is made in two stages `CatchpointLookback` rounds
+//! apart (`ledger/catchpointtracker.go`): the first stage runs at the
+//! accounts round `B` ([`calculate_first_stage_rounds`], go
+//! `finishFirstStage` + `generateCatchpointData`) and stores the label
+//! components and the data file of the state at `B`; the second stage runs
+//! at the catchpoint round `R = B + CatchpointLookback`
+//! ([`calculate_catchpoint_rounds`], go `finishCatchpoint`) and makes the
+//! label with block `R`'s digest and the published file. The first stage
+//! is kept in a directory of the ledger ([`write_first_stage`], go:
+//! `catchpoints/<round>.data` plus a `catchpointfirststageinfo` row) and
+//! pruned once its catchpoint is made ([`prune_first_stages`], go
+//! `pruneFirstStageRecordsData`).
 //!
-//! What *is* in scope, and was a real gap until this issue: a crash or
-//! `kill -9` during [`super::writer::export_catchpoint_file`]'s own
+//! A crash or `kill -9` during [`super::writer::export_catchpoint_file`]'s own
 //! internal stage-1 scratch-file write left a `*.stage1.tmp` file on disk
-//! forever, since it isn't a valid catchpoint (so it's never served or
-//! counted toward retention) but also was never swept by
-//! [`prune_catchpoint_files`] (see [`is_stale_write_temp_file`]) -- a
-//! narrower, single-file version of the "corrupted/partial file surviving a
-//! restart" gap the issue asked about, now closed the same way the
-//! final-archive `.tmp` file already was (issue #794).
+//! forever (issue #1080); [`prune_catchpoint_files`] sweeps it (see
+//! [`is_stale_write_temp_file`]), the same way the final-archive `.tmp`
+//! file is (issue #794).
 
 use std::path::{Path, PathBuf};
 
@@ -130,20 +123,10 @@ fn parse_round_from_filename(name: &str) -> Option<u64> {
 /// crash between that file's creation and its normal end-of-export removal
 /// (either the `Ok`/`Err` cleanup in `export_catchpoint_file` itself, or the
 /// final `repack` step folding it into the published archive) leaves it on
-/// disk permanently, since -- unlike go-algorand, which persists a
-/// `CatchpointStateWritingFirstStageInfo` flag and an `unfinishedcatchpoints`
-/// table so a restart can detect and redo an interrupted first/second stage
-/// (`../go-algorand/ledger/catchpointtracker.go`'s `finishFirstStageAfterCrash`
-/// / `finishCatchpointsAfterCrash`) -- algod-rust's single-stage,
-/// filename-keyed scheme has no persisted "generation in progress" flag of
-/// its own and nothing else ever revisits a past round's scratch file.
-/// Without this, a killed/crashed process leaks one `.stage1.tmp` file per
-/// interrupted attempt, forever; sweeping it here on the very next prune
-/// pass closes that gap using the same mechanism already used for the
-/// final-archive `.tmp` file, appropriate for an architecture that has no
-/// separate first/second stage to resume -- see this module's doc comment
-/// and issue #1080 for why replicating go's persisted-table approach itself
-/// remains out of scope.
+/// disk permanently, since nothing else ever revisits a past round's scratch
+/// file of the manual export. (A crash during an automatic first stage
+/// leaves its data file in the ledger's first-stage directory, which
+/// [`prune_first_stages`] sweeps.)
 fn is_stale_write_temp_file(name: &str) -> bool {
     if let Some(rest) = name.strip_suffix(".stage1.tmp") {
         return rest.ends_with(".catchpoint.tar.gz") || rest.ends_with(".catchpoint.tar");
@@ -235,6 +218,167 @@ pub fn prune_catchpoint_files(dir: &Path, keep: i64) -> std::io::Result<Vec<Path
                     "automatic catchpoint: failed to prune old catchpoint file"
                 );
             }
+        }
+    }
+    Ok(removed)
+}
+
+/// go `calculateFirstStageRounds` (`ledger/catchpointtracker.go`): whether
+/// the commit range `(old_base, old_base + offset]` holds a first-stage
+/// round `r` (`(r + catchpoint_lookback) % catchpoint_interval == 0`, not
+/// before `reenable_catchpoints_round - catchpoint_lookback`), whether it
+/// holds more than one, and the commit offset that ends on the last one.
+/// No first stage is made while `reenable_catchpoints_round` is 0, i.e.
+/// before `EnableCatchpointsWithSPContexts` is on. `catchpoint_interval`
+/// must be non-zero.
+pub fn calculate_first_stage_rounds(
+    old_base: u64,
+    offset: u64,
+    reenable_catchpoints_round: u64,
+    catchpoint_interval: u64,
+    catchpoint_lookback: u64,
+) -> (bool, bool, u64) {
+    let mut new_offset = offset;
+    if reenable_catchpoints_round == 0 {
+        return (false, false, new_offset);
+    }
+    let mut min_first_stage_round = old_base.wrapping_add(1);
+    if reenable_catchpoints_round > catchpoint_lookback
+        && reenable_catchpoints_round - catchpoint_lookback > min_first_stage_round
+    {
+        min_first_stage_round = reenable_catchpoints_round - catchpoint_lookback;
+    }
+    // go computes both bounds in int64.
+    let interval = catchpoint_interval as i64;
+    let lookback = catchpoint_lookback as i64;
+    // The smallest r >= min_first_stage_round with (r + lookback) % interval == 0.
+    let first = (min_first_stage_round as i64)
+        .wrapping_add(lookback)
+        .wrapping_add(interval)
+        .wrapping_sub(1)
+        / interval
+        * interval
+        - lookback;
+    // The largest r <= old_base + offset with (r + lookback) % interval == 0.
+    let last = (old_base as i64)
+        .wrapping_add(offset as i64)
+        .wrapping_add(lookback)
+        / interval
+        * interval
+        - lookback;
+    let mut has_first_stage = false;
+    let mut has_multiple = false;
+    if first <= last {
+        has_first_stage = true;
+        // go skips earlier first stages when there is more than one.
+        new_offset = (last as u64).wrapping_sub(old_base);
+        if first < last {
+            has_multiple = true;
+        }
+    }
+    (has_first_stage, has_multiple, new_offset)
+}
+
+/// go `calculateCatchpointRounds` (`ledger/catchpointtracker.go`): the
+/// catchpoint rounds (multiples of `catchpoint_interval`) in `[min, max]`.
+/// `catchpoint_interval` must be non-zero.
+pub fn calculate_catchpoint_rounds(min: u64, max: u64, catchpoint_interval: u64) -> Vec<u64> {
+    let l = min.wrapping_add(catchpoint_interval).wrapping_sub(1) / catchpoint_interval;
+    let r = max / catchpoint_interval;
+    if l > r {
+        return Vec::new();
+    }
+    (l..=r).map(|i| i * catchpoint_interval).collect()
+}
+
+/// Data file of the first stage made at `balances_round` (go:
+/// `catchpoints/<round>.data`, `makeCatchpointDataFilePath`).
+pub fn first_stage_data_path(dir: &Path, balances_round: u64) -> PathBuf {
+    dir.join(format!("{balances_round}.data"))
+}
+
+/// Record of the first stage made at `balances_round` (go: the
+/// `catchpointfirststageinfo` row).
+pub fn first_stage_info_path(dir: &Path, balances_round: u64) -> PathBuf {
+    dir.join(format!("{balances_round}.info"))
+}
+
+/// Store the record of a first stage whose data file is already complete
+/// (go `finishFirstStage` inserts the row after `generateCatchpointData`).
+/// Written to a temp file and renamed, so a record on disk is always whole.
+pub fn write_first_stage(
+    dir: &Path,
+    first: &super::writer::CatchpointFirstStage,
+) -> Result<(), super::types::CatchpointError> {
+    let bytes = rmp_serde::to_vec_named(first)
+        .map_err(|e| super::types::CatchpointError::DecodeError(e.to_string()))?;
+    let path = first_stage_info_path(dir, first.balances_round);
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// The first stage made at `balances_round`, if there is one (go
+/// `SelectCatchpointFirstStageInfo`).
+pub fn read_first_stage(
+    dir: &Path,
+    balances_round: u64,
+) -> Result<Option<super::writer::CatchpointFirstStage>, super::types::CatchpointError> {
+    let bytes = match std::fs::read(first_stage_info_path(dir, balances_round)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let first: super::writer::CatchpointFirstStage = rmp_serde::from_slice(&bytes)
+        .map_err(|e| super::types::CatchpointError::DecodeError(e.to_string()))?;
+    if first.balances_round != balances_round {
+        return Err(super::types::CatchpointError::IntegrityError(format!(
+            "first stage record for round {balances_round} is for round {}",
+            first.balances_round
+        )));
+    }
+    Ok(Some(first))
+}
+
+/// Remove the first stages made at or before `max_round` (go
+/// `pruneFirstStageRecordsData`), and any file of `dir` named after such a
+/// round (a temp file left by a crash). A missing `dir` is not an error.
+pub fn prune_first_stages(dir: &Path, max_round: u64) -> std::io::Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut removed = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some((digits, _)) = name.split_once('.') else {
+            continue;
+        };
+        let Ok(round) = digits.parse::<u64>() else {
+            continue;
+        };
+        if round > max_round {
+            continue;
+        }
+        let path = entry.path();
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed.push(path),
+            Err(e) => tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "automatic catchpoint: failed to prune a first stage"
+            ),
         }
     }
     Ok(removed)
@@ -482,6 +626,138 @@ mod tests {
             !remaining.iter().any(|n| n.contains("stage1.tmp")),
             "a crash-leftover stage-1 scratch file must not survive a prune pass: {remaining:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// go `TestCalculateFirstStageRounds` (`ledger/catchpointtracker_test.go`),
+    /// row for row.
+    #[test]
+    fn calculate_first_stage_rounds_matches_go_table() {
+        // (old_base, offset, reenable round, interval, lookback) ->
+        // (has first stage, has several, offset)
+        let cases: [(u64, u64, u64, u64, u64, bool, bool, u64); 20] = [
+            (0, 6, 1, 10, 3, false, false, 6),
+            (0, 7, 1, 10, 3, true, false, 7),
+            (0, 16, 1, 10, 3, true, false, 7),
+            (0, 17, 1, 10, 3, true, true, 17),
+            (7, 9, 1, 10, 3, false, false, 9),
+            (7, 10, 1, 10, 3, true, false, 10),
+            (7, 19, 1, 10, 3, true, false, 10),
+            (7, 20, 1, 10, 3, true, true, 20),
+            (1, 1, 1, 10, 169, false, false, 1),
+            (1, 9, 1, 10, 169, false, false, 9),
+            (1, 10, 1, 10, 169, true, false, 10),
+            (1, 22, 1, 10, 169, true, true, 20),
+            (1, 95, 100, 1, 3, false, false, 95),
+            (1, 96, 100, 1, 3, true, false, 96),
+            (1, 97, 100, 1, 3, true, true, 97),
+            (1, 97, 99, 10, 3, true, false, 96),
+            (29680, 1, 1, 10000, 320, false, false, 1),
+            (29679, 1, 1, 10000, 320, true, false, 1),
+            (29678, 10003, 1, 10000, 320, true, true, 10002),
+            (79680, 7320, 1, 10000, 320, false, false, 7320),
+        ];
+        for (i, (old_base, offset, reenable, interval, lookback, has, multi, ret)) in
+            cases.into_iter().enumerate()
+        {
+            assert_eq!(
+                calculate_first_stage_rounds(old_base, offset, reenable, interval, lookback),
+                (has, multi, ret),
+                "test_case_{i}"
+            );
+        }
+        // No first stage before the reenable latch is set.
+        assert_eq!(
+            calculate_first_stage_rounds(0, 17, 0, 10, 3),
+            (false, false, 17)
+        );
+    }
+
+    /// go `TestCalculateCatchpointRounds` (`ledger/catchpointtracker_test.go`),
+    /// row for row.
+    #[test]
+    fn calculate_catchpoint_rounds_matches_go_table() {
+        let cases: [(u64, u64, u64, &[u64]); 8] = [
+            (1, 0, 10, &[]),
+            (0, 0, 10, &[0]),
+            (11, 19, 10, &[]),
+            (11, 20, 10, &[20]),
+            (11, 29, 10, &[20]),
+            (11, 30, 10, &[20, 30]),
+            (10, 20, 10, &[10, 20]),
+            (79_680 + 1, 87_000, 10_000, &[80_000]),
+        ];
+        for (i, (min, max, interval, want)) in cases.into_iter().enumerate() {
+            assert_eq!(
+                calculate_catchpoint_rounds(min, max, interval),
+                want.to_vec(),
+                "test_case_{i}"
+            );
+        }
+    }
+
+    fn sample_first_stage(balances_round: u64) -> crate::catchpoint::CatchpointFirstStage {
+        crate::catchpoint::CatchpointFirstStage {
+            file_version: crate::catchpoint::CATCHPOINT_FILE_VERSION_V8,
+            balances_round,
+            balances_root: [7u8; 32],
+            totals: crate::catchpoint::AccountTotals {
+                online: crate::catchpoint::AlgoCount {
+                    money: 1_000_123,
+                    reward_units: 5,
+                },
+                rewards_level: 8,
+                ..Default::default()
+            },
+            sp_hash: Some([9u8; 32]),
+            online_accounts_hash: [1u8; 32],
+            online_round_params_hash: [2u8; 32],
+            total_accounts: 3,
+            total_chunks: 1,
+            total_kvs: 0,
+            total_online_accounts: 2,
+            total_online_round_params: 321,
+            biggest_chunk_len: 4096,
+        }
+    }
+
+    #[test]
+    fn first_stage_record_round_trips_and_is_pruned_after_its_catchpoint() {
+        let dir =
+            std::env::temp_dir().join(format!("algod-rust-first-stage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(read_first_stage(&dir, 10).unwrap(), None);
+
+        for round in [10, 20] {
+            std::fs::write(first_stage_data_path(&dir, round), b"tar").unwrap();
+            write_first_stage(&dir, &sample_first_stage(round)).unwrap();
+        }
+        assert_eq!(
+            read_first_stage(&dir, 10).unwrap(),
+            Some(sample_first_stage(10))
+        );
+        // A record stored under the wrong round is refused.
+        std::fs::copy(
+            first_stage_info_path(&dir, 20),
+            first_stage_info_path(&dir, 30),
+        )
+        .unwrap();
+        assert!(read_first_stage(&dir, 30).is_err());
+        std::fs::remove_file(first_stage_info_path(&dir, 30)).unwrap();
+
+        prune_first_stages(&dir, 10).unwrap();
+        assert!(!first_stage_data_path(&dir, 10).exists());
+        assert_eq!(read_first_stage(&dir, 10).unwrap(), None);
+        assert!(first_stage_data_path(&dir, 20).exists());
+        assert_eq!(
+            read_first_stage(&dir, 20).unwrap(),
+            Some(sample_first_stage(20))
+        );
+        // A missing directory prunes nothing.
+        assert!(prune_first_stages(&dir.join("missing"), 99)
+            .unwrap()
+            .is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
