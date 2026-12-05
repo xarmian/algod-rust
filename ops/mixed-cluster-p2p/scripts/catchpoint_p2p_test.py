@@ -131,10 +131,18 @@ class Verdict(unittest.TestCase):
         o["clients"]["go-from-rust"] = {"t_post": None, "posts": [{"code": 400, "body": "x"}]}
         self.assertTrue(any("never accepted" in p for p in cp.verdict(o)))
 
-    def test_catchpoint_never_seen(self):
-        o = good()
-        o["clients"]["rust-from-go"]["catchpoint_seen"] = False
-        self.assertTrue(any("never showed" in p for p in cp.verdict(o)))
+    def test_log_done(self):
+        go = ['{"msg":"starting catching up toward catchpoint ' + LABEL + '","time":"1970-01-01T00:00:01Z"}',
+              '{"msg":"Catchup Service: finished catching up, now at round 356 (previously 336). x",'
+              '"time":"1970-01-01T00:00:03Z"}']
+        self.assertEqual(cp.log_done(go, "go", LABEL), 3.0)
+        # the normal catchup before the catchpoint one is not it
+        self.assertIsNone(cp.log_done(go[1:], "go", LABEL))
+        self.assertIsNone(cp.log_done([go[0], go[1].replace("previously 336", "previously 0")], "go", LABEL))
+        rust = ["[2m1970-01-01T00:00:04Z[0m INFO algod_rust::live_catchup: live catchpoint catchup "
+                "completed catchpoint=" + LABEL]
+        self.assertEqual(cp.log_done(rust, "rust", LABEL), 4.0)
+        self.assertIsNone(cp.log_done(rust, "rust", "352#OTHER"))
 
     def test_every_client_must_log_the_close(self):
         o = good()

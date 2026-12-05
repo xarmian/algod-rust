@@ -106,7 +106,9 @@ start_go() { # name bootstrap-multiaddr listen(yes/no)
     python3 - "$dir/config.json" "$ip:$NODE_PORT" "$3" "$INTERVAL" <<'EOF'
 import json, sys
 path, net_address, listen, interval = sys.argv[1:5]
-cfg = {"EnableP2P": True, "EndpointAddress": "0.0.0.0:8080", "DNSBootstrapID": "",
+# "Version": go migrates a config without one from version 0, and that turns
+# EnableGossipService (new in version 33, default true) back on.
+cfg = {"Version": 38, "EnableP2P": True, "EndpointAddress": "0.0.0.0:8080", "DNSBootstrapID": "",
        "IncomingConnectionsLimit": 100}
 if listen == "yes":
     cfg.update({"NetAddress": net_address, "EnableGossipService": False,
@@ -128,7 +130,7 @@ start_rust() { # name bootstrap-multiaddr listen(yes/no)
     if [ "$3" = yes ]; then
         python3 - "$dir/config.json" "$INTERVAL" <<'EOF'
 import json, sys
-json.dump({"EnableGossipService": False, "EnableLedgerService": True,
+json.dump({"Version": 38, "EnableGossipService": False, "EnableLedgerService": True,
            "CatchpointInterval": int(sys.argv[2]), "CatchpointTracking": 2,
            "CatchpointDir": "/data/catchpoints"}, open(sys.argv[1], "w"))
 EOF

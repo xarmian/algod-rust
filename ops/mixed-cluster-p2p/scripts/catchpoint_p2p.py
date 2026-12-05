@@ -15,7 +15,8 @@ script has three steps:
   catchup  POST /v2/catchup/<label> to each client (the label of its relay)
            and follow its /v2/status until the catchpoint catchup is done (the
            status showed the catchpoint, then cleared it with `last-round` at
-           or past the catchpoint round) and it is synced to the tip.
+           or past the catchpoint round; the verdict also reads the client's
+           log, `log_done`) and it is synced to the tip.
   verdict  compare. Every client must complete its catchpoint catchup (so
            algod-rust fetched a catchpoint and blocks over /http/1.1 from the
            go relay, and served them to the go client). Each relay has a lower
@@ -122,6 +123,28 @@ def close_times(log_lines, relay_peer):
         if "no gossip stream" in clean and "closing the connection" in clean and relay_peer in clean:
             out.append(line_time(clean))
     return out
+
+
+def log_done(log_lines, kind, label):
+    """When the client's log shows its catchpoint catchup completed, or None.
+    The status poll can miss a catchup this short (a few accounts, under a
+    second), so the logs decide too. go logs nothing on success
+    (`catchpointService.processStageSwitch`), but its catchup service then
+    restarts from the catchpoint round: `Catchup Service: finished catching
+    up, now at round N (previously <round>)`. algod-rust logs `live
+    catchpoint catchup completed catchpoint=<label>`."""
+    rnd = label_round(label)
+    started = kind == "rust"
+    for line in log_lines:
+        clean = ANSI.sub("", line)
+        if kind == "go":
+            if "starting catching up toward catchpoint " + label in clean:
+                started = True
+            elif started and "Catchup Service: finished catching up" in clean                     and "(previously {})".format(rnd) in clean:
+                return line_time(clean)
+        elif "live catchpoint catchup completed" in clean and label in clean:
+            return line_time(clean)
+    return None
 
 
 def common_label_round(history):
@@ -256,9 +279,7 @@ def verdict(obs):
             problems.append("{}: POST /v2/catchup never accepted ({})".format(
                 name, (c.get("posts") or [{}])[-1]))
             continue
-        if not c.get("catchpoint_seen"):
-            problems.append("{}: status never showed the catchpoint catchup".format(name))
-        elif c.get("t_done") is None:
+        if c.get("t_done") is None:
             problems.append("{}: catchpoint catchup did not complete (last round {})".format(
                 name, c.get("last_round")))
         if not c.get("closes"):
@@ -299,9 +320,12 @@ def cmd_verdict(a):
         relay_peer = peers.get("relay-" + name.split("-from-")[1], "")
         try:
             with open(os.path.join(a.dir, name + ".log"), encoding="utf-8", errors="replace") as f:
-                c["closes"] = close_times(f, relay_peer) if relay_peer else []
+                lines = f.readlines()
         except OSError:
-            c["closes"] = []
+            lines = []
+        c["closes"] = close_times(lines, relay_peer) if relay_peer else []
+        if c.get("t_done") is None and c.get("label"):
+            c["t_done"] = log_done(lines, name.split("-from-")[0], c["label"])
         c["straddled"] = straddled(c)
         if c.get("t_post") is not None and c.get("t_done") is not None:
             c["catchup_secs"] = round(c["t_done"] - c["t_post"], 1)
