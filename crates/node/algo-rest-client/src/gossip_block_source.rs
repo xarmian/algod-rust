@@ -670,6 +670,34 @@ impl CatchupFetchPass {
         peers: PassPeers,
         round: Round,
     ) -> std::result::Result<(BlockResponse, Vec<u8>), PassFetchError> {
+        self.fetch_block_from_peer(peers, round).await.0
+    }
+
+    /// [`Self::fetch_block_from`], also naming the peer that was asked: go's
+    /// `psp.Peer`, the key of `fetchAndWrite`'s per-peer "no block" count
+    /// (`catchup/service.go:301`, `:365-369`, issue #2729). A connected peer
+    /// and the same address's HTTP block service are different peers in go
+    /// (a `wsPeer` and an `HTTPPeer`), so the class is part of the name.
+    /// `None` when no peer was picked.
+    pub async fn fetch_block_from_peer(
+        &self,
+        peers: PassPeers,
+        round: Round,
+    ) -> (
+        std::result::Result<(BlockResponse, Vec<u8>), PassFetchError>,
+        Option<String>,
+    ) {
+        let mut asked = None;
+        let result = self.attempt(peers, round, &mut asked).await;
+        (result, asked)
+    }
+
+    async fn attempt(
+        &self,
+        peers: PassPeers,
+        round: Round,
+        asked: &mut Option<String>,
+    ) -> std::result::Result<(BlockResponse, Vec<u8>), PassFetchError> {
         {
             let addrs = |list: &[Arc<dyn UnicastPeer>]| -> Vec<String> {
                 list.iter().map(|p| p.get_address().to_string()).collect()
@@ -700,6 +728,7 @@ impl CatchupFetchPass {
             .expect("peer selector lock poisoned")
             .get_next_peer()
             .map_err(|_| PassFetchError::NoPeer)?;
+        *asked = Some(format!("{:?} {}", psp.peer_class, psp.peer_id));
         let started = Instant::now();
         // go `universalBlockFetcher.fetchBlock` (`universalFetcher.go:55-97`):
         // a connected peer is asked over WS, a phonebook peer over HTTP.

@@ -410,10 +410,9 @@ async fn fetch_block_via_unicast_peers(
                 // `blockNotAvailableErrMsg`; `GossipBlockSource` only reports
                 // `NotFound` once enough peers said so): go's
                 // `wsFetcherClient.requestBlock` returns `noBlockForRoundError`
-                // for exactly this answer, which `fetchAndWrite` counts against
-                // `errNoBlockForRoundThreshold` and paces with
-                // `followLatestBackoff`. As a generic network error every fetch
-                // worker retried its future round at once (issue #2343).
+                // for exactly this answer, which `fetchAndWrite` counts per peer
+                // against `errNoBlockForRoundThreshold` (issue #2729). As a
+                // generic network error it was never counted (issue #2343).
                 algo_error::AlgoError::NotFound(_) => FetchError::NoBlockForRound { round },
                 e => FetchError::NetworkError(format!(
                     "block fetch failed for round {}: {}",
@@ -546,11 +545,22 @@ impl UnicastPassFetcher {
 
 impl BlockFetcher for UnicastPassFetcher {
     fn fetch_block(&self, round: Round) -> Result<FetchedBlockCert, FetchError> {
+        self.fetch_block_attempt(round).0
+    }
+
+    /// One request, and the peer it went to: the catchup pass counts "no
+    /// block" answers per peer (go `fetchAndWrite`, `catchup/service.go:
+    /// 365-369`, issue #2729).
+    fn fetch_block_attempt(
+        &self,
+        round: Round,
+    ) -> (Result<FetchedBlockCert, FetchError>, Option<String>) {
         // SAFETY: see `GossipBlockFetcher::fetch_block` — same
         // background-thread / `block_on` constraint applies here.
         self.rt_handle.block_on(async {
             let peers = self.source.peers().await;
-            match self.pass.fetch_block_from(peers, round).await {
+            let (result, peer) = self.pass.fetch_block_from_peer(peers, round).await;
+            let result = match result {
                 Ok((response, raw)) => Ok(fetched_block_cert(round, response, raw)),
                 Err(algo_rest_client::PassFetchError::NoPeer) => Err(FetchError::NoPeersAvailable),
                 // go: `noBlockForRoundError` (`universalFetcher.go:179-182`)
@@ -560,7 +570,8 @@ impl BlockFetcher for UnicastPassFetcher {
                 Err(algo_rest_client::PassFetchError::Failed(e)) => Err(FetchError::NetworkError(
                     format!("block fetch failed for round {round}: {e}"),
                 )),
-            }
+            };
+            (result, peer)
         })
     }
 }
@@ -699,15 +710,23 @@ struct FallbackBlockFetcher {
 
 impl BlockFetcher for FallbackBlockFetcher {
     fn fetch_block(&self, round: Round) -> Result<FetchedBlockCert, FetchError> {
-        match self.primary.fetch_block(round) {
-            Ok(fetched) => Ok(fetched),
-            Err(primary_err) => {
+        self.fetch_block_attempt(round).0
+    }
+
+    /// The peer named is the one whose answer is returned (issue #2729).
+    fn fetch_block_attempt(
+        &self,
+        round: Round,
+    ) -> (Result<FetchedBlockCert, FetchError>, Option<String>) {
+        match self.primary.fetch_block_attempt(round) {
+            (Ok(fetched), peer) => (Ok(fetched), peer),
+            (Err(primary_err), _) => {
                 debug!(
                     round = %round,
                     error = %primary_err,
                     "P2P block fetch failed, falling back to WS-gossip"
                 );
-                self.secondary.fetch_block(round)
+                self.secondary.fetch_block_attempt(round)
             }
         }
     }
@@ -1057,6 +1076,9 @@ impl ParticipateAgreementControl {
                 // go's `DisableNetworking` gates (`catchup/service.go:657,
                 // 685,708`, issue #2725).
                 disable_networking: self.node_config.disable_networking,
+                // go's `s.followLatest = s.cfg.EnableFollowMode`
+                // (`catchup/service.go:148`, issue #2729).
+                follow_latest: self.node_config.enable_follow_mode,
             },
         );
         info!("catchup service (re)started");
@@ -17156,8 +17178,8 @@ mod tests {
     }
 
     /// go's `wsFetcherClient.requestBlock` turns that answer into
-    /// `noBlockForRoundError`, which `fetchAndWrite` counts against
-    /// `errNoBlockForRoundThreshold` and answers with `followLatestBackoff`.
+    /// `noBlockForRoundError`, which `fetchAndWrite` counts per peer against
+    /// `errNoBlockForRoundThreshold` (issue #2729).
     /// Flattening it into a generic network error made every fetch worker
     /// retry its future round at once (~550 requests/s per node at the tip).
     #[test]
