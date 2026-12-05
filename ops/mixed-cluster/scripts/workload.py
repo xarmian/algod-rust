@@ -189,6 +189,27 @@ def parse_goal_output(text: str) -> dict:
     }
 
 
+def clear_stale_kmd_pid_cmd(data_dir=DATA_DIR):
+    """A shell command that drops `<data_dir>/kmd-v0.5/kmd.pid` unless the PID
+    in it is a running kmd.
+
+    `goal kmd start` first SIGTERMs whatever PID that file names (`StopKMD`,
+    `cmd/goal/kmd.go:48`, `nodecontrol/kmdControl.go:119-135`). go-node-1's
+    file comes from the `goal network create` container (#2280), and after
+    the container restarts (negative-conformance restarts go-node-1) the PID
+    can be algod's own: goal then stops the node (issue #2737, run
+    47477053822)."""
+    f = "{}/kmd-v0.5/kmd.pid".format(data_dir)
+    return ('p=$(cat {f} 2>/dev/null); '
+            'if [ -n "$p" ] && [ "$(cat /proc/$p/comm 2>/dev/null)" != kmd ]; then rm -f {f}; fi; true').format(f=f)
+
+
+def clear_stale_kmd_pid(env, data_dir=DATA_DIR):
+    """Run `clear_stale_kmd_pid_cmd` in env's container: before every
+    `goal kmd start` (issue #2737)."""
+    return env.sh(clear_stale_kmd_pid_cmd(data_dir))
+
+
 def genesis_funder(genesis_path: str):
     """Address of the genesis alloc whose comment is Wallet1, or None."""
     try:
@@ -582,6 +603,7 @@ class Workload:
         goal call on a cold node has been seen to hit "connection refused"
         on 127.0.0.1:7833 (CI run 37911992082), so do not rely on goal's
         implicit start.  Tries root, then the image's own user."""
+        clear_stale_kmd_pid(self.env)
         last = ""
         for user in getattr(self.env, "users", ("root", "algorand")):
             if hasattr(self.env, "user"):

@@ -78,6 +78,26 @@ class Verdict(unittest.TestCase):
         self.assertEqual(o, before)
 
 
+class GoNode1(unittest.TestCase):
+    """Issue #2737: the step asserts go-node-1 stayed up and was not restarted."""
+
+    def test_unchanged_container_passes(self):
+        o = good()
+        o["go_node_1"] = {"before": "t0 0", "after": "t0 0", "up_before_payments": True}
+        self.assertEqual(afs.verdict(o), [])
+
+    def test_a_restart_during_the_step_fails(self):
+        o = good()
+        o["go_node_1"] = {"before": "t0 0", "after": "t1 1", "up_before_payments": True}
+        self.assertIn("go-node-1's container restarted during the step (t0 0 -> t1 1)", afs.verdict(o))
+
+    def test_a_node_that_does_not_answer_before_the_payments_fails(self):
+        o = good()
+        o["go_node_1"] = {"before": "t0 0", "after": "t0 0", "up_before_payments": False}
+        self.assertIn("go-node-1 did not answer `goal node status` before the payments were built",
+                      afs.verdict(o))
+
+
 class RequestsBy(unittest.TestCase):
     def test_counts_per_client_and_action(self):
         log = [{"client": "1", "action": "block-array"}, {"client": "1", "action": "block-array"},

@@ -42,6 +42,7 @@ sys.path.insert(0, HERE)
 
 TOKEN = "a" * 64
 PROXY = "phase6-afp-proxy"
+GO_NODE = "phase6-go-node-1"
 CLIENTS = {"go": "phase6-afp-go", "rust": "phase6-afp-rust"}
 GO_IMAGE = "algorand/algod:5.1.1-stable"
 RUST_IMAGE = "algod-rust-phase6:local"
@@ -80,6 +81,14 @@ def verdict(obs):
             out.append("C: {} made no tx-sync request answered in map form".format(c))
         if cc.get("in_pool") is not True:
             out.append("C: {} did not take the map-form tx-sync transaction ({})".format(c, cc.get("in_pool")))
+    # issue #2737: the payments are built with goal inside go-node-1
+    g = obs.get("go_node_1")
+    if g is not None:
+        if g.get("up_before_payments") is False:
+            out.append("go-node-1 did not answer `goal node status` before the payments were built")
+        if g.get("before") != g.get("after"):
+            out.append("go-node-1's container restarted during the step ({} -> {})".format(g.get("before"),
+                                                                                         g.get("after")))
     return out
 
 
@@ -122,6 +131,22 @@ def in_pool(container, txid):
     return None
 
 
+def container_state(container):
+    """`StartedAt RestartCount` of a container: changes when it restarts."""
+    rc, out = sh(["docker", "inspect", "-f", "{{.State.StartedAt}} {{.RestartCount}}", container])
+    return out.strip() if rc == 0 else None
+
+
+def go_node_up():
+    """go-node-1 answers goal (its algod.net is there and algod serves)."""
+    rc, _ = sh(["docker", "exec", GO_NODE, "goal", "node", "status", "-d", "/algod/data"], timeout=30)
+    return rc == 0
+
+
+class GoNodeDown(Exception):
+    pass
+
+
 def ip_of(container):
     rc, out = sh(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", container])
     return out.strip()
@@ -152,6 +177,7 @@ def make_payments(n, tag):
     import workload as wl  # noqa: PLC0415
     env = wl.Env()
     env.sh("chmod 700 {}/kmd-v0.5; mkdir -p {}".format(wl.DATA_DIR, wl.WORK_DIR))
+    wl.clear_stale_kmd_pid(env)  # issue #2737
     for _ in range(30):
         env.goal("kmd start -t 0")
         if env.goal("wallet list")[0] == 0:
@@ -207,7 +233,7 @@ def main(argv=None):
 
     netroot = os.path.join(ROOT, "netroot")
     work = os.path.join(netroot, "afp")
-    obs = {"issue": 2698, "item": 5}
+    obs = {"issue": 2698, "item": 5, "go_node_1": {"before": container_state(GO_NODE)}}
     net = network_of("phase6-go-node-1")
     genesis_id = open(os.path.join(netroot, ".phase6-genesis-id"), encoding="utf-8").read().strip()
     params = curl_json("phase6-go-node-1", "/v2/transactions/params")
@@ -272,6 +298,10 @@ def main(argv=None):
         print("A:", json.dumps(obs["phase_a"]), flush=True)
 
         # B. pass blocks (control), array-form tx sync
+        up = bool(wait(go_node_up, 60))
+        obs["go_node_1"]["up_before_payments"] = up
+        if not up:
+            raise GoNodeDown()
         pays = make_payments(4, "x")
         files = {"go": pays[0], "rust": pays[1]}  # array phase
         maps = {"go": pays[2], "rust": pays[3]}  # map phase
@@ -311,7 +341,10 @@ def main(argv=None):
         # the array-phase txns still unknown afterwards
         obs["phase_c_array_txn_known"] = {c: in_pool(CLIENTS[c], files[c][0]) for c in CLIENTS}
         print("C:", json.dumps(obs["phase_c"]), flush=True)
+    except GoNodeDown:
+        print("go-node-1 does not answer goal: phases B and C not run", flush=True)
     finally:
+        obs["go_node_1"]["after"] = container_state(GO_NODE)
         for c, name in CLIENTS.items():
             sh(["sh", "-c", "docker logs {} > {} 2>&1".format(name, host(os.path.join(work, c + ".log")))])
         sh(["sh", "-c", "docker logs {} > {} 2>&1".format(PROXY, host(os.path.join(work, "proxy.log")))])
