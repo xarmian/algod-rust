@@ -255,6 +255,14 @@ pub trait BlockFetcher: Send + Sync {
     fn pass_fetcher(&self) -> Option<Arc<dyn BlockFetcher>> {
         None
     }
+
+    /// go's `s.net.RequestConnectOutgoing(replace, s.ctx.Done())`: one mesh
+    /// pass of the network the blocks come from, returning once it is done
+    /// (`network/wsNetwork.go:511-527`). The periodic loop calls it after
+    /// `CatchupFailurePeerRefreshRate` passes in a row left the ledger where
+    /// it was (`catchup/service.go:716-724`, issue #2724). A fetcher with
+    /// no network does nothing.
+    fn request_connect_outgoing(&self, _replace: bool) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -713,6 +721,52 @@ impl CatchupService {
         stall_wait.is_some() && failed_digest == Some(cert_digest)
     }
 
+    /// go's `stuckInARow` bookkeeping after a sync of `periodicSync`
+    /// (`catchup/service.go:716-724`): a sync that left the ledger at the
+    /// round it started from counts, one that moved it resets the count, and
+    /// when the count reaches `CatchupFailurePeerRefreshRate` it resets and
+    /// the network replaces its outgoing peers. Returns the new count and
+    /// whether to ask.
+    fn stuck_in_a_row_after(
+        stuck_in_a_row: i64,
+        before: Round,
+        after: Round,
+        failure_peer_refresh_rate: i64,
+    ) -> (i64, bool) {
+        let stuck = if before == after {
+            stuck_in_a_row + 1
+        } else {
+            0
+        };
+        if stuck == failure_peer_refresh_rate {
+            (0, true)
+        } else {
+            (stuck, false)
+        }
+    }
+
+    /// [`Self::stuck_in_a_row_after`], then go's
+    /// `s.net.RequestConnectOutgoing(true, s.ctx.Done())` when it says so.
+    #[allow(dead_code)] // RED (#2724)
+    fn after_sync(
+        stuck_in_a_row: i64,
+        before: Round,
+        after: Round,
+        failure_peer_refresh_rate: i64,
+        fetcher: &Arc<dyn BlockFetcher>,
+    ) -> i64 {
+        let (stuck, refresh) =
+            Self::stuck_in_a_row_after(stuck_in_a_row, before, after, failure_peer_refresh_rate);
+        if refresh {
+            info!(
+                failure_peer_refresh_rate,
+                "catchup service: the ledger is stuck, replacing outgoing peers"
+            );
+            fetcher.request_connect_outgoing(true);
+        }
+        stuck
+    }
+
     /// What go's `periodicSync` does when its `time.After(sleepDuration)`
     /// fires without the ledger having advanced (`catchup/service.go:684-705`),
     /// as a pure function so it is testable without sleeping:
@@ -799,12 +853,37 @@ impl CatchupService {
         fetcher: Arc<dyn BlockFetcher>,
         parallel_blocks: u64,
     ) -> Self {
+        Self::start_with_config(
+            cert_rx,
+            ledger,
+            fetcher,
+            parallel_blocks,
+            Self::DEFAULT_FAILURE_PEER_REFRESH_RATE,
+        )
+    }
+
+    /// go's `CatchupFailurePeerRefreshRate` default
+    /// (`config/localTemplate.go:207-208`, `version[0]:"10"`).
+    pub const DEFAULT_FAILURE_PEER_REFRESH_RATE: i64 = 10;
+
+    /// [`Self::start_with_parallelism`] with `config.json`'s
+    /// `CatchupFailurePeerRefreshRate`: after that many periodic passes in a
+    /// row leave the ledger where it was, the loop asks the network to
+    /// replace its outgoing peers (`catchup/service.go:716-724`, issue #2724).
+    pub fn start_with_config(
+        cert_rx: Receiver<PendingUnmatchedCertificate>,
+        ledger: Arc<dyn CatchupLedger>,
+        fetcher: Arc<dyn BlockFetcher>,
+        parallel_blocks: u64,
+        failure_peer_refresh_rate: i64,
+    ) -> Self {
         Self::start_inner(
             cert_rx,
             ledger,
             fetcher,
             parallel_blocks,
             Self::ROUND_TIME_ESTIMATE,
+            failure_peer_refresh_rate,
         )
     }
 
@@ -817,6 +896,7 @@ impl CatchupService {
         fetcher: Arc<dyn BlockFetcher>,
         parallel_blocks: u64,
         round_time_estimate: Duration,
+        failure_peer_refresh_rate: i64,
     ) -> Self {
         Self::start_inner(
             cert_rx,
@@ -824,6 +904,7 @@ impl CatchupService {
             fetcher,
             parallel_blocks,
             round_time_estimate,
+            failure_peer_refresh_rate,
         )
     }
 
@@ -833,6 +914,7 @@ impl CatchupService {
         fetcher: Arc<dyn BlockFetcher>,
         parallel_blocks: u64,
         round_time_estimate: Duration,
+        failure_peer_refresh_rate: i64,
     ) -> Self {
         let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded::<()>(1);
         let (trigger_tx, trigger_rx) =
@@ -874,6 +956,7 @@ impl CatchupService {
                     syncing_since_ns_inner,
                     parallel_blocks,
                     round_time_estimate,
+                    failure_peer_refresh_rate,
                 );
             })
             .expect("failed to spawn catchup-service thread");
@@ -971,6 +1054,7 @@ impl CatchupService {
         syncing_since_ns: Arc<AtomicI64>,
         parallel_blocks: u64,
         round_time_estimate: Duration,
+        failure_peer_refresh_rate: i64,
     ) {
         info!("catchup service started");
         // go's `s.prevBlockFetchTime`, a `Service` field: it outlives a pass.
@@ -1019,6 +1103,8 @@ impl CatchupService {
         // (17 s). `CatchupLedger` has no wait primitive, so the advance is
         // noticed by reading the round every `ADVANCE_POLL` while waiting.
         let mut sleep = round_time_estimate;
+        // go: `stuckInARow := 0` (`catchup/service.go:663`)
+        let mut stuck_in_a_row: i64 = 0;
         loop {
             let curr = ledger.next_round();
             let deadline = std::time::Instant::now() + sleep;
@@ -1055,8 +1141,10 @@ impl CatchupService {
                     break;
                 }
                 Wake::Advanced => {
-                    // go: `sleepDuration = time.Duration(crypto.RandUint63())
-                    // % s.roundTimeEstimate` (`catchup/service.go:670-676`).
+                    // go: `stuckInARow = 0`; `sleepDuration =
+                    // time.Duration(crypto.RandUint63()) % s.roundTimeEstimate`;
+                    // `continue` (`catchup/service.go:669-676`).
+                    stuck_in_a_row = 0;
                     sleep = Self::sleep_after_advance(round_time_estimate);
                 }
                 Wake::SyncNow(reply_tx) => {
@@ -1066,6 +1154,8 @@ impl CatchupService {
                     if pass(vec![reply_tx]) == SyncExitReason::Stopping {
                         break;
                     }
+                    // RED (#2724): no stuckInARow bookkeeping yet.
+                    let _ = (&mut stuck_in_a_row, failure_peer_refresh_rate);
                 }
                 Wake::Timeout => {
                     let stall_wait = ledger.apply_stall_retry_in(curr);
@@ -1095,6 +1185,8 @@ impl CatchupService {
                             if pass(Vec::new()) == SyncExitReason::Stopping {
                                 break;
                             }
+                            // RED (#2724): no stuckInARow bookkeeping yet.
+                            let _ = (&mut stuck_in_a_row, failure_peer_refresh_rate);
                         }
                     }
                 }
@@ -3135,6 +3227,106 @@ mod tests {
         }
     }
 
+    /// Issue #2724: go's `stuckInARow` (`catchup/service.go:716-724`). A
+    /// sync that leaves the ledger where it was counts; at
+    /// `CatchupFailurePeerRefreshRate` the count resets and the network is
+    /// asked to replace its peers; a sync that moves the ledger resets it.
+    #[test]
+    fn stuck_in_a_row_asks_for_new_peers_at_the_refresh_rate() {
+        let mut stuck = 0;
+        for i in 1..10 {
+            let (next, refresh) =
+                CatchupService::stuck_in_a_row_after(stuck, Round(5), Round(5), 10);
+            assert_eq!((next, refresh), (i, false));
+            stuck = next;
+        }
+        assert_eq!(
+            CatchupService::stuck_in_a_row_after(stuck, Round(5), Round(5), 10),
+            (0, true),
+            "the tenth stuck sync asks and resets"
+        );
+        assert_eq!(
+            CatchupService::stuck_in_a_row_after(7, Round(5), Round(6), 10),
+            (0, false),
+            "a sync that moved the ledger resets the count"
+        );
+        // go compares with `==`: a rate the count never equals never asks.
+        assert_eq!(
+            CatchupService::stuck_in_a_row_after(3, Round(5), Round(5), -1),
+            (4, false)
+        );
+    }
+
+    /// Records the order of passes (`P`) and peer-replacement requests (`R`).
+    struct RefreshRecordingFetcher {
+        events: Mutex<String>,
+    }
+
+    impl BlockFetcher for RefreshRecordingFetcher {
+        fn fetch_block(&self, _round: Round) -> Result<FetchedBlockCert, FetchError> {
+            self.events.lock().unwrap().push('P');
+            Err(FetchError::NoPeersAvailable)
+        }
+
+        fn request_connect_outgoing(&self, replace: bool) {
+            assert!(replace, "go asks with replace = true (service.go:723)");
+            self.events.lock().unwrap().push('R');
+        }
+    }
+
+    /// Issue #2724: on a stuck ledger the periodic loop asks the network for
+    /// new peers after every `CatchupFailurePeerRefreshRate` syncs. go's
+    /// startup `sync()` comes before `stuckInARow := 0` and does not count
+    /// (`catchup/service.go:656-663`).
+    #[test]
+    fn a_stuck_ledger_asks_for_new_peers_every_refresh_rate_syncs() {
+        let (_tx, rx) = crossbeam_channel::bounded::<PendingUnmatchedCertificate>(1);
+        let ledger: Arc<dyn CatchupLedger> = Arc::new(PermissiveCatchupLedger {
+            inner: MockCatchupLedger::new(Round(0)),
+        });
+        let fetcher = Arc::new(RefreshRecordingFetcher {
+            events: Mutex::new(String::new()),
+        });
+        let fetcher_dyn: Arc<dyn BlockFetcher> = fetcher.clone();
+        let mut svc = CatchupService::start_with_round_time_estimate(
+            rx,
+            ledger,
+            fetcher_dyn,
+            1,
+            Duration::from_millis(100),
+            3,
+        );
+        thread::sleep(Duration::from_millis(1_500));
+        svc.stop();
+        let events = fetcher.events.lock().unwrap().clone();
+        let periodic = events
+            .strip_prefix('P')
+            .unwrap_or_else(|| panic!("the startup pass comes first: {events}"));
+        let mut rest = periodic;
+        let mut refreshes = 0;
+        while let Some(r) = rest.strip_prefix("PPPR") {
+            rest = r;
+            refreshes += 1;
+        }
+        assert!(
+            rest.len() <= 3 && rest.chars().all(|c| c == 'P'),
+            "one request after every three stuck syncs: {events}"
+        );
+        assert!(refreshes >= 2, "about 14 syncs in 1.5 s: {events}");
+    }
+
+    /// Issue #2724: a ledger that a sync moves never triggers the request.
+    #[test]
+    fn syncs_that_move_the_ledger_never_ask_for_new_peers() {
+        let mut stuck = 0;
+        for r in 0..50u64 {
+            let (next, refresh) =
+                CatchupService::stuck_in_a_row_after(stuck, Round(r), Round(r + 1), 3);
+            assert!(!refresh);
+            stuck = next;
+        }
+    }
+
     /// Issue #2718: a stuck ledger is resynced once every `roundTimeEstimate`
     /// (go `periodicSync`, `catchup/service.go:663-705`: the startup `sync()`,
     /// then `time.After(sleepDuration)` with `sleepDuration ==
@@ -3157,6 +3349,7 @@ mod tests {
             fetcher_dyn,
             1,
             Duration::from_millis(300),
+            CatchupService::DEFAULT_FAILURE_PEER_REFRESH_RATE,
         );
         thread::sleep(Duration::from_millis(1_500));
         svc.stop();
@@ -3189,6 +3382,7 @@ mod tests {
             fetcher_dyn,
             1,
             Duration::from_millis(600),
+            CatchupService::DEFAULT_FAILURE_PEER_REFRESH_RATE,
         );
         thread::sleep(Duration::from_millis(100));
         let after_startup = fetcher.calls.load(Ordering::SeqCst);
@@ -5674,6 +5868,7 @@ mod tests {
                 syncing,
                 8,
                 CatchupService::ROUND_TIME_ESTIMATE,
+                CatchupService::DEFAULT_FAILURE_PEER_REFRESH_RATE,
             )
         });
         // The startup pass finds nothing and ends; then open the peer and
@@ -6030,6 +6225,7 @@ mod tests {
                 syncing,
                 1,
                 CatchupService::ROUND_TIME_ESTIMATE,
+                CatchupService::DEFAULT_FAILURE_PEER_REFRESH_RATE,
             )
         });
         // The startup pass applied 1..=10 and is probing round 11 (2nd probe).

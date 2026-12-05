@@ -603,7 +603,11 @@ impl GossipNode for DualGossipNode {
         self.secondary.disconnect_peers();
     }
 
+    /// go `HybridP2PNetwork.RequestConnectOutgoing`
+    /// (`network/hybridNetwork.go:192-197`): both legs in parallel, returning
+    /// when both are done (issue #2724).
     async fn request_connect_outgoing(&self, replace: bool) {
+        // RED (#2724): main's behaviour.
         self.primary.request_connect_outgoing(replace).await;
     }
 
@@ -759,6 +763,8 @@ mod tests {
         broadcast_fails: bool,
         registered_tags: Mutex<Vec<Tag>>,
         peers: Vec<&'static str>,
+        /// The `replace` of every `request_connect_outgoing` (issue #2724).
+        connect_requests: Mutex<Vec<bool>>,
     }
 
     impl MockNode {
@@ -770,6 +776,7 @@ mod tests {
                 broadcast_fails: false,
                 registered_tags: Mutex::new(Vec::new()),
                 peers: Vec::new(),
+                connect_requests: Mutex::new(Vec::new()),
             }
         }
 
@@ -816,7 +823,9 @@ mod tests {
 
         fn disconnect(&self, _peer: Arc<dyn Peer>) {}
         fn disconnect_peers(&self) {}
-        async fn request_connect_outgoing(&self, _replace: bool) {}
+        async fn request_connect_outgoing(&self, replace: bool) {
+            self.connect_requests.lock().unwrap().push(replace);
+        }
 
         fn get_peers(&self, _options: &[PeerOption]) -> Vec<Arc<dyn Peer>> {
             self.peers
@@ -865,6 +874,19 @@ mod tests {
 
     /// Deterministic signing key for tests that don't care about a
     /// specific identity, just that `DualGossipNode::new` has one.
+    /// Issue #2724: go's `HybridP2PNetwork.RequestConnectOutgoing`
+    /// (`network/hybridNetwork.go:192-197`) asks both legs; a catchup
+    /// service's stuck-ledger request must reach the P2P leg too.
+    #[tokio::test]
+    async fn request_connect_outgoing_reaches_both_legs() {
+        let primary = Arc::new(MockNode::new("ws"));
+        let secondary = Arc::new(MockNode::new("p2p"));
+        let dual = DualGossipNode::new(primary.clone(), secondary.clone(), test_signing_key(9));
+        dual.request_connect_outgoing(true).await;
+        assert_eq!(*primary.connect_requests.lock().unwrap(), vec![true]);
+        assert_eq!(*secondary.connect_requests.lock().unwrap(), vec![true]);
+    }
+
     fn test_signing_key(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])
     }

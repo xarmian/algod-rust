@@ -2352,7 +2352,12 @@ impl GossipNode for WebsocketNetwork {
         }
     }
 
+    /// go `WebsocketNetwork.RequestConnectOutgoing`
+    /// (`network/wsNetwork.go:511-527`): one mesh pass, returning once it is
+    /// done. go's `meshRequest` has no `replace` (`:1677-1679`), so `replace`
+    /// keeps the current connections, as in go (issue #2724).
     async fn request_connect_outgoing(&self, replace: bool) {
+        // RED (#2724): main's behaviour.
         if replace {
             self.disconnect_peers();
         }
