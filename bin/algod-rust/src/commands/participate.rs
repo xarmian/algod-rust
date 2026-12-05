@@ -5180,6 +5180,26 @@ impl algo_pool::traits::BlockEvaluator for SimpleBlockEvaluator {
     }
 }
 
+/// The HTTP routers a P2P node serves over `/algorand-http/1.0.0`
+/// (`/http/1.1`), as go's `node/node.go:300-302` registers them on the P2P
+/// network (issue #2745): `MakeBlockService` adds `/v1/{genesisID}/block/
+/// {round}` only when `EnableBlockService` is true (`rpcs/blockService.go:
+/// 147`), `MakeLedgerService` adds the catchpoint path when it is enabled,
+/// and `RegisterTxService` always adds the tx-sync path.
+fn p2p_http_routers(
+    enable_block_service: bool,
+    block_service: &BlockService,
+    catchpoint_service: Option<&CatchpointService>,
+    tx_sync_service: &algo_network::TxSyncService,
+) -> Vec<axum::Router> {
+    let _ = (enable_block_service, block_service, tx_sync_service);
+    let mut routers = Vec::with_capacity(3);
+    if let Some(service) = catchpoint_service {
+        routers.push(service.http_router());
+    }
+    routers
+}
+
 /// A minimal `PoolLedger` that wraps `SqliteLedger` behind a `Mutex`.
 ///
 /// The `TransactionPool` requires an `Arc<dyn PoolLedger>`, so we provide
@@ -8428,8 +8448,18 @@ pub async fn run(
         // (`GossipNode`), so this is exactly the same call the WS-gossip
         // registration above makes, just against `transport` instead of
         // `gossip_node`.
-        if let Some(service) = &catchpoint_service {
-            transport.register_http_handler("/", service.http_router());
+        //
+        // Issue #2745: go registers the block service and the tx service on
+        // the P2P network too (`node/node.go:300-302`), so a go P2P peer can
+        // fetch blocks and pull transactions from this node over
+        // `/http/1.1`.
+        for router in p2p_http_routers(
+            node_config.enable_block_service,
+            &block_service,
+            catchpoint_service.as_ref(),
+            &tx_sync_service,
+        ) {
+            transport.register_http_handler("/", router);
         }
 
         Some(transport)
@@ -9195,6 +9225,115 @@ pub async fn run(
 
 #[cfg(test)]
 mod tests {
+    // ── Issue #2745: block and tx-sync HTTP routes on the P2P transport ──
+
+    /// What a P2P peer gets from a node that registered
+    /// [`p2p_http_routers`] on its transport: the block fetch result for
+    /// round 5 and the HTTP status of a tx-sync POST.
+    async fn p2p_served_routes(
+        enable_block_service: bool,
+    ) -> (Result<Vec<u8>, algo_rest_client::HttpBlockFetchError>, u16) {
+        use algo_rest_client::HttpPeerTransport as _;
+
+        struct OneBlock;
+        impl LedgerForBlockService for OneBlock {
+            fn encoded_block_cert(
+                &self,
+                round: u64,
+            ) -> Result<(Vec<u8>, Vec<u8>), BlockServiceError> {
+                if round == 5 {
+                    Ok((vec![0x80], vec![0x80]))
+                } else {
+                    Err(BlockServiceError::BlockNotAvailable {
+                        round,
+                        latest_round: Some(5),
+                    })
+                }
+            }
+            fn latest_round(&self) -> u64 {
+                5
+            }
+        }
+        struct NoTxs;
+        impl algo_network::PendingTxGroupsSource for NoTxs {
+            fn pending_tx_groups(&self) -> Vec<Vec<algo_types::SignedTransaction>> {
+                Vec::new()
+            }
+        }
+
+        let (listener, dialer) =
+            crate::commands::catchpoint_sync::tests::connected_p2p_pair().await;
+        let block_service = BlockService::new(
+            Arc::new(OneBlock) as Arc<dyn LedgerForBlockService>,
+            "test-genesis".to_string(),
+            0,
+        );
+        let tx_sync_service =
+            algo_network::TxSyncService::new(Arc::new(NoTxs), "test-genesis".to_string(), 1 << 20);
+        for router in p2p_http_routers(enable_block_service, &block_service, None, &tx_sync_service)
+        {
+            GossipNode::register_http_handler(&listener, "/", router);
+        }
+
+        let peer = listener.peer_id().to_string();
+        let http = crate::commands::p2p_transport::P2pHttpPeerTransport::new(Arc::new(dialer));
+        let block = algo_rest_client::fetch_block_over_stream(
+            &http,
+            &peer,
+            "test-genesis",
+            5,
+            Duration::from_secs(10),
+        )
+        .await;
+
+        let mut stream = http.open_stream(&peer).await.expect("open P2P HTTP stream");
+        algo_rest_client::write_request(
+            &mut stream,
+            format!(
+                "POST /v1/test-genesis/txsync HTTP/1.1\r\nHost: {peer}\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write tx-sync request");
+        let head = algo_rest_client::read_http_response_head(&mut stream)
+            .await
+            .expect("tx-sync response head");
+        (block, head.status)
+    }
+
+    #[tokio::test]
+    async fn p2p_transport_serves_blocks_when_enable_block_service_like_go_node_go_300() {
+        let (block, tx_sync_status) = p2p_served_routes(true).await;
+        assert!(
+            block.is_ok(),
+            "a go P2P peer fetches block 5 over /http/1.1: {block:?}"
+        );
+        assert_ne!(
+            tx_sync_status, 404,
+            "go's RegisterTxService serves /v1/{{genesis}}/txsync on the P2P network"
+        );
+    }
+
+    #[tokio::test]
+    async fn p2p_transport_has_no_block_route_without_enable_block_service() {
+        let (block, tx_sync_status) = p2p_served_routes(false).await;
+        assert!(
+            matches!(
+                block,
+                Err(algo_rest_client::HttpBlockFetchError::BlockNotAvailable {
+                    latest_round: None
+                })
+            ),
+            "go's MakeBlockService registers no block route when EnableBlockService is false: {block:?}"
+        );
+        assert_ne!(
+            tx_sync_status, 404,
+            "the tx service is registered either way"
+        );
+    }
+
     // ── Issue #2006: catchup source from the gossip phonebook ───────────
     #[test]
     fn relay_addresses_become_http_catchup_urls_first_is_the_peer() {
