@@ -93,8 +93,8 @@ use rusqlite::Connection;
 use sha2::{Digest, Sha512_256};
 
 use super::types::{
-    CatchpointError, CatchpointFileHeader, CATCHPOINT_FILE_VERSION_V6, CATCHPOINT_FILE_VERSION_V7,
-    CATCHPOINT_FILE_VERSION_V8,
+    AccountTotals, CatchpointError, CatchpointFileHeader, CATCHPOINT_FILE_VERSION_V6,
+    CATCHPOINT_FILE_VERSION_V7, CATCHPOINT_FILE_VERSION_V8,
 };
 use super::verify::{
     build_sp_verification_blob, count_accounts, encode_account_totals, encode_mixed_map,
@@ -227,17 +227,14 @@ pub struct ExportOptions {
     ///
     /// A go-produced catchpoint holds state at `balances_round`, and a
     /// consumer reaches `blocks_round` by replaying the stored blocks
-    /// `(balances_round, blocks_round]`. algod-rust's own exporter
-    /// (`SqliteLedger::maybe_spawn_automatic_catchpoint`, issue #1463) has
-    /// no historical account source, so it embeds the *live* snapshot --
-    /// already at `blocks_round` -- while stamping go's round numbers
-    /// (issue #1054). The two shapes are indistinguishable from
-    /// `content.msgpack` (go's strict decoder rejects unknown header
-    /// fields, so none can be added), so `Some(round)` writes an extra
+    /// `(balances_round, blocks_round]`. A caller that exports a later
+    /// state while stamping go's round numbers sets `Some(round)`: an extra
     /// [`super::parser::STATE_ROUND_MARKER_FILENAME`] tar entry (go's
-    /// catchpoint accessor ignores unknown sections) that tells an
-    /// algod-rust importer not to replay the window. `None` (the default)
-    /// writes go's exact entry set.
+    /// catchpoint accessor ignores unknown sections) tells an algod-rust
+    /// importer not to replay the window. `None` (the default) writes go's
+    /// exact entry set. Automatic catchpoints (`SqliteLedger`) are made in
+    /// go's two stages and use `None` since issue #2748; algod-rust still
+    /// imports files with the marker that older versions wrote.
     pub state_round: Option<u64>,
 }
 
@@ -314,20 +311,76 @@ pub fn export_catchpoint_file(
     out_path: &Path,
     opts: &ExportOptions,
 ) -> Result<ExportResult, CatchpointError> {
+    // The on-disk file-format version comes from the same two consensus
+    // gates go-algorand's `createCatchpoint` consults (issue #752), in
+    // `export_catchpoint_first_stage`; see `select_catchpoint_file_version`.
+    let stage1_path = stage1_path_for(out_path);
+    let first = export_catchpoint_first_stage(conn, &stage1_path, opts)?;
+    finish_catchpoint_file(
+        &stage1_path,
+        &first,
+        opts.blocks_round,
+        &opts.block_header_digest,
+        opts.gzip,
+        opts.state_round,
+        out_path,
+    )
+}
+
+/// What go's `catchpointTracker.finishFirstStage` records at the accounts
+/// round (`catchpointfirststageinfo`): every label component but the block
+/// digest, and the data file's counts. The account state they come from is
+/// that of [`Self::balances_round`]; the catchpoint itself is finished
+/// `CatchpointLookback` rounds later by [`finish_catchpoint_file`] (go:
+/// `finishCatchpoint`), with that round's block digest (issue #2748).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CatchpointFirstStage {
+    /// The on-disk file-format version (V6/V7/V8).
+    pub file_version: u64,
+    /// The accounts round the data was taken at.
+    pub balances_round: u64,
+    /// Balances Merkle trie root at `balances_round`.
+    pub balances_root: [u8; 32],
+    /// `accounttotals` at `balances_round`.
+    pub totals: AccountTotals,
+    /// State-proof verification hash (V7+).
+    pub sp_hash: Option<[u8; 32]>,
+    /// Online accounts verification hash (V8).
+    pub online_accounts_hash: [u8; 32],
+    /// Online round params verification hash (V8).
+    pub online_round_params_hash: [u8; 32],
+    /// Rows in `accountbase`.
+    pub total_accounts: u64,
+    /// `balances.N.msgpack` entries in the data file.
+    pub total_chunks: u64,
+    /// Rows in `kvstore`.
+    pub total_kvs: u64,
+    /// Exported `onlineaccounts` rows.
+    pub total_online_accounts: u64,
+    /// Exported `onlineroundparamstail` rows.
+    pub total_online_round_params: u64,
+    /// Largest stage-1 entry (go: `biggestChunkLen`).
+    pub biggest_chunk_len: u64,
+}
+
+/// The first stage of a catchpoint (go: `catchpointTracker.finishFirstStage`
+/// and `generateCatchpointData`): the label components and the data file
+/// (`stage1_path`, a tar of the SP context and the balances chunks) from the
+/// tracker state `conn` holds, which must be that of `opts.balances_round`.
+/// `opts.blocks_round` and `opts.block_header_digest` are not used.
+pub fn export_catchpoint_first_stage(
+    conn: &Connection,
+    stage1_path: &Path,
+    opts: &ExportOptions,
+) -> Result<CatchpointFirstStage, CatchpointError> {
     if opts.accounts_per_chunk == 0 || opts.max_resources_per_chunk == 0 {
         return Err(CatchpointError::ImportError(
             "accounts_per_chunk and max_resources_per_chunk must be non-zero".to_string(),
         ));
     }
-
-    // Select the on-disk file-format version from the same two consensus
-    // gates go-algorand's `createCatchpoint` consults (issue #752). All
-    // three formats (V6/V7/V8) are real, version-appropriate content: see
-    // `select_catchpoint_file_version`'s doc.
     let file_version =
         select_catchpoint_file_version(opts.enable_sp_contexts, opts.include_online_data)?;
-
-    if let Some(parent) = out_path.parent() {
+    if let Some(parent) = stage1_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
@@ -335,10 +388,10 @@ pub fn export_catchpoint_file(
 
     // --- Label components -------------------------------------------------
     //
-    // Go computes these in `finishFirstStage` before the file is published:
-    // the balances Merkle root, the SP verification hash (V7+ only -- V6
-    // predates state proofs entirely, go: `MakeCatchpointLabelMakerV6` takes
-    // no SP-verification input), and (V8+) the online-accounts /
+    // Go computes these in `finishFirstStage`, at the accounts round: the
+    // balances Merkle root, the totals, the SP verification hash (V7+ only
+    // -- V6 predates state proofs entirely, go: `MakeCatchpointLabelMakerV6`
+    // takes no SP-verification input), and (V8+) the online-accounts /
     // online-round-params verification hashes.
     let balances_root = rebuild_trie_from_db(conn)?;
     let totals = read_account_totals(conn)?;
@@ -358,7 +411,7 @@ pub fn export_catchpoint_file(
         Vec::new()
     };
     let online_round_params = if opts.include_online_data {
-        read_online_round_params(conn)?
+        read_online_round_params(conn, opts.online_horizon_round())?
     } else {
         Vec::new()
     };
@@ -370,43 +423,10 @@ pub fn export_catchpoint_file(
     let online_accounts_hash = hash_records(b"OA", &online_accounts);
     let online_round_params_hash = hash_records(b"ORP", &online_round_params);
 
-    // Use the version-appropriate label maker (go:
-    // `CatchpointLabelMakerV6`/`V7`/`Current`) -- each successive version
-    // extends the previous one's hash input by one more component, so
-    // using the wrong maker for a given file version silently produces a
-    // label that won't match what `verify_catchpoint` reconstructs on
-    // import (see issue #766's regression test for the V7 case this
-    // caught).
-    let label = match file_version {
-        CATCHPOINT_FILE_VERSION_V6 => make_catchpoint_label_v6(
-            opts.blocks_round,
-            &opts.block_header_digest,
-            &balances_root,
-            &totals,
-        ),
-        CATCHPOINT_FILE_VERSION_V7 => make_catchpoint_label_v7(
-            opts.blocks_round,
-            &opts.block_header_digest,
-            &balances_root,
-            &totals,
-            &sp_hash.expect("V7 always builds the SP-verification hash"),
-        ),
-        _ => make_catchpoint_label_v8(
-            opts.blocks_round,
-            &opts.block_header_digest,
-            &balances_root,
-            &totals,
-            &sp_hash.expect("V8 always builds the SP-verification hash"),
-            &online_accounts_hash,
-            &online_round_params_hash,
-        ),
-    };
-
     // --- Stage 1: chunks into a scratch tar -------------------------------
-    let stage1_path = stage1_path_for(out_path);
     let stage1 = StageOneStats::write(
         conn,
-        &stage1_path,
+        stage1_path,
         opts,
         sp_blob.as_deref(),
         &online_accounts,
@@ -415,35 +435,121 @@ pub fn export_catchpoint_file(
     let stage1 = match stage1 {
         Ok(s) => s,
         Err(e) => {
-            let _ = std::fs::remove_file(&stage1_path);
+            let _ = std::fs::remove_file(stage1_path);
             return Err(e);
         }
     };
 
-    // --- Stage 2: repack with the header first ----------------------------
-    let header = CatchpointFileHeader {
-        version: file_version,
+    Ok(CatchpointFirstStage {
+        file_version,
         balances_round: opts.balances_round,
-        blocks_round: opts.blocks_round,
-        totals: totals.clone(),
+        balances_root,
+        totals,
+        sp_hash,
+        online_accounts_hash,
+        online_round_params_hash,
         total_accounts: count_accounts(conn)?,
         total_chunks: stage1.total_chunks,
         total_kvs: stage1.total_kvs,
         total_online_accounts: online_accounts.len() as u64,
         total_online_round_params: online_round_params.len() as u64,
+        biggest_chunk_len: stage1.biggest_chunk_len,
+    })
+}
+
+/// Finish a catchpoint from its first stage (go:
+/// `catchpointTracker.finishCatchpoint` + `createCatchpoint`): make the label
+/// with the block digest of `blocks_round`, then write the published file,
+/// the header first and the stage-1 entries after it. `stage1_path` is
+/// removed.
+pub fn finish_catchpoint_file(
+    stage1_path: &Path,
+    first: &CatchpointFirstStage,
+    blocks_round: u64,
+    block_header_digest: &[u8; 32],
+    gzip: bool,
+    state_round: Option<u64>,
+    out_path: &Path,
+) -> Result<ExportResult, CatchpointError> {
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    // Use the version-appropriate label maker (go:
+    // `CatchpointLabelMakerV6`/`V7`/`Current`) -- each successive version
+    // extends the previous one's hash input by one more component, so
+    // using the wrong maker for a given file version silently produces a
+    // label that won't match what `verify_catchpoint` reconstructs on
+    // import (see issue #766's regression test for the V7 case this
+    // caught).
+    let sp_hash = || {
+        first.sp_hash.ok_or_else(|| {
+            CatchpointError::ImportError("a V7+ first stage has no SP verification hash".into())
+        })
+    };
+    let label = match first.file_version {
+        CATCHPOINT_FILE_VERSION_V6 => make_catchpoint_label_v6(
+            blocks_round,
+            block_header_digest,
+            &first.balances_root,
+            &first.totals,
+        ),
+        CATCHPOINT_FILE_VERSION_V7 => make_catchpoint_label_v7(
+            blocks_round,
+            block_header_digest,
+            &first.balances_root,
+            &first.totals,
+            &sp_hash()?,
+        ),
+        _ => make_catchpoint_label_v8(
+            blocks_round,
+            block_header_digest,
+            &first.balances_root,
+            &first.totals,
+            &sp_hash()?,
+            &first.online_accounts_hash,
+            &first.online_round_params_hash,
+        ),
+    };
+
+    // go `ledgercore.MakeLabel` logs the label's inputs the same way, so the
+    // two nodes' components can be compared from their logs.
+    let b32 = |d: &[u8]| data_encoding::BASE32_NOPAD.encode(d);
+    tracing::info!(
+        label = %label,
+        round = blocks_round,
+        accounts_round = first.balances_round,
+        block_digest = %b32(block_header_digest),
+        accounts_digest = %b32(&first.balances_root),
+        spver_digest = %first.sp_hash.map(|h| b32(&h)).unwrap_or_default(),
+        onlineaccts_digest = %b32(&first.online_accounts_hash),
+        onlineroundparams_digest = %b32(&first.online_round_params_hash),
+        totals = ?first.totals,
+        accounts = first.total_accounts,
+        online_accounts = first.total_online_accounts,
+        online_round_params = first.total_online_round_params,
+        "creating a catchpoint label"
+    );
+
+    // --- Stage 2: repack with the header first ----------------------------
+    let header = CatchpointFileHeader {
+        version: first.file_version,
+        balances_round: first.balances_round,
+        blocks_round,
+        totals: first.totals.clone(),
+        total_accounts: first.total_accounts,
+        total_chunks: first.total_chunks,
+        total_kvs: first.total_kvs,
+        total_online_accounts: first.total_online_accounts,
+        total_online_round_params: first.total_online_round_params,
         catchpoint: label.clone(),
-        block_header_digest: serde_bytes::ByteBuf::from(opts.block_header_digest.to_vec()),
+        block_header_digest: serde_bytes::ByteBuf::from(block_header_digest.to_vec()),
     };
     let header_bytes = encode_catchpoint_file_header(&header);
 
-    let repack = repack(
-        &stage1_path,
-        out_path,
-        &header_bytes,
-        opts.gzip,
-        opts.state_round,
-    );
-    let _ = std::fs::remove_file(&stage1_path);
+    let repack = repack(stage1_path, out_path, &header_bytes, gzip, state_round);
+    let _ = std::fs::remove_file(stage1_path);
     repack?;
 
     let file_size = std::fs::metadata(out_path)?.len();
@@ -451,15 +557,15 @@ pub fn export_catchpoint_file(
     Ok(ExportResult {
         path: out_path.to_path_buf(),
         label,
-        balances_root,
-        total_accounts: header.total_accounts,
-        total_chunks: stage1.total_chunks,
-        total_kvs: stage1.total_kvs,
-        total_online_accounts: online_accounts.len() as u64,
-        total_online_round_params: online_round_params.len() as u64,
+        balances_root: first.balances_root,
+        total_accounts: first.total_accounts,
+        total_chunks: first.total_chunks,
+        total_kvs: first.total_kvs,
+        total_online_accounts: first.total_online_accounts,
+        total_online_round_params: first.total_online_round_params,
         // Go's `biggestChunkLen` covers the stage-1 entries only (it sizes the
         // repack copy buffer), so `content.msgpack` is deliberately excluded.
-        biggest_chunk_len: stage1.biggest_chunk_len,
+        biggest_chunk_len: first.biggest_chunk_len,
         file_size,
     })
 }
@@ -802,23 +908,32 @@ fn repack_into<W: Write>(
 /// Read `onlineaccounts` ordered by `(address, updround)`, applying go's
 /// horizon normalization, and return the canonically-encoded records.
 ///
-/// Go rewrites `UpdateRound` to 0 for the oldest row of an address when that
-/// row is older than the `MaxBalLookback` horizon, so that every node produces
-/// the same verification hash regardless of how it acquired its history. See
-/// `catchpointOnlineAccountsIterWrapper.GetItem` in
+/// With a `horizon`, the rows are first reduced to what go's tracker holds
+/// at the accounts round, whose commit ran `OnlineAccountsDelete(horizon)`
+/// (`onlineAccountsDelete`, `ledger/store/trackerdb/sqlitedriver/accountsV2.go`;
+/// go's `MakeOrderedOnlineAccountsIter` applies the same delete when its
+/// table holds more history): of the rows older than the horizon, only the
+/// newest one of an address is kept, and not even that one when its voting
+/// data is empty. algod-rust keeps `MaxAcctLookback` more rounds of history
+/// than that (issue #2697), so this matters (issue #2748).
+///
+/// Go then rewrites `UpdateRound` to 0 for the oldest row of an address when
+/// that row is older than the `MaxBalLookback` horizon, so that every node
+/// produces the same verification hash regardless of how it acquired its
+/// history. See `catchpointOnlineAccountsIterWrapper.GetItem` in
 /// `../go-algorand/ledger/catchpointfilewriter.go`.
 fn read_online_accounts(
     conn: &Connection,
     horizon: Option<u64>,
 ) -> Result<Vec<Vec<u8>>, CatchpointError> {
     let mut stmt = conn.prepare(
-        "SELECT address, updround, normalizedonlinebalance, votelastvalid, data \
-         FROM onlineaccounts ORDER BY address, updround",
+        "SELECT address, updround, normalizedonlinebalance, votelastvalid, data          FROM onlineaccounts ORDER BY address, updround",
     )?;
     let mut rows = stmt.query([])?;
 
-    let mut out = Vec::new();
-    let mut prev_address: Option<[u8; 32]> = None;
+    let mut kept: Vec<OnlineAccountRow> = Vec::new();
+    // Index in `kept` of the newest pre-horizon row of the current address.
+    let mut pending_horizon_row: Option<usize> = None;
 
     while let Some(row) = rows.next()? {
         let address: Vec<u8> = row.get(0)?;
@@ -835,11 +950,38 @@ fn read_online_accounts(
         }
         let mut addr = [0u8; 32];
         addr.copy_from_slice(&address);
+        let updround = updround as u64;
 
-        let mut updround = updround as u64;
+        if let Some(h) = horizon {
+            let same_address = kept.last().is_some_and(|r| r.address == addr);
+            if !same_address {
+                drop_voting_empty_horizon_row(&mut kept, pending_horizon_row.take())?;
+            }
+            if updround < h {
+                // go deletes every pre-horizon row but the newest one.
+                if let Some(i) = pending_horizon_row.take() {
+                    kept.truncate(i);
+                }
+                pending_horizon_row = Some(kept.len());
+            }
+        }
+        kept.push(OnlineAccountRow {
+            address: addr,
+            updround,
+            nob: nob as u64,
+            vlv: vlv as u64,
+            data,
+        });
+    }
+    drop_voting_empty_horizon_row(&mut kept, pending_horizon_row.take())?;
+
+    let mut out = Vec::with_capacity(kept.len());
+    let mut prev_address: Option<[u8; 32]> = None;
+    for row in kept {
+        let mut updround = row.updround;
         if let Some(horizon) = horizon {
             if updround < horizon {
-                let first_row_for_address = prev_address != Some(addr);
+                let first_row_for_address = prev_address != Some(row.address);
                 if first_row_for_address {
                     updround = 0;
                 } else {
@@ -847,25 +989,63 @@ fn read_online_accounts(
                     // pre-horizon ("horizon") row per address.
                     return Err(CatchpointError::ImportError(format!(
                         "bad online account data: multiple horizon rows for {}",
-                        hex::encode(addr)
+                        hex::encode(row.address)
                     )));
                 }
             }
         }
-        prev_address = Some(addr);
+        prev_address = Some(row.address);
 
         out.push(encode_online_account_record(
-            &address, updround, nob as u64, vlv as u64, &data,
+            &row.address,
+            updround,
+            row.nob,
+            row.vlv,
+            &row.data,
         ));
     }
 
     Ok(out)
 }
 
-/// Read `onlineroundparamstail` ordered by `rnd`, canonically encoded.
-fn read_online_round_params(conn: &Connection) -> Result<Vec<Vec<u8>>, CatchpointError> {
-    let mut stmt = conn.prepare("SELECT rnd, data FROM onlineroundparamstail ORDER BY rnd")?;
-    let mut rows = stmt.query([])?;
+/// One `onlineaccounts` row.
+struct OnlineAccountRow {
+    address: [u8; 32],
+    updround: u64,
+    nob: u64,
+    vlv: u64,
+    data: Vec<u8>,
+}
+
+/// go `onlineAccountsDelete`: the newest pre-horizon row of an address (at
+/// `index`, the address's first row in `kept`) is deleted too when its
+/// voting data is empty.
+fn drop_voting_empty_horizon_row(
+    kept: &mut Vec<OnlineAccountRow>,
+    index: Option<usize>,
+) -> Result<(), CatchpointError> {
+    let Some(i) = index else {
+        return Ok(());
+    };
+    let account = crate::sqlite::decode_online_account_data(&kept[i].data)
+        .map_err(|e| CatchpointError::ImportError(e.to_string()))?;
+    if crate::sqlite::is_voting_empty(&account) {
+        kept.remove(i);
+    }
+    Ok(())
+}
+
+/// Read `onlineroundparamstail` ordered by `rnd`, canonically encoded. With
+/// a `horizon`, rows before it are left out, as go's tracker has pruned them
+/// at the accounts round (`AccountsPruneOnlineRoundParams(forgetBefore)`,
+/// `ledger/acctonline.go`; issue #2748).
+fn read_online_round_params(
+    conn: &Connection,
+    horizon: Option<u64>,
+) -> Result<Vec<Vec<u8>>, CatchpointError> {
+    let mut stmt =
+        conn.prepare("SELECT rnd, data FROM onlineroundparamstail WHERE rnd >= ?1 ORDER BY rnd")?;
+    let mut rows = stmt.query([horizon.unwrap_or(0) as i64])?;
 
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
@@ -1154,5 +1334,103 @@ mod atomic_write_tests {
             !temp_path.exists(),
             "no write-temp file should survive a successful repack, found {temp_path:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod online_horizon_tests {
+    //! Issue #2748: the online tables of a catchpoint are those of go's
+    //! tracker at the accounts round, after its commit ran
+    //! `OnlineAccountsDelete(horizon)` / `AccountsPruneOnlineRoundParams(horizon)`.
+    use super::*;
+
+    fn online(updround_tag: u64) -> Vec<u8> {
+        let acct = algo_types::AccountData {
+            micro_algos: 1_000 + updround_tag,
+            vote_id: Some([1u8; 32]),
+            selection_id: Some([2u8; 32]),
+            vote_first_valid: 1,
+            vote_last_valid: 10_000,
+            vote_key_dilution: 100,
+            ..Default::default()
+        };
+        crate::sqlite::encode_online_account_data(&acct)
+    }
+
+    fn offline() -> Vec<u8> {
+        crate::sqlite::encode_online_account_data(&algo_types::AccountData {
+            micro_algos: 5,
+            ..Default::default()
+        })
+    }
+
+    fn db(rows: &[([u8; 32], u64, Vec<u8>)], params_rounds: &[u64]) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE onlineaccounts (address BLOB, updround INTEGER, \
+             normalizedonlinebalance INTEGER, votelastvalid INTEGER, data BLOB); \
+             CREATE TABLE onlineroundparamstail (rnd INTEGER, data BLOB);",
+        )
+        .unwrap();
+        for (addr, updround, data) in rows {
+            conn.execute(
+                "INSERT INTO onlineaccounts VALUES (?1, ?2, 7, 10000, ?3)",
+                rusqlite::params![addr.as_slice(), *updround as i64, data],
+            )
+            .unwrap();
+        }
+        for rnd in params_rounds {
+            conn.execute(
+                "INSERT INTO onlineroundparamstail VALUES (?1, ?2)",
+                rusqlite::params![*rnd as i64, vec![0x80u8]],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    #[test]
+    fn online_tables_are_cut_to_go_tracker_contents_at_the_horizon() {
+        let a = [0xaa; 32];
+        let b = [0xbb; 32];
+        let c = [0xcc; 32];
+        let conn = db(
+            &[
+                // a: two pre-horizon rows (only the newest is kept, as 0),
+                // then one inside the window.
+                (a, 3, online(3)),
+                (a, 50, online(50)),
+                (a, 200, online(200)),
+                // b: newest pre-horizon row is offline -> dropped entirely.
+                (b, 10, online(10)),
+                (b, 60, offline()),
+                // c: offline pre-horizon row, then a row inside the window.
+                (c, 70, offline()),
+                (c, 150, online(150)),
+            ],
+            &[70, 80, 81, 82],
+        );
+        // balances_round 400 -> horizon (400 + 1) - 320 = 81.
+        let horizon = Some(81);
+        let got = read_online_accounts(&conn, horizon).unwrap();
+        let want = vec![
+            encode_online_account_record(&a, 0, 7, 10_000, &online(50)),
+            encode_online_account_record(&a, 200, 7, 10_000, &online(200)),
+            encode_online_account_record(&c, 150, 7, 10_000, &online(150)),
+        ];
+        assert_eq!(got, want);
+
+        let params = read_online_round_params(&conn, horizon).unwrap();
+        assert_eq!(
+            params,
+            vec![
+                encode_online_round_params_record(81, &[0x80]),
+                encode_online_round_params_record(82, &[0x80]),
+            ]
+        );
+
+        // No horizon: everything, as stored.
+        assert_eq!(read_online_accounts(&conn, None).unwrap().len(), 7);
+        assert_eq!(read_online_round_params(&conn, None).unwrap().len(), 4);
     }
 }

@@ -58,7 +58,7 @@ fn account_nob_i64(account: &AccountData) -> i64 {
 /// when every participation-key field is at its zero value, i.e. this
 /// `onlineaccounts` row represents an offline marker rather than a real
 /// online snapshot.
-fn is_voting_empty(account: &AccountData) -> bool {
+pub(crate) fn is_voting_empty(account: &AccountData) -> bool {
     account.vote_id.is_none()
         && account.selection_id.is_none()
         && account.state_proof_id.is_none()
@@ -436,6 +436,66 @@ pub fn tracker_path_for_prefix(prefix: &Path) -> std::path::PathBuf {
     let mut s = prefix.as_os_str().to_owned();
     s.push(TRACKER_SUFFIX);
     std::path::PathBuf::from(s)
+}
+
+/// Directory of a ledger's catchpoint first stages (go: the tracker's
+/// `catchpoints/` data directory): `<prefix>.catchpoints`.
+pub fn first_stage_dir_for_prefix(prefix: &Path) -> std::path::PathBuf {
+    let mut s = prefix.as_os_str().to_owned();
+    s.push(".catchpoints");
+    std::path::PathBuf::from(s)
+}
+
+/// Open a read-only connection to the tracker of `prefix` and pin its read
+/// snapshot to `round`: `BEGIN DEFERRED` takes the snapshot at the first
+/// read, so read the accounts round now (issue #2748).
+fn open_catchpoint_snapshot(prefix: &Path, round: u64) -> Result<Connection, AlgoError> {
+    let err = |e: rusqlite::Error| AlgoError::Ledger {
+        message: format!("catchpoint snapshot: {e}"),
+    };
+    let conn = Connection::open_with_flags(
+        tracker_path_for_prefix(prefix),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(err)?;
+    conn.execute_batch("BEGIN DEFERRED").map_err(err)?;
+    let base: i64 = conn
+        .query_row(
+            "SELECT rnd FROM acctrounds WHERE id = 'acctbase'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(err)?;
+    if base as u64 != round {
+        return Err(AlgoError::Ledger {
+            message: format!("catchpoint snapshot is at round {base}, not {round}"),
+        });
+    }
+    Ok(conn)
+}
+
+/// go `finishCatchpoint`: finish the first stage of `balances_round`, if
+/// there is one, with the block digest of `round` into `out_path`.
+fn finish_automatic_catchpoint(
+    stage_dir: &Path,
+    balances_round: u64,
+    round: u64,
+    digest: &[u8; 32],
+    out_path: &Path,
+) -> Result<Option<crate::catchpoint::ExportResult>, crate::catchpoint::CatchpointError> {
+    let Some(first) = crate::catchpoint::read_first_stage(stage_dir, balances_round)? else {
+        return Ok(None);
+    };
+    crate::catchpoint::finish_catchpoint_file(
+        &crate::catchpoint::first_stage_data_path(stage_dir, balances_round),
+        &first,
+        round,
+        digest,
+        true,
+        None,
+        out_path,
+    )
+    .map(Some)
 }
 
 /// Compute the block file path for a given ledger prefix.
@@ -2710,19 +2770,18 @@ pub struct SqliteLedger {
     /// one `Option` check.
     catchpoint_auto: Option<crate::catchpoint::AutoCatchpointConfig>,
 
-    /// Background export thread spawned by the most recent automatic
-    /// catchpoint generation, if one is still tracked. Mirrors go's
-    /// `catchpointTracker.isWritingCatchpointDataFile()` guard: a new
-    /// export is skipped (rather than started concurrently) while the
-    /// previous one hasn't finished, since both would otherwise write the
-    /// same-shaped file set from an overlapping snapshot.
+    /// Background thread spawned by the most recent automatic catchpoint
+    /// stage, if one is still tracked. The next one joins it before doing
+    /// anything (go defers the commit while
+    /// `catchpointTracker.isWritingCatchpointDataFile()`), so stages run in
+    /// round order and never concurrently.
     ///
     /// The thread's return value is `Some(label)` on a successful export
     /// (`""` is a valid label only for a corrupt/empty export and never
     /// actually produced by [`crate::catchpoint::export_catchpoint_file`]),
-    /// `None` on failure — read back by whichever join site
-    /// (`wait_for_pending_catchpoint_export`, or the overlap guard in
-    /// [`Self::maybe_spawn_automatic_catchpoint`]) reaps this handle, so it
+    /// `None` otherwise (a thread that joined a previous one returns the
+    /// newest label of the two) — read back by
+    /// `wait_for_pending_catchpoint_export`, which reaps this handle, so it
     /// can persist the label via [`Self::set_last_catchpoint_label`] on the
     /// main thread's writable connection (issue #824 theme 6 /
     /// `Ledger.GetLastCatchpointLabel`) — the spawned thread itself only
@@ -5447,9 +5506,7 @@ impl SqliteLedger {
     /// or a peer's catchpoint download to observe.
     ///
     /// `JoinHandle::join` itself has no timeout variant, so this polls
-    /// `JoinHandle::is_finished` on a short interval instead — the same
-    /// technique used by `maybe_spawn_automatic_catchpoint`'s "still
-    /// running" overlap check just above.
+    /// `JoinHandle::is_finished` on a short interval instead.
     pub fn wait_for_pending_catchpoint_export_timeout(
         &mut self,
         timeout: std::time::Duration,
@@ -5543,62 +5600,37 @@ impl SqliteLedger {
         self.reenable_catchpoints_round = self.current_round.0 + lookback;
     }
 
-    /// Check whether this just-committed round is a catchpoint round
-    /// (`round % interval == 0`) under the configured
-    /// [`crate::catchpoint::AutoCatchpointConfig`], and if so spawn a
-    /// background thread that exports (and then prunes per the retention
-    /// policy) the catchpoint file.
+    /// Run the catchpoint stages this just-committed round calls for under
+    /// the configured [`crate::catchpoint::AutoCatchpointConfig`], as go's
+    /// `catchpointTracker` does per commit (issue #2748):
     ///
-    /// Everything done on the calling thread here is cheap and bounded:
-    /// one indexed `SELECT`, one consensus-table lookup, and opening a
-    /// *separate* read-only SQLite connection (WAL mode allows concurrent
-    /// readers without blocking `self.conn`'s writer). The actual
-    /// chunked-export I/O — the part that can take a meaningful fraction
-    /// of a second on a large accounts database — all happens on the
-    /// spawned thread, after this function (and therefore
-    /// `commit_block`) has already returned.
+    /// - a first stage when `round + CatchpointLookback` is a catchpoint
+    ///   round ([`crate::catchpoint::calculate_first_stage_rounds`], go
+    ///   `finishFirstStage` + `generateCatchpointData`): the label
+    ///   components and data file of the state at `round`, kept in
+    ///   [`first_stage_dir_for_prefix`];
+    /// - the catchpoint itself when `round` is a catchpoint round above
+    ///   `CatchpointLookback` ([`crate::catchpoint::calculate_catchpoint_rounds`],
+    ///   go `finishCatchpoint`): the first stage of `round -
+    ///   CatchpointLookback`, if there is one, finished with this round's
+    ///   block digest into the published file, then pruned with old files.
+    ///
+    /// The work runs on a background thread. The calling thread only reads
+    /// the block digest and opens a read-only snapshot of the tracker
+    /// (WAL readers do not block `self.conn`'s writer), pinned to this
+    /// round by a first read. The thread first joins the previous one, so
+    /// stages run in round order and none is skipped (go defers the commit
+    /// while a data file is being written).
     fn maybe_spawn_automatic_catchpoint(&mut self) {
         let Some(cfg) = self.catchpoint_auto.clone() else {
             return;
         };
         let round = self.current_round.0;
-        // Round 0 (genesis) is never a catchpoint round in go either
-        // (`calculateCatchpointRounds` operates on `[oldBase+1, ..]`), and
-        // guards against `0 % interval == 0` trivially firing on genesis
-        // seeding.
-        if round == 0 || !round.is_multiple_of(cfg.interval) {
+        // Round 0 (genesis) is never committed by go's tracker, and a zero
+        // interval means no catchpoints (defensive: the resolved config
+        // never has one).
+        if round == 0 || cfg.interval == 0 {
             return;
-        }
-        let Some(prefix) = self.db_prefix.clone() else {
-            tracing::warn!(
-                round,
-                "automatic catchpoint generation is configured but this ledger is in-memory \
-                 (no on-disk tracker file to snapshot); skipping"
-            );
-            return;
-        };
-
-        // Don't overlap with a still-running previous export — mirrors
-        // go's `isWritingCatchpointDataFile()` guard. If the previous
-        // thread already finished, join it now (propagating any logged
-        // panic) so `catchpoint_worker` is free for the new one.
-        if let Some(handle) = &self.catchpoint_worker {
-            if !handle.is_finished() {
-                tracing::warn!(
-                    round,
-                    "previous automatic catchpoint export is still running; skipping this round \
-                     (interval is too short for export duration, or disk I/O is unusually slow)"
-                );
-                return;
-            }
-        }
-        if let Some(handle) = self.catchpoint_worker.take() {
-            match handle.join() {
-                Ok(label) => self.record_joined_catchpoint_label(label),
-                Err(e) => {
-                    tracing::warn!("automatic catchpoint export thread panicked: {e:?}");
-                }
-            }
         }
 
         let (enable_sp_contexts, include_online_data, catchpoint_lookback) =
@@ -5615,128 +5647,161 @@ impl SqliteLedger {
                         p.max_bal_lookback
                     },
                 ),
-                None => {
-                    tracing::warn!(
-                        round,
-                        protocol = %self.protocol,
-                        "automatic catchpoint: unrecognized consensus version; \
-                         falling back to the pre-SP-contexts (V6) file format"
-                    );
-                    (false, false, crate::catchpoint::DEFAULT_MAX_BAL_LOOKBACK)
-                }
+                None => (false, false, crate::catchpoint::DEFAULT_MAX_BAL_LOOKBACK),
             };
 
-        // go-algorand's real catchpoint-catchup client always computes
-        // `balancesRound = blocksRound - CatchpointLookback`
-        // (`ledger/catchupaccessor.go`'s `StoreBalancesRound`,
-        // `ledger/catchpointtracker.go`'s `finishCatchpoint`) and fails that
-        // `uint64` subtraction with an underflow for any label round at or
-        // below the lookback. algod-rust's synchronous architecture has no
-        // separate "accounts round" snapshot to source a byte-faithful
-        // `balances_round` file from (go's two-phase
-        // `generateCatchpointData`-at-`accountsRound` /
-        // `finishCatchpoint`-at-`round` pipeline), so this is the
-        // simplified-but-wire-compatible design from issue #1054: skip
-        // exporting entirely below the threshold, and above it stamp the
-        // correct round *numbers* (content still reflects the live `round`
-        // snapshot, not genuinely historical `balances_round` state).
-        if round <= catchpoint_lookback {
-            tracing::debug!(
+        // go `produceCommittingTask` for a one-round commit range
+        // `(round - 1, round]`. The reenable latch (issue #1285) gates the
+        // first stage: none is made before `EnableCatchpointsWithSPContexts`
+        // is on, nor for a catchpoint round inside the `CatchpointLookback`
+        // window after it turned on.
+        let first_stage = crate::catchpoint::calculate_first_stage_rounds(
+            round - 1,
+            1,
+            self.reenable_catchpoints_round,
+            cfg.interval,
+            catchpoint_lookback,
+        )
+        .0;
+        // go `calculateCatchpointRounds`: never at or below the lookback,
+        // where `balances_round` would underflow (issue #1054).
+        let finish = !crate::catchpoint::calculate_catchpoint_rounds(
+            round.max(catchpoint_lookback.saturating_add(1)),
+            round,
+            cfg.interval,
+        )
+        .is_empty();
+        if !first_stage && !finish {
+            return;
+        }
+        let Some(prefix) = self.db_prefix.clone() else {
+            tracing::warn!(
                 round,
-                catchpoint_lookback,
-                "automatic catchpoint: round is within CatchpointLookback of genesis \
-                 (balances_round would underflow); skipping export"
+                "automatic catchpoint generation is configured but this ledger is in-memory \
+                 (no on-disk tracker file to snapshot); skipping"
             );
             return;
-        }
-        // Issue #1285: go's `reenableCatchpointsRound` latch suppresses
-        // catchpoint generation for `catchpoint_lookback` rounds starting
-        // from the round where `enable_catchpoints_with_sp_contexts` first
-        // activated on *this* chain's history — distinct from (and, for a
-        // chain that upgraded mid-history, far later than) the fixed
-        // genesis-relative guard just above. See
-        // `Self::update_reenable_catchpoints_round`.
-        if self.reenable_catchpoints_round != 0 && round < self.reenable_catchpoints_round {
-            tracing::debug!(
-                round,
-                reenable_catchpoints_round = self.reenable_catchpoints_round,
-                "automatic catchpoint: still within the post-upgrade reenableCatchpointsRound \
-                 window; skipping export"
-            );
-            return;
-        }
-        let balances_round = round - catchpoint_lookback;
-
-        let digest = match self.block_header_digest_at_round(round) {
-            Ok(d) => d,
-            Err(e) => {
-                tracing::warn!(round, error = %e, "automatic catchpoint: skipping this round");
-                return;
-            }
         };
+        let stage_dir = first_stage_dir_for_prefix(&prefix);
 
-        // Open the read-only snapshot connection *now*, synchronously —
-        // this is fast (no data is read yet, just the file open + a
-        // deferred BEGIN) but pins a consistent WAL view of exactly this
-        // round even if more blocks are applied on `self.conn` before the
-        // spawned thread is scheduled to run.
-        let tracker_path = tracker_path_for_prefix(&prefix);
-        let conn = match Connection::open_with_flags(
-            &tracker_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(round, error = %e, "automatic catchpoint: failed to open read snapshot; skipping");
-                return;
+        let digest = if finish {
+            match self.block_header_digest_at_round(round) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    tracing::warn!(round, error = %e, "automatic catchpoint: no block digest; skipping the catchpoint");
+                    None
+                }
             }
+        } else {
+            None
         };
-        if let Err(e) = conn.execute_batch("BEGIN DEFERRED") {
-            tracing::warn!(round, error = %e, "automatic catchpoint: failed to pin snapshot; skipping");
+        let snapshot = if first_stage {
+            match open_catchpoint_snapshot(&prefix, round) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    tracing::warn!(round, error = %e, "automatic catchpoint: no snapshot; skipping the first stage");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if digest.is_none() && snapshot.is_none() {
             return;
         }
 
-        let out_path = cfg.dir.join(crate::catchpoint::catchpoint_filename(round));
+        // A finished previous thread is joined here, so its label is
+        // recorded now; a running one is joined by the new thread, which
+        // then returns the newest label of the two.
+        let mut previous = self.catchpoint_worker.take();
+        if previous.as_ref().is_some_and(|h| h.is_finished()) {
+            match previous.take().map(|h| h.join()) {
+                Some(Ok(label)) => self.record_joined_catchpoint_label(label),
+                Some(Err(e)) => {
+                    tracing::warn!("automatic catchpoint export thread panicked: {e:?}")
+                }
+                None => {}
+            }
+        }
         let dir = cfg.dir.clone();
         let history_length = cfg.file_history_length;
-        let opts = crate::catchpoint::ExportOptions {
-            balances_round,
-            blocks_round: round,
-            block_header_digest: digest,
+        let first_stage_opts = crate::catchpoint::ExportOptions {
+            balances_round: round,
+            blocks_round: round + catchpoint_lookback,
             include_online_data,
             enable_sp_contexts,
-            // Issue #1654: the snapshot above is the live state at `round`,
-            // not go's `balances_round` state -- tell algod-rust importers
-            // not to replay `(balances_round, round]` over it.
-            state_round: Some(round),
             ..Default::default()
         };
 
         let spawned = std::thread::Builder::new()
             .name(format!("catchpoint-export-{round}"))
             .spawn(move || {
-                let label = match crate::catchpoint::export_catchpoint_file(&conn, &out_path, &opts) {
-                    Ok(result) => {
-                        tracing::info!(
+                let mut label = None;
+                if let Some(handle) = previous {
+                    match handle.join() {
+                        Ok(l) => label = l,
+                        Err(e) => {
+                            tracing::warn!("automatic catchpoint export thread panicked: {e:?}")
+                        }
+                    }
+                }
+                if let Some(digest) = digest {
+                    let balances_round = round - catchpoint_lookback;
+                    let out_path = dir.join(crate::catchpoint::catchpoint_filename(round));
+                    match finish_automatic_catchpoint(
+                        &stage_dir,
+                        balances_round,
+                        round,
+                        &digest,
+                        &out_path,
+                    ) {
+                        Ok(Some(result)) => {
+                            tracing::info!(
+                                round,
+                                label = %result.label,
+                                size = result.file_size,
+                                accounts = result.total_accounts,
+                                "automatic catchpoint export complete"
+                            );
+                            label = Some(result.label);
+                        }
+                        // go `finishCatchpoint`: no first stage, no catchpoint.
+                        Ok(None) => tracing::debug!(
                             round,
-                            label = %result.label,
-                            size = result.file_size,
-                            accounts = result.total_accounts,
-                            "automatic catchpoint export complete"
-                        );
-                        Some(result.label)
+                            balances_round,
+                            "automatic catchpoint: no first stage for this catchpoint round"
+                        ),
+                        Err(e) => {
+                            tracing::warn!(round, error = %e, "automatic catchpoint export failed")
+                        }
                     }
-                    Err(e) => {
-                        tracing::warn!(round, error = %e, "automatic catchpoint export failed");
-                        // Still fall through to pruning: an old, valid
-                        // catchpoint set shouldn't accumulate unboundedly
-                        // just because the newest generation attempt
-                        // failed.
-                        None
+                    if let Err(e) = crate::catchpoint::prune_first_stages(&stage_dir, balances_round)
+                    {
+                        tracing::warn!(round, error = %e, "automatic catchpoint: pruning first stages failed");
                     }
-                };
-                if let Err(e) = crate::catchpoint::prune_catchpoint_files(&dir, history_length) {
-                    tracing::warn!(round, error = %e, "automatic catchpoint: pruning old files failed");
+                    // Still prune after a failure: an old, valid catchpoint
+                    // set shouldn't accumulate unboundedly just because the
+                    // newest generation attempt failed.
+                    if let Err(e) = crate::catchpoint::prune_catchpoint_files(&dir, history_length)
+                    {
+                        tracing::warn!(round, error = %e, "automatic catchpoint: pruning old files failed");
+                    }
+                }
+                if let Some(conn) = snapshot {
+                    let data_path = crate::catchpoint::first_stage_data_path(&stage_dir, round);
+                    let stored = crate::catchpoint::export_catchpoint_first_stage(
+                        &conn,
+                        &data_path,
+                        &first_stage_opts,
+                    )
+                    .and_then(|first| crate::catchpoint::write_first_stage(&stage_dir, &first));
+                    match stored {
+                        Ok(()) => tracing::info!(round, "automatic catchpoint: first stage done"),
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&data_path);
+                            tracing::warn!(round, error = %e, "automatic catchpoint: first stage failed");
+                        }
+                    }
                 }
                 label
             });

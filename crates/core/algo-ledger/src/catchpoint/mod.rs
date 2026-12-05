@@ -31,7 +31,11 @@ pub mod types;
 pub mod verify;
 pub mod writer;
 
-pub use auto::{catchpoint_filename, prune_catchpoint_files, AutoCatchpointConfig};
+pub use auto::{
+    calculate_catchpoint_rounds, calculate_first_stage_rounds, catchpoint_filename,
+    first_stage_data_path, first_stage_info_path, prune_catchpoint_files, prune_first_stages,
+    read_first_stage, write_first_stage, AutoCatchpointConfig,
+};
 pub use fsutil::{is_empty, move_file};
 pub use importer::{
     import_catchpoint_file, import_catchpoint_file_with_cancel,
@@ -55,7 +59,8 @@ pub use verify::{
     DEFAULT_CATCHUP_BLOCK_DOWNLOAD_RETRY_ATTEMPTS, MAX_TXN_LIFE,
 };
 pub use writer::{
-    export_catchpoint_file, select_catchpoint_file_version, ExportOptions, ExportResult,
+    export_catchpoint_file, export_catchpoint_first_stage, finish_catchpoint_file,
+    select_catchpoint_file_version, CatchpointFirstStage, ExportOptions, ExportResult,
     BALANCES_PER_CATCHPOINT_FILE_CHUNK, DEFAULT_MAX_BAL_LOOKBACK,
     RESOURCES_PER_CATCHPOINT_FILE_CHUNK,
 };

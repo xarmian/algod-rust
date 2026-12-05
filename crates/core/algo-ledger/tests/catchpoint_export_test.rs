@@ -952,11 +952,23 @@ fn export_splits_multiple_oversized_accounts_resources() {
 #[test]
 fn export_zeroes_pre_horizon_online_update_round() {
     let src = build_source_db();
-    // A row older than the horizon (1000 + 1 - 320 = 681) for a new address.
+    // Rows older than the horizon (1000 + 1 - 320 = 681) for a new address:
+    // go's tracker keeps only the newest (issue #2748: `onlineAccountsDelete`),
+    // which has voting data (`{"D": 5000, "Y": 9}`, VoteLastValid set).
+    let voting_blob = vec![0x82, 0xa1, b'D', 0xcd, 0x13, 0x88, 0xa1, b'Y', 9];
+    for updround in [50i64, 100] {
+        src.execute(
+            "INSERT INTO onlineaccounts(address, updround, normalizedonlinebalance, votelastvalid, data) \
+             VALUES(?1, ?2, 7, 5000, ?3)",
+            params![addr(9).to_vec(), updround, voting_blob],
+        )
+        .unwrap();
+    }
+    // An address whose only pre-horizon row has no voting data: go deletes it.
     src.execute(
         "INSERT INTO onlineaccounts(address, updround, normalizedonlinebalance, votelastvalid, data) \
          VALUES(?1, 100, 7, 5000, ?2)",
-        params![addr(9).to_vec(), online_blob(9)],
+        params![addr(10).to_vec(), online_blob(10)],
     )
     .unwrap();
 
@@ -978,6 +990,17 @@ fn export_zeroes_pre_horizon_online_update_round() {
         updround, 0,
         "pre-horizon updateRound must be normalized to 0 (go: \
          catchpointOnlineAccountsIterWrapper.GetItem)"
+    );
+    let dropped: i64 = dst
+        .query_row(
+            "SELECT COUNT(*) FROM onlineaccounts WHERE address = ?1",
+            params![addr(10).to_vec()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        dropped, 0,
+        "a pre-horizon row without voting data is not in go's tracker (onlineAccountsDelete)"
     );
 
     // The label still verifies: the exporter hashes the normalized stream.
