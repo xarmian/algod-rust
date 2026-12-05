@@ -115,10 +115,14 @@ if listen == "yes":
                 "CatchpointInterval": int(interval), "CatchpointTracking": 2})
 json.dump(cfg, open(path, "w"))
 EOF
+    printf '%s' "$TOKEN" > "$dir/algod.token"
+    printf '%s' "$TOKEN" > "$dir/algod.admin.token"
     chmod -R a+rwX "$dir"
+    # algod directly, not the image's run.sh: its `algocfg set` rewrites
+    # config.json, and the relay came back with EnableGossipService true
+    # (run 47505612347)
     docker run -d --name "$(container "$name")" --network "$NET" --ip "$ip" \
-        -e ALGORAND_DATA=/algod/data -e ALGOD_PORT=8080 -e TOKEN="$TOKEN" -e ADMIN_TOKEN="$TOKEN" \
-        -e PEER_ADDRESS="$2" -v "$dir:/algod/data" "$GO_IMG" >/dev/null
+        -v "$dir:/algod/data" --entrypoint algod "$GO_IMG" -o -d /algod/data -p "$2" >/dev/null
 }
 
 start_rust() { # name bootstrap-multiaddr listen(yes/no)
