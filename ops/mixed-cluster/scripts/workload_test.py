@@ -780,6 +780,53 @@ class DriverTest(unittest.TestCase):
         rec = records(out)[0]
         self.assertEqual((rec["kind"], rec["user"]), ("workload_kmd", "algorand"))
 
+    def test_kmd_warmup_clears_a_stale_kmd_pid_first(self):
+        """Issue #2737: `goal kmd start` SIGTERMs the PID in kmd.pid first, so
+        the stale file must be dealt with before the first `kmd start`."""
+        env = FakeEnv()
+        w = wl.Workload(env, io.StringIO(), 1, funder=ADDR)
+        w.warm_kmd()
+        guard = [i for i, c in enumerate(env.cmds) if c == wl.clear_stale_kmd_pid_cmd()]
+        start = [i for i, c in enumerate(env.cmds) if "kmd start" in c]
+        self.assertTrue(guard and start, env.cmds)
+        self.assertLess(guard[0], start[0])
+
+    @unittest.skipUnless(os.path.isdir("/proc/self") and os.path.exists("/bin/sh"), "needs /proc and /bin/sh")
+    def test_stale_kmd_pid_is_dropped_unless_it_names_a_running_kmd(self):
+        import shutil
+        import subprocess
+        import tempfile
+        d = tempfile.mkdtemp()
+        os.makedirs(os.path.join(d, "kmd-v0.5"))
+        pid_file = os.path.join(d, "kmd-v0.5", "kmd.pid")
+
+        def run(pid):
+            if pid is None:
+                if os.path.exists(pid_file):
+                    os.remove(pid_file)
+            else:
+                with open(pid_file, "w") as f:
+                    f.write("{}\n".format(pid))
+            rc = subprocess.run(["/bin/sh", "-c", wl.clear_stale_kmd_pid_cmd(d)], check=False).returncode
+            return rc, os.path.exists(pid_file)
+
+        # a live process that is not kmd (this test), e.g. algod after a restart
+        self.assertEqual(run(os.getpid()), (0, False))
+        # no such process
+        self.assertEqual(run(2 ** 22 + 12345), (0, False))
+        # no file at all
+        self.assertEqual(run(None), (0, False))
+        # a running kmd keeps its file
+        kmd = os.path.join(d, "kmd")
+        shutil.copy(shutil.which("sleep"), kmd)
+        p = subprocess.Popen([kmd, "30"])
+        try:
+            self.assertEqual(run(p.pid), (0, True))
+        finally:
+            p.kill()
+            p.wait()
+            shutil.rmtree(d, ignore_errors=True)
+
     def test_kmd_never_ready_aborts_setup_with_a_record(self):
         class DeadKmd(FakeEnv):
             def goal(self, args, timeout=180):
