@@ -185,6 +185,17 @@ record() {  # record <name> <pass|fail|warn> <detail>
 
 teardown() {
     local rc=$?
+    # The workflow's "Collect container logs on failure" step runs after this
+    # teardown and finds no containers, so a failed run keeps each phase6
+    # container's log and state here (issue #2737).
+    if [ "$rc" -ne 0 ] && [ -n "${OUT_DIR:-}" ]; then
+        local dir="$OUT_DIR/container-logs/at-teardown" c
+        mkdir -p "$dir"
+        for c in $(docker ps -a --format '{{.Names}}' 2>/dev/null | grep '^phase6-'); do
+            docker logs --timestamps "$c" > "$dir/$c.log" 2>&1 || true
+            echo "$c $(docker inspect -f '{{json .State}} restarts={{.RestartCount}}' "$c" 2>&1)"                 >> "$dir/state.txt"
+        done
+    fi
     if [ "$KEEP_CLUSTER" = "1" ]; then
         echo ""
         echo "KEEP_CLUSTER=1 — leaving the cluster up. Tear down with:"

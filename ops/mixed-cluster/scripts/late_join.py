@@ -154,6 +154,7 @@ def main(argv=None):
     rc, out = env.sh("chmod 700 {}/kmd-v0.5; mkdir -p {}".format(wl.DATA_DIR, wl.WORK_DIR))
     if rc != 0:
         raise SystemExit("cannot prepare container: " + out)
+    wl.clear_stale_kmd_pid(env)  # issue #2737
     for attempt in range(30):  # cold kmd can refuse the first calls
         rc, out = env.goal("kmd start -t 0")
         rc2, out2 = env.goal("wallet list")

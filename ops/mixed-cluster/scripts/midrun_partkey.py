@@ -245,6 +245,7 @@ def main(argv=None):
         return 1 if problems else 0
 
     rc, out = env.sh("chmod 700 {}/kmd-v0.5; mkdir -p {}".format(wl.DATA_DIR, wl.WORK_DIR))
+    wl.clear_stale_kmd_pid(env)  # issue #2737
     for _ in range(30):  # a cold kmd can refuse the first calls
         env.goal("kmd start -t 0")
         if env.goal("wallet list")[0] == 0:
