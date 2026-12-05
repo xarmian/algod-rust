@@ -364,7 +364,7 @@ pub struct CatchpointFirstStage {
 }
 
 /// The first stage of a catchpoint (go: `catchpointTracker.finishFirstStage`
-/// + `generateCatchpointData`): the label components and the data file
+/// and `generateCatchpointData`): the label components and the data file
 /// (`stage1_path`, a tar of the SP context and the balances chunks) from the
 /// tracker state `conn` holds, which must be that of `opts.balances_round`.
 /// `opts.blocks_round` and `opts.block_header_digest` are not used.
