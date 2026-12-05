@@ -60,7 +60,7 @@ async fn replace_keeps_the_current_connections_as_go_does() {
 
     let node = build_node(false);
     node.phonebook()
-        .replace_peer_list(&[relay_addr.to_string()], "test", RELAY_ROLE);
+        .replace_peer_list(std::slice::from_ref(&relay_addr), "test", RELAY_ROLE);
     node.start_arc().await.expect("node start");
     node.request_connect_outgoing(false).await;
 
