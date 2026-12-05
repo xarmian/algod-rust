@@ -674,16 +674,24 @@ impl CatchupFetchPass {
             let addrs = |list: &[Arc<dyn UnicastPeer>]| -> Vec<String> {
                 list.iter().map(|p| p.get_address().to_string()).collect()
             };
-            // RED (#2723): main's behaviour, every connection is ConnectedOut
-            // and the phonebook classes are never fed.
+            let http = self.http.is_some();
             let mut by_class = self
                 .peer_addrs
                 .by_class
                 .lock()
                 .expect("pass peer lists lock poisoned");
-            let mut out = addrs(&peers.outgoing);
-            out.extend(addrs(&peers.incoming));
-            by_class[class_index(PeerClassKind::ConnectedOut)] = out;
+            by_class[class_index(PeerClassKind::ConnectedOut)] = addrs(&peers.outgoing);
+            by_class[class_index(PeerClassKind::ConnectedIn)] = addrs(&peers.incoming);
+            by_class[class_index(PeerClassKind::PhonebookRelays)] = if http {
+                peers.relays.clone()
+            } else {
+                Vec::new()
+            };
+            by_class[class_index(PeerClassKind::PhonebookArchivalNodes)] = if http {
+                peers.archival.clone()
+            } else {
+                Vec::new()
+            };
         }
         // go: `psp, getPeerErr := peerSelector.getNextPeer()` (`service.go:337`)
         let psp = self
@@ -697,12 +705,12 @@ impl CatchupFetchPass {
         // a connected peer is asked over WS, a phonebook peer over HTTP.
         let result = match psp.peer_class {
             PeerClassKind::ConnectedOut | PeerClassKind::ConnectedIn => {
-                let Some(peer) = peers
-                    .outgoing
-                    .iter()
-                    .chain(peers.incoming.iter())
-                    .find(|p| p.get_address() == psp.peer_id)
-                else {
+                let list = if psp.peer_class == PeerClassKind::ConnectedOut {
+                    &peers.outgoing
+                } else {
+                    &peers.incoming
+                };
+                let Some(peer) = list.iter().find(|p| p.get_address() == psp.peer_id) else {
                     // The selector refreshed from this very list, so it only
                     // names a listed peer; treat the impossible case as go's
                     // no-peer.
