@@ -747,7 +747,6 @@ impl CatchupService {
 
     /// [`Self::stuck_in_a_row_after`], then go's
     /// `s.net.RequestConnectOutgoing(true, s.ctx.Done())` when it says so.
-    #[allow(dead_code)] // RED (#2724)
     fn after_sync(
         stuck_in_a_row: i64,
         before: Round,
@@ -1154,8 +1153,13 @@ impl CatchupService {
                     if pass(vec![reply_tx]) == SyncExitReason::Stopping {
                         break;
                     }
-                    // RED (#2724): no stuckInARow bookkeeping yet.
-                    let _ = (&mut stuck_in_a_row, failure_peer_refresh_rate);
+                    stuck_in_a_row = Self::after_sync(
+                        stuck_in_a_row,
+                        curr,
+                        ledger.next_round(),
+                        failure_peer_refresh_rate,
+                        &fetcher,
+                    );
                 }
                 Wake::Timeout => {
                     let stall_wait = ledger.apply_stall_retry_in(curr);
@@ -1185,8 +1189,13 @@ impl CatchupService {
                             if pass(Vec::new()) == SyncExitReason::Stopping {
                                 break;
                             }
-                            // RED (#2724): no stuckInARow bookkeeping yet.
-                            let _ = (&mut stuck_in_a_row, failure_peer_refresh_rate);
+                            stuck_in_a_row = Self::after_sync(
+                                stuck_in_a_row,
+                                curr,
+                                ledger.next_round(),
+                                failure_peer_refresh_rate,
+                                &fetcher,
+                            );
                         }
                     }
                 }

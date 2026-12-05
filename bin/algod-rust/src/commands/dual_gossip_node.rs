@@ -607,8 +607,10 @@ impl GossipNode for DualGossipNode {
     /// (`network/hybridNetwork.go:192-197`): both legs in parallel, returning
     /// when both are done (issue #2724).
     async fn request_connect_outgoing(&self, replace: bool) {
-        // RED (#2724): main's behaviour.
-        self.primary.request_connect_outgoing(replace).await;
+        tokio::join!(
+            self.primary.request_connect_outgoing(replace),
+            self.secondary.request_connect_outgoing(replace)
+        );
     }
 
     fn get_peers(&self, options: &[PeerOption]) -> Vec<Arc<dyn Peer>> {
