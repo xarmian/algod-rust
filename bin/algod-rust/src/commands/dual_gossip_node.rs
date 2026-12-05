@@ -110,15 +110,32 @@ impl DualGossipNode {
     /// the P2P transport's own identity key (`algo_p2p::P2pTransport::identity_signing_key`),
     /// reused as the signer for the WS leg's netidentity challenges — see
     /// this module's doc comment.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
         primary: Arc<dyn GossipNode>,
         secondary: Arc<dyn GossipNode>,
         identity_signing_key: SigningKey,
     ) -> Self {
+        Self::with_identity(
+            primary,
+            secondary,
+            Arc::new(HybridIdentityCoordinator::new(identity_signing_key)),
+        )
+    }
+
+    /// [`Self::new`] around an identity table that already exists: go's
+    /// `NewHybridP2PNetwork` makes one tracker and gives it to both legs
+    /// (`network/hybridNetwork.go:50`, `:66`, `:71-75`), so the P2P leg can
+    /// have it before it starts (issue #2720).
+    pub fn with_identity(
+        primary: Arc<dyn GossipNode>,
+        secondary: Arc<dyn GossipNode>,
+        identity: Arc<HybridIdentityCoordinator>,
+    ) -> Self {
         Self {
             primary,
             secondary,
-            identity: Arc::new(HybridIdentityCoordinator::new(identity_signing_key)),
+            identity,
             mesh_target_conn_count: DEFAULT_GOSSIP_FANOUT,
             mesh_interval: DEFAULT_MESH_INTERVAL,
             mesh_cancel: CancellationToken::new(),
@@ -157,18 +174,6 @@ impl DualGossipNode {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn identity(&self) -> &HybridIdentityCoordinator {
         self.identity.as_ref()
-    }
-
-    /// The same coordinator as [`Self::identity`], `Arc`-cloned (issue
-    /// #1445) so a caller can hand it to [`LegIdentityDedupHook`]s wired
-    /// into the underlying WS and P2P transports *before* this
-    /// `DualGossipNode` itself is wrapped in its own `Arc` — see
-    /// `participate.rs`'s `Hybrid`-mode construction, which needs the
-    /// coordinator to call `WebsocketNetwork::set_identity`/
-    /// `P2pTransport::set_identity_dedup_hook` on the concrete transports
-    /// in scope there.
-    pub fn identity_arc(&self) -> Arc<HybridIdentityCoordinator> {
-        Arc::clone(&self.identity)
     }
 }
 
@@ -351,24 +356,45 @@ pub struct HybridIdentityCoordinator {
     /// through this coordinator. Those wrapper methods remain exercised by
     /// this module's own tests, proving the coordinator's mechanism end to
     /// end (see the struct doc comment above).
+    ///
+    /// `None` for [`Self::new_tracker`], go's bare `NewIdentityTracker()`.
     #[cfg_attr(not(test), allow(dead_code))]
-    signing_key: SigningKey,
+    signing_key: Option<SigningKey>,
     tracker: Mutex<IdentityTracker<VerifyingKey, IdentityConnId>>,
 }
 
 impl HybridIdentityCoordinator {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(signing_key: SigningKey) -> Self {
         Self {
-            signing_key,
+            signing_key: Some(signing_key),
             tracker: Mutex::new(IdentityTracker::new()),
         }
+    }
+
+    /// Only the shared claim table, go's `identityTracker :=
+    /// NewIdentityTracker()` (`network/hybridNetwork.go:50`): created before
+    /// either leg exists, so it can be handed to the P2P transport at start
+    /// (issue #2720). The signing key lives in the legs themselves.
+    pub fn new_tracker() -> Self {
+        Self {
+            signing_key: None,
+            tracker: Mutex::new(IdentityTracker::new()),
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn key(&self) -> &SigningKey {
+        self.signing_key
+            .as_ref()
+            .expect("a tracker-only coordinator has no signing key")
     }
 
     /// This node's own verified identity public key — the same key both
     /// legs' identity material derives from.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn public_key(&self) -> VerifyingKey {
-        self.signing_key.verifying_key()
+        self.key().verifying_key()
     }
 
     /// Message 1 (initiator side): build a signed identity challenge to
@@ -379,7 +405,7 @@ impl HybridIdentityCoordinator {
         &self,
         public_address: &str,
     ) -> (IdentityChallengeSigned, IdentityChallengeValue) {
-        algo_network::generate_challenge(&self.signing_key, public_address)
+        algo_network::generate_challenge(self.key(), public_address)
     }
 
     /// Message 2 (responder side): verify an inbound challenge and build
@@ -398,7 +424,7 @@ impl HybridIdentityCoordinator {
         ),
         IdentityError,
     > {
-        algo_network::verify_challenge_and_respond(header_value, &self.signing_key, our_addresses)
+        algo_network::verify_challenge_and_respond(header_value, self.key(), our_addresses)
     }
 
     /// Message 2 verification (initiator side): verify the responder's
@@ -416,11 +442,7 @@ impl HybridIdentityCoordinator {
         ),
         IdentityError,
     > {
-        algo_network::verify_challenge_response(
-            response_header,
-            expected_challenge,
-            &self.signing_key,
-        )
+        algo_network::verify_challenge_response(response_header, expected_challenge, self.key())
     }
 
     /// Claim `identity` for the connection `conn` on leg `leg`, once its
@@ -1092,6 +1114,80 @@ mod tests {
     // -----------------------------------------------------------------------
     // Live wiring: TestHybridNetwork_DuplicateConn parity (issue #1445)
     // -----------------------------------------------------------------------
+
+    /// Issue #2720: the P2P leg of a Hybrid node has the shared identity
+    /// table before it starts, as go hands `identityOpts{tracker}` to
+    /// `NewP2PNetwork` at construction (`network/hybridNetwork.go:50`, `:66`).
+    /// The node's very first P2P connection, the bootstrap dial its start
+    /// makes, is claimed in the table; with the hook set after `start` it
+    /// was not.
+    #[tokio::test]
+    async fn the_p2p_legs_first_connection_is_claimed_in_the_shared_table() {
+        use crate::commands::p2p_transport::{P2pTransport, P2pTransportConfig};
+        use libp2p::multiaddr::Protocol;
+
+        fn p2p_config(bootstrap_peers: Vec<libp2p::Multiaddr>, listen: bool) -> P2pTransportConfig {
+            P2pTransportConfig {
+                network_id: "test-2720".to_string(),
+                listen_multiaddr: listen.then(|| "/ip4/127.0.0.1/tcp/0".parse().unwrap()),
+                bootstrap_peers,
+                persist_peer_id: false,
+                data_dir: None,
+                private_key_path: None,
+                enable_dht_providers: false,
+                dht_mode: String::new(),
+                gossip_fanout: 4,
+                incoming_connections_limit: -1,
+                is_listen_server: listen,
+                relay_messages: true,
+                force_fetch_transactions: false,
+                enable_vote_compression: true,
+                enable_gossip_service: true,
+                disable_v22_protocol: false,
+            }
+        }
+
+        let peer = P2pTransport::start(p2p_config(vec![], true))
+            .await
+            .expect("peer starts");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while peer.listen_addrs().is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let peer_addr = peer
+            .listen_addrs()
+            .first()
+            .cloned()
+            .expect("peer listens")
+            .with(Protocol::P2p(peer.peer_id()));
+
+        // The Hybrid node: the table first, then the P2P leg with its hook.
+        let table = Arc::new(HybridIdentityCoordinator::new_tracker());
+        let node = P2pTransport::start_with_identity_dedup_hook(
+            p2p_config(vec![peer_addr], false),
+            Some(Arc::new(LegIdentityDedupHook::new(
+                Arc::clone(&table),
+                IdentityLeg::P2p,
+            ))),
+        )
+        .await
+        .expect("node starts");
+
+        let peer_key = peer.identity_signing_key().verifying_key();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while table.claimant(&peer_key).is_none() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            table.claimant(&peer_key),
+            Some(IdentityConnId {
+                leg: IdentityLeg::P2p,
+                conn: peer.peer_id().to_string(),
+            }),
+            "the bootstrap connection must be claimed (node connections: {})",
+            node.connected_peer_count()
+        );
+    }
 
     /// TDD anchor for issue #1445: a real relay (`WebsocketNetwork` +
     /// `P2pTransport`, both wired to one shared `HybridIdentityCoordinator`
