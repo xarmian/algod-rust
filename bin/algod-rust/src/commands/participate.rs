@@ -763,6 +763,8 @@ impl BlockFetcher for FallbackBlockFetcher {
 struct RunningAgreementCycle {
     handle: algo_agreement::service::ServiceHandle,
     catchup_service: CatchupService,
+    /// `true` once `catchup_service`'s first sync has returned.
+    initial_sync_rx: tokio::sync::watch::Receiver<bool>,
 }
 
 /// A [`crate::live_catchup::NormalSyncControl`] that pauses/resumes the live
@@ -878,10 +880,6 @@ struct ParticipateAgreementControl {
     network_mode: NetworkMode,
     p2p_transport: Option<Arc<P2pTransport>>,
     catchup_parallel_blocks: u64,
-    /// Set once a catchup service's first sync has returned: go's
-    /// `catchupService.InitialSyncDone`, which starts the transaction syncer
-    /// (`node/node.go:425`, issue #2732).
-    initial_sync_done: Arc<tokio::sync::watch::Sender<bool>>,
     /// go's `node.txPoolSyncerService`, stopped by `pause` and restarted by
     /// `resume` as `SetCatchpointCatchupMode` does (`node/node.go:1271-1320`,
     /// issue #2735).
@@ -1068,7 +1066,9 @@ impl ParticipateAgreementControl {
             _ => ws_block_fetcher,
         };
         let catchup_ledger: Arc<dyn algo_ledger::CatchupLedger> = catchup_bridge;
-        let initial_sync_done = Arc::clone(&self.initial_sync_done);
+        // go's `catchupService.InitialSyncDone`, made anew by every
+        // `catchupService.Start` (issues #2732, #2735).
+        let (initial_sync_done, initial_sync_rx) = tokio::sync::watch::channel(false);
         let catchup_service = CatchupService::start_with_initial_sync_hook(
             cert_rx,
             catchup_ledger,
@@ -1124,6 +1124,7 @@ impl ParticipateAgreementControl {
         Ok(RunningAgreementCycle {
             handle,
             catchup_service,
+            initial_sync_rx,
         })
     }
 }
@@ -1155,6 +1156,7 @@ impl crate::live_catchup::NormalSyncControl for ParticipateAgreementControl {
                 let RunningAgreementCycle {
                     handle,
                     mut catchup_service,
+                    initial_sync_rx: _,
                 } = cycle;
                 // Mirrors `run`'s original shutdown order: agreement service
                 // before catchup service, so no new certificates are handed
@@ -1167,6 +1169,12 @@ impl crate::live_catchup::NormalSyncControl for ParticipateAgreementControl {
                 warn!(error = %e, "agreement pause: shutdown task panicked");
             }
             info!("consensus participation paused for live catchpoint catchup");
+        }
+        // go `SetCatchpointCatchupMode(true)`: `txPoolSyncerService.Stop()`
+        // after `catchupService.Stop()` (`node/node.go:1298-1299`, issue
+        // #2735).
+        if let Some(tx_syncer) = &self.tx_syncer {
+            tx_syncer.stop().await;
         }
     }
 
@@ -1195,7 +1203,15 @@ impl crate::live_catchup::NormalSyncControl for ParticipateAgreementControl {
         let built = tokio::task::spawn_blocking(move || this.build_cycle()).await;
         match built {
             Ok(Ok(cycle)) => {
+                let mut initial_sync_rx = cycle.initial_sync_rx.clone();
                 *guard = Some(cycle);
+                // go `txPoolSyncerService.Start(catchupService.InitialSyncDone)`
+                // (`node/node.go:425`, `:1318`; issues #2732, #2735).
+                if let Some(tx_syncer) = &self.tx_syncer {
+                    tx_syncer.start_after(async move {
+                        let _ = initial_sync_rx.wait_for(|done| *done).await;
+                    });
+                }
             }
             Ok(Err(e)) => {
                 warn!(error = %e, "failed to resume consensus participation after live catchpoint catchup");
@@ -1366,7 +1382,6 @@ impl ParticipateAgreementControl {
             network_mode: self.network_mode,
             p2p_transport: self.p2p_transport.clone(),
             catchup_parallel_blocks: self.catchup_parallel_blocks,
-            initial_sync_done: Arc::clone(&self.initial_sync_done),
             tx_syncer: self.tx_syncer.clone(),
             catchup_gossip_block_fetch_timeout: self.catchup_gossip_block_fetch_timeout,
             running: tokio::sync::Mutex::new(None),
@@ -8523,11 +8538,9 @@ pub async fn run(
     // crash, but a real coverage gap tracked as a follow-up rather than
     // silently absorbed.
     // -----------------------------------------------------------------------
-    // go starts the syncer on the catchup service's `InitialSyncDone`
-    // (`node/node.go:425`): the first round waits for the first catchup sync
-    // to return (issue #2732).
-    let (initial_sync_done, mut initial_sync_rx) = tokio::sync::watch::channel(false);
-    let initial_sync_done = Arc::new(initial_sync_done);
+    // `ParticipateAgreementControl::resume` starts it on the catchup
+    // service's `InitialSyncDone` and `pause` stops it, as go's node does
+    // (`node/node.go:425`, `:1271-1320`; issues #2732, #2735).
     let tx_syncer = Arc::new(algo_network::TxSyncer::new(
         tx_syncer_config,
         tx_sync_pool_aggregate,
@@ -8542,9 +8555,6 @@ pub async fn run(
             tx_seen_cache.clone(),
         )),
     ));
-    tx_syncer.start_after(async move {
-        let _ = initial_sync_rx.wait_for(|done| *done).await;
-    });
 
     // -----------------------------------------------------------------------
     // 3c. Optional: start the REST API server.
@@ -8623,7 +8633,6 @@ pub async fn run(
         network_mode,
         p2p_transport: p2p_transport.clone(),
         catchup_parallel_blocks: node_config.catchup_parallel_blocks,
-        initial_sync_done: Arc::clone(&initial_sync_done),
         tx_syncer: Some(tx_syncer.clone()),
         // go: `CatchupGossipBlockFetchTimeoutSec` (`config.Local`, issue
         // #1292) is `int` (seconds) and always non-negative in practice;
@@ -17068,7 +17077,6 @@ mod tests {
             network_mode: NetworkMode::WsOnly,
             p2p_transport: None,
             catchup_parallel_blocks: 4,
-            initial_sync_done: Arc::new(tokio::sync::watch::channel(false).0),
             tx_syncer: Some(tx_syncer),
             catchup_gossip_block_fetch_timeout: Duration::from_secs(4),
             running: tokio::sync::Mutex::new(None),

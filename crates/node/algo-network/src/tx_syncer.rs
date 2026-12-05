@@ -637,6 +637,9 @@ impl TxSyncer {
                                 }
                             }
                         }
+                        // go waits `time.After(syncInterval)` from the end of
+                        // the round (`rpcs/txSyncer.go:84-92`, issue #2735).
+                        ticker.reset();
                     }
                 }
             }
