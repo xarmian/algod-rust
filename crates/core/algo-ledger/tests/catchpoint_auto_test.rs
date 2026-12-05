@@ -94,11 +94,12 @@ fn read_catchpoint_header(path: &std::path::Path) -> algo_ledger::catchpoint::Ca
 fn catchpoint_file_has_entry(path: &std::path::Path, name: &str) -> bool {
     let bytes = std::fs::read(path).unwrap();
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&bytes[..]));
-    let found = archive
-        .entries()
-        .unwrap()
-        .any(|e| e.unwrap().path().unwrap().to_string_lossy() == name);
-    found
+    for entry in archive.entries().unwrap() {
+        if entry.unwrap().path().unwrap().to_string_lossy() == name {
+            return true;
+        }
+    }
+    false
 }
 
 fn temp_ledger_path(test_name: &str) -> std::path::PathBuf {

@@ -93,8 +93,8 @@ use rusqlite::Connection;
 use sha2::{Digest, Sha512_256};
 
 use super::types::{
-    CatchpointError, CatchpointFileHeader, CATCHPOINT_FILE_VERSION_V6, CATCHPOINT_FILE_VERSION_V7,
-    CATCHPOINT_FILE_VERSION_V8,
+    AccountTotals, CatchpointError, CatchpointFileHeader, CATCHPOINT_FILE_VERSION_V6,
+    CATCHPOINT_FILE_VERSION_V7, CATCHPOINT_FILE_VERSION_V8,
 };
 use super::verify::{
     build_sp_verification_blob, count_accounts, encode_account_totals, encode_mixed_map,
