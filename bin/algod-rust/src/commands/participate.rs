@@ -1057,6 +1057,9 @@ impl ParticipateAgreementControl {
                 // go's `DisableNetworking` gates (`catchup/service.go:657,
                 // 685,708`, issue #2725).
                 disable_networking: self.node_config.disable_networking,
+                // go's `s.followLatest = s.cfg.EnableFollowMode`
+                // (`catchup/service.go:148`, issue #2729).
+                follow_latest: self.node_config.enable_follow_mode,
             },
         );
         info!("catchup service (re)started");

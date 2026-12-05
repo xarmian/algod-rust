@@ -241,6 +241,18 @@ pub trait BlockFetcher: Send + Sync {
     /// uses a 30-second default.
     fn fetch_block(&self, round: Round) -> Result<FetchedBlockCert, FetchError>;
 
+    /// One fetch of `round`, and the peer that answered: go's `psp.Peer`,
+    /// the key of `fetchAndWrite`'s `peerErrors` (`catchup/service.go:301`,
+    /// `:365-369`), so "no block" answers are counted per peer (issue #2729).
+    /// `None`: a fetcher that does not name its peer; all its answers count
+    /// as one peer's.
+    fn fetch_block_attempt(
+        &self,
+        round: Round,
+    ) -> (Result<FetchedBlockCert, FetchError>, Option<String>) {
+        (self.fetch_block(round), None)
+    }
+
     /// The fetcher one periodic catchup pass uses for all its rounds, or
     /// `None` to use `self`.
     ///
@@ -440,6 +452,10 @@ pub struct CatchupConfig {
     /// `DisableNetworking`: no startup sync, no periodic sync and no
     /// certificate fetch (`catchup/service.go:657,685,708-711`).
     pub disable_networking: bool,
+    /// `EnableFollowMode`: go's `s.followLatest` (`catchup/service.go:148`).
+    /// A "no block" answer then pauses `followLatestBackoff` and is not
+    /// counted against the peer (`:362-370`, issue #2729).
+    pub follow_latest: bool,
 }
 
 impl Default for CatchupConfig {
@@ -448,6 +464,7 @@ impl Default for CatchupConfig {
             parallel_blocks: CatchupService::DEFAULT_PARALLEL_BLOCKS,
             failure_peer_refresh_rate: CatchupService::DEFAULT_FAILURE_PEER_REFRESH_RATE,
             disable_networking: false,
+            follow_latest: false,
         }
     }
 }
@@ -530,6 +547,10 @@ struct FetchPolicy {
     wall_bound: Duration,
     /// How a fetch worker thread is started.
     spawner: WorkerSpawner,
+    /// go's `s.followLatest` (`EnableFollowMode`).
+    follow_latest: bool,
+    /// go's `catchupRetryLimit` (`catchup/service.go:47`).
+    retry_limit: u32,
 }
 
 impl Default for FetchPolicy {
@@ -540,6 +561,8 @@ impl Default for FetchPolicy {
             no_block_backoff: Duration::from_millis(100),
             wall_bound: Duration::from_secs(30),
             spawner: WorkerSpawner(Arc::new(|builder, body| builder.spawn(body))),
+            follow_latest: false,
+            retry_limit: CatchupService::CATCHUP_RETRY_LIMIT,
         }
     }
 }
@@ -590,6 +613,13 @@ struct PassCtx {
     /// Gated workers sleep here until the cursor moves or the pass stops
     /// (no polling).
     progress: (std::sync::Mutex<()>, std::sync::Condvar),
+    /// The ledger's `SeedLookback`: a failed round waits for the ledger to
+    /// have round `r - seedLookback` before it retries (go's
+    /// `lookbackComplete`, `catchup/service.go:568-571`, `:378-386`).
+    seed_lookback: AtomicU64,
+    /// Workers waiting for their lookback round: the apply loop wakes them
+    /// as it moves.
+    lookback_waiters: AtomicU64,
 }
 
 impl PassCtx {
@@ -607,7 +637,42 @@ impl PassCtx {
             workers: AtomicU64::new(0),
             progress_version: AtomicU64::new(0),
             progress: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
+            seed_lookback: AtomicU64::new(2),
+            lookback_waiters: AtomicU64::new(0),
         }
+    }
+
+    /// go's `case <-lookbackComplete:` after a failed fetch
+    /// (`catchup/service.go:378-386`): wait until the ledger has round
+    /// `round - seedLookback` (`s.ledger.WaitMem(r.SubSaturate(seedLookback))`,
+    /// `:568-571`; round 0 is always there), or the pass stops. `false`: the
+    /// pass stopped.
+    #[allow(dead_code)] // RED (#2729): not called yet.
+    fn wait_for_lookback(
+        &self,
+        ledger: &dyn CatchupLedger,
+        round: Round,
+        stop: &AtomicBool,
+    ) -> bool {
+        let target = round
+            .0
+            .saturating_sub(self.seed_lookback.load(Ordering::SeqCst));
+        self.lookback_waiters.fetch_add(1, Ordering::SeqCst);
+        let done = loop {
+            if stop.load(Ordering::SeqCst) {
+                break false;
+            }
+            let seen = self.progress_version();
+            if target == 0
+                || target < self.applied.load(Ordering::SeqCst)
+                || target < ledger.next_round().0
+            {
+                break true;
+            }
+            self.wait_for_progress(seen, stop);
+        };
+        self.lookback_waiters.fetch_sub(1, Ordering::SeqCst);
+        done
     }
 
     /// Claim the next round to fetch under the tip gate: while no fetch has
@@ -698,6 +763,7 @@ impl CatchupService {
         trigger_rx: &Receiver<SyncWaiter>,
         syncing_since_ns: &Arc<AtomicI64>,
         parallel_blocks: u64,
+        follow_latest: bool,
         prev_block_fetch_time: &std::sync::Mutex<Option<std::time::Instant>>,
         mut waiters: Vec<SyncWaiter>,
     ) -> SyncExitReason {
@@ -707,6 +773,7 @@ impl CatchupService {
             shutdown_rx,
             syncing_since_ns,
             parallel_blocks,
+            follow_latest,
             prev_block_fetch_time,
             Some(trigger_rx),
             &mut waiters,
@@ -944,6 +1011,7 @@ impl CatchupService {
                 parallel_blocks,
                 failure_peer_refresh_rate,
                 disable_networking: false,
+                follow_latest: false,
             },
             round_time_estimate,
         )
@@ -960,6 +1028,7 @@ impl CatchupService {
             parallel_blocks,
             failure_peer_refresh_rate,
             disable_networking,
+            follow_latest,
         } = config;
         // go's `s.parallelBlocks != 0` gates (`catchup/service.go:657,678,
         // 690`) read the configured value, before the clamp below.
@@ -1008,6 +1077,7 @@ impl CatchupService {
                     failure_peer_refresh_rate,
                     sync_enabled,
                     disable_networking,
+                    follow_latest,
                 );
             })
             .expect("failed to spawn catchup-service thread");
@@ -1108,6 +1178,7 @@ impl CatchupService {
         failure_peer_refresh_rate: i64,
         sync_enabled: bool,
         disable_networking: bool,
+        follow_latest: bool,
     ) {
         info!("catchup service started");
         // go's `s.prevBlockFetchTime`, a `Service` field: it outlives a pass.
@@ -1120,6 +1191,7 @@ impl CatchupService {
                 &trigger_rx,
                 &syncing_since_ns,
                 parallel_blocks,
+                follow_latest,
                 &prev_block_fetch_time,
                 waiters,
             )
@@ -1475,6 +1547,7 @@ impl CatchupService {
         shutdown_rx: &Receiver<()>,
         syncing_since_ns: &Arc<AtomicI64>,
         parallel_blocks: u64,
+        follow_latest: bool,
         prev_block_fetch_time: &std::sync::Mutex<Option<std::time::Instant>>,
         triggers: Option<&Receiver<SyncWaiter>>,
         waiters: &mut Vec<SyncWaiter>,
@@ -1498,7 +1571,10 @@ impl CatchupService {
             parallel_blocks,
             triggers,
             waiters,
-            FetchPolicy::default(),
+            FetchPolicy {
+                follow_latest,
+                ..FetchPolicy::default()
+            },
             None,
             prev_block_fetch_time,
         );
@@ -1658,10 +1734,18 @@ impl CatchupService {
     /// `N * threshold`.
     fn fetch_round_with_retries(
         fetcher: &dyn BlockFetcher,
+        ledger: &dyn CatchupLedger,
         round: Round,
         stop: &AtomicBool,
         ctx: &PassCtx,
     ) -> Result<FetchedBlockCert, FetchError> {
+        // RED (#2729): main's behaviour.
+        let _ = (
+            ledger,
+            ctx.policy.follow_latest,
+            ctx.policy.retry_limit,
+            &ctx.lookback_waiters,
+        );
         struct ProbeGuard<'a>(&'a PassCtx, u64);
         impl Drop for ProbeGuard<'_> {
             fn drop(&mut self) {
@@ -1818,6 +1902,8 @@ impl CatchupService {
         let next_to_fetch = Arc::new(AtomicU64::new(start_round.0));
         let stop = Arc::new(AtomicBool::new(false));
         let ctx = Arc::new(PassCtx::new(policy));
+        ctx.seed_lookback
+            .store(ledger.seed_lookback(), Ordering::SeqCst);
         if let Some(last) = last_round {
             // No worker fetches (or claims a result for) a round past the bound.
             ctx.window_limit.store(last, Ordering::SeqCst);
@@ -1915,8 +2001,14 @@ impl CatchupService {
                             return FetchOutcome::Unsupported;
                         }
                         FetchOutcome::Fetch(Box::new(
-                            Self::fetch_round_with_retries(fetcher.as_ref(), r, &stop, &ctx)
-                                .map(Arc::new),
+                            Self::fetch_round_with_retries(
+                                fetcher.as_ref(),
+                                ledger.as_ref(),
+                                r,
+                                &stop,
+                                &ctx,
+                            )
+                            .map(Arc::new),
                         ))
                     }))
                     .unwrap_or_else(|_| {
@@ -3529,8 +3621,10 @@ mod tests {
         // go gates the certificate path on `DisableNetworking` only
         // (`:707-712`): it still fetches.
         let with_cert = events_with_config(config, true);
+        // A certificate fetch with no peer asks for a mesh pass with
+        // `replace = true` (`:814`, issue #2729), never the startup `C`.
         assert!(
-            !with_cert.is_empty() && with_cert.chars().all(|c| c == 'P'),
+            with_cert.contains('P') && with_cert.chars().all(|c| c == 'P' || c == 'R'),
             "only the certificate's fetches: {with_cert}"
         );
     }
@@ -3577,6 +3671,217 @@ mod tests {
             CatchupService::periodic_tick_gate(est, est, true, false),
             None
         );
+    }
+
+    /// Answers every fetch with `answer` from the next peer of `peers`
+    /// (round robin), recording each attempt and when it was made.
+    struct PeerAnswerFetcher {
+        peers: Vec<&'static str>,
+        /// `Ok` once this many attempts were made; `u64::MAX`: never.
+        ok_after: u64,
+        no_block: bool,
+        attempts: std::sync::Mutex<Vec<std::time::Instant>>,
+    }
+
+    impl PeerAnswerFetcher {
+        fn new(peers: Vec<&'static str>, ok_after: u64, no_block: bool) -> Self {
+            Self {
+                peers,
+                ok_after,
+                no_block,
+                attempts: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn count(&self) -> u64 {
+            self.attempts.lock().unwrap().len() as u64
+        }
+    }
+
+    impl BlockFetcher for PeerAnswerFetcher {
+        fn fetch_block(&self, round: Round) -> Result<FetchedBlockCert, FetchError> {
+            self.fetch_block_attempt(round).0
+        }
+
+        fn fetch_block_attempt(
+            &self,
+            round: Round,
+        ) -> (Result<FetchedBlockCert, FetchError>, Option<String>) {
+            let n = {
+                let mut attempts = self.attempts.lock().unwrap();
+                attempts.push(std::time::Instant::now());
+                attempts.len() as u64
+            };
+            let peer = self.peers[((n - 1) as usize) % self.peers.len()].to_string();
+            let result = if n > self.ok_after {
+                Ok(FetchedBlockCert {
+                    block: make_valid_empty_block(round.0),
+                    cert: Some(make_cert(round.0)),
+                    raw_payset_blobs: None,
+                })
+            } else if self.no_block {
+                Err(FetchError::NoBlockForRound { round })
+            } else {
+                Err(FetchError::NetworkError("download failed".into()))
+            };
+            (result, Some(peer))
+        }
+    }
+
+    /// Runs `fetch_round_with_retries` for `round` on a fresh pass context.
+    fn retry_round(
+        fetcher: &PeerAnswerFetcher,
+        policy: FetchPolicy,
+        round: u64,
+    ) -> Result<FetchedBlockCert, FetchError> {
+        let (_ledger, ledger_dyn) = permissive_ledger();
+        let ctx = PassCtx::new(policy);
+        let stop = AtomicBool::new(false);
+        CatchupService::fetch_round_with_retries(
+            fetcher,
+            ledger_dyn.as_ref(),
+            Round(round),
+            &stop,
+            &ctx,
+        )
+    }
+
+    /// Issue #2729: go retries a failed download at once once its lookback
+    /// round is in the ledger (`catchup/service.go:378-387`), with no fixed
+    /// pause (algod-rust slept 100 ms).
+    #[test]
+    fn a_failed_download_is_retried_at_once_when_the_lookback_round_is_in() {
+        let fetcher = PeerAnswerFetcher::new(vec!["a"], 3, false);
+        let started = std::time::Instant::now();
+        assert!(retry_round(&fetcher, FetchPolicy::default(), 1).is_ok());
+        assert_eq!(fetcher.count(), 4);
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "three immediate retries, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Issue #2729: go counts "no block" answers per peer and quits once one
+    /// peer's count is already above `errNoBlockForRoundThreshold` (5) when it
+    /// answers again (`catchup/service.go:365-369`): the seventh answer of one
+    /// peer, with no pause in between.
+    #[test]
+    fn no_block_answers_end_the_round_once_one_peer_exceeds_the_threshold() {
+        let one = PeerAnswerFetcher::new(vec!["a"], u64::MAX, true);
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            retry_round(&one, FetchPolicy::default(), 1),
+            Err(FetchError::NoBlockForRound { .. })
+        ));
+        assert_eq!(one.count(), 7, "six counted answers, the seventh quits");
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "no pause between no-block answers outside follow mode, took {:?}",
+            started.elapsed()
+        );
+        // Two peers in turn: a1 b1 ... a6 b6, then a's seventh quits.
+        let two = PeerAnswerFetcher::new(vec!["a", "b"], u64::MAX, true);
+        assert!(retry_round(&two, FetchPolicy::default(), 1).is_err());
+        assert_eq!(two.count(), 13, "counted per peer, not per round");
+    }
+
+    /// Issue #2729: in follow mode go pauses `followLatestBackoff` after each
+    /// "no block" answer and does not count it (`catchup/service.go:362-364`):
+    /// only `catchupRetryLimit` ends the round.
+    #[test]
+    fn follow_mode_pauses_between_no_block_answers_and_never_counts_them() {
+        let fetcher = PeerAnswerFetcher::new(vec!["a"], u64::MAX, true);
+        let policy = FetchPolicy {
+            follow_latest: true,
+            no_block_backoff: Duration::from_millis(20),
+            retry_limit: 10,
+            ..FetchPolicy::default()
+        };
+        let started = std::time::Instant::now();
+        assert!(retry_round(&fetcher, policy, 1).is_err());
+        assert_eq!(fetcher.count(), 10, "only the retry limit ends it");
+        assert!(started.elapsed() >= Duration::from_millis(180));
+    }
+
+    /// Issue #2729: after a failed fetch go waits until the ledger has round
+    /// `r - seedLookback` before it retries (`catchup/service.go:378-386`,
+    /// `:568-571`), so a round far ahead of the ledger makes one request and
+    /// parks until the ledger catches up.
+    #[test]
+    fn a_failed_round_waits_for_its_lookback_round_before_retrying() {
+        let fetcher = Arc::new(PeerAnswerFetcher::new(vec!["a"], 1, false));
+        let ledger: Arc<dyn CatchupLedger> = Arc::new(SeedLookbackTwoLedger {
+            inner: MockCatchupLedger::new(Round(0)),
+        });
+        let ctx = Arc::new(PassCtx::new(FetchPolicy::default()));
+        ctx.seed_lookback.store(2, Ordering::SeqCst);
+        // Rounds below 5 are applied; round 8's lookback round 6 is not.
+        ctx.applied.store(5, Ordering::SeqCst);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let (fetcher, ledger, ctx, stop) = (
+                Arc::clone(&fetcher),
+                Arc::clone(&ledger),
+                Arc::clone(&ctx),
+                Arc::clone(&stop),
+            );
+            thread::spawn(move || {
+                CatchupService::fetch_round_with_retries(
+                    fetcher.as_ref(),
+                    ledger.as_ref(),
+                    Round(8),
+                    &stop,
+                    &ctx,
+                )
+            })
+        };
+        thread::sleep(Duration::from_millis(400));
+        assert_eq!(fetcher.count(), 1, "parked until round 6 is in the ledger");
+        ctx.applied.store(7, Ordering::SeqCst);
+        ctx.notify_progress();
+        let got = finishes_within(Duration::from_secs(10), move || worker.join().unwrap());
+        assert!(got.is_ok());
+        assert_eq!(fetcher.count(), 2);
+    }
+
+    /// Records certificate-path fetches (`P`) and mesh requests (`R`).
+    struct NoPeerMeshFetcher {
+        events: std::sync::Mutex<String>,
+    }
+
+    impl BlockFetcher for NoPeerMeshFetcher {
+        fn fetch_block(&self, _round: Round) -> Result<FetchedBlockCert, FetchError> {
+            self.events.lock().unwrap().push('P');
+            Err(FetchError::NoPeersAvailable)
+        }
+
+        fn request_connect_outgoing(&self, replace: bool) {
+            assert!(replace, "go asks with replace = true (service.go:814)");
+            self.events.lock().unwrap().push('R');
+        }
+    }
+
+    /// Issue #2729: go's `fetchRound` asks the network for new peers when it
+    /// has none, then tries again (`catchup/service.go:804-816`).
+    #[test]
+    fn a_certificate_fetch_with_no_peer_asks_for_a_mesh_pass() {
+        let fetcher = Arc::new(NoPeerMeshFetcher {
+            events: std::sync::Mutex::new(String::new()),
+        });
+        let fetcher_dyn: Arc<dyn BlockFetcher> = fetcher.clone();
+        let ledger: Arc<dyn CatchupLedger> = Arc::new(MockCatchupLedger::new(Round(0)));
+        let fork_count = Arc::new(AtomicU64::new(0));
+        let shutdown_rx = never_shutdown();
+        let _ = CatchupService::sync_cert_with_retry_limit(
+            &make_pending_cert(5),
+            &ledger,
+            &fetcher_dyn,
+            &shutdown_rx,
+            &fork_count,
+            3,
+        );
+        assert_eq!(fetcher.events.lock().unwrap().as_str(), "PRPRPR");
     }
 
     /// Issue #2724: a ledger that a sync moves never triggers the request.
@@ -5983,16 +6288,30 @@ mod tests {
             four_done_cv: std::sync::Condvar::new(),
         });
         let stop = Arc::new(AtomicBool::new(false));
+        let (_ledger, ledger_dyn) = permissive_ledger();
         let three = {
+            let ledger_dyn = ledger_dyn.clone();
             let (fetcher, ctx, stop) = (Arc::clone(&fetcher), Arc::clone(&ctx), Arc::clone(&stop));
             thread::spawn(move || {
-                CatchupService::fetch_round_with_retries(fetcher.as_ref(), Round(3), &stop, &ctx)
+                CatchupService::fetch_round_with_retries(
+                    fetcher.as_ref(),
+                    ledger_dyn.as_ref(),
+                    Round(3),
+                    &stop,
+                    &ctx,
+                )
             })
         };
         let four = {
             let (fetcher, ctx, stop) = (Arc::clone(&fetcher), Arc::clone(&ctx), Arc::clone(&stop));
             thread::spawn(move || {
-                CatchupService::fetch_round_with_retries(fetcher.as_ref(), Round(4), &stop, &ctx)
+                CatchupService::fetch_round_with_retries(
+                    fetcher.as_ref(),
+                    ledger_dyn.as_ref(),
+                    Round(4),
+                    &stop,
+                    &ctx,
+                )
             })
         };
         // Round 4 gave up at once (a single attempt, no probing of its own).
@@ -6134,6 +6453,7 @@ mod tests {
                 CatchupService::ROUND_TIME_ESTIMATE,
                 CatchupService::DEFAULT_FAILURE_PEER_REFRESH_RATE,
                 true,
+                false,
                 false,
             )
         });
@@ -6493,6 +6813,7 @@ mod tests {
                 CatchupService::ROUND_TIME_ESTIMATE,
                 CatchupService::DEFAULT_FAILURE_PEER_REFRESH_RATE,
                 true,
+                false,
                 false,
             )
         });
