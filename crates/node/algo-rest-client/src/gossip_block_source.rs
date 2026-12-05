@@ -538,6 +538,62 @@ pub enum PassFetchError {
     Failed(AlgoError),
 }
 
+/// The peers one [`CatchupFetchPass`] attempt may pick from, by go's peer
+/// class: what `net.GetPeers(class)` returns on a WS node
+/// (`network/wsNetwork.go:531-575`), re-read on every attempt.
+#[derive(Default)]
+pub struct PassPeers {
+    /// go's `PeersConnectedOut`: outgoing connections, fetched over WS.
+    pub outgoing: Vec<Arc<dyn UnicastPeer>>,
+    /// go's `PeersConnectedIn`: incoming connections, fetched over WS.
+    pub incoming: Vec<Arc<dyn UnicastPeer>>,
+    /// go's `PeersPhonebookRelays`: the phonebook's relay addresses
+    /// (`phonebook.GetAddresses(1000, RelayRole)`), fetched over HTTP.
+    pub relays: Vec<String>,
+    /// go's `PeersPhonebookArchivalNodes`: the phonebook's archival
+    /// addresses, fetched over HTTP.
+    pub archival: Vec<String>,
+}
+
+impl PassPeers {
+    /// Every peer as an outgoing connection: a transport without go's WS
+    /// classes (the P2P leg) and the tests that only need one class.
+    pub fn outgoing(peers: Vec<Arc<dyn UnicastPeer>>) -> Self {
+        Self {
+            outgoing: peers,
+            ..Self::default()
+        }
+    }
+}
+
+/// The current [`PassPeers`] addresses, by class, for the pass's selector.
+#[derive(Default)]
+struct PassPeersRetriever {
+    by_class: StdMutex<[Vec<String>; 4]>,
+}
+
+fn class_index(class: PeerClassKind) -> usize {
+    match class {
+        PeerClassKind::ConnectedOut => 0,
+        PeerClassKind::PhonebookRelays => 1,
+        PeerClassKind::PhonebookArchivalNodes => 2,
+        PeerClassKind::ConnectedIn => 3,
+    }
+}
+
+impl PeersRetriever for PassPeersRetriever {
+    fn get_peers(&self, class: PeerClassKind) -> Vec<String> {
+        self.by_class.lock().expect("pass peer lists lock poisoned")[class_index(class)].clone()
+    }
+}
+
+/// How a pass fetches a block from a phonebook peer: go's `HTTPFetcher`
+/// (`catchup/universalFetcher.go:212-288`).
+struct PassHttp {
+    client: reqwest::Client,
+    genesis_id: String,
+}
+
 /// The peer selector of one catchup pass, shared by every round the pass
 /// fetches.
 ///
@@ -547,24 +603,27 @@ pub enum PassFetchError {
 /// attempt asks it for one peer (`getNextPeer`, `:337`), makes one request
 /// (`innerFetch`, `:346`) and ranks the peer by the outcome (`:356-376`,
 /// `:427-428`). A failing peer therefore exhausts its class's tolerance
-/// (`classBasedPeerSelector.go:61-67`, `:107`) and `getNextPeer` fails, which
-/// ends the pass (`errCatchupNoPeer`, `service.go:337-340`, `:584-587`)
-/// until the next one (issue #2710). [`Self::fetch_block`] is one such
-/// attempt; a new pass is a new `CatchupFetchPass`.
+/// (`classBasedPeerSelector.go:61-67`, `:107`) and the selector moves to the
+/// next class (`createPeerSelector`, `service.go:930-959`: connected out, the
+/// phonebook relays over HTTP, archival nodes, connected in, issue #2723);
+/// once no class has a peer `getNextPeer` fails, which ends the pass
+/// (`errCatchupNoPeer`, `service.go:337-340`, `:584-587`) until the next one
+/// (issue #2710). [`Self::fetch_block_from`] is one such attempt; a new pass
+/// is a new `CatchupFetchPass`.
 pub struct CatchupFetchPass {
     /// go's `net.GetPeers`, re-read on every attempt (`refreshAvailablePeers`).
-    peer_addrs: Arc<GossipPeersRetriever>,
+    peer_addrs: Arc<PassPeersRetriever>,
     selector: StdMutex<ClassBasedPeerSelector>,
     /// go's `CatchupGossipBlockFetchTimeoutSec` (`universalFetcher.go:133`).
     request_timeout: Duration,
+    /// `None`: no HTTP fetch (the phonebook classes are never fed).
+    http: Option<PassHttp>,
 }
 
 impl CatchupFetchPass {
     /// A fresh pass: go's `createPeerSelector` (`catchup/service.go:930-959`).
     pub fn new(request_timeout: Duration) -> Self {
-        let peer_addrs = Arc::new(GossipPeersRetriever {
-            addrs: StdMutex::new(Vec::new()),
-        });
+        let peer_addrs = Arc::new(PassPeersRetriever::default());
         let selector = StdMutex::new(create_peer_selector(
             peer_addrs.clone() as Arc<dyn PeersRetriever>
         ));
@@ -572,23 +631,68 @@ impl CatchupFetchPass {
             peer_addrs,
             selector,
             request_timeout,
+            http: None,
         }
     }
 
-    /// One attempt of go's `fetchAndWrite` loop for `round`: pick the
-    /// best-ranked of the connected `peers`, ask it once and rank it by the
-    /// answer.
+    /// Fetch the phonebook classes' blocks over HTTP from `genesis_id`'s
+    /// block service, each request bounded by `http_timeout`, go's
+    /// `CatchupHTTPBlockFetchTimeoutSec` (`universalFetcher.go:233`).
+    pub fn with_http(mut self, genesis_id: impl Into<String>, http_timeout: Duration) -> Self {
+        // A client that cannot be built (no TLS backend) leaves the HTTP
+        // classes empty, as a node without an HTTP client has none.
+        self.http = reqwest::Client::builder()
+            .timeout(http_timeout)
+            .build()
+            .ok()
+            .map(|client| PassHttp {
+                client,
+                genesis_id: genesis_id.into(),
+            });
+        self
+    }
+
+    /// [`Self::fetch_block_from`] with every peer an outgoing connection.
     pub async fn fetch_block(
         &self,
         peers: Vec<Arc<dyn UnicastPeer>>,
         round: Round,
     ) -> std::result::Result<(BlockResponse, Vec<u8>), PassFetchError> {
-        *self
-            .peer_addrs
-            .addrs
-            .lock()
-            .expect("peer address list lock poisoned") =
-            peers.iter().map(|p| p.get_address().to_string()).collect();
+        self.fetch_block_from(PassPeers::outgoing(peers), round)
+            .await
+    }
+
+    /// One attempt of go's `fetchAndWrite` loop for `round`: pick the
+    /// best-ranked peer of the first class that has one, ask it once and
+    /// rank it by the answer.
+    pub async fn fetch_block_from(
+        &self,
+        peers: PassPeers,
+        round: Round,
+    ) -> std::result::Result<(BlockResponse, Vec<u8>), PassFetchError> {
+        {
+            let addrs = |list: &[Arc<dyn UnicastPeer>]| -> Vec<String> {
+                list.iter().map(|p| p.get_address().to_string()).collect()
+            };
+            let http = self.http.is_some();
+            let mut by_class = self
+                .peer_addrs
+                .by_class
+                .lock()
+                .expect("pass peer lists lock poisoned");
+            by_class[class_index(PeerClassKind::ConnectedOut)] = addrs(&peers.outgoing);
+            by_class[class_index(PeerClassKind::ConnectedIn)] = addrs(&peers.incoming);
+            by_class[class_index(PeerClassKind::PhonebookRelays)] = if http {
+                peers.relays.clone()
+            } else {
+                Vec::new()
+            };
+            by_class[class_index(PeerClassKind::PhonebookArchivalNodes)] = if http {
+                peers.archival.clone()
+            } else {
+                Vec::new()
+            };
+        }
         // go: `psp, getPeerErr := peerSelector.getNextPeer()` (`service.go:337`)
         let psp = self
             .selector
@@ -596,13 +700,32 @@ impl CatchupFetchPass {
             .expect("peer selector lock poisoned")
             .get_next_peer()
             .map_err(|_| PassFetchError::NoPeer)?;
-        let Some(peer) = peers.iter().find(|p| p.get_address() == psp.peer_id) else {
-            // The selector refreshed from this very list, so it only names
-            // a listed peer; treat the impossible case as go's no-peer.
-            return Err(PassFetchError::NoPeer);
-        };
         let started = Instant::now();
-        match fetch_from_peer(peer.as_ref(), round, self.request_timeout).await {
+        // go `universalBlockFetcher.fetchBlock` (`universalFetcher.go:55-97`):
+        // a connected peer is asked over WS, a phonebook peer over HTTP.
+        let result = match psp.peer_class {
+            PeerClassKind::ConnectedOut | PeerClassKind::ConnectedIn => {
+                let list = if psp.peer_class == PeerClassKind::ConnectedOut {
+                    &peers.outgoing
+                } else {
+                    &peers.incoming
+                };
+                let Some(peer) = list.iter().find(|p| p.get_address() == psp.peer_id) else {
+                    // The selector refreshed from this very list, so it only
+                    // names a listed peer; treat the impossible case as go's
+                    // no-peer.
+                    return Err(PassFetchError::NoPeer);
+                };
+                fetch_from_peer(peer.as_ref(), round, self.request_timeout).await
+            }
+            PeerClassKind::PhonebookRelays | PeerClassKind::PhonebookArchivalNodes => {
+                let Some(http) = &self.http else {
+                    return Err(PassFetchError::NoPeer);
+                };
+                fetch_over_http(http, &psp.peer_id, round).await
+            }
+        };
+        match result {
             Ok(fetched) => {
                 // go: `peerDownloadDurationToRank` + `rankPeer` (`service.go:427-428`)
                 let mut selector = self.selector.lock().expect("peer selector lock poisoned");
@@ -624,13 +747,13 @@ impl CatchupFetchPass {
                 if no_block {
                     debug!(
                         round = %round,
-                        peer = peer.get_address(),
+                        peer = %psp.peer_id,
                         "peer has no block for the round"
                     );
                 } else {
                     warn!(
                         round = %round,
-                        peer = peer.get_address(),
+                        peer = %psp.peer_id,
                         error = %error,
                         "catchup block fetch failed, ranking peer down"
                     );
@@ -647,6 +770,120 @@ impl CatchupFetchPass {
             }
         }
     }
+}
+
+/// The root URL of a phonebook address: go's `rpcs.FormatBlockQuery` joins
+/// the block path to the peer's address, an `http://` URL unless the
+/// address names its scheme.
+fn http_root_url(addr: &str) -> String {
+    if addr.starts_with("http://") || addr.starts_with("https://") {
+        addr.to_string()
+    } else {
+        format!("http://{addr}")
+    }
+}
+
+/// go's `HTTPFetcher.getBlockBytes` (`catchup/universalFetcher.go:225-288`)
+/// followed by `processBlockBytes` (`:100-118`): a 404 is
+/// `noBlockForRoundError` (`NotFound` here), any other failure is a failed
+/// download, and the body is decoded as one `EncodedBlockCert` whose block
+/// and certificate rounds must be the requested round.
+async fn fetch_over_http(
+    http: &PassHttp,
+    addr: &str,
+    round: Round,
+) -> std::result::Result<(BlockResponse, Vec<u8>), PeerFetchFailure> {
+    let root = http_root_url(addr);
+    let fetcher =
+        crate::HttpBlockFetcher::with_client(http.client.clone(), &root, &http.genesis_id);
+    let body = fetcher.fetch_block(round.0).await.map_err(|e| match e {
+        crate::HttpBlockFetchError::BlockNotAvailable { .. } => PeerFetchFailure {
+            error: AlgoError::NotFound(format!(
+                "no block available for round {round} from peer {root}"
+            )),
+            answered: true,
+        },
+        e => PeerFetchFailure {
+            error: AlgoError::Network {
+                message: format!(
+                    "HTTP block request failed for round {round} from peer {root}: {e}"
+                ),
+            },
+            answered: false,
+        },
+    })?;
+    let response = decode_http_block_cert(&body, round).map_err(|error| PeerFetchFailure {
+        error: cannot_decode_block(round, &root, error),
+        answered: true,
+    })?;
+    let block_bytes = block_value_bytes(&body).unwrap_or_default();
+    Ok((response, block_bytes))
+}
+
+/// go's `processBlockBytes` (`catchup/universalFetcher.go:100-118`) for one
+/// HTTP body: `protocol.Decode` into `rpcs.EncodedBlockCert`, then the block
+/// round, then the certificate round, which a missing certificate leaves 0.
+fn decode_http_block_cert(body: &[u8], expected_round: Round) -> Result<BlockResponse> {
+    let response = algo_codec::decode_block_response(body)?;
+    if response.block.round != expected_round {
+        return Err(AlgoError::WrongBlockFromPeer {
+            expected: expected_round.0,
+            got: response.block.round.0,
+        });
+    }
+    let cert_round = response.cert.as_ref().map_or(0, cert_round_of);
+    if cert_round != expected_round.0 {
+        return Err(AlgoError::WrongCertFromPeer {
+            expected: expected_round.0,
+            got: cert_round,
+        });
+    }
+    Ok(response)
+}
+
+/// The `rnd` of a certificate value, 0 when the key is absent (go omits a
+/// zero round).
+fn cert_round_of(cert: &rmpv::Value) -> u64 {
+    cert.as_map()
+        .and_then(|entries| {
+            entries.iter().find_map(|(k, v)| {
+                if k.as_str() == Some("rnd") {
+                    v.as_u64()
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or(0)
+}
+
+/// The raw bytes of the `block` value of a `{"block", "cert"}` body, as a WS
+/// block service sends them in their own topic.
+fn block_value_bytes(body: &[u8]) -> Option<Vec<u8>> {
+    // The map header: fixmap, map16 or map32.
+    let (len, header) = match *body.first()? {
+        m @ 0x80..=0x8f => (usize::from(m & 0x0f), 1),
+        0xde => (
+            usize::from(u16::from_be_bytes(body.get(1..3)?.try_into().ok()?)),
+            3,
+        ),
+        0xdf => (
+            u32::from_be_bytes(body.get(1..5)?.try_into().ok()?) as usize,
+            5,
+        ),
+        _ => return None,
+    };
+    let mut cursor = std::io::Cursor::new(body);
+    cursor.set_position(header);
+    for _ in 0..len {
+        let key = rmpv::decode::read_value(&mut cursor).ok()?;
+        let start = cursor.position() as usize;
+        rmpv::decode::read_value(&mut cursor).ok()?;
+        if key.as_str() == Some("block") {
+            return Some(body[start..cursor.position() as usize].to_vec());
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1265,6 +1502,230 @@ mod tests {
         assert!(no_peer);
         assert_eq!(attempts + 1, 4);
         assert_eq!(peer.request_count(), 4);
+    }
+
+    // -- Issue #2723: go's peer classes, the phonebook relays over HTTP -----
+
+    /// A go block-service answer (`{"block", "cert"}`, `EncodedBlockCert`)
+    /// and the round it carries.
+    fn go_block_body() -> (Vec<u8>, u64) {
+        let body =
+            include_bytes!("../../../core/algo-codec/tests/fixtures/block_5.msgpack").to_vec();
+        let round = algo_codec::decode_block_response(&body)
+            .expect("fixture decodes")
+            .block
+            .round
+            .0;
+        (body, round)
+    }
+
+    /// A block service at `/v1/test-v1/block/{round base36}`, go's
+    /// `rpcs.FormatBlockQuery`, answering `status` with `body`.
+    async fn http_block_service(round: u64, status: u16, body: Vec<u8>) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path(format!(
+                "/v1/test-v1/block/{}",
+                algo_network::format_round_base36(round)
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(status)
+                    .insert_header("Content-Type", crate::BLOCK_RESPONSE_CONTENT_TYPE)
+                    .set_body_bytes(body),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn relay_addr(server: &wiremock::MockServer) -> String {
+        server.address().to_string()
+    }
+
+    fn http_pass() -> CatchupFetchPass {
+        CatchupFetchPass::new(Duration::from_secs(4)).with_http("test-v1", Duration::from_secs(4))
+    }
+
+    /// Issue #2723: a node with no connection yet still catches up. go's
+    /// `createPeerSelector` (`catchup/service.go:930-959`) includes
+    /// `PeersPhonebookRelays`, the phonebook's relay addresses
+    /// (`network/wsNetwork.go:543-551`), and `universalBlockFetcher.fetchBlock`
+    /// asks such a peer over HTTP (`catchup/universalFetcher.go:71-86`,
+    /// `HTTPFetcher.getBlockBytes`, `:225-288`).
+    #[tokio::test]
+    async fn a_pass_without_connections_fetches_from_a_phonebook_relay_over_http() {
+        let (body, round) = go_block_body();
+        let server = http_block_service(round, 200, body.clone()).await;
+        let pass = http_pass();
+        let (response, block_bytes) = pass
+            .fetch_block_from(
+                PassPeers {
+                    relays: vec![relay_addr(&server)],
+                    ..PassPeers::default()
+                },
+                Round(round),
+            )
+            .await
+            .expect("the relay serves the block over HTTP");
+        assert_eq!(response.block.round.0, round);
+        assert!(response.cert.is_some());
+        assert_eq!(
+            block_bytes,
+            block_value_bytes(&body).expect("block value"),
+            "the raw block bytes, as a WS block service sends them"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    /// Issue #2723: go's class order. The outgoing connection is asked
+    /// first; its fourth failure exceeds the class tolerance 3
+    /// (`classBasedPeerSelector.go:61-67`, `:107`) and the next attempt goes
+    /// to the phonebook relay over HTTP, as go did in
+    /// consensus-cluster run 47445684775 (5 WS then 5 HTTP requests a pass).
+    #[tokio::test]
+    async fn a_pass_moves_to_the_phonebook_relays_after_the_ws_class_tolerance() {
+        let (body, round) = go_block_body();
+        let server = http_block_service(round, 200, body).await;
+        let ws = Arc::new(
+            MockPeer::new("relay:4161")
+                .always_answering(vec![0x91, 0x01], make_cert_msgpack_for_round(round)),
+        );
+        let pass = http_pass();
+        let peers = || PassPeers {
+            outgoing: vec![ws.clone() as Arc<dyn UnicastPeer>],
+            relays: vec![relay_addr(&server)],
+            ..PassPeers::default()
+        };
+        for attempt in 1..=4 {
+            assert!(
+                matches!(
+                    pass.fetch_block_from(peers(), Round(round)).await,
+                    Err(PassFetchError::Failed(_))
+                ),
+                "attempt {attempt} goes to the WS peer"
+            );
+        }
+        assert_eq!(ws.request_count(), 4);
+        assert!(server.received_requests().await.unwrap().is_empty());
+        let (response, _) = pass
+            .fetch_block_from(peers(), Round(round))
+            .await
+            .expect("the fifth attempt goes to the relay over HTTP");
+        assert_eq!(response.block.round.0, round);
+        assert_eq!(ws.request_count(), 4);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    /// Issue #2723: an incoming connection is go's `PeersConnectedIn`, the
+    /// last class (`catchup/service.go:950-955`), not an outgoing one: it is
+    /// asked only once the outgoing class is past its tolerance.
+    #[tokio::test]
+    async fn incoming_connections_are_the_last_class() {
+        let (body, round) = go_block_body();
+        let block = block_value_bytes(&body).unwrap();
+        let cert = {
+            let value = rmpv::decode::read_value(&mut &body[..]).unwrap();
+            let (_, v) = value
+                .as_map()
+                .unwrap()
+                .iter()
+                .find(|(k, _)| k.as_str() == Some("cert"))
+                .unwrap()
+                .clone();
+            let mut out = Vec::new();
+            rmpv::encode::write_value(&mut out, &v).unwrap();
+            out
+        };
+        let outgoing = Arc::new(
+            MockPeer::new("out:4161")
+                .always_answering(vec![0x91, 0x01], make_cert_msgpack_for_round(round)),
+        );
+        let incoming = Arc::new(MockPeer::new("in:4161").always_answering(block, cert));
+        let pass = CatchupFetchPass::new(Duration::from_secs(4));
+        let peers = || PassPeers {
+            outgoing: vec![outgoing.clone() as Arc<dyn UnicastPeer>],
+            incoming: vec![incoming.clone() as Arc<dyn UnicastPeer>],
+            ..PassPeers::default()
+        };
+        for _ in 0..4 {
+            assert!(pass.fetch_block_from(peers(), Round(round)).await.is_err());
+        }
+        assert_eq!(outgoing.request_count(), 4);
+        assert_eq!(
+            incoming.request_count(),
+            0,
+            "the incoming peer waits for its class"
+        );
+        let (response, _) = pass
+            .fetch_block_from(peers(), Round(round))
+            .await
+            .expect("then the incoming connection is asked");
+        assert_eq!(response.block.round.0, round);
+        assert_eq!(incoming.request_count(), 1);
+    }
+
+    /// Issue #2723: an HTTP 404 is go's `noBlockForRoundError`
+    /// (`catchup/universalFetcher.go:243-252`).
+    #[tokio::test]
+    async fn an_http_404_is_no_block_for_the_round() {
+        let server = http_block_service(9, 404, Vec::new()).await;
+        let got = http_pass()
+            .fetch_block_from(
+                PassPeers {
+                    relays: vec![relay_addr(&server)],
+                    ..PassPeers::default()
+                },
+                Round(9),
+            )
+            .await;
+        assert!(
+            matches!(got, Err(PassFetchError::NoBlockForRound(_))),
+            "{got:?}"
+        );
+    }
+
+    /// Issue #2723: go's `processBlockBytes` (`universalFetcher.go:100-118`)
+    /// on an HTTP body: a block for another round is `errWrongBlockFromPeer`,
+    /// a failed download.
+    #[tokio::test]
+    async fn an_http_block_for_another_round_is_a_failed_download() {
+        let (body, round) = go_block_body();
+        let server = http_block_service(round + 1, 200, body).await;
+        let got = http_pass()
+            .fetch_block_from(
+                PassPeers {
+                    relays: vec![relay_addr(&server)],
+                    ..PassPeers::default()
+                },
+                Round(round + 1),
+            )
+            .await;
+        match got {
+            Err(PassFetchError::Failed(AlgoError::WrongBlockFromPeer { expected, got })) => {
+                assert_eq!((expected, got), (round + 1, round));
+            }
+            other => panic!("expected errWrongBlockFromPeer, got {other:?}"),
+        }
+    }
+
+    /// Issue #2723: without HTTP (the P2P leg) the phonebook classes stay
+    /// empty, as before.
+    #[tokio::test]
+    async fn a_pass_without_http_never_asks_the_relays() {
+        let (body, round) = go_block_body();
+        let server = http_block_service(round, 200, body).await;
+        let got = CatchupFetchPass::new(Duration::from_secs(4))
+            .fetch_block_from(
+                PassPeers {
+                    relays: vec![relay_addr(&server)],
+                    ..PassPeers::default()
+                },
+                Round(round),
+            )
+            .await;
+        assert!(matches!(got, Err(PassFetchError::NoPeer)), "{got:?}");
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     /// Issue #2710: a successful download ranks the peer by its download
