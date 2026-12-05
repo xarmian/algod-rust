@@ -475,7 +475,7 @@ enum UnicastPeerSource {
 impl UnicastPeerSource {
     /// go's `net.GetPeers(class)` for every class of `createPeerSelector`
     /// (`catchup/service.go:930-959`). On WS (`network/wsNetwork.go:531-575`)
-    /// the connections split by direction and the phonebook's relay and
+    /// the connections split by direction (issue #2727) and the phonebook's relay and
     /// archival addresses are fetched over HTTP (issue #2723). The P2P leg
     /// reports its connections as outgoing, as before.
     async fn peers(&self) -> algo_rest_client::PassPeers {
@@ -487,15 +487,11 @@ impl UnicastPeerSource {
                         .map(|p| p.get_address().to_string())
                         .collect()
                 };
-                let incoming = addrs(algo_network::gossip_node::PeerOption::PeersConnectedIn);
-                let (incoming, outgoing): (Vec<_>, Vec<_>) = ws
-                    .get_unicast_peers()
-                    .await
-                    .into_iter()
-                    .partition(|p| incoming.iter().any(|a| a == p.get_address()));
+                // Issue #2727: the peers that dialed this node can be asked
+                // too (go `GetPeers(PeersConnectedIn)`).
                 algo_rest_client::PassPeers {
-                    outgoing,
-                    incoming,
+                    outgoing: ws.get_unicast_peers().await,
+                    incoming: ws.get_unicast_peers_in().await,
                     relays: addrs(algo_network::gossip_node::PeerOption::PeersPhonebookRelays),
                     archival: addrs(
                         algo_network::gossip_node::PeerOption::PeersPhonebookArchivalNodes,
@@ -17204,6 +17200,58 @@ mod tests {
             matches!(err, FetchError::NoBlockForRound { round } if round == Round(8)),
             "got {err:?}"
         );
+    }
+
+    /// Issue #2727: go's catchup pass asks the peers that dialed this node as
+    /// its `PeersConnectedIn` class (`catchup/service.go:950-955`,
+    /// `network/wsNetwork.go:564-570`). A relay with only an inbound peer
+    /// must hand that peer to the pass as `incoming`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_ws_pass_peers_include_the_peers_that_dialed_this_node() {
+        use algo_network::ws_network::{WebsocketNetwork, WebsocketNetworkConfig};
+        let build = |relay: bool| {
+            let phonebook = Arc::new(algo_network::phonebook::Phonebook::new(
+                10,
+                Duration::from_secs(60),
+            ));
+            Arc::new(WebsocketNetwork::new(
+                WebsocketNetworkConfig {
+                    genesis_id: "test-v1.0".to_string(),
+                    network_id: "test".to_string(),
+                    net_address: relay.then(|| "127.0.0.1:0".to_string()),
+                    relay_messages: relay,
+                    gossip_fanout: 2,
+                    mesh_interval: Duration::from_secs(3600),
+                    ..Default::default()
+                },
+                phonebook,
+            ))
+        };
+        let relay = build(true);
+        relay.start_arc().await.expect("relay start");
+        let (relay_addr, listening) = relay.address();
+        assert!(listening);
+        let node = build(false);
+        node.phonebook().replace_peer_list(
+            std::slice::from_ref(&relay_addr),
+            "test",
+            algo_network::peer_role::RELAY_ROLE,
+        );
+        node.start_arc().await.expect("node start");
+        node.request_connect_outgoing(false).await;
+
+        let source = UnicastPeerSource::Ws(Arc::clone(&relay));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut peers = source.peers().await;
+        while peers.incoming.is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            peers = source.peers().await;
+        }
+        assert_eq!(peers.incoming.len(), 1, "the node that dialed the relay");
+        assert!(peers.outgoing.is_empty(), "the relay dialed no one");
+
+        node.stop().await;
+        relay.stop().await;
     }
 }
 

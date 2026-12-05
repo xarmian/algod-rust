@@ -1167,6 +1167,21 @@ impl WebsocketNetwork {
             .collect()
     }
 
+    /// Returns lightweight [`UnicastPeer`] references for the peers that
+    /// connected to us: go's `GetPeers(PeersConnectedIn)`
+    /// (`network/wsNetwork.go:564-570`), whose `wsPeer`s can make requests
+    /// like the outgoing ones (`wsPeer.Request`, `network/wspeer.go`). The
+    /// catchup pass asks them as its `ConnectedIn` class
+    /// (`catchup/service.go:950-955`, issue #2727).
+    pub async fn get_unicast_peers_in(&self) -> Vec<Arc<dyn crate::gossip_node::UnicastPeer>> {
+        let peers = self.peers.read().await;
+        peers
+            .values()
+            .filter(|e| e.direction == PeerDirection::Inbound && !e.handle.is_closed())
+            .map(|e| Arc::new(e.handle.unicast_ref()) as Arc<dyn crate::gossip_node::UnicastPeer>)
+            .collect()
+    }
+
     /// Add a peer to the registry.
     ///
     /// Takes the incoming message receiver from the peer handle and spawns

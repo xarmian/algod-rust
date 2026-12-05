@@ -1023,6 +1023,12 @@ impl PeerHandle {
         let read_identity = identity.clone();
         let read_identity_pending = identity_pending;
 
+        // Issue #2727: go's `wsPeer.Request` works on any connection, whoever
+        // dialed (`network/wspeer.go`): this side may ask the peer that
+        // connected to it, and the read loop below routes the answers.
+        let request_tracker = Arc::new(RequestTracker::new());
+        let read_request_tracker = request_tracker.clone();
+
         // Read loop: reads from axum WebSocket and dispatches to incoming channel.
         let read_handle = tokio::spawn(async move {
             let vote_table_size = negotiated_table_size;
@@ -1254,6 +1260,35 @@ impl PeerHandle {
                                         continue;
                                     }
 
+                                    // --- Request/response correlation ---
+                                    // go's read loop is the same for both
+                                    // directions: a `TopicMsgResp` answers one
+                                    // of this side's requests, and one with no
+                                    // request outstanding drops the peer
+                                    // (`disconnectUnexpectedTopicResp`,
+                                    // `network/wsPeer.go:547-556`; issue #2727).
+                                    if tag == Tag::TopicMsgResp {
+                                        match read_request_tracker.handle_response(&payload).await {
+                                            Ok(()) => {}
+                                            Err(RequestResponseError::UnrequestedResponse) => {
+                                                tracing::warn!(
+                                                    addr = %read_addr,
+                                                    "inbound read loop: peer sent TopicMsgResp with no                                                      matching outstanding request, disconnecting"
+                                                );
+                                                read_closing.cancel();
+                                                break;
+                                            }
+                                            Err(e) => {
+                                                tracing::warn!(
+                                                    addr = %read_addr,
+                                                    error = %e,
+                                                    "inbound read loop: failed to handle TopicMsgResp"
+                                                );
+                                            }
+                                        }
+                                        continue;
+                                    }
+
                                     // --- Incoming dedup ---
                                     // For dedup-safe tags (AV, TX), drop
                                     // messages already seen by this network's
@@ -1414,7 +1449,7 @@ impl PeerHandle {
             identity,
             features,
             version,
-            request_tracker: None,
+            request_tracker: Some(request_tracker),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             _read_handle: read_handle,
             _write_handle: write_handle,
