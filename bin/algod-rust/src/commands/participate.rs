@@ -475,7 +475,7 @@ enum UnicastPeerSource {
 impl UnicastPeerSource {
     /// go's `net.GetPeers(class)` for every class of `createPeerSelector`
     /// (`catchup/service.go:930-959`). On WS (`network/wsNetwork.go:531-575`)
-    /// the connections split by direction and the phonebook's relay and
+    /// the connections split by direction (issue #2727) and the phonebook's relay and
     /// archival addresses are fetched over HTTP (issue #2723). The P2P leg
     /// reports its connections as outgoing, as before.
     async fn peers(&self) -> algo_rest_client::PassPeers {
@@ -487,15 +487,11 @@ impl UnicastPeerSource {
                         .map(|p| p.get_address().to_string())
                         .collect()
                 };
-                let incoming = addrs(algo_network::gossip_node::PeerOption::PeersConnectedIn);
-                let (incoming, outgoing): (Vec<_>, Vec<_>) = ws
-                    .get_unicast_peers()
-                    .await
-                    .into_iter()
-                    .partition(|p| incoming.iter().any(|a| a == p.get_address()));
+                // Issue #2727: the peers that dialed this node can be asked
+                // too (go `GetPeers(PeersConnectedIn)`).
                 algo_rest_client::PassPeers {
-                    outgoing,
-                    incoming,
+                    outgoing: ws.get_unicast_peers().await,
+                    incoming: ws.get_unicast_peers_in().await,
                     relays: addrs(algo_network::gossip_node::PeerOption::PeersPhonebookRelays),
                     archival: addrs(
                         algo_network::gossip_node::PeerOption::PeersPhonebookArchivalNodes,
