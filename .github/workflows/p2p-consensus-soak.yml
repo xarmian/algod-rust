@@ -92,6 +92,11 @@ on:
         description: "Tier-2 soak length in rounds"
         default: "200"
         required: false
+      hostile:
+        description: "Issue #2698 item 1: run the hostile P2P peer stage after Tier 1's status gate"
+        type: choice
+        options: ["no", "yes"]
+        default: "no"
 
 concurrency:
   # Never run two P2P clusters at once: they'd collide on host ports
@@ -198,6 +203,15 @@ jobs:
             sleep 10
           done
           make p2p-interop-status
+
+      # Issue #2698 item 1: a hostile libp2p peer against a go v5.1.1 and an
+      # algod-rust P2P node of this cluster (per-peer stream caps, the 10 s
+      # handshake / request deadlines, closeWithoutStream). Opt-in.
+      - name: Tier 1 — hostile P2P peer (#2698 item 1)
+        if: ${{ github.event.inputs.hostile == 'yes' }}
+        env:
+          OUT_DIR: ${{ github.workspace }}/p2p-soak-artifacts/hostile
+        run: make p2p-interop-hostile
 
       - name: Tier 1 — consensus round-trip smoke (#589)
         env:

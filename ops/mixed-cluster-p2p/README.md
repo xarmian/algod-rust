@@ -155,6 +155,28 @@ semicolon-separated list of full multiaddrs (including a trailing
 seeds that node's DHT routing table and phonebook with exactly one
 directly-known peer.
 
+## Hostile P2P peer (issue #2698 item 1)
+
+`scripts/hostile-p2p.sh` (`make p2p-interop-hostile`, workflow input
+`hostile=yes` of `p2p-consensus-soak.yml`) runs against a running cluster.
+It starts a go v5.1.1 node and an algod-rust node that both listen for P2P,
+and drives them with `algo-p2p-hostile`
+(`crates/tools/algo-agreement-fuzz/src/bin/algo-p2p-hostile.rs`):
+
+- `streams`: 3 `/algorand-ws/2.2.0` and 33 `/http/1.1` streams opened at once
+  and never used. The per-peer caps (2 / 32) refuse one each, and the 10 s
+  handshake / request read deadlines end the rest.
+- `no-stream`: two listeners that speak no gossip protocol, in both nodes'
+  bootstrap lists.
+  - The low one has a peer ID below both nodes', so each node waits for its
+    stream and `closeWithoutStream` closes the connection after 30 s.
+  - The high one has a peer ID above both, so each node opens the stream
+    itself; the attempt fails, the peer is unprotected and the connection
+    is kept (#2739).
+
+`scripts/hostile_p2p.py` compares the two nodes (unit tests:
+`hostile_p2p_test.py`).
+
 ## Negative case: unknown-field proposal (issue #2398)
 
 `scripts/negative-conformance.sh` (issue #597, `make p2p-interop-negative`)
