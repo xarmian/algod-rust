@@ -97,6 +97,13 @@ class Follow(unittest.TestCase):
         cp.follow(s, {"last-round": 398}, 5.0, 400)
         self.assertEqual(s["t_synced"], 5.0)
 
+    def test_synced_without_a_seen_catchpoint(self):
+        # the catchpoint catchup ended between two polls
+        s = self.state()
+        cp.follow(s, {"last-round": 399}, 1.0, 400)
+        self.assertEqual(s["t_synced"], 1.0)
+        self.assertIsNone(s.get("t_done"))
+
     def test_failed_catchup_is_not_done(self):
         s = self.state()
         cp.follow(s, {"last-round": 0, "catchpoint": LABEL}, 1.0, 400)

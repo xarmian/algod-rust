@@ -198,7 +198,9 @@ def follow(state, st, now, tip_round):
                                            st.get("catchpoint-acquired-blocks") or 0)
     elif state.get("catchpoint_seen") and state.get("t_done") is None and last >= state["round"]:
         state["t_done"] = now
-    if state.get("t_done") is not None and state.get("t_synced") is None and tip_round \
+    # follow runs only after the POST; a catchup this short can end between
+    # two polls, so syncing to the tip does not wait for t_done
+    if state.get("t_synced") is None and tip_round and last >= state["round"] \
             and last >= tip_round - SYNC_SLACK:
         state["t_synced"] = now
 
