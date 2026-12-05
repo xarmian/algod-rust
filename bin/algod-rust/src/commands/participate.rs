@@ -882,6 +882,10 @@ struct ParticipateAgreementControl {
     /// `catchupService.InitialSyncDone`, which starts the transaction syncer
     /// (`node/node.go:425`, issue #2732).
     initial_sync_done: Arc<tokio::sync::watch::Sender<bool>>,
+    /// go's `node.txPoolSyncerService`, stopped by `pause` and restarted by
+    /// `resume` as `SetCatchpointCatchupMode` does (`node/node.go:1271-1320`,
+    /// issue #2735).
+    tx_syncer: Option<Arc<algo_network::TxSyncer>>,
     /// go: `CatchupGossipBlockFetchTimeoutSec` (`config.Local`, issue
     /// #1292) — bounds each catchup gossip/P2P block-fetch request
     /// specifically (via [`UnicastPeer::request_with_timeout`]), mirroring
@@ -1363,6 +1367,7 @@ impl ParticipateAgreementControl {
             p2p_transport: self.p2p_transport.clone(),
             catchup_parallel_blocks: self.catchup_parallel_blocks,
             initial_sync_done: Arc::clone(&self.initial_sync_done),
+            tx_syncer: self.tx_syncer.clone(),
             catchup_gossip_block_fetch_timeout: self.catchup_gossip_block_fetch_timeout,
             running: tokio::sync::Mutex::new(None),
             reload_in_flight: std::sync::atomic::AtomicBool::new(false),
@@ -8619,6 +8624,7 @@ pub async fn run(
         p2p_transport: p2p_transport.clone(),
         catchup_parallel_blocks: node_config.catchup_parallel_blocks,
         initial_sync_done: Arc::clone(&initial_sync_done),
+        tx_syncer: Some(tx_syncer.clone()),
         // go: `CatchupGossipBlockFetchTimeoutSec` (`config.Local`, issue
         // #1292) is `int` (seconds) and always non-negative in practice;
         // clamp a pathological negative `config.json` override to a zero
@@ -17022,6 +17028,17 @@ mod tests {
         let part_store = ParticipationStore::open(&partkey_path).expect("open partkey store");
         drop(part_store);
 
+        let tx_syncer = Arc::new(algo_network::TxSyncer::new(
+            algo_network::TxSyncerConfig::default(),
+            Arc::new(algo_network::PoolPendingTxAggregate::new(pool.clone())),
+            Arc::new(algo_network::GossipTxSyncPeerSource::new(
+                gossip_node.clone() as Arc<dyn GossipNode>,
+                "test-v1".to_string(),
+                reqwest::Client::new(),
+                0,
+            )),
+            Arc::new(algo_network::NoOpSolicitedTxHandler),
+        ));
         let control = ParticipateAgreementControl {
             ledger,
             ledger_path: ledger_path.clone(),
@@ -17052,6 +17069,7 @@ mod tests {
             p2p_transport: None,
             catchup_parallel_blocks: 4,
             initial_sync_done: Arc::new(tokio::sync::watch::channel(false).0),
+            tx_syncer: Some(tx_syncer),
             catchup_gossip_block_fetch_timeout: Duration::from_secs(4),
             running: tokio::sync::Mutex::new(None),
             reload_in_flight: std::sync::atomic::AtomicBool::new(false),
@@ -17082,6 +17100,29 @@ mod tests {
             control.running.lock().await.is_none(),
             "pause() must fully stop the cycle and clear the running state"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// Issue #2735: go's `SetCatchpointCatchupMode(true)` stops
+    /// `txPoolSyncerService` with the other services and `(false)` starts it
+    /// again on the new catchup service's `InitialSyncDone`
+    /// (`node/node.go:1271-1320`).
+    #[tokio::test]
+    async fn pause_stops_the_tx_syncer_and_resume_restarts_it() {
+        let (control, tmp_dir) = test_agreement_control();
+        let syncer = control
+            .tx_syncer
+            .clone()
+            .expect("test control has a tx syncer");
+
+        control.resume().await;
+        assert!(syncer.is_running(), "resume() starts the tx syncer");
+        control.pause().await;
+        assert!(!syncer.is_running(), "pause() stops the tx syncer");
+        control.resume().await;
+        assert!(syncer.is_running(), "a second resume() restarts it");
+        control.pause().await;
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

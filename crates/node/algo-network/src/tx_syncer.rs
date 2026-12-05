@@ -1213,6 +1213,65 @@ mod tests {
         syncer.stop().await;
     }
 
+    /// Issue #2735: go waits `time.After(syncInterval)` after each round
+    /// returns (`rpcs/txSyncer.go:84-92`), so a round slower than the
+    /// interval is followed by a full interval, not at once.
+    #[tokio::test(start_paused = true)]
+    async fn txsyncer_waits_a_full_interval_after_each_round() {
+        struct SlowPeer {
+            starts: Arc<StdMutex<Vec<tokio::time::Instant>>>,
+        }
+        #[async_trait]
+        impl TxSyncPeerClient for SlowPeer {
+            fn address(&self) -> String {
+                "slow".into()
+            }
+            async fn sync(
+                &self,
+                _pending: &[Digest],
+                _timeout: Duration,
+            ) -> Result<Vec<Vec<SignedTransaction>>, TxSyncError> {
+                self.starts
+                    .lock()
+                    .unwrap()
+                    .push(tokio::time::Instant::now());
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                Ok(Vec::new())
+            }
+        }
+        struct Src(Arc<SlowPeer>);
+        impl PeerSource for Src {
+            fn sample_peer(&self) -> Option<Arc<dyn TxSyncPeerClient>> {
+                Some(self.0.clone())
+            }
+        }
+        let starts = Arc::new(StdMutex::new(Vec::new()));
+        let syncer = TxSyncer::new(
+            TxSyncerConfig {
+                sync_interval: Duration::from_millis(200),
+                sync_timeout: Duration::from_secs(5),
+                ..TxSyncerConfig::default()
+            },
+            Arc::new(FakePool(Vec::new())),
+            Arc::new(Src(Arc::new(SlowPeer {
+                starts: starts.clone(),
+            }))),
+            Arc::new(NoOpSolicitedTxHandler),
+        );
+        syncer.start();
+        tokio::time::sleep(Duration::from_millis(2_100)).await;
+        syncer.stop().await;
+        let starts = starts.lock().unwrap().clone();
+        assert!(starts.len() >= 3, "rounds: {}", starts.len());
+        for pair in starts.windows(2) {
+            assert!(
+                pair[1] - pair[0] >= Duration::from_millis(500),
+                "round + interval between round starts, got {:?}",
+                pair[1] - pair[0]
+            );
+        }
+    }
+
     #[tokio::test]
     async fn txsyncer_start_stop_is_idempotent() {
         let peer = Arc::new(FakePeer {
