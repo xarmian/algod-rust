@@ -1209,12 +1209,22 @@ impl CatchupService {
         initial_sync_done: Option<InitialSyncHook>,
     ) {
         info!("catchup service started");
-        // RED (#2732): main's behaviour, the hook is never called.
-        drop(initial_sync_done);
+        // go's `InitialSyncDone`: closed when the first `sync()` returns,
+        // unless it stopped for ledger operations (`suspendForLedgerOps`,
+        // `catchup/service.go:756-766`), or by `Stop` (`:178-180`).
+        let initial_sync_done = std::cell::RefCell::new(initial_sync_done);
+        let close_initial_sync = |reason: Option<SyncExitReason>| {
+            if reason == Some(SyncExitReason::BehindDeltas) {
+                return;
+            }
+            if let Some(hook) = initial_sync_done.borrow_mut().take() {
+                hook();
+            }
+        };
         // go's `s.prevBlockFetchTime`, a `Service` field: it outlives a pass.
         let prev_block_fetch_time = std::sync::Mutex::new(None);
         let pass = |waiters: Vec<SyncWaiter>| {
-            Self::run_pass(
+            let reason = Self::run_pass(
                 &ledger,
                 &fetcher,
                 &shutdown_rx,
@@ -1224,7 +1234,9 @@ impl CatchupService {
                 follow_latest,
                 &prev_block_fetch_time,
                 waiters,
-            )
+            );
+            close_initial_sync(Some(reason));
+            reason
         };
 
         // go's `periodicSync` asks the network for a mesh pass, waits for it
@@ -1245,6 +1257,7 @@ impl CatchupService {
             // `stop()`'s join forever).
             info!("catchup service exiting");
             Self::answer_stopping(&trigger_rx);
+            close_initial_sync(None);
             return;
         }
 
@@ -1384,6 +1397,7 @@ impl CatchupService {
         }
 
         Self::answer_stopping(&trigger_rx);
+        close_initial_sync(None);
         info!("catchup service exiting");
     }
 

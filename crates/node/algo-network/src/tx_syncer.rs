@@ -539,8 +539,6 @@ impl TxSyncer {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        // RED (#2732): main's behaviour, not gated.
-        drop(can_start);
         let mut state = self
             .lifecycle
             .lock()
@@ -591,6 +589,11 @@ impl TxSyncer {
             rotate_ticker.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
             rotate_ticker.tick().await;
 
+            // go: `select { case <-ctx.Done(): return; case <-canStart: }`
+            // before the sync loop (`rpcs/txSyncer.go:79-83`).
+            let mut can_start = std::pin::pin!(can_start);
+            let mut started = false;
+
             loop {
                 select! {
                     biased;
@@ -598,11 +601,16 @@ impl TxSyncer {
                         debug!("TxSyncer loop cancelled");
                         return;
                     }
+                    () = &mut can_start, if !started => {
+                        started = true;
+                        // The first round waits a full interval from here.
+                        ticker.reset();
+                    }
                     _ = rotate_ticker.tick() => {
                         seen.rotate();
                         debug!("TxSyncer seen-cache rotated (scheduled)");
                     }
-                    _ = ticker.tick() => {
+                    _ = ticker.tick(), if started => {
                         // Race the sync round against cancellation too.
                         // Otherwise `stop()` can stall up to the peer's
                         // full `sync_timeout` (30 s by default) waiting

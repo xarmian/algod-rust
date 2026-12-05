@@ -878,6 +878,10 @@ struct ParticipateAgreementControl {
     network_mode: NetworkMode,
     p2p_transport: Option<Arc<P2pTransport>>,
     catchup_parallel_blocks: u64,
+    /// Set once a catchup service's first sync has returned: go's
+    /// `catchupService.InitialSyncDone`, which starts the transaction syncer
+    /// (`node/node.go:425`, issue #2732).
+    initial_sync_done: Arc<tokio::sync::watch::Sender<bool>>,
     /// go: `CatchupGossipBlockFetchTimeoutSec` (`config.Local`, issue
     /// #1292) — bounds each catchup gossip/P2P block-fetch request
     /// specifically (via [`UnicastPeer::request_with_timeout`]), mirroring
@@ -1060,7 +1064,8 @@ impl ParticipateAgreementControl {
             _ => ws_block_fetcher,
         };
         let catchup_ledger: Arc<dyn algo_ledger::CatchupLedger> = catchup_bridge;
-        let catchup_service = CatchupService::start_with_config(
+        let initial_sync_done = Arc::clone(&self.initial_sync_done);
+        let catchup_service = CatchupService::start_with_initial_sync_hook(
             cert_rx,
             catchup_ledger,
             block_fetcher,
@@ -1076,6 +1081,11 @@ impl ParticipateAgreementControl {
                 // (`catchup/service.go:148`, issue #2729).
                 follow_latest: self.node_config.enable_follow_mode,
             },
+            // go `node.txPoolSyncerService.Start(node.catchupService.InitialSyncDone)`
+            // (`node/node.go:425`, issue #2732).
+            Box::new(move || {
+                initial_sync_done.send_replace(true);
+            }),
         );
         info!("catchup service (re)started");
 
@@ -1352,6 +1362,7 @@ impl ParticipateAgreementControl {
             network_mode: self.network_mode,
             p2p_transport: self.p2p_transport.clone(),
             catchup_parallel_blocks: self.catchup_parallel_blocks,
+            initial_sync_done: Arc::clone(&self.initial_sync_done),
             catchup_gossip_block_fetch_timeout: self.catchup_gossip_block_fetch_timeout,
             running: tokio::sync::Mutex::new(None),
             reload_in_flight: std::sync::atomic::AtomicBool::new(false),
@@ -8492,11 +8503,12 @@ pub async fn run(
     // (PLAN-33) but `TxSyncer::start` was never called anywhere in this
     // binary.
     //
-    // `GossipTxSyncPeerSource` samples `gossip_node`'s (WS-gossip)
-    // outgoing-connected peers specifically — see that type's doc
-    // comment for why only outgoing connections are dialable HTTP
-    // targets — and pulls from each sampled peer's `TxSyncService`
-    // endpoint (registered above). This deliberately does not cover the
+    // `GossipTxSyncPeerSource` samples `gossip_node`'s phonebook relays
+    // (`PeersPhonebookRelays`, as go's `HTTPTxSync.Sync`,
+    // `rpcs/httpTxSync.go:107`), not its connections, so a round can run
+    // before any WS connection is up (issue #2732), and pulls from the
+    // sampled peer's `TxSyncService` endpoint (registered above). This
+    // deliberately does not cover the
     // P2P transport: `P2pTransport`'s peers communicate over a libp2p
     // stream, not a dialable HTTP listener, so there is no HTTP peer
     // client to build for them. In `P2pOnly` mode `gossip_node` has no
@@ -8506,6 +8518,11 @@ pub async fn run(
     // crash, but a real coverage gap tracked as a follow-up rather than
     // silently absorbed.
     // -----------------------------------------------------------------------
+    // go starts the syncer on the catchup service's `InitialSyncDone`
+    // (`node/node.go:425`): the first round waits for the first catchup sync
+    // to return (issue #2732).
+    let (initial_sync_done, mut initial_sync_rx) = tokio::sync::watch::channel(false);
+    let initial_sync_done = Arc::new(initial_sync_done);
     let tx_syncer = Arc::new(algo_network::TxSyncer::new(
         tx_syncer_config,
         tx_sync_pool_aggregate,
@@ -8520,7 +8537,9 @@ pub async fn run(
             tx_seen_cache.clone(),
         )),
     ));
-    tx_syncer.start();
+    tx_syncer.start_after(async move {
+        let _ = initial_sync_rx.wait_for(|done| *done).await;
+    });
 
     // -----------------------------------------------------------------------
     // 3c. Optional: start the REST API server.
@@ -8599,6 +8618,7 @@ pub async fn run(
         network_mode,
         p2p_transport: p2p_transport.clone(),
         catchup_parallel_blocks: node_config.catchup_parallel_blocks,
+        initial_sync_done: Arc::clone(&initial_sync_done),
         // go: `CatchupGossipBlockFetchTimeoutSec` (`config.Local`, issue
         // #1292) is `int` (seconds) and always non-negative in practice;
         // clamp a pathological negative `config.json` override to a zero
@@ -17031,6 +17051,7 @@ mod tests {
             network_mode: NetworkMode::WsOnly,
             p2p_transport: None,
             catchup_parallel_blocks: 4,
+            initial_sync_done: Arc::new(tokio::sync::watch::channel(false).0),
             catchup_gossip_block_fetch_timeout: Duration::from_secs(4),
             running: tokio::sync::Mutex::new(None),
             reload_in_flight: std::sync::atomic::AtomicBool::new(false),

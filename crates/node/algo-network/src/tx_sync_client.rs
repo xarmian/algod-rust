@@ -325,17 +325,13 @@ impl HttpTxSyncClient {
     }
 }
 
-/// [`PeerSource`] backed by any [`GossipNode`]'s outgoing-connected
-/// peers.
+/// [`PeerSource`] backed by any [`GossipNode`]'s phonebook relays.
 ///
-/// Sampling only [`PeerOption::PeersConnectedOut`] (rather than all
-/// peers, or `PeersConnectedIn`) means every candidate is a peer *this*
-/// node dialed via its advertised `net_address` — the same host:port
-/// that peer's HTTP server (block service, tx-sync service) listens on.
-/// An inbound peer's observed address is its ephemeral outbound source
-/// port, which is not meaningfully dialable, so it's deliberately never
-/// sampled here (mirrors go's `TxSyncer` peer selection, and this
-/// module's own `crate::tx_syncer` skeleton doc comment).
+/// go's `HTTPTxSync.Sync` takes a random peer from
+/// `GetPeers(PeersPhonebookRelays)` (`rpcs/httpTxSync.go:107-112`): the
+/// relays' advertised host:port, whose HTTP server serves the tx-sync
+/// endpoint, whether or not this node holds a connection to them yet
+/// (issue #2732). With no relay the round does nothing.
 pub struct GossipTxSyncPeerSource {
     gossip: Arc<dyn GossipNode>,
     genesis_id: String,
@@ -363,7 +359,9 @@ impl GossipTxSyncPeerSource {
 
 impl PeerSource for GossipTxSyncPeerSource {
     fn sample_peer(&self) -> Option<Arc<dyn TxSyncPeerClient>> {
-        let peers = self.gossip.get_peers(&[PeerOption::PeersConnectedOut]);
+        // go `HTTPTxSync.Sync`: a random phonebook relay, over HTTP
+        // (`rpcs/httpTxSync.go:107-112`, issue #2732).
+        let peers = self.gossip.get_peers(&[PeerOption::PeersPhonebookRelays]);
         if peers.is_empty() {
             return None;
         }
