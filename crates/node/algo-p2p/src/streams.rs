@@ -41,9 +41,9 @@
 //!
 //! - **In-flight attempt counting** (`beginPeerAttempt`/`endPeerAttempt`):
 //!   tracks how many concurrent stream-open/accept attempts are running for
-//!   a peer, and reports (via a `bool` return, mirroring go's
-//!   `shouldUnprotect` local) whether the connection-manager "protect this
-//!   peer" tag should now be released — only once neither a live stream nor
+//!   a peer, and releases the peer's "protect" tag (go's `cnmgrTag`, kept
+//!   here as [`StreamManager::protect`]/[`StreamManager::is_protected`],
+//!   issue #2739) — only once neither a live stream nor
 //!   any in-flight attempt remains for that peer, and (per
 //!   `TestStream_ConcurrentBadAttemptsUnprotectOnce`) exactly once even if
 //!   several concurrent attempts fail together.
@@ -328,6 +328,9 @@ impl<S> StreamManager<S> {
                 seen.insert(*peer, since);
                 continue;
             }
+            // go unprotects the peer under the same lock, so a stream the
+            // remote opens afterwards finds it unprotected
+            self.protected.remove(peer);
             closed.push(*peer);
         }
         self.no_stream_since = seen;
@@ -361,10 +364,10 @@ impl<S> StreamManager<S> {
     }
 
     /// Record that a stream-open/accept attempt for `remote` has finished
-    /// (successfully or not). Returns `true` if the caller should now
-    /// release its connection-manager "protect this peer" tag — mirroring
-    /// go's `shouldUnprotect` local: true only once neither a live stream
-    /// nor any other in-flight attempt remains for `remote`.
+    /// (successfully or not). Returns `true`, and unprotects `remote` (see
+    /// [`Self::protect`]), once neither a live stream nor any other in-flight
+    /// attempt remains for it — go's `shouldUnprotect` local, followed by
+    /// `ConnManager().Unprotect` (issue #2739).
     ///
     /// Calling this exactly once per matching [`begin_peer_attempt`] call
     /// (as every go call site does, via `defer n.endPeerAttempt(...)`)
@@ -381,7 +384,13 @@ impl<S> StreamManager<S> {
             }
             None => {}
         }
-        !self.streams.contains_key(&remote) && !self.inflight.contains_key(&remote)
+        let should_unprotect =
+            !self.streams.contains_key(&remote) && !self.inflight.contains_key(&remote);
+        if should_unprotect {
+            // go: `n.host.ConnManager().Unprotect(remotePeer, cnmgrTag)`
+            self.protected.remove(&remote);
+        }
+        should_unprotect
     }
 
     /// Whether a live stream is currently tracked for `remote`.
