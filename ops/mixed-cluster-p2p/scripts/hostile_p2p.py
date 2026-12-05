@@ -15,11 +15,20 @@ P2P node of the same cluster and saves its reports; this compares them:
             timeout), alive (still open at the end) or other. Both nodes must
             give the same classes, refuse at least one stream (the cap) and
             keep none alive (the stalled handshake / request is closed).
-  no-stream Both nodes dial the hostile peer, which never takes a gossip
-            stream. Each must close that connection after go's
-            `streamSetupTimeout` (30 s) and log why.
+  no-stream Both nodes dial two hostile peers that speak no gossip protocol
+            (go network/p2p/streams.go, issue #2739):
+            low   has a lower peer ID than both nodes, so the node waits for it
+                  to open the gossip stream and makes no attempt itself; the
+                  connection stays protected and closeWithoutStream closes it
+                  after `streamSetupTimeout` (30 s), with its log line.
+            high  has a higher peer ID, so the node opens the stream; the
+                  attempt fails, `endPeerAttempt` unprotects the peer and the
+                  connection is kept (the mesh pass retries the stream).
+            The peer-ID order is checked: a run where it does not hold did not
+            exercise the case and fails.
 
-Usage: hostile_p2p.py --dir <reports> --go-peer <id> --rust-peer <id> --out verdict.json
+Usage: hostile_p2p.py --dir <reports> --out verdict.json
+  (<reports>/peers.json names the go, rust, low and high peer IDs)
 """
 
 import argparse
@@ -34,6 +43,7 @@ SETUP_TIMEOUT_MS = 30_000
 # sees the connection without a stream closes it
 CLOSE_BY_MS = 160_000
 NODES = ("go", "rust")
+ROLES = ("low", "high")
 STREAM_CASES = (("gossip", 3), ("http", 33))
 
 
@@ -73,11 +83,26 @@ def connection_lives(report, peer):
     return sorted(lives, key=lambda x: x[0])
 
 
+def peer_order_problems(peers):
+    """Same-length base58 peer IDs order like their bytes (go compares
+    `peer.ID` byte strings, `streamManager.Connected`)."""
+    problems = []
+    for node in NODES:
+        if not peers.get("low", "") < peers.get(node, ""):
+            problems.append("not exercised: low peer {} is not below {} {}".format(
+                peers.get("low"), node, peers.get(node)))
+        if not peers.get("high", "") > peers.get(node, ""):
+            problems.append("not exercised: high peer {} is not above {} {}".format(
+                peers.get("high"), node, peers.get(node)))
+    return problems
+
+
 def verdict(obs):
     """Problems of one run. obs:
       streams: {"gossip": {"go": summary, "rust": summary}, "http": {...}}
-      no_stream: {"go": [(open, close)], "rust": [...]}
-      close_logged: {"go": bool, "rust": bool}
+      no_stream: {"low": {"go": [(open, close)], "rust": [...]}, "high": {...}}
+      close_logged: {"low": {"go": bool, "rust": bool}, "high": {...}}
+      order: peer_order_problems(...)
     """
     problems = []
     for proto, count in STREAM_CASES:
@@ -94,24 +119,39 @@ def verdict(obs):
                 problems.append("{} {}: no stream refused over the per-peer cap ({})".format(proto, node, s))
             if s["alive"]:
                 problems.append("{} {}: {} stalled stream(s) never closed ({})".format(proto, node, s["alive"], s))
+            if s["deadline"] < 1:
+                problems.append("{} {}: no stream closed at the 10 s deadline ({})".format(proto, node, s))
         if per.get("go") is not None and per.get("rust") is not None and per["go"] != per["rust"]:
             problems.append("{}: go {} != rust {}".format(proto, per["go"], per["rust"]))
+    problems.extend(obs.get("order", []))
     for node in NODES:
-        lives = obs.get("no_stream", {}).get(node) or []
+        # low: the node waits for the stream, closeWithoutStream closes
+        lives = obs.get("no_stream", {}).get("low", {}).get(node) or []
         if not lives:
-            problems.append("no-stream {}: never dialed the hostile peer".format(node))
-            continue
-        first_open, first_close = lives[0]
-        if first_close is None:
-            problems.append("no-stream {}: kept the connection without a gossip stream".format(node))
-            continue
-        life = first_close - first_open
-        if life < SETUP_TIMEOUT_MS:
-            problems.append("no-stream {}: closed after {} ms, before the 30 s setup timeout".format(node, life))
-        elif life > CLOSE_BY_MS:
-            problems.append("no-stream {}: closed only after {} ms".format(node, life))
-        if not obs.get("close_logged", {}).get(node):
-            problems.append("no-stream {}: no 'no gossip stream ... closing the connection' log line".format(node))
+            problems.append("no-stream low {}: never dialed the hostile peer".format(node))
+        else:
+            first_open, first_close = lives[0]
+            if first_close is None:
+                problems.append("no-stream low {}: kept the connection without a gossip stream".format(node))
+            else:
+                life = first_close - first_open
+                if life < SETUP_TIMEOUT_MS:
+                    problems.append("no-stream low {}: closed after {} ms, before the 30 s setup timeout".format(
+                        node, life))
+                elif life > CLOSE_BY_MS:
+                    problems.append("no-stream low {}: closed only after {} ms".format(node, life))
+            if not obs.get("close_logged", {}).get("low", {}).get(node):
+                problems.append("no-stream low {}: no 'no gossip stream ... closing the connection' log line".format(
+                    node))
+        # high: the node's own attempt failed, so the peer is unprotected and kept
+        lives = obs.get("no_stream", {}).get("high", {}).get(node) or []
+        if not lives:
+            problems.append("no-stream high {}: never dialed the hostile peer".format(node))
+        elif lives[0][1] is not None:
+            problems.append("no-stream high {}: closed the connection after {} ms; its own stream attempt "
+                            "failed, so go keeps it".format(node, lives[0][1] - lives[0][0]))
+        if obs.get("close_logged", {}).get("high", {}).get(node):
+            problems.append("no-stream high {}: logged closing the connection for a failed attempt".format(node))
     return problems
 
 
@@ -134,23 +174,28 @@ def logged_close(log_path, peer):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--dir", required=True, help="the reports hostile-p2p.sh wrote")
-    ap.add_argument("--hostile-peer", required=True)
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
     obs = {"issue": 2698, "item": 1, "streams": {}, "no_stream": {}, "close_logged": {}}
+    peers = load(os.path.join(a.dir, "peers.json"))
+    obs["peers"] = peers
+    obs["order"] = peer_order_problems(peers)
     for proto, _ in STREAM_CASES:
         obs["streams"][proto] = {}
         for node in NODES:
             path = os.path.join(a.dir, "streams-{}-{}.json".format(proto, node))
             if os.path.exists(path):
                 obs["streams"][proto][node] = stream_summary(load(path))
-    ns_path = os.path.join(a.dir, "no-stream.json")
-    ns = load(ns_path) if os.path.exists(ns_path) else {}
-    peers = load(os.path.join(a.dir, "peers.json"))
-    for node in NODES:
-        obs["no_stream"][node] = connection_lives(ns, peers[node])
-        # the node names the hostile peer in its log line
-        obs["close_logged"][node] = logged_close(os.path.join(a.dir, "{}.log".format(node)), a.hostile_peer)
+    for role in ROLES:
+        ns_path = os.path.join(a.dir, "no-stream-{}.json".format(role))
+        ns = load(ns_path) if os.path.exists(ns_path) else {}
+        obs["no_stream"][role] = {}
+        obs["close_logged"][role] = {}
+        for node in NODES:
+            obs["no_stream"][role][node] = connection_lives(ns, peers[node])
+            # the node names the hostile peer in its log line
+            obs["close_logged"][role][node] = logged_close(
+                os.path.join(a.dir, "{}.log".format(node)), peers[role])
     obs["problems"] = verdict(obs)
     obs["result"] = "FAIL" if obs["problems"] else "PASS"
     with open(a.out, "w", encoding="utf-8") as f:

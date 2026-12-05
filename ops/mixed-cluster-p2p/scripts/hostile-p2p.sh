@@ -8,12 +8,16 @@
 # Against a RUNNING P2P cluster (start.sh), starts two extra non-participating
 # nodes on the cluster network, a go v5.1.1 one (hostile-go) and an algod-rust
 # one (hostile-rust), each listening for P2P and bootstrapped from go-node-1
-# and from `algo-p2p-hostile`, which listens on the runner and never takes a
-# gossip stream. Then:
+# and from two `algo-p2p-hostile` listeners on the runner that speak no gossip
+# protocol: hostile-low (a peer ID below both nodes') and hostile-high (above).
+# Then:
 #
-#   no-stream  both nodes dial the hostile peer; go's closeWithoutStream
-#              (network/p2p/streams.go) closes a connection dialed for gossip
-#              that has no gossip stream after 30 s; algod-rust must too.
+#   no-stream  both nodes dial both hostile peers (go network/p2p/streams.go,
+#              issue #2739). low: the node waits for low to open the gossip
+#              stream, so the connection stays protected and closeWithoutStream
+#              closes it after 30 s. high: the node opens the stream itself,
+#              the attempt fails and unprotects the peer, and the connection is
+#              kept.
 #   streams    the hostile peer dials each node and opens 3 gossip streams and
 #              33 HTTP streams at once, never sending a byte: the per-peer
 #              caps (2 / 32, network/p2p/p2p.go) refuse the extra ones and the
@@ -41,7 +45,8 @@ RUST_C=p2pinterop-hostile-rust
 GO_IP=172.28.0.21
 RUST_IP=172.28.0.22
 NODE_PORT=4160
-HOSTILE_PORT=5170
+LOW_PORT=5170
+HIGH_PORT=5171
 
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
@@ -51,7 +56,7 @@ cleanup() {
     docker logs "$GO_C" > "$OUT_DIR/go.log" 2>&1 || true
     docker logs "$RUST_C" > "$OUT_DIR/rust.log" 2>&1 || true
     docker rm -f "$GO_C" "$RUST_C" >/dev/null 2>&1 || true
-    [ -n "${NOSTREAM_PID:-}" ] && kill "$NOSTREAM_PID" 2>/dev/null || true
+    for pid in ${NOSTREAM_PIDS:-}; do kill "$pid" 2>/dev/null || true; done
 }
 trap cleanup EXIT
 
@@ -66,17 +71,25 @@ echo "==> network $NET (gateway $GW), genesis $P2PINTEROP_GENESIS_ID"
 # -- identities: the hostile peer's and the Rust node's, made here so their
 #    peer IDs are known before anything dials -----------------------------
 rm -rf "$WORK"
-mkdir -p "$WORK/hostile" "$WORK/rust" "$WORK/go"
-HOSTILE_ID="$("$HOSTILE_BIN" peer-id --dir "$WORK/hostile")"
+mkdir -p "$WORK/low" "$WORK/high" "$WORK/rust" "$WORK/go"
 RUST_ID="$("$HOSTILE_BIN" peer-id --dir "$WORK/rust")"
-HOSTILE_ADDR="/ip4/$GW/tcp/$HOSTILE_PORT/p2p/$HOSTILE_ID"
-echo "==> hostile peer $HOSTILE_ADDR, hostile-rust peer $RUST_ID"
+# the lowest / highest of 4096 random IDs: below / above go's random ID and
+# hostile-rust's but for a ~1/2048 chance, which hostile_p2p.py reports
+LOW_ID="$("$HOSTILE_BIN" peer-id --dir "$WORK/low" --grind 4096 --lowest)"
+HIGH_ID="$("$HOSTILE_BIN" peer-id --dir "$WORK/high" --grind 4096 --highest)"
+LOW_ADDR="/ip4/$GW/tcp/$LOW_PORT/p2p/$LOW_ID"
+HIGH_ADDR="/ip4/$GW/tcp/$HIGH_PORT/p2p/$HIGH_ID"
+echo "==> hostile-low $LOW_ADDR, hostile-high $HIGH_ADDR, hostile-rust peer $RUST_ID"
 
-# -- the hostile listener, up before the nodes dial it ------------------------
-"$HOSTILE_BIN" no-stream --listen "/ip4/0.0.0.0/tcp/$HOSTILE_PORT" --dir "$WORK/hostile" \
-    --genesis-id "$P2PINTEROP_GENESIS_ID" --secs "$NOSTREAM_SECS" --out "$OUT_DIR/no-stream.json" \
-    > "$OUT_DIR/no-stream.log" 2>&1 &
-NOSTREAM_PID=$!
+# -- the hostile listeners, up before the nodes dial them ---------------------
+NOSTREAM_PIDS=""
+for role in low high; do
+    if [ "$role" = low ]; then port=$LOW_PORT; else port=$HIGH_PORT; fi
+    "$HOSTILE_BIN" no-stream --listen "/ip4/0.0.0.0/tcp/$port" --dir "$WORK/$role" \
+        --genesis-id "$P2PINTEROP_GENESIS_ID" --secs "$NOSTREAM_SECS" --out "$OUT_DIR/no-stream-$role.json" \
+        > "$OUT_DIR/no-stream-$role.log" 2>&1 &
+    NOSTREAM_PIDS="$NOSTREAM_PIDS $!"
+done
 sleep 2
 
 # -- hostile-go: a fresh go data dir with the cluster's genesis ---------------
@@ -93,7 +106,7 @@ chmod -R a+rwX "$WORK"
 docker rm -f "$GO_C" "$RUST_C" >/dev/null 2>&1 || true
 docker run -d --name "$GO_C" --network "$NET" --ip "$GO_IP" \
     -e ALGORAND_DATA=/algod/data -e ALGOD_PORT=8080 -e TOKEN="$TOKEN" -e ADMIN_TOKEN="$TOKEN" \
-    -e PEER_ADDRESS="$P2PINTEROP_GO1_MULTIADDR;$HOSTILE_ADDR" \
+    -e PEER_ADDRESS="$P2PINTEROP_GO1_MULTIADDR;$LOW_ADDR;$HIGH_ADDR" \
     -v "$WORK/go:/algod/data" "$GO_IMG" >/dev/null
 
 # -- hostile-rust: algod-rust participate, no participation key --------------
@@ -110,7 +123,7 @@ docker run -d --name "$RUST_C" --network "$NET" --ip "$RUST_IP" \
     --genesis-id="$P2PINTEROP_GENESIS_ID" --genesis-hash="$P2PINTEROP_GENESIS_HASH" \
     --network=p2pinterop --enable-p2p \
     --p2p-listen-address="/ip4/0.0.0.0/tcp/$NODE_PORT" \
-    --p2p-bootstrap-peers="$P2PINTEROP_GO1_MULTIADDR,$HOSTILE_ADDR" \
+    --p2p-bootstrap-peers="$P2PINTEROP_GO1_MULTIADDR,$LOW_ADDR,$HIGH_ADDR" \
     --rest-listen=0.0.0.0:8080 --data-dir=/data >/dev/null
 
 # go's peer ID (network/p2pNetwork.go: "P2P host created: peer ID %s")
@@ -126,7 +139,7 @@ for _ in $(seq 1 60); do
 done
 [ -n "$GO_ID" ] || { echo "error: hostile-go never logged its peer ID" >&2; exit 1; }
 echo "==> hostile-go peer $GO_ID"
-printf '{"go": "%s", "rust": "%s", "hostile": "%s"}\n' "$GO_ID" "$RUST_ID" "$HOSTILE_ID" > "$OUT_DIR/peers.json"
+printf '{"go": "%s", "rust": "%s", "low": "%s", "high": "%s"}\n' "$GO_ID" "$RUST_ID" "$LOW_ID" "$HIGH_ID" > "$OUT_DIR/peers.json"
 
 # -- streams: while the no-stream window runs, dial each node ------------------
 sleep 20
@@ -142,9 +155,9 @@ for node in go rust; do
 done
 
 echo "==> waiting for the no-stream window ($NOSTREAM_SECS s) to end"
-wait "$NOSTREAM_PID" || echo "    no-stream listener exited $?"
-NOSTREAM_PID=""
+for pid in $NOSTREAM_PIDS; do wait "$pid" || echo "    no-stream listener exited $?"; done
+NOSTREAM_PIDS=""
 cleanup
 trap - EXIT
 
-python3 "$HERE/hostile_p2p.py" --dir "$OUT_DIR" --hostile-peer "$HOSTILE_ID" --out "$OUT_DIR/hostile-p2p.json"
+python3 "$HERE/hostile_p2p.py" --dir "$OUT_DIR" --out "$OUT_DIR/hostile-p2p.json"

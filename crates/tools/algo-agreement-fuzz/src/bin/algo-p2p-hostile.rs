@@ -27,8 +27,11 @@
 //! algod-rust node alike, and only records what each node does; the go/Rust
 //! comparison is `ops/mixed-cluster-p2p/scripts/hostile_p2p.py`'s.
 //!
-//! - `peer-id --dir D`: load or create `D/peerIDPrivKey.key` and print its
-//!   peer ID (the harness gives a node, or this tool, a known identity).
+//! - `peer-id --dir D [--grind N --lowest|--highest]`: load or create
+//!   `D/peerIDPrivKey.key` and print its peer ID (the harness gives a node, or
+//!   this tool, a known identity). With `--grind`, a new key is the lowest or
+//!   highest of `N` random ones, so the harness can pick which side of a peer-ID
+//!   comparison (go `streamManager.Connected`) the hostile peer is on.
 //! - `streams --target M --protocol gossip|http --count N --hold-secs S`: dial
 //!   `M`, open `N` streams of `/algorand-ws/2.2.0` or `/http/1.1` at once,
 //!   never send a byte on them, and record when the node ends each one (a
@@ -69,6 +72,14 @@ enum Cmd {
     PeerId {
         #[arg(long)]
         dir: PathBuf,
+        /// Make a new key the lowest (or, with `--highest`) highest-ordered of
+        /// this many random keys.
+        #[arg(long, default_value_t = 0)]
+        grind: u32,
+        #[arg(long, conflicts_with = "highest")]
+        lowest: bool,
+        #[arg(long)]
+        highest: bool,
     },
     /// Open `count` streams of one protocol to `target` and never use them.
     Streams {
@@ -112,6 +123,22 @@ fn identity(dir: &std::path::Path) -> IdentityConfig {
         data_dir: Some(dir.to_path_buf()),
         persist_peer_id: true,
     }
+}
+
+/// The lowest (or highest) peer ID of `tries` random Ed25519 keys, ordered by
+/// the bytes of the peer ID as go orders `peer.ID` strings.
+fn grind_keypair(tries: u32, highest: bool) -> libp2p::identity::Keypair {
+    let mut best = libp2p::identity::Keypair::generate_ed25519();
+    let mut best_id = best.public().to_peer_id().to_bytes();
+    for _ in 1..tries {
+        let k = libp2p::identity::Keypair::generate_ed25519();
+        let id = k.public().to_peer_id().to_bytes();
+        if (highest && id > best_id) || (!highest && id < best_id) {
+            best = k;
+            best_id = id;
+        }
+    }
+    best
 }
 
 fn target_peer(addr: &Multiaddr) -> Result<PeerId> {
@@ -326,7 +353,21 @@ async fn main() -> Result<()> {
         .init();
     let cli = Cli::parse();
     let (report, out) = match cli.cmd {
-        Cmd::PeerId { dir } => {
+        Cmd::PeerId {
+            dir,
+            grind,
+            lowest,
+            highest,
+        } => {
+            let path = dir.join(algo_p2p::DEFAULT_PRIV_KEY_FILENAME);
+            if grind > 0 && !path.exists() {
+                if lowest == highest {
+                    bail!("--grind needs --lowest or --highest");
+                }
+                let keypair = grind_keypair(grind, highest);
+                std::fs::create_dir_all(&dir)?;
+                std::fs::write(&path, keypair.to_protobuf_encoding()?)?;
+            }
             let keypair = get_or_create_keypair(&identity(&dir))
                 .map_err(|e| anyhow!("loading or creating the key in {}: {e}", dir.display()))?;
             println!("{}", keypair.public().to_peer_id());
