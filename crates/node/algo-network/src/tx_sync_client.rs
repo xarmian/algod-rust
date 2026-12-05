@@ -653,8 +653,10 @@ mod tests {
         assert_eq!(groups, vec![vec![a], vec![b]]);
     }
 
+    /// `peers`: the connections; `relays`: the phonebook's relays.
     struct FakeGossip {
         peers: Vec<Arc<dyn Peer>>,
+        relays: Vec<Arc<dyn Peer>>,
     }
 
     #[async_trait]
@@ -683,8 +685,18 @@ mod tests {
         fn disconnect(&self, _peer: Arc<dyn Peer>) {}
         fn disconnect_peers(&self) {}
         async fn request_connect_outgoing(&self, _replace: bool) {}
-        fn get_peers(&self, _options: &[PeerOption]) -> Vec<Arc<dyn Peer>> {
-            self.peers.clone()
+        fn get_peers(&self, options: &[PeerOption]) -> Vec<Arc<dyn Peer>> {
+            options
+                .iter()
+                .flat_map(|o| match o {
+                    PeerOption::PeersConnectedOut | PeerOption::PeersConnectedIn => {
+                        self.peers.clone()
+                    }
+                    PeerOption::PeersPhonebookRelays | PeerOption::PeersPhonebookArchivalNodes => {
+                        self.relays.clone()
+                    }
+                })
+                .collect()
         }
         async fn start(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Ok(())
@@ -708,7 +720,10 @@ mod tests {
     #[test]
     fn peer_source_returns_none_with_no_peers() {
         let source = GossipTxSyncPeerSource::new(
-            Arc::new(FakeGossip { peers: vec![] }),
+            Arc::new(FakeGossip {
+                peers: vec![],
+                relays: vec![],
+            }),
             "g".to_string(),
             reqwest::Client::new(),
             1_000,
@@ -735,7 +750,8 @@ mod tests {
     fn peer_source_returns_a_client_addressed_to_the_sampled_peer() {
         let source = GossipTxSyncPeerSource::new(
             Arc::new(FakeGossip {
-                peers: vec![Arc::new(FakePeer {
+                peers: vec![],
+                relays: vec![Arc::new(FakePeer {
                     addr: "10.0.0.5:1234".to_string(),
                 })],
             }),
@@ -745,5 +761,46 @@ mod tests {
         );
         let client = source.sample_peer().expect("one peer available");
         assert_eq!(client.address(), "10.0.0.5:1234");
+    }
+
+    /// Issue #2732: go's `HTTPTxSync.Sync` takes a random peer from
+    /// `GetPeers(PeersPhonebookRelays)` (`rpcs/httpTxSync.go:107-112`), not
+    /// from the connections: a relay with no connection yet is asked, and a
+    /// connection that is not a phonebook relay never is.
+    #[test]
+    fn peer_source_samples_the_phonebook_relays_not_the_connections() {
+        let peer = |addr: &str| -> Arc<dyn Peer> {
+            Arc::new(FakePeer {
+                addr: addr.to_string(),
+            })
+        };
+        let source = GossipTxSyncPeerSource::new(
+            Arc::new(FakeGossip {
+                peers: vec![peer("10.0.0.9:1")],
+                relays: vec![peer("relay.example:4161")],
+            }),
+            "g".to_string(),
+            reqwest::Client::new(),
+            1_000,
+        );
+        for _ in 0..20 {
+            assert_eq!(
+                source.sample_peer().expect("the relay").address(),
+                "relay.example:4161"
+            );
+        }
+        let connections_only = GossipTxSyncPeerSource::new(
+            Arc::new(FakeGossip {
+                peers: vec![peer("10.0.0.9:1")],
+                relays: vec![],
+            }),
+            "g".to_string(),
+            reqwest::Client::new(),
+            1_000,
+        );
+        assert!(
+            connections_only.sample_peer().is_none(),
+            "go returns no peer: the round does nothing"
+        );
     }
 }
