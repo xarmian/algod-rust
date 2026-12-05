@@ -1049,10 +1049,15 @@ impl ParticipateAgreementControl {
             cert_rx,
             catchup_ledger,
             block_fetcher,
-            self.catchup_parallel_blocks,
-            // go's `CatchupFailurePeerRefreshRate` (`catchup/service.go:720`,
-            // issue #2724).
-            self.node_config.catchup_failure_peer_refresh_rate,
+            algo_ledger::CatchupConfig {
+                parallel_blocks: self.catchup_parallel_blocks,
+                // go's `CatchupFailurePeerRefreshRate`
+                // (`catchup/service.go:720`, issue #2724).
+                failure_peer_refresh_rate: self.node_config.catchup_failure_peer_refresh_rate,
+                // go's `DisableNetworking` gates (`catchup/service.go:657,
+                // 685,708`, issue #2725).
+                disable_networking: self.node_config.disable_networking,
+            },
         );
         info!("catchup service (re)started");
 

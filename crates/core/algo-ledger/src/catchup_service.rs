@@ -428,6 +428,30 @@ pub enum SyncExitReason {
     Unsupported,
 }
 
+/// The `config.json` settings the catchup service reads (go's
+/// `catchup.MakeService` keeps `config.Local`, `catchup/service.go:150-154`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CatchupConfig {
+    /// `CatchupParallelBlocks`. `0` disables the periodic sync: go skips the
+    /// startup `sync()` and every later one (`catchup/service.go:657,678,690`).
+    pub parallel_blocks: u64,
+    /// `CatchupFailurePeerRefreshRate` (`catchup/service.go:720`).
+    pub failure_peer_refresh_rate: i64,
+    /// `DisableNetworking`: no startup sync, no periodic sync and no
+    /// certificate fetch (`catchup/service.go:657,685,708-711`).
+    pub disable_networking: bool,
+}
+
+impl Default for CatchupConfig {
+    fn default() -> Self {
+        Self {
+            parallel_blocks: CatchupService::DEFAULT_PARALLEL_BLOCKS,
+            failure_peer_refresh_rate: CatchupService::DEFAULT_FAILURE_PEER_REFRESH_RATE,
+            disable_networking: false,
+        }
+    }
+}
+
 /// What one periodic-sync timeout tick should do (see
 /// [`CatchupService::periodic_tick_action`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -793,6 +817,23 @@ impl CatchupService {
         }
     }
 
+    /// The `config.json` gates of a timed tick, ahead of
+    /// [`Self::periodic_tick_action`]'s ledger checks, in go's order
+    /// (`catchup/service.go:684-692`): a short sleep or `DisableNetworking`
+    /// re-arms with the full estimate; `CatchupParallelBlocks == 0` keeps
+    /// the sleep and skips. `None`: no gate applies.
+    #[allow(dead_code)] // RED (#2725): not called yet.
+    fn periodic_tick_gate(
+        sleep: Duration,
+        round_time_estimate: Duration,
+        sync_enabled: bool,
+        disable_networking: bool,
+    ) -> Option<PeriodicTick> {
+        // RED (#2725): main's behaviour, no gate.
+        let _ = (sleep, round_time_estimate, sync_enabled, disable_networking);
+        None
+    }
+
     /// go's `sleepDuration` after the ledger advanced:
     /// `time.Duration(crypto.RandUint63()) % s.roundTimeEstimate`
     /// (`catchup/service.go:673-675`), a random duration below the estimate
@@ -856,8 +897,10 @@ impl CatchupService {
             cert_rx,
             ledger,
             fetcher,
-            parallel_blocks,
-            Self::DEFAULT_FAILURE_PEER_REFRESH_RATE,
+            CatchupConfig {
+                parallel_blocks,
+                ..CatchupConfig::default()
+            },
         )
     }
 
@@ -865,25 +908,19 @@ impl CatchupService {
     /// (`config/localTemplate.go:207-208`, `version[0]:"10"`).
     pub const DEFAULT_FAILURE_PEER_REFRESH_RATE: i64 = 10;
 
-    /// [`Self::start_with_parallelism`] with `config.json`'s
-    /// `CatchupFailurePeerRefreshRate`: after that many periodic passes in a
-    /// row leave the ledger where it was, the loop asks the network to
-    /// replace its outgoing peers (`catchup/service.go:716-724`, issue #2724).
+    /// [`Self::start_with_parallelism`] with the rest of `config.json`'s
+    /// catchup settings ([`CatchupConfig`]): `CatchupFailurePeerRefreshRate`
+    /// (after that many periodic passes in a row leave the ledger where it
+    /// was, the loop asks the network to replace its outgoing peers,
+    /// `catchup/service.go:716-724`, issue #2724), and the
+    /// `CatchupParallelBlocks == 0` / `DisableNetworking` gates (issue #2725).
     pub fn start_with_config(
         cert_rx: Receiver<PendingUnmatchedCertificate>,
         ledger: Arc<dyn CatchupLedger>,
         fetcher: Arc<dyn BlockFetcher>,
-        parallel_blocks: u64,
-        failure_peer_refresh_rate: i64,
+        config: CatchupConfig,
     ) -> Self {
-        Self::start_inner(
-            cert_rx,
-            ledger,
-            fetcher,
-            parallel_blocks,
-            Self::ROUND_TIME_ESTIMATE,
-            failure_peer_refresh_rate,
-        )
+        Self::start_inner(cert_rx, ledger, fetcher, config, Self::ROUND_TIME_ESTIMATE)
     }
 
     /// [`Self::start_with_parallelism`] with a shorter `roundTimeEstimate`,
@@ -901,9 +938,12 @@ impl CatchupService {
             cert_rx,
             ledger,
             fetcher,
-            parallel_blocks,
+            CatchupConfig {
+                parallel_blocks,
+                failure_peer_refresh_rate,
+                disable_networking: false,
+            },
             round_time_estimate,
-            failure_peer_refresh_rate,
         )
     }
 
@@ -911,10 +951,17 @@ impl CatchupService {
         cert_rx: Receiver<PendingUnmatchedCertificate>,
         ledger: Arc<dyn CatchupLedger>,
         fetcher: Arc<dyn BlockFetcher>,
-        parallel_blocks: u64,
+        config: CatchupConfig,
         round_time_estimate: Duration,
-        failure_peer_refresh_rate: i64,
     ) -> Self {
+        let CatchupConfig {
+            parallel_blocks,
+            failure_peer_refresh_rate,
+            disable_networking,
+        } = config;
+        // go's `s.parallelBlocks != 0` gates (`catchup/service.go:657,678,
+        // 690`) read the configured value, before the clamp below.
+        let sync_enabled = parallel_blocks != 0;
         let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded::<()>(1);
         let (trigger_tx, trigger_rx) =
             crossbeam_channel::unbounded::<crossbeam_channel::Sender<SyncExitReason>>();
@@ -940,6 +987,7 @@ impl CatchupService {
                     cert_ledger,
                     cert_fetcher,
                     fork_count_cert,
+                    disable_networking,
                 );
             })
             .expect("failed to spawn catchup-cert-service thread");
@@ -956,6 +1004,8 @@ impl CatchupService {
                     parallel_blocks,
                     round_time_estimate,
                     failure_peer_refresh_rate,
+                    sync_enabled,
+                    disable_networking,
                 );
             })
             .expect("failed to spawn catchup-service thread");
@@ -1054,8 +1104,12 @@ impl CatchupService {
         parallel_blocks: u64,
         round_time_estimate: Duration,
         failure_peer_refresh_rate: i64,
+        sync_enabled: bool,
+        disable_networking: bool,
     ) {
         info!("catchup service started");
+        // RED (#2725): main's behaviour, the gates are not read yet.
+        let _ = (sync_enabled, disable_networking);
         // go's `s.prevBlockFetchTime`, a `Service` field: it outlives a pass.
         let prev_block_fetch_time = std::sync::Mutex::new(None);
         let pass = |waiters: Vec<SyncWaiter>| {
@@ -1258,8 +1312,11 @@ impl CatchupService {
         ledger: Arc<dyn CatchupLedger>,
         fetcher: Arc<dyn BlockFetcher>,
         fork_count: Arc<AtomicU64>,
+        disable_networking: bool,
     ) {
         debug!("catchup cert-service started");
+        // RED (#2725): main's behaviour, the gate is not read yet.
+        let _ = disable_networking;
 
         loop {
             let mut sel = Select::new();
@@ -3278,8 +3335,13 @@ mod tests {
         }
 
         fn request_connect_outgoing(&self, replace: bool) {
-            assert!(replace, "go asks with replace = true (service.go:723)");
-            self.events.lock().unwrap().push('R');
+            // go: `RequestConnectOutgoing(false, ..)` before the startup
+            // sync (`service.go:660`), `(true, ..)` on a stuck ledger
+            // (`service.go:723`).
+            self.events
+                .lock()
+                .unwrap()
+                .push(if replace { 'R' } else { 'C' });
         }
     }
 
@@ -3309,8 +3371,8 @@ mod tests {
         svc.stop();
         let events = fetcher.events.lock().unwrap().clone();
         let periodic = events
-            .strip_prefix('P')
-            .unwrap_or_else(|| panic!("the startup pass comes first: {events}"));
+            .strip_prefix("CP")
+            .unwrap_or_else(|| panic!("the startup mesh request and pass come first: {events}"));
         let mut rest = periodic;
         let mut refreshes = 0;
         while let Some(r) = rest.strip_prefix("PPPR") {
@@ -3322,6 +3384,167 @@ mod tests {
             "one request after every three stuck syncs: {events}"
         );
         assert!(refreshes >= 2, "about 14 syncs in 1.5 s: {events}");
+    }
+
+    /// Records the startup mesh request's start (`c`) and end (`C`), and each
+    /// pass (`P`). The request takes a while, as go's
+    /// `RequestConnectOutgoing` does when it waits for the mesh pass.
+    struct SlowConnectFetcher {
+        events: Mutex<String>,
+    }
+
+    impl BlockFetcher for SlowConnectFetcher {
+        fn fetch_block(&self, _round: Round) -> Result<FetchedBlockCert, FetchError> {
+            self.events.lock().unwrap().push('P');
+            Err(FetchError::NoPeersAvailable)
+        }
+
+        fn request_connect_outgoing(&self, replace: bool) {
+            assert!(!replace, "go's startup request has replace = false");
+            self.events.lock().unwrap().push('c');
+            thread::sleep(Duration::from_millis(300));
+            self.events.lock().unwrap().push('C');
+        }
+    }
+
+    /// Issue #2725: go's `periodicSync` asks the network for a mesh pass and
+    /// waits for it before the startup `sync()`
+    /// (`catchup/service.go:656-662`), so the first pass sees the peers that
+    /// pass connected.
+    #[test]
+    fn the_startup_pass_waits_for_the_mesh_request() {
+        let (_tx, rx) = crossbeam_channel::bounded::<PendingUnmatchedCertificate>(1);
+        let ledger: Arc<dyn CatchupLedger> = Arc::new(PermissiveCatchupLedger {
+            inner: MockCatchupLedger::new(Round(0)),
+        });
+        let fetcher = Arc::new(SlowConnectFetcher {
+            events: Mutex::new(String::new()),
+        });
+        let fetcher_dyn: Arc<dyn BlockFetcher> = fetcher.clone();
+        let mut svc = CatchupService::start_with_round_time_estimate(
+            rx,
+            ledger,
+            fetcher_dyn,
+            1,
+            Duration::from_secs(60),
+            CatchupService::DEFAULT_FAILURE_PEER_REFRESH_RATE,
+        );
+        thread::sleep(Duration::from_millis(600));
+        svc.stop();
+        let events = fetcher.events.lock().unwrap().clone();
+        assert_eq!(events, "cCP", "one mesh request, then the startup pass");
+    }
+
+    /// Records every fetch (`P`) and every mesh request (`C`/`R`).
+    struct CountingFetcher {
+        events: Mutex<String>,
+    }
+
+    impl BlockFetcher for CountingFetcher {
+        fn fetch_block(&self, _round: Round) -> Result<FetchedBlockCert, FetchError> {
+            self.events.lock().unwrap().push('P');
+            Err(FetchError::NoPeersAvailable)
+        }
+
+        fn request_connect_outgoing(&self, replace: bool) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(if replace { 'R' } else { 'C' });
+        }
+    }
+
+    /// Runs a service with `config` and a 100 ms `roundTimeEstimate` for
+    /// 700 ms, with one `sync_now` and, when `offer_cert`, one certificate,
+    /// and returns what its fetcher saw.
+    fn events_with_config(config: CatchupConfig, offer_cert: bool) -> String {
+        let (cert_tx, cert_rx) = crossbeam_channel::bounded::<PendingUnmatchedCertificate>(1);
+        let ledger: Arc<dyn CatchupLedger> = Arc::new(PermissiveCatchupLedger {
+            inner: MockCatchupLedger::new(Round(0)),
+        });
+        let fetcher = Arc::new(CountingFetcher {
+            events: Mutex::new(String::new()),
+        });
+        let fetcher_dyn: Arc<dyn BlockFetcher> = fetcher.clone();
+        let mut svc = CatchupService::start_inner(
+            cert_rx,
+            ledger,
+            fetcher_dyn,
+            config,
+            Duration::from_millis(100),
+        );
+        if offer_cert {
+            cert_tx.send(make_pending_cert(1)).unwrap();
+        }
+        let _ = svc.sync_now();
+        thread::sleep(Duration::from_millis(700));
+        svc.stop();
+        let events = fetcher.events.lock().unwrap().clone();
+        events
+    }
+
+    /// Issue #2725: `CatchupParallelBlocks == 0` disables the periodic path:
+    /// no startup mesh request, no startup `sync()`
+    /// (`catchup/service.go:657`), no `syncNow` pass (`:678-679`) and no
+    /// timed pass (`:690-692`).
+    #[test]
+    fn zero_parallel_blocks_runs_no_periodic_sync() {
+        let config = CatchupConfig {
+            parallel_blocks: 0,
+            ..CatchupConfig::default()
+        };
+        assert_eq!(events_with_config(config, false), "", "no request, no pass");
+        // go gates the certificate path on `DisableNetworking` only
+        // (`:707-712`): it still fetches.
+        let with_cert = events_with_config(config, true);
+        assert!(
+            !with_cert.is_empty() && with_cert.chars().all(|c| c == 'P'),
+            "only the certificate's fetches: {with_cert}"
+        );
+    }
+
+    /// Issue #2725: `DisableNetworking` skips the startup mesh request and
+    /// sync (`catchup/service.go:657`), every timed sync (`:685-688`) and
+    /// every certificate fetch (`:708-711`). go's `syncNow` branch has no
+    /// `DisableNetworking` check (`:677-683`): the explicit `sync_now` still
+    /// runs its pass, and is the only fetch.
+    #[test]
+    fn disable_networking_fetches_only_for_sync_now() {
+        let events = events_with_config(
+            CatchupConfig {
+                parallel_blocks: 1,
+                disable_networking: true,
+                ..CatchupConfig::default()
+            },
+            true,
+        );
+        assert_eq!(events, "P", "only the explicit sync_now pass");
+    }
+
+    /// Issue #2725: the timed-tick gates, in go's order
+    /// (`catchup/service.go:684-692`).
+    #[test]
+    fn periodic_tick_gate_follows_go_order() {
+        let est = Duration::from_millis(100);
+        let short = Duration::from_millis(10);
+        assert_eq!(
+            CatchupService::periodic_tick_gate(short, est, true, false),
+            Some(PeriodicTick::Rearm)
+        );
+        assert_eq!(
+            CatchupService::periodic_tick_gate(est, est, true, true),
+            Some(PeriodicTick::Rearm),
+            "DisableNetworking re-arms like a short sleep"
+        );
+        assert_eq!(
+            CatchupService::periodic_tick_gate(est, est, false, false),
+            Some(PeriodicTick::Skip),
+            "CatchupParallelBlocks == 0 keeps the sleep and skips"
+        );
+        assert_eq!(
+            CatchupService::periodic_tick_gate(est, est, true, false),
+            None
+        );
     }
 
     /// Issue #2724: a ledger that a sync moves never triggers the request.
