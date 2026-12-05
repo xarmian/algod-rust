@@ -177,6 +177,34 @@ and drives them with `algo-p2p-hostile`
 `scripts/hostile_p2p.py` compares the two nodes (unit tests:
 `hostile_p2p_test.py`).
 
+## P2P catchpoint catchup from a relay without gossip (issue #2698 item 4)
+
+`scripts/catchpoint-p2p.sh` (`make p2p-interop-catchpoint`, workflow input
+`catchpoint=yes` of `p2p-consensus-soak.yml`) runs against a running cluster.
+
+- It starts two catchpoint relays that listen for P2P, with
+  `EnableGossipService` false, `CatchpointInterval` 16 and
+  `CatchpointTracking` 2: one go v5.1.1, one algod-rust. Both sync from
+  go-node-1.
+- When both have a catchpoint for the same round (the first is round 336,
+  after the 320-round catchpoint lookback, about 20 minutes), their labels
+  must be equal.
+- Four fresh nodes then each bootstrap from one relay only and
+  `POST /v2/catchup/<label>`: `go-from-go`, `rust-from-go`, `go-from-rust`
+  and `rust-from-rust`. The catchpoint file and the blocks come over
+  `/http/1.1` (#2707, #2741, #2745).
+- Keys made with `algo-p2p-hostile peer-id --grind` (`--pem` for go's key
+  format) put every relay below its clients in peer-ID order. A relay
+  without gossip never opens a stream on an inbound connection, so every
+  client waits for a gossip stream and `closeWithoutStream` closes its
+  bootstrap connection after 30 s, during the catchup or not.
+
+`scripts/catchpoint_p2p.py verdict` requires that every client completes its
+catchpoint catchup and logs that close. The go and algod-rust clients of one
+relay must also agree on whether they synced to the tip. Whether a close fell
+inside a catchup is reported as `straddled` (unit tests:
+`catchpoint_p2p_test.py`).
+
 ## Negative case: unknown-field proposal (issue #2398)
 
 `scripts/negative-conformance.sh` (issue #597, `make p2p-interop-negative`)

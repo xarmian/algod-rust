@@ -97,6 +97,11 @@ on:
         type: choice
         options: ["no", "yes"]
         default: "no"
+      catchpoint:
+        description: "Issue #2698 item 4: run the P2P catchpoint catchup stage (go and algod-rust relays without gossip) after Tier 1's status gate"
+        type: choice
+        options: ["no", "yes"]
+        default: "no"
 
 concurrency:
   # Never run two P2P clusters at once: they'd collide on host ports
@@ -212,6 +217,17 @@ jobs:
         env:
           OUT_DIR: ${{ github.workspace }}/p2p-soak-artifacts/hostile
         run: make p2p-interop-hostile
+
+      # Issue #2698 item 4 / #2707: P2P catchpoint catchup of a go and an
+      # algod-rust node from a go and an algod-rust relay without gossip
+      # (catchpoint and blocks over /http/1.1, closeWithoutStream on the
+      # bootstrap connection). Opt-in; waits for the first catchpoint
+      # (round 336), about 20 minutes.
+      - name: Tier 1 — P2P catchpoint catchup (#2698 item 4)
+        if: ${{ github.event.inputs.catchpoint == 'yes' }}
+        env:
+          OUT_DIR: ${{ github.workspace }}/p2p-soak-artifacts/catchpoint
+        run: make p2p-interop-catchpoint
 
       - name: Tier 1 — consensus round-trip smoke (#589)
         env:
