@@ -822,16 +822,19 @@ impl CatchupService {
     /// (`catchup/service.go:684-692`): a short sleep or `DisableNetworking`
     /// re-arms with the full estimate; `CatchupParallelBlocks == 0` keeps
     /// the sleep and skips. `None`: no gate applies.
-    #[allow(dead_code)] // RED (#2725): not called yet.
     fn periodic_tick_gate(
         sleep: Duration,
         round_time_estimate: Duration,
         sync_enabled: bool,
         disable_networking: bool,
     ) -> Option<PeriodicTick> {
-        // RED (#2725): main's behaviour, no gate.
-        let _ = (sleep, round_time_estimate, sync_enabled, disable_networking);
-        None
+        if sleep < round_time_estimate || disable_networking {
+            Some(PeriodicTick::Rearm)
+        } else if !sync_enabled {
+            Some(PeriodicTick::Skip)
+        } else {
+            None
+        }
     }
 
     /// go's `sleepDuration` after the ledger advanced:
@@ -883,10 +886,9 @@ impl CatchupService {
 
     /// Same as [`Self::start`], but with an explicit fetch-concurrency
     /// budget for the periodic sync path (issue #753) — go's
-    /// `CatchupParallelBlocks`. Values are clamped to
-    /// `1..=`[`Self::MAX_PARALLEL_BLOCKS`]; `0` is treated as `1`
-    /// (serial), matching "at least one fetch in flight" rather than a
-    /// stalled service.
+    /// `CatchupParallelBlocks`. `0` turns the periodic sync off, as in go
+    /// (`catchup/service.go:657,678,690`, issue #2725); other values are
+    /// clamped to `1..=`[`Self::MAX_PARALLEL_BLOCKS`].
     pub fn start_with_parallelism(
         cert_rx: Receiver<PendingUnmatchedCertificate>,
         ledger: Arc<dyn CatchupLedger>,
@@ -1108,8 +1110,6 @@ impl CatchupService {
         disable_networking: bool,
     ) {
         info!("catchup service started");
-        // RED (#2725): main's behaviour, the gates are not read yet.
-        let _ = (sync_enabled, disable_networking);
         // go's `s.prevBlockFetchTime`, a `Service` field: it outlives a pass.
         let prev_block_fetch_time = std::sync::Mutex::new(None);
         let pass = |waiters: Vec<SyncWaiter>| {
@@ -1125,9 +1125,19 @@ impl CatchupService {
             )
         };
 
-        // go's `periodicSync` runs one `sync()` at once
-        // (`catchup/service.go:657-662`).
-        if pass(Vec::new()) == SyncExitReason::Stopping {
+        // go's `periodicSync` asks the network for a mesh pass, waits for it
+        // ("it ensures we wait long enough for the DNS records to be
+        // loaded"), then runs one `sync()` at once, unless catchup is off
+        // (`catchup/service.go:656-662`, issue #2725):
+        //
+        //   if s.parallelBlocks != 0 && !s.cfg.DisableNetworking {
+        //     s.net.RequestConnectOutgoing(false, s.ctx.Done())
+        //     s.sync()
+        //   }
+        if sync_enabled && !disable_networking {
+            fetcher.request_connect_outgoing(false);
+        }
+        if sync_enabled && !disable_networking && pass(Vec::new()) == SyncExitReason::Stopping {
             // The pass consumed the one shutdown message: a stop request
             // must end the loop here, never be re-awaited (that would hang
             // `stop()`'s join forever).
@@ -1200,6 +1210,12 @@ impl CatchupService {
                     stuck_in_a_row = 0;
                     sleep = Self::sleep_after_advance(round_time_estimate);
                 }
+                Wake::SyncNow(reply_tx) if !sync_enabled => {
+                    // go: `if s.parallelBlocks == 0 ... { continue }`
+                    // (`:678-680`): no pass, and the count is untouched. The
+                    // caller is told there was nothing to do.
+                    let _ = reply_tx.send(SyncExitReason::Done);
+                }
                 Wake::SyncNow(reply_tx) => {
                     // go `case <-s.syncNow: ... s.sync()` (`:677-683`), an
                     // explicit caller-triggered pass answered via the
@@ -1217,12 +1233,21 @@ impl CatchupService {
                 }
                 Wake::Timeout => {
                     let stall_wait = ledger.apply_stall_retry_in(curr);
-                    match Self::periodic_tick_action(
+                    let tick = Self::periodic_tick_gate(
                         sleep,
                         round_time_estimate,
-                        ledger.is_behind_committing_deltas(),
-                        stall_wait,
-                    ) {
+                        sync_enabled,
+                        disable_networking,
+                    )
+                    .unwrap_or_else(|| {
+                        Self::periodic_tick_action(
+                            sleep,
+                            round_time_estimate,
+                            ledger.is_behind_committing_deltas(),
+                            stall_wait,
+                        )
+                    });
+                    match tick {
                         PeriodicTick::Rearm => sleep = round_time_estimate,
                         PeriodicTick::Skip => {}
                         PeriodicTick::BackOff => {
@@ -1315,8 +1340,6 @@ impl CatchupService {
         disable_networking: bool,
     ) {
         debug!("catchup cert-service started");
-        // RED (#2725): main's behaviour, the gate is not read yet.
-        let _ = disable_networking;
 
         loop {
             let mut sel = Select::new();
@@ -1331,6 +1354,15 @@ impl CatchupService {
                     break;
                 }
                 i if i == cert_idx => match oper.recv(&cert_rx) {
+                    Ok(pending) if disable_networking => {
+                        // go (`catchup/service.go:707-711`): the missing
+                        // block cannot be fetched with the network off.
+                        warn!(
+                            round = %pending.cert.round,
+                            "the local node is missing block {}, however, the catchup would not be able to provide it when the network is disabled.",
+                            pending.cert.round
+                        );
+                    }
                     Ok(pending) => {
                         // `sync_cert` consumes the one shutdown message when
                         // it sees it: exit instead of waiting for another.
