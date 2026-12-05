@@ -310,7 +310,7 @@ pub fn write_first_stage(
     dir: &Path,
     first: &super::writer::CatchpointFirstStage,
 ) -> Result<(), super::types::CatchpointError> {
-    let bytes = rmp_serde::to_vec_named(first)
+    let bytes = algo_codec::to_vec_named_str_preserving(first)
         .map_err(|e| super::types::CatchpointError::DecodeError(e.to_string()))?;
     let path = first_stage_info_path(dir, first.balances_round);
     let mut tmp = path.as_os_str().to_owned();
