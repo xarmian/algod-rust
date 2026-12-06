@@ -333,7 +333,7 @@ mod go_pem {
             .copied()
             .filter(|&c| c != b'\r' && c != b'\n')
             .collect();
-        if clean.len() % 4 != 0 {
+        if !clean.len().is_multiple_of(4) {
             return None;
         }
         let mut out = Vec::with_capacity(clean.len() / 4 * 3);
