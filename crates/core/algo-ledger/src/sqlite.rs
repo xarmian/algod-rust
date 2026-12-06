@@ -438,6 +438,29 @@ pub fn tracker_path_for_prefix(prefix: &Path) -> std::path::PathBuf {
     std::path::PathBuf::from(s)
 }
 
+/// go's msgp encoding of `ledgercore.OnlineRoundParamsData`
+/// (`ledger/ledgercore/msgp_gen.go`): a map of the non-zero fields in key
+/// order `online`, `proto`, `rwdlvl`.
+pub(crate) fn encode_online_round_params_data(
+    online: u64,
+    rewards_level: u64,
+    proto: &str,
+) -> Vec<u8> {
+    let mut entries: Vec<(&str, Vec<u8>)> = Vec::new();
+    if online != 0 {
+        entries.push(("online", encode_msgpack_uint(online)));
+    }
+    if !proto.is_empty() {
+        let mut p = Vec::new();
+        rmp::encode::write_str(&mut p, proto).expect("write_str to Vec never fails");
+        entries.push(("proto", p));
+    }
+    if rewards_level != 0 {
+        entries.push(("rwdlvl", encode_msgpack_uint(rewards_level)));
+    }
+    encode_mixed_map(&entries)
+}
+
 /// Directory of a ledger's catchpoint first stages (go: the tracker's
 /// `catchpoints/` data directory): `<prefix>.catchpoints`.
 pub fn first_stage_dir_for_prefix(prefix: &Path) -> std::path::PathBuf {
@@ -6385,7 +6408,24 @@ impl SqliteLedger {
     /// [`Self::commit_block`] (issue #519); also usable directly to
     /// backfill/seed known per-round snapshots in tests.
     pub fn put_online_supply_at_round(&self, round: u64, online: u64) -> Result<(), AlgoError> {
-        let data = encode_mixed_map(&[("online", encode_msgpack_uint(online))]);
+        self.put_online_round_params(round, online, 0, "")
+    }
+
+    /// Record go's `OnlineRoundParamsData{OnlineSupply, RewardsLevel,
+    /// CurrentProtocol}` (`ledger/ledgercore/totals.go`) for `round` in
+    /// `onlineroundparamstail`, encoded as go does
+    /// ([`encode_online_round_params_data`]). go appends it per block in
+    /// `onlineAccounts.newBlock` (`ledger/acctonline.go`) from the block's
+    /// totals and `CurrentProtocol`; the rows are hashed into a catchpoint
+    /// label (issue #2748).
+    pub fn put_online_round_params(
+        &self,
+        round: u64,
+        online: u64,
+        rewards_level: u64,
+        proto: &str,
+    ) -> Result<(), AlgoError> {
+        let data = encode_online_round_params_data(online, rewards_level, proto);
         self.conn
             .execute_cached(
                 "INSERT OR REPLACE INTO onlineroundparamstail (rnd, data) VALUES (?1, ?2)",
@@ -6453,7 +6493,9 @@ impl SqliteLedger {
     fn record_online_supply_snapshot(&self) -> Result<(), AlgoError> {
         let round = self.current_round.0;
         let online = self.online_stake()?;
-        self.put_online_supply_at_round(round, online)?;
+        // go `onlineAccounts.newBlock`: `delta.Totals.Online.Money`,
+        // `delta.Totals.RewardsLevel` (the block's) and `blk.CurrentProtocol`.
+        self.put_online_round_params(round, online, self.rewards_level, &self.protocol)?;
 
         // Issue #2697: the same horizon as `onlineaccounts` (go prunes both
         // with `onlineAccountsForgetBefore`).
@@ -12985,6 +13027,44 @@ mod tests {
             ledger.last_commit_wall_time().is_some(),
             "round 1 is a real block and must stamp"
         );
+    }
+
+    #[test]
+    fn commit_block_stores_go_online_round_params_data() {
+        // Issue #2748: go's `onlineAccounts.newBlock` stores
+        // `OnlineRoundParamsData{OnlineSupply, RewardsLevel, CurrentProtocol}`
+        // per round, and the rows are hashed into the catchpoint label. The
+        // expected bytes follow go's `MarshalMsg` (ledger/ledgercore/msgp_gen.go):
+        // fixmap(3), "online" uint, "proto" str, "rwdlvl" uint.
+        let mut ledger = SqliteLedger::open_in_memory().unwrap();
+        ledger.begin_block().unwrap();
+        ledger.set_current_round(Round(5));
+        ledger.set_protocol("future".to_string());
+        ledger.set_rewards_level(8);
+        ledger
+            .put_account_totals_seed(1_000_000, 0, 0, 0, 0, 0)
+            .unwrap();
+        ledger.commit_block().unwrap();
+
+        let data: Vec<u8> = ledger
+            .conn
+            .query_row(
+                "SELECT data FROM onlineroundparamstail WHERE rnd = 5",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut want = vec![0x83, 0xa6];
+        want.extend_from_slice(b"online");
+        want.extend_from_slice(&[0xce, 0x00, 0x0f, 0x42, 0x40, 0xa5]);
+        want.extend_from_slice(b"proto");
+        want.push(0xa6);
+        want.extend_from_slice(b"future");
+        want.push(0xa6);
+        want.extend_from_slice(b"rwdlvl");
+        want.push(0x08);
+        assert_eq!(data, want);
+        assert_eq!(ledger.online_supply_at_round(5).unwrap(), Some(1_000_000));
     }
 
     /// Issue #519: normal block application (not just catchpoint import) must

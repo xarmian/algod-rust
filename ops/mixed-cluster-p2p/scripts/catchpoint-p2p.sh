@@ -64,6 +64,10 @@ container() { echo "p2pinterop-cp-$1"; }
 node_ip() { for n in $NODES; do [ "${n%%:*}" = "$1" ] && { n="${n#*:}"; echo "${n%%:*}"; return; }; done; }
 
 cleanup() {
+    # The relays' catchpoint files, to diff go's against algod-rust's (#2748).
+    mkdir -p "$OUT_DIR/files/go" "$OUT_DIR/files/rust"
+    find "$WORK/relay-go" -name '*.catchpoint' -exec cp {} "$OUT_DIR/files/go/" \; 2>/dev/null || true
+    find "$WORK/relay-rust" -name '*.catchpoint.tar.gz' -exec cp {} "$OUT_DIR/files/rust/" \; 2>/dev/null || true
     for n in $NODES; do
         name="${n%%:*}"
         docker logs "$(container "$name")" > "$OUT_DIR/$name.log" 2>&1 || true
