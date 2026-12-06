@@ -4953,10 +4953,11 @@ mod tests {
         // Persisted-key identities (via `private_key_path`) so each side's
         // `PeerId` is known and controllable before any connection is made —
         // `IdentityConfig`/`get_or_create_keypair` already support loading a
-        // pre-written protobuf-encoded key from an explicit path.
+        // pre-written key file (go's PEM PKCS#8 format, issue #2740) from an
+        // explicit path.
         fn write_keypair(dir: &std::path::Path, name: &str, keypair: &Keypair) -> PathBuf {
             let path = dir.join(name);
-            std::fs::write(&path, keypair.to_protobuf_encoding().unwrap()).unwrap();
+            algo_p2p::write_keypair_to_file(&path, keypair).unwrap();
             path
         }
 

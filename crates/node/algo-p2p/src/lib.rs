@@ -75,7 +75,8 @@ pub use host::{
 };
 pub use httpproto::{ALGORAND_HTTP_PROTOCOL, LIBP2P_HTTP_PROTOCOL};
 pub use identity::{
-    get_or_create_keypair, to_identity_signing_key, IdentityConfig, DEFAULT_PRIV_KEY_FILENAME,
+    encode_go_key_file, get_or_create_keypair, to_identity_signing_key, write_keypair_to_file,
+    IdentityConfig, DEFAULT_PRIV_KEY_FILENAME,
 };
 pub use identity_tracker::IdentityTracker;
 pub use metrics::{GossipsubMetrics, GossipsubTagCounts};

@@ -32,9 +32,11 @@
 //!   this tool, a known identity). With `--grind`, a new key is the lowest or
 //!   highest of `N` random ones, so the harness can pick which side of a peer-ID
 //!   comparison (go `streamManager.Connected`) the hostile peer is on.
-//!   `--pem` writes the new key in go's format instead (PEM PKCS#8, go
-//!   `network/p2p/peerID.go`), so a go node can be given a known identity
-//!   too (issue #2698 item 4).
+//!   The key is written in go's format (PEM PKCS#8, go
+//!   `network/p2p/peerID.go`), which go and algod-rust both read (issue
+//!   #2740), so either node can be given a known identity. `--pem` (issue
+//!   #2698 item 4, from when algod-rust wrote libp2p's protobuf) is kept: it
+//!   insists on a new ground key.
 //! - `streams --target M --protocol gossip|http --count N --hold-secs S`: dial
 //!   `M`, open `N` streams of `/algorand-ws/2.2.0` or `/http/1.1` at once,
 //!   never send a byte on them, and record when the node ends each one (a
@@ -83,8 +85,8 @@ enum Cmd {
         lowest: bool,
         #[arg(long)]
         highest: bool,
-        /// Write the new key as go does (`peerIDPrivKey.key`, PEM PKCS#8)
-        /// rather than libp2p's protobuf encoding. Needs `--grind`.
+        /// Insist on a new ground key (the file is go's format either way,
+        /// issue #2740). Needs `--grind`.
         #[arg(long)]
         pem: bool,
     },
@@ -148,30 +150,10 @@ fn grind_keypair(tries: u32, highest: bool) -> libp2p::identity::Keypair {
     best
 }
 
-/// go's P2P key file (`network/p2p/peerID.go` `writePrivateKeyToFile`): a PEM
-/// `PRIVATE KEY` block holding `x509.MarshalPKCS8PrivateKey` of the Ed25519
-/// key (RFC 8410), which go's `loadPrivateKeyFromFile` reads back.
+/// go's P2P key file (`network/p2p/peerID.go` `writePrivateKeyToFile`), which
+/// algod-rust also reads and writes (issue #2740).
 fn go_pem_private_key(keypair: &libp2p::identity::Keypair) -> Result<String> {
-    use base64::Engine as _;
-    let ed = keypair
-        .clone()
-        .try_into_ed25519()
-        .map_err(|e| anyhow!("not an Ed25519 key: {e}"))?;
-    let secret = ed.secret();
-    let mut der = vec![
-        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
-        0x20,
-    ];
-    der.extend_from_slice(secret.as_ref());
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&der);
-    let mut out = String::from("-----BEGIN PRIVATE KEY-----\n");
-    // go's pem.Encode wraps the base64 at 64 columns
-    for line in b64.as_bytes().chunks(64) {
-        out.push_str(std::str::from_utf8(line)?);
-        out.push('\n');
-    }
-    out.push_str("-----END PRIVATE KEY-----\n");
-    Ok(out)
+    algo_p2p::encode_go_key_file(keypair).map_err(|e| anyhow!("{e}"))
 }
 
 fn target_peer(addr: &Multiaddr) -> Result<PeerId> {
@@ -410,7 +392,7 @@ async fn main() -> Result<()> {
                 }
                 let keypair = grind_keypair(grind, highest);
                 std::fs::create_dir_all(&dir)?;
-                std::fs::write(&path, keypair.to_protobuf_encoding()?)?;
+                std::fs::write(&path, go_pem_private_key(&keypair)?)?;
             }
             let keypair = get_or_create_keypair(&identity(&dir))
                 .map_err(|e| anyhow!("loading or creating the key in {}: {e}", dir.display()))?;
