@@ -5,6 +5,10 @@
 // SPDX-License-Identifier: MIT
 
 #![doc = include_str!("../README.md")]
+// Vendored upstream code: `libp2p_core::util::unreachable(Infallible)` trips
+// `unreachable_code`, which a registry dependency gets capped but a path
+// dependency does not (CI builds with `-D warnings`).
+#![allow(unreachable_code)]
 
 mod behaviour;
 mod control;
