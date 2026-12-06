@@ -2589,7 +2589,8 @@ impl P2pTransport {
                             for peer_id in &retrigger {
                                 guard.begin_peer_attempt(*peer_id);
                             }
-                            (stale, retrigger, dialed.len() - stale.len())
+                            let kept = dialed.len() - stale.len();
+                            (stale, retrigger, kept)
                         };
                         for peer_id in &stale {
                             tracing::info!(%peer_id, "P2P: no gossip stream after {STREAM_SETUP_TIMEOUT:?}, closing the connection");
