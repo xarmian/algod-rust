@@ -42,6 +42,12 @@
 //! `StoreBalancesRound` (`ledger/catchupaccessor.go`), which computes
 //! `balancesRound := blk.Round() - CatchpointLookback` and fails that
 //! subtraction for any label round at or below the lookback.
+//!
+//! Issue #2748: like go, a catchpoint is made in two stages, and its
+//! totals, accounts and label components are those of the state at
+//! `balances_round`, not at the catchpoint round. The ledgers here run
+//! consensus v38 (`EnableCatchpointsWithSPContexts`), since go makes no
+//! first stage, hence no catchpoint, before that latch is set.
 
 use algo_ledger::catchpoint::AutoCatchpointConfig;
 use algo_ledger::sqlite::SqliteLedger;
@@ -53,6 +59,19 @@ use algo_ledger::LedgerStore;
 /// so the ledger's `self.protocol` is always `""` and the automatic-export
 /// path falls back to this value.
 const CATCHPOINT_LOOKBACK: u64 = 320;
+
+/// Directory of the ledger's first stages (`<prefix>.catchpoints`, go: the
+/// tracker's `catchpoints/` data directory).
+fn first_stage_dir(ledger_path: &std::path::Path) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("{}.catchpoints", ledger_path.display()))
+}
+
+/// Remove a test ledger's files.
+fn remove_ledger(ledger_path: &std::path::Path) {
+    let _ = std::fs::remove_file(algo_ledger::sqlite::tracker_path_for_prefix(ledger_path));
+    let _ = std::fs::remove_file(algo_ledger::sqlite::block_path_for_prefix(ledger_path));
+    let _ = std::fs::remove_dir_all(first_stage_dir(ledger_path));
+}
 
 /// Read a catchpoint file's `content.msgpack` header back out of the
 /// gzipped tar archive, mirroring `catchpoint_export_test.rs`'s own helper.
@@ -69,6 +88,18 @@ fn read_catchpoint_header(path: &std::path::Path) -> algo_ledger::catchpoint::Ca
         }
     }
     panic!("content.msgpack entry not found in {}", path.display());
+}
+
+/// Whether the gzipped tar `path` has an entry named `name`.
+fn catchpoint_file_has_entry(path: &std::path::Path, name: &str) -> bool {
+    let bytes = std::fs::read(path).unwrap();
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&bytes[..]));
+    for entry in archive.entries().unwrap() {
+        if entry.unwrap().path().unwrap().to_string_lossy() == name {
+            return true;
+        }
+    }
+    false
 }
 
 fn temp_ledger_path(test_name: &str) -> std::path::PathBuf {
@@ -98,6 +129,7 @@ fn temp_catchpoint_dir(test_name: &str) -> std::path::PathBuf {
 /// this test process's incidental round-commit speed racing a
 /// background thread's OS-scheduled start.
 fn apply_rounds(ledger: &mut SqliteLedger, rounds: u64) {
+    ledger.set_protocol(algo_types::consensus::CONSENSUS_V38.to_string());
     for round in 1..=rounds {
         ledger.begin_block().unwrap();
         ledger.set_current_round(algo_types::Round(round));
@@ -151,9 +183,24 @@ fn automatic_catchpoint_generation_fires_at_interval_rounds_and_prunes_old_files
          got {names:?}"
     );
 
+    // go `pruneFirstStageRecordsData`: the first stages of the catchpoints
+    // already made are gone; those of 800, 900 and 1000 (made at 480, 580
+    // and 680) wait for their catchpoint round.
+    let mut stages: Vec<String> = std::fs::read_dir(first_stage_dir(&ledger_path))
+        .map(|d| {
+            d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    stages.sort();
+    assert_eq!(
+        stages,
+        ["480.data", "480.info", "580.data", "580.info", "680.data", "680.info"],
+        "first stages left in the ledger's first-stage directory"
+    );
+
     let _ = std::fs::remove_dir_all(&catchpoint_dir);
-    let _ = std::fs::remove_file(algo_ledger::sqlite::tracker_path_for_prefix(&ledger_path));
-    let _ = std::fs::remove_file(algo_ledger::sqlite::block_path_for_prefix(&ledger_path));
+    remove_ledger(&ledger_path);
 }
 
 #[test]
@@ -187,8 +234,7 @@ fn automatic_catchpoint_export_skips_rounds_at_or_below_catchpoint_lookback() {
     );
 
     let _ = std::fs::remove_dir_all(&catchpoint_dir);
-    let _ = std::fs::remove_file(algo_ledger::sqlite::tracker_path_for_prefix(&ledger_path));
-    let _ = std::fs::remove_file(algo_ledger::sqlite::block_path_for_prefix(&ledger_path));
+    remove_ledger(&ledger_path);
 }
 
 #[test]
@@ -242,10 +288,22 @@ fn automatic_catchpoint_export_stamps_balances_round_below_blocks_round_by_lookb
         "blocks_round and balances_round must differ by exactly CatchpointLookback \
          (go: ledger/catchupaccessor.go's StoreBalancesRound)"
     );
+    // Issue #2748: the file holds the state at balances_round, as go's
+    // does (`finishFirstStage` reads the totals at the accounts round), so
+    // a consumer replays (balances_round, blocks_round] over it. The test
+    // seeds the online money as 1_000_000 + round.
+    assert_eq!(
+        header.totals.online.money,
+        1_000_000 + round - CATCHPOINT_LOOKBACK,
+        "the totals must be those of balances_round, not of the catchpoint round"
+    );
+    assert!(
+        !catchpoint_file_has_entry(&path, "algod-rust.state-round"),
+        "a catchpoint of the balances_round state carries no state-round marker"
+    );
 
     let _ = std::fs::remove_dir_all(&catchpoint_dir);
-    let _ = std::fs::remove_file(algo_ledger::sqlite::tracker_path_for_prefix(&ledger_path));
-    let _ = std::fs::remove_file(algo_ledger::sqlite::block_path_for_prefix(&ledger_path));
+    remove_ledger(&ledger_path);
 }
 
 #[test]
@@ -269,8 +327,7 @@ fn automatic_catchpoint_generation_disabled_when_not_configured() {
     );
 
     let _ = std::fs::remove_dir_all(&catchpoint_dir);
-    let _ = std::fs::remove_file(algo_ledger::sqlite::tracker_path_for_prefix(&ledger_path));
-    let _ = std::fs::remove_file(algo_ledger::sqlite::block_path_for_prefix(&ledger_path));
+    remove_ledger(&ledger_path);
 }
 
 #[test]
@@ -305,8 +362,8 @@ fn automatic_catchpoint_export_suppressed_for_lookback_rounds_after_mid_chain_sp
 
         // Run well past CatchpointLookback (320) on a pre-v38 protocol
         // (V37: `enable_catchpoints_with_sp_contexts == false`), so the
-        // genesis-relative guard is long since satisfied and catchpoints
-        // export normally at every interval round.
+        // genesis-relative guard is long since satisfied; the latch is
+        // still unset, so go makes no catchpoint here (issue #2748).
         ledger.set_protocol(algo_types::consensus::CONSENSUS_V37.to_string());
         for round in 1..=500u64 {
             ledger.begin_block().unwrap();
@@ -341,14 +398,12 @@ fn automatic_catchpoint_export_suppressed_for_lookback_rounds_after_mid_chain_sp
         .collect();
     names.sort();
 
-    // Pre-upgrade (V37, no reenable-round gate at all): 350, 400, 450, 500.
-    // Post-upgrade, suppressed until round 821: 550..800 must be absent.
-    // First round >= 821 that's interval-aligned: 850.
+    // Pre-upgrade (V37) the latch is unset, and go's
+    // `calculateFirstStageRounds` makes no first stage, hence no
+    // catchpoint, at all (issue #2748). Post-upgrade, suppressed until
+    // round 821: 550..800 must be absent. First round >= 821 that's
+    // interval-aligned: 850 (first stage at 530).
     let expected = vec![
-        "350.catchpoint.tar.gz".to_string(),
-        "400.catchpoint.tar.gz".to_string(),
-        "450.catchpoint.tar.gz".to_string(),
-        "500.catchpoint.tar.gz".to_string(),
         "850.catchpoint.tar.gz".to_string(),
         "900.catchpoint.tar.gz".to_string(),
     ];
@@ -359,8 +414,7 @@ fn automatic_catchpoint_export_suppressed_for_lookback_rounds_after_mid_chain_sp
     );
 
     let _ = std::fs::remove_dir_all(&catchpoint_dir);
-    let _ = std::fs::remove_file(algo_ledger::sqlite::tracker_path_for_prefix(&ledger_path));
-    let _ = std::fs::remove_file(algo_ledger::sqlite::block_path_for_prefix(&ledger_path));
+    remove_ledger(&ledger_path);
 }
 
 #[test]
@@ -387,6 +441,5 @@ fn automatic_catchpoint_generation_zero_interval_is_a_noop() {
     assert_eq!(count, 0);
 
     let _ = std::fs::remove_dir_all(&catchpoint_dir);
-    let _ = std::fs::remove_file(algo_ledger::sqlite::tracker_path_for_prefix(&ledger_path));
-    let _ = std::fs::remove_file(algo_ledger::sqlite::block_path_for_prefix(&ledger_path));
+    remove_ledger(&ledger_path);
 }

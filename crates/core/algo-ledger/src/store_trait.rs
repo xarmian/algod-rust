@@ -489,6 +489,13 @@ pub trait LedgerStore {
 
     fn set_current_round(&mut self, round: Round);
     fn set_rewards_level(&mut self, level: u64);
+    /// The `UpdateRound` to stamp on every account written while a block is
+    /// applied (go `makeCompactAccountDeltas`: `UpdateRound = round` for each
+    /// account of the round's delta when `EnableLedgerDataUpdateRound`), or 0
+    /// for none. The account hash of the balances trie, hence a catchpoint
+    /// label, starts with it (go `AccountHashBuilderV6`, issue #2748).
+    /// Stores without a balances trie ignore it.
+    fn set_update_round_stamp(&mut self, _round: u64) {}
     fn set_rewards_rate(&mut self, rate: u64);
     fn set_rewards_residue(&mut self, residue: u64);
     fn set_rewards_recalculation_round(&mut self, round: u64);

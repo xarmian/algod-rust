@@ -2815,6 +2815,13 @@ pub(crate) fn apply_block_impl_probe<L: crate::store_trait::LedgerStore>(
 
     // Update rewards state and reward addresses from block header.
     store.set_rewards_level(block.rewards_level);
+    // go stamps `UpdateRound` on every account of the round's delta
+    // (issue #2748).
+    store.set_update_round_stamp(if consensus.enable_ledger_data_update_round {
+        block.round.0
+    } else {
+        0
+    });
     store.set_rewards_rate(block.rewards_rate);
     store.set_rewards_residue(block.rewards_residue);
     store.set_rewards_recalculation_round(block.rewards_recalculation_round.0);
@@ -2838,9 +2845,9 @@ pub(crate) fn apply_block_impl_probe<L: crate::store_trait::LedgerStore>(
         genesis_hash: *store.genesis_hash(),
         min_balance: consensus.min_balance,
     };
-    // Snapshot exactly when the withdrawal can write (so a no-rewards block
-    // on mainnet takes none); the testnet bank only on its hotfix rounds.
-    let pool_snapshot = (!pool_withdrawn && withdrawal_writes(store, &withdrawal)).then(|| {
+    // go `Put`s the pool on every block, so the withdrawal always writes it;
+    // the testnet bank only on its hotfix rounds.
+    let pool_snapshot = (!pool_withdrawn).then(|| {
         if withdrawal.is_testnet_hotfix_round() {
             store.snapshot(&[withdrawal.pool, Address(TESTNET_BANK_ADDRESS)])
         } else {
@@ -4999,22 +5006,6 @@ impl BlockRewardsWithdrawal {
     }
 }
 
-/// Whether [`withdraw_block_rewards`] can write any account for this block:
-/// the level moves (a withdrawal), a testnet hotfix round (the bank moves),
-/// or the pool's own pending rewards apply (go `Get(pool, true)` + `Put`: a
-/// participating pool whose rewards base is behind the level).
-pub(crate) fn withdrawal_writes<L: crate::store_trait::LedgerStore>(
-    store: &L,
-    w: &BlockRewardsWithdrawal,
-) -> bool {
-    w.rewards_level != w.prev_rewards_level
-        || w.is_testnet_hotfix_round()
-        || store.get_account(&w.pool).is_some_and(|p| {
-            p.status != algo_types::AccountStatus::NotParticipating
-                && p.rewards_base != w.rewards_level
-        })
-}
-
 /// go `BlockEvaluator.workaroundOverspentRewards` (`ledger/eval/eval.go`):
 /// on testnet at the two stall rounds, move 20,000 Algos from the testnet
 /// bank to the rewards pool (a `roundCowState.Move`, both sides brought up to
@@ -5075,8 +5066,7 @@ pub(crate) fn withdraw_block_rewards<L: crate::store_trait::LedgerStore>(
         })?;
     workaround_overspent_rewards(store, w)?;
     // go `eval.state.Get(poolAddr, true)`: the pool with its pending rewards.
-    let pool_old = store.get_or_default_account(&w.pool);
-    let mut pool = pool_old.clone();
+    let mut pool = store.get_or_default_account(&w.pool);
     crate::rewards::apply_rewards(&mut pool, w.rewards_level)?;
     let withdrawal = w.prev_reward_units.checked_mul(rewards_per_unit);
     pool.micro_algos = withdrawal
@@ -5084,9 +5074,10 @@ pub(crate) fn withdraw_block_rewards<L: crate::store_trait::LedgerStore>(
         .ok_or_else(|| AlgoError::Ledger {
             message: format!("overflowed subtracting reward unit for block {}", w.round),
         })?;
-    if pool != pool_old {
-        store.set_account(&w.pool, pool.clone());
-    }
+    // go `eval.state.Put(poolAddr, poolNew)` is unconditional: the pool is in
+    // every round's delta, so it gets the round's `UpdateRound` (issue #2748)
+    // even when nothing about it changes.
+    store.set_account(&w.pool, pool.clone());
     // "ensure that we have at least MinBalance after withdrawing rewards"
     if pool.micro_algos < w.min_balance {
         return Err(AlgoError::Ledger {
