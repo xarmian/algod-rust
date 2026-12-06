@@ -26,10 +26,12 @@ def http():
 def good():
     return {
         "streams": {"gossip": {"go": gossip(), "rust": gossip()}, "http": {"go": http(), "rust": http()}},
-        "no_stream": {"low": {"go": [(1_000, 61_000)], "rust": [(2_000, 37_000)]},
+        "no_stream": {"low": {"go": [(1_000, 61_000), (121_000, None)],
+                              "rust": [(2_000, 37_000), (97_000, None)]},
                       "high": {"go": [(1_000, None)], "rust": [(2_000, None)]}},
         "close_logged": {"low": {"go": True, "rust": True}, "high": {"go": False, "rust": False}},
         "order": [],
+        "window_ms": 200_000,
     }
 
 
@@ -120,6 +122,28 @@ class Verdict(unittest.TestCase):
         o = good()
         o["no_stream"]["low"]["go"] = [(0, 200_000)]
         self.assertIn("no-stream low go: closed only after 200000 ms", hp.verdict(o))
+
+    def test_low_redialed_right_after_the_close_fails(self):
+        # run 47491273249: algod-rust redialed 13 ms after closing (#2742)
+        o = good()
+        o["no_stream"]["low"]["rust"] = [(3_000, 43_000), (43_013, 80_000), (80_020, None)]
+        self.assertIn("no-stream low rust: dialed again 13 ms after the close, not at a later mesh pass",
+                      hp.verdict(o))
+
+    def test_low_not_redialed_fails(self):
+        o = good()
+        o["no_stream"]["low"]["go"] = [(1_000, 61_000)]
+        self.assertIn("no-stream low go: not dialed again within 70000 ms of the close", hp.verdict(o))
+
+    def test_low_redialed_late_fails(self):
+        o = good()
+        o["no_stream"]["low"]["go"] = [(1_000, 61_000), (141_000, None)]
+        self.assertIn("no-stream low go: dialed again only 80000 ms after the close", hp.verdict(o))
+
+    def test_low_redial_not_due_before_the_window_ends(self):
+        o = good()
+        o["no_stream"]["low"]["go"] = [(1_000, 150_000)]
+        self.assertEqual(hp.verdict(o), [])
 
     def test_low_close_not_logged_fails(self):
         o = good()

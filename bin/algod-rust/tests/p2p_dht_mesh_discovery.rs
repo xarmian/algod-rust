@@ -35,9 +35,9 @@
 //! - `r1` is a P2P listen server (`--p2p-listen-address`), so
 //!   `P2pTransport::start` advertises its `Gossip` capability on the DHT at
 //!   startup (mirroring go's `node.Capabilities()`/`AdvertiseCapabilities`).
-//! - `n` is the plain client: `P2pTransport::start`'s periodic
-//!   mesh-discovery task (`DHT_MESH_REFRESH_INTERVAL`, ticking immediately
-//!   on startup) looks up `Gossip`-capability peers via the DHT — routed
+//! - `n` is the plain client: `P2pTransport`'s mesh passes
+//!   (`MESH_THREAD_INTERVAL`, the first one immediately
+//!   on startup) look up `Gossip`-capability peers via the DHT — routed
 //!   through `r2`, the only peer `n` knows — discovers `r1`'s `PeerId`, and
 //!   dials it automatically.
 //!
@@ -64,8 +64,8 @@
 //!
 //! `#[ignore]` for the same reason `p2p_multi_node_consensus.rs` is: real
 //! child processes and tens of seconds of wall clock (this test's own
-//! deadline must comfortably exceed `DHT_MESH_REFRESH_INTERVAL`'s first
-//! immediate tick plus real DHT provider-record propagation + closest-peers
+//! deadline must comfortably exceed the first mesh pass's
+//! immediate lookup plus real DHT provider-record propagation + closest-peers
 //! address resolution across three real, independently-scheduled processes).
 
 use std::net::TcpListener;

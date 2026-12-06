@@ -54,6 +54,7 @@ pub mod host;
 pub mod httpproto;
 pub mod identity;
 pub mod identity_tracker;
+pub mod mesh;
 pub mod metrics;
 pub mod peerstore;
 pub mod pubsub;

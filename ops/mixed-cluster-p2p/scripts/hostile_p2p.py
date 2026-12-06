@@ -20,7 +20,11 @@ P2P node of the same cluster and saves its reports; this compares them:
             low   has a lower peer ID than both nodes, so the node waits for it
                   to open the gossip stream and makes no attempt itself; the
                   connection stays protected and closeWithoutStream closes it
-                  after `streamSetupTimeout` (30 s), with its log line.
+                  after `streamSetupTimeout` (30 s), with its log line. The
+                  node dials it again only at a later mesh pass (go
+                  `meshThread`: a minute later, or after the 2 s .. 1 min
+                  jitter backoff when the pass ended with no outgoing peer),
+                  never right after the close (issue #2742).
             high  has a higher peer ID, so the node opens the stream; the
                   attempt fails, `endPeerAttempt` unprotects the peer and the
                   connection is kept (the mesh pass retries the stream).
@@ -42,6 +46,9 @@ SETUP_TIMEOUT_MS = 30_000
 # go's mesh pass runs at most a minute apart, with jitter; the second pass that
 # sees the connection without a stream closes it
 CLOSE_BY_MS = 160_000
+# go dials a closed phonebook peer again only at a later mesh pass: not sooner
+# than the backoff's 2 s minimum, not later than a minute (plus slack)
+REDIAL_GAP_MS = (2_000, 70_000)
 NODES = ("go", "rust")
 ROLES = ("low", "high")
 STREAM_CASES = (("gossip", 3), ("http", 33))
@@ -102,6 +109,7 @@ def verdict(obs):
       streams: {"gossip": {"go": summary, "rust": summary}, "http": {...}}
       no_stream: {"low": {"go": [(open, close)], "rust": [...]}, "high": {...}}
       close_logged: {"low": {"go": bool, "rust": bool}, "high": {...}}
+      window_ms: how long the low hostile peer listened
       order: peer_order_problems(...)
     """
     problems = []
@@ -140,6 +148,19 @@ def verdict(obs):
                         node, life))
                 elif life > CLOSE_BY_MS:
                     problems.append("no-stream low {}: closed only after {} ms".format(node, life))
+                # the next mesh pass dials it again (issue #2742)
+                if first_close is not None and first_close + REDIAL_GAP_MS[1] <= obs.get("window_ms", 0):
+                    if len(lives) < 2:
+                        problems.append("no-stream low {}: not dialed again within {} ms of the close".format(
+                            node, REDIAL_GAP_MS[1]))
+                    else:
+                        gap = lives[1][0] - first_close
+                        if gap < REDIAL_GAP_MS[0]:
+                            problems.append("no-stream low {}: dialed again {} ms after the close, not at a "
+                                            "later mesh pass".format(node, gap))
+                        elif gap > REDIAL_GAP_MS[1]:
+                            problems.append("no-stream low {}: dialed again only {} ms after the close".format(
+                                node, gap))
             if not obs.get("close_logged", {}).get("low", {}).get(node):
                 problems.append("no-stream low {}: no 'no gossip stream ... closing the connection' log line".format(
                     node))
@@ -189,6 +210,10 @@ def main(argv=None):
     for role in ROLES:
         ns_path = os.path.join(a.dir, "no-stream-{}.json".format(role))
         ns = load(ns_path) if os.path.exists(ns_path) else {}
+        if role == "low":
+            # how long the hostile peer listened: a redial is due only if the
+            # window outlasts a close by a mesh pass
+            obs["window_ms"] = int(ns.get("secs") or 0) * 1000
         obs["no_stream"][role] = {}
         obs["close_logged"][role] = {}
         for node in NODES:
