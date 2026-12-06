@@ -3527,6 +3527,15 @@ pub(crate) mod tests {
     /// helper (kept private to that module, so duplicated here in miniature
     /// rather than exported cross-module for one test).
     pub(crate) async fn connected_p2p_pair() -> (P2pTransport, P2pTransport) {
+        connected_p2p_pair_with_listener_gossip(true).await
+    }
+
+    /// [`connected_p2p_pair`], with the listener's `EnableGossipService`
+    /// set to `listener_gossip`: `false` is a relay that serves HTTP only, so
+    /// the dialer never gets a gossip stream from it (issue #2750).
+    pub(crate) async fn connected_p2p_pair_with_listener_gossip(
+        listener_gossip: bool,
+    ) -> (P2pTransport, P2pTransport) {
         use crate::commands::p2p_transport::P2pTransportConfig;
         use libp2p::multiaddr::Protocol;
 
@@ -3545,7 +3554,7 @@ pub(crate) mod tests {
             relay_messages: false,
             force_fetch_transactions: false,
             enable_vote_compression: true,
-            enable_gossip_service: true,
+            enable_gossip_service: listener_gossip,
             disable_v22_protocol: false,
         })
         .await
