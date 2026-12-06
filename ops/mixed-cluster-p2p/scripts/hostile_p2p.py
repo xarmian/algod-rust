@@ -46,9 +46,12 @@ SETUP_TIMEOUT_MS = 30_000
 # go's mesh pass runs at most a minute apart, with jitter; the second pass that
 # sees the connection without a stream closes it
 CLOSE_BY_MS = 160_000
-# go dials a closed phonebook peer again only at a later mesh pass: not sooner
-# than the backoff's 2 s minimum, not later than a minute (plus slack)
-REDIAL_GAP_MS = (2_000, 70_000)
+# go dials a closed phonebook peer again only at a later mesh pass, not sooner
+# than the backoff's 2 s minimum. Whether a pass redials it at all is random:
+# DialPeersUntilTargetCount takes GetAddresses(GossipFanout, RelayRole), a
+# random subset of the relays, and stops at the target count (go run
+# 47699176767 never redialed it in 136 s), so no upper bound is checked.
+REDIAL_MIN_GAP_MS = 2_000
 NODES = ("go", "rust")
 ROLES = ("low", "high")
 STREAM_CASES = (("gossip", 3), ("http", 33))
@@ -148,19 +151,12 @@ def verdict(obs):
                         node, life))
                 elif life > CLOSE_BY_MS:
                     problems.append("no-stream low {}: closed only after {} ms".format(node, life))
-                # the next mesh pass dials it again (issue #2742)
-                if first_close is not None and first_close + REDIAL_GAP_MS[1] <= obs.get("window_ms", 0):
-                    if len(lives) < 2:
-                        problems.append("no-stream low {}: not dialed again within {} ms of the close".format(
-                            node, REDIAL_GAP_MS[1]))
-                    else:
-                        gap = lives[1][0] - first_close
-                        if gap < REDIAL_GAP_MS[0]:
-                            problems.append("no-stream low {}: dialed again {} ms after the close, not at a "
-                                            "later mesh pass".format(node, gap))
-                        elif gap > REDIAL_GAP_MS[1]:
-                            problems.append("no-stream low {}: dialed again only {} ms after the close".format(
-                                node, gap))
+                # a redial happens only at a later mesh pass (issue #2742)
+                if first_close is not None and len(lives) >= 2:
+                    gap = lives[1][0] - first_close
+                    if gap < REDIAL_MIN_GAP_MS:
+                        problems.append("no-stream low {}: dialed again {} ms after the close, not at a "
+                                        "later mesh pass".format(node, gap))
             if not obs.get("close_logged", {}).get("low", {}).get(node):
                 problems.append("no-stream low {}: no 'no gossip stream ... closing the connection' log line".format(
                     node))

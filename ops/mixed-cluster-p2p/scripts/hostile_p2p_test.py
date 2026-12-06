@@ -130,15 +130,17 @@ class Verdict(unittest.TestCase):
         self.assertIn("no-stream low rust: dialed again 13 ms after the close, not at a later mesh pass",
                       hp.verdict(o))
 
-    def test_low_not_redialed_fails(self):
+    def test_low_not_redialed_passes(self):
+        # go picks a random GossipFanout subset of its relays per pass, so a
+        # closed peer may not be redialed in the window (run 47699176767)
         o = good()
         o["no_stream"]["low"]["go"] = [(1_000, 61_000)]
-        self.assertIn("no-stream low go: not dialed again within 70000 ms of the close", hp.verdict(o))
+        self.assertEqual(hp.verdict(o), [])
 
-    def test_low_redialed_late_fails(self):
+    def test_low_redialed_late_passes(self):
         o = good()
         o["no_stream"]["low"]["go"] = [(1_000, 61_000), (141_000, None)]
-        self.assertIn("no-stream low go: dialed again only 80000 ms after the close", hp.verdict(o))
+        self.assertEqual(hp.verdict(o), [])
 
     def test_low_redial_not_due_before_the_window_ends(self):
         o = good()
