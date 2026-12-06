@@ -6878,6 +6878,44 @@ mod tests {
         assert!(got.ends_with(&vec![7u8; 1024]));
     }
 
+    /// go-libp2p's HTTP client (`streamRoundTripper.RoundTrip`,
+    /// `p2p/http/libp2phttp.go`) writes the request and then `CloseWrite`s
+    /// the stream before it reads the response. The server must still answer:
+    /// go's `net/http` does, and a go node downloading a catchpoint from
+    /// algod-rust got `unexpected EOF` when it did not (#2749).
+    #[tokio::test]
+    async fn a_request_followed_by_a_half_close_gets_its_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let served = tokio::spawn(serve_http_io(
+            PeerId::random(),
+            server,
+            big_body_router(None),
+            Duration::from_secs(10),
+            HTTP_SERVER_WRITE_TIMEOUT,
+        ));
+        client
+            .write_all(b"GET /big HTTP/1.1\r\nHost: p\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut got))
+            .await
+            .expect("the stream was closed")
+            .unwrap();
+        assert!(
+            got.starts_with(b"HTTP/1.1 200"),
+            "got {:?}",
+            String::from_utf8_lossy(&got[..got.len().min(64)])
+        );
+        assert!(got.ends_with(&vec![7u8; 1024]));
+        tokio::time::timeout(Duration::from_secs(5), served)
+            .await
+            .expect("the serve task ended")
+            .unwrap();
+    }
+
     #[test]
     fn stream_setup_timeout_matches_go() {
         assert_eq!(STREAM_SETUP_TIMEOUT, Duration::from_secs(30));
