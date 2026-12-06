@@ -134,27 +134,14 @@ const ALGORAND_WS_SUPPORTED_VERSIONS: &[&str] = &["2.2"];
 /// rather than reimplementing the vpack state machine.
 const DEFAULT_VOTE_COMPRESSION_TABLE_SIZE: u32 = 2048;
 
-/// Interval between periodic DHT-driven peer-discovery/mesh-maintenance
-/// passes (issue #1073). Mirrors go's `meshThreadInterval`
-/// (`network/mesh.go`, default `time.Minute`) — the period between
-/// `P2PNetwork`'s `meshThreadInner`/`refreshPeerStoreAddresses` calls that
-/// dial newly DHT-discovered peers advertising the `Gossip` capability.
-const DHT_MESH_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
-
-/// Interval between periodic bootstrap-peer redial sweeps (issue #1570).
-/// Unlike [`DHT_MESH_REFRESH_INTERVAL`] above, this ticks unconditionally —
-/// regardless of `enable_dht_providers` — because staying connected to a
-/// node's own *configured* bootstrap/relay peers is a more fundamental
-/// concern than DHT-based discovery of new ones (mirrors go's
-/// `meshThreadInner`/`DialPeersUntilTargetCount`, which likewise keeps
-/// retrying the node's phonebook/configured relay addresses on every
-/// mesh-thread tick independent of DHT state). Kept short relative to go's
-/// `meshThreadInterval` (`time.Minute`) so a lost connection is noticed and
-/// redialed quickly; each individual peer is still rate-limited by its own
-/// [`RedialBackoff`] entry, so a short sweep interval does not by itself
-/// cause repeated dials — it only shortens how soon *after* a peer becomes
-/// eligible again (backoff elapsed) the redial actually fires.
-const BOOTSTRAP_REDIAL_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+/// Mesh passes (issue #2742): go dials its phonebook relays, refreshes the
+/// phonebook from the DHT and closes connections that never set up a gossip
+/// stream only in `P2PNetwork.meshThreadInner`, run by `baseMesher.meshThread`
+/// (`network/mesh.go`) every `meshThreadInterval` (1 min), after the
+/// decorrelated-jitter backoff (2 s .. 1 min) when a pass ended without an
+/// outgoing peer, at start and on `RequestConnectOutgoing`. A closed
+/// connection triggers no dial. See [`algo_p2p::mesh`].
+const MESH_THREAD_INTERVAL: Duration = algo_p2p::mesh::MESH_THREAD_INTERVAL;
 
 /// Number of OS worker threads dedicated to [`p2p_critical_runtime`]. Kept
 /// small (rather than defaulting to `num_cpus`, like the ambient
@@ -230,20 +217,6 @@ fn p2p_critical_runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-/// Base (first-retry) backoff for [`RedialBackoff`] — how long to wait
-/// after a redial attempt before trying that same bootstrap peer again, if
-/// it hasn't connected by the next sweep.
-const BOOTSTRAP_REDIAL_BASE_BACKOFF: Duration = Duration::from_secs(5);
-
-/// Cap on [`RedialBackoff::current_backoff`]'s exponential growth — without
-/// this, a bootstrap peer that is genuinely down forever would make this
-/// node's backoff grow unboundedly; capping it instead settles into a
-/// steady, bounded retry cadence (issue #1570's explicit "avoid a tight
-/// reconnect loop hammering a genuinely-down peer" requirement, satisfied
-/// at the other end: retries never stop, but they never get closer together
-/// than the base and never further apart than this cap either).
-const BOOTSTRAP_REDIAL_MAX_BACKOFF: Duration = Duration::from_secs(120);
-
 /// Bound on the `/algorand-ws` application-level handshake
 /// (`handshake_inbound`/`handshake_outbound`/`handshake_v1_inbound`/
 /// `handshake_v1_outbound`, `algo_p2p::wsproto`), which otherwise reads off
@@ -261,8 +234,8 @@ const BOOTSTRAP_REDIAL_MAX_BACKOFF: Duration = Duration::from_secs(120);
 /// unrecoverable "connected but silent forever" state: no stream ever
 /// installs (so it can't be torn down by the normal stream-generation
 /// cleanup either), and nothing ever calls `disconnect_peer`/
-/// `close_connection` on it, so `redial_disconnected_bootstrap_peers`
-/// never sees it as needing a retry. Bounding the handshake and
+/// `close_connection` on it, so the mesh pass never sees it as needing a
+/// redial. Bounding the handshake and
 /// disconnecting the peer on timeout (see the `Err`/timeout arms of
 /// `handle_inbound_ws_stream`/`handle_outbound_ws_stream`/
 /// `handle_inbound_ws_v1_stream`/`handle_outbound_ws_v1_stream`) turns this
@@ -279,7 +252,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const GOSSIP_STREAMS_INBOUND_PER_PEER: usize = 2;
 
 /// How long a connection dialed for gossip may go without a gossip stream before
-/// the redial sweep closes it and another peer takes its place, go v5.1.1
+/// a mesh pass closes it and another peer takes its place, go v5.1.1
 /// `streamSetupTimeout` (`network/p2p/streams.go`).
 const STREAM_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -1734,95 +1707,27 @@ pub struct P2pTransportConfig {
     pub disable_v22_protocol: bool,
 }
 
-/// Split a multiaddr into its dialable transport address and an optional
-/// trailing `/p2p/<peer-id>` component.
-/// Per-bootstrap-peer redial backoff state (issue #1570). Tracks, for one
-/// configured bootstrap peer that is currently disconnected, the earliest
-/// [`Instant`] this node should attempt to redial it again
-/// (`next_attempt`), and how much longer `current_backoff` should grow to
-/// if that attempt doesn't result in a connection before the next sweep.
-/// `current_backoff` doubles on every attempt up to
-/// [`BOOTSTRAP_REDIAL_MAX_BACKOFF`], and the whole entry is dropped (via
-/// [`redial_disconnected_bootstrap_peers`]) as soon as the peer is seen
-/// connected again, so a *future* disconnect always starts fresh at
-/// [`BOOTSTRAP_REDIAL_BASE_BACKOFF`] rather than resuming wherever an
-/// earlier, unrelated disconnect left off.
-struct RedialBackoff {
-    next_attempt: Instant,
-    current_backoff: Duration,
-}
-
-/// Redial every configured bootstrap peer that isn't currently connected,
-/// subject to each peer's own [`RedialBackoff`] (issue #1570). Called both
-/// from the background swarm task's periodic sweep
-/// ([`BOOTSTRAP_REDIAL_SWEEP_INTERVAL`]) and immediately on
-/// `SwarmEvent::ConnectionClosed`/[`P2pCommand::ReconnectBootstrapPeers`]
-/// (the latter driven by [`GossipNode::request_connect_outgoing`]) — all
-/// three call sites share this one function so the same backoff bookkeeping
-/// governs every trigger, rather than each path hammering independently.
-///
-/// This is the fix for the "no reconnection path" gap: previously nothing
-/// ever redialed a bootstrap peer once its connection was lost — mirrors
-/// go's `P2PNetwork.meshThreadInner`/`DialPeersUntilTargetCount`
-/// (`network/p2pNetwork.go`, `network/p2p/p2p.go`), which keeps retrying a
-/// node's configured/phonebook relay addresses on every mesh-thread tick
-/// independent of DHT-based discovery of *new* peers.
-fn redial_disconnected_bootstrap_peers(
-    host: &mut P2pHost,
-    targets: &[(Multiaddr, PeerId)],
+/// go `P2PNetwork.outgoingPeers()` (what `meshThreadInner` returns): the
+/// peers this node dialed that have a gossip stream (issue #2742).
+fn outgoing_peer_count(
     connected_peers: &Mutex<Vec<PeerId>>,
-    local_peer_id: PeerId,
-    backoff_state: &mut std::collections::HashMap<PeerId, RedialBackoff>,
-    redial_attempts: &AtomicUsize,
+    connection_is_dialer: &Mutex<std::collections::HashMap<PeerId, bool>>,
     stream_peers: &StreamPeers,
-) {
-    if targets.is_empty() {
-        return;
-    }
-    let now = Instant::now();
-    let connected: std::collections::HashSet<PeerId> = connected_peers
+) -> usize {
+    let is_dialer = connection_is_dialer
+        .lock()
+        .expect("connection_is_dialer mutex poisoned");
+    let streams = stream_peers.lock().expect("stream_peers mutex poisoned");
+    connected_peers
         .lock()
         .expect("connected_peers mutex poisoned")
         .iter()
-        .copied()
-        .collect();
-    for (addr, peer_id) in targets {
-        let peer_id = *peer_id;
-        if peer_id == local_peer_id || connected.contains(&peer_id) {
-            // Already connected (or somehow our own id): nothing to
-            // redial. Drop any stale backoff entry so a *future*
-            // disconnect starts fresh at the base backoff instead of
-            // resuming wherever a much-earlier disconnect left off.
-            backoff_state.remove(&peer_id);
-            continue;
-        }
-        let due = backoff_state
-            .get(&peer_id)
-            .map(|state| now >= state.next_attempt)
-            .unwrap_or(true);
-        if !due {
-            continue;
-        }
-        tracing::debug!(%peer_id, addr = %addr, "P2P: redialing disconnected bootstrap peer");
-        // go `serviceImpl.dialNode` protects the peer before dialing it
-        // (issue #2739).
-        stream_peers
-            .lock()
-            .expect("stream_peers mutex poisoned")
-            .protect(peer_id);
-        if let Err(e) = host.dial(addr.clone()) {
-            tracing::debug!(%peer_id, error = %e, "P2P: bootstrap peer redial attempt failed to start");
-        }
-        redial_attempts.fetch_add(1, AtomicOrdering::Relaxed);
-        let state = backoff_state.entry(peer_id).or_insert(RedialBackoff {
-            next_attempt: now,
-            current_backoff: BOOTSTRAP_REDIAL_BASE_BACKOFF,
-        });
-        state.next_attempt = now + state.current_backoff;
-        state.current_backoff = (state.current_backoff * 2).min(BOOTSTRAP_REDIAL_MAX_BACKOFF);
-    }
+        .filter(|p| is_dialer.get(*p).copied().unwrap_or(false) && streams.has_stream(p))
+        .count()
 }
 
+/// Split a multiaddr into its dialable transport address and an optional
+/// trailing `/p2p/<peer-id>` component.
 fn split_peer_id(addr: &Multiaddr) -> (Multiaddr, Option<PeerId>) {
     let mut base = Multiaddr::empty();
     let mut peer = None;
@@ -1988,8 +1893,8 @@ pub struct P2pTransport {
     /// Mirrors go's `P2PNetwork.wantTXGossip` and
     /// `ws_network.rs`'s `WebsocketNetwork::want_tx_gossip`.
     want_tx_gossip: Arc<AtomicU8>,
-    /// Issue #1570 test-only introspection counter — see
-    /// [`Self::test_bootstrap_redial_attempts`].
+    /// Test-only introspection counter: phonebook dials issued by mesh
+    /// passes — see [`Self::test_bootstrap_redial_attempts`].
     #[cfg_attr(not(test), allow(dead_code))]
     bootstrap_redial_attempts: Arc<AtomicUsize>,
     _task: tokio::task::JoinHandle<()>,
@@ -2023,19 +1928,15 @@ enum P2pCommand {
     /// not reliably discriminate fixed from unfixed placement).
     #[cfg(test)]
     QueryWorkerThreadName(tokio::sync::oneshot::Sender<Option<String>>),
-    /// Issue #1570: run an immediate bootstrap-peer redial sweep (still
-    /// subject to each peer's own backoff — see
-    /// `redial_disconnected_bootstrap_peers`) — the actual implementation
-    /// behind [`GossipNode::request_connect_outgoing`], which previously
-    /// had no effect at all.
+    /// go `RequestConnectOutgoing`: a mesh pass now, or right after the
+    /// running one (issue #2742) — [`GossipNode::request_connect_outgoing`].
     ReconnectBootstrapPeers,
     /// Force-close this transport's connection to a specific peer.
     /// Production use: a `/algorand-ws` handshake that hits
     /// [`HANDSHAKE_TIMEOUT`] sends this for the peer it was handshaking
     /// with — the raw libp2p connection otherwise stays "established"
     /// forever with a stream that will never install, which is invisible
-    /// to both `connected_peer_count()` and
-    /// `redial_disconnected_bootstrap_peers` (see [`HANDSHAKE_TIMEOUT`]'s
+    /// to both `connected_peer_count()` and the mesh pass (see [`HANDSHAKE_TIMEOUT`]'s
     /// doc comment for the live failure this was found from). Test use: a
     /// test can send this directly to simulate "handshake succeeded, then
     /// the connection was lost" without needing a real network-level drop
@@ -2043,8 +1944,8 @@ enum P2pCommand {
     /// genuine disconnect (or a handshake-timeout disconnect) would.
     DisconnectPeer(PeerId),
     /// go `P2PNetwork.innerStop`: close every peer (their identities are
-    /// released by the connection-closed handling), stop redialing bootstrap
-    /// peers, and end the swarm task once the last connection is gone; the
+    /// released by the connection-closed handling), run no more mesh passes,
+    /// and end the swarm task once the last connection is gone; the
     /// sender is told when that happened.
     Stop(tokio::sync::oneshot::Sender<()>),
 }
@@ -2139,6 +2040,14 @@ impl P2pTransport {
                 if let Some(peer) = peer {
                     host.add_bootstrap_peer(peer, base);
                 }
+            }
+            // A bootstrap peer with a peer ID is a phonebook relay: the
+            // first mesh pass, run as soon as the swarm task starts, dials it
+            // (go `Start`: `meshUpdateRequests <- meshRequest{}`, issue
+            // #2742). One without a peer ID cannot be matched to a peer, so it
+            // is dialed once here.
+            if split_peer_id(addr).1.is_some() {
+                continue;
             }
             if let Err(e) = host.dial(addr.clone()) {
                 tracing::warn!(addr = %addr, error = %e, "failed to dial P2P bootstrap peer");
@@ -2311,15 +2220,10 @@ impl P2pTransport {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<P2pCommand>();
         let local_peer_id = host.peer_id();
 
-        // Bootstrap-peer redial targets (issue #1570): precompute each
-        // configured bootstrap peer's `PeerId` (when its multiaddr carries
-        // a trailing `/p2p/<peer-id>` component — an address without one
-        // can be redialed for discovery but never matched back to a
-        // specific already-known peer, so it's simply not a redial target)
-        // alongside its full dial address, before `cfg.bootstrap_peers` is
-        // otherwise consumed below. Read by the background task's periodic
-        // redial sweep and its `ConnectionClosed`/`ReconnectBootstrapPeers`
-        // triggers (see `redial_disconnected_bootstrap_peers`).
+        // The phonebook relays (issue #1570, #2742): each configured
+        // bootstrap peer whose multiaddr carries a trailing `/p2p/<peer-id>`
+        // (one without it cannot be matched to a peer), with the address the
+        // mesh pass dials it at.
         let bootstrap_redial_targets: Vec<(Multiaddr, PeerId)> = cfg
             .bootstrap_peers
             .iter()
@@ -2334,11 +2238,8 @@ impl P2pTransport {
             .filter(|peer| *peer != local_peer_id)
             .collect();
         // Test-only introspection counter (see
-        // `P2pTransport::test_bootstrap_redial_attempts`): counts every
-        // `host.dial` call `redial_disconnected_bootstrap_peers` issues,
-        // so tests can assert both that a redial happens after a
-        // disconnect *and* that repeated disconnects don't cause an
-        // unbounded number of attempts (backoff/rate-limiting).
+        // `P2pTransport::test_bootstrap_redial_attempts`): every phonebook
+        // dial a mesh pass issues.
         let bootstrap_redial_attempts: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
 
         // Accept-loop: every inbound `/algorand-ws/2.2.0` stream a peer
@@ -2575,6 +2476,9 @@ impl P2pTransport {
         // `cfg` is otherwise consumed below (`cfg.network_id` moves into
         // `Self` at the end of this function).
         let enable_dht_providers = cfg.enable_dht_providers;
+        // go `withTargetConnCount(n.config.GossipFanout)`: the outgoing
+        // connections a mesh pass dials up to (issue #2742).
+        let mesh_target = usize::try_from(cfg.gossip_fanout).unwrap_or(0);
         // `EnableGossipService` (issue #1442): captured the same way as
         // `enable_dht_providers` above — consulted in the
         // `ConnectionEstablished` arm below.
@@ -2584,48 +2488,15 @@ impl P2pTransport {
         // falling back to legacy V1.
         let disable_v22_protocol = cfg.disable_v22_protocol;
         let task = dedicated_rt_handle.spawn(async move {
-            // Mirrors go's `meshThreadInterval` (`network/mesh.go`, default
-            // `time.Minute`) — the period between `P2PNetwork`'s
-            // `meshThreadInner`/`refreshPeerStoreAddresses` passes. Ticking
-            // immediately on the first iteration (tokio's default
-            // `interval` behavior) mirrors go's own `Start` sending an
-            // immediate `meshRequest{}` before the ticker-driven periodic
-            // passes begin.
-            let mut mesh_discovery_interval = tokio::time::interval(DHT_MESH_REFRESH_INTERVAL);
-            // Issue #1570: bootstrap-peer redial sweep ticker — unlike
-            // `mesh_discovery_interval` above, this one is never gated on
-            // `enable_dht_providers` (see `BOOTSTRAP_REDIAL_SWEEP_INTERVAL`'s
-            // doc comment). `bootstrap_backoff_state` is this task's own
-            // per-peer redial bookkeeping, read/written only here, in the
-            // `ConnectionClosed`/`ConnectionEstablished` arms below, and in
-            // the `ReconnectBootstrapPeers` command arm — never shared
-            // outside this task, so a plain (non-`Arc`) `HashMap` is enough.
-            //
-            // Deliberately uses `interval_at` (skipping the immediate first
-            // tick `tokio::time::interval` would otherwise fire) rather than
-            // mirroring `mesh_discovery_interval`'s immediate-first-tick
-            // behavior above: `P2pHost::dial` (unlike `dial_peer`) has no
-            // "already connected/dialing" condition — it always issues a
-            // brand-new dial on a fresh ephemeral port (see its doc
-            // comment). A sweep firing at `t=0`, before `connected_peers` has
-            // caught up to the bootstrap dial `P2pTransport::start` already
-            // issued moments earlier, would race a genuine second dial
-            // against that still-in-flight first one purely due to startup
-            // ordering, not any real disconnect — confirmed empirically:
-            // this exact race intermittently prevented the initial
-            // connection from ever stabilizing in this file's own
-            // `connected_pair()`-based tests. Starting the ticker one full
-            // `BOOTSTRAP_REDIAL_SWEEP_INTERVAL` in the future avoids it
-            // without weakening the redial guarantee — `ConnectionClosed`'s
-            // own immediate trigger (below) still covers a *real* early
-            // disconnect long before this first periodic tick would.
-            let mut bootstrap_redial_interval = tokio::time::interval_at(
-                tokio::time::Instant::now() + BOOTSTRAP_REDIAL_SWEEP_INTERVAL,
-                BOOTSTRAP_REDIAL_SWEEP_INTERVAL,
+            // go `baseMesher` (issue #2742): one mesh pass schedule, the first
+            // pass at once (see `MESH_THREAD_INTERVAL`).
+            let mut mesh = algo_p2p::mesh::MeshSchedule::new(
+                Instant::now(),
+                MESH_THREAD_INTERVAL,
+                algo_p2p::mesh::MeshRng::from_clock(),
             );
-            let mut bootstrap_backoff_state: std::collections::HashMap<PeerId, RedialBackoff> =
-                std::collections::HashMap::new();
-            // `P2pCommand::Stop`: no more redials, and the acknowledgement owed
+            let mut mesh_rng = algo_p2p::mesh::MeshRng::from_clock();
+            // `P2pCommand::Stop`: no more dials, and the acknowledgement owed
             // once the last connection has closed.
             let mut bootstrap_redial_targets = bootstrap_redial_targets;
             let mut stop_acks: Vec<tokio::sync::oneshot::Sender<()>> = Vec::new();
@@ -2658,40 +2529,33 @@ impl P2pTransport {
                 PeerId,
             > = std::collections::HashMap::new();
             loop {
+                let (mesh_wake_at, mesh_wake) = mesh.wake_at();
                 tokio::select! {
-                    // Only ticks (and only ever queries) when
-                    // `enable_dht_providers` is set — this is a `const`
-                    // condition for the lifetime of this task, so gating the
-                    // whole branch on it (rather than checking inside the
-                    // body) means the interval is simply never polled at
-                    // all when DHT discovery is disabled.
-                    _ = mesh_discovery_interval.tick(), if enable_dht_providers => {
-                        // Mirrors go's `refreshPeerStoreAddresses`/
+                    // go `meshThread` -> `P2PNetwork.meshThreadInner`
+                    // (issue #2742): refresh the phonebook from the DHT, close
+                    // the dialed connections that never set up a gossip
+                    // stream, re-trigger stream setup on connected
+                    // phonebook peers without one, and dial phonebook relays
+                    // up to `GossipFanout` outgoing connections. Nothing else
+                    // dials a phonebook peer.
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(mesh_wake_at)), if stop_acks.is_empty() => {
+                        let now = Instant::now();
+                        if mesh_wake == algo_p2p::mesh::MeshWake::EndPass {
+                            // go `dialTimeout`: the pass stops waiting on its dials
+                            let outgoing = outgoing_peer_count(&cp, &connection_is_dialer_for_task, &sp_for_task);
+                            mesh.pass_ended(now, outgoing);
+                            continue;
+                        }
+                        // go `refreshPeerStoreAddresses` ->
                         // `capabilitiesDiscovery.PeersForCapability(p2p.Gossip,
-                        // n.config.GossipFanout)`: (re)start a DHT lookup for
-                        // peers advertising the `Gossip` capability. Fires and
-                        // forgets — the query's own progress events arrive
-                        // through the same `host.next_event()` arm below,
-                        // which drives the rest of the discover-then-dial
-                        // pipeline without this branch ever blocking on it.
-                        // A still-pending query from the previous tick (this
-                        // host answering very slowly, or `DHT_MESH_REFRESH_INTERVAL`
-                        // set unrealistically low) is simply superseded —
-                        // its eventual late result, if any, safely matches
-                        // nothing once `pending_capability_query` has moved
-                        // on to the new id.
-                        pending_capability_query = Some(host.start_capability_discovery(algo_p2p::Capability::Gossip));
-                    }
-                    // Issue #1570: unconditional (no `if enable_dht_providers`
-                    // guard, unlike the arm above) periodic sweep — redial
-                    // any configured bootstrap peer that is currently
-                    // disconnected, per its own backoff. This is what makes
-                    // `GossipNode::request_connect_outgoing` meaningful and
-                    // gives this transport a genuine reconnection path
-                    // (previously, once a bootstrap peer's connection was
-                    // lost, nothing ever redialed it — see this file's
-                    // `redial_disconnected_bootstrap_peers` doc comment).
-                    _ = bootstrap_redial_interval.tick() => {
+                        // GossipFanout)`: a DHT lookup for peers advertising the
+                        // `Gossip` capability. Its results arrive through the
+                        // `host.next_event()` arm below, which dials them; a
+                        // lookup still pending from the previous pass is
+                        // superseded.
+                        if enable_dht_providers {
+                            pending_capability_query = Some(host.start_capability_discovery(algo_p2p::Capability::Gossip));
+                        }
                         // go v5.1.1 `DialPeersUntilTargetCount` ->
                         // `closeWithoutStream`: a protected connection we dialed
                         // that has not set up a gossip stream in time gives its
@@ -2707,30 +2571,31 @@ impl P2pTransport {
                                 .copied()
                                 .collect()
                         };
-                        let (stale, retrigger) = {
+                        let phonebook: Vec<PeerId> = bootstrap_redial_targets
+                            .iter()
+                            .map(|(_, peer)| *peer)
+                            .collect();
+                        let (stale, retrigger, kept) = {
                             let mut guard = sp_for_task
                                 .lock()
                                 .expect("stream_peers mutex poisoned");
                             let dialed = guard.protected_of(&outbound);
-                            let stale = guard.close_without_stream(&dialed, Instant::now(), STREAM_SETUP_TIMEOUT);
+                            let stale = guard.close_without_stream(&dialed, now, STREAM_SETUP_TIMEOUT);
                             // go: a phonebook peer already connected outbound but
                             // not protected (its stream attempt ended without a
                             // stream) is protected again and gets a new attempt
                             // (issue #2739); one closed in this pass is not.
-                            let phonebook: Vec<PeerId> = bootstrap_redial_targets
-                                .iter()
-                                .map(|(_, peer)| *peer)
-                                .collect();
                             let retrigger = guard.retrigger(&phonebook, &outbound, &stale);
                             for peer_id in &retrigger {
                                 guard.begin_peer_attempt(*peer_id);
                             }
-                            (stale, retrigger)
+                            (stale, retrigger, dialed.len() - stale.len())
                         };
-                        for peer_id in stale {
+                        for peer_id in &stale {
                             tracing::info!(%peer_id, "P2P: no gossip stream after {STREAM_SETUP_TIMEOUT:?}, closing the connection");
-                            host.disconnect_peer(peer_id);
+                            host.disconnect_peer(*peer_id);
                         }
+                        let num_outgoing = kept + retrigger.len();
                         for peer_id in retrigger {
                             tracing::debug!(%peer_id, "P2P: connected phonebook peer has no gossip stream, opening one");
                             tokio::spawn(dial_ws_stream(
@@ -2746,15 +2611,51 @@ impl P2pTransport {
                                 true,
                             ));
                         }
-                        redial_disconnected_bootstrap_peers(
-                            &mut host,
-                            &bootstrap_redial_targets,
-                            &cp,
+                        // go `GetAddresses(GossipFanout, RelayRole)` and the dial
+                        // loop: skip the peers closed in this pass and the ones
+                        // already connected.
+                        let selected = algo_p2p::mesh::shuffle_select(&phonebook, mesh_target, &mut mesh_rng);
+                        let connected: Vec<PeerId> = cp
+                            .lock()
+                            .expect("connected_peers mutex poisoned")
+                            .iter()
+                            .filter(|p| !stale.contains(p))
+                            .copied()
+                            .collect();
+                        let to_dial = algo_p2p::mesh::peers_to_dial(
+                            &selected,
+                            mesh_target,
+                            num_outgoing,
+                            &stale,
+                            &connected,
                             local_peer_id,
-                            &mut bootstrap_backoff_state,
-                            &bootstrap_redial_attempts_for_task,
-                            &sp_for_task,
                         );
+                        let mut issued = Vec::new();
+                        for peer_id in to_dial {
+                            let Some((addr, _)) = bootstrap_redial_targets.iter().find(|(_, p)| *p == peer_id) else {
+                                continue;
+                            };
+                            // go `serviceImpl.dialNode` protects the peer before
+                            // dialing it (issue #2739) and unprotects it when the
+                            // dial fails.
+                            sp_for_task
+                                .lock()
+                                .expect("stream_peers mutex poisoned")
+                                .protect(peer_id);
+                            match host.dial_known_peer(peer_id, split_peer_id(addr).0) {
+                                Ok(()) => {
+                                    tracing::debug!(%peer_id, addr = %addr, "P2P: mesh pass dialing phonebook peer");
+                                    bootstrap_redial_attempts_for_task.fetch_add(1, AtomicOrdering::Relaxed);
+                                    issued.push(peer_id);
+                                }
+                                // already connected or being dialed (e.g. by the DHT)
+                                Err(e) => tracing::debug!(%peer_id, error = %e, "P2P: mesh pass did not dial phonebook peer"),
+                            }
+                        }
+                        if mesh.pass_started(now, issued) {
+                            let outgoing = outgoing_peer_count(&cp, &connection_is_dialer_for_task, &sp_for_task);
+                            mesh.pass_ended(now, outgoing);
+                        }
                     }
                     event = host.next_event() => {
                         // Issue #1073: drive the non-blocking discover-then-dial
@@ -2829,17 +2730,13 @@ impl P2pTransport {
                                 la.lock().expect("listen_addrs mutex poisoned").push(address);
                             }
                             SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
-                                // Issue #1570: a fresh connection to this
-                                // peer means any earlier redial backoff for
-                                // it no longer applies — drop it now so a
-                                // *future* disconnect starts over at
-                                // `BOOTSTRAP_REDIAL_BASE_BACKOFF` rather than
-                                // resuming wherever this now-resolved outage
-                                // left off. Unconditional (before the
-                                // identity-dedup checks below) since even a
-                                // redundant/losing connection still proves
-                                // this peer is currently reachable.
-                                bootstrap_backoff_state.remove(&peer_id);
+                                // A mesh pass dial connected: go's blocking
+                                // `dialNode` returns, and the pass ends once
+                                // its last dial has (issue #2742).
+                                if mesh.dial_resolved(&peer_id) {
+                                    let outgoing = outgoing_peer_count(&cp, &connection_is_dialer_for_task, &sp_for_task);
+                                    mesh.pass_ended(Instant::now(), outgoing);
+                                }
                                 // A stopping transport takes no new peers.
                                 if !stop_acks.is_empty() {
                                     host.disconnect_peer(peer_id);
@@ -3073,24 +2970,10 @@ impl P2pTransport {
                                     .lock()
                                     .expect("connection_is_dialer mutex poisoned")
                                     .remove(&peer_id);
-                                // Issue #1570: this was previously a dead
-                                // end for a bootstrap peer — nothing ever
-                                // redialed it again. Trigger an immediate
-                                // redial attempt now (still subject to
-                                // `bootstrap_backoff_state`, so a peer that
-                                // is flapping or genuinely down doesn't get
-                                // hammered — this just means the *first*
-                                // retry after a real disconnect doesn't have
-                                // to wait for the next periodic sweep).
-                                redial_disconnected_bootstrap_peers(
-                                    &mut host,
-                                    &bootstrap_redial_targets,
-                                    &cp,
-                                    local_peer_id,
-                                    &mut bootstrap_backoff_state,
-                                    &bootstrap_redial_attempts_for_task,
-                                    &sp_for_task,
-                                );
+                                // go `removePeer` / `peerRemoteClose`: a
+                                // closed connection triggers no dial; the next
+                                // mesh pass dials a phonebook peer again
+                                // (issue #2742).
                                 if !stop_acks.is_empty()
                                     && cp.lock().expect("connected_peers mutex poisoned").is_empty()
                                 {
@@ -3164,30 +3047,30 @@ impl P2pTransport {
                                     }
                                 }
                             }
-                            // Issue #1570: previously fell into the
-                            // catch-all `_ => {}` arm below with zero log
-                            // output — a bootstrap-peer dial (this
-                            // transport's own, or a redial from
-                            // `redial_disconnected_bootstrap_peers`) that
-                            // fails at the libp2p/TCP level (connection
-                            // refused, timeout, no route) was completely
-                            // silent: `connected_peer_count()` just stayed
-                            // 0 forever with no diagnostic anywhere,
-                            // exactly the blind spot this module's own
-                            // `P2pTransport::start` doc comment on
-                            // `MULTIADDR_1_INTERNAL_IP`-style dials already
-                            // flagged. This doesn't change behavior (the
-                            // periodic redial sweep already retries
-                            // regardless of *why* the peer is
-                            // disconnected) — it only makes a persistently
-                            // failing redial diagnosable instead of
-                            // indistinguishable from "never even tried".
+                            // A failed dial (connection refused, timeout,
+                            // no route) is logged, so a persistently failing
+                            // phonebook dial is diagnosable (issue #1570).
                             SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
                                 tracing::debug!(
                                     peer_id = ?peer_id,
                                     error = %error,
                                     "P2P: outbound dial failed"
                                 );
+                                // A mesh pass dial failed: go `dialNode`
+                                // unprotects the peer, and the pass ends once
+                                // its last dial has (issue #2742).
+                                if let Some(peer_id) = peer_id.filter(|p| mesh.awaits(p)) {
+                                    if !cp.lock().expect("connected_peers mutex poisoned").contains(&peer_id) {
+                                        sp_for_task
+                                            .lock()
+                                            .expect("stream_peers mutex poisoned")
+                                            .unprotect(&peer_id);
+                                    }
+                                    if mesh.dial_resolved(&peer_id) {
+                                        let outgoing = outgoing_peer_count(&cp, &connection_is_dialer_for_task, &sp_for_task);
+                                        mesh.pass_ended(Instant::now(), outgoing);
+                                    }
+                                }
                             }
                             _ => {}
                         }
@@ -3229,15 +3112,7 @@ impl P2pTransport {
                                 );
                             }
                             Some(P2pCommand::ReconnectBootstrapPeers) => {
-                                redial_disconnected_bootstrap_peers(
-                                    &mut host,
-                                    &bootstrap_redial_targets,
-                                    &cp,
-                                    local_peer_id,
-                                    &mut bootstrap_backoff_state,
-                                    &bootstrap_redial_attempts_for_task,
-                                    &sp_for_task,
-                                );
+                                mesh.request(Instant::now());
                             }
                             Some(P2pCommand::DisconnectPeer(peer_id)) => {
                                 host.disconnect_peer(peer_id);
@@ -3293,11 +3168,8 @@ impl P2pTransport {
         self.peer_id
     }
 
-    /// Test-only introspection: total number of bootstrap-peer redial
-    /// attempts (`host.dial` calls issued by
-    /// `redial_disconnected_bootstrap_peers`) this transport has made so
-    /// far — used to assert both that a disconnect triggers a redial and
-    /// that repeated disconnects stay rate-limited (issue #1570).
+    /// Test-only introspection: the phonebook dials this transport's mesh
+    /// passes have issued so far (issues #1570, #2742).
     #[cfg(test)]
     pub fn test_bootstrap_redial_attempts(&self) -> usize {
         self.bootstrap_redial_attempts
@@ -3737,19 +3609,9 @@ impl GossipNode for P2pTransport {
     }
 
     async fn request_connect_outgoing(&self, _replace: bool) {
-        // Issue #1570: this used to be an explicit no-op — P2P
-        // connectivity had no reconnection path at all once a bootstrap
-        // peer's connection was lost (the periodic mesh-discovery tick that
-        // could have picked up the slack only ever ran when
-        // `enable_dht_providers` was set, and nothing else redialed a
-        // disconnected peer). It now triggers an immediate bootstrap-peer
-        // redial sweep — still governed by each peer's own backoff (see
-        // `redial_disconnected_bootstrap_peers`), so a caller invoking this
-        // repeatedly (or a peer that is genuinely down) doesn't cause a
-        // tight reconnect loop. `_replace` has no equivalent here: unlike
-        // the WS leg's outgoing-peer-replacement semantics, this transport
-        // has no concept of "swap out one outgoing peer for another" — it
-        // only ever tries to (re)connect to its configured bootstrap peers.
+        // go `P2PNetwork.RequestConnectOutgoing`: a mesh pass now, or right
+        // after the running one (`meshUpdateRequests`, issue #2742); go
+        // ignores `replace` too.
         let _ = self.cmd_tx.send(P2pCommand::ReconnectBootstrapPeers);
     }
 
@@ -3763,8 +3625,8 @@ impl GossipNode for P2pTransport {
     /// `P2pTransport`'s libp2p swarm/gossipsub/Kademlia stack has no
     /// equivalent synchronous entry point: peer discovery and mesh
     /// formation happen continuously on the swarm's own event loop and the
-    /// periodic DHT-refresh task already spawned by `P2pTransport::start`
-    /// (`DHT_MESH_REFRESH_INTERVAL`, this file), driven by libp2p's own
+    /// mesh passes the swarm task runs (`MESH_THREAD_INTERVAL`, this file),
+    /// driven by libp2p's own
     /// internal scheduling rather than a caller-supplied target count. This
     /// call therefore can't *initiate* additional dials the way the WS leg's
     /// [`mesh_cycle`](GossipNode::mesh_cycle) override can — it reports
@@ -6442,110 +6304,44 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Bootstrap-peer redial (issue #1570) — this transport previously had no
-    // reconnection path at all once a bootstrap peer's connection was lost:
-    // `GossipNode::request_connect_outgoing` was an explicit no-op, and the
-    // only thing that could redial (the DHT mesh-discovery tick) never ran
-    // unless `enable_dht_providers` was set. These tests exercise the fix
-    // directly against this module (`redial_disconnected_bootstrap_peers`,
-    // the `bootstrap_redial_interval` sweep, and the `ConnectionClosed`
-    // trigger) in isolation, rather than requiring the full Docker P2P soak
-    // harness.
+    // Phonebook redial (issues #1570, #2742): go dials a phonebook peer only
+    // in a mesh pass (`algo_p2p::mesh` has the schedule's own tests).
     // -----------------------------------------------------------------------
 
-    /// After a bootstrap peer's connection is lost while the peer itself is
-    /// still reachable, this transport must redial it and re-establish the
-    /// connection on its own — without any external caller intervening
-    /// (issue #1570's core "no reconnection path" gap). `connected_pair()`
-    /// gives `dialer` a `bootstrap_peers` entry pointing at `listener`
-    /// (unlike most of this file's other test pairs, which never set
-    /// `bootstrap_peers` at all), so `dialer` is exactly the side this fix
-    /// applies to.
+    /// A bootstrap peer whose connection closed is not redialed at once (go
+    /// `removePeer` triggers no dial; the next pass, up to a minute later,
+    /// does); `request_connect_outgoing` runs a pass now, which redials it.
     #[tokio::test]
-    async fn dialer_redials_and_reconnects_bootstrap_peer_after_disconnect() {
+    async fn a_closed_bootstrap_peer_waits_for_the_next_mesh_pass() {
         let (listener, dialer) = connected_pair().await;
         assert_eq!(dialer.connected_peer_count(), 1, "must start connected");
-        assert_eq!(
-            dialer.test_bootstrap_redial_attempts(),
-            0,
-            "no redial should have happened yet"
-        );
+        let dials_at_start = dialer.test_bootstrap_redial_attempts();
 
         dialer.test_force_disconnect(listener.peer_id());
-
-        // The `ConnectionClosed` handler triggers an immediate redial
-        // attempt (subject to backoff) as soon as the forced disconnect
-        // actually lands — reconnection on loopback typically completes in
-        // well under a second, so this deliberately doesn't try to also
-        // catch the brief disconnected window itself (its duration isn't
-        // guaranteed to be long enough for 20ms polling to reliably
-        // observe): it waits for both the redial attempt and the resulting
-        // reconnection, which together are sufficient evidence that a real
-        // disconnect-then-redial-then-reconnect cycle happened.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        while (dialer.test_bootstrap_redial_attempts() == 0 || dialer.connected_peer_count() == 0)
-            && tokio::time::Instant::now() < deadline
-        {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while dialer.connected_peer_count() != 0 && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-
-        assert!(
-            dialer.test_bootstrap_redial_attempts() >= 1,
-            "forced disconnect must have triggered at least one redial attempt"
+        assert_eq!(dialer.connected_peer_count(), 0, "the connection closed");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(
+            dialer.connected_peer_count(),
+            0,
+            "a closed connection triggers no dial before the next mesh pass"
         );
+        assert_eq!(dialer.test_bootstrap_redial_attempts(), dials_at_start);
+
+        GossipNode::request_connect_outgoing(&dialer, false).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while dialer.connected_peer_count() == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert_eq!(
             dialer.connected_peer_count(),
             1,
-            "dialer must redial and reconnect to its bootstrap peer on its own \
-             after the connection is lost — issue #1570"
+            "the requested pass redials it"
         );
-    }
-
-    /// A bootstrap peer that never comes back (its process is gone, not
-    /// just this one connection) must not be hammered with an unbounded
-    /// stream of redial attempts — issue #1570's explicit "avoid a tight
-    /// reconnect loop hammering a genuinely-down peer" requirement. Proves
-    /// the exponential backoff in `redial_disconnected_bootstrap_peers`
-    /// actually bounds the attempt rate rather than firing on every
-    /// `BOOTSTRAP_REDIAL_SWEEP_INTERVAL` tick unconditionally: a naive,
-    /// unthrottled implementation ticking every `BOOTSTRAP_REDIAL_SWEEP_INTERVAL`
-    /// (5s) would produce roughly 4 attempts in the ~17s window below
-    /// (~t=0, 5, 10, 15); doubling backoff (5s -> 10s -> ...) produces at
-    /// most 3 (~t=0, 5, 15).
-    #[tokio::test]
-    async fn bootstrap_redial_backs_off_instead_of_hammering_a_down_peer() {
-        let (listener, dialer) = connected_pair().await;
-        let listener_peer_id = listener.peer_id();
-        assert_eq!(dialer.connected_peer_count(), 1);
-
-        // Take the peer down for good (not just this one connection) —
-        // aborting its background task drops its `P2pHost` (closing its
-        // listener and every connection it held), so nothing on that
-        // address will ever accept a new connection again.
-        listener._task.abort();
-        dialer.test_force_disconnect(listener_peer_id);
-
-        let disconnect_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while dialer.connected_peer_count() != 0
-            && tokio::time::Instant::now() < disconnect_deadline
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert_eq!(dialer.connected_peer_count(), 0);
-
-        tokio::time::sleep(Duration::from_secs(17)).await;
-
-        assert_eq!(
-            dialer.connected_peer_count(),
-            0,
-            "the bootstrap peer is gone for good — must never reconnect"
-        );
-        let attempts = dialer.test_bootstrap_redial_attempts();
-        assert!(
-            (1..=3).contains(&attempts),
-            "expected a small, backed-off number of redial attempts (~3) in this \
-             window, got {attempts} — an unthrottled implementation would produce ~4+"
-        );
+        assert_eq!(dialer.test_bootstrap_redial_attempts(), dials_at_start + 1);
     }
 
     /// Issue #1580 ("real participation votes never register as
@@ -6690,8 +6486,8 @@ mod tests {
     /// every peer and gives back its identity (`unregisterPeerLocked`). Before,
     /// `disconnect_peers` and `disconnect` were no-ops here, so a peer an
     /// upper layer asked to drop (agreement, tx handler) stayed connected.
-    /// (The dialer redials its bootstrap peer right away, so the close is
-    /// observed through the identity release, not through the peer count.)
+    /// (The close is observed through the identity release, not through the
+    /// peer count.)
     #[tokio::test]
     async fn disconnect_peers_closes_the_connections_and_releases_the_identities() {
         let (listener, dialer) = connected_pair().await;

@@ -556,6 +556,23 @@ impl P2pHost {
         })
     }
 
+    /// Dial the phonebook peer `peer_id` at `addr` (without its `/p2p/`
+    /// component) unless it is already connected or being dialed — go's mesh
+    /// pass dials only the relays it has no connection to
+    /// (`DialPeersUntilTargetCount`, issue #2742). Uses a fresh port like
+    /// [`P2pHost::dial`]. A refused dial (connected or dialing) is an `Err`.
+    pub fn dial_known_peer(&mut self, peer_id: PeerId, addr: Multiaddr) -> Result<(), P2pError> {
+        let dial_opts = libp2p::swarm::dial_opts::DialOpts::peer_id(peer_id)
+            .addresses(vec![addr])
+            .condition(libp2p::swarm::dial_opts::PeerCondition::DisconnectedAndNotDialing)
+            .allocate_new_port()
+            .build();
+        self.swarm.dial(dial_opts).map_err(|source| P2pError::Dial {
+            addr: peer_id.to_string(),
+            source: Box::new(source),
+        })
+    }
+
     /// Dial a peer known only by its [`PeerId`] — no explicit [`Multiaddr`]
     /// required — resolving its dialable address(es) from whatever this
     /// host's `NetworkBehaviour`s already know about it.
