@@ -3907,6 +3907,10 @@ async fn serve_http_io<S>(
     if let Err(e) = hyper::server::conn::http1::Builder::new()
         .timer(hyper_util::rt::TokioTimer::new())
         .header_read_timeout(header_read_timeout)
+        // go-libp2p's client `CloseWrite`s the stream right after its request
+        // (`streamRoundTripper.RoundTrip`); go's `net/http` server still
+        // answers, so the read EOF must not abort the response (#2749).
+        .half_close(true)
         .serve_connection(io, hyper_svc)
         .await
     {
@@ -5136,7 +5140,9 @@ mod tests {
         let ledger = Arc::new(FixedRoundLedger {
             round: 7,
             block_data,
-            cert_data: Vec::new(),
+            // `{"rnd": 7}`: go stores every block with its certificate, and
+            // the fetcher checks its round (`errWrongCertFromPeer`).
+            cert_data: vec![0x81, 0xa3, b'r', b'n', b'd', 0x07],
         });
         let block_service = Arc::new(BlockService::new(ledger, "test-591".to_string(), 0));
         listener
@@ -6876,6 +6882,44 @@ mod tests {
             got.len()
         );
         assert!(got.ends_with(&vec![7u8; 1024]));
+    }
+
+    /// go-libp2p's HTTP client (`streamRoundTripper.RoundTrip`,
+    /// `p2p/http/libp2phttp.go`) writes the request and then `CloseWrite`s
+    /// the stream before it reads the response. The server must still answer:
+    /// go's `net/http` does, and a go node downloading a catchpoint from
+    /// algod-rust got `unexpected EOF` when it did not (#2749).
+    #[tokio::test]
+    async fn a_request_followed_by_a_half_close_gets_its_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let served = tokio::spawn(serve_http_io(
+            PeerId::random(),
+            server,
+            big_body_router(None),
+            Duration::from_secs(10),
+            HTTP_SERVER_WRITE_TIMEOUT,
+        ));
+        client
+            .write_all(b"GET /big HTTP/1.1\r\nHost: p\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut got))
+            .await
+            .expect("the stream was closed")
+            .unwrap();
+        assert!(
+            got.starts_with(b"HTTP/1.1 200"),
+            "got {:?}",
+            String::from_utf8_lossy(&got[..got.len().min(64)])
+        );
+        assert!(got.ends_with(&vec![7u8; 1024]));
+        tokio::time::timeout(Duration::from_secs(5), served)
+            .await
+            .expect("the serve task ended")
+            .unwrap();
     }
 
     #[test]

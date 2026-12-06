@@ -477,6 +477,7 @@ impl BlockService {
         // Fetch the block
         match self.ledger.encoded_block_cert(round) {
             Ok((block_data, cert_data)) => {
+                let cert_data = go_encoded_cert(cert_data);
                 let n = (block_data.len() + cert_data.len()) as u64;
                 // Track memory — the returned MemoryGuard releases it on drop.
                 self.ws_mem_used.fetch_add(n, Ordering::Relaxed);
@@ -679,6 +680,7 @@ async fn serve_block(
     // Fetch the block
     match state.ledger.encoded_block_cert(round) {
         Ok((block_data, cert_data)) => {
+            let cert_data = go_encoded_cert(cert_data);
             // Encode as a PreEncodedBlockCert-style msgpack:
             // We need to produce the combined msgpack encoding of
             // { "block": <raw block bytes>, "cert": <raw cert bytes> }
@@ -734,6 +736,23 @@ fn redirect_response(location: &str) -> Response {
         .body(Body::empty())
         .unwrap()
         .into_response()
+}
+
+/// go's encoding of `agreement.Certificate{}`: every field is `omitempty`, so
+/// it is the empty map.
+const EMPTY_CERT: &[u8] = &[0x80];
+
+/// The cert as go serves it. go stores the genesis block with
+/// `agreement.Certificate{}` (`ledger/store/blockdb/blockdb.go` `blockInit`),
+/// so `EncodedBlockCert` never returns an empty cert. A ledger without a
+/// stored cert for the round (algod-rust's genesis block) gets that empty
+/// certificate; an empty value would not be msgpack (#2749).
+fn go_encoded_cert(cert: Vec<u8>) -> Vec<u8> {
+    if cert.is_empty() {
+        EMPTY_CERT.to_vec()
+    } else {
+        cert
+    }
 }
 
 /// Encode raw block and cert bytes into the PreEncodedBlockCert msgpack format.
@@ -1148,6 +1167,40 @@ mod tests {
         // The latest round itself is still looked up.
         let _ = service.handle_ws_block_request(&make_block_request_topics(10).marshal());
         assert_eq!(ledger.0.load(Ordering::SeqCst), 1);
+    }
+
+    /// go stores the genesis block with `agreement.Certificate{}`
+    /// (`ledger/store/blockdb/blockdb.go` `blockInit`), whose encoding is the
+    /// empty map `0x80`, so round 0 is served with that cert. A ledger that has
+    /// no cert row for a round (algod-rust's genesis block) must not produce
+    /// an empty value: that is not msgpack (#2749).
+    #[tokio::test]
+    async fn a_round_without_a_stored_cert_is_served_with_gos_empty_cert() {
+        let ledger = Arc::new(MockLedger::new());
+        ledger.add_block(0, b"\x81\xa3foo\xa3bar".to_vec(), Vec::new());
+        let service = BlockService::new(
+            ledger.clone(),
+            "testnet-v1.0".to_string(),
+            DEFAULT_BLOCK_SERVICE_MEM_CAP,
+        );
+
+        let req = Request::builder()
+            .uri("/v1/testnet-v1.0/block/0")
+            .body(Body::empty())
+            .unwrap();
+        let resp = service.http_router().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            body.as_ref(),
+            b"\x82\xa5block\x81\xa3foo\xa3bar\xa4cert\x80".as_slice()
+        );
+
+        let (resp, _guard) =
+            service.handle_ws_block_request(&make_block_request_topics(0).marshal());
+        assert_eq!(resp.get_value(CERT_DATA_KEY), Some(b"\x80".as_slice()));
     }
 
     #[test]
