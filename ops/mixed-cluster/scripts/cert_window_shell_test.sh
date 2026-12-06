@@ -169,6 +169,26 @@ for f in "$HERE/verify-soak.sh" "$P2P"; do
 done
 if grep -q 'snapshot_tip' "$P2P"; then ok "p2p verify-soak uses snapshot_tip"; else bad "p2p verify-soak uses snapshot_tip"; fi
 
+# issue #2767: consensus-conformance.sh defaults CERT_LATEST like the P2P
+# consensus-soak.sh (#1913) and passes it to verify-soak.sh
+CONF="$HERE/consensus-conformance.sh"
+cert_default="$(sed -n '/^if \[ -z "${CERT_LATEST:-}" \]; then$/,/^fi$/p' "$CONF")"
+if [ -z "$cert_default" ]; then
+    bad "consensus-conformance.sh: no CERT_LATEST default block"
+else
+    for case_ in "1000::1" "321::1" "320::0" "200::0" "1000:0:0" "200:5:5"; do
+        r="${case_%%:*}"; rest="${case_#*:}"; preset="${rest%%:*}"; want="${rest#*:}"
+        got="$(ROUNDS="$r" CERT_LATEST="$preset" bash -c "$cert_default"'
+echo "$CERT_LATEST"')"
+        check "consensus-conformance CERT_LATEST default (ROUNDS=$r preset='$preset')" "$want" "$got"
+    done
+fi
+if grep -A3 '"$HERE/verify-soak.sh"' "$CONF" | grep -q -- '--cert-latest "$CERT_LATEST"'; then
+    ok "consensus-conformance passes --cert-latest to verify-soak"
+else
+    bad "consensus-conformance must pass --cert-latest to verify-soak"
+fi
+
 check "cert_latest_normalize 00 -> 0" 0 "$(cert_latest_normalize 00)"
 check "cert_latest_normalize 007 -> 7" 7 "$(cert_latest_normalize 007)"
 check "cert_latest_normalize leaves non-numeric alone" abc "$(cert_latest_normalize abc)"

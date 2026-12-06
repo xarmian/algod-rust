@@ -498,8 +498,19 @@ VERIFY_EXTRA=()
 if [ "$WORKLOAD" = "rich" ]; then
     VERIFY_EXTRA=(--blockcompare-jsonl "$OUT_DIR/blockcompare.jsonl")
 fi
+# Issue #2767 (#1913 for the P2P harness): go-algorand and algod-rust keep
+# online history only back to ~tip-320, so a post-hoc cert pass over a run
+# longer than that cannot reach the early rounds (the weekly 1000-round rich
+# run failed on every cert). Default CERT_LATEST to 1 (the snapshot's newest
+# round, exact) for such runs; CERT_LATEST=0 forces the whole-range pass, any
+# N>1 widens the newest-N window.
+if [ -z "${CERT_LATEST:-}" ]; then
+    if [ "$ROUNDS" -gt 320 ]; then CERT_LATEST=1; else CERT_LATEST=0; fi
+fi
+echo "    cert pass: CERT_LATEST=$CERT_LATEST (ROUNDS=$ROUNDS)"
 "$HERE/verify-soak.sh" \
     ${VERIFY_EXTRA[@]+"${VERIFY_EXTRA[@]}"} \
+    --cert-latest "$CERT_LATEST" \
     --stride "$CERT_STRIDE" \
     --tools-dir "$TOOLS_DIR" \
     --out-dir "$OUT_DIR" \
