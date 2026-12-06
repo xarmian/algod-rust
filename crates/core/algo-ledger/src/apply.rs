@@ -2815,6 +2815,13 @@ pub(crate) fn apply_block_impl_probe<L: crate::store_trait::LedgerStore>(
 
     // Update rewards state and reward addresses from block header.
     store.set_rewards_level(block.rewards_level);
+    // go stamps `UpdateRound` on every account of the round's delta
+    // (issue #2748).
+    store.set_update_round_stamp(if consensus.enable_ledger_data_update_round {
+        block.round.0
+    } else {
+        0
+    });
     store.set_rewards_rate(block.rewards_rate);
     store.set_rewards_residue(block.rewards_residue);
     store.set_rewards_recalculation_round(block.rewards_recalculation_round.0);

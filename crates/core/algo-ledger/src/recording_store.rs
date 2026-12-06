@@ -498,6 +498,10 @@ impl<L: LedgerStore> LedgerStore for RecordingStore<'_, L> {
         self.inner.set_rewards_level(level);
     }
 
+    fn set_update_round_stamp(&mut self, round: u64) {
+        self.inner.set_update_round_stamp(round);
+    }
+
     fn set_rewards_rate(&mut self, rate: u64) {
         self.inner.set_rewards_rate(rate);
     }

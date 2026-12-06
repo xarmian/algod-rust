@@ -2811,6 +2811,11 @@ pub struct SqliteLedger {
     /// holds a read-only snapshot connection and cannot write it directly.
     catchpoint_worker: Option<std::thread::JoinHandle<Option<String>>>,
 
+    /// Issue #2748: the `UpdateRound` stamped on accounts written while a
+    /// block is applied ([`LedgerStore::set_update_round_stamp`]); 0 outside
+    /// of one. Cleared when the block commits or is rolled back.
+    update_round_stamp: u64,
+
     /// Issue #1285: mirrors go's `catchpointTracker.reenableCatchpointsRound`
     /// one-time latch (`ledger/catchpointtracker.go`'s `newBlock`). `0`
     /// means unset. Set exactly once, on the first committed block whose
@@ -3617,6 +3622,7 @@ impl SqliteLedger {
             rewards_cache: RewardsLevelCache::default(),
             catchpoint_auto: None,
             catchpoint_worker: None,
+            update_round_stamp: 0,
             reenable_catchpoints_round: 0,
             acctupdates_stats: None,
             acctupdates_stats_gate: crate::acctupdates_stats::AccountUpdatesStatsGate::default(),
@@ -5364,6 +5370,7 @@ impl SqliteLedger {
         // The committed lease changes stand; discard the rollback snapshot.
         self.lease_snapshot = None;
         self.in_block = false;
+        self.update_round_stamp = 0;
         self.reset_span_txids();
         self.apply_knock_index_commit(&knock_changed);
 
@@ -5963,6 +5970,7 @@ impl SqliteLedger {
     fn abort_block_state(&mut self, sql_rollback: &rusqlite::Result<()>) -> bool {
         // Issue #1757: the SQL state is about to be (or was) rolled back.
         self.read_cache.clear();
+        self.update_round_stamp = 0;
         let tx_gone = sql_rollback.is_ok() || self.conn.is_autocommit();
         if !tx_gone {
             // The next begin_block / commit_block completes the abort.
@@ -9433,7 +9441,13 @@ impl LedgerStore for SqliteLedger {
         }
     }
 
-    fn set_account(&mut self, addr: &Address, account: AccountData) {
+    fn set_account(&mut self, addr: &Address, mut account: AccountData) {
+        // go `makeCompactAccountDeltas`: every account of the round's delta
+        // gets `UpdateRound = round` (issue #2748). A zeroed record is
+        // deleted by go, so it is left as is.
+        if self.update_round_stamp != 0 && account != AccountData::default() {
+            account.update_round = self.update_round_stamp;
+        }
         self.undo_note_account(addr);
         let _st = crate::follow_timing::StateTimer::write();
         // Write-through with exactly what a read of the stored blob returns.
@@ -9994,6 +10008,10 @@ impl LedgerStore for SqliteLedger {
 
     fn set_rewards_level(&mut self, level: u64) {
         self.rewards_level = level;
+    }
+
+    fn set_update_round_stamp(&mut self, round: u64) {
+        self.update_round_stamp = round;
     }
 
     fn set_rewards_rate(&mut self, rate: u64) {
@@ -13218,6 +13236,74 @@ mod tests {
     /// an *online* proposer, and assert `participating_money()` /
     /// `online_stake()` (the exact values `GetSupply` reports as
     /// `total-money` / `online-money`) increase by the payout.
+    /// Issue #2748: go stamps `UpdateRound = round` on every account of a
+    /// round's delta (`makeCompactAccountDeltas`, when
+    /// `EnableLedgerDataUpdateRound`), and the balances-trie hash of an
+    /// account starts with it (`AccountHashBuilderV6`), so a catchpoint label
+    /// depends on it. A proposer whose only change is `LastProposed` is in
+    /// the delta too.
+    #[test]
+    fn apply_block_stamps_update_round_on_every_written_account() {
+        use algo_types::Block;
+
+        let fee_sink = Address([3u8; 32]);
+        let proposer = Address([9u8; 32]);
+        let untouched = Address([7u8; 32]);
+
+        let mut ledger = crate::apply::pool_fixtures::funded_sqlite_ledger();
+        ledger.begin_block().unwrap();
+        for (addr, algos, status) in [
+            (fee_sink, 5_000_000, AccountStatus::NotParticipating),
+            (proposer, 1_000_000, AccountStatus::Online),
+            (untouched, 2_000_000, AccountStatus::Offline),
+        ] {
+            ledger.set_account(
+                &addr,
+                AccountData {
+                    micro_algos: algos,
+                    status,
+                    ..Default::default()
+                },
+            );
+        }
+        ledger
+            .put_account_totals_seed(1_000_000, 0, 2_000_000, 0, 5_000_000, 0)
+            .unwrap();
+        ledger.discard_pending_account_totals_delta();
+        ledger.commit_block().unwrap();
+        // Written outside of a block apply: no stamp (go's genesis accounts).
+        assert_eq!(ledger.get_account(&proposer).unwrap().update_round, 0);
+
+        let block = Block {
+            round: Round(1),
+            fee_sink,
+            proposer,
+            current_protocol: algo_types::consensus::CONSENSUS_V41.to_string(),
+            ..Block::default()
+        };
+        ledger.begin_block().unwrap();
+        crate::apply::apply_block(&mut ledger, &block).unwrap();
+        ledger.commit_block().unwrap();
+
+        let acct = ledger.get_account(&proposer).unwrap();
+        assert_eq!(acct.last_proposed, 1);
+        assert_eq!(acct.update_round, 1, "the proposer is in round 1's delta");
+        assert_eq!(ledger.get_account(&untouched).unwrap().update_round, 0);
+
+        // After the commit nothing is stamped any more.
+        ledger.begin_block().unwrap();
+        ledger.set_account(
+            &untouched,
+            AccountData {
+                micro_algos: 2_000_001,
+                status: AccountStatus::Offline,
+                ..Default::default()
+            },
+        );
+        ledger.commit_block().unwrap();
+        assert_eq!(ledger.get_account(&untouched).unwrap().update_round, 0);
+    }
+
     #[test]
     fn apply_block_proposer_payout_updates_accounttotals_and_supply() {
         use algo_types::Block;
@@ -19690,6 +19776,7 @@ mod tests {
             rewards_cache: _,          // committed-header cache, immutable data
             catchpoint_auto: _,
             catchpoint_worker: _,
+            update_round_stamp: _, // reset at commit and rollback
             reenable_catchpoints_round: _,
             acctupdates_stats: _,
             acctupdates_stats_gate: _,
