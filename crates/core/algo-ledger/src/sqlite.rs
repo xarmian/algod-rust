@@ -13289,6 +13289,14 @@ mod tests {
         assert_eq!(acct.last_proposed, 1);
         assert_eq!(acct.update_round, 1, "the proposer is in round 1's delta");
         assert_eq!(ledger.get_account(&untouched).unwrap().update_round, 0);
+        // go `StartEvaluator` `Put`s the rewards pool on every block, even
+        // when no rewards are withdrawn, so it is in every round's delta.
+        let pool = ledger.rewards_pool();
+        assert_eq!(
+            ledger.get_account(&pool).unwrap().update_round,
+            1,
+            "the rewards pool is in round 1's delta"
+        );
 
         // After the commit nothing is stamped any more.
         ledger.begin_block().unwrap();
