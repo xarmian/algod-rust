@@ -5140,7 +5140,9 @@ mod tests {
         let ledger = Arc::new(FixedRoundLedger {
             round: 7,
             block_data,
-            cert_data: Vec::new(),
+            // `{"rnd": 7}`: go stores every block with its certificate, and
+            // the fetcher checks its round (`errWrongCertFromPeer`).
+            cert_data: vec![0x81, 0xa3, b'r', b'n', b'd', 0x07],
         });
         let block_service = Arc::new(BlockService::new(ledger, "test-591".to_string(), 0));
         listener
