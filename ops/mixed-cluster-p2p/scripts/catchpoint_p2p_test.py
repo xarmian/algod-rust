@@ -176,6 +176,25 @@ class Verdict(unittest.TestCase):
         self.assertTrue(any("go-from-go: no catchup record" in p for p in cp.verdict(o)))
 
 
+class WatchDone(unittest.TestCase):
+    """The catchup step keeps watching synced clients until each could have
+    logged its closeWithoutStream (issue #2750)."""
+
+    def test_synced_clients_are_watched_until_the_close_wait(self):
+        states = {n: {"t_up": 100.0, "t_synced": 130.0} for n in cp.CLIENTS}
+        self.assertFalse(cp.watch_done(states, 100.0 + cp.CLOSE_WAIT_SECS - 1))
+        self.assertTrue(cp.watch_done(states, 100.0 + cp.CLOSE_WAIT_SECS))
+
+    def test_an_unsynced_client_keeps_the_watch(self):
+        states = {n: {"t_up": 100.0, "t_synced": 130.0} for n in cp.CLIENTS}
+        states["rust-from-go"]["t_synced"] = None
+        self.assertFalse(cp.watch_done(states, 10000.0))
+
+    def test_the_close_wait_covers_gos_mesh_pass(self):
+        # 30 s stream setup timeout + one 60 s meshThreadInterval
+        self.assertGreaterEqual(cp.CLOSE_WAIT_SECS, 90)
+
+
 class VerdictCommand(unittest.TestCase):
     def test_end_to_end_from_files(self):
         with tempfile.TemporaryDirectory() as d:
