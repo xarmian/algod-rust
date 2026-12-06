@@ -477,6 +477,7 @@ impl BlockService {
         // Fetch the block
         match self.ledger.encoded_block_cert(round) {
             Ok((block_data, cert_data)) => {
+                let cert_data = go_encoded_cert(cert_data);
                 let n = (block_data.len() + cert_data.len()) as u64;
                 // Track memory — the returned MemoryGuard releases it on drop.
                 self.ws_mem_used.fetch_add(n, Ordering::Relaxed);
@@ -679,6 +680,7 @@ async fn serve_block(
     // Fetch the block
     match state.ledger.encoded_block_cert(round) {
         Ok((block_data, cert_data)) => {
+            let cert_data = go_encoded_cert(cert_data);
             // Encode as a PreEncodedBlockCert-style msgpack:
             // We need to produce the combined msgpack encoding of
             // { "block": <raw block bytes>, "cert": <raw cert bytes> }
@@ -734,6 +736,23 @@ fn redirect_response(location: &str) -> Response {
         .body(Body::empty())
         .unwrap()
         .into_response()
+}
+
+/// go's encoding of `agreement.Certificate{}`: every field is `omitempty`, so
+/// it is the empty map.
+const EMPTY_CERT: &[u8] = &[0x80];
+
+/// The cert as go serves it. go stores the genesis block with
+/// `agreement.Certificate{}` (`ledger/store/blockdb/blockdb.go` `blockInit`),
+/// so `EncodedBlockCert` never returns an empty cert. A ledger without a
+/// stored cert for the round (algod-rust's genesis block) gets that empty
+/// certificate; an empty value would not be msgpack (#2749).
+fn go_encoded_cert(cert: Vec<u8>) -> Vec<u8> {
+    if cert.is_empty() {
+        EMPTY_CERT.to_vec()
+    } else {
+        cert
+    }
 }
 
 /// Encode raw block and cert bytes into the PreEncodedBlockCert msgpack format.

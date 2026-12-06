@@ -3907,6 +3907,10 @@ async fn serve_http_io<S>(
     if let Err(e) = hyper::server::conn::http1::Builder::new()
         .timer(hyper_util::rt::TokioTimer::new())
         .header_read_timeout(header_read_timeout)
+        // go-libp2p's client `CloseWrite`s the stream right after its request
+        // (`streamRoundTripper.RoundTrip`); go's `net/http` server still
+        // answers, so the read EOF must not abort the response (#2749).
+        .half_close(true)
         .serve_connection(io, hyper_svc)
         .await
     {
