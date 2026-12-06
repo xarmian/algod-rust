@@ -148,7 +148,7 @@ EOF
     fi
     chmod -R a+rwX "$dir"
     docker run -d --name "$(container "$name")" --network "$NET" --ip "$ip" \
-        -e RUST_LOG="info,algod_rust=debug,algo_p2p=debug" \
+        -e RUST_LOG="info,algod_rust=debug,algo_p2p=debug,libp2p_stream=debug" \
         -v "$dir:/data" \
         --entrypoint algod-rust "$RUST_IMG" participate \
         --ledger-path=/data/ledger --partkey-path=/data/partkeys.sqlite \
