@@ -79,6 +79,8 @@ struct Chain {
     genesis_hash: [u8; 32],
     protocol: String,
     txn_counter: u64,
+    /// `SqliteLedger`'s `UpdateRound` stamp (issue #2748).
+    update_round_stamp: u64,
 }
 
 /// Everything the pending groups changed relative to the committed ledger.
@@ -124,6 +126,7 @@ impl PendingOverlay {
             genesis_hash: base.base_genesis_hash(),
             protocol: base.base_protocol(),
             txn_counter: base.base_txn_counter(),
+            update_round_stamp: 0,
         };
         Self {
             accounts: HashMap::new(),
@@ -522,7 +525,12 @@ impl<B: OverlayBase + ?Sized> LedgerStore for OverlayStore<'_, B> {
         }
     }
 
-    fn set_account(&mut self, addr: &Address, account: AccountData) {
+    fn set_account(&mut self, addr: &Address, mut account: AccountData) {
+        // As `SqliteLedger::set_account` (issue #2748).
+        let stamp = self.st.chain.update_round_stamp;
+        if stamp != 0 && account != AccountData::default() {
+            account.update_round = stamp;
+        }
         put!(self, accounts, Account, *addr, Some(account));
     }
 
@@ -861,6 +869,9 @@ impl<B: OverlayBase + ?Sized> LedgerStore for OverlayStore<'_, B> {
     }
     fn set_rewards_level(&mut self, level: u64) {
         self.st.chain.rewards_level = level;
+    }
+    fn set_update_round_stamp(&mut self, round: u64) {
+        self.st.chain.update_round_stamp = round;
     }
     fn set_rewards_rate(&mut self, rate: u64) {
         self.st.chain.rewards_rate = rate;
