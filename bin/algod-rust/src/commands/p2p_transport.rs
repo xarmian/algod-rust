@@ -1880,6 +1880,10 @@ fn peer_id_to_verifying_key(peer_id: &PeerId) -> Option<ed25519_dalek::Verifying
 /// mode, where both transports must carry the same traffic.
 pub struct P2pTransport {
     peer_id: PeerId,
+    /// go's peerstore entries with `phonebook.RelayRole`: the configured
+    /// bootstrap (phonebook) peers, which go adds with
+    /// `AddPersistentPeers(..., phonebook.RelayRole)` (issue #2750).
+    phonebook_relays: Vec<PeerId>,
     /// The Ed25519 signing key underlying `peer_id` — see
     /// [`P2pTransport::identity_signing_key`]'s doc comment (issue #1133).
     identity_signing_key: ed25519_dalek::SigningKey,
@@ -2323,6 +2327,11 @@ impl P2pTransport {
                 let (_, peer) = split_peer_id(addr);
                 peer.map(|p| (addr.clone(), p))
             })
+            .collect();
+        let phonebook_relays: Vec<PeerId> = bootstrap_redial_targets
+            .iter()
+            .map(|(_, peer)| *peer)
+            .filter(|peer| *peer != local_peer_id)
             .collect();
         // Test-only introspection counter (see
         // `P2pTransport::test_bootstrap_redial_attempts`): counts every
@@ -3257,6 +3266,7 @@ impl P2pTransport {
 
         Ok(Self {
             peer_id,
+            phonebook_relays,
             identity_signing_key,
             network_id: cfg.network_id,
             listen_addrs,
@@ -3397,6 +3407,21 @@ impl P2pTransport {
                     request_timeout: DEFAULT_REQUEST_TIMEOUT,
                 }) as Arc<dyn UnicastPeer>
             })
+            .collect()
+    }
+
+    /// go `P2PNetwork.GetPeers(PeersPhonebookRelays)`
+    /// (`network/p2pNetwork.go:806-823`): the peerstore's relay-role peers
+    /// other than this node, connected or not, as peer IDs. Their HTTP
+    /// client runs over libp2p `/http/1.1` streams ([`P2pHttpPeerTransport`]),
+    /// so the catchup service can fetch blocks from them without a gossip
+    /// stream (issue #2750).
+    pub fn phonebook_relay_peers(&self) -> Vec<String> {
+        const MAX_NODES: usize = 100;
+        self.phonebook_relays
+            .iter()
+            .take(MAX_NODES)
+            .map(|peer| peer.to_string())
             .collect()
     }
 

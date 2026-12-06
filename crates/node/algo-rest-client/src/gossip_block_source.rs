@@ -589,9 +589,20 @@ impl PeersRetriever for PassPeersRetriever {
 
 /// How a pass fetches a block from a phonebook peer: go's `HTTPFetcher`
 /// (`catchup/universalFetcher.go:212-288`).
-struct PassHttp {
-    client: reqwest::Client,
-    genesis_id: String,
+enum PassHttp {
+    /// A WS network's phonebook: `http://` addresses.
+    Client {
+        client: reqwest::Client,
+        genesis_id: String,
+    },
+    /// A P2P network's peerstore (go `P2PNetwork.GetPeers(PeersPhonebookRelays)`
+    /// -> `addrInfoToWsPeerCore`): the peer's HTTP client runs over libp2p
+    /// `/http/1.1` streams, so the address is the peer's ID (issue #2750).
+    Stream {
+        transport: Arc<dyn crate::http_over_stream::HttpPeerTransport>,
+        genesis_id: String,
+        timeout: Duration,
+    },
 }
 
 /// The peer selector of one catchup pass, shared by every round the pass
@@ -645,10 +656,28 @@ impl CatchupFetchPass {
             .timeout(http_timeout)
             .build()
             .ok()
-            .map(|client| PassHttp {
+            .map(|client| PassHttp::Client {
                 client,
                 genesis_id: genesis_id.into(),
             });
+        self
+    }
+
+    /// [`Self::with_http`] for a P2P network: the phonebook classes' peers
+    /// are libp2p peer IDs, and each request is one `/http/1.1` stream opened
+    /// through `transport`, bounded by `http_timeout` (go's
+    /// `CatchupHTTPBlockFetchTimeoutSec`, issue #2750).
+    pub fn with_stream_http(
+        mut self,
+        transport: Arc<dyn crate::http_over_stream::HttpPeerTransport>,
+        genesis_id: impl Into<String>,
+        http_timeout: Duration,
+    ) -> Self {
+        self.http = Some(PassHttp::Stream {
+            transport,
+            genesis_id: genesis_id.into(),
+            timeout: http_timeout,
+        });
         self
     }
 
@@ -822,10 +851,30 @@ async fn fetch_over_http(
     addr: &str,
     round: Round,
 ) -> std::result::Result<(BlockResponse, Vec<u8>), PeerFetchFailure> {
-    let root = http_root_url(addr);
-    let fetcher =
-        crate::HttpBlockFetcher::with_client(http.client.clone(), &root, &http.genesis_id);
-    let body = fetcher.fetch_block(round.0).await.map_err(|e| match e {
+    let (root, fetched) = match http {
+        PassHttp::Client { client, genesis_id } => {
+            let root = http_root_url(addr);
+            let fetcher = crate::HttpBlockFetcher::with_client(client.clone(), &root, genesis_id);
+            let fetched = fetcher.fetch_block(round.0).await;
+            (root, fetched)
+        }
+        PassHttp::Stream {
+            transport,
+            genesis_id,
+            timeout,
+        } => {
+            let fetched = crate::fetch_block_over_stream(
+                transport.as_ref(),
+                addr,
+                genesis_id,
+                round.0,
+                *timeout,
+            )
+            .await;
+            (addr.to_string(), fetched)
+        }
+    };
+    let body = fetched.map_err(|e| match e {
         crate::HttpBlockFetchError::BlockNotAvailable { .. } => PeerFetchFailure {
             error: AlgoError::NotFound(format!(
                 "no block available for round {round} from peer {root}"

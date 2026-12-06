@@ -498,7 +498,15 @@ impl UnicastPeerSource {
                     ),
                 }
             }
-            Self::P2p(p2p) => algo_rest_client::PassPeers::outgoing(p2p.unicast_peers()),
+            // go `P2PNetwork.GetPeers` (`network/p2pNetwork.go:790-850`): the
+            // stream peers, and the peerstore's relays, whose HTTP client
+            // runs over libp2p `/http/1.1` (issue #2750). A node whose relay
+            // gives it no gossip stream still fetches its blocks from it.
+            Self::P2p(p2p) => algo_rest_client::PassPeers {
+                outgoing: p2p.unicast_peers(),
+                relays: p2p.phonebook_relay_peers(),
+                ..Default::default()
+            },
         }
     }
 }
@@ -663,6 +671,10 @@ struct P2pBlockFetcher {
     p2p_transport: Arc<P2pTransport>,
     rt_handle: tokio::runtime::Handle,
     catchup_gossip_block_fetch_timeout: Duration,
+    /// The phonebook classes' HTTP fetch: the genesis ID and go's
+    /// `CatchupHTTPBlockFetchTimeoutSec` (issue #2750).
+    genesis_id: String,
+    catchup_http_block_fetch_timeout: Duration,
 }
 
 impl BlockFetcher for P2pBlockFetcher {
@@ -677,12 +689,20 @@ impl BlockFetcher for P2pBlockFetcher {
     }
 
     fn pass_fetcher(&self) -> Option<Arc<dyn BlockFetcher>> {
-        Some(Arc::new(UnicastPassFetcher::new(
-            UnicastPeerSource::P2p(Arc::clone(&self.p2p_transport)),
-            self.rt_handle.clone(),
-            self.catchup_gossip_block_fetch_timeout,
-            None,
-        )))
+        let http: Arc<dyn algo_rest_client::http_over_stream::HttpPeerTransport> =
+            Arc::new(crate::commands::p2p_transport::P2pHttpPeerTransport::new(
+                Arc::clone(&self.p2p_transport),
+            ));
+        Some(Arc::new(UnicastPassFetcher {
+            source: UnicastPeerSource::P2p(Arc::clone(&self.p2p_transport)),
+            rt_handle: self.rt_handle.clone(),
+            pass: algo_rest_client::CatchupFetchPass::new(self.catchup_gossip_block_fetch_timeout)
+                .with_stream_http(
+                    http,
+                    self.genesis_id.clone(),
+                    self.catchup_http_block_fetch_timeout,
+                ),
+        }))
     }
 
     /// go `P2PNetwork.RequestConnectOutgoing` (issue #2724).
@@ -1038,6 +1058,11 @@ impl ParticipateAgreementControl {
             .with_apply_stall_tracker(self.apply_stall_tracker.clone()),
         );
 
+        // go: `CatchupHTTPBlockFetchTimeoutSec` is an `int` of seconds; a
+        // negative override is clamped like the gossip one.
+        let catchup_http_block_fetch_timeout = Duration::from_secs(
+            self.node_config.catchup_http_block_fetch_timeout_sec.max(0) as u64,
+        );
         let ws_block_fetcher: Arc<dyn BlockFetcher> = Arc::new(GossipBlockFetcher {
             ws_network: self.gossip_node.clone(),
             rt_handle: self.rt_handle.clone(),
@@ -1054,12 +1079,16 @@ impl ParticipateAgreementControl {
                 p2p_transport: Arc::clone(p2p),
                 rt_handle: self.rt_handle.clone(),
                 catchup_gossip_block_fetch_timeout: self.catchup_gossip_block_fetch_timeout,
+                genesis_id: self.resolved_genesis_id.clone(),
+                catchup_http_block_fetch_timeout,
             }),
             (NetworkMode::Hybrid, Some(p2p)) => Arc::new(FallbackBlockFetcher {
                 primary: Arc::new(P2pBlockFetcher {
                     p2p_transport: Arc::clone(p2p),
                     rt_handle: self.rt_handle.clone(),
                     catchup_gossip_block_fetch_timeout: self.catchup_gossip_block_fetch_timeout,
+                    genesis_id: self.resolved_genesis_id.clone(),
+                    catchup_http_block_fetch_timeout,
                 }),
                 secondary: ws_block_fetcher,
             }),
@@ -9332,6 +9361,89 @@ mod tests {
             .await
             .expect("tx-sync response head");
         (block, head.status)
+    }
+
+    // ── Issue #2750: catchup from a P2P relay without a gossip stream ──
+
+    /// go's catchup peer selector also asks the P2P peerstore's relays, over
+    /// `/http/1.1` (`createPeerSelector`, `catchup/service.go:930-959`:
+    /// `PeersPhonebookRelays`; `P2PNetwork.GetPeers`,
+    /// `network/p2pNetwork.go:806-823`). A node whose only relay serves no
+    /// gossip stream (`EnableGossipService` false) still fetches its blocks
+    /// from it, as go-from-go did in the #2698 item 4 harness.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn p2p_catchup_pass_fetches_from_a_relay_without_a_gossip_stream() {
+        struct OneBlock {
+            block: Vec<u8>,
+        }
+        impl LedgerForBlockService for OneBlock {
+            fn encoded_block_cert(
+                &self,
+                round: u64,
+            ) -> Result<(Vec<u8>, Vec<u8>), BlockServiceError> {
+                if round == 5 {
+                    // the cert `{"rnd": 5}`
+                    Ok((self.block.clone(), vec![0x81, 0xa3, b'r', b'n', b'd', 0x05]))
+                } else {
+                    Err(BlockServiceError::BlockNotAvailable {
+                        round,
+                        latest_round: Some(5),
+                    })
+                }
+            }
+            fn latest_round(&self) -> u64 {
+                5
+            }
+        }
+
+        let (listener, dialer) =
+            crate::commands::catchpoint_sync::tests::connected_p2p_pair_with_listener_gossip(false)
+                .await;
+        let block = algo_types::Block {
+            round: Round(5),
+            current_protocol: "future".to_string(),
+            ..Default::default()
+        };
+        let block_service = BlockService::new(
+            Arc::new(OneBlock {
+                block: algo_codec::canonical_encode_block(&block),
+            }) as Arc<dyn LedgerForBlockService>,
+            "test-genesis".to_string(),
+            0,
+        );
+        GossipNode::register_http_handler(&listener, "/", block_service.http_router());
+
+        let dialer = Arc::new(dialer);
+        assert_eq!(
+            dialer.phonebook_relay_peers(),
+            vec![listener.peer_id().to_string()],
+            "the bootstrap peer is the phonebook relay"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            dialer.unicast_peers().is_empty(),
+            "precondition: the relay gives no gossip stream"
+        );
+
+        let fetcher = P2pBlockFetcher {
+            p2p_transport: Arc::clone(&dialer),
+            rt_handle: tokio::runtime::Handle::current(),
+            catchup_gossip_block_fetch_timeout: Duration::from_secs(4),
+            genesis_id: "test-genesis".to_string(),
+            catchup_http_block_fetch_timeout: Duration::from_secs(10),
+        };
+        let (result, peer) = tokio::task::spawn_blocking(move || {
+            let pass = fetcher.pass_fetcher().expect("a pass fetcher");
+            pass.fetch_block_attempt(Round(5))
+        })
+        .await
+        .expect("the fetch thread ended");
+        let fetched = result.expect("the block is fetched over /http/1.1");
+        assert_eq!(fetched.block.round, Round(5));
+        assert_eq!(
+            peer.as_deref(),
+            Some(format!("PhonebookRelays {}", listener.peer_id()).as_str())
+        );
     }
 
     #[tokio::test]

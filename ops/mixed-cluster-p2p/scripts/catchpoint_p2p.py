@@ -52,6 +52,12 @@ CLIENTS = ("go-from-go", "rust-from-go", "go-from-rust", "rust-from-rust")
 # the tip is followed this closely once synced
 SYNC_SLACK = 3
 POST_AFTER_UP_SECS = 10
+# closeWithoutStream fires in go's mesh pass (every meshThreadInterval, 60 s)
+# once a connection has waited STREAM_SETUP_TIMEOUT (30 s) for its stream, so
+# a client logs its first close within about 90 s of coming up. A client that
+# syncs sooner is still watched until then (issue #2750: once algod-rust
+# clients followed the tip, the step ended before any close was logged).
+CLOSE_WAIT_SECS = 120
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 GO_TIME = re.compile(r'"time":"([^"]+)"')
 
@@ -205,6 +211,13 @@ def follow(state, st, now, tip_round):
         state["t_synced"] = now
 
 
+def watch_done(states, now):
+    """Every client synced to the tip and up long enough to have logged its
+    closeWithoutStream (CLOSE_WAIT_SECS)."""
+    return all(s.get("t_synced") is not None and s.get("t_up") is not None
+               and now - s["t_up"] >= CLOSE_WAIT_SECS for s in states.values())
+
+
 def cmd_catchup(a):
     with open(a.labels, encoding="utf-8") as f:
         labels = json.load(f)
@@ -235,7 +248,7 @@ def cmd_catchup(a):
                     s["t_post"] = now
                 continue
             follow(s, status(s["url"], a.token), now, tip_round)
-        if all(s.get("t_synced") is not None for s in states.values()):
+        if watch_done(states, now):
             break
         time.sleep(2)
     with open(a.out, "w", encoding="utf-8") as f:
