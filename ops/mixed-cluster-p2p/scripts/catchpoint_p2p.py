@@ -131,6 +131,29 @@ def close_times(log_lines, relay_peer):
     return out
 
 
+# A block request the relay's stream lost: go's client sees `unexpected EOF` /
+# `stream reset`, algod-rust's `... over P2P stream` (issue #2762). go-from-go
+# loses none.
+LOST_REQUEST_MARKERS = ("stream reset", "unexpected EOF", "over P2P stream")
+
+
+def lost_requests(log_lines):
+    """Lines of a client log where an HTTP block / catchpoint request to its
+    relay was lost on the stream (issue #2762)."""
+    out = []
+    for line in log_lines:
+        clean = ANSI.sub("", line)
+        if any(m in clean for m in LOST_REQUEST_MARKERS) and (
+                "block" in clean or "catchpoint" in clean):
+            out.append(clean.strip())
+    return out
+
+
+def invariant_warnings(log_lines):
+    """algod-rust's post-sync `invariant check: warning` lines (issue #2759)."""
+    return [ANSI.sub("", line).strip() for line in log_lines if "invariant check: warning" in ANSI.sub("", line)]
+
+
 def log_done(log_lines, kind, label):
     """When the client's log shows its catchpoint catchup completed, or None.
     The status poll can miss a catchup this short (a few accounts, under a
@@ -297,6 +320,11 @@ def verdict(obs):
         if c.get("t_done") is None:
             problems.append("{}: catchpoint catchup did not complete (last round {})".format(
                 name, c.get("last_round")))
+        if c.get("lost_requests"):
+            problems.append("{}: {} request(s) to its relay lost on the stream (go-from-go loses none): {}".format(
+                name, len(c["lost_requests"]), c["lost_requests"][0][:300]))
+        if c.get("invariant_warnings"):
+            problems.append("{}: {}".format(name, c["invariant_warnings"][0][:300]))
         if not c.get("closes"):
             problems.append("{}: no closeWithoutStream log line for its relay: it never waited out a "
                             "gossip stream the relay could not open".format(name))
@@ -339,6 +367,8 @@ def cmd_verdict(a):
         except OSError:
             lines = []
         c["closes"] = close_times(lines, relay_peer) if relay_peer else []
+        c["lost_requests"] = lost_requests(lines)
+        c["invariant_warnings"] = invariant_warnings(lines)
         if c.get("t_done") is None and c.get("label"):
             c["t_done"] = log_done(lines, name.split("-from-")[0], c["label"])
         c["straddled"] = straddled(c)
@@ -349,7 +379,9 @@ def cmd_verdict(a):
     with open(a.out, "w", encoding="utf-8") as f:
         json.dump(obs, f, indent=2)
     summary = {n: {k: c.get(k) for k in ("catchup_secs", "straddled", "last_round")} |
-               {"closes": len(c.get("closes", []))} for n, c in obs["clients"].items()}
+               {"closes": len(c.get("closes", [])), "lost_requests": len(c.get("lost_requests", [])),
+                "invariant_warnings": len(c.get("invariant_warnings", []))}
+               for n, c in obs["clients"].items()}
     print(json.dumps({"result": obs["result"], "label": obs["labels"].get("go"), "clients": summary,
                       "problems": obs["problems"]}), flush=True)
     return 1 if obs["problems"] else 0
