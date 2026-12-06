@@ -37,7 +37,7 @@ members = [
     "bin/algod-rust",
     "bin/kmd-rust",
 ]
-exclude = ["fuzz"]
+exclude = ["fuzz", "crates/third_party/libp2p-stream"]
 
 # The stress-benchmark binary (docker/Dockerfile builds `--release`) is
 # compared head-to-head against go-algorand's optimized builds (issue #100).
@@ -184,3 +184,9 @@ rayon = "1.12"
 
 # TLS
 tokio-rustls = "0.26"
+
+# Issue #2762: libp2p-stream 0.5.0-alpha drops an inbound stream when its
+# acceptor has not yet taken the previous one; go-libp2p never does. The
+# vendored copy queues them (see its Cargo.toml).
+[patch.crates-io]
+libp2p-stream = { path = "crates/third_party/libp2p-stream" }

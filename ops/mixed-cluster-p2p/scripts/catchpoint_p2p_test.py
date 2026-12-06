@@ -80,6 +80,23 @@ class Helpers(unittest.TestCase):
         self.assertTrue(cp.straddled(client(t_done=None, closes=(500.0,))))
 
 
+class LogScans(unittest.TestCase):
+    def test_lost_requests_go_and_rust_lines(self):
+        lines = [
+            '{"msg":"Failed to download block 135 on attempt 2 out of 1000. Get \"/v1/x/block/3r\": stream reset"}',
+            "WARN catchup block fetch failed round=365 error=network error: HTTP block request failed "
+            "for round 365: HTTP over stream: REST client error: writing HTTP request over P2P stream",
+            '{"msg":"wsStreamHandlerV22: error reading peer meta headers: stream reset"}',
+            "WARN catchup block fetch failed round=400 error=block not available",
+        ]
+        self.assertEqual(len(cp.lost_requests(lines)), 2)
+
+    def test_invariant_warnings(self):
+        lines = ["\x1b[33m WARN\x1b[0m algo_ledger::sync: invariant check: warning name=x",
+                 "INFO ledger invariant validation: all checks passed"]
+        self.assertEqual(cp.invariant_warnings(lines), ["WARN algo_ledger::sync: invariant check: warning name=x"])
+
+
 class Follow(unittest.TestCase):
     def state(self):
         return {"round": 336}
@@ -164,6 +181,22 @@ class Verdict(unittest.TestCase):
         for n in cp.CLIENTS:
             o["clients"][n]["t_synced"] = None
         self.assertEqual(cp.verdict(o), [], "neither synced is the same behaviour")
+
+    def test_a_request_lost_on_the_relay_stream_fails(self):
+        # run 47680204585: the algod-rust relay reset concurrent streams (#2762)
+        o = good()
+        o["clients"]["go-from-rust"]["lost_requests"] = [
+            'Failed to download block 136 on attempt 1 out of 1000. Get "/v1/x/block/3s": unexpected EOF']
+        p = cp.verdict(o)
+        self.assertTrue(any(x.startswith("go-from-rust: 1 request(s) to its relay lost on the stream") for x in p), p)
+
+    def test_an_invariant_warning_fails(self):
+        # run 47680204585: the false online-totals warning (#2759)
+        o = good()
+        o["clients"]["rust-from-go"]["invariant_warnings"] = [
+            "WARN algo_ledger::sync: invariant check: warning name=accounttotals_online"]
+        self.assertIn("rust-from-go: WARN algo_ledger::sync: invariant check: warning name=accounttotals_online",
+                      cp.verdict(o))
 
     def test_order_problems_fail(self):
         o = good()
