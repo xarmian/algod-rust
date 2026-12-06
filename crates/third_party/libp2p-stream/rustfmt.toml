@@ -1,0 +1,2 @@
+# Vendored crate (issue #2762): keep upstream rust-libp2p formatting (edition 2024).
+edition = "2024"

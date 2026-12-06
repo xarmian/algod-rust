@@ -91,6 +91,7 @@ classification are out of scope for this PR — see "What's deferred" below.
 | `algo-kmd-api-types` | (a) AGPL | Its own doc comment states the wire shapes are "Ported from `../go-algorand/daemon/kmd/lib/kmdapi/...`." |
 | `algo-kmd-client` | (a) AGPL | Its own doc comment states it "Mirrors `../go-algorand/daemon/kmd/client/`." |
 | `algo-txn-pipeline` | (a) AGPL | Composes `algo-rest-client` and `algo-kmd-client` (both AGPL) into the build→sign→submit→confirm path used by the CLI reimplementations; the pipeline's transaction-construction/signing semantics mirror go-algorand/goal's own txn-building rules. |
+| `crates/third_party/libp2p-stream` (vendored, patched in via `[patch.crates-io]`, issue #2762) | (c) Third-party, standalone MIT | A copy of **libp2p-stream 0.5.0-alpha** from `github.com/libp2p/rust-libp2p` (MIT, Copyright Parity Technologies (UK) Ltd. and the rust-libp2p contributors). The only change (Algod DAO, MIT) makes the inbound-stream channel unbounded so a burst of streams from a go-libp2p peer is not dropped. Each file carries an MIT SPDX header with the attribution, and the directory has its own `LICENSE`. |
 
 ## `crates/tools/*` (Rust)
 

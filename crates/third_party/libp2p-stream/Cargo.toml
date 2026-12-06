@@ -1,0 +1,32 @@
+# Copyright (c) 2026 Algod DAO
+#
+# SPDX-License-Identifier: MIT
+#
+# Vendored copy of libp2p-stream 0.5.0-alpha (rust-libp2p,
+# https://github.com/libp2p/rust-libp2p, MIT, Copyright Parity Technologies
+# (UK) Ltd. and the rust-libp2p contributors), patched in via
+# `[patch.crates-io]` in the workspace Cargo.toml. The one change is in
+# `src/shared.rs` / `src/control.rs`: inbound streams are queued instead of
+# dropped when the acceptor has not yet taken the previous one (issue #2762).
+[package]
+edition = "2024"
+rust-version = "1.88.0"
+name = "libp2p-stream"
+version = "0.5.0-alpha"
+description = "Generic stream protocols for libp2p (algod-rust vendored copy, issue #2762)"
+readme = "README.md"
+license = "MIT"
+repository = "https://github.com/libp2p/rust-libp2p"
+publish = false
+
+[lib]
+name = "libp2p_stream"
+path = "src/lib.rs"
+
+[dependencies]
+futures = "0.3"
+libp2p-core = "0.44.0"
+libp2p-identity = { version = "0.3.0", features = ["peerid"] }
+libp2p-swarm = "0.48.0"
+rand = "0.10"
+tracing = "0.1"
