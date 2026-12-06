@@ -948,6 +948,101 @@ fn test_validate_invariants_all_pass() {
     );
 }
 
+/// Encode an account data blob with status, micro_algos and rewards base
+/// (`c`, go `RewardsBase`).
+fn encode_account_with_rewards_base(status: u8, micro_algos: u64, rewards_base: u64) -> Vec<u8> {
+    let val = rmpv::Value::Map(vec![
+        (
+            rmpv::Value::String("a".into()),
+            rmpv::Value::from(status as u64),
+        ),
+        (
+            rmpv::Value::String("b".into()),
+            rmpv::Value::from(micro_algos),
+        ),
+        (
+            rmpv::Value::String("c".into()),
+            rmpv::Value::from(rewards_base),
+        ),
+    ]);
+    let mut buf = Vec::new();
+    rmpv::encode::write_value(&mut buf, &val).expect("msgpack encode");
+    buf
+}
+
+/// go's `AccountTotals` count every account's `Money` at the totals'
+/// rewards level, pending rewards included (`AddAccount` ->
+/// `WithUpdatedRewards`; NotParticipating earns none). The invariant check
+/// must sum the same way, or every ledger whose rewards level moved past its
+/// accounts' bases reports a false mismatch: the catchpoint harness client
+/// logged `stored=10000080000000000, actual=10000000000000000` (issue #2759).
+#[test]
+fn test_validate_invariants_totals_include_pending_rewards_like_go() {
+    let conn = create_invariant_test_db();
+    conn.execute(
+        "INSERT INTO acctrounds (id, rnd) VALUES ('acctbase', 336)",
+        [],
+    )
+    .unwrap();
+    // online: 1e16 micro-algos at base 0, level 8 -> +1e10 units * 8
+    // offline: 5_000_000 at base 6 -> +5 units * 2
+    // not participating: 3_000_000 at base 0 -> no rewards
+    let rows: [(u8, u64, u64, i64); 3] = [
+        (1, 10_000_000_000_000_000, 0, 10_000_000_000),
+        (0, 5_000_000, 6, 0),
+        (2, 3_000_000, 0, 0),
+    ];
+    for (i, (status, micro, base, nob)) in rows.iter().enumerate() {
+        let mut address = vec![0u8; 32];
+        address[0] = i as u8 + 1;
+        conn.execute(
+            "INSERT INTO accountbase (addrid, address, data, normalizedonlinebalance)              VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                i as i64 + 1,
+                address,
+                encode_account_with_rewards_base(*status, *micro, *base),
+                nob
+            ],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO accounttotals (id, online, onlinerewardunits, offline, offlinerewardunits,          notparticipating, notparticipatingrewardunits, rewardslevel)          VALUES ('', 10000080000000000, 10000000000, 5000010, 5, 3000000, 3, 8)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO catchpointstate (id, intval) VALUES ('dbRound', 336)",
+        [],
+    )
+    .unwrap();
+
+    let warnings = validate_invariants(&conn);
+    let totals: Vec<String> = warnings
+        .iter()
+        .filter(|w| w.name.starts_with("accounttotals_"))
+        .map(|w| format!("[{}] {}", w.name, w.detail))
+        .collect();
+    assert!(totals.is_empty(), "go's totals flagged: {totals:?}");
+
+    // a real mismatch still warns
+    conn.execute(
+        "UPDATE accounttotals SET online = 10000000000000000 WHERE id = ''",
+        [],
+    )
+    .unwrap();
+    let warnings = validate_invariants(&conn);
+    let online = warnings
+        .iter()
+        .find(|w| w.name == "accounttotals_online")
+        .expect("a stored total without the pending rewards is a mismatch");
+    assert!(
+        online.detail.contains("actual=10000080000000000"),
+        "{}",
+        online.detail
+    );
+}
+
 #[test]
 fn test_validate_invariants_missing_acctrounds() {
     let conn = create_invariant_test_db();

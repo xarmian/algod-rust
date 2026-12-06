@@ -4532,21 +4532,32 @@ pub struct InvariantWarning {
     pub severity: WarningSeverity,
 }
 
-/// Sum `accountbase` micro-algos per status `(online, offline,
-/// notparticipating)`.
+/// Sum `accountbase` money per status `(online, offline,
+/// notparticipating)` as go's `AccountTotals.AddAccount` counts it
+/// (`ledger/ledgercore/totals.go`): each account's `Money` at
+/// `rewards_level`, i.e. its micro-algos plus the pending rewards
+/// `(rewards_level - RewardsBase) * (micro-algos / RewardUnit)` for every
+/// status but NotParticipating (`basics.WithUpdatedRewards`, issue #2759).
 ///
 /// Decoding 22.5M account blobs serially took ~96 s on the mainnet soak, so
 /// a file-backed database is scanned by up to 4 threads, each over a disjoint
 /// `rowid` range through its own read-only connection. The three sums are
 /// plain integer additions, so the result does not depend on the split.
-fn sum_account_balances_by_status(conn: &Connection) -> rusqlite::Result<(i64, i64, i64)> {
+fn sum_account_balances_by_status(
+    conn: &Connection,
+    rewards_level: u64,
+) -> rusqlite::Result<(i64, i64, i64)> {
     use rusqlite::OpenFlags;
+
+    /// go `config.ConsensusParams.RewardUnit`, 1e6 in every protocol.
+    const REWARD_UNIT: u64 = 1_000_000;
 
     fn sum_range(
         conn: &Connection,
         lo: i64,
         hi: i64,
         inclusive_hi: bool,
+        rewards_level: u64,
     ) -> rusqlite::Result<(i64, i64, i64)> {
         let cmp = if inclusive_hi { "<=" } else { "<" };
         let mut stmt = conn.prepare(&format!(
@@ -4559,16 +4570,24 @@ fn sum_account_balances_by_status(conn: &Connection) -> rusqlite::Result<(i64, i
                 continue;
             };
             // Decode minimal fields from the msgpack blob:
-            // "a" = status (u8), "b" = micro_algos (u64)
+            // "a" = status (u8), "b" = micro_algos (u64), "c" = rewards base
             if let Ok(rmpv::Value::Map(map)) = rmpv::decode::read_value(&mut &data[..]) {
                 let mut status: u8 = 0;
                 let mut micro_algos: u64 = 0;
+                let mut rewards_base: u64 = 0;
                 for (k, v) in &map {
                     match k.as_str().unwrap_or("") {
                         "a" => status = v.as_u64().unwrap_or(0) as u8,
                         "b" => micro_algos = v.as_u64().unwrap_or(0),
+                        "c" => rewards_base = v.as_u64().unwrap_or(0),
                         _ => {}
                     }
+                }
+                // go `AccountData.Money` -> `WithUpdatedRewards`
+                if status != 2 {
+                    let pending = (micro_algos / REWARD_UNIT)
+                        .saturating_mul(rewards_level.saturating_sub(rewards_base));
+                    micro_algos = micro_algos.saturating_add(pending);
                 }
                 match status {
                     0 => offline_sum = offline_sum.saturating_add(micro_algos as i64),
@@ -4594,7 +4613,7 @@ fn sum_account_balances_by_status(conn: &Connection) -> rusqlite::Result<(i64, i
         Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))
     })?;
     let (Some(path), (Some(min), Some(max)), true) = (path, bounds, workers > 1) else {
-        return sum_range(conn, i64::MIN, i64::MAX, true);
+        return sum_range(conn, i64::MIN, i64::MAX, true, rewards_level);
     };
 
     let span = max as i128 - min as i128 + 1;
@@ -4617,7 +4636,7 @@ fn sum_account_balances_by_status(conn: &Connection) -> rusqlite::Result<(i64, i
                         path,
                         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                     )?;
-                    sum_range(&c, start, end, inclusive)
+                    sum_range(&c, start, end, inclusive, rewards_level)
                 })
             })
             .collect();
@@ -4680,22 +4699,24 @@ pub fn validate_invariants(conn: &Connection) -> Vec<InvariantWarning> {
     // 2. accounttotals vs actual sums
     // ------------------------------------------------------------------
     let stored_totals = conn.query_row(
-        "SELECT online, offline, notparticipating FROM accounttotals WHERE id = ''",
+        "SELECT online, offline, notparticipating, rewardslevel FROM accounttotals WHERE id = ''",
         [],
         |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
                 row.get::<_, i64>(2)?,
+                row.get::<_, Option<i64>>(3)?.unwrap_or(0),
             ))
         },
     );
 
     match stored_totals {
-        Ok((stored_online, stored_offline, stored_nopart)) => {
-            // Sum actual micro-algos from the account blobs grouped by status.
+        Ok((stored_online, stored_offline, stored_nopart, rewards_level)) => {
+            // Sum the accounts' money (pending rewards included, as go's
+            // totals are) grouped by status.
             // Status: 0 = Offline, 1 = Online, 2 = NotParticipating
-            let actual_sums = sum_account_balances_by_status(conn);
+            let actual_sums = sum_account_balances_by_status(conn, rewards_level as u64);
 
             match actual_sums {
                 Ok((actual_online, actual_offline, actual_nopart)) => {
@@ -9108,7 +9129,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            sum_account_balances_by_status(&conn).unwrap(),
+            sum_account_balances_by_status(&conn, 0).unwrap(),
             (on, off, np)
         );
     }
