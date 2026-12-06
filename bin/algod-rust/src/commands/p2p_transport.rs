@@ -6855,6 +6855,107 @@ mod tests {
             .unwrap();
     }
 
+    /// Issue #2762: two peers each open 16 concurrent `/http/1.1` requests to
+    /// one node (both under go's `httpStreamsInboundPerPeer` cap of 32), as the
+    /// two catchpoint harness clients did against the algod-rust relay. go
+    /// serves every one; algod-rust reset some (`writing HTTP request over P2P
+    /// stream`, go: `unexpected EOF` / `stream reset`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_http_streams_from_two_peers_are_all_served() {
+        use libp2p::futures::AsyncWriteExt;
+        const PER_PEER: usize = 16;
+        let (listener, dialer_a) = connected_pair().await;
+        let router = Router::new().route("/test", axum::routing::get(|| async { "hello" }));
+        GossipNode::register_http_handler(&listener, "/", router);
+        let dial_addr = listener
+            .listen_addrs()
+            .first()
+            .cloned()
+            .expect("listener bound an address")
+            .with(Protocol::P2p(listener.peer_id()));
+        let dialer_b = P2pTransport::start(P2pTransportConfig {
+            network_id: "test-559".to_string(),
+            listen_multiaddr: None,
+            bootstrap_peers: vec![dial_addr],
+            persist_peer_id: false,
+            data_dir: None,
+            private_key_path: None,
+            enable_dht_providers: false,
+            dht_mode: String::new(),
+            gossip_fanout: 4,
+            incoming_connections_limit: -1,
+            is_listen_server: false,
+            relay_messages: true,
+            force_fetch_transactions: false,
+            enable_vote_compression: true,
+            enable_gossip_service: true,
+            disable_v22_protocol: false,
+        })
+        .await
+        .expect("start second dialer");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while (dialer_a.connected_peer_count() == 0 || dialer_b.connected_peer_count() == 0)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            dialer_b.connected_peer_count() > 0,
+            "second dialer connected"
+        );
+
+        let target = listener.peer_id();
+        let mut tasks = Vec::new();
+        for dialer in [Arc::new(dialer_a), Arc::new(dialer_b)] {
+            for _ in 0..PER_PEER {
+                let dialer = Arc::clone(&dialer);
+                tasks.push(tokio::spawn(async move {
+                    let mut stream = dialer
+                        .open_http_stream(target)
+                        .await
+                        .map_err(|e| format!("open: {e}"))?;
+                    stream
+                        .write_all(
+                            b"GET /test HTTP/1.1
+Host: p2p
+Connection: close
+
+",
+                        )
+                        .await
+                        .map_err(|e| format!("write: {e}"))?;
+                    stream.flush().await.map_err(|e| format!("flush: {e}"))?;
+                    let mut response = Vec::new();
+                    tokio::time::timeout(
+                        Duration::from_secs(10),
+                        stream.read_to_end(&mut response),
+                    )
+                    .await
+                    .map_err(|_| "read timed out".to_string())?
+                    .map_err(|e| format!("read: {e}"))?;
+                    let text = String::from_utf8_lossy(&response).into_owned();
+                    if text.starts_with("HTTP/1.1 200") && text.ends_with("hello") {
+                        Ok(())
+                    } else {
+                        Err(format!("response {text:?}"))
+                    }
+                }));
+            }
+        }
+        let mut failures = Vec::new();
+        for task in tasks {
+            if let Err(e) = task.await.expect("request task") {
+                failures.push(e);
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} of {} concurrent requests failed: {failures:?}",
+            failures.len(),
+            2 * PER_PEER
+        );
+    }
+
     #[test]
     fn stream_setup_timeout_matches_go() {
         assert_eq!(STREAM_SETUP_TIMEOUT, Duration::from_secs(30));
