@@ -505,6 +505,7 @@ impl UnicastPeerSource {
             Self::P2p(p2p) => algo_rest_client::PassPeers {
                 outgoing: p2p.unicast_peers(),
                 relays: p2p.phonebook_relay_peers(),
+                archival: p2p.phonebook_archival_peers(),
                 ..Default::default()
             },
         }
@@ -9371,6 +9372,27 @@ mod tests {
     /// `network/p2pNetwork.go:806-823`). A node whose only relay serves no
     /// gossip stream (`EnableGossipService` false) still fetches its blocks
     /// from it, as go-from-go did in the #2698 item 4 harness.
+    /// go `GetPeers(PeersPhonebookRelays)` / `GetPeers(PeersPhonebookArchivalNodes)`
+    /// on a P2P node: the bootstrap peers and the DHT relays the mesh passes
+    /// found, and the DHT archival nodes (issue #2761). Before, the P2P
+    /// catchup pass saw only the bootstrap peers and no archival node.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn p2p_catchup_pass_peers_carry_the_dht_relays_and_archival_nodes() {
+        let (listener, dialer) =
+            crate::commands::catchpoint_sync::tests::connected_p2p_pair_with_listener_gossip(false)
+                .await;
+        let dialer = Arc::new(dialer);
+        let (relay, archival) = (libp2p::PeerId::random(), libp2p::PeerId::random());
+        dialer.test_set_dht_phonebook(&[relay, dialer.peer_id()], &[archival]);
+        let peers = UnicastPeerSource::P2p(Arc::clone(&dialer)).peers().await;
+        assert_eq!(
+            peers.relays,
+            vec![listener.peer_id().to_string(), relay.to_string()],
+            "the bootstrap peer, then the DHT relay; never the node itself"
+        );
+        assert_eq!(peers.archival, vec![archival.to_string()]);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn p2p_catchup_pass_fetches_from_a_relay_without_a_gossip_stream() {
         struct OneBlock {

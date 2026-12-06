@@ -1789,6 +1789,9 @@ pub struct P2pTransport {
     /// bootstrap (phonebook) peers, which go adds with
     /// `AddPersistentPeers(..., phonebook.RelayRole)` (issue #2750).
     phonebook_relays: Vec<PeerId>,
+    /// The phonebook's DHT relays and archival nodes, refreshed by each mesh
+    /// pass (go `refreshPeerStoreAddresses`, issue #2761).
+    dht_phonebook: Arc<Mutex<algo_p2p::mesh::DhtPhonebook>>,
     /// The Ed25519 signing key underlying `peer_id` — see
     /// [`P2pTransport::identity_signing_key`]'s doc comment (issue #1133).
     identity_signing_key: ed25519_dalek::SigningKey,
@@ -2479,6 +2482,8 @@ impl P2pTransport {
         // go `withTargetConnCount(n.config.GossipFanout)`: the outgoing
         // connections a mesh pass dials up to (issue #2742).
         let mesh_target = usize::try_from(cfg.gossip_fanout).unwrap_or(0);
+        let dht_phonebook: Arc<Mutex<algo_p2p::mesh::DhtPhonebook>> = Arc::default();
+        let dht_phonebook_for_task = Arc::clone(&dht_phonebook);
         // `EnableGossipService` (issue #1442): captured the same way as
         // `enable_dht_providers` above — consulted in the
         // `ConnectionEstablished` arm below.
@@ -2523,11 +2528,24 @@ impl P2pTransport {
             // concurrently with mesh discovery, which those blocking
             // helpers can't do since they hold `&mut host` exclusively
             // until their own query resolves).
-            let mut pending_capability_query: Option<libp2p::kad::QueryId> = None;
+            let mut pending_capability_queries: std::collections::HashMap<
+                libp2p::kad::QueryId,
+                algo_p2p::Capability,
+            > = std::collections::HashMap::new();
             let mut pending_address_queries: std::collections::HashMap<
                 libp2p::kad::QueryId,
-                PeerId,
+                (PeerId, algo_p2p::Capability),
             > = std::collections::HashMap::new();
+            // go `PeersForCapability`'s `n`: `GossipFanout` relays,
+            // `numArchivalPeersToFind` archival nodes.
+            let record_dht_peer = |pb: &Mutex<algo_p2p::mesh::DhtPhonebook>, cap: algo_p2p::Capability, peer: PeerId| {
+                let mut pb = pb.lock().expect("dht_phonebook mutex poisoned");
+                match cap {
+                    algo_p2p::Capability::Gossip => pb.found_relay(peer, mesh_target),
+                    algo_p2p::Capability::Archival => pb.found_archival(peer),
+                    algo_p2p::Capability::Catchpoints => {}
+                }
+            };
             loop {
                 let (mesh_wake_at, mesh_wake) = mesh.wake_at();
                 tokio::select! {
@@ -2546,15 +2564,23 @@ impl P2pTransport {
                             mesh.pass_ended(now, outgoing);
                             continue;
                         }
-                        // go `refreshPeerStoreAddresses` ->
-                        // `capabilitiesDiscovery.PeersForCapability(p2p.Gossip,
-                        // GossipFanout)`: a DHT lookup for peers advertising the
-                        // `Gossip` capability. Its results arrive through the
-                        // `host.next_event()` arm below, which dials them; a
-                        // lookup still pending from the previous pass is
-                        // superseded.
+                        // go `refreshPeerStoreAddresses`:
+                        // `PeersForCapability(p2p.Gossip, GossipFanout)` and
+                        // `PeersForCapability(p2p.Archival, numArchivalPeersToFind)`
+                        // DHT lookups. Their results arrive through the
+                        // `host.next_event()` arm below, which lists them in the
+                        // phonebook (`ReplacePeerList`, issue #2761) and dials
+                        // the relays; lookups still pending from the previous
+                        // pass are superseded.
                         if enable_dht_providers {
-                            pending_capability_query = Some(host.start_capability_discovery(algo_p2p::Capability::Gossip));
+                            dht_phonebook_for_task
+                                .lock()
+                                .expect("dht_phonebook mutex poisoned")
+                                .begin_pass();
+                            pending_capability_queries.clear();
+                            for cap in [algo_p2p::Capability::Gossip, algo_p2p::Capability::Archival] {
+                                pending_capability_queries.insert(host.start_capability_discovery(cap), cap);
+                            }
                         }
                         // go v5.1.1 `DialPeersUntilTargetCount` ->
                         // `closeWithoutStream`: a protected connection we dialed
@@ -2571,10 +2597,21 @@ impl P2pTransport {
                                 .copied()
                                 .collect()
                         };
-                        let phonebook: Vec<PeerId> = bootstrap_redial_targets
+                        // go `GetAddresses(.., RelayRole)`: the bootstrap peers
+                        // (persistent) and the DHT relays (issue #2761).
+                        let bootstrap: Vec<PeerId> = bootstrap_redial_targets
                             .iter()
                             .map(|(_, peer)| *peer)
                             .collect();
+                        let phonebook = algo_p2p::mesh::phonebook_relays(
+                            &bootstrap,
+                            dht_phonebook_for_task
+                                .lock()
+                                .expect("dht_phonebook mutex poisoned")
+                                .relays(),
+                            local_peer_id,
+                            usize::MAX,
+                        );
                         let (stale, retrigger, kept) = {
                             let mut guard = sp_for_task
                                 .lock()
@@ -2633,9 +2670,6 @@ impl P2pTransport {
                         );
                         let mut issued = Vec::new();
                         for peer_id in to_dial {
-                            let Some((addr, _)) = bootstrap_redial_targets.iter().find(|(_, p)| *p == peer_id) else {
-                                continue;
-                            };
                             // go `serviceImpl.dialNode` protects the peer before
                             // dialing it (issue #2739) and unprotects it when the
                             // dial fails.
@@ -2643,9 +2677,15 @@ impl P2pTransport {
                                 .lock()
                                 .expect("stream_peers mutex poisoned")
                                 .protect(peer_id);
-                            match host.dial_known_peer(peer_id, split_peer_id(addr).0) {
+                            // a bootstrap peer at its configured address, a DHT
+                            // relay at the addresses the DHT gave the swarm
+                            let dialed = match bootstrap_redial_targets.iter().find(|(_, p)| *p == peer_id) {
+                                Some((addr, _)) => host.dial_known_peer(peer_id, split_peer_id(addr).0),
+                                None => host.dial_peer(peer_id),
+                            };
+                            match dialed {
                                 Ok(()) => {
-                                    tracing::debug!(%peer_id, addr = %addr, "P2P: mesh pass dialing phonebook peer");
+                                    tracing::debug!(%peer_id, "P2P: mesh pass dialing phonebook peer");
                                     bootstrap_redial_attempts_for_task.fetch_add(1, AtomicOrdering::Relaxed);
                                     issued.push(peer_id);
                                 }
@@ -2673,12 +2713,16 @@ impl P2pTransport {
                             ..
                         })) = &event
                         {
-                            if pending_capability_query == Some(*id) {
+                            if let Some(cap) = pending_capability_queries.get(id).copied() {
                                 for peer_id in providers {
                                     let peer_id = *peer_id;
-                                    if peer_id != local_peer_id
-                                        && !cp.lock().expect("connected_peers mutex poisoned").contains(&peer_id)
-                                    {
+                                    if peer_id == local_peer_id {
+                                        continue;
+                                    }
+                                    if cp.lock().expect("connected_peers mutex poisoned").contains(&peer_id) {
+                                        // connected, so its address is known
+                                        record_dht_peer(&dht_phonebook_for_task, cap, peer_id);
+                                    } else {
                                         // Resolve this discovered peer's dialable
                                         // address (a bare `GetProviders` result
                                         // carries no address, see
@@ -2689,11 +2733,11 @@ impl P2pTransport {
                                         // via `P2pHost::next_event`) and signals
                                         // when it's safe to dial.
                                         let query = host.start_closest_peers_lookup(peer_id);
-                                        pending_address_queries.insert(query, peer_id);
+                                        pending_address_queries.insert(query, (peer_id, cap));
                                     }
                                 }
                                 if step.last {
-                                    pending_capability_query = None;
+                                    pending_capability_queries.remove(id);
                                 }
                             }
                         }
@@ -2705,7 +2749,14 @@ impl P2pTransport {
                         })) = &event
                         {
                             if step.last {
-                                if let Some(peer_id) = pending_address_queries.remove(id) {
+                                let resolved = pending_address_queries.remove(id);
+                                if let Some((peer_id, cap)) = resolved {
+                                    record_dht_peer(&dht_phonebook_for_task, cap, peer_id);
+                                }
+                                // a relay is dialed as go's pass dials the
+                                // refreshed `RelayRole` list; an archival node
+                                // is only listed
+                                if let Some((peer_id, algo_p2p::Capability::Gossip)) = resolved {
                                     // `dial_peer`'s own default
                                     // `PeerCondition::DisconnectedAndNotDialing`
                                     // already skips a peer this host is already
@@ -3143,6 +3194,7 @@ impl P2pTransport {
         Ok(Self {
             peer_id,
             phonebook_relays,
+            dht_phonebook,
             identity_signing_key,
             network_id: cfg.network_id,
             listen_addrs,
@@ -3289,13 +3341,57 @@ impl P2pTransport {
     /// client runs over libp2p `/http/1.1` streams ([`P2pHttpPeerTransport`]),
     /// so the catchup service can fetch blocks from them without a gossip
     /// stream (issue #2750).
+    ///
+    /// The relays are the bootstrap peers and the DHT `Gossip` peers the mesh
+    /// passes found (issue #2761).
     pub fn phonebook_relay_peers(&self) -> Vec<String> {
         const MAX_NODES: usize = 100;
-        self.phonebook_relays
+        let dht = self
+            .dht_phonebook
+            .lock()
+            .expect("dht_phonebook mutex poisoned");
+        algo_p2p::mesh::phonebook_relays(
+            &self.phonebook_relays,
+            dht.relays(),
+            self.peer_id,
+            MAX_NODES,
+        )
+        .iter()
+        .map(|peer| peer.to_string())
+        .collect()
+    }
+
+    /// go `P2PNetwork.GetPeers(PeersPhonebookArchivalNodes)`
+    /// (`network/p2pNetwork.go:824-841`): the DHT `Archival` peers the mesh
+    /// passes found (`GetAddresses(numArchivalPeersToFind, ArchivalRole)`),
+    /// other than this node, as peer IDs (issue #2761).
+    pub fn phonebook_archival_peers(&self) -> Vec<String> {
+        self.dht_phonebook
+            .lock()
+            .expect("dht_phonebook mutex poisoned")
+            .archival()
             .iter()
-            .take(MAX_NODES)
+            .filter(|peer| **peer != self.peer_id)
+            .take(algo_p2p::mesh::NUM_ARCHIVAL_PEERS_TO_FIND)
             .map(|peer| peer.to_string())
             .collect()
+    }
+
+    /// Test-only: put `relays` and `archival` in the DHT part of the
+    /// phonebook, as a mesh pass's lookups would.
+    #[cfg(test)]
+    pub fn test_set_dht_phonebook(&self, relays: &[PeerId], archival: &[PeerId]) {
+        let mut pb = self
+            .dht_phonebook
+            .lock()
+            .expect("dht_phonebook mutex poisoned");
+        pb.begin_pass();
+        for p in relays {
+            pb.found_relay(*p, usize::MAX);
+        }
+        for p in archival {
+            pb.found_archival(*p);
+        }
     }
 
     /// `peer`'s routing address: the IP of its connection, else its peer ID
