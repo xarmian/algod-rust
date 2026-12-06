@@ -70,7 +70,7 @@ sub-issue's *Owned Go tests*; #2557 owns the remainder.
 
 ## Success criteria
 
-- [ ] No `phase:26` issue open.
-- [ ] `python3 scripts/phase17_parity_delta.py check --tag v5.1.1-stable --go-algorand ../go-algorand` exits 0 (map pinned to v5.1.1-stable, complete, not-implemented = missing-test = unclassified = 0, partial = 0 except the 3 user-accepted named rows (issue #2557); the numeric `--allow-partial` flag is replaced by a named allow-list).
-- [ ] Live dual-node REST conformance and mixed-cluster soak green against go `v5.1.1-stable`.
-- [ ] `docs/PHASE26_VALIDATION.md` evidence map written.
+- [x] No `phase:26` issue open.
+- [x] `python3 scripts/phase17_parity_delta.py check --tag v5.1.1-stable --go-algorand ../go-algorand` exits 0 (map pinned to v5.1.1-stable, complete, not-implemented = missing-test = unclassified = 0, partial = 0 except the 3 user-accepted named rows (issue #2557); the numeric `--allow-partial` flag is replaced by a named allow-list).
+- [x] Live dual-node REST conformance and mixed-cluster soak green against go `v5.1.1-stable`.
+- [x] `docs/PHASE26_VALIDATION.md` evidence map written.
