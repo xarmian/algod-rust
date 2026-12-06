@@ -287,6 +287,84 @@ pub fn peers_to_dial(
     out
 }
 
+/// go `numArchivalPeersToFind` (`network/p2pNetwork.go`).
+pub const NUM_ARCHIVAL_PEERS_TO_FIND: usize = 4;
+
+/// The DHT part of go's P2P phonebook (issue #2761): the peers
+/// `refreshPeerStoreAddresses` found advertising `Gossip` (`RelayRole`) and
+/// `Archival` (`ArchivalRole`). Each mesh pass looks them up again; go's
+/// `ReplacePeerList` replaces a role's non-persistent entries with a
+/// non-empty result and keeps them on an empty one. The configured bootstrap
+/// peers are persistent relays and are not kept here.
+#[derive(Debug, Clone, Default)]
+pub struct DhtPhonebook {
+    relays: Vec<PeerId>,
+    archival: Vec<PeerId>,
+    found_relays: Vec<PeerId>,
+    found_archival: Vec<PeerId>,
+}
+
+impl DhtPhonebook {
+    /// A mesh pass starts new lookups: what they find replaces the lists.
+    pub fn begin_pass(&mut self) {
+        self.found_relays.clear();
+        self.found_archival.clear();
+    }
+
+    /// This pass's lookup found `peer` advertising `Gossip`
+    /// (`PeersForCapability(p2p.Gossip, limit)`, `limit` = `GossipFanout`).
+    pub fn found_relay(&mut self, peer: PeerId, limit: usize) {
+        if Self::add(&mut self.found_relays, peer, limit) {
+            self.relays = self.found_relays.clone();
+        }
+    }
+
+    /// This pass's lookup found `peer` advertising `Archival`
+    /// (`PeersForCapability(p2p.Archival, numArchivalPeersToFind)`).
+    pub fn found_archival(&mut self, peer: PeerId) {
+        if Self::add(&mut self.found_archival, peer, NUM_ARCHIVAL_PEERS_TO_FIND) {
+            self.archival = self.found_archival.clone();
+        }
+    }
+
+    fn add(found: &mut Vec<PeerId>, peer: PeerId, limit: usize) -> bool {
+        if found.contains(&peer) || found.len() >= limit {
+            return false;
+        }
+        found.push(peer);
+        true
+    }
+
+    /// The DHT relays (`RelayRole`, non-persistent).
+    pub fn relays(&self) -> &[PeerId] {
+        &self.relays
+    }
+
+    /// The DHT archival nodes (`ArchivalRole`).
+    pub fn archival(&self) -> &[PeerId] {
+        &self.archival
+    }
+}
+
+/// go `GetAddresses(n, RelayRole)` over the persistent bootstrap relays and
+/// the DHT relays: every relay once, `local` excluded (go's `GetPeers` skips
+/// itself), up to `n`.
+pub fn phonebook_relays(
+    bootstrap: &[PeerId],
+    dht: &[PeerId],
+    local: PeerId,
+    n: usize,
+) -> Vec<PeerId> {
+    let mut out: Vec<PeerId> = Vec::new();
+    for peer in bootstrap.iter().chain(dht) {
+        if *peer != local && !out.contains(peer) {
+            out.push(*peer);
+        }
+    }
+    out.truncate(n);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,5 +534,49 @@ mod tests {
         let mut sorted_set = set.clone();
         sorted_set.sort();
         assert_eq!(sorted_all, sorted_set);
+    }
+
+    #[test]
+    fn a_pass_that_finds_dht_peers_replaces_the_list_and_an_empty_pass_keeps_it() {
+        let mut pb = DhtPhonebook::default();
+        let (a, b, c) = (peer(), peer(), peer());
+        pb.begin_pass();
+        pb.found_relay(a, 4);
+        pb.found_relay(b, 4);
+        pb.found_archival(c);
+        assert_eq!(pb.relays(), &[a, b]);
+        assert_eq!(pb.archival(), &[c]);
+        // a pass that finds nothing keeps the lists (go: `len(peers) > 0`)
+        pb.begin_pass();
+        assert_eq!(pb.relays(), &[a, b]);
+        assert_eq!(pb.archival(), &[c]);
+        // a pass that finds one relay replaces the relay list only
+        pb.found_relay(c, 4);
+        assert_eq!(pb.relays(), &[c]);
+        assert_eq!(pb.archival(), &[c]);
+    }
+
+    #[test]
+    fn dht_lookups_keep_go_limits() {
+        let mut pb = DhtPhonebook::default();
+        pb.begin_pass();
+        let peers: Vec<PeerId> = (0..6).map(|_| peer()).collect();
+        for p in &peers {
+            pb.found_relay(*p, 2);
+            pb.found_archival(*p);
+        }
+        pb.found_relay(peers[0], 2);
+        assert_eq!(pb.relays(), &peers[..2]);
+        assert_eq!(pb.archival(), &peers[..NUM_ARCHIVAL_PEERS_TO_FIND]);
+    }
+
+    #[test]
+    fn phonebook_relays_are_the_bootstrap_peers_and_the_dht_relays() {
+        let (local, b1, b2, d1) = (peer(), peer(), peer(), peer());
+        assert_eq!(
+            phonebook_relays(&[b1, local, b2], &[b2, d1], local, 100),
+            vec![b1, b2, d1]
+        );
+        assert_eq!(phonebook_relays(&[b1, b2], &[d1], local, 2), vec![b1, b2]);
     }
 }
