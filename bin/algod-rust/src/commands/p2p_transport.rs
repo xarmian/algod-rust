@@ -2754,9 +2754,23 @@ impl P2pTransport {
                                     record_dht_peer(&dht_phonebook_for_task, cap, peer_id);
                                 }
                                 // a relay is dialed as go's pass dials the
-                                // refreshed `RelayRole` list; an archival node
-                                // is only listed
-                                if let Some((peer_id, algo_p2p::Capability::Gossip)) = resolved {
+                                // refreshed `RelayRole` list, while the node has
+                                // fewer than `GossipFanout` outgoing connections
+                                // (`DialPeersUntilTargetCount`); an archival
+                                // node is only listed
+                                let outbound = {
+                                    let is_dialer = connection_is_dialer_for_task
+                                        .lock()
+                                        .expect("connection_is_dialer mutex poisoned");
+                                    cp.lock()
+                                        .expect("connected_peers mutex poisoned")
+                                        .iter()
+                                        .filter(|p| is_dialer.get(*p).copied().unwrap_or(false))
+                                        .count()
+                                };
+                                if let Some((peer_id, algo_p2p::Capability::Gossip)) =
+                                    resolved.filter(|_| outbound < mesh_target)
+                                {
                                     // `dial_peer`'s own default
                                     // `PeerCondition::DisconnectedAndNotDialing`
                                     // already skips a peer this host is already
