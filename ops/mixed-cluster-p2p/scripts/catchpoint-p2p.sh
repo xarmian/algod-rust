@@ -66,7 +66,9 @@ node_ip() { for n in $NODES; do [ "${n%%:*}" = "$1" ] && { n="${n#*:}"; echo "${
 cleanup() {
     # The relays' catchpoint files, to diff go's against algod-rust's (#2748).
     mkdir -p "$OUT_DIR/files/go" "$OUT_DIR/files/rust"
-    find "$WORK/relay-go" -name '*.catchpoint' -exec cp {} "$OUT_DIR/files/go/" \; 2>/dev/null || true
+    # go's files are not readable from the host: copy them out of the container.
+    docker exec "$(container relay-go)" sh -c 'find /algod/data -name "*.catchpoint" | tar -cf - -T -' \
+        2>/dev/null | tar -xf - -C "$OUT_DIR/files/go" 2>/dev/null || true
     find "$WORK/relay-rust" -name '*.catchpoint.tar.gz' -exec cp {} "$OUT_DIR/files/rust/" \; 2>/dev/null || true
     for n in $NODES; do
         name="${n%%:*}"
