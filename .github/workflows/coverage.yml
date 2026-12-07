@@ -39,7 +39,11 @@ jobs:
   coverage:
     name: Workspace Coverage (cargo-llvm-cov)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Issue #2769: a cold instrumented release build alone outgrew 60 min, and
+    # rust-cache saves only after a green job, so every run since 2026-11-21
+    # started cold and was cancelled at the timeout. The budget covers a cold
+    # build plus the test pass; a warm run still takes about an hour.
+    timeout-minutes: 150
 
     steps:
       - name: Checkout
