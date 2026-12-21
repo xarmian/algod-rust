@@ -81,9 +81,9 @@ use algo_types::Round;
 
 use crate::simulate::propose_broadcast_gate::ProposeBroadcastGate;
 use crate::simulate::setup_agreement::{
-    setup_agreement, setup_agreement_with_propose_gate, setup_agreement_with_validator,
-    setup_agreement_with_validator_and_propose_gate, setup_agreement_with_version_fn,
-    AgreementCluster,
+    setup_agreement, setup_agreement_with_options, setup_agreement_with_propose_gate,
+    setup_agreement_with_validator, setup_agreement_with_validator_and_propose_gate,
+    setup_agreement_with_version_fn, AgreementCluster, ClusterOptions, FixedRandomSource,
 };
 use crate::simulate::suspendable_validator::SuspendableBlockValidator;
 use crate::simulate::testing_network::PocketedMessage;
@@ -2561,4 +2561,222 @@ fn slow_payloads_post_deadline_five_node() {
          recovered + 2 final), got {total_rounds}"
     );
     sanity_check(&cluster, start_round, total_rounds);
+}
+
+/// A crash database file, removed when dropped.
+struct CrashFile(std::path::PathBuf);
+
+impl CrashFile {
+    fn new(name: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("algo-{name}-{}.crash.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        Self(path)
+    }
+
+    fn open(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(&self.0).expect("open crash db")
+    }
+}
+
+impl Drop for CrashFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Port of go-algorand's `TestAgreementPersistenceFailureUnselectedNode`
+/// (`agreement/service_test.go`, v5.1.2-stable, issue #2805): a failed
+/// crash-state write must not stop a node whose keys were not selected for
+/// the step. go closes the node's crash database; here a trigger makes every
+/// write fail and counts the attempts.
+#[test]
+fn persistence_failure_does_not_stop_an_unselected_node() {
+    let file = CrashFile::new("unselected");
+    let cluster = setup_agreement_with_options(
+        4,
+        ClusterOptions {
+            unstaked: vec![0],
+            crash_dbs: [(0, file.open())].into(),
+            ..Default::default()
+        },
+    );
+    let start_round = cluster.start_round;
+    cluster.wait_for_quiet();
+
+    // One round with a working crash database.
+    let round = pump_until_new_round(&cluster, start_round, TimeoutType::Deadline, 20);
+    let observer = file.open();
+    let stored = algo_agreement::persistence::restore(&observer)
+        .expect("read")
+        .expect("node 0 persisted its state");
+
+    // Node 0's next crash-state writes fail.
+    observer
+        .execute_batch(
+            "CREATE TABLE attempts (n INTEGER);
+             CREATE TRIGGER full BEFORE INSERT ON Service BEGIN
+                 INSERT INTO attempts VALUES (1);
+                 SELECT RAISE(FAIL, 'disk full');
+             END",
+        )
+        .expect("install trigger");
+    let after = pump_until_new_round(&cluster, round, TimeoutType::Deadline, 20);
+    let attempts: i64 = observer
+        .query_row("SELECT count(*) FROM attempts", [], |row| row.get(0))
+        .expect("count");
+    assert!(attempts > 0, "node 0's crash-state write did not fail");
+    assert_eq!(
+        algo_agreement::persistence::restore(&observer)
+            .expect("read")
+            .as_ref(),
+        Some(&stored),
+        "the failed writes left the stored state as it was"
+    );
+
+    // `pump_until_new_round` waited for quiet and checked that node 0
+    // completed the round too; now it must also shut down.
+    cluster.shutdown();
+    sanity_check(&cluster, start_round, after.0 - start_round.0);
+}
+
+/// Port of go-algorand's `TestRestartKeepsCrashState`
+/// (`agreement/service_test.go`, v5.1.2-stable, issue #2805): stops and starts
+/// a participating node twice within one round, on the same ledger, keys and
+/// crash database, as an operator restarting algod would. After the first
+/// restart the crash database must still describe that round, and after the
+/// second one the node must not soft-vote for a different block in a period it
+/// has already soft-voted in.
+#[test]
+fn restart_keeps_crash_state() {
+    use crate::simulate::activity_monitor::ActivityMonitor;
+    use crate::simulate::test_account::generate_n_accounts;
+    use crate::simulate::test_factory::{AutoBlockFactory, TestKeyManager};
+    use crate::simulate::test_ledger::TestLedger;
+    use crate::simulate::testing_clock::TestingClock;
+    use crate::simulate::testing_network::TestingNetwork;
+    use algo_agreement::stubs::StubBlockValidator;
+    use algo_agreement::{
+        AccountSigningKeys, AsyncCryptoVerifier, Clock, Parameters, Service, ServiceHandle,
+        PROPOSE, SOFT,
+    };
+    use algo_consensus_crypto::OneTimeSignatureSecrets;
+
+    // With this salt account 0 draws the better proposer credential in round
+    // 1, so a node that lost its crash state soft-votes for the peer's block.
+    // Each account holds half of the stake, so no vote reaches a threshold and
+    // both ledgers stay at round 1 for the whole test.
+    const SALT: u64 = 8;
+    const PEER: usize = 0;
+    const NODE: usize = 1;
+    let accounts = generate_n_accounts(2, Round(0), Round(1000), 10_000, SALT);
+    let version = algo_types::CONSENSUS_V41;
+    let params = algo_types::consensus::consensus_params_for_version(version).unwrap();
+    let ledgers: Vec<_> = (0..2)
+        .map(|_| TestLedger::new(&accounts, 1_000_000_000_000, params.clone(), version.into()))
+        .collect();
+    let network = TestingNetwork::new(2, 100);
+    network.record_votes();
+    let crash_files = [CrashFile::new("restart-0"), CrashFile::new("restart-1")];
+
+    let start = |id: usize| -> (ServiceHandle, Arc<TestingClock>) {
+        let account = &accounts[id];
+        let clock = TestingClock::new();
+        let keys = AccountSigningKeys {
+            vrf: account.vrf.clone(),
+            ots: OneTimeSignatureSecrets::from_msgpack(&account.ots.to_msgpack()).unwrap(),
+        };
+        let handle = Service::new(Parameters {
+            network: network.endpoint(id),
+            ledger: ledgers[id].clone(),
+            key_manager: TestKeyManager::new(std::slice::from_ref(account)),
+            block_factory: AutoBlockFactory,
+            block_validator: StubBlockValidator::accepting(),
+            random_source: FixedRandomSource,
+            monitor: ActivityMonitor::new(2).listener(id),
+            crypto: AsyncCryptoVerifier::new(Arc::new(ledgers[id].clone())),
+            clock: Arc::clone(&clock) as Arc<dyn Clock>,
+            crash_db: Some(crash_files[id].open()),
+            signing_keys: [(account.address, keys)].into(),
+        })
+        .start();
+        (handle, clock)
+    };
+    let stop = |(handle, clock): (ServiceHandle, Arc<TestingClock>)| {
+        clock.shutdown();
+        handle.shutdown();
+    };
+    // Reads the crash database the way a starting Service does.
+    let stored_player = || {
+        let raw = algo_agreement::persistence::restore(&crash_files[NODE].open())
+            .unwrap()
+            .expect("stored state");
+        algo_agreement::persistence::decode(&raw).unwrap().1
+    };
+    let votes = |from: usize, signer: usize, step| {
+        network.votes_sent(from, &accounts[signer].address, step)
+    };
+    let wait_until = |what: &str, happened: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !happened() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    // first run: the node sees only its own proposal and soft-votes for it
+    let node = start(NODE);
+    wait_until("the node's proposal", &|| {
+        votes(NODE, NODE, PROPOSE).len() == 1 && node.1.has_pending(TimeoutType::Deadline)
+    });
+    node.1.fire(TimeoutType::Deadline);
+    wait_until("soft vote 1", &|| votes(NODE, NODE, SOFT).len() == 1);
+    let before = stored_player();
+    stop(node);
+
+    // first restart: the node restores its crash state and sends its soft
+    // vote again
+    let node = start(NODE);
+    wait_until("soft vote 2", &|| votes(NODE, NODE, SOFT).len() == 2);
+    let after = stored_player();
+    stop(node);
+
+    // while the node is down, the peer's proposal (the better credential) is
+    // queued for it
+    let peer = start(PEER);
+    wait_until("the peer's proposal", &|| {
+        votes(PEER, PEER, PROPOSE).len() == 1
+    });
+
+    // second restart
+    let node = start(NODE);
+    wait_until("the node to relay the peer's proposal", &|| {
+        votes(NODE, PEER, PROPOSE).len() == 1
+    });
+    // A node that restored its crash state has replayed its soft vote already,
+    // and next-votes on this timeout. One that starts round 1 from scratch
+    // soft-votes on it, for the peer's block.
+    node.1.try_fire(TimeoutType::Deadline);
+    wait_until("soft vote 3", &|| votes(NODE, NODE, SOFT).len() == 3);
+    stop(node);
+    stop(peer);
+
+    assert_eq!(
+        (before.round, before.period, before.step),
+        (after.round, after.period, after.step),
+        "the first restart replaced the crash state"
+    );
+    assert_eq!(before.round, Round(1));
+    let soft = votes(NODE, NODE, SOFT);
+    assert_eq!(
+        (soft[0].round, soft[0].period),
+        (soft[2].round, soft[2].period)
+    );
+    assert_eq!(
+        soft[0].proposal, soft[2].proposal,
+        "the node signed soft votes for two different blocks in the same round and period"
+    );
 }

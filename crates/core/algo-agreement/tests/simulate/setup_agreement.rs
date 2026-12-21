@@ -62,7 +62,7 @@ use super::testing_network::TestingNetwork;
 
 /// Fixed-value `RandomSource`, mirroring go's `testingRand{}`: `Uint64()`
 /// always returns `math.MaxUint64 / 2`.
-struct FixedRandomSource;
+pub struct FixedRandomSource;
 
 impl RandomSource for FixedRandomSource {
     fn uint64(&self) -> u64 {
@@ -197,7 +197,13 @@ pub fn setup_agreement_with_propose_gate(
     n: usize,
     propose_gate: Arc<ProposeBroadcastGate>,
 ) -> AgreementCluster {
-    setup_agreement_inner(n, None, Some(propose_gate))
+    setup_agreement_with_options(
+        n,
+        ClusterOptions {
+            propose_gate: Some(propose_gate),
+            ..Default::default()
+        },
+    )
 }
 
 /// Like [`setup_agreement`], but installs `version_fn` (if given) on every
@@ -211,14 +217,37 @@ pub fn setup_agreement_with_version_fn(
     n: usize,
     version_fn: Option<Arc<dyn Fn(Round) -> String + Send + Sync>>,
 ) -> AgreementCluster {
-    setup_agreement_inner(n, version_fn, None)
+    setup_agreement_with_options(
+        n,
+        ClusterOptions {
+            version_fn,
+            ..Default::default()
+        },
+    )
 }
 
-fn setup_agreement_inner(
-    n: usize,
-    version_fn: Option<Arc<dyn Fn(Round) -> String + Send + Sync>>,
-    propose_gate: Option<Arc<ProposeBroadcastGate>>,
-) -> AgreementCluster {
+/// What [`setup_agreement_with_options`] changes about a cluster.
+#[derive(Default)]
+pub struct ClusterOptions {
+    /// See [`setup_agreement_with_version_fn`].
+    pub version_fn: Option<Arc<dyn Fn(Round) -> String + Send + Sync>>,
+    /// See [`setup_agreement_with_propose_gate`].
+    pub propose_gate: Option<Arc<ProposeBroadcastGate>>,
+    /// Nodes whose account has no stake: they keep their participation key
+    /// and are never selected.
+    pub unstaked: Vec<usize>,
+    /// The crash databases of the nodes that have one.
+    pub crash_dbs: HashMap<usize, rusqlite::Connection>,
+}
+
+/// Like [`setup_agreement`], with `options`.
+pub fn setup_agreement_with_options(n: usize, options: ClusterOptions) -> AgreementCluster {
+    let ClusterOptions {
+        version_fn,
+        propose_gate,
+        unstaked,
+        mut crash_dbs,
+    } = options;
     let buf_capacity = 1000;
     let consensus_version = algo_types::CONSENSUS_V41;
     let params: ConsensusParams =
@@ -248,6 +277,9 @@ fn setup_agreement_inner(
         ledger.share_commits(shared_commits.clone());
         if let Some(f) = version_fn.clone() {
             ledger = ledger.with_version_fn(move |r| f(r));
+        }
+        for &i in &unstaked {
+            ledger.set_stake(&accounts[i].address, 0);
         }
         ledgers.push(ledger);
     }
@@ -292,7 +324,7 @@ fn setup_agreement_inner(
             monitor: monitor.listener(i),
             crypto,
             clock: Arc::clone(&clock) as Arc<dyn Clock>,
-            crash_db: None,
+            crash_db: crash_dbs.remove(&i),
             signing_keys,
         };
 

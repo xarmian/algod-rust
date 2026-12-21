@@ -1446,7 +1446,8 @@ mod tests {
         assert_eq!(a.sig.pk2, b.sig.pk2);
         assert_eq!(a.sig.pk1_sig, b.sig.pk1_sig);
         assert_eq!(a.sig.pk2_sig, b.sig.pk2_sig);
-        assert_eq!(a.validated_at, b.validated_at);
+        // `validated_at` is not serialized (unexported in go)
+        assert_eq!(a.validated_at, std::time::Duration::ZERO);
     }
 
     #[test]

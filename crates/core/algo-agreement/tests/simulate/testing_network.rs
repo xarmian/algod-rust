@@ -154,9 +154,10 @@ use crossbeam_channel::{bounded, Receiver, Sender};
 
 use algo_agreement::codec;
 use algo_agreement::{
-    AgreementError, AgreementNetwork, Message, MessageHandle, Tag, AGREEMENT_VOTE_TAG, CERT, DOWN,
-    LATE, NEXT, PROPOSAL_PAYLOAD_TAG, REDO, SOFT, VOTE_BUNDLE_TAG,
+    AgreementError, AgreementNetwork, Message, MessageHandle, RawVote, Step, Tag,
+    AGREEMENT_VOTE_TAG, CERT, DOWN, LATE, NEXT, PROPOSAL_PAYLOAD_TAG, REDO, SOFT, VOTE_BUNDLE_TAG,
 };
+use algo_types::Address;
 
 /// One pocketed (intercepted-instead-of-delivered) message, captured with
 /// enough to replay it later via [`TestingNetwork::replay`]. Mirrors go's
@@ -249,6 +250,10 @@ struct NetworkState {
     /// it needs an NxN matrix rather than a single per-node flag vector.
     topology: Option<Vec<Vec<bool>>>,
 
+    /// `Some` while votes are recorded: the node that sent or relayed each
+    /// vote, and the vote, in the order they went out.
+    sent_votes: Option<Vec<(usize, RawVote)>>,
+
     /// Bounded FIFO of the most recently, normally-delivered (i.e. not
     /// pocketed) `PROPOSAL_PAYLOAD_TAG` broadcasts — a harness-only
     /// payload-catch-up mechanism with no go equivalent, because go's real
@@ -332,10 +337,31 @@ impl TestingNetwork {
                 crowned: None,
                 relay_nodes: None,
                 topology: None,
+                sent_votes: None,
                 payload_history: Vec::new(),
                 total_bytes_delivered: 0,
             }),
         })
+    }
+
+    /// Record every vote sent or relayed from now on, for
+    /// [`Self::votes_sent`]. Mirrors a go test's `network.intercept`.
+    pub fn record_votes(&self) {
+        let mut state = self.state.lock().expect("TestingNetwork poisoned");
+        state.sent_votes = Some(Vec::new());
+    }
+
+    /// The recorded votes for `step` that `signer` signed and node `from` sent
+    /// or relayed, in the order they went out.
+    pub fn votes_sent(&self, from: usize, signer: &Address, step: Step) -> Vec<RawVote> {
+        let state = self.state.lock().expect("TestingNetwork poisoned");
+        state
+            .sent_votes
+            .iter()
+            .flatten()
+            .filter(|(node, v)| *node == from && v.sender == *signer && v.step == step)
+            .map(|(_, v)| v.clone())
+            .collect()
     }
 
     /// Number of simulated nodes.
@@ -772,6 +798,13 @@ fn multicast(
     exclude: usize,
 ) {
     let mut state = network.state.lock().expect("TestingNetwork poisoned");
+
+    if tag == AGREEMENT_VOTE_TAG {
+        if let Some(sent) = state.sent_votes.as_mut() {
+            let uv = codec::decode_vote(data).expect("a node sent a malformed vote");
+            sent.push((source, uv.raw_vote));
+        }
+    }
 
     let pocketing_active = state.cert_vote_pocket.is_some()
         || state.soft_vote_pocket.is_some()
