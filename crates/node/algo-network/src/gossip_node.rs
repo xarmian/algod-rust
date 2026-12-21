@@ -34,6 +34,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use tokio_util::sync::CancellationToken;
 
 use crate::errors::PeerError;
 use crate::handler::{TaggedMessageHandler, TaggedMessageValidatorHandler};
@@ -151,6 +152,13 @@ pub trait UnicastPeer: Peer {
     /// augmented with a `RequestHash` field containing this value and
     /// sent as a `TopicMsgResp` message.
     async fn respond(&self, request_hash: u64, topics: Topics) -> Result<(), PeerError>;
+
+    /// A token that is cancelled when the connection to this peer is closed
+    /// (go `wsPeer.OnClose`). The default is for a peer without a connection of
+    /// its own: it is never cancelled.
+    fn closed(&self) -> CancellationToken {
+        CancellationToken::new()
+    }
 
     /// Same as [`respond`](UnicastPeer::respond), but additionally attaches a
     /// caller-supplied `on_release` callback that fires exactly once the

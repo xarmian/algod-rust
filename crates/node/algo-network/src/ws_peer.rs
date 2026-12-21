@@ -1924,6 +1924,10 @@ impl UnicastPeer for PeerHandle {
         self.respond_with_release(request_hash, topics, None).await
     }
 
+    fn closed(&self) -> CancellationToken {
+        self.closing.clone()
+    }
+
     async fn respond_with_release(
         &self,
         request_hash: u64,
@@ -2058,6 +2062,10 @@ impl UnicastPeer for UnicastPeerRef {
 
     async fn respond(&self, request_hash: u64, topics: Topics) -> Result<(), PeerError> {
         self.respond_with_release(request_hash, topics, None).await
+    }
+
+    fn closed(&self) -> CancellationToken {
+        self.closing.clone()
     }
 
     async fn respond_with_release(

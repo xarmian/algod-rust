@@ -69,9 +69,8 @@
 //!   `redCongestionManager` runs its own event-loop goroutine reading from
 //!   `consumed`/`served`/`shouldDropQueries` channels, refreshing the target
 //!   rate periodically (`targetRateRefreshTicks`) rather than on every
-//!   query. This port is not wired into any live concurrent ingestion path
-//!   (see "Wiring into algod-rust" below), so both types are plain
-//!   synchronous structs guarded by a single [`parking_lot::Mutex`]:
+//!   query. Here both types are plain synchronous structs that the caller
+//!   guards by a mutex:
 //!   capacity moves between the queues within each call, and
 //!   `should_drop` recomputes the target rate fresh on every call instead of
 //!   periodically. For the single-threaded call sequences this module's
@@ -85,63 +84,17 @@
 //!   a unit returned to the shared queue to the reservation that has waited
 //!   longest. In the same way a unit whose reservation was closed meanwhile
 //!   returns to the shared queue, where go's draining goroutine puts it.
-//! * **`ErlClient::OnClose`** (go's hook so a reservation is closed
-//!   automatically when the owning connection closes) is not ported —
-//!   nothing in algod-rust yet owns the connection lifecycle this would
-//!   attach to. Callers call [`ElasticRateLimiter::close_reservation`]
-//!   directly, exactly as go-algorand's own tests do (`erl.closeReservation`
-//!   is unexported and only ever driven by tests plus the `OnClose` hook
-//!   this port omits).
+//! * **`ErlClient::OnClose`.** go registers a callback that closes a
+//!   reservation with its client's connection. Here the caller knows when that
+//!   is and calls [`ElasticRateLimiter::close_reservation`].
 //!
-//! # Wiring into algod-rust's pull-based architecture (issues #821, #860)
+//! # Use
 //!
-//! go-algorand's `ElasticRateLimiter`/RED pair guards `data/txHandler.go`'s
-//! incoming-transaction backlog queue, which is fed by its push-based
-//! gossip layer (peers unsolicitedly relay transactions to this node, and
-//! the RED manager decides whether to admit each one *before* it reaches
-//! the shared backlog channel). algod-rust's actual peer-to-peer
-//! transaction path (`crates/node/algo-network/src/tx_syncer.rs`) is
-//! pull-based (this node polls each peer's synced-transaction set on a
-//! timer via `TxSyncer`/`SolicitedTxHandler`, mirroring the architectural
-//! note already recorded in `app_rate_limiter.rs` for issue #821) rather
-//! than being pushed transactions unsolicited. A pull-based node decides
-//! *when* and *from whom* to ask for transactions in the first place, so
-//! there is no reachable point in the sync loop's own request-issuing side
-//! that receives an unsolicited, not-yet-admitted transaction the way go's
-//! RED gate does — the congestion this algorithm exists to shed (an inbound
-//! flood this node did not ask for) cannot occur on that side by
-//! construction.
-//!
-//! Two wiring points were evaluated:
-//!
-//! 1. **REST submission admission** (`AlgodNodeInterface::reserve_async_backlog_permit`).
-//!    Investigated and **rejected**: tracing go-algorand's actual
-//!    `RawTransaction`/`RawTransactionAsync` handlers
-//!    (`daemon/algod/api/server/v2/handlers.go`) confirms neither ever
-//!    reaches `TxHandler.processIncomingTxn` — REST submission is a trusted
-//!    local-client boundary go never rate-limits with RED or any other
-//!    mechanism, categorically different from the untrusted peer-gossip
-//!    boundary RED exists to protect. Wiring RED here would invent
-//!    behavior go-algorand doesn't have, not port it.
-//! 2. **Fairness across which peer's pull request this node services
-//!    first**, when this node's own servicing capacity (pool
-//!    snapshot/encoding/response bandwidth) is under pressure — the mirror
-//!    image of go's inbound-admission gate rather than a direct port of
-//!    it. This *is* implemented: see `TxSyncPeerLimiter`
-//!    in `crates/node/algo-network/src/tx_sync_service.rs`, wired into
-//!    `TxSyncService`'s HTTP endpoint (the server side that answers a
-//!    peer's `POST .../txsync` pull request). It applies this module's
-//!    per-client capacity-reservation model, keyed by the requesting
-//!    peer's source IP, to that servicing capacity — so one peer polling
-//!    aggressively cannot starve another peer's already-reserved share of
-//!    this node's own resources — and dynamically toggles
-//!    [`RedCongestionManager`] the same way go's
-//!    `TxHandler.incomingMsgErlCheck` does (on when free shared capacity
-//!    drops below a threshold, off on recovery). See that module's doc
-//!    comment for the full fairness-property mapping and honest
-//!    limitations, and its test module for coverage (peer-reservation
-//!    isolation under a flooding peer, congestion-control auto-toggle, and
-//!    end-to-end HTTP wiring).
+//! `TxBacklogPeerLimiter` in `crates/node/algo-network/src/tx_tag_handler.rs`
+//! puts it in front of the transaction backlog queue, as go's `TxHandler.erl`:
+//! a client is the routing address that a group of connections shares, and its
+//! reservation is closed with the last of them. go does not limit submissions
+//! over REST or answers to transaction sync requests, and nor does this node.
 //!
 //! # References
 //!
@@ -280,8 +233,7 @@ impl<C> CapacityGuard<C> {
 /// management. Mirrors go's `ElasticRateLimiter`.
 ///
 /// `C` is the client-identity type (go's `ErlClient` interface, here just a
-/// hashable/cloneable key — see the module-level "Deliberate deviations"
-/// note on why `OnClose` is not ported).
+/// hashable/cloneable key).
 pub struct ElasticRateLimiter<C: Eq + Hash + Clone + Send + 'static> {
     max_capacity: usize,
     capacity_per_reservation: usize,

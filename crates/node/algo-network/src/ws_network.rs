@@ -2791,6 +2791,8 @@ impl ConnectFn for NetworkConnectFn {
                 Ok(mut handle) => {
                     let peer_addr = handle.remote_addr().to_string();
                     let incoming_rx = handle.take_incoming();
+                    let respond_to: Arc<dyn crate::gossip_node::UnicastPeer> =
+                        Arc::new(handle.unicast_ref());
 
                     // Store the peer entry.
                     {
@@ -2851,6 +2853,8 @@ impl ConnectFn for NetworkConnectFn {
                                 msg = rx.recv() => {
                                     match msg {
                                         Some(incoming) => {
+                                            let incoming =
+                                                incoming.with_respond_to(respond_to.clone());
                                             let tag = incoming.tag;
                                             // Issue #1101: this dial path is always
                                             // outbound, so feed every message to the
@@ -6496,6 +6500,66 @@ mod tests {
         impl NodeInfo for ParticipatingNodeInfo {
             fn is_participating(&self) -> bool {
                 true
+            }
+        }
+
+        /// Hands out [`crate::gossip_node::UnicastPeer::closed`] of each sender.
+        struct SenderClosed(tokio::sync::mpsc::UnboundedSender<CancellationToken>);
+
+        #[async_trait]
+        impl MessageHandler for SenderClosed {
+            async fn handle(&self, msg: IncomingMessage) -> OutgoingMessage {
+                let sender = msg.respond_to.as_ref().expect("a message has a sender");
+                let _ = self.0.send(sender.closed());
+                OutgoingMessage {
+                    action: ForwardingPolicy::Ignore,
+                    tag: msg.tag,
+                    payload: Vec::new(),
+                    topics: None,
+                }
+            }
+        }
+
+        /// A message has its sender on both ends of a connection that the mesh
+        /// thread made, and both senders tell when it is closed.
+        #[tokio::test]
+        async fn senders_tell_when_their_connection_is_closed() {
+            let net_a = start_net_a("testnet-v1.0").await;
+            let phonebook_b = Arc::new(Phonebook::new(10, Duration::from_secs(60)));
+            phonebook_b.replace_peer_list(&[net_a.address().0], "default", RELAY_ROLE);
+            let config_b = WebsocketNetworkConfig {
+                genesis_id: "testnet-v1.0".to_string(),
+                network_id: "testnet".to_string(),
+                ..Default::default()
+            };
+            let net_b = Arc::new(WebsocketNetwork::new(config_b, phonebook_b));
+            let (tx, mut senders) = tokio::sync::mpsc::unbounded_channel();
+            for net in [&net_a, &net_b] {
+                net.register_handlers(vec![TaggedMessageHandler {
+                    tag: Tag::AgreementVote,
+                    handler: Arc::new(SenderClosed(tx.clone())),
+                }]);
+            }
+            net_b.start_arc().await.expect("netB starts");
+            wait_for_peer_count(&net_a, 1).await;
+            wait_for_peer_count(&net_b, 1).await;
+
+            let mut senders_closed = Vec::new();
+            let limit = Duration::from_secs(10);
+            for net in [&net_a, &net_b] {
+                broadcast_paced(net, Tag::AgreementVote).await;
+                let closed = tokio::time::timeout(limit, senders.recv())
+                    .await
+                    .expect("the vote arrived")
+                    .unwrap();
+                assert!(!closed.is_cancelled());
+                senders_closed.push(closed);
+            }
+            net_b.stop().await;
+            for closed in senders_closed {
+                tokio::time::timeout(limit, closed.cancelled())
+                    .await
+                    .expect("the connection was closed");
             }
         }
 

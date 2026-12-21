@@ -771,21 +771,13 @@ static ENABLE_DEVELOPER_API: VersionedDefault<bool> = VersionedDefault::new(&[(9
 //   The remaining 4 fields (`TxBacklogReservedCapacityPerPeer`,
 //   `TxBacklogRateLimitingCongestionPct`, `EnableTxBacklogRateLimiting`,
 //   `TxBacklogAppRateLimitingCountERLDrops`) gate go's *separate*
-//   `ElasticRateLimiter`/RED congestion manager (`handler.erl`), whose
-//   fairness property has its own redesigned pull-side analogue —
-//   `algo_network::TxSyncPeerLimiter`, driven by its own
-//   `TxSyncerConfig`/`TxSyncPeerLimiter::new` parameters, not these
-//   `config.Local` fields (issue #860). Porting these 4 as additional
-//   `config.json`-surfaced knobs for that already-wired mechanism remained a
-//   judgment-called non-goal — until issue #1190 revisited `TxBacklogSize`/
-//   `TxBacklogReservedCapacityPerPeer`/`EnableTxBacklogRateLimiting` from a
-//   different angle: not the ERL/RED fairness mechanism itself, but the
-//   plain *queue-capacity* formula go computes alongside it
+//   `ElasticRateLimiter`/RED congestion manager (`handler.erl`). With issue
+//   #1190 `TxBacklogSize`/`TxBacklogReservedCapacityPerPeer`/
+//   `EnableTxBacklogRateLimiting` size the backlog queue as in go
 //   (`txBacklogSize := Config.TxBacklogSize; if
 //   Config.EnableTxBacklogRateLimiting { txBacklogSize +=
 //   (Config.IncomingConnectionsLimit * Config.TxBacklogReservedCapacityPerPeer) }`,
-//   `data/txHandler.go:154-158`) — a straightforward, ERL-independent
-//   reconciliation with algod-rust's existing (differently-surfaced)
+//   `data/txHandler.go:154-158`), next to the existing
 //   `RestConfig::async_backlog_size`/`TxTagHandler::with_backlog_queue`
 //   knobs. Those 3 fields are now real config-plumbed knobs (see
 //   [`TX_BACKLOG_SIZE`]'s doc comment); the true per-peer
