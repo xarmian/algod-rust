@@ -102,7 +102,7 @@ use crate::NetworkError;
 /// Go uses `outgoingMessagesBufferSize` which is derived from consensus
 /// committee sizes (~2500+).  We use 2500 to better match Go's dynamic
 /// calculation.
-const SEND_BUFFER_LENGTH: usize = 2500;
+pub const SEND_BUFFER_LENGTH: usize = 2500;
 
 /// Maximum number of messages from a single peer that can be queued in the
 /// per-peer incoming read buffer at a time before `read_loop` starts
@@ -270,16 +270,11 @@ impl Drop for SendMessage {
     }
 }
 
-/// A special control message to update the send-message-tag filter.
-///
-/// In Go this is encoded as a `sendMessage` with `msgTags != nil` and
-/// `data == nil`.  We use a separate enum variant for clarity.
+/// What the write loop takes from its queues.
 #[derive(Debug)]
 enum WriteCommand {
     /// Send a data message.
     Data(SendMessage),
-    /// Update the message-of-interest tag filter.
-    UpdateFilter(HashSet<Tag>),
     /// Send a WebSocket Ping frame.
     Ping(Vec<u8>),
     /// Send a `VP` + [`crate::vpack::VOTE_COMPRESSION_ABORT_BYTE`] control
@@ -685,6 +680,18 @@ impl PeerSender {
         &self.routing_addr
     }
 
+    /// Answer the request whose payload is `request`.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn respond(&self, request: &[u8], topics: Topics) -> Result<(), PeerError> {
+        enqueue_response(
+            &self.send_bulk,
+            &self.closing,
+            hash_topics(request),
+            topics,
+            None,
+        )
+    }
+
     /// Send a message on the bulk (normal priority) channel.
     #[allow(clippy::result_large_err)]
     pub fn send(&self, msg: OutgoingMessage) -> Result<(), PeerError> {
@@ -1016,15 +1023,8 @@ impl PeerHandle {
         let (send_bulk_tx, mut send_bulk_rx) = mpsc::channel::<WriteCommand>(SEND_BUFFER_LENGTH);
         let (incoming_tx, incoming_rx) = mpsc::channel(MSGS_IN_READ_BUFFER_PER_PEER);
 
-        // Issue #1156: this connection's own view of what the *inbound*
-        // peer wants to receive, applied by the write loop below. Mirrors
-        // the outbound path's identically-named field
-        // (`WsPeer::send_message_tags`) — before this fix, the inbound
-        // write loop never consulted any such state (`WriteCommand::
-        // UpdateFilter` was a hardcoded no-op here), so an accepted
-        // (dialed-in) peer's `MsgOfInterest` narrowing — e.g. a
-        // non-participating dialer deregistering `TX` gossip — was
-        // silently ignored by a relay accepting that connection.
+        // What the peer wants to receive: the read loop sets it from the peer's
+        // `MsgOfInterest`, the write loop drops the rest (issue #1156).
         let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
 
         // Stateful vote compression negotiation, shared between the read and
@@ -1049,6 +1049,7 @@ impl PeerHandle {
         let read_addr = remote_addr.clone();
         let read_outgoing_filter = outgoing_filter.clone();
         let read_send_high_prio_tx = send_high_prio_tx.clone();
+        let read_send_message_tags = Arc::clone(&send_message_tags);
         let read_stateful_vote_enabled = stateful_vote_enabled.clone();
         let read_network_metrics = network_metrics.clone();
 
@@ -1238,28 +1239,10 @@ impl PeerHandle {
                                     }
 
                                     // --- MI (MsgOfInterest) handling ---
-                                    // The peer is telling us which tags it
-                                    // wants to receive; route the update to
-                                    // our own write loop via the high-prio
-                                    // channel (matches the outbound read
-                                    // loop's identical handling above, and
-                                    // Go's writeLoopSendMsg, which applies
-                                    // MI updates through the peer's send
-                                    // channel to avoid locking).
                                     if tag == Tag::MsgOfInterest {
                                         match unmarshal_msg_of_interest(&payload) {
                                             Ok(new_tags) => {
-                                                let cmd = WriteCommand::UpdateFilter(new_tags);
-                                                if let Err(e) =
-                                                    read_send_high_prio_tx.send(cmd).await
-                                                {
-                                                    tracing::warn!(
-                                                        addr = %read_addr,
-                                                        error = %e,
-                                                        "inbound read loop: failed to enqueue MI \
-                                                         filter update, write loop may have closed"
-                                                    );
-                                                }
+                                                *read_send_message_tags.write().await = new_tags;
                                             }
                                             Err(e) => {
                                                 tracing::warn!(
@@ -1422,9 +1405,6 @@ impl PeerHandle {
                                     break;
                                 }
                             }
-                            Some(WriteCommand::UpdateFilter(new_tags)) => {
-                                apply_inbound_filter_update(&send_message_tags, new_tags).await;
-                            }
                             Some(WriteCommand::VpAbort) => {
                                 send_vp_abort_axum(&mut ws_writer, &write_addr).await;
                             }
@@ -1453,9 +1433,6 @@ impl PeerHandle {
                                 if ws_writer.send(axum::extract::ws::Message::Ping(data.into())).await.is_err() {
                                     break;
                                 }
-                            }
-                            Some(WriteCommand::UpdateFilter(new_tags)) => {
-                                apply_inbound_filter_update(&send_message_tags, new_tags).await;
                             }
                             Some(WriteCommand::VpAbort) => {
                                 send_vp_abort_axum(&mut ws_writer, &write_addr).await;
@@ -1496,29 +1473,6 @@ impl PeerHandle {
             _keepalive_handle: keepalive_handle,
         }
     }
-}
-
-/// Applies an inbound peer's `MI` update to this connection's own
-/// `send_message_tags` — the inbound-write-loop counterpart of the
-/// outbound path's `WriteCommand::UpdateFilter` handling in
-/// [`process_write_command`] (issue #1156: this used to be a hardcoded
-/// no-op for inbound connections, so an accepted peer's narrowed interest
-/// set — e.g. a non-participating dialer deregistering `TX` — was silently
-/// ignored).
-///
-/// Always preserves the control tags needed for protocol operation
-/// (`MsgOfInterest`, `NetIDVerification`), same defense-in-depth as the
-/// outbound path: go's `wsPeer.writeLoopSendMsg` replaces `sendMessageTag`
-/// verbatim, but without these two tags the peer could never update its
-/// interest again, and identity re-verification would break.
-async fn apply_inbound_filter_update(
-    send_message_tags: &Arc<RwLock<HashSet<Tag>>>,
-    mut new_tags: HashSet<Tag>,
-) {
-    new_tags.insert(Tag::MsgOfInterest);
-    new_tags.insert(Tag::NetIDVerification);
-    let mut tags = send_message_tags.write().await;
-    *tags = new_tags;
 }
 
 /// Sends a single outgoing data message on the axum inbound write loop:
@@ -1967,16 +1921,7 @@ impl UnicastPeer for PeerHandle {
     }
 
     async fn respond(&self, request_hash: u64, topics: Topics) -> Result<(), PeerError> {
-        let cmd = build_response_write_command(request_hash, topics, None);
-
-        // Use the bulk channel (matching Go's sendBufferBulk for Respond).
-        // If this fails, `cmd` (and the `SendMessage` inside it) is dropped
-        // right here, firing any `on_release` callback via `SendMessage`'s
-        // `Drop` impl — mirroring Go's `Respond()` explicitly invoking
-        // `outMsg.OnRelease()` when it can't enqueue the message.
-        self.send_bulk
-            .try_send(cmd)
-            .map_err(|_| PeerError::SendBufferFull)
+        self.respond_with_release(request_hash, topics, None).await
     }
 
     async fn respond_with_release(
@@ -1985,22 +1930,30 @@ impl UnicastPeer for PeerHandle {
         topics: Topics,
         on_release: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<(), PeerError> {
-        let cmd = build_response_write_command(request_hash, topics, on_release);
-        self.send_bulk
-            .try_send(cmd)
-            .map_err(|_| PeerError::SendBufferFull)
+        enqueue_response(
+            &self.send_bulk,
+            &self.closing,
+            request_hash,
+            topics,
+            on_release,
+        )
     }
 }
 
-/// Build the `TopicMsgResp` [`WriteCommand`] for [`UnicastPeer::respond`]/
-/// [`UnicastPeer::respond_with_release`]: append the `RequestHash` topic,
-/// serialize, and wrap in a [`SendMessage`] carrying the optional release
-/// callback. Shared by [`PeerHandle`] and [`UnicastPeerRef`].
-fn build_response_write_command(
+/// Queue the `TopicMsgResp` that answers a request (go `wsPeer.Respond`), behind
+/// the other bulk messages. Never waits: with a full queue the response is
+/// dropped with [`PeerError::SendBufferFull`]. A closing peer needs no answer,
+/// so dropping the response is no error then.
+///
+/// `on_release` is called once, when the response was sent or dropped.
+#[allow(clippy::result_large_err)]
+fn enqueue_response(
+    send_bulk: &mpsc::Sender<WriteCommand>,
+    closing: &CancellationToken,
     request_hash: u64,
     topics: Topics,
     on_release: Option<Arc<dyn Fn() + Send + Sync>>,
-) -> WriteCommand {
+) -> Result<(), PeerError> {
     let request_hash_data = encode_uvarint(request_hash);
     let mut response_topics = topics;
     response_topics
@@ -2019,7 +1972,13 @@ fn build_response_write_command(
         Some(cb) => SendMessage::with_release(msg, cb),
         None => SendMessage::new(msg),
     };
-    WriteCommand::Data(sm)
+    if closing.is_cancelled() {
+        return Ok(());
+    }
+    match send_bulk.try_send(WriteCommand::Data(sm)) {
+        Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => Ok(()),
+        Err(mpsc::error::TrySendError::Full(_)) => Err(PeerError::SendBufferFull),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2098,10 +2057,7 @@ impl UnicastPeer for UnicastPeerRef {
     }
 
     async fn respond(&self, request_hash: u64, topics: Topics) -> Result<(), PeerError> {
-        let cmd = build_response_write_command(request_hash, topics, None);
-        self.send_bulk
-            .try_send(cmd)
-            .map_err(|_| PeerError::SendBufferFull)
+        self.respond_with_release(request_hash, topics, None).await
     }
 
     async fn respond_with_release(
@@ -2110,10 +2066,13 @@ impl UnicastPeer for UnicastPeerRef {
         topics: Topics,
         on_release: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<(), PeerError> {
-        let cmd = build_response_write_command(request_hash, topics, on_release);
-        self.send_bulk
-            .try_send(cmd)
-            .map_err(|_| PeerError::SendBufferFull)
+        enqueue_response(
+            &self.send_bulk,
+            &self.closing,
+            request_hash,
+            topics,
+            on_release,
+        )
     }
 }
 
@@ -2381,7 +2340,7 @@ async fn read_loop_with_progress<St>(
     mut stream: SplitStream<St>,
     incoming_tx: mpsc::Sender<IncomingMessage>,
     send_high_prio_tx: mpsc::Sender<WriteCommand>,
-    _send_message_tags: Arc<RwLock<HashSet<Tag>>>,
+    send_message_tags: Arc<RwLock<HashSet<Tag>>>,
     last_packet_time: Arc<RwLock<Instant>>,
     closing: CancellationToken,
     remote_addr: String,
@@ -2567,22 +2526,10 @@ async fn read_loop_with_progress<St>(
                 if tag == Tag::MsgOfInterest {
                     match unmarshal_msg_of_interest(&payload) {
                         Ok(new_tags) => {
-                            // Send the filter update to the write loop via the
-                            // high-prio channel (matches Go's approach of routing
-                            // through the send channel to avoid locking).
-                            let cmd = WriteCommand::UpdateFilter(new_tags);
-                            // MI filter updates are critical control messages that
-                            // must not be silently dropped.  Use blocking send
-                            // instead of try_send — MI messages are infrequent so
-                            // briefly yielding the read loop is acceptable.
-                            if let Err(e) = send_high_prio_tx.send(cmd).await {
-                                tracing::warn!(
-                                    peer = %remote_addr,
-                                    error = %e,
-                                    "read_loop: failed to enqueue MI filter update, \
-                                     write loop may have closed"
-                                );
-                            }
+                            // Applied here and not through the send queue, as
+                            // go's `handleMessageOfInterest` does: the queue
+                            // may be full, and the last filter wins.
+                            *send_message_tags.write().await = new_tags;
                         }
                         Err(e) => {
                             tracing::warn!(
@@ -2765,35 +2712,9 @@ async fn read_loop_with_progress<St>(
                             }
                         }
                         ForwardingPolicy::Respond => {
-                            // Build a proper TopicMsgResp matching Go's
-                            // wsPeer.Respond():
-                            // 1. Hash the original incoming data
-                            // 2. Append RequestHash topic to handler's
-                            //    response topics
-                            // 3. Serialize and send as TopicMsgResp
-                            let request_hash = hash_topics(&payload);
-                            let request_hash_data = encode_uvarint(request_hash);
-
-                            let mut response_topics = out.topics.unwrap_or_else(Topics::new);
-                            response_topics
-                                .0
-                                .push(Topic::new(RESPONSE_HASH_FIELD, request_hash_data));
-
-                            let serialized = response_topics.marshal();
-                            let resp_msg = OutgoingMessage {
-                                action: ForwardingPolicy::Respond,
-                                tag: Tag::TopicMsgResp,
-                                payload: serialized,
-                                topics: None,
-                            };
-
-                            let cmd = WriteCommand::Data(SendMessage {
-                                msg: resp_msg,
-                                enqueued: Instant::now(),
-                                on_release: None,
-                            });
-                            if let Err(e) = send_high_prio_tx.try_send(cmd) {
-                                tracing::warn!(
+                            let topics = out.topics.unwrap_or_else(Topics::new);
+                            if let Err(e) = peer_sender.respond(&payload, topics) {
+                                tracing::debug!(
                                     peer = %remote_addr,
                                     error = %e,
                                     "read_loop: failed to enqueue response"
@@ -3014,7 +2935,7 @@ async fn write_loop<Sk>(
     }
 }
 
-/// Process a single write command: either a data message or a filter update.
+/// Process a single write command.
 ///
 /// Returns `Ok(())` on success, `Err(reason)` if the connection should close.
 ///
@@ -3043,19 +2964,6 @@ where
     match cmd {
         WriteCommand::VpAbort => {
             send_vp_abort(sink, remote_addr).await;
-            Ok(())
-        }
-        WriteCommand::UpdateFilter(mut new_tags) => {
-            // Always preserve control tags that are needed for protocol
-            // operation, regardless of what the peer requests via
-            // MsgOfInterest.  Go's wsPeer.writeLoopSendMsg replaces
-            // sendMessageTag verbatim, but we add defense-in-depth:
-            // without MI the peer cannot update its interest set, and
-            // without NI identity exchange breaks.
-            new_tags.insert(Tag::MsgOfInterest);
-            new_tags.insert(Tag::NetIDVerification);
-            let mut tags = send_message_tags.write().await;
-            *tags = new_tags;
             Ok(())
         }
         WriteCommand::Ping(payload) => {
@@ -3488,6 +3396,7 @@ mod tests {
     use crate::msg_of_interest::marshal_msg_of_interest;
     use crate::tag::Tag;
     use futures_util::{SinkExt, StreamExt};
+    use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
     use tokio::net::{TcpListener, TcpStream};
 
@@ -3705,84 +3614,181 @@ mod tests {
     // Write command processing
     // -----------------------------------------------------------------------
 
+    /// Port of go's `TestWsPeerMessageOfInterestFilter`: a filter is in force as
+    /// soon as it is read, whatever waits in the send queues, and an invalid one
+    /// closes the connection and changes nothing.
     #[tokio::test]
-    async fn write_command_filter_update() {
-        let (client_ws, _server_ws) = ws_raw_pair().await;
-        let (mut sink, _stream) = client_ws.split();
-        let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-
-        // Verify TX is initially allowed.
-        {
-            let tags = send_message_tags.read().await;
-            assert!(tags.contains(&Tag::Transaction));
-        }
-
-        // Process a filter update removing TX.
-        let mut new_tags = HashSet::new();
-        new_tags.insert(Tag::AgreementVote);
-        let cmd = WriteCommand::UpdateFilter(new_tags);
-
-        let result = process_write_command(
-            cmd,
-            &mut sink,
-            &send_message_tags,
-            "test",
+    async fn message_of_interest_replaces_the_filter_without_the_send_queue() {
+        let (client_ws, server_ws) = ws_raw_pair().await;
+        let (mut client_sink, _client_stream) = client_ws.split();
+        let (_server_sink, server_stream) = server_ws.split();
+        let (incoming_tx, mut incoming_rx) = mpsc::channel(10);
+        // Smaller than the number of filters; no write loop takes from it.
+        let (high_prio_tx, mut high_prio_rx) = mpsc::channel::<WriteCommand>(1);
+        let closing = CancellationToken::new();
+        let filter = Arc::new(RwLock::new(HashSet::from([Tag::Transaction])));
+        let read_task = tokio::spawn(read_loop(
+            server_stream,
+            incoming_tx,
+            high_prio_tx,
+            Arc::clone(&filter),
+            Arc::new(RwLock::new(Instant::now())),
+            closing.clone(),
+            "test-peer".to_string(),
             PeerFeatureFlags::empty(),
-            &None,
-            0,
-            &Arc::new(AtomicBool::new(false)),
-            &mut None,
-            &None,
-        )
-        .await;
-        assert!(result.is_ok());
+            None,
+            None,
+            None,
+            None,
+            make_test_peer_sender(closing.clone()),
+            Arc::new(AtomicBool::new(false)),
+            None,
+        ));
+        let updates: [&[Tag]; 3] = [
+            &[Tag::AgreementVote],
+            &[Tag::Transaction, Tag::AgreementVote],
+            &[Tag::ProposalPayload],
+        ];
+        for tags in updates {
+            let frame = encode_frame(&Tag::MsgOfInterest, &marshal_msg_of_interest(tags)).unwrap();
+            client_sink
+                .send(WsMessage::Binary(frame.into()))
+                .await
+                .unwrap();
+        }
+        // An ordinary message shows that the filters before it were read.
+        let frame = encode_frame(&Tag::Transaction, b"after").unwrap();
+        client_sink
+            .send(WsMessage::Binary(frame.into()))
+            .await
+            .unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(2), incoming_rx.recv())
+            .await
+            .expect("the read loop must not wait for room in the send queue")
+            .unwrap();
+        assert_eq!(next.tag, Tag::Transaction, "a filter is not dispatched");
+        let last = HashSet::from([Tag::ProposalPayload]);
+        assert_eq!(*filter.read().await, last);
+        assert!(high_prio_rx.try_recv().is_err());
 
-        // TX should now be filtered out.
-        let tags = send_message_tags.read().await;
-        assert!(!tags.contains(&Tag::Transaction));
-        assert!(tags.contains(&Tag::AgreementVote));
+        // Only the last filter counts for the next messages.
+        let (out_ws, in_ws) = ws_raw_pair().await;
+        let (mut sink, _out_stream) = out_ws.split();
+        let (_in_sink, mut in_stream) = in_ws.split();
+        for tag in [Tag::Transaction, Tag::AgreementVote, Tag::ProposalPayload] {
+            process_write_command(
+                WriteCommand::Data(SendMessage::new(OutgoingMessage::new(tag, vec![1]))),
+                &mut sink,
+                &filter,
+                "test",
+                PeerFeatureFlags::empty(),
+                &None,
+                0,
+                &Arc::new(AtomicBool::new(false)),
+                &mut None,
+                &None,
+            )
+            .await
+            .unwrap();
+        }
+        let WsMessage::Binary(sent) = in_stream.next().await.unwrap().unwrap() else {
+            panic!("expected a binary message");
+        };
+        assert_eq!(decode_frame(&sent).unwrap().0, Tag::ProposalPayload);
+
+        let frame = encode_frame(&Tag::MsgOfInterest, b"invalid").unwrap();
+        client_sink
+            .send(WsMessage::Binary(frame.into()))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), read_task)
+            .await
+            .expect("an invalid filter ends the connection")
+            .unwrap();
+        assert!(closing.is_cancelled());
+        assert_eq!(*filter.read().await, last);
     }
 
+    /// Port of go's `TestRespondSendQueueFull`: a response that finds the queue
+    /// full is dropped at once, and released.
     #[tokio::test]
-    async fn update_filter_preserves_control_tags() {
-        let (client_ws, _server_ws) = ws_raw_pair().await;
-        let (mut sink, _stream) = client_ws.split();
-        let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
+    async fn respond_drops_the_response_if_the_queue_is_full() {
+        const QUEUE_LEN: usize = 4;
+        let (send_bulk, queue) = mpsc::channel(QUEUE_LEN);
+        let released = Arc::new(AtomicUsize::new(0));
 
-        // Send an UpdateFilter that does NOT include MI or NI.
-        let mut new_tags = HashSet::new();
-        new_tags.insert(Tag::Transaction);
-        let cmd = WriteCommand::UpdateFilter(new_tags);
+        let peer = make_unicast_ref(send_bulk, CancellationToken::new());
+        let respond = || respond_counting(&peer, &released);
+        for _ in 0..QUEUE_LEN {
+            respond().await.unwrap();
+        }
+        assert_eq!(queue.len(), QUEUE_LEN);
+        assert_eq!(released.load(Ordering::SeqCst), 0);
 
-        let result = process_write_command(
-            cmd,
-            &mut sink,
-            &send_message_tags,
-            "test",
-            PeerFeatureFlags::empty(),
-            &None,
-            0,
-            &Arc::new(AtomicBool::new(false)),
-            &mut None,
-            &None,
-        )
-        .await;
-        assert!(result.is_ok());
+        let error = tokio::time::timeout(Duration::from_secs(1), respond())
+            .await
+            .expect("must not wait for room")
+            .unwrap_err();
+        assert!(matches!(error, PeerError::SendBufferFull), "{error:?}");
+        assert_eq!(queue.len(), QUEUE_LEN);
+        assert_eq!(released.load(Ordering::SeqCst), 1);
+    }
 
-        // MI and NI must still be present (defense-in-depth).
-        let tags = send_message_tags.read().await;
-        assert!(
-            tags.contains(&Tag::MsgOfInterest),
-            "MI must be preserved in send filter"
-        );
-        assert!(
-            tags.contains(&Tag::NetIDVerification),
-            "NI must be preserved in send filter"
-        );
-        // The requested tag should also be present.
-        assert!(tags.contains(&Tag::Transaction));
-        // Total should be TX + MI + NI = 3.
-        assert_eq!(tags.len(), 3);
+    /// Port of go's `TestRespondAfterClose`: a response to a closed peer is no
+    /// error, is not queued, and is released once.
+    #[tokio::test]
+    async fn respond_after_close_releases_every_response() {
+        const RESPONSES: usize = 100;
+        // The queue still open (its write loop has not ended yet), full or not,
+        // and gone.
+        for (queue_len, write_loop_ended) in [(SEND_BUFFER_LENGTH, false), (1, false), (1, true)] {
+            let (send_bulk, queue) = mpsc::channel(queue_len);
+            let closing = CancellationToken::new();
+            let released = Arc::new(AtomicUsize::new(0));
+            let peer = make_unicast_ref(send_bulk, closing.clone());
+            let mut queue = Some(queue);
+            let mut expected = RESPONSES;
+            if write_loop_ended {
+                queue = None;
+            } else {
+                if queue_len == 1 {
+                    respond_counting(&peer, &released).await.unwrap();
+                    expected += 1;
+                }
+                closing.cancel();
+            }
+            for _ in 0..RESPONSES {
+                respond_counting(&peer, &released).await.unwrap();
+            }
+            drop(queue);
+            assert_eq!(released.load(Ordering::SeqCst), expected);
+        }
+    }
+
+    fn make_unicast_ref(
+        send_bulk: mpsc::Sender<WriteCommand>,
+        closing: CancellationToken,
+    ) -> UnicastPeerRef {
+        UnicastPeerRef {
+            send_bulk,
+            closing,
+            remote_addr: "test-peer".to_string(),
+            routing_addr: Vec::new(),
+            request_tracker: None,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+        }
+    }
+
+    async fn respond_counting(
+        peer: &UnicastPeerRef,
+        released: &Arc<AtomicUsize>,
+    ) -> Result<(), PeerError> {
+        let released = Arc::clone(released);
+        let on_release = Arc::new(move || {
+            released.fetch_add(1, Ordering::SeqCst);
+        });
+        let topics = Topics::from_vec(vec![Topic::new("val", b"blah".to_vec())]);
+        peer.respond_with_release(1, topics, Some(on_release)).await
     }
 
     /// Ports go-algorand's `TestSendMessageCallbacks`
@@ -4457,76 +4463,6 @@ mod tests {
         closing.cancel();
     }
 
-    // -----------------------------------------------------------------------
-    // Read loop: MI message updates filter
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn read_loop_handles_mi_message() {
-        let (client_ws, server_ws) = ws_raw_pair().await;
-        let (mut client_sink, _client_stream) = client_ws.split();
-        let (_server_sink, server_stream) = server_ws.split();
-
-        let (incoming_tx, mut incoming_rx) = mpsc::channel(10);
-        let (high_prio_tx, mut high_prio_rx) = mpsc::channel::<WriteCommand>(10);
-        let closing = CancellationToken::new();
-        let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-        let last_packet_time = Arc::new(RwLock::new(Instant::now()));
-
-        let closing_clone = closing.clone();
-        let _read_task = tokio::spawn(read_loop(
-            server_stream,
-            incoming_tx,
-            high_prio_tx,
-            send_message_tags,
-            last_packet_time,
-            closing_clone,
-            "test-peer".to_string(),
-            PeerFeatureFlags::empty(),
-            None,
-            None,
-            None,
-            None,
-            make_test_peer_sender(closing.clone()),
-            Arc::new(AtomicBool::new(false)),
-            None,
-        ));
-
-        // Build and send an MI message saying we only want AV and TX.
-        let mi_payload = marshal_msg_of_interest(&[Tag::AgreementVote, Tag::Transaction]);
-        let mi_frame = encode_frame(&Tag::MsgOfInterest, &mi_payload).unwrap();
-        client_sink
-            .send(WsMessage::Binary(mi_frame.into()))
-            .await
-            .unwrap();
-
-        // The MI message should NOT appear on the incoming channel.
-        // Instead, a filter update should appear on the high-prio channel.
-        let cmd = tokio::time::timeout(Duration::from_secs(2), high_prio_rx.recv())
-            .await
-            .expect("timeout waiting for filter update")
-            .expect("channel closed");
-
-        match cmd {
-            WriteCommand::UpdateFilter(tags) => {
-                assert!(tags.contains(&Tag::AgreementVote));
-                assert!(tags.contains(&Tag::Transaction));
-                assert!(!tags.contains(&Tag::ProposalPayload));
-                assert_eq!(tags.len(), 2);
-            }
-            other => panic!("expected UpdateFilter, got: {other:?}"),
-        }
-
-        // Verify MI was not dispatched to the incoming channel.
-        let result = tokio::time::timeout(Duration::from_millis(100), incoming_rx.recv()).await;
-        assert!(
-            result.is_err(),
-            "MI message should not appear on incoming channel"
-        );
-
-        closing.cancel();
-    }
-
     /// Mirrors go's `TestWebsocketNetworkBasicInvalidTags`
     /// (network/wsNetwork_test.go): a peer that sends an MI (message-of-
     /// interest) payload naming an unknown/out-of-protocol tag causes
@@ -4903,13 +4839,6 @@ mod tests {
         };
         let s = format!("{sm:?}");
         assert!(!s.is_empty());
-    }
-
-    #[test]
-    fn write_command_debug() {
-        let cmd = WriteCommand::UpdateFilter(HashSet::new());
-        let s = format!("{cmd:?}");
-        assert!(s.contains("UpdateFilter"));
     }
 
     // -----------------------------------------------------------------------
@@ -5551,7 +5480,8 @@ mod tests {
         let (_server_sink, server_stream) = server_ws.split();
 
         let (incoming_tx, _incoming_rx) = mpsc::channel(10);
-        let (high_prio_tx, mut high_prio_rx) = mpsc::channel::<WriteCommand>(10);
+        let (high_prio_tx, _high_prio_rx) = mpsc::channel::<WriteCommand>(10);
+        let (send_bulk, mut bulk_rx) = mpsc::channel(10);
         let closing = CancellationToken::new();
         let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
         let last_packet_time = Arc::new(RwLock::new(Instant::now()));
@@ -5560,7 +5490,7 @@ mod tests {
         let _read_task = tokio::spawn(read_loop(
             server_stream,
             incoming_tx,
-            high_prio_tx,
+            high_prio_tx.clone(),
             send_message_tags,
             last_packet_time,
             closing_clone,
@@ -5570,7 +5500,13 @@ mod tests {
             None,
             None,
             None,
-            make_test_peer_sender(closing.clone()),
+            Arc::new(PeerSender {
+                send_high_prio: high_prio_tx.clone(),
+                send_bulk,
+                closing: closing.clone(),
+                remote_addr: "test-peer".to_string(),
+                routing_addr: Vec::new(),
+            }),
             Arc::new(AtomicBool::new(false)),
             None,
         ));
@@ -5581,8 +5517,8 @@ mod tests {
             .await
             .unwrap();
 
-        // The Respond action should enqueue a reply on the high-prio channel.
-        let cmd = tokio::time::timeout(Duration::from_secs(2), high_prio_rx.recv())
+        // The Respond action should enqueue a reply on the bulk channel.
+        let cmd = tokio::time::timeout(Duration::from_secs(2), bulk_rx.recv())
             .await
             .expect("timeout waiting for response command")
             .expect("channel closed");
