@@ -22,7 +22,7 @@
 // algod-rust issue #618: it builds the exact hand-rolled msgpack byte
 // sequences used by the Rust unit tests in
 // crates/core/algo-types/src/transaction.rs (required_field_decode_tests
-// module) and feeds them to go-algorand v5.1.1-stable's own generated
+// module) and feeds them to go-algorand v5.1.2-stable's own generated
 // UnmarshalMsg decoders, confirming the real Go decoder accepts/rejects
 // each case the same way the Rust port does.
 //
@@ -182,9 +182,43 @@ func main() {
 		}))
 
 	// ── stateproof.Reveal.Part ──────────────────────────────────
-	results = append(results, decodeReveal("reveal_part_omitted_is_rejected", false, "field: p",
+	results = append(results, decodeReveal("reveal_sig_slot_omitted_is_rejected", false, "field: s",
+		func(b []byte) []byte {
+			b = msgp.AppendMapHeader(b, 1)
+			b = msgp.AppendString(b, "p")
+			b = msgp.AppendMapHeader(b, 1)
+			b = msgp.AppendString(b, "p")
+			b = verifierBytes(b)
+			return b
+		}))
+	results = append(results, decodeReveal("reveal_sig_slot_omitted_is_rejected (empty map)", false, "field: s",
 		func(b []byte) []byte {
 			return msgp.AppendMapHeader(b, 0)
+		}))
+	results = append(results, decodeReveal("sig_slot_without_a_signature_is_rejected", false, "field: s at SigSlot",
+		func(b []byte) []byte {
+			b = msgp.AppendMapHeader(b, 1)
+			b = msgp.AppendString(b, "s")
+			b = msgp.AppendMapHeader(b, 1)
+			b = msgp.AppendString(b, "l")
+			b = msgp.AppendUint64(b, 5)
+			return b
+		}))
+	results = append(results, decodeReveal("merkle_signature_without_a_verifying_key_is_rejected", false, "field: vkey",
+		func(b []byte) []byte {
+			b = msgp.AppendMapHeader(b, 1)
+			b = msgp.AppendString(b, "s")
+			b = msgp.AppendMapHeader(b, 1)
+			b = msgp.AppendString(b, "s")
+			b = msgp.AppendMapHeader(b, 1)
+			b = msgp.AppendString(b, "idx")
+			b = msgp.AppendUint64(b, 5)
+			return b
+		}))
+	results = append(results, decodeReveal("reveal_part_omitted_is_rejected", false, "field: p",
+		func(b []byte) []byte {
+			b = msgp.AppendMapHeader(b, 1)
+			return sigSlotBytes(b)
 		}))
 	results = append(results, decodeReveal("reveal_part_with_zero_pk_is_rejected", false, "field: p",
 		func(b []byte) []byte {
@@ -197,7 +231,8 @@ func main() {
 		}))
 	results = append(results, decodeReveal("reveal_with_part_decodes_successfully", true, "",
 		func(b []byte) []byte {
-			b = msgp.AppendMapHeader(b, 1)
+			b = msgp.AppendMapHeader(b, 2)
+			b = sigSlotBytes(b)
 			b = msgp.AppendString(b, "p")
 			b = msgp.AppendMapHeader(b, 1)
 			b = msgp.AppendString(b, "p")
@@ -221,10 +256,10 @@ func main() {
 	}
 
 	if mismatches > 0 {
-		fmt.Printf("\n%d/%d cases mismatched go-algorand v5.1.1-stable's real decoder\n", mismatches, len(results))
+		fmt.Printf("\n%d/%d cases mismatched go-algorand v5.1.2-stable's real decoder\n", mismatches, len(results))
 		os.Exit(2)
 	}
-	fmt.Printf("\nall %d cases match go-algorand v5.1.1-stable's real decoder\n", len(results))
+	fmt.Printf("\nall %d cases match go-algorand v5.1.2-stable's real decoder\n", len(results))
 }
 
 func decodeTransaction(name string, wantAccept bool, wantErrHas string, build func([]byte) []byte) caseResult {
@@ -270,4 +305,17 @@ func containsSubstr(s, substr string) bool {
 		}
 	}
 	return false
+}
+
+// sigSlotBytes is a Reveal's `s` key and the smallest slot go accepts: a
+// signature with a non-zero verifying key (required since go v5.1.2).
+func sigSlotBytes(b []byte) []byte {
+	b = msgp.AppendString(b, "s")
+	b = msgp.AppendMapHeader(b, 1)
+	b = msgp.AppendString(b, "s")
+	b = msgp.AppendMapHeader(b, 1)
+	b = msgp.AppendString(b, "vkey")
+	b = msgp.AppendMapHeader(b, 1)
+	b = msgp.AppendString(b, "k")
+	return msgp.AppendBytes(b, []byte{1})
 }

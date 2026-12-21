@@ -20,7 +20,7 @@
 
 // Command stateproof-db-oracle is the parity oracle of algod-rust issue
 // #2687: the state-proof worker database `stateproof.sqlite` as go-algorand
-// v5.1.1-stable writes and reads it (stateproof/db.go, stateproof/builder.go).
+// v5.1.2-stable writes and reads it (stateproof/db.go, stateproof/builder.go).
 //
 //	write <path>   go writes a stateproof.sqlite with fixed inputs: go's
 //	               schema, two signatures and the serialized provers
@@ -31,6 +31,9 @@
 //	               of each row
 //	decode         go's protocol.Decode verdict on hand-built spProver
 //	               encodings, as JSON lines
+//	sigdecode      go's protocol.Decode verdict on hand-built
+//	               merklesignature.Signature and sigFromAddr encodings
+//	               (issue #2801), as JSON lines
 //
 // Outputs are committed under crates/core/algo-ledger/tests/fixtures/stateproof_db/
 // and compared by crates/core/algo-ledger/tests/stateproof_db_go_parity.rs.
@@ -45,6 +48,7 @@
 //	/tmp/stateproof-db-oracle write /tmp/go_written.sqlite
 //	/tmp/stateproof-db-oracle dump /tmp/go_written.sqlite > go_written.dump.json
 //	/tmp/stateproof-db-oracle decode > prover_decode_go.jsonl
+//	/tmp/stateproof-db-oracle sigdecode > sig_decode_go.jsonl
 package main
 
 import (
@@ -62,7 +66,7 @@ func fail(err error) {
 
 func main() {
 	if len(os.Args) < 2 {
-		fail(fmt.Errorf("usage: stateproof-db-oracle write <path> | dump <path> | decode"))
+		fail(fmt.Errorf("usage: stateproof-db-oracle write <path> | dump <path> | decode | sigdecode"))
 	}
 	switch os.Args[1] {
 	case "write":
@@ -90,6 +94,14 @@ func main() {
 		os.Stdout.Write(append(out, '\n'))
 	case "decode":
 		for _, c := range stateproof.OracleDecodeCases() {
+			out, err := json.Marshal(c)
+			if err != nil {
+				fail(err)
+			}
+			os.Stdout.Write(append(out, '\n'))
+		}
+	case "sigdecode":
+		for _, c := range stateproof.OracleSigDecodeCases() {
 			out, err := json.Marshal(c)
 			if err != nil {
 				fail(err)

@@ -37,7 +37,7 @@ use std::collections::BTreeMap;
 use serde_bytes::ByteBuf;
 
 use crate::rmp_decode;
-use crate::{Address, BlockHeader, HashFactory, Participant, StateProofMessage};
+use crate::{Address, BlockHeader, HashFactory, MerkleSignature, Participant, StateProofMessage};
 
 /// go `stateproof.VotersAllocBound` (`crypto/stateproof/prover.go`): the
 /// bound of `Participants` and of `spProver.AddrToPos`.
@@ -129,6 +129,41 @@ impl SpProver {
             }
         }
         Ok(())
+    }
+}
+
+/// go `stateproof.sigFromAddr` (`stateproof/signer.go`), the
+/// `protocol.StateProofSigTag` gossip message.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SigFromAddrWire {
+    /// `a`.
+    pub signer_address: Address,
+    /// `r`.
+    pub round: u64,
+    /// `s`; `None` is go's zero signature (the field is not required).
+    pub sig: Option<MerkleSignature>,
+}
+
+impl SigFromAddrWire {
+    /// go `protocol.Decode(bytes, &sigFromAddr)`, with [`SpProver::decode`]'s
+    /// rules.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        rmp_decode::check_msgpack_depth(bytes)?;
+        let _session = rmp_decode::decode_session();
+        let mut s = Self::default();
+        let rd = &mut &bytes[..];
+        for _ in 0..map_fields(rd, &mut s)? {
+            let key = rmp_decode::read_key_bytes(rd)?;
+            match key {
+                b"a" => rmp_decode::read_fixed_bytes_into_go_compat(rd, &mut s.signer_address.0)?,
+                b"r" => s.round = rmp_decode::read_u64(rd)?,
+                b"s" => {
+                    rmp_decode::read_struct_into_opt(rd, &mut s.sig, MerkleSignature::decode_into)?
+                }
+                other => rmp_decode::unknown_key(rd, other)?,
+            }
+        }
+        Ok(s)
     }
 }
 

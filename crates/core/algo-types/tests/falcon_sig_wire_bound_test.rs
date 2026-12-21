@@ -27,11 +27,13 @@
 
 use algo_types::MerkleSignature;
 
-/// `{"sig": bin(n)}` as msgpack.
+/// `{"sig": bin(n), "vkey": {"k": 0x01}}` as msgpack (go v5.1.2 requires a
+/// non-zero `vkey`, #2801).
 fn merkle_sig_with_sig_len(n: usize) -> Vec<u8> {
-    let mut v = vec![0x81, 0xa3, b's', b'i', b'g', 0xc5];
+    let mut v = vec![0x82, 0xa3, b's', b'i', b'g', 0xc5];
     v.extend_from_slice(&(n as u16).to_be_bytes());
     v.extend(std::iter::repeat_n(0xab, n));
+    v.extend_from_slice(b"\xa4vkey\x81\xa1k\xc4\x01\x01");
     v
 }
 

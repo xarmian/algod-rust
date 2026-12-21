@@ -628,52 +628,36 @@ impl Signature {
         buf
     }
 
-    /// Decode from canonical msgpack.
+    /// Decode as go's generated `UnmarshalMsg` does: unknown keys are errors
+    /// and `vkey` is required (`codec:"vkey,required"`, go v5.1.2). Returns the
+    /// bytes after the value.
     pub fn from_msgpack(data: &[u8]) -> Result<(Self, &[u8]), String> {
-        let (map_len, mut cur) =
-            read_map_header(data).map_err(|e| format!("Signature map header: {e}"))?;
+        let mut rd = data;
+        let wire = algo_types::MerkleSignature::decode_from_reader(&mut rd).map_err(|e| {
+            let why = std::error::Error::source(&e).map(|s| s.to_string());
+            format!("Signature: {}", why.unwrap_or_else(|| e.to_string()))
+        })?;
+        Ok((Self::from_wire(Some(&wire))?, rd))
+    }
 
-        let mut result = Signature::default();
-
-        for _ in 0..map_len {
-            let (key, rest) = read_str(cur).map_err(|e| format!("Signature field key: {e}"))?;
-            cur = rest;
-
-            match key {
-                "idx" => {
-                    let (val, rest) =
-                        read_uint64(cur).map_err(|e| format!("Signature idx: {e}"))?;
-                    result.vector_commitment_index = val;
-                    cur = rest;
-                }
-                "prf" => {
-                    let (proof, consumed) = merklearray::SingleLeafProof::decode_msgpack(cur)
-                        .map_err(|e| format!("Signature prf: {e}"))?;
-                    result.proof = proof;
-                    cur = &cur[consumed..];
-                }
-                "sig" => {
-                    // go `FalconSignature []byte` -> `ReadBytesBytes`
-                    // (issue #2063): bin/str/nil/uint8-array.
-                    let (val, rest) =
-                        read_bytes_go(cur).map_err(|e| format!("Signature sig: {e}"))?;
-                    result.signature = val;
-                    cur = rest;
-                }
-                "vkey" => {
-                    let (vk, rest) = FalconVerifier::from_msgpack(cur)
-                        .map_err(|e| format!("Signature vkey: {e}"))?;
-                    result.verifying_key = vk;
-                    cur = rest;
-                }
-                _ => {
-                    cur = skip_msgpack_value(cur)
-                        .map_err(|e| format!("Signature skip '{key}': {e}"))?;
-                }
-            }
+    /// From the wire form; an absent field is go's zero value.
+    pub fn from_wire(sig: Option<&algo_types::MerkleSignature>) -> Result<Self, String> {
+        let Some(sig) = sig else {
+            return Ok(Self::default());
+        };
+        let mut verifying_key = FalconVerifier::default();
+        if let Some(fv) = &sig.verifying_key {
+            let n = fv.public_key.len().min(verifying_key.k.len());
+            verifying_key.k[..n].copy_from_slice(&fv.public_key[..n]);
         }
-
-        Ok((result, cur))
+        Ok(Self {
+            signature: sig.signature.to_vec(),
+            vector_commitment_index: sig.vector_commitment_index,
+            proof: merklearray::SingleLeafProof {
+                proof: merklearray::Proof::from_wire(sig.proof.as_ref())?,
+            },
+            verifying_key,
+        })
     }
 }
 
@@ -1344,13 +1328,6 @@ fn read_exact_go<const N: usize>(data: &[u8]) -> Result<([u8; N], &[u8]), String
     Ok((v, rd))
 }
 
-/// go `msgp.ReadBytesBytes` for a `[]byte` field (issue #2063).
-fn read_bytes_go(data: &[u8]) -> Result<(Vec<u8>, &[u8]), String> {
-    let mut rd = data;
-    let v = algo_types::go_msgp::read_bytes_go_compat(&mut rd).map_err(|e| e.to_string())?;
-    Ok((v, rd))
-}
-
 /// Read a msgpack binary blob, returning (&[u8], remaining_bytes).
 fn read_bin(data: &[u8]) -> Result<(&[u8], &[u8]), String> {
     if data.is_empty() {
@@ -1843,10 +1820,13 @@ mod tests {
         let (ver, _) = Verifier::from_msgpack(&enc).unwrap();
         assert_eq!(&ver.commitment[..3], &[1, 2, 0]);
         // Signature.sig []byte as str and as nil (empty).
-        enc = vec![0x81, 0xa3, b's', b'i', b'g', 0xa2, 1, 2];
+        let vkey = [0xa4, b'v', b'k', b'e', b'y', 0x81, 0xa1, b'k', 0xa1, 1];
+        enc = vec![0x82, 0xa3, b's', b'i', b'g', 0xa2, 1, 2];
+        enc.extend(vkey);
         let (sig, _) = Signature::from_msgpack(&enc).unwrap();
         assert_eq!(sig.signature, vec![1, 2]);
-        enc = vec![0x81, 0xa3, b's', b'i', b'g', 0xc0];
+        enc = vec![0x82, 0xa3, b's', b'i', b'g', 0xc0];
+        enc.extend(vkey);
         let (sig, _) = Signature::from_msgpack(&enc).unwrap();
         assert!(sig.signature.is_empty());
     }
@@ -2141,14 +2121,14 @@ mod tests {
         assert_eq!(decoded.verifying_key.k[0], 0x42);
     }
 
+    /// go v5.1.2 `TestMarshalUnmarshalSignature`: the zero value encodes to the
+    /// empty map, which lacks the required `vkey` and so does not decode.
     #[test]
-    fn test_signature_empty_roundtrip() {
-        let sig = Signature::default();
-        let encoded = sig.to_msgpack();
+    fn a_zero_signature_encodes_but_does_not_decode() {
+        let encoded = Signature::default().to_msgpack();
         assert_eq!(encoded, vec![0x80]);
-        let (decoded, rest) = Signature::from_msgpack(&encoded).unwrap();
-        assert!(rest.is_empty());
-        assert!(decoded.is_zero());
+        let err = Signature::from_msgpack(&encoded).unwrap_err();
+        assert_eq!(err, "Signature: missing required field 'vkey'");
     }
 
     #[test]

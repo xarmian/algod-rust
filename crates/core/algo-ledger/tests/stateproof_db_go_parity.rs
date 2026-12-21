@@ -30,15 +30,18 @@
 //!   and `loadSignaturesIntoProver` of each prover row, the proof it builds);
 //! - `prover_decode_go.jsonl`: go's `protocol.Decode` verdict and re-encoding
 //!   of hand-built `spProver` blobs;
+//! - `sig_decode_go.jsonl`: the same for hand-built signatures (a `sigs` row)
+//!   and `sigFromAddr` gossip messages (issue #2801);
 //! - `rust_written.dump.json`: go's reading of the file
 //!   [`write_the_rust_written_file`] writes (the workflow runs this test with
 //!   `STATEPROOF_DB_RUST_OUT` and dumps the result with go).
 
 use std::path::{Path, PathBuf};
 
-use algo_consensus_crypto::stateproof as crypto_sp;
+use algo_consensus_crypto::{merklesig, stateproof as crypto_sp};
 use algo_ledger::stateproof_worker::{
     db, prover_entry_of, sp_prover_of, state_proof_body_from_crypto, ProverEntry, SigCollector,
+    SigFromAddr,
 };
 use algo_types::sp_prover::SpProver;
 use serde_json::Value;
@@ -360,6 +363,36 @@ fn prover_decode_matches_go() {
         n += 1;
     }
     assert!(n >= 30, "{n} cases");
+}
+
+/// go's `protocol.Decode` on hand-built `sigs` rows and `sigFromAddr` gossip
+/// messages (issue #2801, `vkey` required since go v5.1.2): the same
+/// accept/reject, the same re-encoding.
+#[test]
+fn signature_decode_matches_go() {
+    let text = std::fs::read_to_string(fixture_dir().join("sig_decode_go.jsonl")).unwrap();
+    let mut wrong = Vec::new();
+    let (mut n, mut missing_vkey) = (0, 0);
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let case: Value = serde_json::from_str(line).unwrap();
+        let raw = hex::decode(s(&case["hex"])).unwrap();
+        let got = match s(&case["kind"]) {
+            "sig" => merklesig::Signature::from_msgpack(&raw).map(|(sig, _)| sig.to_msgpack()),
+            _ => SigFromAddr::from_msgpack(&raw).map(|sfa| sfa.to_msgpack()),
+        };
+        let go_error = s(&case["error"]);
+        let same = match &got {
+            Ok(enc) => go_error.is_empty() && hex::encode(enc) == s(&case["reencode"]),
+            Err(_) => !go_error.is_empty(),
+        };
+        if !same {
+            wrong.push(format!("{} {}: {got:?}", case["kind"], case["name"]));
+        }
+        missing_vkey += go_error.contains("missing required field: vkey") as usize;
+        n += 1;
+    }
+    assert!(n >= 50 && missing_vkey >= 14, "{n} cases, {missing_vkey}");
+    assert!(wrong.is_empty(), "differ from go:\n{}", wrong.join("\n"));
 }
 
 /// Issue #2687 criterion (b): algod-rust writes `stateproof.sqlite` with its

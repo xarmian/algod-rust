@@ -61,9 +61,8 @@ use algo_consensus_crypto::{merklearray, merklesig, stateproof as crypto_sp};
 use algo_error::AlgoError;
 use algo_types::consensus::{consensus_params_for_version, ConsensusParams};
 use algo_types::{
-    FalconVerifier as WireFalconVerifier, MerkleProof as WireMerkleProof,
-    MerkleSignature as WireMerkleSignature, Participant as WireParticipant, Reveal as WireReveal,
-    SigSlotCommit as WireSigSlotCommit, StateProofBody, StateProofMessage, Transaction,
+    Participant as WireParticipant, Reveal as WireReveal, SigSlotCommit as WireSigSlotCommit,
+    StateProofBody, StateProofMessage, Transaction,
 };
 use sha2::{Digest, Sha256};
 
@@ -502,83 +501,11 @@ pub fn state_proof_message_hash(msg: &StateProofMessage) -> crypto_sp::MessageHa
 
 /// Convert a wire `HashFactory` to its crypto-layer equivalent.
 ///
-/// A missing wire field decodes as go-algorand's zero value (`HashType(0)` =
-/// `Sha512_256`) -- a *valid* (if, for `StateProofBasic`, wrong) hash type,
-/// matching go's non-pointer struct field semantics. Only a raw `hash_type`
-/// that doesn't correspond to any known [`merklearray::HashType`] variant is
-/// an error: go-algorand's own decoder places no such restriction (the wire
-/// value is just a `uint16`), and letting an out-of-range value flow to
-/// `HashType::from_u16` producing `None` here — rather than silently
-/// substituting a default, as the pre-fix code did — surfaces it as a real
-/// rejection instead of masking it as an ordinary (if wrong) algorithm
-/// choice that `verify_state_proof_algorithms` would otherwise catch.
-fn convert_hash_factory(
-    hf: Option<&algo_types::HashFactory>,
-) -> Result<merklearray::HashFactory, String> {
-    match hf {
-        None => Ok(merklearray::HashFactory::default()),
-        Some(h) => merklearray::HashType::from_u16(h.hash_type)
-            .map(merklearray::HashFactory::new)
-            .ok_or_else(|| {
-                format!(
-                    "state proof uses an unrecognized hash algorithm: {}",
-                    h.hash_type
-                )
-            }),
-    }
-}
-
-fn convert_merkle_proof(p: Option<&WireMerkleProof>) -> Result<merklearray::Proof, String> {
-    let Some(p) = p else {
-        return Ok(merklearray::Proof::default());
-    };
-    let path = p
-        .path
-        .as_ref()
-        .map(|entries| {
-            entries
-                .iter()
-                .map(|e| e.as_ref().map(|b| b.to_vec()).unwrap_or_default())
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(merklearray::Proof {
-        path,
-        hash_factory: convert_hash_factory(p.hash_factory.as_ref())?,
-        tree_depth: p.tree_depth,
-    })
-}
-
-fn convert_falcon_verifier(fv: Option<&WireFalconVerifier>) -> merklesig::FalconVerifier {
-    let mut out = merklesig::FalconVerifier::default();
-    if let Some(fv) = fv {
-        let n = fv.public_key.len().min(out.k.len());
-        out.k[..n].copy_from_slice(&fv.public_key[..n]);
-    }
-    out
-}
-
-fn convert_merkle_signature(
-    sig: Option<&WireMerkleSignature>,
-) -> Result<merklesig::Signature, String> {
-    let Some(sig) = sig else {
-        return Ok(merklesig::Signature::default());
-    };
-    Ok(merklesig::Signature {
-        signature: sig.signature.to_vec(),
-        vector_commitment_index: sig.vector_commitment_index,
-        proof: merklearray::SingleLeafProof {
-            proof: convert_merkle_proof(sig.proof.as_ref())?,
-        },
-        verifying_key: convert_falcon_verifier(sig.verifying_key.as_ref()),
-    })
-}
-
 fn convert_sig_slot(slot: Option<&WireSigSlotCommit>) -> Result<crypto_sp::SigSlotCommit, String> {
     match slot {
         None => Ok(crypto_sp::SigSlotCommit::default()),
         Some(s) => Ok(crypto_sp::SigSlotCommit {
-            sig: convert_merkle_signature(s.sig.as_ref())?,
+            sig: merklesig::Signature::from_wire(s.sig.as_ref())?,
             l: s.l,
         }),
     }
@@ -621,8 +548,8 @@ fn convert_state_proof(sp: &StateProofBody) -> Result<crypto_sp::StateProof, Str
     Ok(crypto_sp::StateProof {
         sig_commit: sp.sig_commit.to_vec(),
         signed_weight: sp.signed_weight,
-        sig_proofs: convert_merkle_proof(sp.sig_proofs.as_ref())?,
-        part_proofs: convert_merkle_proof(sp.part_proofs.as_ref())?,
+        sig_proofs: merklearray::Proof::from_wire(sp.sig_proofs.as_ref())?,
+        part_proofs: merklearray::Proof::from_wire(sp.part_proofs.as_ref())?,
         merkle_signature_salt_version: sp.merkle_signature_salt_version,
         reveals,
         positions_to_reveal: sp.positions_to_reveal.clone().unwrap_or_default(),
@@ -634,7 +561,10 @@ mod tests {
     use super::*;
     use crate::state::LedgerState;
     use algo_types::consensus::CONSENSUS_V41;
-    use algo_types::{Address, BlockHeader, Round};
+    use algo_types::{
+        Address, BlockHeader, FalconVerifier as WireFalconVerifier, MerkleProof as WireMerkleProof,
+        MerkleSignature as WireMerkleSignature, Round,
+    };
     use serde_bytes::ByteBuf;
     use std::collections::BTreeMap as StdBTreeMap;
 
@@ -1510,7 +1440,7 @@ mod tests {
             (3u16, merklearray::HashType::Sha512),
         ] {
             let wire = algo_types::HashFactory { hash_type: raw };
-            let got = convert_hash_factory(Some(&wire)).unwrap();
+            let got = merklearray::HashFactory::from_wire(Some(&wire)).unwrap();
             assert_eq!(got.hash_type, expected, "raw hash_type {raw}");
         }
     }
@@ -1522,14 +1452,14 @@ mod tests {
         // (if, for StateProofBasic, wrong) algorithm -- not an error here.
         // `verify_state_proof_algorithms` is what rejects it as the wrong
         // algorithm for the protocol.
-        let got = convert_hash_factory(None).unwrap();
+        let got = merklearray::HashFactory::from_wire(None).unwrap();
         assert_eq!(got.hash_type, merklearray::HashType::Sha512_256);
     }
 
     #[test]
     fn convert_hash_factory_rejects_unrecognized_hash_type() {
         let wire = algo_types::HashFactory { hash_type: 99 };
-        let err = convert_hash_factory(Some(&wire)).unwrap_err();
+        let err = merklearray::HashFactory::from_wire(Some(&wire)).unwrap_err();
         assert!(err.contains("unrecognized hash algorithm"), "got: {err}");
     }
 

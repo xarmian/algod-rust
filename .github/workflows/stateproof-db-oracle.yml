@@ -108,6 +108,7 @@ jobs:
           cmp "$RUNNER_TEMP/a/stateproof.sqlite" "$RUNNER_TEMP/b/stateproof.sqlite" \
             && echo "go writes byte-identical files" || echo "::notice::the two go-written files differ byte-wise (dumps are equal)"
           "$O" decode > "$OUT/prover_decode_go.jsonl"
+          "$O" sigdecode > "$OUT/sig_decode_go.jsonl"
           sqlite3 "$OUT/go_written.sqlite" .dump
           cat "$OUT/go_written.dump.json"
           cat "$OUT/prover_decode_go.jsonl"
@@ -122,6 +123,7 @@ jobs:
           OUT="$RUNNER_TEMP/out"
           diff -u "$FIX/go_written.dump.json" "$OUT/go_written.dump.json"
           diff -u "$FIX/prover_decode_go.jsonl" "$OUT/prover_decode_go.jsonl"
+          diff -u "$FIX/sig_decode_go.jsonl" "$OUT/sig_decode_go.jsonl"
           mkdir -p "$RUNNER_TEMP/committed"
           cp "$FIX/go_written.sqlite" "$RUNNER_TEMP/committed/stateproof.sqlite"
           "$O" dump "$RUNNER_TEMP/committed/stateproof.sqlite" > "$OUT/committed_go_written.dump.json"

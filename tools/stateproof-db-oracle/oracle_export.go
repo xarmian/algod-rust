@@ -22,7 +22,7 @@
 // stateproof/zz_oracle_export.go) by .github/workflows/stateproof-db-oracle.yml
 // so that tools/stateproof-db-oracle/main.go can call go's own unexported
 // state-proof database code (makeStateProofDB, addPendingSig, persistProver,
-// getProver, spProver's msgp codec, insertSig) at v5.1.1-stable. Issue #2687.
+// getProver, spProver's msgp codec, insertSig) at v5.1.2-stable. Issue #2687.
 
 package stateproof
 
@@ -639,5 +639,93 @@ func OracleDecodeCases() []OracleDecodeCase {
 		}
 		out = append(out, c)
 	}
+	return out
+}
+
+// OracleSigDecodeCase is one hand-built merklesignature.Signature ("sig", a
+// sigs row) or sigFromAddr ("sfa", a gossip message) and go's verdict. Issue
+// #2801.
+type OracleSigDecodeCase struct {
+	Name     string `json:"name"`
+	Kind     string `json:"kind"`
+	Hex      string `json:"hex"`
+	Error    string `json:"error"`
+	Reencode string `json:"reencode"`
+}
+
+// OracleSigDecodeCases runs protocol.Decode on every case.
+func OracleSigDecodeCases() []OracleSigDecodeCase {
+	k := mbin(fill(crypto.Falcon1024PublicKeySize, 0x77))
+	zeroK := mbin(fill(crypto.Falcon1024PublicKeySize, 0))
+	vkey := mmap("k", k)
+	sig := mbin([]byte{0xba, 0, 1})
+	full := mmap("idx", mu(1), "prf", mmap("hsh", mmap("t", mu(1)), "td", mu(1)), "sig", sig, "vkey", vkey)
+	addr := mbin(fill(32, 0x11))
+
+	// the encodings of a signature, on their own and as a message's `s`
+	sigs := []struct {
+		name string
+		raw  []byte
+	}{
+		{"full", full},
+		{"vkey_only", mmap("vkey", vkey)},
+		{"empty_map", mmap()},
+		{"nil", mnil()},
+		{"vkey_missing", mmap("idx", mu(1), "sig", sig)},
+		{"vkey_nil", mmap("sig", sig, "vkey", mnil())},
+		{"vkey_empty_map", mmap("sig", sig, "vkey", mmap())},
+		{"vkey_zero_key", mmap("sig", sig, "vkey", mmap("k", zeroK))},
+		{"vkey_nil_key", mmap("sig", sig, "vkey", mmap("k", mnil()))},
+		{"vkey_short_key", mmap("vkey", mmap("k", mbin([]byte{7})))},
+		{"vkey_unknown_key", mmap("vkey", mmap("k", k, "zz", mu(1)))},
+		{"vkey_repeated_empty", mmap("vkey", vkey, "vkey", mmap())},
+		{"vkey_repeated_nil", mmap("vkey", vkey, "vkey", mnil())},
+		{"unknown_key", mmap("vkey", vkey, "zz", mu(1))},
+		{"unsorted_keys", mmap("vkey", vkey, "idx", mu(1))},
+		{"sig_too_long", mmap("sig", mbin(fill(crypto.Falcon1024MaxSignatureSize+1, 1)), "vkey", vkey)},
+		{"sig_too_long_and_vkey_missing", mmap("sig", mbin(fill(crypto.Falcon1024MaxSignatureSize+1, 1)))},
+		{"hash_type_unknown", mmap("prf", mmap("hsh", mmap("t", mu(4))), "vkey", vkey)},
+		{"array", marr(sig, mu(1), mmap(), vkey)},
+		{"string", mstr("x")},
+	}
+	var out []OracleSigDecodeCase
+	add := func(kind, name string, raw []byte) {
+		c := OracleSigDecodeCase{Name: name, Kind: kind, Hex: hex.EncodeToString(raw)}
+		var s merklesignature.Signature
+		var m sigFromAddr
+		var v interface {
+			msgp.Marshaler
+			msgp.Unmarshaler
+		} = &s
+		if kind == "sfa" {
+			v = &m
+		}
+		if err := protocol.Decode(raw, v); err != nil {
+			c.Error = err.Error()
+		} else {
+			c.Reencode = hex.EncodeToString(protocol.Encode(v))
+		}
+		out = append(out, c)
+	}
+	for _, s := range sigs {
+		add("sig", s.name, s.raw)
+		add("sfa", "s_"+s.name, mmap("a", addr, "r", mu(512), "s", s.raw))
+	}
+	add("sig", "trailing_bytes", append(append([]byte{}, full...), 0xc0))
+	add("sfa", "empty_map", mmap())
+	add("sfa", "nil", mnil())
+	add("sfa", "s_missing", mmap("a", addr, "r", mu(512)))
+	add("sfa", "a_short", mmap("a", mbin([]byte{4, 5}), "s", full))
+	add("sfa", "a_nil", mmap("a", mnil(), "s", full))
+	add("sfa", "a_int", mmap("a", mu(5), "s", full))
+	add("sfa", "r_nil", mmap("r", mnil(), "s", full))
+	add("sfa", "r_string", mmap("r", mstr("5"), "s", full))
+	add("sfa", "r_negative", mmap("r", mi(-1), "s", full))
+	add("sfa", "s_repeated_without_vkey", mmap("s", full, "s", mmap("idx", mu(9))))
+	add("sfa", "s_repeated_nil", mmap("s", full, "s", mnil()))
+	add("sfa", "unknown_key", mmap("a", addr, "s", full, "zz", mu(1)))
+	add("sfa", "array", marr(addr, mu(512), full))
+	add("sfa", "trailing_bytes", append(mmap("s", full), 0xc0))
+	add("sfa", "truncated", mmap("a", addr, "s", full)[:40])
 	return out
 }
