@@ -56,6 +56,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::WebSocket;
 use axum::extract::{ConnectInfo, Path, State, WebSocketUpgrade};
 use axum::response::IntoResponse;
@@ -456,6 +457,10 @@ pub struct WebsocketNetworkConfig {
     /// with no consuming code path at all. See
     /// [`crate::handshake::effective_protocol_versions`].
     pub network_protocol_version: String,
+
+    /// go `EnableGossipService`: whether the listener serves gossip
+    /// connections.
+    pub enable_gossip_service: bool,
 }
 
 /// Default block-service memory cap: 500,000,000 bytes.
@@ -504,6 +509,7 @@ impl Default for WebsocketNetworkConfig {
             use_x_forwarded_for_address_field: String::new(),
             enable_vote_compression: true,
             network_protocol_version: String::new(),
+            enable_gossip_service: true,
         }
     }
 }
@@ -538,6 +544,63 @@ pub enum PeerDirection {
     Outbound,
     /// This peer connected to us.
     Inbound,
+}
+
+/// The accepted connections, per remote host, that passed the connection limits
+/// and are not registered as peers yet (go `incomingPending`,
+/// `incomingPendingTotal`).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct IncomingPending {
+    by_host: HashMap<String, usize>,
+    total: usize,
+}
+
+impl IncomingPending {
+    fn add(&mut self, host: &str) {
+        *self.by_host.entry(host.to_string()).or_default() += 1;
+        self.total += 1;
+    }
+
+    /// Does nothing if `host` has no pending connection.
+    fn release(&mut self, host: &str) {
+        let Some(count) = self.by_host.get_mut(host) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            self.by_host.remove(host);
+        }
+        self.total -= 1;
+    }
+}
+
+/// The place of one accepted connection in [`IncomingPending`], given back on
+/// drop unless `add_peer` has registered the peer.
+struct PendingConnection {
+    pending: Arc<std::sync::Mutex<IncomingPending>>,
+    host: String,
+    registered: bool,
+}
+
+impl Drop for PendingConnection {
+    fn drop(&mut self) {
+        if !self.registered {
+            self.pending
+                .lock()
+                .expect("incoming_pending lock poisoned")
+                .release(&self.host);
+        }
+    }
+}
+
+/// The limit that [`WebsocketNetwork::reserve_incoming_connection`] found
+/// reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IncomingLimit {
+    /// `IncomingConnectionsLimit`
+    Total,
+    /// `MaxConnectionsPerIP`
+    PerIp,
 }
 
 /// Metadata we track for each active peer alongside the handle.
@@ -636,6 +699,10 @@ pub struct WebsocketNetwork {
 
     /// Per-IP connection tracker for inbound connections.
     connection_tracker: Arc<ConnectionTracker>,
+
+    /// The accepted connections that are not in `peers` yet. Lock `peers`
+    /// first.
+    incoming_pending: Arc<std::sync::Mutex<IncomingPending>>,
 
     /// Set once a warning has been logged about
     /// `use_x_forwarded_for_address_field` being configured but not
@@ -809,6 +876,7 @@ impl WebsocketNetwork {
             tasks: Mutex::new(Vec::new()),
             node_random: node_random.to_string(),
             connection_tracker: Arc::new(ConnectionTracker::new(Duration::from_secs(1))),
+            incoming_pending: Arc::default(),
             misconfigured_x_forwarded_for: std::sync::atomic::AtomicBool::new(false),
             listen_addr: std::sync::Mutex::new(None),
             registered_handlers: std::sync::Mutex::new(Vec::new()),
@@ -1195,12 +1263,14 @@ impl WebsocketNetwork {
     /// recorded here only so [`Self::peer_outgoing_message_filter`] can
     /// expose this one connection's dedup state; it must be a fresh
     /// instance per call, never one shared with another peer (issue #803).
+    ///
+    /// Returns whether the peer was registered.
     pub async fn add_peer(
         &self,
         mut handle: PeerHandle,
         direction: PeerDirection,
         outgoing_filter: Option<Arc<MessageFilter>>,
-    ) {
+    ) -> bool {
         let addr = handle.remote_addr().to_string();
 
         // Take the incoming receiver before storing the handle.
@@ -1221,7 +1291,16 @@ impl WebsocketNetwork {
                 tracing::debug!(addr = %addr, "network is stopping, dropping peer");
                 handle.close();
                 release_identity_claim(&self.identity_dedup_hook, &addr, &handle);
-                return;
+                return false;
+            }
+            if direction == PeerDirection::Inbound {
+                // `peers` counts the connection from here on
+                if let Some(host) = handle.origin_address() {
+                    self.incoming_pending
+                        .lock()
+                        .expect("incoming_pending lock poisoned")
+                        .release(host);
+                }
             }
             // Issue #1105: only outgoing connections are ever eligible to hold a
             // throttled-connection slot (go only assigns
@@ -1402,6 +1481,45 @@ impl WebsocketNetwork {
             let mut tasks = self.tasks.lock().await;
             tasks.push(recv_task);
         }
+        true
+    }
+
+    /// Count the incoming connections, in total and from `host`, both
+    /// registered and pending. If they are below `IncomingConnectionsLimit` and
+    /// `MaxConnectionsPerIP`, this connection becomes a pending one. Counting
+    /// and adding under one lock keeps concurrent handshakes from all passing
+    /// the limits.
+    async fn reserve_incoming_connection(
+        &self,
+        host: String,
+    ) -> Result<PendingConnection, IncomingLimit> {
+        let peers = self.peers.write().await;
+        let mut pending = self
+            .incoming_pending
+            .lock()
+            .expect("incoming_pending lock poisoned");
+        let mut total = pending.total;
+        let mut from_host = pending.by_host.get(&host).copied().unwrap_or(0);
+        for peer in peers.values() {
+            if peer.direction == PeerDirection::Inbound {
+                total += 1;
+                if peer.handle.origin_address() == Some(&host) {
+                    from_host += 1;
+                }
+            }
+        }
+        if total >= self.config.incoming_connections_limit as usize {
+            return Err(IncomingLimit::Total);
+        }
+        if from_host >= self.config.max_connections_per_ip as usize {
+            return Err(IncomingLimit::PerIp);
+        }
+        pending.add(&host);
+        Ok(PendingConnection {
+            pending: self.incoming_pending.clone(),
+            host,
+            registered: false,
+        })
     }
 
     /// Remove a peer from the registry by address and close its connection.
@@ -1845,7 +1963,7 @@ impl WebsocketNetwork {
         let gossip_path = "/v1/{genesis_id}/gossip";
 
         let mut app = Router::new()
-            .route(gossip_path, axum::routing::get(gossip_upgrade_handler))
+            .route(gossip_path, axum::routing::any(gossip_upgrade_handler))
             .with_state(Arc::clone(self));
 
         // Merge health service.
@@ -1925,7 +2043,9 @@ impl WebsocketNetwork {
     async fn start_relay_server(
         self: &Arc<Self>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use crate::http_server::{serve_connection, RequestBody, READ_TIMEOUT};
         use crate::listener::RejectingLimitListener;
+        use crate::read_progress::ProgressIo;
         use tower_service::Service;
 
         let bind_addr = match &self.config.net_address {
@@ -2029,15 +2149,13 @@ impl WebsocketNetwork {
                                     max_message_read_duration,
                                     false,
                                 );
-                                let read_progress_ext = InboundReadProgress(Some(progress));
-
-                                // Wrap the tower service so hyper 1.x can use it.
+                                let read_progress = InboundReadProgress(Some(progress));
                                 let inner_svc =
                                     hyper_util::service::TowerToHyperService::new(svc);
-                                let hyper_svc = hyper::service::service_fn(
-                                    move |mut req: hyper::Request<hyper::body::Incoming>| {
-                                        req.extensions_mut().insert(read_progress_ext.clone());
-                                        hyper::service::Service::call(&inner_svc.clone(), req)
+                                let svc = hyper::service::service_fn(
+                                    move |mut req: hyper::Request<RequestBody>| {
+                                        req.extensions_mut().insert(read_progress.clone());
+                                        hyper::service::Service::call(&inner_svc, req)
                                     },
                                 );
 
@@ -2046,25 +2164,11 @@ impl WebsocketNetwork {
                                 // connection slot is held for its lifetime.
                                 let tls = tls_acceptor.clone();
                                 tokio::spawn(async move {
-                                    if let Some(acceptor) = tls {
-                                        // TLS-wrapped connection.
+                                    let served = if let Some(acceptor) = tls {
                                         match acceptor.accept(stream).await {
-                                            Ok(tls_stream) => {
-                                                let io = hyper_util::rt::TokioIo::new(
-                                                    crate::read_progress::ProgressIo::with_tap(
-                                                        tls_stream, read_tap,
-                                                    ),
-                                                );
-                                                let conn = hyper::server::conn::http1::Builder::new()
-                                                    .serve_connection(io, hyper_svc)
-                                                    .with_upgrades();
-                                                if let Err(e) = conn.await {
-                                                    tracing::debug!(
-                                                        addr = %remote_addr,
-                                                        error = %e,
-                                                        "TLS connection error"
-                                                    );
-                                                }
+                                            Ok(stream) => {
+                                                let io = ProgressIo::with_tap(stream, read_tap);
+                                                serve_connection(io, svc, READ_TIMEOUT).await
                                             }
                                             Err(e) => {
                                                 tracing::debug!(
@@ -2072,25 +2176,19 @@ impl WebsocketNetwork {
                                                     error = %e,
                                                     "TLS handshake failed"
                                                 );
+                                                Ok(())
                                             }
                                         }
                                     } else {
-                                        // Plain TCP connection.
-                                        let io = hyper_util::rt::TokioIo::new(
-                                            crate::read_progress::ProgressIo::with_tap(
-                                                stream, read_tap,
-                                            ),
+                                        let io = ProgressIo::with_tap(stream, read_tap);
+                                        serve_connection(io, svc, READ_TIMEOUT).await
+                                    };
+                                    if let Err(e) = served {
+                                        tracing::debug!(
+                                            addr = %remote_addr,
+                                            error = %e,
+                                            "connection error"
                                         );
-                                        let conn = hyper::server::conn::http1::Builder::new()
-                                            .serve_connection(io, hyper_svc)
-                                            .with_upgrades();
-                                        if let Err(e) = conn.await {
-                                            tracing::debug!(
-                                                addr = %remote_addr,
-                                                error = %e,
-                                                "connection error"
-                                            );
-                                        }
                                     }
                                     drop(conn_guard);
                                 });
@@ -3071,68 +3169,29 @@ enum ValidationResult {
     Ok {
         matched_version: String,
         tracking_ip: std::net::IpAddr,
+        pending: PendingConnection,
     },
     /// Validation failed — return this response to the client.
     Rejected(axum::response::Response),
 }
 
-/// Validate an incoming gossip WebSocket connection.
-///
-/// Checks (matching Go's `ServeHTTP` flow):
-/// 1. Genesis ID in the URL path matches ours
-/// 2. Protocol version is compatible
-/// 3. Resolve the tracking address (raw socket, or X-Forwarded-For override)
-/// 4. Track the connection (atomically, before limit checks)
-/// 5. Per-IP connection limit
-/// 6. Per-IP rate limit
-/// 7. Self-loop detection (NodeRandom header)
-///
-/// The connection is tracked at the start of validation so that concurrent
-/// handshakes from the same IP cannot all pass stale counters. If validation
-/// fails after tracking, [`ConnectionTracker::release_connection`] is called
-/// to undo the tracking.
-fn validate_incoming_connection(
+/// Validate an incoming gossip WebSocket connection: go's `RequestTracker` rate
+/// limit, then the checks of `WebsocketNetwork.ServeHTTP` in its order: the
+/// connection limits, the protocol version, the genesis ID, and the random ID
+/// that tells a connection to itself.
+async fn validate_incoming_connection(
     network: &WebsocketNetwork,
     genesis_id_from_path: &str,
     headers: &HeaderMap,
     remote_ip: std::net::IpAddr,
 ) -> ValidationResult {
-    // 1. Genesis ID check
-    if genesis_id_from_path != network.config.genesis_id {
-        tracing::warn!(
-            expected = %network.config.genesis_id,
-            got = %genesis_id_from_path,
-            "incoming connection: genesis ID mismatch"
-        );
-        return ValidationResult::Rejected(
-            (StatusCode::PRECONDITION_FAILED, "mismatching genesis ID").into_response(),
-        );
-    }
+    let reject =
+        |status, message: String| ValidationResult::Rejected((status, message).into_response());
 
-    // 2. Protocol version check — honors `NetworkProtocolVersion`'s override
-    // (issue #1320): a non-empty override pins matching to exactly that one
-    // version instead of the full built-in list.
-    let our_versions = effective_protocol_versions(&network.config.network_protocol_version);
-    let matched_version = match check_protocol_version_match(headers, &our_versions) {
-        VersionMatch::Matched(v) => v,
-        VersionMatch::NoMatch { other_version } => {
-            tracing::warn!(
-                remote_version = %other_version,
-                "incoming connection: protocol version mismatch"
-            );
-            return ValidationResult::Rejected(
-                (StatusCode::PRECONDITION_FAILED, "protocol version mismatch").into_response(),
-            );
-        }
-    };
-
-    // 3. Resolve the tracking address: when `use_x_forwarded_for_address_field`
-    // is configured, prefer the client address it names over the raw socket
-    // address, mirroring go's `remoteHostProxyFix` (`network/requestTracker.go:473-480`)
-    // — go applies this to `trackedRequest.remoteHost` before any of the
-    // limit checks below, so the connection-count/rate-limit state (and the
-    // localhost-rate-limit exemption) are all keyed on the proxy-reported
-    // address, not the load balancer's own socket address.
+    // When `use_x_forwarded_for_address_field` is configured, prefer the client
+    // address it names over the raw socket address, mirroring go's
+    // `remoteHostProxyFix`: the limits below (and the localhost exemption) are
+    // all keyed on the proxy-reported address, not the load balancer's own.
     let tracking_ip = crate::request_tracker::get_forwarded_connection_address(
         headers,
         &network.config.use_x_forwarded_for_address_field,
@@ -3140,33 +3199,9 @@ fn validate_incoming_connection(
     )
     .unwrap_or(remote_ip);
 
-    // 4. Track the connection BEFORE checking limits so that concurrent
-    //    handshakes from the same IP see each other's counts.
-    network.connection_tracker.track_connection(tracking_ip);
-
-    // 5. Per-IP connection limit
-    if !network
-        .connection_tracker
-        .check_connection_limit(tracking_ip, network.config.max_connections_per_ip)
-    {
-        // Undo tracking — this request will not proceed.
-        network.connection_tracker.release_connection(tracking_ip);
-        tracing::warn!(
-            ip = %tracking_ip,
-            limit = network.config.max_connections_per_ip,
-            "incoming connection: per-IP connection limit exceeded"
-        );
-        return ValidationResult::Rejected(
-            (StatusCode::FORBIDDEN, "per-IP connection limit exceeded").into_response(),
-        );
-    }
-
-    // 6. Rate limit — go's `DisableLocalhostConnectionRateLimit`
-    // (`network/requestTracker.go:261,450`: `rateLimitedRemoteHost :=
-    // (!cfg.DisableLocalhostConnectionRateLimit) || (!isLocalhost(host))`)
-    // exempts loopback remotes from the rate limiter specifically (the
-    // per-IP *connection-count* limit above still applies to localhost —
-    // this only affects the rate-limit check).
+    // go's `DisableLocalhostConnectionRateLimit` exempts loopback remotes from
+    // the rate limit only; the connection limits still apply to them.
+    network.connection_tracker.record_attempt(tracking_ip);
     let rate_limited_remote =
         !network.config.disable_localhost_connection_rate_limit || !tracking_ip.is_loopback();
     if rate_limited_remote
@@ -3174,49 +3209,81 @@ fn validate_incoming_connection(
             .connection_tracker
             .check_rate_limit(tracking_ip, network.config.connections_rate_limiting_count)
     {
-        // Undo tracking — this request will not proceed.
-        network.connection_tracker.release_connection(tracking_ip);
+        tracing::warn!(ip = %tracking_ip, "incoming connection: rate limit exceeded");
+        return reject(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded".into());
+    }
+
+    if !network.config.enable_gossip_service {
+        return ValidationResult::Rejected(StatusCode::NOT_FOUND.into_response());
+    }
+
+    let pending = match network
+        .reserve_incoming_connection(tracking_ip.to_string())
+        .await
+    {
+        Ok(pending) => pending,
+        Err(limit) => {
+            tracing::warn!(ip = %tracking_ip, ?limit, "incoming connection: limit reached");
+            return ValidationResult::Rejected(StatusCode::SERVICE_UNAVAILABLE.into_response());
+        }
+    };
+
+    // Honors `NetworkProtocolVersion`'s override (issue #1320): a non-empty
+    // override pins matching to exactly that one version instead of the full
+    // built-in list.
+    let our_versions = effective_protocol_versions(&network.config.network_protocol_version);
+    let matched_version = match check_protocol_version_match(headers, &our_versions) {
+        VersionMatch::Matched(v) => v,
+        VersionMatch::NoMatch { other_version } => {
+            tracing::info!(
+                remote_version = %other_version,
+                "incoming connection: protocol version mismatch"
+            );
+            return reject(
+                StatusCode::PRECONDITION_FAILED,
+                format!(
+                    "unsupported protocol version (server supports [{}])",
+                    our_versions.join(" ")
+                ),
+            );
+        }
+    };
+
+    if genesis_id_from_path != network.config.genesis_id {
         tracing::warn!(
-            ip = %tracking_ip,
-            "incoming connection: rate limit exceeded"
+            expected = %network.config.genesis_id,
+            got = %genesis_id_from_path,
+            "incoming connection: genesis ID mismatch"
         );
-        return ValidationResult::Rejected(
-            (StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded").into_response(),
+        return reject(
+            StatusCode::PRECONDITION_FAILED,
+            "mismatching genesis ID".into(),
         );
     }
 
-    // 7. Self-loop detection
     let other_random = headers
         .get(HeaderName::from_static("x-algorand-noderandom"))
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-
     if other_random.is_empty() {
-        // Undo tracking — this request will not proceed.
-        network.connection_tracker.release_connection(remote_ip);
         tracing::warn!("incoming connection: missing NodeRandom header");
-        return ValidationResult::Rejected(
-            (StatusCode::PRECONDITION_FAILED, "missing NodeRandom header").into_response(),
+        return reject(
+            StatusCode::PRECONDITION_FAILED,
+            "Request was missing a X-Algorand-NodeRandom header".into(),
         );
     }
-
     if other_random == network.node_random {
-        // Undo tracking — this request will not proceed.
-        network.connection_tracker.release_connection(remote_ip);
         tracing::debug!("incoming connection: self-loop detected");
-        // HTTP 508 Loop Detected (matching Go)
-        return ValidationResult::Rejected(
-            (
-                StatusCode::from_u16(508).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                "self-connection detected",
-            )
-                .into_response(),
+        return reject(
+            StatusCode::LOOP_DETECTED,
+            format!("Request included matching X-Algorand-NodeRandom={other_random} header"),
         );
     }
 
     ValidationResult::Ok {
         matched_version,
         tracking_ip,
+        pending,
     }
 }
 
@@ -3262,7 +3329,7 @@ struct InboundReadProgress(Option<crate::read_progress::ReadProgress>);
 async fn gossip_upgrade_handler(
     State(network): State<NetworkState>,
     Path(genesis_id): Path<String>,
-    ws: WebSocketUpgrade,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     read_progress: Option<axum::Extension<InboundReadProgress>>,
     headers: HeaderMap,
@@ -3272,14 +3339,32 @@ async fn gossip_upgrade_handler(
     let remote_ip = remote_addr.ip();
 
     // Validate the incoming connection.
-    let (matched_version, tracking_ip) =
-        match validate_incoming_connection(&network, &genesis_id, &headers, remote_ip) {
+    let (matched_version, tracking_ip, pending) =
+        match validate_incoming_connection(&network, &genesis_id, &headers, remote_ip).await {
             ValidationResult::Ok {
                 matched_version,
                 tracking_ip,
-            } => (matched_version, tracking_ip),
+                pending,
+            } => (matched_version, tracking_ip, pending),
             ValidationResult::Rejected(response) => return response,
         };
+    let ws = match ws {
+        Ok(ws) => ws,
+        // As go's websocket upgrader replies to a request that is not one.
+        Err(rejection) => {
+            let status = match rejection {
+                WebSocketUpgradeRejection::MethodNotGet(_) => StatusCode::METHOD_NOT_ALLOWED,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            let reason = status.canonical_reason().unwrap_or_default();
+            return (
+                status,
+                [("sec-websocket-version", "13")],
+                format!("{reason}\n"),
+            )
+                .into_response();
+        }
+    };
 
     // Resolve the effective peer address used as this peer's rootURL — see
     // `resolve_incoming_peer_address`'s doc comment (issue #1421).
@@ -3451,7 +3536,7 @@ async fn gossip_upgrade_handler(
                 socket,
                 addr_str,
                 version_clone,
-                remote_ip,
+                pending,
                 negotiated_features,
                 // Issue #1453: `tracking_ip` is go's `TrackerRequest.remoteHost`
                 // — the value `makePeerCore` passes as `originAddress` for
@@ -3479,17 +3564,14 @@ async fn gossip_upgrade_handler(
 ///
 /// Creates an inbound [`PeerHandle`] via [`PeerHandle::new_inbound`],
 /// registers it in the network peer map (so broadcasts/relays reach
-/// inbound peers), and tracks the connection in [`ConnectionTracker`].
-///
-/// On disconnect, the peer is removed from the peer map and the
-/// connection tracking slot is released.
+/// inbound peers). On disconnect, the peer is removed from the peer map.
 #[allow(clippy::too_many_arguments)]
 async fn handle_gossip_websocket(
     network: Arc<WebsocketNetwork>,
     socket: WebSocket,
     remote_addr: String,
     version: String,
-    remote_ip: std::net::IpAddr,
+    mut pending: PendingConnection,
     features: crate::peer_features::PeerFeatureFlags,
     // Issue #1453: this connection's claimed origin address, threaded into
     // `PeerHandle::new_inbound`'s `RoutingAddr()` normalization — see
@@ -3501,8 +3583,6 @@ async fn handle_gossip_websocket(
     // Issue #2612: follows the frames read from this connection.
     read_progress: Option<crate::read_progress::ReadProgress>,
 ) {
-    // Connection is already tracked by validate_incoming_connection().
-
     tracing::info!(
         addr = %remote_addr,
         version = %version,
@@ -3544,12 +3624,16 @@ async fn handle_gossip_websocket(
 
     // Register the inbound peer in the peer map via add_peer, which
     // also spawns the receive/dispatch loop for multiplexer integration.
-    network
+    if !network
         .add_peer(handle, PeerDirection::Inbound, outgoing_filter)
-        .await;
+        .await
+    {
+        return;
+    }
+    pending.registered = true;
 
     // Wait for the peer to disconnect (watch for removal from the peer map
-    // or cancellation).  When it disconnects, release the connection tracker.
+    // or cancellation).
     let cancel = network.cancel.clone();
     let cleanup_network = Arc::clone(&network);
     let cleanup_addr = remote_addr;
@@ -3574,11 +3658,6 @@ async fn handle_gossip_websocket(
                 }
             }
         }
-
-        // Release connection tracking on disconnect.
-        cleanup_network
-            .connection_tracker
-            .release_connection(remote_ip);
     });
 }
 
@@ -4105,23 +4184,23 @@ mod tests {
         h
     }
 
-    #[test]
-    fn validate_incoming_genesis_mismatch() {
+    #[tokio::test]
+    async fn validate_incoming_genesis_mismatch() {
         let net = make_relay_network("testnet-v1.0");
         let headers = valid_incoming_headers("some-random");
         let ip: std::net::IpAddr = "10.0.0.1".parse().unwrap();
 
         // Correct genesis
-        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, ip);
+        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, ip).await;
         assert!(matches!(result, ValidationResult::Ok { .. }));
 
         // Wrong genesis
-        let result = validate_incoming_connection(&net, "mainnet-v1.0", &headers, ip);
+        let result = validate_incoming_connection(&net, "mainnet-v1.0", &headers, ip).await;
         assert!(matches!(result, ValidationResult::Rejected(_)));
     }
 
-    #[test]
-    fn validate_incoming_protocol_version_mismatch() {
+    #[tokio::test]
+    async fn validate_incoming_protocol_version_mismatch() {
         let net = make_relay_network("testnet-v1.0");
         let ip: std::net::IpAddr = "10.0.0.2".parse().unwrap();
 
@@ -4135,24 +4214,24 @@ mod tests {
             "peer-random".parse().unwrap(),
         );
 
-        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, ip);
+        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, ip).await;
         assert!(matches!(result, ValidationResult::Rejected(_)));
     }
 
-    #[test]
-    fn validate_incoming_self_loop_rejected() {
+    #[tokio::test]
+    async fn validate_incoming_self_loop_rejected() {
         let net = make_relay_network("testnet-v1.0");
         let ip: std::net::IpAddr = "10.0.0.3".parse().unwrap();
 
         // Use the network's own node_random
         let headers = valid_incoming_headers(net.node_random());
 
-        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, ip);
+        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, ip).await;
         assert!(matches!(result, ValidationResult::Rejected(_)));
     }
 
-    #[test]
-    fn validate_incoming_missing_node_random_rejected() {
+    #[tokio::test]
+    async fn validate_incoming_missing_node_random_rejected() {
         let net = make_relay_network("testnet-v1.0");
         let ip: std::net::IpAddr = "10.0.0.4".parse().unwrap();
 
@@ -4163,41 +4242,206 @@ mod tests {
         );
         // No x-algorand-noderandom header
 
-        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, ip);
+        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, ip).await;
         assert!(matches!(result, ValidationResult::Rejected(_)));
     }
 
-    #[test]
-    fn validate_incoming_per_ip_connection_limit() {
+    #[tokio::test]
+    async fn validate_incoming_per_ip_connection_limit() {
         let net = make_relay_network("testnet-v1.0");
         let ip: std::net::IpAddr = "10.0.0.5".parse().unwrap();
         let headers = valid_incoming_headers("peer-random-42");
 
-        // Pre-track 3 connections from this IP (max_connections_per_ip is 3).
-        // validate_incoming_connection tracks internally, so the count becomes
-        // 4 during validation, which exceeds the limit (4 < 3 = false).
-        // On rejection the tracker is released back to 3.
-        net.connection_tracker.track_connection(ip);
-        net.connection_tracker.track_connection(ip);
-        net.connection_tracker.track_connection(ip);
+        // max_connections_per_ip is 3
+        let mut admitted = Vec::new();
+        for _ in 0..3 {
+            let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, ip).await;
+            assert!(matches!(result, ValidationResult::Ok { .. }));
+            admitted.push(result);
+        }
+        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, ip).await;
+        let ValidationResult::Rejected(response) = result else {
+            panic!("a fourth connection must be rejected");
+        };
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, ip);
-        assert!(matches!(result, ValidationResult::Rejected(_)));
-        // Rejected path releases, so count is back to 3.
-        assert_eq!(net.connection_tracker.active_count(ip), 3);
-
-        // Release two connections (count → 1) — validation will track to 2,
-        // which is below the limit of 3, so it should be allowed.
-        net.connection_tracker.release_connection(ip);
-        net.connection_tracker.release_connection(ip);
-        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, ip);
+        admitted.pop();
+        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, ip).await;
         assert!(matches!(result, ValidationResult::Ok { .. }));
-        // Successful validation keeps the tracked connection, so count is 2.
-        assert_eq!(net.connection_tracker.active_count(ip), 2);
     }
 
-    #[test]
-    fn validate_incoming_rate_limit() {
+    /// The hosts with pending connections.
+    fn pending_hosts(net: &WebsocketNetwork) -> HashMap<String, usize> {
+        let pending = net.incoming_pending.lock().unwrap();
+        assert_eq!(pending.total, pending.by_host.values().sum::<usize>());
+        pending.by_host.clone()
+    }
+
+    /// go `TestIncomingConnectionLimitsCountPending`.
+    #[tokio::test]
+    async fn incoming_connection_limits_count_pending() {
+        let config = WebsocketNetworkConfig {
+            max_connections_per_ip: 2,
+            incoming_connections_limit: 3,
+            ..Default::default()
+        };
+        let net = WebsocketNetwork::new(
+            config,
+            Arc::new(Phonebook::new(10, Duration::from_secs(60))),
+        );
+        let check = |host: &str| net.reserve_incoming_connection(host.to_string());
+        let limit = |result: Result<PendingConnection, IncomingLimit>| result.err();
+        let hosts = |hosts: &[(&str, usize)]| {
+            hosts
+                .iter()
+                .map(|(host, n)| (host.to_string(), *n))
+                .collect::<HashMap<_, _>>()
+        };
+        let add_peer = |addr: &'static str, host: Option<&'static str>| {
+            let direction = match host {
+                Some(_) => PeerDirection::Inbound,
+                None => PeerDirection::Outbound,
+            };
+            net.add_peer(PeerHandle::idle_for_test(addr, host), direction, None)
+        };
+
+        let mut first = check("10.0.0.1").await.ok().unwrap();
+        let second = check("10.0.0.1").await.ok().unwrap();
+        assert_eq!(limit(check("10.0.0.1").await), Some(IncomingLimit::PerIp));
+        let third = check("10.0.0.2").await.ok().unwrap();
+        assert_eq!(limit(check("10.0.0.3").await), Some(IncomingLimit::Total));
+        assert_eq!(
+            pending_hosts(&net),
+            hosts(&[("10.0.0.1", 2), ("10.0.0.2", 1)])
+        );
+
+        // add_peer moves a connection from the pending ones to the peers
+        assert!(add_peer("a", Some("10.0.0.1")).await);
+        first.registered = true;
+        drop(first);
+        assert_eq!(
+            pending_hosts(&net),
+            hosts(&[("10.0.0.1", 1), ("10.0.0.2", 1)])
+        );
+        assert!(check("10.0.0.1").await.is_err());
+        assert!(check("10.0.0.3").await.is_err());
+
+        // a released connection no longer counts
+        drop(third);
+        let fourth = check("10.0.0.3").await.ok().unwrap();
+        drop(second);
+        drop(fourth);
+        assert_eq!(pending_hosts(&net), hosts(&[]));
+
+        // releasing a host with nothing pending changes nothing
+        assert!(add_peer("b", Some("10.0.0.4")).await);
+        assert_eq!(pending_hosts(&net), hosts(&[]));
+
+        // outgoing peers do not count against IncomingConnectionsLimit
+        assert!(add_peer("c", None).await);
+        let _fifth = check("10.0.0.5").await.ok().unwrap();
+        assert_eq!(limit(check("10.0.0.6").await), Some(IncomingLimit::Total));
+    }
+
+    /// A connection rejected after the connection limits, or whose handshake
+    /// ends early, gives its place back, also behind a proxy.
+    #[tokio::test]
+    async fn a_rejected_connection_gives_its_place_back() {
+        let mut net = make_relay_network("testnet-v1.0");
+        net.config.use_x_forwarded_for_address_field = "X-Forwarded-For".to_string();
+        let ip: std::net::IpAddr = "10.0.0.8".parse().unwrap();
+        let mut headers = valid_incoming_headers("other");
+        headers.insert("x-forwarded-for", "203.0.113.7".parse().unwrap());
+        for (genesis, name, value) in [
+            ("testnet-v1.0", "x-algorand-noderandom", ""),
+            ("testnet-v1.0", "x-algorand-noderandom", net.node_random()),
+            ("testnet-v1.0", "x-algorand-accept-version", "1.0"),
+            ("other", "x-algorand-noderandom", "other"),
+        ] {
+            let mut headers = headers.clone();
+            if name == "x-algorand-accept-version" {
+                headers.remove("x-algorand-version");
+            }
+            headers.insert(name, value.parse().unwrap());
+            let result = validate_incoming_connection(&net, genesis, &headers, ip).await;
+            assert!(matches!(result, ValidationResult::Rejected(_)), "{value}");
+            assert!(pending_hosts(&net).is_empty());
+        }
+        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, ip).await;
+        assert_eq!(
+            pending_hosts(&net).into_keys().collect::<Vec<_>>(),
+            ["203.0.113.7"]
+        );
+        drop(result);
+        assert!(pending_hosts(&net).is_empty());
+    }
+
+    /// The replies of go's `ServeHTTP` to a request that gets no peer, in the
+    /// order of its checks (`TestWebsocketNetworkHTTPClient` has the version
+    /// message).
+    #[tokio::test]
+    async fn a_request_that_gets_no_peer_is_answered_as_go_does() {
+        const OTHER_VERSION: &str = "unsupported protocol version (server supports [2.2])";
+        let mut net = make_relay_network("testnet-v1.0");
+        net.config.max_connections_per_ip = 1;
+        net.config.connections_rate_limiting_count = 100;
+        let net = Arc::new(net);
+        let reply = |net: &Arc<WebsocketNetwork>, genesis: &str, headers: HeaderMap| {
+            let app = net.build_relay_router();
+            let mut request = http::Request::get(format!("/v1/{genesis}/gossip"))
+                .extension(ConnectInfo(SocketAddr::from(([10, 0, 0, 9], 1))))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            *request.headers_mut() = headers;
+            async move {
+                let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+                let status = response.status().as_u16();
+                let body = axum::body::to_bytes(response.into_body(), 1000).await;
+                (status, String::from_utf8(body.unwrap().to_vec()).unwrap())
+            }
+        };
+        let other_version = |status: u16| (status, OTHER_VERSION.to_string());
+        let mut headers = HeaderMap::new();
+        assert_eq!(reply(&net, "x", headers.clone()).await, other_version(412));
+        headers.insert("x-algorand-version", "unknown-peer".parse().unwrap());
+        assert_eq!(reply(&net, "x", headers.clone()).await, other_version(412));
+        headers.insert("x-algorand-version", "2.2".parse().unwrap());
+        assert_eq!(
+            reply(&net, "x", headers.clone()).await,
+            (412, "mismatching genesis ID".into())
+        );
+        assert_eq!(
+            reply(&net, "testnet-v1.0", headers.clone()).await,
+            (
+                412,
+                "Request was missing a X-Algorand-NodeRandom header".into()
+            )
+        );
+        let own = net.node_random().to_string();
+        headers.insert("x-algorand-noderandom", own.parse().unwrap());
+        assert_eq!(
+            reply(&net, "testnet-v1.0", headers.clone()).await,
+            (
+                508,
+                format!("Request included matching X-Algorand-NodeRandom={own} header")
+            )
+        );
+        headers.insert("x-algorand-noderandom", "other".parse().unwrap());
+        assert_eq!(
+            reply(&net, "testnet-v1.0", headers.clone()).await,
+            (400, "Bad Request\n".into())
+        );
+        let _held = net.reserve_incoming_connection("10.0.0.9".into()).await;
+        assert_eq!(reply(&net, "x", HeaderMap::new()).await, (503, "".into()));
+
+        let mut off = make_relay_network("testnet-v1.0");
+        off.config.enable_gossip_service = false;
+        let off = Arc::new(off);
+        assert_eq!(reply(&off, "testnet-v1.0", headers).await, (404, "".into()));
+    }
+
+    #[tokio::test]
+    async fn validate_incoming_rate_limit() {
         let config = WebsocketNetworkConfig {
             genesis_id: "testnet-v1.0".to_string(),
             net_address: Some("127.0.0.1:0".to_string()),
@@ -4220,15 +4464,12 @@ mod tests {
         net.connection_tracker.track_connection(ip);
         net.connection_tracker.track_connection(ip);
 
-        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, ip);
+        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, ip).await;
         assert!(matches!(result, ValidationResult::Rejected(_)));
-        // Rejected path releases the active count, but the rate-limit
-        // timestamps are not removed, ensuring the rate window is enforced.
-        assert_eq!(net.connection_tracker.active_count(ip), 3);
     }
 
-    #[test]
-    fn validate_incoming_localhost_exempt_from_rate_limit_by_default() {
+    #[tokio::test]
+    async fn validate_incoming_localhost_exempt_from_rate_limit_by_default() {
         // go's `DisableLocalhostConnectionRateLimit` defaults to `true`
         // (issue #768) — a loopback remote must NOT be rate-limited even
         // when it would otherwise exceed `connections_rate_limiting_count`.
@@ -4254,15 +4495,15 @@ mod tests {
         net.connection_tracker.track_connection(ip);
 
         let headers = valid_incoming_headers("peer-random-loopback");
-        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, ip);
+        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, ip).await;
         assert!(
             matches!(result, ValidationResult::Ok { .. }),
             "loopback IP must be exempt from the rate limit"
         );
     }
 
-    #[test]
-    fn validate_incoming_localhost_rate_limited_when_exemption_disabled() {
+    #[tokio::test]
+    async fn validate_incoming_localhost_rate_limited_when_exemption_disabled() {
         let config = WebsocketNetworkConfig {
             genesis_id: "testnet-v1.0".to_string(),
             net_address: Some("127.0.0.1:0".to_string()),
@@ -4282,7 +4523,7 @@ mod tests {
         net.connection_tracker.track_connection(ip);
 
         let headers = valid_incoming_headers("peer-random-loopback-2");
-        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, ip);
+        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, ip).await;
         assert!(
             matches!(result, ValidationResult::Rejected(_)),
             "with the exemption off, loopback follows the same rate limit as any IP"
@@ -4293,8 +4534,8 @@ mod tests {
     // X-Forwarded-For wiring (issue #1157)
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn validate_incoming_tracks_forwarded_address_when_configured() {
+    #[tokio::test]
+    async fn validate_incoming_tracks_forwarded_address_when_configured() {
         // With `use_x_forwarded_for_address_field` set, the per-IP
         // connection tracker must key off the header-provided address
         // rather than the raw socket address — mirroring go's
@@ -4315,7 +4556,6 @@ mod tests {
         // The load balancer's own socket address...
         let socket_ip: std::net::IpAddr = "10.0.0.100".parse().unwrap();
         // ...but the header names the real client.
-        let forwarded_ip: std::net::IpAddr = "203.0.113.7".parse().unwrap();
 
         let mut headers = valid_incoming_headers("forwarded-random");
         headers.insert(
@@ -4323,16 +4563,18 @@ mod tests {
             "203.0.113.7".parse().unwrap(),
         );
 
-        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, socket_ip);
+        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, socket_ip).await;
         assert!(matches!(result, ValidationResult::Ok { .. }));
 
         // Tracked under the forwarded address, not the socket address.
-        assert_eq!(net.connection_tracker.active_count(forwarded_ip), 1);
-        assert_eq!(net.connection_tracker.active_count(socket_ip), 0);
+        assert_eq!(
+            pending_hosts(&net),
+            HashMap::from([("203.0.113.7".into(), 1)])
+        );
     }
 
-    #[test]
-    fn validate_incoming_falls_back_to_socket_ip_when_header_absent() {
+    #[tokio::test]
+    async fn validate_incoming_falls_back_to_socket_ip_when_header_absent() {
         // Configured but the proxy didn't actually set the header: falls
         // back to the raw socket address rather than rejecting outright.
         let config = WebsocketNetworkConfig {
@@ -4351,13 +4593,16 @@ mod tests {
         let socket_ip: std::net::IpAddr = "10.0.0.101".parse().unwrap();
         let headers = valid_incoming_headers("forwarded-random-2");
 
-        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, socket_ip);
+        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, socket_ip).await;
         assert!(matches!(result, ValidationResult::Ok { .. }));
-        assert_eq!(net.connection_tracker.active_count(socket_ip), 1);
+        assert_eq!(
+            pending_hosts(&net),
+            HashMap::from([("10.0.0.101".into(), 1)])
+        );
     }
 
-    #[test]
-    fn validate_incoming_ignores_forwarded_header_when_unconfigured() {
+    #[tokio::test]
+    async fn validate_incoming_ignores_forwarded_header_when_unconfigured() {
         // Default config (empty field name): the header must be ignored
         // entirely, even if present — tracking stays on the socket address.
         let net = make_relay_network("testnet-v1.0");
@@ -4370,15 +4615,16 @@ mod tests {
             "203.0.113.9".parse().unwrap(),
         );
 
-        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, socket_ip);
+        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, socket_ip).await;
         assert!(matches!(result, ValidationResult::Ok { .. }));
-        assert_eq!(net.connection_tracker.active_count(socket_ip), 1);
-        let forwarded_ip: std::net::IpAddr = "203.0.113.9".parse().unwrap();
-        assert_eq!(net.connection_tracker.active_count(forwarded_ip), 0);
+        assert_eq!(
+            pending_hosts(&net),
+            HashMap::from([("10.0.0.102".into(), 1)])
+        );
     }
 
-    #[test]
-    fn validate_incoming_per_ip_limit_keyed_on_forwarded_address() {
+    #[tokio::test]
+    async fn validate_incoming_per_ip_limit_keyed_on_forwarded_address() {
         // The per-IP connection limit itself must be enforced against the
         // forwarded address, not the (shared, load-balancer) socket
         // address — otherwise many distinct real clients behind one proxy
@@ -4397,12 +4643,11 @@ mod tests {
             Arc::new(Phonebook::new(10, Duration::from_secs(60))),
         );
         let socket_ip: std::net::IpAddr = "10.0.0.103".parse().unwrap();
-        let forwarded_ip: std::net::IpAddr = "203.0.113.8".parse().unwrap();
 
-        // Pre-track 3 connections directly under the forwarded address.
-        net.connection_tracker.track_connection(forwarded_ip);
-        net.connection_tracker.track_connection(forwarded_ip);
-        net.connection_tracker.track_connection(forwarded_ip);
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            held.push(net.reserve_incoming_connection("203.0.113.8".into()).await);
+        }
 
         let mut headers = valid_incoming_headers("forwarded-random-4");
         headers.insert(
@@ -4410,11 +4655,12 @@ mod tests {
             "203.0.113.8".parse().unwrap(),
         );
 
-        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, socket_ip);
+        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, socket_ip).await;
         assert!(matches!(result, ValidationResult::Rejected(_)));
-        // Rejected path releases the tracked connection back to 3.
-        assert_eq!(net.connection_tracker.active_count(forwarded_ip), 3);
-        assert_eq!(net.connection_tracker.active_count(socket_ip), 0);
+        assert_eq!(
+            pending_hosts(&net),
+            HashMap::from([("203.0.113.8".into(), 3)])
+        );
     }
 
     // -- resolve_incoming_peer_address (issue #1421: X-Algorand-Location
@@ -4486,13 +4732,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn validate_incoming_valid_connection_passes() {
+    #[tokio::test]
+    async fn validate_incoming_valid_connection_passes() {
         let net = make_relay_network("testnet-v1.0");
         let ip: std::net::IpAddr = "10.0.0.7".parse().unwrap();
         let headers = valid_incoming_headers("different-random");
 
-        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, ip);
+        let result = validate_incoming_connection(&net, "testnet-v1.0", &headers, ip).await;
         match result {
             ValidationResult::Ok {
                 matched_version, ..

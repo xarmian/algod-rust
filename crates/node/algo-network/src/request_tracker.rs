@@ -120,6 +120,16 @@ impl ConnectionTracker {
             .push(Instant::now());
     }
 
+    /// Record a connection attempt from `ip` for the rate limit only.
+    pub fn record_attempt(&self, ip: IpAddr) {
+        let mut inner = self.inner.lock().unwrap();
+        inner
+            .connection_attempts
+            .entry(ip)
+            .or_default()
+            .push(Instant::now());
+    }
+
     /// Record that a connection from `ip` has been closed.
     ///
     /// Decrements the active connection count. If the count reaches zero

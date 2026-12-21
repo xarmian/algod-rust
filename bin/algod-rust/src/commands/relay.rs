@@ -634,6 +634,7 @@ pub async fn run(
         net_address: relay_networking_active.then(|| bind_address.to_string()),
         relay_messages: true,
         incoming_connections_limit: incoming_limit,
+        enable_gossip_service: node_config.enable_gossip_service,
         max_connections_per_ip: max_per_ip,
         connections_rate_limiting_count: rate_limit,
         broadcast_connections_limit: resolved_broadcast_limit,

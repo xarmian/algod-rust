@@ -640,6 +640,7 @@ impl WsPeer {
             closing,
             remote_addr,
             routing_addr,
+            origin_address,
             identity,
             features,
             version: self.version,
@@ -751,6 +752,8 @@ pub struct PeerHandle {
     /// construction time since [`Peer::routing_addr`] must return a
     /// borrowed `&[u8]`.
     routing_addr: Vec<u8>,
+    /// The host an accepted connection came from (go `OriginAddress`).
+    origin_address: Option<String>,
     /// The peer's identity state. See [`IdentitySlot`]'s doc comment — for
     /// an inbound peer this cell can still be updated asynchronously by the
     /// read loop after this `PeerHandle` is constructed, when the
@@ -820,6 +823,40 @@ impl PeerHandle {
     /// The remote address of this peer (e.g. "1.2.3.4:4160").
     pub fn remote_addr(&self) -> &str {
         &self.remote_addr
+    }
+
+    /// The host an accepted connection came from (go `OriginAddress`).
+    pub fn origin_address(&self) -> Option<&str> {
+        self.origin_address.as_deref()
+    }
+
+    /// An open connection that never sends anything.
+    #[cfg(test)]
+    pub(crate) fn idle_for_test(remote_addr: &str, origin_address: Option<&str>) -> Self {
+        let (send_high_prio, high_prio) = mpsc::channel(1);
+        let (send_bulk, bulk) = mpsc::channel(1);
+        let (incoming_tx, incoming) = mpsc::channel(1);
+        let idle = || tokio::spawn(std::future::pending::<()>());
+        Self {
+            send_high_prio,
+            send_bulk,
+            incoming,
+            closing: CancellationToken::new(),
+            remote_addr: remote_addr.to_string(),
+            routing_addr: Vec::new(),
+            origin_address: origin_address.map(str::to_string),
+            identity: IdentitySlot::default(),
+            features: PeerFeatureFlags::default(),
+            version: String::new(),
+            request_tracker: None,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            _read_handle: tokio::spawn(async move {
+                let _open = (high_prio, bulk, incoming_tx);
+                std::future::pending::<()>().await;
+            }),
+            _write_handle: idle(),
+            _keepalive_handle: idle(),
+        }
     }
 
     /// The peer's verified identity public key, if available.
@@ -1447,6 +1484,7 @@ impl PeerHandle {
             closing,
             remote_addr,
             routing_addr,
+            origin_address,
             identity,
             features,
             version,
@@ -5812,6 +5850,7 @@ mod tests {
             closing: closing.clone(),
             remote_addr: "127.0.0.1:9999".to_string(),
             routing_addr: Vec::new(),
+            origin_address: None,
             identity: Arc::new(std::sync::Mutex::new((None, false))),
             features: PeerFeatureFlags::empty(),
             version: "2.2".to_string(),
@@ -5922,6 +5961,7 @@ mod tests {
             closing: closing.clone(),
             remote_addr: "127.0.0.1:9999".to_string(),
             routing_addr: Vec::new(),
+            origin_address: None,
             identity: Arc::new(std::sync::Mutex::new((None, false))),
             features: PeerFeatureFlags::empty(),
             version: "2.2".to_string(),
@@ -6014,6 +6054,7 @@ mod tests {
             closing: closing.clone(),
             remote_addr: "127.0.0.1:9999".to_string(),
             routing_addr: Vec::new(),
+            origin_address: None,
             identity: Arc::new(std::sync::Mutex::new((None, false))),
             features: PeerFeatureFlags::empty(),
             version: "2.2".to_string(),
@@ -6059,6 +6100,7 @@ mod tests {
             closing: closing.clone(),
             remote_addr: "127.0.0.1:9999".to_string(),
             routing_addr: Vec::new(),
+            origin_address: None,
             identity: Arc::new(std::sync::Mutex::new((None, false))),
             features: PeerFeatureFlags::empty(),
             version: "2.2".to_string(),
@@ -6124,6 +6166,7 @@ mod tests {
             closing: closing.clone(),
             remote_addr: "127.0.0.1:9999".to_string(),
             routing_addr: Vec::new(),
+            origin_address: None,
             identity: Arc::new(std::sync::Mutex::new((None, false))),
             features: PeerFeatureFlags::empty(),
             version: "2.2".to_string(),
@@ -6178,6 +6221,7 @@ mod tests {
             closing: closing.clone(),
             remote_addr: "127.0.0.1:9999".to_string(),
             routing_addr: Vec::new(),
+            origin_address: None,
             identity: Arc::new(std::sync::Mutex::new((None, false))),
             features: PeerFeatureFlags::empty(),
             version: "2.2".to_string(),
@@ -6247,6 +6291,7 @@ mod tests {
             closing: closing.clone(),
             remote_addr: "10.0.0.1:4160".to_string(),
             routing_addr: vec![10, 0, 0, 1],
+            origin_address: None,
             identity: Arc::new(std::sync::Mutex::new((None, false))),
             features: PeerFeatureFlags::empty(),
             version: "2.2".to_string(),
