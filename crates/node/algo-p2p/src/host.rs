@@ -800,14 +800,7 @@ impl P2pHost {
     /// `SwarmEvent::ConnectionEstablished`/`ConnectionClosed`). Returns
     /// `true` if a connection with that id was found and is now closing.
     ///
-    /// Used by [`crate::identity_tracker`]'s live wiring (issue #952): when
-    /// two connections to the same peer identity race (both established
-    /// before either side's redundant-connection dedup could prevent it —
-    /// mirroring go's `identityTracker`/`p2pNetwork.go`'s
-    /// `stream.Close()` on the loser), the connection that lost the
-    /// [`crate::identity_tracker::IdentityTracker::set_identity`] race is
-    /// closed via this method rather than left to linger as a second,
-    /// redundant transport-level connection to the same logical peer.
+    /// The other connections to the peer stay open.
     pub fn close_connection(&mut self, connection_id: libp2p::swarm::ConnectionId) -> bool {
         self.swarm.close_connection(connection_id)
     }
@@ -2242,15 +2235,7 @@ mod tests {
         assert!(found.is_empty());
     }
 
-    /// Go: `TestCapabilities_ExcludesSelf` (`network/p2p/capabilities_test.go`)
-    /// — a node performing a capability lookup never finds itself among the
-    /// results, even when it is itself a provider for that capability.
-    ///
-    /// Rather than go's two-node cluster (a peer discovers a real remote
-    /// provider, and separately never finds itself), this exercises the
-    /// exclusion directly and more strongly: a single host both advertises
-    /// and immediately queries the *same* capability against itself.
-    /// Connects `dialer` to `server` and drives both until `done` says so.
+    /// Drives both hosts until `done` says so.
     async fn drive_until(
         hosts: [&mut P2pHost; 2],
         mut done: impl FnMut(&mut P2pHost, &mut P2pHost) -> bool,
@@ -2266,6 +2251,27 @@ mod tests {
         }
     }
 
+    /// Drives both hosts until `future` is done.
+    async fn drive_while<T>(
+        hosts: [&mut P2pHost; 2],
+        future: impl std::future::Future<Output = T>,
+    ) -> T {
+        let [a, b] = hosts;
+        tokio::pin!(future);
+        let run = async {
+            loop {
+                tokio::select! {
+                    done = &mut future => return done,
+                    _ = a.next_event() => {}
+                    _ = b.next_event() => {}
+                }
+            }
+        };
+        timeout(Duration::from_secs(20), run)
+            .await
+            .expect("timed out")
+    }
+
     async fn connect(client: &mut P2pHost, server: &mut P2pHost) {
         server.set_dht_mode(Some(kad::Mode::Server));
         let addr = start_listening(server).await;
@@ -2276,6 +2282,54 @@ mod tests {
             client.connected_peers().contains(&id)
         })
         .await;
+    }
+
+    /// Port of go's `TestNewStreamOnConn`.
+    #[tokio::test]
+    async fn a_stream_is_opened_on_the_given_connection() {
+        use libp2p::futures::StreamExt as _;
+        use libp2p::StreamProtocol;
+        const PROTOCOL: StreamProtocol = StreamProtocol::new("/algorand-test/1.0.0");
+        let mut listener = new_test_host();
+        let mut dialer = new_test_host();
+        let mut accepted = listener.stream_control().accept(PROTOCOL).unwrap();
+        connect(&mut dialer, &mut listener).await;
+        let mut control = dialer.stream_control();
+        let conns = control.connections();
+        assert_eq!(conns.len(), 1);
+        let conn = conns[0];
+        assert_eq!((conn.peer, conn.outgoing), (listener.peer_id(), true));
+
+        let unknown = StreamProtocol::new("/algorand-test/unknown/1.0.0");
+        let hosts = [&mut dialer, &mut listener];
+        // the first protocol that the peer supports is used
+        let test = async {
+            let open = control.open_stream_on(conn.id, vec![unknown.clone(), PROTOCOL]);
+            let (_stream, protocol) = open.await.unwrap();
+            assert_eq!(protocol, PROTOCOL);
+            let (theirs, _) = accepted.next().await.unwrap();
+            assert!(!theirs.outgoing);
+            let open = control.open_stream_on(conn.id, vec![unknown]);
+            (open.await.unwrap_err().to_string(), theirs.peer)
+        };
+        let (error, their_peer) = drive_while(hosts, test).await;
+        assert!(error.contains("does not support"), "{error}");
+        assert_eq!(their_peer, dialer.peer_id());
+
+        // once the connection has closed, it fails and does not dial
+        assert!(dialer.close_connection(conn.id));
+        drive_until([&mut dialer, &mut listener], |dialer, _| {
+            dialer.connected_peers().is_empty()
+        })
+        .await;
+        let error = control
+            .open_stream_on(conn.id, vec![PROTOCOL])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("connection closed"), "{error}");
+        assert!(control.connections().is_empty());
+        let counters = dialer.swarm.network_info();
+        assert_eq!(counters.connection_counters().num_pending_outgoing(), 0);
     }
 
     fn stored_providers(
@@ -2400,6 +2454,15 @@ mod tests {
         assert_eq!(dialed, found);
     }
 
+    /// Go: `TestCapabilities_ExcludesSelf` (`network/p2p/capabilities_test.go`)
+    /// — a node performing a capability lookup never finds itself among the
+    /// results, even when it is itself a provider for that capability.
+    ///
+    /// Rather than go's two-node cluster (a peer discovers a real remote
+    /// provider, and separately never finds itself), this exercises the
+    /// exclusion directly and more strongly: a single host both advertises
+    /// and immediately queries the *same* capability against itself.
+    ///
     /// `start_providing` populates this host's own local Kademlia provider
     /// store, so `get_providers`'s first (local) answer would include our
     /// own `PeerId` if [`P2pHost::find_peers_for_capability`]'s

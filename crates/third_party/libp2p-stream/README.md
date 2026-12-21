@@ -23,7 +23,7 @@ let mut control = swarm.behaviour().new_control();
 let mut incoming = control.accept(StreamProtocol::new("/my-protocol")).unwrap();
 
 let handler_future = async move {
-    while let Some((peer, stream)) = incoming.next().await {
+    while let Some((connection, stream)) = incoming.next().await {
         // Execute your protocol using `stream`.
     }
 };

@@ -18,11 +18,11 @@ use libp2p_swarm::{
     THandlerInEvent, THandlerOutEvent, ToSwarm, dial_opts::DialOpts,
 };
 use swarm::{
-    ConnectionClosed, DialError, DialFailure, behaviour::ConnectionEstablished,
+    ConnectionClosed, DialError, DialFailure, ListenFailure, behaviour::ConnectionEstablished,
     dial_opts::PeerCondition,
 };
 
-use crate::{Control, handler::Handler, shared::Shared};
+use crate::{Connection, Control, handler::Handler, shared::Shared};
 
 /// A generic behaviour for stream-oriented protocols.
 pub struct Behaviour {
@@ -76,7 +76,11 @@ impl NetworkBehaviour for Behaviour {
         _: &Multiaddr,
     ) -> Result<THandler<Self>, ConnectionDenied> {
         Ok(Handler::new(
-            peer,
+            Connection {
+                id: connection_id,
+                peer,
+                outgoing: false,
+            },
             self.shared.clone(),
             Shared::lock(&self.shared).receiver(peer, connection_id),
         ))
@@ -91,7 +95,11 @@ impl NetworkBehaviour for Behaviour {
         _: PortUse,
     ) -> Result<THandler<Self>, ConnectionDenied> {
         Ok(Handler::new(
-            peer,
+            Connection {
+                id: connection_id,
+                peer,
+                outgoing: true,
+            },
             self.shared.clone(),
             Shared::lock(&self.shared).receiver(peer, connection_id),
         ))
@@ -102,23 +110,39 @@ impl NetworkBehaviour for Behaviour {
             FromSwarm::ConnectionEstablished(ConnectionEstablished {
                 peer_id,
                 connection_id,
+                endpoint,
                 ..
-            }) => Shared::lock(&self.shared).on_connection_established(connection_id, peer_id),
+            }) => Shared::lock(&self.shared).on_connection_established(Connection {
+                id: connection_id,
+                peer: peer_id,
+                outgoing: endpoint.is_dialer(),
+            }),
+            FromSwarm::ListenFailure(ListenFailure { connection_id, .. }) => {
+                Shared::lock(&self.shared).on_connection_closed(connection_id)
+            }
             FromSwarm::ConnectionClosed(ConnectionClosed { connection_id, .. }) => {
                 Shared::lock(&self.shared).on_connection_closed(connection_id)
             }
             FromSwarm::DialFailure(DialFailure {
-                peer_id: Some(peer_id),
-                error:
-                    error @ (DialError::Transport(_)
+                peer_id,
+                error,
+                connection_id,
+            }) => {
+                let mut shared = Shared::lock(&self.shared);
+                shared.on_connection_closed(connection_id);
+
+                if let (
+                    Some(peer_id),
+                    DialError::Transport(_)
                     | DialError::Denied { .. }
                     | DialError::NoAddresses
-                    | DialError::WrongPeerId { .. }),
-                ..
-            }) => {
-                let reason = error.to_string(); // We can only forward the string repr but it is better than nothing.
+                    | DialError::WrongPeerId { .. },
+                ) = (peer_id, error)
+                {
+                    let reason = error.to_string(); // We can only forward the string repr but it is better than nothing.
 
-                Shared::lock(&self.shared).on_dial_failure(peer_id, reason)
+                    shared.on_dial_failure(peer_id, reason)
+                }
             }
             _ => {}
         }

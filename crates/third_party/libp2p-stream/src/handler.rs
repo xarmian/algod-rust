@@ -15,28 +15,27 @@ use futures::{
     StreamExt as _,
     channel::{mpsc, oneshot},
 };
-use libp2p_identity::PeerId;
 use libp2p_swarm::{
     self as swarm, ConnectionHandler, Stream, StreamProtocol,
     handler::{ConnectionEvent, DialUpgradeError, FullyNegotiatedInbound, FullyNegotiatedOutbound},
 };
 
-use crate::{OpenStreamError, shared::Shared, upgrade::Upgrade};
+use crate::{Connection, OpenStreamError, shared::Shared, upgrade::Upgrade};
 
 pub struct Handler {
-    remote: PeerId,
+    connection: Connection,
     shared: Arc<Mutex<Shared>>,
 
     receiver: mpsc::Receiver<NewStream>,
     pending_upgrade: Option<(
-        StreamProtocol,
-        oneshot::Sender<Result<Stream, OpenStreamError>>,
+        Vec<StreamProtocol>,
+        oneshot::Sender<Result<(Stream, StreamProtocol), OpenStreamError>>,
     )>,
 }
 
 impl Handler {
     pub(crate) fn new(
-        remote: PeerId,
+        connection: Connection,
         shared: Arc<Mutex<Shared>>,
         receiver: mpsc::Receiver<NewStream>,
     ) -> Self {
@@ -44,7 +43,7 @@ impl Handler {
             shared,
             receiver,
             pending_upgrade: None,
-            remote,
+            connection,
         }
     }
 }
@@ -76,11 +75,11 @@ impl ConnectionHandler for Handler {
 
         match self.receiver.poll_next_unpin(cx) {
             Poll::Ready(Some(new_stream)) => {
-                self.pending_upgrade = Some((new_stream.protocol.clone(), new_stream.sender));
+                self.pending_upgrade = Some((new_stream.protocols.clone(), new_stream.sender));
                 return Poll::Ready(swarm::ConnectionHandlerEvent::OutboundSubstreamRequest {
                     protocol: swarm::SubstreamProtocol::new(
                         Upgrade {
-                            supported_protocols: vec![new_stream.protocol],
+                            supported_protocols: new_stream.protocols,
                         },
                         (),
                     ),
@@ -106,22 +105,22 @@ impl ConnectionHandler for Handler {
                 protocol: (stream, protocol),
                 info: (),
             }) => {
-                Shared::lock(&self.shared).on_inbound_stream(self.remote, stream, protocol);
+                Shared::lock(&self.shared).on_inbound_stream(self.connection, stream, protocol);
             }
             ConnectionEvent::FullyNegotiatedOutbound(FullyNegotiatedOutbound {
                 protocol: (stream, actual_protocol),
                 info: (),
             }) => {
-                let Some((expected_protocol, sender)) = self.pending_upgrade.take() else {
+                let Some((expected_protocols, sender)) = self.pending_upgrade.take() else {
                     debug_assert!(
                         false,
                         "Negotiated an outbound stream without a back channel"
                     );
                     return;
                 };
-                debug_assert_eq!(expected_protocol, actual_protocol);
+                debug_assert!(expected_protocols.contains(&actual_protocol));
 
-                let _ = sender.send(Ok(stream));
+                let _ = sender.send(Ok((stream, actual_protocol)));
             }
             ConnectionEvent::DialUpgradeError(DialUpgradeError { error, info: () }) => {
                 let Some((p, sender)) = self.pending_upgrade.take() else {
@@ -154,6 +153,6 @@ impl ConnectionHandler for Handler {
 /// a [`ConnectionHandler`] to negotiate a new outbound stream.
 #[derive(Debug)]
 pub(crate) struct NewStream {
-    pub(crate) protocol: StreamProtocol,
-    pub(crate) sender: oneshot::Sender<Result<Stream, OpenStreamError>>,
+    pub(crate) protocols: Vec<StreamProtocol>,
+    pub(crate) sender: oneshot::Sender<Result<(Stream, StreamProtocol), OpenStreamError>>,
 }

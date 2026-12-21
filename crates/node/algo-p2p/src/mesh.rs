@@ -259,34 +259,6 @@ pub fn shuffle_select(set: &[PeerId], n: usize, rng: &mut MeshRng) -> Vec<PeerId
     out
 }
 
-/// go `DialPeersUntilTargetCount`'s dial loop: of `selected` (the phonebook
-/// relays `GetAddresses` picked), the peers to dial so that the node reaches
-/// `target` outgoing connections, given `num_outgoing` it already has (its
-/// protected outbound connections not closed in this pass, plus the stream
-/// attempts re-triggered). Peers `closed` in this pass, peers it is connected
-/// to in either direction, and the node itself are skipped.
-pub fn peers_to_dial(
-    selected: &[PeerId],
-    target: usize,
-    mut num_outgoing: usize,
-    closed: &[PeerId],
-    connected: &[PeerId],
-    local: PeerId,
-) -> Vec<PeerId> {
-    let mut out = Vec::new();
-    for peer in selected {
-        if num_outgoing >= target {
-            break;
-        }
-        if closed.contains(peer) || connected.contains(peer) || *peer == local {
-            continue;
-        }
-        out.push(*peer);
-        num_outgoing += 1;
-    }
-    out
-}
-
 /// go `numArchivalPeersToFind` (`network/p2pNetwork.go`).
 pub const NUM_ARCHIVAL_PEERS_TO_FIND: usize = 4;
 
@@ -466,17 +438,13 @@ mod tests {
     }
 
     /// A bootstrap peer whose connection closed between passes is dialed by
-    /// the next pass, not at once: nothing schedules a pass on a close, and
-    /// the next pass dials it because it is no longer connected.
+    /// the next pass, not at once: nothing schedules a pass on a close.
     #[test]
     fn a_closed_bootstrap_peer_is_redialed_at_the_next_pass() {
         let t0 = Instant::now();
-        let local = peer();
         let relay = peer();
         let mut s = MeshSchedule::new(t0, MESH_THREAD_INTERVAL, MeshRng::new(1));
-        let dials = peers_to_dial(&[relay], 4, 0, &[], &[], local);
-        assert_eq!(dials, vec![relay]);
-        assert!(!s.pass_started(t0, dials));
+        assert!(!s.pass_started(t0, [relay]));
         assert!(s.dial_resolved(&relay));
         s.pass_ended(t0 + Duration::from_millis(5), 1);
         // the connection closes 10 s later: the timer is untouched
@@ -488,36 +456,6 @@ mod tests {
                 MeshWake::Pass
             )
         );
-        // the next pass dials it again
-        assert_eq!(peers_to_dial(&[relay], 4, 0, &[], &[], local), vec![relay]);
-    }
-
-    #[test]
-    fn a_peer_closed_without_a_stream_is_not_redialed_in_the_same_pass() {
-        let local = peer();
-        let (hostile, other) = (peer(), peer());
-        // the pass closed `hostile` (closeWithoutStream): it is disconnected
-        // now, but this pass skips it and dials the other relay
-        assert_eq!(
-            peers_to_dial(&[hostile, other], 4, 0, &[hostile], &[], local),
-            vec![other]
-        );
-        // the next pass (it is no longer in `closed`) dials it
-        assert_eq!(
-            peers_to_dial(&[hostile], 4, 0, &[], &[], local),
-            vec![hostile]
-        );
-    }
-
-    #[test]
-    fn dials_stop_at_the_target_and_skip_connected_peers_and_self() {
-        let local = peer();
-        let (a, b, c, d) = (peer(), peer(), peer(), peer());
-        assert_eq!(
-            peers_to_dial(&[a, local, b, c, d], 3, 1, &[], &[b], local),
-            vec![a, c]
-        );
-        assert!(peers_to_dial(&[a, b], 2, 2, &[], &[], local).is_empty());
     }
 
     #[test]

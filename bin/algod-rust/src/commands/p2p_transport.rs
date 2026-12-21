@@ -83,9 +83,9 @@ use algo_network::{
 };
 use algo_p2p::{
     build_headers, handshake_inbound, handshake_outbound, handshake_v1_inbound,
-    handshake_v1_outbound, libp2p_stream, read_frame, resolve_dht_mode, should_initiate_stream,
-    write_frame, DispatchError, IdentityConfig, IdentityTracker, LogLevel, MessageValidationResult,
-    P2pBehaviourEvent, P2pHost, P2pHostConfig, PeerMetaHeaders, StreamManager,
+    handshake_v1_outbound, libp2p_stream, read_frame, resolve_dht_mode, write_frame, DispatchError,
+    IdentityConfig, LogLevel, MessageValidationResult, P2pBehaviourEvent, P2pError, P2pHost,
+    P2pHostConfig, PeerMetaHeaders, StreamManager, StreamSetup, WsProtoError,
     ALGORAND_WS_PROTOCOL_V1, ALGORAND_WS_PROTOCOL_V22, LIBP2P_HTTP_PROTOCOL,
 };
 use async_trait::async_trait;
@@ -93,8 +93,9 @@ use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use libp2p::futures::{AsyncReadExt, StreamExt as _};
 use libp2p::multiaddr::Protocol;
-use libp2p::swarm::{ConnectionId, Stream as P2pRawStream, SwarmEvent};
-use libp2p::{gossipsub, Multiaddr, PeerId};
+use libp2p::swarm::{ConnectionId, DialError, Stream as P2pRawStream, SwarmEvent};
+use libp2p::{gossipsub, Multiaddr, PeerId, StreamProtocol};
+use libp2p_stream::Connection;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
@@ -217,33 +218,15 @@ fn p2p_critical_runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-/// Bound on the `/algorand-ws` application-level handshake
-/// (`handshake_inbound`/`handshake_outbound`/`handshake_v1_inbound`/
-/// `handshake_v1_outbound`, `algo_p2p::wsproto`), which otherwise reads off
-/// the raw stream with no timeout at all. Issue #1570's live P2P soak
-/// investigation found this: after a hard (`SIGKILL`) restart, go-node-1's
-/// own log confirmed it opened a `/algorand-ws/2.2.0` stream to the
-/// newly-reconnected rust-node-4 (multistream-select succeeded), but
-/// rust-node-4 never logged another single P2P event afterward — no
-/// handshake failure, no stream install, no redial (this transport's own
-/// `SwarmEvent::ConnectionClosed` never fired either, so the raw libp2p
-/// connection itself apparently stayed "established" from the Swarm's
-/// point of view). A handshake stuck forever mid-read (the peer is slow,
-/// or — go-node-1 was already 20+ rounds ahead and mid-soak-traffic at the
-/// time — busy) previously left that connection in exactly this
-/// unrecoverable "connected but silent forever" state: no stream ever
-/// installs (so it can't be torn down by the normal stream-generation
-/// cleanup either), and nothing ever calls `disconnect_peer`/
-/// `close_connection` on it, so the mesh pass never sees it as needing a
-/// redial. Bounding the handshake and
-/// disconnecting the peer on timeout (see the `Err`/timeout arms of
-/// `handle_inbound_ws_stream`/`handle_outbound_ws_stream`/
-/// `handle_inbound_ws_v1_stream`/`handle_outbound_ws_v1_stream`) turns this
-/// into an ordinary, redial-eligible disconnect instead.
-///
-/// 10 s like go v5.1.1's `p2pHandshakeTimeout` (`network/p2pNetwork.go`; it was
-/// 30 s here), which bounds the V1 initial byte and the V22 metadata exchange.
+/// Bound on the handshake of a gossip stream, go `p2pHandshakeTimeout`
+/// (`network/p2pNetwork.go`): the V1 initial byte or the V22 metadata exchange.
+/// Without it a peer that stays silent leaves a connection without a gossip
+/// stream for ever (issue #1570).
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bound on opening a gossip stream and selecting its protocol, go
+/// `streamNegotiationTimeout` (`network/p2p/streams.go`).
+const STREAM_NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Inbound gossip streams one peer may hold per protocol, go v5.1.1
 /// `gossipStreamsInboundPerPeer` (`network/p2p/p2p.go`): one stream, plus one more
@@ -381,32 +364,11 @@ struct StreamPeerHandle {
     /// field would otherwise sit unused in a release build.
     #[cfg(test)]
     negotiated_features: PeerFeatureFlags,
-    /// Whether *this* side opened the `/algorand-ws/2.2.0` stream (as
-    /// opposed to accepting an inbound one) — i.e. whether
-    /// [`should_initiate_stream`] decided this side should dial, mirroring
-    /// go's `streamManager.Connected`'s `localPeer > remotePeer` ordering
-    /// rule (issue #952). `cfg(test)`-only: proves the live wiring actually
-    /// governs *which side* opens the stream (peer-ID order, not raw TCP
-    /// dial direction), not just that a stream came up at all — see
-    /// `p2p_stream_open_side_follows_peer_id_order_not_dial_direction`.
-    #[cfg(test)]
-    initiated_locally: bool,
+    /// The task of the stream ends, and resets it, when this is dropped.
+    _in_use: tokio::sync::oneshot::Sender<()>,
 }
 
-/// Registry of currently-established `/algorand-ws/2.2.0` streams, keyed by
-/// peer.
-///
-/// Backed by [`algo_p2p::StreamManager`] (issue #952's live wiring) rather
-/// than a bare `HashMap`, so the already-tested dispatch-error/unprotect/
-/// replace-on-success semantics that module encodes — see its own doc
-/// comment — actually govern these real, live streams: [`spawn_ws_peer`]
-/// installs a newly (successfully) handshaken stream via
-/// [`StreamManager::set_stream`] (never before a successful handshake,
-/// mirroring go's `streamHandler`'s "dispatch first, install only on
-/// success"), and the swarm event loop below gates a fresh outbound dial on
-/// [`StreamManager::should_skip_dial`]/[`StreamManager::begin_peer_attempt`]/
-/// [`StreamManager::end_peer_attempt`] exactly as go's `handleConnected`
-/// does.
+/// The gossip streams of the peers, shared with the tasks that set them up.
 type StreamPeers = Arc<Mutex<StreamManager<StreamPeerHandle>>>;
 
 /// `write_frame`, bounded by `budget` (issue #1220).
@@ -491,17 +453,20 @@ fn compress_outgoing_proposal(
 /// before this issue — every P2P catch-up fetch attempt failed with
 /// `NoPeersAvailable` because `mux.handle`'s `Respond` result was silently
 /// dropped and no `TopicMsgResp` was ever written back).
+///
+/// `opened_here` tells which side opened the stream. If the peer got another
+/// stream during the handshake, or the connection closed, this one is reset.
 fn spawn_ws_peer(
-    peer_id: PeerId,
+    gossip: &GossipSetup,
+    conn: Connection,
     stream: P2pRawStream,
-    mux: Arc<Multiplexer>,
-    stream_manager: StreamPeers,
-    stream_generation: Arc<AtomicU64>,
     negotiated_features: PeerFeatureFlags,
-    initiated_locally: bool,
+    opened_here: bool,
 ) {
-    #[cfg(not(test))]
-    let _ = initiated_locally;
+    let peer_id = conn.peer;
+    let mux = Arc::clone(&gossip.mux);
+    let stream_manager = Arc::clone(&gossip.streams);
+    let cmd_tx = gossip.cmd_tx.clone();
     let (tx, mut rx) = mpsc::channel::<P2pOutboundMsg>(SEND_BUFFER_LENGTH);
     let request_tracker = Arc::new(RequestTracker::new());
     // A clone of `tx` outlives the map insertion below so the reader half
@@ -509,46 +474,31 @@ fn spawn_ws_peer(
     // stateful vpack decode failure) can still queue a message onto this
     // same peer's writer task.
     let reply_tx = tx.clone();
-    // This handshake has already succeeded by the time `spawn_ws_peer` is
-    // called (both `handle_inbound_ws_stream`/`handle_outbound_ws_stream`
-    // only call it on `Ok(meta)`) — installing the handle here via
-    // `StreamManager::set_stream` is therefore exactly go's `streamHandler`
-    // "install only after a successful dispatch" rule, and any stream this
-    // one displaces is a real "Replacing old stream" event (go:
-    // `streamHandler`'s `if oldStream != nil { ... oldStream.Close() }`).
-    // Dropping the displaced handle's `tx` below closes its writer loop
-    // (`rx.recv()` returns `None`), which in turn ends its `tokio::select!`
-    // and lets its own cleanup below run and no-op (its `generation` no
-    // longer matches what's installed — see the cleanup comment below).
-    let generation = stream_generation.fetch_add(1, AtomicOrdering::Relaxed);
-    let mut guard = stream_manager.lock().expect("stream_peers mutex poisoned");
-    let displaced = guard.set_stream(
-        peer_id,
-        StreamPeerHandle {
-            tx,
-            request_tracker: Arc::clone(&request_tracker),
-            generation,
-            #[cfg(test)]
-            negotiated_features,
-            #[cfg(test)]
-            initiated_locally,
-        },
-    );
-    // Go: `handleConnected`/`streamHandler` both call `endPeerAttempt` via
-    // `defer` right after `dispatch` returns — a successful dispatch (this
-    // function is only reached on one, see the doc comment above) still
-    // ends the in-flight attempt that started it, but only *after*
-    // `set_stream` above, so `end_peer_attempt`'s own `has_stream` check
-    // observes the just-installed stream and correctly reports "do not
-    // unprotect" (`ending_attempt_does_not_unprotect_while_stream_installed`
-    // in `algo_p2p::streams`'s own tests pin this ordering).
-    let should_unprotect = guard.end_peer_attempt(peer_id);
-    drop(guard);
-    drop(displaced);
-    if should_unprotect {
-        // `end_peer_attempt` has unprotected the peer (go
-        // `ConnManager().Unprotect`, issue #2739).
-        tracing::trace!(%peer_id, "P2P algorand-ws stream attempt settled with no in-flight/live stream remaining");
+    let (in_use, replaced) = tokio::sync::oneshot::channel();
+    let generation = gossip.generation.fetch_add(1, AtomicOrdering::Relaxed);
+    let handle = StreamPeerHandle {
+        tx,
+        request_tracker: Arc::clone(&request_tracker),
+        generation,
+        #[cfg(test)]
+        negotiated_features,
+        _in_use: in_use,
+    };
+    let registered = {
+        let mut streams = stream_manager.lock().expect("stream_peers mutex poisoned");
+        if opened_here {
+            streams.add_opened(conn, handle).map(|()| None)
+        } else {
+            streams.add_accepted(conn, handle)
+        }
+    };
+    match registered {
+        Ok(None) => {}
+        Ok(Some(_old)) => tracing::info!(%peer_id, "P2P: replacing the old gossip stream"),
+        Err(_) => {
+            tracing::debug!(%peer_id, opened_here, "P2P: resetting a gossip stream that is not needed");
+            return;
+        }
     }
 
     let stream_manager_for_routing = Arc::clone(&stream_manager);
@@ -867,428 +817,211 @@ fn spawn_ws_peer(
         tokio::select! {
             _ = writer => {}
             _ = reader => {}
+            _ = replaced => {}
         }
-        // Only remove the entry if it is still *this* task's own handle —
-        // go's `Disconnected` always removes unconditionally because it
-        // holds `streamsLock` around both the removal and
-        // `streamHandler`'s replacement swap, so the two can never race.
-        // This port instead lets a replacement install (`set_stream` above)
-        // happen concurrently with an old stream's teardown, so a stale
-        // task finishing late must check its `generation` before removing —
-        // otherwise it could evict a *newer*, healthy stream that replaced
-        // it in the meantime (see `StreamPeerHandle::generation`'s doc
-        // comment).
-        let mut guard = stream_manager.lock().expect("stream_peers mutex poisoned");
-        if guard.get(&peer_id).map(|h| h.generation) == Some(generation) {
-            guard.remove_stream(&peer_id);
+        // go `wsPeerConnP2P.CloseWithoutFlush`: the connection closes with its
+        // gossip stream. If the stream was replaced, or its connection has
+        // closed, the entry is not this task's any more.
+        let mut streams = stream_manager.lock().expect("stream_peers mutex poisoned");
+        if streams.get(&peer_id).map(|h| h.generation) == Some(generation) {
+            streams.remove_stream(&peer_id);
+            let _ = cmd_tx.send(P2pCommand::CloseConnection(conn.id));
         }
     });
 }
 
-/// Complete the accepted-substream side of the `/algorand-ws/2.2.0`
-/// handshake and, on success, start this peer's read/write loop.
-///
-/// Issue #1570 (go-interop handshake deadlock, found via this issue's live
-/// Tier-2 soak against a real go-algorand node): which handshake function
-/// this calls — [`handshake_inbound`] (read first) or [`handshake_outbound`]
-/// (write first) — is picked from `we_dialed_connection`, **not** simply
-/// "inbound" because the caller accepted this substream. Go's own
-/// `wsStreamHandlerV22`/`wsStreamHandlerV1` decide read-first-vs-write-first
-/// purely from `stream.Conn().Stat().Direction` (did *this* side physically
-/// dial the raw connection), completely independent of
-/// [`should_initiate_stream`]'s peer-ID-ordering decision about which side
-/// opens the `/algorand-ws` *substream* (`network/p2p/streams.go`'s
-/// `Connected`'s `localPeer > remotePeer` gate vs `streamHandler`'s/
-/// `handleConnected`'s `incoming := ... DirInbound` — two genuinely
-/// independent checks in go, using different inputs). Those two decisions
-/// coincide whenever the substream opener is also the physical dialer — the
-/// common case, and the only one this file's own rust-vs-rust tests
-/// exercise (`p2p_stream_open_side_follows_peer_id_order_not_dial_direction`
-/// proves peer-ID ordering alone is *sufficient* for two rust nodes to
-/// agree with each other, since both sides use the same rule) — but they
-/// diverge whenever a peer's `PeerId` happens to be numerically lower than
-/// ours despite *not* having dialed us: that peer opens the substream (per
-/// peer-ID order) while go computes its handshake role from *its own*
-/// physical dial direction, which is unrelated. Before this fix, this
-/// function always called `handshake_inbound` for an accepted substream
-/// (matching only the "coincide" case) — against a real go-algorand peer in
-/// the divergent case, both sides ended up trying to read first: a
-/// permanent handshake deadlock (the connection stays "established"
-/// forever with no stream ever installing), live-reproduced in this
-/// issue's Tier-2 soak.
-#[allow(clippy::too_many_arguments)]
-async fn handle_inbound_ws_stream(
-    peer_id: PeerId,
-    mut stream: P2pRawStream,
-    our_headers: PeerMetaHeaders,
-    our_features: PeerFeatureFlags,
-    mux: Arc<Multiplexer>,
-    stream_manager: StreamPeers,
-    stream_generation: Arc<AtomicU64>,
-    cmd_tx: mpsc::UnboundedSender<P2pCommand>,
-    we_dialed_connection: bool,
-) {
-    // Issue #1570: bounded by `HANDSHAKE_TIMEOUT` (see its doc comment) —
-    // a handshake that never completes previously left this connection
-    // "established but silent forever", invisible to both the redial sweep
-    // and `connected_peer_count()`.
-    let handshake_result = if we_dialed_connection {
-        tokio::time::timeout(
-            HANDSHAKE_TIMEOUT,
-            handshake_outbound(&mut stream, &our_headers, ALGORAND_WS_SUPPORTED_VERSIONS),
-        )
-        .await
-    } else {
-        tokio::time::timeout(
-            HANDSHAKE_TIMEOUT,
-            handshake_inbound(&mut stream, &our_headers, ALGORAND_WS_SUPPORTED_VERSIONS),
-        )
-        .await
-    };
-    match handshake_result {
-        Ok(Ok(meta)) => {
-            let negotiated =
-                decode_peer_features(&meta.version, &meta.features).intersection(our_features);
-            spawn_ws_peer(
-                peer_id,
-                stream,
-                mux,
-                stream_manager,
-                stream_generation,
-                negotiated,
-                false,
-            )
-        }
-        Ok(Err(e)) => {
-            // A failed dispatch still ends the in-flight attempt
-            // `begin_peer_attempt` (called by this handler's caller, the
-            // accept-loop) started — go's `streamHandler` does the same via
-            // `defer n.endPeerAttempt(remotePeer)`, unconditionally on
-            // dispatch success *or* failure. Never installs a stream here
-            // (mirrors go's "dispatch first, install only on success" — see
-            // `spawn_ws_peer`'s doc comment), so an existing healthy stream
-            // for this peer, if any, survives untouched.
-            stream_manager
-                .lock()
-                .expect("stream_peers mutex poisoned")
-                .end_peer_attempt(peer_id);
-            // Go: `wsStreamHandlerV22`'s handshake failures are all
-            // `logging.Warn`-level `p2p.StreamHandlerLoggedError`s (see
-            // `p2pNetwork.go`'s `wsStreamHandlerV22`) — an inbound
-            // handshake failure is routine (a peer speaking an
-            // incompatible version, or dropping mid-handshake), not a
-            // node-local bug, so it is logged at `Warn` via
-            // `DispatchError`'s explicit-level constructor rather than the
-            // `Error` level a bare error would default to (see
-            // `algo_p2p::streams::DispatchError::log_level`'s doc comment).
-            let dispatch_err =
-                DispatchError::with_level(format!("inbound handshake failed: {e}"), LogLevel::Warn);
-            log_dispatch_error(&peer_id, &dispatch_err);
-        }
-        Err(_elapsed) => {
-            stream_manager
-                .lock()
-                .expect("stream_peers mutex poisoned")
-                .end_peer_attempt(peer_id);
-            let dispatch_err = DispatchError::with_level(
-                format!("inbound handshake timed out after {HANDSHAKE_TIMEOUT:?}"),
-                LogLevel::Warn,
-            );
-            log_dispatch_error(&peer_id, &dispatch_err);
-            // Issue #1570: the raw libp2p connection otherwise stays
-            // "established" forever with no stream ever installing on it —
-            // tear it down so `SwarmEvent::ConnectionClosed` fires and this
-            // peer becomes redial-eligible again.
-            let _ = cmd_tx.send(P2pCommand::DisconnectPeer(peer_id));
-        }
-    }
-}
-
-/// Complete the self-opened-substream side of the `/algorand-ws/2.2.0`
-/// handshake and, on success, start this peer's read/write loop. See
-/// [`handle_inbound_ws_stream`]'s doc comment (issue #1570) for why
-/// `we_dialed_connection` — not "this side opened the substream" — is what
-/// picks [`handshake_outbound`] (write first) vs [`handshake_inbound`]
-/// (read first).
-#[allow(clippy::too_many_arguments)]
-async fn handle_outbound_ws_stream(
-    peer_id: PeerId,
-    mut stream: P2pRawStream,
-    our_headers: PeerMetaHeaders,
-    our_features: PeerFeatureFlags,
-    mux: Arc<Multiplexer>,
-    stream_manager: StreamPeers,
-    stream_generation: Arc<AtomicU64>,
-    cmd_tx: mpsc::UnboundedSender<P2pCommand>,
-    we_dialed_connection: bool,
-) {
-    // Issue #1570: see `handle_inbound_ws_stream`'s matching comment and
-    // `HANDSHAKE_TIMEOUT`'s doc comment.
-    let handshake_result = if we_dialed_connection {
-        tokio::time::timeout(
-            HANDSHAKE_TIMEOUT,
-            handshake_outbound(&mut stream, &our_headers, ALGORAND_WS_SUPPORTED_VERSIONS),
-        )
-        .await
-    } else {
-        tokio::time::timeout(
-            HANDSHAKE_TIMEOUT,
-            handshake_inbound(&mut stream, &our_headers, ALGORAND_WS_SUPPORTED_VERSIONS),
-        )
-        .await
-    };
-    match handshake_result {
-        Ok(Ok(meta)) => {
-            let negotiated =
-                decode_peer_features(&meta.version, &meta.features).intersection(our_features);
-            spawn_ws_peer(
-                peer_id,
-                stream,
-                mux,
-                stream_manager,
-                stream_generation,
-                negotiated,
-                true,
-            )
-        }
-        Ok(Err(e)) => {
-            // See `handle_inbound_ws_stream`'s matching comment: ends the
-            // in-flight attempt `begin_peer_attempt` (called by this
-            // handler's caller, the swarm event loop's outbound-dial arm)
-            // started, without installing a stream.
-            stream_manager
-                .lock()
-                .expect("stream_peers mutex poisoned")
-                .end_peer_attempt(peer_id);
-            let dispatch_err = DispatchError::with_level(
-                format!("outbound handshake failed: {e}"),
-                LogLevel::Warn,
-            );
-            log_dispatch_error(&peer_id, &dispatch_err);
-        }
-        Err(_elapsed) => {
-            stream_manager
-                .lock()
-                .expect("stream_peers mutex poisoned")
-                .end_peer_attempt(peer_id);
-            let dispatch_err = DispatchError::with_level(
-                format!("outbound handshake timed out after {HANDSHAKE_TIMEOUT:?}"),
-                LogLevel::Warn,
-            );
-            log_dispatch_error(&peer_id, &dispatch_err);
-            let _ = cmd_tx.send(P2pCommand::DisconnectPeer(peer_id));
-        }
-    }
-}
-
-/// Complete the inbound (listener) side of the legacy `/algorand-ws/1.0.0`
-/// handshake (go: the `incoming` branch of `wsStreamHandlerV1`) and, on
-/// success, start this peer's read/write loop exactly as
-/// [`handle_inbound_ws_stream`] does for V22 — just with zero negotiated
-/// features, since V1 never exchanges a peer-meta-headers/feature
-/// advertisement at all (issue #1443).
-async fn handle_inbound_ws_v1_stream(
-    peer_id: PeerId,
-    mut stream: P2pRawStream,
-    mux: Arc<Multiplexer>,
-    stream_manager: StreamPeers,
-    stream_generation: Arc<AtomicU64>,
-    cmd_tx: mpsc::UnboundedSender<P2pCommand>,
-    we_dialed_connection: bool,
-) {
-    // Issue #1570: see `handle_inbound_ws_stream`'s matching comment and
-    // `HANDSHAKE_TIMEOUT`'s doc comment.
-    let handshake_result = if we_dialed_connection {
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake_v1_outbound(&mut stream)).await
-    } else {
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake_v1_inbound(&mut stream)).await
-    };
-    match handshake_result {
-        Ok(Ok(())) => spawn_ws_peer(
-            peer_id,
-            stream,
-            mux,
-            stream_manager,
-            stream_generation,
-            PeerFeatureFlags::empty(),
-            false,
-        ),
-        Ok(Err(e)) => {
-            // See `handle_inbound_ws_stream`'s matching comment: ends the
-            // in-flight attempt the accept-loop caller started, without
-            // installing a stream.
-            stream_manager
-                .lock()
-                .expect("stream_peers mutex poisoned")
-                .end_peer_attempt(peer_id);
-            let dispatch_err = DispatchError::with_level(
-                format!("inbound V1 handshake failed: {e}"),
-                LogLevel::Warn,
-            );
-            log_dispatch_error(&peer_id, &dispatch_err);
-        }
-        Err(_elapsed) => {
-            stream_manager
-                .lock()
-                .expect("stream_peers mutex poisoned")
-                .end_peer_attempt(peer_id);
-            let dispatch_err = DispatchError::with_level(
-                format!("inbound V1 handshake timed out after {HANDSHAKE_TIMEOUT:?}"),
-                LogLevel::Warn,
-            );
-            log_dispatch_error(&peer_id, &dispatch_err);
-            let _ = cmd_tx.send(P2pCommand::DisconnectPeer(peer_id));
-        }
-    }
-}
-
-/// Complete the outbound (dialer) side of the legacy `/algorand-ws/1.0.0`
-/// handshake (go: the `!incoming` branch of `wsStreamHandlerV1`) and, on
-/// success, start this peer's read/write loop — the V1 counterpart of
-/// [`handle_outbound_ws_stream`] (issue #1443).
-async fn handle_outbound_ws_v1_stream(
-    peer_id: PeerId,
-    mut stream: P2pRawStream,
-    mux: Arc<Multiplexer>,
-    stream_manager: StreamPeers,
-    stream_generation: Arc<AtomicU64>,
-    cmd_tx: mpsc::UnboundedSender<P2pCommand>,
-    we_dialed_connection: bool,
-) {
-    // Issue #1570: see `handle_inbound_ws_stream`'s matching comment and
-    // `HANDSHAKE_TIMEOUT`'s doc comment.
-    let handshake_result = if we_dialed_connection {
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake_v1_outbound(&mut stream)).await
-    } else {
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake_v1_inbound(&mut stream)).await
-    };
-    match handshake_result {
-        Ok(Ok(())) => spawn_ws_peer(
-            peer_id,
-            stream,
-            mux,
-            stream_manager,
-            stream_generation,
-            PeerFeatureFlags::empty(),
-            true,
-        ),
-        Ok(Err(e)) => {
-            stream_manager
-                .lock()
-                .expect("stream_peers mutex poisoned")
-                .end_peer_attempt(peer_id);
-            let dispatch_err = DispatchError::with_level(
-                format!("outbound V1 handshake failed: {e}"),
-                LogLevel::Warn,
-            );
-            log_dispatch_error(&peer_id, &dispatch_err);
-        }
-        Err(_elapsed) => {
-            stream_manager
-                .lock()
-                .expect("stream_peers mutex poisoned")
-                .end_peer_attempt(peer_id);
-            let dispatch_err = DispatchError::with_level(
-                format!("outbound V1 handshake timed out after {HANDSHAKE_TIMEOUT:?}"),
-                LogLevel::Warn,
-            );
-            log_dispatch_error(&peer_id, &dispatch_err);
-            let _ = cmd_tx.send(P2pCommand::DisconnectPeer(peer_id));
-        }
-    }
-}
-
-/// Open this side's `/algorand-ws` stream to `peer_id`, negotiating down to
-/// the legacy V1 protocol when the peer doesn't support V22 (issue #1443).
-///
-/// Mirrors go's `streamManager.Connected` calling `n.host.NewStream(n.ctx,
-/// remotePeer, protos...)` with an *ordered* protocol list (V22 first, V1
-/// last) and letting libp2p's own multistream-select pick the
-/// highest-priority protocol the remote peer actually has a handler
-/// registered for (`network/p2p/streams.go`). `libp2p_stream::Control::
-/// open_stream` (the rust-libp2p crate this transport is built on) only
-/// takes a single protocol ID per call — unlike go's client, it has no
-/// built-in multi-protocol negotiation — so this function reproduces the
-/// same *outcome* one dial attempt at a time instead: try V22 first (unless
-/// `disable_v22_protocol` — go's test-only `disableV22Protocol` equivalent,
-/// issue #1443's `TestP2PMetainfoV1vsV22` parity case), and on exactly an
-/// [`libp2p_stream::OpenStreamError::UnsupportedProtocol`] (the remote
-/// genuinely never registered a V22 acceptor — as opposed to a transient
-/// I/O error, which is not retried) fall back to V1 over the same
-/// already-established connection.
-#[allow(clippy::too_many_arguments)]
-async fn dial_ws_stream(
-    peer_id: PeerId,
-    mut control: libp2p_stream::Control,
+/// What it takes to set up a gossip stream.
+#[derive(Clone)]
+struct GossipSetup {
+    streams: StreamPeers,
+    control: libp2p_stream::Control,
+    /// Offer and accept the legacy protocol only.
     disable_v22_protocol: bool,
     headers: PeerMetaHeaders,
-    our_features: PeerFeatureFlags,
+    features: PeerFeatureFlags,
     mux: Arc<Multiplexer>,
-    sp: StreamPeers,
-    gen_counter: Arc<AtomicU64>,
+    /// The [`StreamPeerHandle::generation`] of the next stream.
+    generation: Arc<AtomicU64>,
     cmd_tx: mpsc::UnboundedSender<P2pCommand>,
-    we_dialed_connection: bool,
-) {
-    if !disable_v22_protocol {
-        match control.open_stream(peer_id, ALGORAND_WS_PROTOCOL_V22).await {
-            Ok(stream) => {
-                handle_outbound_ws_stream(
-                    peer_id,
-                    stream,
-                    headers,
-                    our_features,
-                    mux,
-                    sp,
-                    gen_counter,
-                    cmd_tx,
-                    we_dialed_connection,
-                )
-                .await;
+}
+
+/// Ends the counted attempt of a gossip setup.
+struct Attempt<F: FnMut(&mut StreamManager<StreamPeerHandle>)> {
+    streams: StreamPeers,
+    end: F,
+}
+
+impl<F: FnMut(&mut StreamManager<StreamPeerHandle>)> Drop for Attempt<F> {
+    fn drop(&mut self) {
+        (self.end)(&mut self.streams.lock().expect("stream_peers mutex poisoned"));
+    }
+}
+
+impl GossipSetup {
+    /// Open a gossip stream on the connection of `setup` (go `setUpStream`).
+    async fn open(mut self, setup: StreamSetup) {
+        let conn = setup.conn;
+        let _attempt = Attempt {
+            streams: Arc::clone(&self.streams),
+            end: move |streams| streams.end_setup(&setup),
+        };
+        if !setup.opening {
+            tracing::debug!(peer_id = %conn.peer, "P2P: already have or am opening a gossip stream");
+            return;
+        }
+        // in order of preference
+        let mut protocols = vec![ALGORAND_WS_PROTOCOL_V22, ALGORAND_WS_PROTOCOL_V1];
+        if self.disable_v22_protocol {
+            protocols.remove(0);
+        }
+        let opened = self.control.open_stream_on(conn.id, protocols);
+        let (stream, protocol) = match tokio::time::timeout(STREAM_NEGOTIATION_TIMEOUT, opened)
+            .await
+            .unwrap_or_else(|_| Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()))
+        {
+            Ok(opened) => opened,
+            Err(error) => {
+                tracing::info!(peer_id = %conn.peer, %error, "P2P: failed to open a gossip stream");
                 return;
             }
-            Err(libp2p_stream::OpenStreamError::UnsupportedProtocol(_)) => {
-                tracing::debug!(
-                    %peer_id,
-                    "P2P: peer does not support algorand-ws V22, falling back to legacy V1"
-                );
-                // fall through to the V1 attempt below
-            }
-            Err(e) => {
-                sp.lock()
-                    .expect("stream_peers mutex poisoned")
-                    .end_peer_attempt(peer_id);
-                tracing::debug!(
-                    %peer_id, error = %e,
-                    "failed to open P2P algorand-ws stream"
-                );
-                return;
+        };
+        self.run(conn, stream, &protocol, true).await;
+    }
+
+    /// Take the gossip stream that the peer opened on `conn` (go
+    /// `streamHandler`).
+    async fn accept(self, conn: Connection, stream: P2pRawStream, protocol: StreamProtocol) {
+        let verdict = {
+            let mut streams = self.streams.lock().expect("stream_peers mutex poisoned");
+            streams.begin_peer_attempt(conn.peer);
+            streams.accept(&conn)
+        };
+        let _attempt = Attempt {
+            streams: Arc::clone(&self.streams),
+            end: move |streams| streams.end_conn_attempt(&conn),
+        };
+        match verdict {
+            Ok(()) => self.run(conn, stream, &protocol, false).await,
+            Err(reason) => {
+                tracing::debug!(peer_id = %conn.peer, reason, "P2P: refusing a gossip stream")
             }
         }
     }
 
-    match control.open_stream(peer_id, ALGORAND_WS_PROTOCOL_V1).await {
-        Ok(stream) => {
-            handle_outbound_ws_v1_stream(
-                peer_id,
-                stream,
-                mux,
-                sp,
-                gen_counter,
-                cmd_tx,
-                we_dialed_connection,
-            )
-            .await;
+    /// Do the handshake and start the peer's loops (go `dispatch`).
+    async fn run(
+        &self,
+        conn: Connection,
+        mut stream: P2pRawStream,
+        protocol: &StreamProtocol,
+        opened_here: bool,
+    ) {
+        let handshake = self.handshake(conn, &mut stream, protocol);
+        let result = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await;
+        let error = match result {
+            Ok(Ok(features)) => return spawn_ws_peer(self, conn, stream, features, opened_here),
+            Ok(Err(e)) => e.to_string(),
+            Err(_elapsed) => format!("timed out after {HANDSHAKE_TIMEOUT:?}"),
+        };
+        // An established stream of the peer stays.
+        let error = format!("{protocol} handshake failed: {error}");
+        log_dispatch_error(
+            &conn.peer,
+            &DispatchError::with_level(error, LogLevel::Warn),
+        );
+    }
+
+    /// Returns the features both sides have. The side that dialed the
+    /// connection writes first, whichever side opened the stream (issue #1570).
+    async fn handshake(
+        &self,
+        conn: Connection,
+        stream: &mut P2pRawStream,
+        protocol: &StreamProtocol,
+    ) -> Result<PeerFeatureFlags, WsProtoError> {
+        if *protocol == ALGORAND_WS_PROTOCOL_V1 {
+            if conn.outgoing {
+                handshake_v1_outbound(stream).await?;
+            } else {
+                handshake_v1_inbound(stream).await?;
+            }
+            return Ok(PeerFeatureFlags::empty());
         }
-        Err(e) => {
-            sp.lock()
+        let meta = if conn.outgoing {
+            handshake_outbound(stream, &self.headers, ALGORAND_WS_SUPPORTED_VERSIONS).await?
+        } else {
+            handshake_inbound(stream, &self.headers, ALGORAND_WS_SUPPORTED_VERSIONS).await?
+        };
+        Ok(decode_peer_features(&meta.version, &meta.features).intersection(self.features))
+    }
+
+    /// Serve the gossip streams that peers open with `protocol`.
+    async fn accept_all(
+        self,
+        protocol: StreamProtocol,
+        mut incoming: libp2p_stream::IncomingStreams,
+    ) {
+        let inbound_limit = PerPeerLimit::default();
+        while let Some((conn, stream)) = incoming.next().await {
+            // go's resource manager bounds the inbound streams of one peer
+            // per gossip protocol: a live stream, plus one more being set up
+            // (a peer that opens a new stream before its old one has closed).
+            let live = self
+                .streams
+                .lock()
                 .expect("stream_peers mutex poisoned")
-                .end_peer_attempt(peer_id);
-            tracing::debug!(
-                %peer_id, error = %e,
-                "failed to open P2P legacy algorand-ws V1 stream"
-            );
+                .has_stream(&conn.peer);
+            let cap = GOSSIP_STREAMS_INBOUND_PER_PEER.saturating_sub(usize::from(live));
+            let Some(slot) = inbound_limit.acquire(conn.peer, cap) else {
+                tracing::debug!(
+                    peer_id = %conn.peer,
+                    "P2P: rejecting gossip stream — the peer holds its inbound stream limit"
+                );
+                continue;
+            };
+            let accept = self.clone().accept(conn, stream, protocol.clone());
+            tokio::spawn(async move {
+                accept.await;
+                drop(slot);
+            });
         }
     }
+}
+
+/// Dial `peer` for gossip (go `dialNode`), at `addr` or at the addresses that
+/// the DHT gave the swarm. Returns whether the swarm will report a result, which
+/// [`StreamManager::end_dial`] needs: `dialing` has the peer until then.
+fn dial_for_gossip(
+    host: &mut P2pHost,
+    streams: &StreamPeers,
+    dialing: &mut std::collections::HashSet<PeerId>,
+    peer: PeerId,
+    addr: Option<Multiaddr>,
+) -> bool {
+    if !dialing.insert(peer) {
+        return true;
+    }
+    let lock = || streams.lock().expect("stream_peers mutex poisoned");
+    // The protection comes first, for the connection event to see it.
+    lock().begin_dial(peer);
+    let dialed = match addr {
+        Some(addr) => host.dial_known_peer(peer, addr),
+        None => host.dial_peer(peer),
+    };
+    match dialed {
+        Ok(()) => return true,
+        // The DHT is dialing the peer already: like go's host, wait for that.
+        Err(P2pError::Dial { source, .. })
+            if matches!(*source, DialError::DialPeerConditionFalse(_))
+                && !host.connected_peers().contains(&peer) =>
+        {
+            return true;
+        }
+        Err(error) => tracing::debug!(%peer, %error, "P2P: did not dial the peer"),
+    }
+    dialing.remove(&peer);
+    lock().end_dial(peer, false);
+    false
 }
 
 /// Log a [`DispatchError`] at the severity it carries — the live-wiring
@@ -1825,25 +1558,6 @@ pub struct P2pTransportConfig {
     pub dns_bootstrap: Option<P2pDnsBootstrap>,
 }
 
-/// go `P2PNetwork.outgoingPeers()` (what `meshThreadInner` returns): the
-/// peers this node dialed that have a gossip stream (issue #2742).
-fn outgoing_peer_count(
-    connected_peers: &Mutex<Vec<PeerId>>,
-    connection_is_dialer: &Mutex<std::collections::HashMap<PeerId, bool>>,
-    stream_peers: &StreamPeers,
-) -> usize {
-    let is_dialer = connection_is_dialer
-        .lock()
-        .expect("connection_is_dialer mutex poisoned");
-    let streams = stream_peers.lock().expect("stream_peers mutex poisoned");
-    connected_peers
-        .lock()
-        .expect("connected_peers mutex poisoned")
-        .iter()
-        .filter(|p| is_dialer.get(*p).copied().unwrap_or(false) && streams.has_stream(p))
-        .count()
-}
-
 /// Split a multiaddr into its dialable transport address and an optional
 /// trailing `/p2p/<peer-id>` component.
 fn split_peer_id(addr: &Multiaddr) -> (Multiaddr, Option<PeerId>) {
@@ -1928,30 +1642,8 @@ pub struct P2pTransport {
     /// doc comment on why AV/PP/VB traffic needs this in addition to
     /// gossipsub.
     stream_peers: StreamPeers,
-    /// Connection-identity dedup (issue #952): tracks, per connected
-    /// `PeerId`, which single [`ConnectionId`] currently "owns" that
-    /// identity — mirrors go's `identityTracker`/`p2pNetwork.go`'s
-    /// `baseWsStreamHandler` (`n.identityTracker.setIdentity(wsp)`), whose
-    /// dedup key there is the peer's raw public key
-    /// (`p2pPeer.ExtractPublicKey()`, `netIdentPeerID`) — already
-    /// equivalent to `PeerId` itself in this transport, since libp2p's
-    /// Noise handshake cryptographically binds every established
-    /// connection's `PeerId` to its authenticated public key (unlike the
-    /// classic WS transport, which needs `algo_network::identity`'s
-    /// separate 3-message challenge/response exchange to establish that
-    /// binding over a plain, unauthenticated TCP+HTTP-upgrade connection —
-    /// see [`P2pTransport::start`]'s swarm-loop comment on
-    /// `ConnectionEstablished` for the full reasoning). A second
-    /// established connection to a `PeerId` already claimed by a different
-    /// `ConnectionId` is therefore a genuine redundant connection (e.g. both
-    /// sides dialed each other at once), deduped the same way go's
-    /// `baseWsStreamHandler` does: keep the first, close the second.
-    #[cfg_attr(not(test), allow(dead_code))]
-    identity_tracker: Arc<Mutex<IdentityTracker<PeerId, ConnectionId>>>,
-    /// Cross-transport duplicate-identity hook (issue #1445), consulted in
-    /// addition to `identity_tracker` above whenever a *new* `PeerId`
-    /// connection is established (i.e. `identity_tracker.set_identity`
-    /// already returned `true` for it) — mirrors go's hybrid-mode
+    /// Cross-transport duplicate-identity hook (issue #1445), consulted when
+    /// a peer connects — mirrors go's hybrid-mode
     /// `identityTracker` being shared between `wsNetwork` and
     /// `p2pNetwork`. `None` (the default) skips the check entirely, e.g.
     /// in `P2pOnly` mode where there is no other transport to dedup
@@ -2053,18 +1745,10 @@ enum P2pCommand {
     /// go `RequestConnectOutgoing`: a mesh pass now, or right after the
     /// running one (issue #2742) — [`GossipNode::request_connect_outgoing`].
     ReconnectBootstrapPeers,
-    /// Force-close this transport's connection to a specific peer.
-    /// Production use: a `/algorand-ws` handshake that hits
-    /// [`HANDSHAKE_TIMEOUT`] sends this for the peer it was handshaking
-    /// with — the raw libp2p connection otherwise stays "established"
-    /// forever with a stream that will never install, which is invisible
-    /// to both `connected_peer_count()` and the mesh pass (see [`HANDSHAKE_TIMEOUT`]'s
-    /// doc comment for the live failure this was found from). Test use: a
-    /// test can send this directly to simulate "handshake succeeded, then
-    /// the connection was lost" without needing a real network-level drop
-    /// — exercises the exact same `SwarmEvent::ConnectionClosed` path a
-    /// genuine disconnect (or a handshake-timeout disconnect) would.
+    /// Close the connections to a peer (go `ClosePeer`).
     DisconnectPeer(PeerId),
+    /// Close a connection whose gossip stream has ended.
+    CloseConnection(ConnectionId),
     /// What a mesh pass's DNS lookup of the relays found.
     DnsRelays(Vec<(PeerId, Multiaddr)>),
     /// The verdict on a pubsub message (go `txTopicValidator`'s result), which
@@ -2172,16 +1856,11 @@ impl P2pTransport {
                     host.add_bootstrap_peer(peer, base);
                 }
             }
-            // A bootstrap peer with a peer ID is a phonebook relay: the
-            // first mesh pass, run as soon as the swarm task starts, dials it
-            // (go `Start`: `meshUpdateRequests <- meshRequest{}`, issue
-            // #2742). One without a peer ID cannot be matched to a peer, so it
-            // is dialed once here.
-            if split_peer_id(addr).1.is_some() {
-                continue;
-            }
-            if let Err(e) = host.dial(addr.clone()) {
-                tracing::warn!(addr = %addr, error = %e, "failed to dial P2P bootstrap peer");
+            // The first mesh pass, run as soon as the swarm task starts, dials
+            // the bootstrap peers (go `Start`: `meshUpdateRequests <-
+            // meshRequest{}`, issue #2742).
+            if split_peer_id(addr).1.is_none() {
+                tracing::info!(%addr, "Ignoring malformed phonebook address: no peer ID");
             }
         }
         if cfg.enable_dht_providers && !cfg.bootstrap_peers.is_empty() {
@@ -2256,7 +1935,7 @@ impl P2pTransport {
         // whether V22 is also registered, so a peer that only supports the
         // legacy protocol (or dials it directly) can still connect instead
         // of the connection failing outright.
-        let mut incoming_ws_v1_streams =
+        let incoming_ws_v1_streams =
             stream_control
                 .accept(ALGORAND_WS_PROTOCOL_V1)
                 .map_err(|e| {
@@ -2306,47 +1985,14 @@ impl P2pTransport {
         // moment the stream opens, a few ms before the agreement service has
         // registered its handlers; hold them until it does.
         let multiplexer = Arc::new(Multiplexer::with_agreement_early_hold());
-        let stream_peers: StreamPeers = Arc::new(Mutex::new(StreamManager::new()));
-        // Monotonically increasing id handed to every `StreamPeerHandle`
-        // installed via `spawn_ws_peer` — see `StreamPeerHandle::generation`'s
-        // doc comment for why a stale, already-replaced task needs this to
-        // avoid evicting a newer stream on cleanup.
-        let stream_generation: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
-        let identity_tracker: Arc<Mutex<IdentityTracker<PeerId, ConnectionId>>> =
-            Arc::new(Mutex::new(IdentityTracker::new()));
+        let stream_peers: StreamPeers = Arc::new(Mutex::new(StreamManager::new(
+            stream_control.clone(),
+            cfg.enable_gossip_service,
+        )));
         // Issue #1445: cross-transport dedup hook; a Hybrid node passes it
         // to `start_with_identity_dedup_hook` (issue #2720), `None` otherwise.
         let identity_dedup_hook: Arc<Mutex<Option<Arc<dyn IdentityDedupHook>>>> =
             Arc::new(Mutex::new(identity_dedup_hook));
-        // `EnableGossipService` (issue #1442): peers whose libp2p connection
-        // to us was inbound (they dialed us) while our own gossip service
-        // is disabled — mirrors go's `streamManager.allowIncomingGossip`
-        // gate (`network/p2p/streams.go`'s `Connected`/`streamHandler`).
-        // Populated in the `ConnectionEstablished` arm below, consulted by
-        // both that arm (to skip proactively opening our own outbound
-        // `/algorand-ws/2.2.0` stream) and the inbound-stream accept loop
-        // above (to reject a stream even if the peer opens one anyway).
-        let blocked_inbound_gossip_peers: Arc<Mutex<std::collections::HashSet<PeerId>>> =
-            Arc::new(Mutex::new(std::collections::HashSet::new()));
-        // Issue #1570 (go-interop handshake deadlock): per-connected-peer
-        // record of whether *we* physically dialed the raw libp2p
-        // connection (`endpoint.is_dialer()`), consulted by the inbound
-        // accept loops below to pick the correct `/algorand-ws` handshake
-        // read/write order. See `handle_inbound_ws_stream`'s doc comment
-        // for the full story — go's own `wsStreamHandlerV22`/`V1` decide
-        // read-first-vs-write-first purely from
-        // `stream.Conn().Stat().Direction` (raw connection direction),
-        // *not* from which side opened the `/algorand-ws` substream (that
-        // part — `should_initiate_stream`'s peer-ID ordering, mirroring
-        // go's own `Connected`'s `localPeer > remotePeer` gate — stays
-        // unchanged). The two decisions are independent in go and must be
-        // independent here too, or a peer whose `PeerId` happens to be
-        // numerically lower than ours despite *not* having dialed us ends
-        // up opening the substream while both sides simultaneously wait to
-        // read first — a permanent handshake deadlock, live-reproduced
-        // against a real go-algorand node in this issue's Tier-2 soak.
-        let connection_is_dialer: Arc<Mutex<std::collections::HashMap<PeerId, bool>>> =
-            Arc::new(Mutex::new(std::collections::HashMap::new()));
         let http_router: Arc<Mutex<Router>> = Arc::new(Mutex::new(Router::new()));
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<P2pCommand>();
         let local_peer_id = host.peer_id();
@@ -2376,186 +2022,36 @@ impl P2pTransport {
         // dial a mesh pass issues.
         let bootstrap_redial_attempts: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
 
-        // Accept-loop: every inbound `/algorand-ws/2.2.0` stream a peer
-        // opens to us gets handshaken and, on success, joins `stream_peers`.
-        // Go: `streamManager.streamHandler` brackets every accepted stream
-        // (not just outbound dial attempts) with
-        // `beginPeerAttempt`/`endPeerAttempt` — mirrored here by bumping the
-        // in-flight counter before handing off to `handle_inbound_ws_stream`,
-        // which itself ends the attempt on both the success path (inside
-        // `spawn_ws_peer`, after the stream installs) and the failure path.
         // Issue #1580: every task spawned in this function from here on —
         // this accept-loop, the ones below it, and the big swarm-driving
         // task — runs on `p2p_critical_runtime()`'s own dedicated OS
         // threads rather than whatever runtime happens to be "current"
         // when `P2pTransport::start` is called. See that function's doc
         // comment for why. A bare `tokio::spawn` inside any of these
-        // tasks' own bodies (e.g. `dial_ws_stream` below) still lands on
+        // tasks' own bodies (e.g. the ones of `GossipSetup`) still lands on
         // the same dedicated runtime, since tokio ties spawning to
         // whichever runtime is currently polling the calling task.
         let dedicated_rt_handle = p2p_critical_runtime().handle().clone();
-        if let Some(mut incoming_ws_streams) = incoming_ws_streams {
-            let mux = Arc::clone(&multiplexer);
-            let sp = Arc::clone(&stream_peers);
-            let gen_counter = Arc::clone(&stream_generation);
-            let headers = our_ws_headers.clone();
-            let blocked = Arc::clone(&blocked_inbound_gossip_peers);
-            let inbound_limit = PerPeerLimit::default();
-            let cmd_tx = cmd_tx.clone();
-            let connection_is_dialer = Arc::clone(&connection_is_dialer);
-            dedicated_rt_handle.spawn(async move {
-                while let Some((peer_id, stream)) = incoming_ws_streams.next().await {
-                    // `EnableGossipService` (issue #1442): mirrors go's
-                    // `streamManager.streamHandler`'s own
-                    // `stream.Conn().Stat().Direction == network.DirInbound
-                    // && !n.allowIncomingGossip` check — a peer that dials
-                    // *us* while our own gossip service is disabled gets its
-                    // stream rejected outright, even if it still tries to
-                    // open one despite our side never having offered to.
-                    // The `ConnectionEstablished` arm below is what actually
-                    // populates `blocked_inbound_gossip_peers`, mirroring
-                    // go's parallel check in `streamManager.Connected`.
-                    if blocked
-                        .lock()
-                        .expect("blocked_inbound_gossip_peers mutex poisoned")
-                        .contains(&peer_id)
-                    {
-                        tracing::debug!(
-                            %peer_id,
-                            "P2P: rejecting algorand-ws stream from incoming connection — EnableGossipService is false"
-                        );
-                        drop(stream);
-                        continue;
-                    }
-                    // go's resource manager bounds the inbound streams of one peer
-                    // per gossip protocol: a live stream, plus one more being set up
-                    // (a peer that opens a new stream before its old one has closed).
-                    let live = usize::from(
-                        sp.lock()
-                            .expect("stream_peers mutex poisoned")
-                            .get(&peer_id)
-                            .is_some(),
-                    );
-                    let Some(slot) = inbound_limit
-                        .acquire(peer_id, GOSSIP_STREAMS_INBOUND_PER_PEER.saturating_sub(live))
-                    else {
-                        tracing::debug!(
-                            %peer_id,
-                            "P2P: rejecting gossip stream — the peer holds its inbound stream limit"
-                        );
-                        drop(stream);
-                        continue;
-                    };
-                    sp.lock()
-                        .expect("stream_peers mutex poisoned")
-                        .begin_peer_attempt(peer_id);
-                    // Issue #1570: see `handle_inbound_ws_stream`'s doc
-                    // comment — the accepted-substream loop alone doesn't
-                    // know whether *we* physically dialed this peer's
-                    // connection, so look it up from what the
-                    // `ConnectionEstablished` arm recorded. `unwrap_or(false)`
-                    // (defensive only: `ConnectionEstablished` always
-                    // records an entry before any stream from that peer
-                    // can arrive) matches go's own default — a peer with no
-                    // recorded direction is treated as not-dialed-by-us,
-                    // i.e. we read first.
-                    let we_dialed_connection = connection_is_dialer
-                        .lock()
-                        .expect("connection_is_dialer mutex poisoned")
-                        .get(&peer_id)
-                        .copied()
-                        .unwrap_or(false);
-                    let handler = handle_inbound_ws_stream(
-                        peer_id,
-                        stream,
-                        headers.clone(),
-                        our_features,
-                        Arc::clone(&mux),
-                        Arc::clone(&sp),
-                        Arc::clone(&gen_counter),
-                        cmd_tx.clone(),
-                        we_dialed_connection,
-                    );
-                    tokio::spawn(async move {
-                        handler.await;
-                        drop(slot);
-                    });
-                }
-            });
+        let gossip = GossipSetup {
+            streams: Arc::clone(&stream_peers),
+            control: stream_control,
+            disable_v22_protocol: cfg.disable_v22_protocol,
+            headers: our_ws_headers,
+            features: our_features,
+            mux: Arc::clone(&multiplexer),
+            generation: Arc::default(),
+            cmd_tx: cmd_tx.clone(),
+        };
+        if let Some(incoming) = incoming_ws_streams {
+            let accept = gossip
+                .clone()
+                .accept_all(ALGORAND_WS_PROTOCOL_V22, incoming);
+            dedicated_rt_handle.spawn(accept);
         }
-
-        // Accept-loop: every inbound legacy `/algorand-ws/1.0.0` stream a
-        // peer opens to us — same `EnableGossipService` gating and
-        // begin/end-attempt bracketing as the V22 loop above, just
-        // dispatching to the V1 handshake (issue #1443).
-        {
-            let mux = Arc::clone(&multiplexer);
-            let sp = Arc::clone(&stream_peers);
-            let gen_counter = Arc::clone(&stream_generation);
-            let blocked = Arc::clone(&blocked_inbound_gossip_peers);
-            let inbound_limit = PerPeerLimit::default();
-            let cmd_tx = cmd_tx.clone();
-            let connection_is_dialer = Arc::clone(&connection_is_dialer);
-            dedicated_rt_handle.spawn(async move {
-                while let Some((peer_id, stream)) = incoming_ws_v1_streams.next().await {
-                    if blocked
-                        .lock()
-                        .expect("blocked_inbound_gossip_peers mutex poisoned")
-                        .contains(&peer_id)
-                    {
-                        tracing::debug!(
-                            %peer_id,
-                            "P2P: rejecting legacy algorand-ws V1 stream from incoming connection — EnableGossipService is false"
-                        );
-                        drop(stream);
-                        continue;
-                    }
-                    // go's resource manager bounds the inbound streams of one peer
-                    // per gossip protocol: a live stream, plus one more being set up
-                    // (a peer that opens a new stream before its old one has closed).
-                    let live = usize::from(
-                        sp.lock()
-                            .expect("stream_peers mutex poisoned")
-                            .get(&peer_id)
-                            .is_some(),
-                    );
-                    let Some(slot) = inbound_limit
-                        .acquire(peer_id, GOSSIP_STREAMS_INBOUND_PER_PEER.saturating_sub(live))
-                    else {
-                        tracing::debug!(
-                            %peer_id,
-                            "P2P: rejecting gossip stream — the peer holds its inbound stream limit"
-                        );
-                        drop(stream);
-                        continue;
-                    };
-                    sp.lock()
-                        .expect("stream_peers mutex poisoned")
-                        .begin_peer_attempt(peer_id);
-                    // Issue #1570: see the matching V22 accept-loop comment
-                    // above.
-                    let we_dialed_connection = connection_is_dialer
-                        .lock()
-                        .expect("connection_is_dialer mutex poisoned")
-                        .get(&peer_id)
-                        .copied()
-                        .unwrap_or(false);
-                    let handler = handle_inbound_ws_v1_stream(
-                        peer_id,
-                        stream,
-                        Arc::clone(&mux),
-                        Arc::clone(&sp),
-                        Arc::clone(&gen_counter),
-                        cmd_tx.clone(),
-                        we_dialed_connection,
-                    );
-                    tokio::spawn(async move {
-                        handler.await;
-                        drop(slot);
-                    });
-                }
-            });
-        }
+        let accept = gossip
+            .clone()
+            .accept_all(ALGORAND_WS_PROTOCOL_V1, incoming_ws_v1_streams);
+        dedicated_rt_handle.spawn(accept);
 
         // Accept-loop: every inbound `/algorand-http/1.0.0` stream a peer
         // opens to us is served as a single HTTP/1.1 request/response
@@ -2572,7 +2068,8 @@ impl P2pTransport {
             let hr = Arc::clone(&http_router);
             let http_limit = PerPeerLimit::default();
             dedicated_rt_handle.spawn(async move {
-                while let Some((peer_id, stream)) = incoming_http_streams.next().await {
+                while let Some((conn, stream)) = incoming_http_streams.next().await {
+                    let peer_id = conn.peer;
                     let Some(slot) = http_limit.acquire(peer_id, HTTP_STREAMS_INBOUND_PER_PEER)
                     else {
                         tracing::debug!(%peer_id, "P2P: rejecting HTTP stream — the peer holds its inbound stream limit");
@@ -2592,19 +2089,10 @@ impl P2pTransport {
         let cp = Arc::clone(&connected_peers);
         let mux = Arc::clone(&multiplexer);
         let sp_for_task = Arc::clone(&stream_peers);
-        let gen_counter_for_task = Arc::clone(&stream_generation);
-        let identity_tracker_for_task = Arc::clone(&identity_tracker);
         let identity_dedup_hook_for_task = Arc::clone(&identity_dedup_hook);
-        let blocked_inbound_gossip_peers_for_task = Arc::clone(&blocked_inbound_gossip_peers);
-        let connection_is_dialer_for_task = Arc::clone(&connection_is_dialer);
         // Issue #1570: bootstrap-peer redial state/counter, captured for
         // the task the same way as the other `_for_task` clones above.
         let bootstrap_redial_attempts_for_task = Arc::clone(&bootstrap_redial_attempts);
-        // Issue #1570: cloned in so the outbound-dial arm below can hand a
-        // sender to `dial_ws_stream` (which threads it into
-        // `handle_outbound_ws_stream`/`handle_outbound_ws_v1_stream` for
-        // `HANDSHAKE_TIMEOUT` handling) — the original `cmd_tx` itself is
-        // still needed, unmoved, for `Self { cmd_tx, .. }` below.
         let cmd_tx_for_task = cmd_tx.clone();
         // Periodic DHT-driven mesh discovery (issue #1073): captured before
         // `cfg` is otherwise consumed below (`cfg.network_id` moves into
@@ -2615,14 +2103,6 @@ impl P2pTransport {
         let mesh_target = usize::try_from(cfg.gossip_fanout).unwrap_or(0);
         let dht_phonebook: Arc<Mutex<algo_p2p::mesh::DhtPhonebook>> = Arc::default();
         let dht_phonebook_for_task = Arc::clone(&dht_phonebook);
-        // `EnableGossipService` (issue #1442): captured the same way as
-        // `enable_dht_providers` above — consulted in the
-        // `ConnectionEstablished` arm below.
-        let enable_gossip_service = cfg.enable_gossip_service;
-        // Issue #1443: captured the same way, consulted by the outbound
-        // dial arm below to decide whether V22 is even attempted before
-        // falling back to legacy V1.
-        let disable_v22_protocol = cfg.disable_v22_protocol;
         let dns_bootstrap = cfg.dns_bootstrap.map(Arc::new);
         let relay_list_for_task = Arc::clone(&relay_list);
         // Transactions are validated on the caller's runtime: the verdict waits
@@ -2645,19 +2125,8 @@ impl P2pTransport {
             // once the last connection has closed.
             let mut bootstrap_redial_targets = bootstrap_redial_targets;
             let mut stop_acks: Vec<tokio::sync::oneshot::Sender<()>> = Vec::new();
-            // The peers this node dials for gossip are protected (go
-            // `serviceImpl.dialNode` -> `ConnManager().Protect(peer, cnmgrTag)`):
-            // its bootstrap peers, dialed by `P2pTransport::start`, and the
-            // peers its DHT Gossip-capability lookups discover. A stream
-            // attempt that ends without a stream unprotects the peer, and
-            // `closeWithoutStream` only ever closes protected peers (issue
-            // #2739).
-            {
-                let mut guard = sp_for_task.lock().expect("stream_peers mutex poisoned");
-                for (_, peer) in &bootstrap_redial_targets {
-                    guard.protect(*peer);
-                }
-            }
+            // The peers this node is dialing for gossip.
+            let mut dialing = std::collections::HashSet::new();
             // Tracks this task's own in-flight DHT queries so the
             // `event = host.next_event()` arm below can recognize their
             // results as they stream in, without ever blocking this select
@@ -2700,7 +2169,7 @@ impl P2pTransport {
                         let now = Instant::now();
                         if mesh_wake == algo_p2p::mesh::MeshWake::EndPass {
                             // go `dialTimeout`: the pass stops waiting on its dials
-                            let outgoing = outgoing_peer_count(&cp, &connection_is_dialer_for_task, &sp_for_task);
+                            let outgoing = sp_for_task.lock().expect("stream_peers mutex poisoned").num_outgoing();
                             mesh.pass_ended(now, outgoing);
                             continue;
                         }
@@ -2738,21 +2207,6 @@ impl P2pTransport {
                                 pending_capability_queries.insert(host.start_capability_discovery(cap), cap);
                             }
                         }
-                        // go v5.1.1 `DialPeersUntilTargetCount` ->
-                        // `closeWithoutStream`: a protected connection we dialed
-                        // that has not set up a gossip stream in time gives its
-                        // place to another peer.
-                        let outbound: Vec<PeerId> = {
-                            let is_dialer = connection_is_dialer_for_task
-                                .lock()
-                                .expect("connection_is_dialer mutex poisoned");
-                            cp.lock()
-                                .expect("connected_peers mutex poisoned")
-                                .iter()
-                                .filter(|p| is_dialer.get(*p).copied().unwrap_or(false))
-                                .copied()
-                                .collect()
-                        };
                         // go `GetAddresses(.., RelayRole)`: the bootstrap peers
                         // (persistent), the DNS relays and the DHT relays
                         // (issue #2761).
@@ -2767,71 +2221,23 @@ impl P2pTransport {
                             local_peer_id,
                             usize::MAX,
                         );
-                        let (stale, retrigger, kept) = {
-                            let mut guard = sp_for_task
-                                .lock()
-                                .expect("stream_peers mutex poisoned");
-                            let dialed = guard.protected_of(&outbound);
-                            let stale = guard.close_without_stream(&dialed, now, STREAM_SETUP_TIMEOUT);
-                            // go: a phonebook peer already connected outbound but
-                            // not protected (its stream attempt ended without a
-                            // stream) is protected again and gets a new attempt
-                            // (issue #2739); one closed in this pass is not.
-                            let retrigger = guard.retrigger(&phonebook, &outbound, &stale);
-                            for peer_id in &retrigger {
-                                guard.begin_peer_attempt(*peer_id);
-                            }
-                            let kept = dialed.len() - stale.len();
-                            (stale, retrigger, kept)
-                        };
-                        for peer_id in &stale {
-                            tracing::info!(%peer_id, "P2P: no gossip stream after {STREAM_SETUP_TIMEOUT:?}, closing the connection");
-                            host.disconnect_peer(*peer_id);
-                        }
-                        let num_outgoing = kept + retrigger.len();
-                        for peer_id in retrigger {
-                            tracing::debug!(%peer_id, "P2P: connected phonebook peer has no gossip stream, opening one");
-                            tokio::spawn(dial_ws_stream(
-                                peer_id,
-                                stream_control.clone(),
-                                disable_v22_protocol,
-                                our_ws_headers.clone(),
-                                our_features,
-                                Arc::clone(&mux),
-                                Arc::clone(&sp_for_task),
-                                Arc::clone(&gen_counter_for_task),
-                                cmd_tx_for_task.clone(),
-                                true,
-                            ));
-                        }
-                        // go `GetAddresses(GossipFanout, RelayRole)` and the dial
-                        // loop: skip the peers closed in this pass and the ones
-                        // already connected.
+                        // go `GetAddresses(GossipFanout, RelayRole)` and
+                        // `DialPeersUntilTargetCount`
                         let selected = algo_p2p::mesh::shuffle_select(&phonebook, mesh_target, &mut mesh_rng);
-                        let connected: Vec<PeerId> = cp
+                        let pass = sp_for_task
                             .lock()
-                            .expect("connected_peers mutex poisoned")
-                            .iter()
-                            .filter(|p| !stale.contains(p))
-                            .copied()
-                            .collect();
-                        let to_dial = algo_p2p::mesh::peers_to_dial(
-                            &selected,
-                            mesh_target,
-                            num_outgoing,
-                            &stale,
-                            &connected,
-                            local_peer_id,
-                        );
+                            .expect("stream_peers mutex poisoned")
+                            .mesh_pass(&selected, mesh_target, &local_peer_id, now, STREAM_SETUP_TIMEOUT);
+                        for conn in pass.close {
+                            tracing::info!(peer_id = %conn.peer, "P2P: no gossip stream after {STREAM_SETUP_TIMEOUT:?}, closing the connection");
+                            host.close_connection(conn.id);
+                        }
+                        for setup in pass.adopted {
+                            tracing::debug!(peer_id = %setup.conn.peer, "P2P: connected phonebook peer has no gossip stream, opening one");
+                            tokio::spawn(gossip.clone().open(setup));
+                        }
                         let mut issued = Vec::new();
-                        for peer_id in to_dial {
-                            // go `serviceImpl.dialNode` protects the peer before
-                            // dialing it (issue #2739) and unprotects it when the
-                            // dial fails.
-                            sp_for_task
-                                .lock()
-                                .expect("stream_peers mutex poisoned")
-                                .protect(peer_id);
+                        for peer_id in pass.dial {
                             // a bootstrap peer at its configured address, a DHT
                             // relay at the addresses the DHT gave the swarm
                             let addr = bootstrap_redial_targets
@@ -2842,22 +2248,14 @@ impl P2pTransport {
                                     let relay = dns_relays.iter().find(|(p, _)| *p == peer_id);
                                     relay.map(|(_, addr)| addr.clone())
                                 });
-                            let dialed = match addr {
-                                Some(addr) => host.dial_known_peer(peer_id, addr),
-                                None => host.dial_peer(peer_id),
-                            };
-                            match dialed {
-                                Ok(()) => {
-                                    tracing::debug!(%peer_id, "P2P: mesh pass dialing phonebook peer");
-                                    bootstrap_redial_attempts_for_task.fetch_add(1, AtomicOrdering::Relaxed);
-                                    issued.push(peer_id);
-                                }
-                                // already connected or being dialed (e.g. by the DHT)
-                                Err(e) => tracing::debug!(%peer_id, error = %e, "P2P: mesh pass did not dial phonebook peer"),
+                            if dial_for_gossip(&mut host, &sp_for_task, &mut dialing, peer_id, addr) {
+                                tracing::debug!(%peer_id, "P2P: mesh pass dialing phonebook peer");
+                                bootstrap_redial_attempts_for_task.fetch_add(1, AtomicOrdering::Relaxed);
+                                issued.push(peer_id);
                             }
                         }
                         if mesh.pass_started(now, issued) {
-                            let outgoing = outgoing_peer_count(&cp, &connection_is_dialer_for_task, &sp_for_task);
+                            let outgoing = sp_for_task.lock().expect("stream_peers mutex poisoned").num_outgoing();
                             mesh.pass_ended(now, outgoing);
                         }
                     }
@@ -2921,35 +2319,22 @@ impl P2pTransport {
                                 // fewer than `GossipFanout` outgoing connections
                                 // (`DialPeersUntilTargetCount`); an archival
                                 // node is only listed
-                                let outbound = {
-                                    let is_dialer = connection_is_dialer_for_task
-                                        .lock()
-                                        .expect("connection_is_dialer mutex poisoned");
-                                    cp.lock()
-                                        .expect("connected_peers mutex poisoned")
-                                        .iter()
-                                        .filter(|p| is_dialer.get(*p).copied().unwrap_or(false))
-                                        .count()
-                                };
+                                let outbound = sp_for_task
+                                    .lock()
+                                    .expect("stream_peers mutex poisoned")
+                                    .dialed()
+                                    .len();
                                 if let Some((peer_id, algo_p2p::Capability::Gossip)) =
                                     resolved.filter(|_| outbound < mesh_target)
                                 {
-                                    // `dial_peer`'s own default
-                                    // `PeerCondition::DisconnectedAndNotDialing`
-                                    // already skips a peer this host is already
-                                    // connected to or mid-dialing (e.g. a
-                                    // concurrent `bootstrap_dht` self-heal beat
-                                    // this to it), so no extra bookkeeping is
-                                    // needed here beyond that.
-                                    match host.dial_peer(peer_id) {
-                                        Ok(()) => {
-                                            sp_for_task
-                                                .lock()
-                                                .expect("stream_peers mutex poisoned")
-                                                .protect(peer_id);
-                                            tracing::info!(%peer_id, "P2P: dialing peer discovered via DHT Gossip-capability lookup")
-                                        }
-                                        Err(e) => tracing::debug!(%peer_id, error = %e, "P2P: skipped dialing DHT-discovered peer"),
+                                    let connected = cp
+                                        .lock()
+                                        .expect("connected_peers mutex poisoned")
+                                        .contains(&peer_id);
+                                    if !connected
+                                        && dial_for_gossip(&mut host, &sp_for_task, &mut dialing, peer_id, None)
+                                    {
+                                        tracing::info!(%peer_id, "P2P: dialing peer discovered via DHT Gossip-capability lookup");
                                     }
                                 }
                             }
@@ -2963,7 +2348,7 @@ impl P2pTransport {
                                 // `dialNode` returns, and the pass ends once
                                 // its last dial has (issue #2742).
                                 if mesh.dial_resolved(&peer_id) {
-                                    let outgoing = outgoing_peer_count(&cp, &connection_is_dialer_for_task, &sp_for_task);
+                                    let outgoing = sp_for_task.lock().expect("stream_peers mutex poisoned").num_outgoing();
                                     mesh.pass_ended(Instant::now(), outgoing);
                                 }
                                 // A stopping transport takes no new peers.
@@ -2985,220 +2370,86 @@ impl P2pTransport {
                                         .clear_routing_addr(&peer_id),
                                 }
 
-                                // Connection-identity dedup (issue #952):
-                                // go's `baseWsStreamHandler` runs
-                                // `identityTracker.setIdentity(wsp)` keyed
-                                // by the peer's own public key — already
-                                // 1:1 with `PeerId` here (Noise
-                                // cryptographically binds the two; see
-                                // `identity_tracker`'s doc comment). A
-                                // `false` result means a *different*,
-                                // already-established `ConnectionId` for
-                                // this same `PeerId` exists (e.g. both
-                                // sides dialed each other at once) — close
-                                // this redundant one immediately, mirroring
-                                // go's `stream.Close()` on the loser, and
-                                // skip opening a second `/algorand-ws`
-                                // stream for it.
-                                let is_new_identity = identity_tracker_for_task
+                                // go keeps every connection to a peer, and sets
+                                // up one gossip stream.
+                                let conn = Connection {
+                                    id: connection_id,
+                                    peer: peer_id,
+                                    outgoing: endpoint.is_dialer(),
+                                };
+                                let known = cp
                                     .lock()
-                                    .expect("identity_tracker mutex poisoned")
-                                    .set_identity(peer_id, connection_id);
-                                if !is_new_identity {
-                                    tracing::debug!(
-                                        %peer_id, ?connection_id,
-                                        "P2P: closing redundant connection — identity already claimed by another connection to this peer"
-                                    );
-                                    let _ = host.close_connection(connection_id);
-                                    continue;
-                                }
-
+                                    .expect("connected_peers mutex poisoned")
+                                    .contains(&peer_id);
                                 // Cross-transport duplicate-identity dedup
-                                // (issue #1445): only reached once this is a
-                                // genuinely *new* `PeerId` for this P2P leg
-                                // (the intra-P2P check above passed). If a
-                                // dedup hook is configured (`Hybrid` mode)
-                                // and this peer's public key — recoverable
-                                // directly from `PeerId` since libp2p's
-                                // Noise handshake authenticates it and small
-                                // (Ed25519) keys are inlined into the peer
-                                // ID itself, see `peer_id_to_verifying_key` —
-                                // is already claimed by a connection on the
-                                // *other* transport leg (the WS leg, tagged
-                                // `IdentityLeg::Ws`), this P2P connection is
-                                // the redundant one: close it and don't open
-                                // an `/algorand-ws` stream for it either.
-                                if let Some(hook) = identity_dedup_hook_for_task
+                                // (issue #1445): in `Hybrid` mode a peer that is
+                                // connected on the WS leg gets no P2P
+                                // connection. Its public key is part of its peer
+                                // ID.
+                                let hook = identity_dedup_hook_for_task
                                     .lock()
                                     .expect("identity_dedup_hook mutex poisoned")
-                                    .clone()
-                                {
-                                    if let Some(verifying_key) = peer_id_to_verifying_key(&peer_id)
-                                    {
-                                        if !hook.claim(&peer_id.to_string(), verifying_key) {
-                                            tracing::info!(
-                                                %peer_id, ?connection_id,
-                                                "P2P: closing connection — identity already \
-                                                 claimed by another connection on a different \
-                                                 transport leg"
-                                            );
-                                            identity_tracker_for_task
-                                                .lock()
-                                                .expect("identity_tracker mutex poisoned")
-                                                .remove_identity(&peer_id, &connection_id);
-                                            let _ = host.close_connection(connection_id);
-                                            continue;
-                                        }
-                                    }
+                                    .clone();
+                                let admitted = known
+                                    || match (hook, peer_id_to_verifying_key(&peer_id)) {
+                                        (Some(hook), Some(key)) => hook.claim(&peer_id.to_string(), key),
+                                        _ => true,
+                                    };
+                                if admitted && !known {
+                                    cp.lock().expect("connected_peers mutex poisoned").push(peer_id);
                                 }
-
-                                cp.lock().expect("connected_peers mutex poisoned").push(peer_id);
-                                // Issue #1570: record purely for the
-                                // `/algorand-ws` handshake role decision —
-                                // see `connection_is_dialer`'s doc comment.
-                                connection_is_dialer_for_task
-                                    .lock()
-                                    .expect("connection_is_dialer mutex poisoned")
-                                    .insert(peer_id, endpoint.is_dialer());
-
-                                // `EnableGossipService` (issue #1442): mirrors
-                                // go's `streamManager.Connected`'s own
-                                // `conn.Stat().Direction == network.DirInbound
-                                // && !n.allowIncomingGossip` check — a
-                                // connection this node did not dial (the
-                                // remote peer dialed us) is never allowed to
-                                // become an `/algorand-ws/2.2.0` peer while
-                                // our gossip service is disabled, even though
-                                // the raw libp2p connection itself (tracked
-                                // in `connected_peers` above) still stands.
-                                // The other direction (we dialed out) is
-                                // unaffected — matches go's test names this
-                                // mirrors (`TestP2PEnableGossipService_
-                                // NodeDisable`/`_BothDisable`): a
-                                // gossip-disabled node can still dial out and
-                                // gossip normally, it just refuses unsolicited
-                                // inbound gossip connections.
-                                if !enable_gossip_service && !endpoint.is_dialer() {
-                                    blocked_inbound_gossip_peers_for_task
+                                let setup = {
+                                    let mut streams = sp_for_task
                                         .lock()
-                                        .expect("blocked_inbound_gossip_peers mutex poisoned")
-                                        .insert(peer_id);
-                                    tracing::debug!(
-                                        %peer_id,
-                                        "P2P: not opening algorand-ws stream on inbound connection — EnableGossipService is false"
+                                        .expect("stream_peers mutex poisoned");
+                                    let setup = admitted
+                                        .then(|| streams.connected(&local_peer_id, conn))
+                                        .flatten();
+                                    // go's `dialNode` returns after `Connected`
+                                    if conn.outgoing && dialing.remove(&peer_id) {
+                                        streams.end_dial(peer_id, true);
+                                    }
+                                    setup
+                                };
+                                if let Some(setup) = setup {
+                                    tokio::spawn(gossip.clone().open(setup));
+                                }
+                                if !admitted {
+                                    tracing::info!(
+                                        %peer_id, ?connection_id,
+                                        "P2P: closing connection — identity already claimed by \
+                                         another connection on a different transport leg"
                                     );
-                                    continue;
-                                }
-
-                                // Which side opens the `/algorand-ws/2.2.0`
-                                // stream is decided by peer-ID order, not by
-                                // which side physically dialed the TCP
-                                // connection — go: `streamManager.Connected`'s
-                                // `if localPeer > remotePeer { ignore }`
-                                // ("ensure that only one of the peers
-                                // initiates the stream"). A libp2p stream
-                                // can be opened over an already-established
-                                // connection regardless of which side
-                                // originally dialed it, so the numerically
-                                // lower `PeerId` always opens it — even when
-                                // that side is the one that *accepted* the
-                                // inbound TCP connection.
-                                if should_initiate_stream(&local_peer_id, &peer_id) {
-                                    // Go: `handleConnected`'s pre-flight
-                                    // guard — skip re-opening a stream to a
-                                    // peer we already have a live one with
-                                    // (e.g. a second `ConnectionEstablished`
-                                    // for a peer whose first connection's
-                                    // stream is still up).
-                                    let should_skip = sp_for_task
-                                        .lock()
-                                        .expect("stream_peers mutex poisoned")
-                                        .should_skip_dial(&peer_id);
-                                    if should_skip {
-                                        tracing::debug!(%peer_id, "P2P: already have a live algorand-ws stream, skipping dial");
-                                    } else {
-                                        sp_for_task
-                                            .lock()
-                                            .expect("stream_peers mutex poisoned")
-                                            .begin_peer_attempt(peer_id);
-                                        let control = stream_control.clone();
-                                        let mux = Arc::clone(&mux);
-                                        let sp = Arc::clone(&sp_for_task);
-                                        let gen_counter = Arc::clone(&gen_counter_for_task);
-                                        let headers = our_ws_headers.clone();
-                                        let cmd_tx = cmd_tx_for_task.clone();
-                                        // Issue #1570: whether *we* dialed
-                                        // this raw connection — decides the
-                                        // `/algorand-ws` handshake
-                                        // read/write order, independent of
-                                        // `should_initiate_stream`'s
-                                        // peer-ID-based decision to open
-                                        // this substream at all (see
-                                        // `connection_is_dialer`'s doc
-                                        // comment).
-                                        let we_dialed_connection = endpoint.is_dialer();
-                                        tokio::spawn(dial_ws_stream(
-                                            peer_id,
-                                            control,
-                                            disable_v22_protocol,
-                                            headers,
-                                            our_features,
-                                            mux,
-                                            sp,
-                                            gen_counter,
-                                            cmd_tx,
-                                            we_dialed_connection,
-                                        ));
-                                    }
+                                    host.close_connection(connection_id);
                                 }
                             }
-                            SwarmEvent::ConnectionClosed { peer_id, connection_id, num_established, .. } => {
-                                identity_tracker_for_task
-                                    .lock()
-                                    .expect("identity_tracker mutex poisoned")
-                                    .remove_identity(&peer_id, &connection_id);
-                                // Issue #1445: release this connection's
-                                // cross-transport identity claim (if any),
-                                // so a future connection (e.g. this peer
-                                // reconnecting) can claim it again.
-                                if let Some(hook) = identity_dedup_hook_for_task
-                                    .lock()
-                                    .expect("identity_dedup_hook mutex poisoned")
-                                    .clone()
-                                {
-                                    if let Some(verifying_key) = peer_id_to_verifying_key(&peer_id)
-                                    {
-                                        hook.release(&peer_id.to_string(), &verifying_key);
-                                    }
-                                }
-                                cp.lock()
-                                    .expect("connected_peers mutex poisoned")
-                                    .retain(|p| *p != peer_id);
-                                sp_for_task
+                            SwarmEvent::ConnectionClosed { peer_id, connection_id, endpoint, num_established, .. } => {
+                                let ended = sp_for_task
                                     .lock()
                                     .expect("stream_peers mutex poisoned")
-                                    .remove_stream(&peer_id);
+                                    .disconnected(&Connection {
+                                        id: connection_id,
+                                        peer: peer_id,
+                                        outgoing: endpoint.is_dialer(),
+                                    });
+                                drop(ended);
                                 if num_established == 0 {
+                                    // Issue #1445: the peer can be claimed again.
+                                    let hook = identity_dedup_hook_for_task
+                                        .lock()
+                                        .expect("identity_dedup_hook mutex poisoned")
+                                        .clone();
+                                    if let (Some(hook), Some(key)) = (hook, peer_id_to_verifying_key(&peer_id)) {
+                                        hook.release(&peer_id.to_string(), &key);
+                                    }
+                                    cp.lock()
+                                        .expect("connected_peers mutex poisoned")
+                                        .retain(|p| *p != peer_id);
                                     sp_for_task
                                         .lock()
                                         .expect("stream_peers mutex poisoned")
                                         .clear_routing_addr(&peer_id);
                                 }
-                                // Issue #1442: drop any stale block entry so
-                                // a later reconnect (e.g. after this peer
-                                // starts dialing *us* instead, or after our
-                                // own `EnableGossipService` is reconfigured
-                                // across a restart) is re-evaluated fresh
-                                // rather than permanently blocked from this
-                                // one earlier inbound connection.
-                                blocked_inbound_gossip_peers_for_task
-                                    .lock()
-                                    .expect("blocked_inbound_gossip_peers mutex poisoned")
-                                    .remove(&peer_id);
-                                connection_is_dialer_for_task
-                                    .lock()
-                                    .expect("connection_is_dialer mutex poisoned")
-                                    .remove(&peer_id);
                                 // go `removePeer` / `peerRemoteClose`: a
                                 // closed connection triggers no dial; the next
                                 // mesh pass dials a phonebook peer again
@@ -3231,20 +2482,13 @@ impl P2pTransport {
                                         );
                                         continue;
                                     };
-                                    let (routing_addr, has_stream) = {
+                                    let (routing_addr, dialed) = {
                                         let streams = sp_for_task.lock().expect("stream_peers mutex poisoned");
                                         (
                                             streams.routing_addr(&propagation_source),
-                                            streams.has_stream(&propagation_source),
+                                            streams.is_outgoing(&propagation_source),
                                         )
                                     };
-                                    let dialed = has_stream
-                                        && connection_is_dialer_for_task
-                                            .lock()
-                                            .expect("connection_is_dialer mutex poisoned")
-                                            .get(&propagation_source)
-                                            .copied()
-                                            .unwrap_or(false);
                                     let msg = IncomingMessage::new(
                                         Tag::Transaction,
                                         message.data,
@@ -3315,18 +2559,17 @@ impl P2pTransport {
                                     error = %error,
                                     "P2P: outbound dial failed"
                                 );
-                                // A mesh pass dial failed: go `dialNode`
-                                // unprotects the peer, and the pass ends once
-                                // its last dial has (issue #2742).
-                                if let Some(peer_id) = peer_id.filter(|p| mesh.awaits(p)) {
-                                    if !cp.lock().expect("connected_peers mutex poisoned").contains(&peer_id) {
+                                if let Some(peer_id) = peer_id {
+                                    if dialing.remove(&peer_id) {
                                         sp_for_task
                                             .lock()
                                             .expect("stream_peers mutex poisoned")
-                                            .unprotect(&peer_id);
+                                            .end_dial(peer_id, false);
                                     }
+                                    // the pass ends once its last dial has
+                                    // (issue #2742)
                                     if mesh.dial_resolved(&peer_id) {
-                                        let outgoing = outgoing_peer_count(&cp, &connection_is_dialer_for_task, &sp_for_task);
+                                        let outgoing = sp_for_task.lock().expect("stream_peers mutex poisoned").num_outgoing();
                                         mesh.pass_ended(Instant::now(), outgoing);
                                     }
                                 }
@@ -3399,6 +2642,9 @@ impl P2pTransport {
                             Some(P2pCommand::DisconnectPeer(peer_id)) => {
                                 host.disconnect_peer(peer_id);
                             }
+                            Some(P2pCommand::CloseConnection(connection_id)) => {
+                                host.close_connection(connection_id);
+                            }
                             Some(P2pCommand::Stop(ack)) => {
                                 bootstrap_redial_targets.clear();
                                 validations.close();
@@ -3433,7 +2679,6 @@ impl P2pTransport {
             multiplexer,
             cmd_tx,
             stream_peers,
-            identity_tracker,
             identity_dedup_hook,
             http_router,
             http_stream_control,
@@ -3485,8 +2730,7 @@ impl P2pTransport {
 
     /// Configure the cross-transport duplicate-identity hook (issue
     /// #1445), consulted on every new `PeerId` connection this transport
-    /// establishes (after this leg's own intra-P2P `identity_tracker`
-    /// dedup already accepted it). `participate.rs`'s `Hybrid`-mode
+    /// establishes. `participate.rs`'s `Hybrid`-mode
     /// construction wires this to the same
     /// `dual_gossip_node::HybridIdentityCoordinator` (via a
     /// `dual_gossip_node::LegIdentityDedupHook` tagged `IdentityLeg::P2p`)
@@ -3848,32 +3092,13 @@ impl P2pTransport {
     }
 
     /// Whether *this* transport is the side that opened (dialed) the
-    /// currently-established `/algorand-ws/2.2.0` stream to `peer_id`, as
-    /// opposed to having accepted an inbound one — see
-    /// [`StreamPeerHandle::initiated_locally`]'s doc comment. `None` if no
-    /// stream is currently established with that peer. `cfg(test)`-only:
-    /// proves the live `should_initiate_stream` wiring (issue #952) actually
-    /// governs which side opens the stream.
+    /// gossip stream to `peer_id`.
     #[cfg(test)]
     pub fn stream_initiated_locally(&self, peer_id: PeerId) -> Option<bool> {
         self.stream_peers
             .lock()
             .expect("stream_peers mutex poisoned")
-            .get(&peer_id)
-            .map(|h| h.initiated_locally)
-    }
-
-    /// Number of distinct peer identities currently claimed in this
-    /// transport's [`IdentityTracker`] (issue #952) — exposed for tests to
-    /// confirm the connection-acceptance-level dedup wiring actually runs,
-    /// independent of whether a `/algorand-ws` stream also came up for that
-    /// peer.
-    #[cfg(test)]
-    pub fn identity_count(&self) -> usize {
-        self.identity_tracker
-            .lock()
-            .expect("identity_tracker mutex poisoned")
-            .len()
+            .opened_here(&peer_id)
     }
 }
 
@@ -5173,14 +4398,75 @@ mod tests {
             1,
             "dialer should have exactly one algorand-ws stream to the listener"
         );
+    }
 
-        // Issue #952: identity-based connection dedup (see
-        // `P2pTransport::identity_tracker`'s doc comment) claims exactly one
-        // identity per connected peer — proves that live wiring runs on
-        // every established connection, not just ones that also end up
-        // carrying an algorand-ws stream.
-        assert_eq!(listener.identity_count(), 1);
-        assert_eq!(dialer.identity_count(), 1);
+    /// A second gossip stream of a peer replaces the first, whose end leaves the
+    /// connection open. The end of the one in use closes the connection.
+    #[tokio::test]
+    async fn a_connection_lives_as_long_as_the_gossip_stream_in_use() {
+        let listener = P2pTransport::start(P2pTransportConfig {
+            listen_multiaddr: Some("/ip4/127.0.0.1/tcp/0".parse().unwrap()),
+            ..plain_non_relay_config("test-2816")
+        })
+        .await
+        .expect("start listener");
+        while listener.listen_addrs().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let identity_cfg = IdentityConfig {
+            private_key_path: None,
+            data_dir: None,
+            persist_peer_id: false,
+        };
+        let mut peer = P2pHost::new(&identity_cfg, "test-2816", &P2pHostConfig::default())
+            .expect("build peer host");
+        peer.dial(listener.listen_addrs()[0].clone()).unwrap();
+        let mut control = peer.stream_control();
+        let (closed_tx, mut closed) = tokio::sync::oneshot::channel();
+        let peer_id = peer.peer_id();
+        tokio::spawn(async move {
+            while !matches!(peer.next_event().await, SwarmEvent::ConnectionClosed { .. }) {}
+            let _ = closed_tx.send(());
+        });
+        while control.connections().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let conn = control.connections()[0];
+
+        let generation = || {
+            let streams = listener.stream_peers.lock().unwrap();
+            streams.get(&peer_id).map(|h| h.generation)
+        };
+        let mut open = async |old| {
+            let (mut stream, _) = control
+                .open_stream_on(conn.id, vec![ALGORAND_WS_PROTOCOL_V1])
+                .await
+                .unwrap();
+            handshake_v1_outbound(&mut stream).await.unwrap();
+            while generation() == old {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            stream
+        };
+        let test = async {
+            let mut first = open(None).await;
+            let second = open(generation()).await;
+            // the listener has reset or closed the first one
+            let mut rest = Vec::new();
+            let _ = first.read_to_end(&mut rest).await;
+            drop(first);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(closed.try_recv().is_err());
+            assert!(generation().is_some());
+            drop(second);
+            closed.await.unwrap();
+            while generation().is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), test)
+            .await
+            .expect("timed out");
     }
 
     /// Issue #952: which side opens the `/algorand-ws/2.2.0` stream is

@@ -1,6 +1,7 @@
 // Vendored from libp2p-stream 0.5.0-alpha (https://github.com/libp2p/rust-libp2p),
 // MIT, Copyright Parity Technologies (UK) Ltd. and the rust-libp2p contributors;
-// see LICENSE in this directory. Algod DAO modifications (issue #2762) are MIT too.
+// see LICENSE in this directory. Algod DAO modifications (issues #2762, #2816) are MIT
+// too.
 //
 // SPDX-License-Identifier: MIT
 
@@ -18,3 +19,4 @@ mod upgrade;
 
 pub use behaviour::{AlreadyRegistered, Behaviour};
 pub use control::{Control, IncomingStreams, OpenStreamError};
+pub use shared::Connection;
