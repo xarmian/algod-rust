@@ -5,7 +5,7 @@
 name: stateproof.sqlite go oracle interchange check
 
 # Issue #2687: the state-proof worker database `stateproof.sqlite` must be the
-# same file in go-algorand v5.1.1-stable and algod-rust. This job builds
+# same file in go-algorand v5.1.2-stable and algod-rust. This job builds
 # tools/stateproof-db-oracle inside a go-algorand checkout of the pin (its
 # oracle_export.go goes into go's stateproof package to reach the unexported
 # db/builder code), and
@@ -50,7 +50,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GO_ALGORAND_REV: "v5.1.1-stable"
+  GO_ALGORAND_REV: "v5.1.2-stable"
   FIX: crates/core/algo-ledger/tests/fixtures/stateproof_db
 
 jobs:

@@ -1678,7 +1678,7 @@ def main():
     ap.add_argument("--go-algorand", default=os.environ.get("GO_ALGORAND_DIR"))
     a = ap.parse_args()
     if not a.go_algorand:
-        sys.exit("set GO_ALGORAND_DIR or pass --go-algorand (a v5.1.1-stable checkout with libsodium built)")
+        sys.exit("set GO_ALGORAND_DIR or pass --go-algorand (a v5.1.2-stable checkout with libsodium built)")
     go = os.path.abspath(a.go_algorand)
     if a.regen_schema:
         text = schema_text(go)

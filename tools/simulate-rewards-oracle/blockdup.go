@@ -748,7 +748,7 @@ func blockDupOracle() {
 	noSig := pay("wf-no-sig", [32]byte{})
 	noSig.Sig = crypto.Signature{}
 	twoSigs := pay("wf-two-sigs", [32]byte{})
-	twoSigs.Msig = crypto.MultisigSig{Version: 1, Threshold: 1, Subsigs: []crypto.MultisigSubsig{{Key: crypto.PublicKey(sender)}}}
+	twoSigs.Msig = transactions.MultisigSig{Version: 1, Threshold: 1, Subsigs: []transactions.MultisigSubsig{{Key: crypto.PublicKey(sender)}}}
 	// A LogicSig-only (escrow) payment whose program rejects, and one whose
 	// program errors: go's `verify.TxnGroup` evaluates the program.
 	lsigRow := func(name, src string) orderSpec {

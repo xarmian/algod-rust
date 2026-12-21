@@ -180,16 +180,16 @@ func run(dataDir string, timeout time.Duration) error {
 	// Sign a payment from the multisig sender.
 	msigTxn := payTxn(msigAddr, pkB)
 	msigSignResp, err := kcl.MultisigSignTransaction(
-		handle, walletPw, protocol.Encode(&msigTxn), pkAed, crypto.MultisigSig{}, crypto.Digest{},
+		handle, walletPw, protocol.Encode(&msigTxn), pkAed, transactions.MultisigSig{}, crypto.Digest{},
 	)
 	if err != nil {
 		return fmt.Errorf("MultisigSignTransaction: %w", err)
 	}
-	var assembled crypto.MultisigSig
+	var assembled transactions.MultisigSig
 	if err := protocol.Decode(msigSignResp.Multisig, &assembled); err != nil {
 		return fmt.Errorf("decode assembled multisig: %w", err)
 	}
-	if err := crypto.MultisigVerify(msigTxn, crypto.Digest(msigAddr), assembled); err != nil {
+	if err := transactions.MultisigVerify(msigTxn, crypto.Digest(msigAddr), assembled); err != nil {
 		return fmt.Errorf("MultisigVerify: %w", err)
 	}
 

@@ -90,5 +90,65 @@ class LinkCheck(unittest.TestCase):
         self.assertEqual(m.rust_tests_cell(line).strip(), "[a_b](x.rs)")
 
 
+class PendingRatchet(unittest.TestCase):
+    """`check --allow-pending` (issue #2799): the upgrade's `unclassified` ratchet."""
+
+    def row(self, name, status):
+        p = m.PHASE17_DIR / "parity_x.md"
+        return m.Row(p, 1, name, "v", "a/x_test.go", 1, status)
+
+    def test_allow_accepts_exactly_the_listed_rows(self):
+        rows = [self.row("TestA", "unclassified"), self.row("TestB", "matched-1:1")]
+        self.assertEqual(m.pending_failures(rows, [("parity_x.md", "TestA", "#1")], True), [])
+
+    def test_allow_rejects_unlisted_unclassified_row(self):
+        rows = [self.row("TestA", "unclassified"), self.row("TestC", "unclassified")]
+        f = m.pending_failures(rows, [("parity_x.md", "TestA", "#1")], True)
+        self.assertEqual(len(f), 1)
+        self.assertIn("TestC", f[0])
+        self.assertIn("not in", f[0])
+
+    def test_allow_rejects_listed_row_that_was_classified(self):
+        rows = [self.row("TestA", "matched-1:1")]
+        f = m.pending_failures(rows, [("parity_x.md", "TestA", "#1")], True)
+        self.assertEqual(len(f), 1)
+        self.assertIn("no longer `unclassified`", f[0])
+
+    def test_allow_rejects_same_name_in_another_area_file(self):
+        rows = [self.row("TestA", "unclassified")]
+        f = m.pending_failures(rows, [("parity_y.md", "TestA", "#1")], True)
+        self.assertEqual(len(f), 2)
+
+    def test_allow_rejects_duplicate_line(self):
+        rows = [self.row("TestA", "unclassified")]
+        pending = [("parity_x.md", "TestA", "#1"), ("parity_x.md", "TestA", "#2")]
+        self.assertTrue(any("twice" in x for x in m.pending_failures(rows, pending, True)))
+
+    def test_close_out_gate_rejects_any_unclassified_and_a_nonempty_list(self):
+        rows = [self.row("TestA", "unclassified")]
+        f = m.pending_failures(rows, [("parity_x.md", "TestA", "#1")], False)
+        self.assertEqual(len(f), 2)
+        self.assertIn("must be 0", f[0])
+        self.assertIn("empty and delete it", f[1])
+
+    def test_close_out_gate_passes_when_clean(self):
+        self.assertEqual(m.pending_failures([self.row("TestA", "matched-1:1")], [], False), [])
+
+    def test_read_pending_skips_comments_and_rejects_malformed(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "p.tsv"
+            p.write_text("# c\n\nparity_x.md\tTestA\t#1\n", encoding="utf-8")
+            self.assertEqual(m.read_pending(p), [("parity_x.md", "TestA", "#1")])
+            self.assertEqual(m.read_pending(Path(d) / "absent.tsv"), [])
+            p.write_text("parity_x.md TestA\n", encoding="utf-8")
+            saved = m.REPO_ROOT
+            m.REPO_ROOT = Path(d)
+            try:
+                with self.assertRaises(SystemExit):
+                    m.read_pending(p)
+            finally:
+                m.REPO_ROOT = saved
+
+
 if __name__ == "__main__":
     unittest.main()

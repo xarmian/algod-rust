@@ -46,7 +46,7 @@ permissions:
 
 env:
   # Pin go-algorand to the same rev the rest of the repo references.
-  GO_ALGORAND_REV: "v5.1.1-stable"
+  GO_ALGORAND_REV: "v5.1.2-stable"
 
 jobs:
   corpus-drift-check:

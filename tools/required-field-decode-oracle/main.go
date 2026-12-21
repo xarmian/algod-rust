@@ -33,7 +33,6 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/algorand/go-algorand/crypto"
 	"github.com/algorand/go-algorand/crypto/stateproof"
 	"github.com/algorand/go-algorand/data/basics"
 	"github.com/algorand/go-algorand/data/transactions"
@@ -237,7 +236,7 @@ func decodeTransaction(name string, wantAccept bool, wantErrHas string, build fu
 
 func decodeMultisig(name string, wantAccept bool, wantErrHas string, build func([]byte) []byte) caseResult {
 	buf := build(nil)
-	var s crypto.MultisigSig
+	var s transactions.MultisigSig
 	_, err := s.UnmarshalMsg(buf)
 	return caseResult{name: name, wantAccept: wantAccept, wantErrHas: wantErrHas, err: err}
 }

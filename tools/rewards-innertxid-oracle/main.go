@@ -104,7 +104,7 @@ import (
 	"github.com/algorand/go-algorand/protocol"
 )
 
-const expectedGoAlgorandPin = "v5.1.1-stable"
+const expectedGoAlgorandPin = "v5.1.2-stable"
 
 func goAlgorandDir() string {
 	_, thisFile, _, ok := runtime.Caller(0)

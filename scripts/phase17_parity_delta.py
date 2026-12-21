@@ -38,6 +38,9 @@
 #                  `tests/name.rs` binary). Non-zero exit on any failure.
 #                  This is what the algod-version-upgrade skill's Stage 7
 #                  runs before an upgrade epic may close.
+#                  `--allow-pending` (CI only) tolerates exactly the
+#                  `unclassified` rows named in PENDING_TSV, the ratchet an
+#                  upgrade's implementation loop shrinks PR by PR.
 #
 # Area assignment (which parity_<area>.md a Go package belongs to) is the
 # package-prefix table AREA_RULES below — the same split the original Phase
@@ -49,7 +52,7 @@
 #       [--go-algorand ../go-algorand] [--old-tsv PATH] [--new-tsv PATH] [--out FILE]
 #   scripts/phase17_parity_delta.py repin  --old-tag OLD --new-tag NEW \
 #       [--go-algorand ../go-algorand] [--new-tsv PATH] [--no-placeholders]
-#   scripts/phase17_parity_delta.py check  [--tag TAG] [--go-algorand ../go-algorand] \
+#   scripts/phase17_parity_delta.py check  [--tag TAG] [--go-algorand ../go-algorand] [--allow-pending]
 #
 # Python 3.9+, no third-party dependencies. `report`/`repin`/`check`
 # regenerate the NEW inventory natively (same rules as
@@ -104,8 +107,65 @@ ACCEPTED_PARTIAL_ROWS = (
 ACCEPTED_PARTIAL_AREA = "agreement"
 
 # Gap statuses that must be zero for the `check` gate to pass. `partial`
-# is handled separately via ACCEPTED_PARTIAL_ROWS.
+# is handled separately via ACCEPTED_PARTIAL_ROWS; `unclassified` via
+# PENDING_TSV when `check --allow-pending` is given.
 HARD_ZERO_STATUSES = ["not-implemented", "missing-test", PLACEHOLDER_STATUS]
+
+# The upgrade ratchet (Phase 27, epic #2798). While an algod-version-upgrade
+# epic is in its implementation loop, the `unclassified` rows `repin` added
+# are the to-do list, and CI must not go red on every PR because of them. This
+# committed file names each such row (`parity file<TAB>Go test<TAB>owning
+# issue`). `check --allow-pending` (CI) accepts exactly the listed rows as
+# `unclassified`: an unlisted `unclassified` row fails, and so does a listed
+# row that is no longer `unclassified` (the PR that classifies it must remove
+# its line), so the list can only shrink. Plain `check` (the Stage 7 close-out
+# gate) accepts no `unclassified` row and also fails while this file lists
+# anything: the epic cannot close until the list is empty.
+PENDING_TSV = PHASE17_DIR / "pending_unclassified.tsv"
+
+
+def read_pending(path: Path) -> list[tuple[str, str, str]]:
+    """(parity file name, Go test name, owning issue) per non-comment line."""
+    if not path.exists():
+        return []
+    out = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) != 3:
+            raise SystemExit(f"{rel(path)}: malformed line (want file<TAB>test<TAB>#issue): {line!r}")
+        out.append((parts[0], parts[1], parts[2]))
+    return out
+
+
+def pending_failures(rows: list["Row"], pending: list[tuple[str, str, str]], allow: bool) -> list[str]:
+    """Failures for `unclassified` rows against the pending list (see PENDING_TSV)."""
+    failures: list[str] = []
+    unclassified = {(r.path.name, r.name): r for r in rows if r.status == PLACEHOLDER_STATUS}
+    if not allow:
+        if unclassified:
+            failures.append(f"{len(unclassified)} row(s) are `{PLACEHOLDER_STATUS}` - must be 0")
+        if pending:
+            failures.append(
+                f"{rel(PENDING_TSV)} still lists {len(pending)} row(s) - empty and delete it before the epic closes"
+            )
+        return failures
+    listed = {(f, n): issue for f, n, issue in pending}
+    if len(listed) != len(pending):
+        failures.append(f"{rel(PENDING_TSV)} lists a row twice")
+    for key, r in sorted(unclassified.items()):
+        if key not in listed:
+            failures.append(
+                f"{rel(r.path)}:{r.lineno}: {r.name} is `{PLACEHOLDER_STATUS}` but not in {rel(PENDING_TSV)}"
+            )
+    for (f, n), issue in sorted(listed.items()):
+        if (f, n) not in unclassified:
+            failures.append(
+                f"{rel(PENDING_TSV)}: {f} {n} ({issue}) is no longer `{PLACEHOLDER_STATUS}` - remove its line"
+            )
+    return failures
 
 # (area stem, [package prefixes]) — first match wins, so more specific
 # prefixes must come before their parents. A prefix matches package `p`
@@ -817,8 +877,10 @@ def cmd_check(args: argparse.Namespace) -> int:
                     failures.append(f"{rel(p)}:{lineno}: blob link pinned to {m.group('tag')}, expected {tag}")
 
     for s in HARD_ZERO_STATUSES:
-        if counts.get(s, 0):
+        if s != PLACEHOLDER_STATUS and counts.get(s, 0):
             failures.append(f"{counts[s]} row(s) are `{s}` - must be 0")
+    pending = read_pending(PENDING_TSV)
+    failures.extend(pending_failures(rows, pending, args.allow_pending))
     accepted_partial: list[Row] = []
     for r in rows:
         if r.status != "partial":
@@ -843,7 +905,13 @@ def cmd_check(args: argparse.Namespace) -> int:
         print("\naccepted `partial` rows (user decision, issue #2557; notes in each row):")
         for r in accepted_partial:
             print(f"  - {r.name}  ({rel(r.path)}:{r.lineno})")
+    if args.allow_pending and pending:
+        print(f"\npending `{PLACEHOLDER_STATUS}` rows ({rel(PENDING_TSV)}; the Stage 7 gate runs without --allow-pending):")
+        for f, n, issue in pending:
+            print(f"  - {n}  ({f}, {issue})")
     suffix = " (except the accepted `partial` rows above)" if accepted_partial else ""
+    if args.allow_pending and pending:
+        suffix += f" apart from {len(pending)} pending `{PLACEHOLDER_STATUS}` row(s)"
     print(f"\nOK - parity map is pinned, complete, and gap-free{suffix}")
     return 0
 
@@ -875,6 +943,11 @@ def main(argv: list[str] | None = None) -> int:
     c = sub.add_parser("check", help="hard gate: pinned, complete, no gap rows")
     c.add_argument("--tag", help="expected pin (default: read from CLAUDE.md)")
     c.add_argument("--go-algorand", help="if given, also verify the checkout is at --tag and the TSV is fresh")
+    c.add_argument(
+        "--allow-pending",
+        action="store_true",
+        help="accept exactly the `unclassified` rows listed in docs/phase17/pending_unclassified.tsv (CI, mid-upgrade); the close-out gate omits it",
+    )
     c.set_defaults(func=cmd_check)
 
     args = ap.parse_args(argv)
