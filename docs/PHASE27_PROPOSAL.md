@@ -4,6 +4,8 @@ Phase 27 moves algod-rust's parity target from go-algorand `v5.1.1-stable`
 to `v5.1.2-stable`, per the `algod-version-upgrade` skill, and keeps the
 Phase 17 test-parity map complete at the new pin.
 
+_Status: **complete**, see [`PHASE27_VALIDATION.md`](PHASE27_VALIDATION.md)._
+
 Tracking epic: [#2798](https://github.com/xarmian/algod-rust/issues/2798) (`docs/epics/Epic-35-Go-Algorand-v5.1.2-Parity.md`).
 
 ## Motivation
@@ -78,7 +80,7 @@ before `repin`; they are re-verified in #2800 and #2820.
 
 ## Success criteria
 
-- [ ] No `phase:27` issue open.
-- [ ] `python3 scripts/phase17_parity_delta.py check --tag v5.1.2-stable --go-algorand ../go-algorand` exits 0 (map pinned to v5.1.2-stable, complete, not-implemented = missing-test = unclassified = 0, partial = 0 except the 3 accepted named rows `TestUnstakedNetworkLinearGrowth`, `TestStakedNetworkQuadricGrowth`, `TestAgreementSynchronousFuture5_DynamicFilterRounds`).
-- [ ] Live dual-node REST conformance and mixed-cluster soak green against go `v5.1.2-stable` (`algorand/algod:5.1.2-stable` image exists).
-- [ ] `docs/PHASE27_VALIDATION.md` evidence map written; CLAUDE.md pin and Phase 17 sentence refreshed.
+- [x] No `phase:27` issue open.
+- [x] `python3 scripts/phase17_parity_delta.py check --tag v5.1.2-stable --go-algorand ../go-algorand` exits 0 (map pinned to v5.1.2-stable, complete, not-implemented = missing-test = unclassified = 0, partial = 0 except the 3 accepted named rows `TestUnstakedNetworkLinearGrowth`, `TestStakedNetworkQuadricGrowth`, `TestAgreementSynchronousFuture5_DynamicFilterRounds`).
+- [x] Live dual-node REST conformance and mixed-cluster soak green against go `v5.1.2-stable` (`algorand/algod:5.1.2-stable` image exists).
+- [x] `docs/PHASE27_VALIDATION.md` evidence map written; CLAUDE.md pin and Phase 17 sentence refreshed.

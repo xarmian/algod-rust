@@ -78,7 +78,7 @@ on:
         default: "1674"
         required: false
       consensus_override:
-        description: "none = go v5.1.1's built-in `future` params; vfuture = install docker/config/vfuture-consensus.json as consensus.json on all four nodes (issue #2694, #2543)"
+        description: "none = go v5.1.2's built-in `future` params; vfuture = install docker/config/vfuture-consensus.json as consensus.json on all four nodes (issue #2694, #2543)"
         type: choice
         options: [none, vfuture]
         default: none
@@ -88,7 +88,7 @@ on:
         options: ["no", "yes"]
         default: "no"
       array_form_server:
-        description: "yes = after the negative stage, a proxy answers two fresh client nodes' (go v5.1.1, algod-rust) block and tx-sync requests with the array form of the struct (issue #2698 item 5, ~10 min)"
+        description: "yes = after the negative stage, a proxy answers two fresh client nodes' (go v5.1.2, algod-rust) block and tx-sync requests with the array form of the struct (issue #2698 item 5, ~10 min)"
         type: choice
         options: ["no", "yes"]
         default: "no"
