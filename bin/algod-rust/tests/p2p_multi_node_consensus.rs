@@ -771,9 +771,9 @@ async fn p2p_follower_syncs_to_leader_via_real_agreement() {
 ///   A) -- a single bidirectional connection established from one side is
 ///   sufficient for gossipsub to carry both nodes' votes/proposals in both
 ///   directions once connected, so the mutual-simultaneous-dial race this
-///   test does not need to exercise never triggers. Issue #1067's own fix
-///   (`P2pHost::dial` now uses `DialOpts::allocate_new_port()`) has its own
-///   dedicated regression test in `crates/node/algo-p2p/src/host.rs`.
+///   test does not need to exercise never triggers. go hosts have the same
+///   race, and both dial again later (issue #2871); its test is in
+///   `crates/node/algo-p2p/src/host.rs`.
 #[tokio::test]
 #[ignore = "spawns two real algod-rust processes over the libp2p P2P transport and runs \
             real BFT agreement; run with --ignored"]

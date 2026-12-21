@@ -92,9 +92,10 @@ use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use libp2p::connection_limits::{self, ConnectionLimits};
+use libp2p::core::{upgrade, ConnectedPoint, Transport};
 use libp2p::gossipsub::{self, MessageId, TopicHash};
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
-use libp2p::{identify, kad, noise, tcp, yamux, Multiaddr, PeerId, Swarm, SwarmBuilder};
+use libp2p::{identify, kad, noise, yamux, Multiaddr, PeerId, Swarm, SwarmBuilder};
 
 use crate::conn_limits::{derive_conn_limits, ConnLimitConfig};
 use crate::dht;
@@ -108,6 +109,7 @@ use crate::pubsub::{
     derive_algorand_gossipsub_params, peer_score, subscription_filter, GossipsubMeshParams,
     SubscriptionFilter, IWANT_FOLLOWUP_TIME,
 };
+use crate::reuse_port::{Dials, ReusePort};
 
 /// Default timeout applied to an outbound dial attempt.
 ///
@@ -158,6 +160,7 @@ pub struct P2pBehaviour {
     /// [`P2pHostConfig`]'s doc comment for the scope this behaviour actually
     /// covers versus go's fuller resource-manager/connection-manager split.
     connection_limits: connection_limits::Behaviour,
+    dials: Dials,
 }
 
 /// Node-mode/config inputs [`P2pHost::new`] needs to derive live connection
@@ -388,13 +391,17 @@ impl P2pHost {
         );
         let gossipsub_params = derive_algorand_gossipsub_params(host_cfg.gossip_fanout);
 
+        let dials = Dials::default();
         let swarm = SwarmBuilder::with_existing_identity(keypair)
             .with_tokio()
-            .with_tcp(
-                tcp::Config::default(),
-                noise::Config::new,
-                yamux::Config::default,
-            )
+            .with_other_transport(|key| {
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                    ReusePort::new(dials.clone())
+                        .upgrade(upgrade::Version::V1Lazy)
+                        .authenticate(noise::Config::new(key)?)
+                        .multiplex(yamux::Config::default()),
+                )
+            })
             .map_err(|e| P2pError::SwarmBuild(e.to_string()))?
             .with_behaviour(|key| {
                 let store = kad::store::MemoryStore::new(local_peer_id);
@@ -452,6 +459,7 @@ impl P2pHost {
                     gossipsub,
                     stream,
                     connection_limits,
+                    dials,
                 })
             })
             .map_err(|e| P2pError::SwarmBuild(e.to_string()))?
@@ -543,44 +551,18 @@ impl P2pHost {
     /// await [`P2pHost::next_event`] for the resulting
     /// `SwarmEvent::ConnectionEstablished` (or `OutgoingConnectionError`).
     ///
-    /// Always allocates a fresh local port for the outbound connection
-    /// (see [`DialOpts::allocate_new_port`]) rather than rust-libp2p's own
-    /// default of best-effort reusing this host's *listening* port as the
-    /// dial's local source port (`PortUse::Reuse` —
-    /// `libp2p_swarm::dial_opts::WithoutPeerIdWithAddress`'s/
-    /// `WithPeerId`'s default, since neither `P2pHost::new` nor this
-    /// method ever opts into port reuse itself). That default exists to
-    /// support NAT hole-punching (DCUtR: reusing the externally-mapped
-    /// listen port lets a peer behind a NAT dial out using the same
-    /// mapping a remote peer's simultaneous-connect attempt targets) —
-    /// this crate does not implement AutoNAT/DCUtR (see this module's
-    /// `set_dht_mode` doc comment), so nothing here needs it, and it is
-    /// actively harmful in the meantime: when two `P2pHost`s configured as
-    /// mutual bootstrap peers (issue #1067) dial each other at close to
-    /// the same instant, both sides' outbound sockets bind to their own
-    /// listen port before connecting, so the resulting connection is
-    /// `local_listen_port <-> remote_listen_port` on *both* sides — the
-    /// same 4-tuple from each host's perspective. The two dial attempts
-    /// then race as a genuine TCP simultaneous-open on that shared
-    /// 4-tuple, and each side's Noise/multistream-select stack proceeds
-    /// as the *initiator* on what the OS has collapsed into one shared
-    /// TCP stream, corrupting the handshake on both sides (`Handshake
-    /// failed: input error` — reproduced by
-    /// `tests::mutual_simultaneous_dial_still_establishes_a_secure_connection`).
-    /// Forcing a fresh ephemeral port per dial (mirroring go-algorand's
-    /// own `dialNode`, which never reuses its listen socket for outbound
-    /// dials either) keeps every outbound connection's local port
-    /// disjoint from this host's listen port, so a mutual dial always
-    /// produces two independent 4-tuples — exactly like two peers dialing
-    /// in only one direction, which this crate's other tests already
-    /// cover.
+    /// Like every dial it leaves from the port that this host listens on, and
+    /// from a random one if that fails ([`crate::reuse_port`]). Two hosts that
+    /// dial each other at the same moment can then end up with one TCP
+    /// connection that both of them initiated, and both dials fail (issue
+    /// #1067). This happens to two go hosts just the same (17 of 60 mutual dials
+    /// on one machine, go-libp2p v0.52.0); the next mesh pass dials again.
     ///
     /// Go: `serviceImpl.dialNode` (minus connection-manager protection,
     /// which belongs to the mesh-maintenance logic added by later sub-issues).
     pub fn dial(&mut self, addr: Multiaddr) -> Result<(), P2pError> {
         let dial_opts = libp2p::swarm::dial_opts::DialOpts::unknown_peer_id()
             .address(addr.clone())
-            .allocate_new_port()
             .build();
         self.swarm.dial(dial_opts).map_err(|source| P2pError::Dial {
             addr: addr.to_string(),
@@ -591,13 +573,12 @@ impl P2pHost {
     /// Dial the phonebook peer `peer_id` at `addr` (without its `/p2p/`
     /// component) unless it is already connected or being dialed — go's mesh
     /// pass dials only the relays it has no connection to
-    /// (`DialPeersUntilTargetCount`, issue #2742). Uses a fresh port like
-    /// [`P2pHost::dial`]. A refused dial (connected or dialing) is an `Err`.
+    /// (`DialPeersUntilTargetCount`, issue #2742). A refused dial (connected or
+    /// dialing) is an `Err`.
     pub fn dial_known_peer(&mut self, peer_id: PeerId, addr: Multiaddr) -> Result<(), P2pError> {
         let dial_opts = libp2p::swarm::dial_opts::DialOpts::peer_id(peer_id)
             .addresses(vec![addr])
             .condition(libp2p::swarm::dial_opts::PeerCondition::DisconnectedAndNotDialing)
-            .allocate_new_port()
             .build();
         self.swarm.dial(dial_opts).map_err(|source| P2pError::Dial {
             addr: peer_id.to_string(),
@@ -644,9 +625,7 @@ impl P2pHost {
     /// dial — the same property [`P2pHost::dial`]'s bootstrap-peer callers
     /// get implicitly today.
     pub fn dial_peer(&mut self, peer_id: PeerId) -> Result<(), P2pError> {
-        let dial_opts = libp2p::swarm::dial_opts::DialOpts::peer_id(peer_id)
-            .allocate_new_port()
-            .build();
+        let dial_opts = libp2p::swarm::dial_opts::DialOpts::peer_id(peer_id).build();
         self.swarm.dial(dial_opts).map_err(|source| P2pError::Dial {
             addr: peer_id.to_string(),
             source: Box::new(source),
@@ -658,19 +637,25 @@ impl P2pHost {
     /// `addrsManager`), and stop announcing those that no longer count.
     fn track_observed_addrs(&mut self, event: &SwarmEvent<P2pBehaviourEvent>) {
         match event {
-            // Only a connection at a listen address counts, and the dial methods
-            // take a fresh port (go dials from its listen port, issue #2871).
             SwarmEvent::ConnectionEstablished {
-                connection_id,
-                endpoint:
-                    libp2p::core::ConnectedPoint::Listener {
-                        local_addr,
-                        send_back_addr,
-                    },
+                connection_id: id,
+                endpoint,
                 ..
-            } => self
-                .observed_addrs
-                .connected(*connection_id, local_addr, send_back_addr),
+            } => {
+                let dials = &self.swarm.behaviour().dials;
+                let local = match endpoint {
+                    ConnectedPoint::Listener { local_addr, .. } => Some(local_addr.clone()),
+                    ConnectedPoint::Dialer { address, .. } => dials.local_addr(*id, address),
+                };
+                dials.ended(*id);
+                if let Some(local) = local {
+                    let remote = endpoint.get_remote_address();
+                    self.observed_addrs.connected(*id, &local, remote);
+                }
+            }
+            SwarmEvent::OutgoingConnectionError { connection_id, .. } => {
+                self.swarm.behaviour().dials.ended(*connection_id);
+            }
             SwarmEvent::ConnectionClosed { connection_id, .. } => {
                 self.observed_addrs.closed(*connection_id);
             }
@@ -1569,110 +1554,91 @@ mod tests {
         assert!(!listener.disconnect_peer(dialer_peer_id));
     }
 
-    /// TDD anchor for issue #1067: two `P2pHost`s that **each** dial the
-    /// other at (effectively) the same instant — mirroring
-    /// `--p2p-bootstrap-peers` configuring both sides of a pair to list
-    /// each other, as `bin/algod-rust/tests/p2p_multi_node_consensus.rs`
-    /// does for issue #827's harness — must both still reach a secure
-    /// `ConnectionEstablished` on at least one resulting connection, not
-    /// fail the underlying Noise handshake on either side.
-    ///
-    /// Every other test in this module (`two_nodes_dial_and_establish_secure_connection`
-    /// included) only ever dials in one direction, so this is the first
-    /// coverage of the simultaneous/mutual-dial path at all. Each side is
-    /// driven on its own spawned task on a genuinely multi-threaded
-    /// runtime (real OS-thread parallelism, not single-task cooperative
-    /// polling) — the failure reported in #1067 is a race that needs true
-    /// simultaneity between both sides' dial and handshake I/O, which a
-    /// single task round-robining two futures via `tokio::select!` does
-    /// not reliably reproduce. A single attempt is deliberate: looping
-    /// this same-process race dozens of times in a tight loop was found
-    /// to manufacture its own, unrelated flakiness on this crate's
-    /// Windows dev environment (rapid-fire loopback socket churn
-    /// exhausting the ephemeral port range into `WSAECONNABORTED`, a
-    /// Windows-loopback-only artifact of the stress rather than of
-    /// #1067's actual bug — a single iteration in a fresh process never
-    /// reproduced it across 15/15 runs, while 5 iterations in one process
-    /// did in 4/15). One real attempt per test run is enough to catch the
-    /// regression (confirmed failing against the pre-fix code) without
-    /// that self-inflicted noise.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn mutual_simultaneous_dial_still_establishes_a_secure_connection() {
-        let mut host_a = new_test_host();
-        let mut host_b = new_test_host();
-
-        let addr_a = start_listening(&mut host_a).await;
-        let addr_b = start_listening(&mut host_b).await;
-
-        let peer_a = host_a.peer_id();
-        let peer_b = host_b.peer_id();
-
-        let dial_a_to_b = addr_b.with(libp2p::multiaddr::Protocol::P2p(peer_b));
-        let dial_b_to_a = addr_a.with(libp2p::multiaddr::Protocol::P2p(peer_a));
-
-        host_a.dial(dial_a_to_b).expect("a dials b");
-        host_b.dial(dial_b_to_a).expect("b dials a");
-
-        let task_a = tokio::spawn(async move {
-            let mut connected = false;
-            let mut errors: Vec<String> = Vec::new();
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-            while !connected {
-                tokio::select! {
-                    ev = host_a.next_event() => {
-                        match ev {
-                            SwarmEvent::ConnectionEstablished { peer_id, .. } if peer_id == peer_b => {
-                                connected = true;
-                            }
-                            SwarmEvent::OutgoingConnectionError { error, .. } => {
-                                errors.push(format!("outgoing: {error}"));
-                            }
-                            SwarmEvent::IncomingConnectionError { error, .. } => {
-                                errors.push(format!("incoming: {error}"));
-                            }
-                            _ => {}
-                        }
-                    }
-                    _ = tokio::time::sleep_until(deadline) => break,
-                }
+    /// Issue #1067. Two hosts that dial each other at the same moment may end up
+    /// with one TCP connection that both initiated. Both dials fail then, as
+    /// between two go hosts, and a later one connects.
+    #[tokio::test]
+    async fn mutual_simultaneous_dial_connects_in_the_end() {
+        let mut a = new_test_host();
+        let mut b = new_test_host();
+        let addr_a = start_listening(&mut a).await;
+        let addr_b = start_listening(&mut b).await;
+        let (peer_a, peer_b) = (a.peer_id(), b.peer_id());
+        let deadline = tokio::time::sleep(Duration::from_secs(30));
+        tokio::pin!(deadline);
+        while !a.connected_peers().contains(&peer_b) || !b.connected_peers().contains(&peer_a) {
+            // Refused while the host is connected or still dialing.
+            let _ = a.dial_known_peer(peer_b, addr_b.clone());
+            let _ = b.dial_known_peer(peer_a, addr_a.clone());
+            tokio::select! {
+                _ = a.next_event() => {}
+                _ = b.next_event() => {}
+                () = &mut deadline => panic!("the hosts did not connect"),
             }
-            (connected, errors)
-        });
-        let task_b = tokio::spawn(async move {
-            let mut connected = false;
-            let mut errors: Vec<String> = Vec::new();
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-            while !connected {
-                tokio::select! {
-                    ev = host_b.next_event() => {
-                        match ev {
-                            SwarmEvent::ConnectionEstablished { peer_id, .. } if peer_id == peer_a => {
-                                connected = true;
-                            }
-                            SwarmEvent::OutgoingConnectionError { error, .. } => {
-                                errors.push(format!("outgoing: {error}"));
-                            }
-                            SwarmEvent::IncomingConnectionError { error, .. } => {
-                                errors.push(format!("incoming: {error}"));
-                            }
-                            _ => {}
-                        }
+        }
+    }
+
+    /// The connection of `dialer`, which listens, to `server`: its id at the
+    /// dialer, and where the server sees it come from.
+    async fn dialed_connection(
+        dialer: &mut P2pHost,
+        server: &mut P2pHost,
+        server_addr: &Multiaddr,
+    ) -> (libp2p::swarm::ConnectionId, Multiaddr) {
+        dialer.dial(server_addr.clone()).unwrap();
+        let (mut id, mut from) = (None, None);
+        let deadline = tokio::time::sleep(Duration::from_secs(10));
+        tokio::pin!(deadline);
+        while id.is_none() || from.is_none() {
+            tokio::select! {
+                event = dialer.next_event() => {
+                    if let SwarmEvent::ConnectionEstablished { connection_id, .. } = event {
+                        id = Some(connection_id);
                     }
-                    _ = tokio::time::sleep_until(deadline) => break,
                 }
+                event = server.next_event() => {
+                    if let SwarmEvent::ConnectionEstablished { endpoint, .. } = event {
+                        from = Some(endpoint.get_remote_address().clone());
+                    }
+                }
+                () = &mut deadline => panic!("not connected"),
             }
-            (connected, errors)
-        });
+        }
+        (id.unwrap(), from.unwrap())
+    }
 
-        let (a_connected, a_dial_errors) = task_a.await.expect("task a panicked");
-        let (b_connected, b_dial_errors) = task_b.await.expect("task b panicked");
+    /// go-libp2p `reuseport`: the dial leaves from the listen port, or from
+    /// another one if there is such a connection already.
+    #[tokio::test]
+    async fn dial_leaves_from_the_listen_port() {
+        let mut dialer = new_test_host();
+        let mut server = new_test_host();
+        let own = start_listening(&mut dialer).await;
+        let server_addr = start_listening(&mut server).await;
+        let (_, first) = dialed_connection(&mut dialer, &mut server, &server_addr).await;
+        assert_eq!(first, own);
+        let (_, second) = dialed_connection(&mut dialer, &mut server, &server_addr).await;
+        assert_ne!(second, own);
+        assert_eq!(dialer.swarm.behaviour().dials.len(), 0);
+    }
 
-        assert!(
-            a_connected && b_connected,
-            "timed out waiting for both sides to establish a secure connection under mutual dial \
-             (a_connected={a_connected}, b_connected={b_connected}, \
-             a_dial_errors={a_dial_errors:?}, b_dial_errors={b_dial_errors:?})"
-        );
+    /// A dialed connection counts as an observer if it left from the listen
+    /// port, and only then.
+    #[tokio::test]
+    async fn dialed_connection_from_the_listen_port_is_an_observer() {
+        const OBSERVED: &str = "/ip4/1.2.3.4/tcp/4190";
+        let mut dialer = new_test_host();
+        let mut server = new_test_host();
+        let own = start_listening(&mut dialer).await;
+        let server_addr = start_listening(&mut server).await;
+        let (first, _) = dialed_connection(&mut dialer, &mut server, &server_addr).await;
+        let (second, _) = dialed_connection(&mut dialer, &mut server, &server_addr).await;
+        report_observed(&mut dialer, 3, &own, OBSERVED);
+        for (connection, counts) in [(second, false), (first, true)] {
+            report_observed_on(&mut dialer, connection, OBSERVED);
+            let announced = dialer.swarm.external_addresses().count();
+            assert_eq!(announced, usize::from(counts));
+        }
     }
 
     #[test]
@@ -2501,6 +2467,29 @@ mod tests {
         assert_eq!(addrs, [own_addr, good].into());
     }
 
+    /// Lets the peer of `connection_id` report that it sees `host` at `observed`.
+    fn report_observed_on(
+        host: &mut P2pHost,
+        connection_id: libp2p::swarm::ConnectionId,
+        observed: &str,
+    ) {
+        let public_key = libp2p::identity::Keypair::generate_ed25519().public();
+        let event = identify::Event::Received {
+            connection_id,
+            peer_id: public_key.to_peer_id(),
+            info: identify::Info {
+                public_key,
+                protocol_version: String::new(),
+                agent_version: String::new(),
+                listen_addrs: Vec::new(),
+                protocols: Vec::new(),
+                observed_addr: observed.parse().unwrap(),
+                signed_peer_record: None,
+            },
+        };
+        host.track_observed_addrs(&SwarmEvent::Behaviour(P2pBehaviourEvent::Identify(event)));
+    }
+
     /// Lets `count` peers, connected to `host` at `local`, report that they see
     /// it at `observed`. Returns their connections.
     fn report_observed(
@@ -2515,12 +2504,11 @@ mod tests {
         for i in 0..count {
             let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let connection_id = libp2p::swarm::ConnectionId::new_unchecked(id);
-            let key = libp2p::identity::Keypair::generate_ed25519().public();
-            let peer_id = key.to_peer_id();
+            let peer_id = PeerId::random();
             host.track_observed_addrs(&SwarmEvent::ConnectionEstablished {
                 peer_id,
                 connection_id,
-                endpoint: libp2p::core::ConnectedPoint::Listener {
+                endpoint: ConnectedPoint::Listener {
                     local_addr: local.clone(),
                     send_back_addr: format!("/ip4/5.6.7.{i}/tcp/1").parse().unwrap(),
                 },
@@ -2528,22 +2516,7 @@ mod tests {
                 concurrent_dial_errors: None,
                 established_in: Duration::ZERO,
             });
-            let info = identify::Info {
-                public_key: key,
-                protocol_version: String::new(),
-                agent_version: String::new(),
-                listen_addrs: Vec::new(),
-                protocols: Vec::new(),
-                observed_addr: observed.parse().unwrap(),
-                signed_peer_record: None,
-            };
-            host.track_observed_addrs(&SwarmEvent::Behaviour(P2pBehaviourEvent::Identify(
-                identify::Event::Received {
-                    connection_id,
-                    peer_id,
-                    info,
-                },
-            )));
+            report_observed_on(host, connection_id, observed);
             connections.push(connection_id);
         }
         connections
@@ -2602,7 +2575,7 @@ mod tests {
         host.track_observed_addrs(&SwarmEvent::ConnectionClosed {
             peer_id: PeerId::random(),
             connection_id: connections[3],
-            endpoint: libp2p::core::ConnectedPoint::Listener {
+            endpoint: ConnectedPoint::Listener {
                 local_addr: own.clone(),
                 send_back_addr: "/ip4/5.6.7.3/tcp/1".parse().unwrap(),
             },

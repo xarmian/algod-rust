@@ -60,6 +60,7 @@ pub mod metrics;
 mod observed_addrs;
 pub mod peerstore;
 pub mod pubsub;
+pub mod reuse_port;
 pub mod streams;
 pub mod wsproto;
 
