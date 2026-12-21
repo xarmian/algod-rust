@@ -99,6 +99,7 @@ use libp2p_stream::Connection;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::P2pConfig;
 
@@ -366,6 +367,8 @@ struct StreamPeerHandle {
     negotiated_features: PeerFeatureFlags,
     /// The task of the stream ends, and resets it, when this is dropped.
     _in_use: tokio::sync::oneshot::Sender<()>,
+    /// See [`UnicastPeer::closed`].
+    closed: CancellationToken,
 }
 
 /// The gossip streams of the peers, shared with the tasks that set them up.
@@ -476,8 +479,10 @@ fn spawn_ws_peer(
     let reply_tx = tx.clone();
     let (in_use, replaced) = tokio::sync::oneshot::channel();
     let generation = gossip.generation.fetch_add(1, AtomicOrdering::Relaxed);
+    let closed = CancellationToken::new();
     let handle = StreamPeerHandle {
         tx,
+        closed: closed.clone(),
         request_tracker: Arc::clone(&request_tracker),
         generation,
         #[cfg(test)]
@@ -508,8 +513,10 @@ fn spawn_ws_peer(
         tx: reply_tx.clone(),
         request_tracker: Arc::clone(&request_tracker),
         request_timeout: DEFAULT_REQUEST_TIMEOUT,
+        closed: closed.clone(),
     });
     tokio::spawn(async move {
+        let _closed = closed.drop_guard();
         let (mut read_half, mut write_half) = stream.split();
         let remote_addr = peer_id.to_string();
 
@@ -1127,6 +1134,8 @@ struct P2pUnicastPeer {
     tx: mpsc::Sender<P2pOutboundMsg>,
     request_tracker: Arc<RequestTracker>,
     request_timeout: Duration,
+    /// See [`UnicastPeer::closed`].
+    closed: CancellationToken,
 }
 
 impl Peer for P2pUnicastPeer {
@@ -1228,6 +1237,10 @@ impl UnicastPeer for P2pUnicastPeer {
     /// ([`IncomingMessage::respond_to`]).
     async fn respond(&self, request_hash: u64, topics: Topics) -> Result<(), PeerError> {
         self.respond_with_release(request_hash, topics, None).await
+    }
+
+    fn closed(&self) -> CancellationToken {
+        self.closed.clone()
     }
 
     async fn respond_with_release(
@@ -2805,6 +2818,7 @@ impl P2pTransport {
                     tx: handle.tx.clone(),
                     request_tracker: Arc::clone(&handle.request_tracker),
                     request_timeout: DEFAULT_REQUEST_TIMEOUT,
+                    closed: handle.closed.clone(),
                 }) as Arc<dyn UnicastPeer>
             })
             .collect()
@@ -3446,6 +3460,7 @@ mod tests {
             tx,
             request_tracker: Arc::new(RequestTracker::new()),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            closed: CancellationToken::new(),
         };
         let released = Arc::new(AtomicU64::new(0));
         let respond = || {
@@ -4398,6 +4413,32 @@ mod tests {
             1,
             "dialer should have exactly one algorand-ws stream to the listener"
         );
+    }
+
+    /// The sender of a message tells when its gossip stream ends.
+    #[tokio::test]
+    async fn a_sender_tells_when_its_gossip_stream_is_closed() {
+        let (listener, dialer) = connected_pair().await;
+        let (tx, mut received) = mpsc::unbounded_channel();
+        listener
+            .multiplexer()
+            .register_handlers(vec![TaggedMessageHandler {
+                tag: Tag::StateProofSig,
+                handler: Arc::new(RecordingHandler { tx }),
+            }]);
+        let test = async {
+            while dialer.stream_peer_count() == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            dialer.stream_broadcast(Tag::StateProofSig, b"sig");
+            let sender = received.recv().await.unwrap().respond_to.unwrap();
+            assert!(!sender.closed().is_cancelled());
+            dialer.disconnect_peers();
+            sender.closed().cancelled().await;
+        };
+        tokio::time::timeout(Duration::from_secs(30), test)
+            .await
+            .expect("timed out");
     }
 
     /// A second gossip stream of a peer replaces the first, whose end leaves the

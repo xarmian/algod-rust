@@ -313,8 +313,9 @@
 //! [`TxSyncer`]: crate::tx_syncer::TxSyncer
 //! [`canonical_encode_signed_transaction`]: algo_codec::canonical_encode_signed_transaction
 
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -332,7 +333,7 @@ use algo_types::{Digest, SignedTransaction};
 use algo_validate::{BatchVerifier, BatchVerifyRequest, SpecialAddresses, VerificationContext};
 
 use crate::forwarding_policy::ForwardingPolicy;
-use crate::gossip_node::{GossipNode, Peer};
+use crate::gossip_node::{GossipNode, Peer, UnicastPeer};
 use crate::handler::{MessageHandler, MessageValidatorHandler, ValidatedMessage};
 use crate::message::{IncomingMessage, OutgoingMessage};
 use crate::tag::Tag;
@@ -488,101 +489,56 @@ impl TxPoolCheckCounter {
 
 /// Free-shared-capacity threshold (as a percentage of the limiter's
 /// `max_capacity`) below which congestion control is enabled, and at/above
-/// which it is disabled again. Mirrors go's `TxBacklogRateLimitingCongestionPct`
-/// default (50%, `config/localTemplate.go:251`) — that field itself is not
-/// config-plumbed here (see [`TxBacklogPeerLimiter`]'s doc comment), same
-/// deliberate choice `crate::tx_sync_service::TxSyncPeerLimiter` already
-/// made for its own (differently-scoped) `CONGESTION_THRESHOLD_PCT`.
+/// which it is disabled again. go's default of
+/// `TxBacklogRateLimitingCongestionPct` (`config/localTemplate.go:251`), a
+/// field that is not read here.
 const BACKLOG_CONGESTION_THRESHOLD_PCT: usize = 50;
 
 /// go's `txBacklogMaxBytes` (`data/txHandler.go`): the default bound on the
 /// estimated memory held by the transaction backlog.
 pub const TX_BACKLOG_MAX_BYTES: i64 = 1 << 30;
 
-/// Per-peer admission-fairness gate for [`TxTagHandler::with_backlog_queue`]
-/// (issue #1195), the push-side analogue of
-/// [`crate::tx_sync_service::TxSyncPeerLimiter`]'s pull-side gate. Both wrap
-/// [`algo_pool::ElasticRateLimiter`] — see that module's doc comment for the
-/// full algorithm — but this one guards admission onto `TxTagHandler`'s
-/// *own* inbound gossip backlog queue, exactly mirroring go's real
-/// `TxHandler.erl`/`incomingMsgErlCheck` (`data/txHandler.go:189-199,
-/// 640-659`) rather than needing an architectural workaround: unlike
-/// [`crate::tx_syncer::TxSyncer`]'s pull-based sync path (which has no
-/// reachable "unsolicited incoming transaction" admission point, see
-/// `algo_pool::elastic_rate_limiter`'s module doc), `TxTagHandler` genuinely
-/// *is* algod-rust's push-based, peer-unsolicited transaction-relay
-/// ingestion path — the direct structural analogue of go's
-/// `TxHandler.processIncomingTxn`. So this is a real, direct port of go's
-/// mechanism, not a redesigned mirror image of it.
+/// Per-address limiter in front of the backlog queue (go's `TxHandler.erl`,
+/// `erlClientMapper` and `incomingMsgErlCheck`), over
+/// [`algo_pool::ElasticRateLimiter`].
 ///
-/// ## Wiring (mirrors go's `processIncomingTxn`/`incomingMsgErlCheck`)
+/// * An address, identified by the routing address of its connections, gets a
+///   reservation of `capacity_per_peer` units out of `max_capacity` with its
+///   first message, so that a flood from another address cannot use it up. All
+///   connections from the address share it. The reservation is closed with the
+///   last of them, and right away if a message is handled after its connection
+///   was closed (go `erlIPClient.OnClose`).
+/// * [`TxTagHandler::handle`] takes a unit before it puts a group on the queue. A
+///   refused group counts as dropped, like one that finds the queue full.
+/// * The unit is held while the group is in the queue. The worker returns it
+///   when it takes the group off, before any further processing (go
+///   `backlogWorker`).
+/// * Congestion control is switched by the free part of the shared capacity and
+///   by the estimated size of the backlog.
 ///
-/// * Each distinct peer (keyed by [`backlog_peer_key`], go's
-///   `erlClientMapper` IP-bucketing analogue) gets a small guaranteed
-///   reservation (`capacity_per_peer`, go's `TxBacklogReservedCapacityPerPeer`)
-///   out of a shared pool (`max_capacity`) — so one peer relaying many
-///   groups back-to-back cannot exhaust capacity another, already-active
-///   peer has reserved for itself (see this module's
-///   `backlog_peer_limiter_protects_reserved_share_from_a_flooding_peer`
-///   test).
-/// * [`TxTagHandler::handle`] calls [`Self::admit`] *before* the group is
-///   handed to the bounded `mpsc` channel [`TxTagHandler::with_backlog_queue`]
-///   attaches: a rejected admission drops the group exactly like a full
-///   `mpsc` channel would (same [`TxTagHandler::backlog_dropped_count`]
-///   counter, mirroring go incrementing the same
-///   `transactionMessagesDroppedFromBacklog` metric from both
-///   `incomingMsgErlCheck`'s no-capacity path and the `mpsc`-queue-full
-///   path).
-/// * A consumed capacity unit is released back (via [`Self::release_unserved`])
-///   immediately if the group never actually reaches the queue (the `mpsc`
-///   channel was momentarily full despite ERL admitting it) — mirrors go's
-///   `processIncomingTxn` `defer`: `if !accepted && capguard != nil {
-///   capguard.Release() }`.
-/// * Once a group *is* enqueued, its capacity unit stays held until
-///   [`TxTagHandler`]'s background consumer dequeues it, at which point
-///   [`Self::release_and_serve`] both returns the unit and records the
-///   service-rate event — mirrors go's `backlogWorker` releasing
-///   `wi.capguard` and calling `wi.capguard.Served()` immediately after
-///   dequeuing (`data/txHandler.go:331-365`), *not* after the group finishes
-///   pool processing. A capacity unit therefore measures "how long this
-///   group sat in the queue before being picked up", the same signal go's
-///   port measures.
-/// * Congestion control toggles on falling free-shared-capacity, exactly
-///   like [`crate::tx_sync_service::TxSyncPeerLimiter`] (see that struct's
-///   doc comment for the shared rationale on using free-shared-capacity
-///   rather than a raw queue-depth read as the congestion signal).
-///
-/// ## Deliberately deferred (see issue #1195's own acceptance criteria)
-///
-/// * **Exact `erlClientMapper` parity.** go's mapper bounds how many
-///   distinct connection objects register under one IP
-///   (`erlClientMapper.maxClients`, fed by `MaxConnectionsPerIP`) purely as
-///   a map-capacity bookkeeping hint with no observable effect on
-///   `ConsumeCapacity` itself — every connection from the same IP already
-///   shares one `erlIPClient`, and therefore one reservation, regardless of
-///   `maxClients`. [`backlog_peer_key`] achieves the same IP-level
-///   reservation-sharing directly (by keying on IP alone) without porting
-///   the connection-object bookkeeping around it, since that bookkeeping
-///   has no effect on the fairness property this gate exists to guarantee.
-/// * **`TxBacklogRateLimitingCongestionPct`/`TxBacklogAppRateLimitingCountERLDrops`**
-///   remain out of `algo_config::Local` (see `algo_config`'s doc comment on
-///   [`TX_BACKLOG_RESERVED_CAPACITY_PER_PEER`]-adjacent fields) — this gate
-///   uses [`BACKLOG_CONGESTION_THRESHOLD_PCT`], a hardcoded default matching
-///   go's own default value, the same judgment call
-///   `crate::tx_sync_service::TxSyncPeerLimiter` already made.
-///
-/// [`TX_BACKLOG_RESERVED_CAPACITY_PER_PEER`]: algo_config
+/// `TxBacklogRateLimitingCongestionPct` and
+/// `TxBacklogAppRateLimitingCountERLDrops` are not read here.
 pub struct TxBacklogPeerLimiter {
-    erl: Mutex<ElasticRateLimiter<String>>,
+    state: Mutex<PeerLimiterState>,
     max_capacity: usize,
+}
+
+/// The client of the limiter: a routing address.
+type RoutingAddr = Vec<u8>;
+
+struct PeerLimiterState {
+    erl: ElasticRateLimiter<RoutingAddr>,
+    /// The open connections of each address that sent a message, by the address
+    /// of the peer's allocation.
+    connections: HashMap<RoutingAddr, HashSet<usize>>,
 }
 
 impl TxBacklogPeerLimiter {
     /// Creates a peer-fairness limiter with `max_capacity` total
     /// concurrently-admittable backlog-queue slots, of which
     /// `capacity_per_peer` units are set aside as a guaranteed reservation
-    /// for each distinct peer (by [`backlog_peer_key`]) the first time it
-    /// is seen. `service_rate_window` sizes the sliding window
+    /// for each distinct routing address the first time it is seen.
+    /// `service_rate_window` sizes the sliding window
     /// [`algo_pool::RedCongestionManager`] uses to estimate arrival/service
     /// rates once congestion control is enabled. `max_capacity` should
     /// typically be [`TxTagHandler::with_backlog_queue`]'s own `capacity`
@@ -596,37 +552,92 @@ impl TxBacklogPeerLimiter {
     ) -> Self {
         let max_capacity = max_capacity.max(1);
         Self {
-            erl: Mutex::new(ElasticRateLimiter::new(
-                max_capacity,
-                capacity_per_peer,
-                service_rate_window,
-            )),
+            state: Mutex::new(PeerLimiterState {
+                erl: ElasticRateLimiter::new(max_capacity, capacity_per_peer, service_rate_window),
+                connections: HashMap::new(),
+            }),
             max_capacity,
         }
     }
 
-    /// Attempts to admit one backlog-queue slot for `peer_key`. Mirrors
-    /// go's `incomingMsgErlCheck`'s congestion-control toggle (using
-    /// free-shared-capacity rather than a raw queue-depth read as the
-    /// signal — see this struct's doc comment).
-    fn admit(
-        &self,
-        peer_key: &str,
-        bytes_congested: bool,
-    ) -> Result<CapacityGuard<String>, ElasticRateLimiterError> {
-        let mut erl = self
-            .erl
+    fn lock(&self) -> MutexGuard<'_, PeerLimiterState> {
+        self.state
             .lock()
-            .expect("TxBacklogPeerLimiter mutex poisoned");
+            .expect("TxBacklogPeerLimiter mutex poisoned")
+    }
+
+    /// Track the connection of `sender` until it is closed (go
+    /// `erlIPClient.register`).
+    fn register(
+        self: &Arc<Self>,
+        state: &mut PeerLimiterState,
+        addr: &[u8],
+        sender: &Arc<dyn UnicastPeer>,
+    ) {
+        let closed = sender.closed();
+        if closed.is_cancelled() {
+            return;
+        }
+        let id = Arc::as_ptr(sender).cast::<()>() as usize;
+        if !state
+            .connections
+            .entry(addr.to_vec())
+            .or_default()
+            .insert(id)
+        {
+            return;
+        }
+        let limiter = Arc::downgrade(self);
+        let addr = addr.to_vec();
+        // `id` stays unique while the task holds the peer
+        let sender = Arc::clone(sender);
+        tokio::spawn(async move {
+            closed.cancelled().await;
+            if let Some(limiter) = limiter.upgrade() {
+                limiter.connection_closed(&addr, id);
+            }
+            drop(sender);
+        });
+    }
+
+    /// go `erlIPClient.connClosed`.
+    fn connection_closed(&self, addr: &RoutingAddr, id: usize) {
+        let mut state = self.lock();
+        let Some(open) = state.connections.get_mut(addr) else {
+            return;
+        };
+        open.remove(&id);
+        if open.is_empty() {
+            state.connections.remove(addr);
+            state.erl.close_reservation(addr);
+        }
+    }
+
+    /// Take a unit for a message that `sender` sent from the routing address
+    /// `addr`, and switch congestion control (go `incomingMsgErlCheck`).
+    fn admit(
+        self: &Arc<Self>,
+        addr: &RoutingAddr,
+        sender: Option<&Arc<dyn UnicastPeer>>,
+        bytes_congested: bool,
+    ) -> Result<CapacityGuard<RoutingAddr>, ElasticRateLimiterError> {
+        let mut state = self.lock();
+        if let Some(sender) = sender {
+            self.register(&mut state, addr, sender);
+        }
         // go's `congestedERL`: the backlog is congested by number of messages
         // or by the estimated memory they hold (`backlogBytesThreshold`).
         let was_congested = bytes_congested
-            || Self::shared_pool_congested(erl.shared_capacity_len(), self.max_capacity);
-        let (is_cm_enabled, res) = erl.consume_capacity(&peer_key.to_string());
+            || Self::shared_pool_congested(state.erl.shared_capacity_len(), self.max_capacity);
+        let (is_cm_enabled, res) = state.erl.consume_capacity(addr);
+        if !state.connections.contains_key(addr) {
+            // nothing would close the reservation later
+            state.erl.close_reservation(addr);
+        }
         if res.is_err() || (!is_cm_enabled && was_congested) {
-            erl.enable_congestion_control();
+            state.erl.enable_congestion_control();
         } else if !was_congested {
-            erl.disable_congestion_control();
+            state.erl.disable_congestion_control();
         }
         res
     }
@@ -636,13 +647,10 @@ impl TxBacklogPeerLimiter {
     /// `wi.capguard.Release()` then `wi.capguard.Served()` immediately
     /// after dequeuing a work item (*not* after it finishes pool
     /// processing).
-    fn release_and_serve(&self, mut guard: CapacityGuard<String>) {
-        let mut erl = self
-            .erl
-            .lock()
-            .expect("TxBacklogPeerLimiter mutex poisoned");
-        let _ = erl.release(&mut guard);
-        erl.served(Instant::now());
+    fn release_and_serve(&self, mut guard: CapacityGuard<RoutingAddr>) {
+        let mut state = self.lock();
+        let _ = state.erl.release(&mut guard);
+        state.erl.served(Instant::now());
     }
 
     /// Returns `guard`'s capacity unit to its origin queue without
@@ -650,12 +658,8 @@ impl TxBacklogPeerLimiter {
     /// `defer`, releasing capacity for a group that was admitted by ERL but
     /// never actually reached the backlog queue (e.g. the `mpsc` channel
     /// was momentarily full).
-    fn release_unserved(&self, mut guard: CapacityGuard<String>) {
-        let mut erl = self
-            .erl
-            .lock()
-            .expect("TxBacklogPeerLimiter mutex poisoned");
-        let _ = erl.release(&mut guard);
+    fn release_unserved(&self, mut guard: CapacityGuard<RoutingAddr>) {
+        let _ = self.lock().erl.release(&mut guard);
     }
 
     fn shared_pool_congested(free: usize, max_capacity: usize) -> bool {
@@ -668,22 +672,6 @@ impl std::fmt::Debug for TxBacklogPeerLimiter {
         f.debug_struct("TxBacklogPeerLimiter")
             .field("max_capacity", &self.max_capacity)
             .finish()
-    }
-}
-
-/// Derives the client key [`TxBacklogPeerLimiter`] reserves capacity under
-/// from a gossip message's sender address string. Strips the port exactly
-/// like [`origin_bytes`] — mirroring go's `erlClientMapper` bucketing every
-/// connection from the same source IP under one shared `erlIPClient` (and
-/// therefore one reservation) for ERL purposes, regardless of how many
-/// distinct logical connections that IP has open. Falls back to the raw
-/// sender string when it doesn't parse as a `host:port` socket address
-/// (e.g. a synthetic/test sender, or a P2P peer-id string) — still
-/// deterministic per distinct sender, just not IP-bucketed in that case.
-fn backlog_peer_key(sender: &str) -> String {
-    match sender.parse::<std::net::SocketAddr>() {
-        Ok(addr) => addr.ip().to_string(),
-        Err(_) => sender.to_string(),
     }
 }
 
@@ -870,7 +858,7 @@ struct BacklogItem {
     /// [`backlog_worker`] dequeues this item; released without a service
     /// event if this item is constructed but never successfully enqueued
     /// (see [`TxTagHandler::process`]'s backlog-submission block).
-    peer_guard: Option<CapacityGuard<String>>,
+    peer_guard: Option<CapacityGuard<RoutingAddr>>,
     /// The estimate charged to [`TxTagHandler::backlog_bytes`] while queued.
     bytes: i64,
     /// Told what to do with the message once the pool has the group or has
@@ -1538,11 +1526,15 @@ impl TxTagHandler {
             // exhausted, its fair share of the shared pool -- is used up)
             // drops the group exactly like a full `mpsc` channel would,
             // via the same drop-counter/cache-rollback path below.
-            let mut peer_guard: Option<CapacityGuard<String>> = None;
+            let mut peer_guard: Option<CapacityGuard<RoutingAddr>> = None;
             // go's `validateIncomingTxMessage` does not consult this limiter.
             if let Some(limiter) = self.backlog_peer_limiter.as_ref().filter(|_| !pubsub) {
-                let peer_key = backlog_peer_key(&msg.sender);
-                match limiter.admit(&peer_key, self.backlog_bytes_congested()) {
+                let admitted = limiter.admit(
+                    &checked.routing_addr,
+                    msg.respond_to.as_ref(),
+                    self.backlog_bytes_congested(),
+                );
+                match admitted {
                     Ok(guard) => peer_guard = Some(guard),
                     Err(_) => {
                         self.backlog_dropped.fetch_add(1, Ordering::Relaxed);
@@ -3975,7 +3967,11 @@ mod backlog_queue_tests {
     use algo_pool::{PoolConfig, TransactionPool};
     use algo_types::{Address, Block, BlockHeader, ConsensusParams, Round, TxnType};
 
+    use tokio_util::sync::CancellationToken;
+
     use super::*;
+    use crate::errors::PeerError;
+    use crate::topics::Topics;
     use crate::tx_syncer::SeenTxCache;
 
     /// Stub ledger/evaluator, replicated from
@@ -4368,6 +4364,68 @@ mod backlog_queue_tests {
 
     // ── TxBacklogPeerLimiter (issue #1195) ──────────────────────────────
 
+    /// One connection from the address `[n; 4]`.
+    struct Conn {
+        addr: RoutingAddr,
+        peer: Arc<dyn UnicastPeer>,
+    }
+
+    struct MockPeer(RoutingAddr, CancellationToken);
+
+    impl Peer for MockPeer {
+        fn get_address(&self) -> &str {
+            "mock"
+        }
+        fn get_connection_latency(&self) -> Duration {
+            Duration::ZERO
+        }
+        fn routing_addr(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    #[async_trait]
+    impl UnicastPeer for MockPeer {
+        async fn request(&self, _tag: Tag, _topics: Topics) -> Result<Topics, PeerError> {
+            unimplemented!()
+        }
+        async fn respond(&self, _hash: u64, _topics: Topics) -> Result<(), PeerError> {
+            unimplemented!()
+        }
+        fn closed(&self) -> CancellationToken {
+            self.1.clone()
+        }
+    }
+
+    impl Conn {
+        fn new(n: u8) -> Self {
+            let addr = vec![n; 4];
+            let peer = Arc::new(MockPeer(addr.clone(), CancellationToken::new()));
+            Self { addr, peer }
+        }
+
+        fn message(&self, tx: &SignedTransaction) -> IncomingMessage {
+            incoming(std::slice::from_ref(tx), &format!("{}.host", self.addr[0]))
+                .with_routing_addr(self.addr.clone())
+                .with_respond_to(self.peer.clone())
+        }
+
+        fn admit(
+            &self,
+            limiter: &Arc<TxBacklogPeerLimiter>,
+        ) -> Result<CapacityGuard<RoutingAddr>, ElasticRateLimiterError> {
+            limiter.admit(&self.addr, Some(&self.peer), false)
+        }
+
+        /// Close the connection, and let the tasks that wait for it run.
+        async fn close(&self) {
+            self.peer.closed().cancel();
+            while Arc::strong_count(&self.peer) > 1 {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
     /// Builds a handler with a [`TxBacklogPeerLimiter`] attached and a
     /// generously-sized (never-fills) orphaned backlog queue, so every
     /// drop this test observes is attributable to the ERL admission gate
@@ -4411,13 +4469,12 @@ mod backlog_queue_tests {
             std::time::Duration::from_secs(10),
         ));
         let (handler, mut rx) = make_peer_limited_handler(pool, limiter);
+        let (conn1, conn2) = (Conn::new(1), Conn::new(2));
 
         // Quiet peer's first message: opens its reservation, consumes 1 of
         // its 2 reserved units.
         let quiet1 = make_payment_txn(1, 1);
-        handler
-            .handle(incoming(std::slice::from_ref(&quiet1), "1.1.1.1:4160"))
-            .await;
+        handler.handle(conn1.message(&quiet1)).await;
         assert_eq!(
             handler.backlog_dropped_count(),
             0,
@@ -4431,9 +4488,7 @@ mod backlog_queue_tests {
         // dropped.
         for i in 0..4u8 {
             let noisy = make_payment_txn(100 + i, i);
-            handler
-                .handle(incoming(std::slice::from_ref(&noisy), "2.2.2.2:4160"))
-                .await;
+            handler.handle(conn2.message(&noisy)).await;
         }
         assert_eq!(
             handler.backlog_dropped_count(),
@@ -4445,9 +4500,7 @@ mod backlog_queue_tests {
         // last unit -- untouched by the noisy peer's flood -- and must
         // still be admitted despite the shared pool being fully drained.
         let quiet2 = make_payment_txn(2, 2);
-        handler
-            .handle(incoming(std::slice::from_ref(&quiet2), "1.1.1.1:4160"))
-            .await;
+        handler.handle(conn1.message(&quiet2)).await;
         assert_eq!(
             handler.backlog_dropped_count(),
             2,
@@ -4461,14 +4514,8 @@ mod backlog_queue_tests {
             senders.push(item.group.sender);
         }
         assert_eq!(senders.len(), 4);
-        assert_eq!(
-            senders.iter().filter(|s| s.starts_with("1.1.1.1")).count(),
-            2
-        );
-        assert_eq!(
-            senders.iter().filter(|s| s.starts_with("2.2.2.2")).count(),
-            2
-        );
+        assert_eq!(senders.iter().filter(|s| s.starts_with("1.")).count(), 2);
+        assert_eq!(senders.iter().filter(|s| s.starts_with("2.")).count(), 2);
     }
 
     /// A capacity unit consumed by the ERL gate but never actually
@@ -4487,6 +4534,7 @@ mod backlog_queue_tests {
             1,
             std::time::Duration::from_secs(10),
         ));
+        let conn1 = Conn::new(1);
         let seen = Arc::new(SeenTxCache::new(1024));
         // A capacity-1 `mpsc` channel, orphaned (nothing drains it), so
         // the *second* message from the same peer is ERL-admitted (it has
@@ -4498,9 +4546,7 @@ mod backlog_queue_tests {
         handler.backlog_tx = Some(tx);
 
         let tx1 = make_payment_txn(1, 1);
-        handler
-            .handle(incoming(std::slice::from_ref(&tx1), "1.1.1.1:4160"))
-            .await;
+        handler.handle(conn1.message(&tx1)).await;
         assert_eq!(handler.backlog_dropped_count(), 0, "first message admitted");
 
         // Second message from the same peer: its 1-unit reservation is
@@ -4509,9 +4555,7 @@ mod backlog_queue_tests {
         // channel is still full since nothing has drained msg1 out of it
         // yet, so this message is dropped there instead.
         let tx2 = make_payment_txn(2, 2);
-        handler
-            .handle(incoming(std::slice::from_ref(&tx2), "1.1.1.1:4160"))
-            .await;
+        handler.handle(conn1.message(&tx2)).await;
         assert_eq!(
             handler.backlog_dropped_count(),
             1,
@@ -4520,7 +4564,7 @@ mod backlog_queue_tests {
 
         // Drain the one item that did make it onto the queue.
         let queued = rx.try_recv().expect("first message reached the queue");
-        assert_eq!(queued.group.sender, "1.1.1.1:4160");
+        assert_eq!(queued.group.sender, "1.host");
 
         // If the second message's capacity unit was correctly released
         // back on the full-queue drop (rather than leaked), a *third*
@@ -4528,14 +4572,107 @@ mod backlog_queue_tests {
         // draining the first item above -- must be admitted again rather
         // than immediately rejected by a starved reservation.
         let tx3 = make_payment_txn(3, 3);
-        handler
-            .handle(incoming(std::slice::from_ref(&tx3), "1.1.1.1:4160"))
-            .await;
+        handler.handle(conn1.message(&tx3)).await;
         assert_eq!(
             handler.backlog_dropped_count(),
             1,
             "third message must be admitted once mpsc capacity is free again"
         );
+    }
+
+    /// go's `TestTxHandlerERLIPClient`.
+    #[tokio::test]
+    async fn connections_from_one_address_share_a_reservation() {
+        let (pool, _calls) = make_pool();
+        let limiter = Arc::new(TxBacklogPeerLimiter::new(10, 5, Duration::from_secs(100)));
+        let (handler, rx) = make_peer_limited_handler(pool, limiter);
+        let conns = [1, 2, 3, 1, 2].map(Conn::new);
+        // the third address gets nothing
+        for (i, queued) in [1, 2, 2, 3, 4].into_iter().enumerate() {
+            let msg = conns[i].message(&make_payment_txn(1, i as u8));
+            handler.handle(msg).await;
+            assert_eq!(rx.len(), queued, "message {i}");
+        }
+    }
+
+    /// go's `TestTxHandlerErlClientMapper`.
+    #[tokio::test]
+    async fn a_reservation_is_closed_with_the_last_connection_of_its_address() {
+        let limiter = Arc::new(TxBacklogPeerLimiter::new(4, 2, Duration::from_secs(10)));
+        let conns = [1, 1, 2].map(Conn::new);
+        for conn in &conns {
+            limiter.release_unserved(conn.admit(&limiter).unwrap());
+        }
+        let tracked = || {
+            let state = limiter.lock();
+            let count = |addr: u8| state.connections.get(&vec![addr; 4]).map(HashSet::len);
+            (count(1), count(2), state.erl.shared_capacity_len())
+        };
+        assert_eq!(tracked(), (Some(2), Some(1), 0));
+        conns[0].close().await;
+        assert_eq!(tracked(), (Some(1), Some(1), 0));
+        conns[1].close().await;
+        assert_eq!(tracked(), (None, Some(1), 2));
+        conns[2].close().await;
+        assert_eq!(tracked(), (None, None, 4));
+    }
+
+    /// More addresses than reservations come and go one after another.
+    #[tokio::test]
+    async fn closed_connections_leave_no_reservation() {
+        let (pool, _calls) = make_pool();
+        let limiter = Arc::new(TxBacklogPeerLimiter::new(4, 2, Duration::from_secs(10)));
+        let (handler, mut rx) = make_peer_limited_handler(pool, limiter.clone());
+        for addr in 1..=10 {
+            let conn = Conn::new(addr);
+            handler
+                .handle(conn.message(&make_payment_txn(addr, 0)))
+                .await;
+            assert_eq!(handler.backlog_dropped_count(), 0, "address {addr}");
+            let item = rx.try_recv().expect("queued");
+            limiter.release_and_serve(item.peer_guard.unwrap());
+            conn.close().await;
+        }
+        assert_eq!(limiter.lock().erl.shared_capacity_len(), 4);
+    }
+
+    /// Messages that the connection's receive loop still had when it was closed.
+    #[tokio::test]
+    async fn a_message_handled_after_its_connection_closed_leaves_no_reservation() {
+        let limiter = Arc::new(TxBacklogPeerLimiter::new(4, 2, Duration::from_secs(10)));
+        for addr in 1..=10 {
+            let conn = Conn::new(addr);
+            conn.close().await;
+            let unit = conn.admit(&limiter).expect("a unit of the shared capacity");
+            limiter.release_and_serve(unit);
+        }
+        let state = limiter.lock();
+        assert!(state.connections.is_empty());
+        assert_eq!(state.erl.shared_capacity_len(), 4);
+    }
+
+    /// go's `TestTxHandlerAppRateLimiterERLEnabled`: both limiters are on, and
+    /// the application limiter counts only once the backlog is congested.
+    #[tokio::test]
+    async fn app_rate_limiter_counts_behind_the_peer_limiter_once_congested() {
+        let (pool, _calls) = make_pool();
+        let peers = Arc::new(TxBacklogPeerLimiter::new(23, 20, Duration::from_secs(3)));
+        let apps = Arc::new(algo_pool::AppRateLimiter::new(
+            100,
+            1,
+            Duration::from_secs(3),
+        ));
+        let (handler, rx) = make_peer_limited_handler(pool, peers);
+        let handler = handler.with_app_rate_limiter(apps.clone(), AppLimiterThresholds::new(3, 50));
+        let conn = Conn::new(1);
+        for (note, counted) in [(1, 0), (2, 0), (3, 1)] {
+            let mut call = make_payment_txn(1, note);
+            call.txn.txn_type = TxnType::Appl;
+            call.txn.application_id = 1;
+            handler.handle(conn.message(&call)).await;
+            assert_eq!(rx.len(), usize::from(note));
+            assert_eq!(apps.len(), counted, "message {note}");
+        }
     }
 }
 
