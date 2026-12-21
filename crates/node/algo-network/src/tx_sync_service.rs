@@ -53,33 +53,31 @@
 //! ## Peer-fairness servicing gate (issues #821, #860)
 //!
 //! See [`TxSyncPeerLimiter`]'s doc comment for the full design: an optional
-//! [`ElasticRateLimiter`]`<IpAddr>` guarding how much of *this* node's own
+//! [`ElasticRateLimiter`]`<String>` guarding how much of *this* node's own
 //! servicing capacity each requesting peer's `POST .../txsync` calls may
-//! consume, keyed by the peer's source IP (available via axum's
-//! `ConnectInfo<SocketAddr>` extractor once the router is served through
-//! [`crate::ws_network::WebsocketNetwork`]'s connect-info-aware listener,
-//! exactly as [`crate::block_service`]'s sibling endpoint could adopt too).
+//! consume, keyed by the peer's host ([`http_request_host`]).
 //!
 //! [`TxSyncer`]: crate::tx_syncer::TxSyncer
 
-use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
-use http::{HeaderMap, StatusCode};
+use http::{Extensions, HeaderMap, StatusCode};
 use tracing::debug;
 
 use algo_codec::{canonical_encode_signed_transaction, compute_txn_id};
 use algo_pool::{CapacityGuard, ElasticRateLimiter, ElasticRateLimiterError};
 use algo_types::SignedTransaction;
 
+use crate::block_service::http_request_host;
 use crate::bloom::Filter;
+use crate::write_deadline::WriteDeadline;
 
 /// Content-Type required on the request body: a `bf=<base64url(filter)>`
 /// form field. Matches go's `requestContentType`
@@ -96,6 +94,9 @@ pub const TX_SYNC_RESPONSE_CONTENT_TYPE: &str = "application/x-algorand-ptx-v1";
 /// go's real path: `TxServiceHTTPPath = "/v1/{genesisID}/txsync"`
 /// (`rpcs/txService.go`).
 const TX_SYNC_HTTP_PATH: &str = "/v1/{genesis_id}/txsync";
+
+/// The time a client has to read a response (go `txServiceWriteTimeout`).
+const TX_SYNC_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Hard cap on the request body size read by the HTTP layer before this
 /// handler ever sees it. A legitimate Bloom filter (even sized for a
@@ -131,7 +132,7 @@ const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// snapshot + msgpack encoding + response bandwidth) is under pressure —
 /// exactly the design this issue's own body sketches. `TxSyncPeerLimiter`
 /// applies [`ElasticRateLimiter`]'s per-client capacity-reservation model
-/// to that servicing capacity, keyed by the requesting peer's source IP:
+/// to that servicing capacity, keyed by the requesting peer's host:
 ///
 /// * Each peer gets a small guaranteed reservation
 ///   (`capacity_per_peer`) out of a shared pool (`max_capacity`) sized to
@@ -170,7 +171,7 @@ const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 ///
 /// [`RedCongestionManager`]: algo_pool::RedCongestionManager
 pub struct TxSyncPeerLimiter {
-    erl: Mutex<ElasticRateLimiter<IpAddr>>,
+    erl: Mutex<ElasticRateLimiter<String>>,
     max_capacity: usize,
 }
 
@@ -185,7 +186,7 @@ impl TxSyncPeerLimiter {
     /// Creates a peer-fairness limiter with `max_capacity` total
     /// concurrently-servicable tx-sync requests, of which `capacity_per_peer`
     /// units are set aside as a guaranteed reservation for each distinct
-    /// requesting peer (by source IP) the first time it is seen.
+    /// requesting peer (by host) the first time it is seen.
     /// `service_rate_window` sizes the sliding window
     /// [`RedCongestionManager`](algo_pool::RedCongestionManager) uses to
     /// estimate arrival/service rates once congestion control is enabled.
@@ -210,11 +211,11 @@ impl TxSyncPeerLimiter {
     /// returns a guard the caller must pass to [`Self::complete`] once the
     /// request has been serviced (the equivalent of go's
     /// `ErlCapacityGuard.Served` + `Release`).
-    fn admit(&self, peer: IpAddr) -> Result<CapacityGuard<IpAddr>, ElasticRateLimiterError> {
+    fn admit(&self, peer: impl ToString) -> Result<CapacityGuard<String>, ElasticRateLimiterError> {
         let mut erl = self.erl.lock().expect("TxSyncPeerLimiter mutex poisoned");
         let was_congested =
             Self::shared_pool_congested(erl.shared_capacity_len(), self.max_capacity);
-        let (is_cm_enabled, res) = erl.consume_capacity(&peer);
+        let (is_cm_enabled, res) = erl.consume_capacity(&peer.to_string());
         // Mirrors go's `TxHandler.incomingMsgErlCheck` hysteresis: a failed
         // vend is itself the strongest possible congestion signal (force
         // it on, regardless of `is_cm_enabled`); otherwise flip based on
@@ -232,7 +233,7 @@ impl TxSyncPeerLimiter {
     /// informing the congestion manager's service-rate estimate, then
     /// returns the guard's capacity unit to its origin queue. Mirrors go's
     /// `ErlCapacityGuard.Served()` followed by `Release()`.
-    fn complete(&self, mut guard: CapacityGuard<IpAddr>) {
+    fn complete(&self, mut guard: CapacityGuard<String>) {
         let mut erl = self.erl.lock().expect("TxSyncPeerLimiter mutex poisoned");
         erl.served(Instant::now());
         let _ = erl.release(&mut guard);
@@ -329,11 +330,7 @@ impl TxSyncService {
     ///
     /// Registers `POST /v1/{genesis_id}/txsync` — go's real path
     /// (`TxServiceHTTPPath`). When a [`TxSyncPeerLimiter`] is installed,
-    /// requests are identified by the caller's source IP via axum's
-    /// `ConnectInfo<SocketAddr>` extractor — the router must therefore be
-    /// served through a listener that supplies connect info (as
-    /// [`crate::ws_network::WebsocketNetwork`]'s relay server does for
-    /// every handler registered via `register_http_handler`).
+    /// requests are identified by the caller's host ([`http_request_host`]).
     pub fn http_router(&self) -> Router {
         let state = TxSyncServiceState {
             pool: Arc::clone(&self.pool),
@@ -352,7 +349,7 @@ impl TxSyncService {
 async fn serve_tx_sync(
     State(state): State<TxSyncServiceState>,
     Path(genesis_id): Path<String>,
-    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    extensions: Extensions,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -396,12 +393,13 @@ async fn serve_tx_sync(
     // real servicing work (reading the pool + encoding the response), so
     // a malformed request never consumes a peer's fairness budget. See
     // `TxSyncPeerLimiter`'s doc comment for the design.
+    let peer = http_request_host(&extensions);
     let guard = match &state.peer_limiter {
-        Some(limiter) => match limiter.admit(remote_addr.ip()) {
+        Some(limiter) => match limiter.admit(&peer) {
             Ok(g) => Some(g),
             Err(e) => {
                 debug!(
-                    peer = %remote_addr.ip(),
+                    %peer,
                     error = %e,
                     "tx-sync request throttled: this node's own servicing capacity is under \
                      pressure and this peer's fair share is exhausted",
@@ -422,6 +420,9 @@ async fn serve_tx_sync(
         limiter.complete(guard);
     }
 
+    if let Some(deadline) = extensions.get::<WriteDeadline>() {
+        deadline.set(tokio::time::Instant::now() + TX_SYNC_WRITE_TIMEOUT);
+    }
     Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", TX_SYNC_RESPONSE_CONTENT_TYPE)
@@ -481,7 +482,9 @@ fn build_response_body(
 mod tests {
     use super::*;
     use axum::body::Body;
+    use axum::extract::ConnectInfo;
     use http::Request;
+    use std::net::{IpAddr, SocketAddr};
     use tower::ServiceExt;
 
     struct FakePool(Vec<Vec<SignedTransaction>>);
@@ -578,6 +581,22 @@ mod tests {
             .await
             .unwrap();
         rmp_serde::from_slice(&bytes).expect("valid canonical msgpack array")
+    }
+
+    /// A client has 15 s to read the response (go `txServiceWriteTimeout`).
+    #[tokio::test(start_paused = true)]
+    async fn a_response_has_its_own_write_deadline() {
+        let service = TxSyncService::new(Arc::new(FakePool(vec![])), "g".to_string(), 1_000_000);
+        let now = tokio::time::Instant::now();
+        let deadline = WriteDeadline::new(now + Duration::from_secs(60));
+        let mut req = Request::post("/v1/g/txsync")
+            .header("Content-Type", TX_SYNC_REQUEST_CONTENT_TYPE)
+            .body(Body::from(bf_form_body(&empty_filter())))
+            .unwrap();
+        req.extensions_mut().insert(deadline.clone());
+        let resp = service.http_router().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(deadline.get(), now + Duration::from_secs(15));
     }
 
     #[tokio::test]
@@ -812,7 +831,14 @@ mod tests {
             quiet_guard2.is_ok(),
             "quiet peer's own reservation must survive another peer's flood, got {quiet_guard2:?}"
         );
-        assert_eq!(limiter.erl.lock().unwrap().client_capacity_len(&quiet), 0);
+        assert_eq!(
+            limiter
+                .erl
+                .lock()
+                .unwrap()
+                .client_capacity_len(&quiet.to_string()),
+            0
+        );
     }
 
     /// A brand-new peer arriving while the shared pool is already fully
@@ -869,10 +895,10 @@ mod tests {
     /// `MockCongestionControl`, redeclared here since that one is private
     /// to its module.
     struct AlwaysDropCongestionManager;
-    impl algo_pool::CongestionManager<IpAddr> for AlwaysDropCongestionManager {
-        fn consumed(&mut self, _client: IpAddr, _t: std::time::Instant) {}
+    impl algo_pool::CongestionManager<String> for AlwaysDropCongestionManager {
+        fn consumed(&mut self, _client: String, _t: std::time::Instant) {}
         fn served(&mut self, _t: std::time::Instant) {}
-        fn should_drop(&mut self, _client: &IpAddr) -> bool {
+        fn should_drop(&mut self, _client: &String) -> bool {
             true
         }
     }

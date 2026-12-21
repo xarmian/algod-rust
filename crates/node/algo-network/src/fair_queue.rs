@@ -150,6 +150,11 @@ impl<T> FairQueue<T> {
         self.ready.notify_all();
     }
 
+    /// Whether [`Self::close`] was called (go's `ctx.Err() != nil`).
+    pub fn is_closed(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed
+    }
+
     #[cfg(test)]
     fn invariants(&self) -> (usize, usize, usize) {
         let st = self.state.lock().unwrap();

@@ -145,6 +145,11 @@ fn proposal_source(routing: &[u8]) -> String {
     routing.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The key of the sender of `msg` in a [`FairQueue`].
+pub(crate) fn message_source(msg: &IncomingMessage) -> String {
+    proposal_source(&PeerRef::of_message(msg).routing)
+}
+
 impl Peer for PeerRef {
     fn get_address(&self) -> &str {
         &self.addr

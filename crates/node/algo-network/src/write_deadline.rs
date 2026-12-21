@@ -18,15 +18,16 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The write deadline of an HTTP-over-P2P stream (go v5.1.1
-//! `network/p2p/http.go`, `deadlineHost`; issue #2618).
+//! The write deadline of the HTTP servers: for an HTTP-over-P2P stream it is
+//! counted from its opening (go `network/p2p/http.go`, `deadlineHost`; issue
+//! #2618), and for the gossip listener from each request (go
+//! `http.Server.WriteTimeout`; issue #2812).
 //!
-//! go sets an absolute write deadline on every inbound `/algorand-http/1.0.0`
-//! stream when it is opened (`httpServerWriteTimeout`, 60 s): a write that is
-//! still pending, or starts, after it fails, and the stream is closed. A
-//! handler that needs longer (the ledger service serving a catchpoint file)
-//! moves it with `http.ResponseController.SetWriteDeadline`. [`WriteDeadline`]
-//! is that controller (a handler reads it from the request extensions) and
+//! A write that is still pending, or starts, after the deadline fails, and the
+//! connection is closed. A handler with another need (the ledger service, whose
+//! catchpoint files take long, or the transaction service) moves the deadline
+//! with go's `http.ResponseController.SetWriteDeadline`. [`WriteDeadline`] is
+//! that controller (a handler reads it from the request extensions) and
 //! [`DeadlineIo`] enforces it on the byte stream.
 
 use std::future::Future;
@@ -39,8 +40,8 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{Instant, Sleep};
 
-/// go v5.1.1 `httpServerWriteTimeout`: the write deadline of an inbound
-/// HTTP-over-P2P stream, counted from the moment the stream is opened.
+/// go `httpServerWriteTimeout`: the time to write a response, unless its
+/// handler sets another.
 pub const HTTP_SERVER_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The movable write deadline of one stream: go's
@@ -61,6 +62,12 @@ impl WriteDeadline {
     /// Move the deadline to `at` (earlier or later, like go's).
     pub fn set(&self, at: Instant) {
         *self.at.lock().expect("write deadline mutex poisoned") = at;
+    }
+
+    /// Remove the deadline, as go does when a connection is hijacked: it is
+    /// moved so far that it never passes.
+    pub fn clear(&self) {
+        self.set(Instant::now() + Duration::from_secs(86_400 * 365 * 30));
     }
 
     /// The current deadline.
@@ -127,6 +134,22 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for DeadlineIo<S> {
             return Poll::Ready(Err(e));
         }
         Pin::new(&mut this.io).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if let Err(e) = this.check(cx) {
+            return Poll::Ready(Err(e));
+        }
+        Pin::new(&mut this.io).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

@@ -1285,6 +1285,7 @@ impl WebsocketNetwork {
         // Clone the peer sender before moving the handle — needed for
         // sending Respond messages back (e.g. UniEnsBlockReq responses).
         let peer_sender = handle.sender();
+        let respond_to: Arc<dyn crate::gossip_node::UnicastPeer> = Arc::new(handle.unicast_ref());
 
         // Store the peer entry.
         {
@@ -1369,6 +1370,7 @@ impl WebsocketNetwork {
                     msg = rx.recv() => {
                         match msg {
                             Some(incoming) => {
+                                let incoming = incoming.with_respond_to(respond_to.clone());
                                 let tag = incoming.tag;
                                 if let Some(ref mon) = conn_perf_monitor {
                                     mon.lock()

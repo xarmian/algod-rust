@@ -27,6 +27,7 @@
 use std::sync::Arc;
 
 use crate::forwarding_policy::ForwardingPolicy;
+use crate::gossip_node::UnicastPeer;
 use crate::tag::Tag;
 use crate::topics::Topics;
 use crate::ws_peer::PeerSender;
@@ -67,6 +68,11 @@ pub struct IncomingMessage {
     /// dialed, or over pubsub from a P2P peer that it dialed and that is in the
     /// relay list.
     pub outgoing: bool,
+
+    /// The sender, for a handler that answers the message after it returned
+    /// (go `msg.Sender.(network.UnicastPeer)`). `None` when the message was
+    /// constructed synthetically.
+    pub respond_to: Option<Arc<dyn UnicastPeer>>,
 }
 
 impl PartialEq for IncomingMessage {
@@ -108,6 +114,7 @@ impl IncomingMessage {
             peer: None,
             sender_routing_addr: None,
             outgoing: false,
+            respond_to: None,
         }
     }
 
@@ -121,6 +128,13 @@ impl IncomingMessage {
     #[must_use]
     pub fn with_outgoing(mut self, outgoing: bool) -> Self {
         self.outgoing = outgoing;
+        self
+    }
+
+    /// Set [`Self::respond_to`].
+    #[must_use]
+    pub fn with_respond_to(mut self, sender: Arc<dyn UnicastPeer>) -> Self {
+        self.respond_to = Some(sender);
         self
     }
 
@@ -145,6 +159,7 @@ impl IncomingMessage {
             peer: Some(peer),
             sender_routing_addr,
             outgoing: true,
+            respond_to: None,
         }
     }
 }

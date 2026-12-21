@@ -317,7 +317,19 @@ impl Drop for PerPeerSlot {
 /// bound the writer task's `write_frame` call to the remaining slice of
 /// [`MAX_MESSAGE_QUEUE_DURATION`] so a stalled peer (TCP/stream accepts the
 /// write but never drains it) cannot pin the writer task open indefinitely.
-type P2pOutboundMsg = (Tag, Vec<u8>, Instant);
+///
+/// Dropping the message releases the last field.
+type P2pOutboundMsg = (Tag, Vec<u8>, Instant, Option<OnRelease>);
+
+/// Calls the callback of [`UnicastPeer::respond_with_release`] when the message
+/// it belongs to was written or dropped.
+struct OnRelease(Arc<dyn Fn() + Send + Sync>);
+
+impl Drop for OnRelease {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
 
 /// Everything [`P2pTransport`] tracks for one currently-established
 /// `/algorand-ws/2.2.0` stream peer: the outgoing frame sender
@@ -539,6 +551,13 @@ fn spawn_ws_peer(
     }
 
     let stream_manager_for_routing = Arc::clone(&stream_manager);
+    let respond_to: Arc<dyn UnicastPeer> = Arc::new(P2pUnicastPeer {
+        routing: peer_id.to_bytes(),
+        peer_id_str: peer_id.to_string(),
+        tx: reply_tx.clone(),
+        request_tracker: Arc::clone(&request_tracker),
+        request_timeout: DEFAULT_REQUEST_TIMEOUT,
+    });
     tokio::spawn(async move {
         let (mut read_half, mut write_half) = stream.split();
         let remote_addr = peer_id.to_string();
@@ -568,7 +587,7 @@ fn spawn_ws_peer(
             // vpack stateful encoder state, owned exclusively by this task
             // — mirrors `ws_peer.rs`'s `write_loop`.
             let mut stateful_encoder: Option<StatefulEncoder> = None;
-            while let Some((tag, payload, enqueued)) = rx.recv().await {
+            while let Some((tag, payload, enqueued, _on_release)) = rx.recv().await {
                 // Optionally vpack-compress AV (AgreementVote) tag
                 // payloads. Mirrors go-algorand's `wsPeerMsgCodec.compress()`
                 // via the exact same shared core `ws_peer.rs` uses for the
@@ -736,6 +755,7 @@ fn spawn_ws_peer(
                                 Tag::VotePacked,
                                 vec![VOTE_COMPRESSION_ABORT_BYTE],
                                 Instant::now(),
+                                None,
                             ));
                         }
                         match result {
@@ -802,7 +822,8 @@ fn spawn_ws_peer(
                             .lock()
                             .expect("stream_peers mutex poisoned")
                             .routing_addr(&peer_id),
-                    );
+                    )
+                    .with_respond_to(respond_to.clone());
                     // Issue #1987 diagnostics: what arrived on the stream and what
                     // the handler did with it (agreement traffic only; votes/
                     // proposals/bundles are a handful of messages per round).
@@ -822,9 +843,9 @@ fn spawn_ws_peer(
                     }
 
                     // Issue #591: a handler that answers with
-                    // `ForwardingPolicy::Respond` (e.g.
-                    // `ParticipateBlockRequestHandler` answering an inbound
-                    // `UniEnsBlockReq`) previously had its result silently
+                    // `ForwardingPolicy::Respond` (a block request is
+                    // answered through `respond_to` instead)
+                    // previously had its result silently
                     // dropped — this stream never wrote a `TopicMsgResp`
                     // back, so a P2P peer's catch-up fetch against this node
                     // always timed out. Mirrors `ws_peer.rs`'s read loop's
@@ -840,7 +861,8 @@ fn spawn_ws_peer(
                             encode_uvarint(request_hash),
                         ));
                         let serialized = response_topics.marshal();
-                        let _ = reply_tx.send((Tag::TopicMsgResp, serialized, Instant::now()));
+                        let _ =
+                            reply_tx.send((Tag::TopicMsgResp, serialized, Instant::now(), None));
                     }
                 }
             }
@@ -1410,7 +1432,7 @@ async fn p2p_request_with_timeout_via_tracker(
 ) -> Result<Topics, PeerError> {
     let (serialized, hash, rx) = tracker.prepare_request(topics).await;
 
-    if tx.send((tag, serialized, Instant::now())).is_err() {
+    if tx.send((tag, serialized, Instant::now(), None)).is_err() {
         tracker.cancel_request(hash).await;
         return Err(PeerError::ConnectionClosed);
     }
@@ -1469,12 +1491,19 @@ impl UnicastPeer for P2pUnicastPeer {
     }
 
     /// Send a response to a previously received request over this peer's
-    /// stream. Not exercised by the catch-up-fetch client path (this
-    /// module's read loop replies to inbound requests directly — see
-    /// `spawn_ws_peer`'s `ForwardingPolicy::Respond` handling), but
-    /// implemented for `UnicastPeer` trait completeness and parity with
-    /// `ws_peer.rs`'s `UnicastPeerRef::respond`.
+    /// stream: how a handler answers after it returned
+    /// ([`IncomingMessage::respond_to`]).
     async fn respond(&self, request_hash: u64, topics: Topics) -> Result<(), PeerError> {
+        self.respond_with_release(request_hash, topics, None).await
+    }
+
+    async fn respond_with_release(
+        &self,
+        request_hash: u64,
+        topics: Topics,
+        on_release: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<(), PeerError> {
+        let on_release = on_release.map(OnRelease);
         let mut response_topics = topics;
         response_topics.0.push(Topic::new(
             RESPONSE_HASH_FIELD,
@@ -1482,7 +1511,7 @@ impl UnicastPeer for P2pUnicastPeer {
         ));
         let serialized = response_topics.marshal();
         self.tx
-            .send((Tag::TopicMsgResp, serialized, Instant::now()))
+            .send((Tag::TopicMsgResp, serialized, Instant::now(), on_release))
             .map_err(|_| PeerError::ConnectionClosed)
     }
 }
@@ -3785,7 +3814,7 @@ impl P2pTransport {
             .lock()
             .expect("stream_peers mutex poisoned");
         for (_, handle) in peers.iter() {
-            let _ = handle.tx.send((tag, data.to_vec(), enqueued));
+            let _ = handle.tx.send((tag, data.to_vec(), enqueued, None));
         }
     }
 
@@ -4098,7 +4127,14 @@ async fn serve_http_io<S>(
 {
     let write_deadline = WriteDeadline::new(tokio::time::Instant::now() + write_timeout);
     let io = TokioIo::new(DeadlineIo::new(io, write_deadline.clone()));
-    let hyper_svc = TowerToHyperService::new(router.layer(axum::Extension(write_deadline)));
+    let hyper_svc = TowerToHyperService::new(
+        router
+            .layer(axum::Extension(write_deadline))
+            // go's `http.Request.RemoteAddr` of a P2P stream
+            .layer(axum::Extension(algo_network::RemoteAddr(
+                peer_id.to_string(),
+            ))),
+    );
     if let Err(e) = hyper::server::conn::http1::Builder::new()
         .timer(hyper_util::rt::TokioTimer::new())
         .header_read_timeout(header_read_timeout)
@@ -5289,25 +5325,6 @@ mod tests {
         }
     }
 
-    /// Serves `UniEnsBlockReq` requests from a [`BlockService`], mirroring
-    /// `participate.rs`'s `ParticipateBlockRequestHandler`.
-    struct BlockRequestHandler {
-        block_service: Arc<algo_network::block_service::BlockService>,
-    }
-
-    #[async_trait]
-    impl algo_network::handler::MessageHandler for BlockRequestHandler {
-        async fn handle(&self, msg: IncomingMessage) -> algo_network::OutgoingMessage {
-            let (response_topics, _guard) = self.block_service.handle_ws_block_request(&msg.data);
-            algo_network::OutgoingMessage {
-                action: ForwardingPolicy::Respond,
-                tag: Tag::TopicMsgResp,
-                payload: Vec::new(),
-                topics: Some(response_topics),
-            }
-        }
-    }
-
     /// TDD anchor for issue #591: without a P2P block-fetch protocol wired
     /// up, `dialer.unicast_peers()` doesn't exist / is always empty, so a
     /// `CatchupService::sync_cert`-style consumer has no way to fetch a
@@ -5351,12 +5368,16 @@ mod tests {
             // the fetcher checks its round (`errWrongCertFromPeer`).
             cert_data: vec![0x81, 0xa3, b'r', b'n', b'd', 0x07],
         });
-        let block_service = Arc::new(BlockService::new(ledger, "test-591".to_string(), 0));
+        let block_service = Arc::new(BlockService::new(
+            ledger,
+            "test-591".to_string(),
+            algo_network::DEFAULT_BLOCK_SERVICE_MEM_CAP,
+        ));
         listener
             .multiplexer()
             .register_handlers(vec![TaggedMessageHandler {
                 tag: Tag::UniEnsBlockReq,
-                handler: Arc::new(BlockRequestHandler { block_service }),
+                handler: algo_network::BlockRequestHandler::start(block_service, 1),
             }]);
 
         let peers = dialer.unicast_peers();

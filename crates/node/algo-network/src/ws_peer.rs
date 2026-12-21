@@ -1358,6 +1358,7 @@ impl PeerHandle {
                                         sender_routing_addr: (!read_routing_addr.is_empty())
                                             .then(|| read_routing_addr.clone()),
                                         outgoing: false,
+                                        respond_to: None,
                                     };
                                     if incoming_tx.send(incoming).await.is_err() {
                                         break;

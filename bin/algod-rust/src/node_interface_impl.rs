@@ -385,6 +385,8 @@ pub struct AlgodNodeInterface {
     tx_pool_check_counter: Option<Arc<algo_network::TxPoolCheckCounter>>,
     /// See [`Self::with_p2p_relay_counters`].
     p2p_relay_counters: Option<Arc<algo_network::P2pRelayCounters>>,
+    /// See [`Self::with_block_service_counters`].
+    block_service_counters: Option<Arc<algo_network::BlockServiceCounters>>,
     /// The WebSocket gossip network, if this node has one active
     /// (`NetworkMode::WsOnly`/`Hybrid`). Backs `GET /v2/node/peers`'
     /// `"ws"`-typed entries via [`GossipNode::get_peers`]. `None` for
@@ -476,6 +478,7 @@ impl AlgodNodeInterface {
             tx_pool_remember_counter: None,
             tx_pool_check_counter: None,
             p2p_relay_counters: None,
+            block_service_counters: None,
             ws_network: None,
             p2p_network: None,
             enable_developer_api_cfg: false,
@@ -693,6 +696,17 @@ impl AlgodNodeInterface {
         counters: Arc<algo_network::P2pRelayCounters>,
     ) -> Self {
         self.p2p_relay_counters = Some(counters);
+        self
+    }
+
+    /// Attach the counters of the block requests and responses that the block
+    /// service dropped, so `GET /metrics` reports them.
+    #[must_use]
+    pub fn with_block_service_counters(
+        mut self,
+        counters: Arc<algo_network::BlockServiceCounters>,
+    ) -> Self {
+        self.block_service_counters = Some(counters);
         self
     }
 
@@ -2847,6 +2861,9 @@ impl NodeInterface for AlgodNodeInterface {
             text.push_str(&counter.to_prometheus_text());
         }
         if let Some(counters) = self.p2p_relay_counters.as_ref() {
+            text.push_str(&counters.to_prometheus_text());
+        }
+        if let Some(counters) = self.block_service_counters.as_ref() {
             text.push_str(&counters.to_prometheus_text());
         }
         // Issue #1725: live catchpoint catchups that completed vs. stopped
