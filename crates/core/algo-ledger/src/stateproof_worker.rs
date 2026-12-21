@@ -275,51 +275,18 @@ impl SigFromAddr {
         buf
     }
 
-    /// Decode a [`SigFromAddr`] previously produced by [`Self::to_msgpack`]
-    /// (or by a real go peer, whose canonical encoder produces the
-    /// identical field set/ordering). Unknown map keys are ignored,
-    /// matching this crate's other forward-compatible msgpack readers.
+    /// Decode a `Tag::StateProofSig` message as go's `protocol.Decode` does:
+    /// an unknown key, or a signature without its required `vkey`, is an error;
+    /// an absent signature is not.
     pub fn from_msgpack(data: &[u8]) -> Result<Self, String> {
-        let value = rmpv::decode::read_value(&mut std::io::Cursor::new(data))
-            .map_err(|e| format!("SigFromAddr: decode: {e}"))?;
-        let rmpv::Value::Map(fields) = value else {
-            return Err("SigFromAddr: expected a msgpack map".to_string());
-        };
-
-        let mut signer_address = Address::default();
-        let mut round = 0u64;
-        let mut sig = merklesig::Signature::default();
-
-        for (key, val) in fields {
-            match key.as_str() {
-                Some("a") => {
-                    // go `Address` -> `ReadExactBytes` (issue #2063): bin/str/
-                    // nil/uint8-array, min-copy; a non-container is an error
-                    // (previously silently dropped to the zero address).
-                    let mut raw = Vec::new();
-                    rmpv::encode::write_value(&mut raw, &val)
-                        .map_err(|e| format!("SigFromAddr: re-encode a: {e}"))?;
-                    let mut rd: &[u8] = &raw;
-                    signer_address = algo_types::go_msgp::read_address_go_compat(&mut rd)
-                        .map_err(|e| format!("SigFromAddr: a: {e}"))?;
-                }
-                Some("r") => round = val.as_u64().unwrap_or(0),
-                Some("s") => {
-                    let mut sig_buf = Vec::new();
-                    rmpv::encode::write_value(&mut sig_buf, &val)
-                        .map_err(|e| format!("SigFromAddr: re-encode sig: {e}"))?;
-                    let (decoded, _) = merklesig::Signature::from_msgpack(&sig_buf)
-                        .map_err(|e| format!("SigFromAddr: sig: {e}"))?;
-                    sig = decoded;
-                }
-                _ => {}
-            }
-        }
-
+        let wire = algo_types::sp_prover::SigFromAddrWire::decode(data).map_err(|e| {
+            let why = std::error::Error::source(&e).map(|s| s.to_string());
+            format!("SigFromAddr: {}", why.unwrap_or_else(|| e.to_string()))
+        })?;
         Ok(SigFromAddr {
-            signer_address,
-            round,
-            sig,
+            signer_address: wire.signer_address,
+            round: wire.round,
+            sig: merklesig::Signature::from_wire(wire.sig.as_ref())?,
         })
     }
 }

@@ -592,9 +592,10 @@ fn participant(b: &mut &[u8], pk: &std::cell::RefCell<([u8; 64], u64)>) -> R<()>
     Ok(())
 }
 
-/// `merklesignature.Signature`.
-fn merkle_signature(b: &mut &[u8]) -> R<()> {
-    map_struct(b, "", &mut || {}, &mut |key, b| {
+/// `merklesignature.Signature`; `vkey` is its verifying key's state, which a
+/// repeated key decodes into.
+fn merkle_signature(b: &mut &[u8], vkey: &std::cell::RefCell<Vec<u8>>) -> R<()> {
+    map_struct(b, "", &mut || vkey.borrow_mut().fill(0), &mut |key, b| {
         match key {
             b"sig" => w(
                 read_bounded_bytes(b, FALCON1024_MAX_SIGNATURE_SIZE, "").map(|_| ()),
@@ -603,38 +604,62 @@ fn merkle_signature(b: &mut &[u8]) -> R<()> {
             b"idx" => Kind::U64.read(b, "VectorCommitmentIndex")?,
             b"prf" => w(merkle_proof(b), "Proof")?,
             b"vkey" => w(
-                table_struct(
-                    b,
-                    "",
-                    &[(b"k", "PublicKey", Kind::Exact(FALCON1024_PUBLIC_KEY_SIZE))],
-                ),
+                map_struct(b, "", &mut || vkey.borrow_mut().fill(0), &mut |key, b| {
+                    match key {
+                        b"k" => w(read_exact(b, &mut vkey.borrow_mut()[..]), "PublicKey")?,
+                        _ => return Ok(false),
+                    }
+                    Ok(true)
+                }),
                 "VerifyingKey",
             )?,
             _ => return Ok(false),
         }
         Ok(true)
-    })
+    })?;
+    if is_zero(vkey) {
+        return Err(E::Required("missing required field: vkey").wrap(""));
+    }
+    Ok(())
+}
+
+fn is_zero(bytes: &std::cell::RefCell<Vec<u8>>) -> bool {
+    bytes.borrow().iter().all(|&b| b == 0)
 }
 
 /// `stateproof.Reveal`.
 fn reveal(b: &mut &[u8]) -> R<()> {
     let part = std::cell::Cell::new(false);
     let part_pk = std::cell::RefCell::new(([0u8; 64], 0u64));
+    // A decoded `Signature` has a non-zero verifying key, so this being zero is
+    // `SigSlot.Sig.MsgIsZero()`.
+    let sig_vkey = std::cell::RefCell::new(vec![0u8; FALCON1024_PUBLIC_KEY_SIZE]);
     let reset = || {
+        sig_vkey.borrow_mut().fill(0);
         part.set(false);
         *part_pk.borrow_mut() = ([0u8; 64], 0);
     };
     map_struct(b, "", &mut || reset(), &mut |key, b| {
         match key {
             // an inline struct: every error carries the whole path
-            b"s" => map_struct(b, "SigSlot", &mut || {}, &mut |key, b| {
-                match key {
-                    b"s" => w(merkle_signature(b), "SigSlot/Sig")?,
-                    b"l" => Kind::U64.read(b, "SigSlot/L")?,
-                    _ => return Ok(false),
+            b"s" => {
+                map_struct(
+                    b,
+                    "SigSlot",
+                    &mut || sig_vkey.borrow_mut().fill(0),
+                    &mut |key, b| {
+                        match key {
+                            b"s" => w(merkle_signature(b, &sig_vkey), "SigSlot/Sig")?,
+                            b"l" => Kind::U64.read(b, "SigSlot/L")?,
+                            _ => return Ok(false),
+                        }
+                        Ok(true)
+                    },
+                )?;
+                if is_zero(&sig_vkey) {
+                    return Err(E::Required("missing required field: s").wrap("SigSlot"));
                 }
-                Ok(true)
-            })?,
+            }
             b"p" => {
                 w(participant(b, &part_pk), "Part")?;
                 part.set(true);
@@ -643,6 +668,10 @@ fn reveal(b: &mut &[u8]) -> R<()> {
         }
         Ok(true)
     })?;
+    // `SigSlot.MsgIsZero()`: a decoded slot has a non-zero signature
+    if is_zero(&sig_vkey) {
+        return Err(E::Required("missing required field: s").wrap(""));
+    }
     // `Part.MsgIsZero()`: a decoded `Participant` has a non-zero key
     if !part.get() {
         return Err(E::Required("missing required field: p").wrap(""));

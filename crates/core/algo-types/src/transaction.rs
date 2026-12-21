@@ -1874,6 +1874,15 @@ impl HashFactory {
                 other => rmp_decode::unknown_key(rd, other)?,
             }
         }
+        // go: `HashFactory.Validate`, run by the generated decoder
+        // (`msgp:postunmarshalcheck`), `protocol.ErrInvalidObject`.
+        const MAX_HASH_TYPE: u16 = 4;
+        if rmp_decode::required_fields_checked() && s.hash_type >= MAX_HASH_TYPE {
+            return Err(algo_error::AlgoError::Codec {
+                source: "unmarshalled object is invalid".into(),
+                context: "rmp_decode".into(),
+            });
+        }
         Ok(())
     }
 }
@@ -1971,6 +1980,18 @@ impl FalconVerifier {
     }
 }
 
+/// The error of a zero `codec:",required"` field, where the readers enforce
+/// those ([`rmp_decode::required_fields_checked`]).
+fn missing_required(key: &str) -> DecodeResult<()> {
+    if !rmp_decode::required_fields_checked() {
+        return Ok(());
+    }
+    Err(algo_error::AlgoError::Codec {
+        source: format!("missing required field '{key}'").into(),
+        context: "rmp_decode".into(),
+    })
+}
+
 impl MerkleSignature {
     decode_via_into!();
 
@@ -1994,6 +2015,14 @@ impl MerkleSignature {
                 other => rmp_decode::unknown_key(rd, other)?,
             }
         }
+        // go v5.1.2 `codec:"vkey,required"` (#2801): the decoded value must not
+        // be zero, whether or not the key was on the wire.
+        if s.verifying_key
+            .as_ref()
+            .is_none_or(|k| k.public_key.iter().all(|&b| b == 0))
+        {
+            missing_required("vkey")?;
+        }
         Ok(())
     }
 }
@@ -2011,6 +2040,11 @@ impl SigSlotCommit {
                 b"l" => s.l = rmp_decode::read_u64(rd)?,
                 other => rmp_decode::unknown_key(rd, other)?,
             }
+        }
+        // go v5.1.2 `codec:"s,required"` (#2801). A decoded signature has a
+        // verifying key, so it is zero only when absent (or nil).
+        if s.sig.is_none() {
+            missing_required("s")?;
         }
         Ok(())
     }
@@ -2090,6 +2124,11 @@ impl Reveal {
                 }
                 other => rmp_decode::unknown_key(rd, other)?,
             }
+        }
+        // go v5.1.2 `codec:"s,required"` (#2801), checked before `p`. A decoded
+        // slot has a signature (see `SigSlotCommit`).
+        if s.sig_slot.is_none() {
+            missing_required("s")?;
         }
         // go-algorand v4.7.2-stable marks `stateproof.Reveal.Part` `codec:",required"`. The
         // "PK present but zero" sub-case is already caught above by Participant's own
@@ -3071,10 +3110,65 @@ mod required_field_decode_tests {
         assert!(p.pk.is_some());
     }
 
+    /// `{"s": {"s": {"vkey": {"k": <1 byte>}}}}` without the outer map: a
+    /// `Reveal`'s `s` key and the smallest slot go accepts.
+    fn write_sig_slot(buf: &mut Vec<u8>) {
+        rmp::encode::write_str(buf, "s").unwrap();
+        write_map_len(buf, 1);
+        rmp::encode::write_str(buf, "s").unwrap();
+        write_map_len(buf, 1);
+        rmp::encode::write_str(buf, "vkey").unwrap();
+        write_map_len(buf, 1);
+        write_bin_kv(buf, "k", &[1]);
+    }
+
+    // go v5.1.2 (#2801): `Reveal.SigSlot`, `sigslotCommit.Sig` and
+    // `Signature.VerifyingKey` are required too, `s` checked before `p`.
+
+    #[test]
+    fn reveal_sig_slot_omitted_is_rejected() {
+        let mut buf = Vec::new();
+        write_map_len(&mut buf, 1);
+        rmp::encode::write_str(&mut buf, "p").unwrap();
+        write_map_len(&mut buf, 1);
+        rmp::encode::write_str(&mut buf, "p").unwrap();
+        buf.extend(encode_verifier());
+        let err = Reveal::decode_from_bytes(&buf).unwrap_err();
+        assert!(err_message(&err).contains("'s'"), "got: {err}");
+        // neither field: `s` is named
+        let err = Reveal::decode_from_bytes(&[0x80]).unwrap_err();
+        assert!(err_message(&err).contains("'s'"), "got: {err}");
+    }
+
+    /// Also go's `TestMarshalUnmarshalsigslotCommit`: the zero value encodes to
+    /// the empty map and does not decode.
+    #[test]
+    fn sig_slot_without_a_signature_is_rejected() {
+        let mut only_l = Vec::new();
+        write_map_len(&mut only_l, 1);
+        write_uint_kv(&mut only_l, "l", 5);
+        for buf in [&[0x80][..], &[0xc0], &only_l] {
+            let err = SigSlotCommit::decode_from_bytes(buf).unwrap_err();
+            assert!(err_message(&err).contains("'s'"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn merkle_signature_without_a_verifying_key_is_rejected() {
+        let mut only_idx = Vec::new();
+        write_map_len(&mut only_idx, 1);
+        write_uint_kv(&mut only_idx, "idx", 5);
+        for buf in [&[0x80][..], &only_idx] {
+            let err = MerkleSignature::decode_from_bytes(buf).unwrap_err();
+            assert!(err_message(&err).contains("'vkey'"), "got: {err}");
+        }
+    }
+
     #[test]
     fn reveal_part_omitted_is_rejected() {
         let mut buf = Vec::new();
-        write_map_len(&mut buf, 0);
+        write_map_len(&mut buf, 1);
+        write_sig_slot(&mut buf);
         let mut rd: &[u8] = &buf;
         let err = Reveal::decode_from_reader(&mut rd).unwrap_err();
         assert!(err_message(&err).contains("'p'"), "got: {err}");
@@ -3096,7 +3190,8 @@ mod required_field_decode_tests {
     #[test]
     fn reveal_with_part_decodes_successfully() {
         let mut buf = Vec::new();
-        write_map_len(&mut buf, 1);
+        write_map_len(&mut buf, 2);
+        write_sig_slot(&mut buf);
         rmp::encode::write_str(&mut buf, "p").unwrap();
         write_map_len(&mut buf, 1);
         rmp::encode::write_str(&mut buf, "p").unwrap();

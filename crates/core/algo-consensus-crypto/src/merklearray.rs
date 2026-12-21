@@ -157,6 +157,18 @@ impl HashFactory {
         Self { hash_type }
     }
 
+    /// From the wire form; an absent field is go's zero value (`Sha512_256`).
+    /// A hash type go does not know is an error, never a default: it must not
+    /// pass for an ordinary (if wrong) algorithm choice.
+    pub fn from_wire(hf: Option<&algo_types::HashFactory>) -> Result<Self, String> {
+        match hf {
+            None => Ok(Self::default()),
+            Some(h) => HashType::from_u16(h.hash_type)
+                .map(Self::new)
+                .ok_or_else(|| format!("unrecognized hash algorithm: {}", h.hash_type)),
+        }
+    }
+
     /// Compute a domain-separated hash: `H(prefix || data)`.
     pub fn hash_bytes(&self, parts: &[&[u8]]) -> GenericDigest {
         match self.hash_type {
@@ -338,6 +350,23 @@ pub struct Proof {
     pub hash_factory: HashFactory,
     /// Depth of the tree (number of edges from root to leaf).
     pub tree_depth: u8,
+}
+
+impl Proof {
+    /// From the wire form; an absent proof is go's zero value.
+    pub fn from_wire(p: Option<&algo_types::MerkleProof>) -> Result<Self, String> {
+        let Some(p) = p else {
+            return Ok(Self::default());
+        };
+        let path = p.path.iter().flatten();
+        Ok(Self {
+            path: path
+                .map(|e| e.as_ref().map(|b| b.to_vec()).unwrap_or_default())
+                .collect(),
+            hash_factory: HashFactory::from_wire(p.hash_factory.as_ref())?,
+            tree_depth: p.tree_depth,
+        })
+    }
 }
 
 /// Single-leaf proof — wraps a `Proof` for a single element.

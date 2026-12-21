@@ -619,8 +619,9 @@ AE = lambda n: enc_array(1, enc_bin_n(n))  # noqa: E731  one element of n bytes
 
 NIL, EMPTY_MAP, EMPTY_BIN = b"\xc0", b"\x80", b"\xc4\x00"
 # the smallest `stateproof.Reveal` go accepts: its required `p` with a non-zero
-# verifier (`{"p": {"p": {"lf": 1}}}`)
-MIN_REVEAL = b"\x81\xa1p\x81\xa1p\x81\xa2lf\x01"
+# verifier (`{"p": {"p": {"lf": 1}}}`) and, since go v5.1.2, its required `s`
+# with a non-zero verifying key (`{"s": {"s": {"vkey": {"k": 0x01}}}}`)
+MIN_REVEAL = b"\x82\xa1p\x81\xa1p\x81\xa2lf\x01\xa1s\x81\xa1s\x81\xa4vkey\x81\xa1k\xc4\x01\x01"
 # the smallest `SignedTxnWithAD` go accepts: its required `txn` with the
 # Transaction's required `snd` and `type`
 MIN_STXN = b"\x81\xa3txn\x82\xa3snd\xc4\x20" + b"\x01" * 32 + b"\xa4type\xa3pay"
@@ -664,7 +665,7 @@ BOUND_RULES = [
     ({"sp"}, {"c", "w", "S", "P", "r", "pr"}, "pr", A(b"\x01"), 640, "stateproof.MaxReveals"),
     ({"S", "P", "prf"}, {"pth", "hsh", "td"}, "pth", A(NIL), 32768, "MaxNumLeavesOnEncodedTree/2"),
     ({"S", "P", "prf"}, {"pth", "hsh", "td"}, "pth", AE, 64, "crypto.MaxHashDigestSize"),
-    ({"s"}, {"sig", "idx", "prf", "vkey"}, "sig", B, 1538, "crypto.FalconMaxSignatureSize"),
+    ({"s"}, {"sig", "idx", "prf", "vkey"}, "sig", B, 1423, "crypto.Falcon1024MaxSignatureSize"),
     ({"spmsg"}, None, "b", B, 32, "crypto.Sha256Size"),
     ({"spmsg"}, None, "v", B, 64, "crypto.SumhashDigestSize"),
     # transactions.LogicSig, crypto.MultisigSig, transactions.PQSig (#2390)
@@ -846,9 +847,6 @@ def finish_cases(cases, first_id=0):
     return out
 
 
-GO_REQUIRED_2801_RE = re.compile(r"missing required field: (s|vkey)\b")
-
-
 def attach_verdicts(go_algorand, cases):
     rows = [{"name": str(c["id"]), "kind": c["kind"], "hex": c["_hex"]} for c in cases]
     res = run_go(go_algorand, rows)
@@ -858,13 +856,6 @@ def attach_verdicts(go_algorand, cases):
         if c["go_ok"]:
             # go's decoded value, re-encoded (issue #2421)
             c["go_val"] = hashlib.sha256(bytes.fromhex(r.get("enc", ""))).hexdigest()[:16]
-        else:
-            # go v5.1.2's new `required` state-proof fields (`s`, `vkey`;
-            # go bb6ad30bb). replay.rs excuses a Rust accept of exactly these
-            # rejections until issue #2801 lands; that PR drops this tag.
-            m = GO_REQUIRED_2801_RE.search(r.get("err", ""))
-            if m:
-                c["go_missing_required"] = m.group(1)
     return cases
 
 
