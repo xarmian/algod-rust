@@ -18,214 +18,317 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Per-IP connection tracking and rate limiting.
+//! Tracking of the connections and requests that a listener accepts, per remote
+//! host: go's `RequestTracker` (`network/requestTracker.go`).
 //!
-//! Mirrors the connection-counting and rate-limiting logic from
-//! go-algorand `network/requestTracker.go` (lines 243-296). The Go
-//! implementation uses a sliding window: it records a timestamp for each
-//! accepted connection and counts how many connections from a given IP
-//! occurred within the last `ConnectionsRateLimitingWindowSeconds`.
+//! `ConnectionsRateLimitingCount` limits, for each host,
 //!
-//! This module provides a simplified, reusable [`ConnectionTracker`] that
-//! can be embedded into the network listener to enforce per-IP limits.
+//! - the connections it opens per `ConnectionsRateLimitingWindowSeconds`, and
+//!   those it holds open ([`ConnectionTracker::admit_connection`]), and
+//! - the HTTP requests it makes in that time, whichever service they are for
+//!   ([`ConnectionTracker::admit_request`]).
 //!
-//! ## Design
-//!
-//! - **Connection counting**: an atomic count per IP, incremented on
-//!   `track_connection` and decremented on `release_connection`.
-//! - **Rate limiting**: a sliding-window approach (matching Go) that
-//!   records timestamps of connection attempts and counts those within
-//!   a configurable window.
-//! - **Thread safety**: all mutable state is behind a single
-//!   [`std::sync::Mutex`], consistent with the rest of the crate.
+//! Behind a proxy (`UseXForwardedForAddressField`) all connections come from
+//! the proxy, so only its rate of new connections is limited, and the requests
+//! count for the address that the proxy names.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use http::{HeaderMap, HeaderName};
+use http::{HeaderMap, HeaderName, StatusCode};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
 use url::Url;
 
 // ---------------------------------------------------------------------------
 // ConnectionTracker
 // ---------------------------------------------------------------------------
 
-/// Per-IP connection tracker with rate limiting.
-///
-/// Tracks two independent dimensions per IP address:
-///
-/// 1. **Active connection count** --- incremented by [`track_connection`] and
-///    decremented by [`release_connection`]. Checked via
-///    [`check_connection_limit`].
-///
-/// 2. **Connection attempt rate** --- a sliding-window counter that records
-///    the [`Instant`] of each connection attempt. Checked via
-///    [`check_rate_limit`], which counts attempts within the configured
-///    window and compares against a per-second threshold.
-///
-/// The naming intentionally avoids `RequestTracker` to prevent confusion
-/// with the request/response correlation tracker in [`crate::request_response`].
-///
-/// [`track_connection`]: ConnectionTracker::track_connection
-/// [`release_connection`]: ConnectionTracker::release_connection
-/// [`check_connection_limit`]: ConnectionTracker::check_connection_limit
-/// [`check_rate_limit`]: ConnectionTracker::check_rate_limit
+/// How long a connection over the limit has to send its request and to take the
+/// reply.
+const BLOCKED_RESPONSE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// The configuration of a [`ConnectionTracker`], named after the fields of
+/// `config.Local`.
+#[derive(Debug, Clone, Default)]
+pub struct ConnectionTrackerConfig {
+    /// No limit if zero.
+    pub connections_rate_limiting_count: u32,
+    /// No limit if zero.
+    pub connections_rate_limiting_window: Duration,
+    pub disable_localhost_connection_rate_limit: bool,
+    pub use_x_forwarded_for_address_field: String,
+    pub incoming_connections_limit: u32,
+}
+
+/// The connections and requests of each remote host (go `RequestTracker`). It is
+/// not the `RequestTracker` of [`crate::request_response`], which matches
+/// responses to requests.
+#[derive(Debug, Default)]
 pub struct ConnectionTracker {
-    inner: Mutex<TrackerInner>,
+    config: ConnectionTrackerConfig,
+    connections: Mutex<Connections>,
+    /// go `httpHostRequests`.
+    requests: Mutex<Recent>,
+    /// Whether the warning about a proxy that does not name the client was
+    /// logged.
+    misconfigured_x_forwarded_for: AtomicBool,
 }
 
-struct TrackerInner {
-    /// Active (open) connection count per IP.
-    active_connections: HashMap<IpAddr, u32>,
-
-    /// Sliding-window timestamps of connection attempts per IP.
-    /// Each entry is a sorted (by construction) list of [`Instant`] values.
-    connection_attempts: HashMap<IpAddr, Vec<Instant>>,
-
-    /// Duration of the sliding rate-limit window.
-    /// Attempts older than `now - window` are pruned.
-    rate_limit_window: Duration,
+#[derive(Debug, Default)]
+struct Connections {
+    /// go `hostRequests`.
+    opened: Recent,
+    /// go `openConnections`.
+    open: HashMap<IpAddr, usize>,
+    /// The number of open connections that have not sent a request yet (go
+    /// `acceptedConnections`).
+    without_request: usize,
 }
 
-impl ConnectionTracker {
-    /// Create a new `ConnectionTracker` with the given rate-limit window.
-    ///
-    /// The `window` controls how far back in time connection attempts are
-    /// counted when checking the rate limit. A typical value is 1 second
-    /// (matching Go's `ConnectionsRateLimitingWindowSeconds`). Pass
-    /// [`Duration::ZERO`] to effectively disable rate limiting.
-    pub fn new(window: Duration) -> Self {
-        Self {
-            inner: Mutex::new(TrackerInner {
-                active_connections: HashMap::new(),
-                connection_attempts: HashMap::new(),
-                rate_limit_window: window,
-            }),
+/// When each host did something lately, oldest first (go `hostsIncomingMap`).
+#[derive(Debug, Default)]
+struct Recent(HashMap<IpAddr, VecDeque<Instant>>);
+
+impl Recent {
+    /// Add what `host` did `at` a time, and count its entries of the `window`
+    /// before `now`.
+    fn add(&mut self, host: IpAddr, at: Instant, now: Instant, window: Duration) -> usize {
+        let entries = self.0.entry(host).or_default();
+        entries.insert(entries.partition_point(|other| *other <= at), at);
+        let stale = |at: &Instant| now.duration_since(*at) >= window;
+        // One host's stale entries at a time are enough to keep the map small.
+        let prune = self.0.iter_mut().find_map(|(host, entries)| {
+            let n = entries.partition_point(stale);
+            entries.drain(..n);
+            (n > 0).then_some((*host, entries.is_empty()))
+        });
+        if let Some((host, true)) = prune {
+            self.0.remove(&host);
         }
+        self.0
+            .get(&host)
+            .map_or(0, |entries| entries.len() - entries.partition_point(stale))
     }
+}
 
-    /// Record a new connection from `ip`.
-    ///
-    /// This increments the active connection count **and** records a
-    /// timestamped connection attempt for rate-limiting purposes.
-    pub fn track_connection(&self, ip: IpAddr) {
-        let mut inner = self.inner.lock().unwrap();
-        *inner.active_connections.entry(ip).or_insert(0) += 1;
-        inner
-            .connection_attempts
-            .entry(ip)
-            .or_default()
-            .push(Instant::now());
+/// What to do with a new connection.
+#[derive(Debug)]
+pub enum Admission {
+    /// Serve it.
+    Accepted(Arc<TrackedConnection>),
+    /// Its host is over the limit: reply so ([`ConnectionTracker::block`]).
+    Blocked,
+    /// Its host is over twice the limit: close it.
+    Closed,
+}
+
+/// An open connection. Dropping it is go's `Close` of the connection.
+#[derive(Debug)]
+pub struct TrackedConnection {
+    tracker: Arc<ConnectionTracker>,
+    host: IpAddr,
+    accepted: Instant,
+    without_request: AtomicBool,
+}
+
+impl TrackedConnection {
+    /// Whether this is the first request of the connection, or its end.
+    fn got_request(&self, connections: &mut Connections) -> bool {
+        let first = self.without_request.swap(false, Ordering::Relaxed);
+        if first {
+            connections.without_request -= 1;
+        }
+        first
     }
+}
 
-    /// Record a connection attempt from `ip` for the rate limit only.
-    pub fn record_attempt(&self, ip: IpAddr) {
-        let mut inner = self.inner.lock().unwrap();
-        inner
-            .connection_attempts
-            .entry(ip)
-            .or_default()
-            .push(Instant::now());
-    }
-
-    /// Record that a connection from `ip` has been closed.
-    ///
-    /// Decrements the active connection count. If the count reaches zero
-    /// the entry is removed to keep the map compact.
-    pub fn release_connection(&self, ip: IpAddr) {
-        let mut inner = self.inner.lock().unwrap();
-        if let Some(count) = inner.active_connections.get_mut(&ip) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                inner.active_connections.remove(&ip);
+impl Drop for TrackedConnection {
+    fn drop(&mut self) {
+        let mut connections = self.tracker.connections();
+        self.got_request(&mut connections);
+        if let Some(open) = connections.open.get_mut(&self.host) {
+            *open -= 1;
+            if *open == 0 {
+                connections.open.remove(&self.host);
             }
         }
     }
+}
 
-    /// Returns `true` if the number of active connections from `ip` is
-    /// at or below `max_per_ip`.
-    ///
-    /// The check uses `<=` because [`validate_incoming_connection`] calls
-    /// [`track_connection`] **before** this check, so the current request
-    /// is already included in the count. A count equal to `max_per_ip`
-    /// means the current request is allowed but no more after it.
-    ///
-    /// A return value of `false` means the IP has exceeded the connection
-    /// limit and should be rejected.
-    pub fn check_connection_limit(&self, ip: IpAddr, max_per_ip: u32) -> bool {
-        let inner = self.inner.lock().unwrap();
-        let count = inner.active_connections.get(&ip).copied().unwrap_or(0);
-        count <= max_per_ip
+impl ConnectionTracker {
+    pub fn new(config: ConnectionTrackerConfig) -> Self {
+        Self {
+            config,
+            ..Self::default()
+        }
     }
 
-    /// Returns `true` if the connection-attempt rate from `ip` is within
-    /// the allowed `max_per_window` threshold.
-    ///
-    /// The check counts how many connection attempts from `ip` occurred
-    /// within the sliding window configured at construction time. The
-    /// check uses `<=` because [`validate_incoming_connection`] calls
-    /// [`track_connection`] **before** this check, so the current
-    /// request is already included in the count. A count equal to
-    /// `max_per_window` means the current request is allowed but no
-    /// more after it within this window.
-    ///
-    /// Stale entries (older than the window) are pruned on each call to
-    /// keep memory bounded, matching Go's `pruneRequests` behaviour.
-    pub fn check_rate_limit(&self, ip: IpAddr, max_per_window: u32) -> bool {
-        let mut inner = self.inner.lock().unwrap();
-        let window = inner.rate_limit_window;
+    fn connections(&self) -> std::sync::MutexGuard<'_, Connections> {
+        self.connections.lock().expect("connections lock poisoned")
+    }
+
+    /// Whether `count` connections or requests of `host` are too many.
+    fn is_over_limit(&self, host: IpAddr, count: usize) -> bool {
+        let config = &self.config;
+        // go `isLocalhost`
+        let is_localhost = host == IpAddr::from([127, 0, 0, 1])
+            || host == IpAddr::from(std::net::Ipv6Addr::LOCALHOST);
+        count > config.connections_rate_limiting_count as usize
+            && config.connections_rate_limiting_count > 0
+            && !config.connections_rate_limiting_window.is_zero()
+            && !(config.disable_localhost_connection_rate_limit && is_localhost)
+    }
+
+    /// go `Accept`: count a new connection from `host`.
+    pub fn admit_connection(self: &Arc<Self>, host: IpAddr) -> Admission {
+        let host = host.to_canonical();
+        let mut connections = self.connections();
+        let window = self.config.connections_rate_limiting_window;
         let now = Instant::now();
-        let cutoff = now.checked_sub(window).unwrap_or(now);
-
-        let attempts = match inner.connection_attempts.get_mut(&ip) {
-            Some(v) => v,
-            None => return true,
-        };
-
-        // Prune stale entries (sorted by construction, so we can
-        // binary-search for the cutoff point).
-        let first_valid = attempts.partition_point(|t| *t < cutoff);
-        if first_valid > 0 {
-            attempts.drain(..first_valid);
+        let mut count = connections.opened.add(host, now, now, window);
+        let open = connections.open.get(&host).copied().unwrap_or(0) + 1;
+        if self.config.use_x_forwarded_for_address_field.is_empty() {
+            count = count.max(open);
         }
-        if attempts.is_empty() {
-            inner.connection_attempts.remove(&ip);
-            return true;
+        if self.is_over_limit(host, count) {
+            tracing::debug!(%host, count, "connection rejected: over the rate limit");
+            // Beyond twice the limit not even a reply is worth a task.
+            return if count > self.config.connections_rate_limiting_count as usize * 2 {
+                Admission::Closed
+            } else {
+                Admission::Blocked
+            };
         }
-
-        (attempts.len() as u32) <= max_per_window
+        connections.open.insert(host, open);
+        connections.without_request += 1;
+        Admission::Accepted(Arc::new(TrackedConnection {
+            tracker: self.clone(),
+            host,
+            accepted: now,
+            without_request: AtomicBool::new(true),
+        }))
     }
 
-    /// Returns the number of currently active connections from `ip`.
-    pub fn active_count(&self, ip: IpAddr) -> u32 {
-        let inner = self.inner.lock().unwrap();
-        inner.active_connections.get(&ip).copied().unwrap_or(0)
+    /// go `sendBlockedConnectionResponse`: read what the client sends to its
+    /// end, tell it that it makes too many connections, and close.
+    pub async fn block(&self, mut conn: TcpStream) {
+        let reply = format!(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain; charset=utf-8\r\n\
+             Connection: close\r\nRetry-After: {}\r\n\r\n",
+            self.config.connections_rate_limiting_window.as_secs()
+        );
+        let _ = tokio::time::timeout(BLOCKED_RESPONSE_TIMEOUT, async {
+            let mut buf = [0; 1024];
+            while conn.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+            conn.write_all(reply.as_bytes()).await
+        })
+        .await;
     }
 
-    /// Returns the number of tracked IPs that have at least one active
-    /// connection.
-    pub fn tracked_ip_count(&self) -> usize {
-        let inner = self.inner.lock().unwrap();
-        inner.active_connections.len()
-    }
-
-    // -- Test helpers --------------------------------------------------------
-
-    /// Record a connection attempt at a specific [`Instant`] (for tests).
-    #[cfg(test)]
-    fn track_connection_at(&self, ip: IpAddr, when: Instant) {
-        let mut inner = self.inner.lock().unwrap();
-        *inner.active_connections.entry(ip).or_insert(0) += 1;
-        inner.connection_attempts.entry(ip).or_default().push(when);
+    /// go `RequestTracker.ServeHTTP`: count a request that came from `remote`
+    /// over `connection`. The host it counts for, or the reply that refuses it.
+    pub fn admit_request(
+        &self,
+        connection: Option<&TrackedConnection>,
+        remote: IpAddr,
+        path: &str,
+        headers: &HeaderMap,
+    ) -> Result<IpAddr, (StatusCode, HeaderMap)> {
+        let now = Instant::now();
+        // The first request of a connection counts as of its accept.
+        let mut at = now;
+        {
+            let mut connections = self.connections();
+            if connections.without_request > self.config.incoming_connections_limit as usize
+                && path != crate::health_service::HEALTH_SERVICE_STATUS_PATH
+            {
+                return Err((StatusCode::SERVICE_UNAVAILABLE, HeaderMap::new()));
+            }
+            if let Some(connection) = connection {
+                if connection.got_request(&mut connections) {
+                    at = connection.accepted;
+                }
+            }
+        }
+        let host = get_forwarded_connection_address(
+            headers,
+            &self.config.use_x_forwarded_for_address_field,
+            &self.misconfigured_x_forwarded_for,
+        )
+        .unwrap_or(remote)
+        .to_canonical();
+        let window = self.config.connections_rate_limiting_window;
+        let count = self
+            .requests
+            .lock()
+            .expect("requests lock poisoned")
+            .add(host, at, now, window);
+        if self.is_over_limit(host, count) {
+            tracing::debug!(%host, count, "request rejected: over the rate limit");
+            let mut headers = HeaderMap::new();
+            headers.insert(http::header::RETRY_AFTER, window.as_secs().into());
+            return Err((StatusCode::TOO_MANY_REQUESTS, headers));
+        }
+        Ok(host)
     }
 }
 
-impl Default for ConnectionTracker {
-    /// Creates a `ConnectionTracker` with a 1-second rate-limit window.
-    fn default() -> Self {
-        Self::new(Duration::from_secs(1))
+/// A byte stream that keeps `guard` until it is dropped, which for an upgraded
+/// connection is after its HTTP server is done.
+pub(crate) struct GuardedIo<S, G> {
+    io: S,
+    _guard: G,
+}
+
+impl<S, G> GuardedIo<S, G> {
+    pub(crate) fn new(io: S, guard: G) -> Self {
+        Self { io, _guard: guard }
+    }
+}
+
+impl<S: AsyncRead + Unpin, G: Unpin> AsyncRead for GuardedIo<S, G> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin, G: Unpin> AsyncWrite for GuardedIo<S, G> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
 
@@ -432,305 +535,240 @@ fn is_host_colon_port(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::Ipv4Addr;
 
     fn ipv4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(a, b, c, d))
     }
 
-    // -- Connection count tracking ------------------------------------------
-
-    #[test]
-    fn track_and_release_connection() {
-        let tracker = ConnectionTracker::new(Duration::from_secs(1));
-        let ip = ipv4(10, 0, 0, 1);
-
-        assert_eq!(tracker.active_count(ip), 0);
-
-        tracker.track_connection(ip);
-        assert_eq!(tracker.active_count(ip), 1);
-
-        tracker.track_connection(ip);
-        assert_eq!(tracker.active_count(ip), 2);
-
-        tracker.release_connection(ip);
-        assert_eq!(tracker.active_count(ip), 1);
-
-        tracker.release_connection(ip);
-        assert_eq!(tracker.active_count(ip), 0);
+    fn tracker(count: u32) -> Arc<ConnectionTracker> {
+        Arc::new(ConnectionTracker::new(ConnectionTrackerConfig {
+            connections_rate_limiting_count: count,
+            connections_rate_limiting_window: Duration::from_secs(1),
+            incoming_connections_limit: 100,
+            ..Default::default()
+        }))
     }
 
-    #[test]
-    fn release_without_track_is_noop() {
-        let tracker = ConnectionTracker::new(Duration::from_secs(1));
-        let ip = ipv4(10, 0, 0, 2);
-
-        // Should not panic or underflow.
-        tracker.release_connection(ip);
-        assert_eq!(tracker.active_count(ip), 0);
+    fn with_config(
+        count: u32,
+        change: impl FnOnce(&mut ConnectionTrackerConfig),
+    ) -> Arc<ConnectionTracker> {
+        let mut config = tracker(count).config.clone();
+        change(&mut config);
+        Arc::new(ConnectionTracker::new(config))
     }
 
-    #[test]
-    fn release_saturates_at_zero() {
-        let tracker = ConnectionTracker::new(Duration::from_secs(1));
-        let ip = ipv4(10, 0, 0, 3);
-
-        tracker.track_connection(ip);
-        tracker.release_connection(ip);
-        tracker.release_connection(ip); // extra release
-        assert_eq!(tracker.active_count(ip), 0);
-    }
-
-    #[test]
-    fn connection_limit_under() {
-        let tracker = ConnectionTracker::new(Duration::from_secs(1));
-        let ip = ipv4(10, 0, 0, 4);
-
-        assert!(tracker.check_connection_limit(ip, 3));
-
-        tracker.track_connection(ip);
-        assert!(tracker.check_connection_limit(ip, 3));
-
-        tracker.track_connection(ip);
-        assert!(tracker.check_connection_limit(ip, 3));
-    }
-
-    #[test]
-    fn connection_limit_at_max_allowed() {
-        let tracker = ConnectionTracker::new(Duration::from_secs(1));
-        let ip = ipv4(10, 0, 0, 5);
-
-        tracker.track_connection(ip);
-        tracker.track_connection(ip);
-        tracker.track_connection(ip);
-
-        // At limit (3 connections, max 3) => allowed because the current
-        // request (already tracked) makes count == max.
-        assert!(tracker.check_connection_limit(ip, 3));
-    }
-
-    #[test]
-    fn connection_limit_exceeded() {
-        let tracker = ConnectionTracker::new(Duration::from_secs(1));
-        let ip = ipv4(10, 0, 0, 6);
-
-        for _ in 0..5 {
-            tracker.track_connection(ip);
+    fn accept(tracker: &Arc<ConnectionTracker>, host: IpAddr) -> Arc<TrackedConnection> {
+        match tracker.admit_connection(host) {
+            Admission::Accepted(connection) => connection,
+            other => panic!("the connection was not accepted: {other:?}"),
         }
-        // 5 > 3, so rejected.
-        assert!(!tracker.check_connection_limit(ip, 3));
+    }
+
+    /// Forget the attempts, as if the window had passed.
+    fn pass_window(tracker: &ConnectionTracker) {
+        tracker.connections().opened = Recent::default();
+        *tracker.requests.lock().unwrap() = Recent::default();
     }
 
     #[test]
-    fn connection_limit_one_past_max_rejected() {
-        let tracker = ConnectionTracker::new(Duration::from_secs(1));
-        let ip = ipv4(10, 0, 0, 55);
+    fn recent_entries_are_counted_per_host_and_pruned() {
+        let mut recent = Recent::default();
+        let window = Duration::from_secs(1);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let (a, b) = (ipv4(10, 0, 0, 1), ipv4(10, 0, 0, 2));
+        assert_eq!(recent.add(a, at(0), at(0), window), 1);
+        assert_eq!(recent.add(a, at(400), at(400), window), 2);
+        assert_eq!(recent.add(b, at(400), at(400), window), 1);
+        assert_eq!(recent.add(a, at(999), at(999), window), 3);
+        // the entry of 0 ms is a window old
+        assert_eq!(recent.add(a, at(1000), at(1000), window), 3);
+        assert_eq!(recent.0[&a].len(), 3);
+        // an older one is put in its place, and counts if it is recent enough
+        assert_eq!(recent.add(b, at(500), at(1000), window), 2);
+        assert_eq!(recent.add(b, at(450), at(1000), window), 3);
+        assert_eq!(recent.0[&b], [at(400), at(450), at(500)]);
+        assert_eq!(recent.add(b, at(1100), at(1475), window), 2);
+        // a host that does not come back is forgotten, too
+        assert_eq!(recent.add(a, at(5000), at(5000), window), 1);
+        assert_eq!(recent.add(a, at(5000), at(5000), window), 2);
+        assert_eq!(recent.add(a, at(5000), at(5000), window), 3);
+        assert_eq!(recent.0.keys().collect::<Vec<_>>(), [&a]);
+    }
 
-        // Track max_per_ip + 1 connections — should be rejected.
-        for _ in 0..4 {
-            tracker.track_connection(ip);
+    /// go `TestRequestTrackerOpenConnections`: a host's open connections count
+    /// until they are closed, unless it is a proxy.
+    #[test]
+    fn open_connections_count_against_the_limit_until_closed() {
+        let host = IpAddr::from([127, 0, 0, 1]);
+        for field in ["", "X-Forwarded-For"] {
+            let tracker = with_config(3, |config| {
+                config.use_x_forwarded_for_address_field = field.to_string();
+            });
+            let tracked = |open: usize| {
+                let connections = tracker.connections();
+                let expected = (open > 0).then_some((host, open)).into_iter().collect();
+                assert_eq!(connections.open, expected);
+                assert_eq!(connections.without_request, open);
+            };
+            let mut open: Vec<_> = (0..3).map(|_| accept(&tracker, host)).collect();
+            tracked(3);
+            pass_window(&tracker);
+            if !field.is_empty() {
+                open.push(accept(&tracker, host));
+                tracked(4);
+                continue;
+            }
+            assert!(matches!(tracker.admit_connection(host), Admission::Blocked));
+            tracked(3);
+            open.pop();
+            tracked(2);
+            open.push(accept(&tracker, host));
+            tracked(3);
+            drop(open);
+            tracked(0);
         }
-        assert!(!tracker.check_connection_limit(ip, 3));
     }
 
     #[test]
-    fn connection_limit_after_release() {
-        let tracker = ConnectionTracker::new(Duration::from_secs(1));
-        let ip = ipv4(10, 0, 0, 7);
-
-        tracker.track_connection(ip);
-        tracker.track_connection(ip);
-        tracker.track_connection(ip);
-        tracker.track_connection(ip);
-        // 4 > 3, so rejected.
-        assert!(!tracker.check_connection_limit(ip, 3));
-
-        tracker.release_connection(ip);
-        // 3 <= 3, so allowed.
-        assert!(tracker.check_connection_limit(ip, 3));
-    }
-
-    // -- Rate limiting ------------------------------------------------------
-
-    #[test]
-    fn rate_limit_under() {
-        let tracker = ConnectionTracker::new(Duration::from_secs(10));
-        let ip = ipv4(10, 0, 0, 10);
-
-        tracker.track_connection(ip);
-        tracker.track_connection(ip);
-
-        // 2 attempts, limit 5 => allowed.
-        assert!(tracker.check_rate_limit(ip, 5));
-    }
-
-    #[test]
-    fn rate_limit_at_max_allowed() {
-        let tracker = ConnectionTracker::new(Duration::from_secs(10));
-        let ip = ipv4(10, 0, 0, 11);
-
-        for _ in 0..5 {
-            tracker.track_connection(ip);
+    fn new_connections_over_the_rate_limit_are_blocked_then_closed() {
+        let tracker = tracker(2);
+        let host = ipv4(10, 0, 0, 1);
+        for _ in 0..2 {
+            drop(accept(&tracker, host));
         }
-
-        // 5 attempts, limit 5 => allowed (current request already tracked).
-        assert!(tracker.check_rate_limit(ip, 5));
-    }
-
-    #[test]
-    fn rate_limit_exceeded() {
-        let tracker = ConnectionTracker::new(Duration::from_secs(10));
-        let ip = ipv4(10, 0, 0, 12);
-
-        for _ in 0..10 {
-            tracker.track_connection(ip);
+        for _ in 0..2 {
+            assert!(matches!(tracker.admit_connection(host), Admission::Blocked));
         }
-
-        // 10 > 5, so rejected.
-        assert!(!tracker.check_rate_limit(ip, 5));
+        assert!(matches!(tracker.admit_connection(host), Admission::Closed));
+        // other hosts are not concerned
+        drop(accept(&tracker, ipv4(10, 0, 0, 2)));
+        pass_window(&tracker);
+        drop(accept(&tracker, host));
+        // an IPv4 address of a dual-stack listener is the IPv4 host
+        drop(accept(&tracker, "::ffff:10.0.0.1".parse().unwrap()));
+        assert!(matches!(tracker.admit_connection(host), Admission::Blocked));
     }
 
+    /// go `TestIsLocalHost`, and the limits that are off.
     #[test]
-    fn rate_limit_one_past_max_rejected() {
-        let tracker = ConnectionTracker::new(Duration::from_secs(10));
-        let ip = ipv4(10, 0, 0, 120);
-
-        for _ in 0..6 {
-            tracker.track_connection(ip);
+    fn exempt_localhost_and_disabled_limits_are_not_limited() {
+        let exempt = |config: &mut ConnectionTrackerConfig| {
+            config.disable_localhost_connection_rate_limit = true;
+        };
+        let unlimited = |tracker: Arc<ConnectionTracker>, host: IpAddr| {
+            let connections: Vec<_> = (0..5).map(|_| tracker.admit_connection(host)).collect();
+            connections
+                .iter()
+                .all(|admission| matches!(admission, Admission::Accepted(_)))
+        };
+        for host in ["127.0.0.1", "::1"] {
+            let host = host.parse().unwrap();
+            assert!(unlimited(with_config(1, exempt), host), "{host}");
+            assert!(!unlimited(tracker(1), host), "{host}");
         }
-
-        // 6 > 5, so rejected.
-        assert!(!tracker.check_rate_limit(ip, 5));
+        assert!(!unlimited(with_config(1, exempt), ipv4(192, 168, 0, 1)));
+        assert!(unlimited(tracker(0), ipv4(192, 168, 0, 1)));
+        let no_window = with_config(1, |config| {
+            config.connections_rate_limiting_window = Duration::ZERO;
+        });
+        assert!(unlimited(no_window, ipv4(192, 168, 0, 1)));
     }
 
+    /// go `TestRateLimiting`: requests over the limit are refused for a window.
     #[test]
-    fn rate_limit_stale_entries_pruned() {
-        let tracker = ConnectionTracker::new(Duration::from_millis(100));
-        let ip = ipv4(10, 0, 0, 13);
-
-        // Record old attempts in the past (before the window).
-        let old = Instant::now() - Duration::from_secs(5);
-        for i in 0..10 {
-            tracker.track_connection_at(ip, old + Duration::from_millis(i));
+    fn requests_over_the_rate_limit_are_refused() {
+        let tracker = with_config(2, |config| {
+            config.use_x_forwarded_for_address_field = "X-Forwarded-For".to_string();
+        });
+        let proxy = ipv4(10, 0, 0, 100);
+        let request = |client: &str| {
+            let mut headers = HeaderMap::new();
+            if !client.is_empty() {
+                headers.insert("x-forwarded-for", client.parse().unwrap());
+            }
+            tracker.admit_request(None, proxy, "/v1/x/block/1", &headers)
+        };
+        for _ in 0..2 {
+            assert_eq!(request("203.0.113.7"), Ok(ipv4(203, 0, 113, 7)));
         }
-
-        // All 10 are older than 100ms window, so they should be pruned.
-        assert!(tracker.check_rate_limit(ip, 5));
+        let (status, headers) = request("203.0.113.7").unwrap_err();
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(headers["retry-after"], "1");
+        // another client of the proxy, and one the proxy does not name
+        assert_eq!(request("203.0.113.8"), Ok(ipv4(203, 0, 113, 8)));
+        assert_eq!(request(""), Ok(proxy));
+        pass_window(&tracker);
+        assert_eq!(request("203.0.113.7"), Ok(ipv4(203, 0, 113, 7)));
     }
 
+    /// With more connections waiting than the node takes, only the health check
+    /// is answered.
     #[test]
-    fn rate_limit_mix_of_old_and_new() {
-        let tracker = ConnectionTracker::new(Duration::from_millis(500));
-        let ip = ipv4(10, 0, 0, 14);
+    fn requests_are_refused_while_too_many_connections_have_sent_none() {
+        let tracker = with_config(100, |config| config.incoming_connections_limit = 1);
+        let host = ipv4(10, 0, 0, 1);
+        let first = accept(&tracker, host);
+        let second = accept(&tracker, host);
+        let request = |c: &TrackedConnection, path| {
+            tracker.admit_request(Some(c), host, path, &HeaderMap::new())
+        };
+        let (status, _) = request(&first, "/v1/x/gossip").unwrap_err();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(request(&first, "/status"), Ok(host));
+        assert_eq!(request(&first, "/v1/x/gossip"), Ok(host));
+        assert_eq!(request(&second, "/v1/x/gossip"), Ok(host));
+        drop((first, second));
+        assert_eq!(tracker.connections().without_request, 0);
+    }
 
-        // 10 old attempts (outside window).
-        let old = Instant::now() - Duration::from_secs(5);
-        for i in 0..10 {
-            tracker.track_connection_at(ip, old + Duration::from_millis(i));
+    /// go counts the first request of a connection as of its accept, so slow
+    /// clients do not add up when they send their requests at the same moment.
+    #[test]
+    fn a_first_request_counts_as_of_the_accept_of_its_connection() {
+        let tracker = tracker(1);
+        let host = ipv4(10, 0, 0, 1);
+        let old = |without_request| TrackedConnection {
+            tracker: tracker.clone(),
+            host,
+            accepted: Instant::now() - Duration::from_secs(5),
+            without_request: AtomicBool::new(without_request),
+        };
+        tracker.connections().without_request = 3;
+        let request = |c| tracker.admit_request(Some(c), host, "/", &HeaderMap::new());
+        let connections = [old(true), old(true), old(true)];
+        for connection in &connections {
+            assert_eq!(request(connection), Ok(host));
         }
-
-        // 2 recent attempts (inside window).
-        tracker.track_connection(ip);
-        tracker.track_connection(ip);
-
-        // Only the 2 recent should count, limit is 5 => allowed.
-        assert!(tracker.check_rate_limit(ip, 5));
+        assert_eq!(request(&connections[0]), Ok(host));
+        assert!(request(&connections[1]).is_err());
     }
 
-    #[test]
-    fn rate_limit_no_attempts_always_passes() {
-        let tracker = ConnectionTracker::new(Duration::from_secs(1));
-        let ip = ipv4(10, 0, 0, 15);
-
-        assert!(tracker.check_rate_limit(ip, 1));
-    }
-
-    // -- Multiple IPs tracked independently ---------------------------------
-
-    #[test]
-    fn multiple_ips_independent_connection_counts() {
-        let tracker = ConnectionTracker::new(Duration::from_secs(1));
-        let ip_a = ipv4(192, 168, 1, 1);
-        let ip_b = ipv4(192, 168, 1, 2);
-
-        tracker.track_connection(ip_a);
-        tracker.track_connection(ip_a);
-        tracker.track_connection(ip_a); // 3 connections, max 2 => rejected
-        tracker.track_connection(ip_b);
-
-        assert_eq!(tracker.active_count(ip_a), 3);
-        assert_eq!(tracker.active_count(ip_b), 1);
-
-        assert!(!tracker.check_connection_limit(ip_a, 2));
-        assert!(tracker.check_connection_limit(ip_b, 2));
-    }
-
-    #[test]
-    fn multiple_ips_independent_rate_limits() {
-        let tracker = ConnectionTracker::new(Duration::from_secs(10));
-        let ip_a = ipv4(10, 1, 0, 1);
-        let ip_b = ipv4(10, 1, 0, 2);
-
-        for _ in 0..6 {
-            tracker.track_connection(ip_a);
+    /// go `sendBlockedConnectionResponse` replies once the client has sent its
+    /// request, and does not wait long for that.
+    #[tokio::test]
+    async fn a_blocked_connection_gets_a_reply_after_its_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for finishes in [true, false] {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            let tracker = tracker(1);
+            tokio::spawn(async move { tracker.block(server).await });
+            client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+            if finishes {
+                client.shutdown().await.unwrap();
+            }
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).await.unwrap();
+            let expected = "HTTP/1.1 429 Too Many Requests\r\n\
+                 Content-Type: text/plain; charset=utf-8\r\n\
+                 Connection: close\r\nRetry-After: 1\r\n\r\n";
+            assert_eq!(reply, if finishes { expected } else { "" });
         }
-        tracker.track_connection(ip_b);
-
-        // ip_a exceeded (6 > 5), ip_b fine (1 <= 5).
-        assert!(!tracker.check_rate_limit(ip_a, 5));
-        assert!(tracker.check_rate_limit(ip_b, 5));
-    }
-
-    #[test]
-    fn ipv6_addresses_work() {
-        let tracker = ConnectionTracker::new(Duration::from_secs(1));
-        let ip = IpAddr::V6(Ipv6Addr::LOCALHOST);
-
-        tracker.track_connection(ip);
-        assert_eq!(tracker.active_count(ip), 1);
-        assert!(tracker.check_connection_limit(ip, 2));
-        assert!(tracker.check_rate_limit(ip, 5));
-
-        tracker.release_connection(ip);
-        assert_eq!(tracker.active_count(ip), 0);
-    }
-
-    // -- Metadata -----------------------------------------------------------
-
-    #[test]
-    fn tracked_ip_count() {
-        let tracker = ConnectionTracker::new(Duration::from_secs(1));
-
-        assert_eq!(tracker.tracked_ip_count(), 0);
-
-        tracker.track_connection(ipv4(1, 1, 1, 1));
-        tracker.track_connection(ipv4(2, 2, 2, 2));
-        assert_eq!(tracker.tracked_ip_count(), 2);
-
-        tracker.release_connection(ipv4(1, 1, 1, 1));
-        assert_eq!(tracker.tracked_ip_count(), 1);
-
-        tracker.release_connection(ipv4(2, 2, 2, 2));
-        assert_eq!(tracker.tracked_ip_count(), 0);
-    }
-
-    #[test]
-    fn default_has_one_second_window() {
-        let tracker = ConnectionTracker::default();
-        let ip = ipv4(10, 0, 0, 99);
-
-        // Record an old attempt well outside the 1-second default window.
-        let old = Instant::now() - Duration::from_secs(5);
-        tracker.track_connection_at(ip, old);
-
-        // Should be pruned since it's older than the 1-second window.
-        assert!(tracker.check_rate_limit(ip, 1));
-    }
-
-    #[test]
-    fn connection_tracker_is_send_and_sync() {
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<ConnectionTracker>();
     }
 
     // -- X-Forwarded-For extraction (ported from go-algorand's

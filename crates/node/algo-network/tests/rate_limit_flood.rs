@@ -99,23 +99,7 @@ fn gossip_request(
 /// - `connections_rate_limiting_count = 2`: at most two dials per sliding
 ///   window are permitted.
 /// - Dial, drop immediately, dial again, drop, dial a third time — the
-///   third dial should not complete the WS upgrade. `validate_incoming_
-///   connection` returns 429 Too Many Requests; `connect_async` either
-///   fails or returns a non-101 response.
-///
-/// Each dial uses a unique NodeRandom so the handshake passes the
-/// self-loop check (`validate_incoming_connection` step 6) and we
-/// actually reach the rate-limit gate (step 5).
-///
-/// Why three dials is enough: `validate_incoming_connection` calls
-/// `track_connection` *before* the rate-limit check. So the Nth live
-/// dial compares `tracked_attempts == N` vs `count == 2`:
-///
-/// | Dial | tracked_attempts after | rate check |
-/// |------|-----------------------:|-----------:|
-/// | 1    | 1                      | 1 ≤ 2 → ok |
-/// | 2    | 2                      | 2 ≤ 2 → ok |
-/// | 3    | 3                      | 3 ≤ 2 → **reject** |
+///   third dial should not complete the WS upgrade.
 #[tokio::test]
 async fn per_ip_rate_limit_rejects_rapid_redial() {
     init_tracing();
@@ -145,15 +129,9 @@ async fn per_ip_rate_limit_rejects_rapid_redial() {
 
     let hp = relay_host_port(&net);
 
-    // Fire all 3 dials concurrently. This is the crucial timing
-    // guarantee: because `connections_rate_limiting_window` is fixed at
-    // 1 s in `WebsocketNetwork::new`, any approach that serializes the
-    // dials is vulnerable to the first timestamp aging out before the
-    // third dial reaches `validate_incoming_connection` on a slow CI
-    // runner. Running them as futures in `join_all` ensures all three
-    // are in-flight (and therefore all three `track_connection`
-    // timestamps are inside the same window) by the time the server
-    // begins evaluating them.
+    // Fire all 3 dials concurrently: dialed one after the other, the first
+    // timestamp could age out of the 1 s window before the third dial is
+    // accepted on a slow CI runner.
     //
     // Each dial uses a unique NodeRandom so the handshake passes the
     // self-loop check and actually reaches the rate-limit gate.
@@ -181,16 +159,7 @@ async fn per_ip_rate_limit_rejects_rapid_redial() {
 
     let outcomes: Vec<Result<(), String>> = futures_util::future::join_all(futures).await;
 
-    // Because dials are concurrent and `validate_incoming_connection`
-    // performs `track_connection` and the rate-limit check in separate
-    // critical sections, multiple concurrent dials can legitimately
-    // observe the over-limit state at once — so we can't pin down an
-    // exact pass/fail split. The deterministic properties we *can*
-    // rely on:
-    //
-    //   * at least 1 dial succeeds (gate lets valid traffic through),
-    //   * at least 1 dial is rejected (gate fires when the threshold
-    //     is exceeded).
+    // The first two connections are accepted, whichever dials they are of.
     let ok_count = outcomes.iter().filter(|r| r.is_ok()).count();
     let err_count = outcomes.iter().filter(|r| r.is_err()).count();
     assert!(
@@ -396,4 +365,87 @@ async fn tcp_connection_limit_rejects_over_capacity() {
     );
 
     net.stop().await;
+}
+
+/// A relay that takes `limit` connections of a host per `window`, also of
+/// localhost.
+async fn relay_with_rate_limit(limit: u32, window: Duration) -> (Arc<WebsocketNetwork>, String) {
+    let config = WebsocketNetworkConfig {
+        genesis_id: "test-v1.0".to_string(),
+        net_address: Some("127.0.0.1:0".to_string()),
+        relay_messages: true,
+        connections_rate_limiting_count: limit,
+        connections_rate_limiting_window: window,
+        disable_localhost_connection_rate_limit: false,
+        ..Default::default()
+    };
+    let phonebook = Arc::new(Phonebook::new(10, Duration::from_secs(60)));
+    let net = Arc::new(WebsocketNetwork::new(config, phonebook));
+    net.start_arc().await.expect("relay should start");
+    let host_port = relay_host_port(&net);
+    (net, host_port)
+}
+
+/// Everything the relay sends on a new connection that asks for its status.
+async fn status_reply(host_port: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut conn = tokio::net::TcpStream::connect(host_port).await.unwrap();
+    let request = b"GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    conn.write_all(request).await.unwrap();
+    conn.shutdown().await.unwrap();
+    let mut reply = String::new();
+    conn.read_to_string(&mut reply).await.unwrap();
+    reply
+}
+
+/// A host's open connections count against `ConnectionsRateLimitingCount`, the
+/// gossip connections as long as they are open.
+#[tokio::test]
+async fn open_gossip_connections_count_against_the_rate_limit() {
+    // so short that only open connections count
+    let (_net, host_port) = relay_with_rate_limit(2, Duration::from_millis(1)).await;
+    let mut peers = Vec::new();
+    for i in 0..2 {
+        let request = gossip_request(&host_port, "test-v1.0", &format!("open-{i}"));
+        peers.push(tokio_tungstenite::connect_async(request).await.unwrap().0);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let reply = status_reply(&host_port).await;
+    assert!(reply.starts_with("HTTP/1.1 429 "), "{reply}");
+
+    peers.pop();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let reply = status_reply(&host_port).await;
+        if reply.starts_with("HTTP/1.1 200 ") {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{reply}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The requests that come over one connection count one by one, whichever
+/// service they are for.
+#[tokio::test]
+async fn http_requests_count_against_the_rate_limit() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (_net, host_port) = relay_with_rate_limit(2, Duration::from_secs(60)).await;
+    let mut conn = tokio::net::TcpStream::connect(&host_port).await.unwrap();
+    for (path, expected) in [("/status", "200"), ("/none", "404"), ("/status", "429")] {
+        let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n");
+        conn.write_all(request.as_bytes()).await.unwrap();
+        let mut buf = [0; 4096];
+        let n = conn.read(&mut buf).await.unwrap();
+        let reply = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(
+            reply.starts_with(&format!("HTTP/1.1 {expected} ")),
+            "{reply}"
+        );
+        assert_eq!(
+            expected == "429",
+            reply.contains("retry-after: 60\r\n"),
+            "{reply}"
+        );
+    }
 }

@@ -41,7 +41,7 @@ use tokio::time::{Instant, Sleep};
 
 /// The time allowed to read the headers of a request (go
 /// `httpServerReadHeaderTimeout`).
-const READ_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const READ_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The time allowed to read a whole request, headers and body (go
 /// `httpServerReadTimeout`). It does not apply once a connection is upgraded.

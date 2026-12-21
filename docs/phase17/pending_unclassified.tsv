@@ -21,8 +21,6 @@ parity_network.md	TestNewStreamOnConn	#2816
 parity_network.md	TestP2PRemovePeerKeepsOpenPeer	#2817
 parity_network.md	TestPrioResponseHandlerFirstResponseOnly	#2813
 parity_network.md	TestPrioResponseReplay	#2813
-parity_network.md	TestPruneAcceptedConnections	#2811
-parity_network.md	TestRequestTrackerOpenConnections	#2811
 parity_network.md	TestRespondAfterClose	#2813
 parity_network.md	TestRespondSendQueueFull	#2813
 parity_network.md	TestStream_DialAttemptProtection	#2817
