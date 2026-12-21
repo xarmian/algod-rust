@@ -207,7 +207,7 @@
 //! that would take it over `txBacklogMaxBytes` ([`TX_BACKLOG_MAX_BYTES`], 1 GiB;
 //! [`TxTagHandler::with_backlog_max_bytes`], `0` disables), the backlog worker
 //! returns the charge on dequeue, and `incomingMsgErlCheck` counts the backlog as
-//! congested above `TxBacklogRateLimitingCongestionPct` (50) percent of the bound.
+//! congested above `TxBacklogRateLimitingCongestionPct` percent of the bound.
 //! The size estimate is proven against go's by
 //! `tests/signed_txn_size_go_parity.rs`.
 //!
@@ -487,13 +487,6 @@ impl TxPoolCheckCounter {
 // (issue #1195)
 // ---------------------------------------------------------------------------
 
-/// Free-shared-capacity threshold (as a percentage of the limiter's
-/// `max_capacity`) below which congestion control is enabled, and at/above
-/// which it is disabled again. go's default of
-/// `TxBacklogRateLimitingCongestionPct` (`config/localTemplate.go:251`), a
-/// field that is not read here.
-const BACKLOG_CONGESTION_THRESHOLD_PCT: usize = 50;
-
 /// go's `txBacklogMaxBytes` (`data/txHandler.go`): the default bound on the
 /// estimated memory held by the transaction backlog.
 pub const TX_BACKLOG_MAX_BYTES: i64 = 1 << 30;
@@ -508,19 +501,33 @@ pub const TX_BACKLOG_MAX_BYTES: i64 = 1 << 30;
 ///   connections from the address share it. The reservation is closed with the
 ///   last of them, and right away if a message is handled after its connection
 ///   was closed (go `erlIPClient.OnClose`).
-/// * [`TxTagHandler::handle`] takes a unit before it puts a group on the queue. A
-///   refused group counts as dropped, like one that finds the queue full.
+/// * [`TxTagHandler::handle`] takes a unit before it decodes a message. A
+///   refused message counts as dropped, like one that finds the queue full.
 /// * The unit is held while the group is in the queue. The worker returns it
 ///   when it takes the group off, before any further processing (go
 ///   `backlogWorker`).
-/// * Congestion control is switched by the free part of the shared capacity and
-///   by the estimated size of the backlog.
-///
-/// `TxBacklogRateLimitingCongestionPct` and
-/// `TxBacklogAppRateLimitingCountERLDrops` are not read here.
+/// * Congestion control is on while the length of the backlog, or its estimated
+///   size, is above a percentage of its bound
+///   ([`TxBacklogPeerLimiter::with_congestion_pct`]).
 pub struct TxBacklogPeerLimiter {
     state: Mutex<PeerLimiterState>,
     max_capacity: usize,
+    congestion_pct: i64,
+}
+
+/// A unit of the limiter, returned when it is dropped unless a backlog item took
+/// it over (the `defer` of go's `processIncomingTxn`).
+struct HeldUnit {
+    limiter: Arc<TxBacklogPeerLimiter>,
+    guard: Option<CapacityGuard<RoutingAddr>>,
+}
+
+impl Drop for HeldUnit {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            self.limiter.release_unserved(guard);
+        }
+    }
 }
 
 /// The client of the limiter: a routing address.
@@ -557,7 +564,25 @@ impl TxBacklogPeerLimiter {
                 connections: HashMap::new(),
             }),
             max_capacity,
+            congestion_pct: 50,
         }
+    }
+
+    /// Sets the percentage of the backlog above which it is congested (go
+    /// `TxBacklogRateLimitingCongestionPct`); the default is 50.
+    #[must_use]
+    pub fn with_congestion_pct(mut self, pct: i64) -> Self {
+        self.congestion_pct = pct;
+        self
+    }
+
+    /// go's `congestedERL`: a backlog of `len` groups with an estimated size of
+    /// `bytes`, bounded by `max_bytes` (0 for no bound), is congested.
+    fn congested(&self, len: usize, bytes: i64, max_bytes: i64) -> bool {
+        let pct = self.congestion_pct as f64;
+        let len_threshold = (self.max_capacity as f64 * pct / 100.0) as usize;
+        let bytes_threshold = (max_bytes as f64 * pct / 100.0) as i64;
+        len_threshold < len || (max_bytes != 0 && bytes_threshold < bytes)
     }
 
     fn lock(&self) -> MutexGuard<'_, PeerLimiterState> {
@@ -619,24 +644,20 @@ impl TxBacklogPeerLimiter {
         self: &Arc<Self>,
         addr: &RoutingAddr,
         sender: Option<&Arc<dyn UnicastPeer>>,
-        bytes_congested: bool,
+        congested: bool,
     ) -> Result<CapacityGuard<RoutingAddr>, ElasticRateLimiterError> {
         let mut state = self.lock();
         if let Some(sender) = sender {
             self.register(&mut state, addr, sender);
         }
-        // go's `congestedERL`: the backlog is congested by number of messages
-        // or by the estimated memory they hold (`backlogBytesThreshold`).
-        let was_congested = bytes_congested
-            || Self::shared_pool_congested(state.erl.shared_capacity_len(), self.max_capacity);
         let (is_cm_enabled, res) = state.erl.consume_capacity(addr);
         if !state.connections.contains_key(addr) {
             // nothing would close the reservation later
             state.erl.close_reservation(addr);
         }
-        if res.is_err() || (!is_cm_enabled && was_congested) {
+        if res.is_err() || (!is_cm_enabled && congested) {
             state.erl.enable_congestion_control();
-        } else if !was_congested {
+        } else if !congested {
             state.erl.disable_congestion_control();
         }
         res
@@ -660,10 +681,6 @@ impl TxBacklogPeerLimiter {
     /// was momentarily full).
     fn release_unserved(&self, mut guard: CapacityGuard<RoutingAddr>) {
         let _ = self.lock().erl.release(&mut guard);
-    }
-
-    fn shared_pool_congested(free: usize, max_capacity: usize) -> bool {
-        free.saturating_mul(100) / max_capacity.max(1) < BACKLOG_CONGESTION_THRESHOLD_PCT
     }
 }
 
@@ -790,6 +807,8 @@ pub fn decode_tx_message(data: &[u8]) -> Result<Vec<SignedTransaction>, TxTagErr
 pub struct TxTagHandler {
     ingest: Ingest,
     app_limiter_thresholds: AppLimiterThresholds,
+    /// go `appLimiterCountERLDrops`.
+    app_limiter_counts_peer_drops: bool,
     batch_verifier: Option<Arc<BatchVerifier>>,
     canonical_cache: Option<Arc<SeenTxCache>>,
     backlog_tx: Option<mpsc::Sender<BacklogItem>>,
@@ -888,6 +907,7 @@ impl TxTagHandler {
                 relay: Arc::default(),
             },
             app_limiter_thresholds: AppLimiterThresholds::default(),
+            app_limiter_counts_peer_drops: false,
             batch_verifier: None,
             canonical_cache: None,
             backlog_tx: None,
@@ -957,6 +977,15 @@ impl TxTagHandler {
     ) -> Self {
         self.ingest.app_limiter = Some(limiter);
         self.app_limiter_thresholds = thresholds;
+        self
+    }
+
+    /// Let the application limiter also count the groups that the per-address
+    /// limiter drops (go `TxBacklogAppRateLimitingCountERLDrops`), which are then
+    /// decoded for it.
+    #[must_use]
+    pub fn with_app_limiter_counting_peer_drops(mut self, count: bool) -> Self {
+        self.app_limiter_counts_peer_drops = count;
         self
     }
 
@@ -1128,13 +1157,18 @@ impl TxTagHandler {
         self.backlog_bytes.load(Ordering::Relaxed)
     }
 
-    /// go's `backlogBytesThreshold < backlogBytes` half of `incomingMsgErlCheck`'s
-    /// `congestedERL`.
-    fn backlog_bytes_congested(&self) -> bool {
-        self.backlog_max_bytes != 0
-            && ((self.backlog_max_bytes as f64 * BACKLOG_CONGESTION_THRESHOLD_PCT as f64 / 100.0)
-                as i64)
-                < self.backlog_bytes.load(Ordering::Relaxed)
+    /// Whether the application limiter drops `group` (go
+    /// `incomingTxGroupAppRateLimit`). It counts the group only while the backlog
+    /// holds more than `threshold` groups.
+    fn app_rate_limited(
+        &self,
+        group: &[SignedTransaction],
+        routing_addr: &RoutingAddr,
+        threshold: usize,
+    ) -> bool {
+        self.ingest.app_limiter.as_ref().is_some_and(|limiter| {
+            self.backlog_len() > threshold && limiter.should_drop(group, routing_addr)
+        })
     }
 
     /// Number of groups dropped for arriving while the backlog queue
@@ -1262,6 +1296,50 @@ impl TxTagHandler {
             .sender_routing_addr
             .clone()
             .unwrap_or_else(|| origin_bytes(&msg.sender));
+
+        // The per-address limiter comes first, so that what it refuses costs
+        // nothing more (go `processIncomingTxn`; `validateIncomingTxMessage` does
+        // not consult it).
+        let mut unit = None;
+        if let Some(limiter) = self
+            .backlog_peer_limiter
+            .as_ref()
+            .filter(|_| !pubsub && self.backlog_tx.is_some())
+        {
+            let congested = limiter.congested(
+                self.backlog_len(),
+                self.backlog_bytes(),
+                self.backlog_max_bytes,
+            );
+            match limiter.admit(&routing_addr, msg.respond_to.as_ref(), congested) {
+                Ok(guard) => {
+                    unit = Some(HeldUnit {
+                        limiter: Arc::clone(limiter),
+                        guard: Some(guard),
+                    });
+                }
+                Err(_) => {
+                    self.backlog_dropped.fetch_add(1, Ordering::Relaxed);
+                    if self.app_limiter_counts_peer_drops {
+                        if let Ok(group) = decode_tx_message(&msg.data) {
+                            let threshold = self.app_limiter_thresholds.gossip;
+                            self.app_rate_limited(&group, &routing_addr, threshold);
+                        }
+                    }
+                    debug!(
+                        sender = %msg.sender,
+                        "TxTagHandler: dropped by backlog peer-fairness limiter",
+                    );
+                    return OutgoingMessage {
+                        action: ForwardingPolicy::Ignore,
+                        tag: Tag::Transaction,
+                        payload: Vec::new(),
+                        topics: None,
+                    };
+                }
+            }
+        }
+
         // Decode the payload. A malformed/oversized msgpack payload is
         // treated as active peer misbehavior, not just an unparseable
         // message -- mirrors go's `TxHandler.processIncomingTxn` AND
@@ -1390,25 +1468,23 @@ impl TxTagHandler {
         // single over-rate app in a group is enough to drop it all,
         // matching go's `shouldDrop` semantics — see
         // `algo_pool::app_rate_limiter`'s doc comment).
-        if let Some(limiter) = &self.ingest.app_limiter {
-            let threshold = if pubsub {
-                self.app_limiter_thresholds.pubsub
-            } else {
-                self.app_limiter_thresholds.gossip
+        let threshold = if pubsub {
+            self.app_limiter_thresholds.pubsub
+        } else {
+            self.app_limiter_thresholds.gossip
+        };
+        if self.app_rate_limited(&group, &routing_addr, threshold) {
+            debug!(
+                sender = %msg.sender,
+                group_len = group.len(),
+                "TxTagHandler: dropped by application rate limiter",
+            );
+            return OutgoingMessage {
+                action: ForwardingPolicy::Ignore,
+                tag: Tag::Transaction,
+                payload: Vec::new(),
+                topics: None,
             };
-            if self.backlog_len() > threshold && limiter.should_drop(&group, &routing_addr) {
-                debug!(
-                    sender = %msg.sender,
-                    group_len = group.len(),
-                    "TxTagHandler: dropped by application rate limiter",
-                );
-                return OutgoingMessage {
-                    action: ForwardingPolicy::Ignore,
-                    tag: Tag::Transaction,
-                    payload: Vec::new(),
-                    topics: None,
-                };
-            }
         }
 
         // `checkAlreadyCommitted`-equivalent pre-check (issue #1249),
@@ -1519,48 +1595,10 @@ impl TxTagHandler {
         // bounded backlog queue (issue #1096, if attached) or, as
         // before #1096, straight to `pool.remember()` inline.
         if let Some(backlog_tx) = &self.backlog_tx {
-            // Per-peer admission-fairness gate (issue #1195), mirroring
-            // go's `processIncomingTxn` calling `incomingMsgErlCheck`
-            // *before* the group is handed to the backlog channel: a
-            // rejected admission (the peer's reserved share -- and, once
-            // exhausted, its fair share of the shared pool -- is used up)
-            // drops the group exactly like a full `mpsc` channel would,
-            // via the same drop-counter/cache-rollback path below.
-            let mut peer_guard: Option<CapacityGuard<RoutingAddr>> = None;
-            // go's `validateIncomingTxMessage` does not consult this limiter.
-            if let Some(limiter) = self.backlog_peer_limiter.as_ref().filter(|_| !pubsub) {
-                let admitted = limiter.admit(
-                    &checked.routing_addr,
-                    msg.respond_to.as_ref(),
-                    self.backlog_bytes_congested(),
-                );
-                match admitted {
-                    Ok(guard) => peer_guard = Some(guard),
-                    Err(_) => {
-                        self.backlog_dropped.fetch_add(1, Ordering::Relaxed);
-                        if let (Some(digest), Some(cache)) =
-                            (canonical_digest, &self.canonical_cache)
-                        {
-                            cache.remove(&digest);
-                        }
-                        debug!(
-                            sender = %msg.sender,
-                            "TxTagHandler: dropped by backlog peer-fairness limiter",
-                        );
-                        return OutgoingMessage {
-                            action: ForwardingPolicy::Ignore,
-                            tag: Tag::Transaction,
-                            payload: Vec::new(),
-                            topics: None,
-                        };
-                    }
-                }
-            }
-
             let (done, outcome) = oneshot::channel();
             let item = BacklogItem {
                 group: checked,
-                peer_guard,
+                peer_guard: unit.as_mut().and_then(|unit| unit.guard.take()),
                 bytes: backlog_size,
                 done: pubsub.then_some(done),
             };
@@ -1594,15 +1632,10 @@ impl TxTagHandler {
                 if let (Some(digest), Some(cache)) = (canonical_digest, &self.canonical_cache) {
                     cache.remove(&digest);
                 }
-                // This item was already admitted by the ERL gate above
-                // (if attached) but never actually reached the queue --
-                // release its capacity unit now rather than leaking it
-                // until this peer's *next* message, mirroring go's
-                // `processIncomingTxn` `defer`: `if !accepted &&
-                // capguard != nil { capguard.Release() }`.
-                if let (Some(limiter), Some(guard)) = (&self.backlog_peer_limiter, item.peer_guard)
-                {
-                    limiter.release_unserved(guard);
+                // Its unit goes back to the limiter (go `processIncomingTxn`'s
+                // `defer`).
+                if let Some(unit) = &mut unit {
+                    unit.guard = item.peer_guard;
                 }
                 debug!(
                     sender = %msg.sender,
@@ -4194,31 +4227,22 @@ mod backlog_queue_tests {
     }
 
     /// Issue #2621: `incomingMsgErlCheck` treats the backlog as congested above
-    /// `TxBacklogRateLimitingCongestionPct` percent (50) of `backlogMaxBytes`.
-    #[tokio::test]
-    async fn backlog_bytes_congestion_threshold_is_half_the_bound() {
-        let (pool, _calls) = make_pool();
-        let seen = Arc::new(SeenTxCache::new(1024));
-        let (tx, _rx) = mpsc::channel(100);
-        let mut handler = TxTagHandler::new(pool, seen);
-        handler.backlog_tx = Some(tx);
-        let tx1 = make_payment_txn(1, 1);
-        let size = backlog_size_of(std::slice::from_ref(&tx1));
-
-        // threshold = max / 2: one group of `size` is above it when max < 2 * size
-        let handler = handler.with_backlog_max_bytes(2 * size - 2);
-        assert!(!handler.backlog_bytes_congested());
-        handler
-            .handle(incoming(std::slice::from_ref(&tx1), "1.2.3.4:4160"))
-            .await;
-        assert_eq!(handler.backlog_bytes(), size);
-        assert!(handler.backlog_bytes_congested());
-        // exactly at the threshold is not congested (`threshold < bytes`)
-        let handler = handler.with_backlog_max_bytes(2 * size);
-        assert!(!handler.backlog_bytes_congested());
-        // no bound, no byte congestion
-        let handler = handler.with_backlog_max_bytes(0);
-        assert!(!handler.backlog_bytes_congested());
+    /// `TxBacklogRateLimitingCongestionPct` percent of its length or of
+    /// `backlogMaxBytes`.
+    #[test]
+    fn the_backlog_is_congested_above_a_percentage_of_either_bound() {
+        let limiter = TxBacklogPeerLimiter::new(100, 1, Duration::from_secs(1));
+        assert!(!limiter.congested(50, 500, 1000));
+        assert!(limiter.congested(51, 0, 1000));
+        assert!(limiter.congested(0, 501, 1000));
+        assert!(!limiter.congested(50, 501, 0), "no byte bound");
+        let limiter = limiter.with_congestion_pct(10);
+        assert!(!limiter.congested(10, 100, 1000));
+        assert!(limiter.congested(11, 0, 1000));
+        assert!(limiter.congested(0, 101, 1000));
+        let limiter = limiter.with_congestion_pct(0);
+        assert!(!limiter.congested(0, 0, 1000));
+        assert!(limiter.congested(1, 0, 1000));
     }
 
     /// Issue #2621, `TestTxHandlerIncomingTxHandleDrops`: with a backlog too small
@@ -4578,6 +4602,56 @@ mod backlog_queue_tests {
             1,
             "third message must be admitted once mpsc capacity is free again"
         );
+    }
+
+    /// The limiter comes before decoding, and a message that does not reach the
+    /// queue for another reason gives its unit back.
+    #[tokio::test]
+    async fn the_peer_limiter_runs_before_decoding_and_keeps_no_unit() {
+        let (pool, _calls) = make_pool();
+        let limiter = Arc::new(TxBacklogPeerLimiter::new(1, 1, Duration::from_secs(10)));
+        let (handler, rx) = make_peer_limited_handler(pool, limiter);
+        let conn = Conn::new(1);
+        let invalid = || {
+            let mut msg = conn.message(&make_payment_txn(1, 1));
+            msg.data = vec![0xc1];
+            msg
+        };
+        for _ in 0..3 {
+            let action = handler.handle(invalid()).await.action;
+            assert_eq!(action, ForwardingPolicy::Disconnect);
+        }
+        assert_eq!(handler.backlog_dropped_count(), 0);
+        handler.handle(conn.message(&make_payment_txn(1, 1))).await;
+        assert_eq!(rx.len(), 1);
+        // over its limit, the message is not looked at
+        let action = handler.handle(invalid()).await.action;
+        assert_eq!(action, ForwardingPolicy::Ignore);
+        assert_eq!(handler.backlog_dropped_count(), 1);
+    }
+
+    /// go `TxBacklogAppRateLimitingCountERLDrops`.
+    #[tokio::test]
+    async fn the_app_limiter_counts_what_the_peer_limiter_drops_if_told_to() {
+        for count in [false, true] {
+            let (pool, _calls) = make_pool();
+            let peers = Arc::new(TxBacklogPeerLimiter::new(1, 1, Duration::from_secs(3)));
+            let window = Duration::from_secs(3);
+            let apps = Arc::new(algo_pool::AppRateLimiter::new(100, 1, window));
+            let (handler, _rx) = make_peer_limited_handler(pool, peers);
+            let handler = handler
+                .with_app_rate_limiter(apps.clone(), AppLimiterThresholds::new(1, 0))
+                .with_app_limiter_counting_peer_drops(count);
+            let conn = Conn::new(1);
+            for (note, dropped) in [(1, 0), (2, 1)] {
+                let mut call = make_payment_txn(1, note);
+                call.txn.txn_type = TxnType::Appl;
+                call.txn.application_id = 1;
+                handler.handle(conn.message(&call)).await;
+                assert_eq!(handler.backlog_dropped_count(), dropped);
+            }
+            assert_eq!(apps.len(), usize::from(count));
+        }
     }
 
     /// go's `TestTxHandlerERLIPClient`.

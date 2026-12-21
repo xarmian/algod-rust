@@ -784,13 +784,11 @@ static ENABLE_DEVELOPER_API: VersionedDefault<bool> = VersionedDefault::new(&[(9
 //   fairness/reservation guarantee (go's `util.NewElasticRateLimiter`) is
 //   now also built, as `algo_network::TxBacklogPeerLimiter` (issue #1195),
 //   reusing these same 3 fields plus `TxBacklogServiceRateWindowSeconds`
-//   (already plumbed above for the app-rate-limiter half) rather than
-//   surfacing any new knobs. The 2 fields with no queue-sizing or
-//   fairness-mechanism role at all (`TxBacklogRateLimitingCongestionPct`,
-//   `TxBacklogAppRateLimitingCountERLDrops`) stay out of scope, same
-//   judgment call as before, same as `CatchpointDir`'s
-//   hot/cold-directory-splitting group above — not silently dropped, just
-//   not plumbed through `config.Local` yet.
+//   (already plumbed above for the app-rate-limiter half).
+//   `TxBacklogRateLimitingCongestionPct` and
+//   `TxBacklogAppRateLimitingCountERLDrops` configure when that limiter
+//   sees congestion and whether the application limiter counts what it drops
+//   (issue #2866).
 // - `EnableAssembleStats`/`EnableProcessBlockStats`/`MaxBlockHistoryLookback`
 //   are telemetry-event toggles / a lookback bound with no existing
 //   algod-rust machinery to gate yet (no `AssembleBlockMetrics`/
@@ -931,6 +929,17 @@ static TX_BACKLOG_APP_TX_PER_SECOND_RATE: VersionedDefault<i64> =
 /// threshold above which the app-rate-limit admission check engages.
 static TX_BACKLOG_APP_RATE_LIMITING_CONGESTION_PCT: VersionedDefault<i64> =
     VersionedDefault::new(&[(38, || 10)]);
+
+/// Go: `TxBacklogRateLimitingCongestionPct int` `version[32]:"50"`. The part of
+/// the transaction backlog above which it is congested, for the per-address
+/// limiter.
+static TX_BACKLOG_RATE_LIMITING_CONGESTION_PCT: VersionedDefault<i64> =
+    VersionedDefault::new(&[(32, || 50)]);
+
+/// Go: `TxBacklogAppRateLimitingCountERLDrops bool` `version[35]:"false"`.
+/// Whether the application limiter counts what the per-address limiter drops.
+static TX_BACKLOG_APP_RATE_LIMITING_COUNT_ERL_DROPS: VersionedDefault<bool> =
+    VersionedDefault::new(&[(35, || false)]);
 
 /// Go: `EnableTxBacklogAppRateLimiting bool` `version[32]:"true"`
 /// (`localTemplate.go:256-257`). Wired into whether
@@ -2020,6 +2029,12 @@ fn default_tx_backlog_app_tx_per_second_rate() -> i64 {
 fn default_tx_backlog_app_rate_limiting_congestion_pct() -> i64 {
     TX_BACKLOG_APP_RATE_LIMITING_CONGESTION_PCT.at(LATEST_VERSION)
 }
+fn default_tx_backlog_rate_limiting_congestion_pct() -> i64 {
+    TX_BACKLOG_RATE_LIMITING_CONGESTION_PCT.at(LATEST_VERSION)
+}
+fn default_tx_backlog_app_rate_limiting_count_erl_drops() -> bool {
+    TX_BACKLOG_APP_RATE_LIMITING_COUNT_ERL_DROPS.at(LATEST_VERSION)
+}
 fn default_enable_tx_backlog_app_rate_limiting() -> bool {
     ENABLE_TX_BACKLOG_APP_RATE_LIMITING.at(LATEST_VERSION)
 }
@@ -2865,6 +2880,22 @@ pub struct Local {
     )]
     pub tx_backlog_app_rate_limiting_congestion_pct: i64,
 
+    /// Go: `TxBacklogRateLimitingCongestionPct`, see
+    /// [`TX_BACKLOG_RATE_LIMITING_CONGESTION_PCT`].
+    #[serde(
+        rename = "TxBacklogRateLimitingCongestionPct",
+        default = "default_tx_backlog_rate_limiting_congestion_pct"
+    )]
+    pub tx_backlog_rate_limiting_congestion_pct: i64,
+
+    /// Go: `TxBacklogAppRateLimitingCountERLDrops`, see
+    /// [`TX_BACKLOG_APP_RATE_LIMITING_COUNT_ERL_DROPS`].
+    #[serde(
+        rename = "TxBacklogAppRateLimitingCountERLDrops",
+        default = "default_tx_backlog_app_rate_limiting_count_erl_drops"
+    )]
+    pub tx_backlog_app_rate_limiting_count_erl_drops: bool,
+
     /// Go: `EnableTxBacklogAppRateLimiting`. Wired into whether
     /// `participate` attaches an `AppRateLimiter` to its `TxTagHandler`s
     /// at all (issue #821) — see [`ENABLE_TX_BACKLOG_APP_RATE_LIMITING`]'s
@@ -3543,6 +3574,10 @@ impl Local {
             tx_backlog_app_tx_per_second_rate: TX_BACKLOG_APP_TX_PER_SECOND_RATE.at(version),
             tx_backlog_app_rate_limiting_congestion_pct:
                 TX_BACKLOG_APP_RATE_LIMITING_CONGESTION_PCT.at(version),
+            tx_backlog_rate_limiting_congestion_pct: TX_BACKLOG_RATE_LIMITING_CONGESTION_PCT
+                .at(version),
+            tx_backlog_app_rate_limiting_count_erl_drops:
+                TX_BACKLOG_APP_RATE_LIMITING_COUNT_ERL_DROPS.at(version),
             enable_tx_backlog_app_rate_limiting: ENABLE_TX_BACKLOG_APP_RATE_LIMITING.at(version),
             tx_backlog_size: TX_BACKLOG_SIZE.at(version),
             tx_backlog_reserved_capacity_per_peer: TX_BACKLOG_RESERVED_CAPACITY_PER_PEER
@@ -3981,6 +4016,18 @@ impl Local {
             migrate_field(
                 &mut self.tx_backlog_app_rate_limiting_congestion_pct,
                 &TX_BACKLOG_APP_RATE_LIMITING_CONGESTION_PCT,
+                cur,
+                next,
+            );
+            migrate_field(
+                &mut self.tx_backlog_rate_limiting_congestion_pct,
+                &TX_BACKLOG_RATE_LIMITING_CONGESTION_PCT,
+                cur,
+                next,
+            );
+            migrate_field(
+                &mut self.tx_backlog_app_rate_limiting_count_erl_drops,
+                &TX_BACKLOG_APP_RATE_LIMITING_COUNT_ERL_DROPS,
                 cur,
                 next,
             );
@@ -5038,6 +5085,8 @@ mod tests {
         assert_eq!(d.tx_backlog_app_tx_rate_limiter_max_size, 1_048_576);
         assert_eq!(d.tx_backlog_app_tx_per_second_rate, 100);
         assert_eq!(d.tx_backlog_app_rate_limiting_congestion_pct, 10);
+        assert_eq!(d.tx_backlog_rate_limiting_congestion_pct, 50);
+        assert!(!d.tx_backlog_app_rate_limiting_count_erl_drops);
         assert!(d.enable_tx_backlog_app_rate_limiting);
         assert_eq!(d.tx_backlog_size, 26_000);
         assert_eq!(d.tx_backlog_reserved_capacity_per_peer, 20);
