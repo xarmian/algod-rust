@@ -28,7 +28,8 @@
 //! either keep the result or report the first failing transaction without
 //! leaving anything behind.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use algo_error::AlgoError;
 use algo_types::{Block, SignedTransaction};
@@ -317,6 +318,16 @@ pub fn evaluate_payset_with_txids<B: OverlayBase + ?Sized>(
 /// advanced while evaluating, is a transient
 /// [`ProposalCheck::NoVerdict`] (the caller retries), never a verdict.
 pub fn evaluate_proposal_check<B: OverlayBase + ?Sized>(base: &B, block: &Block) -> ProposalCheck {
+    evaluate_proposal_check_cancellable(base, block, &Arc::default())
+}
+
+/// [`evaluate_proposal_check`], which stops before the next transaction group
+/// (with a [`ProposalCheck::NoVerdict`]) once `cancelled` is set.
+pub fn evaluate_proposal_check_cancellable<B: OverlayBase + ?Sized>(
+    base: &B,
+    block: &Block,
+    cancelled: &Arc<AtomicBool>,
+) -> ProposalCheck {
     #[cfg(any(test, feature = "test-hooks"))]
     if crate::shadow_execute::test_hooks::should_fail(block.payset.len()) {
         return crate::shadow_execute::payout_check_from::<()>(Err(ScratchFailure::Other(
@@ -326,6 +337,7 @@ pub fn evaluate_proposal_check<B: OverlayBase + ?Sized>(base: &B, block: &Block)
         )));
     }
     let mut probe = crate::shadow_execute::proposal_check_probe();
+    probe.request.cancelled = Some(Arc::clone(cancelled));
     // One overlay for the evaluation and, rolled back, the pre-pass after it
     // (issue #2134): `PendingOverlay::new` reads the chain scalars.
     let mut overlay = PendingOverlay::new(base);
@@ -337,7 +349,7 @@ pub fn evaluate_proposal_check<B: OverlayBase + ?Sized>(base: &B, block: &Block)
     // failure gets a fresh overlay for the pre-pass instead.
     let clean_failure = matches!(result, Err(ScratchFailure::Txn { .. }));
     let check = crate::shadow_execute::proposal_check_from(result, &probe);
-    if !matches!(check, ProposalCheck::NoVerdict { .. }) {
+    if !matches!(check, ProposalCheck::NoVerdict { .. }) || cancelled.load(Ordering::Acquire) {
         return check;
     }
     let reuse = probe.out.ledger_dups.take();

@@ -2702,10 +2702,9 @@ fn restart_keeps_crash_state() {
         .start();
         (handle, clock)
     };
-    let stop = |(handle, clock): (ServiceHandle, Arc<TestingClock>)| {
-        clock.shutdown();
-        handle.shutdown();
-    };
+    // As in go, no timeout fires while a node stops: it would take the node past
+    // the step it soft-voted in, and the crash state with it.
+    let stop = |(handle, _clock): (ServiceHandle, Arc<TestingClock>)| handle.shutdown();
     // Reads the crash database the way a starting Service does.
     let stored_player = || {
         let raw = algo_agreement::persistence::restore(&crash_files[NODE].open())

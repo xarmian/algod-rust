@@ -56,7 +56,7 @@
 // transient no-verdict (retried against the new tip, which then reports the
 // round as already final), exactly as the old busy-ledger case.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -66,7 +66,7 @@ use tracing::warn;
 
 use crate::check_dup::Prepass;
 use crate::locked_base::LockedBase;
-use crate::proposal_eval::evaluate_proposal_check;
+use crate::proposal_eval::evaluate_proposal_check_cancellable;
 use crate::shadow_execute::ProposalCheck;
 use crate::sqlite::SqliteLedger;
 use crate::store_trait::LedgerStore;
@@ -165,7 +165,7 @@ impl<V: BlockValidator> PayoutCheckingValidator<V> {
         self.fallbacks.load(Ordering::Relaxed)
     }
 
-    fn attempt(&self, block: &Block) -> Attempt {
+    fn attempt(&self, block: &Block, cancelled: &Arc<AtomicBool>) -> Attempt {
         let ledger = match self.ledger.try_lock() {
             Ok(guard) => guard,
             Err(TryLockError::WouldBlock) => {
@@ -201,7 +201,7 @@ impl<V: BlockValidator> PayoutCheckingValidator<V> {
         // Probe done: release the mutex, the evaluation takes it per read.
         drop(ledger);
         let base = LockedBase::new(&self.ledger, Round(block.round.0 - 1));
-        let check = evaluate_proposal_check(&base, block);
+        let check = evaluate_proposal_check_cancellable(&base, block, cancelled);
         if base.is_poisoned() {
             return Attempt::NoVerdict {
                 reason: "ledger lock poisoned".into(),
@@ -298,13 +298,26 @@ fn warn_prepass_unavailable(round: u64, ledger_reason: &str, block_reason: &str)
 
 impl<V: BlockValidator> BlockValidator for PayoutCheckingValidator<V> {
     fn validate(&self, block: &Block) -> Result<Box<dyn ValidatedBlock>, AgreementError> {
-        let validated = self.inner.validate(block)?;
+        self.validate_cancellable(block, &Arc::default())
+    }
+
+    fn validate_cancellable(
+        &self,
+        block: &Block,
+        cancelled: &Arc<AtomicBool>,
+    ) -> Result<Box<dyn ValidatedBlock>, AgreementError> {
+        let validated = self.inner.validate_cancellable(block, cancelled)?;
         let deadline = Instant::now() + self.budget;
         loop {
-            match self.attempt(block) {
+            match self.attempt(block, cancelled) {
                 Attempt::Verdict(Ok(())) => return Ok(validated),
                 Attempt::Verdict(Err(violation)) => {
                     return Err(AgreementError::ValidationFailed(violation))
+                }
+                // Nobody wants the verdict any more: neither wait for the
+                // ledger nor fall back.
+                Attempt::NoVerdict { .. } if cancelled.load(Ordering::Acquire) => {
+                    return Err(AgreementError::Other("context canceled".into()))
                 }
                 Attempt::NoVerdict { reason, retry } => {
                     if retry && Instant::now() < deadline {
@@ -390,6 +403,49 @@ mod tests {
         let err = v.validate(&proposal(1, 5)).err().expect("over allowance");
         assert!(err.to_string().contains("5 payout, 0 is allowed"), "{err}");
         v.validate(&proposal(1, 0)).map(|_| ()).expect("payout 0");
+    }
+
+    /// go's `Ledger.Validate(ctx, ...)` returns `ctx.Err()` once the context is
+    /// cancelled (issue #2806): a cancelled validation neither waits for a busy
+    /// ledger nor accepts on the stateless verdict.
+    #[test]
+    fn a_cancelled_validation_stops_waiting_for_the_ledger() {
+        let ledger = ledger_at(0);
+        let v = validator(&ledger, Duration::from_secs(600));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let busy = ledger.lock().unwrap();
+        std::thread::scope(|s| {
+            let run = s.spawn(|| {
+                v.validate_cancellable(&proposal(1, 0), &cancelled)
+                    .map(|_| ())
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!run.is_finished(), "it waits for the ledger");
+            cancelled.store(true, Ordering::Release);
+            let err = run.join().unwrap().unwrap_err();
+            assert_eq!(err.to_string(), "context canceled");
+        });
+        drop(busy);
+        assert_eq!(v.fallbacks(), 0);
+    }
+
+    /// go's `eval.Eval` checks its context between transaction groups.
+    #[test]
+    fn a_cancelled_evaluation_stops_before_the_next_group() {
+        let ledger = ledger_at(0);
+        let mut block = proposal(1, 0);
+        block.payset = vec![Default::default()];
+        let base = LockedBase::new(&ledger, Round(0));
+        let run =
+            |cancelled| evaluate_proposal_check_cancellable(&base, &block, &Arc::new(cancelled));
+        let reason = |check| match check {
+            ProposalCheck::NoVerdict { reason, .. } => reason,
+            _ => String::new(),
+        };
+        let stopped = reason(run(AtomicBool::new(true)));
+        assert!(stopped.contains("context canceled"), "{stopped}");
+        let ran = reason(run(AtomicBool::new(false)));
+        assert!(!ran.contains("context canceled"), "{ran}");
     }
 
     /// An open lease journal makes the locked scratch apply refuse to roll

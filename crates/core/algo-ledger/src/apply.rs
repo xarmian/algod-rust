@@ -2127,6 +2127,10 @@ pub struct ProbeRequest {
     /// proposer's own participating addresses, which go never lists. Only the
     /// proposer's final scratch apply asks.
     pub knock_offline_exclude: Option<std::sync::Arc<std::collections::HashSet<Address>>>,
+    /// Stop with an error before the next transaction group once this is set:
+    /// go's `eval.Eval` checks its `ctx` between groups. Set by the agreement
+    /// proposal check, whose caller may have cancelled the validation.
+    pub cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// What an apply reports back to its [`ExecProbe`] caller.
@@ -2744,6 +2748,7 @@ pub(crate) fn apply_block_impl_probe<L: crate::store_trait::LedgerStore>(
     // the ones the txtail records, hashed once here (or handed over by the
     // pool) and reused for the block's txtail row below (issue #2127).
     let run_check_dup = validate || probe.as_ref().is_some_and(|p| p.request.check_dup);
+    let cancelled = probe.as_ref().and_then(|p| p.request.cancelled.clone());
     debug_assert!(
         run_check_dup
             || probe
@@ -2971,6 +2976,14 @@ pub(crate) fn apply_block_impl_probe<L: crate::store_trait::LedgerStore>(
                 }
 
                 for group in &groups {
+                    if cancelled
+                        .as_ref()
+                        .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+                    {
+                        return Err(AlgoError::Ledger {
+                            message: "context canceled".into(),
+                        });
+                    }
                     let num_app_calls = group
                         .iter()
                         .filter(|stx| stx.txn.txn_type == "appl")
