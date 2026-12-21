@@ -31,6 +31,7 @@ pub mod elastic_rate_limiter;
 pub mod error;
 pub mod fee;
 pub mod metrics;
+pub mod p2p_bridge_limiter;
 pub mod pool;
 pub mod status_cache;
 pub mod traits;
@@ -44,5 +45,6 @@ pub use elastic_rate_limiter::{
 };
 pub use error::{classify_pool_error, PoolError, PoolErrorTag};
 pub use metrics::TxPoolReevalCounter;
+pub use p2p_bridge_limiter::{P2pBridgeLimiter, P2pBridgeResult};
 pub use pool::{AssembleBlockStats, AssembleStopReason, TransactionPool};
 pub use status_cache::StatusCache;

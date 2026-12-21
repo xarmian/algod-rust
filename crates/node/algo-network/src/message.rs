@@ -61,6 +61,12 @@ pub struct IncomingMessage {
     /// than the `sender` string does (a P2P peer: the IP of its connection,
     /// go v5.1.1 `gsPeer.RoutingAddr`), `None` to derive it from `sender`.
     pub sender_routing_addr: Option<Vec<u8>>,
+
+    /// Whether this was received on an outgoing (trusted) connection (go
+    /// `IncomingMessage.Outgoing`): from a WebSocket peer that this node
+    /// dialed, or over pubsub from a P2P peer that it dialed and that is in the
+    /// relay list.
+    pub outgoing: bool,
 }
 
 impl PartialEq for IncomingMessage {
@@ -101,6 +107,7 @@ impl IncomingMessage {
             received_at,
             peer: None,
             sender_routing_addr: None,
+            outgoing: false,
         }
     }
 
@@ -110,7 +117,15 @@ impl IncomingMessage {
         self
     }
 
-    /// Create a new `IncomingMessage` with a peer sender reference.
+    /// Set [`Self::outgoing`].
+    #[must_use]
+    pub fn with_outgoing(mut self, outgoing: bool) -> Self {
+        self.outgoing = outgoing;
+        self
+    }
+
+    /// Create a new `IncomingMessage` with a peer sender reference. Only the
+    /// peers that this node dialed have one ([`crate::ws_peer::WsPeer`]).
     pub fn with_peer(
         tag: Tag,
         data: Vec<u8>,
@@ -129,6 +144,7 @@ impl IncomingMessage {
             received_at,
             peer: Some(peer),
             sender_routing_addr,
+            outgoing: true,
         }
     }
 }

@@ -325,7 +325,7 @@ Inserted by `scripts/phase17_parity_delta.py repin`. Replace each row's status w
 | [TestStream_HandleConnectedOpensOnItsConn](https://github.com/algorand/go-algorand/blob/v5.1.2-stable/network/p2p/streams_test.go#L349) | — | unclassified | new in `v5.1.2-stable` |
 | [TestNewStreamOnConn](https://github.com/algorand/go-algorand/blob/v5.1.2-stable/network/p2p/streams_test.go#L387) | — | unclassified | new in `v5.1.2-stable` |
 | [TestP2PRemovePeerKeepsOpenPeer](https://github.com/algorand/go-algorand/blob/v5.1.2-stable/network/p2pNetwork_test.go#L502) | — | unclassified | new in `v5.1.2-stable` |
-| [TestP2PIsUnlistedPeer](https://github.com/algorand/go-algorand/blob/v5.1.2-stable/network/p2pNetwork_test.go#L2175) | — | unclassified | new in `v5.1.2-stable` |
+| [TestP2PIsUnlistedPeer](https://github.com/algorand/go-algorand/blob/v5.1.2-stable/network/p2pNetwork_test.go#L2175) | [is_unlisted_peer](../../bin/algod-rust/src/commands/p2p_transport.rs#L3598) | matched-1:1 | A Rust message names its sender by peer ID, so go's lookup of a stream peer's ID has no counterpart. |
 | [TestRequestTrackerOpenConnections](https://github.com/algorand/go-algorand/blob/v5.1.2-stable/network/requestTracker_test.go#L323) | — | unclassified | new in `v5.1.2-stable` |
 | [TestPruneAcceptedConnections](https://github.com/algorand/go-algorand/blob/v5.1.2-stable/network/requestTracker_test.go#L431) | — | unclassified | new in `v5.1.2-stable` |
 | [TestRespondSendQueueFull](https://github.com/algorand/go-algorand/blob/v5.1.2-stable/network/wsNetwork_test.go#L4814) | — | unclassified | new in `v5.1.2-stable` |

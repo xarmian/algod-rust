@@ -166,10 +166,8 @@
 //!
 //! [`crate::tx_tag_handler`]'s module doc has the concrete design:
 //! `TxTagHandler::with_app_rate_limiter` attaches a shared
-//! [`AppRateLimiter`], the admission check runs once
-//! `TransactionPool::pending_count()` exceeds a configured congestion
-//! threshold (the analogue of go's backlog-queue-depth signal — see that
-//! module for why pool occupancy is used instead), keyed by the sending
+//! [`AppRateLimiter`], the admission check runs once the backlog queue holds
+//! more groups than the threshold of the message's transport, keyed by the sending
 //! peer's IP (port stripped, the analogue of go's `RoutingAddr()`), and
 //! `penalize_eval_error` is called on every `pool.remember` failure
 //! (go additionally excludes `TxnDeadError`/`ErrEvaluatorCorruptedState`,
@@ -261,6 +259,13 @@ pub const NUM_BUCKETS: usize = 128;
 /// bucket. Mirrors go's `type keyType [8]byte`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AppKey([u8; 8]);
+
+#[cfg(test)]
+impl AppKey {
+    pub(crate) fn to_bytes(self) -> [u8; 8] {
+        self.0
+    }
+}
 
 /// Per-`(app id, origin)` sliding-window counters plus LRU linkage.
 /// Mirrors go's `appRateLimiterEntry`. `prev`/`cur` are plain `i64`
@@ -521,7 +526,13 @@ impl AppRateLimiter {
         self.should_drop_keys(&keys, now_nanos)
     }
 
-    fn should_drop_keys(&self, keys: &[(usize, AppKey)], now_nanos: i64) -> bool {
+    /// The seed and the salt of this limiter's keys.
+    pub(crate) fn hash_params(&self) -> (u64, [u8; 16]) {
+        (self.seed, self.salt)
+    }
+
+    /// Whether any of `keys` is over the rate (go `shouldDropKeys`).
+    pub(crate) fn should_drop_keys(&self, keys: &[(usize, AppKey)], now_nanos: i64) -> bool {
         let cur_interval = self.interval(now_nanos);
         let cur_fraction = self.fraction(now_nanos);
 
@@ -638,6 +649,39 @@ fn txgroup_to_keys(
     }
 
     Some(out)
+}
+
+/// One `(bucket_index, key)` pair for each distinct sender in `txgroup`, in the
+/// order of first appearance, or `None` if the group has no application call
+/// (go `txgroupToSenderKeys`). The key is a salted hash of the sender, as
+/// [`txgroup_to_keys`] does for applications.
+pub(crate) fn txgroup_to_sender_keys(
+    txgroup: &[SignedTransaction],
+    seed: u64,
+    salt: [u8; 16],
+    num_buckets: usize,
+) -> Option<Vec<(usize, AppKey)>> {
+    if !txgroup.iter().any(|t| t.txn.txn_type == TxnType::Appl) {
+        return None;
+    }
+    let mut keys = Vec::with_capacity(txgroup.len());
+    for (i, stxn) in txgroup.iter().enumerate() {
+        let sender = &stxn.txn.sender;
+        if txgroup[..i].iter().any(|t| t.txn.sender == *sender) {
+            continue;
+        }
+        let hash = Blake2b::<U32>::new()
+            .chain_update(salt)
+            .chain_update(sender.0)
+            .finalize();
+        let mut key = [0u8; 8];
+        key.copy_from_slice(&hash[..8]);
+        let mut prefix = [0u8; 8];
+        prefix.copy_from_slice(&sender.0[..8]);
+        let bucket = memhash64(u64::from_le_bytes(prefix), seed) % num_buckets as u64;
+        keys.push((bucket as usize, AppKey(key)));
+    }
+    Some(keys)
 }
 
 /// Helper so the `record` closure (which borrows `seen`/`out` mutably) can

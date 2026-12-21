@@ -998,6 +998,7 @@ mod tests {
             received_at: 0,
             peer: None,
             sender_routing_addr: None,
+            outgoing: false,
         }
     }
 

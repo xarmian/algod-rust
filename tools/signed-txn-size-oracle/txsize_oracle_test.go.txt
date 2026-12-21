@@ -209,7 +209,7 @@ func TestSignedTxnSizeOracle(t *testing.T) {
 		s := base(protocol.PaymentTx)
 		s.Msig.Version = 1
 		s.Msig.Threshold = 2
-		s.Msig.Subsigs = make([]crypto.MultisigSubsig, 3)
+		s.Msig.Subsigs = make([]transactions.MultisigSubsig, 3)
 		for i := range s.Msig.Subsigs {
 			crypto.RandBytes(s.Msig.Subsigs[i].Key[:])
 			if i != 1 {
@@ -225,10 +225,10 @@ func TestSignedTxnSizeOracle(t *testing.T) {
 		s.Lsig.Args = [][]byte{rb(5), rb(0), rb(70)}
 		s.Lsig.Msig.Version = 1
 		s.Lsig.Msig.Threshold = 1
-		s.Lsig.Msig.Subsigs = make([]crypto.MultisigSubsig, 2)
+		s.Lsig.Msig.Subsigs = make([]transactions.MultisigSubsig, 2)
 		s.Lsig.LMsig.Version = 1
 		s.Lsig.LMsig.Threshold = 1
-		s.Lsig.LMsig.Subsigs = make([]crypto.MultisigSubsig, 4)
+		s.Lsig.LMsig.Subsigs = make([]transactions.MultisigSubsig, 4)
 		for i := range s.Lsig.Msig.Subsigs {
 			crypto.RandBytes(s.Lsig.Msig.Subsigs[i].Key[:])
 		}
