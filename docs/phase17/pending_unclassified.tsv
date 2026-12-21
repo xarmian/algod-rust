@@ -1,7 +1,0 @@
-# Phase 17 upgrade ratchet (scripts/phase17_parity_delta.py PENDING_TSV).
-# One line per `unclassified` row `repin` added for go-algorand v5.1.2-stable (epic #2798):
-# parity file<TAB>Go test<TAB>owning issue. `check --allow-pending` (CI) accepts exactly
-# these; the PR that classifies a row removes its line. The epic closes only when this
-# file is empty and deleted (plain `check`, Stage 7).
-parity_ledger_core.md	TestCompactDeltasAllocation	#2825
-parity_tools_cmd.md	TestLogFilterScannerError	#2826

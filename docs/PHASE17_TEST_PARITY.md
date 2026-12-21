@@ -30,7 +30,7 @@ Tracking epic: [#830](https://github.com/xarmian/algod-rust/issues/830).
    the output is always a true reflection of the current two trees.
 
 Raw generated inputs (kept for reproducibility, not hand-edited):
-[`docs/phase17/go_tests.tsv`](phase17/go_tests.tsv) (3,177 go-algorand
+[`docs/phase17/go_tests.tsv`](phase17/go_tests.tsv) (3,463 go-algorand
 tests), [`docs/phase17/rust_tests.tsv`](phase17/rust_tests.tsv) (10,889
 algod-rust tests, sorted by crate, file and line), [`docs/phase17/batches/`](phase17/batches/) (the
 per-area split of the former).
@@ -78,14 +78,14 @@ so the tables below never drift from what `main` actually covers.
 | `out-of-scope` | genuinely not applicable to algod-rust (Go-runtime specifics, CLI tooling with no Rust equivalent concept, structural differences that make the go test meaningless in Rust) |
 | `unclassified` | **transient only** — placeholder inserted by `scripts/phase17_parity_delta.py repin` for a test a go-algorand version bump added, pending classification by the upgrade epic's sub-issues; never a valid final state, and the summary tables below cannot be regenerated while any remain |
 
-## Aggregate totals (3,399 go-algorand tests)
+## Aggregate totals (3,467 go-algorand tests)
 
 | status | count | share |
 |---|---|---|
-| `matched-1:1` | 1,343 | 40% |
-| `matched-1:many` | 1,004 | 30% |
-| `out-of-scope` | 744 | 22% |
-| `matched-many:1` | 305 | 9% |
+| `matched-1:1` | 1,394 | 40% |
+| `matched-1:many` | 1,018 | 29% |
+| `out-of-scope` | 742 | 21% |
+| `matched-many:1` | 310 | 9% |
 | `partial` | 3 | 0% |
 | `not-implemented` | 0 | 0% |
 | `missing-test` | 0 | 0% |
@@ -102,20 +102,20 @@ were triaged into tracked issues.
 
 | area | file | total | 1:1 | 1:many | many:1 | partial | not-impl | missing-test | out-of-scope |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| AVM/TEAL opcodes (`data/transactions/logic`) | [parity_txn_logic.md](phase17/parity_txn_logic.md) | 471 | 159 | 265 | 6 | 0 | 0 | 0 | 41 |
+| AVM/TEAL opcodes (`data/transactions/logic`) | [parity_txn_logic.md](phase17/parity_txn_logic.md) | 470 | 160 | 265 | 6 | 0 | 0 | 0 | 39 |
 | Transactions core (`data/transactions`) | [parity_txn_core.md](phase17/parity_txn_core.md) | 208 | 103 | 41 | 44 | 0 | 0 | 0 | 20 |
-| Ledger core (`ledger`, `ledger/eval`, `ledger/apply`, `ledger/ledgercore`, `ledger/store`, `ledger/encoded`) | [parity_ledger_core.md](phase17/parity_ledger_core.md) | 510 | 83 | 156 | 62 | 0 | 0 | 0 | 209 |
+| Ledger core (`ledger`, `ledger/eval`, `ledger/apply`, `ledger/ledgercore`, `ledger/store`, `ledger/encoded`) | [parity_ledger_core.md](phase17/parity_ledger_core.md) | 511 | 83 | 156 | 62 | 0 | 0 | 0 | 210 |
 | Ledger simulation (`ledger/simulation`) | [parity_ledger_sim.md](phase17/parity_ledger_sim.md) | 70 | 38 | 31 | 0 | 0 | 0 | 0 | 1 |
-| Agreement protocol (`agreement`) | [parity_agreement.md](phase17/parity_agreement.md) | 345 | 172 | 71 | 89 | 3 | 0 | 0 | 10 |
+| Agreement protocol (`agreement`) | [parity_agreement.md](phase17/parity_agreement.md) | 358 | 180 | 71 | 94 | 3 | 0 | 0 | 10 |
 | e2e integration (`test/e2e-go`) | [parity_e2e.md](phase17/parity_e2e.md) | 195 | 80 | 45 | 3 | 0 | 0 | 0 | 67 |
-| Networking (`network`, `network/p2p`, ...) | [parity_network.md](phase17/parity_network.md) | 276 | 120 | 100 | 12 | 0 | 0 | 0 | 44 |
-| Crypto (`crypto`, `crypto/stateproof`, ...) | [parity_crypto.md](phase17/parity_crypto.md) | 295 | 157 | 44 | 30 | 0 | 0 | 0 | 64 |
-| Daemon/node/rpcs (`daemon/algod`, `node`, `rpcs`) | [parity_daemon_node.md](phase17/parity_daemon_node.md) | 196 | 78 | 106 | 1 | 0 | 0 | 0 | 11 |
-| Data structures (`data/basics`, `data/bookkeeping`, ...) | [parity_data_misc.md](phase17/parity_data_misc.md) | 291 | 154 | 47 | 45 | 0 | 0 | 0 | 45 |
+| Networking (`network`, `network/p2p`, ...) | [parity_network.md](phase17/parity_network.md) | 299 | 137 | 105 | 12 | 0 | 0 | 0 | 45 |
+| Crypto (`crypto`, `crypto/stateproof`, ...) | [parity_crypto.md](phase17/parity_crypto.md) | 303 | 162 | 46 | 30 | 0 | 0 | 0 | 65 |
+| Daemon/node/rpcs (`daemon/algod`, `node`, `rpcs`) | [parity_daemon_node.md](phase17/parity_daemon_node.md) | 200 | 82 | 107 | 1 | 0 | 0 | 0 | 10 |
+| Data structures (`data/basics`, `data/bookkeeping`, ...) | [parity_data_misc.md](phase17/parity_data_misc.md) | 305 | 165 | 53 | 45 | 0 | 0 | 0 | 42 |
 | Config/stateproof/protocol | [parity_config_proto_sp.md](phase17/parity_config_proto_sp.md) | 121 | 47 | 40 | 6 | 0 | 0 | 0 | 28 |
-| Util (`util/*`) | [parity_util.md](phase17/parity_util.md) | 132 | 48 | 14 | 0 | 0 | 0 | 0 | 70 |
-| Tools/CLI (`tools/*`, `cmd/*`, ...) | [parity_tools_cmd.md](phase17/parity_tools_cmd.md) | 191 | 73 | 22 | 7 | 0 | 0 | 0 | 89 |
+| Util (`util/*`) | [parity_util.md](phase17/parity_util.md) | 135 | 51 | 14 | 0 | 0 | 0 | 0 | 70 |
+| Tools/CLI (`tools/*`, `cmd/*`, ...) | [parity_tools_cmd.md](phase17/parity_tools_cmd.md) | 194 | 75 | 22 | 7 | 0 | 0 | 0 | 90 |
 | Logging (`logging/*`) | [parity_logging.md](phase17/parity_logging.md) | 41 | 0 | 0 | 0 | 0 | 0 | 0 | 41 |
 | Catchup (`catchup`) | [parity_catchup.md](phase17/parity_catchup.md) | 57 | 31 | 22 | 0 | 0 | 0 | 0 | 4 |
-| **Total** | | **3,399** | **1343** | **1004** | **305** | **3** | **0** | **0** | **744** |
+| **Total** | | **3,467** | **1394** | **1018** | **310** | **3** | **0** | **0** | **742** |
 
