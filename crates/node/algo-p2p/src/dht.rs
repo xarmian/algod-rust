@@ -33,7 +33,8 @@
 //! `p2pNetwork` glue those pieces together.
 
 use libp2p::kad;
-use libp2p::StreamProtocol;
+use libp2p::multiaddr::Protocol;
+use libp2p::{Multiaddr, PeerId, StreamProtocol};
 
 /// Algorand's DHT protocol-name pattern:
 /// `/algorand/kad/<network-id>/kad/1.0.0`.
@@ -99,17 +100,62 @@ pub fn dht_config(network_id: &str) -> libp2p::kad::Config {
     config
 }
 
-/// The addresses of one provider the DHT keeps, go v5.1.1 `maxProviderAddrs`:
-/// the peerstore limits the addresses of all peers together, so one peer must
-/// not use it up.
+/// The number of addresses kept from a provider announcement (go
+/// `maxProviderAddrs`): the peerstore limits the addresses of all peers
+/// together, so one peer must not use it up.
 pub const MAX_PROVIDER_ADDRS: usize = 16;
 
-/// go v5.1.1 `namespaceProviderStore.AddProvider`: a provider record is kept
-/// only for the DHT keys of the capabilities this node knows (go: the keys
-/// derived from the discovery namespaces `archival`, `catchpointStoring` and
-/// `gossip`), and with at most [`MAX_PROVIDER_ADDRS`] addresses. Any other
-/// record (a peer announcing itself as provider of an arbitrary key) is
-/// dropped, so a remote peer cannot fill the store.
+/// The longest DNS name, in bytes, accepted in an address (go `maxDNSNameLen`).
+const MAX_DNS_NAME_LEN: usize = 253;
+
+/// Whether `addr` is an IP address or a DNS name of at most
+/// [`MAX_DNS_NAME_LEN`] bytes, followed by a TCP port and nothing else (go
+/// `isHostTCPAddr`).
+pub(crate) fn is_host_tcp_addr(addr: &Multiaddr) -> bool {
+    let mut parts = addr.iter();
+    let host = match parts.next() {
+        Some(Protocol::Ip4(_) | Protocol::Ip6(_)) => true,
+        Some(Protocol::Dns(name) | Protocol::Dns4(name) | Protocol::Dns6(name)) => {
+            name.len() <= MAX_DNS_NAME_LEN
+        }
+        _ => false,
+    };
+    host && matches!(parts.next(), Some(Protocol::Tcp(_))) && parts.next().is_none()
+}
+
+/// `addr` without the `/p2p/<peer>` that rust-libp2p appends to each address it
+/// decodes or stores. go sends none, and refuses an address that has one.
+pub(crate) fn strip_peer_id(peer: &PeerId, mut addr: Multiaddr) -> Multiaddr {
+    if addr.iter().last() == Some(Protocol::P2p(*peer)) {
+        addr.pop();
+    }
+    addr
+}
+
+/// The addresses that the DHT may keep and send to other peers (go
+/// `filterAddrs`): nodes listen on TCP only, and relays are configured as IP or
+/// DNS name with a port.
+pub(crate) fn filter_addrs(mut addrs: Vec<Multiaddr>) -> Vec<Multiaddr> {
+    addrs.retain(is_host_tcp_addr);
+    addrs
+}
+
+/// At most [`MAX_PROVIDER_ADDRS`] of the addresses accepted by [`filter_addrs`]
+/// (go `FilterProviderAddrs`), for the ones a lookup returned.
+pub(crate) fn filter_provider_addrs(addrs: Vec<Multiaddr>) -> Vec<Multiaddr> {
+    let mut addrs = filter_addrs(addrs);
+    addrs.truncate(MAX_PROVIDER_ADDRS);
+    addrs
+}
+
+/// What the DHT keeps of a peer's announcement (go `makeProviderRequestHook`
+/// and kad-dht's `handleAddProvider`): nothing for a key other than those of
+/// the capabilities, so that a peer cannot fill the store, and nothing without
+/// an address; else the acceptable ones of the first [`MAX_PROVIDER_ADDRS`]
+/// addresses, which may be none.
+///
+/// go also resets the stream of a refused announcement, which rust-libp2p
+/// cannot. The announcer gets no answer in either case.
 pub fn accept_provider_record(mut record: kad::ProviderRecord) -> Option<kad::ProviderRecord> {
     use crate::capabilities::Capability;
     let known = [
@@ -119,10 +165,12 @@ pub fn accept_provider_record(mut record: kad::ProviderRecord) -> Option<kad::Pr
     ]
     .iter()
     .any(|c| c.record_key() == record.key);
-    if !known {
+    if !known || record.addresses.is_empty() {
         return None;
     }
-    record.addresses.truncate(MAX_PROVIDER_ADDRS);
+    let announced = record.addresses.into_iter().take(MAX_PROVIDER_ADDRS);
+    let announced = announced.map(|addr| strip_peer_id(&record.provider, addr));
+    record.addresses = filter_addrs(announced.collect());
     Some(record)
 }
 
@@ -188,6 +236,85 @@ mod tests {
         assert_eq!(kept.addresses.len(), MAX_PROVIDER_ADDRS);
         let kept = accept_provider_record(provider(Capability::Gossip.record_key(), 3)).unwrap();
         assert_eq!(kept.addresses.len(), 3);
+        // go: "handleAddProvider no valid provider"
+        assert!(accept_provider_record(provider(Capability::Gossip.record_key(), 0)).is_none());
+    }
+
+    /// go truncates in the request hook, before kad-dht filters.
+    #[test]
+    fn provider_addresses_are_capped_before_they_are_filtered() {
+        use crate::capabilities::Capability;
+        let mut record = provider(Capability::Gossip.record_key(), 40);
+        for addr in &mut record.addresses[..15] {
+            *addr = "/ip4/10.0.0.1/udp/4160/quic-v1".parse().unwrap();
+        }
+        let kept = accept_provider_record(record).expect("kept");
+        assert_eq!(kept.addresses, ["/ip4/10.0.0.1/tcp/1015".parse().unwrap()]);
+        let mut record = provider(Capability::Gossip.record_key(), 1);
+        record.addresses[0] = "/ip4/10.0.0.1/udp/4160/quic-v1".parse().unwrap();
+        let kept = accept_provider_record(record).expect("a provider without a usable address");
+        assert!(kept.addresses.is_empty());
+    }
+
+    /// Port of go's `TestFilterAddrs`.
+    #[test]
+    fn filter_addrs_keeps_host_and_tcp_port_only() {
+        let pid = libp2p::PeerId::random();
+        let long = |len| format!("/dns4/{}/tcp/4160", "a".repeat(len));
+        let accepted = [
+            "/ip4/1.2.3.4/tcp/4160".into(),
+            "/ip6/2001:db8::1/tcp/4160".into(),
+            "/dns/relay.example.com/tcp/4160".into(),
+            "/dns4/relay.example.com/tcp/4160".into(),
+            "/dns6/relay.example.com/tcp/4160".into(),
+            long(MAX_DNS_NAME_LEN),
+        ];
+        let rejected = [
+            long(MAX_DNS_NAME_LEN + 1),
+            long(200_000),
+            "/dnsaddr/relay.example.com".into(),
+            "/dnsaddr/relay.example.com/tcp/4160".into(),
+            "/ip4/1.2.3.4".into(),
+            "/ip4/1.2.3.4/udp/4160".into(),
+            "/ip4/1.2.3.4/udp/4160/quic-v1".into(),
+            "/ip4/1.2.3.4/tcp/4160/ws".into(),
+            format!("/ip4/1.2.3.4/tcp/4160/p2p/{pid}"),
+            format!("/ip4/1.2.3.4/tcp/4160/p2p/{pid}/p2p-circuit"),
+            "/ip6zone/eth0/ip6/fe80::1/tcp/4160".into(),
+            "/tcp/4160".into(),
+        ];
+        // rust-multiaddr has no `ip6zone`, so such an address is refused when
+        // it is decoded.
+        let mut addrs: Vec<Multiaddr> = rejected
+            .iter()
+            .filter(|a| !a.starts_with("/ip6zone"))
+            .chain(&accepted)
+            .map(|a| a.parse().unwrap())
+            .collect();
+        addrs.push(Multiaddr::empty());
+        let got: Vec<String> = filter_addrs(addrs).iter().map(|a| a.to_string()).collect();
+        assert_eq!(got, accepted);
+    }
+
+    /// Port of go's `TestFilterProviderAddrs`.
+    #[test]
+    fn filter_provider_addrs_caps_after_filtering() {
+        let addrs: Vec<Multiaddr> = (4000..4000 + 2 * MAX_PROVIDER_ADDRS)
+            .flat_map(|port| {
+                [
+                    format!("/ip4/1.2.3.4/udp/{port}/quic-v1"),
+                    format!("/ip4/1.2.3.4/tcp/{port}"),
+                ]
+            })
+            .map(|a| a.parse().unwrap())
+            .collect();
+        let got = filter_provider_addrs(addrs.clone());
+        assert_eq!(got.len(), MAX_PROVIDER_ADDRS);
+        for (i, addr) in got.iter().enumerate() {
+            assert_eq!(addr.to_string(), format!("/ip4/1.2.3.4/tcp/{}", 4000 + i));
+        }
+        assert!(filter_provider_addrs(Vec::new()).is_empty());
+        assert_eq!(filter_provider_addrs(addrs[..4].to_vec()).len(), 2);
     }
     use super::*;
 

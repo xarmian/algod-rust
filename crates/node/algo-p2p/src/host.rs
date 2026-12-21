@@ -98,6 +98,7 @@ use libp2p::{identify, kad, noise, tcp, yamux, Multiaddr, PeerId, Swarm, SwarmBu
 
 use crate::conn_limits::{derive_conn_limits, ConnLimitConfig};
 use crate::dht;
+use crate::dht_behaviour::DhtBehaviour;
 use crate::errors::P2pError;
 use crate::filtered_identify::AddressFilteringBehaviour;
 use crate::identity::{to_identity_signing_key, IdentityConfig};
@@ -137,7 +138,7 @@ const IDENTIFY_PROTOCOL_VERSION: &str = "/algorand/id/1.0.0";
 /// go-algorand actually uses for proposal/vote/bundle traffic.
 #[derive(NetworkBehaviour)]
 pub struct P2pBehaviour {
-    kad: kad::Behaviour<kad::store::MemoryStore>,
+    kad: DhtBehaviour,
     /// Wrapped in [`AddressFilteringBehaviour`] so a host listening on an
     /// "all interfaces" address (`0.0.0.0`/`::`) never advertises a
     /// private/non-routable address to peers via `identify` — see
@@ -376,7 +377,10 @@ impl P2pHost {
             .map_err(|e| P2pError::SwarmBuild(e.to_string()))?
             .with_behaviour(|key| {
                 let store = kad::store::MemoryStore::new(local_peer_id);
-                let kad = kad::Behaviour::with_config(local_peer_id, store, kad_config);
+                let kad = DhtBehaviour::new(
+                    kad::Behaviour::with_config(local_peer_id, store, kad_config),
+                    host_cfg.filter_advertised_addresses,
+                );
                 let identify = AddressFilteringBehaviour::new(
                     identify::Behaviour::new(identify::Config::new(
                         IDENTIFY_PROTOCOL_VERSION.to_string(),
@@ -628,10 +632,8 @@ impl P2pHost {
         use futures_util::StreamExt;
         let event = self.swarm.select_next_some().await;
 
-        // go v5.1.1 `namespaceProviderStore`: records arrive unstored
-        // (`StoreInserts::FilterBoth`, see `dht_config`); keep a provider
-        // record only for a capability key and with a bounded address list,
-        // and no value record at all.
+        // Records arrive unstored (`StoreInserts::FilterBoth`, see
+        // `dht_config`); no value record is kept at all.
         if let SwarmEvent::Behaviour(P2pBehaviourEvent::Kad(kad::Event::InboundRequest {
             request:
                 kad::InboundRequest::AddProvider {
@@ -965,13 +967,9 @@ impl P2pHost {
     ///
     /// Go: `network/p2p/dht/dht.go` `dhtMode` — server if the node has a
     /// configured listen address (`cfg.IsListenServer()`) or `cfg.DHTMode`
-    /// is explicitly `"server"`; client otherwise. This crate does not yet
-    /// run Identify/AutoNAT to confirm external reachability (out of scope
-    /// for DHT discovery itself), so rust-libp2p's automatic promotion to
-    /// `Server` mode never fires on its own; a node meant to be
-    /// discoverable (i.e. one with a listen address, mirroring go's
-    /// default) should call this explicitly with `Some(kad::Mode::Server)`
-    /// once it starts listening.
+    /// is explicitly `"server"`; client otherwise. With `None` the host is a
+    /// server once it listens on an address it may announce (see
+    /// [`crate::dht_behaviour::DhtBehaviour`]).
     pub fn set_dht_mode(&mut self, mode: Option<kad::Mode>) {
         self.swarm.behaviour_mut().kad.set_mode(mode);
     }
@@ -2252,6 +2250,156 @@ mod tests {
     /// provider, and separately never finds itself), this exercises the
     /// exclusion directly and more strongly: a single host both advertises
     /// and immediately queries the *same* capability against itself.
+    /// Connects `dialer` to `server` and drives both until `done` says so.
+    async fn drive_until(
+        hosts: [&mut P2pHost; 2],
+        mut done: impl FnMut(&mut P2pHost, &mut P2pHost) -> bool,
+    ) {
+        let [a, b] = hosts;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while !done(a, b) {
+            tokio::select! {
+                _ = a.next_event() => {}
+                _ = b.next_event() => {}
+                _ = tokio::time::sleep_until(deadline) => panic!("timed out"),
+            }
+        }
+    }
+
+    async fn connect(client: &mut P2pHost, server: &mut P2pHost) {
+        server.set_dht_mode(Some(kad::Mode::Server));
+        let addr = start_listening(server).await;
+        client.add_bootstrap_peer(server.peer_id(), addr.clone());
+        client.dial(addr).expect("dial");
+        let id = server.peer_id();
+        drive_until([client, server], |client, _| {
+            client.connected_peers().contains(&id)
+        })
+        .await;
+    }
+
+    fn stored_providers(
+        host: &mut P2pHost,
+        key: &kad::RecordKey,
+    ) -> Vec<libp2p::kad::ProviderRecord> {
+        use libp2p::kad::store::RecordStore;
+        host.swarm.behaviour_mut().kad.store_mut().providers(key)
+    }
+
+    fn long_dns_addr() -> Multiaddr {
+        format!("/dns4/{}/tcp/4160", "a".repeat(1000))
+            .parse()
+            .unwrap()
+    }
+
+    /// Port of go's `TestDHTProviderAddrsFiltered`. It also shows that an
+    /// announcement carries the addresses the node listens on: go drops one
+    /// without an address.
+    #[tokio::test]
+    async fn announced_provider_addresses_are_filtered() {
+        use libp2p::swarm::behaviour::{ExternalAddrConfirmed, FromSwarm};
+        let mut server = new_test_host();
+        let mut announcer = new_test_host();
+        let own_addr = start_listening(&mut announcer).await;
+        // Announce these too: they go around the announcer's own filter.
+        let good: Multiaddr = "/dns4/relay.example.com/tcp/4160".parse().unwrap();
+        let bad: Multiaddr = "/ip4/1.2.3.4/udp/4160/quic-v1".parse().unwrap();
+        for addr in [&bad, &long_dns_addr(), &good] {
+            let kad: &mut kad::Behaviour<_> = &mut announcer.swarm.behaviour_mut().kad;
+            kad.on_swarm_event(FromSwarm::ExternalAddrConfirmed(ExternalAddrConfirmed {
+                addr,
+            }));
+        }
+        connect(&mut announcer, &mut server).await;
+        let key = crate::capabilities::Capability::Gossip.record_key();
+        let kad = &mut announcer.swarm.behaviour_mut().kad;
+        kad.start_providing(key.clone()).unwrap();
+        drive_until([&mut announcer, &mut server], |_, server| {
+            !stored_providers(server, &key).is_empty()
+        })
+        .await;
+        let record = &stored_providers(&mut server, &key)[0];
+        assert_eq!(record.provider, announcer.peer_id());
+        let addrs: std::collections::HashSet<_> = record.addresses.iter().cloned().collect();
+        assert_eq!(addrs, [own_addr, good].into());
+    }
+
+    /// Port of go's `TestDHTProviderNamespaces`.
+    #[tokio::test]
+    async fn providers_are_stored_for_the_capabilities_only() {
+        let mut server = new_test_host();
+        let mut client = new_test_host();
+        start_listening(&mut client).await;
+        connect(&mut client, &mut server).await;
+        let gossip = crate::capabilities::Capability::Gossip.record_key();
+        let other = kad::RecordKey::new(&"other");
+        // The refused announcement goes first, so that it has been handled when
+        // the accepted one is stored.
+        for key in [&other, &gossip] {
+            let kad = &mut client.swarm.behaviour_mut().kad;
+            let query = kad.start_providing(key.clone()).unwrap();
+            drive_until([&mut client, &mut server], |client, _| {
+                client.swarm.behaviour_mut().kad.query(&query).is_none()
+            })
+            .await;
+        }
+        drive_until([&mut client, &mut server], |_, server| {
+            !stored_providers(server, &gossip).is_empty()
+        })
+        .await;
+        let providers = stored_providers(&mut server, &gossip);
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].provider, client.peer_id());
+        assert!(stored_providers(&mut server, &other).is_empty());
+    }
+
+    /// Port of go's `TestCapabilities_PeersForCapabilityFiltersAddrs`: a server
+    /// that keeps and returns any provider address.
+    #[tokio::test]
+    async fn found_provider_addresses_are_filtered_and_capped() {
+        use libp2p::kad::store::RecordStore;
+        let mut server = new_test_host();
+        let mut client = new_test_host();
+        connect(&mut client, &mut server).await;
+        let provider = PeerId::random();
+        let mut addrs: Vec<Multiaddr> = vec!["/ip4/1.2.3.4/udp/4160/quic-v1".parse().unwrap()];
+        addrs.extend(
+            (0..32).map(|i| -> Multiaddr {
+                format!("/ip4/1.2.3.4/tcp/{}", 5000 + i).parse().unwrap()
+            }),
+        );
+        addrs.push(long_dns_addr());
+        let capability = crate::capabilities::Capability::Gossip;
+        let record = kad::ProviderRecord::new(capability.record_key(), provider, addrs);
+        let store = server.swarm.behaviour_mut().kad.store_mut();
+        store.add_provider(record).unwrap();
+
+        // Until the query ends, the wrapped behaviour knows the addresses too.
+        let query = client.start_capability_discovery(capability);
+        drive_until([&mut client, &mut server], |client, _| {
+            client.swarm.behaviour().kad.query(&query).is_none()
+        })
+        .await;
+        let kad = &client.swarm.behaviour().kad;
+        let found = kad.provider_addrs(&provider).to_vec();
+        assert_eq!(found.len(), crate::dht::MAX_PROVIDER_ADDRS);
+        assert!(found.iter().all(crate::dht::is_host_tcp_addr));
+
+        // The client dials the provider at these addresses.
+        let dialed = client
+            .swarm
+            .behaviour_mut()
+            .kad
+            .handle_pending_outbound_connection(
+                libp2p::swarm::ConnectionId::new_unchecked(0),
+                Some(provider),
+                &[],
+                libp2p::core::Endpoint::Dialer,
+            )
+            .unwrap();
+        assert_eq!(dialed, found);
+    }
+
     /// `start_providing` populates this host's own local Kademlia provider
     /// store, so `get_providers`'s first (local) answer would include our
     /// own `PeerId` if [`P2pHost::find_peers_for_capability`]'s

@@ -46,6 +46,7 @@ pub mod addr;
 pub mod capabilities;
 pub mod conn_limits;
 pub mod dht;
+pub mod dht_behaviour;
 pub mod dnsaddr;
 pub mod errors;
 pub mod filtered_identify;
