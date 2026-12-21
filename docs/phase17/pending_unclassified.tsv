@@ -8,11 +8,6 @@ parity_data_misc.md	TestParticipationFlushWaitsForProducer	#2824
 parity_data_misc.md	TestParticipationWriteQueueFull	#2824
 parity_data_misc.md	TestParticipation_RegisterActiveDoesNotWaitForWriteQueue	#2824
 parity_ledger_core.md	TestCompactDeltasAllocation	#2825
-parity_network.md	TestCapabilities_PeersForCapabilityFiltersAddrs	#2815
-parity_network.md	TestDHTProviderAddrsFiltered	#2815
-parity_network.md	TestDHTProviderNamespaces	#2815
-parity_network.md	TestFilterAddrs	#2815
-parity_network.md	TestFilterProviderAddrs	#2815
 parity_network.md	TestNewStreamOnConn	#2816
 parity_network.md	TestP2PRemovePeerKeepsOpenPeer	#2817
 parity_network.md	TestPrioResponseHandlerFirstResponseOnly	#2838
