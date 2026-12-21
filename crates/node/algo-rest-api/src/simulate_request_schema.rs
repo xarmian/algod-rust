@@ -29,17 +29,17 @@
 
 use algo_codec::go_codec_json::{Field, Ty};
 
-/// `crypto.MultisigSubsig`.
-pub const CRYPTO_MULTISIGSUBSIG: Ty = Ty::Struct(&[
+/// `transactions.MultisigSubsig`.
+pub const TRANSACTIONS_MULTISIGSUBSIG: Ty = Ty::Struct(&[
     Field("pk", Ty::ByteArray(32)),
     Field("s", Ty::ByteArray(64)),
 ]);
 
-/// `crypto.MultisigSig`.
-pub const CRYPTO_MULTISIGSIG: Ty = Ty::Struct(&[
+/// `transactions.MultisigSig`.
+pub const TRANSACTIONS_MULTISIGSIG: Ty = Ty::Struct(&[
     Field("v", Ty::U8),
     Field("thr", Ty::U8),
-    Field("subsig", Ty::Slice(&CRYPTO_MULTISIGSUBSIG, "[]crypto.MultisigSubsig")),
+    Field("subsig", Ty::Slice(&TRANSACTIONS_MULTISIGSUBSIG, "[]transactions.MultisigSubsig")),
 ]);
 
 /// `transactions.SaltedKeySig`.
@@ -54,8 +54,8 @@ pub const TRANSACTIONS_SALTEDKEYSIG: Ty = Ty::Struct(&[
 pub const TRANSACTIONS_LOGICSIG: Ty = Ty::Struct(&[
     Field("l", Ty::Bytes),
     Field("sig", Ty::ByteArray(64)),
-    Field("msig", CRYPTO_MULTISIGSIG),
-    Field("lmsig", CRYPTO_MULTISIGSIG),
+    Field("msig", TRANSACTIONS_MULTISIGSIG),
+    Field("lmsig", TRANSACTIONS_MULTISIGSIG),
     Field("pqsig", TRANSACTIONS_SALTEDKEYSIG),
     Field("arg", Ty::Slice(&Ty::Bytes, "[][]uint8")),
 ]);
@@ -260,7 +260,7 @@ pub const TRANSACTIONS_TRANSACTION: Ty = Ty::Struct(&[
 /// `transactions.SignedTxn`.
 pub const TRANSACTIONS_SIGNEDTXN: Ty = Ty::Struct(&[
     Field("sig", Ty::ByteArray(64)),
-    Field("msig", CRYPTO_MULTISIGSIG),
+    Field("msig", TRANSACTIONS_MULTISIGSIG),
     Field("lsig", TRANSACTIONS_LOGICSIG),
     Field("pqsig", TRANSACTIONS_SALTEDKEYSIG),
     Field("txn", TRANSACTIONS_TRANSACTION),
