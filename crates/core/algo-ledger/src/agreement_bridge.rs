@@ -189,6 +189,7 @@ impl CommitFailure {
                     | AlgoError::Validation { .. }
                     | AlgoError::Avm { .. }
                     | AlgoError::AvmLogicSig { .. }
+                    | AlgoError::AvmInnerTxn { .. }
                     | AlgoError::Codec { .. }
                     | AlgoError::Eval { .. }
                     | AlgoError::AppDoesNotExist { .. }

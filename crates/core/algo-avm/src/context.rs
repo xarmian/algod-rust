@@ -30,7 +30,7 @@
 
 use std::collections::HashMap;
 
-use algo_error::AlgoError;
+use algo_error::{AlgoError, AvmEvalStateDump};
 use algo_types::{Address, SignedTransaction, TealValue};
 
 use crate::machine::AvmValue;
@@ -69,6 +69,14 @@ pub trait AvmContext {
     /// Index of the current transaction within its group.
     fn group_index(&self) -> usize {
         0
+    }
+
+    /// What is known of each transaction up to and including the current one,
+    /// for the `eval-states` of an evaluation failure: the logs of all of
+    /// them and the scratch space of the earlier ones. The evaluator adds the
+    /// current program's own scratch space and stack.
+    fn past_eval_states(&self) -> Vec<AvmEvalStateDump> {
+        Vec::new()
     }
 
     // ---- Global fields ----

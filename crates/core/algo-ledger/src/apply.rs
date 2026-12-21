@@ -7394,6 +7394,7 @@ fn apply_appl<L: crate::store_trait::LedgerStore>(
                             group_index: detail.group_index,
                             app_index: detail.app_index,
                             eval_states: detail.eval_states,
+                            inner: detail.inner,
                         },
                         None => rejected,
                     });
