@@ -91,7 +91,7 @@ pub use pubsub::{
 };
 pub use streams::{
     find_handler, should_initiate_stream, DispatchError, HandlerEntry, LogLevel, StreamHandlers,
-    StreamManager,
+    StreamManager, StreamSetup,
 };
 pub use wsproto::{
     build_headers, handshake_inbound, handshake_outbound, handshake_v1_inbound,

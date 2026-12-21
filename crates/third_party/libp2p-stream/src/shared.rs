@@ -17,6 +17,17 @@ use rand::seq::IteratorRandom as _;
 
 use crate::{AlreadyRegistered, IncomingStreams, handler::NewStream};
 
+/// An open connection of the host.
+///
+/// algod-rust (issue #2816).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Connection {
+    pub id: ConnectionId,
+    pub peer: PeerId,
+    /// Whether this host dialed it.
+    pub outgoing: bool,
+}
+
 pub(crate) struct Shared {
     /// Tracks the supported inbound protocols created via
     /// [`Control::accept`](crate::Control::accept).
@@ -30,9 +41,9 @@ pub(crate) struct Shared {
     /// can finish several negotiations in one poll of the connection, so
     /// concurrent catchup requests were reset. go-libp2p hands every
     /// negotiated stream to its handler and never drops one here.
-    supported_inbound_protocols: HashMap<StreamProtocol, mpsc::UnboundedSender<(PeerId, Stream)>>,
+    supported_inbound_protocols: HashMap<StreamProtocol, mpsc::UnboundedSender<(Connection, Stream)>>,
 
-    connections: HashMap<ConnectionId, PeerId>,
+    connections: HashMap<ConnectionId, Connection>,
     senders: HashMap<ConnectionId, mpsc::Sender<NewStream>>,
 
     /// Tracks channel pairs for a peer whilst we are dialing them.
@@ -91,12 +102,15 @@ impl Shared {
 
     pub(crate) fn on_inbound_stream(
         &mut self,
-        remote: PeerId,
+        connection: Connection,
         stream: Stream,
         protocol: StreamProtocol,
     ) {
+        // The connection can have a stream before the swarm announces it.
+        self.connections.entry(connection.id).or_insert(connection);
+
         match self.supported_inbound_protocols.entry(protocol.clone()) {
-            Entry::Occupied(entry) => match entry.get().unbounded_send((remote, stream)) {
+            Entry::Occupied(entry) => match entry.get().unbounded_send((connection, stream)) {
                 Ok(()) => {}
                 Err(e) if e.is_disconnected() => {
                     tracing::debug!(%protocol, "Channel is gone, dropping inbound stream");
@@ -110,12 +124,24 @@ impl Shared {
         }
     }
 
-    pub(crate) fn on_connection_established(&mut self, conn: ConnectionId, peer: PeerId) {
-        self.connections.insert(conn, peer);
+    pub(crate) fn on_connection_established(&mut self, connection: Connection) {
+        self.connections.insert(connection.id, connection);
     }
 
+    /// The connection has closed, or was refused by another behaviour.
+    ///
+    /// algod-rust (issue #2816): upstream keeps the sender of every connection.
     pub(crate) fn on_connection_closed(&mut self, conn: ConnectionId) {
         self.connections.remove(&conn);
+        self.senders.remove(&conn);
+    }
+
+    pub(crate) fn connections(&self) -> Vec<Connection> {
+        self.connections.values().copied().collect()
+    }
+
+    pub(crate) fn sender_of(&self, conn: ConnectionId) -> Option<mpsc::Sender<NewStream>> {
+        self.senders.get(&conn).cloned()
     }
 
     pub(crate) fn on_dial_failure(&mut self, peer: PeerId, reason: String) {
@@ -137,7 +163,7 @@ impl Shared {
         let maybe_sender = self
             .connections
             .iter()
-            .filter_map(|(c, p)| (p == &peer).then_some(c))
+            .filter_map(|(c, conn)| (conn.peer == peer).then_some(c))
             .choose(&mut rand::rng())
             .and_then(|c| self.senders.get(c));
 

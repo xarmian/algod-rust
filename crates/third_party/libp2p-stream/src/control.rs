@@ -17,9 +17,9 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use libp2p_identity::PeerId;
-use libp2p_swarm::{Stream, StreamProtocol};
+use libp2p_swarm::{ConnectionId, Stream, StreamProtocol};
 
-use crate::{AlreadyRegistered, handler::NewStream, shared::Shared};
+use crate::{AlreadyRegistered, Connection, handler::NewStream, shared::Shared};
 
 /// A (remote) control for opening new streams and registration of inbound protocols.
 ///
@@ -54,20 +54,52 @@ impl Control {
     ) -> Result<Stream, OpenStreamError> {
         tracing::debug!(%peer, "Requesting new stream");
 
-        let mut new_stream_sender = Shared::lock(&self.shared).sender(peer);
+        let sender = Shared::lock(&self.shared).sender(peer);
+        let (stream, _) = Self::request(sender, vec![protocol]).await?;
 
+        Ok(stream)
+    }
+
+    /// Open a new stream on `connection`, for the first of `protocols` that the
+    /// peer supports. Unlike [`Self::open_stream`] this never dials.
+    ///
+    /// algod-rust (issue #2816), after go-algorand's `newStreamOnConn`.
+    pub async fn open_stream_on(
+        &mut self,
+        connection: ConnectionId,
+        protocols: Vec<StreamProtocol>,
+    ) -> Result<(Stream, StreamProtocol), OpenStreamError> {
+        let sender = Shared::lock(&self.shared).sender_of(connection);
+        let sender = sender
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "connection closed"))?;
+
+        Self::request(sender, protocols).await
+    }
+
+    /// The open connections, of all peers.
+    ///
+    /// algod-rust (issue #2816): a closed connection is gone from here before
+    /// the swarm reports [`SwarmEvent::ConnectionClosed`].
+    ///
+    /// [`SwarmEvent::ConnectionClosed`]: libp2p_swarm::SwarmEvent::ConnectionClosed
+    pub fn connections(&self) -> Vec<Connection> {
+        Shared::lock(&self.shared).connections()
+    }
+
+    async fn request(
+        mut connection: mpsc::Sender<NewStream>,
+        protocols: Vec<StreamProtocol>,
+    ) -> Result<(Stream, StreamProtocol), OpenStreamError> {
         let (sender, receiver) = oneshot::channel();
 
-        new_stream_sender
-            .send(NewStream { protocol, sender })
+        connection
+            .send(NewStream { protocols, sender })
             .await
             .map_err(|e| io::Error::new(io::ErrorKind::ConnectionReset, e))?;
 
-        let stream = receiver
+        receiver
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionReset, e))??;
-
-        Ok(stream)
+            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionReset, e))?
     }
 
     /// Accept inbound streams for the provided protocol.
@@ -85,8 +117,8 @@ impl Control {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum OpenStreamError {
-    /// The remote does not support the requested protocol.
-    UnsupportedProtocol(StreamProtocol),
+    /// The remote supports none of the requested protocols.
+    UnsupportedProtocol(Vec<StreamProtocol>),
     /// IO Error that occurred during the protocol handshake.
     Io(std::io::Error),
 }
@@ -101,6 +133,8 @@ impl fmt::Display for OpenStreamError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             OpenStreamError::UnsupportedProtocol(p) => {
+                let p: Vec<&str> = p.iter().map(AsRef::as_ref).collect();
+                let p = p.join(", ");
                 write!(f, "failed to open stream: remote peer does not support {p}")
             }
             OpenStreamError::Io(e) => {
@@ -122,17 +156,17 @@ impl std::error::Error for OpenStreamError {
 /// A handle to inbound streams for a particular protocol.
 #[must_use = "Streams do nothing unless polled."]
 pub struct IncomingStreams {
-    receiver: mpsc::UnboundedReceiver<(PeerId, Stream)>,
+    receiver: mpsc::UnboundedReceiver<(Connection, Stream)>,
 }
 
 impl IncomingStreams {
-    pub(crate) fn new(receiver: mpsc::UnboundedReceiver<(PeerId, Stream)>) -> Self {
+    pub(crate) fn new(receiver: mpsc::UnboundedReceiver<(Connection, Stream)>) -> Self {
         Self { receiver }
     }
 }
 
 impl futures::Stream for IncomingStreams {
-    type Item = (PeerId, Stream);
+    type Item = (Connection, Stream);
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.receiver.poll_next_unpin(cx)
