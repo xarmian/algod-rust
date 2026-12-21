@@ -24,9 +24,12 @@
 //! `data` map (only populated for structured `SError` values). For our initial
 //! implementation we include `message` and `data` to match the wire format.
 
-use algo_error::{AvmDiagnosticValue, AvmErrorDetail, AvmEvalStateDump};
+use algo_error::{AvmDiagnosticValue, AvmErrorDetail, AvmEvalStateDump, AvmInnerError};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
+use serde::ser::SerializeMap as _;
 use serde::Serialize;
 
 /// JSON error response body matching go-algorand's `model.ErrorResponse`.
@@ -162,94 +165,115 @@ fn error_response(status: StatusCode, msg: impl Into<String>) -> Response {
 /// `*basics.SError`'s `Attrs` map into `ErrorResponse.Data` when the
 /// internal error is (or wraps) one.
 pub fn bad_request_with_detail(msg: impl Into<String>, detail: &AvmErrorDetail) -> Response {
-    error_response_with_data(
-        StatusCode::BAD_REQUEST,
-        msg,
-        avm_error_detail_to_data(detail),
-    )
-}
-
-/// Build a JSON error response with the given status code, message, and
-/// structured `data` map.
-fn error_response_with_data(
-    status: StatusCode,
-    msg: impl Into<String>,
-    data: serde_json::Map<String, serde_json::Value>,
-) -> Response {
-    let body = ErrorResponse {
-        data: Some(data),
+    #[derive(Serialize)]
+    struct Body<'a> {
+        data: AvmErrorData<'a>,
+        message: String,
+    }
+    let body = Body {
+        data: AvmErrorData(detail),
         message: msg.into(),
     };
     let json = serde_json::to_string(&body)
         .map(|j| escape_json_like_go(&j))
         .unwrap_or_else(|_| r#"{"message":"internal error"}"#.to_string());
-    (status, [("content-type", "application/json")], json).into_response()
+    (
+        StatusCode::BAD_REQUEST,
+        [("content-type", "application/json")],
+        json,
+    )
+        .into_response()
 }
 
-/// Convert an [`AvmErrorDetail`] into go-algorand's exact
-/// `basics.SError.Attrs` JSON shape: `pc`, `group-index`, `app-index`
-/// (only when set), and `eval-states` (an array of per-transaction
-/// `{"scratch": [...], "stack": [...]}` dumps, mirroring go's `evalState`
-/// struct -- see `cx.evalStates()`, `data/transactions/logic/eval.go`).
-pub fn avm_error_detail_to_data(
-    detail: &AvmErrorDetail,
-) -> serde_json::Map<String, serde_json::Value> {
-    let mut data = serde_json::Map::new();
-    data.insert("pc".to_string(), serde_json::json!(detail.pc));
-    data.insert(
-        "group-index".to_string(),
-        serde_json::json!(detail.group_index),
-    );
-    if let Some(app_index) = detail.app_index {
-        data.insert("app-index".to_string(), serde_json::json!(app_index));
+/// An [`AvmErrorDetail`] as go-algorand's `basics.SError.Attrs` prints in JSON:
+/// a map (so its keys are sorted) of `app-index` (application calls only),
+/// `eval-states`, `group-index` and `pc`, and, when an inner transaction is what
+/// failed, `inner-msg` and `inner-attrs`.
+pub struct AvmErrorData<'a>(pub &'a AvmErrorDetail);
+
+impl Serialize for AvmErrorData<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_attrs(Some(self.0), None, serializer)
     }
-    let states: Vec<serde_json::Value> = detail
-        .eval_states
-        .iter()
-        .map(avm_eval_state_dump_to_json)
-        .collect();
-    data.insert("eval-states".to_string(), serde_json::Value::Array(states));
-    data
 }
 
-/// Convert one [`AvmEvalStateDump`] into go's `evalState` JSON shape.
-/// `scratch`/`stack` are omitted entirely when empty, matching go's
-/// `json:"scratch,omitempty"`/`json:"stack,omitempty"` struct tags.
-fn avm_eval_state_dump_to_json(dump: &AvmEvalStateDump) -> serde_json::Value {
-    let mut obj = serde_json::Map::new();
-    if !dump.scratch.is_empty() {
-        obj.insert(
-            "scratch".to_string(),
-            serde_json::Value::Array(
-                dump.scratch
-                    .iter()
-                    .map(avm_diagnostic_value_to_json)
-                    .collect(),
-            ),
-        );
+/// The attributes of an inner failure (go's `inner-attrs`): those of its own
+/// evaluation error, if it has one, and `approval-program-hash`.
+struct InnerAttrs<'a>(&'a AvmInnerError);
+
+impl Serialize for InnerAttrs<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_attrs(
+            self.0.eval.as_ref(),
+            self.0.approval_program_hash.as_ref(),
+            serializer,
+        )
     }
-    if !dump.stack.is_empty() {
-        obj.insert(
-            "stack".to_string(),
-            serde_json::Value::Array(
-                dump.stack
-                    .iter()
-                    .map(avm_diagnostic_value_to_json)
-                    .collect(),
-            ),
-        );
+}
+
+fn serialize_attrs<S: serde::Serializer>(
+    eval: Option<&AvmErrorDetail>,
+    approval_program_hash: Option<&[u8; 32]>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    // `encoding/json` sorts a map's keys.
+    let mut map = serializer.serialize_map(None)?;
+    if let Some(app_index) = eval.and_then(|d| d.app_index) {
+        map.serialize_entry("app-index", &app_index)?;
     }
-    serde_json::Value::Object(obj)
+    if let Some(hash) = approval_program_hash {
+        map.serialize_entry("approval-program-hash", &BASE64_STANDARD.encode(hash))?;
+    }
+    if let Some(detail) = eval {
+        let states: Vec<_> = detail.eval_states.iter().map(EvalState::from).collect();
+        map.serialize_entry("eval-states", &states)?;
+        map.serialize_entry("group-index", &detail.group_index)?;
+        if let Some(inner) = &detail.inner {
+            // An inner failure without attributes (go: not an `SError`) has
+            // its text only.
+            if inner.eval.is_some() || inner.approval_program_hash.is_some() {
+                map.serialize_entry("inner-attrs", &InnerAttrs(inner))?;
+            }
+            map.serialize_entry("inner-msg", &inner.msg)?;
+        }
+        map.serialize_entry("pc", &detail.pc)?;
+    }
+    map.end()
+}
+
+/// go's `evalState` struct (`data/transactions/logic/eval.go`): its field
+/// order, each left out when empty.
+#[derive(Serialize)]
+struct EvalState {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    scratch: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    stack: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    logs: Vec<String>,
+}
+
+impl From<&AvmEvalStateDump> for EvalState {
+    fn from(dump: &AvmEvalStateDump) -> Self {
+        let values =
+            |v: &[AvmDiagnosticValue]| v.iter().map(avm_diagnostic_value_to_json).collect();
+        EvalState {
+            scratch: values(&dump.scratch),
+            stack: values(&dump.stack),
+            logs: dump
+                .logs
+                .iter()
+                .map(|l| BASE64_STANDARD.encode(l))
+                .collect(),
+        }
+    }
 }
 
 /// Convert a single [`AvmDiagnosticValue`] into go's untyped
 /// `stackValue.asAny()` JSON encoding: a `uint64` stays a JSON number; a
 /// byte slice is base64-encoded, matching `encoding/json`'s default
-/// `[]byte` handling (which is what go's `ctx.JSON` uses to marshal the
-/// `Attrs map[string]any` values).
+/// `[]byte` handling.
 fn avm_diagnostic_value_to_json(v: &AvmDiagnosticValue) -> serde_json::Value {
-    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-    use base64::Engine as _;
     match v {
         AvmDiagnosticValue::Uint(u) => serde_json::json!(u),
         AvmDiagnosticValue::Bytes(b) => serde_json::Value::String(BASE64_STANDARD.encode(b)),
@@ -411,7 +435,9 @@ mod tests {
                     AvmDiagnosticValue::Uint(100),
                     AvmDiagnosticValue::Bytes(vec![0x02, 0x01]),
                 ],
+                logs: Vec::new(),
             }],
+            inner: None,
         };
 
         let resp = bad_request_with_detail("app 1234 approval program rejected", &detail);
@@ -444,6 +470,7 @@ mod tests {
             app_index: None,
             opcodes: None,
             eval_states: vec![AvmEvalStateDump::default()],
+            inner: None,
         };
 
         let resp = bad_request_with_detail("logic eval error", &detail);

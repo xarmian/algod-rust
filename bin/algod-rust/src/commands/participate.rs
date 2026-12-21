@@ -2061,6 +2061,7 @@ fn reason_of(e: &algo_error::AlgoError, pc: usize) -> (String, algo_error::Rejec
         },
         AlgoError::Ledger { message }
         | AlgoError::Avm { message }
+        | AlgoError::AvmInnerTxn { message, .. }
         | AlgoError::Validation { message }
         | AlgoError::Eval { message } => (message.clone(), RejectClass::Other),
         other => (other.to_string(), RejectClass::Other),

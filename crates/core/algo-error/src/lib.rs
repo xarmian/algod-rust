@@ -46,6 +46,9 @@ pub struct AvmEvalStateDump {
     /// for the failing transaction itself — matching go, which keeps only
     /// the *currently executing* program's stack live in `eval-states`.
     pub stack: Vec<AvmDiagnosticValue>,
+    /// What the transaction's program logged, up to the failure for the
+    /// failing one.
+    pub logs: Vec<Vec<u8>>,
 }
 
 #[derive(Debug, Error)]
@@ -208,6 +211,19 @@ pub enum AlgoError {
         /// programs, so entries other than `eval_states[group_index]` carry
         /// an empty dump.
         eval_states: Vec<AvmEvalStateDump>,
+        /// The failure of the inner transaction that failed this program's
+        /// `itxn_submit` (go's `inner-msg` / `inner-attrs`).
+        inner: Option<Box<AvmInnerError>>,
+    },
+
+    /// An `itxn_submit` whose inner transaction failed: go
+    /// `basics.Wrap(err, "inner tx <i> failed: <err>", "inner")`
+    /// (`opItxnSubmit`, `data/transactions/logic/eval.go`). Prints as
+    /// [`AlgoError::Avm`] does.
+    #[error("AVM: {message}")]
+    AvmInnerTxn {
+        message: String,
+        inner: Box<AvmInnerError>,
     },
 
     #[error("network error: {message}")]
@@ -559,6 +575,22 @@ pub struct AvmErrorDetail {
     /// The failing instruction and up to two before it, disassembled (go's
     /// `pcDetails`); app-call failures only.
     pub opcodes: Option<Box<str>>,
+    /// The failure of the inner transaction that failed this program's
+    /// `itxn_submit`.
+    pub inner: Option<Box<AvmInnerError>>,
+}
+
+/// The failure of an inner transaction, as go's `basics.Wrap(err, ..., "inner")`
+/// demotes it into the attributes of the caller's error.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AvmInnerError {
+    /// go's `inner-msg`: the inner transaction's own error text.
+    pub msg: String,
+    /// The attributes of an inner program's evaluation failure.
+    pub eval: Option<AvmErrorDetail>,
+    /// `approval-program-hash`: SHA-512/256 of the approval program a failed
+    /// inner application creation carried (go-algorand v5.1.2, #6845).
+    pub approval_program_hash: Option<[u8; 32]>,
 }
 
 /// go-algorand's `crypto.ErrBatchHasFailedSigs` text
@@ -588,6 +620,7 @@ impl AlgoError {
                 group_index,
                 app_index,
                 eval_states,
+                inner,
                 ..
             }) = cur.downcast_ref::<AlgoError>()
             {
@@ -597,6 +630,7 @@ impl AlgoError {
                     app_index: *app_index,
                     eval_states: eval_states.clone(),
                     opcodes: None,
+                    inner: inner.clone(),
                 });
             }
             cur = cur.source()?;

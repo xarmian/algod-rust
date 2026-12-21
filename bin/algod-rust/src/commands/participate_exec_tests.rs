@@ -2862,19 +2862,43 @@ fn oracle_addr(s: &str) -> Address {
     Address(oracle_b64(s).try_into().expect("32-byte address"))
 }
 
-/// The go oracle's ledger (genesis plus go's block 1) and its scenarios.
-fn order_oracle() -> (Arc<Mutex<SqliteLedger>>, Vec<OrderScenario>) {
+/// A string of a go oracle fixture.
+fn oracle_text(v: &serde_json::Value) -> String {
+    v.as_str().expect("string").to_string()
+}
+
+/// The transactions of a go oracle fixture (base64 msgpack, one each).
+fn oracle_txns(v: &serde_json::Value) -> Vec<SignedTransaction> {
+    v.as_array()
+        .expect("txns")
+        .iter()
+        .map(|t| {
+            let mut one = algo_codec::decode_signed_txn_stream(&oracle_b64(&oracle_text(t)))
+                .expect("decode go txn");
+            assert_eq!(one.len(), 1);
+            one.remove(0)
+        })
+        .collect()
+}
+
+/// A go oracle fixture of `algo-ledger` and the ledger it describes: go's
+/// genesis plus go's block 1.
+fn oracle_ledger(fixture: &str) -> (Arc<Mutex<SqliteLedger>>, serde_json::Value) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../crates/core/algo-ledger/tests/fixtures/block_checkdup/oracle.json");
+        .join("../../crates/core/algo-ledger/tests/fixtures")
+        .join(fixture);
     let raw = std::fs::read_to_string(&path).expect("read the go oracle fixture");
     let o: serde_json::Value = serde_json::from_str(&raw).expect("parse the go oracle fixture");
-    let text = |v: &serde_json::Value| v.as_str().expect("string").to_string();
     let mut l = SqliteLedger::open_in_memory().expect("ledger");
-    l.set_protocol(text(&o["protocol"]));
-    l.set_genesis_id(text(&o["genesis_id"]));
-    l.set_genesis_hash(oracle_b64(&text(&o["genesis_hash"])).try_into().unwrap());
-    l.set_fee_sink(oracle_addr(&text(&o["fee_sink"])));
-    l.set_rewards_pool(oracle_addr(&text(&o["rewards_pool"])));
+    l.set_protocol(oracle_text(&o["protocol"]));
+    l.set_genesis_id(oracle_text(&o["genesis_id"]));
+    l.set_genesis_hash(
+        oracle_b64(&oracle_text(&o["genesis_hash"]))
+            .try_into()
+            .unwrap(),
+    );
+    l.set_fee_sink(oracle_addr(&oracle_text(&o["fee_sink"])));
+    l.set_rewards_pool(oracle_addr(&oracle_text(&o["rewards_pool"])));
     for a in o["genesis_accounts"].as_array().expect("accounts") {
         let status = match a["status"].as_str().unwrap() {
             "Offline" => algo_types::AccountStatus::Offline,
@@ -2882,7 +2906,7 @@ fn order_oracle() -> (Arc<Mutex<SqliteLedger>>, Vec<OrderScenario>) {
             other => panic!("unknown status {other}"),
         };
         l.set_account(
-            &oracle_addr(&text(&a["addr"])),
+            &oracle_addr(&oracle_text(&a["addr"])),
             AccountData {
                 status,
                 micro_algos: a["micro_algos"].as_u64().unwrap(),
@@ -2890,39 +2914,34 @@ fn order_oracle() -> (Arc<Mutex<SqliteLedger>>, Vec<OrderScenario>) {
             },
         );
     }
-    let block1 = algo_codec::decode_block(&oracle_b64(&text(&o["block1"]))).expect("go block 1");
+    let block1 =
+        algo_codec::decode_block(&oracle_b64(&oracle_text(&o["block1"]))).expect("go block 1");
     l.begin_block().expect("begin block");
     algo_ledger::apply::apply_block(&mut l, &block1).expect("apply go block 1");
     l.commit_block().expect("commit block");
-    let txns = |v: &serde_json::Value| -> Vec<SignedTransaction> {
-        v.as_array()
-            .expect("txns")
-            .iter()
-            .map(|t| {
-                let mut one = algo_codec::decode_signed_txn_stream(&oracle_b64(&text(t)))
-                    .expect("decode go txn");
-                assert_eq!(one.len(), 1);
-                one.remove(0)
-            })
-            .collect()
-    };
+    (Arc::new(Mutex::new(l)), o)
+}
+
+/// The go oracle's ledger (genesis plus go's block 1) and its scenarios.
+fn order_oracle() -> (Arc<Mutex<SqliteLedger>>, Vec<OrderScenario>) {
+    let (ledger, o) = oracle_ledger("block_checkdup/oracle.json");
     let scenarios = o["pool_order"]
         .as_array()
         .expect("pool_order")
         .iter()
         .map(|s| OrderScenario {
-            name: text(&s["name"]),
+            name: oracle_text(&s["name"]),
             pre: s["pre"]
                 .as_array()
-                .map(|p| p.iter().map(txns).collect())
+                .map(|p| p.iter().map(oracle_txns).collect())
                 .unwrap_or_default(),
-            group: txns(&s["group"]),
-            test_error: text(&s["test_error"]),
-            add_error: text(&s["add_error"]),
+            group: oracle_txns(&s["group"]),
+            test_error: oracle_text(&s["test_error"]),
+            add_error: oracle_text(&s["add_error"]),
             skip_apply: s["skip_apply"].as_bool().unwrap_or(false),
         })
         .collect();
-    (Arc::new(Mutex::new(l)), scenarios)
+    (ledger, scenarios)
 }
 
 /// A fresh pool evaluator on go's ledger, one per scenario.
@@ -2994,6 +3013,42 @@ fn pool_evaluator_matches_go_per_transaction_order() {
     assert!(
         mismatches.is_empty(),
         "{} verdict(s) differ from go:\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
+}
+
+/// `app_error_data/oracle.json` (`tools/simulate-rewards-oracle`,
+/// `apperrdata.go`): for each refused group, go's `TransactionGroup` text and
+/// the JSON of the error's attributes, which its REST API answers as `data`
+/// (go `TestAppErrorDetails`; issues #1135, #2807).
+#[test]
+fn app_error_data_matches_go() {
+    let (ledger, o) = oracle_ledger("app_error_data/oracle.json");
+    let scenarios = o["scenarios"].as_array().expect("scenarios");
+    assert!(scenarios.len() >= 13, "the oracle has its scenarios");
+    let mut mismatches = Vec::new();
+    for sc in scenarios {
+        let name = oracle_text(&sc["name"]);
+        let err = order_evaluator(&ledger)
+            .transaction_group(&oracle_txns(&sc["group"]))
+            .expect_err(&name);
+        let data = err
+            .avm_eval_detail()
+            .map(|d| serde_json::to_string(&algo_rest_api::error::AvmErrorData(&d)).unwrap())
+            .unwrap_or_default();
+        for (what, go, rust) in [
+            ("error", oracle_text(&sc["error"]), err.to_string()),
+            ("data", oracle_text(&sc["data"]), data),
+        ] {
+            if go != rust {
+                mismatches.push(format!("{name} ({what})\n  go:   {go}\n  rust: {rust}"));
+            }
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} difference(s) from go:\n{}",
         mismatches.len(),
         mismatches.join("\n")
     );
@@ -5183,6 +5238,7 @@ fn go_rejection_decides_framing_from_the_type_not_the_text() {
         group_index: 0,
         app_index: None,
         eval_states: Vec::new(),
+        inner: None,
     };
     let out = super::go_rejection(&txid, nested);
     assert_eq!(

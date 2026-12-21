@@ -131,47 +131,38 @@ fn empty_scratch() -> [TealValue; 256] {
     std::array::from_fn(|_| TealValue::Uint(0))
 }
 
-/// Build the structured `eval-states` diagnostic attribute for a LogicSig
-/// evaluation failure, mirroring go-algorand's `cx.evalStates()`
-/// (`data/transactions/logic/eval.go`).
+/// Build the structured `eval-states` diagnostic attribute, mirroring
+/// go-algorand's `cx.evalStates()` (`data/transactions/logic/eval.go`): one
+/// entry per transaction up to and including the failing one. `past` is what
+/// the context knows of them ([`AvmContext::past_eval_states`]); the failing
+/// program's own stack and scratch come from `machine`.
 ///
-/// go threads a shared `pastScratch` array across every transaction in the
-/// group, so a failure on transaction N can report every sibling's scratch
-/// space up through N. algod-rust's LogicSig evaluator verifies each
-/// transaction's delegated program independently and does not carry that
-/// cross-transaction state, so only the failing transaction's own dump
-/// (`group_index`) is populated here; earlier entries are present (to match
-/// go's `states[0..=group_index]` shape) but empty.
-fn logicsig_eval_states(machine: &AvmMachine, group_index: usize) -> Vec<AvmEvalStateDump> {
-    let mut states = vec![AvmEvalStateDump::default(); group_index + 1];
-    states[group_index] = dump_eval_state(machine);
+/// A LogicSig is verified on its own (`past` is empty): earlier entries are
+/// present, to match go's `states[0..=group_index]` shape, but empty.
+fn eval_states(
+    machine: &AvmMachine,
+    group_index: usize,
+    past: Vec<AvmEvalStateDump>,
+) -> Vec<AvmEvalStateDump> {
+    let mut states = past;
+    states.resize(group_index + 1, AvmEvalStateDump::default());
+    states[group_index].scratch = trim_scratch(machine.scratch.iter().map(avm_value_to_diagnostic));
+    states[group_index].stack = machine.stack.iter().map(avm_value_to_diagnostic).collect();
     states
 }
 
-/// Snapshot a machine's stack and scratch space into structured diagnostic
-/// values, trimming the scratch dump to one past the highest non-zero/
-/// non-empty slot -- matching go's `evalStates()` trimming so an untouched
-/// scratch space reports as empty rather than 256 zero entries.
-fn dump_eval_state(machine: &AvmMachine) -> AvmEvalStateDump {
-    let stack = machine.stack.iter().map(avm_value_to_diagnostic).collect();
-
-    let mut last_non_empty: Option<usize> = None;
-    for (i, v) in machine.scratch.iter().enumerate() {
-        let is_empty =
-            matches!(v, AvmValue::Uint64(0)) || matches!(v, AvmValue::Bytes(b) if b.is_empty());
-        if !is_empty {
-            last_non_empty = Some(i);
-        }
-    }
-    let scratch = match last_non_empty {
-        Some(last) => machine.scratch[..=last]
-            .iter()
-            .map(avm_value_to_diagnostic)
-            .collect(),
-        None => Vec::new(),
-    };
-
-    AvmEvalStateDump { scratch, stack }
+/// A scratch space as go's `evalStates()` reports it: cut one past the last
+/// slot in use, so an untouched scratch space is empty rather than 256 zeros.
+/// Only the zero uint counts as unused (go's `stackValue.isEmpty`): a slot that
+/// holds an empty byte string is in use.
+pub fn trim_scratch(slots: impl Iterator<Item = AvmDiagnosticValue>) -> Vec<AvmDiagnosticValue> {
+    let mut out: Vec<_> = slots.collect();
+    let used = out
+        .iter()
+        .rposition(|v| *v != AvmDiagnosticValue::Uint(0))
+        .map_or(0, |last| last + 1);
+    out.truncate(used);
+    out
 }
 
 fn avm_value_to_diagnostic(v: &AvmValue) -> AvmDiagnosticValue {
@@ -192,16 +183,22 @@ fn attach_eval_error_details(
     machine: &AvmMachine,
     group_index: usize,
     app_index: Option<u64>,
+    past: Vec<AvmEvalStateDump>,
 ) -> AlgoError {
     let message = err.to_string();
     let pc = machine.byte_pc();
+    let inner = match &err {
+        AlgoError::AvmInnerTxn { inner, .. } => Some(inner.clone()),
+        _ => None,
+    };
     AlgoError::AvmLogicSig {
         source: Box::new(err),
         message,
         pc,
         group_index,
         app_index,
-        eval_states: logicsig_eval_states(machine, group_index),
+        eval_states: eval_states(machine, group_index, past),
+        inner,
     }
 }
 
@@ -215,10 +212,15 @@ fn app_call_error_detail(
     err: AlgoError,
     program: &[u8],
     machine: &AvmMachine,
-    group_index: usize,
-    app_index: u64,
+    ctx: &dyn AvmContext,
 ) -> (String, AvmErrorDetail) {
-    let wrapped = attach_eval_error_details(err, machine, group_index, Some(app_index));
+    let wrapped = attach_eval_error_details(
+        err,
+        machine,
+        ctx.group_index(),
+        Some(ctx.current_app_id()),
+        ctx.past_eval_states(),
+    );
     let message = wrapped.to_string();
     let mut detail = wrapped
         .avm_eval_detail()
@@ -327,9 +329,7 @@ pub fn run_approval_program(
             // (`data/transactions/logic/eval.go`), which annotates every
             // AVM evaluation failure this way, not just LogicSig ones
             // (issue #1135).
-            let app_index = ctx.current_app_id();
-            let (message, detail) =
-                app_call_error_detail(e, program, &machine, ctx.group_index(), app_index);
+            let (message, detail) = app_call_error_detail(e, program, &machine, &*ctx);
 
             // Preserve whatever global/local state, logs, and inner
             // transactions accumulated before the failing opcode, matching
@@ -510,9 +510,7 @@ fn clear_state_body(
             // clean reject and a runtime error. Scratch space is unaffected
             // by this EvalDelta-suppression rule -- see the `scratch` field
             // doc.
-            let app_index = ctx.current_app_id();
-            let (msg, detail) =
-                app_call_error_detail(e, program, &machine, ctx.group_index(), app_index);
+            let (msg, detail) = app_call_error_detail(e, program, &machine, &*ctx);
             let mut result = AvmResult::empty();
             result.coverage = machine.opcode_coverage();
             result.scratch = scratch_snapshot(&machine.scratch);
@@ -643,7 +641,13 @@ pub fn run_logicsig_program(
             // Attach go-algorand-style structured diagnostics (pc,
             // group-index, eval-states) -- see `TestLogicErrorDetails`
             // (go's `data/transactions/logic/eval_test.go`).
-            Err(attach_eval_error_details(e, &machine, group_index, None))
+            Err(attach_eval_error_details(
+                e,
+                &machine,
+                group_index,
+                None,
+                Vec::new(),
+            ))
         }
     }
 }
@@ -729,9 +733,7 @@ pub fn run_approval_program_with_tracer(
 
             // Attach structured diagnostics before consuming `e` -- see the
             // matching comment in the non-tracer variant above.
-            let app_index = ctx.current_app_id();
-            let (msg, detail) =
-                app_call_error_detail(e, program, &machine, ctx.group_index(), app_index);
+            let (msg, detail) = app_call_error_detail(e, program, &machine, &*ctx);
             tracer.after_program(ProgramType::Approval, false, Some(&msg));
             tracer.record_program_cost(ProgramType::Approval, machine.cost);
 
@@ -856,9 +858,7 @@ fn clear_state_body_with_tracer(
             (result, Some((machine.cost, machine.budget)))
         }
         Err(e) => {
-            let app_index = ctx.current_app_id();
-            let (msg, detail) =
-                app_call_error_detail(e, program, &machine, ctx.group_index(), app_index);
+            let (msg, detail) = app_call_error_detail(e, program, &machine, &*ctx);
             tracer.after_program(ProgramType::ClearState, false, Some(&msg));
             tracer.record_program_cost(ProgramType::ClearState, machine.cost);
             // Does NOT preserve partial state on error — see the matching
@@ -946,7 +946,13 @@ pub fn run_logicsig_program_with_tracer(
             tracer.record_program_cost(ProgramType::LogicSig, machine.cost);
             // Attach go-algorand-style structured diagnostics -- see the
             // matching comment in `run_logicsig_program`.
-            Err(attach_eval_error_details(e, &machine, group_index, None))
+            Err(attach_eval_error_details(
+                e,
+                &machine,
+                group_index,
+                None,
+                Vec::new(),
+            ))
         }
     }
 }

@@ -34,7 +34,7 @@ use algo_avm::context::AvmContext;
 use algo_avm::eval::AvmResult;
 use algo_avm::tracer::{AppStateAccess, AppStateOp, AppStateType, UnnamedResourceAccess};
 use algo_avm::txn_fields;
-use algo_error::AlgoError;
+use algo_error::{AlgoError, AvmDiagnosticValue, AvmEvalStateDump};
 use algo_types::consensus::ConsensusParams;
 use algo_types::{
     Address, HoldingRef, LocalsRef, ResourceRef, Round, SignedTransaction, TealValue, Transaction,
@@ -107,6 +107,28 @@ fn box_name_hex(name: &[u8]) -> String {
         s.push_str(&format!("{b:02x}"));
     }
     s
+}
+
+/// go `opItxnSubmit`'s error for inner transaction `i` (`txn`) that failed with
+/// `err`: its text, and the error that carries the inner failure's own text and
+/// attributes to the caller's evaluation error. A failed application creation
+/// names no application, so the hash of its approval program goes with it.
+fn inner_txn_failure(i: usize, txn: &Transaction, err: &AlgoError) -> (String, AlgoError) {
+    let msg = err.to_string();
+    let message = format!("inner tx {i} failed: {msg}");
+    let approval_program_hash = (txn.txn_type == "appl" && txn.application_id == 0).then(|| {
+        // Of the bare bytes, not go's `HashProgram`.
+        Sha512_256::digest(txn.approval_program.as_deref().map_or(&[][..], |p| p)).into()
+    });
+    let failure = AlgoError::AvmInnerTxn {
+        message: message.clone(),
+        inner: Box::new(algo_error::AvmInnerError {
+            msg,
+            eval: err.avm_eval_detail(),
+            approval_program_hash,
+        }),
+    };
+    (message, failure)
 }
 
 // ---------------------------------------------------------------------------
@@ -4841,27 +4863,42 @@ fn execute_inner_appl<L: LedgerStore>(
         // go reports the callee's own `logic.EvalError` (with its `Details:
         // app=, pc=, opcodes=`) or `transaction rejected by ApprovalProgram`;
         // the caller's `inner tx <i> failed: ` frame is added by the submit.
+        // Simulate's tracer asks for the opcodes around the pc
+        // (`DetailedEvalErrors`); the evaluator of the pool has none.
         let message = match (&avm_result.error, &avm_result.error_detail) {
             (Some(err), Some(detail)) => {
                 let err = err.strip_prefix("AVM: ").unwrap_or(err);
-                match &detail.opcodes {
-                    Some(opcodes) => format!(
-                        "logic eval error: {err}. Details: app={}, pc={}, opcodes={opcodes}",
-                        detail.app_index.unwrap_or(effective_app_id),
-                        detail.pc
-                    ),
-                    None => format!(
-                        "logic eval error: {err}. Details: app={}, pc={}",
-                        detail.app_index.unwrap_or(effective_app_id),
-                        detail.pc
-                    ),
-                }
+                let opcodes = match &detail.opcodes {
+                    Some(opcodes) if tracer.is_some() => format!(", opcodes={opcodes}"),
+                    _ => String::new(),
+                };
+                format!(
+                    "logic eval error: {err}. Details: app={}, pc={}{opcodes}",
+                    detail.app_index.unwrap_or(effective_app_id),
+                    detail.pc
+                )
             }
             (Some(err), None) => err.strip_prefix("AVM: ").unwrap_or(err).to_string(),
             (None, _) => "transaction rejected by ApprovalProgram".to_string(),
         };
         // `Eval` prints the text as is (no `AVM: ` category frame), as go does.
-        return Err(AlgoError::Eval { message });
+        let rejected = AlgoError::Eval {
+            message: message.clone(),
+        };
+        // The callee's structured diagnostics travel with it: the submit
+        // reports them as the caller's `inner-attrs`.
+        return Err(match avm_result.error_detail {
+            Some(detail) => AlgoError::AvmLogicSig {
+                source: Box::new(rejected),
+                message,
+                pc: detail.pc,
+                group_index: detail.group_index,
+                app_index: detail.app_index,
+                eval_states: detail.eval_states,
+                inner: detail.inner,
+            },
+            None => rejected,
+        });
     }
 
     // ── Collect fee_credit and txn_counter from child ──
@@ -5565,6 +5602,35 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
 
     fn group_index(&self) -> usize {
         self.group_index
+    }
+
+    fn past_eval_states(&self) -> Vec<AvmEvalStateDump> {
+        (0..=self.group_index)
+            .map(|i| {
+                if i == self.group_index {
+                    return AvmEvalStateDump {
+                        logs: self.logs.clone(),
+                        ..Default::default()
+                    };
+                }
+                let scratch = match self.scratch.get(i) {
+                    Some(Some(row)) => algo_avm::eval::trim_scratch(row.iter().map(|v| match v {
+                        TealValue::Uint(u) => AvmDiagnosticValue::Uint(*u),
+                        TealValue::Bytes(b) => AvmDiagnosticValue::Bytes(b.clone()),
+                    })),
+                    _ => Vec::new(),
+                };
+                AvmEvalStateDump {
+                    scratch,
+                    stack: Vec::new(),
+                    logs: self
+                        .group
+                        .get(i)
+                        .map(extract_logs_from_eval_delta)
+                        .unwrap_or_default(),
+                }
+            })
+            .collect()
     }
 
     // ---- Global fields ----
@@ -7099,11 +7165,14 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                     // go: the fee `Move` of `takeFee` fails with a
                     // `ledgercore.OverspendError`, reported by the inner group
                     // as `inner tx <i> failed: <err>`.
-                    let err_msg = format!(
-                        "inner tx {} failed: {}",
-                        i,
-                        algo_validate::overspend::overspend_error_text(&sender, &sender_acct, fee),
-                    );
+                    let overspend = AlgoError::Eval {
+                        message: algo_validate::overspend::overspend_error_text(
+                            &sender,
+                            &sender_acct,
+                            fee,
+                        ),
+                    };
+                    let (err_msg, failure) = inner_txn_failure(i, &txns[i].txn, &overspend);
                     if let Some(p) = self.tracer_ptr {
                         // go takes the fee inside the transaction's own
                         // before/after-txn frame, so `failed-at` names the
@@ -7112,7 +7181,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                         unsafe { &mut *p }.after_txn(i, Some(&err_msg));
                         unsafe { &mut *p }.after_txn_group(Some(&err_msg));
                     }
-                    return Err(AlgoError::Avm { message: err_msg });
+                    return Err(failure);
                 }
                 sender_acct.micro_algos -= fee;
                 self.store.set_account(&sender, sender_acct);
@@ -7339,7 +7408,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                     }
                     Err(e) => {
                         // Notify tracer of failed inner transaction.
-                        let err_msg = format!("inner tx {} failed: {}", i, e);
+                        let (err_msg, failure) = inner_txn_failure(i, &stxn.txn, &e);
                         if let Some(p) = self.tracer_ptr {
                             unsafe { &mut *p }.after_txn(i, Some(&err_msg));
                         }
@@ -7352,7 +7421,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                         if let Some(p) = self.tracer_ptr {
                             unsafe { &mut *p }.after_txn_group(Some(&err_msg));
                         }
-                        return Err(AlgoError::Avm { message: err_msg });
+                        return Err(failure);
                     }
                 }
             } else {
@@ -7416,7 +7485,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                         }
                     }
                     Err(e) => {
-                        let err_msg = format!("inner tx {} failed: {}", i, e);
+                        let (err_msg, failure) = inner_txn_failure(i, &stxn.txn, &e);
                         if let Some(p) = self.tracer_ptr {
                             unsafe { &mut *p }.after_txn(i, Some(&err_msg));
                         }
@@ -7428,7 +7497,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                         if let Some(p) = self.tracer_ptr {
                             unsafe { &mut *p }.after_txn_group(Some(&err_msg));
                         }
-                        return Err(AlgoError::Avm { message: err_msg });
+                        return Err(failure);
                     }
                 }
             }
