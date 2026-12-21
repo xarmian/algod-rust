@@ -109,6 +109,32 @@ pub struct AccountData {
     pub app_params: BTreeMap<u64, AppParams>,
 }
 
+impl AccountData {
+    /// go `BaseAccountData.IsEmpty` (`ledger/store/trackerdb/data.go`) and
+    /// `ledgercore.AccountData.IsZero`: whether any field other than
+    /// `update_round` is set. An empty account has no minimum balance, no row
+    /// and no trie element. Comparing with `AccountData::default()` is not the
+    /// same: it also looks at `update_round` (issue #2860).
+    pub fn is_empty(&self) -> bool {
+        *self
+            == Self {
+                update_round: self.update_round,
+                ..Self::default()
+            }
+    }
+
+    /// Prepare a record for being stored in `round` (0: no round to record).
+    /// go `makeCompactAccountDeltas` gives every account of the round's delta
+    /// `UpdateRound = round`; an empty one is deleted, so it carries none.
+    pub fn stamp_update_round(&mut self, round: u64) {
+        if self.is_empty() {
+            self.update_round = 0;
+        } else if round != 0 {
+            self.update_round = round;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 pub struct AssetHolding {
@@ -160,4 +186,34 @@ pub struct AppParams {
     /// boxes. Settable via the `app_params_set` opcode
     /// (`AppFamilyBoxAccess`, `foreignBoxVersion`/v5.0.0-stable).
     pub family_box_access: bool,
+}
+
+#[cfg(test)]
+mod is_empty_tests {
+    use super::AccountData;
+
+    /// Issue #2860, go `BaseAccountData.IsEmpty`.
+    #[test]
+    fn update_round_alone_does_not_make_an_account_non_empty() {
+        let mut account = AccountData {
+            update_round: 7,
+            ..Default::default()
+        };
+        assert!(account.is_empty());
+        account.stamp_update_round(8);
+        assert_eq!(account, AccountData::default());
+
+        account.total_created_apps = 1;
+        account.stamp_update_round(8);
+        assert!(!account.is_empty());
+        assert_eq!(account.update_round, 8);
+        account.stamp_update_round(0);
+        assert_eq!(account.update_round, 8);
+        account.rewards_base = 3;
+        account.total_created_apps = 0;
+        assert!(
+            !account.is_empty(),
+            "go keeps an account with a RewardsBase"
+        );
+    }
 }

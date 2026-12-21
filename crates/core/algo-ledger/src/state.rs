@@ -487,7 +487,8 @@ impl crate::store_trait::LedgerStore for LedgerState {
         self.accounts.get(addr).cloned()
     }
 
-    fn set_account(&mut self, addr: &Address, account: AccountData) {
+    fn set_account(&mut self, addr: &Address, mut account: AccountData) {
+        account.stamp_update_round(0);
         if self.trie.is_some() {
             let old = self.accounts.get(addr).cloned();
             self.pre_mutations.push(PreMutation::Account {
@@ -1152,7 +1153,7 @@ impl crate::store_trait::LedgerStore for LedgerState {
         let mut trie = MerkleTrie::new(ELEMENT_SIZE);
 
         // 1. Add all existing accounts to the trie.
-        for (addr, acct) in &self.accounts {
+        for (addr, acct) in self.accounts.iter().filter(|(_, a)| !a.is_empty()) {
             let elem = account_hash_v6(addr, acct);
             if let Err(e) = trie.add(&elem) {
                 tracing::warn!("enable_trie: add account failed: {}", e);
@@ -1273,14 +1274,14 @@ impl crate::store_trait::LedgerStore for LedgerState {
             match mutation {
                 PreMutation::Account { addr, old_data } => {
                     // Delete old element if it existed.
-                    if let Some(ref old) = old_data {
+                    if let Some(old) = old_data.as_ref().filter(|a| !a.is_empty()) {
                         let old_elem = account_hash_v6(&addr, old);
                         if let Err(e) = trie.delete(&old_elem) {
                             tracing::warn!("trie delete account failed: {}", e);
                         }
                     }
                     // Add new element if account still exists.
-                    if let Some(new_data) = self.accounts.get(&addr) {
+                    if let Some(new_data) = self.accounts.get(&addr).filter(|a| !a.is_empty()) {
                         let new_elem = account_hash_v6(&addr, new_data);
                         if let Err(e) = trie.add(&new_elem) {
                             tracing::warn!("trie add account failed: {}", e);

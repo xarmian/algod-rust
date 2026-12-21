@@ -879,6 +879,43 @@ fn repair_txtail_restored_txids(conn: &Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+/// SQL condition: the `accountbase` row encodes an empty account (a msgpack map
+/// without fields) and owns no resource.
+const EMPTY_ACCOUNT_ROW: &str = "data = x'80' \
+     AND NOT EXISTS (SELECT 1 FROM resources r WHERE r.addrid = accountbase.rowid)";
+
+const EMPTY_ACCOUNT_ROWS_DELETED_MARKER: &str = "algod_rust_empty_account_rows_deleted_v1";
+
+/// Before issue #2860 an emptied account kept its row, which go does not have
+/// and which is part of a catchpoint label. Delete such rows once per database;
+/// a `catchpointstate` marker (go ignores unknown keys) records it.
+fn delete_empty_account_rows_once(conn: &Connection) -> rusqlite::Result<()> {
+    let done: Option<i64> = conn
+        .query_row(
+            "SELECT intval FROM catchpointstate WHERE id = ?1",
+            [EMPTY_ACCOUNT_ROWS_DELETED_MARKER],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if done == Some(1) {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    let deleted = tx.execute(
+        &format!("DELETE FROM accountbase WHERE {EMPTY_ACCOUNT_ROW}"),
+        [],
+    )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO catchpointstate (id, intval) VALUES (?1, 1)",
+        [EMPTY_ACCOUNT_ROWS_DELETED_MARKER],
+    )?;
+    tx.commit()?;
+    if deleted > 0 {
+        tracing::info!(deleted, "deleted the rows of empty accounts");
+    }
+    Ok(())
+}
+
 /// Upgrade pre-G5 Rust DBs whose `resources.ctype` was declared `INTEGER`
 /// (nullable) to Go's post-migration shape `INTEGER NOT NULL DEFAULT -1`.
 /// SQLite can't change a column's `NOT NULL` in place, so we rebuild the
@@ -2759,6 +2796,12 @@ pub struct SqliteLedger {
     /// to a full sweep of every currently-online account.
     pending_online_touched: std::collections::HashSet<Address>,
 
+    /// Accounts written empty since `begin_block`. `commit_block` deletes the
+    /// rows that are still empty, as go's `accountsNewRoundImpl` does with
+    /// `newAcct.IsEmpty()` (issue #2860). An address may be here and no longer
+    /// be empty: the delete looks at the stored row.
+    pending_emptied: std::collections::HashSet<Address>,
+
     /// Candidate index for the proposer's knock-offline selection (issue
     /// #1885), built lazily from the account table and kept in step at
     /// `commit_block` from the written addresses. `RefCell`: built on first
@@ -3616,6 +3659,7 @@ impl SqliteLedger {
             online_history_checked: std::sync::atomic::AtomicBool::new(db_prefix_is_none),
             pending_totals_delta: AccountTotalsDelta::default(),
             pending_online_touched: std::collections::HashSet::new(),
+            pending_emptied: std::collections::HashSet::new(),
             knock_index: std::cell::RefCell::new(None),
             knock_dirty: std::collections::HashSet::new(),
             knock_fallback_divisor: crate::knock_index::DEFAULT_FALLBACK_DIVISOR,
@@ -4081,6 +4125,9 @@ impl SqliteLedger {
                 arr.copy_from_slice(&addr_bytes);
                 let addr = Address(arr);
                 let acct = decode_account_data(&data)?;
+                if acct.is_empty() {
+                    continue;
+                }
                 let elem = account_hash_v6(&addr, &acct);
                 trie.add(&elem).map_err(|e| AlgoError::Ledger {
                     message: format!("trie add account: {e}"),
@@ -4279,6 +4326,7 @@ impl SqliteLedger {
         // Issue #960: same reasoning as `pending_totals_delta` above -- start
         // this block's online-account-history touched-address set clean.
         self.pending_online_touched.clear();
+        self.pending_emptied.clear();
         Ok(())
     }
 
@@ -5260,6 +5308,7 @@ impl SqliteLedger {
             Vec::new()
         };
         self.record_online_account_history()?;
+        self.delete_emptied_accounts()?;
         if let Some(start) = accounts_writing_start {
             acctupdates_sample.accounts_writing_duration = start.elapsed();
         }
@@ -5455,6 +5504,27 @@ impl SqliteLedger {
         cfg: Option<crate::catchpoint::AutoCatchpointConfig>,
     ) {
         self.catchpoint_auto = cfg.filter(|c| c.interval > 0);
+        if self.catchpoint_auto.is_some() {
+            if let Err(e) = delete_empty_account_rows_once(&self.conn) {
+                tracing::warn!(error = %e, "could not delete the rows of empty accounts; the labels of our own catchpoints may be wrong");
+            }
+        }
+    }
+
+    /// go `accountsNewRoundImpl` (`ledger/acctdeltas.go`): an account that is
+    /// empty after the round has no row (issue #2860).
+    fn delete_emptied_accounts(&mut self) -> Result<(), AlgoError> {
+        for addr in std::mem::take(&mut self.pending_emptied) {
+            self.conn
+                .execute_cached(
+                    &format!("DELETE FROM accountbase WHERE address = ?1 AND {EMPTY_ACCOUNT_ROW}"),
+                    params![addr.0.as_slice()],
+                )
+                .map_err(|e| AlgoError::Ledger {
+                    message: format!("delete the row of empty account {addr}: {e}"),
+                })?;
+        }
+        Ok(())
     }
 
     /// Configure (or disable, with `None`) the periodic "AccountUpdates
@@ -5991,6 +6061,7 @@ impl SqliteLedger {
         // writes were undone with the transaction.
         self.pending_totals_delta = AccountTotalsDelta::default();
         self.pending_online_touched.clear();
+        self.pending_emptied.clear();
         // The in-memory lease table is not covered by the SQL transaction.
         if let Some(snapshot) = self.lease_snapshot.take() {
             if self.lease_table.replace_with(snapshot) {
@@ -8751,6 +8822,9 @@ impl SqliteLedger {
         // `record_online_account_history` (called from `commit_block`)
         // considers it for a new `onlineaccounts` history row.
         self.pending_online_touched.insert(*addr);
+        if account.is_empty() {
+            self.pending_emptied.insert(*addr);
+        }
         if !self.in_block {
             self.knock_dirty.insert(*addr);
         }
@@ -9443,11 +9517,9 @@ impl LedgerStore for SqliteLedger {
 
     fn set_account(&mut self, addr: &Address, mut account: AccountData) {
         // go `makeCompactAccountDeltas`: every account of the round's delta
-        // gets `UpdateRound = round` (issue #2748). A zeroed record is
-        // deleted by go, so it is left as is.
-        if self.update_round_stamp != 0 && account != AccountData::default() {
-            account.update_round = self.update_round_stamp;
-        }
+        // gets `UpdateRound = round` (issue #2748). An empty record is
+        // deleted at the commit, as in go, so it carries none.
+        account.stamp_update_round(self.update_round_stamp);
         self.undo_note_account(addr);
         let _st = crate::follow_timing::StateTimer::write();
         // Write-through with exactly what a read of the stored blob returns.
@@ -10332,14 +10404,14 @@ impl LedgerStore for SqliteLedger {
             match mutation {
                 SqlitePreMutation::Account { addr, old_data } => {
                     // Delete old element.
-                    if let Some(ref old) = old_data {
+                    if let Some(old) = old_data.as_ref().filter(|a| !a.is_empty()) {
                         let old_elem = account_hash_v6(&addr, old);
                         if let Err(e) = trie.delete(&old_elem) {
                             tracing::warn!("trie delete account failed: {}", e);
                         }
                     }
                     // Add new element if account still exists.
-                    if let Some(new_data) = self.get_account(&addr) {
+                    if let Some(new_data) = self.get_account(&addr).filter(|a| !a.is_empty()) {
                         let new_elem = account_hash_v6(&addr, &new_data);
                         if let Err(e) = trie.add(&new_elem) {
                             tracing::warn!("trie add account failed: {}", e);
@@ -19789,6 +19861,7 @@ mod tests {
             acctupdates_stats: _,
             acctupdates_stats_gate: _,
             retention: _,
+            pending_emptied: _, // cleared by rollback
             last_commit_wall_time: _,
         } = l;
     }
