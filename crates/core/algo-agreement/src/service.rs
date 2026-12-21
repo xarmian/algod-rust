@@ -181,6 +181,8 @@ where
 pub struct ServiceHandle {
     /// Signal to tell both loops to quit.
     quit: Arc<AtomicBool>,
+    /// Wakes the demux loop from its wait for the next event.
+    quit_demux: crossbeam_channel::Sender<()>,
     /// Join handles for the spawned threads.
     threads: Vec<thread::JoinHandle<()>>,
 }
@@ -188,10 +190,12 @@ pub struct ServiceHandle {
 impl ServiceHandle {
     /// Shut down the agreement service, waiting for all threads to finish.
     ///
-    /// Mirrors Go's `Service.Shutdown()`.
+    /// Mirrors Go's `Service.Shutdown()`, whose cancelled context ends the
+    /// demux's wait: the service stops now, not at its next event or timeout.
     pub fn shutdown(self) {
         debug!("agreement service is stopping");
         self.quit.store(true, Ordering::SeqCst);
+        let _ = self.quit_demux.try_send(());
         for handle in self.threads {
             let _ = handle.join();
         }
@@ -477,7 +481,6 @@ where
                     ready_rx,
                     pseudo_rx,
                     demux,
-                    quit_demux_tx,
                     crypto,
                     monitor_demux,
                     vote_verifier,
@@ -490,6 +493,7 @@ where
 
         ServiceHandle {
             quit,
+            quit_demux: quit_demux_tx,
             threads: vec![main_handle, demux_handle],
         }
     }
@@ -1441,7 +1445,6 @@ fn demux_loop<N, L, BV, C, M>(
     ready: mpsc::Receiver<ExternalDemuxSignals>,
     pseudo_rx: mpsc::Receiver<Vec<ExternalEvent>>,
     mut demux: Demux,
-    quit_demux_tx: crossbeam_channel::Sender<()>,
     crypto: C,
     monitor: Arc<Mutex<M>>,
     vote_verifier: Arc<AsyncVoteVerifier>,
@@ -1586,7 +1589,6 @@ fn demux_loop<N, L, BV, C, M>(
     demux.quit();
     crypto.quit();
     vote_verifier.quit();
-    let _ = quit_demux_tx.send(());
     let _ = input.send(None);
     debug!("agreement demux loop exited");
 }
@@ -2196,14 +2198,17 @@ mod tests {
     fn service_handle_shutdown_signals_quit() {
         let quit = Arc::new(AtomicBool::new(false));
         let quit_clone = quit.clone();
+        let (quit_demux, quit_demux_rx) = crossbeam_channel::bounded(1);
         let handle = ServiceHandle {
             quit: quit_clone,
+            quit_demux,
             threads: Vec::new(),
         };
 
         assert!(!quit.load(Ordering::SeqCst));
         handle.shutdown();
         assert!(quit.load(Ordering::SeqCst));
+        assert!(quit_demux_rx.try_recv().is_ok(), "the demux loop is woken");
     }
 
     /// Port of go-algorand's `TestAgreementServiceStartDeadline`
