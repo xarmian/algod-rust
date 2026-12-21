@@ -27,7 +27,9 @@
 // proposalStore and voteAggregator) through scripted event sequences about
 // held proposal payloads (go v5.1.1 `held`, `requestOrHold`, `resumeHeld`,
 // `verifyHeldPayload`, the cancelled payloadVerified re-pipelining and the
-// proposalManager round-age checks) and writes, per scenario, the script and
+// proposalManager round-age checks) and about payloads that arrive undecoded
+// (go v5.1.2 `decodeAttempted` and the canonical-encoding check, issue #2804),
+// and writes, per scenario, the script and
 // what go did after every step (the player's round/period/step and the
 // actions it emitted) to $PS_OUT as JSONL. The rows are committed as
 // crates/core/algo-agreement/tests/fixtures/payload_store/scenarios.jsonl and
@@ -41,8 +43,10 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strings"
 	"testing"
 
+	"github.com/algorand/msgp/msgp"
 	"github.com/stretchr/testify/require"
 
 	"github.com/algorand/go-algorand/protocol"
@@ -54,12 +58,15 @@ type psProp struct {
 }
 
 type psStep struct {
-	Op        string `json:"op"` // vote, payload_present, payload_verified, bundle
+	Op        string `json:"op"` // vote, payload_present, payload_verified, bundle, wire_present
 	Round     uint64 `json:"round,omitempty"`
 	Period    uint64 `json:"period,omitempty"`
 	Step      uint64 `json:"step,omitempty"`
 	Prop      string `json:"prop,omitempty"` // "" for the bottom value
 	Cancelled bool   `json:"cancelled,omitempty"`
+	// Wire is how the payload is encoded (see psWire): of a wire_present, the
+	// bytes received; of a vote, the bytes the EncodingDigest voted for is of.
+	Wire string `json:"wire,omitempty"`
 }
 
 type psResult struct {
@@ -67,6 +74,8 @@ type psResult struct {
 	Period  uint64   `json:"period"`
 	Step    uint64   `json:"step"`
 	Actions []string `json:"actions"`
+	// Refused is why a wire_present payload was ignored (see psRefused).
+	Refused string `json:"refused,omitempty"`
 }
 
 type psScenario struct {
@@ -75,6 +84,41 @@ type psScenario struct {
 	Props   []psProp   `json:"props"`
 	Steps   []psStep   `json:"steps"`
 	Results []psResult `json:"results"`
+}
+
+// psWire encodes a proposal payload without a prior vote.
+func psWire(t *testing.T, up unauthenticatedProposal, form string) []byte {
+	b := protocol.Encode(&transmittedPayload{unauthenticatedProposal: up})
+	switch form {
+	case "canonical":
+		return b
+	case "map32": // decodes to the same proposal, but is not canonical
+		n, _, rest, err := msgp.ReadMapHeaderBytes(b)
+		require.NoError(t, err)
+		return append([]byte{0xdf, 0, 0, byte(n >> 8), byte(n)}, rest...)
+	case "trailing": // decodes too: protocol.Decode ignores what follows
+		return append(b, 0x00)
+	case "unknown_key": // does not decode
+		n, _, rest, err := msgp.ReadMapHeaderBytes(b)
+		require.NoError(t, err)
+		return append(append([]byte{0xdf, 0, 0, 0, byte(n + 1)}, rest...), 0xa2, 'z', 'z', 0x00)
+	}
+	t.Fatalf("wire form %q", form)
+	return nil
+}
+
+func psRefused(err error) string {
+	for class, text := range map[string]string{
+		"unwanted":     "wants a payload",
+		"no_match":     "matches no proposal-value",
+		"noncanonical": "proposal payload is not canonically encoded",
+		"other_round":  "ignoring proposal payload for round",
+	} {
+		if strings.Contains(err.Error(), text) {
+			return class
+		}
+	}
+	return "undecodable"
 }
 
 func psSummarize(a action) (string, bool) {
@@ -110,7 +154,29 @@ func psScenarios() []psScenario {
 	bundle := func(rnd, per, st uint64, prop string) psStep {
 		return psStep{Op: "bundle", Round: rnd, Period: per, Step: st, Prop: prop}
 	}
+	voteWire := func(rnd, per uint64, prop, form string) psStep {
+		return psStep{Op: "vote", Round: rnd, Period: per, Step: 0, Prop: prop, Wire: form}
+	}
+	wire := func(prop, form string) psStep { return psStep{Op: "wire_present", Prop: prop, Wire: form} }
 	return []psScenario{
+		{Name: "wire_wanted_payload_is_decoded_once", Start: start, Props: A,
+			Steps: []psStep{vote(r, 0, "A"), wire("A", "canonical"), wire("A", "canonical")}},
+		{Name: "wire_payload_nobody_voted_for", Start: start, Props: A,
+			Steps: []psStep{wire("A", "canonical"), vote(r, 0, "A"), wire("A", "canonical")}},
+		{Name: "wire_undecodable_payload_is_decoded_once", Start: start, Props: A,
+			Steps: []psStep{voteWire(r, 0, "A", "unknown_key"), wire("A", "unknown_key"), wire("A", "unknown_key"), wire("A", "canonical")}},
+		{Name: "wire_noncanonical_payload_is_decoded_once", Start: start, Props: A,
+			Steps: []psStep{voteWire(r, 0, "A", "map32"), wire("A", "map32"), wire("A", "map32"), wire("A", "canonical")}},
+		{Name: "wire_unmatched_encoding_does_not_use_up_the_attempt", Start: start, Props: A,
+			Steps: []psStep{vote(r, 0, "A"), wire("A", "map32"), wire("A", "trailing"), wire("A", "canonical")}},
+		{Name: "wire_noncanonical_payload_does_not_fill_the_canonical_value", Start: start, Props: A,
+			Steps: []psStep{voteWire(r, 0, "A", "map32"), vote(r, 1, "A"), wire("A", "map32"), wire("A", "map32"), wire("A", "canonical"), wire("A", "canonical")}},
+		{Name: "wire_undecodable_payload_of_the_next_round", Start: start, Props: []psProp{{"A", r + 1}},
+			Steps: []psStep{voteWire(r+1, 0, "A", "unknown_key"), wire("A", "unknown_key"), wire("A", "unknown_key")}},
+		{Name: "wire_payload_two_rounds_ahead", Start: start, Props: []psProp{{"A", r + 2}},
+			Steps: []psStep{wire("A", "canonical")}},
+		{Name: "wire_attempt_outlives_a_second_vote_for_the_value", Start: start, Props: A,
+			Steps: []psStep{voteWire(r, 0, "A", "trailing"), wire("A", "trailing"), voteWire(r, 1, "A", "trailing"), wire("A", "trailing")}},
 		{Name: "current_period_payload_is_verified", Start: start, Props: A,
 			Steps: []psStep{vote(r, 0, "A"), present("A")}},
 		{Name: "future_period_payload_is_held", Start: start, Props: A,
@@ -171,11 +237,21 @@ func psRun(t *testing.T, sc *psScenario) {
 		var in event
 		switch s.Op {
 		case "vote":
-			vv := helper.MakeVerifiedVote(t, voter, round(s.Round), period(s.Period), step(s.Step), values[s.Prop])
+			pv := values[s.Prop]
+			if s.Wire != "" {
+				d, err := payloadEncodingDigest(psWire(t, payloads[s.Prop].u(), s.Wire))
+				require.NoError(t, err)
+				pv.EncodingDigest = d
+			}
+			vv := helper.MakeVerifiedVote(t, voter, round(s.Round), period(s.Period), step(s.Step), pv)
 			voter++
 			in = messageEvent{T: voteVerified, Input: message{Vote: vv, UnauthenticatedVote: vv.u()}, Proto: proto}
 		case "payload_present":
 			in = messageEvent{T: payloadPresent, Input: message{UnauthenticatedProposal: payloads[s.Prop].u(), messageHandle: "h"}, Proto: proto}
+		case "wire_present":
+			o, err := decodeProposal(psWire(t, payloads[s.Prop].u(), s.Wire))
+			require.NoError(t, err)
+			in = messageEvent{T: payloadPresent, Input: message{UnauthenticatedProposal: o.(compoundMessage).Proposal, messageHandle: "h"}, Proto: proto}
 		case "payload_verified":
 			m := message{Proposal: *payloads[s.Prop], UnauthenticatedProposal: payloads[s.Prop].u()}
 			ev := messageEvent{T: payloadVerified, Proto: proto}
@@ -208,6 +284,9 @@ func psRun(t *testing.T, sc *psScenario) {
 			if w, ok := e.(wrappedActionEvent); ok {
 				if str, ok := psSummarize(w.action); ok {
 					res.Actions = append(res.Actions, str)
+				}
+				if na, ok := w.action.(networkAction); ok && s.Op == "wire_present" && na.T == ignore {
+					res.Refused = psRefused(na.Err)
 				}
 			}
 		}

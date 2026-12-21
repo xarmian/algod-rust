@@ -1420,8 +1420,8 @@ mod tests {
     /// go's `decodeProposal` reads only the prefix of a proposal payload, so
     /// the demux passes on a payload whose payset is malformed (go v5.1.1
     /// moved `proposalCarriesInvalidTxn` and the payset decode out of the
-    /// demux): the payload is refused when the player decodes it, even if its
-    /// proposal-value is waiting for it. `encoded` is the payload received.
+    /// demux): the payload is refused when the player decodes it. `encoded` is
+    /// the payload received.
     fn assert_refused_when_decoded(result: Option<ExternalEvent>, encoded: &[u8], why: &str) {
         let event = result
             .unwrap_or_else(|| panic!("{why}: the demux passes the payload on undecoded"))
@@ -1432,9 +1432,9 @@ mod tests {
         assert_eq!(me.t, EventType::PayloadPresent, "{why}");
         let stub = me.input.unauthenticated_proposal;
         assert!(stub.deferred_payload.is_some(), "{why}: payload deferred");
-        let wanted = crate::payload_deferral::payload_encoding_digest(encoded).unwrap();
+        assert_eq!(stub.deferred_payload.as_deref(), Some(encoded), "{why}");
         assert!(
-            crate::payload_deferral::decode_deferred_payload(&stub, &[wanted]).is_err(),
+            crate::payload_deferral::decode_deferred_payload(&stub).is_err(),
             "{why}: the deferred decode must refuse the payload"
         );
     }
@@ -1537,8 +1537,7 @@ mod tests {
             panic!("expected a message event")
         };
         let received = me.input.unauthenticated_proposal;
-        let wanted = crate::payload_deferral::payload_encoding_digest(&encoded).unwrap();
-        assert!(crate::payload_deferral::decode_deferred_payload(&received, &[wanted]).is_ok());
+        assert!(crate::payload_deferral::decode_deferred_payload(&received).is_ok());
         assert!(
             stub.disconnected.lock().unwrap().is_empty(),
             "a proposal that is passed on must not disconnect the peer"

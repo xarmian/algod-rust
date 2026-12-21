@@ -38,9 +38,10 @@
 //	proposal  decodeProposal (the demux tokenizer): ok, the stub's round /
 //	          original period / original proposer, the prior vote after
 //	          clearPKSigOld
-//	deferred  decodeDeferredPayload given the stub, once with the payload's
-//	          own digest wanted, once with none, once with another: ok, and
-//	          on success the decoded proposal's digests
+//	deferred  decodeDeferredPayload given the stub: ok, and on success the
+//	          decoded proposal's digests (go v5.1.2 decodes the bytes the
+//	          digest is of and refuses a payload that is not canonically
+//	          encoded; the player matches the digest before, issue #2804)
 //
 // The rows are committed as
 // crates/core/algo-agreement/tests/fixtures/payload_deferral/cases.jsonl and
@@ -112,7 +113,7 @@ type pdRow struct {
 	Enc      pdHash                 `json:"enc"`
 	Digest   pdHash                 `json:"digest"`
 	Proposal pdProposal             `json:"proposal"`
-	Deferred map[string]*pdDeferred `json:"deferred,omitempty"`
+	Deferred *pdDeferred `json:"deferred,omitempty"`
 }
 
 func pdSum(b []byte) string {
@@ -288,6 +289,77 @@ func pdPayload(block bookkeeping.Block, oper period, vote unauthenticatedVote) [
 	return protocol.Encode(&tp)
 }
 
+// pdNonCanonicalTxns adds payloads which differ from data, a payload with two
+// payments, only in how a transaction of the payset is encoded.
+func pdNonCanonicalTxns(t *testing.T, add func(string, []byte), tag string, data []byte) {
+	entries, ok := pdSplit(data)
+	require.True(t, ok)
+	ti := pdFind(entries, "txns")
+	n, _, rest, err := msgp.ReadArrayHeaderBytes(entries[ti].val)
+	require.NoError(t, err)
+	require.Equal(t, 2, n)
+	after, err := msgp.Skip(rest)
+	require.NoError(t, err)
+	stib := rest[:len(rest)-len(after)]
+	stibEntries, ok := pdSplit(stib)
+	require.True(t, ok)
+	xi := pdFind(stibEntries, "txn")
+	txn, ok := pdSplit(stibEntries[xi].val)
+	require.True(t, ok)
+	put := func(name string, newStib []byte) {
+		val := append(append([]byte{0x92}, newStib...), after...)
+		add(tag+"_"+name, pdMap(pdReplaceVal(entries, "txns", val)))
+	}
+	putTxn := func(name string, e []pdEntry) {
+		put(name, pdMap(pdReplaceVal(stibEntries, "txn", pdMap(e))))
+	}
+	putTxn("same", txn) // the canonical encoding again
+	with := func(k string, val []byte) []pdEntry {
+		i := 0
+		for i < len(txn) && txn[i].str < k {
+			i++
+		}
+		return pdInsert(txn, i, pdEntry{key: pdKey(k), val: val, str: k})
+	}
+	for _, f := range []struct {
+		name, key string
+		val       []byte
+	}{
+		{"empty_apat", "apat", []byte{0x90}}, {"nil_apat", "apat", []byte{0xc0}},
+		{"empty_apaa", "apaa", []byte{0x90}}, {"empty_apbx", "apbx", []byte{0x90}},
+		{"empty_apal", "apal", []byte{0x90}}, {"empty_apap", "apap", []byte{0xc4, 0}},
+		{"empty_note", "note", []byte{0xc4, 0}}, {"zero_apid", "apid", []byte{0x00}},
+		{"empty_apar", "apar", []byte{0x80}}, {"empty_sp", "sp", []byte{0x80}},
+		{"empty_hb", "hb", []byte{0x80}}, {"nil_hb", "hb", []byte{0xc0}},
+		{"false_afrz", "afrz", []byte{0xc2}}, {"empty_gen", "gen", []byte{0xa0}},
+	} {
+		putTxn("txn_"+f.name, with(f.key, f.val))
+	}
+	putTxn("txn_dup_fee", pdInsert(txn, 0, txn[pdFind(txn, "fee")]))
+	rev := make([]pdEntry, len(txn))
+	for i, e := range txn {
+		rev[len(txn)-1-i] = e
+	}
+	putTxn("txn_reversed", rev)
+	putTxn("txn_wide_amt", pdReplaceVal(txn, "amt", []byte{0xce, 0, 0, 0, 5}))
+	put("txn_map16", pdMap(pdReplaceVal(stibEntries, "txn", pdJoin([]byte{0xde, 0, byte(len(txn))}, txn))))
+	for _, f := range []struct {
+		name, key string
+		val       []byte
+	}{
+		{"empty_dt", "dt", []byte{0x80}}, {"empty_lsig", "lsig", []byte{0x80}},
+		{"empty_msig", "msig", []byte{0x80}}, {"empty_pqsig", "pqsig", []byte{0x80}},
+		{"false_hgi", "hgi", []byte{0xc2}},
+		{"empty_dt_lg", "dt", []byte{0x81, 0xa2, 'l', 'g', 0x90}},
+		{"empty_dt_itx", "dt", []byte{0x81, 0xa3, 'i', 't', 'x', 0x90}},
+		{"empty_dt_gd", "dt", []byte{0x81, 0xa2, 'g', 'd', 0x80}},
+	} {
+		put("stib_"+f.name, pdMap(append([]pdEntry{{key: pdKey(f.key), val: f.val, str: f.key}}, stibEntries...)))
+	}
+	put("stib_map16", pdJoin([]byte{0xde, 0, byte(len(stibEntries))}, stibEntries))
+	add(tag+"_txns_array16", pdMap(pdReplaceVal(entries, "txns", append([]byte{0xdc, 0, 2}, rest...))))
+}
+
 func pdCases(t *testing.T) []pdCase {
 	var cases []pdCase
 	add := func(name string, data []byte) {
@@ -367,6 +439,9 @@ func pdCases(t *testing.T) []pdCase {
 	}
 	add("oversized_group", pdPayload(pdBlock(protocol.ConsensusCurrentVersion, 7, pdGrouped(big)), 2, pv))
 	add("max_group", pdPayload(pdBlock(protocol.ConsensusCurrentVersion, 7, pdGrouped(big[:16])), 2, pv))
+
+	pdNonCanonicalTxns(t, add, "noncanon", base)
+	pdNonCanonicalTxns(t, add, "noncanon_novote", noVote)
 
 	// seeds
 	if seeds := os.Getenv("PD_SEEDS"); seeds != "" {
@@ -643,23 +718,15 @@ func pdOne(c pdCase) (row pdRow) {
 	row.Proposal = pdProposal{Ok: true, Round: uint64(cm.Proposal.Round()), Oper: uint64(cm.Proposal.OriginalPeriod),
 		Oprop: hex.EncodeToString(cm.Proposal.OriginalProposer[:]), Vote: pdSum(protocol.Encode(&cm.Vote))}
 
-	row.Deferred = map[string]*pdDeferred{}
-	wanted := map[string][]crypto.Digest{"none": nil, "other": {{0xee}}}
-	if row.Digest.Ok {
-		wanted["own"] = []crypto.Digest{d}
-		wanted["own_and_other"] = []crypto.Digest{{0xee}, d}
-	}
-	for name, w := range wanted {
-		up, err := decodeDeferredPayload(cm.Proposal, w)
-		res := &pdDeferred{Ok: err == nil}
-		if err != nil {
-			res.Err = err.Error()
-		} else {
-			res.BlockDigest = hex.EncodeToString(func() []byte { x := up.Digest(); return x[:] }())
-			e := crypto.HashObj(up)
-			res.EncDigest = hex.EncodeToString(e[:])
-		}
-		row.Deferred[name] = res
+	up, err := decodeDeferredPayload(cm.Proposal)
+	row.Deferred = &pdDeferred{Ok: err == nil}
+	if err != nil {
+		row.Deferred.Err = err.Error()
+	} else {
+		x := up.Digest()
+		row.Deferred.BlockDigest = hex.EncodeToString(x[:])
+		e := crypto.HashObj(up)
+		row.Deferred.EncDigest = hex.EncodeToString(e[:])
 	}
 	return row
 }

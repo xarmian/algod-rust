@@ -1075,6 +1075,10 @@ impl Player {
     /// period and proposer is waiting for a payload, it does not hash the
     /// payload either.
     ///
+    /// A proposal-value stops waiting once a payload with its encoding digest
+    /// is decoded here, whether or not that payload fills its blockAssembler
+    /// (see `BlockAssembler::decode_attempted`).
+    ///
     /// It refuses a payload of any round but `round` and `round + 1`. The
     /// proposalManager would send it to the proposalStore of `round + 1`,
     /// where it matches nothing.
@@ -1093,15 +1097,15 @@ impl Player {
                 rnd.0, self.round.0
             ));
         }
-        let qe = Event::WantedPayloads(crate::events::WantedPayloadsEvent {
+        let mut qe = crate::events::WantedPayloadsEvent {
             round: rnd,
             original_period: deferred.original_period,
             original_proposer: deferred.original_proposer,
-            encoding_digests: Vec::new(),
-        });
+            ..Default::default()
+        };
         let ce = match router.dispatch(
             self,
-            qe,
+            Event::WantedPayloads(qe.clone()),
             StateMachineTag::ProposalMachineRound,
             rnd,
             Period(0),
@@ -1117,8 +1121,25 @@ impl Player {
                 deferred.original_period.0, deferred.original_proposer
             ));
         }
-        crate::payload_deferral::decode_deferred_payload(deferred, &ce.encoding_digests)
-            .map_err(|e| e.0)
+        let data = deferred.deferred_payload.as_deref().unwrap_or(&[]);
+        let digest = crate::payload_deferral::payload_encoding_digest(data).map_err(|e| e.0)?;
+        if !ce.encoding_digests.contains(&digest) {
+            return Err(
+                "proposalStore: payload encoding matches no proposal-value waiting for a payload"
+                    .to_string(),
+            );
+        }
+        qe.decoding = Some(digest);
+        router.dispatch(
+            self,
+            Event::WantedPayloads(qe),
+            StateMachineTag::ProposalMachineRound,
+            rnd,
+            Period(0),
+            Step(0),
+            params,
+        );
+        crate::payload_deferral::decode_deferred_payload(deferred).map_err(|e| e.0)
     }
 
     /// Logs the proposalManager's verdict on a payload like go's

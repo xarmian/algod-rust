@@ -85,6 +85,18 @@ pub struct BlockAssembler {
     /// was in the cryptoVerifier.
     #[serde(skip)]
     pub held: bool,
+
+    /// Set once `Player::decode_payload_if_wanted` has matched a payload to
+    /// this proposal-value's encoding digest and is about to decode it. The
+    /// proposer chose that digest, so the payload may not decode, or may have
+    /// another proposal-value. The digest fixes the payload's contents, so no
+    /// other copy does better, and `ReadWantedPayloads` stops reporting the
+    /// proposal-value.
+    ///
+    /// Not serialized, as in go: after a restart, one more payload is decoded
+    /// for such a proposal-value.
+    #[serde(skip)]
+    pub decode_attempted: bool,
 }
 
 impl BlockAssembler {
@@ -653,15 +665,27 @@ impl ProposalStore {
                     Event::WantedPayloads(ce) => ce,
                     _ => panic!("proposalStore: expected WantedPayloadsEvent"),
                 };
+                if let Some(decoding) = ce.decoding {
+                    for (pv, ea) in &mut self.assemblers {
+                        if pv.original_period == ce.original_period
+                            && pv.original_proposer == ce.original_proposer
+                            && pv.encoding_digest == decoding
+                        {
+                            ea.decode_attempted = true;
+                        }
+                    }
+                    return Event::WantedPayloads(ce);
+                }
                 // The proposal-values of the payload's original period and
-                // proposer that have neither been filled nor assembled.
+                // proposer that have neither been filled nor assembled, and
+                // for which no payload was decoded.
                 for (pv, ea) in &self.assemblers {
                     if pv.original_period != ce.original_period
                         || pv.original_proposer != ce.original_proposer
                     {
                         continue;
                     }
-                    if !ea.assembled && !ea.filled {
+                    if !ea.assembled && !ea.filled && !ea.decode_attempted {
                         ce.encoding_digests.push(pv.encoding_digest);
                     }
                 }
@@ -834,6 +858,7 @@ mod tests {
             assembled: true,
             authenticators: vec![vote],
             held: false,
+            decode_attempted: false,
         };
         let bytes = rmp_serde::to_vec_named(&ba).expect("msgpack serialize");
         let decoded: BlockAssembler = rmp_serde::from_slice(&bytes).expect("msgpack decode");
@@ -1469,11 +1494,13 @@ mod tests {
     }
 
     /// go's `held` is not serialized: after a crash, agreement does not
-    /// request validation of a held payload.
+    /// request validation of a held payload. Neither is `decodeAttempted`:
+    /// after a restart, one more payload is decoded for such a proposal-value.
     #[test]
-    fn block_assembler_held_is_not_serialized() {
+    fn block_assembler_held_and_decode_attempted_are_not_serialized() {
         let ba = BlockAssembler {
             held: true,
+            decode_attempted: true,
             filled: true,
             ..BlockAssembler::default()
         };
@@ -1481,6 +1508,7 @@ mod tests {
         let decoded: BlockAssembler = rmp_serde::from_slice(&bytes).expect("decode");
         assert!(decoded.filled);
         assert!(!decoded.held);
+        assert!(!decoded.decode_attempted);
     }
 
     /// `requestKey`/`requestOrHold`/`resumeHeld` (go v5.1.1): a payload whose
