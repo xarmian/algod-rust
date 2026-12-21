@@ -5379,26 +5379,6 @@ impl LedgerForCatchpointService for ParticipateCatchpointService {
     }
 }
 
-/// Serves `UniEnsBlockReq` gossip messages from the local ledger.
-///
-/// Mirrors `relay.rs`'s `BlockRequestHandler`.
-struct ParticipateBlockRequestHandler {
-    block_service: Arc<BlockService>,
-}
-
-#[async_trait::async_trait]
-impl algo_network::MessageHandler for ParticipateBlockRequestHandler {
-    async fn handle(&self, msg: algo_network::IncomingMessage) -> algo_network::OutgoingMessage {
-        let (response_topics, _guard) = self.block_service.handle_ws_block_request(&msg.data);
-        algo_network::OutgoingMessage {
-            action: algo_network::ForwardingPolicy::Respond,
-            tag: algo_network::Tag::TopicMsgResp,
-            payload: Vec::new(),
-            topics: Some(response_topics),
-        }
-    }
-}
-
 pub(crate) struct PoolLedgerAdapter {
     ledger: Arc<Mutex<SqliteLedger>>,
     /// Single-entry header cache: `block_hdr`/`consensus_params` are
@@ -8145,8 +8125,9 @@ pub async fn run(
                 ledger: ledger.clone(),
             }) as Arc<dyn LedgerForBlockService>,
             resolved_genesis_id.clone(),
-            0,
+            node_config.block_service_mem_cap,
         )
+        .with_proxy_field(&node_config.use_x_forwarded_for_address_field)
         .with_custom_fallback_endpoints(&node_config.block_service_custom_fallback_endpoints),
     );
     gossip_node.register_http_handler("/", block_service.http_router());
@@ -8278,12 +8259,16 @@ pub async fn run(
     // `EnableGossipBlockService` (go default: true, matching algod-rust's
     // prior always-on behavior) — gate the UniEnsBlockReq gossip-tag
     // handler so it can be turned off via config.json (issue #748).
-    if node_config.enable_gossip_block_service {
+    let block_request_handler = node_config.enable_gossip_block_service.then(|| {
+        algo_network::BlockRequestHandler::start(
+            Arc::clone(&block_service),
+            node_config.catchup_parallel_blocks,
+        )
+    });
+    if let Some(handler) = &block_request_handler {
         gossip_handlers.push(algo_network::handler::TaggedMessageHandler {
             tag: algo_network::Tag::UniEnsBlockReq,
-            handler: Arc::new(ParticipateBlockRequestHandler {
-                block_service: Arc::clone(&block_service),
-            }),
+            handler: handler.clone(),
         });
     }
 
@@ -8575,12 +8560,10 @@ pub async fn run(
         }];
         // See the matching `enable_gossip_block_service` gate on the
         // WS-gossip registration above (issue #748).
-        if node_config.enable_gossip_block_service {
+        if let Some(handler) = &block_request_handler {
             p2p_handlers.push(algo_network::handler::TaggedMessageHandler {
                 tag: algo_network::Tag::UniEnsBlockReq,
-                handler: Arc::new(ParticipateBlockRequestHandler {
-                    block_service: Arc::clone(&block_service),
-                }),
+                handler: handler.clone(),
             });
         }
         transport.multiplexer().register_handlers(p2p_handlers);
@@ -8961,6 +8944,7 @@ pub async fn run(
             // Issue #1251: inbound-gossip pool.test() rejection counters.
             .with_tx_pool_check_counter(tx_pool_check_counter.clone())
             .with_p2p_relay_counters(p2p_relay_counters.clone())
+            .with_block_service_counters(block_service.counters())
             // `GET /v2/node/peers` (issue #673): the WS gossip network is
             // always constructed (even in P2P-only mode it just reports no
             // connections — the "no leak" guarantee above), so it's always
@@ -9414,7 +9398,7 @@ mod tests {
         let block_service = BlockService::new(
             Arc::new(OneBlock) as Arc<dyn LedgerForBlockService>,
             "test-genesis".to_string(),
-            0,
+            algo_network::DEFAULT_BLOCK_SERVICE_MEM_CAP,
         );
         let tx_sync_service =
             algo_network::TxSyncService::new(Arc::new(NoTxs), "test-genesis".to_string(), 1 << 20);
@@ -9434,12 +9418,17 @@ mod tests {
         )
         .await;
 
+        let filter = algo_network::bloom::Filter::new(64, 1, 0).marshal_binary();
+        let filter = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE, filter);
+        let form = format!("bf={}", filter.replace('=', "%3D"));
         let mut stream = http.open_stream(&peer).await.expect("open P2P HTTP stream");
         algo_rest_client::write_request(
             &mut stream,
             format!(
                 "POST /v1/test-genesis/txsync HTTP/1.1\r\nHost: {peer}\r\n\
-                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+                 Content-Type: application/x-www-form-urlencoded\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{form}",
+                form.len()
             )
             .as_bytes(),
         )
@@ -9518,7 +9507,7 @@ mod tests {
                 block: algo_codec::canonical_encode_block(&block),
             }) as Arc<dyn LedgerForBlockService>,
             "test-genesis".to_string(),
-            0,
+            algo_network::DEFAULT_BLOCK_SERVICE_MEM_CAP,
         );
         GossipNode::register_http_handler(&listener, "/", block_service.http_router());
 
@@ -9562,8 +9551,8 @@ mod tests {
             block.is_ok(),
             "a go P2P peer fetches block 5 over /http/1.1: {block:?}"
         );
-        assert_ne!(
-            tx_sync_status, 404,
+        assert_eq!(
+            tx_sync_status, 200,
             "go's RegisterTxService serves /v1/{{genesis}}/txsync on the P2P network"
         );
     }
@@ -9580,8 +9569,8 @@ mod tests {
             ),
             "go's MakeBlockService registers no block route when EnableBlockService is false: {block:?}"
         );
-        assert_ne!(
-            tx_sync_status, 404,
+        assert_eq!(
+            tx_sync_status, 200,
             "the tx service is registered either way"
         );
     }

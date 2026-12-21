@@ -30,31 +30,42 @@
 //!
 //! ## WebSocket handler
 //!
-//! Handles incoming `UniEnsBlockReq` tagged messages, parses the request topics
+//! A [`BlockRequestHandler`] queues the incoming `UniEnsBlockReq` messages, one
+//! turn per host, and answers them one at a time: it parses the request topics
 //! (roundKey + requestDataType), looks up the block via the ledger trait, and
-//! responds with a `TopicMsgResp` containing blockData + certData.
+//! sends a `TopicMsgResp` containing blockData + certData.
 //!
 //! ## Memory cap
 //!
-//! Both HTTP and WS paths enforce a memory cap (default 500 MiB).  An
-//! `AtomicU64` tracks total bytes currently in-flight; when the cap is
-//! exceeded, the service returns 503 (HTTP) or an error topic (WS).
+//! Both HTTP and WS responses count, from the ledger read until they are sent
+//! or dropped, against a memory cap each (go `BlockServiceMemCap`). A request
+//! that comes while more than that is in use gets 503 (HTTP) or an error topic
+//! (WS). One host may have a fifth of the cap in HTTP responses.
 
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
+use async_trait::async_trait;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
-use http::StatusCode;
+use http::{Extensions, StatusCode};
 use http_body::Body as HttpBody;
 use url::Url;
 
+use crate::agreement_network::message_source;
 use crate::block_fetcher::decode_round_from_uvarint;
+use crate::fair_queue::FairQueue;
+use crate::forwarding_policy::ForwardingPolicy;
+use crate::handler::MessageHandler;
+use crate::message::{IncomingMessage, OutgoingMessage};
+use crate::request_response::hash_topics;
 use crate::topics::{
     Topic, Topics, BLOCK_AND_CERT_VALUE, BLOCK_DATA_KEY, CERT_DATA_KEY, ERROR_KEY,
     LATEST_ROUND_KEY, REQUEST_DATA_TYPE_KEY, ROUND_KEY,
@@ -87,6 +98,13 @@ const BLOCK_RESPONSE_LATEST_ROUND_HEADER: &str = "X-Latest-Round";
 /// prior divergence: this used to be `500 * 1024 * 1024` = 524,288,000, a
 /// binary-MiB approximation rather than go's literal decimal byte count).
 pub const DEFAULT_BLOCK_SERVICE_MEM_CAP: u64 = 500_000_000;
+
+/// How many hosts' HTTP block responses fit in the memory cap (go
+/// `httpHostMemoryShare`).
+const HTTP_HOST_MEMORY_SHARE: u64 = 5;
+
+/// go `blockServerCatchupRequestBufferSize`.
+const CATCHUP_REQUEST_BUFFER_SIZE: u64 = 10;
 
 // WS error messages matching Go constants.
 const NO_ROUND_NUMBER_ERR_MSG: &str = "can't find the round number";
@@ -306,12 +324,15 @@ pub struct BlockService {
     ledger: Arc<dyn LedgerForBlockService>,
     /// Genesis ID of this network (e.g. "mainnet-v1.0").
     genesis_id: String,
-    /// Total bytes currently tracked across concurrent HTTP requests.
-    http_mem_used: Arc<AtomicU64>,
-    /// Total bytes currently tracked across concurrent WS requests.
+    /// The HTTP responses being written.
+    http_memory: Arc<Mutex<HttpMemory>>,
+    /// Total bytes of the WS responses being sent.
     ws_mem_used: Arc<AtomicU64>,
-    /// Maximum bytes allowed in-flight before returning 503 / error.
+    /// go `memoryCap`: requests are refused while more bytes are in use.
     mem_cap: u64,
+    /// go `hostMemoryCap`: the same for the HTTP responses to one host.
+    host_mem_cap: u64,
+    counters: Arc<BlockServiceCounters>,
     /// Configured redirect-to-archival-peer fallback endpoints (go's
     /// `BlockServiceCustomFallbackEndpoints`/"Fast Catchup Backend",
     /// issue #955). Empty by default — matches go's `""` default, under
@@ -325,16 +346,32 @@ impl BlockService {
     ///
     /// - `ledger` — implementation of [`LedgerForBlockService`]
     /// - `genesis_id` — genesis identifier for path validation
-    /// - `mem_cap` — maximum bytes tracked in-flight (0 = unlimited)
+    /// - `mem_cap` — bytes in flight above which requests are refused
     pub fn new(ledger: Arc<dyn LedgerForBlockService>, genesis_id: String, mem_cap: u64) -> Self {
         Self {
             ledger,
             genesis_id,
-            http_mem_used: Arc::new(AtomicU64::new(0)),
+            http_memory: Arc::default(),
             ws_mem_used: Arc::new(AtomicU64::new(0)),
             mem_cap,
+            host_mem_cap: mem_cap / HTTP_HOST_MEMORY_SHARE,
+            counters: Arc::default(),
             fallback: Arc::new(FallbackEndpoints::empty()),
         }
+    }
+
+    /// Let one host use the whole memory cap if requests arrive through a proxy
+    /// (`UseXForwardedForAddressField`), and so all come from its address.
+    pub fn with_proxy_field(mut self, use_x_forwarded_for_address_field: &str) -> Self {
+        if !use_x_forwarded_for_address_field.is_empty() {
+            self.host_mem_cap = self.mem_cap;
+        }
+        self
+    }
+
+    /// The requests and responses that this service dropped.
+    pub fn counters(&self) -> Arc<BlockServiceCounters> {
+        Arc::clone(&self.counters)
     }
 
     /// Configure redirect-to-archival-peer fallback endpoints from go's
@@ -360,8 +397,10 @@ impl BlockService {
         let state = BlockServiceState {
             ledger: Arc::clone(&self.ledger),
             genesis_id: self.genesis_id.clone(),
-            mem_used: Arc::clone(&self.http_mem_used),
+            memory: Arc::clone(&self.http_memory),
             mem_cap: self.mem_cap,
+            host_mem_cap: self.host_mem_cap,
+            counters: Arc::clone(&self.counters),
             fallback: Arc::clone(&self.fallback),
         };
 
@@ -370,157 +409,210 @@ impl BlockService {
             .with_state(state)
     }
 
-    /// Handle an incoming WebSocket block request (`UniEnsBlockReq`).
-    ///
-    /// Parses the request topics, looks up the block, and returns a
-    /// `Topics` response suitable for sending as a `TopicMsgResp`, along
-    /// with an optional [`MemoryGuard`] that tracks the in-flight bytes.
-    ///
-    /// The caller **must** hold the returned `MemoryGuard` until the
-    /// response has been fully sent.  Dropping the guard releases the
-    /// tracked memory.
-    ///
-    /// Subject to the same memory cap as the HTTP path (tracked separately
-    /// on `ws_mem_used`).
-    pub fn handle_ws_block_request(&self, request_data: &[u8]) -> (Topics, Option<MemoryGuard>) {
-        // Check memory cap before processing (mem_cap == 0 means unlimited)
-        let mem_used = self.ws_mem_used.load(Ordering::Relaxed);
-        if self.mem_cap > 0 && mem_used >= self.mem_cap {
-            return (
-                Topics::from_vec(vec![Topic::new(
-                    ERROR_KEY,
-                    MEMORY_AT_CAPACITY_ERR_MSG.as_bytes().to_vec(),
-                )]),
-                None,
-            );
+    /// Answer a WebSocket block request (`UniEnsBlockReq`), and count the memory
+    /// of the response until it is sent or dropped (go `handleCatchupReq`).
+    async fn answer(&self, msg: &IncomingMessage) {
+        let Some(sender) = &msg.respond_to else {
+            tracing::debug!(sender = %msg.sender, "block request without a peer to answer");
+            return;
+        };
+        let (topics, size) = self.ws_response(&msg.data);
+        let on_release = (size > 0).then(|| {
+            self.ws_mem_used.fetch_add(size, Ordering::Relaxed);
+            let used = Arc::clone(&self.ws_mem_used);
+            Arc::new(move || {
+                used.fetch_sub(size, Ordering::Relaxed);
+            }) as Arc<dyn Fn() + Send + Sync>
+        });
+        let sent = sender
+            .respond_with_release(hash_topics(&msg.data), topics, on_release)
+            .await;
+        if let Err(error) = sent {
+            self.counters
+                .ws_responses_dropped
+                .fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(sender = %msg.sender, %error, "failed to answer a block request");
         }
+    }
 
-        // Parse the request topics
+    /// The response to a block request, and the size of the block and cert in
+    /// it.
+    fn ws_response(&self, request_data: &[u8]) -> (Topics, u64) {
+        let error = |text: &str| Topics::from_vec(vec![Topic::new(ERROR_KEY, text.as_bytes())]);
+        let used = self.ws_mem_used.load(Ordering::Relaxed);
+        if used > self.mem_cap {
+            tracing::info!(
+                used,
+                capacity = self.mem_cap,
+                "{MEMORY_AT_CAPACITY_ERR_MSG}"
+            );
+            self.counters
+                .ws_requests_dropped
+                .fetch_add(1, Ordering::Relaxed);
+            return (error(MEMORY_AT_CAPACITY_ERR_MSG), 0);
+        }
         let topics = match Topics::unmarshal(request_data) {
             Ok(t) => t,
-            Err(e) => {
-                return (
-                    Topics::from_vec(vec![Topic::new(ERROR_KEY, format!("{e}").into_bytes())]),
-                    None,
-                );
-            }
+            Err(e) => return (error(&e.to_string()), 0),
         };
-
-        // Extract round key
-        let round_bytes = match topics.get_value(ROUND_KEY) {
-            Some(b) => b,
-            None => {
-                return (
-                    Topics::from_vec(vec![Topic::new(
-                        ERROR_KEY,
-                        NO_ROUND_NUMBER_ERR_MSG.as_bytes().to_vec(),
-                    )]),
-                    None,
-                );
-            }
+        let Some(round_bytes) = topics.get_value(ROUND_KEY) else {
+            return (error(NO_ROUND_NUMBER_ERR_MSG), 0);
         };
-
-        // Extract request data type
-        let request_type = match topics.get_value(REQUEST_DATA_TYPE_KEY) {
-            Some(b) => b,
-            None => {
-                return (
-                    Topics::from_vec(vec![Topic::new(
-                        ERROR_KEY,
-                        NO_DATA_TYPE_ERR_MSG.as_bytes().to_vec(),
-                    )]),
-                    None,
-                );
-            }
+        let Some(request_type) = topics.get_value(REQUEST_DATA_TYPE_KEY) else {
+            return (error(NO_DATA_TYPE_ERR_MSG), 0);
         };
-
-        // Parse the round number from uvarint
-        let round = match decode_round_from_uvarint(round_bytes) {
-            Some(r) => r,
-            None => {
-                return (
-                    Topics::from_vec(vec![Topic::new(
-                        ERROR_KEY,
-                        ROUND_NUMBER_PARSE_ERR_MSG.as_bytes().to_vec(),
-                    )]),
-                    None,
-                );
-            }
+        let Some(round) = decode_round_from_uvarint(round_bytes) else {
+            return (error(ROUND_NUMBER_PARSE_ERR_MSG), 0);
         };
-
-        // Check request type
-        let request_type_str = String::from_utf8_lossy(request_type);
-        if request_type_str != BLOCK_AND_CERT_VALUE {
-            return (
-                Topics::from_vec(vec![Topic::new(
-                    ERROR_KEY,
-                    DATATYPE_UNSUPPORTED_ERR_MSG.as_bytes().to_vec(),
-                )]),
-                None,
-            );
-        }
 
         // A round above the ledger's latest is not in the ledger: answer from
         // the in-memory latest round, no database read (go: `ledgercore.
         // ErrNoEntry` -> `BlockNotAvailable` with the `latest` topic).
         let latest = self.ledger.latest_round();
-        if round > latest {
-            return (
-                Topics::from_vec(vec![
-                    Topic::new(ERROR_KEY, BLOCK_NOT_AVAILABLE_ERR_MSG.as_bytes().to_vec()),
-                    Topic::new(LATEST_ROUND_KEY, latest.to_be_bytes().to_vec()),
-                ]),
-                None,
-            );
-        }
-
-        // Fetch the block
-        match self.ledger.encoded_block_cert(round) {
+        let found = if round > latest {
+            Err(BlockServiceError::BlockNotAvailable {
+                round,
+                latest_round: Some(latest),
+            })
+        } else {
+            self.ledger.encoded_block_cert(round)
+        };
+        match found {
+            Ok(_) if request_type != BLOCK_AND_CERT_VALUE.as_bytes() => {
+                (error(DATATYPE_UNSUPPORTED_ERR_MSG), 0)
+            }
             Ok((block_data, cert_data)) => {
                 let cert_data = go_encoded_cert(cert_data);
-                let n = (block_data.len() + cert_data.len()) as u64;
-                // Track memory — the returned MemoryGuard releases it on drop.
-                self.ws_mem_used.fetch_add(n, Ordering::Relaxed);
-                let guard = MemoryGuard {
-                    mem_used: Arc::clone(&self.ws_mem_used),
-                    bytes: n,
-                };
+                let size = (block_data.len() + cert_data.len()) as u64;
                 (
                     Topics::from_vec(vec![
                         Topic::new(BLOCK_DATA_KEY, block_data),
                         Topic::new(CERT_DATA_KEY, cert_data),
                     ]),
-                    Some(guard),
+                    size,
                 )
             }
-            Err(BlockServiceError::BlockNotAvailable { latest_round, .. }) => {
-                let mut resp = vec![Topic::new(
-                    ERROR_KEY,
-                    BLOCK_NOT_AVAILABLE_ERR_MSG.as_bytes().to_vec(),
-                )];
-                if let Some(latest) = latest_round {
-                    resp.push(Topic::new(LATEST_ROUND_KEY, latest.to_be_bytes().to_vec()));
+            Err(e) => {
+                let mut resp = error(BLOCK_NOT_AVAILABLE_ERR_MSG);
+                if let BlockServiceError::BlockNotAvailable {
+                    latest_round: Some(latest),
+                    ..
+                } = e
+                {
+                    let latest = latest.to_be_bytes().to_vec();
+                    resp.0.push(Topic::new(LATEST_ROUND_KEY, latest));
                 }
-                (Topics::from_vec(resp), None)
+                (resp, 0)
             }
-            Err(_) => (
-                Topics::from_vec(vec![Topic::new(
-                    ERROR_KEY,
-                    BLOCK_NOT_AVAILABLE_ERR_MSG.as_bytes().to_vec(),
-                )]),
-                None,
+        }
+    }
+}
+
+/// The requests and responses that a [`BlockService`] dropped.
+#[derive(Debug, Default)]
+pub struct BlockServiceCounters {
+    ws_requests_dropped: AtomicU64,
+    http_requests_dropped: AtomicU64,
+    ws_requests_queue_dropped: AtomicU64,
+    ws_responses_dropped: AtomicU64,
+}
+
+impl BlockServiceCounters {
+    /// The Prometheus text of the counters, under go's names.
+    #[must_use]
+    pub fn to_prometheus_text(&self) -> String {
+        [
+            (
+                "ws_reqs_dropped",
+                "websocket block requests dropped due to memory capacity",
+                &self.ws_requests_dropped,
             ),
+            (
+                "http_reqs_dropped",
+                "http block requests dropped due to memory capacity",
+                &self.http_requests_dropped,
+            ),
+            (
+                "ws_reqs_queue_dropped",
+                "websocket block requests dropped because the request queue was full",
+                &self.ws_requests_queue_dropped,
+            ),
+            (
+                "ws_resps_dropped",
+                "websocket block responses dropped because the peer's send queue was full",
+                &self.ws_responses_dropped,
+            ),
+        ]
+        .iter()
+        .map(|(name, help, count)| {
+            let name = format!("algod_rpcs_{name}");
+            let count = count.load(Ordering::Relaxed);
+            format!("# HELP {name} Number of {help}\n# TYPE {name} counter\n{name} {count}\n")
+        })
+        .collect()
+    }
+}
+
+/// Queues the `UniEnsBlockReq` messages of all networks of a node, and answers
+/// them one at a time, taking the hosts in turn (go `catchupReqs` and
+/// `listenForCatchupReq`). If the queue is full, the host with the most requests
+/// waiting loses its oldest.
+pub struct BlockRequestHandler {
+    requests: Arc<FairQueue<IncomingMessage>>,
+    counters: Arc<BlockServiceCounters>,
+}
+
+impl BlockRequestHandler {
+    fn new(service: &BlockService, catchup_parallel_blocks: u64) -> Self {
+        let capacity = catchup_parallel_blocks.saturating_mul(CATCHUP_REQUEST_BUFFER_SIZE);
+        Self {
+            requests: Arc::new(FairQueue::new(capacity as usize)),
+            counters: service.counters(),
         }
     }
 
-    /// Returns the current HTTP memory usage.
-    pub fn http_mem_used(&self) -> u64 {
-        self.http_mem_used.load(Ordering::Relaxed)
+    /// Answer the requests, on a thread that ends when the handler is dropped.
+    /// Must be called within a tokio runtime.
+    pub fn start(service: Arc<BlockService>, catchup_parallel_blocks: u64) -> Arc<Self> {
+        let handler = Self::new(&service, catchup_parallel_blocks);
+        let requests = Arc::clone(&handler.requests);
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::Builder::new()
+            .name("block-requests".into())
+            .spawn(move || {
+                while let Some(request) = requests.next() {
+                    if requests.is_closed() {
+                        return;
+                    }
+                    runtime.block_on(service.answer(&request));
+                }
+            })
+            .expect("spawn the block request thread");
+        Arc::new(handler)
     }
+}
 
-    /// Returns the current WS memory usage.
-    pub fn ws_mem_used(&self) -> u64 {
-        self.ws_mem_used.load(Ordering::Relaxed)
+impl Drop for BlockRequestHandler {
+    fn drop(&mut self) {
+        self.requests.close();
+    }
+}
+
+#[async_trait]
+impl MessageHandler for BlockRequestHandler {
+    async fn handle(&self, msg: IncomingMessage) -> OutgoingMessage {
+        let tag = msg.tag;
+        if self.requests.offer(&message_source(&msg), msg) {
+            self.counters
+                .ws_requests_queue_dropped
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        OutgoingMessage {
+            action: ForwardingPolicy::Ignore,
+            tag,
+            payload: Vec::new(),
+            topics: None,
+        }
     }
 }
 
@@ -533,30 +625,103 @@ impl BlockService {
 struct BlockServiceState {
     ledger: Arc<dyn LedgerForBlockService>,
     genesis_id: String,
-    mem_used: Arc<AtomicU64>,
+    memory: Arc<Mutex<HttpMemory>>,
     mem_cap: u64,
+    host_mem_cap: u64,
+    counters: Arc<BlockServiceCounters>,
     fallback: Arc<FallbackEndpoints>,
 }
 
+impl BlockServiceState {
+    /// The encoded block and cert of `round`, charged to `host` (go
+    /// `rawBlockBytes`).
+    fn raw_block_bytes(
+        &self,
+        round: u64,
+        host: String,
+    ) -> Result<(Vec<u8>, MemoryGuard), BlockServiceError> {
+        let mut memory = self.memory.lock().expect("block memory lock poisoned");
+        let host_used = memory.by_host.get(&host).copied().unwrap_or(0);
+        for (used, capacity) in [(memory.used, self.mem_cap), (host_used, self.host_mem_cap)] {
+            if used > capacity {
+                return Err(BlockServiceError::MemoryAtCapacity { used, capacity });
+            }
+        }
+        let latest = self.ledger.latest_round();
+        if round > latest {
+            return Err(BlockServiceError::BlockNotAvailable {
+                round,
+                latest_round: Some(latest),
+            });
+        }
+        let (block_data, cert_data) = self.ledger.encoded_block_cert(round)?;
+        let encoded = encode_pre_encoded_block_cert(&block_data, &go_encoded_cert(cert_data));
+        let bytes = encoded.len() as u64;
+        memory.used += bytes;
+        memory.by_host.insert(host.clone(), host_used + bytes);
+        drop(memory);
+        let guard = MemoryGuard {
+            memory: Arc::clone(&self.memory),
+            host,
+            bytes,
+        };
+        Ok((encoded, guard))
+    }
+}
+
 // ---------------------------------------------------------------------------
-// MemoryGuard — RAII guard for memory tracking
+// Memory of the HTTP responses
 // ---------------------------------------------------------------------------
 
-/// RAII guard that releases tracked memory when dropped.
-///
-/// Used by both the HTTP body wrapper and WS response handling to ensure
-/// memory is released after the response data is fully consumed or dropped.
-pub struct MemoryGuard {
-    mem_used: Arc<AtomicU64>,
+/// The bytes of the HTTP responses being written.
+#[derive(Debug, Default)]
+struct HttpMemory {
+    /// go `memoryUsed`.
+    used: u64,
+    /// go `memoryUsedByHost`: `used`, split by [`http_request_host`].
+    by_host: HashMap<String, u64>,
+}
+
+/// Releases the memory of one HTTP response when dropped.
+#[derive(Debug)]
+struct MemoryGuard {
+    memory: Arc<Mutex<HttpMemory>>,
+    host: String,
     bytes: u64,
 }
 
 impl Drop for MemoryGuard {
     fn drop(&mut self) {
-        if self.bytes > 0 {
-            self.mem_used.fetch_sub(self.bytes, Ordering::Relaxed);
+        let mut memory = self.memory.lock().expect("block memory lock poisoned");
+        memory.used -= self.bytes;
+        if let Some(used) = memory.by_host.get_mut(&self.host) {
+            *used -= self.bytes;
+            if *used == 0 {
+                memory.by_host.remove(&self.host);
+            }
         }
     }
+}
+
+/// go's `http.Request.RemoteAddr` for a request that did not come over a TCP
+/// connection: the peer ID, for a P2P stream. Put in the request extensions by
+/// the transport.
+#[derive(Debug, Clone)]
+pub struct RemoteAddr(pub String);
+
+/// The host that a request counts for: the client's IPv4 address or the /64
+/// prefix of its IPv6 address, or its peer ID (go `httpRequestHost`).
+pub(crate) fn http_request_host(extensions: &Extensions) -> String {
+    if let Some(ConnectInfo(addr)) = extensions.get::<ConnectInfo<SocketAddr>>() {
+        return match addr.ip().to_canonical() {
+            IpAddr::V4(ip) => ip.to_string(),
+            IpAddr::V6(ip) => Ipv6Addr::from(u128::from(ip) & (!0 << 64)).to_string(),
+        };
+    }
+    extensions
+        .get::<RemoteAddr>()
+        .map(|addr| addr.0.clone())
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -629,6 +794,7 @@ pub(crate) fn parse_round_base36(s: &str) -> Option<u64> {
 async fn serve_block(
     State(state): State<BlockServiceState>,
     Path((genesis_id, round_str)): Path<(String, String)>,
+    extensions: Extensions,
 ) -> Response {
     // Validate genesis ID
     if genesis_id != state.genesis_id {
@@ -641,66 +807,14 @@ async fn serve_block(
         None => return StatusCode::BAD_REQUEST.into_response(),
     };
 
-    // Check memory cap before processing (>= matches Go's behaviour).
-    // mem_cap == 0 means unlimited — skip the check entirely.
-    let mem_used = state.mem_used.load(Ordering::Relaxed);
-    if state.mem_cap > 0 && mem_used >= state.mem_cap {
-        // Go's `errMemoryAtCapacity` case: redirect to the next configured
-        // fallback endpoint before giving up and returning 503.
-        if let Some(location) = state.fallback.redirect_location(&state.genesis_id, round) {
-            return redirect_response(&location);
-        }
-        return Response::builder()
-            .status(StatusCode::SERVICE_UNAVAILABLE)
-            .header("Retry-After", BLOCK_RESPONSE_RETRY_AFTER)
-            .body(Body::empty())
-            .unwrap()
-            .into_response();
-    }
-
-    // Check if round is ahead of latest — return 404 (not 503) to match
-    // Go's block service behaviour.  Go's catchup treats 404 as "try another
-    // peer immediately" whereas 503 triggers aggressive backoff.
-    let latest = state.ledger.latest_round();
-    if round > latest {
-        // Go's `ledgercore.ErrNoEntry` case: redirect before falling back
-        // to a plain 404.
-        if let Some(location) = state.fallback.redirect_location(&state.genesis_id, round) {
-            return redirect_response(&location);
-        }
-        return Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .header("Cache-Control", BLOCK_RESPONSE_MISSING_BLOCK_CACHE_CONTROL)
-            .header(BLOCK_RESPONSE_LATEST_ROUND_HEADER, latest.to_string())
-            .body(Body::empty())
-            .unwrap()
-            .into_response();
-    }
-
-    // Fetch the block
-    match state.ledger.encoded_block_cert(round) {
-        Ok((block_data, cert_data)) => {
-            let cert_data = go_encoded_cert(cert_data);
-            // Encode as a PreEncodedBlockCert-style msgpack:
-            // We need to produce the combined msgpack encoding of
-            // { "block": <raw block bytes>, "cert": <raw cert bytes> }
-            // Using rmp_serde to encode a struct with Raw fields.
-            let encoded = encode_pre_encoded_block_cert(&block_data, &cert_data);
-            let data_len = encoded.len() as u64;
-
-            // Track memory — released when the MemoryTrackingBody is dropped
-            // (i.e. after the response body has been fully sent to the client).
-            state.mem_used.fetch_add(data_len, Ordering::Relaxed);
-            let guard = MemoryGuard {
-                mem_used: Arc::clone(&state.mem_used),
-                bytes: data_len,
-            };
-
+    let redirect = || state.fallback.redirect_location(&state.genesis_id, round);
+    match state.raw_block_bytes(round, http_request_host(&extensions)) {
+        Ok((encoded, guard)) => {
+            let data_len = encoded.len();
             let body = MemoryTrackingBody {
                 inner: Body::from(encoded),
                 _guard: guard,
             };
-
             Response::builder()
                 .status(StatusCode::OK)
                 .header("Content-Type", BLOCK_RESPONSE_CONTENT_TYPE)
@@ -710,17 +824,34 @@ async fn serve_block(
                 .unwrap()
                 .into_response()
         }
+        // 404 and not 503: go's catchup then tries another peer at once.
         Err(BlockServiceError::BlockNotAvailable { latest_round, .. }) => {
-            if let Some(location) = state.fallback.redirect_location(&state.genesis_id, round) {
+            if let Some(location) = redirect() {
                 return redirect_response(&location);
             }
             let mut builder = Response::builder()
                 .status(StatusCode::NOT_FOUND)
                 .header("Cache-Control", BLOCK_RESPONSE_MISSING_BLOCK_CACHE_CONTROL);
             if let Some(latest) = latest_round {
-                builder = builder.header("X-Latest-Round", latest.to_string());
+                builder = builder.header(BLOCK_RESPONSE_LATEST_ROUND_HEADER, latest.to_string());
             }
             builder.body(Body::empty()).unwrap().into_response()
+        }
+        Err(error @ BlockServiceError::MemoryAtCapacity { .. }) => {
+            state
+                .counters
+                .http_requests_dropped
+                .fetch_add(1, Ordering::Relaxed);
+            if let Some(location) = redirect() {
+                return redirect_response(&location);
+            }
+            tracing::debug!(%error, "block request refused");
+            Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header("Retry-After", BLOCK_RESPONSE_RETRY_AFTER)
+                .body(Body::empty())
+                .unwrap()
+                .into_response()
         }
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -790,6 +921,8 @@ fn encode_pre_encoded_block_cert(block: &[u8], cert: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::block_fetcher::{format_round_base36, make_block_request_topics};
+    use crate::errors::PeerError;
+    use crate::tag::Tag;
     use axum::body::Body;
     use http::Request;
     use std::sync::Mutex;
@@ -990,7 +1123,7 @@ mod tests {
         // Create service with a tiny mem cap
         let service = BlockService::new(ledger, "testnet-v1.0".to_string(), 10);
         // Pre-load memory usage above cap
-        service.http_mem_used.store(100, Ordering::Relaxed);
+        service.http_memory.lock().unwrap().used = 100;
         let app = service.http_router();
 
         let uri = format!("/v1/testnet-v1.0/block/{}", format_round_base36(1));
@@ -1075,49 +1208,6 @@ mod tests {
     // Memory tracking tests
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn memory_tracking_acquire_release() {
-        let mem = Arc::new(AtomicU64::new(0));
-
-        // Simulate acquiring memory
-        mem.fetch_add(1000, Ordering::Relaxed);
-        assert_eq!(mem.load(Ordering::Relaxed), 1000);
-
-        // Simulate releasing memory
-        mem.fetch_sub(1000, Ordering::Relaxed);
-        assert_eq!(mem.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn block_service_ws_memory_release() {
-        let ledger = Arc::new(MockLedger::new());
-        ledger.add_block(1, b"\x80".to_vec(), b"\x80".to_vec());
-        let service = BlockService::new(ledger, "test".to_string(), DEFAULT_BLOCK_SERVICE_MEM_CAP);
-
-        assert_eq!(service.ws_mem_used(), 0);
-
-        // Simulate WS request that returns block data
-        let topics = make_block_request_topics(1);
-        let request_data = topics.marshal();
-        let (resp, guard) = service.handle_ws_block_request(&request_data);
-
-        // Should have allocated memory for block + cert data
-        let mem_after = service.ws_mem_used();
-        assert!(mem_after > 0, "ws_mem_used should be > 0 after block fetch");
-        assert!(
-            guard.is_some(),
-            "guard should be Some for successful block fetch"
-        );
-
-        // Release it by dropping the guard
-        drop(guard);
-        assert_eq!(service.ws_mem_used(), 0);
-
-        // Verify response has block and cert data
-        assert!(resp.get_value(BLOCK_DATA_KEY).is_some());
-        assert!(resp.get_value(CERT_DATA_KEY).is_some());
-    }
-
     // -----------------------------------------------------------------------
     // WS block request tests
     // -----------------------------------------------------------------------
@@ -1151,9 +1241,8 @@ mod tests {
             "test".to_string(),
             DEFAULT_BLOCK_SERVICE_MEM_CAP,
         );
-        let (resp, guard) =
-            service.handle_ws_block_request(&make_block_request_topics(11).marshal());
-        assert!(guard.is_none());
+        let (resp, size) = service.ws_response(&make_block_request_topics(11).marshal());
+        assert_eq!(size, 0);
         assert_eq!(
             resp.get_value(ERROR_KEY),
             Some(BLOCK_NOT_AVAILABLE_ERR_MSG.as_bytes())
@@ -1165,7 +1254,7 @@ mod tests {
         assert_eq!(ledger.0.load(Ordering::SeqCst), 0, "no ledger read");
 
         // The latest round itself is still looked up.
-        let _ = service.handle_ws_block_request(&make_block_request_topics(10).marshal());
+        let _ = service.ws_response(&make_block_request_topics(10).marshal());
         assert_eq!(ledger.0.load(Ordering::SeqCst), 1);
     }
 
@@ -1198,8 +1287,7 @@ mod tests {
             b"\x82\xa5block\x81\xa3foo\xa3bar\xa4cert\x80".as_slice()
         );
 
-        let (resp, _guard) =
-            service.handle_ws_block_request(&make_block_request_topics(0).marshal());
+        let (resp, _) = service.ws_response(&make_block_request_topics(0).marshal());
         assert_eq!(resp.get_value(CERT_DATA_KEY), Some(b"\x80".as_slice()));
     }
 
@@ -1211,7 +1299,7 @@ mod tests {
 
         let topics = make_block_request_topics(42);
         let request_data = topics.marshal();
-        let (resp, _guard) = service.handle_ws_block_request(&request_data);
+        let (resp, _) = service.ws_response(&request_data);
 
         assert_eq!(
             resp.get_value(BLOCK_DATA_KEY),
@@ -1232,9 +1320,9 @@ mod tests {
 
         let topics = make_block_request_topics(99);
         let request_data = topics.marshal();
-        let (resp, guard) = service.handle_ws_block_request(&request_data);
+        let (resp, size) = service.ws_response(&request_data);
 
-        assert!(guard.is_none(), "no guard for error responses");
+        assert_eq!(size, 0);
 
         let error = resp.get_value(ERROR_KEY).unwrap();
         assert_eq!(error, BLOCK_NOT_AVAILABLE_ERR_MSG.as_bytes());
@@ -1257,7 +1345,7 @@ mod tests {
             BLOCK_AND_CERT_VALUE.as_bytes(),
         )]);
         let request_data = topics.marshal();
-        let (resp, _guard) = service.handle_ws_block_request(&request_data);
+        let (resp, _) = service.ws_response(&request_data);
 
         let error = resp.get_value(ERROR_KEY).unwrap();
         assert_eq!(error, NO_ROUND_NUMBER_ERR_MSG.as_bytes());
@@ -1271,7 +1359,7 @@ mod tests {
         // Construct topics without requestDataType
         let topics = Topics::from_vec(vec![Topic::new(ROUND_KEY, vec![42u8])]);
         let request_data = topics.marshal();
-        let (resp, _guard) = service.handle_ws_block_request(&request_data);
+        let (resp, _) = service.ws_response(&request_data);
 
         let error = resp.get_value(ERROR_KEY).unwrap();
         assert_eq!(error, NO_DATA_TYPE_ERR_MSG.as_bytes());
@@ -1280,6 +1368,7 @@ mod tests {
     #[test]
     fn ws_block_request_unsupported_data_type() {
         let ledger = Arc::new(MockLedger::new());
+        ledger.add_block(42, vec![0x80], vec![0x80]);
         let service = BlockService::new(ledger, "test".to_string(), DEFAULT_BLOCK_SERVICE_MEM_CAP);
 
         let topics = Topics::from_vec(vec![
@@ -1287,7 +1376,7 @@ mod tests {
             Topic::new(ROUND_KEY, vec![42u8]),
         ]);
         let request_data = topics.marshal();
-        let (resp, _guard) = service.handle_ws_block_request(&request_data);
+        let (resp, _) = service.ws_response(&request_data);
 
         let error = resp.get_value(ERROR_KEY).unwrap();
         assert_eq!(error, DATATYPE_UNSUPPORTED_ERR_MSG.as_bytes());
@@ -1303,56 +1392,242 @@ mod tests {
 
         let topics = make_block_request_topics(1);
         let request_data = topics.marshal();
-        let (resp, guard) = service.handle_ws_block_request(&request_data);
+        let (resp, size) = service.ws_response(&request_data);
 
-        assert!(guard.is_none(), "no guard for error responses");
+        assert_eq!(size, 0);
         let error = resp.get_value(ERROR_KEY).unwrap();
         assert_eq!(error, MEMORY_AT_CAPACITY_ERR_MSG.as_bytes());
     }
 
-    #[test]
-    fn mem_cap_zero_allows_unlimited_requests() {
-        // mem_cap == 0 is documented as "unlimited" — verify it does not
-        // reject requests even when mem_used is already large.
+    // -----------------------------------------------------------------------
+    // Limits
+    // -----------------------------------------------------------------------
+
+    fn one_block_service(mem_cap: u64) -> BlockService {
         let ledger = Arc::new(MockLedger::new());
-        ledger.add_block(1, b"\x80".to_vec(), b"\x80".to_vec());
-
-        // WS path
-        let service = BlockService::new(ledger.clone(), "test".to_string(), 0);
-        service.ws_mem_used.store(u64::MAX / 2, Ordering::Relaxed);
-
-        let topics = make_block_request_topics(1);
-        let request_data = topics.marshal();
-        let (resp, guard) = service.handle_ws_block_request(&request_data);
-
-        assert!(
-            guard.is_some(),
-            "mem_cap=0 should allow the request (guard should be Some)"
-        );
-        assert!(resp.get_value(BLOCK_DATA_KEY).is_some());
-        assert!(resp.get_value(ERROR_KEY).is_none());
+        ledger.add_block(1, vec![0x80], vec![0x80]);
+        BlockService::new(ledger, "g".to_string(), mem_cap)
     }
 
+    async fn get_block(app: &Router, remote: &str) -> Response {
+        let mut req = Request::get("/v1/g/block/1").body(Body::empty()).unwrap();
+        let remote: SocketAddr = remote.parse().unwrap();
+        req.extensions_mut().insert(ConnectInfo(remote));
+        app.clone().oneshot(req).await.unwrap()
+    }
+
+    /// go `TestHTTPBlockMemoryPerHost`.
     #[tokio::test]
-    async fn http_mem_cap_zero_allows_unlimited_requests() {
-        let ledger = Arc::new(MockLedger::new());
-        ledger.add_block(1, b"\x80".to_vec(), b"\x80".to_vec());
-
-        // Build service with mem_cap=0 (unlimited)
-        let service = BlockService::new(ledger, "testnet-v1.0".to_string(), 0);
-        // Pre-load a large memory value to confirm it is not checked
-        service.http_mem_used.store(u64::MAX / 2, Ordering::Relaxed);
+    async fn http_memory_is_limited_per_host() {
+        let size = encode_pre_encoded_block_cert(&[0x80], &[0x80]).len() as u64;
+        // a host may use two blocks' worth
+        let service = one_block_service(2 * size * HTTP_HOST_MEMORY_SHARE);
         let app = service.http_router();
+        let used = |service: &BlockService, host: &str| {
+            let memory = service.http_memory.lock().unwrap();
+            (memory.used, memory.by_host.get(host).copied())
+        };
 
-        let uri = format!("/v1/testnet-v1.0/block/{}", format_round_base36(1));
-        let req = Request::builder().uri(&uri).body(Body::empty()).unwrap();
-        let resp = app.oneshot(req).await.unwrap();
+        // like the whole memory, a host's may go over its cap by the response
+        // that crosses it
+        let mut held = Vec::new();
+        for i in 1..=3 {
+            let resp = get_block(&app, "192.0.2.1:4160").await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            held.push(resp);
+            assert_eq!(used(&service, "192.0.2.1"), (i * size, Some(i * size)));
+        }
+        let refused = get_block(&app, "192.0.2.1:4161").await;
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refused.headers()["retry-after"], BLOCK_RESPONSE_RETRY_AFTER);
+        let resp = get_block(&app, "192.0.2.2:4160").await;
+        assert_eq!(resp.status(), StatusCode::OK);
 
+        // memory is given back when the response was written or dropped
+        axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(used(&service, "192.0.2.2"), (3 * size, None));
+        held.pop();
+        let resp = get_block(&app, "192.0.2.1:4160").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        drop((held, resp));
+        assert_eq!(used(&service, "192.0.2.1"), (0, None));
+        assert!(service
+            .counters()
+            .to_prometheus_text()
+            .contains("\nalgod_rpcs_http_reqs_dropped 1\n"));
+    }
+
+    /// Behind a proxy all requests come from one host, which may use the whole
+    /// memory. A cap of zero allows one response at a time.
+    #[tokio::test]
+    async fn http_memory_of_a_proxy_is_limited_by_the_whole_cap_only() {
+        for (cap, field, allowed) in [(20, "", 1), (20, "X-Forwarded-For", 2), (0, "", 1)] {
+            let service = one_block_service(cap).with_proxy_field(field);
+            let app = service.http_router();
+            let mut held = Vec::new();
+            loop {
+                let resp = get_block(&app, "192.0.2.1:4160").await;
+                if resp.status() != StatusCode::OK {
+                    break;
+                }
+                held.push(resp);
+            }
+            assert_eq!(held.len(), allowed, "{cap} {field}");
+        }
+    }
+
+    #[test]
+    fn http_request_host_matches_go() {
+        for (remote, host) in [
+            ("[2001:db8::1]:4160", "2001:db8::"),
+            ("[2001:db8::2:1]:4160", "2001:db8::"),
+            ("[2001:db8:0:1::1]:4160", "2001:db8:0:1::"),
+            ("[::ffff:192.0.2.1]:4160", "192.0.2.1"),
+            ("192.0.2.1:4160", "192.0.2.1"),
+        ] {
+            let mut extensions = Extensions::new();
+            extensions.insert(ConnectInfo(remote.parse::<SocketAddr>().unwrap()));
+            assert_eq!(http_request_host(&extensions), host);
+        }
+        let mut extensions = Extensions::new();
+        extensions.insert(RemoteAddr("QmPeerID".to_string()));
+        assert_eq!(http_request_host(&extensions), "QmPeerID");
+    }
+
+    /// go `TestErrMemoryAtCapacity`.
+    #[test]
+    fn memory_at_capacity_error_text() {
+        let error = BlockServiceError::MemoryAtCapacity {
+            used: 110,
+            capacity: 100,
+        };
         assert_eq!(
-            resp.status(),
-            StatusCode::OK,
-            "mem_cap=0 should allow the request"
+            error.to_string(),
+            "block service memory over capacity: 110 / 100"
         );
+    }
+
+    type OnRelease = Arc<dyn Fn() + Send + Sync>;
+
+    /// A peer that hands the responses to it to the test, or refuses them.
+    struct MockPeer(Option<tokio::sync::mpsc::UnboundedSender<(Topics, Option<OnRelease>)>>);
+
+    impl crate::gossip_node::Peer for MockPeer {
+        fn get_address(&self) -> &str {
+            "mock"
+        }
+        fn get_connection_latency(&self) -> std::time::Duration {
+            std::time::Duration::ZERO
+        }
+        fn routing_addr(&self) -> &[u8] {
+            &[]
+        }
+    }
+
+    #[async_trait]
+    impl crate::gossip_node::UnicastPeer for MockPeer {
+        async fn request(&self, _: Tag, _: Topics) -> Result<Topics, PeerError> {
+            unimplemented!()
+        }
+        async fn respond(&self, _: u64, _: Topics) -> Result<(), PeerError> {
+            unimplemented!()
+        }
+        async fn respond_with_release(
+            &self,
+            request_hash: u64,
+            topics: Topics,
+            on_release: Option<OnRelease>,
+        ) -> Result<(), PeerError> {
+            assert_eq!(request_hash, hash_topics(&block_request()));
+            match &self.0 {
+                Some(tx) => {
+                    let _ = tx.send((topics, on_release));
+                    Ok(())
+                }
+                None => {
+                    if let Some(on_release) = on_release {
+                        on_release();
+                    }
+                    Err(PeerError::SendBufferFull)
+                }
+            }
+        }
+    }
+
+    fn block_request() -> Vec<u8> {
+        make_block_request_topics(1).marshal()
+    }
+
+    fn request_from(host: u8, peer: MockPeer) -> IncomingMessage {
+        IncomingMessage::new(Tag::UniEnsBlockReq, block_request(), String::new(), 0)
+            .with_routing_addr(vec![192, 0, 2, host])
+            .with_respond_to(Arc::new(peer))
+    }
+
+    /// go `TestWsBlockLimiting`: the memory of a response counts until the
+    /// message to the peer is released.
+    #[tokio::test]
+    async fn ws_memory_is_limited_until_the_responses_are_released() {
+        let service = Arc::new(one_block_service(1));
+        let handler = BlockRequestHandler::start(Arc::clone(&service), 1);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let request = || request_from(1, MockPeer(Some(tx.clone())));
+
+        let out = handler.handle(request()).await;
+        assert_eq!(out.action, ForwardingPolicy::Ignore);
+        let (topics, on_release) = rx.recv().await.unwrap();
+        assert_eq!(topics.get_value(BLOCK_DATA_KEY), Some(&[0x80][..]));
+        assert_eq!(topics.get_value(CERT_DATA_KEY), Some(&[0x80][..]));
+        assert_eq!(service.ws_mem_used.load(Ordering::Relaxed), 2);
+
+        handler.handle(request()).await;
+        let (topics, none) = rx.recv().await.unwrap();
+        assert_eq!(
+            topics.get_value(ERROR_KEY),
+            Some(MEMORY_AT_CAPACITY_ERR_MSG.as_bytes())
+        );
+        assert!(none.is_none());
+
+        on_release.unwrap()();
+        assert_eq!(service.ws_mem_used.load(Ordering::Relaxed), 0);
+        handler.handle(request()).await;
+        let (topics, on_release) = rx.recv().await.unwrap();
+        assert!(topics.get_value(BLOCK_DATA_KEY).is_some());
+        on_release.unwrap()();
+
+        // a response that the peer does not take
+        service.answer(&request_from(1, MockPeer(None))).await;
+        assert_eq!(service.ws_mem_used.load(Ordering::Relaxed), 0);
+        let counters = service.counters().to_prometheus_text();
+        for (name, count) in [
+            ("ws_reqs_dropped", 1),
+            ("http_reqs_dropped", 0),
+            ("ws_reqs_queue_dropped", 0),
+            ("ws_resps_dropped", 1),
+        ] {
+            let line = format!("\nalgod_rpcs_{name} {count}\n");
+            assert!(counters.contains(&line), "{line}{counters}");
+        }
+    }
+
+    /// go `TestCatchupReqsServesHostsInTurn`.
+    #[tokio::test]
+    async fn block_requests_serve_hosts_in_turn() {
+        let service = one_block_service(0);
+        // nothing takes requests from the queue
+        let handler = BlockRequestHandler::new(&service, 16);
+        for _ in 0..320 {
+            handler.handle(request_from(1, MockPeer(None))).await;
+        }
+        handler.handle(request_from(2, MockPeer(None))).await;
+        assert!(service
+            .counters()
+            .to_prometheus_text()
+            .contains("\nalgod_rpcs_ws_reqs_queue_dropped 161\n"));
+        let served = [(); 2].map(|()| handler.requests.take().unwrap().sender_routing_addr);
+        assert!(served.contains(&Some(vec![192, 0, 2, 2])));
     }
 
     /// A [`LedgerForBlockService`] that blocks inside `encoded_block_cert`
@@ -1476,7 +1751,7 @@ mod tests {
         let service = BlockService::new(ledger, "test".to_string(), DEFAULT_BLOCK_SERVICE_MEM_CAP);
 
         // Send garbage data
-        let (resp, _guard) = service.handle_ws_block_request(&[0xFF, 0xFF, 0xFF]);
+        let (resp, _) = service.ws_response(&[0xFF, 0xFF, 0xFF]);
 
         let error = resp.get_value(ERROR_KEY);
         assert!(error.is_some(), "should return error for bad topics");
@@ -1614,7 +1889,7 @@ mod tests {
         ledger.add_block(1, b"\x80".to_vec(), b"\x80".to_vec());
         let service = BlockService::new(ledger, "testnet-v1.0".to_string(), 10)
             .with_custom_fallback_endpoints("archival.example.com:8080");
-        service.http_mem_used.store(100, Ordering::Relaxed);
+        service.http_memory.lock().unwrap().used = 100;
         let app = service.http_router();
 
         let uri = format!("/v1/testnet-v1.0/block/{}", format_round_base36(1));

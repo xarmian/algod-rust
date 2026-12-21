@@ -19,7 +19,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Serving the HTTP requests of one accepted gossip connection with the read
-//! timeouts of go's `WebsocketNetwork.server` (`network/wsNetwork.go`).
+//! and write timeouts of go's `WebsocketNetwork.server` (`network/wsNetwork.go`).
 
 use std::convert::Infallible;
 use std::future::{poll_fn, Future};
@@ -38,6 +38,8 @@ use hyper::service::Service;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::oneshot;
 use tokio::time::{Instant, Sleep};
+
+use crate::write_deadline::{DeadlineIo, WriteDeadline, HTTP_SERVER_WRITE_TIMEOUT};
 
 /// The time allowed to read the headers of a request (go
 /// `httpServerReadHeaderTimeout`).
@@ -63,7 +65,12 @@ where
 {
     let accepted = Instant::now();
     let first = AtomicBool::new(true);
-    let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+    let write_deadline = WriteDeadline::new(accepted + HTTP_SERVER_WRITE_TIMEOUT);
+    let io = DeadlineIo::new(io, write_deadline.clone());
+    let service = hyper::service::service_fn(move |mut req: Request<Incoming>| {
+        write_deadline.set(Instant::now() + HTTP_SERVER_WRITE_TIMEOUT);
+        req.extensions_mut().insert(write_deadline.clone());
+        let write_deadline = write_deadline.clone();
         let start = if first.swap(false, Ordering::Relaxed) {
             accepted
         } else {
@@ -81,6 +88,9 @@ where
         }));
         async move {
             let mut response = response.await?;
+            if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+                write_deadline.clear();
+            }
             // go's `net/http` reads what the handler left of the request body
             // before it replies. If it cannot, the next request could not be
             // found on the connection, so the reply says that it is closed.
@@ -289,5 +299,65 @@ mod tests {
             assert!(reply.starts_with("HTTP/1.1 404"), "{reply}");
             assert!(reply.contains("connection: close"), "{reply}");
         }
+    }
+
+    /// A client that does not read loses its connection at the write timeout, or
+    /// at the deadline that the handler set. An upgraded connection has none.
+    #[tokio::test(start_paused = true)]
+    async fn a_response_that_is_not_read_ends_the_connection_at_the_write_deadline() {
+        use axum::routing::get;
+        let app = Router::new()
+            .route("/big", get(|| async { vec![0u8; 1 << 16] }))
+            .route(
+                "/short",
+                get(|request: axum::extract::Request| async move {
+                    let deadline = request.extensions().get::<WriteDeadline>().unwrap();
+                    deadline.set(Instant::now() + Duration::from_secs(15));
+                    vec![0u8; 1 << 16]
+                }),
+            )
+            .route(
+                "/upgrade",
+                get(|mut request: axum::extract::Request| async move {
+                    let upgrade = hyper::upgrade::on(&mut request);
+                    tokio::spawn(async move {
+                        let io = upgrade.await.unwrap();
+                        let mut io = hyper_util::rt::TokioIo::new(io);
+                        tokio::time::sleep(HTTP_SERVER_WRITE_TIMEOUT * 2).await;
+                        io.write_all(b"late").await.unwrap();
+                    });
+                    Response::builder()
+                        .status(StatusCode::SWITCHING_PROTOCOLS)
+                        .header("upgrade", "x")
+                        .header("connection", "upgrade")
+                        .body(axum::body::Body::empty())
+                        .unwrap()
+                }),
+            );
+        for (path, seconds) in [("big", 60), ("short", 15)] {
+            let (mut client, server) = tokio::io::duplex(1024);
+            let service = TowerToHyperService::new(app.clone());
+            let served = tokio::spawn(serve_connection(server, service, READ_TIMEOUT));
+            // the timeout counts from the request
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let start = Instant::now();
+            let request = format!("GET /{path} HTTP/1.1\r\nHost: a\r\n\r\n");
+            client.write_all(request.as_bytes()).await.unwrap();
+            assert!(served.await.unwrap().is_err());
+            assert_eq!(start.elapsed().as_secs(), seconds, "{path}");
+        }
+
+        let (mut client, server) = tokio::io::duplex(1024);
+        let service = TowerToHyperService::new(app);
+        tokio::spawn(serve_connection(server, service, READ_TIMEOUT));
+        client
+            .write_all(
+                b"GET /upgrade HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: x\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.ends_with("\r\n\r\nlate"), "{reply}");
     }
 }

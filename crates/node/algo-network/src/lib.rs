@@ -92,8 +92,8 @@ pub use block_fetcher::{
 
 // Block service (HTTP and WebSocket block serving)
 pub use block_service::{
-    BlockService, BlockServiceError, LedgerForBlockService, MemoryGuard,
-    BLOCK_RESPONSE_CONTENT_TYPE, DEFAULT_BLOCK_SERVICE_MEM_CAP,
+    BlockRequestHandler, BlockService, BlockServiceCounters, BlockServiceError,
+    LedgerForBlockService, RemoteAddr, BLOCK_RESPONSE_CONTENT_TYPE, DEFAULT_BLOCK_SERVICE_MEM_CAP,
 };
 
 // Catchpoint service (server-side catchpoint-tarball-serving HTTP endpoint)

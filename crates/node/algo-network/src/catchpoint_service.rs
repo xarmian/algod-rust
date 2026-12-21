@@ -49,7 +49,11 @@
 //! that registration point is out of this module's scope (tracked as a
 //! follow-up — see issue #955's PR).
 
+use std::convert::Infallible;
 use std::io::Read;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -57,31 +61,97 @@ use axum::http::Method;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
+use http_body::{Body as HttpBody, Frame, SizeHint};
+use tokio::time::Instant;
 
 use crate::block_service::parse_round_base36;
 use crate::write_deadline::WriteDeadline;
 
-/// go `rpcs.maxCatchpointFileSize`: the size assumed when the file's is unknown.
-const MAX_CATCHPOINT_FILE_SIZE: u64 = 512 * 1024 * 1024;
+/// go `rpcs.catchpointWriteGracePeriod`.
+const CATCHPOINT_WRITE_GRACE_PERIOD: Duration = Duration::from_secs(120);
 
 /// go `rpcs.expectedWorstUploadSpeedBytesPerSecond`.
 const EXPECTED_WORST_UPLOAD_SPEED_BYTES_PER_SECOND: u64 = 20 * 1024;
 
-/// How long go's `LedgerService.ServeHTTP` allows the catchpoint file to be
-/// written: 2 minutes plus the file at the worst expected upload speed.
-pub fn catchpoint_file_writing_duration(file_size: u64) -> std::time::Duration {
-    let size = if file_size == 0 {
-        MAX_CATCHPOINT_FILE_SIZE
-    } else {
-        file_size
-    };
-    std::time::Duration::from_secs(120)
-        + std::time::Duration::from_secs(size / EXPECTED_WORST_UPLOAD_SPEED_BYTES_PER_SECOND)
-        + std::time::Duration::from_nanos(
-            (size % EXPECTED_WORST_UPLOAD_SPEED_BYTES_PER_SECOND) * 1_000_000_000
-                / EXPECTED_WORST_UPLOAD_SPEED_BYTES_PER_SECOND,
-        )
+/// The size of the pieces a catchpoint file is written in (go `io.Copy`).
+const WRITE_SIZE: usize = 32 * 1024;
+
+/// go `rpcs.uploadTime`: the time that `size` bytes take at the worst expected
+/// upload speed, in whole seconds.
+fn upload_time(size: u64) -> Duration {
+    Duration::from_secs(size / EXPECTED_WORST_UPLOAD_SPEED_BYTES_PER_SECOND)
+}
+
+/// The write deadlines of a catchpoint file (go `rpcs.catchpointWriter`).
+#[derive(Debug)]
+struct WriteBudget {
+    start: Instant,
+    written: u64,
+}
+
+impl WriteBudget {
+    /// The deadline of the next write, of `size` bytes: a grace period plus the
+    /// upload time of all bytes so far, counted from the start. Without a cap, a
+    /// client that read the first part fast could then stall for long, so the
+    /// deadline is at most a grace period plus the time of this write from
+    /// `now`.
+    fn next_deadline(&mut self, now: Instant, size: u64) -> Instant {
+        self.written += size;
+        let total = self.start + CATCHPOINT_WRITE_GRACE_PERIOD + upload_time(self.written);
+        total.min(now + CATCHPOINT_WRITE_GRACE_PERIOD + upload_time(size))
+    }
+}
+
+/// A catchpoint file as a response body, which moves the write deadline of its
+/// connection before each write.
+struct CatchpointBody {
+    data: Bytes,
+    budget: WriteBudget,
+    write_deadline: Option<WriteDeadline>,
+}
+
+impl CatchpointBody {
+    fn new(data: Vec<u8>, write_deadline: Option<WriteDeadline>) -> Self {
+        Self {
+            data: data.into(),
+            budget: WriteBudget {
+                start: Instant::now(),
+                written: 0,
+            },
+            write_deadline,
+        }
+    }
+}
+
+impl HttpBody for CatchpointBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        if self.data.is_empty() {
+            return Poll::Ready(None);
+        }
+        let size = self.data.len().min(WRITE_SIZE);
+        let piece = self.data.split_to(size);
+        let deadline = self.budget.next_deadline(Instant::now(), size as u64);
+        if let Some(write_deadline) = &self.write_deadline {
+            write_deadline.set(deadline);
+        }
+        Poll::Ready(Some(Ok(Frame::data(piece))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.data.len() as u64)
+    }
 }
 
 /// HTTP Content-Type for a raw catchpoint tarball response.
@@ -320,16 +390,6 @@ async fn serve_round(
             .into_response();
     }
 
-    // go: `rc.SetWriteDeadline(now + 2 min + size / worst upload speed)`, set before
-    // it decompresses and sized by the file on disk (the gzip-compressed bytes), the
-    // same as here; a transport without a
-    // stream deadline (a plain HTTP server) has nothing to extend.
-    if let Some(deadline) = write_deadline {
-        deadline.set(
-            tokio::time::Instant::now() + catchpoint_file_writing_duration(gz_bytes.len() as u64),
-        );
-    }
-
     let accepts_gzip = headers
         .get(http::header::ACCEPT_ENCODING)
         .and_then(|v| v.to_str().ok())
@@ -342,7 +402,7 @@ async fn serve_round(
             .status(StatusCode::OK)
             .header("Content-Type", LEDGER_RESPONSE_CONTENT_TYPE)
             .header("Content-Encoding", "gzip")
-            .body(Body::from(gz_bytes))
+            .body(Body::new(CatchpointBody::new(gz_bytes, write_deadline)))
             .unwrap()
             .into_response();
     }
@@ -362,7 +422,7 @@ async fn serve_round(
     Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", LEDGER_RESPONSE_CONTENT_TYPE)
-        .body(Body::from(decompressed))
+        .body(Body::new(CatchpointBody::new(decompressed, write_deadline)))
         .unwrap()
         .into_response()
 }
@@ -421,69 +481,89 @@ mod tests {
         service.http_router()
     }
 
-    /// go `rpcs.LedgerService.ServeHTTP`: `2 min + size / 20 KiB/s`, and the
-    /// 512 MiB default when the size is unknown (#2618).
+    /// go `TestCatchpointWriter`.
     #[test]
-    fn writing_duration_matches_go() {
-        use std::time::Duration;
-        assert_eq!(
-            catchpoint_file_writing_duration(20 * 1024),
-            Duration::from_secs(121)
-        );
-        assert_eq!(
-            catchpoint_file_writing_duration(1),
-            Duration::from_secs(120) + Duration::from_nanos(1_000_000_000 / 20480)
-        );
-        assert_eq!(
-            catchpoint_file_writing_duration(0),
-            Duration::from_millis(26_334_400)
-        );
+    fn each_write_of_a_catchpoint_gets_its_own_deadline() {
+        const SECOND: u64 = EXPECTED_WORST_UPLOAD_SPEED_BYTES_PER_SECOND;
+        let start = Instant::now();
+        let mut budget = WriteBudget { start, written: 0 };
+        // when the write starts, its size, and its deadline after the grace
+        // period, all from the start and in seconds
+        for (at, size, deadline) in [
+            // 4 seconds' worth of bytes are written at once: each deadline is
+            // capped at the time of its own write
+            (0, SECOND / 2, 0),
+            (0, SECOND / 2, 0),
+            (0, 3 * SECOND, 3),
+            // the client is still ahead: not 5, but 1 + 1
+            (1, SECOND, 2),
+            // after a pause the client is behind, and the whole budget applies
+            (60, SECOND, 6),
+        ] {
+            let at = start + Duration::from_secs(at);
+            assert_eq!(
+                budget.next_deadline(at, size) - start,
+                CATCHPOINT_WRITE_GRACE_PERIOD + Duration::from_secs(deadline)
+            );
+        }
+        assert_eq!(budget.written, 6 * SECOND);
     }
 
-    /// go: serving a catchpoint file moves the stream's write deadline to
-    /// `now + 2 min + size / 20 KiB/s`; a HEAD, or an error, leaves it.
+    /// go `TestLedgerServiceWriteDeadline`: serving a catchpoint file moves the
+    /// write deadline, before each write; a HEAD, or an error, leaves it.
     #[tokio::test(start_paused = true)]
-    async fn serving_a_catchpoint_extends_the_write_deadline() {
-        use std::time::Duration;
+    async fn serving_a_catchpoint_moves_the_write_deadline() {
         let ledger = std::sync::Arc::new(MockCatchpointLedger::new());
-        ledger.add_catchpoint(42, b"catchpoint-tar-bytes");
-        let gz_len = ledger.catchpoint_file_bytes(42).unwrap().len() as u64;
-        let uri = format!("/v1/testnet-v1.0/ledger/{}", format_round_base36(42));
-        let request = |method: Method, uri: &str, deadline: &WriteDeadline| {
+        // does not compress, so that both forms take more than one write
+        let mut state = 1u32;
+        let data: Vec<u8> = (0..WRITE_SIZE * 2 + 1)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8
+            })
+            .collect();
+        ledger.add_catchpoint(42, &data);
+        let initial = Instant::now() + Duration::from_secs(60);
+        for (method, round, encoding, writes) in [
+            (Method::HEAD, 42, "", 0),
+            (Method::GET, 43, "", 0),
+            (Method::GET, 42, "", 3),
+            (Method::GET, 42, "gzip", 3),
+        ] {
+            let deadline = WriteDeadline::new(initial);
             let mut req = Request::builder()
                 .method(method)
-                .uri(uri)
+                .uri(format!(
+                    "/v1/testnet-v1.0/ledger/{}",
+                    format_round_base36(round)
+                ))
+                .header("Accept-Encoding", encoding)
                 .body(Body::empty())
                 .unwrap();
             req.extensions_mut().insert(deadline.clone());
-            req
-        };
-        let initial = tokio::time::Instant::now() + Duration::from_secs(60);
-
-        for (method, uri) in [
-            (Method::HEAD, uri.clone()),
-            (
-                Method::GET,
-                format!("/v1/testnet-v1.0/ledger/{}", format_round_base36(43)),
-            ),
-        ] {
-            let deadline = WriteDeadline::new(initial);
-            let app = make_test_service(ledger.clone());
-            app.oneshot(request(method, &uri, &deadline)).await.unwrap();
-            assert_eq!(deadline.get(), initial, "left alone");
+            let resp = make_test_service(ledger.clone())
+                .oneshot(req)
+                .await
+                .unwrap();
+            if writes > 0 {
+                assert_eq!(resp.status(), StatusCode::OK);
+                assert!(resp.body().size_hint().exact() > Some(WRITE_SIZE as u64));
+            }
+            assert_eq!(deadline.get(), initial);
+            let mut body = resp.into_body();
+            for _ in 0..writes {
+                let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let size = frame.data_ref().unwrap().len() as u64;
+                assert!(size > 0);
+                assert_eq!(
+                    deadline.get(),
+                    Instant::now() + CATCHPOINT_WRITE_GRACE_PERIOD + upload_time(size)
+                );
+            }
         }
-
-        let deadline = WriteDeadline::new(initial);
-        let app = make_test_service(ledger.clone());
-        let resp = app
-            .oneshot(request(Method::GET, &uri, &deadline))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(
-            deadline.get(),
-            tokio::time::Instant::now() + catchpoint_file_writing_duration(gz_len)
-        );
     }
 
     #[tokio::test]

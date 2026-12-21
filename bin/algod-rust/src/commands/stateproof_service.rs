@@ -999,6 +999,7 @@ mod tests {
             peer: None,
             sender_routing_addr: None,
             outgoing: false,
+            respond_to: None,
         }
     }
 

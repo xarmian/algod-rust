@@ -75,6 +75,23 @@ axum HTTP / WS upgrade handler
 WebSocket established; peer added to mesh
 ```
 
+### Responses
+
+The HTTP services of the listener limit what a client that reads slowly can
+hold (go `network/wsNetwork.go`, `rpcs/`):
+
+- A response is to be written within 60 s of its request
+  (`http_server.rs`), a `txsync` response within 15 s. The writes of a
+  catchpoint file each get 2 minutes plus their time at 20 KiB/s, and the file
+  as a whole the same allowance. An upgraded connection has no deadline.
+- `BlockServiceMemCap` bounds the block responses in flight, for HTTP and for
+  gossip separately. One host (an IPv4 address or an IPv6 /64) may use a fifth
+  of it for HTTP, or all of it behind a proxy
+  (`UseXForwardedForAddressField`).
+- Gossip block requests wait in one queue of `CatchupParallelBlocks * 10`, which
+  serves the hosts in turn and, when full, drops the oldest request of the host
+  that has the most. The `algod_rpcs_*` metrics count what is dropped.
+
 ## 3. Verification — tests that back each knob
 
 **Gate 1 (`RejectingLimitListener`, `incoming_connections_limit`)**

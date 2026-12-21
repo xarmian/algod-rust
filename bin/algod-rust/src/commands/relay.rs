@@ -28,10 +28,10 @@ use algo_ledger::{
     seed_account_totals_from_genesis, LedgerStore, SqliteLedger,
 };
 use algo_network::{
-    BlockService, BlockServiceError, CatchpointService, CatchpointServiceError, ForwardingPolicy,
-    GossipNode, IncomingMessage, LedgerForBlockService, LedgerForCatchpointService, MessageHandler,
-    OutgoingMessage, Phonebook, Tag, TaggedMessageHandler, WebsocketNetwork,
-    WebsocketNetworkConfig, RELAY_ROLE,
+    BlockRequestHandler, BlockService, BlockServiceError, CatchpointService,
+    CatchpointServiceError, ForwardingPolicy, GossipNode, IncomingMessage, LedgerForBlockService,
+    LedgerForCatchpointService, MessageHandler, OutgoingMessage, Phonebook, Tag,
+    TaggedMessageHandler, WebsocketNetwork, WebsocketNetworkConfig, RELAY_ROLE,
 };
 use algo_types::Round;
 use async_trait::async_trait;
@@ -287,39 +287,6 @@ impl MessageHandler for BlockNotifyHandler {
             tag: msg.tag,
             payload: msg.data,
             topics: None,
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// WebSocket block request handler: serves blocks to peers via UniEnsBlockReq
-// ---------------------------------------------------------------------------
-
-/// Handles incoming `UniEnsBlockReq` WebSocket messages by delegating to the
-/// [`BlockService`]'s existing `handle_ws_block_request` method.
-///
-/// When a Go non-relay peer asks for a block, it sends a `UniEnsBlockReq`
-/// message over WebSocket.  This handler looks up the block in the local
-/// ledger and returns it as a `TopicMsgResp` with block+cert Topics.
-///
-/// Without this handler, Go peers fall back to periodic HTTP catchup (~17s
-/// intervals), causing bursty sync behaviour.
-struct BlockRequestHandler {
-    block_service: Arc<BlockService>,
-}
-
-#[async_trait]
-impl MessageHandler for BlockRequestHandler {
-    async fn handle(&self, msg: IncomingMessage) -> OutgoingMessage {
-        let (response_topics, _guard) = self.block_service.handle_ws_block_request(&msg.data);
-        // The read_loop's Respond path will append the RequestHash topic,
-        // marshal the Topics, and send as TopicMsgResp.  We just pass the
-        // topics through — the payload field is unused for Respond.
-        OutgoingMessage {
-            action: ForwardingPolicy::Respond,
-            tag: Tag::TopicMsgResp,
-            payload: Vec::new(),
-            topics: Some(response_topics),
         }
     }
 }
@@ -851,6 +818,7 @@ pub async fn run(
             resolved_genesis_id.clone(),
             mem_cap,
         )
+        .with_proxy_field(&node_config.use_x_forwarded_for_address_field)
         .with_custom_fallback_endpoints(&node_config.block_service_custom_fallback_endpoints),
     );
     net.register_http_handler("/", block_service.http_router());
@@ -888,9 +856,10 @@ pub async fn run(
     // Register the block request handler for UniEnsBlockReq — this allows
     // Go peers to fetch blocks directly over WebSocket instead of falling
     // back to periodic HTTP catchup (~17s intervals).
-    let block_request_handler: Arc<dyn MessageHandler> = Arc::new(BlockRequestHandler {
-        block_service: Arc::clone(&block_service),
-    });
+    let block_request_handler: Arc<dyn MessageHandler> = BlockRequestHandler::start(
+        Arc::clone(&block_service),
+        node_config.catchup_parallel_blocks,
+    );
 
     net.register_handlers(vec![
         TaggedMessageHandler {

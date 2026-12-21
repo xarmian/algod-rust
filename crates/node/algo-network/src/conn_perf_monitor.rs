@@ -533,6 +533,7 @@ mod tests {
             peer: None,
             sender_routing_addr: None,
             outgoing: false,
+            respond_to: None,
         }
     }
 
@@ -697,6 +698,7 @@ mod tests {
                 peer: self.peer.clone(),
                 sender_routing_addr: self.sender_routing_addr.clone(),
                 outgoing: self.outgoing,
+                respond_to: None,
             }
         }
     }
