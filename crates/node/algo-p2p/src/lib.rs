@@ -85,9 +85,8 @@ pub use metrics::{GossipsubMetrics, GossipsubTagCounts};
 pub use peerstore::{PersistentPeerStore, DEFAULT_PEERSTORE_FILENAME};
 pub use pubsub::{
     derive_algorand_gossipsub_params, ident_topic, tag_code_for_topic_name,
-    topic_name_for_tag_code, GossipsubMeshParams, AGREEMENT_VOTE_TOPIC, ALL_TOPICS,
-    DIRECT_CONNECT_INITIAL_DELAY, IWANT_FOLLOWUP_TIME, PROPOSAL_PAYLOAD_TOPIC, TX_TOPIC,
-    VOTE_BUNDLE_TOPIC,
+    topic_name_for_tag_code, GossipsubMeshParams, DIRECT_CONNECT_INITIAL_DELAY,
+    IWANT_FOLLOWUP_TIME, TX_TOPIC,
 };
 pub use streams::{
     find_handler, should_initiate_stream, DispatchError, HandlerEntry, LogLevel, StreamHandlers,

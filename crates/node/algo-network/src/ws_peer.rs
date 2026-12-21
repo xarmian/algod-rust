@@ -178,7 +178,7 @@ const PING_LENGTH: usize = 8;
 /// `messages_of_interest` the first time either is called — mirrors go's
 /// `maps.Copy(wn.messagesOfInterest, defaultSendMessageTags)`
 /// (`network/wsNetwork.go`).
-pub(crate) fn default_send_message_tags() -> HashSet<Tag> {
+pub fn default_send_message_tags() -> HashSet<Tag> {
     let mut tags = HashSet::new();
     tags.insert(Tag::AgreementVote);
     tags.insert(Tag::MsgDigestSkip);

@@ -26,22 +26,17 @@
 //! require a single x86-64 CMPQ instruction"), so the same fixed-width shape
 //! is reused here.
 //!
-//! As of `v5.0.1-stable`, go-algorand's `gossipSubTags` map
-//! (`network/p2pNetwork.go`) wires up gossipsub for exactly one tag —
-//! `protocol.TxnTag` → [`TX_TOPIC`] (`"algotx01"`, byte-for-byte identical to
-//! go's `p2p.TXTopicName`, for real interop with a go-algorand P2P peer on
-//! that topic). Blocks (proposal payloads) and votes/certified-vote-bundles
-//! still flow over go-algorand's per-peer stream protocol even in P2P mode
-//! — they are not yet gossipsub topics upstream. The topics below for those
-//! tags ([`AGREEMENT_VOTE_TOPIC`], [`PROPOSAL_PAYLOAD_TOPIC`],
-//! [`VOTE_BUNDLE_TOPIC`]) extend go's own naming convention so that a future
-//! go-algorand version adding them (or a later algod-rust integration,
-//! #542) has a ready-made, convention-consistent name to converge on; they
-//! are algod-rust-only today and are not expected to be understood by a
-//! current go-algorand P2P node.
+//! go's `gossipSubTags` map (`network/p2pNetwork.go`) has exactly one tag,
+//! `protocol.TxnTag`, with the topic [`TX_TOPIC`]. Agreement messages (votes,
+//! proposal payloads, vote bundles) use the peer streams, and every other topic
+//! is refused ([`SubscriptionFilter`], go's `WithSubscriptionFilter`).
+use std::collections::HashSet;
 use std::time::Duration;
 
-use libp2p::gossipsub::IdentTopic;
+use libp2p::gossipsub::{
+    self, IdentTopic, MaxCountSubscriptionFilter, PeerScoreParams, PeerScoreThresholds,
+    TopicScoreParams, WhitelistSubscriptionFilter,
+};
 
 /// GossipSub topic name for transactions (`TX`).
 ///
@@ -51,39 +46,9 @@ use libp2p::gossipsub::IdentTopic;
 /// go-algorand P2P peer.
 pub const TX_TOPIC: &str = "algotx01";
 
-/// GossipSub topic name for agreement votes (`AV`).
-///
-/// Not wired up by go-algorand v5.0.1-stable's own `gossipSubTags` (votes
-/// still travel over the per-peer stream protocol there) — see this
-/// module's doc comment.
-pub const AGREEMENT_VOTE_TOPIC: &str = "algoav01";
-
-/// GossipSub topic name for block proposal payloads (`PP`).
-///
-/// Not wired up by go-algorand v5.0.1-stable's own `gossipSubTags` — see
-/// this module's doc comment.
-pub const PROPOSAL_PAYLOAD_TOPIC: &str = "algopp01";
-
-/// GossipSub topic name for certified vote bundles (`VB`).
-///
-/// Not wired up by go-algorand v5.0.1-stable's own `gossipSubTags` — see
-/// this module's doc comment.
-pub const VOTE_BUNDLE_TOPIC: &str = "algovb01";
-
-/// All topics this crate knows how to name, for iteration (e.g. subscribing
-/// to every propagation topic at node startup).
-pub const ALL_TOPICS: [&str; 4] = [
-    TX_TOPIC,
-    AGREEMENT_VOTE_TOPIC,
-    PROPOSAL_PAYLOAD_TOPIC,
-    VOTE_BUNDLE_TOPIC,
-];
-
 /// Derive the algod-rust/go-algorand gossipsub topic name for a 2-character
-/// ASCII protocol tag code (e.g. `"TX"`, `"AV"`, `"PP"`, `"VB"` — matching
-/// `algo-network::tag::Tag::as_str()`), following the `"algo" + tag + "01"`
-/// convention documented on this module. Returns `None` for a tag code this
-/// crate does not (yet) define a topic for.
+/// ASCII protocol tag code (`algo-network::tag::Tag::as_str()`). Returns `None`
+/// for every tag but `TX`, as go gossips no other one over pubsub.
 ///
 /// This crate deliberately does not depend on `algo-network`'s `Tag` type
 /// (that dependency direction is inverted — `algo-network` will depend on
@@ -92,9 +57,6 @@ pub const ALL_TOPICS: [&str; 4] = [
 pub fn topic_name_for_tag_code(tag_code: &str) -> Option<&'static str> {
     match tag_code {
         "TX" => Some(TX_TOPIC),
-        "AV" => Some(AGREEMENT_VOTE_TOPIC),
-        "PP" => Some(PROPOSAL_PAYLOAD_TOPIC),
-        "VB" => Some(VOTE_BUNDLE_TOPIC),
         _ => None,
     }
 }
@@ -112,11 +74,74 @@ pub fn topic_name_for_tag_code(tag_code: &str) -> Option<&'static str> {
 pub fn tag_code_for_topic_name(topic_name: &str) -> Option<&'static str> {
     match topic_name {
         TX_TOPIC => Some("TX"),
-        AGREEMENT_VOTE_TOPIC => Some("AV"),
-        PROPOSAL_PAYLOAD_TOPIC => Some("PP"),
-        VOTE_BUNDLE_TOPIC => Some("VB"),
         _ => None,
     }
+}
+
+/// How many subscriptions a peer may send in one message (go
+/// `WrapLimitSubscriptionFilter`).
+const MAX_SUBSCRIPTIONS_PER_REQUEST: usize = 100;
+
+/// The filter of the topics a node or its peers can subscribe to.
+pub type SubscriptionFilter = MaxCountSubscriptionFilter<WhitelistSubscriptionFilter>;
+
+/// go's `WithSubscriptionFilter` option: only [`TX_TOPIC`].
+pub fn subscription_filter() -> SubscriptionFilter {
+    MaxCountSubscriptionFilter {
+        filter: WhitelistSubscriptionFilter(HashSet::from([ident_topic(TX_TOPIC).hash()])),
+        max_subscribed_topics: MAX_SUBSCRIPTIONS_PER_REQUEST,
+        max_subscriptions_per_request: MAX_SUBSCRIPTIONS_PER_REQUEST,
+    }
+}
+
+/// The factor by which a score counter decays each second, so that it is
+/// negligible after `decay` (go-libp2p-pubsub `ScoreParameterDecay`).
+fn score_decay(decay: Duration) -> f64 {
+    gossipsub::score_parameter_decay_with_base(decay, SCORE_DECAY_INTERVAL, SCORE_DECAY_TO_ZERO)
+}
+
+/// go-libp2p-pubsub `DefaultDecayInterval` and `DefaultDecayToZero`.
+const SCORE_DECAY_INTERVAL: Duration = Duration::from_secs(1);
+const SCORE_DECAY_TO_ZERO: f64 = 0.01;
+
+/// go's `WithPeerScore` option (`makePubSub`, `network/p2p/pubsub.go`). What go
+/// leaves out is zero there and has no effect, so it is set to zero here. That
+/// includes the weight of go's application score.
+pub fn peer_score() -> (PeerScoreParams, PeerScoreThresholds) {
+    let tx = TopicScoreParams {
+        topic_weight: 0.1,
+        time_in_mesh_weight: 0.000_277_8,
+        time_in_mesh_quantum: Duration::from_secs(1),
+        time_in_mesh_cap: 1.0,
+        first_message_deliveries_weight: 0.5,
+        first_message_deliveries_decay: score_decay(Duration::from_secs(10 * 60)),
+        first_message_deliveries_cap: 100.0,
+        invalid_message_deliveries_weight: -1000.0,
+        invalid_message_deliveries_decay: score_decay(Duration::from_secs(60 * 60)),
+        mesh_message_deliveries_weight: 0.0,
+        mesh_failure_penalty_weight: 0.0,
+        ..TopicScoreParams::default()
+    };
+    let params = PeerScoreParams {
+        topics: [(ident_topic(TX_TOPIC).hash(), tx)].into(),
+        topic_score_cap: 0.0,
+        app_specific_weight: 0.0,
+        ip_colocation_factor_weight: 0.0,
+        behaviour_penalty_weight: 0.0,
+        slow_peer_weight: 0.0,
+        decay_interval: SCORE_DECAY_INTERVAL,
+        decay_to_zero: SCORE_DECAY_TO_ZERO,
+        retain_score: Duration::ZERO,
+        ..PeerScoreParams::default()
+    };
+    let thresholds = PeerScoreThresholds {
+        gossip_threshold: -500.0,
+        publish_threshold: -1000.0,
+        graylist_threshold: -2500.0,
+        accept_px_threshold: 1000.0,
+        opportunistic_graft_threshold: 3.5,
+    };
+    (params, thresholds)
 }
 
 /// Build the [`IdentTopic`] for a topic name string.
@@ -279,26 +304,11 @@ mod tests {
     }
 
     #[test]
-    fn topics_follow_naming_convention() {
-        for topic in ALL_TOPICS {
-            assert_eq!(topic.len(), 8, "topic {topic} should be 8 bytes");
-            assert!(
-                topic.starts_with("algo"),
-                "topic {topic} should start with algo"
-            );
-            assert!(
-                topic.ends_with("01"),
-                "topic {topic} should end with version 01"
-            );
-        }
-    }
-
-    #[test]
     fn topic_name_for_tag_code_known_tags() {
         assert_eq!(topic_name_for_tag_code("TX"), Some(TX_TOPIC));
-        assert_eq!(topic_name_for_tag_code("AV"), Some(AGREEMENT_VOTE_TOPIC));
-        assert_eq!(topic_name_for_tag_code("PP"), Some(PROPOSAL_PAYLOAD_TOPIC));
-        assert_eq!(topic_name_for_tag_code("VB"), Some(VOTE_BUNDLE_TOPIC));
+        for tag in ["AV", "PP", "VB"] {
+            assert_eq!(topic_name_for_tag_code(tag), None);
+        }
     }
 
     #[test]
@@ -309,10 +319,8 @@ mod tests {
 
     #[test]
     fn tag_code_for_topic_name_round_trips_topic_name_for_tag_code() {
-        for tag_code in ["TX", "AV", "PP", "VB"] {
-            let topic = topic_name_for_tag_code(tag_code).expect("known tag code");
-            assert_eq!(tag_code_for_topic_name(topic), Some(tag_code));
-        }
+        let topic = topic_name_for_tag_code("TX").expect("known tag code");
+        assert_eq!(tag_code_for_topic_name(topic), Some("TX"));
     }
 
     #[test]
@@ -329,6 +337,30 @@ mod tests {
         // an incoming message.
         let topic = ident_topic(TX_TOPIC);
         assert_eq!(topic.hash().as_str(), TX_TOPIC);
+    }
+
+    /// The decay factors are those of go-libp2p-pubsub v0.19.0.
+    #[test]
+    fn the_peer_score_is_gos() {
+        let (params, thresholds) = peer_score();
+        params.validate().unwrap();
+        thresholds.validate().unwrap();
+        assert_eq!(params.topics.len(), 1);
+        let tx = &params.topics[&ident_topic(TX_TOPIC).hash()];
+        let ticks = |seconds: f64| 0.01f64.powf(1.0 / seconds);
+        assert!((tx.first_message_deliveries_decay - ticks(600.0)).abs() < 1e-12);
+        assert!((tx.invalid_message_deliveries_decay - ticks(3600.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn only_the_transaction_topic_and_a_hundred_subscriptions_pass_the_filter() {
+        use libp2p::gossipsub::TopicSubscriptionFilter;
+        let mut filter = subscription_filter();
+        assert!(filter.can_subscribe(&ident_topic(TX_TOPIC).hash()));
+        for topic in ["algoav01", "algopp01", "algovb01", "other"] {
+            assert!(!filter.can_subscribe(&ident_topic(topic).hash()));
+        }
+        assert_eq!(filter.max_subscriptions_per_request, 100);
     }
 
     // --- derive_algorand_gossipsub_params (go: TestPubsub_GossipSubParams*) -
