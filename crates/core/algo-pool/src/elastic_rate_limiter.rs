@@ -39,11 +39,9 @@
 //! * [`ElasticRateLimiter::consume_capacity`] mirrors go's `ConsumeCapacity`
 //!   exactly:
 //!   1. If the client has no reservation yet *and* `capacity_per_reservation`
-//!      is nonzero, open one ([`ElasticRateLimiter::open_reservation`] —
-//!      moves `capacity_per_reservation` units out of the shared queue into
-//!      a new reservation, guarded by the same "would this overcommit
-//!      `max_capacity`" bookkeeping check as go's `openReservation`), then
-//!      draw the client's very first unit directly from that reservation.
+//!      is nonzero, open one (go's `openReservation`: it fails if the
+//!      reservations would overcommit `max_capacity`, or if the shared queue
+//!      is empty) and hand out the unit it took for the client.
 //!   2. Otherwise, try to draw from the client's existing reservation first
 //!      — reserved capacity is *never* subject to congestion-manager
 //!      dropping, only the shared pool is.
@@ -74,25 +72,19 @@
 //!   query. This port is not wired into any live concurrent ingestion path
 //!   (see "Wiring into algod-rust" below), so both types are plain
 //!   synchronous structs guarded by a single [`parking_lot::Mutex`]:
-//!   `open_reservation`/`close_reservation` move capacity immediately and
-//!   non-blockingly (taking only what is currently available rather than
-//!   go's blocking wait for capacity that doesn't yet exist), and
+//!   capacity moves between the queues within each call, and
 //!   `should_drop` recomputes the target rate fresh on every call instead of
 //!   periodically. For the single-threaded call sequences this module's
 //!   tests replay (which is also how a future wiring point would call
 //!   these, one call at a time under whatever lock the caller already
 //!   holds) the observable results are identical — this drops only the
 //!   channel/goroutine plumbing, not the algorithm or its arithmetic.
-//! * **No blocking wait on reservation open/close.** Because there is no
-//!   background goroutine to eventually satisfy a blocked transfer, this
-//!   port's `open_reservation` fills a new reservation with
-//!   `min(capacity_per_reservation, currently_available_in_shared)` units
-//!   rather than blocking until the full amount is available, and
-//!   `close_reservation` returns to the shared pool whatever the closed
-//!   reservation currently holds rather than blocking until any
-//!   already-consumed-and-not-yet-released units trickle back in. Go's
-//!   `MaxCapacity`-vs-reservation-count bookkeeping check (guarding against
-//!   overcommitting the pool) is preserved unchanged.
+//! * **Capacity that a reservation still waits for.** go starts a goroutine
+//!   that waits for units other guards hold, and moves each to the new
+//!   reservation as it is released. Here [`ElasticRateLimiter::release`] gives
+//!   a unit returned to the shared queue to the reservation that has waited
+//!   longest. In the same way a unit whose reservation was closed meanwhile
+//!   returns to the shared queue, where go's draining goroutine puts it.
 //! * **`ErlClient::OnClose`** (go's hook so a reservation is closed
 //!   automatically when the owning connection closes) is not ported —
 //!   nothing in algod-rust yet owns the connection lifecycle this would
@@ -168,7 +160,7 @@
 //!   `TestREDCongestionManagerStopStart`) — the TDD oracle for [`tests`]
 //!   below.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::time::{Duration, Instant};
 
@@ -248,15 +240,19 @@ impl CapacityQueue {
     }
 }
 
-/// Which queue a [`CapacityGuard`] draws capacity from, so `Release` returns
-/// it to the right place. A reservation guard also remembers *whose*
-/// reservation it came from — go's guard closes over the client's specific
-/// channel directly; this port instead looks the client's queue back up by
-/// key in [`ElasticRateLimiter::release`].
+/// The queue that a [`CapacityGuard`] returns its unit to. A closed reservation
+/// is not reopened for its client: a new one gets another number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum QueueKind<C> {
     Shared,
-    Reservation(C),
+    Reservation(C, u64),
+}
+
+/// The capacity set aside for one client.
+#[derive(Debug)]
+struct Reservation {
+    number: u64,
+    queue: CapacityQueue,
 }
 
 /// Token returned by [`ElasticRateLimiter::consume_capacity`]; the caller
@@ -290,7 +286,11 @@ pub struct ElasticRateLimiter<C: Eq + Hash + Clone + Send + 'static> {
     max_capacity: usize,
     capacity_per_reservation: usize,
     shared_capacity: CapacityQueue,
-    capacity_by_client: HashMap<C, CapacityQueue>,
+    capacity_by_client: HashMap<C, Reservation>,
+    /// The clients whose reservations wait for units of the shared queue, once
+    /// per unit.
+    waiting: VecDeque<C>,
+    reservations_opened: u64,
     cm: Option<Box<dyn CongestionManager<C> + Send>>,
     enable_cm: bool,
 }
@@ -307,6 +307,8 @@ impl<C: Eq + Hash + Clone + Send + 'static> ElasticRateLimiter<C> {
             capacity_per_reservation,
             shared_capacity: CapacityQueue::new(max_capacity, max_capacity),
             capacity_by_client: HashMap::new(),
+            waiting: VecDeque::new(),
+            reservations_opened: 0,
             cm: Some(Box::new(RedCongestionManager::new(window))),
             enable_cm: false,
         }
@@ -330,7 +332,7 @@ impl<C: Eq + Hash + Clone + Send + 'static> ElasticRateLimiter<C> {
     pub fn client_capacity_len(&self, client: &C) -> usize {
         self.capacity_by_client
             .get(client)
-            .map(CapacityQueue::len)
+            .map(|reservation| reservation.queue.len())
             .unwrap_or(0)
     }
 
@@ -367,32 +369,21 @@ impl<C: Eq + Hash + Clone + Send + 'static> ElasticRateLimiter<C> {
 
         // Step 0: open a reservation if the client doesn't have one yet.
         if !self.capacity_by_client.contains_key(client) && self.capacity_per_reservation > 0 {
-            return match self.open_reservation(client) {
-                Ok(()) => {
-                    // Take the reservation's very first unit directly.
-                    let q = self
-                        .capacity_by_client
-                        .get_mut(client)
-                        .expect("just opened");
-                    q.try_consume();
-                    (
-                        is_cm_enabled,
-                        Ok(CapacityGuard::new(QueueKind::Reservation(client.clone()))),
-                    )
-                }
-                Err(e) => (is_cm_enabled, Err(e)),
-            };
+            return (is_cm_enabled, self.open_reservation(client));
         }
 
         // Step 1: attempt consumption from the client's reservation.
-        if let Some(q) = self.capacity_by_client.get_mut(client) {
-            if q.try_consume() {
+        if let Some(Reservation { number, queue }) = self.capacity_by_client.get_mut(client) {
+            if queue.try_consume() {
                 if let Some(cm) = &mut self.cm {
                     cm.consumed(client.clone(), Instant::now());
                 }
                 return (
                     is_cm_enabled,
-                    Ok(CapacityGuard::new(QueueKind::Reservation(client.clone()))),
+                    Ok(CapacityGuard::new(QueueKind::Reservation(
+                        client.clone(),
+                        *number,
+                    ))),
                 );
             }
         }
@@ -426,24 +417,33 @@ impl<C: Eq + Hash + Clone + Send + 'static> ElasticRateLimiter<C> {
         if guard.released {
             return Ok(());
         }
-        let q = match &guard.origin {
-            QueueKind::Shared => &mut self.shared_capacity,
-            QueueKind::Reservation(client) => match self.capacity_by_client.get_mut(client) {
-                Some(q) => q,
-                // The client has since closed its reservation — nowhere to
-                // return to; treat as a no-op success like go's guard
-                // holding a nil channel.
-                None => {
-                    guard.released = true;
-                    return Ok(());
-                }
-            },
+        let own_reservation = match &guard.origin {
+            QueueKind::Shared => None,
+            QueueKind::Reservation(client, number) => self
+                .capacity_by_client
+                .get_mut(client)
+                .filter(|reservation| reservation.number == *number),
         };
-        if q.try_release() {
-            guard.released = true;
+        guard.released = match own_reservation {
+            Some(reservation) => reservation.queue.try_release(),
+            None => self.release_shared(),
+        };
+        if guard.released {
             Ok(())
         } else {
             Err(ElasticRateLimiterError::NoCapacity)
+        }
+    }
+
+    /// Returns a unit to the shared queue, or to the reservation that has waited
+    /// for one the longest.
+    fn release_shared(&mut self) -> bool {
+        match self.waiting.pop_front() {
+            Some(client) => self
+                .capacity_by_client
+                .get_mut(&client)
+                .is_some_and(|reservation| reservation.queue.try_release()),
+            None => self.shared_capacity.try_release(),
         }
     }
 
@@ -455,12 +455,13 @@ impl<C: Eq + Hash + Clone + Send + 'static> ElasticRateLimiter<C> {
         }
     }
 
-    /// Opens a reservation for `client`, moving up to
-    /// `capacity_per_reservation` units out of the shared pool. Mirrors
-    /// go's `openReservation` (see the module-level "no blocking wait"
-    /// deviation note for why this takes only currently-available units
-    /// instead of blocking).
-    fn open_reservation(&mut self, client: &C) -> Result<(), ElasticRateLimiterError> {
+    /// Opens a reservation for `client`, and returns the first unit of it.
+    /// Mirrors go's `openReservation`: fails if the shared queue is empty, moves
+    /// the units it has at once, and the rest as they are released.
+    fn open_reservation(
+        &mut self,
+        client: &C,
+    ) -> Result<CapacityGuard<C>, ElasticRateLimiterError> {
         if self.capacity_by_client.contains_key(client) {
             return Err(ElasticRateLimiterError::ReservationExists);
         }
@@ -473,28 +474,37 @@ impl<C: Eq + Hash + Clone + Send + 'static> ElasticRateLimiter<C> {
                 requested: self.capacity_per_reservation,
             });
         }
-        let mut q = CapacityQueue::new(self.capacity_per_reservation, 0);
-        for _ in 0..self.capacity_per_reservation {
-            if !self.shared_capacity.try_consume() {
-                break;
-            }
-            q.try_release();
+        if !self.shared_capacity.try_consume() {
+            return Err(ElasticRateLimiterError::NoCapacity);
         }
-        self.capacity_by_client.insert(client.clone(), q);
-        Ok(())
+        let mut queue = CapacityQueue::new(self.capacity_per_reservation, 0);
+        for _ in 1..self.capacity_per_reservation {
+            if self.shared_capacity.try_consume() {
+                queue.try_release();
+            } else {
+                self.waiting.push_back(client.clone());
+            }
+        }
+        self.reservations_opened += 1;
+        let number = self.reservations_opened;
+        self.capacity_by_client
+            .insert(client.clone(), Reservation { number, queue });
+        Ok(CapacityGuard::new(QueueKind::Reservation(
+            client.clone(),
+            number,
+        )))
     }
 
-    /// Closes `client`'s reservation, returning whatever capacity it
-    /// currently holds to the shared pool. Mirrors go's `closeReservation`
-    /// (see the module-level "no blocking wait" deviation note).
+    /// Closes `client`'s reservation: its capacity returns to the shared pool,
+    /// the units that guards still hold when they are released. Mirrors go's
+    /// `closeReservation`.
     pub fn close_reservation(&mut self, client: &C) {
-        let Some(q) = self.capacity_by_client.remove(client) else {
+        let Some(reservation) = self.capacity_by_client.remove(client) else {
             return;
         };
-        for _ in 0..q.len() {
-            if !self.shared_capacity.try_release() {
-                break;
-            }
+        self.waiting.retain(|waiting| waiting != client);
+        for _ in 0..reservation.queue.len() {
+            self.release_shared();
         }
     }
 }
@@ -902,6 +912,90 @@ mod tests {
 
         assert_eq!(red.arrival_rate_for(&client, now), 0.1);
         assert_eq!(red.target_rate(), 0.1);
+    }
+
+    /// Port of go's `TestOpenReservationWithoutSharedCapacity`.
+    #[test]
+    fn open_reservation_without_shared_capacity() {
+        let (client1, client2) = (MockClient("client1"), MockClient("client2"));
+        let mut erl = ElasticRateLimiter::new(4, 2, Duration::from_secs(1));
+        // client1 takes its reservation and then all of the shared capacity.
+        let _reserved = [take(&mut erl, client1), take(&mut erl, client1)];
+        let mut shared = [take(&mut erl, client1), take(&mut erl, client1)];
+        assert_eq!(erl.shared_capacity_len(), 0);
+
+        let error = erl.consume_capacity(&client2).1.unwrap_err();
+        assert_eq!(error, ElasticRateLimiterError::NoCapacity);
+        assert_eq!(erl.reservation_count(), 1, "client2 has no reservation");
+
+        // With capacity back, client2 gets its reservation, which receives the
+        // next released unit too.
+        erl.release(&mut shared[0]).unwrap();
+        let mut guard = take(&mut erl, client2);
+        assert_eq!(erl.client_capacity_len(&client2), 0);
+        erl.release(&mut shared[1]).unwrap();
+        erl.release(&mut guard).unwrap();
+        assert_eq!(erl.client_capacity_len(&client2), 2);
+        assert_eq!(erl.shared_capacity_len(), 0);
+    }
+
+    /// Port of go's `TestOpenReservationMovesFreeCapacity`.
+    #[test]
+    fn open_reservation_moves_free_capacity() {
+        let mut erl = ElasticRateLimiter::new(6, 3, Duration::from_secs(1));
+        for (i, client) in [MockClient("client1"), MockClient("client2")]
+            .into_iter()
+            .enumerate()
+        {
+            let shared = 3 - 3 * i;
+            let mut guard = take(&mut erl, client);
+            assert_eq!(erl.client_capacity_len(&client), 2);
+            assert_eq!(erl.shared_capacity_len(), shared);
+            let _others = [take(&mut erl, client), take(&mut erl, client)];
+            assert_eq!(erl.client_capacity_len(&client), 0);
+            assert_eq!(erl.shared_capacity_len(), shared);
+            erl.release(&mut guard).unwrap();
+            assert_eq!(erl.client_capacity_len(&client), 1);
+        }
+    }
+
+    /// go drains a closed reservation until every unit of it is back in the
+    /// shared queue, also those that guards held at the close.
+    #[test]
+    fn closed_reservation_returns_all_its_capacity() {
+        let (client1, client2) = (MockClient("client1"), MockClient("client2"));
+        let mut erl = ElasticRateLimiter::new(4, 3, Duration::from_secs(1));
+        let mut old = take(&mut erl, client1);
+        erl.close_reservation(&client1);
+        assert_eq!(erl.shared_capacity_len(), 3);
+        // The reopened reservation waits for no unit, and the old guard's unit
+        // is not part of it.
+        let mut new = take(&mut erl, client1);
+        assert_eq!(erl.shared_capacity_len(), 0);
+        erl.release(&mut old).unwrap();
+        assert_eq!(erl.client_capacity_len(&client1), 2);
+        assert_eq!(erl.shared_capacity_len(), 1);
+        erl.release(&mut new).unwrap();
+        erl.close_reservation(&client1);
+        assert_eq!(erl.shared_capacity_len(), 4);
+
+        // A reservation closed while it waits for a unit gets none.
+        let mut held: Vec<_> = (0..4).map(|_| take(&mut erl, client1)).collect();
+        erl.release(&mut held[3]).unwrap();
+        erl.close_reservation(&client1);
+        let _first = take(&mut erl, client2);
+        erl.close_reservation(&client2);
+        for guard in &mut held[..3] {
+            erl.release(guard).unwrap();
+        }
+        assert_eq!(erl.shared_capacity_len(), 3, "client2's guard holds one");
+    }
+
+    fn take(
+        erl: &mut ElasticRateLimiter<MockClient>,
+        client: MockClient,
+    ) -> CapacityGuard<MockClient> {
+        erl.consume_capacity(&client).1.unwrap()
     }
 
     /// Ports go's `TestREDCongestionManagerStopStart`

@@ -26,6 +26,3 @@ parity_network.md	TestStream_UnprotectHoldsStreamsLock	#2817
 parity_tools_cmd.md	TestLogFilterScannerError	#2826
 parity_tools_cmd.md	TestSaltedSignEd25519SignsFromSeed	#2818
 parity_tools_cmd.md	TestSaltedSignMLDSAIsHedged	#2818
-parity_util.md	TestIsEmptyWalkErrors	#2814
-parity_util.md	TestOpenReservationMovesFreeCapacity	#2814
-parity_util.md	TestOpenReservationWithoutSharedCapacity	#2814

@@ -99,7 +99,7 @@
 | [TestREDCongestionManagerShouldntDrop](https://github.com/algorand/go-algorand/blob/v5.1.2-stable/util/rateLimit_test.go#L218) | [red_shouldnt_drop](../../crates/core/algo-pool/src/elastic_rate_limiter.rs#L842) | matched-1:1 | |
 | [TestREDCongestionManagerTargetRate](https://github.com/algorand/go-algorand/blob/v5.1.2-stable/util/rateLimit_test.go#L250) | [red_target_rate](../../crates/core/algo-pool/src/elastic_rate_limiter.rs#L869) | matched-1:1 | |
 | [TestREDCongestionManagerPrune](https://github.com/algorand/go-algorand/blob/v5.1.2-stable/util/rateLimit_test.go#L268) | [red_prune](../../crates/core/algo-pool/src/elastic_rate_limiter.rs#L888) | matched-1:1 | |
-| [TestREDCongestionManagerStopStart](https://github.com/algorand/go-algorand/blob/v5.1.2-stable/util/rateLimit_test.go#L288) | [red_stop_start](../../crates/core/algo-pool/src/elastic_rate_limiter.rs#L911) | matched-1:1 | |
+| [TestREDCongestionManagerStopStart](https://github.com/algorand/go-algorand/blob/v5.1.2-stable/util/rateLimit_test.go#L288) | [red_stop_start](../../crates/core/algo-pool/src/elastic_rate_limiter.rs#L911) | matched-1:1 | Re-verified at `v5.1.2-stable` (#2814): the test is unchanged, the diff only adds tests after it. |
 | [TestGetS3UploadBucket](https://github.com/algorand/go-algorand/blob/v5.1.2-stable/util/s3/s3Helper_test.go#L30) | | out-of-scope | AWS S3 helper for uploading/downloading catchpoint and release artifacts to Algorand's hosting infrastructure; unrelated to node consensus/protocol logic and not part of algod-rust's scope. |
 | [TestGetS3ReleaseBucket](https://github.com/algorand/go-algorand/blob/v5.1.2-stable/util/s3/s3Helper_test.go#L57) | | out-of-scope | Same as above. |
 | [Test_getS3Region](https://github.com/algorand/go-algorand/blob/v5.1.2-stable/util/s3/s3Helper_test.go#L84) | | out-of-scope | Same as above. |
@@ -159,6 +159,6 @@ Inserted by `scripts/phase17_parity_delta.py repin`. Replace each row's status w
 
 | go-algorand test | algod-rust test(s) | status | notes |
 |---|---|---|---|
-| [TestIsEmptyWalkErrors](https://github.com/algorand/go-algorand/blob/v5.1.2-stable/util/io_empty_test.go#L27) | — | unclassified | new in `v5.1.2-stable` |
-| [TestOpenReservationWithoutSharedCapacity](https://github.com/algorand/go-algorand/blob/v5.1.2-stable/util/rateLimit_test.go#L322) | — | unclassified | new in `v5.1.2-stable` |
-| [TestOpenReservationMovesFreeCapacity](https://github.com/algorand/go-algorand/blob/v5.1.2-stable/util/rateLimit_test.go#L371) | — | unclassified | new in `v5.1.2-stable` |
+| [TestIsEmptyWalkErrors](https://github.com/algorand/go-algorand/blob/v5.1.2-stable/util/io_empty_test.go#L27) | [is_empty_false_on_walk_errors](../../crates/core/algo-ledger/src/catchpoint/fsutil.rs#L216) | matched-1:1 | |
+| [TestOpenReservationWithoutSharedCapacity](https://github.com/algorand/go-algorand/blob/v5.1.2-stable/util/rateLimit_test.go#L322) | [open_reservation_without_shared_capacity](../../crates/core/algo-pool/src/elastic_rate_limiter.rs#L919) | matched-1:1 | |
+| [TestOpenReservationMovesFreeCapacity](https://github.com/algorand/go-algorand/blob/v5.1.2-stable/util/rateLimit_test.go#L371) | [open_reservation_moves_free_capacity](../../crates/core/algo-pool/src/elastic_rate_limiter.rs#L944) | matched-1:1 | |
