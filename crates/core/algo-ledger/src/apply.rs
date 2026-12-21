@@ -1885,6 +1885,7 @@ fn apply_group_transactions_inner<S: crate::store_trait::LedgerStore>(
     let scratch = RefCell::new(vec![None; group.len()]);
     let group_txid_cache = crate::avm_context::GroupTxidCache::default();
     let group_created = crate::apply::GroupCreatedResources::default();
+    let group_effects = GroupEffects::new(group.len());
     for (gi_idx, stx) in group.iter().enumerate() {
         ctx.txn_index.set(*global_txn_idx);
         txn_prologue(&*store, ctx, genesis_rule, stx, *global_txn_idx).inspect_err(|_| {
@@ -1897,6 +1898,7 @@ fn apply_group_transactions_inner<S: crate::store_trait::LedgerStore>(
             scratch: &scratch,
             txid_cache: &group_txid_cache,
             created: &group_created,
+            effects: &group_effects,
         };
         if stx.txn.txn_type == "appl" {
             // App-call opcode budget is pooled across the whole atomic
@@ -1936,6 +1938,7 @@ fn apply_group_transactions_inner<S: crate::store_trait::LedgerStore>(
             .inspect_err(|_| {
                 *failed_txn = Some(*global_txn_idx);
             })?;
+            group_effects.record(gi_idx, &ad);
             if let Some(out) = apply_data_out.as_deref_mut() {
                 out.push(ad);
             }
@@ -1945,6 +1948,7 @@ fn apply_group_transactions_inner<S: crate::store_trait::LedgerStore>(
                 .inspect_err(|_| {
                     *failed_txn = Some(*global_txn_idx);
                 })?;
+            group_effects.record(gi_idx, &ad);
             if let Some(out) = apply_data_out.as_deref_mut() {
                 out.push(ad);
             }
@@ -4309,7 +4313,8 @@ fn record_eval_delta_comparison(
 ///
 /// When `group_info` is available (Execute mode with detected groups), the
 /// full atomic group is cloned so that `gtxn`/`global GroupSize` opcodes
-/// see the real group. When absent (Replay mode or standalone calls), falls
+/// see the real group, the earlier members with the effects they had when they
+/// were applied (go's `ep.RecordAD`). When absent (Replay mode or standalone calls), falls
 /// back to a single-element group with index 0.
 fn build_avm_group(
     stx: &SignedTransaction,
@@ -4317,7 +4322,12 @@ fn build_avm_group(
 ) -> (Vec<SignedTransaction>, usize) {
     match group_info {
         Some(gi) => {
-            let group: Vec<SignedTransaction> = gi.txns.iter().map(|s| (*s).clone()).collect();
+            let mut group: Vec<SignedTransaction> = gi.txns.iter().map(|s| (*s).clone()).collect();
+            for (stx, effects) in group.iter_mut().zip(gi.effects.earlier(gi.index).iter()) {
+                stx.apply_data_config_asset = effects.config_asset;
+                stx.apply_data_application_id = effects.application_id;
+                stx.eval_delta = effects.eval_delta.clone();
+            }
             (group, gi.index)
         }
         None => (vec![stx.clone()], 0),
@@ -4387,8 +4397,7 @@ fn seed_avm_scratch_from_group<L: crate::store_trait::LedgerStore>(
 /// `created_apps`/`created_assets` allowance `apply_itxn_submit` already
 /// grants for INNER transaction creates (see the loop over `txns` a few
 /// hundred lines below this one). `gaid`/`created_id`
-/// (`LedgerAvmContext::created_id`) already reads a sibling's
-/// `apply_data_config_asset`/`apply_data_application_id` directly off the
+/// (`LedgerAvmContext::created_id`) reads the same [`GroupEffects`] off the
 /// group array for the *explicit-index* lookup; this does the same for the
 /// *implicit resource-availability* check that `resolve_app_unchecked`/
 /// `resolve_asset_unchecked` perform via `self.created_apps`/
@@ -4401,12 +4410,12 @@ fn seed_avm_created_resources_from_group<L: crate::store_trait::LedgerStore>(
     group_info: Option<&GroupInfo<'_>>,
 ) {
     if let Some(gi) = group_info {
-        for sibling in gi.txns.iter().take(gi.index) {
-            if sibling.apply_data_config_asset != 0 {
-                avm_ctx.created_assets.push(sibling.apply_data_config_asset);
+        for sibling in gi.effects.earlier(gi.index).iter() {
+            if sibling.config_asset != 0 {
+                avm_ctx.created_assets.push(sibling.config_asset);
             }
-            if sibling.apply_data_application_id != 0 {
-                avm_ctx.created_apps.push(sibling.apply_data_application_id);
+            if sibling.application_id != 0 {
+                avm_ctx.created_apps.push(sibling.application_id);
             }
         }
         // Ids created inside earlier members' inner-call trees (#2038).
@@ -4576,6 +4585,57 @@ pub struct GroupInfo<'a> {
     /// members' programs, including ids created deep inside their inner-call
     /// trees (issue #2038). Same lifetime/ownership rules as `txid_cache`.
     pub created: &'a GroupCreatedResources,
+    /// What the members applied so far did, for the later ones to read.
+    pub effects: &'a GroupEffects,
+}
+
+/// The part of a member's ApplyData that a later member of its group can read:
+/// `gaid`, and the effects fields of `gtxn` (`Logs`, `NumLogs`, `LastLog`,
+/// `CreatedAssetID`, `CreatedApplicationID`).
+#[derive(Debug, Clone, Default)]
+struct MemberEffects {
+    config_asset: u64,
+    application_id: u64,
+    eval_delta: Option<rmpv::Value>,
+}
+
+/// The effects of each member of a top-level group, recorded as the member is
+/// applied: go's `EvalParams.RecordAD`, called by `BlockEvaluator.transaction`
+/// with the ApplyData the evaluator itself computed (`ledger/eval/eval.go`).
+/// The submitted transactions carry none, and what a received block says of
+/// them is only a claim until the whole group is evaluated (issue #2834).
+/// Same lifetime and ownership rules as [`GroupInfo::txid_cache`].
+#[derive(Debug)]
+pub struct GroupEffects(RefCell<Vec<MemberEffects>>);
+
+impl GroupEffects {
+    /// For a group of `len` members, none applied yet.
+    pub fn new(len: usize) -> Self {
+        GroupEffects(RefCell::new(vec![MemberEffects::default(); len]))
+    }
+
+    /// Member `index` was applied with the result `ad`.
+    pub fn record(&self, index: usize, ad: &ApplyData) {
+        let mut members = self.0.borrow_mut();
+        // The last member has nobody to read it.
+        if index + 1 >= members.len() {
+            return;
+        }
+        members[index] = MemberEffects {
+            config_asset: ad.config_asset,
+            // `application_id` prefers the id recorded in the block.
+            application_id: match ad.derived_application_id {
+                0 => ad.application_id,
+                derived => derived,
+            },
+            eval_delta: ad.eval_delta.clone(),
+        };
+    }
+
+    /// The effects of the members before `index`.
+    fn earlier(&self, index: usize) -> std::cell::Ref<'_, [MemberEffects]> {
+        std::cell::Ref::map(self.0.borrow(), |members| &members[..index])
+    }
 }
 
 /// go-algorand keeps a single `available.createdApps`/`createdAsas` set on the

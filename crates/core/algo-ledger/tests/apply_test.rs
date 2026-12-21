@@ -2461,6 +2461,7 @@ fn test_gload_errors_on_sibling_clear_state_txn_that_never_ran_a_program() {
     let scratch = RefCell::new(vec![None; group_refs.len()]);
     let group_txid_cache = algo_ledger::GroupTxidCache::default();
     let group_created = algo_ledger::GroupCreatedResources::default();
+    let group_effects = algo_ledger::GroupEffects::new(group_refs.len());
     let mut budget = GroupBudget::new(1);
 
     // Index 0: ClearState against the deleted app succeeds (clearing local
@@ -2473,6 +2474,7 @@ fn test_gload_errors_on_sibling_clear_state_txn_that_never_ran_a_program() {
         scratch: &scratch,
         txid_cache: &group_txid_cache,
         created: &group_created,
+        effects: &group_effects,
     };
     apply_transaction_with_budget(
         &mut state,
@@ -2497,6 +2499,7 @@ fn test_gload_errors_on_sibling_clear_state_txn_that_never_ran_a_program() {
         scratch: &scratch,
         txid_cache: &group_txid_cache,
         created: &group_created,
+        effects: &group_effects,
     };
     let result = apply_transaction_with_budget(
         &mut state,
@@ -2605,6 +2608,7 @@ fn test_gload_returns_sibling_real_scratch_value_not_zero_placeholder() {
     let scratch = RefCell::new(vec![None; group_refs.len()]);
     let group_txid_cache = algo_ledger::GroupTxidCache::default();
     let group_created = algo_ledger::GroupCreatedResources::default();
+    let group_effects = algo_ledger::GroupEffects::new(group_refs.len());
     let mut budget = GroupBudget::new(2);
 
     // Index 0: writer app call -- stores 42 in scratch slot 5, approves.
@@ -2615,6 +2619,7 @@ fn test_gload_returns_sibling_real_scratch_value_not_zero_placeholder() {
         scratch: &scratch,
         txid_cache: &group_txid_cache,
         created: &group_created,
+        effects: &group_effects,
     };
     apply_transaction_with_budget(
         &mut state,
@@ -2640,6 +2645,7 @@ fn test_gload_returns_sibling_real_scratch_value_not_zero_placeholder() {
         scratch: &scratch,
         txid_cache: &group_txid_cache,
         created: &group_created,
+        effects: &group_effects,
     };
     apply_transaction_with_budget(
         &mut state,
@@ -2746,6 +2752,7 @@ fn write_budget_combined_oversized_create_calls_in_one_group_rejected() {
     let scratch = RefCell::new(vec![None; group_refs.len()]);
     let group_txid_cache = algo_ledger::GroupTxidCache::default();
     let group_created = algo_ledger::GroupCreatedResources::default();
+    let group_effects = algo_ledger::GroupEffects::new(group_refs.len());
     let mut budget = GroupBudget::new(2);
     let mut group_box_budget = BoxBudgetState::default();
 
@@ -2756,6 +2763,7 @@ fn write_budget_combined_oversized_create_calls_in_one_group_rejected() {
         scratch: &scratch,
         txid_cache: &group_txid_cache,
         created: &group_created,
+        effects: &group_effects,
     };
     // App A alone: its own 59 extra bytes fit comfortably under the
     // 60-byte shared io_budget.
@@ -2778,6 +2786,7 @@ fn write_budget_combined_oversized_create_calls_in_one_group_rejected() {
         scratch: &scratch,
         txid_cache: &group_txid_cache,
         created: &group_created,
+        effects: &group_effects,
     };
     // App B, sharing `group_box_budget` with app A: the COMBINED extra bytes
     // (118) must exceed the shared 60-byte io_budget and reject, even
@@ -2834,6 +2843,7 @@ fn write_budget_combined_oversized_create_calls_without_group_sharing_wrongly_ac
     let scratch = RefCell::new(vec![None; group_refs.len()]);
     let group_txid_cache = algo_ledger::GroupTxidCache::default();
     let group_created = algo_ledger::GroupCreatedResources::default();
+    let group_effects = algo_ledger::GroupEffects::new(group_refs.len());
     let mut budget = GroupBudget::new(2);
 
     let gi0 = GroupInfo {
@@ -2843,6 +2853,7 @@ fn write_budget_combined_oversized_create_calls_without_group_sharing_wrongly_ac
         scratch: &scratch,
         txid_cache: &group_txid_cache,
         created: &group_created,
+        effects: &group_effects,
     };
     apply_transaction_with_budget(
         &mut state,
@@ -2863,6 +2874,7 @@ fn write_budget_combined_oversized_create_calls_without_group_sharing_wrongly_ac
         scratch: &scratch,
         txid_cache: &group_txid_cache,
         created: &group_created,
+        effects: &group_effects,
     };
     apply_transaction_with_budget(
         &mut state,

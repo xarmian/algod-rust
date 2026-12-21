@@ -80,7 +80,8 @@ pub use apply::{
     apply_block_with_delta, apply_block_with_delta_mode, apply_block_with_mode,
     apply_generated_block_capturing_apply_data_with_delta, apply_keyreg, apply_pay,
     apply_transaction, apply_transaction_with_budget, apply_transaction_with_tracer, ApplyContext,
-    ApplyData, ApplyMode, BoxBudgetState, GroupCreatedResources, GroupInfo, InnerApplyData,
+    ApplyData, ApplyMode, BoxBudgetState, GroupCreatedResources, GroupEffects, GroupInfo,
+    InnerApplyData,
 };
 pub use archive_replay::{replay_archived_tail, ArchiveReplay};
 pub use avm_context::{type_enum, GroupTxidCache, LedgerAvmContext};

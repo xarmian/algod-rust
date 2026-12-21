@@ -16,6 +16,8 @@ name: Simulate rewards oracle drift check
 # diffed the same way.
 # Issue #2499 adds the ClearState pooled-budget oracle
 # (fixtures/simulate_clearstate_pool/oracle.json, clearstatepool.go).
+# Issue #2834 adds what later group members read of the earlier ones
+# (fixtures/group_effects/oracle.json, groupeffects.go).
 #
 # Issue #2451: the same job re-runs tools/pq-failure-text-oracle (a test file
 # staged into the go-algorand checkout's ledger/simulation package) and diffs
@@ -47,6 +49,9 @@ on:
       - "crates/core/algo-ledger/tests/fixtures/simulate_checkdup/**"
       - "crates/core/algo-ledger/tests/fixtures/block_checkdup/**"
       - "crates/core/algo-ledger/tests/fixtures/simulate_clearstate_pool/**"
+      - "crates/core/algo-ledger/tests/fixtures/simulate_app_errors/**"
+      - "crates/core/algo-ledger/tests/fixtures/simulate_past_round/**"
+      - "crates/core/algo-ledger/tests/fixtures/group_effects/**"
       - "tools/pq-failure-text-oracle/**"
       - "crates/core/algo-validate/tests/fixtures/pq_failure_texts.jsonl"
       - ".github/workflows/simulate-rewards-oracle.yml"
@@ -63,6 +68,9 @@ on:
       - "crates/core/algo-ledger/tests/fixtures/simulate_checkdup/**"
       - "crates/core/algo-ledger/tests/fixtures/block_checkdup/**"
       - "crates/core/algo-ledger/tests/fixtures/simulate_clearstate_pool/**"
+      - "crates/core/algo-ledger/tests/fixtures/simulate_app_errors/**"
+      - "crates/core/algo-ledger/tests/fixtures/simulate_past_round/**"
+      - "crates/core/algo-ledger/tests/fixtures/group_effects/**"
       - "tools/pq-failure-text-oracle/**"
       - "crates/core/algo-validate/tests/fixtures/pq_failure_texts.jsonl"
       - ".github/workflows/simulate-rewards-oracle.yml"
@@ -120,7 +128,10 @@ jobs:
             crates/core/algo-ledger/tests/fixtures/simulate_rewards/oracle.json \
             crates/core/algo-ledger/tests/fixtures/simulate_checkdup/oracle.json \
             crates/core/algo-ledger/tests/fixtures/block_checkdup/oracle.json \
-            crates/core/algo-ledger/tests/fixtures/simulate_clearstate_pool/oracle.json || {
+            crates/core/algo-ledger/tests/fixtures/simulate_clearstate_pool/oracle.json \
+            crates/core/algo-ledger/tests/fixtures/simulate_app_errors/oracle.json \
+            crates/core/algo-ledger/tests/fixtures/simulate_past_round/oracle.json \
+            crates/core/algo-ledger/tests/fixtures/group_effects/oracle.json || {
             echo "::error::a committed oracle.json is stale -- regenerate via 'cd tools/simulate-rewards-oracle && go run .' against the pinned go-algorand checkout and commit the result"
             exit 1
           }
