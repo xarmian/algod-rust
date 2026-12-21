@@ -143,7 +143,8 @@ pub struct Player {
 
     /// The period 0 dynamic filter timeout calculated for this round (if set),
     /// even if dynamic filter timeouts are not enabled. Used for telemetry.
-    #[serde(with = "duration_serde")]
+    /// Not serialized, as in go, where the field is unexported.
+    #[serde(skip)]
     pub dynamic_filter_timeout: Duration,
 }
 

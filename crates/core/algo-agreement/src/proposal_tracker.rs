@@ -150,7 +150,13 @@ pub struct ProposalSeeker {
 
     /// Tracks the lowest credential observed, even after the `lowest` value
     /// has been frozen.
+    ///
+    /// Not serialized, as in go, where both fields are unexported: a node
+    /// restored after its soft vote relays the first late proposal-vote it
+    /// sees, and then only better ones.
+    #[serde(skip)]
     lowest_including_late: Vote,
+    #[serde(skip)]
     has_lowest_including_late: bool,
 }
 
@@ -475,13 +481,20 @@ mod tests {
             decoded.lowest.raw_vote.sender,
             seeker.lowest.raw_vote.sender
         );
+        // go's `lowestIncludingLate` and `hasLowestIncludingLate` are
+        // unexported, so a restored seeker has neither, and the next late
+        // vote is the best one, even one worse than those seen before.
+        assert!(seeker.has_lowest_including_late);
+        assert!(!decoded.has_lowest_including_late);
         assert_eq!(
             decoded.lowest_including_late.raw_vote.sender,
-            seeker.lowest_including_late.raw_vote.sender
+            Address::default()
         );
+        let (_, effect, result) = decoded.accept(make_vote(Address([0x03; 32]), 0x20));
+        assert!(result.is_err());
         assert_eq!(
-            decoded.has_lowest_including_late,
-            seeker.has_lowest_including_late
+            effect,
+            LateCredentialTrackingEffect::VerifiedBetterLateCredentialForTracking
         );
     }
 

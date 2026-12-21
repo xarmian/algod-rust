@@ -102,6 +102,11 @@ impl ProposalManager {
         self.store_for(round)
     }
 
+    /// The `ProposalStore` of `round`, if there is one.
+    pub(crate) fn existing_store(&self, round: Round) -> Option<&ProposalStore> {
+        self.stores.get(&round)
+    }
+
     /// Handle an event dispatched to this proposalMachine.
     ///
     /// `player_round`, `player_period` describe the player's current state.

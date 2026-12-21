@@ -33,7 +33,7 @@
 //     next external event from the Demux.
 //   - The two loops communicate via channels, mirroring Go's goroutine pattern.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -51,7 +51,9 @@ use crate::actions::{
 use crate::clock::Clock;
 use crate::codec;
 use crate::demux::{Demux, ExternalDemuxSignals, ExternalEvent};
-use crate::events::ConsensusVersionView;
+use crate::events::{
+    ConsensusVersionView, Event, EventType, InternalMessage, MessageEvent, SerializableError,
+};
 use crate::ledger_reader::LedgerReader;
 use crate::metrics::ParticipationMetrics;
 use crate::persistence::{self, AsyncPersistenceLoop, ClockState, PersistentRequest};
@@ -560,6 +562,9 @@ fn main_loop<L, K, BF, R>(
     // assignment in `agreement/service.go:252` so timeouts continue to
     // fire on their original schedule rather than being reset by the
     // restart (DOC-21 §3.8).
+    let carries_on = restored_state
+        .as_ref()
+        .is_some_and(|(_, p, _, _)| is_relevant(p, next_round));
     let (mut router, mut player, mut actions) =
         initial_state(restored_state, next_round, &cparams, SystemTime::now());
 
@@ -582,6 +587,27 @@ fn main_loop<L, K, BF, R>(
     let mut persist_router: Option<RootRouter> = None;
     let mut persist_player: Option<Player> = None;
     let mut persist_actions: Option<Vec<Action>> = None;
+
+    if carries_on {
+        let params = ledger
+            .consensus_params(crate::lookback::params_round(player.round))
+            .unwrap_or_else(|_| cparams.clone());
+        let requests;
+        (player, requests) =
+            request_restored_payloads(&mut router, player, &actions, &params, &mut tracer);
+        info!(
+            "agreement: requestRestoredPayloads produced {} actions",
+            requests.len()
+        );
+        actions.extend(requests);
+        // The restored actions carry the attest that caused this state to be
+        // persisted. Replaying it persists again before the loop below has
+        // assigned these, so seed them with the restored state as
+        // `request_restored_payloads` left it (go `Service.mainLoop`).
+        persist_router = Some(router.clone());
+        persist_player = Some(player.clone());
+        persist_actions = Some(actions.clone());
+    }
 
     info!(
         event = "service_started",
@@ -1259,8 +1285,7 @@ fn initial_state(
         return bootstrap_fresh(next_round, cparams);
     };
 
-    // Use restored state only if it is still relevant (round >= ledger's next round).
-    if r_player.round.0 >= next_round.0 {
+    if is_relevant(&r_player, next_round) {
         info!(
             "using restored agreement state at round {} (ledger next round {})",
             r_player.round, next_round
@@ -1275,6 +1300,83 @@ fn initial_state(
         );
         bootstrap_fresh(next_round, cparams)
     }
+}
+
+/// Whether restored state is still relevant: its round is not one the ledger
+/// has already committed.
+fn is_relevant(restored: &Player, next_round: Round) -> bool {
+    restored.round >= next_round
+}
+
+/// Called once, when the main loop carries on from the state it read back from
+/// disk. That state has each block the node took in and whether it was
+/// validated, but not the validation request, which was with the crypto
+/// verifier, nor `BlockAssembler::held`. A block that was received and not yet
+/// validated would otherwise never be validated after a restart, and
+/// `BlockAssembler::pipeline` refuses later copies of it.
+///
+/// The restart cancelled those validations, so the state machine is told so:
+/// as for any cancelled validation, the proposalStore requests the block again
+/// or holds it until a period that wants it starts. A block the validator had
+/// rejected is validated once more. A request already among the `restored`
+/// actions is not issued twice.
+///
+/// Mirrors Go's `requestRestoredPayloads` (v5.1.2-stable).
+fn request_restored_payloads(
+    router: &mut RootRouter,
+    mut player: Player,
+    restored: &[Action],
+    params: &algo_types::ConsensusParams,
+    tracer: &mut Tracer,
+) -> (Player, Vec<Action>) {
+    // The store the message dispatch mutates, not the unused mirror in
+    // `RoundRouter::proposal_store`.
+    let Some(store) = router.proposal_manager.existing_store(player.round) else {
+        return (player, Vec::new());
+    };
+    let mut requested: HashSet<_> = restored
+        .iter()
+        .filter_map(|a| match a {
+            Action::Crypto(ca) if ca.t == ActionType::VerifyPayload && ca.round == player.round => {
+                Some(ca.m.unauthenticated_proposal.value())
+            }
+            _ => None,
+        })
+        .collect();
+    // The pinned proposal-value first and the others by period, so that the
+    // requests go out in the same order after every restart.
+    let mut relevant: Vec<_> = store.relevant.iter().collect();
+    relevant.sort_by_key(|(per, _)| **per);
+    let interrupted: Vec<_> = std::iter::once(&store.pinned)
+        .chain(relevant.into_iter().map(|(_, pv)| pv))
+        .filter_map(|pv| {
+            let ea = store.assemblers.get(pv)?;
+            if !ea.filled || ea.assembled || !requested.insert(*pv) {
+                return None;
+            }
+            Some(ea.pipeline.clone())
+        })
+        .collect();
+
+    let mut actions = Vec::new();
+    for unauthenticated_proposal in interrupted {
+        let e = Event::Message(MessageEvent {
+            t: EventType::PayloadVerified,
+            input: InternalMessage {
+                unauthenticated_proposal,
+                ..InternalMessage::default()
+            },
+            cancelled: true,
+            err: Some(SerializableError::new(
+                "validation interrupted by a restart",
+            )),
+            ..MessageEvent::default()
+        });
+        let requests;
+        (player, requests) = router.submit_top(player, e, params, Some(&mut *tracer));
+        actions.extend(requests);
+    }
+    (player, actions)
 }
 
 /// Create a fresh bootstrap state for the given round.
@@ -3396,5 +3498,613 @@ mod tests {
             (Round(21), Period(1), CERT)
         );
         assert_eq!(out_player.deadline.duration, Duration::from_secs(2));
+    }
+
+    // -- request_restored_payloads (go v5.1.2, issue #2805) ------------
+
+    /// A pseudonode with one selected account: every `make_votes` call
+    /// yields one vote.
+    struct OneVotePseudonode;
+
+    impl Pseudonode for OneVotePseudonode {
+        fn make_proposals(
+            &mut self,
+            _: Round,
+            _: Period,
+        ) -> Result<Vec<MessageEvent>, crate::pseudonode::PseudonodeError> {
+            Err(crate::pseudonode::PseudonodeError::NoProposals)
+        }
+        fn make_votes(
+            &mut self,
+            _: Round,
+            _: Period,
+            _: Step,
+            _: ProposalValue,
+            _: Option<crossbeam_channel::Receiver<Result<(), String>>>,
+        ) -> Result<Vec<MessageEvent>, crate::pseudonode::PseudonodeError> {
+            Ok(vec![MessageEvent::default()])
+        }
+        fn quit(&mut self) {}
+    }
+
+    /// A crash database file, removed when dropped.
+    struct CrashFile(std::path::PathBuf);
+
+    impl CrashFile {
+        fn new(name: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("algo-{name}-{}.crash.db", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            Self(path)
+        }
+        fn open(&self) -> rusqlite::Connection {
+            rusqlite::Connection::open(&self.0).expect("open crash db")
+        }
+    }
+
+    impl Drop for CrashFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// Port of go's `TestPseudonodeVotesDroppedAfterFailedCheckpoint`: a
+    /// selected node must not send votes after a failed crash-state write.
+    /// (The write is synchronous here, so there is no `persistStateDone`
+    /// channel to block on.)
+    #[test]
+    fn votes_are_dropped_after_a_failed_checkpoint() {
+        let count_votes = |writable: bool| {
+            let conn = crash_db();
+            persist(&conn, b"earlier state").unwrap();
+            if !writable {
+                conn.execute_batch(
+                    "CREATE TRIGGER full BEFORE INSERT ON Service \
+                     BEGIN SELECT RAISE(FAIL, 'disk full'); END",
+                )
+                .unwrap();
+            }
+            let mut pl = AsyncPersistenceLoop::new(conn);
+            pl.start();
+            let (router, player, actions) =
+                checkpoint_before_vote(Round(1), Period(0), SOFT, proposal(1));
+            let Action::Pseudonode(attest) = actions[0].clone() else {
+                unreachable!()
+            };
+            let mut events = Vec::new();
+            execute_pseudonode_action(
+                &attest,
+                &mut OneVotePseudonode,
+                &mut events,
+                &Some(pl),
+                &Some(router),
+                &Some(player),
+                &Some(actions),
+                &ParticipationMetrics::new(),
+            );
+            events.len()
+        };
+        assert_eq!(count_votes(true), 1, "votes follow a successful write");
+        assert_eq!(
+            count_votes(false),
+            0,
+            "votes were sent after a failed write"
+        );
+    }
+
+    /// Runs `main_loop` on `restored` until it waits for its first event, and
+    /// returns the first action batch and what the attest in it left in the
+    /// crash database.
+    fn run_restored_main_loop(
+        name: &str,
+        next_round: Round,
+        restored: RestoredState,
+    ) -> (Vec<Action>, Option<RestoredState>) {
+        let file = CrashFile::new(name);
+        let mut persistence = AsyncPersistenceLoop::new(file.open());
+        persistence.start();
+
+        let (input_tx, input_rx) = mpsc::channel::<Option<ExternalEvent>>();
+        drop(input_tx);
+        let (output_tx, output_rx) = mpsc::channel::<Vec<Action>>();
+        let (actions_done_tx, actions_done_rx) = mpsc::channel::<()>();
+        let (ready_tx, _ready_rx) = mpsc::channel::<ExternalDemuxSignals>();
+        let (pseudo_events_tx, _pseudo_events_rx) = mpsc::channel::<Vec<ExternalEvent>>();
+        // stands in for the demux thread
+        let first = thread::spawn(move || {
+            let first = output_rx.recv().expect("first batch");
+            actions_done_tx.send(()).unwrap();
+            first
+        });
+        main_loop(
+            Arc::new(StubLedger::new(v41_params(), next_round)),
+            TestKeyManager,
+            StubBlockFactory::new(),
+            StubRandomSource::constant(0),
+            Arc::new(AtomicBool::new(false)),
+            input_rx,
+            output_tx,
+            actions_done_rx,
+            ready_tx,
+            pseudo_events_tx,
+            Some(persistence),
+            Some(restored),
+            HashMap::new(),
+            Arc::new(ParticipationMetrics::new()),
+            Tracer::default(),
+        );
+        (first.join().unwrap(), restore_crash_state(&file.open()))
+    }
+
+    /// Port of go's `TestAgreementServiceRestoreSeedsPersistedState`: a
+    /// Service that starts from a restored crash state persists that same
+    /// state when the replayed attest persists again, together with the
+    /// validation requests the restore added.
+    #[test]
+    fn restored_attest_persists_the_restored_state_again() {
+        let round = Round(300);
+        let (mut router, player, actions) =
+            checkpoint_before_vote(round, Period(1), NEXT, proposal(0x33));
+        let (up, pv) = restored_block(round, 1);
+        *router.proposal_manager.store_for_round(round) =
+            store_of(&[(Period(1), pv)], BOTTOM, &[(pv, unvalidated(&up))]);
+        let clock = ClockState::with_zero(SystemTime::now());
+
+        let (first, stored) = run_restored_main_loop(
+            "seed-persisted",
+            round,
+            (router, player.clone(), clock, actions.clone()),
+        );
+
+        let want = vec![(round, Period(1), false, pv)];
+        assert_eq!(payload_requests(&first), want, "requested at restore");
+        let (s_router, s_player, _, s_actions) =
+            stored.expect("the replayed attest persists the restored state");
+        assert_eq!(
+            (s_player.round, s_player.period, s_player.step),
+            (player.round, player.period, player.step)
+        );
+        let ea = &s_router
+            .proposal_manager
+            .existing_store(round)
+            .unwrap()
+            .assemblers[&pv];
+        assert!(ea.filled && !ea.assembled);
+        assert_eq!(s_actions.len(), 2);
+        assert!(
+            matches!((&s_actions[0], &actions[0]),
+                (Action::Pseudonode(a), Action::Pseudonode(b)) if a == b),
+            "the attest: {:?}",
+            s_actions[0]
+        );
+        assert_eq!(payload_requests(&s_actions), want, "persisted requests");
+    }
+
+    /// A state the ledger has moved past is not carried on from, so no
+    /// payload of it is requested and nothing is persisted.
+    #[test]
+    fn stale_restored_state_requests_no_payload() {
+        let round = Round(300);
+        let (up, pv) = restored_block(round, 1);
+        let (mut router, player, actions) =
+            checkpoint_before_vote(round, Period(1), NEXT, proposal(0x33));
+        *router.proposal_manager.store_for_round(round) =
+            store_of(&[(Period(1), pv)], BOTTOM, &[(pv, unvalidated(&up))]);
+        let clock = ClockState::with_zero(SystemTime::now());
+        let (first, stored) =
+            run_restored_main_loop("stale", Round(301), (router, player, clock, actions));
+        assert!(payload_requests(&first).is_empty());
+        assert!(stored.is_none());
+    }
+
+    use crate::events::{RoundInterruptionEvent, ThresholdEvent, TimeoutEvent};
+    use crate::proposal::UnauthenticatedProposal;
+    use crate::proposal_store::{BlockAssembler, ProposalStore};
+    use crate::Proposal;
+
+    /// One validation request: the round, the request key (the period, or the
+    /// pinned request) and the proposal-value of the payload.
+    type PayloadRequest = (Round, Period, bool, ProposalValue);
+
+    fn payload_requests(actions: &[Action]) -> Vec<PayloadRequest> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Crypto(ca) if ca.t == ActionType::VerifyPayload => Some((
+                    ca.round,
+                    ca.period,
+                    ca.pinned,
+                    ca.m.unauthenticated_proposal.value(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A payload for `round`, which differs from the other payloads of the
+    /// round by `n`, and its proposal-value.
+    fn restored_block(round: Round, n: i64) -> (UnauthenticatedProposal, ProposalValue) {
+        let up = UnauthenticatedProposal {
+            block: algo_types::Block {
+                round,
+                timestamp: n,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let value = up.value();
+        (up, value)
+    }
+
+    fn unvalidated(up: &UnauthenticatedProposal) -> BlockAssembler {
+        BlockAssembler {
+            pipeline: up.clone(),
+            filled: true,
+            ..Default::default()
+        }
+    }
+
+    fn validated(up: &UnauthenticatedProposal) -> BlockAssembler {
+        BlockAssembler {
+            payload: Some(Proposal {
+                unauthenticated_proposal: up.clone(),
+                ..Default::default()
+            }),
+            assembled: true,
+            ..unvalidated(up)
+        }
+    }
+
+    fn store_of(
+        relevant: &[(Period, ProposalValue)],
+        pinned: ProposalValue,
+        assemblers: &[(ProposalValue, BlockAssembler)],
+    ) -> ProposalStore {
+        ProposalStore {
+            relevant: relevant.iter().copied().collect(),
+            pinned,
+            assemblers: assemblers.iter().cloned().collect(),
+            ..Default::default()
+        }
+    }
+
+    /// What `restored_payloads_are_requested_or_held` does after the restart,
+    /// in order.
+    enum After {
+        /// Another copy of a payload arrives: refused with this error.
+        CopyOf(Box<UnauthenticatedProposal>, &'static str),
+        /// The step timeout fires, on which the node next-votes.
+        Timeout,
+        /// The node sees a next-vote quorum for bottom in its period, which
+        /// starts the next period.
+        NextThreshold,
+        /// The ledger reaches the next round.
+        NewRound,
+        /// The proposal-values of the round whose payloads the node must hold.
+        Held(Vec<ProposalValue>),
+    }
+
+    struct RestoreCase {
+        name: &'static str,
+        /// The period the node was in when it stopped.
+        period: Period,
+        store: ProposalStore,
+        /// The proposalStore of the next round.
+        next_store: Option<ProposalStore>,
+        /// The actions on disk with the state.
+        actions: Vec<Action>,
+        /// The validation requests the node must issue when it starts.
+        at_restore: Vec<PayloadRequest>,
+        /// The restored payloads the node must refuse when it starts.
+        ignored_at_restore: usize,
+        /// What happens next, with the requests the node must then issue.
+        steps: Vec<(After, Vec<PayloadRequest>)>,
+    }
+
+    /// Port of go's `TestRestoredPayloadsAreRequestedOrHeld`: restarts a node
+    /// whose state on disk has proposal payloads in it, and checks which
+    /// validations the node asks for when it starts and afterwards.
+    ///
+    /// A payload that is filled and not assembled on disk had a validation
+    /// running, or was held for a period that had not started, when the node
+    /// stopped. Neither is on disk. The restarted node must ask again for the
+    /// validation of a payload that a started period wants or that is pinned,
+    /// and must hold one that only a later period wants until that period
+    /// starts. In every case it still refuses another copy of the payload.
+    #[test]
+    fn restored_payloads_are_requested_or_held() {
+        use After::*;
+        let r = Round(100);
+        let r1 = Round(101);
+        let (a, va) = restored_block(r, 1);
+        let (b, vb) = restored_block(r, 2);
+        let (c, vc) = restored_block(r, 3);
+        let (other, vother) = restored_block(Round(99), 4);
+        let (next, vnext) = restored_block(r1, 5);
+        let (p0, p1, p2) = (Period(0), Period(1), Period(2));
+        let filled = "already filled";
+
+        let cases = vec![
+            RestoreCase {
+                name: "validation was running, payload wanted by the current period",
+                period: p1,
+                store: store_of(&[(p1, va)], BOTTOM, &[(va, unvalidated(&a))]),
+                next_store: None,
+                actions: vec![],
+                at_restore: vec![(r, p1, false, va)],
+                ignored_at_restore: 0,
+                steps: vec![
+                    (CopyOf(a.clone().into(), filled), vec![]),
+                    (Timeout, vec![]),
+                    (Held(vec![]), vec![]),
+                    // The payload is not requested a second time.
+                    (NextThreshold, vec![]),
+                    (Held(vec![]), vec![]),
+                    (CopyOf(a.clone().into(), filled), vec![]),
+                ],
+            },
+            RestoreCase {
+                name: "validation was running, payload pinned",
+                period: p1,
+                store: store_of(&[(p0, va)], va, &[(va, unvalidated(&a))]),
+                next_store: None,
+                actions: vec![],
+                at_restore: vec![(r, p0, true, va)],
+                ignored_at_restore: 0,
+                steps: vec![
+                    (CopyOf(a.clone().into(), filled), vec![]),
+                    (Timeout, vec![]),
+                    (Held(vec![]), vec![]),
+                ],
+            },
+            RestoreCase {
+                name: "payload held for the next period, which then starts",
+                period: p0,
+                store: store_of(&[(p1, va)], BOTTOM, &[(va, unvalidated(&a))]),
+                next_store: None,
+                actions: vec![],
+                // Not validated before its period starts.
+                at_restore: vec![],
+                ignored_at_restore: 0,
+                steps: vec![
+                    (CopyOf(a.clone().into(), filled), vec![]),
+                    (Timeout, vec![]),
+                    (Held(vec![va]), vec![]),
+                    (NextThreshold, vec![(r, p1, false, va)]),
+                    (Held(vec![]), vec![]),
+                    (CopyOf(a.clone().into(), filled), vec![]),
+                ],
+            },
+            RestoreCase {
+                name: "payload held for the next period, which never starts",
+                period: p0,
+                store: store_of(&[(p1, va)], BOTTOM, &[(va, unvalidated(&a))]),
+                next_store: None,
+                actions: vec![],
+                at_restore: vec![],
+                ignored_at_restore: 0,
+                steps: vec![
+                    (Timeout, vec![]),
+                    (Held(vec![va]), vec![]),
+                    (CopyOf(a.clone().into(), filled), vec![]),
+                    (NewRound, vec![]),
+                ],
+            },
+            RestoreCase {
+                name: "payload already validated",
+                period: p1,
+                store: store_of(&[(p1, va)], BOTTOM, &[(va, validated(&a))]),
+                next_store: None,
+                actions: vec![],
+                at_restore: vec![],
+                ignored_at_restore: 0,
+                steps: vec![
+                    (CopyOf(a.clone().into(), "already assembled"), vec![]),
+                    (Timeout, vec![]),
+                    (Held(vec![]), vec![]),
+                ],
+            },
+            RestoreCase {
+                name: "pinned, current-period and next-period payloads together",
+                period: p1,
+                store: store_of(
+                    &[(p0, va), (p1, vb), (p2, vc)],
+                    va,
+                    &[
+                        (va, unvalidated(&a)),
+                        (vb, unvalidated(&b)),
+                        (vc, unvalidated(&c)),
+                    ],
+                ),
+                next_store: None,
+                actions: vec![],
+                at_restore: vec![(r, p0, true, va), (r, p1, false, vb)],
+                ignored_at_restore: 0,
+                steps: vec![
+                    (Timeout, vec![]),
+                    (Held(vec![vc]), vec![]),
+                    (NextThreshold, vec![(r, p2, false, vc)]),
+                    (Held(vec![]), vec![]),
+                ],
+            },
+            RestoreCase {
+                // State written by a version that could take a payload of
+                // another round into this round's proposalStore. The
+                // proposalManager refuses it, so its validation is not
+                // requested.
+                name: "payload of another round",
+                period: p1,
+                store: store_of(&[(p1, vother)], BOTTOM, &[(vother, unvalidated(&other))]),
+                next_store: None,
+                actions: vec![],
+                at_restore: vec![],
+                ignored_at_restore: 1,
+                steps: vec![
+                    (
+                        CopyOf(other.into(), "no accepting blockAssembler found"),
+                        vec![],
+                    ),
+                    (Timeout, vec![]),
+                    (Held(vec![]), vec![]),
+                ],
+            },
+            RestoreCase {
+                name: "payload of the next round",
+                period: p0,
+                store: ProposalStore::default(),
+                next_store: Some(store_of(
+                    &[(p0, vnext)],
+                    BOTTOM,
+                    &[(vnext, unvalidated(&next))],
+                )),
+                actions: vec![],
+                // Requested when its round starts, as without a restart.
+                at_restore: vec![],
+                ignored_at_restore: 0,
+                steps: vec![(NewRound, vec![(r1, p0, false, vnext)])],
+            },
+            RestoreCase {
+                name: "validation request on disk with the actions",
+                period: p1,
+                store: store_of(&[(p1, va)], BOTTOM, &[(va, unvalidated(&a))]),
+                next_store: None,
+                actions: vec![crate::actions::verify_payload_action(
+                    &MessageEvent {
+                        t: EventType::PayloadPresent,
+                        input: InternalMessage {
+                            unauthenticated_proposal: a.clone(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    r,
+                    p1,
+                    false,
+                )],
+                // The request on disk is issued, and not a second one.
+                at_restore: vec![(r, p1, false, va)],
+                ignored_at_restore: 0,
+                steps: vec![
+                    (CopyOf(a.clone().into(), filled), vec![]),
+                    (Timeout, vec![]),
+                    (Held(vec![]), vec![]),
+                ],
+            },
+        ];
+        for tc in cases {
+            check_restore_case(r, tc);
+        }
+    }
+
+    fn check_restore_case(r: Round, tc: RestoreCase) {
+        let name = tc.name;
+        let params = v41_params();
+        let view = ConsensusVersionView {
+            err: None,
+            version: algo_types::CONSENSUS_V41.to_string(),
+        };
+
+        // the node stops with this state on disk, and starts again
+        let stopped = Player {
+            round: r,
+            period: tc.period,
+            step: CERT,
+            ..Player::default()
+        };
+        let mut router = RootRouter::default();
+        *router.proposal_manager.store_for_round(r) = tc.store;
+        if let Some(store) = tc.next_store {
+            *router.proposal_manager.store_for_round(Round(r.0 + 1)) = store;
+        }
+        let conn = crash_db();
+        let now = SystemTime::now();
+        write_checkpoint(&conn, &router, &stopped, &tc.actions, now);
+        let restored = restore_crash_state(&conn).expect("restorable");
+        let mut tracer = Tracer::default();
+        let (mut router, player, mut first) = initial_state(Some(restored), r, &params, now);
+        let (mut player, requests) =
+            request_restored_payloads(&mut router, player, &first, &params, &mut tracer);
+        first.extend(requests);
+
+        assert_eq!(payload_requests(&first), tc.at_restore, "{name}: restore");
+        // Nothing but the requests, and an ignore action for each refused
+        // payload, is added to the actions on disk.
+        assert_eq!(
+            first.len(),
+            tc.actions.len().max(tc.at_restore.len()) + tc.ignored_at_restore,
+            "{name}: {first:?}"
+        );
+
+        for (i, (step, want)) in tc.steps.into_iter().enumerate() {
+            let (event, refused) = match step {
+                After::Held(want) => {
+                    let held: Vec<_> = router
+                        .proposal_manager
+                        .existing_store(r)
+                        .unwrap()
+                        .assemblers
+                        .iter()
+                        .filter_map(|(pv, ea)| ea.held.then_some(*pv))
+                        .collect();
+                    assert_eq!(held, want, "{name}: held at step {i}");
+                    continue;
+                }
+                After::CopyOf(up, refused) => (
+                    Event::Message(MessageEvent {
+                        t: EventType::PayloadPresent,
+                        input: InternalMessage {
+                            unauthenticated_proposal: *up,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                    Some(refused),
+                ),
+                After::Timeout => (
+                    Event::Timeout(TimeoutEvent {
+                        t: EventType::Timeout,
+                        round: r,
+                        proto: view.clone(),
+                        ..Default::default()
+                    }),
+                    None,
+                ),
+                After::NextThreshold => (
+                    Event::Threshold(ThresholdEvent {
+                        t: EventType::NextThreshold,
+                        round: r,
+                        period: tc.period,
+                        step: NEXT,
+                        proposal: BOTTOM,
+                        proto: view.version.clone(),
+                        ..Default::default()
+                    }),
+                    None,
+                ),
+                After::NewRound => (
+                    Event::RoundInterruption(RoundInterruptionEvent {
+                        round: Round(r.0 + 1),
+                        proto: view.clone(),
+                    }),
+                    None,
+                ),
+            };
+            let votes = matches!(event, Event::Timeout(_));
+            let actions;
+            (player, actions) = router.submit_top(player, event, &params, Some(&mut tracer));
+            assert_eq!(payload_requests(&actions), want, "{name}: step {i}");
+            assert!(
+                !votes || persistence::persistent(&actions),
+                "{name}: step {i}: the node did not vote"
+            );
+            if let Some(refused) = refused {
+                assert!(
+                    matches!(&actions[..], [Action::Network(na)]
+                        if na.t == ActionType::Ignore
+                            && na.err.as_ref().is_some_and(|e| e.to_string().contains(refused))),
+                    "{name}: step {i}: {actions:?}"
+                );
+            }
+        }
     }
 }

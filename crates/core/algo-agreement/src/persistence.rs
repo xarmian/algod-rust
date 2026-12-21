@@ -1867,10 +1867,8 @@ mod tests {
         assert_eq!(dec_player.last_concluding, Step(5));
         assert!(dec_player.napping);
         assert_eq!(dec_player.fast_recovery_deadline, Duration::from_secs(30));
-        assert_eq!(
-            dec_player.dynamic_filter_timeout,
-            Duration::from_millis(750)
-        );
+        // unexported in go's `player`, so not persisted
+        assert_eq!(dec_player.dynamic_filter_timeout, Duration::ZERO);
     }
 
     // -- Test: full persist->restore->decode round-trip through SQLite ------

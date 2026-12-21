@@ -39,8 +39,6 @@ use crate::step::{Period, Step};
 use crate::traits::{MessageHandle, ValidatedBlock};
 use crate::vote::{ProposalValue, RawVote, UnauthenticatedVote, Vote, BOTTOM};
 
-use crate::types::duration_serde;
-
 // ---------------------------------------------------------------------------
 // EventType
 // ---------------------------------------------------------------------------
@@ -359,10 +357,12 @@ pub struct Proposal {
     /// The unauthenticated proposal that was verified.
     pub unauthenticated_proposal: UnauthenticatedProposal,
     /// Time at which this proposal was validated (relative to round zero).
-    #[serde(with = "duration_serde")]
+    /// Not serialized: unexported in go.
+    #[serde(skip)]
     pub validated_at: Duration,
     /// Time at which this proposal was received (relative to round zero).
-    #[serde(with = "duration_serde")]
+    /// Not serialized: unexported in go.
+    #[serde(skip)]
     pub received_at: Duration,
     /// Pre-validated block, if available. Allows `ensure_validated_block` to
     /// skip re-validation on commit. Not serialized — mirrors Go where `ve` is
@@ -1928,9 +1928,9 @@ mod tests {
             rmp_serde::encode::to_vec_named(&original).expect("msgpack serialize (named)");
         let decoded: Proposal = rmp_serde::from_slice(&encoded).expect("msgpack deserialize");
 
-        // The non-skip fields must survive.
-        assert_eq!(decoded.validated_at, std::time::Duration::from_millis(42));
-        assert_eq!(decoded.received_at, std::time::Duration::from_millis(100));
+        // The timings are unexported in go, so they do not survive either.
+        assert_eq!(decoded.validated_at, std::time::Duration::ZERO);
+        assert_eq!(decoded.received_at, std::time::Duration::ZERO);
 
         // The validated_block must be None after deserialization.
         assert!(

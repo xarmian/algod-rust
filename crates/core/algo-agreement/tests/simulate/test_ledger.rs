@@ -212,6 +212,18 @@ impl TestLedger {
         }
     }
 
+    /// Give the online account `address` a stake of `micro_algos`, as go's
+    /// tests do through `testLedger.state`. An account with none stays online
+    /// and is never selected.
+    pub fn set_stake(&self, address: &Address, micro_algos: u64) {
+        let mut s = self.state.lock().unwrap();
+        s.accounts
+            .get_mut(address)
+            .expect("an account of this ledger")
+            .micro_algos = micro_algos;
+        s.circulation = s.accounts.values().map(|a| a.micro_algos).sum();
+    }
+
     /// Exact count of ledger-side asynchronous work the cluster-quiescence
     /// check must wait for (issue #1695): live `ensure_digest` catch-up
     /// fetch threads, plus round notifications that were sent but not yet

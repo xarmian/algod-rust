@@ -36,7 +36,6 @@ use crate::credential::{Credential, Membership, UnauthenticatedCredential};
 use crate::hashable::hash_obj;
 use crate::hashable::Hashable;
 use crate::step::{Period, Step, CERT, DOWN, PROPOSE, SOFT};
-use crate::types::duration_serde;
 
 // ── ProposalValue ──────────────────────────────────────────────────────────
 
@@ -338,8 +337,9 @@ pub struct Vote {
     /// meaningfully set for step 0 (proposal-votes); mirrors Go's
     /// `vote.validatedAt`. Not part of the network wire format — always
     /// zero on decode, populated by `MessageEvent::attach_validated_at`
-    /// mirroring Go's `messageEvent.AttachValidatedAt`.
-    #[serde(with = "duration_serde")]
+    /// mirroring Go's `messageEvent.AttachValidatedAt`. Not in the crash
+    /// state either: Go's field is unexported.
+    #[serde(skip)]
     pub validated_at: Duration,
 }
 

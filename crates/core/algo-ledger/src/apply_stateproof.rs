@@ -502,8 +502,7 @@ pub fn state_proof_message_hash(msg: &StateProofMessage) -> crypto_sp::MessageHa
 
 // ── Wire → crypto type conversion ───────────────────────────────────────
 
-/// Convert a wire `HashFactory` to its crypto-layer equivalent.
-///
+/// Convert a wire `SigSlotCommit`; an absent slot is go's zero value.
 fn convert_sig_slot(slot: Option<&WireSigSlotCommit>) -> Result<crypto_sp::SigSlotCommit, String> {
     match slot {
         None => Ok(crypto_sp::SigSlotCommit::default()),
