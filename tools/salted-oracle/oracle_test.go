@@ -18,11 +18,12 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Parity oracle for algod-rust issue #2556: go-algorand v5.1.1-stable's
+// Parity oracle for algod-rust issues #2556 and #2818: go-algorand v5.1.2-stable's
 // `algokey salted` (cmd/algokey/salted*.go) on fixed inputs, one JSON object
 // per case: key derivation for every scheme, scheme parsing/formatting, the
 // key-file decoder with mutated files, `sign` and `sign-program` byte for
-// byte (Falcon signing is deterministic, so are the signed bytes), `import`,
+// byte (Falcon and Ed25519 signing is deterministic; ML-DSA signatures are
+// blanked), `import`,
 // `generate`'s failure texts, `info` and `check-address`. The Rust test
 // crates/tools/algokey-rust/src/commands/salted/oracle_tests.rs replays them.
 //
@@ -65,6 +66,24 @@ func errText(err error, dir string) string {
 		return ""
 	}
 	return strings.ReplaceAll(err.Error(), dir, "<DIR>")
+}
+
+// blankMLDSA zeroes the ML-DSA signatures in encoded output: each is different.
+func blankMLDSA(out []byte) []byte {
+	out = bytes.Clone(out)
+	for _, size := range []int{2420, 3309, 4627} {
+		key := []byte{0xa3, 's', 'i', 'g', 0xc5, byte(size >> 8), byte(size)}
+		for i := 0; ; {
+			at := bytes.Index(out[i:], key)
+			if at < 0 {
+				break
+			}
+			i += at + len(key)
+			clear(out[i : i+size])
+			i += size
+		}
+	}
+	return out
 }
 
 func captureStdout(t *testing.T, fn func()) string {
@@ -127,11 +146,16 @@ func TestAlgodRustSaltedOracle(t *testing.T) {
 	emit := func(r oracleRow) { require.NoError(t, enc.Encode(r)) }
 
 	dir := t.TempDir()
-	schemes := []protocol.SigScheme{protocol.SigSchemeFalcon1024, protocol.SigSchemeFalcon512, protocol.SigSchemeEd25519}
+	allSchemes := []protocol.SigScheme{
+		protocol.SigSchemeFalcon1024, protocol.SigSchemeFalcon512, protocol.SigSchemeEd25519,
+		protocol.SigSchemeMLDSA44, protocol.SigSchemeMLDSA65, protocol.SigSchemeMLDSA87,
+	}
+	// The ML-DSA schemes share their code: one of them gets every case.
+	schemes := allSchemes[:4]
 
 	// derive: entropy -> key file, mnemonic, info text, address.
 	signings := map[string]saltedSigningMaterial{}
-	for _, scheme := range schemes {
+	for _, scheme := range allSchemes {
 		for kind := 0; kind < 3; kind++ {
 			entropy := oracleEntropy(kind)
 			signing, err := deriveSaltedSigningMaterialFromEntropy(scheme, entropy)
@@ -156,6 +180,7 @@ func TestAlgodRustSaltedOracle(t *testing.T) {
 		"falcon-1024", "Falcon-1024", " FALCON-512\t", "ed25519", "ED25519", "Ed25519\n", "f1", "f5", "ed", "ls", "zz",
 		"", " ", "f", "abc", "é", "日", "\u0001\u0002", "falcon-1024x", "\"q\"", "a\nb", "falcon-1024 x", " f1 ",
 		"ſ1", "F1", "ED", "\\x", "\t", " ",
+		"ml-dsa-44", "ML-DSA-65", " Ml-dsa-87 ", "m4", "m6", "m8", "M4", "ml-d\u017fa-44", "mldsa44", "ml-dsa-4",
 	} {
 		r := oracleRow{"kind": "scheme_parse", "value": v}
 		scheme, err := parseSigScheme(v)
@@ -167,7 +192,7 @@ func TestAlgodRustSaltedOracle(t *testing.T) {
 		}
 		emit(r)
 	}
-	for _, raw := range [][]byte{{'z', 'z'}, {'l', 's'}, {'f', '1'}, {'f', '5'}, {'e', 'd'}, {0, 1}, {'a', '\n'}, {0xc3, 0xa9}, {0xff, 'a'}} {
+	for _, raw := range [][]byte{{'z', 'z'}, {'l', 's'}, {'f', '1'}, {'f', '5'}, {'e', 'd'}, {'m', '4'}, {'m', '6'}, {'m', '8'}, {0, 1}, {'a', '\n'}, {0xc3, 0xa9}, {0xff, 'a'}} {
 		var s protocol.SigScheme
 		copy(s[:], raw)
 		emit(oracleRow{"kind": "scheme_format", "scheme": hx(raw), "format": formatSigScheme(s)})
@@ -208,7 +233,7 @@ func TestAlgodRustSaltedOracle(t *testing.T) {
 		noSK := base
 		noSK.PrivateKey = nil
 		keyfileCase(name+"-no-private", protocol.Encode(&noSK))
-		for _, zz := range []protocol.SigScheme{{'z', 'z'}, {'l', 's'}, {0, 0}, {'f', '5'}, {'f', '1'}, {'e', 'd'}} {
+		for _, zz := range []protocol.SigScheme{{'z', 'z'}, {'l', 's'}, {0, 0}, {'f', '5'}, {'f', '1'}, {'e', 'd'}, {'m', '4'}} {
 			bad := base
 			bad.Public.Scheme = zz
 			keyfileCase(name+"-as-"+hx(zz[:]), protocol.Encode(&bad))
@@ -241,7 +266,7 @@ func TestAlgodRustSaltedOracle(t *testing.T) {
 	keyfileCase("fixarray-1", []byte{0x91, 0xc0})
 	keyfileCase("int", []byte{0x01})
 	// ed25519 whose private key tail does not match its seed: valid per
-	// validate (sizes + off-curve only), signs with the stored tail.
+	// validate (sizes + off-curve only).
 	edBase := signings["ed0"]
 	edBad := edBase
 	edBad.PrivateKey = append([]byte{}, edBase.PrivateKey...)
@@ -400,7 +425,7 @@ func TestAlgodRustSaltedOracle(t *testing.T) {
 		if runErr == nil {
 			out, err := os.ReadFile(outPath)
 			require.NoError(t, err)
-			r["out"] = hx(out)
+			r["out"] = hx(blankMLDSA(out))
 		}
 		emit(r)
 	}
@@ -429,6 +454,11 @@ func TestAlgodRustSaltedOracle(t *testing.T) {
 		trunc := protocol.Encode(&own)
 		signCase(name+"-truncated", kf, "", "", trunc[:len(trunc)-3], false)
 		signCase(name+"-second-truncated", kf, "", "", append(append([]byte{}, trunc...), trunc[:5]...), false)
+	}
+	for _, scheme := range allSchemes[4:] {
+		sg := signings[scheme.String()+"1"]
+		own := oracleTxn(sg.Public.address(), "own")
+		signCase(scheme.String()+"-own", keyfileFor(sg), "", "", protocol.Encode(&own), false)
 	}
 	{
 		sg := signings["f10"]
@@ -526,7 +556,7 @@ func TestAlgodRustSaltedOracle(t *testing.T) {
 		if runErr == nil {
 			out, err := os.ReadFile(outPath)
 			require.NoError(t, err)
-			r["out"] = hx(out)
+			r["out"] = hx(blankMLDSA(out))
 		}
 		emit(r)
 	}

@@ -18,42 +18,55 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The signature-scheme table of `algokey salted` — go v5.1.1-stable's
+//! The signature-scheme table of `algokey salted` — go v5.1.2-stable's
 //! `cmd/algokey/salted_scheme.go` (`sigSchemeOps`, `sigSchemeOpsByScheme`,
 //! `parseSigScheme`, `formatSigScheme`, the entropy -> seed -> key derivation).
 
+use algo_consensus_crypto::mldsa::{
+    mldsa_public_key, mldsa_sign, MlDsaParameterSet, MLDSA_SEED_SIZE,
+};
 use algo_types::{
     canonical_address_salt, SIG_SCHEME_ED25519, SIG_SCHEME_FALCON1024, SIG_SCHEME_FALCON512,
+    SIG_SCHEME_MLDSA44, SIG_SCHEME_MLDSA65, SIG_SCHEME_MLDSA87,
 };
-use curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
-use curve25519_dalek::scalar::Scalar;
-use sha2::{Digest, Sha512, Sha512_256};
+use sha2::{Digest, Sha512_256};
 
 use super::key::{SaltedPublicMaterial, SaltedSigningMaterial};
 use super::{go_quote_bytes, ERR_SALTED_KEY_MALFORMED, ERR_SIG_SCHEME_NOT_SUPPORTED};
 
-pub const SIG_SCHEME_FALCON1024_NAME: &str = "falcon-1024";
-pub const SIG_SCHEME_FALCON512_NAME: &str = "falcon-512";
-pub const SIG_SCHEME_ED25519_NAME: &str = "ed25519";
+/// go's `sigSchemeNames`: the long names of the schemes.
+const SIG_SCHEME_NAMES: [([u8; 2], &str); 6] = [
+    (SIG_SCHEME_FALCON1024, "falcon-1024"),
+    (SIG_SCHEME_FALCON512, "falcon-512"),
+    (SIG_SCHEME_ED25519, "ed25519"),
+    (SIG_SCHEME_MLDSA44, "ml-dsa-44"),
+    (SIG_SCHEME_MLDSA65, "ml-dsa-65"),
+    (SIG_SCHEME_MLDSA87, "ml-dsa-87"),
+];
 
 /// `protocol.PostQuantumKey` — the domain prefix of the key-seed hash.
 const POST_QUANTUM_KEY: &[u8] = b"PQK";
 
 /// Every scheme in go's `sigSchemeOpsByScheme`.
 #[cfg(test)]
-pub const REGISTERED_SCHEMES: [[u8; 2]; 3] = [
+pub const REGISTERED_SCHEMES: [[u8; 2]; 6] = [
     SIG_SCHEME_FALCON1024,
     SIG_SCHEME_FALCON512,
     SIG_SCHEME_ED25519,
+    SIG_SCHEME_MLDSA44,
+    SIG_SCHEME_MLDSA65,
+    SIG_SCHEME_MLDSA87,
 ];
 
 /// go's `sigSchemeOps` implementations (`falcon1024Ops`, `falcon512Ops`,
-/// `ed25519Ops`).
+/// `ed25519Ops`, `mldsaOps`). An ML-DSA private key is the 32-byte FIPS 204 key
+/// generation seed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SigSchemeOps {
     Falcon1024,
     Falcon512,
     Ed25519,
+    MlDsa(MlDsaParameterSet),
 }
 
 /// `sigSchemeOpsByScheme[scheme]`.
@@ -62,6 +75,9 @@ pub fn ops_for(scheme: [u8; 2]) -> Option<SigSchemeOps> {
         SIG_SCHEME_FALCON1024 => Some(SigSchemeOps::Falcon1024),
         SIG_SCHEME_FALCON512 => Some(SigSchemeOps::Falcon512),
         SIG_SCHEME_ED25519 => Some(SigSchemeOps::Ed25519),
+        SIG_SCHEME_MLDSA44 => Some(SigSchemeOps::MlDsa(MlDsaParameterSet::MlDsa44)),
+        SIG_SCHEME_MLDSA65 => Some(SigSchemeOps::MlDsa(MlDsaParameterSet::MlDsa65)),
+        SIG_SCHEME_MLDSA87 => Some(SigSchemeOps::MlDsa(MlDsaParameterSet::MlDsa87)),
         _ => None,
     }
 }
@@ -71,17 +87,16 @@ pub fn scheme_not_supported(scheme: &[u8]) -> String {
     format!("{ERR_SIG_SCHEME_NOT_SUPPORTED}: {}", go_quote_bytes(scheme))
 }
 
-/// go's `parseSigScheme`: the trimmed value is matched against the three
-/// names case-insensitively, otherwise it must be the raw two-byte tag.
+/// go's `parseSigScheme`: the trimmed value is matched against the long names
+/// case-insensitively, otherwise it must be the raw two-byte tag.
 pub fn parse_sig_scheme(value: &str) -> Result<[u8; 2], String> {
     // strings.TrimSpace: Unicode White_Space.
     let value = value.trim();
-    for (name, scheme) in [
-        (SIG_SCHEME_FALCON1024_NAME, SIG_SCHEME_FALCON1024),
-        (SIG_SCHEME_FALCON512_NAME, SIG_SCHEME_FALCON512),
-        (SIG_SCHEME_ED25519_NAME, SIG_SCHEME_ED25519),
-    ] {
-        if value.eq_ignore_ascii_case(name) {
+    // strings.EqualFold also folds U+017F to `s`; no name has a `k`, the other
+    // letter with a non-ASCII case variant.
+    let folded = value.replace('\u{17f}', "s");
+    for (scheme, name) in SIG_SCHEME_NAMES {
+        if folded.eq_ignore_ascii_case(name) {
             return Ok(scheme);
         }
     }
@@ -94,11 +109,9 @@ pub fn parse_sig_scheme(value: &str) -> Result<[u8; 2], String> {
 
 /// go's `formatSigScheme`: the registered name, else the raw tag.
 pub fn format_sig_scheme(scheme: &[u8; 2]) -> String {
-    match *scheme {
-        SIG_SCHEME_FALCON1024 => SIG_SCHEME_FALCON1024_NAME.to_string(),
-        SIG_SCHEME_FALCON512 => SIG_SCHEME_FALCON512_NAME.to_string(),
-        SIG_SCHEME_ED25519 => SIG_SCHEME_ED25519_NAME.to_string(),
-        _ => String::from_utf8_lossy(scheme).to_string(),
+    match SIG_SCHEME_NAMES.iter().find(|(s, _)| s == scheme) {
+        Some((_, name)) => name.to_string(),
+        None => String::from_utf8_lossy(scheme).to_string(),
     }
 }
 
@@ -137,12 +150,17 @@ pub fn generate_salted_signing_material_with(
 pub fn generate_salted_signing_material(
     scheme: [u8; 2],
 ) -> Result<([u8; 32], SaltedSigningMaterial), String> {
+    generate_salted_signing_material_with(scheme, |buf| buf.copy_from_slice(&system_entropy()))
+}
+
+/// go's `crypto.SystemRNG`.
+fn system_entropy() -> [u8; 32] {
     use rand::TryRng;
-    generate_salted_signing_material_with(scheme, |buf| {
-        rand::rngs::SysRng
-            .try_fill_bytes(buf)
-            .expect("system entropy")
-    })
+    let mut entropy = [0u8; 32];
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut entropy)
+        .expect("system entropy");
+    entropy
 }
 
 fn derive_material(
@@ -188,6 +206,14 @@ impl SigSchemeOps {
                 private_key.extend_from_slice(&public_key);
                 derive_material(SIG_SCHEME_ED25519, public_key, private_key)
             }
+            SigSchemeOps::MlDsa(params) => {
+                let scheme = match params {
+                    MlDsaParameterSet::MlDsa44 => SIG_SCHEME_MLDSA44,
+                    MlDsaParameterSet::MlDsa65 => SIG_SCHEME_MLDSA65,
+                    MlDsaParameterSet::MlDsa87 => SIG_SCHEME_MLDSA87,
+                };
+                derive_material(scheme, mldsa_public_key(params, &seed), seed.to_vec())
+            }
         }
     }
 
@@ -197,6 +223,7 @@ impl SigSchemeOps {
             SigSchemeOps::Falcon1024 => algo_falcon::FALCON_DET1024_PUBKEY_SIZE,
             SigSchemeOps::Falcon512 => algo_falcon::FALCON_DET512_PUBKEY_SIZE,
             SigSchemeOps::Ed25519 => 32,
+            SigSchemeOps::MlDsa(params) => params.public_key_size(),
         }
     }
 
@@ -206,6 +233,7 @@ impl SigSchemeOps {
             SigSchemeOps::Falcon1024 => algo_falcon::FALCON_DET1024_PRIVKEY_SIZE,
             SigSchemeOps::Falcon512 => algo_falcon::FALCON_DET512_PRIVKEY_SIZE,
             SigSchemeOps::Ed25519 => 64,
+            SigSchemeOps::MlDsa(_) => MLDSA_SEED_SIZE,
         }
     }
 
@@ -226,43 +254,19 @@ impl SigSchemeOps {
                 algo_falcon::falcon512_sign(private_key, message).map_err(|e| e.to_string())
             }
             SigSchemeOps::Ed25519 => {
-                let sk: [u8; 64] = private_key.try_into().expect("size checked");
-                Ok(libsodium_ed25519_sign(&sk, message).to_vec())
+                // The key pair is derived from the seed: a signature made with a
+                // corrupted copy of the public key, which `private_key` also
+                // holds, can leak the private key.
+                use ed25519_dalek::Signer;
+                let seed = private_key[..32].try_into().expect("size checked");
+                let signing = ed25519_dalek::SigningKey::from_bytes(seed);
+                Ok(signing.sign(message).to_bytes().to_vec())
+            }
+            SigSchemeOps::MlDsa(params) => {
+                // Hedged, as FIPS 204 recommends: every signature is different.
+                let seed = private_key.try_into().expect("size checked");
+                Ok(mldsa_sign(params, seed, message, &system_entropy()))
             }
         }
     }
-}
-
-/// libsodium's `crypto_sign_ed25519_detached`, which go's
-/// `crypto.SecretKeyToSignatureSecrets(sk).Sign` calls with the whole 64-byte
-/// secret key: the scalar and nonce prefix come from `sk[..32]`, but the
-/// public key hashed into the challenge is `sk[32..]` as stored, not derived.
-/// For a consistent key this is plain Ed25519; a key file whose tail does not
-/// match its seed signs differently from a dalek signer, as it does in go.
-fn libsodium_ed25519_sign(sk: &[u8; 64], message: &[u8]) -> [u8; 64] {
-    let az = Sha512::digest(&sk[..32]);
-    let mut a_bytes = [0u8; 32];
-    a_bytes.copy_from_slice(&az[..32]);
-    a_bytes[0] &= 248;
-    a_bytes[31] &= 127;
-    a_bytes[31] |= 64;
-    let a = Scalar::from_bytes_mod_order(a_bytes);
-
-    let mut h = Sha512::new();
-    h.update(&az[32..]);
-    h.update(message);
-    let r = Scalar::from_bytes_mod_order_wide(&h.finalize().into());
-    let big_r = (ED25519_BASEPOINT_POINT * r).compress();
-
-    let mut h = Sha512::new();
-    h.update(big_r.as_bytes());
-    h.update(&sk[32..]);
-    h.update(message);
-    let hram = Scalar::from_bytes_mod_order_wide(&h.finalize().into());
-    let s = hram * a + r;
-
-    let mut sig = [0u8; 64];
-    sig[..32].copy_from_slice(big_r.as_bytes());
-    sig[32..].copy_from_slice(s.as_bytes());
-    sig
 }
