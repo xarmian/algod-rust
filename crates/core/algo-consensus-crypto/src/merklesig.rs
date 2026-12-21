@@ -476,14 +476,20 @@ impl Verifier {
         )
         .map_err(|e| MerkleSignatureError::VerificationFailed(e.to_string()))?;
 
-        // Verify the falcon signature.
-        let result = algo_falcon::falcon_verify(&sig.verifying_key.k, &sig.signature, msg)
+        // Verify the falcon signature. The texts are go's `cfalcon`
+        // `PublicKey.Verify`.
+        if sig.signature.is_empty() {
+            return Err(MerkleSignatureError::VerificationFailed(
+                "empty signature: falcon verify failed".to_string(),
+            ));
+        }
+        let code = algo_falcon::falcon_verify_code(&sig.verifying_key.k, &sig.signature, msg)
             .map_err(|e| MerkleSignatureError::FalconError(e.to_string()))?;
 
-        if !result {
-            return Err(MerkleSignatureError::VerificationFailed(
-                "falcon signature verification failed".to_string(),
-            ));
+        if code != 0 {
+            return Err(MerkleSignatureError::VerificationFailed(format!(
+                "error code {code}: falcon verify failed"
+            )));
         }
 
         Ok(())
@@ -552,8 +558,18 @@ impl Signature {
     ) -> Result<Vec<u8>, MerkleSignatureError> {
         let scheme_bytes = CRYPTO_PRIMITIVES_ID.to_le_bytes();
 
-        let sig_bytes = algo_falcon::falcon_convert_compressed_to_ct(&self.signature)
-            .map_err(|e| MerkleSignatureError::FalconError(e.to_string()))?;
+        // go's `Falcon1024Signature.GetFixedLengthHashableRepresentation`
+        // checks the length itself (`errSignatureTooShort`).
+        if self.signature.len() < 2 {
+            return Err(MerkleSignatureError::SignatureTooShort);
+        }
+        let sig_bytes =
+            algo_falcon::falcon_convert_compressed_to_ct(&self.signature).map_err(|e| match e {
+                algo_falcon::FalconError::ConvertToCtFailed(code) => {
+                    MerkleSignatureError::ConvertToCtFailed(code)
+                }
+                e => MerkleSignatureError::FalconError(e.to_string()),
+            })?;
 
         let verifier_bytes = self
             .verifying_key
@@ -814,7 +830,7 @@ pub struct Secrets {
 }
 
 /// Error type for merkle signature scheme operations.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MerkleSignatureError {
     /// End round is smaller than start round.
     StartBiggerThanEndRound,
@@ -826,6 +842,12 @@ pub enum MerkleSignatureError {
     VerificationFailed(String),
     /// Falcon error.
     FalconError(String),
+    /// A Falcon signature shorter than 2 bytes has no fixed-length form. go's
+    /// `errSignatureTooShort` (`crypto/falconWrapper.go`, `v5.1.2-stable`).
+    SignatureTooShort,
+    /// The Falcon signature does not decompress; the `FALCON_ERR_*` code. go's
+    /// `cfalcon.ErrConvertFail`.
+    ConvertToCtFailed(i32),
     /// Merkle tree error.
     TreeError(merklearray::MerkleError),
     /// Invalid round.
@@ -837,16 +859,20 @@ pub enum MerkleSignatureError {
 impl std::fmt::Display for MerkleSignatureError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::StartBiggerThanEndRound => write!(f, "end round is smaller than start round"),
-            Self::KeyLifetimeIsZero => write!(f, "key lifetime is zero"),
-            Self::NoStateProofKeyForRound => write!(f, "no stateproof key for this round"),
+            Self::StartBiggerThanEndRound => write!(f, "cannot create Merkle Signature Scheme because end round is smaller then start round"),
+            Self::KeyLifetimeIsZero => write!(f, "received zero KeyLifetime"),
+            Self::NoStateProofKeyForRound => write!(f, "no stateproof key exists for this round"),
             Self::VerificationFailed(msg) => {
                 write!(f, "merkle signature verification failed: {msg}")
             }
             Self::FalconError(msg) => write!(f, "falcon error: {msg}"),
+            Self::SignatureTooShort => write!(f, "signature too short"),
+            Self::ConvertToCtFailed(code) => {
+                write!(f, "error code {code}: falcon convert to CT failed")
+            }
             Self::TreeError(e) => write!(f, "merkle tree error: {e}"),
             Self::InvalidRound(msg) => write!(f, "invalid round: {msg}"),
-            Self::SaltVersionMismatch => write!(f, "signature salt version mismatch"),
+            Self::SaltVersionMismatch => write!(f, "the signature's salt version does not match"),
         }
     }
 }

@@ -18,6 +18,9 @@ name: stateproof.sqlite go oracle interchange check
 #   4. lets algod-rust write the file (stateproof_db_go_parity.rs, env
 #      STATEPROOF_DB_RUST_OUT) and diffs go's dump of it against the committed
 #      rust_written.dump.json.
+# It also builds tools/stateproof-verify-oracle (issue #2802) and lets go
+# validate the state proofs of the committed stateproof_verify_go.jsonl again:
+# every verdict and error text must still be the recorded one.
 # crates/core/algo-ledger/tests/stateproof_db_go_parity.rs reads the committed
 # files. Outputs are uploaded as an artifact and the go-written file is also
 # printed base64-encoded to the log (artifact downloads can fail with 503).
@@ -27,6 +30,8 @@ on:
   pull_request:
     paths:
       - "tools/stateproof-db-oracle/**"
+      - "tools/stateproof-verify-oracle/**"
+      - "crates/core/algo-ledger/tests/fixtures/stateproof_verify_go.jsonl"
       - "crates/core/algo-ledger/tests/fixtures/stateproof_db/**"
       - "crates/core/algo-ledger/tests/stateproof_db_go_parity.rs"
       - "crates/core/algo-ledger/src/stateproof_worker.rs"
@@ -37,6 +42,8 @@ on:
     branches: [main]
     paths:
       - "tools/stateproof-db-oracle/**"
+      - "tools/stateproof-verify-oracle/**"
+      - "crates/core/algo-ledger/tests/fixtures/stateproof_verify_go.jsonl"
       - "crates/core/algo-ledger/tests/fixtures/stateproof_db/**"
       - "crates/core/algo-ledger/tests/stateproof_db_go_parity.rs"
       - "crates/core/algo-ledger/src/stateproof_worker.rs"
@@ -89,6 +96,15 @@ jobs:
           cp tools/stateproof-db-oracle/main.go "$GA/cmd/stateproof-db-oracle/"
           cp tools/stateproof-db-oracle/oracle_export.go "$GA/stateproof/zz_oracle_export.go"
           (cd "$GA" && go version && go build -o "$RUNNER_TEMP/stateproof-db-oracle" ./cmd/stateproof-db-oracle)
+          mkdir -p "$GA/cmd/stateproof-verify-oracle"
+          cp tools/stateproof-verify-oracle/main.go "$GA/cmd/stateproof-verify-oracle/"
+          (cd "$GA" && go build -o "$RUNNER_TEMP/stateproof-verify-oracle" ./cmd/stateproof-verify-oracle)
+
+      - name: go validates the committed state proofs again
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/stateproof-verify-oracle" check \
+            crates/core/algo-ledger/tests/fixtures/stateproof_verify_go.jsonl
 
       - name: go writes and reads stateproof.sqlite
         run: |

@@ -39,6 +39,7 @@ pub mod multisig;
 pub mod onetimesig;
 pub mod passphrase;
 pub mod sig_scheme;
+mod sigcache;
 pub mod sortition;
 pub mod stateproof;
 pub mod sumhash;
