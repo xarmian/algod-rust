@@ -44,6 +44,7 @@ use shake::Shake256;
 
 use crate::merklearray::{self, GenericDigest, Hashable, MerkleError, Proof};
 use crate::merklesig;
+use crate::sigcache;
 
 // ── Constants (go: crypto/stateproof/const.go) ──────────────────────────
 
@@ -97,13 +98,14 @@ pub const VOTERS_ALLOC_BOUND: usize = 1024;
 pub enum StateProofError {
     /// `Verifier::new`: proven weight was zero (can't take `ln(0)`).
     IllegalLnInput,
-    /// A signature/participant commitment tree exceeds [`MAX_TREE_DEPTH`].
-    TreeDepthTooLarge,
+    /// The signature (`sigTree`) or participant (`partTree`) commitment tree
+    /// exceeds [`MAX_TREE_DEPTH`].
+    TreeDepthTooLarge { tree: &'static str, depth: u8 },
     /// A committable signature slot's embedded Falcon signature is missing.
     EmptyFalconSignature,
     /// A committable signature slot's merkle proof tree depth exceeds
     /// `merklearray::MAX_ENCODED_TREE_DEPTH`.
-    ProofTreeDepthTooLarge,
+    ProofTreeDepthTooLarge(u8),
     /// A reveal's salt version did not match `s.MerkleSignatureSaltVersion`.
     SaltVersionMismatch,
     /// `numReveals > MaxReveals`.
@@ -122,11 +124,20 @@ pub enum StateProofError {
     NoRevealInPos(u64),
     /// A sampled coin fell outside the revealed participant's weight range.
     CoinNotInRange { pos: u64, coin: u64 },
-    /// Underlying Falcon/merkle-signature error while building a committable
-    /// signature slot.
+    /// The Falcon signature of a reveal has no fixed-length form, found while
+    /// building its committable signature slot.
+    CommittableSignature(merklesig::MerkleSignatureError),
+    /// An overflow in the weight arithmetic.
     Internal(String),
-    /// `SigProofs`, `PartProofs`, or a reveal's nested Merkle signature
-    /// proof declared a hash algorithm other than the protocol-fixed one.
+    /// The Merkle signature proof of the reveal at `pos` declared a hash
+    /// algorithm other than the protocol-fixed one (go's `ErrInvalidHashType`).
+    RevealInvalidHashType {
+        pos: u64,
+        actual: merklearray::HashType,
+        expected: merklearray::HashType,
+    },
+    /// `SigProofs` or `PartProofs` declared a hash algorithm other than the
+    /// protocol-fixed one.
     /// Matches go's `ErrInvalidHashType` (`crypto/stateproof/verifier.go`,
     /// `v5.0.1-stable`).
     InvalidHashType {
@@ -199,15 +210,20 @@ impl std::fmt::Display for StateProofError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::IllegalLnInput => write!(f, "cannot calculate a ln integer value for 0"),
-            Self::TreeDepthTooLarge => write!(f, "tree depth is too large"),
+            Self::TreeDepthTooLarge { tree, depth } => {
+                write!(f, "tree depth is too large. {tree} depth is {depth}")
+            }
             Self::EmptyFalconSignature => {
                 write!(f, "buildCommittableSignature: empty Falcon signature")
             }
-            Self::ProofTreeDepthTooLarge => write!(
+            Self::ProofTreeDepthTooLarge(depth) => write!(
                 f,
-                "buildCommittableSignature: proof tree depth exceeds maximum"
+                "buildCommittableSignature: proof tree depth {depth} exceeds maximum {}",
+                merklearray::MAX_ENCODED_TREE_DEPTH
             ),
-            Self::SaltVersionMismatch => write!(f, "signature salt version mismatch"),
+            Self::SaltVersionMismatch => {
+                write!(f, "the signature's salt version does not match")
+            }
             Self::TooManyReveals => write!(f, "too many reveals in state proof"),
             Self::ZeroSignedWeight => write!(f, "signed weight cannot be zero"),
             Self::InsufficientSignedWeight => write!(
@@ -219,17 +235,16 @@ impl std::fmt::Display for StateProofError {
                 f,
                 "signature in reveal pos {pos} does not verify. error is {reason}"
             ),
-            Self::SigVectorCommitmentFailed(e) => {
-                write!(f, "sig commitment verification failed: {e}")
-            }
-            Self::PartVectorCommitmentFailed(e) => {
-                write!(f, "participant commitment verification failed: {e}")
+            // go returns the vector-commitment errors as they are.
+            Self::SigVectorCommitmentFailed(e) | Self::PartVectorCommitmentFailed(e) => {
+                write!(f, "{e}")
             }
             Self::NoRevealInPos(pos) => write!(f, "no reveal for position: {pos}"),
             Self::CoinNotInRange { pos, coin } => write!(
                 f,
-                "coin is not within slot weight range: for reveal pos {pos} and coin {coin}"
+                "coin is not within slot weight range: for reveal pos {pos} and coin {coin}, "
             ),
+            Self::CommittableSignature(e) => write!(f, "{e}"),
             Self::Internal(msg) => write!(f, "internal state-proof error: {msg}"),
             Self::InvalidHashType {
                 field,
@@ -237,7 +252,17 @@ impl std::fmt::Display for StateProofError {
                 expected,
             } => write!(
                 f,
-                "state proof uses an unexpected hash algorithm: {field} uses {actual:?}, expected {expected:?}"
+                "state proof uses an unexpected hash algorithm: {field} uses {}, expected {}",
+                *actual as u16, *expected as u16
+            ),
+            Self::RevealInvalidHashType {
+                pos,
+                actual,
+                expected,
+            } => write!(
+                f,
+                "state proof uses an unexpected hash algorithm: reveal {pos} Merkle signature proof uses {}, expected {}",
+                *actual as u16, *expected as u16
             ),
             Self::InvalidSigCommitSize { actual, expected } => write!(
                 f,
@@ -444,12 +469,14 @@ fn build_committable_signature(
         return Err(StateProofError::EmptyFalconSignature);
     }
     if sig_commit.sig.proof.proof.tree_depth as usize > merklearray::MAX_ENCODED_TREE_DEPTH {
-        return Err(StateProofError::ProofTreeDepthTooLarge);
+        return Err(StateProofError::ProofTreeDepthTooLarge(
+            sig_commit.sig.proof.proof.tree_depth,
+        ));
     }
     let sig_bytes = sig_commit
         .sig
         .get_fixed_length_hashable_representation()
-        .map_err(|e| StateProofError::Internal(e.to_string()))?;
+        .map_err(StateProofError::CommittableSignature)?;
     Ok(CommittableSignatureSlot {
         l: sig_commit.l,
         serialized_signature: sig_bytes,
@@ -716,9 +743,9 @@ impl Verifier {
     /// Verify that `s` is a valid state proof for `data` at `round`.
     ///
     /// Matches go's `Verifier.Verify` (`verifier.go:69`) exactly, including
-    /// evaluation order (tree-depth check, weight-count check, per-reveal
-    /// salt-version check, per-reveal signature verify, the two
-    /// vector-commitment checks, then coin-weight sampling).
+    /// evaluation order (algorithms, tree depths, weight and reveal count,
+    /// per-reveal salt version, the participants' vector commitment, per-reveal
+    /// signatures, the signatures' vector commitment, then the coins).
     pub fn verify(
         &self,
         round: u64,
@@ -746,31 +773,11 @@ impl Verifier {
                 .map_err(|_| StateProofError::SaltVersionMismatch)?;
         }
 
-        // Build committable-signature leaves and verify each reveal's
-        // per-participant signature.
-        let mut sig_slots: BTreeMap<u64, CommittableSignatureSlot> = BTreeMap::new();
-        for (&pos, r) in s.reveals.iter() {
-            let sig = build_committable_signature(&r.sig_slot)?;
-            sig_slots.insert(pos, sig);
-
-            r.part
-                .pk
-                .verify_bytes(round, &data[..], &r.sig_slot.sig)
-                .map_err(|e| StateProofError::SignatureVerificationFailed {
-                    pos,
-                    reason: e.to_string(),
-                })?;
-        }
-
-        // Verify all reveal proofs on the signature commitment.
-        let sig_elems: Vec<(u64, &dyn Hashable)> = sig_slots
-            .iter()
-            .map(|(&pos, s)| (pos, s as &dyn Hashable))
-            .collect();
-        merklearray::verify_vector_commitment(&s.sig_commit, &sig_elems, &s.sig_proofs)
-            .map_err(StateProofError::SigVectorCommitmentFailed)?;
-
-        // Verify all reveal proofs on the participant commitment.
+        // Check the reveals against the trusted participants' commitment
+        // before any signature (go v5.1.2). A signature check costs a Falcon
+        // verification and several Sumhash computations per reveal, and
+        // `sigcache` remembers the signatures that pass, so it must see only
+        // the participants' keys.
         let part_elems: Vec<(u64, &dyn Hashable)> = s
             .reveals
             .iter()
@@ -782,6 +789,29 @@ impl Verifier {
             &s.part_proofs,
         )
         .map_err(StateProofError::PartVectorCommitmentFailed)?;
+
+        // Build committable-signature leaves and verify each reveal's
+        // per-participant signature.
+        let mut sig_slots: BTreeMap<u64, CommittableSignatureSlot> = BTreeMap::new();
+        for (&pos, r) in s.reveals.iter() {
+            let sig = build_committable_signature(&r.sig_slot)?;
+            sig_slots.insert(pos, sig);
+
+            sigcache::verify_signature(&r.part.pk, round, &data, &r.sig_slot.sig).map_err(|e| {
+                StateProofError::SignatureVerificationFailed {
+                    pos,
+                    reason: e.to_string(),
+                }
+            })?;
+        }
+
+        // Verify all reveal proofs on the signature commitment.
+        let sig_elems: Vec<(u64, &dyn Hashable)> = sig_slots
+            .iter()
+            .map(|(&pos, s)| (pos, s as &dyn Hashable))
+            .collect();
+        merklearray::verify_vector_commitment(&s.sig_commit, &sig_elems, &s.sig_proofs)
+            .map_err(StateProofError::SigVectorCommitmentFailed)?;
 
         // Coin-weight sampling: for each revealed position, the sampled coin
         // must fall within that reveal's weight range.
@@ -801,7 +831,7 @@ impl Verifier {
             let coin = coin_gen.get_next_coin();
             let l = reveal.sig_slot.l;
             let weight = reveal.part.weight;
-            if !(l <= coin && coin < l + weight) {
+            if !(l <= coin && coin < l.wrapping_add(weight)) {
                 return Err(StateProofError::CoinNotInRange { pos, coin });
             }
         }
@@ -850,15 +880,15 @@ fn verify_state_proof_algorithms(s: &StateProof) -> Result<(), StateProofError> 
     // signature scheme's own fixed hash function (also Sumhash). A reveal
     // whose signature is entirely the zero value carries no data and is
     // skipped, matching go's `sig.MsgIsZero()` guard.
-    for reveal in s.reveals.values() {
+    for (&pos, reveal) in &s.reveals {
         let sig = &reveal.sig_slot.sig;
         if sig.is_zero() {
             continue;
         }
         let actual = sig.proof.proof.hash_factory.hash_type;
         if actual != expected {
-            return Err(StateProofError::InvalidHashType {
-                field: "reveal Merkle signature proof",
+            return Err(StateProofError::RevealInvalidHashType {
+                pos,
                 actual,
                 expected,
             });
@@ -872,11 +902,13 @@ fn verify_state_proof_algorithms(s: &StateProof) -> Result<(), StateProofError> 
 ///
 /// Matches go's `verifyStateProofTreesDepth` (`verifier.go:145`).
 fn verify_state_proof_trees_depth(s: &StateProof) -> Result<(), StateProofError> {
-    if s.sig_proofs.tree_depth > MAX_TREE_DEPTH {
-        return Err(StateProofError::TreeDepthTooLarge);
-    }
-    if s.part_proofs.tree_depth > MAX_TREE_DEPTH {
-        return Err(StateProofError::TreeDepthTooLarge);
+    for (tree, depth) in [
+        ("sigTree", s.sig_proofs.tree_depth),
+        ("partTree", s.part_proofs.tree_depth),
+    ] {
+        if depth > MAX_TREE_DEPTH {
+            return Err(StateProofError::TreeDepthTooLarge { tree, depth });
+        }
     }
     Ok(())
 }
@@ -1023,11 +1055,12 @@ impl Prover {
         if verify_sig {
             sig.validate_salt_version(MERKLE_SIGNATURE_SCHEME_SALT_VERSION)
                 .map_err(|_| StateProofError::SaltVersionMismatch)?;
-            p.pk.verify_bytes(self.round, &self.data[..], sig)
-                .map_err(|e| StateProofError::SignatureVerificationFailed {
+            sigcache::verify_signature(&p.pk, self.round, &self.data, sig).map_err(|e| {
+                StateProofError::SignatureVerificationFailed {
                     pos,
                     reason: e.to_string(),
-                })?;
+                }
+            })?;
         }
 
         // go v5.1.1 `Prover.IsValid`: the proof must use the Merkle
@@ -1520,7 +1553,13 @@ mod tests {
         s.sig_proofs.tree_depth = MAX_TREE_DEPTH + 1;
         let v = Verifier::with_ln_proven_weight(vec![0u8; 64], 0, 256);
         let err = v.verify(1, [0u8; 32], &s).unwrap_err();
-        assert_eq!(err, StateProofError::TreeDepthTooLarge);
+        assert_eq!(
+            err,
+            StateProofError::TreeDepthTooLarge {
+                tree: "sigTree",
+                depth: MAX_TREE_DEPTH + 1
+            }
+        );
     }
 
     // ── verify_state_proof_algorithms (go: TestVerifyStateProofAlgorithms) ──
@@ -1614,8 +1653,8 @@ mod tests {
         let err = verify_state_proof_algorithms(&s).unwrap_err();
         assert_eq!(
             err,
-            StateProofError::InvalidHashType {
-                field: "reveal Merkle signature proof",
+            StateProofError::RevealInvalidHashType {
+                pos: 7,
                 actual: merklearray::HashType::Sha256,
                 expected: merklearray::HashType::Sumhash,
             }
@@ -1645,7 +1684,12 @@ mod tests {
         sig_commit.sig.signature = vec![1, 2, 3]; // non-empty falcon sig
         sig_commit.sig.proof.proof.tree_depth = (merklearray::MAX_ENCODED_TREE_DEPTH + 1) as u8;
         let err = build_committable_signature(&sig_commit).unwrap_err();
-        assert_eq!(err, StateProofError::ProofTreeDepthTooLarge);
+        assert_eq!(
+            err,
+            StateProofError::ProofTreeDepthTooLarge(
+                (merklearray::MAX_ENCODED_TREE_DEPTH + 1) as u8
+            )
+        );
     }
 
     #[test]
@@ -1806,7 +1850,7 @@ mod tests {
         // each call). Confirmed by looping 300 iterations: the corrupted
         // byte sometimes breaks the compressed->CT conversion itself
         // (`build_committable_signature`'s `get_fixed_length_hashable_representation`
-        // call, surfacing as `StateProofError::Internal` — go's own
+        // call, surfacing as `CommittableSignature` — go's own
         // `buildCommittableSignature` runs this same conversion before the
         // per-reveal `VerifyBytes` call, so this is the equivalent failure
         // mode there too), and sometimes reaches the deeper per-reveal
@@ -1827,7 +1871,7 @@ mod tests {
                 matches!(
                     err,
                     StateProofError::SignatureVerificationFailed { .. }
-                        | StateProofError::Internal(_)
+                        | StateProofError::CommittableSignature(_)
                 ),
                 "unexpected rejection variant for a forged signature: {err:?}"
             );
@@ -1948,6 +1992,88 @@ mod tests {
         verifier
             .verify(round, msg, &proof)
             .expect("prover-built proof must verify");
+    }
+
+    /// A 3-participant proof made by a [`Prover`] that verified every
+    /// signature, and what a [`Verifier`] for it needs.
+    fn prover_verified_proof(msg: MessageHash) -> (Verifier, StateProof) {
+        let (secrets, participants, tree) = build_prover_participants(3, 0, 1000);
+        let commitment = tree.root();
+        let mut prover = Prover::make_prover(msg, 0, 1500, participants, tree, 64).unwrap();
+        for (pos, secret) in (0u64..).zip(&secrets) {
+            let sig = secret.get_signer(0).sign_bytes(&msg).unwrap();
+            prover.is_valid(pos, &sig, true).unwrap();
+            prover.add(pos, sig).unwrap();
+        }
+        let verifier = Verifier::new(commitment, 1500, 64).unwrap();
+        (verifier, prover.create_proof().unwrap())
+    }
+
+    /// go's `TestVerifyParticipantsBeforeSignatures` (`v5.1.2-stable`): the
+    /// reveals are compared with the participants' commitment before their
+    /// signatures are verified.
+    #[test]
+    fn verify_participants_before_signatures() {
+        let msg = [21u8; 32];
+        let (verifier, mut proof) = prover_verified_proof(msg);
+
+        // Give one revealed position a signature on another message.
+        let other = merklesig::Secrets::new(0, 0, 1).unwrap();
+        let pos = proof.positions_to_reveal[0];
+        proof.reveals.get_mut(&pos).unwrap().sig_slot.sig =
+            other.get_signer(0).sign_bytes(&[1, 2]).unwrap();
+
+        // With the right participants' commitment, the signature is what fails.
+        assert!(matches!(
+            verifier.verify(0, msg, &proof).unwrap_err(),
+            StateProofError::SignatureVerificationFailed { .. }
+        ));
+
+        // With another one, the participant check fails first.
+        let verifier = Verifier::new(vec![0; 64], 1500, 64).unwrap();
+        assert_eq!(
+            verifier.verify(0, msg, &proof).unwrap_err(),
+            StateProofError::PartVectorCommitmentFailed(MerkleError::RootMismatch)
+        );
+    }
+
+    /// go's `TestVerifyDoesNotRememberUnknownKeys` (`v5.1.2-stable`): reveals
+    /// that carry valid signatures under a key which is not a participant's
+    /// are rejected before any signature is verified, so none is remembered.
+    #[test]
+    fn verify_does_not_remember_unknown_keys() {
+        let msg = [22u8; 32];
+        let (verifier, mut proof) = prover_verified_proof(msg);
+        let unknown = merklesig::Secrets::new(0, 0, 1).unwrap();
+        let pk = unknown.get_verifier();
+        let sig = unknown.get_signer(0).sign_bytes(&msg).unwrap();
+        pk.verify_bytes(0, &msg, &sig).unwrap();
+
+        for reveal in proof.reveals.values_mut() {
+            reveal.part.pk = pk.clone();
+            reveal.sig_slot.sig = sig.clone();
+        }
+        assert_eq!(
+            verifier.verify(0, msg, &proof).unwrap_err(),
+            StateProofError::PartVectorCommitmentFailed(MerkleError::RootMismatch)
+        );
+        let key = sigcache::sig_cache_key(&pk, 0, &msg, &sig);
+        assert!(!sigcache::verified_sigs().contains(&key));
+    }
+
+    /// go's `TestVerifyUsesSignaturesVerifiedByProver` (`v5.1.2-stable`):
+    /// signatures a prover has verified are remembered for the state proof
+    /// that reveals them, and that proof still verifies.
+    #[test]
+    fn verify_uses_signatures_verified_by_prover() {
+        let msg = [23u8; 32];
+        let (verifier, proof) = prover_verified_proof(msg);
+        assert!(!proof.reveals.is_empty());
+        for r in proof.reveals.values() {
+            let key = sigcache::sig_cache_key(&r.part.pk, 0, &msg, &r.sig_slot.sig);
+            assert!(sigcache::verified_sigs().contains(&key));
+        }
+        verifier.verify(0, msg, &proof).unwrap();
     }
 
     #[test]

@@ -57,6 +57,7 @@
 
 use std::collections::BTreeMap;
 
+use algo_codec::StateProofVerificationContext;
 use algo_consensus_crypto::{merklearray, merklesig, stateproof as crypto_sp};
 use algo_error::AlgoError;
 use algo_types::consensus::{consensus_params_for_version, ConsensusParams};
@@ -113,7 +114,7 @@ pub fn apply_state_proof<L: LedgerStore>(
 ) -> Result<ApplyData, AlgoError> {
     if txn.state_proof_type != STATE_PROOF_BASIC {
         return Err(ledger_err(format!(
-            "applyStateProof: state proof type not supported - type {}",
+            "applyStateProof: state proof type not supported - type {} ",
             txn.state_proof_type
         )));
     }
@@ -168,71 +169,16 @@ pub fn apply_state_proof<L: LedgerStore>(
     if ctx.validate {
         let verification_context = resolve_verification_context(store, last_round_in_interval)?;
 
-        let params =
-            consensus_params_for_version(&verification_context.version).ok_or_else(|| {
-                ledger_err(format!(
-                    "applyStateProof: unknown protocol '{}'",
-                    verification_context.version
-                ))
-            })?;
-
-        if params.state_proof_interval == 0 {
-            return Err(ledger_err(
-                "applyStateProof: state proofs are not enabled for this protocol",
-            ));
-        }
-        if last_round_in_interval % params.state_proof_interval != 0 {
-            return Err(ledger_err(format!(
-                "applyStateProof: state proof at {last_round_in_interval} for non-multiple of \
-                 {}",
-                params.state_proof_interval
-            )));
-        }
-
-        let online_total_weight = verification_context.online_total_weight;
-
-        let acceptable_weight = calculate_acceptable_state_proof_weight(
-            online_total_weight,
-            &params,
-            last_round_in_interval,
-            ctx.round,
-        );
-
-        let body = txn
-            .state_proof
-            .as_ref()
-            .ok_or_else(|| ledger_err("applyStateProof: missing state proof body"))?;
-
-        if body.signed_weight < acceptable_weight {
-            return Err(ledger_err(format!(
-                "applyStateProof: insufficient weight at round {}: {} < {acceptable_weight}",
-                ctx.round, body.signed_weight
-            )));
-        }
-
-        let proven_weight = muldiv_u64_u32(
-            online_total_weight,
-            params.state_proof_weight_threshold,
-            1u64 << 32,
-        )
-        .ok_or_else(|| {
-            ledger_err("applyStateProof: overflow computing provenWeight".to_string())
-        })?;
-
-        let verifier = crypto_sp::Verifier::new(
-            verification_context.voters_commitment,
-            proven_weight,
-            params.state_proof_strength_target,
-        )
-        .map_err(|e| ledger_err(format!("applyStateProof: {e}")))?;
-
-        let crypto_proof =
-            convert_state_proof(body).map_err(|e| ledger_err(format!("applyStateProof: {e}")))?;
-        let msg_hash = state_proof_message_hash(message);
-
-        verifier
-            .verify(last_round_in_interval, msg_hash, &crypto_proof)
-            .map_err(|e| ledger_err(format!("applyStateProof: state proof crypto error: {e}")))?;
+        // An absent body is go's zero `StateProof`.
+        let zero = StateProofBody::default();
+        let body = txn.state_proof.as_ref().unwrap_or(&zero);
+        let verification_context = StateProofVerificationContext {
+            last_attested_round: last_round_in_interval,
+            voters_commitment: verification_context.voters_commitment,
+            online_total_weight: verification_context.online_total_weight,
+            version: verification_context.version,
+        };
+        validate_state_proof(&verification_context, body, ctx.round, message)?;
     }
 
     // go `apply.StateProof` (stateproof.go:73): `sp.SetStateProofNextRound(
@@ -242,6 +188,63 @@ pub fn apply_state_proof<L: LedgerStore>(
         .set(last_round_in_interval.saturating_add(ctx.consensus.state_proof_interval));
 
     Ok(ApplyData::default())
+}
+
+/// Checks that a state proof is valid. go's `verify.ValidateStateProof`
+/// (`stateproof/verify/stateproof.go`), with its error texts: they reach the
+/// submitter through the pool. Pinned to go by
+/// `tests/stateproof_verify_go_parity.rs`.
+pub fn validate_state_proof(
+    context: &StateProofVerificationContext,
+    body: &StateProofBody,
+    at_round: u64,
+    message: &StateProofMessage,
+) -> Result<(), AlgoError> {
+    // go looks the version up in `config.Consensus`: an unknown one gives the
+    // zero params, so state proofs are off for it too.
+    let Some(params) =
+        consensus_params_for_version(&context.version).filter(|p| p.state_proof_interval != 0)
+    else {
+        return Err(ledger_err("rounds = 0: state proofs are not enabled"));
+    };
+
+    let last = context.last_attested_round;
+    if !last.is_multiple_of(params.state_proof_interval) {
+        return Err(ledger_err(format!(
+            "state proof at {last} for non-multiple of {}: state proof is not in a valid round \
+             multiple",
+            params.state_proof_interval
+        )));
+    }
+
+    let total = context.online_total_weight;
+    let acceptable = calculate_acceptable_state_proof_weight(total, &params, last, at_round);
+    if body.signed_weight < acceptable {
+        return Err(ledger_err(format!(
+            "insufficient weight at round {at_round}: {} < {acceptable}: insufficient state \
+             proof weight",
+            body.signed_weight
+        )));
+    }
+
+    let threshold = params.state_proof_weight_threshold;
+    let proven_weight = muldiv_u64_u32(total, threshold, 1u64 << 32).ok_or_else(|| {
+        ledger_err(format!(
+            "overflow computing provenWeight[{last}]: {total} * {threshold} / (1<<32)"
+        ))
+    })?;
+
+    let verifier = crypto_sp::Verifier::new(
+        context.voters_commitment.clone(),
+        proven_weight,
+        params.state_proof_strength_target,
+    )
+    .map_err(|e| ledger_err(e.to_string()))?;
+
+    let crypto_proof = convert_state_proof(body).map_err(ledger_err)?;
+    verifier
+        .verify(last, state_proof_message_hash(message), &crypto_proof)
+        .map_err(|e| ledger_err(format!("{e}: state proof crypto error")))
 }
 
 // ── Verification-context tracker ────────────────────────────────────────

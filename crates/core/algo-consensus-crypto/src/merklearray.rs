@@ -263,6 +263,12 @@ pub enum MerkleError {
         pos: u64,
         bound: u64,
     },
+    /// An element's index does not fit a tree of `1 << path_len` leaves. go's
+    /// `merkleTreeToVectorCommitmentIndex` (`ErrPosOutOfBound`).
+    MsbIndexOutOfBound {
+        msb_index: u64,
+        bound: u64,
+    },
     ProofLengthDigestSizeMismatch,
     /// A non-empty proof-path element's length didn't match the proof's own
     /// hash algorithm's digest size, matching go-algorand's
@@ -306,6 +312,12 @@ impl std::fmt::Display for MerkleError {
             Self::UnexpectedTreeDepth => write!(f, "unexpected tree depth"),
             Self::PosOutOfBound { pos, bound } => {
                 write!(f, "pos {pos} out of bound {bound}")
+            }
+            Self::MsbIndexOutOfBound { msb_index, bound } => {
+                write!(
+                    f,
+                    "msbIndex {msb_index} >= 1^pathLen {bound}: pos out of bound"
+                )
             }
             Self::ProofLengthDigestSizeMismatch => {
                 write!(f, "proof length and digest size mismatched")
@@ -790,16 +802,16 @@ pub fn merkle_tree_to_vector_commitment_index(
     if path_len == 0 {
         // Tree depth 0 means only index 0 is valid.
         if msb_index != 0 {
-            return Err(MerkleError::PosOutOfBound {
-                pos: msb_index,
+            return Err(MerkleError::MsbIndexOutOfBound {
+                msb_index,
                 bound: 1,
             });
         }
         return Ok(0);
     }
     if msb_index >= (1u64 << path_len) {
-        return Err(MerkleError::PosOutOfBound {
-            pos: msb_index,
+        return Err(MerkleError::MsbIndexOutOfBound {
+            msb_index,
             bound: 1u64 << path_len,
         });
     }
@@ -2262,10 +2274,16 @@ mod tests {
         let elem3 = TestMessage(data[3].to_vec());
 
         let result = verify_vector_commitment(&root, &[(4, &elem3)], &proof);
-        assert!(matches!(result, Err(MerkleError::PosOutOfBound { .. })));
+        assert!(matches!(
+            result,
+            Err(MerkleError::MsbIndexOutOfBound { .. })
+        ));
 
         let result = verify_vector_commitment(&root, &[(3, &elem3), (4, &elem3)], &proof);
-        assert!(matches!(result, Err(MerkleError::PosOutOfBound { .. })));
+        assert!(matches!(
+            result,
+            Err(MerkleError::MsbIndexOutOfBound { .. })
+        ));
     }
 
     // ── Sumhash tree tests ───────────────────────────────────────────
