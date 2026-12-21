@@ -79,7 +79,7 @@ use algo_network::ws_peer::{compress_outgoing_vote, decompress_incoming_vote_cor
 use algo_network::{
     encode_uvarint, hash_topics, ForwardingPolicy, GossipNode, IdentityDedupHook, IncomingMessage,
     NetworkAdvanceMonitor, Peer, PeerError, PeerOption, RequestTracker, Router, Tag,
-    DEFAULT_REQUEST_TIMEOUT, MAX_MESSAGE_QUEUE_DURATION, RESPONSE_HASH_FIELD,
+    DEFAULT_REQUEST_TIMEOUT, MAX_MESSAGE_QUEUE_DURATION, RESPONSE_HASH_FIELD, SEND_BUFFER_LENGTH,
 };
 use algo_p2p::{
     build_headers, handshake_inbound, handshake_outbound, handshake_v1_inbound,
@@ -96,7 +96,7 @@ use libp2p::multiaddr::Protocol;
 use libp2p::swarm::{ConnectionId, Stream as P2pRawStream, SwarmEvent};
 use libp2p::{gossipsub, Multiaddr, PeerId};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 use crate::config::P2pConfig;
@@ -318,7 +318,8 @@ impl Drop for PerPeerSlot {
 /// [`MAX_MESSAGE_QUEUE_DURATION`] so a stalled peer (TCP/stream accepts the
 /// write but never drains it) cannot pin the writer task open indefinitely.
 ///
-/// Dropping the message releases the last field.
+/// The queue holds [`SEND_BUFFER_LENGTH`] messages, as a WS peer's does. Dropping
+/// the message releases the last field.
 type P2pOutboundMsg = (Tag, Vec<u8>, Instant, Option<OnRelease>);
 
 /// Calls the callback of [`UnicastPeer::respond_with_release`] when the message
@@ -353,7 +354,7 @@ struct StreamPeerHandle {
     /// writer task to bound the outbound `write_frame` call to the
     /// remaining slice of `MAX_MESSAGE_QUEUE_DURATION`, mirroring
     /// `ws_peer.rs`'s `SendMessage::enqueued`.
-    tx: mpsc::UnboundedSender<P2pOutboundMsg>,
+    tx: mpsc::Sender<P2pOutboundMsg>,
     /// Correlates outbound unicast requests (see [`P2pTransport::unicast_peers`])
     /// to this peer's `TopicMsgResp` replies.
     request_tracker: Arc<RequestTracker>,
@@ -501,7 +502,7 @@ fn spawn_ws_peer(
 ) {
     #[cfg(not(test))]
     let _ = initiated_locally;
-    let (tx, mut rx) = mpsc::unbounded_channel::<P2pOutboundMsg>();
+    let (tx, mut rx) = mpsc::channel::<P2pOutboundMsg>(SEND_BUFFER_LENGTH);
     let request_tracker = Arc::new(RequestTracker::new());
     // A clone of `tx` outlives the map insertion below so the reader half
     // (see the `Respond` handling further down, and the VP-abort send on a
@@ -751,7 +752,7 @@ fn spawn_ws_peer(
                             &remote_addr,
                         );
                         if need_abort {
-                            let _ = reply_tx.send((
+                            let _ = reply_tx.try_send((
                                 Tag::VotePacked,
                                 vec![VOTE_COMPRESSION_ABORT_BYTE],
                                 Instant::now(),
@@ -855,14 +856,10 @@ fn spawn_ws_peer(
                     // this same peer's stream.
                     if out.action == ForwardingPolicy::Respond {
                         let request_hash = hash_topics(&request_payload_for_hash);
-                        let mut response_topics = out.topics.unwrap_or_else(Topics::new);
-                        response_topics.0.push(Topic::new(
-                            RESPONSE_HASH_FIELD,
-                            encode_uvarint(request_hash),
-                        ));
-                        let serialized = response_topics.marshal();
-                        let _ =
-                            reply_tx.send((Tag::TopicMsgResp, serialized, Instant::now(), None));
+                        let topics = out.topics.unwrap_or_else(Topics::new);
+                        if let Err(error) = respond_to.respond(request_hash, topics).await {
+                            tracing::debug!(%peer_id, %error, "P2P response dropped");
+                        }
                     }
                 }
             }
@@ -1394,7 +1391,7 @@ struct P2pUnicastPeer {
     /// the same channel [`P2pTransport::stream_broadcast`] uses. See
     /// [`StreamPeerHandle::tx`]'s doc comment for why framing/compression
     /// now happen in the writer task rather than at the call site.
-    tx: mpsc::UnboundedSender<P2pOutboundMsg>,
+    tx: mpsc::Sender<P2pOutboundMsg>,
     request_tracker: Arc<RequestTracker>,
     request_timeout: Duration,
 }
@@ -1425,16 +1422,19 @@ impl Peer for P2pUnicastPeer {
 /// across both call paths.
 async fn p2p_request_with_timeout_via_tracker(
     tracker: &RequestTracker,
-    tx: &mpsc::UnboundedSender<P2pOutboundMsg>,
+    tx: &mpsc::Sender<P2pOutboundMsg>,
     tag: Tag,
     topics: Topics,
     timeout: Duration,
 ) -> Result<Topics, PeerError> {
     let (serialized, hash, rx) = tracker.prepare_request(topics).await;
 
-    if tx.send((tag, serialized, Instant::now(), None)).is_err() {
+    if let Err(error) = tx.try_send((tag, serialized, Instant::now(), None)) {
         tracker.cancel_request(hash).await;
-        return Err(PeerError::ConnectionClosed);
+        return Err(match error {
+            TrySendError::Full(_) => PeerError::SendBufferFull,
+            TrySendError::Closed(_) => PeerError::ConnectionClosed,
+        });
     }
     // Only now that the request has actually been handed off to the send
     // queue do we count it as outstanding — mirroring go's
@@ -1510,9 +1510,14 @@ impl UnicastPeer for P2pUnicastPeer {
             encode_uvarint(request_hash),
         ));
         let serialized = response_topics.marshal();
-        self.tx
-            .send((Tag::TopicMsgResp, serialized, Instant::now(), on_release))
-            .map_err(|_| PeerError::ConnectionClosed)
+        match self
+            .tx
+            .try_send((Tag::TopicMsgResp, serialized, Instant::now(), on_release))
+        {
+            // go `wsPeer.Respond`: a closed peer needs no answer.
+            Ok(()) | Err(TrySendError::Closed(_)) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(PeerError::SendBufferFull),
+        }
     }
 }
 
@@ -3799,8 +3804,8 @@ impl P2pTransport {
     }
 
     /// Fan a `(tag, payload)` message out to every currently-established
-    /// `/algorand-ws/2.2.0` stream peer. Best-effort: a peer whose writer
-    /// task has already exited (connection dropped) simply drops the send.
+    /// `/algorand-ws/2.2.0` stream peer. Best-effort: a peer whose queue is full
+    /// or whose writer task has already exited does not get it.
     ///
     /// Framing and compression are applied per-peer, inside each peer's own
     /// writer task (see [`StreamPeerHandle::tx`]'s doc comment) — vote
@@ -3814,7 +3819,7 @@ impl P2pTransport {
             .lock()
             .expect("stream_peers mutex poisoned");
         for (_, handle) in peers.iter() {
-            let _ = handle.tx.send((tag, data.to_vec(), enqueued, None));
+            let _ = handle.tx.try_send((tag, data.to_vec(), enqueued, None));
         }
     }
 
@@ -4205,6 +4210,38 @@ impl algo_rest_client::http_over_stream::HttpPeerTransport for P2pHttpPeerTransp
 #[cfg(test)]
 mod tests {
     /// go v5.1.1 `p2pHandshakeTimeout`.
+    /// go's `TestRespondSendQueueFull` and `TestRespondAfterClose` for a P2P
+    /// peer, which has the same `wsPeer.Respond` there.
+    #[tokio::test]
+    async fn p2p_respond_drops_the_response_if_the_queue_is_full_or_closed() {
+        let (tx, rx) = mpsc::channel(2);
+        let peer = P2pUnicastPeer {
+            routing: Vec::new(),
+            peer_id_str: "test-peer".into(),
+            tx,
+            request_tracker: Arc::new(RequestTracker::new()),
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+        };
+        let released = Arc::new(AtomicU64::new(0));
+        let respond = || {
+            let released = Arc::clone(&released);
+            let on_release = Arc::new(move || {
+                released.fetch_add(1, AtomicOrdering::SeqCst);
+            });
+            peer.respond_with_release(1, Topics::new(), Some(on_release))
+        };
+        respond().await.unwrap();
+        respond().await.unwrap();
+        assert_eq!(released.load(AtomicOrdering::SeqCst), 0);
+        let error = respond().await.unwrap_err();
+        assert!(matches!(error, PeerError::SendBufferFull), "{error:?}");
+        assert_eq!(released.load(AtomicOrdering::SeqCst), 1);
+        drop(rx);
+        assert_eq!(released.load(AtomicOrdering::SeqCst), 3);
+        respond().await.unwrap();
+        assert_eq!(released.load(AtomicOrdering::SeqCst), 4);
+    }
+
     #[test]
     fn handshake_timeout_matches_go() {
         assert_eq!(super::HANDSHAKE_TIMEOUT, std::time::Duration::from_secs(10));

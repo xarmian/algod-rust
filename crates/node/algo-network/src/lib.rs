@@ -166,7 +166,7 @@ pub use peer_features::{decode_peer_features, encode_peer_features, PeerFeatureF
 // WebSocket peer abstraction
 pub use ws_peer::{
     routing_addr_for_ip, InboundIdentityPending, PeerHandle, PeerSender, UnicastPeerRef, WsPeer,
-    WsPeerConfig,
+    WsPeerConfig, SEND_BUFFER_LENGTH,
 };
 
 // Reconnection supervisor with exponential backoff

@@ -85,12 +85,11 @@ use crate::message_filter::{
 use crate::msg_of_interest::marshal_msg_of_interest;
 use crate::peer_role::{ARCHIVAL_ROLE, RELAY_ROLE};
 use crate::phonebook::Phonebook;
-use crate::request_response::{encode_uvarint, hash_topics, RESPONSE_HASH_FIELD};
 use crate::request_tracker::{
     Admission, ConnectionTracker, ConnectionTrackerConfig, GuardedIo, TrackedConnection,
 };
 use crate::tag::Tag;
-use crate::topics::{Topic, Topics};
+use crate::topics::Topics;
 use crate::ws_peer::{default_send_message_tags, InboundIdentityPending, PeerHandle};
 
 // ---------------------------------------------------------------------------
@@ -1421,26 +1420,8 @@ impl WebsocketNetwork {
                                         }
                                     }
                                     ForwardingPolicy::Respond => {
-                                        // Build TopicMsgResp matching Go's
-                                        // wsPeer.Respond(): hash the original
-                                        // request, append RequestHash topic,
-                                        // serialize, and send back to the peer.
-                                        let request_hash = hash_topics(&request_data);
-                                        let request_hash_data = encode_uvarint(request_hash);
-                                        let mut response_topics =
-                                            out.topics.unwrap_or_else(Topics::new);
-                                        response_topics.0.push(Topic::new(
-                                            RESPONSE_HASH_FIELD,
-                                            request_hash_data,
-                                        ));
-                                        let serialized = response_topics.marshal();
-                                        let resp_msg = OutgoingMessage {
-                                            action: ForwardingPolicy::Respond,
-                                            tag: Tag::TopicMsgResp,
-                                            payload: serialized,
-                                            topics: None,
-                                        };
-                                        if let Err(e) = peer_sender.send_priority(resp_msg) {
+                                        let topics = out.topics.unwrap_or_else(Topics::new);
+                                        if let Err(e) = peer_sender.respond(&request_data, topics) {
                                             tracing::debug!(
                                                 addr = %peer_addr,
                                                 error = %e,
