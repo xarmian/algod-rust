@@ -18,7 +18,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Ports of go-algorand v5.1.1-stable's `cmd/algokey/salted_test.go` and
+//! Ports of go-algorand v5.1.2-stable's `cmd/algokey/salted_test.go` and
 //! `msgp_gen_test.go` (`saltedPublicMaterial`/`saltedSigningMaterial`). Each
 //! test carries the go test's name in its doc comment; the byte-for-byte and
 //! error-text comparison against go is `oracle_tests.rs`.
@@ -29,14 +29,15 @@ use algo_codec::canonical_encode_signed_transaction;
 use algo_types::consensus::{consensus_params_for_version, CONSENSUS_FUTURE};
 use algo_types::{
     Address, AddressSalt, LogicSig, SKsigDelegatedProgram, SignedTransaction, Transaction, TxnType,
-    SIG_SCHEME_ED25519, SIG_SCHEME_FALCON1024, SIG_SCHEME_FALCON512,
+    SIG_SCHEME_ED25519, SIG_SCHEME_FALCON1024, SIG_SCHEME_FALCON512, SIG_SCHEME_MLDSA44,
+    SIG_SCHEME_MLDSA65, SIG_SCHEME_MLDSA87,
 };
 use algo_validate::signature::{verify_pqsig, verify_transaction_signature};
 use clap::{CommandFactory, Parser};
 use sha2::{Digest, Sha512_256};
 
 use super::check_address::run_salted_check_address;
-use super::context::resolve_salted_signing_context;
+use super::context::{resolve_salted_signing_context, sign_salted, SaltedSigningContext};
 use super::import::run_salted_import_with_options;
 use super::key::{
     decode_salted_private_key_file_bytes, decode_salted_public_material,
@@ -203,8 +204,10 @@ fn salted_key_seed_derivation_uses_domain_scheme_and_entropy() {
 /// keygen seed.
 #[test]
 fn salted_generate_uses_mnemonic_sized_entropy() {
+    use algo_consensus_crypto::mldsa::mldsa_public_key;
+    use algo_consensus_crypto::mldsa::MlDsaParameterSet::{MlDsa44, MlDsa65, MlDsa87};
     type Rederive = fn(&[u8; 32]) -> (Vec<u8>, Vec<u8>);
-    let cases: [(&str, [u8; 2], &str, Rederive); 3] = [
+    let cases: [(&str, [u8; 2], &str, Rederive); 6] = [
         (
             "falcon-1024",
             SIG_SCHEME_FALCON1024,
@@ -228,6 +231,24 @@ fn salted_generate_uses_mnemonic_sized_entropy() {
                 private.extend_from_slice(&pk);
                 (pk.to_vec(), private)
             },
+        ),
+        (
+            "ml-dsa-44",
+            SIG_SCHEME_MLDSA44,
+            "GIWKJ6D3AE25JRHRE7HCYFDUXUFSYCSESHW2BPCOBO5DKDSP7CD5PVXHQM",
+            |seed| (mldsa_public_key(MlDsa44, seed), seed.to_vec()),
+        ),
+        (
+            "ml-dsa-65",
+            SIG_SCHEME_MLDSA65,
+            "W5XXG73GETFRT2A5GW4VH7TE3T7LNXT7I53KPSBIIPLH4EI2T5SAYTM7UI",
+            |seed| (mldsa_public_key(MlDsa65, seed), seed.to_vec()),
+        ),
+        (
+            "ml-dsa-87",
+            SIG_SCHEME_MLDSA87,
+            "QROATWTUL4TROK4QCNOAPLQSONK5WCRAEQG4ABSLRHPSAB6RBJRLF75C6I",
+            |seed| (mldsa_public_key(MlDsa87, seed), seed.to_vec()),
         ),
     ];
     for (name, scheme, address, rederive) in cases {
@@ -271,6 +292,9 @@ fn sig_scheme_registries_consistent() {
         SIG_SCHEME_FALCON1024,
         SIG_SCHEME_FALCON512,
         SIG_SCHEME_ED25519,
+        SIG_SCHEME_MLDSA44,
+        SIG_SCHEME_MLDSA65,
+        SIG_SCHEME_MLDSA87,
     ] {
         assert!(
             ops_for(scheme).is_some(),
@@ -301,6 +325,13 @@ fn parse_sig_scheme_accepts_long_name() {
         ("f5", SIG_SCHEME_FALCON512),
         ("ed25519", SIG_SCHEME_ED25519),
         ("ed", SIG_SCHEME_ED25519),
+        ("ml-dsa-44", SIG_SCHEME_MLDSA44),
+        ("ML-DSA-44", SIG_SCHEME_MLDSA44),
+        ("m4", SIG_SCHEME_MLDSA44),
+        ("ml-dsa-65", SIG_SCHEME_MLDSA65),
+        ("m6", SIG_SCHEME_MLDSA65),
+        ("ml-dsa-87", SIG_SCHEME_MLDSA87),
+        ("m8", SIG_SCHEME_MLDSA87),
     ] {
         assert_eq!(parse_sig_scheme(value).unwrap(), want, "{value}");
     }
@@ -312,41 +343,46 @@ fn format_sig_scheme_names_the_registered_schemes() {
     assert_eq!(format_sig_scheme(&SIG_SCHEME_FALCON1024), "falcon-1024");
     assert_eq!(format_sig_scheme(&SIG_SCHEME_FALCON512), "falcon-512");
     assert_eq!(format_sig_scheme(&SIG_SCHEME_ED25519), "ed25519");
+    assert_eq!(format_sig_scheme(&SIG_SCHEME_MLDSA44), "ml-dsa-44");
+    assert_eq!(format_sig_scheme(&SIG_SCHEME_MLDSA65), "ml-dsa-65");
+    assert_eq!(format_sig_scheme(&SIG_SCHEME_MLDSA87), "ml-dsa-87");
     assert_eq!(format_sig_scheme(b"zz"), "zz");
 }
 
 /// go `TestSaltedPrivateKeyFileStoresKeysNotEntropy`.
 #[test]
 fn salted_private_key_file_stores_keys_not_entropy() {
-    let mut entropy = [0u8; 32];
-    for (i, b) in entropy.iter_mut().enumerate() {
-        *b = (i + 1) as u8;
+    let entropy: [u8; 32] = std::array::from_fn(|i| (i + 1) as u8);
+    for scheme in REGISTERED_SCHEMES {
+        let signing = derive_salted_signing_material_from_entropy(scheme, &entropy).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let keyfile = dir.path().join("account.pq");
+
+        write_salted_private_key_file(&keyfile, &signing).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&keyfile).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // The file holds the scheme's keys, never the mnemonic entropy, from
+        // which every scheme's keys derive. The keygen seed is specific to the
+        // scheme: an Ed25519 private key starts with it, and an ML-DSA private
+        // key is the seed itself.
+        let data = std::fs::read(&keyfile).unwrap();
+        let contains = |needle: &[u8]| data.windows(needle.len()).any(|w| w == needle);
+        assert!(!contains(&entropy));
+        let seed = derive_sig_scheme_key_seed(scheme, &entropy);
+        if [SIG_SCHEME_FALCON1024, SIG_SCHEME_FALCON512].contains(&scheme) {
+            assert!(!contains(&seed));
+        } else {
+            assert_eq!(signing.private_key[..32], seed);
+        }
+
+        assert_eq!(read_salted_signing_material(&keyfile).unwrap(), signing);
     }
-    let signing =
-        derive_salted_signing_material_from_entropy(SIG_SCHEME_FALCON1024, &entropy).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let keyfile = dir.path().join("account.pq");
-
-    write_salted_private_key_file(&keyfile, &signing).unwrap();
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&keyfile).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-    }
-
-    // The file holds the scheme's keys: never the mnemonic entropy or the
-    // derived keygen seed, which would compromise keys of other schemes.
-    let data = std::fs::read(&keyfile).unwrap();
-    let contains = |needle: &[u8]| data.windows(needle.len()).any(|w| w == needle);
-    assert!(!contains(&entropy));
-    assert!(!contains(&derive_sig_scheme_key_seed(
-        SIG_SCHEME_FALCON1024,
-        &entropy
-    )));
-
-    assert_eq!(read_salted_signing_material(&keyfile).unwrap(), signing);
 }
 
 /// go `TestSaltedKeyFileRejectsMalformedInputs`.
@@ -558,11 +594,8 @@ fn sig_scheme_must_match_key_source() {
 /// go `TestSaltedSignProducesVerifiableSaltedKeySig`.
 #[test]
 fn salted_sign_produces_verifiable_salted_key_sig() {
-    for (name, scheme) in [
-        ("falcon-1024", SIG_SCHEME_FALCON1024),
-        ("falcon-512", SIG_SCHEME_FALCON512),
-        ("ed25519", SIG_SCHEME_ED25519),
-    ] {
+    for scheme in REGISTERED_SCHEMES {
+        let name = format_sig_scheme(&scheme);
         let signing = derive_salted_signing_material_from_entropy(scheme, &[0u8; 32]).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let keyfile = dir.path().join("account.pq");
@@ -595,6 +628,47 @@ fn salted_sign_produces_verifiable_salted_key_sig() {
         let mut changed = signed.clone();
         changed.txn.note = serde_bytes::ByteBuf::from(b"changed".to_vec());
         assert!(verify_txn(&changed).is_err(), "{name}");
+    }
+}
+
+/// Signs a payment of `signing`'s account.
+fn sign_own_txn(signing: SaltedSigningMaterial) -> SignedTransaction {
+    let mut stxn = salted_test_txn(signing.public.address());
+    let ops = ops_for(signing.public.scheme).unwrap();
+    let message = [
+        b"TX".as_slice(),
+        &algo_codec::canonical_encode_transaction(&stxn.txn),
+    ]
+    .concat();
+    stxn.pqsig = Some(sign_salted(&SaltedSigningContext { ops, signing }, &message).unwrap());
+    stxn
+}
+
+/// go `TestSaltedSignEd25519SignsFromSeed`: a corrupted copy of the public key
+/// in an ed private key does not change the signature.
+#[test]
+fn salted_sign_ed25519_signs_from_seed() {
+    let signing =
+        derive_salted_signing_material_from_entropy(SIG_SCHEME_ED25519, &[0u8; 32]).unwrap();
+    let want = sign_own_txn(signing.clone());
+    verify_txn(&want).unwrap();
+    for bit in 8 * 32..8 * signing.private_key.len() {
+        let mut corrupted = signing.clone();
+        corrupted.private_key[bit / 8] ^= 1 << (bit % 8);
+        assert_eq!(sign_own_txn(corrupted), want, "bit {bit}");
+    }
+}
+
+/// go `TestSaltedSignMLDSAIsHedged`.
+#[test]
+fn salted_sign_mldsa_is_hedged() {
+    for scheme in [SIG_SCHEME_MLDSA44, SIG_SCHEME_MLDSA65, SIG_SCHEME_MLDSA87] {
+        let signing = derive_salted_signing_material_from_entropy(scheme, &[0u8; 32]).unwrap();
+        let first = sign_own_txn(signing.clone());
+        let second = sign_own_txn(signing);
+        assert_ne!(first.pqsig, second.pqsig);
+        verify_txn(&first).unwrap();
+        verify_txn(&second).unwrap();
     }
 }
 

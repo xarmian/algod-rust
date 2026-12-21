@@ -354,7 +354,7 @@ pub enum SaltedSub {
 /// `--keyfile`, is required (`mustMarkFlagRequired`).
 #[derive(Debug, Args)]
 pub struct SaltedGenerateArgs {
-    /// Signature scheme: falcon-1024 (f1), falcon-512 (f5), ed25519 (ed); required
+    /// Signature scheme: falcon-1024 (f1), falcon-512 (f5), ed25519 (ed), ml-dsa-44 (m4), ml-dsa-65 (m6), ml-dsa-87 (m8); required
     #[arg(short = 'S', long = "scheme", required = true)]
     pub scheme: String,
     /// Private key filename.
@@ -377,7 +377,7 @@ pub struct SaltedImportArgs {
     /// Scheme key mnemonic.
     #[arg(short = 'm', long = "mnemonic", required = true)]
     pub mnemonic: String,
-    /// Signature scheme: falcon-1024 (f1), falcon-512 (f5), ed25519 (ed); required
+    /// Signature scheme: falcon-1024 (f1), falcon-512 (f5), ed25519 (ed), ml-dsa-44 (m4), ml-dsa-65 (m6), ml-dsa-87 (m8); required
     #[arg(short = 'S', long = "scheme", required = true)]
     pub scheme: String,
     /// Private key filename.
@@ -399,7 +399,7 @@ pub struct SaltedSignArgs {
     /// Scheme key mnemonic.
     #[arg(short = 'm', long = "mnemonic")]
     pub mnemonic: Option<String>,
-    /// Signature scheme: falcon-1024 (f1), falcon-512 (f5), ed25519 (ed); required with --mnemonic, not allowed with --keyfile
+    /// Signature scheme: falcon-1024 (f1), falcon-512 (f5), ed25519 (ed), ml-dsa-44 (m4), ml-dsa-65 (m6), ml-dsa-87 (m8); required with --mnemonic, not allowed with --keyfile
     #[arg(short = 'S', long = "scheme")]
     pub scheme: Option<String>,
     /// Transaction input filename.
@@ -426,7 +426,7 @@ pub struct SaltedSignProgramArgs {
     /// Scheme key mnemonic.
     #[arg(short = 'm', long = "mnemonic")]
     pub mnemonic: Option<String>,
-    /// Signature scheme: falcon-1024 (f1), falcon-512 (f5), ed25519 (ed); required with --mnemonic, not allowed with --keyfile
+    /// Signature scheme: falcon-1024 (f1), falcon-512 (f5), ed25519 (ed), ml-dsa-44 (m4), ml-dsa-65 (m6), ml-dsa-87 (m8); required with --mnemonic, not allowed with --keyfile
     #[arg(short = 'S', long = "scheme")]
     pub scheme: Option<String>,
     /// Compiled LogicSig program input filename.

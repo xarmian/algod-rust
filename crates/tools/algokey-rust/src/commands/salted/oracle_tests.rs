@@ -18,7 +18,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Replay of `tests/fixtures/salted_oracle.jsonl`: go v5.1.1-stable's
+//! Replay of `tests/fixtures/salted_oracle.jsonl`: go v5.1.2-stable's
 //! `algokey salted` on fixed inputs (`tools/salted-oracle/oracle_test.go`, the
 //! header there has the regeneration command). Every row is a go verdict
 //! (output bytes, stdout text or the full error text) that algod-rust must
@@ -178,6 +178,23 @@ fn opt_hex(row: &Value, key: &str) -> Option<Vec<u8>> {
     row.get(key).map(|_| unhex(row, key))
 }
 
+/// Zeroes the ML-DSA signatures in encoded output, as the oracle does: each
+/// signature is different.
+fn blank_mldsa(mut out: Vec<u8>) -> Vec<u8> {
+    for size in [2420usize, 3309, 4627] {
+        let mut key = b"\xa3sig\xc5".to_vec();
+        key.extend_from_slice(&(size as u16).to_be_bytes());
+        let mut i = 0;
+        while let Some(at) = out[i..].windows(key.len()).position(|w| w == key) {
+            i += at + key.len();
+            assert_ne!(out[i..i + size], vec![0; size], "no signature");
+            out[i..i + size].fill(0);
+            i += size;
+        }
+    }
+    out
+}
+
 fn replay_sign(row: &Value, dir: &Path) {
     let name = s(row, "name");
     let keyfile = opt_hex(row, "keyfile").map(|k| {
@@ -203,7 +220,7 @@ fn replay_sign(row: &Value, dir: &Path) {
         check(
             row,
             "out",
-            &hex::encode(std::fs::read(&outfile).unwrap()),
+            &hex::encode(blank_mldsa(std::fs::read(&outfile).unwrap())),
             s(row, "out"),
         );
     } else {
@@ -234,7 +251,7 @@ fn replay_sign_program(row: &Value, dir: &Path) {
         check(
             row,
             "out",
-            &hex::encode(std::fs::read(&outfile).unwrap()),
+            &hex::encode(blank_mldsa(std::fs::read(&outfile).unwrap())),
             s(row, "out"),
         );
     } else {
