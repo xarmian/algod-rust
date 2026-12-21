@@ -18,13 +18,16 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Serving the HTTP requests of one accepted gossip connection with the read
-//! and write timeouts of go's `WebsocketNetwork.server` (`network/wsNetwork.go`).
+//! Serving the HTTP requests of one accepted gossip connection with the
+//! timeouts and header limits of go's `WebsocketNetwork.server`
+//! (`network/wsNetwork.go`).
 
 use std::convert::Infallible;
 use std::future::{poll_fn, Future};
-use std::pin::Pin;
+use std::io;
+use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -35,7 +38,7 @@ use http::{header, HeaderValue, Request, StatusCode};
 use http_body::{Body, Frame, SizeHint};
 use hyper::body::Incoming;
 use hyper::service::Service;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
 use tokio::time::{Instant, Sleep};
 
@@ -48,6 +51,22 @@ pub(crate) const READ_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// The time allowed to read a whole request, headers and body (go
 /// `httpServerReadTimeout`). It does not apply once a connection is upgraded.
 pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The time a connection may wait for its next request (go
+/// `httpServerIdleTimeout`).
+const IDLE_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// How many bytes of a request end the wait for it (`Peek(4)` in go's
+/// `net/http`).
+const REQUEST_STARTED: usize = 4;
+
+/// The size limit of the request line and the headers: go's
+/// `httpServerMaxHeaderBytes`, to which `net/http` adds 4096 bytes.
+const MAX_HEADER_BYTES: usize = 4096 + 4096;
+
+/// How many headers a request may have (go `net/http`'s
+/// `DefaultMaxHeaderValueCount`).
+const MAX_HEADERS: usize = 500;
 
 /// How much of a body that its handler left unread is read to keep the
 /// connection usable (go `net/http`'s `maxPostHandlerReadBytes`).
@@ -66,9 +85,18 @@ where
     let accepted = Instant::now();
     let first = AtomicBool::new(true);
     let write_deadline = WriteDeadline::new(accepted + HTTP_SERVER_WRITE_TIMEOUT);
-    let io = DeadlineIo::new(io, write_deadline.clone());
+    let wait = Arc::new(ReadWait(Mutex::new(Wait::Headers(
+        accepted + READ_HEADER_TIMEOUT,
+    ))));
+    let io = WaitIo {
+        io: DeadlineIo::new(io, write_deadline.clone()),
+        wait: Arc::clone(&wait),
+    };
+    let request_wait = Arc::clone(&wait);
     let service = hyper::service::service_fn(move |mut req: Request<Incoming>| {
         write_deadline.set(Instant::now() + HTTP_SERVER_WRITE_TIMEOUT);
+        *request_wait.lock() = Wait::None;
+        let wait = Arc::clone(&request_wait);
         req.extensions_mut().insert(write_deadline.clone());
         let write_deadline = write_deadline.clone();
         let start = if first.swap(false, Ordering::Relaxed) {
@@ -90,27 +118,181 @@ where
             let mut response = response.await?;
             if response.status() == StatusCode::SWITCHING_PROTOCOLS {
                 write_deadline.clear();
+                return Ok(response);
             }
             // go's `net/http` reads what the handler left of the request body
             // before it replies. If it cannot, the next request could not be
             // found on the connection, so the reply says that it is closed.
-            if has_body
-                && response.status() != StatusCode::SWITCHING_PROTOCOLS
-                && !read_to_end(unread, deadline, expects_continue).await
-            {
+            if has_body && !read_to_end(unread, deadline, expects_continue).await {
                 response
                     .headers_mut()
                     .insert(header::CONNECTION, HeaderValue::from_static("close"));
             }
-            Ok::<_, Infallible>(response)
+            Ok::<_, Infallible>(response.map(|body| {
+                axum::body::Body::new(ResponseBody {
+                    body,
+                    _sent: SentGuard(wait),
+                })
+            }))
         }
     });
-    hyper::server::conn::http1::Builder::new()
-        .timer(hyper_util::rt::TokioTimer::new())
-        .header_read_timeout(READ_HEADER_TIMEOUT)
+    let mut connection = pin!(hyper::server::conn::http1::Builder::new()
+        .header_read_timeout(None)
+        .max_header_size(MAX_HEADER_BYTES)
+        .max_headers(MAX_HEADERS)
         .serve_connection(hyper_util::rt::TokioIo::new(io), service)
-        .with_upgrades()
-        .await
+        .with_upgrades());
+    let mut sleep = pin!(tokio::time::sleep_until(accepted + READ_HEADER_TIMEOUT));
+    poll_fn(|cx| {
+        if let Poll::Ready(served) = connection.as_mut().poll(cx) {
+            return Poll::Ready(served);
+        }
+        // Whatever changes the wait is polled as part of the connection, so it
+        // is up to date here.
+        let Some(deadline) = wait.lock().deadline() else {
+            return Poll::Pending;
+        };
+        if sleep.deadline() != deadline {
+            sleep.as_mut().reset(deadline);
+        }
+        // go closes the connection without a reply
+        sleep.as_mut().poll(cx).map(Ok)
+    })
+    .await
+}
+
+/// What a connection waits for the client to send, except the body of a
+/// request, which has the deadline of [`RequestBody`].
+enum Wait {
+    /// Nothing: a request is being handled, or its reply is being sent.
+    None,
+    /// The reply is complete, but a part of it may still be in a buffer.
+    Flush,
+    /// The first bytes of the next request, until the deadline; `read` of them
+    /// have arrived.
+    Request { deadline: Instant, read: usize },
+    /// The rest of the request line and headers, until the deadline.
+    Headers(Instant),
+}
+
+impl Wait {
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Wait::None | Wait::Flush => None,
+            Wait::Request { deadline, .. } | Wait::Headers(deadline) => Some(*deadline),
+        }
+    }
+}
+
+/// The [`Wait`] of a connection, shared by its parts.
+struct ReadWait(Mutex<Wait>);
+
+impl ReadWait {
+    fn lock(&self) -> MutexGuard<'_, Wait> {
+        self.0.lock().expect("read wait mutex poisoned")
+    }
+}
+
+/// The byte stream of a connection, which follows the connection's [`Wait`].
+struct WaitIo<S> {
+    io: S,
+    wait: Arc<ReadWait>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for WaitIo<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut this.io).poll_read(cx, buf);
+        let mut wait = this.wait.lock();
+        if let Wait::Request { read, .. } = &mut *wait {
+            *read += buf.filled().len() - before;
+            if *read >= REQUEST_STARTED {
+                *wait = Wait::Headers(Instant::now() + READ_HEADER_TIMEOUT);
+            }
+        }
+        polled
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for WaitIo<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.io).poll_flush(cx);
+        if matches!(polled, Poll::Ready(Ok(()))) {
+            let mut wait = this.wait.lock();
+            if matches!(*wait, Wait::Flush) {
+                *wait = Wait::Request {
+                    deadline: Instant::now() + IDLE_TIMEOUT,
+                    read: 0,
+                };
+            }
+        }
+        polled
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
+}
+
+/// The body of a reply. hyper drops it once it has read all of it.
+struct ResponseBody {
+    body: axum::body::Body,
+    _sent: SentGuard,
+}
+
+/// Marks the reply as complete when it is dropped.
+struct SentGuard(Arc<ReadWait>);
+
+impl Drop for SentGuard {
+    fn drop(&mut self) {
+        *self.0.lock() = Wait::Flush;
+    }
+}
+
+impl Body for ResponseBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
 }
 
 /// Read the rest of the body that a handler dropped. False if that is not
@@ -359,5 +541,100 @@ mod tests {
         let mut reply = String::new();
         client.read_to_string(&mut reply).await.unwrap();
         assert!(reply.ends_with("\r\n\r\nlate"), "{reply}");
+    }
+
+    async fn read_reply(conn: &mut DuplexStream) -> String {
+        let mut buf = vec![0; 1 << 12];
+        let n = conn.read(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    }
+
+    const GET: &str = "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+
+    /// The times at which a go server with these limits closes the connection:
+    /// it takes 4 bytes of a request to end the wait for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_without_a_next_request_is_closed_at_the_idle_timeout() {
+        for (sent, seconds) in [("", 4), ("GET", 4), ("GET ", 1 + 10)] {
+            let mut conn = connect(READ_TIMEOUT);
+            for _ in 0..2 {
+                conn.write_all(GET.as_bytes()).await.unwrap();
+                assert!(read_reply(&mut conn).await.contains("404"));
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            conn.write_all(GET.as_bytes()).await.unwrap();
+            assert!(read_reply(&mut conn).await.contains("404"));
+            let start = Instant::now();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            conn.write_all(sent.as_bytes()).await.unwrap();
+            assert_eq!(conn.read(&mut [0; 16]).await.unwrap(), 0);
+            assert_eq!(start.elapsed().as_secs(), seconds, "{sent:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_request_has_the_header_timeout() {
+        for sent in ["", "GET / HTTP/1.1\r\n"] {
+            let mut conn = connect(READ_TIMEOUT);
+            let start = Instant::now();
+            conn.write_all(sent.as_bytes()).await.unwrap();
+            assert_eq!(conn.read(&mut [0; 16]).await.unwrap(), 0);
+            assert_eq!(start.elapsed().as_secs(), 10, "{sent:?}");
+        }
+    }
+
+    /// Neither a slow handler nor a client that takes long to read the reply is
+    /// idle.
+    #[tokio::test(start_paused = true)]
+    async fn the_idle_time_counts_from_the_end_of_the_reply() {
+        use axum::routing::get;
+        const SIZE: usize = 1 << 14;
+        let app = Router::new().route(
+            "/",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                vec![b'x'; SIZE]
+            }),
+        );
+        let (mut client, server) = tokio::io::duplex(1024);
+        let service = TowerToHyperService::new(app);
+        tokio::spawn(serve_connection(server, service, READ_TIMEOUT));
+        client.write_all(GET.as_bytes()).await.unwrap();
+        let mut got = 0;
+        let mut buf = [0; 1024];
+        while got < SIZE {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let n = client.read(&mut buf).await.unwrap();
+            assert_ne!(n, 0, "closed after {got} bytes");
+            got += buf[..n].iter().filter(|b| **b == b'x').count();
+        }
+        let start = Instant::now();
+        assert_eq!(client.read(&mut buf).await.unwrap(), 0);
+        assert!((3..=4).contains(&start.elapsed().as_secs()));
+    }
+
+    /// The limits measured with a go server: 8192 bytes and 500 headers pass.
+    #[tokio::test]
+    async fn a_request_over_the_header_limits_gets_status_431() {
+        let of_size = |size: usize| {
+            let fill = size - GET.len() - "X: \r\n".len();
+            GET.replace("a\r\n", &format!("a\r\nX: {}\r\n", "y".repeat(fill)))
+        };
+        let of_count =
+            |count: usize| GET.replace("a\r\n", &format!("a\r\n{}", "b: \r\n".repeat(count - 1)));
+        for (request, status) in [
+            (of_size(8192), "404"),
+            (of_size(8193), "431"),
+            (of_count(500), "404"),
+            (of_count(501), "431"),
+        ] {
+            let mut conn = connect(READ_TIMEOUT);
+            conn.write_all(request.as_bytes()).await.unwrap();
+            let reply = read_reply(&mut conn).await;
+            assert!(reply.starts_with(&format!("HTTP/1.1 {status}")), "{reply}");
+            if status == "431" {
+                assert_eq!(conn.read(&mut [0; 16]).await.unwrap(), 0);
+            }
+        }
     }
 }
