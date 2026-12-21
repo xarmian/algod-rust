@@ -139,7 +139,7 @@ pub fn find_and_sign_eligible_rounds<L: LedgerStore>(
             continue;
         }
 
-        let records = match part_store.get_for_voting_round(Round(round), Round(round)) {
+        let records = match part_store.get_for_voting_round(Round(round)) {
             Ok(r) => r,
             Err(e) => {
                 warn!(round, error = %e, "stateproof: failed to read participation store");

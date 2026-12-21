@@ -485,9 +485,10 @@ pub trait AgreementKeyManager {
     /// Mirrors Go's `Record(account, round, participationType)`.
     fn record(&self, account: &Address, round: Round, action: ParticipationAction);
 
-    /// Load the signing secrets (VRF + OTS) for `account`'s participation key
-    /// valid at `voting_round` (selected using `keys_round`'s online state), if
-    /// this key manager has them.
+    /// Load the signing secrets (VRF + OTS) of the key that `record`, returned
+    /// by [`Self::voting_keys`] for `voting_round`, describes, if this key
+    /// manager has them. They must belong to that very key: an account can have
+    /// several keys that are valid at one round.
     ///
     /// The pseudonode calls this each round it loads voting keys, so the secrets
     /// track the public records across participation-key validity-window
@@ -500,9 +501,8 @@ pub trait AgreementKeyManager {
     /// participation store (e.g. the node's key-manager bridge) override this.
     fn signing_keys_for(
         &self,
-        _account: &Address,
+        _record: &ParticipationRecord,
         _voting_round: Round,
-        _keys_round: Round,
     ) -> Option<crate::pseudonode::AccountSigningKeys> {
         None
     }

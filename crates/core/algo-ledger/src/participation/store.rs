@@ -888,28 +888,21 @@ impl ParticipationStore {
 
     // -- Filtered queries ---------------------------------------------------
 
-    /// Get participation records valid for a voting round, available as of `key_round`.
+    /// Get the participation records valid at a voting round, in insertion order.
     ///
-    /// Filters in SQL rather than loading all records:
-    /// - `firstValidRound <= voting_round AND lastValidRound >= voting_round`
-    /// - `effectiveFirstRound <= key_round` (when effective_first is set)
-    ///
-    /// Matches Go's `VotingKeys(votingRound, keysRound)`.
+    /// Matches go's `AccountManager.Keys(rnd)`, which looks at the validity
+    /// range only. The effective window that [`Self::register`] sets says which
+    /// key [`Self::record_for_account`] updates; it must not decide here, as it
+    /// starts at the round in which a key votes for the first time.
     pub fn get_for_voting_round(
         &self,
         voting_round: Round,
-        key_round: Round,
     ) -> Result<Vec<ParticipationRecord>, rusqlite::Error> {
         let sql = format!(
-            "{SELECT_RECORDS} WHERE k.firstValidRound <= ?1 AND k.lastValidRound >= ?1
-             AND (r.effectiveFirstRound IS NULL OR r.effectiveFirstRound = 0 OR r.effectiveFirstRound <= ?2)
-             AND (r.effectiveLastRound IS NULL OR r.effectiveLastRound = 0 OR r.effectiveLastRound >= ?1)"
+            "{SELECT_RECORDS} WHERE k.firstValidRound <= ?1 AND k.lastValidRound >= ?1 ORDER BY k.pk"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(
-            params![voting_round.0 as i64, key_round.0 as i64],
-            Self::scan_record,
-        )?;
+        let rows = stmt.query_map(params![voting_round.0 as i64], Self::scan_record)?;
         let mut records = Vec::new();
         for r in rows {
             records.push(r?);
@@ -1883,30 +1876,8 @@ mod tests {
     }
 
     #[test]
-    fn get_for_voting_round_filters_by_sql() {
+    fn get_for_voting_round_selects_by_validity_only() {
         let store = ParticipationStore::open_in_memory().unwrap();
-        let p1 = make_test_participation(1, 100, 200, 10);
-        let p2 = make_test_participation(2, 300, 400, 10);
-        let id1 = store.insert(&p1).unwrap();
-        store.insert(&p2).unwrap();
-
-        // Register p1 at round 150 so it has effective_first = 150.
-        store.register(&id1, Round(150)).unwrap();
-
-        // voting_round=180, key_round=160 — p1 qualifies (effective_first=150 <= 160).
-        let keys = store.get_for_voting_round(Round(180), Round(160)).unwrap();
-        assert_eq!(keys.len(), 1);
-        assert_eq!(keys[0].account, Address([1u8; 32]));
-
-        // voting_round=180, key_round=140 — p1 does NOT qualify (effective_first=150 > 140).
-        let keys = store.get_for_voting_round(Round(180), Round(140)).unwrap();
-        assert_eq!(keys.len(), 0);
-    }
-
-    #[test]
-    fn get_for_voting_round_excludes_deactivated_keys() {
-        let store = ParticipationStore::open_in_memory().unwrap();
-        // Two keys for the same account (same address).
         let p1 = make_test_participation(1, 100, 300, 10);
         let p2 = Participation {
             parent: Address([1u8; 32]),
@@ -1919,21 +1890,21 @@ mod tests {
         };
         let id1 = store.insert(&p1).unwrap();
         let id2 = store.insert(&p2).unwrap();
-
-        // Register key A at round 150.
+        // the second registration ends the first key's effective window at 249
         store.register(&id1, Round(150)).unwrap();
-        // Register key B at round 200 — deactivates key A (effectiveLast = 199).
-        store.register(&id2, Round(200)).unwrap();
+        store.register(&id2, Round(250)).unwrap();
 
-        // Round 250: key A is deactivated (effectiveLast=199), only key B should appear.
-        let keys = store.get_for_voting_round(Round(250), Round(250)).unwrap();
-        assert_eq!(keys.len(), 1);
-        assert_eq!(keys[0].participation_id, id2);
-
-        // Round 180: key A is still active (effectiveLast=199), key B not yet effective.
-        let keys = store.get_for_voting_round(Round(180), Round(180)).unwrap();
-        assert_eq!(keys.len(), 1);
-        assert_eq!(keys[0].participation_id, id1);
+        let ids = |round| -> Vec<ParticipationID> {
+            let records = store.get_for_voting_round(Round(round)).unwrap();
+            records.iter().map(|r| r.participation_id).collect()
+        };
+        assert_eq!(ids(99), []);
+        assert_eq!(ids(100), [id1]);
+        assert_eq!(ids(199), [id1]);
+        assert_eq!(ids(200), [id1, id2]);
+        assert_eq!(ids(300), [id1, id2]);
+        assert_eq!(ids(301), [id2]);
+        assert_eq!(ids(401), []);
     }
 
     #[test]
@@ -1951,17 +1922,17 @@ mod tests {
         store.insert(&p2).unwrap();
 
         // Round 150 should only match p1.
-        let keys = store.voting_keys_for_round(Round(150), Round(150)).unwrap();
+        let keys = store.voting_keys_for_round(Round(150)).unwrap();
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].account, Address([1u8; 32]));
 
         // Round 350 should only match p2.
-        let keys = store.voting_keys_for_round(Round(350), Round(350)).unwrap();
+        let keys = store.voting_keys_for_round(Round(350)).unwrap();
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].account, Address([2u8; 32]));
 
         // Round 250 matches neither.
-        let keys = store.voting_keys_for_round(Round(250), Round(250)).unwrap();
+        let keys = store.voting_keys_for_round(Round(250)).unwrap();
         assert!(keys.is_empty());
     }
 

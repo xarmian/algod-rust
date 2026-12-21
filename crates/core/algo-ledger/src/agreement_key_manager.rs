@@ -175,7 +175,7 @@ impl AgreementKeyManager for AgreementKeyManagerBridge {
         voting_round: Round,
         keys_round: Round,
     ) -> Vec<AgreementParticipationRecord> {
-        let records = match self.store.get_for_voting_round(voting_round, keys_round) {
+        let records = match self.store.get_for_voting_round(voting_round) {
             Ok(records) => records,
             Err(e) => {
                 tracing::warn!("failed to get voting keys for round {voting_round}: {e}");
@@ -280,6 +280,14 @@ impl AgreementKeyManager for AgreementKeyManagerBridge {
             mismatching_accounts.insert(rec.account, flags);
             matching_accounts.insert(rec.account);
             participations.push(rec);
+
+            // Make sure the key is registered (writes only the first time).
+            if let Err(e) = self.store.register(&rec.participation_id, voting_round) {
+                tracing::warn!(
+                    "Failed to register participation key ({}) with participation registry: {e}",
+                    rec.participation_id
+                );
+            }
         }
 
         // Emit the diagnostic only for accounts where NO key matched.
@@ -332,23 +340,23 @@ impl AgreementKeyManager for AgreementKeyManagerBridge {
 
     fn signing_keys_for(
         &self,
-        account: &Address,
+        record: &AgreementParticipationRecord,
         voting_round: Round,
-        keys_round: Round,
     ) -> Option<algo_agreement::AccountSigningKeys> {
-        // Find the account's participation record effective for this round
-        // (same selection the public `voting_keys` uses), then load that exact
-        // key's secrets by participation ID. Selecting per (account, round)
-        // rather than once at startup is what handles key rotation and
-        // not-yet-effective keys.
+        // An account can have several keys valid at this round (a key renewed
+        // before the old one expired), so the account alone does not say which.
         let records = self
             .store
-            .get_for_voting_round(voting_round, keys_round)
+            .get_for_voting_round(voting_round)
             .map_err(|e| {
                 tracing::warn!("signing_keys_for: get_for_voting_round({voting_round}): {e}")
             })
             .ok()?;
-        let record = records.iter().find(|r| &r.account == account)?;
+        let record = records.iter().find(|r| {
+            r.account == record.address
+                && r.vote_id == Some(record.vote_id)
+                && r.vrf_public_key.map(|pk| pk.0) == Some(record.selection_id)
+        })?;
         match self
             .store
             .get_for_round(&record.participation_id, voting_round)
@@ -375,43 +383,83 @@ mod tests {
     use crate::participation::{Participation, ParticipationID, ParticipationRecord as LedgerRec};
     use algo_consensus_crypto::VrfPubkey;
 
-    #[test]
-    fn signing_keys_for_tracks_rotation() {
-        // An account that rotates from key A to key B mid-life: signing_keys_for
-        // must return A's secrets while A is the effective key and B's secrets
-        // after the rotation — selecting per (account, round), not once.
+    /// Two keys of one account that are valid at the same rounds, and a ledger
+    /// that has `on_chain` of them registered: the state after an operator
+    /// renewed a key before the old one expired.
+    fn renewed_key_bridge(
+        on_chain: usize,
+    ) -> (AgreementKeyManagerBridge, Address, [ParticipationID; 2]) {
+        let account = Address([6u8; 32]);
         let store = ParticipationStore::open_in_memory().unwrap();
-        let account = Address([5u8; 32]);
-        let key_a = Participation::generate(account, Round(0), Round(2000), 10_000, 0).unwrap();
-        let key_b = Participation::generate(account, Round(0), Round(2000), 10_000, 0).unwrap();
-        let vrf_a = key_a.vrf_pubkey().0;
-        let vrf_b = key_b.vrf_pubkey().0;
-        assert_ne!(vrf_a, vrf_b);
-        let id_a = store.insert(&key_a).unwrap();
-        let id_b = store.insert(&key_b).unwrap();
-        // A active from round 1; B active from round 600 (deactivates A at 599).
-        store.register(&id_a, Round(1)).unwrap();
-        store.register(&id_b, Round(600)).unwrap();
-        let bridge = AgreementKeyManagerBridge::new(store);
+        let keys = [
+            Participation::generate(account, Round(0), Round(2000), 10_000, 0).unwrap(),
+            Participation::generate(account, Round(400), Round(3000), 10_000, 0).unwrap(),
+        ];
+        let ids = [
+            store.insert(&keys[0]).unwrap(),
+            store.insert(&keys[1]).unwrap(),
+        ];
+        let data = OnlineAccountData {
+            micro_algos: 1_000_000,
+            vote_id: keys[on_chain].voting.verifier(),
+            selection_id: keys[on_chain].vrf_pubkey().0,
+            vote_first_valid: Round(1),
+            vote_last_valid: Round(2000),
+            ..OnlineAccountData::default()
+        };
+        let params = consensus_params_for_version(CONSENSUS_V41).unwrap();
+        let mut ledger = StubLedger::new(params, Round(1000));
+        for round in [180, 181, 480] {
+            ledger.set_account(Round(round), account, data.clone());
+        }
+        let bridge = AgreementKeyManagerBridge::with_ledger(store, std::sync::Arc::new(ledger));
+        (bridge, account, ids)
+    }
 
-        let early = bridge
-            .signing_keys_for(&account, Round(400), Round(400))
-            .expect("key A active at round 400");
-        assert_eq!(early.vrf.pk.0, vrf_a, "early round → rotated-from key A");
+    /// The node signs with the secrets of the key it votes for, the one that
+    /// is registered on chain, whichever of the two was installed first.
+    #[test]
+    fn a_renewed_key_signs_with_its_own_secrets() {
+        for on_chain in [0, 1] {
+            let (bridge, _, _) = renewed_key_bridge(on_chain);
+            let records = bridge.voting_keys(Round(500), Round(180));
+            assert_eq!(records.len(), 1);
+            let secrets = bridge.signing_keys_for(&records[0], Round(500)).unwrap();
+            assert_eq!(secrets.ots.verifier(), records[0].vote_id, "{on_chain}");
+            assert_eq!(secrets.vrf.pk.0, records[0].selection_id, "{on_chain}");
+        }
+    }
 
-        let late = bridge
-            .signing_keys_for(&account, Round(700), Round(700))
-            .expect("key B active at round 700");
-        assert_eq!(late.vrf.pk.0, vrf_b, "later round → rotated-to key B");
+    /// go `AlgorandFullNode.VotingKeys` registers each key it returns at the
+    /// voting round, which is what makes `Record` find it.
+    #[test]
+    fn voting_keys_registers_the_matching_key() {
+        let (bridge, account, [old, new]) = renewed_key_bridge(1);
+        assert_eq!(bridge.voting_keys(Round(500), Round(180)).len(), 1);
+        let window = |id| {
+            let r = bridge.store.get(id).unwrap().unwrap();
+            (r.effective_first.0, r.effective_last.0, r.last_vote.0)
+        };
+        assert_eq!(window(&new), (500, 3000, 0));
+        // valid too, but not registered on chain
+        assert_eq!(window(&old), (0, 0, 0));
+
+        // The key votes in the next round as well: go selects by validity, not
+        // by the effective window, which starts after the keys round here.
+        assert_eq!(bridge.voting_keys(Round(501), Round(181)).len(), 1);
+        assert_eq!(window(&new), (500, 3000, 0));
+
+        bridge.record(&account, Round(501), AgreementAction::Voted);
+        assert_eq!(window(&new), (500, 3000, 501));
+        assert_eq!(window(&old), (0, 0, 0));
     }
 
     #[test]
-    fn signing_keys_for_unknown_account_is_none() {
-        let store = ParticipationStore::open_in_memory().unwrap();
-        let bridge = AgreementKeyManagerBridge::new(store);
-        assert!(bridge
-            .signing_keys_for(&Address([0u8; 32]), Round(1), Round(1))
-            .is_none());
+    fn signing_keys_for_another_key_of_the_account_is_none() {
+        let (bridge, _, _) = renewed_key_bridge(0);
+        let mut record = bridge.voting_keys(Round(500), Round(180)).remove(0);
+        record.vote_id = [1u8; 32];
+        assert!(bridge.signing_keys_for(&record, Round(500)).is_none());
     }
 
     // ------------------------------------------------------------------
