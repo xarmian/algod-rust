@@ -717,6 +717,7 @@ dependencies = [
  "hex",
  "rayon",
  "rmp",
+ "rmp-serde",
  "rmpv",
  "serde_bytes",
  "serde_json",

@@ -31,6 +31,7 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 
 [dev-dependencies]
+rmp-serde.workspace = true
 algo-codec.workspace = true
 rmpv.workspace = true
 serde_json.workspace = true

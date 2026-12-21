@@ -503,28 +503,29 @@ pub fn decode_proposal(data: Arc<[u8]>) -> Result<CompoundMessage> {
     })
 }
 
-/// go v5.1.1's `checkTxnGroup` (`data/transactions/checks.go`) for one run of
-/// the payset: `algo_validate::check_txn_group` (the state proof payload rule
-/// and the rule that keeps a heartbeat out of a resource group unless the
+/// go v5.1.2's `CheckPaysetGroup` (`data/transactions/checks.go`) for one run
+/// of the payset: `algo_validate::check_payset_group` (inner transactions
+/// nested deeper than evaluation produces, the state proof payload rule and the rule that keeps a heartbeat out of a resource group unless the
 /// protocol allows it), then the group-ID rules (go's `checkTxnGroupID`: size,
 /// consistency, duplicates, commitment).
 ///
-/// Since go v5.1 (#6728) `check_txn_group` no longer rejects a missing
+/// Since go v5.1 (#6728) it no longer rejects a missing
 /// heartbeat body, an unknown transaction type or a box index (`WellFormed`
 /// does, later), so a proposal carrying one is not dropped by go at this stage
 /// and is not dropped here.
-fn check_txn_group(
+fn check_payset_group(
     group: &[algo_types::SignedTransaction],
     allow_grouped_heartbeats: bool,
 ) -> std::result::Result<(), algo_error::AlgoError> {
-    algo_validate::check_txn_group(group, allow_grouped_heartbeats)?;
+    algo_validate::check_payset_group(group, allow_grouped_heartbeats)?;
     algo_validate::rules::validate_transaction_group_strict(group)
 }
 
 /// go's `proposalCarriesInvalidTxn`: whether the payset of `up` fails the
 /// structural screen of a proposal. A group is malformed if it is longer than
 /// a group may be, if a nonzero group ID does not commit to its transactions
-/// in order, or if it breaks the heartbeat rule of the block's protocol.
+/// in order, if it breaks the heartbeat rule of the block's protocol, or if its
+/// inner transactions nest deeper than evaluation produces.
 pub(crate) fn proposal_carries_invalid_txn(up: &UnauthenticatedProposal) -> Result<()> {
     // Each group's claimed `Group` digest must commit to its transactions
     // (go v4.7.4 `checks: recompute group IDs`, part of `CheckPaysetGroup`).
@@ -561,7 +562,7 @@ pub(crate) fn proposal_carries_invalid_txn(up: &UnauthenticatedProposal) -> Resu
                 end += 1;
             }
         }
-        check_txn_group(&restored[start..end], allow_grouped_heartbeats).map_err(|e| {
+        check_payset_group(&restored[start..end], allow_grouped_heartbeats).map_err(|e| {
             PayloadError::new(format!(
                 "proposal payload carries a malformed transaction: {e}"
             ))
@@ -814,6 +815,52 @@ mod tests {
             });
             let digest = payload_encoding_digest(&wire).unwrap();
             assert_eq!(digest, up.value().encoding_digest, "with_vote={with_vote}");
+        }
+    }
+
+    /// go v5.1.2 drops a proposal whose payset nests inner transactions more
+    /// than 9 levels deep (`CheckPaysetGroup`, issue #2803); the go rows are in
+    /// `algo-validate`'s `check_txn_group_oracle.jsonl`.
+    #[test]
+    fn proposal_with_too_deeply_nested_inner_txns_is_dropped() {
+        // `levels` of `dt` -> `itx` -> `dt` ... under one app call.
+        fn nested(levels: usize) -> algo_types::SignedTransaction {
+            let eval_delta = (levels > 0).then(|| {
+                let inner = algo_codec::canonical_encode_signed_txn_with_ad(&nested(levels - 1));
+                let inner = rmpv::decode::read_value(&mut &inner[..]).unwrap();
+                rmpv::Value::Map(vec![("itx".into(), rmpv::Value::Array(vec![inner]))])
+            });
+            algo_types::SignedTransaction {
+                txn: algo_types::Transaction {
+                    txn_type: "appl".into(),
+                    sender: Address([1; 32]),
+                    ..Default::default()
+                },
+                eval_delta,
+                ..Default::default()
+            }
+        }
+        for (levels, dropped) in [(0, false), (1, false), (9, false), (10, true), (40, true)] {
+            // The second transaction of the payset, a group of its own.
+            let up = UnauthenticatedProposal {
+                block: algo_types::Block {
+                    round: Round(1),
+                    current_protocol: algo_types::consensus::CONSENSUS_FUTURE.to_string(),
+                    payset: vec![nested(0), nested(levels)],
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let got = proposal_carries_invalid_txn(&up).map_err(|e| e.0);
+            let want = "proposal payload carries a malformed transaction: ";
+            match got {
+                Ok(()) => assert!(!dropped, "{levels} levels were accepted"),
+                Err(e) => {
+                    assert!(dropped, "{levels} levels: {e}");
+                    assert!(e.starts_with(want), "{e}");
+                    assert!(e.contains("nested deeper than evaluation produces"), "{e}");
+                }
+            }
         }
     }
 }

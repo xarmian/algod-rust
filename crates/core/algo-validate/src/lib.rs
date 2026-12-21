@@ -36,7 +36,7 @@ pub use block::{
     contents_match_header, restore_payset_genesis_fields, validate_block, BlockValidationError,
     BlockValidationResult,
 };
-pub use checks::{check_payset, check_txn_group};
+pub use checks::{check_payset, check_payset_group, check_txn_group};
 pub use fee::{
     app_call_fee_contribution, fee_for_usage, header_fee_contribution, large_program_extra_bytes,
     logic_sig_program_fee_contribution, micros_mul_int, required_fee_for_txn,
