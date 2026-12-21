@@ -18,7 +18,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! `signedTxnSize` of go-algorand v5.1.1-stable (`data/txHandler.go`, issue
+//! `signedTxnSize` of go-algorand v5.1.2-stable (`data/txHandler.go`, issue
 //! #2621): the estimate of the memory a decoded, canonically encoded
 //! transaction holds, which the transaction handler charges to its backlog
 //! byte bound (`txBacklogMaxBytes`).
@@ -66,6 +66,8 @@ const MERKLE_ROOT: i64 = arr(64);
 const FALCON_1024_PUBLIC_KEY_SIZE: i64 = 1793;
 /// The size of a `[]byte` slice header in memory (`txBacklogSliceHeaderSize`).
 pub const TX_BACKLOG_SLICE_HEADER_SIZE: i64 = 24;
+/// The size of a `transactions.MultisigSubsig` in memory (`txBacklogSubsigSize`).
+pub const TX_BACKLOG_SUBSIG_SIZE: i64 = 96;
 
 fn bytes_len(len: usize) -> i64 {
     BYTES_PREFIX + len as i64
@@ -83,12 +85,24 @@ fn byte_slices(v: &Option<Vec<Option<serde_bytes::ByteBuf>>>) -> i64 {
         .sum::<i64>()
 }
 
-/// `crypto.MultisigSig.Msgsize`.
+/// `transactions.MultisigSig.Msgsize`, plus [`TX_BACKLOG_SUBSIG_SIZE`] for each
+/// subsig: `Msgsize`, which go v5.1.2 writes by hand, counts an empty one as
+/// one byte.
 fn multisig(m: &Option<MultisigSig>) -> i64 {
-    let n = m.as_ref().map_or(0, |m| m.subsigs.len()) as i64;
-    // 1 + 2 + Uint8Size + 4 + Uint8Size + 7 + ArrayHeaderSize, then per
-    // `MultisigSubsig`: 1 + 3 + [32]byte + 2 + [64]byte
-    1 + 2 + U8 + 4 + U8 + 7 + ARRAY_HEADER + n * (1 + 3 + arr(32) + 2 + SIGNATURE)
+    let subsigs = m.iter().flat_map(|m| &m.subsigs).map(|s| {
+        let key = if s.public_key == [0; 32] {
+            0
+        } else {
+            3 + 5 + 32
+        };
+        let sig = if s.signature == [0; 64] {
+            0
+        } else {
+            2 + 5 + 64
+        };
+        1 + key + sig + TX_BACKLOG_SUBSIG_SIZE
+    });
+    1 + 2 + U8 + 4 + U8 + 7 + ARRAY_HEADER + subsigs.sum::<i64>()
 }
 
 /// `transactions.SaltedKeySig.Msgsize`.

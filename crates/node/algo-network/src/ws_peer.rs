@@ -1320,6 +1320,7 @@ impl PeerHandle {
                                         peer: None,
                                         sender_routing_addr: (!read_routing_addr.is_empty())
                                             .then(|| read_routing_addr.clone()),
+                                        outgoing: false,
                                     };
                                     if incoming_tx.send(incoming).await.is_err() {
                                         break;
@@ -2777,7 +2778,8 @@ async fn read_loop_with_progress<St>(
                     .as_nanos() as i64;
 
                 let mut incoming_msg =
-                    IncomingMessage::new(tag, payload, remote_addr.clone(), now_ns);
+                    IncomingMessage::new(tag, payload, remote_addr.clone(), now_ns)
+                        .with_outgoing(true);
                 if !peer_sender.routing_addr().is_empty() {
                     incoming_msg =
                         incoming_msg.with_routing_addr(peer_sender.routing_addr().to_vec());

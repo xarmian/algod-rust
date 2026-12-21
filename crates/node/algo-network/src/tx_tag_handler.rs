@@ -77,10 +77,13 @@
 //!
 //! ## Return value
 //!
-//! Returns [`OutgoingMessage`] with [`ForwardingPolicy::Ignore`] for every
+//! For a message from a gossip connection, [`OutgoingMessage`] has
+//! [`ForwardingPolicy::Ignore`] for every
 //! outcome *except* the three peer-misbehavior classes documented in
 //! "Peer disconnection on misbehavior" below, which return
-//! [`ForwardingPolicy::Disconnect`]. Relay-path rebroadcast (Go's
+//! [`ForwardingPolicy::Disconnect`]. For a pubsub message, handled by
+//! [`TxTopicValidator`], it is [`ForwardingPolicy::Accept`] once the pool has the
+//! group and this node may forward it. Relay-path rebroadcast (Go's
 //! `TxHandler.net.Relay`) is handled separately via [`Self::with_relay`]
 //! (issue found during the Phase 17 network-parity deep pass) rather than
 //! through this return value — see that method's doc comment. Local
@@ -154,19 +157,13 @@
 //! When [`TxTagHandler::with_app_rate_limiter`] has been used to attach a
 //! limiter:
 //!
-//! * **Admission gate**, mirroring `incomingTxGroupAppRateLimit`: once
-//!   the pool's pending-transaction count exceeds
-//!   `congestion_threshold` (the analogue of go's
-//!   `len(handler.backlogQueue) > handler.appLimiterBacklogThreshold` —
-//!   algod-rust has no separate backlog queue on this path, since a
-//!   decoded group goes straight to `spawn_blocking(|| pool.remember(..))`,
-//!   so *pool occupancy* is the natural congestion signal here instead of
-//!   *unprocessed-message-queue depth*), a group containing an
-//!   application call is checked against
+//! * **Admission gate**, mirroring `incomingTxGroupAppRateLimit`: while the
+//!   backlog queue holds more groups than the threshold of the message's
+//!   transport ([`AppLimiterThresholds`]), a group containing an application
+//!   call is checked against
 //!   [`AppRateLimiter::should_drop`][algo_pool::AppRateLimiter::should_drop]
-//!   keyed by the sending peer's address (IP only, port stripped — the
-//!   `origin` analogue of go's `wsPeer.RoutingAddr()`) and dropped
-//!   (`Ignore`, never reaching the pool) if the app is over its rate.
+//!   keyed by the sending peer's routing address and dropped (`Ignore`, never
+//!   reaching the pool) if the app is over its rate.
 //! * **Eval-error penalty**, mirroring `postProcessCheckedTxn`'s
 //!   `appLimiter.penalizeEvalError` call: when `pool.remember(group)`
 //!   returns an error,
@@ -189,6 +186,17 @@
 //! Without a limiter attached (the default from [`TxTagHandler::new`]),
 //! behavior is unchanged from before issue #821: no per-app rate limiting
 //! is applied.
+//!
+//! A group that came over a connection this node opened
+//! ([`IncomingMessage::outgoing`]) is not penalized either.
+//!
+//! ## Relay limits of a hybrid node (issue #2809)
+//!
+//! A node with both networks relays what P2P peers send to its WebSocket peers.
+//! Anyone can join the P2P network, so a relay limits the groups with
+//! application calls from P2P peers outside the relay list
+//! ([`algo_pool::P2pBridgeLimiter`]): one over the limit stays in the pool but is
+//! neither relayed nor forwarded by pubsub ([`TxRelay`], go `p2pRelayAllowed`).
 //!
 //! ## Backlog byte bound (issue #2621)
 //!
@@ -226,7 +234,8 @@
 //! group (mirrors `MarshalMsg`'s deterministic struct-field encoding —
 //! re-derived from the *decoded* values, so it is insensitive to
 //! whatever raw wire encoding the sender actually used). This check runs
-//! immediately after decoding, before the existing txid-based
+//! right after the encoding check (a refused encoding must not be recorded,
+//! or it would keep the genuine message out), before the existing txid-based
 //! [`SeenTxCache`] fast path, mirroring go's ordering
 //! (`incomingTxGroupCanonicalDedup` before `incomingTxGroupAppRateLimit`).
 //! Unlike the txid-based `SeenTxCache` (which only records a group once
@@ -305,18 +314,18 @@
 //! [`canonical_encode_signed_transaction`]: algo_codec::canonical_encode_signed_transaction
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use sha2::{Digest as Sha2DigestTrait, Sha512_256};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 
 use algo_codec::{canonical_encode_signed_transaction, compute_txn_id};
 use algo_pool::{
     classify_pool_error, AppRateLimiter, CapacityGuard, ElasticRateLimiter,
-    ElasticRateLimiterError, PoolErrorTag, TransactionPool,
+    ElasticRateLimiterError, P2pBridgeLimiter, P2pBridgeResult, PoolErrorTag, TransactionPool,
 };
 use algo_types::signed_txn_size::signed_txn_size;
 use algo_types::{Digest, SignedTransaction};
@@ -324,8 +333,7 @@ use algo_validate::{BatchVerifier, BatchVerifyRequest, SpecialAddresses, Verific
 
 use crate::forwarding_policy::ForwardingPolicy;
 use crate::gossip_node::{GossipNode, Peer};
-use crate::handler::MessageHandler;
-use crate::local_tx_broadcast::encode_tx_group;
+use crate::handler::{MessageHandler, MessageValidatorHandler, ValidatedMessage};
 use crate::message::{IncomingMessage, OutgoingMessage};
 use crate::tag::Tag;
 use crate::tx_syncer::SeenTxCache;
@@ -792,10 +800,8 @@ pub fn decode_tx_message(data: &[u8]) -> Result<Vec<SignedTransaction>, TxTagErr
 /// One instance per node. Cloneable via `Arc` — registration expects an
 /// `Arc<dyn MessageHandler>`.
 pub struct TxTagHandler {
-    pool: Arc<TransactionPool>,
-    seen: Arc<SeenTxCache>,
-    app_limiter: Option<Arc<AppRateLimiter>>,
-    app_limiter_congestion_threshold: usize,
+    ingest: Ingest,
+    app_limiter_thresholds: AppLimiterThresholds,
     batch_verifier: Option<Arc<BatchVerifier>>,
     canonical_cache: Option<Arc<SeenTxCache>>,
     backlog_tx: Option<mpsc::Sender<BacklogItem>>,
@@ -806,17 +812,18 @@ pub struct TxTagHandler {
     /// `backlogBytes` above which a group is dropped, 0 for no bound (go's
     /// `TxHandler.backlogMaxBytes`).
     backlog_max_bytes: i64,
-    remember_counter: Arc<TxPoolRememberCounter>,
     check_counter: Arc<TxPoolCheckCounter>,
     backlog_peer_limiter: Option<Arc<TxBacklogPeerLimiter>>,
-    net: Option<Arc<dyn GossipNode>>,
+    /// Stands for the length of the backlog queue in a test without one.
+    #[cfg(test)]
+    backlog_len_in_test: usize,
 }
 
 /// Minimal [`Peer`] wrapper carrying only an address string, used as the
 /// `except` argument to [`GossipNode::relay`] — [`TxTagHandler`] only ever
 /// needs to exclude the originating peer by address (mirroring go's
 /// `wi.rawmsg.Sender`), never anything else `Peer` exposes.
-struct AddrPeer(String);
+pub struct AddrPeer(pub String);
 
 impl Peer for AddrPeer {
     fn get_address(&self) -> &str {
@@ -835,12 +842,9 @@ impl Peer for AddrPeer {
 impl std::fmt::Debug for TxTagHandler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TxTagHandler")
-            .field("seen_cache", &*self.seen)
-            .field("app_limiter_enabled", &self.app_limiter.is_some())
-            .field(
-                "app_limiter_congestion_threshold",
-                &self.app_limiter_congestion_threshold,
-            )
+            .field("seen_cache", &*self.ingest.seen)
+            .field("app_limiter_enabled", &self.ingest.app_limiter.is_some())
+            .field("app_limiter_thresholds", &self.app_limiter_thresholds)
             .field("batch_verifier_enabled", &self.batch_verifier.is_some())
             .field("canonical_cache_enabled", &self.canonical_cache.is_some())
             .field("backlog_queue_enabled", &self.backlog_tx.is_some())
@@ -852,7 +856,7 @@ impl std::fmt::Debug for TxTagHandler {
                 "backlog_peer_limiter_enabled",
                 &self.backlog_peer_limiter.is_some(),
             )
-            .field("relay_enabled", &self.net.is_some())
+            .field("relay_enabled", &self.ingest.relay.get().is_some())
             .finish()
     }
 }
@@ -860,24 +864,18 @@ impl std::fmt::Debug for TxTagHandler {
 /// A decoded, admission-gated group queued for pool submission by
 /// [`TxTagHandler::with_backlog_queue`] (issue #1096).
 struct BacklogItem {
-    group: Vec<SignedTransaction>,
-    txids: Vec<Digest>,
-    sender: String,
-    /// Canonical-form dedup entry this group was admitted under (if a cache
-    /// is attached), rolled back if the pool turns out to be paused for a
-    /// live catchup (issue #1683) so the peer's re-gossip is not dropped as a
-    /// duplicate.
-    canonical_rollback: Option<(Digest, Arc<SeenTxCache>)>,
+    group: CheckedGroup,
     /// Capacity unit held against a [`TxBacklogPeerLimiter`] (issue #1195),
     /// if one is attached. Released — and the service event recorded — when
     /// [`backlog_worker`] dequeues this item; released without a service
     /// event if this item is constructed but never successfully enqueued
-    /// (see [`TxTagHandler::handle`]'s backlog-submission block).
+    /// (see [`TxTagHandler::process`]'s backlog-submission block).
     peer_guard: Option<CapacityGuard<String>>,
     /// The estimate charged to [`TxTagHandler::backlog_bytes`] while queued.
     bytes: i64,
-    /// Verified against the latest committed block (see `handle`).
-    pre_verified: bool,
+    /// Told what to do with the message once the pool has the group or has
+    /// refused it (go `txBacklogMsg.syncCh`); only for a pubsub message.
+    done: Option<oneshot::Sender<ForwardingPolicy>>,
 }
 
 impl TxTagHandler {
@@ -894,20 +892,24 @@ impl TxTagHandler {
     #[must_use]
     pub fn new(pool: Arc<TransactionPool>, seen: Arc<SeenTxCache>) -> Self {
         Self {
-            pool,
-            seen,
-            app_limiter: None,
-            app_limiter_congestion_threshold: 0,
+            ingest: Ingest {
+                pool,
+                seen,
+                app_limiter: None,
+                remember_counter: Arc::new(TxPoolRememberCounter::new()),
+                relay: Arc::default(),
+            },
+            app_limiter_thresholds: AppLimiterThresholds::default(),
             batch_verifier: None,
             canonical_cache: None,
             backlog_tx: None,
             backlog_dropped: Arc::new(AtomicU64::new(0)),
             backlog_bytes: Arc::new(AtomicI64::new(0)),
             backlog_max_bytes: TX_BACKLOG_MAX_BYTES,
-            remember_counter: Arc::new(TxPoolRememberCounter::new()),
             check_counter: Arc::new(TxPoolCheckCounter::new()),
             backlog_peer_limiter: None,
-            net: None,
+            #[cfg(test)]
+            backlog_len_in_test: 0,
         }
     }
 
@@ -929,14 +931,18 @@ impl TxTagHandler {
     /// [`crate::local_tx_broadcast::LocalTxBroadcaster::new`] for the same
     /// node), so relay reaches this handler's actual peers.
     ///
-    /// Must be called *before* [`Self::with_backlog_queue`] — like
-    /// [`Self::with_remember_counter`]/[`Self::with_backlog_peer_limiter`],
-    /// the spawned worker captures whichever `net` is attached at the
-    /// moment `with_backlog_queue` runs.
+    /// A node whose networks are not all built yet sets the target later,
+    /// through [`Self::relay_target`].
     #[must_use]
-    pub fn with_relay(mut self, net: Arc<dyn GossipNode>) -> Self {
-        self.net = Some(net);
+    pub fn with_relay(self, net: Arc<dyn GossipNode>) -> Self {
+        let _ = self.ingest.relay.set(TxRelay::Net(net));
         self
+    }
+
+    /// The place of this handler's [`TxRelay`], which can be set once.
+    #[must_use]
+    pub fn relay_target(&self) -> Arc<OnceLock<TxRelay>> {
+        self.ingest.relay.clone()
     }
 
     /// Attach an [`AppRateLimiter`] (issue #821), mirroring go-algorand's
@@ -948,23 +954,33 @@ impl TxTagHandler {
     /// is a single node-wide limiter regardless of which peer/transport a
     /// message arrived on.
     ///
-    /// `congestion_threshold` is compared against
-    /// `TransactionPool::pending_count()`: the rate-limit check only runs
-    /// once the pool holds more than this many pending transactions,
-    /// mirroring go's `appLimiterBacklogThreshold = TxBacklogSize *
-    /// TxBacklogAppRateLimitingCongestionPct / 100` (default 10%) applied
-    /// to its backlog-queue depth. See the module doc for why algod-rust
-    /// uses pool occupancy rather than a message-backlog-queue depth as
-    /// the congestion signal.
+    /// The limiter is consulted only while the backlog queue holds more
+    /// messages than the threshold of the message's kind, as in go's
+    /// `incomingTxGroupAppRateLimit`. A handler without a backlog queue is
+    /// never congested.
+    ///
+    /// Must be called *before* [`Self::with_backlog_queue`]: its worker also
+    /// penalizes the applications of the groups that the pool refuses.
     #[must_use]
     pub fn with_app_rate_limiter(
         mut self,
         limiter: Arc<AppRateLimiter>,
-        congestion_threshold: usize,
+        thresholds: AppLimiterThresholds,
     ) -> Self {
-        self.app_limiter = Some(limiter);
-        self.app_limiter_congestion_threshold = congestion_threshold;
+        self.ingest.app_limiter = Some(limiter);
+        self.app_limiter_thresholds = thresholds;
         self
+    }
+
+    /// go `len(handler.backlogQueue)`.
+    fn backlog_len(&self) -> usize {
+        #[cfg(test)]
+        if self.backlog_tx.is_none() {
+            return self.backlog_len_in_test;
+        }
+        self.backlog_tx
+            .as_ref()
+            .map_or(0, |tx| tx.max_capacity() - tx.capacity())
     }
 
     /// Attach a shared [`BatchVerifier`] (issue #1043), mirroring
@@ -1024,12 +1040,8 @@ impl TxTagHandler {
         let (tx, rx) = mpsc::channel(capacity.max(1));
         tokio::spawn(backlog_worker(
             rx,
-            self.pool.clone(),
-            self.seen.clone(),
-            self.app_limiter.clone(),
-            self.remember_counter.clone(),
+            self.ingest.clone(),
             self.backlog_peer_limiter.clone(),
-            self.net.clone(),
             self.backlog_bytes.clone(),
         ));
         self.backlog_tx = Some(tx);
@@ -1076,7 +1088,7 @@ impl TxTagHandler {
     /// used.
     #[must_use]
     pub fn with_remember_counter(mut self, counter: Arc<TxPoolRememberCounter>) -> Self {
-        self.remember_counter = counter;
+        self.ingest.remember_counter = counter;
         self
     }
 
@@ -1084,7 +1096,7 @@ impl TxTagHandler {
     /// Exposed so `GET /metrics` can render them (issue #1134).
     #[must_use]
     pub fn remember_counter(&self) -> &Arc<TxPoolRememberCounter> {
-        &self.remember_counter
+        &self.ingest.remember_counter
     }
 
     /// Attach a shared [`TxPoolCheckCounter`] (issue #1251), so its counts
@@ -1110,7 +1122,7 @@ impl TxTagHandler {
     /// Returns a reference to the shared seen-tx cache.
     #[must_use]
     pub fn seen_cache(&self) -> Arc<SeenTxCache> {
-        self.seen.clone()
+        self.ingest.seen.clone()
     }
 
     /// Bound the estimated memory held by the backlog queue (go's
@@ -1228,9 +1240,40 @@ fn origin_bytes(sender: &str) -> Vec<u8> {
     }
 }
 
+/// go `processIncomingTxn`: a message from a gossip connection.
 #[async_trait]
 impl MessageHandler for TxTagHandler {
     async fn handle(&self, msg: IncomingMessage) -> OutgoingMessage {
+        self.process(msg, false).await
+    }
+}
+
+/// go `validateIncomingTxMessage`: the validator of the messages that arrive
+/// over pubsub, which forwards one only after this returns `Accept`. The handler
+/// is shared with the gossip connections, as go's `TxHandler` is, and so are its
+/// caches, its backlog and its limiters.
+pub struct TxTopicValidator(pub Arc<TxTagHandler>);
+
+#[async_trait]
+impl MessageValidatorHandler for TxTopicValidator {
+    async fn validate(&self, _msg: &IncomingMessage) -> Option<ValidatedMessage> {
+        Some(ValidatedMessage(Box::new(())))
+    }
+
+    async fn handle(&self, msg: IncomingMessage, _validated: ValidatedMessage) -> OutgoingMessage {
+        self.0.process(msg, true).await
+    }
+}
+
+impl TxTagHandler {
+    /// Process an inbound transaction group. For a `pubsub` message this waits
+    /// until the pool has the group or has refused it, and the action says
+    /// whether pubsub forwards the message.
+    async fn process(&self, msg: IncomingMessage, pubsub: bool) -> OutgoingMessage {
+        let routing_addr = msg
+            .sender_routing_addr
+            .clone()
+            .unwrap_or_else(|| origin_bytes(&msg.sender));
         // Decode the payload. A malformed/oversized msgpack payload is
         // treated as active peer misbehavior, not just an unparseable
         // message -- mirrors go's `TxHandler.processIncomingTxn` AND
@@ -1258,42 +1301,15 @@ impl MessageHandler for TxTagHandler {
             }
         };
 
-        // Canonical-form dedup / anti-censoring gate (issue #1084),
-        // mirroring go's `incomingTxGroupCanonicalDedup` — runs
-        // immediately after decoding, before the txid-based fast path
-        // below, and keys on the full signed encoding (signature
-        // included) so a re-signed variant of the same txn body is never
-        // suppressed here. See the module doc for the full contract.
-        // Recorded (only when a canonical cache is attached and this
-        // group was actually admitted by it, i.e. not an early-return
-        // dup above) so a later full-backlog-queue drop can roll this
-        // entry back — see the backlog-submission block below.
-        let mut canonical_digest: Option<Digest> = None;
-        if let Some(cache) = &self.canonical_cache {
-            let digest = canonical_group_digest(&group);
-            if !cache.insert(digest) {
-                debug!(
-                    sender = %msg.sender,
-                    group_len = group.len(),
-                    "TxTagHandler: dropped by canonical-form dedup cache",
-                );
-                return OutgoingMessage {
-                    action: ForwardingPolicy::Ignore,
-                    tag: Tag::Transaction,
-                    payload: Vec::new(),
-                    topics: None,
-                };
-            }
-            canonical_digest = Some(digest);
-        }
-
         // Non-canonical raw-encoding gate (issue #1491), mirroring go's
         // `validateIncomingTxMessage` comparing the message's raw bytes
         // against a fresh canonical re-encoding of the decoded group
         // (`data/txHandler.go:824-834`: `if reencoded == nil { reencoded
         // = reencode(unverifiedTxGroup) }; if !bytes.Equal(rawmsg.Data,
         // reencoded) { return Disconnect }`). This is a *distinct* check
-        // from the canonical-cache dedup block just above: dedup only
+        // from the canonical-cache dedup block just below, which must not
+        // record a group whose encoding is refused here (a copy with another
+        // encoding would keep the genuine message out): dedup only
         // fires for a digest this cache has already recorded (a second
         // copy of a group we've legitimately seen before, dropped as
         // `Ignore` — not misbehavior), whereas this check fires the
@@ -1324,6 +1340,35 @@ impl MessageHandler for TxTagHandler {
             msg.data.len() as i64 + group.iter().map(signed_txn_size).sum::<i64>()
         };
 
+        // Canonical-form dedup / anti-censoring gate (issue #1084),
+        // mirroring go's `incomingTxGroupCanonicalDedup` — runs
+        // after the encoding check, before the txid-based fast path
+        // below, and keys on the full signed encoding (signature
+        // included) so a re-signed variant of the same txn body is never
+        // suppressed here. See the module doc for the full contract.
+        // Recorded (only when a canonical cache is attached and this
+        // group was actually admitted by it, i.e. not an early-return
+        // dup above) so a later full-backlog-queue drop can roll this
+        // entry back — see the backlog-submission block below.
+        let mut canonical_digest: Option<Digest> = None;
+        if let Some(cache) = &self.canonical_cache {
+            let digest = canonical_group_digest(&group);
+            if !cache.insert(digest) {
+                debug!(
+                    sender = %msg.sender,
+                    group_len = group.len(),
+                    "TxTagHandler: dropped by canonical-form dedup cache",
+                );
+                return OutgoingMessage {
+                    action: ForwardingPolicy::Ignore,
+                    tag: Tag::Transaction,
+                    payload: Vec::new(),
+                    topics: None,
+                };
+            }
+            canonical_digest = Some(digest);
+        }
+
         // Compute txids once up front — `compute_txn_id` hashes the
         // Transaction body (not the signature), so we can dedup
         // consistently across different signed variants of the same
@@ -1335,7 +1380,7 @@ impl MessageHandler for TxTagHandler {
         // *successfully ingested* (see below — we only insert on
         // Ok(())), the pool would just return duplicates. Skip the
         // round-trip.
-        let any_new = txids.iter().any(|id| !self.seen.contains(id));
+        let any_new = txids.iter().any(|id| !self.ingest.seen.contains(id));
         if !any_new {
             debug!(
                 sender = %msg.sender,
@@ -1353,27 +1398,28 @@ impl MessageHandler for TxTagHandler {
         // Application-call excessive-rate-limiter (ARL) admission gate
         // (issue #821), mirroring go's
         // `TxHandler.incomingTxGroupAppRateLimit`: only engages once the
-        // pool is congested, and only ever drops the *entire* group (a
+        // backlog is congested, and only ever drops the *entire* group (a
         // single over-rate app in a group is enough to drop it all,
         // matching go's `shouldDrop` semantics — see
         // `algo_pool::app_rate_limiter`'s doc comment).
-        if let Some(limiter) = &self.app_limiter {
-            let congested = self.pool.pending_count() > self.app_limiter_congestion_threshold;
-            if congested {
-                let origin = origin_bytes(&msg.sender);
-                if limiter.should_drop(&group, &origin) {
-                    debug!(
-                        sender = %msg.sender,
-                        group_len = group.len(),
-                        "TxTagHandler: dropped by application rate limiter",
-                    );
-                    return OutgoingMessage {
-                        action: ForwardingPolicy::Ignore,
-                        tag: Tag::Transaction,
-                        payload: Vec::new(),
-                        topics: None,
-                    };
-                }
+        if let Some(limiter) = &self.ingest.app_limiter {
+            let threshold = if pubsub {
+                self.app_limiter_thresholds.pubsub
+            } else {
+                self.app_limiter_thresholds.gossip
+            };
+            if self.backlog_len() > threshold && limiter.should_drop(&group, &routing_addr) {
+                debug!(
+                    sender = %msg.sender,
+                    group_len = group.len(),
+                    "TxTagHandler: dropped by application rate limiter",
+                );
+                return OutgoingMessage {
+                    action: ForwardingPolicy::Ignore,
+                    tag: Tag::Transaction,
+                    payload: Vec::new(),
+                    topics: None,
+                };
             }
         }
 
@@ -1402,7 +1448,7 @@ impl MessageHandler for TxTagHandler {
         // entry it was tentatively admitted under above is rolled back
         // (mirroring the other early-drop paths in this handler) since the
         // group never earns a legitimate `seen`/canonical slot.
-        if let Err(e) = self.pool.test(&group) {
+        if let Err(e) = self.ingest.pool.test(&group) {
             // `transactionMessageTxPoolCheckCounter.Add(ClassifyTxPoolError(err), 1)`
             // (issue #1251). Not for a pool paused for a live catchup (issue
             // #1683): that is no verdict on the group.
@@ -1439,7 +1485,7 @@ impl MessageHandler for TxTagHandler {
         // (issue #2624).
         let mut pre_verified = false;
         if let Some(verifier) = &self.batch_verifier {
-            if let Some(request) = build_verify_request(&self.pool, &group) {
+            if let Some(request) = build_verify_request(&self.ingest.pool, &group) {
                 if let Err(e) = verifier.verify(request).await {
                     // Mirrors go's `postProcessCheckedTxn`: `if
                     // wi.verificationErr != nil { ... disconnect from
@@ -1468,6 +1514,19 @@ impl MessageHandler for TxTagHandler {
             // correct error for that case itself.
         }
 
+        let mut action = ForwardingPolicy::Ignore;
+        let checked = CheckedGroup {
+            group,
+            txids,
+            data: msg.data,
+            sender: msg.sender.clone(),
+            routing_addr,
+            outgoing: msg.outgoing,
+            canonical_rollback: canonical_digest.zip(self.canonical_cache.clone()),
+            pre_verified,
+            pubsub,
+        };
+
         // Hand the group off for pool submission -- either onto the
         // bounded backlog queue (issue #1096, if attached) or, as
         // before #1096, straight to `pool.remember()` inline.
@@ -1480,7 +1539,8 @@ impl MessageHandler for TxTagHandler {
             // drops the group exactly like a full `mpsc` channel would,
             // via the same drop-counter/cache-rollback path below.
             let mut peer_guard: Option<CapacityGuard<String>> = None;
-            if let Some(limiter) = &self.backlog_peer_limiter {
+            // go's `validateIncomingTxMessage` does not consult this limiter.
+            if let Some(limiter) = self.backlog_peer_limiter.as_ref().filter(|_| !pubsub) {
                 let peer_key = backlog_peer_key(&msg.sender);
                 match limiter.admit(&peer_key, self.backlog_bytes_congested()) {
                     Ok(guard) => peer_guard = Some(guard),
@@ -1505,14 +1565,12 @@ impl MessageHandler for TxTagHandler {
                 }
             }
 
+            let (done, outcome) = oneshot::channel();
             let item = BacklogItem {
-                group,
-                txids,
-                sender: msg.sender.clone(),
-                canonical_rollback: canonical_digest.zip(self.canonical_cache.clone()),
+                group: checked,
                 peer_guard,
                 bytes: backlog_size,
-                pre_verified,
+                done: pubsub.then_some(done),
             };
             // go's `enqueueBacklog`: charge the estimate first, and drop a
             // group that would take the backlog over `backlogMaxBytes`.
@@ -1558,25 +1616,19 @@ impl MessageHandler for TxTagHandler {
                     sender = %msg.sender,
                     "TxTagHandler: dropped, backlog queue full",
                 );
+            } else if pubsub {
+                // The worker is gone only when the node stops.
+                action = outcome.await.unwrap_or(ForwardingPolicy::Ignore);
             }
         } else {
-            ingest_group(
-                &self.pool,
-                &self.seen,
-                &self.app_limiter,
-                &self.remember_counter,
-                &self.net,
-                group,
-                txids,
-                msg.sender.clone(),
-                canonical_digest.zip(self.canonical_cache.clone()),
-                pre_verified,
-            )
-            .await;
+            let outcome = ingest_group(&self.ingest, checked).await;
+            if pubsub {
+                action = outcome;
+            }
         }
 
         OutgoingMessage {
-            action: ForwardingPolicy::Ignore,
+            action,
             tag: Tag::Transaction,
             payload: Vec::new(),
             topics: None,
@@ -1610,11 +1662,212 @@ fn summarize_group(group: &[SignedTransaction]) -> String {
     format!("[{}]", parts.join(", "))
 }
 
-/// Submit `group` to `pool` on the blocking executor and apply the
-/// success/failure post-processing every ingestion path shares: record
-/// `txids` in `seen` on success, or penalize `app_limiter` (if attached)
-/// on failure. Shared by [`TxTagHandler::handle`]'s inline (no backlog
-/// queue) path and [`backlog_worker`]'s consumer loop.
+/// The length of the backlog queue above which the application rate limiter is
+/// consulted, by the way a message arrived.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AppLimiterThresholds {
+    /// For messages from gossip connections (go `appLimiterBacklogThreshold`).
+    pub gossip: usize,
+    /// For messages received over pubsub (go `appLimiterP2PBacklogThreshold`).
+    /// They hold a backlog entry only while pubsub validates them, so they fill
+    /// a smaller part of the backlog than WebSocket messages do.
+    pub pubsub: usize,
+}
+
+impl AppLimiterThresholds {
+    /// The thresholds go's `MakeTxHandler` derives from `TxBacklogSize` and
+    /// `TxBacklogAppRateLimitingCongestionPct`: that part of the backlog, and for
+    /// pubsub at most one percent of it (`p2pAppLimiterBacklogFraction`).
+    #[must_use]
+    pub fn new(tx_backlog_size: usize, congestion_pct: i64) -> Self {
+        let gossip = (tx_backlog_size as f64 * congestion_pct as f64 / 100.0) as usize;
+        Self {
+            gossip,
+            pubsub: gossip.min(tx_backlog_size / 100),
+        }
+    }
+}
+
+/// A node with a WebSocket and a P2P network (go `data.HybridRelayer`, and the
+/// `Relay` of its `HybridP2PNetwork`).
+#[async_trait]
+pub trait HybridRelayer: Send + Sync {
+    /// Relay a transaction message to the peers of both networks except the one
+    /// at address `except`.
+    async fn relay(&self, data: Vec<u8>, except: &str);
+
+    /// Relay a transaction message to the WebSocket peers only (go
+    /// `BridgeP2PToWS`).
+    async fn bridge_p2p_to_ws(&self, data: Vec<u8>, except: &str);
+
+    /// Whether `sender` is a P2P peer whose peer ID is in neither the configured
+    /// phonebook nor the DNS bootstrap records.
+    fn is_unlisted_p2p_peer(&self, sender: &str) -> bool;
+}
+
+/// Where the groups that the pool accepted are relayed to.
+pub enum TxRelay {
+    /// The peers of the node's only network.
+    Net(Arc<dyn GossipNode>),
+    /// The peers of a hybrid node. `limiter` is set when the node relays
+    /// messages: it limits the groups with application calls that are relayed
+    /// from P2P peers outside the relay list. A node that does not relay has no
+    /// WebSocket peers to relay to, and must keep forwarding over P2P.
+    Hybrid {
+        net: Arc<dyn HybridRelayer>,
+        limiter: Option<P2pBridgeLimiter>,
+        counters: Arc<P2pRelayCounters>,
+    },
+}
+
+/// The P2P groups that the relay limits counted (go
+/// `transactionMessagesP2PWithinRelayLimits` and its two neighbours).
+#[derive(Debug, Default)]
+pub struct P2pRelayCounters {
+    within_limits: AtomicU64,
+    app_address_limited: AtomicU64,
+    sender_limited: AtomicU64,
+}
+
+impl P2pRelayCounters {
+    /// Groups within the limits, over the application limit, and over the sender
+    /// limit.
+    #[must_use]
+    pub fn counts(&self) -> (u64, u64, u64) {
+        (
+            self.within_limits.load(Ordering::Relaxed),
+            self.app_address_limited.load(Ordering::Relaxed),
+            self.sender_limited.load(Ordering::Relaxed),
+        )
+    }
+
+    /// The Prometheus text of the counters, under go's names.
+    #[must_use]
+    pub fn to_prometheus_text(&self) -> String {
+        let (within, app_address, sender) = self.counts();
+        [
+            (
+                "within_relay_limits",
+                "counted by the relay limits and within them",
+                within,
+            ),
+            (
+                "not_bridged_app_address",
+                "not relayed because of the per application and address limit",
+                app_address,
+            ),
+            (
+                "not_bridged_sender",
+                "not relayed because of the per sender limit",
+                sender,
+            ),
+        ]
+        .iter()
+        .map(|(name, help, count)| {
+            let name = format!("algod_transaction_messages_p2p_{name}");
+            format!(
+                "# HELP {name} Number of p2p transaction messages {help}\n\
+                 # TYPE {name} counter\n{name} {count}\n"
+            )
+        })
+        .collect()
+    }
+}
+
+impl TxRelay {
+    /// Whether this node may relay `group`, which the pool accepted from
+    /// `sender` (go `p2pRelayAllowed`). False only for a group with an
+    /// application call from a P2P peer outside the relay list, when the limiter
+    /// has already counted its limit of groups calling one of the group's
+    /// applications from the peer's routing address, or of groups from one of the
+    /// group's senders.
+    fn p2p_relay_allowed(
+        &self,
+        group: &[SignedTransaction],
+        sender: &str,
+        routing_addr: &[u8],
+    ) -> bool {
+        let TxRelay::Hybrid {
+            net,
+            limiter: Some(limiter),
+            counters,
+        } = self
+        else {
+            return true;
+        };
+        if !net.is_unlisted_p2p_peer(sender) {
+            return true;
+        }
+        let (counter, allowed) = match limiter.check(group, routing_addr) {
+            P2pBridgeResult::NotCounted => return true,
+            P2pBridgeResult::Allowed => (&counters.within_limits, true),
+            P2pBridgeResult::AppAddressLimited => (&counters.app_address_limited, false),
+            P2pBridgeResult::SenderLimited => (&counters.sender_limited, false),
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        allowed
+    }
+}
+
+/// What [`ingest_group`] needs of the handler.
+#[derive(Clone)]
+struct Ingest {
+    pool: Arc<TransactionPool>,
+    seen: Arc<SeenTxCache>,
+    app_limiter: Option<Arc<AppRateLimiter>>,
+    remember_counter: Arc<TxPoolRememberCounter>,
+    relay: Arc<OnceLock<TxRelay>>,
+}
+
+/// A decoded group that passed the checks of [`TxTagHandler::process`], and what
+/// is needed of the message that carried it.
+struct CheckedGroup {
+    group: Vec<SignedTransaction>,
+    txids: Vec<Digest>,
+    /// The canonical encoding of the group.
+    data: Vec<u8>,
+    sender: String,
+    /// The sender's routing address (go `RoutingAddr`).
+    routing_addr: Vec<u8>,
+    /// See [`IncomingMessage::outgoing`].
+    outgoing: bool,
+    /// Canonical-form dedup entry this group was admitted under (if a cache
+    /// is attached), rolled back if the pool turns out to be paused for a
+    /// live catchup (issue #1683) so the peer's re-gossip is not dropped as a
+    /// duplicate.
+    canonical_rollback: Option<(Digest, Arc<SeenTxCache>)>,
+    /// Verified against the latest committed block (see
+    /// [`TxTagHandler::process`]).
+    pre_verified: bool,
+    /// The message arrived over pubsub, which forwards it to P2P peers itself
+    /// once it is accepted.
+    pubsub: bool,
+}
+
+#[cfg(test)]
+impl CheckedGroup {
+    /// A group that came from an incoming gossip connection.
+    fn for_test(group: Vec<SignedTransaction>, sender: &str) -> Self {
+        Self {
+            txids: group.iter().map(|tx| compute_txn_id(&tx.txn)).collect(),
+            data: canonical_group_bytes(&group),
+            sender: sender.to_string(),
+            routing_addr: origin_bytes(sender),
+            outgoing: false,
+            canonical_rollback: None,
+            pre_verified: false,
+            pubsub: false,
+            group,
+        }
+    }
+}
+
+/// Submit a group to the pool on the blocking executor and apply go's
+/// `postProcessCheckedTxn` after it: on success record its transaction IDs in
+/// `seen` and relay it, on failure penalize its applications in `app_limiter`
+/// (if attached). Shared by the inline (no backlog queue) path of
+/// [`TxTagHandler::process`] and [`backlog_worker`]'s consumer loop. The result
+/// is what pubsub does with the message.
 ///
 /// `TransactionPool::remember` is a synchronous mutex/condvar flow that
 /// can wait up to ~`timeout_on_new_block` (default 1 s) when the
@@ -1628,36 +1881,23 @@ fn summarize_group(group: &[SignedTransaction]) -> String {
 /// retransmission of the same Transaction body (txids are body-derived).
 /// Errors are logged and dropped; unsolicited inbound txns must never
 /// panic or propagate back to the dispatcher.
-#[allow(clippy::too_many_arguments)]
-async fn ingest_group(
-    pool: &Arc<TransactionPool>,
-    seen: &Arc<SeenTxCache>,
-    app_limiter: &Option<Arc<AppRateLimiter>>,
-    remember_counter: &Arc<TxPoolRememberCounter>,
-    net: &Option<Arc<dyn GossipNode>>,
-    group: Vec<SignedTransaction>,
-    txids: Vec<Digest>,
-    sender: String,
-    canonical_rollback: Option<(Digest, Arc<SeenTxCache>)>,
-    pre_verified: bool,
-) {
-    // Cloned only when a limiter is attached: `penalize_eval_error` needs
-    // the group's app ids after `remember` has moved `group` into the
-    // blocking task. Mirrors go's `postProcessCheckedTxn` calling
-    // `appLimiter.penalizeEvalError(wi.unverifiedTxGroup, ...)` on a
-    // `Remember` failure.
-    let group_for_penalty = app_limiter.is_some().then(|| group.clone());
-    // Only built when debug logging is on (go logs every `Remember` failure
-    // at Debugf): a compact description of the group for diagnosing rejected
-    // gossip (issue #1919).
-    let group_summary = tracing::enabled!(tracing::Level::DEBUG).then(|| summarize_group(&group));
-    // Cloned only when relay is attached: go re-encodes
-    // (`reencode(verifiedTxGroup)`) and relays the group to other peers
-    // only *after* `pool.Remember` succeeds — see the `Ok(Ok(()))` arm
-    // below.
-    let group_for_relay = net.is_some().then(|| group.clone());
-    let pool_for_task = pool.clone();
+async fn ingest_group(ingest: &Ingest, checked: CheckedGroup) -> ForwardingPolicy {
+    let CheckedGroup {
+        group,
+        txids,
+        data,
+        sender,
+        routing_addr,
+        outgoing,
+        canonical_rollback,
+        pre_verified,
+        pubsub,
+    } = checked;
+    let group = Arc::new(group);
+    let pool_for_task = ingest.pool.clone();
+    let group_for_task = group.clone();
     let result = tokio::task::spawn_blocking(move || {
+        let group = group_for_task.as_ref().clone();
         if pre_verified {
             pool_for_task.remember_verified(group)
         } else {
@@ -1668,51 +1908,42 @@ async fn ingest_group(
     match result {
         Ok(Ok(())) => {
             for id in &txids {
-                seen.insert(*id);
+                ingest.seen.insert(*id);
             }
             debug!(
                 sender = %sender,
                 ingested = txids.len(),
                 "TxTagHandler: group accepted",
             );
-            // Issue found during the Phase 17 second-pass network audit
-            // (`docs/phase17/parity_network.md`'s `TestLineNetwork` row):
-            // mirrors go's `TxHandler.postProcessCheckedTxn` calling
-            // `handler.net.Relay(handler.ctx, protocol.TxnTag,
-            // reencode(verifiedTxGroup), false, wi.rawmsg.Sender)`
-            // immediately after a successful `Remember` — without this, a
-            // relay node ingests an inbound gossip group into its own
-            // pool but never re-propagates it to its *other* peers, so
-            // multi-hop gossip propagation across a relay chain silently
-            // never happens (a peer two hops from the originator never
-            // learns about the transaction at all). `except` excludes the
-            // sender by address only (an [`AddrPeer`]), matching go's
-            // `wi.rawmsg.Sender` — a full `Peer` is not otherwise needed
-            // here.
-            if let (Some(net), Some(group)) = (net, group_for_relay) {
-                match encode_tx_group(&group) {
-                    Ok(payload) => {
-                        let except: Arc<dyn Peer> = Arc::new(AddrPeer(sender.clone()));
-                        if let Err(e) = net
-                            .relay(Tag::Transaction, payload, false, Some(except))
-                            .await
-                        {
-                            debug!(
-                                sender = %sender,
-                                error = %e,
-                                "TxTagHandler: relay failed",
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        warn!(
-                            sender = %sender,
-                            error = %e,
-                            "TxTagHandler: failed to re-encode group for relay",
-                        );
+            let Some(relay) = ingest.relay.get() else {
+                return ForwardingPolicy::Accept;
+            };
+            // The relay limits are decided here for both pubsub and
+            // gossip-stream messages, so that a relay policy has one call site
+            // whichever way the group arrived.
+            if !relay.p2p_relay_allowed(&group, &sender, &routing_addr) {
+                // The group stays in the pool. `Ignore` also keeps pubsub from
+                // forwarding it: a relay in the relay list that received it from
+                // this node would relay it to WebSocket peers without a limit.
+                return ForwardingPolicy::Ignore;
+            }
+            match relay {
+                TxRelay::Hybrid { net, .. } if pubsub => {
+                    net.bridge_p2p_to_ws(data, &sender).await;
+                }
+                TxRelay::Hybrid { net, .. } => net.relay(data, &sender).await,
+                TxRelay::Net(_) if pubsub => {}
+                // Without the relay a peer two hops from the originator would
+                // never learn of the transaction. The sender is excluded by
+                // address only (go `wi.rawmsg.Sender`).
+                TxRelay::Net(net) => {
+                    let except: Arc<dyn Peer> = Arc::new(AddrPeer(sender.clone()));
+                    if let Err(e) = net.relay(Tag::Transaction, data, false, Some(except)).await {
+                        debug!(sender = %sender, error = %e, "TxTagHandler: relay failed");
                     }
                 }
             }
+            return ForwardingPolicy::Accept;
         }
         // Issue #1683: the pool is paused for a live catchpoint catchup. That
         // says nothing about the group or the peer: drop silently -- no
@@ -1737,31 +1968,34 @@ async fn ingest_group(
             // (duplicates from many peers, expired, full pool) and at relay
             // rates a WARN here produced ~80k lines in a 2.5 h mainnet soak
             // (issue #1919).
-            debug!(
-                sender = %sender,
-                error = %e,
-                group = group_summary.as_deref().unwrap_or(""),
-                "TxTagHandler: pool rejected inbound TX group",
-            );
+            if tracing::enabled!(tracing::Level::DEBUG) {
+                debug!(
+                    sender = %sender,
+                    error = %e,
+                    group = summarize_group(&group),
+                    "TxTagHandler: pool rejected inbound TX group",
+                );
+            }
             // Issue #1134: mirrors go's `postProcessCheckedTxn` calling
             // `transactionMessageTxPoolRememberCounter.Add(ClassifyTxPoolError(err), 1)`
             // on a `Remember` failure.
-            remember_counter.record(classify_pool_error(&e));
-            // go's `postProcessCheckedTxn` does not penalize a dead or early
+            ingest.remember_counter.record(classify_pool_error(&e));
+            // go's `postProcessCheckedTxn` does not penalize the applications of
+            // a group from an outgoing connection, a dead or early
             // transaction (`TxnDeadError`: this node may be out of sync), a
             // group that verified under the latest block but not under the one
             // being assembled (`ErrTxPoolVerifyError`: the sender may not have
             // reached the new protocol yet), nor one an evaluator refused after
             // a recovered panic (`ErrEvaluatorCorruptedState`).
-            let penalize = !e.is_verify_for_pending_block()
+            let penalize = !outgoing
+                && !e.is_verify_for_pending_block()
                 && !e.is_evaluator_corrupted_state()
                 && !matches!(
                     classify_pool_error(&e),
                     PoolErrorTag::TxnDead | PoolErrorTag::TxnEarly
                 );
-            if let (true, Some(limiter), Some(group)) = (penalize, app_limiter, group_for_penalty) {
-                let origin = origin_bytes(&sender);
-                limiter.penalize_eval_error(&group, &origin);
+            if let (true, Some(limiter)) = (penalize, &ingest.app_limiter) {
+                limiter.penalize_eval_error(&group, &routing_addr);
             }
         }
         Err(join_err) => {
@@ -1772,6 +2006,7 @@ async fn ingest_group(
             );
         }
     }
+    ForwardingPolicy::Ignore
 }
 
 /// Background consumer for [`TxTagHandler::with_backlog_queue`] (issue
@@ -1785,44 +2020,21 @@ async fn ingest_group(
 /// `wi.capguard.Release()` then `wi.capguard.Served()` immediately after
 /// pulling a work item off `backlogQueue`, *before* `checkAlreadyCommitted`
 /// or any further processing (`data/txHandler.go:331-365`).
-#[allow(clippy::too_many_arguments)]
 async fn backlog_worker(
     mut rx: mpsc::Receiver<BacklogItem>,
-    pool: Arc<TransactionPool>,
-    seen: Arc<SeenTxCache>,
-    app_limiter: Option<Arc<AppRateLimiter>>,
-    remember_counter: Arc<TxPoolRememberCounter>,
+    ingest: Ingest,
     peer_limiter: Option<Arc<TxBacklogPeerLimiter>>,
-    net: Option<Arc<dyn GossipNode>>,
     backlog_bytes: Arc<AtomicI64>,
 ) {
     while let Some(item) = rx.recv().await {
-        let BacklogItem {
-            group,
-            txids,
-            sender,
-            canonical_rollback,
-            peer_guard,
-            bytes,
-            pre_verified,
-        } = item;
-        backlog_bytes.fetch_sub(bytes, Ordering::Relaxed);
-        if let (Some(limiter), Some(guard)) = (&peer_limiter, peer_guard) {
+        backlog_bytes.fetch_sub(item.bytes, Ordering::Relaxed);
+        if let (Some(limiter), Some(guard)) = (&peer_limiter, item.peer_guard) {
             limiter.release_and_serve(guard);
         }
-        ingest_group(
-            &pool,
-            &seen,
-            &app_limiter,
-            &remember_counter,
-            &net,
-            group,
-            txids,
-            sender,
-            canonical_rollback,
-            pre_verified,
-        )
-        .await;
+        let outcome = ingest_group(&ingest, item.group).await;
+        if let Some(done) = item.done {
+            let _ = done.send(outcome);
+        }
     }
 }
 
@@ -2454,7 +2666,7 @@ mod app_rate_limiter_wiring_tests {
 
     /// Build a pool with a stub evaluator wired via `on_new_block`, plus
     /// the shared `fail` flag that controls whether `remember` succeeds.
-    fn make_pool() -> (Arc<TransactionPool>, std::sync::Arc<AtomicBool>) {
+    pub(super) fn make_pool() -> (Arc<TransactionPool>, std::sync::Arc<AtomicBool>) {
         let (pool, fail, _) = make_pool_with_verify_flag();
         (pool, fail)
     }
@@ -2480,7 +2692,7 @@ mod app_rate_limiter_wiring_tests {
 
     /// An application-call transaction touching `app_id`, otherwise
     /// well-formed enough to pass the pool's admission checks.
-    fn make_app_call_txn(app_id: u64, note: u8) -> SignedTransaction {
+    pub(super) fn make_app_call_txn(app_id: u64, note: u8) -> SignedTransaction {
         let mut stx = SignedTransaction::default();
         stx.txn.txn_type = TxnType::Appl;
         stx.txn.sender = Address([1u8; 32]);
@@ -2507,7 +2719,7 @@ mod app_rate_limiter_wiring_tests {
         out
     }
 
-    fn incoming(group: &[SignedTransaction], sender: &str) -> IncomingMessage {
+    pub(super) fn incoming(group: &[SignedTransaction], sender: &str) -> IncomingMessage {
         let data = encode_group(group);
         IncomingMessage::new(Tag::Transaction, data, sender.to_string(), 0)
     }
@@ -2524,7 +2736,13 @@ mod app_rate_limiter_wiring_tests {
         // dropped once congested. Congestion threshold is high (100), so
         // with an empty pool this must NOT engage.
         let limiter = Arc::new(AppRateLimiter::new(1024, 0, Duration::from_secs(10)));
-        let handler = TxTagHandler::new(pool.clone(), seen).with_app_rate_limiter(limiter, 100);
+        let handler = TxTagHandler::new(pool.clone(), seen).with_app_rate_limiter(
+            limiter,
+            AppLimiterThresholds {
+                gossip: 100,
+                pubsub: 100,
+            },
+        );
 
         let tx = make_app_call_txn(7, 1);
         let msg = incoming(std::slice::from_ref(&tx), "1.2.3.4:4160");
@@ -2538,7 +2756,7 @@ mod app_rate_limiter_wiring_tests {
         );
     }
 
-    /// Once the pool is congested (pending count > threshold), a *second*
+    /// Once the backlog is congested (length > threshold), a *second*
     /// attempt from the same app/origin pair, over the configured rate,
     /// must be dropped before it ever reaches the pool — mirrors go's
     /// `incomingTxGroupAppRateLimit`/`shouldDrop`. (A brand-new
@@ -2549,25 +2767,13 @@ mod app_rate_limiter_wiring_tests {
     async fn drops_over_rate_app_group_once_congested() {
         let (pool, _fail) = make_pool();
         let seen = Arc::new(SeenTxCache::new(1024));
-        // Rate 0/window, congestion threshold 0: any pending txn counts
+        // Rate 0/window, congestion threshold 0: any queued group counts
         // as "congested", and any repeat attempt is instantly over rate.
         let limiter = Arc::new(AppRateLimiter::new(1024, 0, Duration::from_secs(10)));
-        let handler = TxTagHandler::new(pool.clone(), seen).with_app_rate_limiter(limiter, 0);
+        let mut handler = TxTagHandler::new(pool.clone(), seen)
+            .with_app_rate_limiter(limiter, AppLimiterThresholds::default());
 
-        // Prime the pool with an unrelated pending txn so pending_count()
-        // > congestion_threshold (0) for every subsequent group.
-        let filler = {
-            let mut stx = SignedTransaction::default();
-            stx.txn.txn_type = TxnType::Pay;
-            stx.txn.sender = Address([2u8; 32]);
-            stx.txn.fee = 1_000_000;
-            stx.txn.first_valid = Round(1);
-            stx.txn.last_valid = Round(1_000);
-            stx.txn.note = serde_bytes::ByteBuf::from(vec![0xAA]);
-            stx
-        };
-        pool.remember(vec![filler]).expect("filler txn admitted");
-        assert!(pool.pending_count() > 0);
+        handler.backlog_len_in_test = 1;
 
         // First attempt for app 7 from this origin: a brand-new
         // (app, origin) pair is always admitted.
@@ -2608,7 +2814,8 @@ mod app_rate_limiter_wiring_tests {
         // path — must be dropped. Congestion threshold 0 so the gate
         // always runs once anything is pending.
         let limiter = Arc::new(AppRateLimiter::new(1024, 0, Duration::from_secs(10)));
-        let handler = TxTagHandler::new(pool.clone(), seen).with_app_rate_limiter(limiter, 0);
+        let mut handler = TxTagHandler::new(pool.clone(), seen)
+            .with_app_rate_limiter(limiter, AppLimiterThresholds::default());
 
         // First: force `remember` to fail and penalize app 9.
         fail.store(true, Ordering::SeqCst);
@@ -2630,20 +2837,9 @@ mod app_rate_limiter_wiring_tests {
             "remember counter should record one EvalGeneric rejection"
         );
 
-        // Now let remember succeed again, and prime congestion with an
-        // unrelated txn.
+        // Now let remember succeed again, with a congested backlog.
         fail.store(false, Ordering::SeqCst);
-        let filler = {
-            let mut stx = SignedTransaction::default();
-            stx.txn.txn_type = TxnType::Pay;
-            stx.txn.sender = Address([3u8; 32]);
-            stx.txn.fee = 1_000_000;
-            stx.txn.first_valid = Round(1);
-            stx.txn.last_valid = Round(1_000);
-            stx.txn.note = serde_bytes::ByteBuf::from(vec![0xBB]);
-            stx
-        };
-        pool.remember(vec![filler]).expect("filler txn admitted");
+        handler.backlog_len_in_test = 1;
 
         // Same app id + same origin: the penalty already recorded should
         // now cause this admission attempt to be dropped even though it's
@@ -2670,45 +2866,25 @@ mod app_rate_limiter_wiring_tests {
             let (pool, fail, verify_failure) = make_pool_with_verify_flag();
             let seen = Arc::new(SeenTxCache::new(1024));
             let limiter = Arc::new(AppRateLimiter::new(1024, 0, Duration::from_secs(10)));
-            let handler = TxTagHandler::new(pool.clone(), seen.clone())
-                .with_app_rate_limiter(limiter.clone(), 0);
+            let mut handler = TxTagHandler::new(pool.clone(), seen.clone())
+                .with_app_rate_limiter(limiter.clone(), AppLimiterThresholds::default());
 
             fail.store(true, Ordering::SeqCst);
             verify_failure.store(true, Ordering::SeqCst);
             let failing_tx = make_app_call_txn(9, 1);
-            let txids = vec![compute_txn_id(&failing_tx.txn)];
-            let counter = handler.remember_counter();
-            ingest_group(
-                &pool,
-                &seen,
-                &Some(limiter),
-                counter,
-                &None,
-                vec![failing_tx],
-                txids,
-                "5.6.7.8:4160".to_string(),
-                None,
-                pre_verified,
-            )
-            .await;
+            let mut group = CheckedGroup::for_test(vec![failing_tx], "5.6.7.8:4160");
+            group.pre_verified = pre_verified;
+            ingest_group(&handler.ingest, group).await;
             assert_eq!(
-                counter.count(algo_pool::PoolErrorTag::Verify),
+                handler
+                    .remember_counter()
+                    .count(algo_pool::PoolErrorTag::Verify),
                 u64::from(pre_verified),
                 "pre_verified {pre_verified}: `verify` tag"
             );
 
             fail.store(false, Ordering::SeqCst);
-            let filler = {
-                let mut stx = SignedTransaction::default();
-                stx.txn.txn_type = TxnType::Pay;
-                stx.txn.sender = Address([3u8; 32]);
-                stx.txn.fee = 1_000_000;
-                stx.txn.first_valid = Round(1);
-                stx.txn.last_valid = Round(1_000);
-                stx.txn.note = serde_bytes::ByteBuf::from(vec![0xBB]);
-                stx
-            };
-            pool.remember(vec![filler]).expect("filler txn admitted");
+            handler.backlog_len_in_test = 1;
             let tx = make_app_call_txn(9, 2);
             let txid = compute_txn_id(&tx.txn);
             handler.handle(incoming(&[tx], "5.6.7.8:4160")).await;
@@ -2732,8 +2908,8 @@ mod app_rate_limiter_wiring_tests {
         let seen = Arc::new(SeenTxCache::new(1024));
         // Rate 0/window: any recorded penalty would block the retry below.
         let limiter = Arc::new(AppRateLimiter::new(1024, 0, Duration::from_secs(10)));
-        let handler =
-            TxTagHandler::new(pool.clone(), seen.clone()).with_app_rate_limiter(limiter.clone(), 0);
+        let mut handler = TxTagHandler::new(pool.clone(), seen.clone())
+            .with_app_rate_limiter(limiter.clone(), AppLimiterThresholds::default());
 
         pool.pause_evaluator();
 
@@ -2745,21 +2921,9 @@ mod app_rate_limiter_wiring_tests {
 
         // `remember` failure arm, reached directly.
         let tx = make_app_call_txn(9, 2);
-        let txids = vec![compute_txn_id(&tx.txn)];
         let counter = handler.remember_counter();
-        ingest_group(
-            &pool,
-            &seen,
-            &Some(limiter),
-            counter,
-            &None,
-            vec![tx],
-            txids,
-            "5.6.7.8:4160".to_string(),
-            None,
-            false,
-        )
-        .await;
+        let group = CheckedGroup::for_test(vec![tx], "5.6.7.8:4160");
+        ingest_group(&handler.ingest, group).await;
         for tag in algo_pool::PoolErrorTag::ALL {
             assert_eq!(counter.count(*tag), 0, "no rejection counted for {tag}");
             assert_eq!(
@@ -2770,20 +2934,10 @@ mod app_rate_limiter_wiring_tests {
         }
         assert_eq!(pool.pending_count(), 0);
 
-        // Resumed: filler primes congestion; the same app/origin is admitted
+        // Resumed, with a congested backlog: the same app/origin is admitted
         // (a recorded penalty would have dropped it).
         pool.resume_evaluator(true);
-        let filler = {
-            let mut stx = SignedTransaction::default();
-            stx.txn.txn_type = TxnType::Pay;
-            stx.txn.sender = Address([3u8; 32]);
-            stx.txn.fee = 1_000_000;
-            stx.txn.first_valid = Round(1);
-            stx.txn.last_valid = Round(1_000);
-            stx.txn.note = serde_bytes::ByteBuf::from(vec![0xBB]);
-            stx
-        };
-        pool.remember(vec![filler]).expect("filler txn admitted");
+        handler.backlog_len_in_test = 1;
         let tx = make_app_call_txn(9, 3);
         let txid = compute_txn_id(&tx.txn);
         let out = handler.handle(incoming(&[tx], "5.6.7.8:4160")).await;
@@ -2802,26 +2956,14 @@ mod app_rate_limiter_wiring_tests {
         let (pool, _fail) = make_pool();
         let seen = Arc::new(SeenTxCache::new(1024));
         let limiter = Arc::new(AppRateLimiter::new(1024, 0, Duration::from_secs(10)));
-        let handler = TxTagHandler::new(pool.clone(), seen).with_app_rate_limiter(limiter, 0);
+        let mut handler = TxTagHandler::new(pool.clone(), seen)
+            .with_app_rate_limiter(limiter, AppLimiterThresholds::default());
 
-        // Prime congestion so the gate actually runs (congestion
-        // threshold is 0, so any pending txn is enough) — this test
-        // must prove the app rate limiter itself never engages for a
+        // Congested, so the gate actually runs — this test must prove the
+        // app rate limiter itself never engages for a
         // non-application-call group, not merely that the congestion
         // pre-check was skipped.
-        let congestion_filler = {
-            let mut stx = SignedTransaction::default();
-            stx.txn.txn_type = TxnType::Pay;
-            stx.txn.sender = Address([5u8; 32]);
-            stx.txn.fee = 1_000_000;
-            stx.txn.first_valid = Round(1);
-            stx.txn.last_valid = Round(1_000);
-            stx.txn.note = serde_bytes::ByteBuf::from(vec![0xDD]);
-            stx
-        };
-        pool.remember(vec![congestion_filler])
-            .expect("congestion filler admitted");
-        assert!(pool.pending_count() > 0);
+        handler.backlog_len_in_test = 1;
 
         let mut stx = SignedTransaction::default();
         stx.txn.txn_type = TxnType::Pay;
@@ -3454,19 +3596,9 @@ mod canonical_cache_wiring_tests {
         // `ingest_group` failure arm: the digest was admitted by the cache.
         let digest = canonical_group_digest(std::slice::from_ref(&tx));
         assert!(canonical.insert(digest));
-        ingest_group(
-            &pool,
-            &seen,
-            &None,
-            handler.remember_counter(),
-            &None,
-            vec![tx.clone()],
-            vec![txid],
-            "1.2.3.4:4160".to_string(),
-            Some((digest, canonical.clone())),
-            false,
-        )
-        .await;
+        let mut group = CheckedGroup::for_test(vec![tx.clone()], "1.2.3.4:4160");
+        group.canonical_rollback = Some((digest, canonical.clone()));
+        ingest_group(&handler.ingest, group).await;
         assert!(
             !canonical.contains(&digest),
             "the catching-up drop must roll back the canonical entry"
@@ -4173,7 +4305,7 @@ mod backlog_queue_tests {
         );
 
         let requeued = rx.recv().await.expect("resubmitted item present");
-        assert_eq!(requeued.sender, "5.5.5.5:4160");
+        assert_eq!(requeued.group.sender, "5.5.5.5:4160");
     }
 
     /// Without a backlog queue attached, behavior is unchanged from
@@ -4326,7 +4458,7 @@ mod backlog_queue_tests {
         // the backlog queue; the other 2 noisy groups never got that far.
         let mut senders = Vec::new();
         while let Ok(item) = rx.try_recv() {
-            senders.push(item.sender);
+            senders.push(item.group.sender);
         }
         assert_eq!(senders.len(), 4);
         assert_eq!(
@@ -4388,7 +4520,7 @@ mod backlog_queue_tests {
 
         // Drain the one item that did make it onto the queue.
         let queued = rx.try_recv().expect("first message reached the queue");
-        assert_eq!(queued.sender, "1.1.1.1:4160");
+        assert_eq!(queued.group.sender, "1.1.1.1:4160");
 
         // If the second message's capacity unit was correctly released
         // back on the full-queue drop (rather than leaked), a *third*
@@ -4404,5 +4536,323 @@ mod backlog_queue_tests {
             1,
             "third message must be admitted once mpsc capacity is free again"
         );
+    }
+}
+
+/// go v5.1.2's relay limits and the pubsub entry point (issue #2809).
+#[cfg(test)]
+mod p2p_relay_tests {
+    use super::app_rate_limiter_wiring_tests::{incoming, make_app_call_txn, make_pool};
+    use super::*;
+    use algo_types::TxnType;
+
+    const LISTED: &str = "listed";
+    const UNLISTED: &str = "unlisted";
+
+    /// go's `testHybridRelayer`, recording what is relayed.
+    #[derive(Default)]
+    struct MockHybrid {
+        relayed: Mutex<Vec<Vec<u8>>>,
+        bridged: Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl MockHybrid {
+        fn counts(&self) -> (usize, usize) {
+            (
+                self.relayed.lock().unwrap().len(),
+                self.bridged.lock().unwrap().len(),
+            )
+        }
+    }
+
+    #[async_trait]
+    impl HybridRelayer for MockHybrid {
+        async fn relay(&self, data: Vec<u8>, _except: &str) {
+            self.relayed.lock().unwrap().push(data);
+        }
+        async fn bridge_p2p_to_ws(&self, data: Vec<u8>, _except: &str) {
+            self.bridged.lock().unwrap().push(data);
+        }
+        fn is_unlisted_p2p_peer(&self, sender: &str) -> bool {
+            sender == UNLISTED
+        }
+    }
+
+    /// A handler of a hybrid node, over [`make_pool`].
+    struct Hybrid {
+        handler: Arc<TxTagHandler>,
+        net: Arc<MockHybrid>,
+        counters: Arc<P2pRelayCounters>,
+        pool: Arc<TransactionPool>,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    fn hybrid(build: impl FnOnce(TxTagHandler) -> TxTagHandler) -> Hybrid {
+        let (pool, fail) = make_pool();
+        let handler = build(TxTagHandler::new(
+            pool.clone(),
+            Arc::new(SeenTxCache::new(1024)),
+        ));
+        let net = Arc::new(MockHybrid::default());
+        let counters = Arc::new(P2pRelayCounters::default());
+        let target = handler.relay_target();
+        assert!(target
+            .set(TxRelay::Hybrid {
+                net: net.clone(),
+                limiter: Some(P2pBridgeLimiter::new()),
+                counters: counters.clone(),
+            })
+            .is_ok());
+        Hybrid {
+            handler: Arc::new(handler),
+            net,
+            counters,
+            pool,
+            fail,
+        }
+    }
+
+    impl Hybrid {
+        /// Deliver a group over pubsub.
+        async fn publish(&self, group: &[SignedTransaction], sender: &str) -> ForwardingPolicy {
+            let validator = TxTopicValidator(self.handler.clone());
+            let msg = incoming(group, sender);
+            let validated = validator.validate(&msg).await.expect("validated");
+            validator.handle(msg, validated).await.action
+        }
+
+        fn has(&self, tx: &SignedTransaction) -> bool {
+            self.pool
+                .pending_tx_ids()
+                .contains(&compute_txn_id(&tx.txn))
+        }
+    }
+
+    /// go's `TestTxHandlerAppLimiterP2PBacklogThreshold`.
+    #[test]
+    fn app_limiter_pubsub_backlog_threshold() {
+        let backlog = algo_config::Local::default().tx_backlog_size;
+        for pct in [10, 0] {
+            let got = AppLimiterThresholds::new(backlog as usize, pct);
+            let gossip = backlog as usize * pct as usize / 100;
+            assert_eq!(got.gossip, gossip);
+            assert_eq!(got.pubsub, gossip.min(backlog as usize / 100));
+            // At most 1024 pubsub messages are validated at once, so they can
+            // exceed the threshold only if it is below that.
+            assert!(got.pubsub < 1024);
+        }
+    }
+
+    /// go's `TestTxHandlerP2PRelayAllowedCounts`.
+    #[test]
+    fn p2p_relay_allowed_counts_only_app_calls_of_unlisted_peers() {
+        let app = [make_app_call_txn(11, 1)];
+        let mut pay = make_app_call_txn(0, 1);
+        pay.txn.txn_type = TxnType::Pay;
+        let pay = [pay];
+        let counters = Arc::new(P2pRelayCounters::default());
+        let mut relay = TxRelay::Hybrid {
+            net: Arc::new(MockHybrid::default()),
+            limiter: Some(P2pBridgeLimiter::new()),
+            counters: counters.clone(),
+        };
+        let tracked = |relay: &TxRelay| match relay {
+            TxRelay::Hybrid {
+                limiter: Some(l), ..
+            } => l.tracked(),
+            _ => unreachable!(),
+        };
+
+        // groups from a relay in the relay list are not counted, nor is a group
+        // without an application call
+        assert!(relay.p2p_relay_allowed(&app, LISTED, &[1]));
+        assert!(relay.p2p_relay_allowed(&pay, UNLISTED, &[2]));
+        assert_eq!(tracked(&relay), (0, 0));
+        assert_eq!(counters.counts(), (0, 0, 0));
+
+        // a group with an application call from an unlisted peer is counted per
+        // application and address, and per sender
+        assert!(relay.p2p_relay_allowed(&app, UNLISTED, &[2]));
+        assert_eq!(tracked(&relay), (1, 1));
+        assert_eq!(counters.counts(), (1, 0, 0));
+
+        // without a limiter nothing is counted
+        if let TxRelay::Hybrid { limiter, .. } = &mut relay {
+            *limiter = None;
+        }
+        assert!(relay.p2p_relay_allowed(&app, UNLISTED, &[2]));
+        assert_eq!(counters.counts(), (1, 0, 0));
+    }
+
+    /// An accepted pubsub message is bridged to the WebSocket peers only, since
+    /// pubsub forwards it to the P2P peers; a gossip message goes to both.
+    #[tokio::test]
+    async fn accepted_group_reaches_the_other_network_once() {
+        for queued in [false, true] {
+            let h = hybrid(|h| if queued { h.with_backlog_queue(8) } else { h });
+            let tx = make_app_call_txn(7, 1);
+            let got = h.publish(std::slice::from_ref(&tx), LISTED).await;
+            assert_eq!(got, ForwardingPolicy::Accept);
+            // the verdict is known only after the pool has the group
+            assert!(h.has(&tx));
+            assert_eq!(h.net.counts(), (0, 1));
+            assert_eq!(h.net.bridged.lock().unwrap()[0], incoming(&[tx], "").data);
+        }
+
+        let h = hybrid(|h| h);
+        let msg = incoming(&[make_app_call_txn(7, 2)], LISTED);
+        h.handler.handle(msg).await;
+        assert_eq!(h.net.counts(), (1, 0));
+    }
+
+    /// A group over the limits stays in the pool, but this node neither bridges
+    /// it nor lets pubsub forward it.
+    #[tokio::test]
+    async fn group_over_the_relay_limits_is_kept_but_not_forwarded() {
+        let h = hybrid(|h| h);
+        let app_call = |note: usize| {
+            let mut tx = make_app_call_txn(7, 0);
+            tx.txn.note = serde_bytes::ByteBuf::from(note.to_le_bytes().to_vec());
+            tx
+        };
+        let mut accepted = 0;
+        let refused = loop {
+            let tx = app_call(accepted);
+            match h.publish(std::slice::from_ref(&tx), UNLISTED).await {
+                ForwardingPolicy::Accept => accepted += 1,
+                other => {
+                    assert_eq!(other, ForwardingPolicy::Ignore);
+                    break tx;
+                }
+            }
+            assert!(accepted < 1000, "the limits were never reached");
+        };
+        assert!(h.has(&refused));
+        assert_eq!(h.net.counts(), (0, accepted));
+        // all groups have one sender, whose limit is the lower one
+        assert_eq!(h.counters.counts(), (accepted as u64, 0, 1));
+
+        // the limits hold for a gossip stream of the same peer too
+        let tx = app_call(1001);
+        let msg = incoming(std::slice::from_ref(&tx), UNLISTED);
+        h.handler.handle(msg).await;
+        assert!(h.has(&tx));
+        assert_eq!(h.net.counts(), (0, accepted));
+        assert_eq!(h.counters.counts(), (accepted as u64, 0, 2));
+
+        // and not for a relay in the relay list
+        let got = h.publish(&[app_call(1002)], LISTED).await;
+        assert_eq!(got, ForwardingPolicy::Accept);
+        assert_eq!(h.net.counts(), (0, accepted + 1));
+    }
+
+    /// What pubsub does with a message that is not accepted (go
+    /// `validateIncomingTxMessage`).
+    #[tokio::test]
+    async fn refused_pubsub_messages_are_not_forwarded() {
+        let h = hybrid(|h| h.with_canonical_cache(Arc::new(SeenTxCache::new(1024))));
+        let tx = make_app_call_txn(7, 1);
+
+        // not decodable
+        let mut msg = incoming(std::slice::from_ref(&tx), LISTED);
+        msg.data.truncate(5);
+        let got = h.handler.process(msg, true).await.action;
+        assert_eq!(got, ForwardingPolicy::Disconnect);
+
+        // refused by the pool
+        h.fail.store(true, Ordering::SeqCst);
+        let got = h.publish(std::slice::from_ref(&tx), LISTED).await;
+        assert_eq!(got, ForwardingPolicy::Ignore);
+
+        // already handled
+        h.fail.store(false, Ordering::SeqCst);
+        let tx = make_app_call_txn(7, 2);
+        let got = h.publish(std::slice::from_ref(&tx), LISTED).await;
+        assert_eq!(got, ForwardingPolicy::Accept);
+        let got = h.publish(std::slice::from_ref(&tx), LISTED).await;
+        assert_eq!(got, ForwardingPolicy::Ignore);
+        assert_eq!(h.net.counts(), (0, 1));
+    }
+
+    /// Nothing waits for a pubsub message that the backlog had no room for, and
+    /// it can be sent again.
+    #[tokio::test]
+    async fn pubsub_message_over_the_backlog_bound_is_ignored() {
+        let cache = Arc::new(SeenTxCache::new(1024));
+        let h = hybrid(|h| {
+            h.with_canonical_cache(cache.clone())
+                .with_backlog_max_bytes(1)
+                .with_backlog_queue(8)
+        });
+        let tx = make_app_call_txn(7, 1);
+        let got = h.publish(std::slice::from_ref(&tx), LISTED).await;
+        assert_eq!(got, ForwardingPolicy::Ignore);
+        assert_eq!(h.handler.backlog_dropped_count(), 1);
+        assert!(!cache.contains(&canonical_group_digest(&[tx])));
+    }
+
+    /// Pubsub messages are compared with their own threshold.
+    #[tokio::test]
+    async fn app_limiter_uses_the_threshold_of_the_transport() {
+        for (pubsub, admitted) in [(true, false), (false, true)] {
+            let h = hybrid(|h| {
+                let limiter = Arc::new(AppRateLimiter::new(1024, 0, Duration::from_secs(10)));
+                let thresholds = AppLimiterThresholds {
+                    gossip: 5,
+                    pubsub: 1,
+                };
+                let mut h = h.with_app_rate_limiter(limiter, thresholds);
+                h.backlog_len_in_test = 3;
+                h
+            });
+            // the first group of an application is always admitted
+            let msg = |note| incoming(&[make_app_call_txn(7, note)], LISTED);
+            h.handler.process(msg(1), pubsub).await;
+            h.handler.process(msg(2), pubsub).await;
+            assert!(h.has(&make_app_call_txn(7, 1)));
+            assert_eq!(h.has(&make_app_call_txn(7, 2)), admitted, "{pubsub}");
+        }
+    }
+
+    /// go's `TestTxHandlerAppLimiter_NotPenalizeOutgoing`: a group that the pool
+    /// refuses counts against its application, but not if it came over a
+    /// connection that this node opened. With and without the backlog queue,
+    /// whose worker must have the limiter as well.
+    #[tokio::test]
+    async fn refused_group_from_an_outgoing_connection_is_not_penalized() {
+        for queued in [false, true] {
+            let limiter = Arc::new(AppRateLimiter::new(1024, 100, Duration::from_secs(10)));
+            let h = hybrid(|h| {
+                let h = h.with_app_rate_limiter(limiter.clone(), AppLimiterThresholds::default());
+                if queued {
+                    h.with_backlog_queue(8)
+                } else {
+                    h
+                }
+            });
+            h.fail.store(true, Ordering::SeqCst);
+            for (note, outgoing) in [(1, true), (2, false)] {
+                let msg = incoming(&[make_app_call_txn(1, note)], LISTED).with_outgoing(outgoing);
+                // pubsub, so that the outcome is known on return
+                let got = h.handler.process(msg, true).await.action;
+                assert_eq!(got, ForwardingPolicy::Ignore);
+                assert_eq!(limiter.is_empty(), outgoing, "outgoing {outgoing}");
+            }
+        }
+    }
+
+    /// A copy with another encoding is refused before the canonical form is
+    /// recorded, so it cannot keep the genuine message out.
+    #[tokio::test]
+    async fn non_canonical_copy_does_not_block_the_canonical_message() {
+        let h = hybrid(|h| h.with_canonical_cache(Arc::new(SeenTxCache::new(1024))));
+        let tx = make_app_call_txn(7, 1);
+        let mut copy = incoming(std::slice::from_ref(&tx), LISTED);
+        copy.data = rmp_serde::to_vec_named(&tx).unwrap();
+        assert_ne!(copy.data, incoming(std::slice::from_ref(&tx), LISTED).data);
+        let got = h.handler.process(copy, true).await.action;
+        assert_eq!(got, ForwardingPolicy::Disconnect);
+        let got = h.publish(std::slice::from_ref(&tx), LISTED).await;
+        assert_eq!(got, ForwardingPolicy::Accept);
     }
 }

@@ -4435,6 +4435,13 @@ impl Local {
         self.dns_security_flags & 0x01 != 0
     }
 
+    /// Whether the DNSSEC signatures of TXT responses, which carry the P2P
+    /// bootstrap addresses, are checked: go's `DNSSecurityTXTEnforced`
+    /// (`DNSSecurityFlags & dnssecTXT`, `0x08`).
+    pub fn dns_security_txt_enforced(&self) -> bool {
+        self.dns_security_flags & 0x08 != 0
+    }
+
     /// Write [`Local::to_json_minimized`]'s output to `path`.
     pub fn save_non_default_to_path(&self, path: &Path) -> Result<(), ConfigError> {
         let json = self.to_json_minimized()?;

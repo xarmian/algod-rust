@@ -1599,6 +1599,88 @@ impl P2pOptions {
     }
 }
 
+/// Where the peer IDs and addresses of a network's relays are published as
+/// `dnsaddr` records (go `DNSBootstrapID`).
+#[derive(Clone)]
+pub struct P2pDnsBootstrap {
+    /// The domains to look up; a relay that several list has the address the
+    /// last one gives it.
+    pub domains: Vec<String>,
+    pub resolver: Arc<dyn algo_p2p::DnsaddrResolver>,
+}
+
+impl std::fmt::Debug for P2pDnsBootstrap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("P2pDnsBootstrap")
+            .field(&self.domains)
+            .finish()
+    }
+}
+
+impl P2pDnsBootstrap {
+    /// go `dnsLookupBootstrapPeers`: the relays of all domains, with one address
+    /// each. Records without a peer ID are ignored.
+    async fn lookup(&self) -> Vec<(PeerId, Multiaddr)> {
+        let mut relays = std::collections::BTreeMap::new();
+        for domain in &self.domains {
+            for addr in algo_p2p::resolve_multiaddrs(domain, &*self.resolver).await {
+                if let (addr, Some(peer)) = split_peer_id(&addr) {
+                    relays.insert(peer, addr);
+                }
+            }
+        }
+        relays.into_iter().collect()
+    }
+}
+
+/// The relay list of a P2P node: the configured bootstrap (phonebook) peers and
+/// the relays its DNS bootstrap records name. Peers found through the DHT are
+/// not in it, since anyone can advertise there.
+#[derive(Default)]
+struct RelayList {
+    phonebook: Vec<PeerId>,
+    /// go `dnsRelayPeerIDs`, with the address to dial each at.
+    dns: Mutex<Vec<(PeerId, Multiaddr)>>,
+}
+
+impl RelayList {
+    fn dns(&self) -> Vec<(PeerId, Multiaddr)> {
+        self.dns.lock().expect("dns relays mutex poisoned").clone()
+    }
+
+    /// go `setDNSRelayPeers`: a lookup's result replaces the earlier one.
+    /// Returns whether that changed it.
+    fn set_dns(&self, relays: Vec<(PeerId, Multiaddr)>) -> bool {
+        let mut dns = self.dns.lock().expect("dns relays mutex poisoned");
+        let changed = *dns != relays;
+        *dns = relays;
+        changed
+    }
+
+    /// go `isListedRelay`.
+    fn contains(&self, peer: &PeerId) -> bool {
+        self.phonebook.contains(peer)
+            || self
+                .dns
+                .lock()
+                .expect("dns relays mutex poisoned")
+                .iter()
+                .any(|(p, _)| p == peer)
+    }
+
+    /// The configured peers and the DNS relays.
+    fn peers(&self) -> Vec<PeerId> {
+        let mut peers = self.phonebook.clone();
+        peers.extend(self.dns().iter().map(|(peer, _)| *peer));
+        peers
+    }
+}
+
+/// How many transactions received over pubsub are validated at once; more are
+/// ignored. go-libp2p-pubsub's `defaultValidateConcurrency`, which go keeps for
+/// its transaction topic.
+const TX_VALIDATE_CONCURRENCY: usize = 1024;
+
 /// Configuration for starting a [`P2pTransport`].
 #[derive(Debug, Clone, Default)]
 pub struct P2pTransportConfig {
@@ -1705,6 +1787,8 @@ pub struct P2pTransportConfig {
     /// own test-only var) — `Default::default()`'s `false` is what every
     /// real node build uses.
     pub disable_v22_protocol: bool,
+    /// The DNS records of the network's relays, looked up in every mesh pass.
+    pub dns_bootstrap: Option<P2pDnsBootstrap>,
 }
 
 /// go `P2PNetwork.outgoingPeers()` (what `meshThreadInner` returns): the
@@ -1785,10 +1869,11 @@ fn peer_id_to_verifying_key(peer_id: &PeerId) -> Option<ed25519_dalek::Verifying
 /// mode, where both transports must carry the same traffic.
 pub struct P2pTransport {
     peer_id: PeerId,
-    /// go's peerstore entries with `phonebook.RelayRole`: the configured
-    /// bootstrap (phonebook) peers, which go adds with
-    /// `AddPersistentPeers(..., phonebook.RelayRole)` (issue #2750).
-    phonebook_relays: Vec<PeerId>,
+    /// The relay list; its phonebook part is go's peerstore entries with
+    /// `phonebook.RelayRole`: the configured bootstrap (phonebook) peers,
+    /// which go adds with `AddPersistentPeers(..., phonebook.RelayRole)`
+    /// (issue #2750).
+    relay_list: Arc<RelayList>,
     /// The phonebook's DHT relays and archival nodes, refreshed by each mesh
     /// pass (go `refreshPeerStoreAddresses`, issue #2761).
     dht_phonebook: Arc<Mutex<algo_p2p::mesh::DhtPhonebook>>,
@@ -1946,6 +2031,15 @@ enum P2pCommand {
     /// — exercises the exact same `SwarmEvent::ConnectionClosed` path a
     /// genuine disconnect (or a handshake-timeout disconnect) would.
     DisconnectPeer(PeerId),
+    /// What a mesh pass's DNS lookup of the relays found.
+    DnsRelays(Vec<(PeerId, Multiaddr)>),
+    /// The verdict on a pubsub message (go `txTopicValidator`'s result), which
+    /// decides whether it is forwarded.
+    Validated {
+        message_id: gossipsub::MessageId,
+        source: PeerId,
+        action: ForwardingPolicy,
+    },
     /// go `P2PNetwork.innerStop`: close every peer (their identities are
     /// released by the connection-closed handling), run no more mesh passes,
     /// and end the swarm task once the last connection is gone; the
@@ -2235,11 +2329,14 @@ impl P2pTransport {
                 peer.map(|p| (addr.clone(), p))
             })
             .collect();
-        let phonebook_relays: Vec<PeerId> = bootstrap_redial_targets
-            .iter()
-            .map(|(_, peer)| *peer)
-            .filter(|peer| *peer != local_peer_id)
-            .collect();
+        let relay_list = Arc::new(RelayList {
+            phonebook: bootstrap_redial_targets
+                .iter()
+                .map(|(_, peer)| *peer)
+                .filter(|peer| *peer != local_peer_id)
+                .collect(),
+            dns: Mutex::default(),
+        });
         // Test-only introspection counter (see
         // `P2pTransport::test_bootstrap_redial_attempts`): every phonebook
         // dial a mesh pass issues.
@@ -2492,7 +2589,16 @@ impl P2pTransport {
         // dial arm below to decide whether V22 is even attempted before
         // falling back to legacy V1.
         let disable_v22_protocol = cfg.disable_v22_protocol;
+        let dns_bootstrap = cfg.dns_bootstrap.map(Arc::new);
+        let relay_list_for_task = Arc::clone(&relay_list);
+        // Transactions are validated on the caller's runtime: the verdict waits
+        // for the pool, and this task must not.
+        let validation_rt = tokio::runtime::Handle::current();
+        let validations = Arc::new(tokio::sync::Semaphore::new(TX_VALIDATE_CONCURRENCY));
         let task = dedicated_rt_handle.spawn(async move {
+            let mut dns_lookup_running = false;
+            // The next pass is the one that uses what the last lookup found.
+            let mut dns_just_found = false;
             // go `baseMesher` (issue #2742): one mesh pass schedule, the first
             // pass at once (see `MESH_THREAD_INTERVAL`).
             let mut mesh = algo_p2p::mesh::MeshSchedule::new(
@@ -2572,6 +2678,22 @@ impl P2pTransport {
                         // phonebook (`ReplacePeerList`, issue #2761) and dials
                         // the relays; lookups still pending from the previous
                         // pass are superseded.
+                        //
+                        // go `dnsLookupBootstrapPeers`: also the relays in the DNS
+                        // bootstrap records. If they changed, another pass follows
+                        // the lookup and dials them.
+                        if let Some(dns) = dns_bootstrap
+                            .as_ref()
+                            .filter(|_| !dns_lookup_running && !dns_just_found)
+                        {
+                            dns_lookup_running = true;
+                            let dns = Arc::clone(dns);
+                            let cmd_tx = cmd_tx_for_task.clone();
+                            tokio::spawn(async move {
+                                let _ = cmd_tx.send(P2pCommand::DnsRelays(dns.lookup().await));
+                            });
+                        }
+                        dns_just_found = false;
                         if enable_dht_providers {
                             dht_phonebook_for_task
                                 .lock()
@@ -2598,11 +2720,10 @@ impl P2pTransport {
                                 .collect()
                         };
                         // go `GetAddresses(.., RelayRole)`: the bootstrap peers
-                        // (persistent) and the DHT relays (issue #2761).
-                        let bootstrap: Vec<PeerId> = bootstrap_redial_targets
-                            .iter()
-                            .map(|(_, peer)| *peer)
-                            .collect();
+                        // (persistent), the DNS relays and the DHT relays
+                        // (issue #2761).
+                        let bootstrap = relay_list_for_task.peers();
+                        let dns_relays = relay_list_for_task.dns();
                         let phonebook = algo_p2p::mesh::phonebook_relays(
                             &bootstrap,
                             dht_phonebook_for_task
@@ -2679,8 +2800,16 @@ impl P2pTransport {
                                 .protect(peer_id);
                             // a bootstrap peer at its configured address, a DHT
                             // relay at the addresses the DHT gave the swarm
-                            let dialed = match bootstrap_redial_targets.iter().find(|(_, p)| *p == peer_id) {
-                                Some((addr, _)) => host.dial_known_peer(peer_id, split_peer_id(addr).0),
+                            let addr = bootstrap_redial_targets
+                                .iter()
+                                .find(|(_, p)| *p == peer_id)
+                                .map(|(addr, _)| split_peer_id(addr).0)
+                                .or_else(|| {
+                                    let relay = dns_relays.iter().find(|(p, _)| *p == peer_id);
+                                    relay.map(|(_, addr)| addr.clone())
+                                });
+                            let dialed = match addr {
+                                Some(addr) => host.dial_known_peer(peer_id, addr),
                                 None => host.dial_peer(peer_id),
                             };
                             match dialed {
@@ -3056,21 +3185,66 @@ impl P2pTransport {
                                     message,
                                 },
                             )) => {
-                                // Accept-by-default: this transport does not
-                                // yet apply the same signature/format checks
-                                // `TxTagHandler`/`AgreementNetworkBridge`'s
-                                // handlers run before reporting a result;
-                                // the pool-ingestion and agreement-service
-                                // pipelines downstream still reject anything
-                                // malformed. Mirrors go-algorand's own
-                                // topic validators being a thin/fast check
-                                // (real validation happens after dispatch).
+                                let tag = topic_to_tag(message.topic.as_str());
+                                // go `txTopicValidator`: a transaction is
+                                // forwarded only once the pool has it.
+                                if tag == Some(Tag::Transaction) {
+                                    let Ok(permit) = Arc::clone(&validations).try_acquire_owned() else {
+                                        host.report_message_validation_result(
+                                            &message_id,
+                                            &propagation_source,
+                                            MessageValidationResult::Ignore,
+                                        );
+                                        continue;
+                                    };
+                                    let (routing_addr, has_stream) = {
+                                        let streams = sp_for_task.lock().expect("stream_peers mutex poisoned");
+                                        (
+                                            streams.routing_addr(&propagation_source),
+                                            streams.has_stream(&propagation_source),
+                                        )
+                                    };
+                                    let dialed = has_stream
+                                        && connection_is_dialer_for_task
+                                            .lock()
+                                            .expect("connection_is_dialer mutex poisoned")
+                                            .get(&propagation_source)
+                                            .copied()
+                                            .unwrap_or(false);
+                                    let msg = IncomingMessage::new(
+                                        Tag::Transaction,
+                                        message.data,
+                                        propagation_source.to_string(),
+                                        crate::timefmt::now_unix_nanos(),
+                                    )
+                                    .with_routing_addr(routing_addr)
+                                    // the node also dials peers it found through
+                                    // the DHT, so a dialed peer counts as outgoing
+                                    // only if it is in the relay list
+                                    .with_outgoing(
+                                        dialed && relay_list_for_task.contains(&propagation_source),
+                                    );
+                                    let mux = Arc::clone(&mux);
+                                    let cmd_tx = cmd_tx_for_task.clone();
+                                    validation_rt.spawn(async move {
+                                        let action = mux.validate_handle(msg).await.action;
+                                        let _ = cmd_tx.send(P2pCommand::Validated {
+                                            message_id,
+                                            source: propagation_source,
+                                            action,
+                                        });
+                                        drop(permit);
+                                    });
+                                    continue;
+                                }
+                                // Agreement messages: accepted before they are
+                                // handled. go does not carry them over pubsub.
                                 host.report_message_validation_result(
                                     &message_id,
                                     &propagation_source,
                                     MessageValidationResult::Accept,
                                 );
-                                if let Some(tag) = topic_to_tag(message.topic.as_str()) {
+                                if let Some(tag) = tag {
                                     let msg = IncomingMessage::new(
                                         tag,
                                         message.data,
@@ -3084,25 +3258,10 @@ impl P2pTransport {
                                             .routing_addr(&propagation_source),
                                     );
                                     let out = mux.handle(msg).await;
-                                    // Issue #1491: a registered handler
-                                    // (e.g. `TxTagHandler`, reporting
-                                    // malformed/non-canonical/signature-
-                                    // invalid inbound gossip) may return
-                                    // `ForwardingPolicy::Disconnect` --
-                                    // mirrors go's
-                                    // `handler.net.Disconnect(wi.rawmsg.Sender)`
-                                    // (`data/txHandler.go:415`,
-                                    // `postProcessCheckedTxn`) and
-                                    // `wsPeer`'s own Disconnect handling
-                                    // (`ws_peer.rs`'s/`ws_network.rs`'s
-                                    // `ForwardingPolicy::Disconnect` arms)
-                                    // on the WS-gossip transport. Before
-                                    // this, the result of `mux.handle` was
-                                    // discarded here entirely, so a
-                                    // misbehaving P2P peer was never
-                                    // actually disconnected even after
-                                    // `TxTagHandler` started reporting
-                                    // `Disconnect`.
+                                    // Issue #1491: a registered handler may
+                                    // return `ForwardingPolicy::Disconnect`,
+                                    // handled as `wsPeer` does on the
+                                    // WS-gossip transport.
                                     if out.action == ForwardingPolicy::Disconnect {
                                         tracing::info!(
                                             peer = %propagation_source,
@@ -3180,11 +3339,35 @@ impl P2pTransport {
                             Some(P2pCommand::ReconnectBootstrapPeers) => {
                                 mesh.request(Instant::now());
                             }
+                            Some(P2pCommand::DnsRelays(relays)) => {
+                                dns_lookup_running = false;
+                                // go keeps the earlier relays when a lookup finds none
+                                if !relays.is_empty() && relay_list_for_task.set_dns(relays) {
+                                    dns_just_found = true;
+                                    mesh.request(Instant::now());
+                                }
+                            }
+                            Some(P2pCommand::Validated { message_id, source, action }) => {
+                                let verdict = match action {
+                                    ForwardingPolicy::Accept => MessageValidationResult::Accept,
+                                    ForwardingPolicy::Disconnect => MessageValidationResult::Reject,
+                                    _ => MessageValidationResult::Ignore,
+                                };
+                                host.report_message_validation_result(&message_id, &source, verdict);
+                                // Issue #1491: go lowers the peer's gossipsub score
+                                // for a rejected message; without peer scores the
+                                // peer is disconnected.
+                                if action == ForwardingPolicy::Disconnect {
+                                    tracing::info!(peer = %source, "P2P gossipsub: transaction rejected, disconnecting");
+                                    host.disconnect_peer(source);
+                                }
+                            }
                             Some(P2pCommand::DisconnectPeer(peer_id)) => {
                                 host.disconnect_peer(peer_id);
                             }
                             Some(P2pCommand::Stop(ack)) => {
                                 bootstrap_redial_targets.clear();
+                                validations.close();
                                 let peers = cp
                                     .lock()
                                     .expect("connected_peers mutex poisoned")
@@ -3207,7 +3390,7 @@ impl P2pTransport {
 
         Ok(Self {
             peer_id,
-            phonebook_relays,
+            relay_list,
             dht_phonebook,
             identity_signing_key,
             network_id: cfg.network_id,
@@ -3356,8 +3539,8 @@ impl P2pTransport {
     /// so the catchup service can fetch blocks from them without a gossip
     /// stream (issue #2750).
     ///
-    /// The relays are the bootstrap peers and the DHT `Gossip` peers the mesh
-    /// passes found (issue #2761).
+    /// The relays are the bootstrap peers, and the DNS relays and DHT `Gossip`
+    /// peers the mesh passes found (issue #2761).
     pub fn phonebook_relay_peers(&self) -> Vec<String> {
         const MAX_NODES: usize = 100;
         let dht = self
@@ -3365,7 +3548,7 @@ impl P2pTransport {
             .lock()
             .expect("dht_phonebook mutex poisoned");
         algo_p2p::mesh::phonebook_relays(
-            &self.phonebook_relays,
+            &self.relay_list.peers(),
             dht.relays(),
             self.peer_id,
             MAX_NODES,
@@ -3406,6 +3589,16 @@ impl P2pTransport {
         for p in archival {
             pb.found_archival(*p);
         }
+    }
+
+    /// go `P2PNetwork.IsUnlistedPeer`: whether `sender`, the sender of a
+    /// message, is a P2P peer whose peer ID is in neither the configured
+    /// phonebook nor the DNS bootstrap records. False for the address of a
+    /// WebSocket peer.
+    pub fn is_unlisted_peer(&self, sender: &str) -> bool {
+        sender
+            .parse::<PeerId>()
+            .is_ok_and(|peer| !self.relay_list.contains(&peer))
     }
 
     /// `peer`'s routing address: the IP of its connection, else its peer ID
@@ -3679,6 +3872,10 @@ impl GossipNode for P2pTransport {
         wait: bool,
         except: Option<Arc<dyn Peer>>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // go `P2PNetwork.Relay`: only a relay relays.
+        if !self.relay_messages {
+            return Ok(());
+        }
         // Gossipsub has no per-publish "except this peer" concept — the
         // mesh already avoids echoing a message straight back to whichever
         // peer it arrived from. Any `except` the caller supplies (e.g.
@@ -4173,6 +4370,7 @@ mod tests {
             enable_vote_compression: true,
             enable_gossip_service: true,
             disable_v22_protocol: false,
+            dns_bootstrap: None,
         })
         .await
         .expect("start p2p transport");
@@ -4209,6 +4407,7 @@ mod tests {
             enable_vote_compression: true,
             enable_gossip_service: true,
             disable_v22_protocol: false,
+            dns_bootstrap: None,
         })
         .await
         .expect("start p2p transport");
@@ -4243,6 +4442,7 @@ mod tests {
             enable_vote_compression: true,
             enable_gossip_service: true,
             disable_v22_protocol: false,
+            dns_bootstrap: None,
         })
         .await
         .expect("start p2p transport");
@@ -4284,6 +4484,7 @@ mod tests {
             enable_vote_compression: true,
             enable_gossip_service: true,
             disable_v22_protocol: false,
+            dns_bootstrap: None,
         })
         .await
         .expect("start listener");
@@ -4316,6 +4517,7 @@ mod tests {
             enable_vote_compression: true,
             enable_gossip_service: true,
             disable_v22_protocol: false,
+            dns_bootstrap: None,
         })
         .await
         .expect("start dialer");
@@ -4367,6 +4569,7 @@ mod tests {
             enable_vote_compression: true,
             enable_gossip_service: true,
             disable_v22_protocol: false,
+            dns_bootstrap: None,
         }
     }
 
@@ -4645,6 +4848,7 @@ mod tests {
             enable_vote_compression: true,
             enable_gossip_service: true,
             disable_v22_protocol: false,
+            dns_bootstrap: None,
         })
         .await
         .expect("start netA");
@@ -4681,6 +4885,7 @@ mod tests {
             enable_vote_compression: true,
             enable_gossip_service: true,
             disable_v22_protocol: false,
+            dns_bootstrap: None,
         })
         .await
         .expect("start netB");
@@ -4707,6 +4912,7 @@ mod tests {
             enable_vote_compression: true,
             enable_gossip_service: true,
             disable_v22_protocol: false,
+            dns_bootstrap: None,
         })
         .await
         .expect("start netC");
@@ -4971,6 +5177,7 @@ mod tests {
             enable_vote_compression: true,
             enable_gossip_service: true,
             disable_v22_protocol: false,
+            dns_bootstrap: None,
         })
         .await
         .expect("start listener");
@@ -5000,6 +5207,7 @@ mod tests {
             enable_vote_compression: true,
             enable_gossip_service: true,
             disable_v22_protocol: false,
+            dns_bootstrap: None,
         })
         .await
         .expect("start dialer");
@@ -5629,6 +5837,7 @@ mod tests {
             enable_vote_compression: true,
             enable_gossip_service: true,
             disable_v22_protocol: false,
+            dns_bootstrap: None,
         })
         .await
         .expect("start transport");
@@ -5779,6 +5988,7 @@ mod tests {
             enable_vote_compression: true,
             enable_gossip_service: true,
             disable_v22_protocol: false,
+            dns_bootstrap: None,
         })
         .await
         .expect("start V22-capable listener");
@@ -5811,6 +6021,7 @@ mod tests {
             enable_vote_compression: true,
             enable_gossip_service: true,
             disable_v22_protocol: true,
+            dns_bootstrap: None,
         })
         .await
         .expect("start V1-only dialer");
@@ -6224,6 +6435,7 @@ mod tests {
             is_listen_server: true,
             enable_gossip_service: false,
             disable_v22_protocol: false,
+            dns_bootstrap: None,
             ..plain_non_relay_config("test-1442")
         })
         .await
@@ -6306,6 +6518,7 @@ mod tests {
             listen_multiaddr: Some("/ip4/127.0.0.1/tcp/0".parse().unwrap()),
             enable_gossip_service: listener_enable_gossip_service,
             disable_v22_protocol: false,
+            dns_bootstrap: None,
             ..plain_non_relay_config("test-1442-stream")
         })
         .await
@@ -6327,6 +6540,7 @@ mod tests {
             bootstrap_peers: vec![dial_addr],
             enable_gossip_service: dialer_enable_gossip_service,
             disable_v22_protocol: false,
+            dns_bootstrap: None,
             ..plain_non_relay_config("test-1442-stream")
         })
         .await
@@ -6500,6 +6714,7 @@ mod tests {
             enable_vote_compression: true,
             enable_gossip_service: true,
             disable_v22_protocol: false,
+            dns_bootstrap: None,
         })
         .await
         .expect("start p2p transport");
@@ -6890,6 +7105,7 @@ mod tests {
             enable_vote_compression: true,
             enable_gossip_service: true,
             disable_v22_protocol: false,
+            dns_bootstrap: None,
         })
         .await
         .expect("start second dialer");
@@ -6959,5 +7175,239 @@ Connection: close
     #[test]
     fn stream_setup_timeout_matches_go() {
         assert_eq!(STREAM_SETUP_TIMEOUT, Duration::from_secs(30));
+    }
+
+    // -----------------------------------------------------------------------
+    // Relay list and pubsub verdicts (issue #2809)
+    // -----------------------------------------------------------------------
+
+    /// go's `TestP2PIsUnlistedPeer`.
+    #[tokio::test]
+    async fn is_unlisted_peer() {
+        let [phonebook, dns, other] = [(); 3].map(|()| PeerId::random());
+        let transport = P2pTransport::start(P2pTransportConfig {
+            bootstrap_peers: vec![format!("/ip4/127.0.0.1/tcp/4190/p2p/{phonebook}")
+                .parse()
+                .unwrap()],
+            ..plain_non_relay_config("test-2809-unlisted")
+        })
+        .await
+        .expect("start transport");
+        let addr: Multiaddr = "/ip4/127.0.0.1/tcp/4191".parse().unwrap();
+        let unlisted = |peer: PeerId| transport.is_unlisted_peer(&peer.to_string());
+
+        assert!(transport.relay_list.set_dns(vec![(dns, addr.clone())]));
+        assert!(!unlisted(phonebook));
+        assert!(!unlisted(dns));
+        assert!(unlisted(other));
+
+        // a later DNS result replaces the earlier one; the phonebook stays
+        assert!(transport.relay_list.set_dns(vec![(other, addr.clone())]));
+        assert!(unlisted(dns));
+        assert!(!unlisted(other));
+        assert!(!unlisted(phonebook));
+        assert!(!transport.relay_list.set_dns(vec![(other, addr)]));
+
+        // a WebSocket peer is not a peer of this network
+        assert!(!transport.is_unlisted_peer("127.0.0.1:4160"));
+        assert!(!transport.is_unlisted_peer(""));
+        transport.stop().await;
+    }
+
+    /// `dnsaddr` records in memory; other domains do not exist.
+    struct FixedDns(Vec<(&'static str, String)>);
+
+    impl algo_p2p::DnsaddrResolver for FixedDns {
+        fn resolve_txt(
+            &self,
+            domain: &str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Vec<String>, String>> + Send + '_>,
+        > {
+            let found: Vec<String> = self
+                .0
+                .iter()
+                .filter(|(name, _)| *name == domain)
+                .map(|(_, addr)| format!("dnsaddr={addr}"))
+                .collect();
+            Box::pin(async move {
+                if found.is_empty() {
+                    return Err("NXDOMAIN".to_string());
+                }
+                Ok(found)
+            })
+        }
+    }
+
+    /// go `dnsLookupBootstrapPeers` with its merge: every domain is looked up,
+    /// one that fails is skipped, and each peer has one address.
+    #[tokio::test]
+    async fn dns_bootstrap_lookup_merges_the_domains() {
+        let mut peers = [PeerId::random(), PeerId::random()];
+        peers.sort();
+        let [a, b] = peers;
+        let dns = P2pDnsBootstrap {
+            domains: ["primary", "missing", "backup"].map(String::from).to_vec(),
+            resolver: Arc::new(FixedDns(vec![
+                ("primary", format!("/ip4/1.1.1.1/tcp/4190/p2p/{a}")),
+                ("primary", "/ip4/1.1.1.2/tcp/4190".to_string()),
+                ("backup", format!("/ip4/1.1.1.3/tcp/4190/p2p/{a}")),
+                ("backup", format!("/ip4/1.1.1.4/tcp/4190/p2p/{b}")),
+            ])),
+        };
+        let want: Vec<(PeerId, Multiaddr)> = vec![
+            (a, "/ip4/1.1.1.3/tcp/4190".parse().unwrap()),
+            (b, "/ip4/1.1.1.4/tcp/4190".parse().unwrap()),
+        ];
+        assert_eq!(dns.lookup().await, want);
+    }
+
+    /// Wait up to 20 s until `ready` holds.
+    async fn wait_until(what: &str, ready: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !ready() {
+            assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn relay_and_its_addr(cfg: P2pTransportConfig) -> (P2pTransport, Multiaddr) {
+        let relay = P2pTransport::start(P2pTransportConfig {
+            listen_multiaddr: Some("/ip4/127.0.0.1/tcp/0".parse().unwrap()),
+            relay_messages: true,
+            ..cfg
+        })
+        .await
+        .expect("start relay");
+        wait_until("a listen address", || !relay.listen_addrs().is_empty()).await;
+        let addr = relay.listen_addrs()[0]
+            .clone()
+            .with(Protocol::P2p(relay.peer_id()));
+        (relay, addr)
+    }
+
+    /// A node with no configured peers dials the relays that its DNS bootstrap
+    /// records name, and lists them.
+    #[tokio::test]
+    async fn relays_from_dns_are_listed_and_dialed() {
+        let (relay, addr) = relay_and_its_addr(plain_non_relay_config("test-2809-dns")).await;
+        let node = P2pTransport::start(P2pTransportConfig {
+            dns_bootstrap: Some(P2pDnsBootstrap {
+                domains: vec!["relays".to_string()],
+                resolver: Arc::new(FixedDns(vec![("relays", addr.to_string())])),
+            }),
+            ..plain_non_relay_config("test-2809-dns")
+        })
+        .await
+        .expect("start node");
+        wait_until("a stream to the relay", || node.stream_peer_count() == 1).await;
+        let relay_id = relay.peer_id().to_string();
+        assert!(!node.is_unlisted_peer(&relay_id));
+        assert_eq!(node.phonebook_relay_peers(), [relay_id]);
+        node.stop().await;
+        relay.stop().await;
+    }
+
+    /// Gives each transaction the verdict in its first byte, and records the
+    /// message.
+    struct VerdictHandler(mpsc::UnboundedSender<IncomingMessage>);
+
+    #[async_trait]
+    impl algo_network::handler::MessageValidatorHandler for VerdictHandler {
+        async fn validate(
+            &self,
+            _msg: &IncomingMessage,
+        ) -> Option<algo_network::handler::ValidatedMessage> {
+            Some(algo_network::handler::ValidatedMessage(Box::new(())))
+        }
+
+        async fn handle(
+            &self,
+            msg: IncomingMessage,
+            _validated: algo_network::handler::ValidatedMessage,
+        ) -> algo_network::OutgoingMessage {
+            let action = match msg.data[0] {
+                b'a' => ForwardingPolicy::Accept,
+                b'i' => ForwardingPolicy::Ignore,
+                _ => ForwardingPolicy::Disconnect,
+            };
+            let _ = self.0.send(msg);
+            algo_network::OutgoingMessage {
+                action,
+                tag: Tag::Transaction,
+                payload: Vec::new(),
+                topics: None,
+            }
+        }
+    }
+
+    fn install_verdicts(node: &P2pTransport) -> mpsc::UnboundedReceiver<IncomingMessage> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        node.register_validator_handlers(vec![TaggedMessageValidatorHandler {
+            tag: Tag::Transaction,
+            handler: Arc::new(VerdictHandler(tx)),
+        }]);
+        rx
+    }
+
+    /// go `txTopicValidator`: pubsub forwards a transaction only once this
+    /// node's handler has accepted it, and a peer whose transaction is refused
+    /// outright is dropped. Line topology: `far` hears from `source` only
+    /// through `middle`.
+    #[tokio::test]
+    async fn pubsub_forwards_only_accepted_transactions() {
+        let cfg = || plain_non_relay_config("test-2809-verdict");
+        let (middle, addr) = relay_and_its_addr(cfg()).await;
+        let mut at_middle = install_verdicts(&middle);
+        let dialer = || P2pTransportConfig {
+            bootstrap_peers: vec![addr.clone()],
+            relay_messages: true,
+            ..cfg()
+        };
+        let source = P2pTransport::start(dialer()).await.expect("start source");
+        let far = P2pTransport::start(dialer()).await.expect("start far");
+        // `source` dials nobody else, and accepting everything here would hide a
+        // direct path from it to `far`.
+        let mut at_far = install_verdicts(&far);
+        let _at_source = install_verdicts(&source);
+        wait_until("both peers of the middle node", || {
+            middle.stream_peer_count() == 2
+        })
+        .await;
+        // let the gossipsub mesh form (its heartbeat is one second)
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        let publish = |data: &[u8]| {
+            source.publish(Tag::Transaction, data.to_vec()).unwrap();
+        };
+        publish(b"ignored");
+        publish(b"accepted");
+        let timeout = Duration::from_secs(10);
+        for _ in 0..2 {
+            let msg = tokio::time::timeout(timeout, at_middle.recv())
+                .await
+                .expect("the middle node gets both")
+                .unwrap();
+            assert_eq!(msg.sender, source.peer_id().to_string());
+            // the middle node did not dial the sender
+            assert!(!msg.outgoing);
+        }
+        let msg = tokio::time::timeout(timeout, at_far.recv())
+            .await
+            .expect("an accepted transaction is forwarded")
+            .unwrap();
+        assert_eq!(msg.data, b"accepted");
+        // `far` dialed the middle node, which is in its phonebook
+        assert_eq!(msg.sender, middle.peer_id().to_string());
+        assert!(msg.outgoing);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(at_far.try_recv().is_err(), "an ignored one is not");
+
+        publish(b"refused");
+        wait_until("the peer is dropped", || middle.stream_peer_count() == 1).await;
+        assert!(at_far.try_recv().is_err());
+        for node in [source, far, middle] {
+            node.stop().await;
+        }
     }
 }

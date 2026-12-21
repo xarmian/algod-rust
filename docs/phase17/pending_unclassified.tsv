@@ -8,13 +8,9 @@ parity_daemon_node.md	TestCatchupReqsServesHostsInTurn	#2812
 parity_daemon_node.md	TestHTTPBlockMemoryPerHost	#2812
 parity_daemon_node.md	TestLedgerServiceWriteDeadline	#2812
 parity_data_misc.md	TestDeleteStateProofKeysDoesNotHoldCacheLockWhenWriteQueueIsFull	#2824
-parity_data_misc.md	TestP2PBridgeLimiterSenderFirst	#2809
 parity_data_misc.md	TestParticipationFlushWaitsForProducer	#2824
 parity_data_misc.md	TestParticipationWriteQueueFull	#2824
 parity_data_misc.md	TestParticipation_RegisterActiveDoesNotWaitForWriteQueue	#2824
-parity_data_misc.md	TestTxHandlerAppLimiterP2PBacklogThreshold	#2809
-parity_data_misc.md	TestTxHandlerP2PRelayAllowedCounts	#2809
-parity_data_misc.md	TestTxgroupToSenderKeys	#2809
 parity_ledger_core.md	TestCompactDeltasAllocation	#2825
 parity_network.md	TestCapabilities_PeersForCapabilityFiltersAddrs	#2815
 parity_network.md	TestDHTProviderAddrsFiltered	#2815
@@ -24,7 +20,6 @@ parity_network.md	TestFilterProviderAddrs	#2815
 parity_network.md	TestHTTPRequestBodyReadTimeout	#2810
 parity_network.md	TestIncomingConnectionLimitsCountPending	#2810
 parity_network.md	TestNewStreamOnConn	#2816
-parity_network.md	TestP2PIsUnlistedPeer	#2809
 parity_network.md	TestP2PRemovePeerKeepsOpenPeer	#2817
 parity_network.md	TestPrioResponseHandlerFirstResponseOnly	#2813
 parity_network.md	TestPrioResponseReplay	#2813

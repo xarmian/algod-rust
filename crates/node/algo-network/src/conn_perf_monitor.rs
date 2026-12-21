@@ -532,6 +532,7 @@ mod tests {
             received_at,
             peer: None,
             sender_routing_addr: None,
+            outgoing: false,
         }
     }
 
@@ -695,6 +696,7 @@ mod tests {
                 received_at: self.received_at,
                 peer: self.peer.clone(),
                 sender_routing_addr: self.sender_routing_addr.clone(),
+                outgoing: self.outgoing,
             }
         }
     }

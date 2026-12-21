@@ -3556,6 +3556,7 @@ pub(crate) mod tests {
             enable_vote_compression: true,
             enable_gossip_service: listener_gossip,
             disable_v22_protocol: false,
+            dns_bootstrap: None,
         })
         .await
         .expect("start listener");
@@ -3588,6 +3589,7 @@ pub(crate) mod tests {
             enable_vote_compression: true,
             enable_gossip_service: true,
             disable_v22_protocol: false,
+            dns_bootstrap: None,
         })
         .await
         .expect("start dialer");

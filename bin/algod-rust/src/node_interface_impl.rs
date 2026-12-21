@@ -383,6 +383,8 @@ pub struct AlgodNodeInterface {
     /// for inbound TX traffic — `None` for read-only/test contexts, same
     /// lifetime rules as `tx_pool_remember_counter`.
     tx_pool_check_counter: Option<Arc<algo_network::TxPoolCheckCounter>>,
+    /// See [`Self::with_p2p_relay_counters`].
+    p2p_relay_counters: Option<Arc<algo_network::P2pRelayCounters>>,
     /// The WebSocket gossip network, if this node has one active
     /// (`NetworkMode::WsOnly`/`Hybrid`). Backs `GET /v2/node/peers`'
     /// `"ws"`-typed entries via [`GossipNode::get_peers`]. `None` for
@@ -473,6 +475,7 @@ impl AlgodNodeInterface {
             apply_stall_tracker: None,
             tx_pool_remember_counter: None,
             tx_pool_check_counter: None,
+            p2p_relay_counters: None,
             ws_network: None,
             p2p_network: None,
             enable_developer_api_cfg: false,
@@ -679,6 +682,17 @@ impl AlgodNodeInterface {
         counter: Arc<algo_network::TxPoolCheckCounter>,
     ) -> Self {
         self.tx_pool_check_counter = Some(counter);
+        self
+    }
+
+    /// Attach the counters of the P2P transaction messages that a hybrid
+    /// node's relay limits counted, so `GET /metrics` reports them.
+    #[must_use]
+    pub fn with_p2p_relay_counters(
+        mut self,
+        counters: Arc<algo_network::P2pRelayCounters>,
+    ) -> Self {
+        self.p2p_relay_counters = Some(counters);
         self
     }
 
@@ -2832,6 +2846,9 @@ impl NodeInterface for AlgodNodeInterface {
         if let Some(counter) = self.tx_pool_check_counter.as_ref() {
             text.push_str(&counter.to_prometheus_text());
         }
+        if let Some(counters) = self.p2p_relay_counters.as_ref() {
+            text.push_str(&counters.to_prometheus_text());
+        }
         // Issue #1725: live catchpoint catchups that completed vs. stopped
         // short of their replay target (empty until one has finished).
         if let Some(manager) = self.catchup_manager.as_ref() {
@@ -4394,6 +4411,7 @@ mod tests {
             .with_agreement_message_counters(agreement_counters)
             .with_tx_pool_remember_counter(remember_counter)
             .with_tx_pool_check_counter(check_counter)
+            .with_p2p_relay_counters(Arc::default())
             .with_pool(pool);
         let text = adapter.metrics_exposition().expect("exposition available");
         assert!(text.contains("algod_rust_agreement_"));
@@ -4401,6 +4419,14 @@ mod tests {
         assert!(text.contains("algod_tx_pool_reeval_"));
         assert!(text.contains("algod_transaction_messages_txpool_remember_err_"));
         assert!(text.contains("algod_transaction_messages_txpool_check_err_"));
+        for name in [
+            "within_relay_limits",
+            "not_bridged_app_address",
+            "not_bridged_sender",
+        ] {
+            let line = format!("\nalgod_transaction_messages_p2p_{name} 0\n");
+            assert!(text.contains(&line), "{line}");
+        }
     }
 
     /// Issue #2151: go exposes the pool size as the `algod_tx_pool_count`

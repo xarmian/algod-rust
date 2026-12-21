@@ -544,6 +544,40 @@ impl algo_network::IdentityDedupHook for LegIdentityDedupHook {
     }
 }
 
+/// The two networks of a hybrid node as the transaction handler sees them (go
+/// `data.HybridRelayer`).
+pub struct HybridTxRelayer {
+    pub ws: Arc<dyn GossipNode>,
+    pub p2p: Arc<crate::commands::p2p_transport::P2pTransport>,
+}
+
+impl HybridTxRelayer {
+    async fn relay_on(net: &dyn GossipNode, data: Vec<u8>, except: &str) {
+        let except: Arc<dyn Peer> = Arc::new(algo_network::AddrPeer(except.to_string()));
+        if let Err(e) = net.relay(Tag::Transaction, data, false, Some(except)).await {
+            tracing::debug!(error = %e, "relaying a transaction failed");
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl algo_network::HybridRelayer for HybridTxRelayer {
+    async fn relay(&self, data: Vec<u8>, except: &str) {
+        tokio::join!(
+            Self::relay_on(&*self.ws, data.clone(), except),
+            Self::relay_on(&*self.p2p, data, except),
+        );
+    }
+
+    async fn bridge_p2p_to_ws(&self, data: Vec<u8>, except: &str) {
+        Self::relay_on(&*self.ws, data, except).await;
+    }
+
+    fn is_unlisted_p2p_peer(&self, sender: &str) -> bool {
+        self.p2p.is_unlisted_peer(sender)
+    }
+}
+
 #[async_trait]
 impl GossipNode for DualGossipNode {
     fn address(&self) -> (String, bool) {
@@ -1168,6 +1202,7 @@ mod tests {
                 enable_vote_compression: true,
                 enable_gossip_service: true,
                 disable_v22_protocol: false,
+                dns_bootstrap: None,
             }
         }
 
@@ -1264,6 +1299,7 @@ mod tests {
                 enable_vote_compression: true,
                 enable_gossip_service: true,
                 disable_v22_protocol: false,
+                dns_bootstrap: None,
             }
         }
 

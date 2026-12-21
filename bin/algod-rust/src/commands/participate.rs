@@ -70,7 +70,9 @@ use crate::commands::network_common::{
     resolve_automatic_catchpoint_config, resolve_fallback_dns_resolver, resolve_gossip_fanout,
     resolve_retention_config,
 };
-use crate::commands::p2p_transport::{NetworkMode, P2pOptions, P2pTransport, P2pTransportConfig};
+use crate::commands::p2p_transport::{
+    NetworkMode, P2pDnsBootstrap, P2pOptions, P2pTransport, P2pTransportConfig, ResolvedP2p,
+};
 use crate::config::RestConfig;
 use crate::live_catchup::NormalSyncControl;
 use crate::node_interface_impl::{AlgodNodeInterface, NodeInterfaceConfig};
@@ -5465,8 +5467,7 @@ pub(crate) fn pool_config_from_local(local: &algo_config::Local) -> PoolConfig {
 /// go — `util.NewElasticRateLimiter`'s per-peer *reservation/fairness*
 /// guarantee (`data/txHandler.go:189-199`) — is a separate mechanism, now
 /// built as [`algo_network::TxBacklogPeerLimiter`] (issue #1195) and wired
-/// alongside this capacity at both `TxTagHandler` construction call sites
-/// below (WS-gossip and P2P), gated by the same
+/// alongside this capacity into the node's `TxTagHandler`, gated by the same
 /// `enable_tx_backlog_rate_limiting` flag; see that struct's module doc for
 /// the full design.
 pub(crate) fn tx_backlog_queue_capacity_from_local(local: &algo_config::Local) -> usize {
@@ -7068,6 +7069,51 @@ async fn start_ws_gossip(
     Ok(ListenNetFileGuard(listen_net_file))
 }
 
+/// The DNS bootstrap records of a P2P node's relays (go `DNSBootstrapArray`).
+/// None on a private network, or if the operator named peers to connect to:
+/// go's `-p` flag clears `DNSBootstrapID`.
+fn p2p_dns_bootstrap(
+    network: &str,
+    ws_peers: &[String],
+    p2p: &ResolvedP2p,
+    dns_bootstrap_override: Option<&str>,
+    node_config: &algo_config::Local,
+) -> Option<P2pDnsBootstrap> {
+    genesis_id_for(network)?;
+    if !ws_peers.is_empty() || !p2p.bootstrap_peers.is_empty() {
+        return None;
+    }
+    let (template, overridden) = crate::commands::network_common::effective_dns_bootstrap(
+        network,
+        dns_bootstrap_override,
+        &node_config.dns_bootstrap_id,
+    );
+    let entries =
+        match algo_network::dns_bootstrap::parse_dns_bootstrap_array(template, network, overridden)
+        {
+            Ok(entries) => entries,
+            Err(e) => {
+                warn!(error = %e, "invalid DNSBootstrapID; no P2P relays from DNS");
+                return None;
+            }
+        };
+    let domains: Vec<String> = entries
+        .into_iter()
+        .flat_map(|e| [e.primary_srv_bootstrap, e.backup_srv_bootstrap])
+        .filter(|domain| !domain.is_empty())
+        .collect();
+    (!domains.is_empty()).then(|| P2pDnsBootstrap {
+        domains,
+        // go passes no fallback resolver here
+        resolver: Arc::new(
+            algo_p2p::HickoryDnsaddrResolver::new_with_dnssec_validation(
+                None,
+                node_config.dns_security_txt_enforced(),
+            ),
+        ),
+    })
+}
+
 /// The WS leg of a Hybrid node, as go's `NewHybridP2PNetwork`
 /// (`network/hybridNetwork.go:66-80`) builds it before `Start` (`:209`):
 /// the identity scheme signs with the P2P key (`p2pnet.peerIDSigner()`),
@@ -8028,14 +8074,10 @@ pub async fn run(
     }
     let pool = Arc::new(pool);
     // Issue #1134: inbound-gossip tx-handler per-tag `pool.remember()`
-    // failure counters, shared across every `TxTagHandler` this node
-    // registers (WS-gossip and P2P both route inbound TX traffic through
-    // their own handler instance -- see the `TxTagHandler::new(...)` call
-    // sites below), mirroring go's single node-wide `TxHandler` counter.
+    // failure counters of the node's one `TxTagHandler`.
     let tx_pool_remember_counter = Arc::new(algo_network::TxPoolRememberCounter::new());
     // Issue #1251: inbound-gossip tx-handler per-tag `pool.test()`
-    // (`checkAlreadyCommitted`-equivalent) rejection counters, shared the
-    // same way as `tx_pool_remember_counter` above.
+    // (`checkAlreadyCommitted`-equivalent) rejection counters.
     let tx_pool_check_counter = Arc::new(algo_network::TxPoolCheckCounter::new());
     // StreamToBatch-equivalent async worker pool (issue #1017) wired into
     // the live gossip tx-admission path (issue #1043): every inbound TX-tag
@@ -8076,11 +8118,8 @@ pub async fn run(
     ));
     // Application-call excessive-rate-limiter (ARL) (issue #821): protects
     // pool-admission resources from any single application generating
-    // excessive gossip-pushed transaction volume or eval failures. Shared
-    // (same `Arc`) across every `TxTagHandler` registered below (WS-gossip
-    // and, if enabled, the libp2p P2P transport) so a single node-wide
-    // limiter sees traffic from both transports, mirroring go-algorand's
-    // single `TxHandler.appLimiter`. See
+    // excessive gossip-pushed transaction volume or eval failures (go
+    // `TxHandler.appLimiter`). See
     // `algo_pool::app_rate_limiter`'s module doc and
     // `algo_network::tx_tag_handler`'s module doc for the full design and
     // the go-algorand trace establishing this as the correct wiring point.
@@ -8093,17 +8132,6 @@ pub async fn run(
             ),
         ))
     });
-    // Mirrors go's `appLimiterBacklogThreshold = int(float64(TxBacklogSize) *
-    // float64(TxBacklogAppRateLimitingCongestionPct) / 100)`, applied here
-    // to `node_config.tx_pool_size` (issue #1149: now `config.json`-driven
-    // rather than always `PoolConfig::default()`'s hardcoded value) since
-    // algod-rust's `TxTagHandler` checks pool occupancy rather than a
-    // separate backlog-queue depth (see that module's doc comment for why).
-    let app_rate_limiter_congestion_threshold = ((node_config.tx_pool_size.max(0) as f64)
-        * (node_config
-            .tx_backlog_app_rate_limiting_congestion_pct
-            .max(0) as f64)
-        / 100.0) as usize;
     // Serve blocks to peers, both over HTTP (`/v1/{genesisID}/block/{round}`)
     // and over gossip (`UniEnsBlockReq`). Registered before `start_arc()` so
     // the routes exist the moment the listener accepts its first connection.
@@ -8181,10 +8209,8 @@ pub async fn run(
 
     // `TxBacklogSize`/`TxBacklogReservedCapacityPerPeer`/
     // `EnableTxBacklogRateLimiting` (issue #1190): the bounded backlog
-    // admission queue's real capacity, shared by every `TxTagHandler` this
-    // node registers below (WS-gossip and, if enabled, P2P), mirroring
-    // go's single node-wide `TxHandler.backlogQueue` capacity computed once
-    // in `MakeTxHandler` and reused across transports.
+    // admission queue's real capacity, go's `TxHandler.backlogQueue`
+    // capacity computed in `MakeTxHandler`.
     let tx_backlog_queue_capacity = tx_backlog_queue_capacity_from_local(&node_config);
 
     // Per-peer backlog-admission fairness gate (issue #1195), go's
@@ -8214,36 +8240,38 @@ pub async fn run(
         ))
     });
 
-    let mut ws_tx_tag_handler =
-        algo_network::TxTagHandler::new(pool.clone(), tx_seen_cache.clone())
-            .with_batch_verifier(batch_verifier.clone())
-            .with_remember_counter(tx_pool_remember_counter.clone())
-            .with_check_counter(tx_pool_check_counter.clone())
-            // go v5.1.1's `processIncomingTxn` rejects a non-canonical raw
-            // encoding like the P2P entry point does, so the handler's
-            // canonical-encoding gate (on by default) covers WS-gossip too.
-            //
-            // Phase 17 network-parity deep pass (`TestLineNetwork` row,
-            // `docs/phase17/parity_network.md`): relay an inbound gossip
-            // group to this node's *other* WS-gossip peers (excluding the
-            // sender) once it is admitted into the pool, mirroring go's
-            // `TxHandler.net.Relay(...)` — see `TxTagHandler::with_relay`'s
-            // doc comment. `WebsocketNetwork::relay` itself already
-            // no-ops when this node isn't relaying messages
-            // (`effective_relay_messages()`), matching go's
-            // `wn.relayMessages` gate.
-            .with_relay(gossip_node.clone() as Arc<dyn GossipNode>);
-    if let Some(limiter) = &tx_backlog_peer_limiter {
-        ws_tx_tag_handler = ws_tx_tag_handler.with_backlog_peer_limiter(limiter.clone());
+    // go's node has one `TxHandler`: its caches, backlog and limiters see the
+    // transactions of both transports.
+    //
+    // A group is relayed to this node's other peers once the pool has it (go
+    // `TxHandler.net.Relay(...)`; `TestLineNetwork` row in
+    // `docs/phase17/parity_network.md`). The P2P transport does not exist yet, so
+    // with it active the relay target is set below, before its first message.
+    let mut tx_tag_handler = algo_network::TxTagHandler::new(pool.clone(), tx_seen_cache.clone())
+        .with_batch_verifier(batch_verifier.clone())
+        .with_remember_counter(tx_pool_remember_counter.clone())
+        .with_check_counter(tx_pool_check_counter.clone());
+    if let Some(limiter) = tx_backlog_peer_limiter {
+        tx_tag_handler = tx_tag_handler.with_backlog_peer_limiter(limiter);
     }
-    let mut ws_tx_tag_handler = ws_tx_tag_handler.with_backlog_queue(tx_backlog_queue_capacity);
-    if let Some(limiter) = &app_rate_limiter {
-        ws_tx_tag_handler = ws_tx_tag_handler
-            .with_app_rate_limiter(limiter.clone(), app_rate_limiter_congestion_threshold);
+    if let Some(limiter) = app_rate_limiter {
+        tx_tag_handler = tx_tag_handler.with_app_rate_limiter(
+            limiter,
+            algo_network::AppLimiterThresholds::new(
+                node_config.tx_backlog_size.max(0) as usize,
+                node_config.tx_backlog_app_rate_limiting_congestion_pct,
+            ),
+        );
     }
+    let tx_relay = tx_tag_handler.relay_target();
+    if !network_mode.p2p_active() {
+        let _ = tx_relay.set(algo_network::TxRelay::Net(gossip_node.clone()));
+    }
+    let tx_tag_handler = Arc::new(tx_tag_handler.with_backlog_queue(tx_backlog_queue_capacity));
+    let p2p_relay_counters = Arc::new(algo_network::P2pRelayCounters::default());
     let mut gossip_handlers = vec![algo_network::handler::TaggedMessageHandler {
         tag: algo_network::Tag::Transaction,
-        handler: Arc::new(ws_tx_tag_handler),
+        handler: tx_tag_handler.clone(),
     }];
     // `EnableGossipBlockService` (go default: true, matching algod-rust's
     // prior always-on behavior) — gate the UniEnsBlockReq gossip-tag
@@ -8472,6 +8500,13 @@ pub async fn run(
                     // `TestP2PMetainfoV1vsV22`-parity test hook (mirrors go's
                     // own test-only `disableV22Protocol` package var).
                     disable_v22_protocol: false,
+                    dns_bootstrap: p2p_dns_bootstrap(
+                        network,
+                        peers,
+                        &resolved_p2p,
+                        dns_bootstrap_override,
+                        &node_config,
+                    ),
                 },
                 hybrid_identity.as_ref().map(|identity| {
                     Arc::new(dual_gossip_node::LegIdentityDedupHook::new(
@@ -8508,29 +8543,33 @@ pub async fn run(
         // P2P `/algorand-ws` stream now writes back a handler's `Respond`
         // result (see `p2p_transport.rs`'s `spawn_ws_peer`), but only if a
         // handler is actually registered here to produce one.
-        let mut p2p_tx_tag_handler =
-            algo_network::TxTagHandler::new(pool.clone(), tx_seen_cache.clone())
-                .with_batch_verifier(batch_verifier.clone())
-                .with_remember_counter(tx_pool_remember_counter.clone())
-                .with_check_counter(tx_pool_check_counter.clone())
-                // Same relay wiring as the WS-gossip handler above, over
-                // the P2P transport's own `GossipNode` impl (which fans a
-                // relayed `TX` message out over gossipsub, go's real P2P
-                // relay path for the `TX` tag — see `p2p_transport.rs`'s
-                // module doc).
-                .with_relay(transport.clone() as Arc<dyn GossipNode>);
-        if let Some(limiter) = &tx_backlog_peer_limiter {
-            p2p_tx_tag_handler = p2p_tx_tag_handler.with_backlog_peer_limiter(limiter.clone());
-        }
-        let mut p2p_tx_tag_handler =
-            p2p_tx_tag_handler.with_backlog_queue(tx_backlog_queue_capacity);
-        if let Some(limiter) = &app_rate_limiter {
-            p2p_tx_tag_handler = p2p_tx_tag_handler
-                .with_app_rate_limiter(limiter.clone(), app_rate_limiter_congestion_threshold);
-        }
+        //
+        // Transactions that arrive over pubsub go through the validator, whose
+        // verdict decides whether they are forwarded.
+        let _ = tx_relay.set(if matches!(network_mode, NetworkMode::Hybrid) {
+            algo_network::TxRelay::Hybrid {
+                net: Arc::new(dual_gossip_node::HybridTxRelayer {
+                    ws: gossip_node.clone(),
+                    p2p: transport.clone(),
+                }),
+                // Without relaying there are no WebSocket peers to relay to, and
+                // the node must keep forwarding over P2P.
+                limiter: (is_listen_server || node_config.force_relay_messages)
+                    .then(algo_pool::P2pBridgeLimiter::new),
+                counters: p2p_relay_counters.clone(),
+            }
+        } else {
+            algo_network::TxRelay::Net(transport.clone())
+        });
+        transport.register_validator_handlers(vec![
+            algo_network::handler::TaggedMessageValidatorHandler {
+                tag: algo_network::Tag::Transaction,
+                handler: Arc::new(algo_network::TxTopicValidator(tx_tag_handler.clone())),
+            },
+        ]);
         let mut p2p_handlers = vec![algo_network::handler::TaggedMessageHandler {
             tag: algo_network::Tag::Transaction,
-            handler: Arc::new(p2p_tx_tag_handler),
+            handler: tx_tag_handler.clone(),
         }];
         // See the matching `enable_gossip_block_service` gate on the
         // WS-gossip registration above (issue #748).
@@ -8919,6 +8958,7 @@ pub async fn run(
             .with_tx_pool_remember_counter(tx_pool_remember_counter.clone())
             // Issue #1251: inbound-gossip pool.test() rejection counters.
             .with_tx_pool_check_counter(tx_pool_check_counter.clone())
+            .with_p2p_relay_counters(p2p_relay_counters.clone())
             // `GET /v2/node/peers` (issue #673): the WS gossip network is
             // always constructed (even in P2P-only mode it just reports no
             // connections — the "no leak" guarantee above), so it's always
@@ -9739,6 +9779,41 @@ mod tests {
             cfg.proposal_assembly_time,
             default_cfg.proposal_assembly_time
         );
+    }
+
+    /// go looks its relays up in DNS unless `-p` names peers (which clears
+    /// `DNSBootstrapID`), also at the backup domain.
+    #[test]
+    fn p2p_dns_bootstrap_domains_come_from_the_bootstrap_id() {
+        let config = algo_config::Local::default();
+        let domains = |network: &str, ws_peers: &[String], bootstrap: &[&str], id: Option<&str>| {
+            let p2p = P2pOptions {
+                p2p_bootstrap_peers: bootstrap.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            };
+            p2p_dns_bootstrap(network, ws_peers, &p2p.resolve(), id, &config).map(|d| d.domains)
+        };
+        assert_eq!(
+            domains("mainnet", &[], &[], None).unwrap(),
+            ["mainnet.algorand.network", "mainnet.algorand.net"]
+        );
+        assert_eq!(
+            domains(
+                "mainnet",
+                &[],
+                &[],
+                Some("<network>.example.org;other.example")
+            )
+            .unwrap(),
+            ["mainnet.example.org", "other.example"]
+        );
+        assert_eq!(domains("mainnet", &[], &[], Some("")), None);
+        assert_eq!(
+            domains("mainnet", &["1.2.3.4:4160".into()], &[], None),
+            None
+        );
+        assert_eq!(domains("mainnet", &[], &["/ip4/1.2.3.4/tcp/1"], None), None);
+        assert_eq!(domains("some-private-net", &[], &[], None), None);
     }
 
     // ── Issue #1190: TxBacklogSize/TxBacklogReservedCapacityPerPeer/
@@ -11093,6 +11168,7 @@ mod tests {
             enable_vote_compression: true,
             enable_gossip_service: true,
             disable_v22_protocol: false,
+            dns_bootstrap: None,
         })
         .await
         .expect("P2P transport starts");

@@ -104,38 +104,46 @@ impl HickoryDnsaddrResolver {
     /// Create a new resolver. `fallback_dns` is an optional IP address used
     /// as a fallback when the system resolver fails.
     pub fn new(fallback_dns: Option<String>) -> Self {
+        Self::new_with_dnssec_validation(fallback_dns, true)
+    }
+
+    /// [`Self::new`], checking DNSSEC signatures only if `validate` (go's
+    /// `NewMultiaddrDNSResolveController(secure, ..)`).
+    pub fn new_with_dnssec_validation(fallback_dns: Option<String>, validate: bool) -> Self {
         Self {
-            system: HickoryStage::new(|| Self::system_resolver().map_err(|e| e.to_string())),
+            system: HickoryStage::new(move || {
+                Self::system_resolver(validate).map_err(|e| e.to_string())
+            }),
             fallback: fallback_dns.map(|addr| {
                 HickoryStage::new(move || {
-                    Self::fallback_resolver(&addr)
+                    Self::fallback_resolver(&addr, validate)
                         .ok_or_else(|| "fallback address could not be parsed".to_string())
                 })
             }),
-            default: HickoryStage::new(|| Ok(Self::default_resolver())),
+            default: HickoryStage::new(move || Ok(Self::default_resolver(validate))),
         }
     }
 
-    fn build_resolver(config: ResolverConfig) -> TokioResolver {
+    fn build_resolver(config: ResolverConfig, validate: bool) -> TokioResolver {
         let provider = TokioRuntimeProvider::default();
         let mut builder = TokioResolver::builder_with_config(config, provider);
         let opts = builder.options_mut();
-        opts.validate = true;
+        opts.validate = validate;
         opts.try_tcp_on_error = true;
         builder
             .build()
             .expect("resolver build only fails on invalid TLS/QUIC config; ours is plain UDP/TCP")
     }
 
-    fn system_resolver() -> Result<TokioResolver, ResolveError> {
+    fn system_resolver(validate: bool) -> Result<TokioResolver, ResolveError> {
         let mut builder = TokioResolver::builder_tokio()?;
         let opts = builder.options_mut();
-        opts.validate = true;
+        opts.validate = validate;
         opts.try_tcp_on_error = true;
         builder.build()
     }
 
-    fn fallback_resolver(addr: &str) -> Option<TokioResolver> {
+    fn fallback_resolver(addr: &str, validate: bool) -> Option<TokioResolver> {
         let ip: IpAddr = addr.parse().ok()?;
         let ips = [ip];
         let group = ServerGroup {
@@ -144,14 +152,14 @@ impl HickoryDnsaddrResolver {
             path: "",
         };
         let config = ResolverConfig::udp_and_tcp(&group);
-        Some(Self::build_resolver(config))
+        Some(Self::build_resolver(config, validate))
     }
 
-    fn default_resolver() -> TokioResolver {
+    fn default_resolver(validate: bool) -> TokioResolver {
         let mut name_servers: Vec<_> = CLOUDFLARE.udp_and_tcp().collect();
         name_servers.extend(GOOGLE.udp_and_tcp());
         let config = ResolverConfig::from_name_servers(name_servers);
-        Self::build_resolver(config)
+        Self::build_resolver(config, validate)
     }
 
     async fn do_lookup(resolver: &TokioResolver, name: &str) -> Result<Vec<String>, ResolveError> {
@@ -379,10 +387,15 @@ mod tests {
     /// 1232-byte EDNS buffer, DO bit, TCP retry (`TestQueryAdvertisesReducedEDNSBuffer`).
     #[test]
     fn dnsaddr_resolvers_validate_with_a_1232_byte_edns_buffer_and_tcp_retry() {
-        let resolver = HickoryDnsaddrResolver::default_resolver();
+        let resolver = HickoryDnsaddrResolver::default_resolver(true);
         let opts = resolver.options();
         assert!(opts.validate && opts.edns0 && opts.try_tcp_on_error);
         assert_eq!(opts.edns_payload_len, 1232);
+        assert!(
+            !HickoryDnsaddrResolver::default_resolver(false)
+                .options()
+                .validate
+        );
     }
 
     /// go v5.1.1 `TestSelectRRSet` / `TestLookupRejectsSignedRRSetFromAnotherName`:
@@ -663,7 +676,7 @@ mod tests {
         let counter = std::sync::Arc::clone(&created);
         let stage = HickoryStage::new(move || {
             counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(HickoryDnsaddrResolver::default_resolver())
+            Ok(HickoryDnsaddrResolver::default_resolver(true))
         });
         assert_eq!(created.load(std::sync::atomic::Ordering::SeqCst), 0);
         let first = stage.get().unwrap();
