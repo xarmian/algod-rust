@@ -57,6 +57,12 @@ pub const SIG_SCHEME_FALCON1024: [u8; 2] = *b"f1";
 pub const SIG_SCHEME_FALCON512: [u8; 2] = *b"f5";
 /// `protocol.SigSchemeEd25519` (`ed`): Ed25519 with a salted-address profile.
 pub const SIG_SCHEME_ED25519: [u8; 2] = *b"ed";
+/// `protocol.SigSchemeMLDSA44` (`m4`): ML-DSA-44 (FIPS 204), pure, with an empty context.
+pub const SIG_SCHEME_MLDSA44: [u8; 2] = *b"m4";
+/// `protocol.SigSchemeMLDSA65` (`m6`): ML-DSA-65 (FIPS 204), pure, with an empty context.
+pub const SIG_SCHEME_MLDSA65: [u8; 2] = *b"m6";
+/// `protocol.SigSchemeMLDSA87` (`m8`): ML-DSA-87 (FIPS 204), pure, with an empty context.
+pub const SIG_SCHEME_MLDSA87: [u8; 2] = *b"m8";
 /// `protocol.SigSchemeLogicSig` (`ls`): a LogicSig account; the program takes the
 /// place of the public key and its evaluation is the authorization.
 pub const SIG_SCHEME_LOGIC_SIG: [u8; 2] = *b"ls";
@@ -240,7 +246,7 @@ pub fn canonical_address_salt(
 mod tests {
     use super::*;
 
-    /// go v5.1's `TestSigSchemes` (`protocol/sig_scheme_test.go`, #2543): every
+    /// go v5.1.2's `TestSigSchemes` (`protocol/sig_scheme_test.go`, #2543, #2800): every
     /// registered scheme's wire literal is printable ASCII and no two collide.
     #[test]
     fn sig_scheme_literals_are_printable_ascii_and_distinct() {
@@ -248,6 +254,9 @@ mod tests {
             SIG_SCHEME_ED25519,
             SIG_SCHEME_FALCON1024,
             SIG_SCHEME_FALCON512,
+            SIG_SCHEME_MLDSA44,
+            SIG_SCHEME_MLDSA65,
+            SIG_SCHEME_MLDSA87,
             SIG_SCHEME_LOGIC_SIG,
         ];
         let mut seen = std::collections::HashSet::new();

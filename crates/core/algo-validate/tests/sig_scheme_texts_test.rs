@@ -18,8 +18,9 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Every signature scheme (`f1`, `f5`, `ed`, `ls`) of go-algorand v5.1.1-stable
-//! under the `future` protocol, pinned to go (issue #2546).
+//! Every signature scheme (`f1`, `f5`, `ed`, `m4`, `m6`, `m8`, `ls`) of
+//! go-algorand v5.1.2-stable under the `future` protocol, pinned to go (issues
+//! #2546, #2800).
 //!
 //! `fixtures/sig_scheme_texts.jsonl` is produced by
 //! `tools/sig-scheme-text-oracle`: go builds, per scheme and per variant of the
@@ -61,7 +62,7 @@ fn sig_scheme_cases_match_go_on_the_pool_path() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).expect("fixture line is JSON"))
         .collect();
-    assert_eq!(cases.len(), 90, "fixture must carry every case");
+    assert_eq!(cases.len(), 228, "fixture must carry every case");
 
     let mut mismatches = Vec::new();
     let mut accepted = 0;
@@ -119,13 +120,13 @@ fn sig_scheme_cases_match_go_on_the_pool_path() {
     }
     assert!(
         mismatches.is_empty(),
-        "{} of {} cases differ from go v5.1.1:\n{}",
+        "{} of {} cases differ from go v5.1.2:\n{}",
         mismatches.len(),
         cases.len(),
         mismatches.join("\n")
     );
     assert_eq!(
-        accepted, 7,
-        "go accepts the six valid key-scheme cases and the valid ls case"
+        accepted, 13,
+        "go accepts the twelve valid key-scheme cases and the valid ls case"
     );
 }

@@ -18,8 +18,9 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Parity oracle for algod-rust issue #2546: go-algorand v5.1.1-stable's
-// SaltedKeySig for every signature scheme (f1, f5, ed, ls) under the `future`
+// Parity oracle for algod-rust issues #2546 and #2800: go-algorand
+// v5.1.2-stable's SaltedKeySig for every signature scheme (f1, f5, ed, m4, m6,
+// m8, ls) under the `future`
 // protocol, which enables them all. For each scheme and each variant of the
 // envelope it builds a SignedTxn (top-level `pqsig`, and for the key schemes a
 // delegated LogicSig), runs it through verify.TxnGroup (the pool path) and
@@ -62,6 +63,14 @@ import (
 var schemeOracleProgram = []byte{0x06, 0x81, 0x01}
 
 // #pragma version 14; pushbytes "open sesame"; arg_0; ==
+// mldsaHintSize is FIPS 204's omega and k: the hint is the signature's last
+// omega + k bytes, omega indices and then k cumulative limits.
+var mldsaHintSize = map[protocol.SigScheme][2]int{
+	protocol.SigSchemeMLDSA44: {80, 4},
+	protocol.SigSchemeMLDSA65: {55, 6},
+	protocol.SigSchemeMLDSA87: {75, 8},
+}
+
 var openSesame = []byte{0x0e, 0x80, 0x0b, 'o', 'p', 'e', 'n', ' ', 's', 'e', 's', 'a', 'm', 'e', 0x2d, 0x12}
 
 type schemeOracleLedger struct{ hdr bookkeeping.BlockHeader }
@@ -136,7 +145,7 @@ func TestAlgodRustSigSchemeOracle(t *testing.T) {
 		}))
 	}
 
-	// ---- the three key schemes: f1, f5, ed ------------------------------
+	// ---- the key schemes: f1, f5, ed, m4, m6, m8 ------------------------------
 	for _, st := range basics_testing.SigSchemeTests {
 		acct := basics_testing.MakeSaltedKeySigTestAccount(t, 0x26, st.Scheme)
 		other := basics_testing.MakeSaltedKeySigTestAccount(t, 0x27, st.Scheme)
@@ -177,6 +186,58 @@ func TestAlgodRustSigSchemeOracle(t *testing.T) {
 				require.NoError(t, serr)
 				p.Signature = sig
 			}},
+		}
+		if hint, ok := mldsaHintSize[st.Scheme]; ok {
+			// Right-sized signatures that fail at each step of the ML-DSA
+			// decoder: go words an undecodable hint ("invalid signature
+			// encoding") and everything else ("invalid signature") differently.
+			omega, k := hint[0], hint[1]
+			hintOf := func(p *transactions.SaltedKeySig) []byte { return p.Signature[len(p.Signature)-omega-k:] }
+			variants = append(variants,
+				// a zero-packed z is GAMMA1, out of bounds; the zero hint decodes
+				variant{name: "signature all zero", tamper: func(p *transactions.SaltedKeySig) { clear(p.Signature) }},
+				variant{name: "signature all ones", tamper: func(p *transactions.SaltedKeySig) {
+					for i := range p.Signature {
+						p.Signature[i] = 0xff
+					}
+				}},
+				variant{name: "z out of bounds, hint undecodable", tamper: func(p *transactions.SaltedKeySig) {
+					clear(p.Signature)
+					hintOf(p)[omega+k-1] = byte(omega + 1)
+				}},
+				variant{name: "hint limit above omega", tamper: func(p *transactions.SaltedKeySig) { hintOf(p)[omega+k-1] = byte(omega + 1) }},
+				variant{name: "hint limits decreasing", tamper: func(p *transactions.SaltedKeySig) {
+					h := hintOf(p)
+					clear(h)
+					h[0], h[1], h[omega] = 1, 2, 2
+					for i := 1; i < k; i++ {
+						h[omega+i] = 1
+					}
+				}},
+				variant{name: "hint indices repeated", tamper: func(p *transactions.SaltedKeySig) {
+					h := hintOf(p)
+					clear(h)
+					h[0], h[1] = 7, 7
+					for i := range k {
+						h[omega+i] = 2
+					}
+				}},
+				variant{name: "hint index after the last limit", tamper: func(p *transactions.SaltedKeySig) {
+					h := hintOf(p)
+					clear(h)
+					h[omega-1] = 1
+				}},
+				variant{name: "hint of omega entries", tamper: func(p *transactions.SaltedKeySig) {
+					h := hintOf(p)
+					for i := range omega {
+						h[i] = byte(i)
+					}
+					for i := range k {
+						h[omega+i] = byte(omega)
+					}
+				}},
+				variant{name: "hint empty", tamper: func(p *transactions.SaltedKeySig) { clear(hintOf(p)) }},
+			)
 		}
 		for _, kind := range []string{"pqsig", "lsig"} {
 			for _, v := range variants {

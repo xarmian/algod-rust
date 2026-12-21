@@ -305,6 +305,7 @@ dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",
  "hex",
+ "ml-dsa",
  "num-bigint 0.5.1",
  "num-traits",
  "rand 0.10.4",

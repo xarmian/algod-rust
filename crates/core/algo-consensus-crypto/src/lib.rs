@@ -34,6 +34,7 @@ pub mod light_block_header;
 pub mod merklearray;
 pub mod merklesig;
 pub mod merklesignature;
+pub mod mldsa;
 pub mod multisig;
 pub mod onetimesig;
 pub mod passphrase;
@@ -45,6 +46,7 @@ pub mod vrf;
 
 pub use kdf::{scrypt_key, ScryptError};
 
+pub use mldsa::{mldsa_public_key, mldsa_sign, verify_mldsa, MlDsaParameterSet, MLDSA_SEED_SIZE};
 pub use sig_scheme::{verify_falcon1024, verify_falcon512, SigVerifyError, ERR_SIG_INVALID};
 
 pub use multisig::{

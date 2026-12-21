@@ -19,7 +19,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Issue #2543: the whole `config.Consensus` table of go-algorand
-//! `v5.1.1-stable` (every version, every `ConsensusParams` field), dumped by
+//! `v5.1.2-stable` (every version, every `ConsensusParams` field), dumped by
 //! `tools/consensus-table-oracle`, must equal algod-rust's built-in table.
 //!
 //! Two checks:
@@ -64,11 +64,14 @@ fn every_go_consensus_field_is_modelled() {
         missing.is_empty(),
         "go fields algod-rust does not model: {missing:?}"
     );
-    // go v5.1.1's new fields are among them.
+    // go v5.1.1's and v5.1.2's new fields are among them.
     for k in [
         "AllowGroupedHeartbeats",
         "EnableSigSchemeFalcon512",
         "EnableSigSchemeEd25519",
+        "EnableSigSchemeMLDSA44",
+        "EnableSigSchemeMLDSA65",
+        "EnableSigSchemeMLDSA87",
         "EnableSigSchemeLogicSig",
         "RequireLogicSigArgAccess",
         "DiscardFailedInnerClearStateDelta",
@@ -195,7 +198,7 @@ fn field_map(debug: &str) -> HashMap<String, String> {
 }
 
 /// `docker/config/vfuture-consensus.json` (the `tools/vfuture-consensus-override`
-/// output the mixed-cluster and wire tests load) is go v5.1.1's `future`
+/// output the mixed-cluster and wire tests load) is go v5.1.2's `future`
 /// entry except for the one field the tool overrides (issue #2543: it was
 /// still the v5.0.5 shape, `LogicSigVersion` 13 without the SigScheme flags and
 /// the `MaxAbsolute*` raises, which a `consensus.json` replaces wholesale and

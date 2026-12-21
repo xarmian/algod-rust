@@ -206,12 +206,12 @@ the `future` cluster shows through REST. It posts hand-built groups
 (`scripts/phase26_probes.py`: a heartbeat grouped with an app call, a heartbeat
 without a seed, a duplicate transaction in a group), an app call that looks up
 an id its sender holds as an app as an asset (go's generate-only cross-type
-check), a falcon-512 payment without the scheme surcharge and a rejecting
-ls-scheme program to a Go node and the Rust node, and requires the same status
+check), a falcon-512 and an ml-dsa-87 payment below the scheme surcharge and a
+rejecting ls-scheme program to a Go node and the Rust node, and requires the same status
 and message from both (else a `workload_divergence` with `problems`). It also
-pays once through each node type from falcon-512 and ed25519 salted accounts,
-from LogicSigs delegated by falcon-1024 / falcon-512 / ed25519 accounts and from
-an ls-scheme (salted program) account. `consensus-cluster.yml`'s
+pays once through each node type from falcon-512, ed25519 and ML-DSA-44/65/87
+(go v5.1.2, issue #2800) salted accounts, from LogicSigs delegated by those and
+falcon-1024 accounts and from an ls-scheme (salted program) account. `consensus-cluster.yml`'s
 `consensus_override=vfuture` input installs `docker/config/vfuture-consensus.json`
 (go's `future` params with `MaxTxnBytesPerBlock` 4096) on all four nodes through
 `PHASE6_CONSENSUS_OVERRIDE`. With that override (and only then; otherwise a

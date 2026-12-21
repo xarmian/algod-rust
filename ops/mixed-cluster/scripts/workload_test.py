@@ -67,7 +67,7 @@ class FakeEnv:
         if "algokey salted generate" in cmd:
             self.pq_keys += 1
             return 0, ("Private key mnemonic: a b c\nScheme: falcon-1024\nPublic key: AAAA\n"
-                       "Address salt: 0\nAddress: {}\n").format("P" + "A" * 56 + "ABCDEFGHIJ"[self.pq_keys])
+                       "Address salt: 0\nAddress: {}\n").format("P" + "A" * 56 + "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[self.pq_keys])
         t = self._next_tx()
         if "rawsend" in cmd:
             self.round += 1
@@ -1159,11 +1159,13 @@ class Phase26ScenarioTest(unittest.TestCase):
         env = Phase26Env()
         w, recs, steps = self.run_p26(env)
         self.assertEqual([r for r in recs if r["kind"] in ("workload_abort", "workload_divergence")], [])
-        for op in list(p26.CASES) + ["p26_cross_type_lookup", "p26_f5_fee_below_scheme_min", "p26_ls_program_rejects"]:
+        for op in list(p26.CASES) + ["p26_cross_type_lookup", "p26_f5_fee_below_scheme_min",
+                                     "p26_m8_fee_below_scheme_min", "p26_ls_program_rejects"]:
             self.assertEqual([(s["outcome"], s["ok"]) for s in steps[op]], [("rejected", True)], op)
             for sub in steps[op][0]["submissions"]:
                 self.assertIn("message", sub)
-        for prefix in ("p26_f5", "p26_ed", "p26_dl_f1", "p26_dl_f5", "p26_dl_ed", "p26_ls"):
+        for prefix in ("p26_f5", "p26_ed", "p26_m4", "p26_m6", "p26_m8", "p26_dl_f1", "p26_dl_f5", "p26_dl_ed",
+                       "p26_dl_m4", "p26_dl_m6", "p26_dl_m8", "p26_ls"):
             for node in ("go-node-1", "rust-node-4"):
                 op = "{}_pay_via_{}".format(prefix, node)
                 self.assertEqual([(s["outcome"], s["ok"]) for s in steps[op]], [("confirmed", True)], op)
@@ -1174,10 +1176,12 @@ class Phase26ScenarioTest(unittest.TestCase):
         env = Phase26Env()
         self.run_p26(env)
         cmds = "\n".join(env.cmds)
-        for scheme in ("falcon-512", "ed25519", "falcon-1024"):
+        for scheme in ("falcon-512", "ed25519", "falcon-1024", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87"):
             self.assertIn("algokey salted generate -S " + scheme, cmds)
-        self.assertEqual(cmds.count("algokey salted sign-program"), 3)
-        self.assertEqual(cmds.count(" -L /tmp/w/p26_dl_"), 6)
+        self.assertEqual(cmds.count("algokey salted sign-program"), 6)
+        self.assertEqual(cmds.count(" -L /tmp/w/p26_dl_"), 12)
+        # ml-dsa-87 needs 5 min fees in all
+        self.assertEqual(cmds.count("-a 1 --fee 4000 -o p26_neg.txn"), 1)
         self.assertIn("--from-program /tmp/w/p26_true.teal --salted", cmds)
         # the ls account is funded at the address goal clerk compile printed
         self.assertIn("-t " + "S" * 58, cmds)
