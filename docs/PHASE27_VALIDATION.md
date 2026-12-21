@@ -64,9 +64,9 @@ Two defects older than this phase were found and fixed during it. They are not
 
 Other differences from go that are older than this phase and were closed next to
 it: gossip listener timeouts and header limits (#2865), backlog congestion and
-limiter order (#2866), pubsub settings (#2867). Still in review when this was
-written, in PR #2873: announced observed addresses (#2840), dials from the listen
-port (#2871) and dials to DNS names (#2872).
+limiter order (#2866), pubsub settings (#2867), and, in PR #2873, announced
+observed addresses (#2840), dials from the listen port (#2871) and dials to DNS
+names (#2872).
 
 ## Live evidence
 
@@ -94,9 +94,16 @@ cluster run shows (103 of 103 checks):
 - Malformed votes, proposals and array-form messages got the same answer from
   both, and the chain went on.
 
-Not finished when this was written: the mainnet soak with the fix of #2860
-([50896661564](https://github.com/xarmian/algod-rust/actions/runs/50896661564)).
-The ten mainnet halt issues stay open until a mainnet soak is green. The nightly
+The P2P fixes that came after `4f0c6359` had their own runs on the branches of PR
+#2870 (50912982860, 50912988147, 50912992956) and PR #2873 (50921897551,
+50921903273, 50921908503), all successful.
+
+The mainnet soak with the fix of #2860
+([50896661564](https://github.com/xarmian/algod-rust/actions/runs/50896661564))
+followed mainnet from round 68090000 to 68103687 without a failed block. It does
+not prove that fix: the five soaks before it were green without the fix, as no
+such block came up. The proof is `empty_account_tests.rs` in `algo-ledger`, which
+runs the shape of mainnet block 67932096. The nightly
 aramidmain soak is still red. Its issues are open and are not part of this phase.
 
 ## Release notes
