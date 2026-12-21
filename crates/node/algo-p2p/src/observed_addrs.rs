@@ -119,6 +119,11 @@ impl ObservedAddrs {
         self.connections.insert(id, connection);
     }
 
+    #[cfg(test)]
+    pub(crate) fn local_addr(&self, id: ConnectionId) -> Option<&Multiaddr> {
+        Some(&self.connections.get(&id)?.local)
+    }
+
     /// The connection was closed (go `removeConn`).
     pub(crate) fn closed(&mut self, id: ConnectionId) {
         if let Some(connection) = self.connections.remove(&id) {

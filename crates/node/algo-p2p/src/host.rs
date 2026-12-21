@@ -109,7 +109,7 @@ use crate::pubsub::{
     derive_algorand_gossipsub_params, peer_score, subscription_filter, GossipsubMeshParams,
     SubscriptionFilter, IWANT_FOLLOWUP_TIME,
 };
-use crate::reuse_port::{Dials, ReusePort};
+use crate::reuse_port::Dials;
 
 /// Default timeout applied to an outbound dial attempt.
 ///
@@ -396,7 +396,7 @@ impl P2pHost {
             .with_tokio()
             .with_other_transport(|key| {
                 Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                    ReusePort::new(dials.clone())
+                    crate::reuse_port::transport(dials.clone())
                         .upgrade(upgrade::Version::V1Lazy)
                         .authenticate(noise::Config::new(key)?)
                         .multiplex(yamux::Config::default()),
@@ -632,6 +632,31 @@ impl P2pHost {
         })
     }
 
+    /// Report a dialed connection at the address it leads to, not at the DNS name
+    /// that was dialed (go: `RemoteMultiaddr` of the connection), and have it
+    /// count as an observer.
+    fn set_connection_addrs(&mut self, event: &mut SwarmEvent<P2pBehaviourEvent>) {
+        let dials = &self.swarm.behaviour().dials;
+        match event {
+            SwarmEvent::ConnectionEstablished {
+                connection_id,
+                endpoint: ConnectedPoint::Dialer { address, .. },
+                ..
+            } => {
+                if let Some((local, remote)) = dials.addrs(*connection_id, address) {
+                    self.observed_addrs
+                        .connected(*connection_id, &local, &remote);
+                    *address = remote;
+                }
+                dials.ended(*connection_id);
+            }
+            SwarmEvent::OutgoingConnectionError { connection_id, .. } => {
+                dials.ended(*connection_id);
+            }
+            _ => {}
+        }
+    }
+
     /// Announce the addresses that enough peers observed for this host (go:
     /// go-libp2p's `observedaddrs.Manager` and `appendObservedAddrs` of its
     /// `addrsManager`), and stop announcing those that no longer count.
@@ -639,23 +664,15 @@ impl P2pHost {
         match event {
             SwarmEvent::ConnectionEstablished {
                 connection_id: id,
-                endpoint,
+                endpoint:
+                    ConnectedPoint::Listener {
+                        local_addr,
+                        send_back_addr,
+                    },
                 ..
-            } => {
-                let dials = &self.swarm.behaviour().dials;
-                let local = match endpoint {
-                    ConnectedPoint::Listener { local_addr, .. } => Some(local_addr.clone()),
-                    ConnectedPoint::Dialer { address, .. } => dials.local_addr(*id, address),
-                };
-                dials.ended(*id);
-                if let Some(local) = local {
-                    let remote = endpoint.get_remote_address();
-                    self.observed_addrs.connected(*id, &local, remote);
-                }
-            }
-            SwarmEvent::OutgoingConnectionError { connection_id, .. } => {
-                self.swarm.behaviour().dials.ended(*connection_id);
-            }
+            } => self
+                .observed_addrs
+                .connected(*id, local_addr, send_back_addr),
             SwarmEvent::ConnectionClosed { connection_id, .. } => {
                 self.observed_addrs.closed(*connection_id);
             }
@@ -690,7 +707,8 @@ impl P2pHost {
     /// DHT behaviour's own query state machine.
     pub async fn next_event(&mut self) -> SwarmEvent<P2pBehaviourEvent> {
         use futures_util::StreamExt;
-        let event = self.swarm.select_next_some().await;
+        let mut event = self.swarm.select_next_some().await;
+        self.set_connection_addrs(&mut event);
         self.track_observed_addrs(&event);
 
         // Records arrive unstored (`StoreInserts::FilterBoth`, see
@@ -1620,6 +1638,45 @@ mod tests {
         let (_, second) = dialed_connection(&mut dialer, &mut server, &server_addr).await;
         assert_ne!(second, own);
         assert_eq!(dialer.swarm.behaviour().dials.len(), 0);
+    }
+
+    /// go-libp2p `resolveAddrs`. The connection is reported at the IP address, as
+    /// go reports it, and counts as an observer.
+    #[tokio::test]
+    async fn dns_name_is_resolved_for_a_dial() {
+        let mut dialer = new_test_host();
+        let mut server = new_test_host();
+        let own = start_listening(&mut dialer).await;
+        let server_addr = start_listening(&mut server).await;
+        let mut parts = server_addr.iter().skip(1);
+        let name = Multiaddr::from(libp2p::multiaddr::Protocol::Dns4("localhost".into()))
+            .with(parts.next().unwrap());
+        for with_peer in [false, true] {
+            let mut addr = name.clone();
+            if with_peer {
+                addr = addr.with(libp2p::multiaddr::Protocol::P2p(server.peer_id()));
+            }
+            dialer.dial(addr).unwrap();
+            let deadline = tokio::time::sleep(Duration::from_secs(10));
+            tokio::pin!(deadline);
+            let (id, endpoint) = loop {
+                tokio::select! {
+                    event = dialer.next_event() => match event {
+                        SwarmEvent::ConnectionEstablished { connection_id, endpoint, .. } => {
+                            break (connection_id, endpoint);
+                        }
+                        SwarmEvent::OutgoingConnectionError { error, .. } => panic!("{error}"),
+                        _ => {}
+                    },
+                    _ = server.next_event() => {}
+                    () = &mut deadline => panic!("not connected"),
+                }
+            };
+            assert_eq!(endpoint.get_remote_address(), &server_addr);
+            // The second connection cannot have the same port.
+            let local = dialer.observed_addrs.local_addr(id).unwrap();
+            assert_eq!(*local == own, !with_peer);
+        }
     }
 
     /// A dialed connection counts as an observer if it left from the listen

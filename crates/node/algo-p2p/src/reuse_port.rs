@@ -22,9 +22,10 @@
 //! (`p2p/net/reuseport` and `p2p/transport/tcp`).
 //!
 //! Other nodes then see the host at the address it can be dialed at, also
-//! through a NAT that keeps the port. [`crate::observed_addrs`] needs the local
-//! address of a dialed connection for that, which rust-libp2p does not report:
-//! [`Dials`] hands it from [`ReusePort`] to the host.
+//! through a NAT that keeps the port. [`crate::observed_addrs`] needs the
+//! addresses of a dialed connection for that. rust-libp2p reports the address
+//! that was dialed only, which can be a DNS name, so [`Tracked`] hands them to
+//! the host through [`Dials`].
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -44,17 +45,17 @@ use libp2p::swarm::{
     THandlerOutEvent, ToSwarm,
 };
 use libp2p::tcp::{self, tokio::TcpStream};
-use libp2p::{Multiaddr, PeerId};
+use libp2p::{dns, Multiaddr, PeerId};
 
 #[derive(Default)]
 struct State {
     /// The connection that the swarm is about to dial.
     next: Option<ConnectionId>,
-    /// The local address of the dials that reached the peer.
-    local_addrs: HashMap<(ConnectionId, Multiaddr), Multiaddr>,
+    /// The local and the remote address of the dials that reached the peer.
+    addrs: HashMap<(ConnectionId, Multiaddr), (Multiaddr, Multiaddr)>,
 }
 
-/// The local addresses of the dialed connections. As a behaviour it learns which
+/// The addresses of the dialed connections. As a behaviour it learns which
 /// connection the swarm dials next: the swarm asks its behaviours for addresses
 /// right before it calls the transport.
 #[derive(Clone, Default)]
@@ -65,20 +66,25 @@ impl Dials {
         self.0.lock().expect("dials mutex poisoned")
     }
 
-    /// The local address of the connection that was dialed at `remote`.
-    pub(crate) fn local_addr(&self, id: ConnectionId, remote: &Multiaddr) -> Option<Multiaddr> {
-        let key = (id, without_peer_id(remote.clone()));
-        self.state().local_addrs.get(&key).cloned()
+    /// The local and the remote address of the connection that was dialed at
+    /// `dialed` (go: `LocalMultiaddr` and `RemoteMultiaddr` of the connection).
+    pub(crate) fn addrs(
+        &self,
+        id: ConnectionId,
+        dialed: &Multiaddr,
+    ) -> Option<(Multiaddr, Multiaddr)> {
+        let key = (id, without_peer_id(dialed.clone()));
+        self.state().addrs.get(&key).cloned()
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.state().local_addrs.len()
+        self.state().addrs.len()
     }
 
     /// Forgets the addresses of a dial that has ended.
     pub(crate) fn ended(&self, id: ConnectionId) {
-        self.state().local_addrs.retain(|(dial, _), _| *dial != id);
+        self.state().addrs.retain(|(dial, _), _| *dial != id);
     }
 }
 
@@ -141,20 +147,88 @@ impl NetworkBehaviour for Dials {
     }
 }
 
-/// See this module's doc comment.
+/// The transport of the host (go: `tcp.NewTCPTransport` and the resolver of the
+/// swarm).
+pub(crate) fn transport(dials: Dials) -> Tracked<dns::tokio::Transport<ReusePort>> {
+    let dns = dns::tokio::Transport::system(ReusePort::new()).unwrap_or_else(|error| {
+        tracing::warn!(%error, "no system DNS configuration, using the default resolver");
+        let (config, opts) = (dns::ResolverConfig::default(), dns::ResolverOpts::default());
+        dns::tokio::Transport::custom(ReusePort::new(), config, opts)
+    });
+    Tracked { inner: dns, dials }
+}
+
+/// Records the addresses of the connections that `T` dials.
+pub(crate) struct Tracked<T> {
+    inner: T,
+    dials: Dials,
+}
+
+impl<T> Transport for Tracked<T>
+where
+    T: Transport<Output = TcpStream> + Unpin,
+    T::Dial: Send + 'static,
+{
+    type Output = TcpStream;
+    type Error = T::Error;
+    type ListenerUpgrade = T::ListenerUpgrade;
+    type Dial = BoxFuture<'static, Result<TcpStream, T::Error>>;
+
+    fn listen_on(
+        &mut self,
+        id: ListenerId,
+        addr: Multiaddr,
+    ) -> Result<(), TransportError<T::Error>> {
+        self.inner.listen_on(id, addr)
+    }
+
+    fn remove_listener(&mut self, id: ListenerId) -> bool {
+        self.inner.remove_listener(id)
+    }
+
+    fn dial(
+        &mut self,
+        addr: Multiaddr,
+        opts: DialOpts,
+    ) -> Result<Self::Dial, TransportError<T::Error>> {
+        let dial = self.inner.dial(addr.clone(), opts)?;
+        let connection = self.dials.state().next;
+        let dials = self.dials.clone();
+        Ok(async move {
+            let stream = dial.await?;
+            let tcp = &stream.0;
+            if let (Some(connection), Ok(local), Ok(remote)) =
+                (connection, tcp.local_addr(), tcp.peer_addr())
+            {
+                let key = (connection, without_peer_id(addr));
+                let addrs = (tcp_multiaddr(local), tcp_multiaddr(remote));
+                dials.state().addrs.insert(key, addrs);
+            }
+            Ok(stream)
+        }
+        .boxed())
+    }
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<TransportEvent<Self::ListenerUpgrade, T::Error>> {
+        Pin::new(&mut self.inner).poll(cx)
+    }
+}
+
+/// A TCP transport that dials from the port it listens on.
 pub(crate) struct ReusePort {
     tcp: tcp::tokio::Transport,
     /// The addresses given to `listen_on`.
     listeners: HashMap<ListenerId, IpAddr>,
-    dials: Dials,
 }
 
 impl ReusePort {
-    pub(crate) fn new(dials: Dials) -> Self {
+    fn new() -> Self {
         Self {
             tcp: tcp::tokio::Transport::new(tcp::Config::default()),
             listeners: HashMap::new(),
-            dials,
         }
     }
 
@@ -236,8 +310,6 @@ impl Transport for ReusePort {
             opts.port_use = PortUse::New;
         }
         let dial = self.tcp.dial(addr.clone(), opts)?;
-        let connection = self.dials.state().next;
-        let dials = self.dials.clone();
         Ok(async move {
             let stream = match dial.await {
                 // go `reuseErrShouldRetry`: there may be a connection with the
@@ -259,11 +331,6 @@ impl Transport for ReusePort {
                 }
                 stream => stream?,
             };
-            if let (Some(connection), Ok(local)) = (connection, stream.0.local_addr()) {
-                let key = (connection, without_peer_id(addr));
-                let mut state = dials.state();
-                state.local_addrs.insert(key, tcp_multiaddr(local));
-            }
             Ok(no_linger(stream))
         }
         .boxed())
@@ -301,7 +368,7 @@ mod tests {
             (vec!["203.0.113.7"], "8.8.8.8", false),
             (vec!["203.0.113.7", "0.0.0.0"], "8.8.8.8", true),
         ] {
-            let mut transport = ReusePort::new(Dials::default());
+            let mut transport = ReusePort::new();
             for ip in &listen {
                 let ip = ip.parse().unwrap();
                 transport.listeners.insert(ListenerId::next(), ip);
@@ -313,7 +380,7 @@ mod tests {
 
     /// A transport that listens at a loopback port, and its address.
     async fn listening() -> (ReusePort, Multiaddr) {
-        let mut transport = ReusePort::new(Dials::default());
+        let mut transport = ReusePort::new();
         let any = "/ip4/127.0.0.1/tcp/0".parse().unwrap();
         transport.listen_on(ListenerId::next(), any).unwrap();
         loop {
