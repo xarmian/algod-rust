@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 algo-agreement.workspace = true
+algo-consensus-crypto.workspace = true
 algo-types.workspace = true
 algo-codec.workspace = true
 algo-error.workspace = true
@@ -75,7 +76,6 @@ hex.workspace = true
 rmpv.workspace = true
 tower.workspace = true
 tracing-subscriber.workspace = true
-algo-consensus-crypto.workspace = true
 time.workspace = true
 # self-signed wss test server certificate (issue #2651); already in the tree via libp2p-tls
 rcgen.workspace = true

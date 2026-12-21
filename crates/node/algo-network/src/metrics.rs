@@ -177,6 +177,8 @@ pub struct NetworkTagMetrics {
     received_uncompressed_bytes: TagCounter,
     message_sent: TagCounter,
     message_received: TagCounter,
+    /// go `networkPrioResponseRepeated`.
+    prio_response_repeated: AtomicU64,
 }
 
 impl NetworkTagMetrics {
@@ -203,6 +205,17 @@ impl NetworkTagMetrics {
     /// `networkReceivedUncompressedBytesByTag.Add(string(msg.Tag), ...)`.
     pub fn record_received_uncompressed(&self, tag: Tag, len: u64) {
         self.received_uncompressed_bytes.add(tag, len);
+    }
+
+    /// Count an `NP` message that was ignored because its peer had already sent
+    /// one. Go: `networkPrioResponseRepeated.Inc(nil)`.
+    pub fn record_prio_response_repeated(&self) {
+        self.prio_response_repeated.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The number of ignored repeated priority responses.
+    pub fn prio_responses_repeated(&self) -> u64 {
+        self.prio_response_repeated.load(Ordering::Relaxed)
     }
 
     /// Bytes sent for `tag`'s own bucket.
@@ -264,6 +277,12 @@ impl NetworkTagMetrics {
         out.push_str(&self.message_received.to_prometheus_text(
             "algod_network_message_received",
             "Number of complete messages that were received from the network for {TAG} messages",
+        ));
+        let name = "algod_network_prio_response_repeated_total";
+        out.push_str(&format!(
+            "# HELP {name} number of priority responses ignored because the peer had already sent one\n\
+             # TYPE {name} counter\n{name} {}\n",
+            self.prio_responses_repeated()
         ));
         out
     }
@@ -394,8 +413,15 @@ mod tests {
     }
 
     #[test]
-    fn prometheus_text_empty_metrics_emits_no_series() {
+    fn prometheus_text_empty_metrics_emits_no_tag_series() {
         let m = NetworkTagMetrics::new();
-        assert_eq!(m.to_prometheus_text(), "");
+        // a counter without tags is reported at zero, as in go
+        assert_eq!(
+            m.to_prometheus_text(),
+            "# HELP algod_network_prio_response_repeated_total number of priority responses \
+             ignored because the peer had already sent one\n\
+             # TYPE algod_network_prio_response_repeated_total counter\n\
+             algod_network_prio_response_repeated_total 0\n"
+        );
     }
 }

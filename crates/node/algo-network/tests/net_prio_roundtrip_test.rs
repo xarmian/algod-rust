@@ -24,37 +24,25 @@
 //! `TestMarshalUnmarshalnetPrioResponse`/`netPrioResponseSigned` and their
 //! randomized-encoding variants (`node/msgp_gen_test.go`).
 //!
-//! Follows the byte-stability pattern established in
-//! `crates/node/algo-rest-api/tests/msgpack_model_roundtrip_test.rs`: encode,
-//! decode, re-encode, and assert the bytes are identical — proving no field
-//! is silently dropped or corrupted.
+//! A value must decode to itself; the bytes are compared with go's in
+//! `bin/algod-rust/src/commands/net_prio_scheme.rs`.
 
-use algo_network::block_cert::OneTimeSignature;
+use algo_consensus_crypto::OneTimeSignature;
 use algo_network::net_prio::{NetPrioResponse, NetPrioResponseSigned};
 use algo_types::{Address, Round};
-use serde_bytes::ByteBuf;
 
-fn assert_msgpack_roundtrips<T>(value: &T)
-where
-    T: serde::Serialize + serde::de::DeserializeOwned,
-{
-    let encoded = rmp_serde::to_vec_named(value).expect("encode");
-    let decoded: T = rmp_serde::from_slice(&encoded).expect("decode");
-    let re_encoded = rmp_serde::to_vec_named(&decoded).expect("re-encode");
-    assert_eq!(
-        encoded, re_encoded,
-        "msgpack roundtrip must be byte-stable (no data loss)"
-    );
+fn zero_ots() -> OneTimeSignature {
+    NetPrioResponseSigned::default().sig
 }
 
 fn sample_ots(seed: u8) -> OneTimeSignature {
     OneTimeSignature {
-        sig: ByteBuf::from(vec![seed; 64]),
-        pk: ByteBuf::from(vec![seed.wrapping_add(1); 32]),
-        pk_sig_old: ByteBuf::from(vec![0u8; 64]),
-        pk2: ByteBuf::from(vec![seed.wrapping_add(2); 32]),
-        pk1_sig: ByteBuf::from(vec![seed.wrapping_add(3); 64]),
-        pk2_sig: ByteBuf::from(vec![seed.wrapping_add(4); 64]),
+        sig: [seed; 64],
+        pk: [seed.wrapping_add(1); 32],
+        pk_sig_old: [0u8; 64],
+        pk2: [seed.wrapping_add(2); 32],
+        pk1_sig: [seed.wrapping_add(3); 64],
+        pk2_sig: [seed.wrapping_add(4); 64],
     }
 }
 
@@ -65,7 +53,7 @@ fn sample_ots(seed: u8) -> OneTimeSignature {
 #[test]
 fn net_prio_response_zero_value_roundtrips() {
     let v = NetPrioResponse::default();
-    assert_msgpack_roundtrips(&v);
+    assert_eq!(NetPrioResponse::decode(&v.encode()).unwrap(), v);
 }
 
 #[test]
@@ -73,7 +61,7 @@ fn net_prio_response_populated_roundtrips() {
     let v = NetPrioResponse {
         nonce: "cGFzc3BocmFzZQ==".to_string(),
     };
-    assert_msgpack_roundtrips(&v);
+    assert_eq!(NetPrioResponse::decode(&v.encode()).unwrap(), v);
 }
 
 // ---------------------------------------------------------------------------
@@ -83,7 +71,7 @@ fn net_prio_response_populated_roundtrips() {
 #[test]
 fn net_prio_response_signed_zero_value_roundtrips() {
     let v = NetPrioResponseSigned::default();
-    assert_msgpack_roundtrips(&v);
+    assert_eq!(NetPrioResponseSigned::decode(&v.encode()).unwrap(), v);
 }
 
 #[test]
@@ -96,7 +84,7 @@ fn net_prio_response_signed_populated_roundtrips() {
         sender: Address([7u8; 32]),
         sig: sample_ots(0x42),
     };
-    assert_msgpack_roundtrips(&v);
+    assert_eq!(NetPrioResponseSigned::decode(&v.encode()).unwrap(), v);
 }
 
 #[test]
@@ -106,10 +94,10 @@ fn net_prio_response_signed_partial_fields_roundtrip() {
     let v = NetPrioResponseSigned {
         response: NetPrioResponse::default(),
         round: Round(9),
-        sender: Address::default(),
-        sig: OneTimeSignature::default(),
+        sender: Address([0; 32]),
+        sig: zero_ots(),
     };
-    assert_msgpack_roundtrips(&v);
+    assert_eq!(NetPrioResponseSigned::decode(&v.encode()).unwrap(), v);
 }
 
 // ---------------------------------------------------------------------------
@@ -128,7 +116,7 @@ fn net_prio_response_signed_randomized_field_combinations_roundtrip() {
         state
     };
 
-    for i in 0..64u64 {
+    for _ in 0..64 {
         let r = next();
         let v = NetPrioResponseSigned {
             response: if r & 1 == 0 {
@@ -140,21 +128,16 @@ fn net_prio_response_signed_randomized_field_combinations_roundtrip() {
             },
             round: Round(r % 1_000_000),
             sender: if r & 2 == 0 {
-                Address::default()
+                Address([0; 32])
             } else {
                 Address([(r % 256) as u8; 32])
             },
             sig: if r & 4 == 0 {
-                OneTimeSignature::default()
+                zero_ots()
             } else {
                 sample_ots((r % 256) as u8)
             },
         };
-        assert_msgpack_roundtrips(&v);
-        // Also confirm decoded content is exactly what was encoded (not
-        // just byte-stable under re-encoding).
-        let encoded = rmp_serde::to_vec_named(&v).expect("encode");
-        let decoded: NetPrioResponseSigned = rmp_serde::from_slice(&encoded).expect("decode");
-        assert_eq!(v, decoded, "round {i}: seed r={r:#x}");
+        assert_eq!(NetPrioResponseSigned::decode(&v.encode()).unwrap(), v);
     }
 }

@@ -83,13 +83,13 @@ const BULK_BUFFER: usize = 100;
 /// A message queued for broadcast, carrying enqueue timestamp and an
 /// optional peer address to exclude from delivery.
 #[derive(Debug)]
-struct BroadcastRequest {
+pub(crate) struct BroadcastRequest {
     /// The outgoing message (tag + payload).
-    msg: OutgoingMessage,
+    pub(crate) msg: OutgoingMessage,
     /// When the message was enqueued (for stale detection).
-    enqueued: Instant,
+    pub(crate) enqueued: Instant,
     /// Remote address of the peer to exclude (the originator).
-    exclude_peer: Option<String>,
+    pub(crate) exclude_peer: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -125,13 +125,8 @@ pub struct BroadcastPeer {
     ///
     /// Mirrors go's `wsPeer.prioWeight` (`network/wsPeer.go`), set by
     /// `prioTracker.setPriority` (`network/netprio.go`) from
-    /// `NetPrioScheme.GetPrioWeight`'s participation-key stake lookup.
-    /// algod-rust doesn't yet drive that challenge/response handshake
-    /// (`net_prio.rs`'s docs), so this is populated by whatever external
-    /// caller has a weight to report (e.g.
-    /// [`crate::ws_network::WebsocketNetwork::set_peer_priority`]) and
-    /// defaults to `0` — but the ordering behavior below is wired
-    /// unconditionally, independent of how the weight is computed.
+    /// `NetPrioScheme.GetPrioWeight`'s stake lookup (`net_prio.rs`); `0` for
+    /// a peer that proved no account.
     pub prio_weight: u64,
 }
 
@@ -392,7 +387,7 @@ async fn broadcast_loop<F>(
 ///   matching the current no-priority-tracking behavior exactly when no
 ///   priority has been set on any peer.
 /// - Sends to at most `broadcast_connections_limit` peers.
-fn inner_broadcast(
+pub(crate) fn inner_broadcast(
     request: BroadcastRequest,
     peers: &[BroadcastPeer],
     broadcast_connections_limit: u32,

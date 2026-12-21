@@ -1,0 +1,189 @@
+// Copyright (C) 2019-2026 Algorand Foundation Ltd.
+// Modifications Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand). Licensed AGPL-3.0-or-later.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package node
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/algorand/go-algorand/config"
+	"github.com/algorand/go-algorand/crypto"
+	"github.com/algorand/go-algorand/data"
+	"github.com/algorand/go-algorand/data/account"
+	"github.com/algorand/go-algorand/data/basics"
+	basics_testing "github.com/algorand/go-algorand/data/basics/testing"
+	"github.com/algorand/go-algorand/data/bookkeeping"
+	"github.com/algorand/go-algorand/logging"
+	"github.com/algorand/go-algorand/protocol"
+	"github.com/algorand/go-algorand/util/db"
+)
+
+type npAccount struct {
+	Addr        string `json:"addr"`
+	MicroAlgos  uint64 `json:"micro_algos"`
+	KeyDilution uint64 `json:"key_dilution"`
+	VoteID      string `json:"vote_id"`
+	FirstValid  uint64 `json:"first_valid"`
+	LastValid   uint64 `json:"last_valid"`
+	// protocol.Encode of the voting secrets
+	Voting string `json:"voting"`
+}
+
+type npVerify struct {
+	Name      string `json:"name"`
+	Challenge string `json:"challenge"`
+	Response  string `json:"response"`
+	// the account go's VerifyPrioResponse returned, empty for an error
+	Addr string `json:"addr"`
+	Err  string `json:"err"`
+	// go's GetPrioWeight for that account
+	Weight uint64 `json:"weight"`
+}
+
+type npOut struct {
+	Challenge string      `json:"challenge"`
+	Accounts  []npAccount `json:"accounts"`
+	// what go's MakePrioResponse returned for Challenge
+	Made            string     `json:"made"`
+	MadeNoAnnounce  string     `json:"made_no_announce"`
+	Verify          []npVerify `json:"verify"`
+}
+
+// TestNetPrioOracle writes go's priority responses and its verdict on several
+// more, for a node with three accounts at round 0.
+func TestNetPrioOracle(t *testing.T) {
+	proto := config.Consensus[protocol.ConsensusCurrentVersion]
+	const last = 100
+	accessor, err := db.MakeAccessor("netprio_oracle", false, true)
+	require.NoError(t, err)
+	registry, err := account.MakeParticipationRegistry(db.Pair{Rdb: accessor, Wdb: accessor}, logging.Base())
+	require.NoError(t, err)
+	manager := data.MakeAccountManager(logging.Base(), registry)
+
+	genesis := map[basics.Address]basics.AccountData{}
+	out := npOut{Challenge: strings.Repeat("AQID", 10) + "BAU="}
+	require.Len(t, out.Challenge, netPrioChallengeSizeBase64Encoded)
+	var parts []account.PersistedParticipation
+	// the account with the most stake is neither the first nor the last
+	for i, a := range []struct{ stake, dilution uint64 }{{50_000_000, 10}, {900_000_000, 10}, {100_000_000, 20}} {
+		var addr basics.Address
+		for j := range addr {
+			addr[j] = byte(0x11 * (i + 1))
+		}
+		store, err := db.MakeAccessor("netprio_oracle_"+addr.String(), false, true)
+		require.NoError(t, err)
+		part, err := account.FillDBWithParticipationKeys(store, addr, 0, last, a.dilution)
+		require.NoError(t, err)
+		// expand the batch of round 2: its offset keys are then stored, and
+		// a signature with them is the same whoever makes it
+		part.Voting.DeleteBeforeFineGrained(basics.OneTimeIDForRound(1, a.dilution), a.dilution)
+		require.True(t, manager.AddParticipation(part, false))
+		parts = append(parts, part)
+
+		ad := basics_testing.MakeAccountData(basics.Online, basics.MicroAlgos{Raw: a.stake})
+		ad.VoteID = part.Voting.OneTimeSignatureVerifier
+		ad.SelectionID = part.VRF.PK
+		ad.VoteFirstValid, ad.VoteLastValid, ad.VoteKeyDilution = 0, last, a.dilution
+		genesis[addr] = ad
+		voting := part.Voting.Snapshot()
+		out.Accounts = append(out.Accounts, npAccount{
+			Addr: hex.EncodeToString(addr[:]), MicroAlgos: a.stake, KeyDilution: a.dilution,
+			VoteID: hex.EncodeToString(ad.VoteID[:]), LastValid: last,
+			Voting: hex.EncodeToString(protocol.Encode(&voting)),
+		})
+	}
+	require.NoError(t, registry.Flush(10_000_000_000))
+	sink, pool := basics.Address{0xfe}, basics.Address{0xfd}
+	genesis[sink] = basics_testing.MakeAccountData(basics.NotParticipating, basics.MicroAlgos{Raw: 1_000_000})
+	genesis[pool] = basics_testing.MakeAccountData(basics.NotParticipating, basics.MicroAlgos{Raw: 1_000_000})
+	ledger, err := data.LoadLedger(logging.Base(), "netprio_oracle_ledger", true, protocol.ConsensusCurrentVersion,
+		bookkeeping.MakeGenesisBalances(genesis, sink, pool), "netprio-oracle", crypto.Digest{1}, config.GetDefaultLocal())
+	require.NoError(t, err)
+
+	node := &AlgorandFullNode{ledger: ledger, accountManager: manager, config: config.GetDefaultLocal()}
+	made := node.MakePrioResponse(out.Challenge)
+	require.NotEmpty(t, made)
+	out.Made = hex.EncodeToString(made)
+	node.config.AnnounceParticipationKey = false
+	out.MadeNoAnnounce = hex.EncodeToString(node.MakePrioResponse(out.Challenge))
+
+	verify := func(name, challenge string, response []byte) {
+		v := npVerify{Name: name, Challenge: challenge, Response: hex.EncodeToString(response)}
+		addr, err := node.VerifyPrioResponse(challenge, response)
+		if err != nil {
+			v.Err = err.Error()
+		} else {
+			v.Addr = hex.EncodeToString(addr[:])
+			v.Weight = node.GetPrioWeight(addr)
+		}
+		out.Verify = append(out.Verify, v)
+	}
+	sign := func(i int, nonce string, round basics.Round) netPrioResponseSigned {
+		p := parts[i]
+		rs := netPrioResponseSigned{Response: netPrioResponse{Nonce: nonce}, Round: round, Sender: p.Parent}
+		signer := crypto.OneTimeSigner{OneTimeSignatureSecrets: p.Voting, OptionalKeyDilution: p.KeyDilution}
+		rs.Sig = signer.Sign(basics.OneTimeIDForRound(round, signer.KeyDilution(proto.DefaultKeyDilution)), rs.Response)
+		return rs
+	}
+	change := func(name string, f func(rs *netPrioResponseSigned)) {
+		rs := sign(1, out.Challenge, 2)
+		f(&rs)
+		verify(name, out.Challenge, protocol.Encode(&rs))
+	}
+	verify("made", out.Challenge, made)
+	verify("another challenge", strings.Repeat("A", 44), made)
+	change("account with less stake", func(rs *netPrioResponseSigned) { *rs = sign(0, out.Challenge, 2) })
+	change("other key dilution", func(rs *netPrioResponseSigned) { *rs = sign(2, out.Challenge, 2) })
+	change("round 1", func(rs *netPrioResponseSigned) { *rs = sign(1, out.Challenge, 1) })
+	change("balance round in the future", func(rs *netPrioResponseSigned) { *rs = sign(1, out.Challenge, 3) })
+	change("round changed", func(rs *netPrioResponseSigned) { rs.Round = 1 })
+	change("round 0 of a signature for round 2", func(rs *netPrioResponseSigned) { rs.Round = 0 })
+	change("another sender", func(rs *netPrioResponseSigned) { rs.Sender = parts[0].Parent })
+	change("no sender", func(rs *netPrioResponseSigned) { rs.Sender = basics.Address{} })
+	change("nonce changed", func(rs *netPrioResponseSigned) { rs.Response.Nonce = strings.Repeat("A", 44) })
+	change("signed another nonce", func(rs *netPrioResponseSigned) {
+		*rs = sign(1, strings.Repeat("A", 44), 2)
+		rs.Response.Nonce = out.Challenge
+	})
+	change("sig changed", func(rs *netPrioResponseSigned) { rs.Sig.Sig[0] ^= 1 })
+	change("pk1 sig changed", func(rs *netPrioResponseSigned) { rs.Sig.PK1Sig[0] ^= 1 })
+	change("pk2 sig changed", func(rs *netPrioResponseSigned) { rs.Sig.PK2Sig[0] ^= 1 })
+	change("old pk sig set", func(rs *netPrioResponseSigned) { rs.Sig.PKSigOld[0] ^= 1 })
+	change("no sig", func(rs *netPrioResponseSigned) { rs.Sig = crypto.OneTimeSignature{} })
+	empty := sign(1, "", 2)
+	verify("empty challenge and nonce", "", protocol.Encode(&empty))
+	long := sign(1, strings.Repeat("A", 45), 2)
+	verify("nonce over its bound", strings.Repeat("A", 45), protocol.Encode(&long))
+	verify("bytes behind", out.Challenge, append(append([]byte{}, made...), 0xc1, 0xff))
+	verify("cut", out.Challenge, made[:len(made)-1])
+	verify("no bytes", out.Challenge, nil)
+	verify("nil", out.Challenge, []byte{0xc0})
+	verify("empty map", out.Challenge, []byte{0x80})
+	verify("an array", out.Challenge, append([]byte{0x94}, made[1:]...))
+	verify("a string", out.Challenge, []byte("\xa3abc"))
+	verify("unknown field", out.Challenge, append([]byte{0x85, 0xa1, 'A', 0x01}, made[1:]...))
+	verify("field twice", out.Challenge, append([]byte{0x85, 0xa5, 'R', 'o', 'u', 'n', 'd', 0x07}, made[1:]...))
+	verify("nil field", out.Challenge, append([]byte{0x85, 0xa3, 'S', 'i', 'g', 0xc0}, made[1:]...))
+	rs := sign(1, out.Challenge, 2)
+	reordered := []byte{0x84, 0xa3, 'S', 'i', 'g'}
+	reordered = append(reordered, protocol.Encode(&rs.Sig)...)
+	reordered = append(append(reordered, 0xa6), "Sender"...)
+	reordered = append(append(reordered, 0xc4, 32), rs.Sender[:]...)
+	reordered = append(append(append(reordered, 0xa5), "Round"...), 0xcd, 0, 2)
+	reordered = append(append(reordered, 0xa8), "Response"...)
+	reordered = append(reordered, protocol.Encode(&rs.Response)...)
+	verify("other order and widths", out.Challenge, reordered)
+
+	text, err := json.MarshalIndent(out, "", " ")
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(os.Getenv("NP_OUT"), append(text, '\n'), 0o644))
+}

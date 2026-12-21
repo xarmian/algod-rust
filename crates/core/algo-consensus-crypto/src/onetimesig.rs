@@ -177,7 +177,7 @@ fn offset_id_message(pk: &[u8; 32], batch: u64, offset: u64) -> Vec<u8> {
 /// 1. `pk2_sig`: master key signs `"OT1" || encode(BatchID{pk2, batch})`
 /// 2. `pk1_sig`: `pk2` signs `"OT2" || encode(OffsetID{pk, batch, offset})`
 /// 3. `sig`: `pk` signs the actual message
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OneTimeSignature {
     /// Signature of the message under the offset (ephemeral) key `pk`.
     /// Go: `Sig ed25519Signature`, codec:"s"
@@ -462,6 +462,23 @@ impl OneTimeSignatureSecrets {
     /// Panics if `key_dilution` is zero, or if the requested round's batch
     /// is not available (already deleted or never generated).
     pub fn sign(&self, msg: &[u8], round: u64, key_dilution: u64) -> OneTimeSignature {
+        self.try_sign(msg, round, key_dilution).unwrap_or_else(|| {
+            panic!(
+                "batch {} out of range [first_batch={}, len={}]",
+                round / key_dilution,
+                self.first_batch,
+                self.batches.len()
+            )
+        })
+    }
+
+    /// [`Self::sign`], or `None` if the round's key was deleted or never
+    /// generated, where go's `Sign` logs and returns an empty signature.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `key_dilution` is zero.
+    pub fn try_sign(&self, msg: &[u8], round: u64, key_dilution: u64) -> Option<OneTimeSignature> {
         assert!(key_dilution > 0, "key_dilution must be > 0");
 
         let batch = round / key_dilution;
@@ -481,24 +498,21 @@ impl OneTimeSignatureSecrets {
             let signing_key = offset_subkey.signing_key();
             let sig = signing_key.sign(msg);
 
-            return OneTimeSignature {
+            return Some(OneTimeSignature {
                 sig: sig.to_bytes(),
                 pk: offset_subkey.pk,
                 pk_sig_old: [0u8; 64],
                 pk2: self.offsets_pk2,
                 pk1_sig: offset_subkey.pk_sig_new,
                 pk2_sig: self.offsets_pk2_sig,
-            };
+            });
         }
 
         // Case 2: Use a batch subkey directly.
         // Generate a fresh offset subkey on the fly (matching Go's behavior).
-        assert!(
-            batch >= self.first_batch && batch - self.first_batch < self.batches.len() as u64,
-            "batch {batch} out of range [first_batch={}, len={}]",
-            self.first_batch,
-            self.batches.len()
-        );
+        if batch < self.first_batch || batch - self.first_batch >= self.batches.len() as u64 {
+            return None;
+        }
 
         let batch_idx = (batch - self.first_batch) as usize;
         let batch_subkey = &self.batches[batch_idx];
@@ -515,14 +529,14 @@ impl OneTimeSignatureSecrets {
         let offset_msg = offset_id_message(&offset_pk, batch, offset);
         let pk1_sig = batch_signing_key.sign(&offset_msg);
 
-        OneTimeSignature {
+        Some(OneTimeSignature {
             sig: sig.to_bytes(),
             pk: offset_pk,
             pk_sig_old: [0u8; 64],
             pk2: batch_subkey.pk,
             pk1_sig: pk1_sig.to_bytes(),
             pk2_sig: batch_subkey.pk_sig_new,
-        }
+        })
     }
 
     /// Delete all ephemeral keys for rounds before `round`, providing forward security.

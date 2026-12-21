@@ -33,6 +33,7 @@ pub mod follow;
 pub mod health_monitor;
 pub mod heartbeat_service;
 pub mod loadgen;
+pub mod net_prio_scheme;
 pub mod network_common;
 pub mod node;
 pub mod observe;

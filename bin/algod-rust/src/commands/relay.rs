@@ -62,7 +62,7 @@ const CATCHPOINT_EXPORT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// Also provides write methods for block ingestion from peer gossip.
 struct LedgerBlockService {
-    ledger: Mutex<SqliteLedger>,
+    ledger: Arc<Mutex<SqliteLedger>>,
 }
 
 impl LedgerBlockService {
@@ -809,8 +809,18 @@ pub async fn run(
         debug!("no --genesis-json provided; accountbase will remain empty (archive-only mode)");
     }
 
+    let sqlite_ledger = Arc::new(Mutex::new(sqlite_ledger));
+    if genesis_json_path.is_some() {
+        // Issue #2838: a ledger with account state can weigh the peers by their
+        // stake. This node has no participation keys to answer with.
+        net.set_prio_scheme(Arc::new(
+            super::net_prio_scheme::NodePrioScheme::verify_only(
+                algo_ledger::AgreementLedgerBridge::new(sqlite_ledger.clone()),
+            ),
+        ));
+    }
     let ledger = Arc::new(LedgerBlockService {
-        ledger: Mutex::new(sqlite_ledger),
+        ledger: sqlite_ledger,
     });
     let block_service = Arc::new(
         BlockService::new(
@@ -1071,7 +1081,7 @@ mod tests {
 
     fn relay_service(ledger: SqliteLedger) -> LedgerBlockService {
         LedgerBlockService {
-            ledger: Mutex::new(ledger),
+            ledger: Arc::new(Mutex::new(ledger)),
         }
     }
 
