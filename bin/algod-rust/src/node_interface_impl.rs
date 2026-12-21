@@ -383,6 +383,8 @@ pub struct AlgodNodeInterface {
     /// for inbound TX traffic — `None` for read-only/test contexts, same
     /// lifetime rules as `tx_pool_remember_counter`.
     tx_pool_check_counter: Option<Arc<algo_network::TxPoolCheckCounter>>,
+    /// See [`Self::with_network_metrics`].
+    network_metrics: Option<Arc<algo_network::metrics::NetworkTagMetrics>>,
     /// See [`Self::with_p2p_relay_counters`].
     p2p_relay_counters: Option<Arc<algo_network::P2pRelayCounters>>,
     /// See [`Self::with_block_service_counters`].
@@ -477,6 +479,7 @@ impl AlgodNodeInterface {
             apply_stall_tracker: None,
             tx_pool_remember_counter: None,
             tx_pool_check_counter: None,
+            network_metrics: None,
             p2p_relay_counters: None,
             block_service_counters: None,
             ws_network: None,
@@ -685,6 +688,17 @@ impl AlgodNodeInterface {
         counter: Arc<algo_network::TxPoolCheckCounter>,
     ) -> Self {
         self.tx_pool_check_counter = Some(counter);
+        self
+    }
+
+    /// Attach the WebSocket network's traffic and priority response counters,
+    /// so `GET /metrics` reports them.
+    #[must_use]
+    pub fn with_network_metrics(
+        mut self,
+        metrics: Arc<algo_network::metrics::NetworkTagMetrics>,
+    ) -> Self {
+        self.network_metrics = Some(metrics);
         self
     }
 
@@ -2859,6 +2873,9 @@ impl NodeInterface for AlgodNodeInterface {
         // (`checkAlreadyCommitted`-equivalent) rejection counters.
         if let Some(counter) = self.tx_pool_check_counter.as_ref() {
             text.push_str(&counter.to_prometheus_text());
+        }
+        if let Some(metrics) = self.network_metrics.as_ref() {
+            text.push_str(&metrics.to_prometheus_text());
         }
         if let Some(counters) = self.p2p_relay_counters.as_ref() {
             text.push_str(&counters.to_prometheus_text());

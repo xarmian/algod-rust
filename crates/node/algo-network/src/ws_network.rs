@@ -51,7 +51,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -83,6 +83,9 @@ use crate::message_filter::{
     MESSAGE_FILTER_SIZE,
 };
 use crate::msg_of_interest::marshal_msg_of_interest;
+use crate::net_prio::{
+    NetPrioScheme, PeerPrio, PrioRegistration, PrioTracker, PRIORITY_CHALLENGE_HEADER,
+};
 use crate::peer_role::{ARCHIVAL_ROLE, RELAY_ROLE};
 use crate::phonebook::Phonebook;
 use crate::request_tracker::{
@@ -105,6 +108,11 @@ const DEFAULT_GOSSIP_FANOUT: usize = 4;
 ///
 /// Matches Go's `meshThreadInterval` of 1 minute.
 const DEFAULT_MESH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How often the priority weights of the peers are looked up again.
+///
+/// Matches Go's `prioWeightRefreshTime`.
+const PRIO_WEIGHT_REFRESH_TIME: Duration = Duration::from_secs(60);
 
 /// Default stateful vpack vote-compression table size, advertised on every
 /// outbound connection alongside stateless vote compression.
@@ -633,14 +641,10 @@ struct PeerEntry {
     /// [`WebsocketNetwork::check_existing_connections_need_disconnecting`]
     /// (issue #1105).
     throttled_outgoing_connection: bool,
-    /// Priority weight for this peer, mirroring go's `wsPeer.prioWeight`
-    /// (`network/wsPeer.go`), set via
-    /// [`WebsocketNetwork::set_peer_priority`] (issue #1428). Defaults to
-    /// `0` — the same priority every peer implicitly had before priority
-    /// tracking existed, so broadcast fan-out ordering is unaffected until
-    /// something actually assigns a weight. An [`AtomicU64`] so it can be
-    /// updated without taking the peers map's write lock.
-    prio_weight: AtomicU64,
+    /// This peer's place in the network's [`PrioTracker`]; its weight orders
+    /// broadcasts (go `wsPeer.prioWeight`). `0` until the peer proves an
+    /// account with stake.
+    prio: PrioRegistration,
 }
 
 // ---------------------------------------------------------------------------
@@ -818,6 +822,9 @@ pub struct WebsocketNetwork {
     /// `VerifyRequestAndAttachResponse`; empty keeps [`Self::own_addresses`]'
     /// configured/bound addresses.
     identity_addresses: std::sync::Mutex<Vec<String>>,
+    /// The priority scheme, set via [`Self::set_prio_scheme`], and the
+    /// priority of every registered peer (issue #2838).
+    prio_tracker: Arc<PrioTracker>,
 }
 
 impl WebsocketNetwork {
@@ -866,6 +873,7 @@ impl WebsocketNetwork {
             use_x_forwarded_for_address_field: config.use_x_forwarded_for_address_field.clone(),
             incoming_connections_limit: config.incoming_connections_limit,
         }));
+        let network_metrics = Arc::new(crate::metrics::NetworkTagMetrics::new());
         Self {
             config,
             peers: Arc::new(RwLock::new(HashMap::new())),
@@ -897,7 +905,8 @@ impl WebsocketNetwork {
             want_tx_gossip: Arc::new(AtomicU8::new(want_tx_gossip_seed)),
             messages_of_interest: Arc::new(RwLock::new(None)),
             messages_of_interest_refresh_tx: Mutex::new(None),
-            network_metrics: Arc::new(crate::metrics::NetworkTagMetrics::new()),
+            prio_tracker: Arc::new(PrioTracker::new(Arc::clone(&network_metrics))),
+            network_metrics,
             identity_signing_key: Arc::new(std::sync::Mutex::new(None)),
             identity_dedup_hook: Arc::new(std::sync::Mutex::new(None)),
             identity_addresses: std::sync::Mutex::new(Vec::new()),
@@ -926,6 +935,13 @@ impl WebsocketNetwork {
             .identity_dedup_hook
             .lock()
             .expect("identity_dedup_hook mutex poisoned") = Some(hook);
+    }
+
+    /// Challenge the peers that connect to this node for their stake, and
+    /// answer the challenges of the peers it connects to (go
+    /// `SetPrioScheme`). Without a scheme neither happens.
+    pub fn set_prio_scheme(&self, scheme: Arc<dyn NetPrioScheme>) {
+        self.prio_tracker.set_scheme(scheme);
     }
 
     /// Set go's identity dedup names (issue #2704): a WS node with a
@@ -1272,9 +1288,22 @@ impl WebsocketNetwork {
     /// Returns whether the peer was registered.
     pub async fn add_peer(
         &self,
+        handle: PeerHandle,
+        direction: PeerDirection,
+        outgoing_filter: Option<Arc<MessageFilter>>,
+    ) -> bool {
+        self.add_challenged_peer(handle, direction, outgoing_filter, String::new())
+            .await
+    }
+
+    /// [`Self::add_peer`] for a peer that was sent `prio_challenge` in the
+    /// handshake (empty: none was sent).
+    async fn add_challenged_peer(
+        &self,
         mut handle: PeerHandle,
         direction: PeerDirection,
         outgoing_filter: Option<Arc<MessageFilter>>,
+        prio_challenge: String,
     ) -> bool {
         let addr = handle.remote_addr().to_string();
 
@@ -1285,6 +1314,7 @@ impl WebsocketNetwork {
         // sending Respond messages back (e.g. UniEnsBlockReq responses).
         let peer_sender = handle.sender();
         let respond_to: Arc<dyn crate::gossip_node::UnicastPeer> = Arc::new(handle.unicast_ref());
+        let prio = Arc::new(PeerPrio::new(prio_challenge));
 
         // Store the peer entry.
         {
@@ -1320,7 +1350,7 @@ impl WebsocketNetwork {
                     direction,
                     outgoing_filter,
                     throttled_outgoing_connection,
-                    prio_weight: AtomicU64::new(0),
+                    prio: self.prio_tracker.register(Arc::clone(&prio)),
                 },
             );
         }
@@ -1358,6 +1388,7 @@ impl WebsocketNetwork {
             // this connection's throttled-connection slot, if it holds one.
             let throttled_outgoing_connections = Arc::clone(&self.throttled_outgoing_connections);
             let identity_hook_for_release = Arc::clone(&self.identity_dedup_hook);
+            let prio_tracker = Arc::clone(&self.prio_tracker);
 
             let recv_task = tokio::spawn(async move {
                 loop {
@@ -1375,6 +1406,25 @@ impl WebsocketNetwork {
                                     mon.lock()
                                         .expect("conn_perf_monitor lock poisoned")
                                         .notify(&incoming);
+                                }
+                                if tag == Tag::NetPrioResponse {
+                                    if let Some(scheme) = prio_tracker.accept_first_response(&prio)
+                                    {
+                                        // reads the ledger and verifies a signature,
+                                        // once per connection
+                                        let prio_tracker = Arc::clone(&prio_tracker);
+                                        let prio = Arc::clone(&prio);
+                                        let addr = peer_addr.clone();
+                                        tokio::task::spawn_blocking(move || {
+                                            prio_tracker.verify_response(
+                                                &*scheme,
+                                                &prio,
+                                                &addr,
+                                                &incoming.data,
+                                            )
+                                        });
+                                    }
+                                    continue;
                                 }
                                 // Save request data for Respond (hash_topics
                                 // needs the original payload).
@@ -1538,35 +1588,6 @@ impl WebsocketNetwork {
         }
     }
 
-    /// Set a connected peer's broadcast priority weight (issue #1428).
-    ///
-    /// Mirrors go's `prioTracker.setPriority` (`network/netprio.go`), which
-    /// `prioResponseHandler` calls after verifying a `NetPrioResponse` and
-    /// looking up the responder's stake weight via
-    /// `NetPrioScheme.GetPrioWeight`. algod-rust doesn't yet drive that
-    /// challenge/response handshake itself (see `net_prio.rs`'s docs), so
-    /// this is a standalone setter any caller with a weight to report can
-    /// use — the priority-ordering behavior in [`BroadcastThread`] (via
-    /// [`crate::broadcast::BroadcastPeer::prio_weight`]) is wired
-    /// unconditionally and doesn't depend on how the weight was computed.
-    ///
-    /// A no-op (returns `false`) if `addr` isn't currently a connected peer.
-    /// Higher weight is preferred: the broadcast thread's `inner_broadcast`
-    /// sorts peers by descending `prio_weight` before applying
-    /// `BroadcastConnectionsLimit`'s cap, so this peer will be favored over
-    /// lower-weight (including default-`0`) peers the next time a broadcast
-    /// is capped.
-    pub async fn set_peer_priority(&self, addr: &str, weight: u64) -> bool {
-        let peers = self.peers.read().await;
-        match peers.get(addr) {
-            Some(entry) => {
-                entry.prio_weight.store(weight, Ordering::Relaxed);
-                true
-            }
-            None => false,
-        }
-    }
-
     /// Send a message to all connected peers, optionally excluding one.
     ///
     /// Note: the `_wait` parameter is accepted for API compatibility with Go's
@@ -1617,24 +1638,18 @@ impl WebsocketNetwork {
             }
         }
 
-        let peers = self.peers.read().await;
-        let msg = OutgoingMessage::new(tag, data);
-
-        for (addr, entry) in peers.iter() {
-            if let Some(except_addr) = except {
-                if addr == except_addr {
-                    continue;
-                }
-            }
-            if let Err(e) = entry.handle.send(msg.clone()) {
-                tracing::debug!(
-                    addr = %addr,
-                    error = %e,
-                    "failed to enqueue broadcast message"
-                );
-            }
-        }
-
+        // go sends its own and relayed messages alike (`msgBroadcaster`): the
+        // peers with the highest priority first, up to the limit.
+        let peers = broadcast_peers(&*self.peers.read().await);
+        crate::broadcast::inner_broadcast(
+            crate::broadcast::BroadcastRequest {
+                msg: OutgoingMessage::new(tag, data),
+                enqueued: std::time::Instant::now(),
+                exclude_peer: except.map(str::to_string),
+            },
+            &peers,
+            self.config.broadcast_connections_limit,
+        );
         Ok(())
     }
 
@@ -1739,6 +1754,7 @@ impl WebsocketNetwork {
                 network_protocol_version: self.config.network_protocol_version.clone(),
                 our_identity_key,
                 identity_dedup_hook,
+                prio_scheme: self.prio_tracker.scheme(),
                 ..ConnectConfig::default()
             };
 
@@ -2299,6 +2315,40 @@ impl WebsocketNetwork {
             }
         })
     }
+
+    /// Look up the priority weights of the peers again every minute (go
+    /// `prioWeightRefresh`): stake moves while a connection lives.
+    fn spawn_prio_weight_refresh_task(&self) -> JoinHandle<()> {
+        let tracker = Arc::clone(&self.prio_tracker);
+        let cancel = self.cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(PRIO_WEIGHT_REFRESH_TIME) => {
+                        let tracker = Arc::clone(&tracker);
+                        let refresh = tokio::task::spawn_blocking(move || tracker.refresh_weights());
+                        if let Err(error) = refresh.await {
+                            tracing::warn!(%error, "refreshing the peer priorities failed");
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// The open connections to send a broadcast to, with their priority.
+fn broadcast_peers(peers: &HashMap<String, PeerEntry>) -> Vec<BroadcastPeer> {
+    peers
+        .iter()
+        .filter(|(_, entry)| !entry.handle.is_closed())
+        .map(|(addr, entry)| BroadcastPeer {
+            addr: addr.clone(),
+            handle: Arc::new(entry.handle.sender()),
+            prio_weight: entry.prio.weight(),
+        })
+        .collect()
 }
 
 /// go v5.1.1 `messageHandlerThread`: a filter message is sent as every large
@@ -2724,6 +2774,8 @@ struct NetworkConnectFn {
     identity_signing_key: Arc<std::sync::Mutex<Option<SigningKey>>>,
     /// Issue #1445: shared with [`WebsocketNetwork::identity_dedup_hook`].
     identity_dedup_hook: Arc<std::sync::Mutex<Option<Arc<dyn IdentityDedupHook>>>>,
+    /// Shared with [`WebsocketNetwork::prio_tracker`].
+    prio_tracker: Arc<PrioTracker>,
 }
 
 impl ConnectFn for NetworkConnectFn {
@@ -2740,6 +2792,7 @@ impl ConnectFn for NetworkConnectFn {
         let throttled_outgoing_connections = Arc::clone(&self.throttled_outgoing_connections);
         let peers_closed = Arc::clone(&self.peers_closed);
         let recv_identity_hook_slot = Arc::clone(&self.identity_dedup_hook);
+        let prio_tracker = Arc::clone(&self.prio_tracker);
         let enable_vote_compression = self.enable_vote_compression;
         let network_protocol_version = self.network_protocol_version.clone();
         let network_metrics = Arc::clone(&self.network_metrics);
@@ -2782,6 +2835,7 @@ impl ConnectFn for NetworkConnectFn {
                 network_protocol_version: network_protocol_version.clone(),
                 our_identity_key,
                 identity_dedup_hook,
+                prio_scheme: prio_tracker.scheme(),
                 ..ConnectConfig::default()
             };
 
@@ -2817,7 +2871,8 @@ impl ConnectFn for NetworkConnectFn {
                                 direction: PeerDirection::Outbound,
                                 outgoing_filter: outgoing_message_filter,
                                 throttled_outgoing_connection,
-                                prio_weight: AtomicU64::new(0),
+                                // a server is not challenged
+                                prio: prio_tracker.register(Arc::new(PeerPrio::new(String::new()))),
                             },
                         );
                     }
@@ -3066,6 +3121,7 @@ impl WebsocketNetwork {
             // this dial path.
             identity_signing_key: Arc::clone(&self.identity_signing_key),
             identity_dedup_hook: Arc::clone(&self.identity_dedup_hook),
+            prio_tracker: Arc::clone(&self.prio_tracker),
         };
 
         let peer_counter = NetworkPeerCounter {
@@ -3087,12 +3143,14 @@ impl WebsocketNetwork {
         // Spawn the monitor task.
         let monitor_task = self.spawn_monitor_task();
         let disconnect_check_task = self.spawn_disconnect_check_task();
+        let prio_refresh_task = self.spawn_prio_weight_refresh_task();
 
         {
             let mut tasks = self.tasks.lock().await;
             tasks.push(mesh_task);
             tasks.push(monitor_task);
             tasks.push(disconnect_check_task);
+            tasks.push(prio_refresh_task);
         }
 
         // Start the broadcast thread if relay mode is active.
@@ -3101,15 +3159,7 @@ impl WebsocketNetwork {
             let peers_fn = move || {
                 // Use try_read to avoid blocking the broadcast thread.
                 match peers_ref.try_read() {
-                    Ok(peers) => peers
-                        .iter()
-                        .filter(|(_, entry)| !entry.handle.is_closed())
-                        .map(|(addr, entry)| BroadcastPeer {
-                            addr: addr.clone(),
-                            handle: Arc::new(entry.handle.sender()),
-                            prio_weight: entry.prio_weight.load(Ordering::Relaxed),
-                        })
-                        .collect(),
+                    Ok(peers) => broadcast_peers(&peers),
                     Err(_) => Vec::new(),
                 }
             };
@@ -3418,6 +3468,19 @@ async fn gossip_upgrade_handler(
         network.node_random.parse().expect("valid header value"),
     );
 
+    // go: the challenge is sent only by a node that has a priority scheme.
+    let prio_challenge = match network.prio_tracker.scheme() {
+        Some(scheme) => {
+            let challenge = scheme.new_prio_challenge();
+            response_headers.insert(
+                HeaderName::from_static(PRIORITY_CHALLENGE_HEADER),
+                challenge.parse().expect("valid header value"),
+            );
+            challenge
+        }
+        None => String::new(),
+    };
+
     // vpack vote compression negotiation (issue #817's inbound-path wiring).
     //
     // Mirrors go-algorand's server-side flow (`network/wsNetwork.go`
@@ -3570,6 +3633,7 @@ async fn gossip_upgrade_handler(
                 Some(tracking_ip.to_string()),
                 identity_pending,
                 read_progress,
+                prio_challenge,
             )
         })
         .into_response();
@@ -3605,6 +3669,8 @@ async fn handle_gossip_websocket(
     identity_pending: Option<InboundIdentityPending>,
     // Issue #2612: follows the frames read from this connection.
     read_progress: Option<crate::read_progress::ReadProgress>,
+    // The priority challenge in our handshake response, empty for none.
+    prio_challenge: String,
 ) {
     tracing::info!(
         addr = %remote_addr,
@@ -3648,7 +3714,12 @@ async fn handle_gossip_websocket(
     // Register the inbound peer in the peer map via add_peer, which
     // also spawns the receive/dispatch loop for multiplexer integration.
     if !network
-        .add_peer(handle, PeerDirection::Inbound, outgoing_filter)
+        .add_challenged_peer(
+            handle,
+            PeerDirection::Inbound,
+            outgoing_filter,
+            prio_challenge,
+        )
         .await
     {
         return;
@@ -6851,6 +6922,219 @@ mod tests {
             let net = WebsocketNetwork::with_defaults("test", "test");
             net.set_node_info(Arc::new(ParticipatingNodeInfo));
             assert!(net.is_participating());
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Priority challenge and response over real connections (issue #2838)
+    // -----------------------------------------------------------------------
+    mod prio_tests {
+        use super::*;
+        use crate::gossip_node::UnicastPeer;
+        use crate::net_prio::tests::StubScheme;
+        use crate::net_prio::NetPrioScheme;
+        use algo_types::Address;
+
+        async fn start_node(
+            scheme: Option<&Arc<StubScheme>>,
+            relays: &[&str],
+            config: WebsocketNetworkConfig,
+        ) -> (Arc<WebsocketNetwork>, String) {
+            let phonebook = Arc::new(Phonebook::new(1000, Duration::from_secs(60)));
+            let relays: Vec<String> = relays.iter().map(|relay| relay.to_string()).collect();
+            phonebook.replace_peer_list(&relays, "default", RELAY_ROLE);
+            let config = WebsocketNetworkConfig {
+                genesis_id: "prio-test".to_string(),
+                network_id: "prio-test".to_string(),
+                gossip_fanout: 1,
+                ..config
+            };
+            let net = Arc::new(WebsocketNetwork::new(config, phonebook));
+            if let Some(scheme) = scheme {
+                net.set_prio_scheme(scheme.clone());
+            }
+            net.start_arc().await.expect("start");
+            let address = net.address().0;
+            (net, address)
+        }
+
+        fn relay_config() -> WebsocketNetworkConfig {
+            WebsocketNetworkConfig {
+                net_address: Some("127.0.0.1:0".to_string()),
+                ..Default::default()
+            }
+        }
+
+        /// The verified weight of every registered peer of `net`, sorted.
+        async fn weights(net: &WebsocketNetwork) -> Vec<u64> {
+            let peers = net.peers.read().await;
+            let mut weights: Vec<u64> = peers.values().map(|peer| peer.prio.weight()).collect();
+            weights.sort();
+            weights
+        }
+
+        async fn wait_for_weights(net: &WebsocketNetwork, want: &[u64]) {
+            for _ in 0..1000 {
+                if weights(net).await == want {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("weights are {:?}, not {want:?}", weights(net).await);
+        }
+
+        /// Ports go `TestWebsocketNetworkPrio`.
+        #[tokio::test]
+        async fn a_dialing_node_proves_its_priority_to_the_relay() {
+            let relay_scheme = StubScheme::new(1, 1);
+            let (relay, addr) = start_node(Some(&relay_scheme), &[], relay_config()).await;
+            let node_scheme = StubScheme::new(2, 777);
+            let (node, _) = start_node(
+                Some(&node_scheme),
+                &[&addr],
+                WebsocketNetworkConfig::default(),
+            )
+            .await;
+
+            wait_for_weights(&relay, &[777]).await;
+            assert_eq!(relay_scheme.get_prio_weight(&Address([2; 32])), 777);
+            assert_eq!(relay_scheme.verified.load(Ordering::SeqCst), 1);
+            // only the side that was dialed asks
+            assert_eq!(weights(&node).await, [0]);
+            assert_eq!(node_scheme.verified.load(Ordering::SeqCst), 0);
+            node.stop().await;
+            relay.stop().await;
+            assert!(weights(&relay).await.is_empty());
+        }
+
+        /// A node without a scheme sends no challenge and answers none.
+        #[tokio::test]
+        async fn nothing_is_exchanged_without_a_scheme_on_both_sides() {
+            let scheme = StubScheme::new(1, 1);
+            for (relay_scheme, node_scheme) in [(None, Some(&scheme)), (Some(&scheme), None)] {
+                let (relay, addr) = start_node(relay_scheme, &[], relay_config()).await;
+                let (node, _) =
+                    start_node(node_scheme, &[&addr], WebsocketNetworkConfig::default()).await;
+                wait_for_weights(&relay, &[0]).await;
+                // an NP message would have been sent before this one
+                node.broadcast(Tag::Transaction, vec![1], false, None)
+                    .await
+                    .unwrap();
+                for _ in 0..1000 {
+                    if relay.network_metrics().messages_received(Tag::Transaction) > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let metrics = relay.network_metrics();
+                assert_eq!(metrics.messages_received(Tag::Transaction), 1);
+                assert_eq!(metrics.messages_received(Tag::NetPrioResponse), 0);
+                node.stop().await;
+                relay.stop().await;
+            }
+            assert_eq!(scheme.verified.load(Ordering::SeqCst), 0);
+        }
+
+        /// Ports go `TestWebsocketNetworkPrioLimit`.
+        #[tokio::test]
+        async fn a_limited_broadcast_goes_to_the_peer_with_the_most_stake() {
+            for heavy_first in [true, false] {
+                let relay_scheme = StubScheme::new(1, 1);
+                let config = WebsocketNetworkConfig {
+                    broadcast_connections_limit: 1,
+                    ..relay_config()
+                };
+                let (relay, addr) = start_node(Some(&relay_scheme), &[], config).await;
+                let (heavy, light) = (StubScheme::new(2, 100), StubScheme::new(3, 10));
+                let order = if heavy_first {
+                    [&heavy, &light]
+                } else {
+                    [&light, &heavy]
+                };
+                let config = WebsocketNetworkConfig::default;
+                let (first, _) = start_node(Some(order[0]), &[&addr], config()).await;
+                let (second, _) = start_node(Some(order[1]), &[&addr], config()).await;
+                wait_for_weights(&relay, &[10, 100]).await;
+                let (heavy, light) = if heavy_first {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+
+                const MESSAGES: u64 = 20;
+                for i in 0..MESSAGES {
+                    relay
+                        .broadcast(Tag::Transaction, vec![i as u8], false, None)
+                        .await
+                        .unwrap();
+                }
+                let received = |net: &WebsocketNetwork| {
+                    net.network_metrics().messages_received(Tag::Transaction)
+                };
+                for _ in 0..1000 {
+                    if received(&heavy) == MESSAGES {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(received(&heavy), MESSAGES);
+                assert_eq!(received(&light), 0);
+                stop_all([heavy, light, relay]).await;
+            }
+        }
+
+        async fn stop_all(nets: [Arc<WebsocketNetwork>; 3]) {
+            for net in nets {
+                net.stop().await;
+            }
+        }
+
+        /// Ports go `TestPrioResponseReplay`: 20000 copies of the response on
+        /// one connection are all ignored and the connection stays.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn copies_of_the_response_are_not_verified_again() {
+            const COPIES: u64 = 20_000;
+            let relay_scheme = StubScheme::new(1, 1);
+            let (relay, addr) = start_node(Some(&relay_scheme), &[], relay_config()).await;
+            let node_scheme = StubScheme::new(2, 777);
+            let (node, _) = start_node(
+                Some(&node_scheme),
+                &[&addr],
+                WebsocketNetworkConfig::default(),
+            )
+            .await;
+            wait_for_weights(&relay, &[777]).await;
+
+            let (sender, closed) = {
+                let peers = node.peers.read().await;
+                let handle = &peers.values().next().unwrap().handle;
+                (handle.sender(), handle.unicast_ref().closed())
+            };
+            // the relay's first challenge
+            let response = node_scheme.make_prio_response("challenge-0").unwrap();
+            for _ in 0..COPIES {
+                let copy = || OutgoingMessage::new(Tag::NetPrioResponse, response.clone());
+                while sender.send_priority(copy()).is_err() {
+                    assert!(!closed.is_cancelled(), "the relay closed the connection");
+                    tokio::time::sleep(Duration::from_micros(50)).await;
+                }
+            }
+            for _ in 0..3000 {
+                if relay.network_metrics().prio_responses_repeated() == COPIES {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(relay.network_metrics().prio_responses_repeated(), COPIES);
+            assert_eq!(relay_scheme.verified.load(Ordering::SeqCst), 1);
+            assert_eq!(weights(&relay).await, [777]);
+            assert_eq!(node.peer_count().await, 1);
+            assert!(relay
+                .network_metrics()
+                .to_prometheus_text()
+                .contains("\nalgod_network_prio_response_repeated_total 20000\n"));
+            node.stop().await;
+            relay.stop().await;
         }
     }
 }

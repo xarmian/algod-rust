@@ -68,7 +68,7 @@ pub mod go_msgp {
     pub use crate::rmp_decode::{
         bounds, check_go_bytes_bound, decode_session, go_struct_order, ls_max_signature_size,
         max_sig_scheme_public_key_size, max_sig_scheme_signature_size, no_matching_field_error,
-        read_address_go_compat, read_bytes_go_compat, read_fixed_array_into,
+        read_address_go_compat, read_bounded_string, read_bytes_go_compat, read_fixed_array_into,
         read_fixed_bytes_go_compat, read_fixed_bytes_into_go_compat, read_go_array_header,
         read_key_bytes, read_map_len, read_slice_into, read_str_bytes, read_string, read_u64,
         read_u8_val, skip_value, struct_keys, struct_keys_with, DecodeSession, StructKeys,

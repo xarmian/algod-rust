@@ -1555,8 +1555,9 @@ static ENABLE_METRIC_REPORTING: VersionedDefault<bool> = VersionedDefault::new(&
 //   `PublicAddress` being set; algod-rust has no hybrid-mode
 //   listen-address validation path to gate yet (`enable_p2p_hybrid_mode`
 //   is itself a round-trip-only field already — see its doc comment).
-// - `announce_participation_key`/`reserved_fds`: round-trip only, no
-//   underlying announcement/FD-accounting subsystem exists.
+// - `announce_participation_key`: whether the node answers a relay's
+//   priority challenge with its participation key (issue #2838).
+// - `reserved_fds`: round-trip only, no FD-accounting subsystem exists.
 // - `priority_peers`: round-trip only (no per-IP peer-priority scheduling
 //   in the phonebook/mesh yet), but demonstrates the non-`Copy`
 //   `VersionedDefault<BTreeMap<String, bool>>` shape end-to-end.
@@ -1642,7 +1643,7 @@ static P2P_HYBRID_NET_ADDRESS: VersionedDefault<String> =
     VersionedDefault::new(&[(34, String::new)]);
 
 /// Go: `AnnounceParticipationKey bool` `version[4]:"true"`
-/// (`localTemplate.go:155`). Round-trip only — see the module note above.
+/// (`localTemplate.go:155`).
 static ANNOUNCE_PARTICIPATION_KEY: VersionedDefault<bool> = VersionedDefault::new(&[(4, || true)]);
 
 /// Go: `PriorityPeers map[string]bool` `version[4]:""` (`localTemplate.go:159`).
@@ -3242,8 +3243,8 @@ pub struct Local {
     )]
     pub p2p_hybrid_net_address: String,
 
-    /// Go: `AnnounceParticipationKey`. Round-trip only — see
-    /// [`ANNOUNCE_PARTICIPATION_KEY`]'s doc comment.
+    /// Go: `AnnounceParticipationKey`: answer the priority challenge of a
+    /// relay with the participation key that has the most stake.
     #[serde(
         rename = "AnnounceParticipationKey",
         default = "default_announce_participation_key"

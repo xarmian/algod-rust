@@ -193,6 +193,7 @@ async fn default_connect_config() -> ConnectConfig {
         max_header_bytes: algo_network::connect::DEFAULT_MAX_HEADER_BYTES,
         network_protocol_version: String::new(),
         identity_dedup_hook: None,
+        prio_scheme: None,
     }
 }
 
@@ -529,6 +530,7 @@ async fn test_reconnect_supervisor_connects() {
                     max_header_bytes: algo_network::connect::DEFAULT_MAX_HEADER_BYTES,
                     network_protocol_version: String::new(),
                     identity_dedup_hook: None,
+                    prio_scheme: None,
                 };
 
                 let handle = try_connect(&addr, &config)
@@ -620,6 +622,7 @@ async fn test_reconnect_after_failure() {
                     max_header_bytes: algo_network::connect::DEFAULT_MAX_HEADER_BYTES,
                     network_protocol_version: String::new(),
                     identity_dedup_hook: None,
+                    prio_scheme: None,
                 };
 
                 let handle = try_connect(&real_addr, &config)

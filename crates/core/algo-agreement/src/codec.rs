@@ -231,7 +231,7 @@ fn encode_unauthenticated_credential(cred: &UnauthenticatedCredential) -> Vec<u8
 }
 
 /// Check if a OneTimeSignature is all-zero.
-fn ots_is_zero(sig: &OneTimeSignature) -> bool {
+pub fn ots_is_zero(sig: &OneTimeSignature) -> bool {
     sig.sig == [0u8; 64]
         && sig.pk == [0u8; 32]
         && sig.pk_sig_old == [0u8; 64]
@@ -245,7 +245,7 @@ fn ots_is_zero(sig: &OneTimeSignature) -> bool {
 /// IMPORTANT: Go's OneTimeSignature uses `codec:""` (NOT omitempty),
 /// so ALL 6 fields are always serialized even when zero.
 /// Fields sorted by codec tag: "p", "p1s", "p2", "p2s", "ps", "s"
-fn encode_one_time_signature(sig: &OneTimeSignature) -> Vec<u8> {
+pub fn encode_one_time_signature(sig: &OneTimeSignature) -> Vec<u8> {
     let mut buf = Vec::with_capacity(384);
 
     // Always 6 fields (non-omitempty struct)
@@ -903,7 +903,7 @@ fn credential_into(rd: &mut &[u8], c: &mut UnauthenticatedCredential) -> GoResul
 }
 
 /// `crypto.OneTimeSignature` decoded into `sig`.
-fn one_time_signature_into(rd: &mut &[u8], sig: &mut OneTimeSignature) -> GoResult<()> {
+pub fn one_time_signature_into(rd: &mut &[u8], sig: &mut OneTimeSignature) -> GoResult<()> {
     let mut keys = go_msgp::struct_keys_with(rd, sig, zero_ots, "crypto.OneTimeSignature")?;
     while let Some(key) = keys.next(rd)? {
         match key {

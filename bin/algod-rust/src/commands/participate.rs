@@ -8328,6 +8328,12 @@ pub async fn run(
     // identity); without one it stays out of it, as go. Before
     // `gossip_node.start_arc()`, so the very first dials carry it.
     if matches!(network_mode, NetworkMode::WsOnly) {
+        // Issue #2838: go sets its priority scheme on this network only.
+        gossip_node.set_prio_scheme(super::net_prio_scheme::NodePrioScheme::open(
+            AgreementLedgerBridge::new(ledger.clone()),
+            partkey_path,
+            node_config.announce_participation_key,
+        ));
         if let Some((key, names)) = ws_only_identity(&node_config.public_address) {
             let coordinator = Arc::new(dual_gossip_node::HybridIdentityCoordinator::new(
                 key.clone(),
@@ -8928,6 +8934,7 @@ pub async fn run(
             // Issue #1251: inbound-gossip pool.test() rejection counters.
             .with_tx_pool_check_counter(tx_pool_check_counter.clone())
             .with_p2p_relay_counters(p2p_relay_counters.clone())
+            .with_network_metrics(gossip_node.network_metrics().clone())
             .with_block_service_counters(block_service.counters())
             // `GET /v2/node/peers` (issue #673): the WS gossip network is
             // always constructed (even in P2P-only mode it just reports no

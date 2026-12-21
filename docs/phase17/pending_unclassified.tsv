@@ -8,6 +8,4 @@ parity_data_misc.md	TestParticipationFlushWaitsForProducer	#2824
 parity_data_misc.md	TestParticipationWriteQueueFull	#2824
 parity_data_misc.md	TestParticipation_RegisterActiveDoesNotWaitForWriteQueue	#2824
 parity_ledger_core.md	TestCompactDeltasAllocation	#2825
-parity_network.md	TestPrioResponseHandlerFirstResponseOnly	#2838
-parity_network.md	TestPrioResponseReplay	#2838
 parity_tools_cmd.md	TestLogFilterScannerError	#2826

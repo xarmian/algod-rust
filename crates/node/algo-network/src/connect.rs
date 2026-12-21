@@ -54,6 +54,7 @@ use crate::identity::{
 use crate::limitcaller::{rate_limited_call, RateLimitError, DEFAULT_QUEUEING_TIMEOUT};
 use crate::message::OutgoingMessage;
 use crate::msg_of_interest::marshal_msg_of_interest;
+use crate::net_prio::{NetPrioScheme, PRIORITY_CHALLENGE_HEADER};
 use crate::peer_features::{decode_peer_features, encode_peer_features, PeerFeatureFlags};
 use crate::phonebook::Phonebook;
 use crate::request_response::RequestTracker;
@@ -169,6 +170,10 @@ pub struct ConnectConfig {
     /// entirely — matches go's non-participating default. See
     /// [`IdentityDedupHook`]'s doc comment.
     pub identity_dedup_hook: Option<Arc<dyn IdentityDedupHook>>,
+
+    /// Answers the server's priority challenge (go `wn.prioScheme`). `None`:
+    /// the challenge is ignored.
+    pub prio_scheme: Option<Arc<dyn NetPrioScheme>>,
 }
 
 impl Default for ConnectConfig {
@@ -187,6 +192,7 @@ impl Default for ConnectConfig {
             max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
             network_protocol_version: String::new(),
             identity_dedup_hook: None,
+            prio_scheme: None,
         }
     }
 }
@@ -423,19 +429,12 @@ async fn try_connect_inner(
         "negotiated peer features"
     );
 
-    // Step 9: Check for priority challenge header (NP)
-    // Go sends a PriorityChallengeHeader; for now we just log it.
-    // TODO: implement priority challenge response when priority scheduling is added.
-    if let Some(priority_challenge) = response_headers
-        .get(HeaderName::from_static("x-algorand-prioritychallenge"))
+    // Step 9: The server's priority challenge, answered in step 14
+    let prio_challenge = response_headers
+        .get(HeaderName::from_static(PRIORITY_CHALLENGE_HEADER))
         .and_then(|v| v.to_str().ok())
-    {
-        tracing::debug!(
-            addr = %addr,
-            challenge = %priority_challenge,
-            "received priority challenge from server (not responding — no priority scheme configured)"
-        );
-    }
+        .unwrap_or("")
+        .to_string();
 
     // Step 10: Verify identity response (if present and we have a key)
     let (identity_key, id_verification_bytes) = if let (Some(key), Some((_, ref challenge_value))) =
@@ -551,6 +550,26 @@ async fn try_connect_inner(
         );
     }
 
+    // Step 14: Answer the priority challenge (go `tryConnect`). The answer
+    // reads the ledger and signs.
+    if let (false, Some(scheme)) = (prio_challenge.is_empty(), config.prio_scheme.clone()) {
+        let response =
+            tokio::task::spawn_blocking(move || scheme.make_prio_response(&prio_challenge))
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(addr = %addr, %error, "answering the priority challenge failed");
+                    None
+                });
+        if let Some(response) = response {
+            let msg = OutgoingMessage::new(Tag::NetPrioResponse, response);
+            if let Err(e) = handle.send_priority(msg) {
+                tracing::warn!(addr = %addr, error = %e, "could not send the priority response");
+            } else {
+                tracing::debug!(addr = %addr, "answered the priority challenge");
+            }
+        }
+    }
+
     tracing::info!(
         addr = %addr,
         version = %handle.version(),
@@ -559,7 +578,7 @@ async fn try_connect_inner(
         "outbound connection established"
     );
 
-    // Step 14: Return PeerHandle
+    // Step 15: Return PeerHandle
     Ok(handle)
 }
 
