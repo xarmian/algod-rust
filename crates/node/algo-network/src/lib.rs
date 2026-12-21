@@ -36,6 +36,7 @@ pub mod framing;
 pub mod handler;
 pub mod handshake;
 pub mod health_service;
+mod http_server;
 pub mod identity;
 pub mod limitcaller;
 pub mod listener;

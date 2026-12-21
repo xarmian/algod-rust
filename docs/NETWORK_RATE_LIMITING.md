@@ -46,16 +46,18 @@ axum HTTP / WS upgrade handler
 │ Gate 2 — validate_incoming_connection (app level)           │
 │   file: crates/node/algo-network/src/ws_network.rs          │
 │   checks (in order):                                        │
-│     1. genesis ID matches                 → 412             │
-│     2. protocol version matches           → 412             │
-│     3. track_connection(remote_ip)        (bookkeeping)     │
-│     4. max_connections_per_ip             → 403             │
-│     5. connections_rate_limiting_count    → 429             │
-│     6. NodeRandom present, not self-loop  → 412 / 508       │
-│   mechanism: ConnectionTracker (request_tracker.rs)         │
-│     active map: HashMap<IpAddr, u32>                        │
-│     rate map:   HashMap<IpAddr, Vec<Instant>>               │
-│   Mirrors: go-algorand/network/requestTracker.go            │
+│     1. connections_rate_limiting_count    → 429             │
+│     2. enable_gossip_service              → 404             │
+│     3. incoming_connections_limit         → 503             │
+│     4. max_connections_per_ip             → 503             │
+│     5. protocol version matches           → 412             │
+│     6. genesis ID matches                 → 412             │
+│     7. NodeRandom present, not self-loop  → 412 / 508       │
+│   mechanism: 1 by ConnectionTracker (request_tracker.rs);   │
+│     3 and 4 count the registered peers and the pending      │
+│     handshakes together (IncomingPending)                   │
+│   Mirrors: go-algorand/network/requestTracker.go and        │
+│            wsNetwork.go ServeHTTP                           │
 └─────────────────────────────────────────────────────────────┘
       │ all checks pass
       ▼
@@ -71,6 +73,7 @@ WebSocket established; peer added to mesh
 
 **Gate 2 — per-IP connection cap (`max_connections_per_ip`)**
 - Unit: `ws_network.rs::tests::validate_incoming_per_ip_connection_limit` — tracking + rejection + release.
+- Unit: `ws_network.rs::tests::incoming_connection_limits_count_pending` — both connection limits, counting pending handshakes.
 - Integration: `tests/relay_integration.rs::connection_limit_enforcement` — real relay, flood from a single IP via WS, assert rejection status.
 
 **Gate 2 — per-IP rate limit (`connections_rate_limiting_count`)**
@@ -94,9 +97,9 @@ application-level capacity. This matches Go's
 
 **No.** Every knob listed in G4 is enforced and tested:
 
-- `incoming_connections_limit` → `RejectingLimitListener` (Gate 1)
-- `connections_rate_limiting_count` → `ConnectionTracker::check_rate_limit` (Gate 2, step 5)
-- `max_connections_per_ip` → `ConnectionTracker::check_connection_limit` (Gate 2, step 4)
+- `incoming_connections_limit` → `RejectingLimitListener` (Gate 1) and `reserve_incoming_connection` (Gate 2, step 3)
+- `connections_rate_limiting_count` → `ConnectionTracker::check_rate_limit` (Gate 2, step 1)
+- `max_connections_per_ip` → `reserve_incoming_connection` (Gate 2, step 4)
 
 Enforcement paths are invoked from `start_relay_server` (Gate 1 wrap) and
 from `validate_incoming_connection` (Gate 2 on every upgrade). Both have

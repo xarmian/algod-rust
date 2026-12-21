@@ -17,8 +17,6 @@ parity_network.md	TestDHTProviderAddrsFiltered	#2815
 parity_network.md	TestDHTProviderNamespaces	#2815
 parity_network.md	TestFilterAddrs	#2815
 parity_network.md	TestFilterProviderAddrs	#2815
-parity_network.md	TestHTTPRequestBodyReadTimeout	#2810
-parity_network.md	TestIncomingConnectionLimitsCountPending	#2810
 parity_network.md	TestNewStreamOnConn	#2816
 parity_network.md	TestP2PRemovePeerKeepsOpenPeer	#2817
 parity_network.md	TestPrioResponseHandlerFirstResponseOnly	#2813
