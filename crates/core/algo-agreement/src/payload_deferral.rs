@@ -19,7 +19,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Deferred proposal-payload decoding, a port of go-algorand's
-//! `agreement/payloadDeferral.go` (v5.1.1-stable, commit 11f6cc2ea) and the
+//! `agreement/payloadDeferral.go` (v5.1.1-stable, commit 11f6cc2ea; decode-once
+//! and the canonical-encoding check of v5.1.2-stable, commit bb6ad30bb) and the
 //! prefix-only `decodeProposal` of `agreement/message.go`.
 //!
 //! Agreement reads only the start of a proposal payload (a `PP` message) when
@@ -32,7 +33,7 @@
 //! (`tests/fixtures/payload_deferral/cases.jsonl`, produced by
 //! `tools/payload-deferral-oracle`), so the byte-level behaviour (which input
 //! is accepted, what offsets and digest it yields) is go's, not a
-//! reconstruction. Issue #2552.
+//! reconstruction. Issues #2552, #2804.
 
 use std::sync::Arc;
 
@@ -454,7 +455,8 @@ pub fn proposal_encoding(encoded: &[u8]) -> Result<Vec<u8>> {
 /// go's `payloadEncodingDigest`: `proposalValue.EncodingDigest` computed from
 /// a PP message without decoding it: the hash that `crypto.HashObj` gives for
 /// the decoded `unauthenticatedProposal`. A payload that is not canonically
-/// encoded generally gets another digest, and then matches no proposal-value.
+/// encoded generally gets another digest. A proposer can vote for that digest,
+/// so [`decode_deferred_payload`] refuses such a payload after decoding it.
 pub fn payload_encoding_digest(encoded: &[u8]) -> Result<Digest> {
     let mut h = Sha512_256::new();
     h.update(b"PL");
@@ -572,27 +574,26 @@ pub(crate) fn proposal_carries_invalid_txn(up: &UnauthenticatedProposal) -> Resu
     Ok(())
 }
 
-/// go's `decodeDeferredPayload`: decodes the payload `deferred` holds, if its
-/// encoding digest is one of `wanted`, and fails otherwise without decoding
-/// its payset.
+/// go's `decodeDeferredPayload`: decodes the payload `deferred` holds, payset
+/// included. The player calls it once it has matched the payload's encoding
+/// digest with a proposal-value waiting for a payload.
 ///
-/// The digest it matched is of the bytes received, so it is not kept for
-/// `UnauthenticatedProposal::value`, which hashes the canonical encoding.
+/// It decodes the bytes [`write_proposal_encoding`] writes, which are the
+/// bytes the digest is of, and not the prior vote. Payloads with one encoding
+/// digest therefore decode alike, which `BlockAssembler::decode_attempted`
+/// relies on.
+///
+/// It refuses a payload that is not canonically encoded. The proposalStore
+/// files a payload under `UnauthenticatedProposal::value`, which hashes the
+/// canonical encoding, so another encoding would fill the blockAssembler of a
+/// proposal-value that did not ask for it.
 pub fn decode_deferred_payload(
     deferred: &UnauthenticatedProposal,
-    wanted: &[Digest],
 ) -> Result<UnauthenticatedProposal> {
     let data: &[u8] = deferred.deferred_payload.as_deref().unwrap_or(&[]);
-    let digest = payload_encoding_digest(data)?;
-    if !wanted.contains(&digest) {
-        return Err(PayloadError::new(
-            "proposalStore: payload encoding matches no proposal-value waiting for a payload",
-        ));
-    }
-
-    let mut up = codec::decode_compound_message(data)
-        .map_err(|e| PayloadError::new(e.to_string()))?
-        .proposal;
+    let hashed = proposal_encoding(data)?;
+    let mut up = codec::decode_unauthenticated_proposal(&hashed)
+        .map_err(|e| PayloadError::new(e.to_string()))?;
     // The decoded fields must be the ones agreement read from the prefix.
     if up.round() != deferred.round()
         || up.original_period != deferred.original_period
@@ -601,6 +602,11 @@ pub fn decode_deferred_payload(
         return Err(PayloadError::new("payload fields differ from its prefix"));
     }
     proposal_carries_invalid_txn(&up)?;
+    if codec::encode_unauthenticated_proposal(&up) != hashed {
+        return Err(PayloadError::new(
+            "proposal payload is not canonically encoded",
+        ));
+    }
     up.received_at = deferred.received_at;
     Ok(up)
 }
@@ -659,6 +665,7 @@ mod tests {
         let rows = rows();
         assert!(rows.len() > 1000, "fixture truncated: {} rows", rows.len());
         let mut checked_ok = 0;
+        let mut non_canonical = 0;
         for row in &rows {
             let name = row.s(&["name"]);
             let data: Vec<u8> = hex::decode(row.s(&["hex"])).unwrap();
@@ -756,40 +763,57 @@ mod tests {
                 "{name}: vote after clearPKSigOld"
             );
 
-            // decodeDeferredPayload, with each wanted set go was asked
-            let mut other = Digest([0u8; 32]);
-            other.0[0] = 0xee;
-            let mut wanted: Vec<(&str, Vec<Digest>)> =
-                vec![("none", vec![]), ("other", vec![other])];
-            if let Ok(d) = &digest {
-                wanted.push(("own", vec![*d]));
-                wanted.push(("own_and_other", vec![other, *d]));
-            }
-            for (label, w) in wanted {
-                let got = decode_deferred_payload(&cm.proposal, &w);
-                assert_eq!(
-                    got.is_ok(),
-                    row.ok(&["deferred", label]),
-                    "{name}: decodeDeferredPayload({label}) ok ({got:?})"
-                );
-                if let Ok(up) = got {
+            // decodeDeferredPayload
+            let got = decode_deferred_payload(&cm.proposal);
+            let go_err = row.s(&["deferred", "err"]);
+            assert_eq!(
+                got.is_ok(),
+                row.ok(&["deferred"]),
+                "{name}: decodeDeferredPayload ok (go {go_err:?}, got {got:?})"
+            );
+            match got {
+                Ok(up) => {
                     checked_ok += 1;
                     assert_eq!(
                         hex::encode(up.block_digest().0),
-                        row.s(&["deferred", label, "block_digest"]),
+                        row.s(&["deferred", "block_digest"]),
                         "{name}: block digest"
                     );
                     assert_eq!(
                         hex::encode(hash_obj(&up).0),
-                        row.s(&["deferred", label, "enc_digest"]),
+                        row.s(&["deferred", "enc_digest"]),
                         "{name}: encoding digest"
                     );
+                    // so it fills the blockAssembler it was matched with
+                    assert_eq!(Some(hash_obj(&up)), digest.ok(), "{name}: own digest");
+                }
+                // agreement's own checks, in go's order
+                Err(e) => {
+                    for text in [
+                        "proposal payload is not canonically encoded",
+                        "payload fields differ from its prefix",
+                        "proposal payload carries a malformed transaction",
+                    ] {
+                        assert_eq!(
+                            e.0.contains(text),
+                            go_err.contains(text),
+                            "{name}: go {go_err:?}, got {:?}",
+                            e.0
+                        );
+                    }
+                    if go_err == "proposal payload is not canonically encoded" {
+                        non_canonical += 1;
+                    }
                 }
             }
         }
         assert!(
-            checked_ok > 100,
+            checked_ok > 10,
             "only {checked_ok} successful deferred decodes were compared"
+        );
+        assert!(
+            non_canonical > 50,
+            "only {non_canonical} non-canonical payloads were compared"
         );
     }
 

@@ -204,6 +204,7 @@ fn get_player_permutation(
                 assembled: true,
                 authenticators: Vec::new(),
                 held: false,
+                decode_attempted: false,
             };
             machine.set_proposal_assembler(r, pv, assembled);
             // go v5.1.1 holds a payload no started period is interested in

@@ -5,7 +5,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
 # Issue #2552: stage payload_store_oracle_test.go.txt into a go-algorand
-# v5.1.1-stable checkout's agreement package, run it, write the fixture.
+# v5.1.2-stable checkout's agreement package, run it, write the fixture.
 #
 #   GOALGORAND=$HOME/go-algorand tools/payload-store-oracle/run.sh
 #
