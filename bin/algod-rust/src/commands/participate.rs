@@ -5400,6 +5400,33 @@ pub(crate) fn pool_config_from_local(local: &algo_config::Local) -> PoolConfig {
     }
 }
 
+/// The limiter settings that go refuses to start with (`MakeTxHandler`,
+/// `data/txHandler.go`).
+fn check_tx_backlog_limits(cfg: &algo_config::Local) -> anyhow::Result<()> {
+    let app = cfg.enable_tx_backlog_app_rate_limiting;
+    if !app && !cfg.enable_tx_backlog_rate_limiting {
+        return Ok(());
+    }
+    for (name, pct) in [
+        (
+            "TxBacklogRateLimitingCongestionPct",
+            cfg.tx_backlog_rate_limiting_congestion_pct,
+        ),
+        (
+            "TxBacklogAppRateLimitingCongestionPct",
+            cfg.tx_backlog_app_rate_limiting_congestion_pct,
+        ),
+    ] {
+        if !(0..=100).contains(&pct) {
+            anyhow::bail!("invalid value for {name}: {pct}");
+        }
+    }
+    if app && cfg.tx_backlog_app_tx_rate_limiter_max_size == 0 {
+        anyhow::bail!("invalid value for TxBacklogAppTxRateLimiterMaxSize: 0. App rate limiter enabled with zero size");
+    }
+    Ok(())
+}
+
 /// Computes the capacity passed to
 /// [`algo_network::TxTagHandler::with_backlog_queue`] from `config.json`'s
 /// `TxBacklogSize`/`TxBacklogReservedCapacityPerPeer`/
@@ -7985,6 +8012,7 @@ pub async fn run(
     // `algo_pool::app_rate_limiter`'s module doc and
     // `algo_network::tx_tag_handler`'s module doc for the full design and
     // the go-algorand trace establishing this as the correct wiring point.
+    check_tx_backlog_limits(&node_config)?;
     let app_rate_limiter = node_config.enable_tx_backlog_app_rate_limiting.then(|| {
         Arc::new(algo_pool::AppRateLimiter::new(
             node_config.tx_backlog_app_tx_rate_limiter_max_size.max(0) as usize,
@@ -8078,13 +8106,16 @@ pub async fn run(
     // `app_rate_limiter` above. See
     // `algo_network::TxBacklogPeerLimiter`.
     let tx_backlog_peer_limiter = node_config.enable_tx_backlog_rate_limiting.then(|| {
-        Arc::new(algo_network::TxBacklogPeerLimiter::new(
-            tx_backlog_queue_capacity,
-            node_config.tx_backlog_reserved_capacity_per_peer.max(0) as usize,
-            std::time::Duration::from_secs(
-                node_config.tx_backlog_service_rate_window_seconds.max(0) as u64,
-            ),
-        ))
+        Arc::new(
+            algo_network::TxBacklogPeerLimiter::new(
+                tx_backlog_queue_capacity,
+                node_config.tx_backlog_reserved_capacity_per_peer.max(0) as usize,
+                std::time::Duration::from_secs(
+                    node_config.tx_backlog_service_rate_window_seconds.max(0) as u64,
+                ),
+            )
+            .with_congestion_pct(node_config.tx_backlog_rate_limiting_congestion_pct),
+        )
     });
 
     // go's node has one `TxHandler`: its caches, backlog and limiters see the
@@ -8102,13 +8133,17 @@ pub async fn run(
         tx_tag_handler = tx_tag_handler.with_backlog_peer_limiter(limiter);
     }
     if let Some(limiter) = app_rate_limiter {
-        tx_tag_handler = tx_tag_handler.with_app_rate_limiter(
-            limiter,
-            algo_network::AppLimiterThresholds::new(
-                node_config.tx_backlog_size.max(0) as usize,
-                node_config.tx_backlog_app_rate_limiting_congestion_pct,
-            ),
-        );
+        tx_tag_handler = tx_tag_handler
+            .with_app_rate_limiter(
+                limiter,
+                algo_network::AppLimiterThresholds::new(
+                    node_config.tx_backlog_size.max(0) as usize,
+                    node_config.tx_backlog_app_rate_limiting_congestion_pct,
+                ),
+            )
+            .with_app_limiter_counting_peer_drops(
+                node_config.tx_backlog_app_rate_limiting_count_erl_drops,
+            );
     }
     let tx_relay = tx_tag_handler.relay_target();
     if !network_mode.p2p_active() {
@@ -9730,6 +9765,53 @@ mod tests {
             ..algo_config::Local::default()
         };
         assert_eq!(tx_backlog_queue_capacity_from_local(&local), 100);
+    }
+
+    /// go `MakeTxHandler`'s errors.
+    #[test]
+    fn invalid_backlog_limiter_settings_stop_the_start() {
+        type Change = fn(&mut algo_config::Local);
+        let error = |changes: &[Change]| {
+            let mut cfg = algo_config::Local::default();
+            changes.iter().for_each(|change| change(&mut cfg));
+            check_tx_backlog_limits(&cfg).err().map(|e| e.to_string())
+        };
+        let no_app: Change = |c| c.enable_tx_backlog_app_rate_limiting = false;
+        let no_peer: Change = |c| c.enable_tx_backlog_rate_limiting = false;
+        assert_eq!(error(&[]), None);
+        assert_eq!(
+            error(&[|c| c.tx_backlog_rate_limiting_congestion_pct = 100]),
+            None
+        );
+        assert_eq!(
+            error(&[|c| c.tx_backlog_app_rate_limiting_congestion_pct = 0]),
+            None
+        );
+        for pct in [-1, 101] {
+            let mut cfg = algo_config::Local {
+                tx_backlog_rate_limiting_congestion_pct: pct,
+                ..Default::default()
+            };
+            let error = |cfg: &_| check_tx_backlog_limits(cfg).unwrap_err().to_string();
+            let expected = format!("invalid value for TxBacklogRateLimitingCongestionPct: {pct}");
+            assert_eq!(error(&cfg), expected);
+            cfg.tx_backlog_rate_limiting_congestion_pct = 50;
+            cfg.tx_backlog_app_rate_limiting_congestion_pct = pct;
+            let expected =
+                format!("invalid value for TxBacklogAppRateLimitingCongestionPct: {pct}");
+            assert_eq!(error(&cfg), expected);
+        }
+        // one limiter alone checks both percentages, none checks neither
+        let bad: Change = |c| c.tx_backlog_app_rate_limiting_congestion_pct = 101;
+        assert!(error(&[bad, no_app]).is_some());
+        assert!(error(&[bad, no_peer]).is_some());
+        assert_eq!(error(&[bad, no_app, no_peer]), None);
+        let zero: Change = |c| c.tx_backlog_app_tx_rate_limiter_max_size = 0;
+        assert_eq!(
+            error(&[zero]).as_deref(),
+            Some("invalid value for TxBacklogAppTxRateLimiterMaxSize: 0. App rate limiter enabled with zero size")
+        );
+        assert_eq!(error(&[zero, no_app]), None);
     }
 
     /// `Local::default()` (go's own v30+ defaults: `TxBacklogSize` 26 000,
