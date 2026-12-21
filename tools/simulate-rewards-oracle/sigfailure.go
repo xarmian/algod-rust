@@ -48,7 +48,7 @@ func sigFailureRows(secrets *crypto.SignatureSecrets, payTxn func(string, [32]by
 	}
 	other := crypto.GenerateSignatureSecrets(seed)
 	pks := []crypto.PublicKey{secrets.SignatureVerifier, other.SignatureVerifier}
-	msigAddr, err := crypto.MultisigAddrGen(1, 1, pks)
+	msigAddr, err := transactions.MultisigAddrGen(1, 1, pks)
 	must(err)
 
 	pay := func(note string) transactions.Transaction { return payTxn(note, [32]byte{}) }
@@ -59,7 +59,7 @@ func sigFailureRows(secrets *crypto.SignatureSecrets, payTxn func(string, [32]by
 	}
 	msigSigned := func(note string) transactions.SignedTxn {
 		t := msigTxn(note)
-		sig, err := crypto.MultisigSign(t, msigAddr, 1, 1, pks, *secrets)
+		sig, err := transactions.MultisigSign(t, msigAddr, 1, 1, pks, *secrets)
 		must(err)
 		return transactions.SignedTxn{Txn: t, Msig: sig}
 	}
@@ -73,7 +73,7 @@ func sigFailureRows(secrets *crypto.SignatureSecrets, payTxn func(string, [32]by
 		}}
 	}
 	lmsig := func(note string) transactions.SignedTxn {
-		sig, err := crypto.MultisigSign(logic.MultisigProgram{Addr: msigAddr, Program: prog}, msigAddr, 1, 1, pks, *secrets)
+		sig, err := transactions.MultisigSign(logic.MultisigProgram{Addr: msigAddr, Program: prog}, msigAddr, 1, 1, pks, *secrets)
 		must(err)
 		return transactions.SignedTxn{Txn: msigTxn(note), Lsig: transactions.LogicSig{Logic: prog, LMsig: sig}}
 	}
@@ -111,7 +111,7 @@ func sigFailureRows(secrets *crypto.SignatureSecrets, payTxn func(string, [32]by
 	badLMsig.Lsig.LMsig.Subsigs[0].Sig[0] ^= 1
 	add("verify_lsig_lmsig_bad_signature", badLMsig)
 	legacyMsig := lmsig("sig-lsig-legacy-msig")
-	legacyMsig.Lsig.Msig, legacyMsig.Lsig.LMsig = legacyMsig.Lsig.LMsig, crypto.MultisigSig{}
+	legacyMsig.Lsig.Msig, legacyMsig.Lsig.LMsig = legacyMsig.Lsig.LMsig, transactions.MultisigSig{}
 	add("verify_lsig_legacy_msig_field", legacyMsig)
 	add("verify_lsig_version_too_new", transactions.SignedTxn{
 		Txn:  pay("sig-lsig-version-too-new"),

@@ -5,7 +5,7 @@
 name: TEAL corpus drivers
 
 # Issue #2366 (epic #2364, Phase 25). Builds the Go driver (tools/teal-corpus)
-# against the pinned go-algorand v5.1.1-stable through go-algorand's own
+# against the pinned go-algorand v5.1.2-stable through go-algorand's own
 # libsodium entry point (`make libsodium`, see CLAUDE.md), runs its Go tests,
 # checks that the committed expected/go.*.jsonl fixture rows are not stale, and
 # diffs the Go and Rust drivers on the small fixture corpus. The Rust half's own
@@ -82,7 +82,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GO_ALGORAND_REV: "v5.1.1-stable"
+  GO_ALGORAND_REV: "v5.1.2-stable"
 
 jobs:
   go-and-rust-drivers:
@@ -292,7 +292,7 @@ jobs:
           # texts without kmd or algod, and consensus.json decoded by go's
           # encoding/json; fixtures/goal_client.jsonl is go's output (a stale
           # one fails goal_client_fixture_matches_go_goal). GOTOOLCHAIN pins
-          # the toolchain of go-algorand v5.1.1-stable's go.mod for go's goal and kmd
+          # the toolchain of go-algorand v5.1.2-stable's go.mod for go's goal and kmd
           # (go1.27.4, as released): a newer `stable` go changes
           # encoding/json's error texts.
           GOTOOLCHAIN=go1.27.4 MIXED_CLUSTER=1 cargo test -p goal-rust --test goal_client_e2e -- --nocapture

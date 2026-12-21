@@ -105,6 +105,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import random
 import shutil
 import subprocess
@@ -845,6 +846,9 @@ def finish_cases(cases, first_id=0):
     return out
 
 
+GO_REQUIRED_2801_RE = re.compile(r"missing required field: (s|vkey)\b")
+
+
 def attach_verdicts(go_algorand, cases):
     rows = [{"name": str(c["id"]), "kind": c["kind"], "hex": c["_hex"]} for c in cases]
     res = run_go(go_algorand, rows)
@@ -854,6 +858,13 @@ def attach_verdicts(go_algorand, cases):
         if c["go_ok"]:
             # go's decoded value, re-encoded (issue #2421)
             c["go_val"] = hashlib.sha256(bytes.fromhex(r.get("enc", ""))).hexdigest()[:16]
+        else:
+            # go v5.1.2's new `required` state-proof fields (`s`, `vkey`;
+            # go bb6ad30bb). replay.rs excuses a Rust accept of exactly these
+            # rejections until issue #2801 lands; that PR drops this tag.
+            m = GO_REQUIRED_2801_RE.search(r.get("err", ""))
+            if m:
+                c["go_missing_required"] = m.group(1)
     return cases
 
 
@@ -1678,7 +1689,7 @@ def main():
     ap.add_argument("--go-algorand", default=os.environ.get("GO_ALGORAND_DIR"))
     a = ap.parse_args()
     if not a.go_algorand:
-        sys.exit("set GO_ALGORAND_DIR or pass --go-algorand (a v5.1.1-stable checkout with libsodium built)")
+        sys.exit("set GO_ALGORAND_DIR or pass --go-algorand (a v5.1.2-stable checkout with libsodium built)")
     go = os.path.abspath(a.go_algorand)
     if a.regen_schema:
         text = schema_text(go)

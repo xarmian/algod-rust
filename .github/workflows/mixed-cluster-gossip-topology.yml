@@ -58,8 +58,8 @@ jobs:
 
       - name: Pull algorand/algod
         run: |
-          docker pull algorand/algod:5.1.1-stable
-          docker pull algorand/algod:5.1.1-stable
+          docker pull algorand/algod:5.1.2-stable
+          docker pull algorand/algod:5.1.2-stable
 
       - name: Build algod-rust node image (layer-cached)
         uses: docker/build-push-action@v7

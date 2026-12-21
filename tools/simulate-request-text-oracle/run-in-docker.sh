@@ -24,7 +24,7 @@ GO_ALGORAND_DIR="${GO_ALGORAND_DIR:-$(cd "$REPO_ROOT/../go-algorand" 2>/dev/null
 FIXTURE="$REPO_ROOT/crates/node/algo-rest-api/tests/fixtures/simulate_request_texts.jsonl"
 SCHEMA="$REPO_ROOT/crates/node/algo-rest-api/src/simulate_request_schema.rs"
 
-GO_ALGORAND_PIN="v5.1.1-stable"
+GO_ALGORAND_PIN="v5.1.2-stable"
 BUILDER_IMAGE="${BUILDER_IMAGE:-golang:1.27-bookworm}"
 SRC_VOLUME="${SRC_VOLUME:-algod-rust-goalgo-src}"
 MOD_VOLUME="${MOD_VOLUME:-algod-rust-gomod}"

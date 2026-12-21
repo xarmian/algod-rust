@@ -72,9 +72,9 @@ protocol/transcode	TestIdempotenceMultiobject	protocol/transcode/core_test.go	19
 protocol/transcode	TestIdempotenceStruct	protocol/transcode/core_test.go	231
 stateproof	TestDbSchemaUpgrade1	stateproof/db_test.go	52
 stateproof	TestPendingSigDB	stateproof/db_test.go	95
-stateproof	TestSigExistQuery	stateproof/db_test.go	160
-stateproof	TestProversDB	stateproof/db_test.go	217
-stateproof	TestDbProverAlreadyExists	stateproof/db_test.go	273
+stateproof	TestSigExistQuery	stateproof/db_test.go	162
+stateproof	TestProversDB	stateproof/db_test.go	219
+stateproof	TestDbProverAlreadyExists	stateproof/db_test.go	275
 stateproof	TestMarshalUnmarshalsigFromAddr	stateproof/msgp_gen_test.go	16
 stateproof	TestRandomizedEncodingsigFromAddr	stateproof/msgp_gen_test.go	37
 stateproof	TestMarshalUnmarshalspProver	stateproof/msgp_gen_test.go	76

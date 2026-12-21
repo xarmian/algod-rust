@@ -35,7 +35,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GO_ALGORAND_REV: "v5.1.1-stable"
+  GO_ALGORAND_REV: "v5.1.2-stable"
 
 jobs:
   oracle-drift-check:

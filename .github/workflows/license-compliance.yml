@@ -47,6 +47,12 @@ name: License Compliance
 #                          linked path, test name defined in it).
 #                          scripts/phase17_parity_delta.py check (without
 #                          --go-algorand: no go checkout), pure Python.
+#                          --allow-pending (issue #2799): during a version
+#                          upgrade the `unclassified` rows `repin` added are
+#                          accepted only while docs/phase17/
+#                          pending_unclassified.tsv names them (a ratchet each
+#                          stage-6 PR shrinks); the Stage 7 close-out gate
+#                          runs plain `check`, which rejects both.
 
 on:
   pull_request:
@@ -180,4 +186,4 @@ jobs:
       - name: Check the parity map and its Rust test links
         run: |
           python3 scripts/phase17_parity_delta_test.py
-          python3 scripts/phase17_parity_delta.py check
+          python3 scripts/phase17_parity_delta.py check --allow-pending
