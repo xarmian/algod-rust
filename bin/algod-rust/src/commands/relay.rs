@@ -637,6 +637,7 @@ pub async fn run(
         enable_gossip_service: node_config.enable_gossip_service,
         max_connections_per_ip: max_per_ip,
         connections_rate_limiting_count: rate_limit,
+        connections_rate_limiting_window: Duration::from_secs(rate_limit_window_seconds),
         broadcast_connections_limit: resolved_broadcast_limit,
         tls_cert_file: tls_cert.map(|s| s.to_string()),
         tls_key_file: tls_key.map(|s| s.to_string()),

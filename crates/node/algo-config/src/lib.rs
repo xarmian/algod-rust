@@ -2341,7 +2341,9 @@ pub struct Local {
     )]
     pub broadcast_connections_limit: i64,
 
-    /// Go: `ConnectionsRateLimitingCount`.
+    /// Go: `ConnectionsRateLimitingCount`. New connections and HTTP requests that
+    /// one host may make per `ConnectionsRateLimitingWindowSeconds`, and
+    /// connections it may hold open.
     #[serde(
         rename = "ConnectionsRateLimitingCount",
         default = "default_connections_rate_limiting_count"

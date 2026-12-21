@@ -239,7 +239,7 @@ pub use request_response::{
 // ---------------------------------------------------------------------------
 
 // Connection-level tracking (per-IP connection counts + sliding-window rate limit)
-pub use request_tracker::ConnectionTracker;
+pub use request_tracker::{ConnectionTracker, ConnectionTrackerConfig};
 
 // ---------------------------------------------------------------------------
 // Re-exports: Health service (HTTP /status endpoint)

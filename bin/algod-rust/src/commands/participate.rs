@@ -7983,6 +7983,7 @@ pub async fn run(
         incoming_connections_limit: resolved_net.incoming_connections_limit,
         enable_gossip_service: node_config.enable_gossip_service,
         connections_rate_limiting_count: resolved_net.connections_rate_limiting_count,
+        connections_rate_limiting_window: Duration::from_secs(rate_limit_window_secs),
         broadcast_connections_limit: resolved_net.broadcast_connections_limit,
         tls_cert_file: resolved_net.tls_cert_file,
         tls_key_file: resolved_net.tls_key_file,

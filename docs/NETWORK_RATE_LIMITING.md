@@ -15,14 +15,14 @@ It is the written-up deliverable for `TASK-72` under
 | Config field | Default | Go source | Purpose |
 |---|---|---|---|
 | `incoming_connections_limit` | 2400 | `config/local_defaults.go` | Total number of concurrent incoming connections the relay will hold open |
-| `connections_rate_limiting_count` | 60 | `config/local_defaults.go` | Per-source-IP connection attempts allowed within the rate window |
-| `connections_rate_limiting_window` (Rust: fixed at 1 s) | 1 s | `network/requestTracker.go` | Rolling window for the rate-limit counter |
+| `connections_rate_limiting_count` | 60 | `config/local_defaults.go` | Per source IP: new connections within the rate window, connections held open, and HTTP requests within the window |
+| `connections_rate_limiting_window` | 1 s | `config/local_defaults.go` (`ConnectionsRateLimitingWindowSeconds`) | Rolling window for the rate-limit counters |
 | `max_connections_per_ip` | (see `WebsocketNetworkConfig`) | `config/local_defaults.go` | Cap on concurrent connections from a single IP |
 | `reserved_health_service_connections` | 10 | `network/wsNetwork.go` | Extra TCP slots over the limit, reserved for the `/health` endpoint |
 
 ## 2. Enforcement chain
 
-Incoming TCP → WebSocket upgrade passes through **two independent gates**:
+Incoming TCP → WebSocket upgrade passes through **three independent gates**:
 
 ```
 client TCP dial
@@ -39,25 +39,36 @@ client TCP dial
 └─────────────────────────────────────────────────────────────┘
       │ permit acquired
       ▼
+┌─────────────────────────────────────────────────────────────┐
+│ Gate 2 — ConnectionTracker (connections and requests)       │
+│   file: crates/node/algo-network/src/request_tracker.rs     │
+│   checks: connections_rate_limiting_count, for              │
+│     - new and open connections of a host  → 429, or closed  │
+│       over twice the limit (admit_connection)               │
+│     - HTTP requests of a host, to any path → 429, and 503   │
+│       while more connections than                           │
+│       incoming_connections_limit have sent no request       │
+│       (admit_request)                                       │
+│   Mirrors: go-algorand/network/requestTracker.go            │
+└─────────────────────────────────────────────────────────────┘
+      │
+      ▼
 axum HTTP / WS upgrade handler
       │
       ▼
 ┌─────────────────────────────────────────────────────────────┐
-│ Gate 2 — validate_incoming_connection (app level)           │
+│ Gate 3 — validate_incoming_connection (gossip only)         │
 │   file: crates/node/algo-network/src/ws_network.rs          │
 │   checks (in order):                                        │
-│     1. connections_rate_limiting_count    → 429             │
-│     2. enable_gossip_service              → 404             │
-│     3. incoming_connections_limit         → 503             │
-│     4. max_connections_per_ip             → 503             │
-│     5. protocol version matches           → 412             │
-│     6. genesis ID matches                 → 412             │
-│     7. NodeRandom present, not self-loop  → 412 / 508       │
-│   mechanism: 1 by ConnectionTracker (request_tracker.rs);   │
-│     3 and 4 count the registered peers and the pending      │
-│     handshakes together (IncomingPending)                   │
-│   Mirrors: go-algorand/network/requestTracker.go and        │
-│            wsNetwork.go ServeHTTP                           │
+│     1. enable_gossip_service              → 404             │
+│     2. incoming_connections_limit         → 503             │
+│     3. max_connections_per_ip             → 503             │
+│     4. protocol version matches           → 412             │
+│     5. genesis ID matches                 → 412             │
+│     6. NodeRandom present, not self-loop  → 412 / 508       │
+│   mechanism: 2 and 3 count the registered peers and the     │
+│     pending handshakes together (IncomingPending)           │
+│   Mirrors: go-algorand/network/wsNetwork.go ServeHTTP       │
 └─────────────────────────────────────────────────────────────┘
       │ all checks pass
       ▼
@@ -71,18 +82,14 @@ WebSocket established; peer added to mesh
 - Unit: `listener.rs::tests::reject_over_limit` — full-capacity listener rejects + resumes after a slot is freed.
 - Unit: `listener.rs::tests::guard_drop_releases_slot` — RAII guard releases the semaphore permit.
 
-**Gate 2 — per-IP connection cap (`max_connections_per_ip`)**
+**Gate 3 — per-IP connection cap (`max_connections_per_ip`)**
 - Unit: `ws_network.rs::tests::validate_incoming_per_ip_connection_limit` — tracking + rejection + release.
 - Unit: `ws_network.rs::tests::incoming_connection_limits_count_pending` — both connection limits, counting pending handshakes.
 - Integration: `tests/relay_integration.rs::connection_limit_enforcement` — real relay, flood from a single IP via WS, assert rejection status.
 
 **Gate 2 — per-IP rate limit (`connections_rate_limiting_count`)**
-- Unit: `ws_network.rs::tests::validate_incoming_rate_limit` — pre-populated timestamps, assertion on rejection path.
-- Unit: `request_tracker.rs::tests::rate_limit_window_prunes_stale_attempts` et al. — sliding-window pruning semantics.
-- **Integration:** `tests/rate_limit_flood.rs::per_ip_rate_limit_rejects_rapid_redial` — end-to-end rapid re-dial from single IP, assert non-101 response on over-limit dial. *(added by TASK-72)*
-
-**Gate 2 — `ConnectionTracker` internals**
-- `request_tracker.rs::tests` — 7 unit tests covering track/release, counts, rate windows, pruning.
+- Unit: `request_tracker.rs::tests` — the window, open connections, the localhost exemption, requests behind a proxy, and the reply to a blocked connection.
+- Integration: `tests/rate_limit_flood.rs` — a rapid re-dial from one IP, open gossip connections, and requests over one connection.
 
 ## 4. Reserved health slots
 
@@ -97,13 +104,13 @@ application-level capacity. This matches Go's
 
 **No.** Every knob listed in G4 is enforced and tested:
 
-- `incoming_connections_limit` → `RejectingLimitListener` (Gate 1) and `reserve_incoming_connection` (Gate 2, step 3)
-- `connections_rate_limiting_count` → `ConnectionTracker::check_rate_limit` (Gate 2, step 1)
-- `max_connections_per_ip` → `reserve_incoming_connection` (Gate 2, step 4)
+- `incoming_connections_limit` → `RejectingLimitListener` (Gate 1) and `reserve_incoming_connection` (Gate 3, step 2)
+- `connections_rate_limiting_count` → `ConnectionTracker` (Gate 2)
+- `max_connections_per_ip` → `reserve_incoming_connection` (Gate 3, step 3)
 
-Enforcement paths are invoked from `start_relay_server` (Gate 1 wrap) and
-from `validate_incoming_connection` (Gate 2 on every upgrade). Both have
-unit + integration coverage after TASK-72.
+Enforcement paths are invoked from `start_relay_server` (Gates 1 and 2),
+`track_request` (Gate 2 on every request) and `validate_incoming_connection`
+(Gate 3 on every upgrade). All have unit + integration coverage.
 
 The remaining DoS surface area is peer reputation / ban list
 (DOC-23 **G6**), which is deliberately deferred and not in PLAN-33's
@@ -111,14 +118,7 @@ scope.
 
 ## 6. Follow-ups considered, not shipped
 
-- **Per-source rate-limit window as a config knob.** Currently fixed at
-  1 s inside `WebsocketNetwork::new` — matches Go's default but does not
-  expose the underlying `ConnectionsRateLimitingWindowSeconds` Go config
-  field. Not worth wiring until ops needs to tune it.
 - **Metrics counters for rejections.** Deferred to PLAN-44 (observability).
-- **Connection-attempt throttling at the TCP accept layer.** Would
-  reduce the TCP backlog churn but breaks Go's "always accept then
-  close" pattern; not planned.
 
 [PLAN-33 · P2P & Gossip Completion]: ../docs/PHASE6_PROPOSAL.md
 [DOC-23 · Gap — Networking & Sync]: ../docs/PHASE6_PROPOSAL.md
