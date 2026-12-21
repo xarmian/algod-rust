@@ -2399,9 +2399,14 @@ impl SimpleBlockEvaluator {
     /// Returns the group with genesis fields restored, so the callers hash the
     /// txids and run the per-member checks without cloning the group again.
     /// Reads no ledger state, so it never takes the ledger mutex.
+    ///
+    /// A group that is already `verified` under a header like this block's
+    /// (go's pool does not call `verifyForPendingBlock` for it, issue #2808)
+    /// is only restored.
     fn validate_group_stateless_inner(
         &self,
         txgroup: &[algo_types::SignedTransaction],
+        verified: bool,
     ) -> Result<Vec<algo_types::SignedTransaction>, algo_error::AlgoError> {
         if txgroup.is_empty() {
             return Err(algo_error::AlgoError::Validation {
@@ -2421,6 +2426,10 @@ impl SimpleBlockEvaluator {
                 message: e.to_string(),
             }
         })?;
+
+        if verified {
+            return Ok(self.restored_group(txgroup));
+        }
 
         let params = &self.consensus_params;
 
@@ -2616,11 +2625,18 @@ impl SimpleBlockEvaluator {
         // Signatures were checked above, so a group wrong in both ways is still
         // reported for its signature.
 
-        // The returned group (txid computation, block assembly) has its genesis
-        // fields restored from the header, exactly what the block's stripped
-        // STIB form restores to (strip then restore sets `hgi`/`hgh` from
-        // scratch). Signatures were verified over the submitted form above;
-        // see step 5 for why the two coincide for every accepted transaction.
+        // Signatures were verified over the submitted form; see step 5 for why
+        // it and the restored form coincide for every accepted transaction.
+        Ok(self.restored_group(txgroup))
+    }
+
+    /// `txgroup` (for txid computation, block assembly) with its genesis fields
+    /// restored from the header: exactly what the block's stripped STIB form
+    /// restores to (strip then restore sets `hgi`/`hgh` from scratch).
+    fn restored_group(
+        &self,
+        txgroup: &[algo_types::SignedTransaction],
+    ) -> Vec<algo_types::SignedTransaction> {
         let mut restored: Vec<algo_types::SignedTransaction> = txgroup.to_vec();
         debug_assert!(txgroup
             .iter()
@@ -2628,7 +2644,7 @@ impl SimpleBlockEvaluator {
         for stx in &mut restored {
             self.restore_genesis_fields(stx);
         }
-        Ok(restored)
+        restored
     }
 
     /// go's `BlockEvaluator.TestTransactionGroup`, for `test_transaction_group`
@@ -2921,12 +2937,13 @@ impl SimpleBlockEvaluator {
     fn validate_group(
         &mut self,
         txgroup: &[algo_types::SignedTransaction],
+        verified: bool,
         moves: &mut DegradedMoves,
     ) -> Result<Vec<algo_types::Digest>, Box<GroupReject>> {
         // Run all stateless checks first; reuse the restored (genesis fields
         // populated) copies rather than cloning + restoring the group again.
         let restored = self
-            .validate_group_stateless_inner(txgroup)
+            .validate_group_stateless_inner(txgroup, verified)
             .map_err(|error| {
                 Box::new(GroupReject {
                     error,
@@ -4283,37 +4300,13 @@ impl SimpleBlockEvaluator {
     }
 }
 
-impl algo_pool::traits::BlockEvaluator for SimpleBlockEvaluator {
-    fn round(&self) -> Round {
-        self.hdr.round
-    }
-
-    fn pay_set_size(&self) -> usize {
-        self.included_txns.len()
-    }
-
-    fn test_transaction_group(
-        &self,
-        txgroup: &[algo_types::SignedTransaction],
-    ) -> Result<(), algo_error::AlgoError> {
-        // go's `TestTransactionGroup` (issue #2184): the group size and every
-        // member's well-formedness, then per member `Alive` and `checkDup`
-        // against the unmodified state, which includes the pending block (the
-        // overlay) and the LEDGER (its lease table and txtail, read live), and
-        // that member's group-ID consistency. No signature and no fee is
-        // checked: the gossip handler calls this before verifying anything.
-        // It mutates nothing. The signatures, group fees, balance, authorizer
-        // and apply checks run in `transaction_group` when the group is
-        // actually admitted.
-        //
-        // LOCK ORDER: this takes the ledger mutex (once per group). Never call
-        // it, or `transaction_group`, while holding the ledger mutex.
-        self.validate_group_stateless(txgroup)
-    }
-
-    fn transaction_group(
+impl SimpleBlockEvaluator {
+    /// Both forms of `transaction_group`: a `verified` group is not verified
+    /// again (see [`Self::validate_group_stateless_inner`]).
+    fn admit_group(
         &mut self,
         txgroup: &[algo_types::SignedTransaction],
+        verified: bool,
     ) -> Result<(), algo_error::AlgoError> {
         // The sender whose degraded admission (issue #2187) this group is: its
         // slot is taken only once the group is really admitted, below.
@@ -4323,7 +4316,7 @@ impl algo_pool::traits::BlockEvaluator for SimpleBlockEvaluator {
         // Issue #2246: whether the evaluator already had no usable real apply
         // when the group was validated (`validate_group` reads it once).
         let was_incomplete = self.exec.as_ref().is_none_or(|exec| exec.incomplete);
-        let txids = match self.validate_group(txgroup, &mut moves) {
+        let txids = match self.validate_group(txgroup, verified, &mut moves) {
             Ok(txids) => txids,
             // `Ok`: the real apply accepts what the precheck refused, so the
             // group is admitted as go would admit it, below; or an evaluator
@@ -4951,6 +4944,57 @@ impl algo_pool::traits::BlockEvaluator for SimpleBlockEvaluator {
         self.included_txns.extend(stibs);
 
         Ok(())
+    }
+}
+
+impl algo_pool::traits::BlockEvaluator for SimpleBlockEvaluator {
+    fn round(&self) -> Round {
+        self.hdr.round
+    }
+
+    fn pay_set_size(&self) -> usize {
+        self.included_txns.len()
+    }
+
+    fn test_transaction_group(
+        &self,
+        txgroup: &[algo_types::SignedTransaction],
+    ) -> Result<(), algo_error::AlgoError> {
+        // go's `TestTransactionGroup` (issue #2184): the group size and every
+        // member's well-formedness, then per member `Alive` and `checkDup`
+        // against the unmodified state, which includes the pending block (the
+        // overlay) and the LEDGER (its lease table and txtail, read live), and
+        // that member's group-ID consistency. No signature and no fee is
+        // checked: the gossip handler calls this before verifying anything.
+        // It mutates nothing. The signatures, group fees, balance, authorizer
+        // and apply checks run in `transaction_group` when the group is
+        // actually admitted.
+        //
+        // LOCK ORDER: this takes the ledger mutex (once per group). Never call
+        // it, or `transaction_group`, while holding the ledger mutex.
+        self.validate_group_stateless(txgroup)
+    }
+
+    fn transaction_group(
+        &mut self,
+        txgroup: &[algo_types::SignedTransaction],
+    ) -> Result<(), algo_error::AlgoError> {
+        self.admit_group(txgroup, false)
+    }
+
+    fn transaction_group_verified(
+        &mut self,
+        txgroup: &[algo_types::SignedTransaction],
+    ) -> Result<(), algo_error::AlgoError> {
+        self.admit_group(txgroup, true)
+    }
+
+    fn verification_header(&self) -> algo_pool::traits::VerificationHeader {
+        algo_pool::traits::VerificationHeader {
+            current_protocol: self.hdr.current_protocol.clone(),
+            fee_sink: self.hdr.fee_sink,
+            rewards_pool: self.hdr.rewards_pool,
+        }
     }
 
     fn generate_block(
@@ -12912,7 +12956,7 @@ mod tests {
                     Some(Arc::new(algo_validate::VerifiedTransactionCache::new(100)));
             }
             let err = eval
-                .validate_group_stateless_inner(&[make_escrow_with_arg(1, 2000)])
+                .validate_group_stateless_inner(&[make_escrow_with_arg(1, 2000)], false)
                 .expect_err("2000 arg bytes exceed the 1000 byte pool");
             assert!(err.to_string().contains(want), "cached={cached}: {err}");
 
@@ -12921,7 +12965,7 @@ mod tests {
             orphan.lsig.as_mut().unwrap().logic = Default::default();
             orphan.txn.sender = Address([0x31; 32]);
             let err = eval
-                .validate_group_stateless_inner(&[orphan])
+                .validate_group_stateless_inner(&[orphan], false)
                 .expect_err("orphan LogicSig content must be rejected at v42");
             assert!(
                 err.to_string()
@@ -12941,7 +12985,7 @@ mod tests {
             // A fresh evaluator per iteration (above), a computed group id and
             // a sufficient fee make this group otherwise fully valid, so any
             // failure here is attributable.
-            if let Err(e) = eval.validate_group_stateless_inner(&group) {
+            if let Err(e) = eval.validate_group_stateless_inner(&group, false) {
                 assert!(
                     !e.to_string().contains("bytes of LogicSig"),
                     "cached={cached}: pooled args wrongly rejected by the size pool: {e}"
@@ -12962,10 +13006,10 @@ mod tests {
                 s.txn.group = gid;
             }
             eval41
-                .validate_group_stateless_inner(&group41)
+                .validate_group_stateless_inner(&group41, false)
                 .expect("pre-v42 pooled size fits 2 * 1000");
             let err = eval41
-                .validate_group_stateless_inner(&[make_escrow_with_arg(4, 1000)])
+                .validate_group_stateless_inner(&[make_escrow_with_arg(4, 1000)], false)
                 .expect_err("program+args exceed the 1000 byte pool");
             assert!(
                 err.to_string()
@@ -13003,7 +13047,7 @@ mod tests {
         let stx = make_signed_pay(&key, &sender, &receiver, 1000, 1000, 100);
 
         // First sighting: real verification runs and populates the cache.
-        eval.validate_group_stateless_inner(std::slice::from_ref(&stx))
+        eval.validate_group_stateless_inner(std::slice::from_ref(&stx), false)
             .expect("first sighting should verify for real and pass");
 
         // The exact same group (after genesis-field restoration, which is
@@ -13025,7 +13069,7 @@ mod tests {
         );
 
         // A second, IDENTICAL sighting takes the skip path and still passes.
-        eval.validate_group_stateless_inner(std::slice::from_ref(&stx))
+        eval.validate_group_stateless_inner(std::slice::from_ref(&stx), false)
             .expect("second identical sighting should hit the cache and pass");
 
         // A genuinely different signature over the same txn body is a
@@ -13033,7 +13077,9 @@ mod tests {
         // verification runs again and correctly rejects it.
         let mut mutated = stx;
         mutated.sig[0] ^= 0xFF;
-        let err = eval.validate_group_stateless_inner(&[mutated]).unwrap_err();
+        let err = eval
+            .validate_group_stateless_inner(&[mutated], false)
+            .unwrap_err();
         assert!(
             err.to_string().contains("signature"),
             "a genuinely different signature must still be verified for real and rejected, \
@@ -13107,7 +13153,7 @@ mod tests {
         eval.test_transaction_group(std::slice::from_ref(&fresh))
             .expect("a fresh transaction passes go's Test");
         assert_eq!(unverified(&fresh), 1, "the test stage verified a signature");
-        eval.validate_group_stateless_inner(std::slice::from_ref(&fresh))
+        eval.validate_group_stateless_inner(std::slice::from_ref(&fresh), false)
             .expect("verifies");
         assert_eq!(unverified(&fresh), 0, "the verifying stage caches it");
     }
@@ -13261,7 +13307,10 @@ mod tests {
         ];
         for (name, group) in groups {
             let test = eval.test_transaction_group(&group).unwrap_err();
-            let verifying = match eval.validate_group_stateless_inner(&group).unwrap_err() {
+            let verifying = match eval
+                .validate_group_stateless_inner(&group, false)
+                .unwrap_err()
+            {
                 algo_error::AlgoError::Validation { message } => message,
                 other => other.to_string(),
             };
@@ -13274,7 +13323,7 @@ mod tests {
         // and a complete group passes both
         eval.test_transaction_group(&[m1.clone(), m2.clone()])
             .expect("complete group");
-        eval.validate_group_stateless_inner(&[m1, m2])
+        eval.validate_group_stateless_inner(&[m1, m2], false)
             .expect("complete group verifies");
     }
 
@@ -14390,7 +14439,7 @@ mod tests {
                     .contains(&format!("txn 0: Unknown field: {field}")),
                 "{err}"
             );
-            assert!(eval.validate_group_stateless_inner(&[stx]).is_err());
+            assert!(eval.validate_group_stateless_inner(&[stx], false).is_err());
             assert_eq!(eval.pay_set_size(), 0, "never reaches a proposal");
         }
         // The same txn without flags is fine and proposes a valid block.
@@ -14427,7 +14476,7 @@ mod tests {
         stx.txn.genesis_id = String::new();
         stx.has_genesis_id = true;
         assert!(eval
-            .validate_group_stateless_inner(std::slice::from_ref(&stx))
+            .validate_group_stateless_inner(std::slice::from_ref(&stx), false)
             .is_err());
         assert!(eval.transaction_group(&[stx]).is_err());
         assert_eq!(eval.pay_set_size(), 0, "must never reach a proposal");

@@ -55,6 +55,9 @@ use crate::error::PoolErrorTag;
 #[derive(Debug, Default)]
 pub struct TxPoolReevalCounter {
     counts: [AtomicU64; PoolErrorTag::ALL.len()],
+    success: AtomicU64,
+    committed: AtomicU64,
+    deferred: AtomicU64,
 }
 
 impl TxPoolReevalCounter {
@@ -74,6 +77,33 @@ impl TxPoolReevalCounter {
     /// as `tag`. Go: `txPoolReevalCounter.Add(ClassifyTxPoolError(err), 1)`.
     pub fn record(&self, tag: PoolErrorTag) {
         self.counts[Self::index_of(tag)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A group was re-evaluated and stays pending (go `txPoolReevalSuccess`).
+    pub fn record_success(&self) {
+        self.success.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A group left the pool because a block committed it (go
+    /// `txPoolReevalCommitted`).
+    pub fn record_committed(&self) {
+        self.committed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `groups` stay pending without having been re-evaluated (go
+    /// `txPoolReevalDeferred`).
+    pub fn record_deferred(&self, groups: u64) {
+        self.deferred.fetch_add(groups, Ordering::Relaxed);
+    }
+
+    /// Groups committed since the start (see [`Self::record_committed`]).
+    pub fn committed(&self) -> u64 {
+        self.committed.load(Ordering::Relaxed)
+    }
+
+    /// Groups deferred since the start (see [`Self::record_deferred`]).
+    pub fn deferred(&self) -> u64 {
+        self.deferred.load(Ordering::Relaxed)
     }
 
     /// Current count for `tag`. Zero for a tag nothing has been recorded
@@ -97,6 +127,29 @@ impl TxPoolReevalCounter {
                 "# HELP {name} Number of transaction groups removed from pool during re-evaluation due to {}.\n# TYPE {name} counter\n{name} {}\n",
                 tag.as_str(),
                 self.count(*tag)
+            ));
+        }
+        for (name, help, counter) in [
+            (
+                "success",
+                "Number of transaction groups successfully re-evaluated after new block",
+                &self.success,
+            ),
+            (
+                "committed",
+                "Number of transaction groups removed because already committed in latest block",
+                &self.committed,
+            ),
+            (
+                "deferred",
+                "Number of transaction groups left unevaluated by a re-evaluation pass and kept pending for the next one",
+                &self.deferred,
+            ),
+        ] {
+            let name = format!("algod_tx_pool_reeval_{name}");
+            out.push_str(&format!(
+                "# HELP {name} {help}\n# TYPE {name} counter\n{name} {}\n",
+                counter.load(Ordering::Relaxed)
             ));
         }
         out
@@ -147,6 +200,22 @@ mod tests {
                 text.contains(&format!("algod_tx_pool_reeval_{} 0\n", tag.as_str())),
                 "missing zero series for {tag:?}"
             );
+        }
+    }
+
+    #[test]
+    fn prometheus_text_has_gos_plain_reevaluation_counters() {
+        let c = TxPoolReevalCounter::new();
+        c.record_success();
+        c.record_committed();
+        c.record_deferred(3);
+        let text = c.to_prometheus_text();
+        for line in [
+            "algod_tx_pool_reeval_success 1\n",
+            "algod_tx_pool_reeval_committed 1\n",
+            "algod_tx_pool_reeval_deferred 3\n",
+        ] {
+            assert!(text.contains(line), "missing {line}");
         }
     }
 }

@@ -456,8 +456,8 @@ fn test_fee_per_byte_formula() {
 }
 
 /// Port of Go's duplicate-detection logic:
-/// Verify that remembering the same transaction twice returns a
-/// DuplicateTxn error with the correct ID.
+/// Verify that remembering the same transaction twice returns go's
+/// `TransactionInLedgerError` with the correct ID.
 #[test]
 fn test_duplicate_detection() {
     let (pool, _ledger) = make_pool(1000, 1);
@@ -468,28 +468,16 @@ fn test_duplicate_detection() {
     // First remember succeeds.
     pool.remember_one(txn.clone()).unwrap();
 
-    // Second remember fails with DuplicateTxn.
+    // Second remember fails.
     let result = pool.remember_one(txn);
     assert!(result.is_err());
 
     let err = result.unwrap_err();
     let err_str = err.to_string();
 
-    // Verify error string format: "TransactionPool.Remember: transaction already in the pool: <txid>"
-    assert!(
-        err_str.contains("TransactionPool.Remember:"),
-        "should have Remember wrapper: {}",
-        err_str
-    );
-    assert!(
-        err_str.contains("already in the pool"),
-        "should mention duplicate: {}",
-        err_str
-    );
-    assert!(
-        err_str.contains(&txid.to_string()),
-        "should contain txid: {}",
-        err_str
+    assert_eq!(
+        err_str,
+        format!("TransactionPool.Remember: transaction already in ledger: {txid}")
     );
 }
 

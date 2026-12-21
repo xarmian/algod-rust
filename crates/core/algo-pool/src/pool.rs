@@ -34,10 +34,10 @@ use algo_error::AlgoError;
 use algo_types::{Address, Block, Digest, Round, SignedTransaction, TxnType};
 
 use crate::config::PoolConfig;
-use crate::error::PoolError;
+use crate::error::{classify_pool_error, PoolError, PoolErrorTag};
 use crate::fee::check_sufficient_fee;
 use crate::status_cache::StatusCache;
-use crate::traits::{BlockEvaluator, PoolLedger};
+use crate::traits::{BlockEvaluator, PoolLedger, VerificationHeader};
 
 // ── Helper types ─────────────────────────────────────────────────
 
@@ -139,6 +139,16 @@ const MAX_PAUSED_BLOCKS: usize = 1000;
 /// one ledger round (issue #1683).
 const REPRIME_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How long `recompute_block_evaluator` may spend evaluating pending groups
+/// after the proposal is assembled: about half a round, long enough for a pool
+/// that holds a few blocks of transactions, and short enough for the pool to
+/// keep up with the ledger (go `defaultReevalTimeBudget`).
+const DEFAULT_REEVAL_TIME_BUDGET: Duration = Duration::from_millis(1500);
+
+/// One in this many transactions of the pool is kept for the groups without an
+/// application call (go `appCallReservedPoolPart`).
+const APP_CALL_RESERVED_POOL_PART: usize = 10;
+
 /// State protected by the main mutex (`mu`).
 ///
 /// Matches the fields that live behind `pool.mu` in go-algorand.
@@ -213,8 +223,36 @@ struct PoolInner {
     /// Fee threshold multiplier — grows exponentially under load.
     fee_threshold_multiplier: u64,
 
-    /// Whether a state-proof txn already overflowed the pool capacity.
-    stateproof_overflowed: bool,
+    /// The time `recompute_block_evaluator` may spend evaluating pending
+    /// groups, in nanoseconds. Signed, as go's `reevalTimeBudget` is: a test
+    /// sets a negative one to have it spent from the start.
+    reeval_time_budget: i64,
+
+    /// Size of the pending groups that the last `recompute_block_evaluator`
+    /// kept pending without evaluating them.
+    deferred_bytes: usize,
+
+    /// The size that each pending group took in a block when the evaluator, or
+    /// one before it, last evaluated it, by the ID of its first transaction.
+    group_block_bytes: HashMap<Digest, usize>,
+
+    /// The header the pending groups were last verified under.
+    pending_header: VerificationHeader,
+
+    /// The protocol or a special address changed, so the pending groups must
+    /// be verified again as they are re-evaluated: they passed under the old
+    /// header.
+    replay_needs_verify: bool,
+
+    /// A replay with `replay_needs_verify` deferred groups. They were not
+    /// verified under `pending_header`, so the next replay verifies again even
+    /// if the header does not change.
+    deferred_unverified: bool,
+
+    /// Time spent generating blocks since the recompute began: adding a group
+    /// also generates the proposal when a block fills up, and that is not
+    /// evaluation of the group.
+    block_generation: Duration,
 
     /// Status cache for recently evicted/committed transactions.
     status_cache: StatusCache,
@@ -232,6 +270,64 @@ struct PendingState {
 
     /// All pending transaction IDs mapped to their signed txn.
     txids: HashMap<Digest, SignedTransaction>,
+
+    /// Whether a state-proof txn already overflowed the pool capacity.
+    stateproof_overflowed: bool,
+}
+
+/// What a `recompute_block_evaluator` pass has deferred: kept pending, in its
+/// place, without evaluating it.
+#[derive(Default)]
+struct Deferral {
+    /// Why no further group is evaluated.
+    reason: Option<&'static str>,
+    count: usize,
+    /// Size of the deferred groups.
+    bytes: usize,
+    /// The senders of the groups deferred while later groups are still
+    /// evaluated. A later group of such a sender is deferred too: evaluated and
+    /// proposed ahead of the deferred group, it could leave the sender unable
+    /// to pay for that group, as a payment that closes the account does.
+    ///
+    /// The groups of other senders are not held back, although one of them can
+    /// also change what a deferred group depends on. Such a deferred group
+    /// fails once the proposal is committed, and is then dropped.
+    senders: HashSet<Address>,
+    /// The pool's `group_block_bytes` before this pass.
+    last_group_block_bytes: HashMap<Digest, usize>,
+}
+
+/// Whether `txgroup` has an application call. Only such a group can be
+/// expensive to evaluate (go `hasAppCall`).
+fn has_app_call(txgroup: &[SignedTransaction]) -> bool {
+    txgroup.iter().any(|t| t.txn.txn_type == TxnType::Appl)
+}
+
+/// go `checkLastValid`: the `bookkeeping.TxnDeadError{Early: false}` of a
+/// transaction of `txgroup` that is no longer valid in `round`, whose text
+/// `Remember` wraps with only its own frame (issue #1974).
+fn check_last_valid(txgroup: &[SignedTransaction], round: Round) -> Result<(), PoolError> {
+    match txgroup.iter().find(|t| t.txn.last_valid < round) {
+        None => Ok(()),
+        Some(t) => Err(PoolError::TxnRejected {
+            message: format!(
+                "txn dead: round {} outside of {}--{}",
+                round.0, t.txn.first_valid.0, t.txn.last_valid.0
+            ),
+            class: algo_error::RejectClass::Other,
+            detail: None,
+        }),
+    }
+}
+
+/// The size of the transactions in the block that `evaluator` is filling. It
+/// has no getter for it, as go's does not.
+fn evaluator_txn_bytes(evaluator: &mut Option<Box<dyn BlockEvaluator>>) -> usize {
+    evaluator.as_mut().map_or(0, |e| {
+        let txn_bytes = e.reset_txn_bytes();
+        e.restore_txn_bytes(txn_bytes);
+        txn_bytes
+    })
 }
 
 /// go's `ledgercore.ErrEvaluatorCorruptedState`, as the assembly's error.
@@ -376,13 +472,24 @@ impl TransactionPool {
             evaluator_corrupted: false,
             num_pending_whole_blocks: 0,
             fee_threshold_multiplier: 0,
-            stateproof_overflowed: false,
+            reeval_time_budget: DEFAULT_REEVAL_TIME_BUDGET
+                .max(config.proposal_assembly_time)
+                .as_nanos()
+                .try_into()
+                .unwrap_or(i64::MAX),
+            deferred_bytes: 0,
+            group_block_bytes: HashMap::new(),
+            pending_header: VerificationHeader::default(),
+            replay_needs_verify: false,
+            deferred_unverified: false,
+            block_generation: Duration::ZERO,
             status_cache: StatusCache::new(config.pool_size),
         };
 
         let pending = PendingState {
             tx_groups: Vec::new(),
             txids: HashMap::new(),
+            stateproof_overflowed: false,
         };
 
         let assembly = AssemblyState {
@@ -470,15 +577,6 @@ impl TransactionPool {
         self.pending_mu.read().txids.contains_key(txid)
     }
 
-    /// Return the number of pending transaction IDs.
-    ///
-    /// Mirrors `pendingTxIDsCount()` in go-algorand. Uses the txids map
-    /// which counts individual transactions (including all members of groups).
-    fn pending_txids_count(&self) -> usize {
-        let pending = self.pending_mu.read();
-        pending.txids.len()
-    }
-
     /// Return the IDs of all pending transactions.
     pub fn pending_tx_ids(&self) -> Vec<Digest> {
         let pending = self.pending_mu.read();
@@ -515,28 +613,29 @@ impl TransactionPool {
 
     /// Check whether the pool has room for `tx_group`.
     ///
-    /// Mirrors `checkPendingQueueSize()` in go-algorand.
-    /// The pool counts individual transactions, not groups.
-    /// A state proof singleton group is allowed to overflow once.
-    fn check_pending_queue_size(&self, tx_group: &[SignedTransaction]) -> Result<(), PoolError> {
-        let pending_size = self.pending_txids_count();
-        let tx_count = tx_group.len();
-
-        if pending_size + tx_count > self.config.pool_size {
-            // Allow a single state proof transaction to overflow once.
-            if tx_group.len() == 1 && tx_group[0].txn.txn_type == TxnType::Stpf {
-                // In Go, stateproofOverflowed is checked/set under pendingMu.Lock().
-                // We check the flag on PoolInner (behind mu). The capacity check
-                // runs BEFORE mu is acquired in Remember(), matching Go's flow.
-                let mut inner = self.mu.lock();
-                if !inner.stateproof_overflowed {
-                    inner.stateproof_overflowed = true;
-                    return Ok(());
-                }
-            }
-            return Err(PoolError::PendingQueueFull);
+    /// Mirrors `checkPendingQueueSize()` in go-algorand: the pool counts
+    /// transactions, not groups. A group with an application call is held to a
+    /// lower limit, which leaves one in [`APP_CALL_RESERVED_POOL_PART`] of the
+    /// pool to the others: such groups can stay pending for long without being
+    /// evaluated or dropped (`recompute_block_evaluator`), and would otherwise
+    /// keep payments, key registrations and heartbeats out of a full pool.
+    ///
+    /// `Ok(true)`: the group is a state proof that is allowed to go over the
+    /// limit, once. `ingest` records that it did, after it added the group.
+    fn check_pending_queue_size(&self, tx_group: &[SignedTransaction]) -> Result<bool, PoolError> {
+        let mut limit = self.config.pool_size;
+        if has_app_call(tx_group) {
+            limit -= limit / APP_CALL_RESERVED_POOL_PART;
         }
-        Ok(())
+        let pending = self.pending_mu.read();
+        if pending.txids.len() + tx_group.len() <= limit {
+            return Ok(false);
+        }
+        let state_proof = tx_group.len() == 1 && tx_group[0].txn.txn_type == TxnType::Stpf;
+        if state_proof && !pending.stateproof_overflowed {
+            return Ok(true);
+        }
+        Err(PoolError::PendingQueueFull)
     }
 
     // ── Fee computation ─────────────────────────────────────────
@@ -568,6 +667,27 @@ impl TransactionPool {
     }
 
     // ── Duplicate detection ─────────────────────────────────────
+
+    /// go `checkPendingDuplicate`: a `TransactionInLedgerError` if `tx_group`
+    /// is already pending, which the evaluator does not detect for a group that
+    /// `recompute_block_evaluator` kept pending without evaluating it.
+    ///
+    /// Only the first transaction is looked up. Its ID covers its group ID, so
+    /// it is pending exactly if the group is.
+    fn check_pending_duplicate(&self, tx_group: &[SignedTransaction]) -> Result<(), PoolError> {
+        let Some(first) = tx_group.first() else {
+            return Ok(());
+        };
+        let txid = compute_txn_id(&first.txn);
+        if !self.pending_mu.read().txids.contains_key(&txid) {
+            return Ok(());
+        }
+        Err(PoolError::TxnRejected {
+            message: format!("transaction already in ledger: {txid}"),
+            class: algo_error::RejectClass::TxidInLedger { in_block: true },
+            detail: None,
+        })
+    }
 
     /// Check if any transaction in the group is already known
     /// (in pending or remembered txid maps).
@@ -618,6 +738,8 @@ impl TransactionPool {
             return Err(Self::no_evaluator_error(guard));
         }
 
+        self.check_pending_duplicate(tx_group)?;
+
         // Wait for OnNewBlock to catch up to the ledger.
         //
         // Mirrors Go lines 435-450: if the evaluator's round is behind
@@ -626,6 +748,7 @@ impl TransactionPool {
         {
             let latest = self.ledger.latest();
             let wait_expires = Instant::now() + self.config.timeout_on_new_block;
+            let mut waited = false;
 
             while guard
                 .evaluator
@@ -645,8 +768,19 @@ impl TransactionPool {
                 if self.is_shutdown() {
                     return Err(PoolError::PoolShutdown);
                 }
+                waited = true;
+            }
+            if waited {
+                // The wait released `mu`, so the group may have become pending
+                // in the meantime.
+                self.check_pending_duplicate(tx_group)?;
             }
         }
+
+        // `test()` and `remember()` check the queue size before they take
+        // `mu`, so any number of callers can pass it for the same free space,
+        // or for the one state proof allowed over the limit.
+        let stateproof_overflow = self.check_pending_queue_size(tx_group)?;
 
         // Fee check: use the current fee-per-byte.
         let fee_per_byte = self.recompute_fee_per_byte(guard);
@@ -673,19 +807,46 @@ impl TransactionPool {
             self.check_duplicate(tx_group, guard)?;
         }
 
-        // Feed to the evaluator (with "no space" handling).
-        // Mirrors Go's ingest() which calls addToPendingBlockEvaluator().
-        self.add_to_pending_block_evaluator(tx_group, guard)?;
+        self.evaluate_and_stage(tx_group, guard)?;
+        if stateproof_overflow {
+            self.pending_mu.write().stateproof_overflowed = true;
+        }
+        Ok(())
+    }
 
-        // Store in remembered collections.
-        let group_clone: Vec<SignedTransaction> = tx_group.to_vec();
-        guard.remembered_tx_groups.push(group_clone);
+    /// The end of go's `ingest()`, for a new group and for a pending one alike:
+    /// feed the group to the evaluator (with "no space" handling), record the
+    /// size it took and store it in the remembered collections.
+    fn evaluate_and_stage(
+        &self,
+        tx_group: &[SignedTransaction],
+        inner: &mut PoolInner,
+    ) -> Result<(), PoolError> {
+        let whole_blocks_before = inner.num_pending_whole_blocks;
+        let bytes_before = evaluator_txn_bytes(&mut inner.evaluator);
+        self.add_to_pending_block_evaluator(tx_group, inner)?;
+        // A group that did not fit in the rest of a block is the first in the
+        // next one.
+        let mut group_bytes = evaluator_txn_bytes(&mut inner.evaluator);
+        if inner.num_pending_whole_blocks == whole_blocks_before {
+            group_bytes = group_bytes.saturating_sub(bytes_before);
+        }
+        let group_id = Self::stage(tx_group, inner);
+        inner.group_block_bytes.insert(group_id, group_bytes);
+        Ok(())
+    }
+
+    /// Store a group in the remembered collections and return the ID of its
+    /// first transaction.
+    fn stage(tx_group: &[SignedTransaction], inner: &mut PoolInner) -> Digest {
+        inner.remembered_tx_groups.push(tx_group.to_vec());
+        let mut group_id = None;
         for txn in tx_group {
             let txid = compute_txn_id(&txn.txn);
-            guard.remembered_txids.insert(txid, txn.clone());
+            group_id.get_or_insert(txid);
+            inner.remembered_txids.insert(txid, txn.clone());
         }
-
-        Ok(())
+        group_id.unwrap_or(Digest([0; 32]))
     }
 
     // ── Remember commit ─────────────────────────────────────────
@@ -703,7 +864,7 @@ impl TransactionPool {
         if flush {
             pending.tx_groups = std::mem::take(&mut inner.remembered_tx_groups);
             pending.txids = std::mem::take(&mut inner.remembered_txids);
-            inner.stateproof_overflowed = false;
+            pending.stateproof_overflowed = false;
         } else {
             pending.tx_groups.append(&mut inner.remembered_tx_groups);
             for (txid, txn) in inner.remembered_txids.drain() {
@@ -727,8 +888,13 @@ impl TransactionPool {
     /// 4. Snapshot the current pending transaction groups
     /// 5. For each group:
     ///    - Skip if already committed (in `committed_txids`)
+    ///    - Keep it pending without evaluating it (`defer_group`) once the time
+    ///      budget is spent or the ledger has reached the round, while the
+    ///      application calls are over their share of the proposal's time, or
+    ///      behind a deferred group of the same sender
     ///    - Feed through the new evaluator via `add_to_block_evaluator()`
-    ///    - If re-evaluation fails, record the error in the status cache
+    ///    - If re-evaluation fails, record the error in the status cache,
+    ///      unless a group ahead of it was deferred: then it is deferred too
     /// 6. Flush the surviving groups into pending (replacing old pending state)
     ///
     /// Assumes `mu` is held by the caller.
@@ -743,6 +909,7 @@ impl TransactionPool {
     ) {
         inner.evaluator = None;
         inner.evaluator_corrupted = false;
+        inner.deferred_bytes = 0;
         if inner.evaluator_paused {
             // Issue #1683: paused for a live catchup -- build nothing. The
             // pending groups stay; `resume_evaluator` rebuilds from the
@@ -819,6 +986,9 @@ impl TransactionPool {
                 return;
             }
         };
+        let header = new_eval.verification_header();
+        inner.replay_needs_verify = inner.deferred_unverified || inner.pending_header != header;
+        inner.pending_header = header;
         inner.evaluator = Some(new_eval);
         inner.reprime_on_demand = false;
         inner.reprime_attempt = None;
@@ -835,6 +1005,25 @@ impl TransactionPool {
             stop_reason: Some(AssembleStopReason::Empty),
             ..Default::default()
         });
+        inner.block_generation = Duration::ZERO;
+        let first_group_time = Instant::now();
+        // The time spent evaluating groups, and the part of it spent on groups
+        // with application calls.
+        let mut eval_time = Duration::ZERO;
+        let mut app_eval_time = Duration::ZERO;
+        // Until the proposal is generated, groups with application calls get two
+        // thirds of the proposal assembly time. Only such groups take long to
+        // evaluate, and with all of it they would keep the groups behind them,
+        // which take next to none of it each, out of the proposal. The groups
+        // over that are deferred.
+        let assembly_time = self.config.proposal_assembly_time;
+        let app_call_share = assembly_time - assembly_time / 3;
+        // `evaluate_and_stage` fills the sizes in again for the groups that are
+        // evaluated; the ones that are deferred keep the size they had.
+        let mut deferral = Deferral {
+            last_group_block_bytes: std::mem::take(&mut inner.group_block_bytes),
+            ..Default::default()
+        };
         for txgroup in &txgroups {
             if txgroup.is_empty() {
                 continue;
@@ -852,11 +1041,81 @@ impl TransactionPool {
                 for txn in txgroup {
                     inner.status_cache.put(txn, String::new());
                 }
+                self.reeval_counter.record_committed();
                 continue;
             }
 
-            // Try to re-evaluate the group through the new evaluator.
-            let result = self.add_to_block_evaluator(txgroup, inner);
+            if deferral.reason.is_none() {
+                if eval_time.as_nanos() as i128 > i128::from(inner.reeval_time_budget) {
+                    // Evaluation here is not paid for: a group that fails is
+                    // dropped without a fee, and a group that stays pending can
+                    // cost far more to evaluate for this round than it did when
+                    // it was admitted. So the time spent on either under `mu`
+                    // is bounded.
+                    deferral.reason = Some("reevalTimeBudget spent");
+                    // No other group gets into the proposal, so `assemble_block`
+                    // does not have to wait until the rest are deferred.
+                    self.generate_proposal(inner);
+                } else if self.ledger.latest() >= eval_round {
+                    // Nothing evaluated from here on can be proposed, and the
+                    // `on_new_block` for the newer block evaluates all pending
+                    // groups again.
+                    deferral.reason = Some("ledger reached the round");
+                }
+            }
+            let app_call = has_app_call(txgroup);
+            // Without a request from `assemble_block` the proposal is only
+            // generated after the last group, so the share of the groups with
+            // application calls also ends once the assembly time has passed.
+            let over_app_call_share = app_call
+                && app_eval_time > app_call_share
+                && !self
+                    .assembly_mu
+                    .lock()
+                    .results
+                    .assembly_completed_or_abandoned
+                && first_group_time.elapsed() < assembly_time;
+            let behind_own_deferred = txgroup
+                .iter()
+                .any(|t| deferral.senders.contains(&t.txn.sender));
+
+            let mut result = Ok(());
+            let mut defer = deferral.reason.is_some() || over_app_call_share || behind_own_deferred;
+            if !defer {
+                // Try to re-evaluate the group through the new evaluator.
+                let started = Instant::now();
+                let generation_before = inner.block_generation;
+                result = self.add_to_block_evaluator(txgroup, inner);
+                let spent = started
+                    .elapsed()
+                    .saturating_sub(inner.block_generation - generation_before);
+                eval_time += spent;
+                if app_call {
+                    app_eval_time += spent;
+                }
+                // The group was valid behind every group that was ahead of it
+                // when it was admitted, and if one of those has not been
+                // evaluated now, it may be what the group needs: the group is
+                // not dropped for failing without it. A group that has expired,
+                // or that is in the ledger already, is dropped whatever is
+                // ahead of it.
+                defer = deferral.count > 0
+                    && result.as_ref().is_err_and(|e| {
+                        !matches!(
+                            classify_pool_error(e),
+                            PoolErrorTag::TxnDead
+                                | PoolErrorTag::TxnEarly
+                                | PoolErrorTag::TxId
+                                | PoolErrorTag::TxIdEval
+                        )
+                    });
+            }
+            if defer {
+                result = self.defer_group(txgroup, eval_round, &mut deferral, inner);
+                if result.is_ok() {
+                    continue;
+                }
+            }
             if let Err(e) = result {
                 // Per-tag re-evaluation counter (issue #1134), mirroring
                 // go's `txPoolReevalCounter.Add(ClassifyTxPoolError(err), 1)`
@@ -869,41 +1128,30 @@ impl TransactionPool {
                 for txn in txgroup {
                     inner.status_cache.put(txn, err_str.clone());
                 }
+            } else {
+                self.reeval_counter.record_success();
             }
         }
+        if deferral.count > 0 {
+            self.reeval_counter.record_deferred(deferral.count as u64);
+            tracing::info!(
+                round = eval_round.0,
+                deferred = deferral.count,
+                pending = txgroups.len(),
+                "pool: {} during re-evaluation; the deferred groups are left for the next recompute",
+                deferral
+                    .reason
+                    .unwrap_or("application calls over their part of ProposalAssemblyTime")
+            );
+        }
+        inner.deferred_bytes = deferral.bytes;
+        inner.deferred_unverified = inner.replay_needs_verify && deferral.count > 0;
 
         // After re-feeding all txns, generate the block if assembly is
         // waiting for this round and a full block or the deadline has not
         // generated it already.  Mirrors Go lines 797-819.
-        let stats = inner.recompute_stats.take().unwrap_or_default();
-        {
-            let mut asm = self.assembly_mu.lock();
-            if let Some(ref mut evaluator) = inner.evaluator {
-                let eval_rnd = evaluator.round();
-                if !asm.results.ok && asm.round <= eval_rnd {
-                    asm.results.ok = true;
-                    asm.results.assembly_completed_or_abandoned = true;
-                    // Looked up again, so a key installed while the
-                    // transactions were re-evaluated counts.
-                    let proposers = self.voting_accounts_for_round(eval_rnd).unwrap_or_default();
-                    let generated = if inner.evaluator_corrupted {
-                        Err(corrupted_evaluator_error())
-                    } else {
-                        evaluator.generate_block(&proposers)
-                    };
-                    match generated {
-                        Ok(block) => {
-                            asm.results.block = Some(block);
-                        }
-                        Err(e) => {
-                            asm.results.err = Some(e);
-                        }
-                    }
-                    asm.results.stats = stats;
-                    self.assembly_cond.notify_all();
-                }
-            }
-        }
+        self.generate_proposal(inner);
+        inner.recompute_stats = None;
 
         // No fee-per-byte store here: go only stores it in `computeFeePerByte`,
         // called from `checkSufficientFee` at admission time, so
@@ -912,6 +1160,128 @@ impl TransactionPool {
 
         // Flush remembered (surviving) groups into pending, replacing old state.
         self.remember_commit(inner, true);
+    }
+
+    /// Keep `txgroup` pending, in its place, without evaluating it, unless it
+    /// has expired. `test` and `remember` then check a new group against the
+    /// evaluator without it: a new group that conflicts with it is accepted,
+    /// and a later recompute drops it, as it drops a group that a block made
+    /// invalid. (go's `deferGroup` in `recomputeBlockEvaluator`.)
+    fn defer_group(
+        &self,
+        txgroup: &[SignedTransaction],
+        eval_round: Round,
+        deferral: &mut Deferral,
+        inner: &mut PoolInner,
+    ) -> Result<(), PoolError> {
+        // The blocks that the evaluated groups fill come first, as in
+        // `add_to_pending_block_evaluator_once`.
+        check_last_valid(
+            txgroup,
+            Round(eval_round.0 + inner.num_pending_whole_blocks),
+        )?;
+        let group_id = Self::stage(txgroup, inner);
+        // The size is the one that the block evaluator counted when it last
+        // evaluated the group, which includes what the evaluation added to its
+        // transactions.
+        let group_bytes = match deferral.last_group_block_bytes.get(&group_id) {
+            Some(size) => {
+                inner.group_block_bytes.insert(group_id, *size);
+                *size
+            }
+            None => {
+                // The size of every group is recorded before it becomes
+                // pending, so this is not expected.
+                let encoded = txgroup
+                    .iter()
+                    .map(|t| algo_codec::canonical_encode_signed_transaction(t).len())
+                    .sum();
+                tracing::error!(
+                    group = %group_id,
+                    round = eval_round.0,
+                    encoded,
+                    "pool: a pending group has no recorded size; counted with its encoded length"
+                );
+                encoded
+            }
+        };
+        deferral.bytes += group_bytes;
+        deferral.count += 1;
+        if deferral.reason.is_none() {
+            deferral
+                .senders
+                .extend(txgroup.iter().map(|t| t.txn.sender));
+        }
+        Ok(())
+    }
+
+    /// Generate the block that `assemble_block` returns from the groups
+    /// evaluated so far, unless it has been generated or abandoned already.
+    fn generate_proposal(&self, inner: &mut PoolInner) {
+        let Some(evaluator) = inner.evaluator.as_mut() else {
+            return;
+        };
+        let mut asm = self.assembly_mu.lock();
+        let eval_rnd = evaluator.round();
+        if asm.results.ok || asm.round > eval_rnd {
+            return;
+        }
+        asm.results.ok = true;
+        asm.results.assembly_completed_or_abandoned = true;
+        // Looked up again, so a key installed while the transactions were
+        // re-evaluated counts.
+        let proposers = self.voting_accounts_for_round(eval_rnd).unwrap_or_default();
+        let generated = if inner.evaluator_corrupted {
+            Err(corrupted_evaluator_error())
+        } else {
+            evaluator.generate_block(&proposers)
+        };
+        match generated {
+            Ok(block) => asm.results.block = Some(block),
+            Err(e) => asm.results.err = Some(e),
+        }
+        asm.results.stats = inner.recompute_stats.clone().unwrap_or_default();
+        self.assembly_cond.notify_all();
+    }
+
+    /// Whether the groups that the last recompute deferred fill the block that
+    /// the evaluator is filling, together with the groups in it, which include
+    /// those that `remember` added since. A group is not split across blocks.
+    /// (go `deferredFillBlock`.)
+    fn deferred_fill_block(inner: &mut PoolInner) -> bool {
+        if inner.deferred_bytes == 0 || inner.evaluator.is_none() {
+            return false;
+        }
+        let max_txn_bytes = algo_types::consensus::consensus_params_for_version(
+            &inner.pending_header.current_protocol,
+        )
+        .map_or(0, |p| p.max_txn_bytes_per_block);
+        let txn_bytes = evaluator_txn_bytes(&mut inner.evaluator) + inner.deferred_bytes;
+        txn_bytes as u64 > max_txn_bytes
+    }
+
+    /// Remove from the pending groups those that are in `committed` (go
+    /// `forgetCommitted`).
+    fn forget_committed(&self, committed: &HashSet<Digest>, inner: &mut PoolInner) {
+        let mut pending = self.pending_mu.write();
+        if !committed.iter().any(|id| pending.txids.contains_key(id)) {
+            return;
+        }
+        for txgroup in std::mem::take(&mut pending.tx_groups) {
+            let first_id = txgroup.first().map(|t| compute_txn_id(&t.txn));
+            let Some(first_id) = first_id.filter(|id| committed.contains(id)) else {
+                pending.tx_groups.push(txgroup);
+                continue;
+            };
+            // Only a group that was not evaluated can be both pending and
+            // committed here.
+            let size = inner.group_block_bytes.remove(&first_id).unwrap_or(0);
+            inner.deferred_bytes = inner.deferred_bytes.saturating_sub(size);
+            for txn in &txgroup {
+                pending.txids.remove(&compute_txn_id(&txn.txn));
+            }
+            self.reeval_counter.record_committed();
+        }
     }
 
     /// go `addToPendingBlockEvaluatorOnce`'s `recomputing` epilogue: after a
@@ -962,6 +1332,7 @@ impl TransactionPool {
         } else {
             AssembleStopReason::Timeout
         });
+        let generation_started = Instant::now();
         let proposers = self.voting_accounts_for_round(eval_rnd).unwrap_or_default();
         // go's `GenerateBlock` refuses a corrupted evaluator.
         let generated = if inner.evaluator_corrupted {
@@ -973,6 +1344,7 @@ impl TransactionPool {
             Ok(block) => asm.results.block = Some(block),
             Err(e) => asm.results.err = Some(e),
         }
+        inner.block_generation += generation_started.elapsed();
         asm.results.stats = stats.clone();
         self.assembly_cond.notify_all();
     }
@@ -1040,21 +1412,7 @@ impl TransactionPool {
             Some(eval) => Round(eval.round().0 + inner.num_pending_whole_blocks),
             None => return Err(PoolError::NoPendingBlockEvaluator),
         };
-        for txn in txgroup {
-            if txn.txn.last_valid < effective_round {
-                // go: `&bookkeeping.TxnDeadError{Round: r, FirstValid, LastValid,
-                // Early: false}` (data/pools/transactionPool.go:596), whose text
-                // `Remember` wraps with only its own frame (issue #1974).
-                return Err(PoolError::TxnRejected {
-                    message: format!(
-                        "txn dead: round {} outside of {}--{}",
-                        effective_round.0, txn.txn.first_valid.0, txn.txn.last_valid.0
-                    ),
-                    class: algo_error::RejectClass::Other,
-                    detail: None,
-                });
-            }
-        }
+        check_last_valid(txgroup, effective_round)?;
 
         // Feed to the evaluator.
         if inner.evaluator_corrupted {
@@ -1066,10 +1424,15 @@ impl TransactionPool {
         };
         let round = evaluator.round();
         let recomputing = inner.recompute_stats.is_some();
+        let verify = !recomputing || inner.replay_needs_verify;
         // go's evaluator recovers a panic into `EvalPanicError` and refuses
         // further work afterwards (`ErrEvaluatorCorruptedState`).
         let fed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            evaluator.transaction_group(txgroup)
+            if verify {
+                evaluator.transaction_group(txgroup)
+            } else {
+                evaluator.transaction_group_verified(txgroup)
+            }
         }));
         if fed.is_err() {
             inner.evaluator_corrupted = true;
@@ -1116,8 +1479,6 @@ impl TransactionPool {
     /// Feed a transaction group to the block evaluator during re-evaluation.
     ///
     /// Mirrors go-algorand's `add()` which calls `ingest()` with `recomputing: true`.
-    /// Calls `add_to_pending_block_evaluator()` for the "no space" handling, then
-    /// stores in remembered collections on success.
     ///
     /// This bypasses fee checks (matching Go's `add()` which uses `recomputing: true`).
     fn add_to_block_evaluator(
@@ -1125,21 +1486,13 @@ impl TransactionPool {
         txgroup: &[SignedTransaction],
         inner: &mut PoolInner,
     ) -> Result<(), PoolError> {
-        // Pool groups were verified on arrival: go verifies them again under
-        // the header of the block being assembled (issue #2624).
+        // Pool groups were verified on arrival. They are verified again only
+        // when the header of the block being assembled changed in what that
+        // depends on (`replay_needs_verify`; issues #2624, #2808).
         let was_pre_verified = std::mem::replace(&mut inner.groups_pre_verified, true);
-        let fed = self.add_to_pending_block_evaluator(txgroup, inner);
+        let fed = self.evaluate_and_stage(txgroup, inner);
         inner.groups_pre_verified = was_pre_verified;
-        fed?;
-
-        // Store in remembered collections (these get flushed to pending later).
-        inner.remembered_tx_groups.push(txgroup.to_vec());
-        for txn in txgroup {
-            let txid = compute_txn_id(&txn.txn);
-            inner.remembered_txids.insert(txid, txn.clone());
-        }
-
-        Ok(())
+        fed
     }
 
     // ── Mutation methods ─────────────────────────────────────────
@@ -1246,6 +1599,7 @@ impl TransactionPool {
         }
         self.maybe_reprime(&mut inner);
         if let Some(ref evaluator) = inner.evaluator {
+            self.check_pending_duplicate(tx_group)?;
             evaluator
                 .test_transaction_group(tx_group)
                 .map_err(|e| match &e {
@@ -1395,6 +1749,11 @@ impl TransactionPool {
             // This has the side-effect of discarding transactions that
             // have been committed (or that are otherwise no longer valid).
             self.recompute_block_evaluator(&mut inner, committed_txids, false);
+        } else {
+            // The evaluator was started after the ledger got this block, so it
+            // has rejected the groups that the block committed, except for
+            // those that were kept pending without evaluating them.
+            self.forget_committed(committed_txids, &mut inner);
         }
 
         // Wake any threads waiting in ingest() for the evaluator to catch up.
@@ -1413,22 +1772,16 @@ impl TransactionPool {
         //   the multiplier as-is.
         // - If there were two or more full blocks in the pool, grow
         //   the multiplier by 2x (or increment by 1, if 0).
-        match inner.num_pending_whole_blocks {
-            0 => {
-                inner.fee_threshold_multiplier /= self.config.exponential_increase_factor;
-            }
-            1 => {
-                // Keep the fee multiplier the same.
-            }
-            _ => {
-                if inner.fee_threshold_multiplier == 0 {
-                    inner.fee_threshold_multiplier = 1;
-                } else {
-                    inner.fee_threshold_multiplier = inner
-                        .fee_threshold_multiplier
-                        .saturating_mul(self.config.exponential_increase_factor);
-                }
-            }
+        // Blocks of groups that were not evaluated keep the multiplier from
+        // going down, but do not make it grow: such groups may be invalid, and
+        // then nobody pays for them.
+        if inner.num_pending_whole_blocks >= 2 {
+            inner.fee_threshold_multiplier = match inner.fee_threshold_multiplier {
+                0 => 1,
+                m => m.saturating_mul(self.config.exponential_increase_factor),
+            };
+        } else if inner.num_pending_whole_blocks == 0 && !Self::deferred_fill_block(inner) {
+            inner.fee_threshold_multiplier /= self.config.exponential_increase_factor;
         }
     }
 
@@ -1978,7 +2331,10 @@ impl TransactionPool {
         inner.fee_threshold_multiplier = 0;
         inner.evaluator = None;
         inner.paused_committed.clear();
-        inner.stateproof_overflowed = false;
+        inner.deferred_bytes = 0;
+        inner.group_block_bytes.clear();
+        inner.deferred_unverified = false;
+        pending.stateproof_overflowed = false;
         inner.status_cache.reset();
 
         self.fee_per_byte.store(0, Ordering::Relaxed);
@@ -2051,6 +2407,10 @@ impl TransactionPool {
 }
 
 // ── Tests ────────────────────────────────────────────────────────
+
+#[cfg(test)]
+#[path = "pool_recompute_tests.rs"]
+mod recompute_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2583,11 +2943,11 @@ mod tests {
         let result = pool.remember_one(txn);
         assert!(result.is_err(), "duplicate txn should be rejected");
 
-        // Verify it's a Remember-wrapped DuplicateTxn error.
+        // go's `TransactionInLedgerError`, in the `Remember` frame.
         let err = result.unwrap_err();
         let err_str = err.to_string();
         assert!(
-            err_str.contains("already in the pool"),
+            err_str.starts_with("TransactionPool.Remember: transaction already in ledger: "),
             "error should mention duplicate: {}",
             err_str
         );
@@ -4867,6 +5227,7 @@ mod tests {
         max_bytes: usize,
         bytes: usize,
         payset: usize,
+        reset_payset: usize,
         total: usize,
     }
 
@@ -4908,11 +5269,12 @@ mod tests {
         }
         fn reset_txn_bytes(&mut self) -> usize {
             // the groups that follow still count, but not in this block
-            self.payset = 0;
+            self.reset_payset = std::mem::take(&mut self.payset);
             std::mem::take(&mut self.bytes)
         }
         fn restore_txn_bytes(&mut self, n: usize) {
             self.bytes = n;
+            self.payset = self.reset_payset;
         }
     }
 
@@ -4943,6 +5305,7 @@ mod tests {
                 max_bytes: self.max_bytes,
                 bytes: 0,
                 payset: 0,
+                reset_payset: 0,
                 total: 0,
             }))
         }
