@@ -211,10 +211,16 @@ mod tests {
         assert!(!is_empty(&nested));
     }
 
+    /// Port of go's `TestIsEmptyWalkErrors`.
     #[test]
-    fn is_empty_false_for_missing_path() {
+    fn is_empty_false_on_walk_errors() {
         let root = tempfile::tempdir().unwrap();
-        assert!(!is_empty(&root.path().join("does-not-exist")));
+        assert!(!is_empty(&root.path().join("missing")));
+        assert!(is_empty(root.path()));
+        let file = root.path().join("file");
+        write_file(&file, b"");
+        assert!(!is_empty(&file.join("child")));
+        assert!(!is_empty(root.path()));
     }
 
     // --- move_file: simple same-filesystem case -------------------------
