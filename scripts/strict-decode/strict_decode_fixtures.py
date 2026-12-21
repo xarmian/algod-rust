@@ -668,7 +668,7 @@ BOUND_RULES = [
     ({"s"}, {"sig", "idx", "prf", "vkey"}, "sig", B, 1423, "crypto.Falcon1024MaxSignatureSize"),
     ({"spmsg"}, None, "b", B, 32, "crypto.Sha256Size"),
     ({"spmsg"}, None, "v", B, 64, "crypto.SumhashDigestSize"),
-    # transactions.LogicSig, crypto.MultisigSig, transactions.PQSig (#2390)
+    # transactions.LogicSig, transactions.MultisigSig, transactions.PQSig (#2390)
     ({"lsig"}, None, "l", B, 16000, "bounds.MaxLogicSigMaxSize"),
     ({"lsig"}, None, "arg", A(EMPTY_BIN), 255, "EvalMaxArgs"),
     ({"lsig"}, None, "arg", AE, 4096, "MaxLogicSigArgSize"),

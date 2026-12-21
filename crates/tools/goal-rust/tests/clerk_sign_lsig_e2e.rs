@@ -357,7 +357,7 @@ fn delegated_keys() -> Vec<ed25519_dalek::SigningKey> {
         .collect()
 }
 
-/// go's `crypto.MultisigAddrGen(1, 2, pks)`.
+/// go's `transactions.MultisigAddrGen(1, 2, pks)`.
 fn delegated_msig_addr(keys: &[ed25519_dalek::SigningKey]) -> [u8; 32] {
     let mut h = Sha512_256::new();
     h.update(b"MultisigAddr");

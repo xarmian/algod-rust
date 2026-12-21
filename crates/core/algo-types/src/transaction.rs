@@ -1701,7 +1701,7 @@ impl MultisigSubsig {
     decode_via_into!();
 
     pub(crate) fn decode_into(rd: &mut &[u8], s: &mut Self) -> DecodeResult<()> {
-        let mut keys = rmp_decode::struct_keys(rd, s, "crypto.MultisigSubsig")?;
+        let mut keys = rmp_decode::struct_keys(rd, s, "transactions.MultisigSubsig")?;
         while let Some(key) = keys.next(rd)? {
             match key {
                 b"pk" => rmp_decode::read_fixed_bytes_into_go_compat(rd, &mut s.public_key)?,
@@ -1722,7 +1722,7 @@ impl MultisigSig {
     decode_via_into!();
 
     pub(crate) fn decode_into(rd: &mut &[u8], s: &mut Self) -> DecodeResult<()> {
-        let mut keys = rmp_decode::struct_keys(rd, s, "crypto.MultisigSig")?;
+        let mut keys = rmp_decode::struct_keys(rd, s, "transactions.MultisigSig")?;
         while let Some(key) = keys.next(rd)? {
             match key {
                 b"v" => s.version = rmp_decode::read_u8_val(rd)?,

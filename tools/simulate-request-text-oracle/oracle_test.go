@@ -582,6 +582,8 @@ func decodeEdgeBodies() []simulateRequestTextCase {
 			oneGroup(nested(`[`, ``, `]`, n)+`,5`),
 		)
 	}
+	// the error names the type of the subsignatures
+	rawBodies = append(rawBodies, oneGroup(`{"msig":{"subsig":"x"}}`), oneGroup(`{"lsig":{"lmsig":{"subsig":"x"}}}`))
 	for i, b := range rawBodies {
 		add(fmt.Sprintf("json_raw_%02d", i), b)
 	}

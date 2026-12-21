@@ -123,7 +123,7 @@ const CORS_ALLOWED_METHODS: &str = "GET, POST, DELETE, OPTIONS";
 const CORS_ALLOWED_HEADERS: &str = "X-KMD-API-Token, Content-Type";
 
 /// Vendored copy of `go-algorand/daemon/kmd/api/swagger.json`
-/// (v4.6.0-stable).  Served byte-for-byte at `GET /swagger.json`.
+/// (v5.1.2-stable). Served byte-for-byte at `GET /swagger.json`.
 ///
 /// A round-trip test asserts this stays equal to the upstream file
 /// when go-algorand is checked out alongside this repo (see

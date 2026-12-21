@@ -228,7 +228,7 @@ impl Wallet {
     ) -> Result<MultisigSig> {
         self.check_password(password)?;
         let msg = if use_legacy_msig {
-            // Go: `crypto.MultisigSign(logic.Program(data), ...)`
+            // Go: `transactions.MultisigSign(logic.Program(data), ...)`
             // (sqlite.go:1302).  `logic.Program` prepends the same
             // `"Program"` tag as the non-multisig program sign path.
             program_signing_message(program)
@@ -310,7 +310,7 @@ fn address_to_bytes(addr: &Address) -> [u8; ADDRESS_LEN] {
 
 /// Derive the multisig address from a partial `MultisigSig` — uses
 /// the public keys embedded in each subsig. Mirrors Go's
-/// `crypto.MultisigAddrGenWithSubsigs`.
+/// `transactions.MultisigAddrGenWithSubsigs`.
 fn multisig_addr_gen_from_partial(
     partial: &MultisigSig,
 ) -> std::result::Result<Address, MultisigError> {

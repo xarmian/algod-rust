@@ -71,7 +71,7 @@ fn sign_output_matches_go() {
 }
 
 /// `algokey-rust multisig` produces the same partial Go's
-/// `crypto.MultisigSign(... skA)` emits for the same preimage+input.
+/// `transactions.MultisigSign(... skA)` emits for the same preimage+input.
 #[test]
 fn multisig_partial_matches_go() {
     let dir = tempfile::tempdir().unwrap();

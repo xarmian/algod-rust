@@ -29,7 +29,7 @@
 //! - generate two keys
 //! - sign a payment txn (single-sig) → `ed25519.Verify(HashRep(txn))`
 //! - import 1-of-1 multisig, sign the same txn shape via
-//!   /multisig/sign → `crypto.MultisigVerify`
+//!   /multisig/sign → `transactions.MultisigVerify`
 //! - sign a TEAL program → `ed25519.Verify("Program"||data)`
 //! - release the handle
 //!

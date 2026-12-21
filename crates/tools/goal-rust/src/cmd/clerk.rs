@@ -1336,7 +1336,7 @@ fn lsig_has_authorization(lsig: &algo_codec::GoLogicSig) -> bool {
         || !lsig.args.is_empty()
 }
 
-/// `crypto.MultisigSig.Blank()`: no version, threshold or subsignature.
+/// `transactions.MultisigSig.Blank()`: no version, threshold or subsignature.
 fn msig_blank(m: &algo_types::MultisigSig) -> bool {
     m.version == 0 && m.threshold == 0 && m.subsigs.is_empty()
 }
@@ -2187,7 +2187,7 @@ fn run_multisig_merge_inner(args: MultisigMergeArgs) -> Result<(), String> {
             partials.push(list[i].msig.clone().unwrap_or_default());
         }
 
-        // Go's `crypto.MultisigMerge` (crypto/multisig.go:328) rejects
+        // Go's `transactions.MultisigMerge` (data/transactions/multisig.go:373) rejects
         // CONFLICTING non-blank signatures for the same subsig position
         // (`errInvalidDuplicates`); the shared `multisig_assemble` primitive
         // instead silently last-writer-wins. Match Go by detecting conflicts
@@ -2214,8 +2214,8 @@ fn run_multisig_merge_inner(args: MultisigMergeArgs) -> Result<(), String> {
 }
 
 /// Reject conflicting non-blank signatures for the same subsig position across
-/// the multisig partials being merged. Mirrors `crypto.MultisigMerge`'s
-/// `errInvalidDuplicates` (crypto/multisig.go): two partials carrying *different*
+/// the multisig partials being merged. Mirrors `transactions.MultisigMerge`'s
+/// `errInvalidDuplicates` (data/transactions/multisig.go): two partials carrying *different*
 /// non-blank signatures at the same index is an error (the shared
 /// `multisig_assemble` primitive would otherwise silently keep the last one).
 fn detect_conflicting_subsigs(partials: &[algo_types::MultisigSig]) -> Result<(), String> {

@@ -3026,7 +3026,7 @@ mod tests {
     }
 
     /// Matches go's `TestMarshalUnmarshalMultisigSubsig` +
-    /// `TestRandomizedEncodingMultisigSubsig` (`crypto/msgp_gen_test.go`):
+    /// `TestRandomizedEncodingMultisigSubsig` (`data/transactions/msgp_gen_test.go`):
     /// `MultisigSubsig` is embedded inside `MultisigSig`'s `subsig` array on
     /// the wire (no standalone Rust wrapper type), but its own two-field
     /// msgpack shape (`pk`, `s`) still round-trips independently of its
