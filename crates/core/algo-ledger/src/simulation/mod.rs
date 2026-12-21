@@ -1154,6 +1154,7 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
         let scratch = std::cell::RefCell::new(vec![None; eval_group.len()]);
         let group_txid_cache = crate::avm_context::GroupTxidCache::default();
         let group_created = crate::apply::GroupCreatedResources::default();
+        let group_effects = crate::apply::GroupEffects::new(eval_group.len());
 
         for i in 0..eval_group.len() {
             if precheck_failure.is_some() {
@@ -1220,6 +1221,7 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
                         scratch: &scratch,
                         txid_cache: &group_txid_cache,
                         created: &group_created,
+                        effects: &group_effects,
                     };
                     let mut watched = RecordingStore::with_cross_type_base(
                         &mut *self.store,
@@ -1272,6 +1274,7 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
 
             match apply_result {
                 Ok(apply_data) => {
+                    group_effects.record(i, &apply_data);
                     // Defensively drain `failed_eval_delta` even on success:
                     // nothing sets it on this path today, but a future change
                     // must not let a stale value from an earlier iteration

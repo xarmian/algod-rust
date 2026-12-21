@@ -380,6 +380,8 @@ func main() {
 	blockDupOracle()
 	// The issue #2225 app-mode error text oracle (apperr.go) too.
 	appErrOracle()
+	// The issue #2834 oracle (groupeffects.go) too.
+	groupEffectsOracle()
 	// The issue #2148 oracle (pastround.go) too.
 	pastRoundOracle()
 	// The issue #2499 ClearState pooled-budget oracle (clearstatepool.go) too.

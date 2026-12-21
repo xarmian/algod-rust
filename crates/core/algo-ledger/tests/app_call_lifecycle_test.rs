@@ -207,13 +207,9 @@ fn minimal_block(fee_sink: Address, round: u64, payset: Vec<SignedTransaction>) 
 //
 // A top-level app call must be able to read an EARLIER sibling group
 // member's ApplyData-derived effect fields (here, `CreatedAssetID`) via
-// `gtxn N CreatedAssetID`. Mirrors the mechanism `gaid`/`created_id`
-// (avm_context.rs) already uses: `SignedTransaction::apply_data_config_asset`
-// is read directly by `txn_fields::read_txn_field`'s field-60 case, so a
-// caller that pre-populates it on the group array before constructing the
-// `GroupInfo` gets correct sibling-effects visibility -- exactly how a real
-// block, whose creatable IDs are deterministic from txn_counter position,
-// would be assembled.
+// `gtxn N CreatedAssetID`. This test drives the group by hand, so it records
+// the member's result in `GroupEffects` itself, as the group drivers do
+// (`group_effects_oracle_test.rs` covers those against go).
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -265,11 +261,8 @@ fn test_gtxn_effects_created_asset_id_visible_to_sibling_appl() {
         unit_name: b"$".to_vec(),
         ..Default::default()
     });
-    // Real apply_acfg derives the created ID from `ctx.txn_counter + 1`; set
-    // both so the real state mutation and the AVM's sibling-effects view
-    // agree on the same ID.
+    // The created ID is `ctx.txn_counter + 1`.
     ctx.txn_counter.set(EXPECTED_ASSET_ID - 1);
-    createasa.apply_data_config_asset = EXPECTED_ASSET_ID;
 
     let see_call = appl_call(creator, 1_000, app_id, 0, None);
 
@@ -278,6 +271,7 @@ fn test_gtxn_effects_created_asset_id_visible_to_sibling_appl() {
     let scratch = RefCell::new(vec![None; group_refs.len()]);
     let group_txid_cache = algo_ledger::GroupTxidCache::default();
     let group_created = algo_ledger::GroupCreatedResources::default();
+    let group_effects = algo_ledger::GroupEffects::new(group_refs.len());
     let mut budget = GroupBudget::new(1);
 
     let gi0 = GroupInfo {
@@ -287,8 +281,9 @@ fn test_gtxn_effects_created_asset_id_visible_to_sibling_appl() {
         scratch: &scratch,
         txid_cache: &group_txid_cache,
         created: &group_created,
+        effects: &group_effects,
     };
-    apply_transaction_with_budget(
+    let created = apply_transaction_with_budget(
         &mut state,
         &createasa,
         &ctx,
@@ -299,6 +294,7 @@ fn test_gtxn_effects_created_asset_id_visible_to_sibling_appl() {
         None,
     )
     .expect("acfg create must succeed");
+    group_effects.record(0, &created);
     assert_eq!(
         state
             .get_asset_params(EXPECTED_ASSET_ID)
@@ -315,6 +311,7 @@ fn test_gtxn_effects_created_asset_id_visible_to_sibling_appl() {
         scratch: &scratch,
         txid_cache: &group_txid_cache,
         created: &group_created,
+        effects: &group_effects,
     };
     apply_transaction_with_budget(
         &mut state,
@@ -486,6 +483,7 @@ int 1
     let scratch = RefCell::new(vec![None; group_refs.len()]);
     let group_txid_cache = algo_ledger::GroupTxidCache::default();
     let group_created = algo_ledger::GroupCreatedResources::default();
+    let group_effects = algo_ledger::GroupEffects::new(group_refs.len());
     let mut budget = GroupBudget::new(1);
 
     let gi0 = GroupInfo {
@@ -495,8 +493,10 @@ int 1
         scratch: &scratch,
         txid_cache: &group_txid_cache,
         created: &group_created,
+        effects: &group_effects,
     };
-    apply_transaction_with_budget(
+    ctx.txn_counter.set(NEW_APP_ID - 1);
+    let created = apply_transaction_with_budget(
         &mut state,
         &new_app_create,
         &ctx,
@@ -507,6 +507,7 @@ int 1
         None,
     )
     .expect("new app create must succeed");
+    group_effects.record(0, &created);
 
     let gi1 = GroupInfo {
         txns: &group_refs,
@@ -515,6 +516,7 @@ int 1
         scratch: &scratch,
         txid_cache: &group_txid_cache,
         created: &group_created,
+        effects: &group_effects,
     };
     apply_transaction_with_budget(
         &mut state,
@@ -893,14 +895,11 @@ fn test_gtxn_effects_via_apply_block_capturing_apply_data() {
         unit_name: b"$".to_vec(),
         ..Default::default()
     });
-    createasa.apply_data_config_asset = EXPECTED_ASSET_ID;
 
     let mut see_call = appl_call(creator, 1_000, app_id, 0, None);
     see_call.txn.group = [0xBB; 32];
 
-    // The real apply_acfg path derives the created ID from the block's
-    // running txn_counter, independent of the AVM-visibility preset above;
-    // set it so the actual state mutation lands on the same ID.
+    // The created ID is the ledger's txn_counter + 1.
     state.txn_counter = EXPECTED_ASSET_ID - 1;
     let mut call_block = minimal_block(fee_sink, 2, vec![createasa, see_call]);
     call_block.txn_counter = EXPECTED_ASSET_ID;
@@ -2043,12 +2042,6 @@ int 1
         ..Default::default()
     });
     createasa.txn.group = group_id;
-    // `gaid` reads a sibling's creatable ID directly off the (pre-apply)
-    // group array, so the expected ID must be pre-populated here; the real
-    // apply path derives the actual created ID from the block's running
-    // `txn_counter`, set below to line up with the same value (mirrors
-    // `test_gtxn_effects_via_apply_block_capturing_apply_data`'s pattern).
-    createasa.apply_data_config_asset = EXPECTED_ASSET_ID;
 
     // No `foreign_assets` set on this call: the whole point of the test is
     // that it's unnecessary given the just-created asset is a real group
@@ -3147,6 +3140,8 @@ fn test_local_access_in_new_apps() {
     let app_call_first_id = 801u64; // created at group index 1
 
     let mut state = make_state(&[(creator, 50_000_000), (fee_sink, 0)], fee_sink);
+    // The two creates of the group get the IDs above.
+    state.txn_counter = app_read_id - 1;
 
     // Pre-existing app: re-invokes ApplicationArgs[0] (as an app ID) with
     // ApplicationArgs[1] as its own single argument. Mirrors go's
