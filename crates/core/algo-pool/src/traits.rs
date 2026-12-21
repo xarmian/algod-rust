@@ -29,6 +29,15 @@ use algo_types::{Address, Block, BlockHeader, ConsensusParams, Digest, Round, Si
 
 // ── BlockEvaluator ───────────────────────────────────────────────
 
+/// The fields of a block header that decide whether a transaction group
+/// verifies: the protocol and the special addresses.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VerificationHeader {
+    pub current_protocol: String,
+    pub fee_sink: Address,
+    pub rewards_pool: Address,
+}
+
 /// What the pool needs from a block evaluator.
 ///
 /// Mirrors the Go `BlockEvaluator` interface declared next to
@@ -55,6 +64,23 @@ pub trait BlockEvaluator: Send {
 
     /// Add a transaction group to the block under construction.
     fn transaction_group(&mut self, txgroup: &[SignedTransaction]) -> Result<(), AlgoError>;
+
+    /// [`Self::transaction_group`] for a group that was already verified (go
+    /// `verifyForPendingBlock`) under a header with this block's
+    /// [`Self::verification_header`]: the evaluator need not verify it again.
+    /// An evaluator that verifies nothing has nothing to skip.
+    fn transaction_group_verified(
+        &mut self,
+        txgroup: &[SignedTransaction],
+    ) -> Result<(), AlgoError> {
+        self.transaction_group(txgroup)
+    }
+
+    /// What the header of the block under construction holds that the
+    /// verification of a transaction group depends on.
+    fn verification_header(&self) -> VerificationHeader {
+        VerificationHeader::default()
+    }
 
     /// Finalize and return the assembled block.
     ///

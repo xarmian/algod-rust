@@ -7,15 +7,11 @@ parity_daemon_node.md	TestCatchpointWriter	#2812
 parity_daemon_node.md	TestCatchupReqsServesHostsInTurn	#2812
 parity_daemon_node.md	TestHTTPBlockMemoryPerHost	#2812
 parity_daemon_node.md	TestLedgerServiceWriteDeadline	#2812
-parity_data_misc.md	TestAppCallPoolReserve	#2808
 parity_data_misc.md	TestDeleteStateProofKeysDoesNotHoldCacheLockWhenWriteQueueIsFull	#2824
 parity_data_misc.md	TestP2PBridgeLimiterSenderFirst	#2809
 parity_data_misc.md	TestParticipationFlushWaitsForProducer	#2824
 parity_data_misc.md	TestParticipationWriteQueueFull	#2824
 parity_data_misc.md	TestParticipation_RegisterActiveDoesNotWaitForWriteQueue	#2824
-parity_data_misc.md	TestRecomputeBlockEvaluatorOvertaken	#2808
-parity_data_misc.md	TestRecomputeDeferredVerifiedAfterHeaderChange	#2808
-parity_data_misc.md	TestRecomputeReplayNeedsVerify	#2808
 parity_data_misc.md	TestTxHandlerAppLimiterP2PBacklogThreshold	#2809
 parity_data_misc.md	TestTxHandlerP2PRelayAllowedCounts	#2809
 parity_data_misc.md	TestTxgroupToSenderKeys	#2809

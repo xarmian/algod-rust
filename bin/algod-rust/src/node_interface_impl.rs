@@ -4469,11 +4469,12 @@ mod tests {
             Ok(algo_types::Block::default())
         }
         fn reset_txn_bytes(&mut self) -> usize {
-            self.used = false;
-            0
+            usize::from(std::mem::take(&mut self.used))
         }
 
-        fn restore_txn_bytes(&mut self, _txn_bytes: usize) {}
+        fn restore_txn_bytes(&mut self, txn_bytes: usize) {
+            self.used = txn_bytes != 0;
+        }
     }
 
     struct CongestedLedgerStub;

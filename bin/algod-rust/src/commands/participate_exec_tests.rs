@@ -2471,6 +2471,30 @@ fn assembly_drops_a_group_whose_lease_was_recorded_after_admission() {
     assert_eq!(block.payset[0].txn.lease, [0u8; 32]);
 }
 
+/// The pool hands a pending group that is verified already back to
+/// `transaction_group_verified`, which does not verify it again (go's
+/// `replayNeedsVerify`, issue #2808) and makes every other check.
+#[test]
+fn a_verified_group_is_not_verified_again() {
+    let a = key(1);
+    let b = key(2);
+    let (_, mut eval) = evaluator(&[(a.0, funded(50_000_000)), (b.0, funded(1_000_000))]);
+    let mut unsigned = pay(&a, b.0, 2_000_000, None);
+    unsigned.sig = [0; 64];
+    let group = [unsigned];
+    eval.transaction_group(&group)
+        .expect_err("it does not verify");
+    eval.transaction_group_verified(&group)
+        .expect("taken as verified");
+    let err = eval.transaction_group_verified(&group).unwrap_err();
+    assert!(err.to_string().contains("already in ledger"), "{err}");
+
+    let header = eval.verification_header();
+    assert_eq!(header.current_protocol, eval.hdr.current_protocol);
+    assert_eq!(header.fee_sink, eval.hdr.fee_sink);
+    assert_eq!(header.rewards_pool, eval.hdr.rewards_pool);
+}
+
 /// When the dev-mode commit rejects a group (go `AssembleDevModeBlock`
 /// drops a group its evaluator rejects), the producer evicts that group
 /// from the pool, so the next dev block carries the rest and the chain
@@ -3189,7 +3213,7 @@ fn wellformed_and_group_error_texts_match_go() {
         // so does this path (issue #2198).
         let eval = order_evaluator(&ledger);
         match (
-            eval.validate_group_stateless_inner(group),
+            eval.validate_group_stateless_inner(group, false),
             row.verify_error.as_str(),
         ) {
             (Ok(_), "") => {}
