@@ -169,6 +169,20 @@ struct PendingRequestsContext {
     rounds: HashMap<Round, RoundRequestsContext>,
 }
 
+impl RoundRequestsContext {
+    /// Cancels every request of the round (in Go, the period and proposal
+    /// contexts derive from the round's).
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        for period_ctx in self.periods.values() {
+            period_ctx.cancelled.store(true, Ordering::Release);
+            if let Some(ref prop) = period_ctx.proposal_cancelled {
+                prop.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
 impl PendingRequestsContext {
     fn new() -> Self {
         Self {
@@ -286,6 +300,12 @@ impl PendingRequestsContext {
         self.get_req_ctx(round, pkey).cancelled.clone()
     }
 
+    /// Cancel every pending request, keeping the contexts: go's `Quit`
+    /// (`v5.1.2-stable`).
+    fn cancel_all(&self) {
+        self.rounds.values().for_each(RoundRequestsContext::cancel);
+    }
+
     /// Cancel and remove contexts for stale rounds/periods.
     ///
     /// Mirrors Go's `clearStaleContexts`:
@@ -301,14 +321,7 @@ impl PendingRequestsContext {
             .collect();
         for old_round in old_rounds {
             if let Some(round_ctx) = self.rounds.remove(&old_round) {
-                round_ctx.cancelled.store(true, Ordering::Release);
-                // Also cancel all period-level tokens.
-                for period_ctx in round_ctx.periods.values() {
-                    period_ctx.cancelled.store(true, Ordering::Release);
-                    if let Some(ref prop) = period_ctx.proposal_cancelled {
-                        prop.store(true, Ordering::Release);
-                    }
-                }
+                round_ctx.cancel();
             }
         }
 
@@ -619,7 +632,7 @@ fn proposal_worker<BV: BlockValidator + Send + Sync + 'static>(
         }
         pending_validations.fetch_add(1, Ordering::SeqCst);
         let _guard = PendingGuard(&pending_validations);
-        let mut result = verify_proposal_impl(validator.as_ref(), request);
+        let mut result = verify_proposal_impl(validator.as_ref(), request, &internal.cancel);
         drop(_guard);
 
         // Check cancellation again after verification.
@@ -681,7 +694,7 @@ fn bundle_worker<L: LedgerReader + Send + Sync + 'static>(
             continue;
         }
 
-        let mut result = verify_bundle_impl(ledger.as_ref(), request);
+        let mut result = verify_bundle_impl(ledger.as_ref(), request, &internal.cancel);
 
         // Check cancellation again after verification.
         if internal.cancel.load(Ordering::Acquire) {
@@ -832,11 +845,12 @@ fn log_ots_failure<L: LedgerReader>(
 fn verify_proposal_impl<BV: BlockValidator>(
     validator: &BV,
     request: &CryptoProposalRequest,
+    cancel: &Arc<AtomicBool>,
 ) -> CryptoResult {
     let up = &request.message.unauthenticated_proposal;
     let mut m = request.message.clone();
 
-    match validator.validate(&up.block) {
+    match validator.validate_cancellable(&up.block, cancel) {
         Ok(validated) => {
             // Attach the validated block to the proposal, mirroring Go's
             // `makeProposalFromValidatedBlock` which stores `ve` in the
@@ -892,7 +906,14 @@ fn verify_proposal_impl<BV: BlockValidator>(
 /// Dropping them instead left every recovery bundle "without significant
 /// state change" and deadlocked next-vote recovery at 50/50 stake
 /// (issue #497).
-fn verify_bundle_impl<L: LedgerReader>(ledger: &L, request: &CryptoBundleRequest) -> CryptoResult {
+///
+/// Stops at the next vote once `cancel` is set; the caller marks the result as
+/// cancelled.
+fn verify_bundle_impl<L: LedgerReader>(
+    ledger: &L,
+    request: &CryptoBundleRequest,
+    cancel: &AtomicBool,
+) -> CryptoResult {
     let ub = &request.message.unauthenticated_bundle;
 
     let bundle_err = |msg: String| CryptoResult {
@@ -955,6 +976,9 @@ fn verify_bundle_impl<L: LedgerReader>(ledger: &L, request: &CryptoBundleRequest
 
     // Verify each regular vote authenticator in the bundle.
     for va in &ub.votes {
+        if cancel.load(Ordering::Acquire) {
+            return bundle_err("bundle verification cancelled".to_string());
+        }
         let uv = UnauthenticatedVote {
             raw_vote: RawVote {
                 sender: va.sender,
@@ -1022,6 +1046,9 @@ fn verify_bundle_impl<L: LedgerReader>(ledger: &L, request: &CryptoBundleRequest
     // (Go: `weight += res.ev.Cred.Weight`), but both authenticated votes
     // are replayed so the voteTracker performs its equivocation handling.
     for eva in &ub.equivocation_votes {
+        if cancel.load(Ordering::Acquire) {
+            return bundle_err("bundle verification cancelled".to_string());
+        }
         let mut pair_weight_counted = false;
         for i in 0..2 {
             let uv = UnauthenticatedVote {
@@ -1276,6 +1303,12 @@ impl<L: LedgerReader + Send + Sync + 'static, BV: BlockValidator + Send + Sync +
         }
     }
 
+    /// Whether [`CryptoVerifier::quit`] has begun: every pending request is
+    /// cancelled by then.
+    pub fn is_quitting(&self) -> bool {
+        self.quit_signal_tx.lock().unwrap().is_none()
+    }
+
     /// Number of proposal-verification requests currently dequeued and
     /// blocked inside `BlockValidator::validate` (not yet resolved to a
     /// result on `verified(PROPOSAL_PAYLOAD_TAG)`).
@@ -1514,39 +1547,28 @@ impl<L: LedgerReader + Send + Sync + 'static, BV: BlockValidator + Send + Sync +
     }
 
     fn quit(&self) {
-        // Close all input channels by dropping the senders. This causes
-        // workers to see RecvError and exit their loops.
-        // Mirrors Go's close(c.votes.in) + close(c.bundles.in) + close(c.proposals.in).
-        {
-            let mut guard = self.vote_in_tx.lock().unwrap();
-            *guard = None;
-        }
-        {
-            let mut guard = self.proposal_in_tx.lock().unwrap();
-            *guard = None;
-        }
-        {
-            let mut guard = self.bundle_in_tx.lock().unwrap();
-            *guard = None;
-        }
+        // go (`v5.1.2-stable`): nothing reads results once quit is called.
+        // Cancel every pending request, so that queued votes return without
+        // being verified, a bundle stops at its next vote, and payload
+        // validation can stop early.
+        self.cancellation.lock().unwrap().cancel_all();
 
         // Drop the quit signal sender. This closes the quit channel, which
         // unblocks any worker stuck in a `select!` on a full output send.
         // Must happen BEFORE joining workers to avoid deadlock.
-        {
-            let mut guard = self.quit_signal_tx.lock().unwrap();
-            *guard = None;
-        }
+        *self.quit_signal_tx.lock().unwrap() = None;
+
+        // Close all input channels by dropping the senders. This causes
+        // workers to see RecvError and exit their loops.
+        // Mirrors Go's close(c.votes.in) + close(c.bundles.in) + close(c.proposals.in).
+        *self.vote_in_tx.lock().unwrap() = None;
+        *self.bundle_in_tx.lock().unwrap() = None;
+        *self.proposal_in_tx.lock().unwrap() = None;
 
         // Join all worker threads (mirrors Go's wg.Wait()).
-        let handles = {
-            let mut guard = self.worker_handles.lock().unwrap();
-            guard.take()
-        };
-        if let Some(handles) = handles {
-            for h in handles {
-                let _ = h.join();
-            }
+        let handles = self.worker_handles.lock().unwrap().take();
+        for h in handles.into_iter().flatten() {
+            let _ = h.join();
         }
     }
 }
@@ -1554,40 +1576,9 @@ impl<L: LedgerReader + Send + Sync + 'static, BV: BlockValidator + Send + Sync +
 impl<L: LedgerReader + Send + Sync + 'static, BV: BlockValidator + Send + Sync + 'static> Drop
     for AsyncCryptoVerifier<L, BV>
 {
+    /// Ensures the workers exit. Does nothing after an explicit `quit()`.
     fn drop(&mut self) {
-        // Ensure channels are closed so workers can exit.
-        // (quit() may have already done this; the Option<Sender> handles
-        // double-close gracefully.)
-        {
-            let mut guard = self.vote_in_tx.lock().unwrap();
-            *guard = None;
-        }
-        {
-            let mut guard = self.proposal_in_tx.lock().unwrap();
-            *guard = None;
-        }
-        {
-            let mut guard = self.bundle_in_tx.lock().unwrap();
-            *guard = None;
-        }
-
-        // Drop the quit signal sender to unblock workers stuck on full
-        // output sends. Must happen BEFORE joining.
-        {
-            let mut guard = self.quit_signal_tx.lock().unwrap();
-            *guard = None;
-        }
-
-        // Join any remaining worker threads.
-        let handles = {
-            let mut guard = self.worker_handles.lock().unwrap();
-            guard.take()
-        };
-        if let Some(handles) = handles {
-            for h in handles {
-                let _ = h.join();
-            }
-        }
+        self.quit();
     }
 }
 

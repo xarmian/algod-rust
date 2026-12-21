@@ -192,6 +192,22 @@ pub trait BlockValidator: Send + Sync {
     /// Validate the given block. Returns a `ValidatedBlock` on success.
     fn validate(&self, block: &Block) -> Result<Box<dyn ValidatedBlock>, AgreementError>;
 
+    /// [`Self::validate`] for a caller that may lose interest while it runs:
+    /// once `cancelled` is set, the validation may stop early with an error,
+    /// which is then no verdict on the block. Go passes a `context.Context` to
+    /// `BlockValidator.Validate` for this.
+    ///
+    /// The default ignores `cancelled`; a validator that can run long or wait
+    /// must override it, or it holds up [`CryptoVerifier::quit`].
+    fn validate_cancellable(
+        &self,
+        block: &Block,
+        cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Box<dyn ValidatedBlock>, AgreementError> {
+        let _ = cancelled;
+        self.validate(block)
+    }
+
     /// Update the previous block timestamp after a block is committed.
     ///
     /// Default is a no-op. Concrete implementations (e.g., `BlockValidatorBridge`)
@@ -209,6 +225,14 @@ pub trait BlockValidator: Send + Sync {
 impl<T: BlockValidator> BlockValidator for std::sync::Arc<T> {
     fn validate(&self, block: &Block) -> Result<Box<dyn ValidatedBlock>, AgreementError> {
         (**self).validate(block)
+    }
+
+    fn validate_cancellable(
+        &self,
+        block: &Block,
+        cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Box<dyn ValidatedBlock>, AgreementError> {
+        (**self).validate_cancellable(block, cancelled)
     }
 
     fn set_prev_timestamp(&self, ts: i64) {

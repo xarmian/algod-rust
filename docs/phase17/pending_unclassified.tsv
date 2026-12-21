@@ -3,14 +3,6 @@
 # parity file<TAB>Go test<TAB>owning issue. `check --allow-pending` (CI) accepts exactly
 # these; the PR that classifies a row removes its line. The epic closes only when this
 # file is empty and deleted (plain `check`, Stage 7).
-parity_agreement.md	TestAsyncVoteVerifierAbandon	#2806
-parity_agreement.md	TestCryptoVerifierBundleDoesNotStarveVotes	#2806
-parity_agreement.md	TestCryptoVerifierQuitCancelsPayloadValidation	#2806
-parity_agreement.md	TestCryptoVerifierQuitStopsBundleEnqueue	#2806
-parity_agreement.md	TestCryptoVerifierQuitWhileFeedingBundle	#2806
-parity_agreement.md	TestDemuxQuitWaitsForTokenizers	#2806
-parity_agreement.md	TestServiceShutdownWithUndeliveredVoteResults	#2806
-parity_agreement.md	TestVerifiersQuitWithUndeliveredVoteResults	#2806
 parity_daemon_node.md	TestCatchpointWriter	#2812
 parity_daemon_node.md	TestCatchupReqsServesHostsInTurn	#2812
 parity_daemon_node.md	TestHTTPBlockMemoryPerHost	#2812
