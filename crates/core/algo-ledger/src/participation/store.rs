@@ -708,6 +708,9 @@ impl ParticipationStore {
 
     /// Register a key as active: set `effectiveFirst` and `effectiveLast`.
     ///
+    /// Does nothing if the key is already active at `on_round`: go's
+    /// `node.VotingKeys` registers every voting key every round.
+    ///
     /// `on_round` must be within the key's `[firstValid, lastValid]` range.
     ///
     /// Matches Go's `Register` logic: deactivates any currently-active keys
@@ -715,7 +718,8 @@ impl ParticipationStore {
     pub fn register(&self, id: &ParticipationID, on_round: Round) -> Result<(), rusqlite::Error> {
         let result = self.register_impl(id, on_round);
         match self.track_error(result) {
-            Ok(deactivated) => {
+            Ok(None) => Ok(()),
+            Ok(Some(deactivated)) => {
                 // Mirrors go-algorand's `registerOp`, which pushes the whole
                 // `updated` map (the newly-registered key plus every key it
                 // deactivated) through the write queue as one key-updated
@@ -730,15 +734,15 @@ impl ParticipationStore {
         }
     }
 
-    /// Implementation of [`register`](Self::register). Returns the list of
-    /// other `ParticipationID`s (for the same account) that were
+    /// Implementation of [`register`](Self::register). Returns `None` if the
+    /// key was already active, so nothing was written, else the list of other `ParticipationID`s (for the same account) that were
     /// deactivated as a side effect, so the caller can fire a key-updated
     /// notification for each of them too.
     fn register_impl(
         &self,
         id: &ParticipationID,
         on_round: Round,
-    ) -> Result<Vec<ParticipationID>, rusqlite::Error> {
+    ) -> Result<Option<Vec<ParticipationID>>, rusqlite::Error> {
         let pk: Option<i64> = self
             .conn
             .query_row(SELECT_PK, params![id.0.as_slice()], |row| row.get(0))
@@ -759,6 +763,19 @@ impl ParticipationStore {
         )?;
 
         let on = on_round.0 as i64;
+        // go's `recordActive`
+        let active: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM Rolling WHERE pk = ?1
+               AND effectiveLastRound != 0
+               AND effectiveFirstRound <= ?2
+               AND ?2 <= effectiveLastRound)",
+            params![pk, on],
+            |row| row.get(0),
+        )?;
+        if active {
+            return Ok(None);
+        }
+
         if on < first_valid || on > last_valid {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "round {} outside valid range [{}, {}]",
@@ -818,7 +835,7 @@ impl ParticipationStore {
 
         tx.commit()?;
 
-        Ok(deactivated)
+        Ok(Some(deactivated))
     }
 
     /// Record that a participation action was taken for a key at a given round.
@@ -1564,6 +1581,49 @@ mod tests {
         let record = store.get(&id).unwrap().unwrap();
         assert_eq!(record.effective_first, Round(150));
         assert_eq!(record.effective_last, Round(200));
+    }
+
+    /// go's `TestParticipation_RegisterActiveDoesNotWaitForWriteQueue`:
+    /// registering a key that is already active, as `node.VotingKeys` does
+    /// every round, changes nothing and does not wait for a writer.
+    #[test]
+    fn register_of_an_active_key_does_not_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.sqlite");
+        let store = ParticipationStore::open(&path).unwrap();
+        let id = store
+            .insert(&make_test_participation(1, 1, 20, 10))
+            .unwrap();
+        store.register(&id, Round(5)).unwrap();
+
+        let updates = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&updates);
+        store.subscribe_key_updated(move |_| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+
+        // another connection holds the write lock, so any write here fails
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        store
+            .conn
+            .busy_timeout(std::time::Duration::from_millis(0))
+            .unwrap();
+        for round in [5, 6, 20] {
+            store.register(&id, Round(round)).unwrap();
+        }
+        let record = store.get(&id).unwrap().unwrap();
+        assert_eq!(record.effective_first, Round(5));
+        assert_eq!(record.effective_last, Round(20));
+        assert_eq!(updates.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // a round before the active window is not covered: that is a write
+        assert!(store.register(&id, Round(4)).is_err());
+        writer.execute_batch("ROLLBACK").unwrap();
+        store.register(&id, Round(4)).unwrap();
+        let record = store.get(&id).unwrap().unwrap();
+        assert_eq!(record.effective_first, Round(4));
+        assert_eq!(updates.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[test]
