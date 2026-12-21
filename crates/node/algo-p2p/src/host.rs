@@ -103,6 +103,7 @@ use crate::errors::P2pError;
 use crate::filtered_identify::AddressFilteringBehaviour;
 use crate::identity::{to_identity_signing_key, IdentityConfig};
 use crate::metrics::GossipsubMetrics;
+use crate::observed_addrs::ObservedAddrs;
 use crate::pubsub::{
     derive_algorand_gossipsub_params, peer_score, subscription_filter, GossipsubMeshParams,
     SubscriptionFilter, IWANT_FOLLOWUP_TIME,
@@ -328,6 +329,8 @@ impl From<MessageValidationResult> for gossipsub::MessageAcceptance {
 /// discovery.
 pub struct P2pHost {
     swarm: Swarm<P2pBehaviour>,
+    /// What the peers see this host at.
+    observed_addrs: ObservedAddrs,
     /// The connection limits actually derived and applied to
     /// `connection_limits::Behaviour` at construction time — kept for
     /// [`P2pHost::applied_connection_limits`] (tests/diagnostics), since
@@ -462,6 +465,7 @@ impl P2pHost {
 
         Ok(Self {
             swarm,
+            observed_addrs: ObservedAddrs::default(),
             applied_connection_limits: conn_limits_cfg,
             applied_gossipsub_params: gossipsub_params,
             gossipsub_metrics: GossipsubMetrics::new(),
@@ -649,12 +653,60 @@ impl P2pHost {
         })
     }
 
+    /// Announce the addresses that enough peers observed for this host (go:
+    /// go-libp2p's `observedaddrs.Manager` and `appendObservedAddrs` of its
+    /// `addrsManager`), and stop announcing those that no longer count.
+    fn track_observed_addrs(&mut self, event: &SwarmEvent<P2pBehaviourEvent>) {
+        match event {
+            // Only a connection at a listen address counts, and the dial methods
+            // take a fresh port (go dials from its listen port, issue #2871).
+            SwarmEvent::ConnectionEstablished {
+                connection_id,
+                endpoint:
+                    libp2p::core::ConnectedPoint::Listener {
+                        local_addr,
+                        send_back_addr,
+                    },
+                ..
+            } => self
+                .observed_addrs
+                .connected(*connection_id, local_addr, send_back_addr),
+            SwarmEvent::ConnectionClosed { connection_id, .. } => {
+                self.observed_addrs.closed(*connection_id);
+            }
+            SwarmEvent::Behaviour(P2pBehaviourEvent::Identify(identify::Event::Received {
+                connection_id,
+                info,
+                ..
+            })) => {
+                let listen: Vec<_> = self.swarm.listeners().cloned().collect();
+                self.observed_addrs
+                    .observe(*connection_id, &info.observed_addr, &listen);
+            }
+            SwarmEvent::NewListenAddr { .. }
+            | SwarmEvent::ExpiredListenAddr { .. }
+            | SwarmEvent::ListenerClosed { .. } => {}
+            _ => return,
+        }
+
+        let listen: Vec<_> = self.swarm.listeners().cloned().collect();
+        let current = self.observed_addrs.addrs(&listen);
+        let announced: Vec<_> = self.swarm.external_addresses().cloned().collect();
+        for addr in announced.iter().filter(|addr| !current.contains(addr)) {
+            self.swarm.remove_external_address(addr);
+        }
+        for addr in current.into_iter().filter(|a| !announced.contains(a)) {
+            self.swarm.add_external_address(addr);
+        }
+    }
+
     /// Await and return the next swarm event. Drives the underlying
     /// transport (handshakes, dial attempts, incoming connections) and the
     /// DHT behaviour's own query state machine.
     pub async fn next_event(&mut self) -> SwarmEvent<P2pBehaviourEvent> {
         use futures_util::StreamExt;
         let event = self.swarm.select_next_some().await;
+        self.track_observed_addrs(&event);
 
         // Records arrive unstored (`StoreInserts::FilterBoth`, see
         // `dht_config`); no value record is kept at all.
@@ -2447,6 +2499,151 @@ mod tests {
         assert_eq!(record.provider, announcer.peer_id());
         let addrs: std::collections::HashSet<_> = record.addresses.iter().cloned().collect();
         assert_eq!(addrs, [own_addr, good].into());
+    }
+
+    /// Lets `count` peers, connected to `host` at `local`, report that they see
+    /// it at `observed`. Returns their connections.
+    fn report_observed(
+        host: &mut P2pHost,
+        count: u8,
+        local: &Multiaddr,
+        observed: &str,
+    ) -> Vec<libp2p::swarm::ConnectionId> {
+        static NEXT_ID: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(1 << 32);
+        let mut connections = Vec::new();
+        for i in 0..count {
+            let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let connection_id = libp2p::swarm::ConnectionId::new_unchecked(id);
+            let key = libp2p::identity::Keypair::generate_ed25519().public();
+            let peer_id = key.to_peer_id();
+            host.track_observed_addrs(&SwarmEvent::ConnectionEstablished {
+                peer_id,
+                connection_id,
+                endpoint: libp2p::core::ConnectedPoint::Listener {
+                    local_addr: local.clone(),
+                    send_back_addr: format!("/ip4/5.6.7.{i}/tcp/1").parse().unwrap(),
+                },
+                num_established: std::num::NonZeroU32::MIN,
+                concurrent_dial_errors: None,
+                established_in: Duration::ZERO,
+            });
+            let info = identify::Info {
+                public_key: key,
+                protocol_version: String::new(),
+                agent_version: String::new(),
+                listen_addrs: Vec::new(),
+                protocols: Vec::new(),
+                observed_addr: observed.parse().unwrap(),
+                signed_peer_record: None,
+            };
+            host.track_observed_addrs(&SwarmEvent::Behaviour(P2pBehaviourEvent::Identify(
+                identify::Event::Received {
+                    connection_id,
+                    peer_id,
+                    info,
+                },
+            )));
+            connections.push(connection_id);
+        }
+        connections
+    }
+
+    /// The addresses that `host` announces itself with, in `identify` and in
+    /// the DHT.
+    async fn announced_addrs(host: &mut P2pHost) -> [Vec<Multiaddr>; 2] {
+        let mut server = new_test_host();
+        let server_addr = start_listening(&mut server).await;
+        host.dial(server_addr.with(libp2p::multiaddr::Protocol::P2p(server.peer_id())))
+            .unwrap();
+        let mut identified = identify_info_dialer_receives_from(host, &mut server)
+            .await
+            .listen_addrs;
+        identified.sort();
+
+        let key = crate::capabilities::Capability::Gossip.record_key();
+        let kad = &mut host.swarm.behaviour_mut().kad;
+        kad.start_providing(key.clone()).unwrap();
+        // go drops an announcement without an address, so does the server.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            drive_until([host, &mut server], |_, server| {
+                !stored_providers(server, &key).is_empty()
+            }),
+        )
+        .await;
+        let mut provided: Vec<_> = stored_providers(&mut server, &key)
+            .iter()
+            .flat_map(|record| record.addresses.clone())
+            .collect();
+        provided.sort();
+        [identified, provided]
+    }
+
+    /// go-libp2p `ActivationThresh`: the fourth observer makes the address valid,
+    /// and it is no longer announced once one of them is gone.
+    #[tokio::test]
+    async fn observed_address_is_announced_from_four_observers_on() {
+        const OBSERVED: &str = "/ip4/1.2.3.4/tcp/4190";
+        let mut host = new_test_host();
+        let own = start_listening(&mut host).await;
+        report_observed(&mut host, 3, &own, OBSERVED);
+        let only_own = [[own.clone()], [own.clone()]];
+        assert_eq!(announced_addrs(&mut host).await, only_own);
+
+        // Three more from the same three addresses do not help, a fourth does.
+        report_observed(&mut host, 3, &own, OBSERVED);
+        assert_eq!(announced_addrs(&mut host).await, only_own);
+        let connections = report_observed(&mut host, 4, &own, OBSERVED);
+        let both = [OBSERVED.parse().unwrap(), own.clone()];
+        assert_eq!(announced_addrs(&mut host).await, [both.clone(), both]);
+
+        // The fourth one leaves.
+        host.track_observed_addrs(&SwarmEvent::ConnectionClosed {
+            peer_id: PeerId::random(),
+            connection_id: connections[3],
+            endpoint: libp2p::core::ConnectedPoint::Listener {
+                local_addr: own.clone(),
+                send_back_addr: "/ip4/5.6.7.3/tcp/1".parse().unwrap(),
+            },
+            num_established: 0,
+            cause: None,
+        });
+        assert_eq!(announced_addrs(&mut host).await, only_own);
+    }
+
+    /// Port of what go's `addressFilter` does to the observed addresses.
+    #[tokio::test]
+    async fn private_observed_address_is_not_announced_with_the_filter() {
+        for filter_advertised_addresses in [true, false] {
+            let cfg = P2pHostConfig {
+                filter_advertised_addresses,
+                ..P2pHostConfig::default()
+            };
+            let mut host = P2pHost::new(&loopback_identity(), TEST_NETWORK_ID, &cfg).unwrap();
+            let own = start_listening(&mut host).await;
+            report_observed(&mut host, 4, &own, "/ip4/10.1.2.3/tcp/4190");
+            report_observed(&mut host, 4, &own, "/ip4/1.2.3.4/tcp/4190");
+            let mut expected = vec!["/ip4/1.2.3.4/tcp/4190".parse().unwrap()];
+            if !filter_advertised_addresses {
+                expected.push("/ip4/10.1.2.3/tcp/4190".parse().unwrap());
+                expected.push(own);
+            }
+            assert_eq!(
+                announced_addrs(&mut host).await,
+                [expected.clone(), expected]
+            );
+        }
+    }
+
+    /// A node without a NAT is observed at an address it listens on.
+    #[tokio::test]
+    async fn listen_address_that_is_no_longer_observed_stays_announced() {
+        let mut host = new_test_host();
+        let own = start_listening(&mut host).await;
+        host.swarm.add_external_address(own.clone());
+        host.swarm.remove_external_address(&own);
+        assert_eq!(announced_addrs(&mut host).await, [[own.clone()], [own]]);
     }
 
     /// Port of go's `TestDHTProviderNamespaces`.

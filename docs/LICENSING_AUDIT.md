@@ -86,7 +86,7 @@ classification are out of scope for this PR — see "What's deferred" below.
 | `algo-rest-api` | (a) AGPL | Full REST API v2 reimplementation (`daemon/algod/api/server/v2/`) — API reimplementation is explicitly AGPL-triggering per `COPYING_FAQ` item 2. |
 | `algo-rest-client` | (a) AGPL | Client for the above wire protocol, parallel block fetching mirroring go-algorand's catchup/fetcher behavior. |
 | `algo-network` | (a) AGPL | Gossip/P2P wire-protocol reimplementation (`network/`), block/cert/vote propagation. |
-| `algo-p2p` | (a) AGPL | libp2p transport — its own doc comment states it is "the Rust counterpart to go-algorand's `network/p2p/` package." |
+| `algo-p2p` | (a) AGPL | libp2p transport — its own doc comment states it is "the Rust counterpart to go-algorand's `network/p2p/` package." `src/observed_addrs.rs` is ported from go-libp2p's `p2p/host/observedaddrs/manager.go` (MIT, Copyright (c) 2014 Juan Batiz-Benet) and names it in its doc comment. |
 | `algo-kmd` | (a) AGPL | Its own doc comment states it is a "Rust port of go-algorand's `daemon/kmd`." |
 | `algo-kmd-api-types` | (a) AGPL | Its own doc comment states the wire shapes are "Ported from `../go-algorand/daemon/kmd/lib/kmdapi/...`." |
 | `algo-kmd-client` | (a) AGPL | Its own doc comment states it "Mirrors `../go-algorand/daemon/kmd/client/`." |

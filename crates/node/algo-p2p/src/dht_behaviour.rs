@@ -28,7 +28,7 @@
 //! wrapped behaviour and its connections. Announcements of other nodes are
 //! filtered in [`crate::dht::accept_provider_record`].
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::task::{Context, Poll};
 
@@ -60,6 +60,10 @@ pub struct DhtBehaviour {
     kad: Kad,
     /// Do not announce private addresses (go `needAddressFilter`).
     filter_private: bool,
+    /// The addresses the node listens on.
+    listen_addrs: HashSet<Multiaddr>,
+    /// The addresses that other nodes observed for the node.
+    observed_addrs: HashSet<Multiaddr>,
     /// The addresses that lookups returned for providers, latest last.
     found_providers: VecDeque<(PeerId, Vec<Multiaddr>)>,
 }
@@ -71,6 +75,8 @@ impl DhtBehaviour {
         Self {
             kad,
             filter_private,
+            listen_addrs: HashSet::new(),
+            observed_addrs: HashSet::new(),
             found_providers: VecDeque::new(),
         }
     }
@@ -190,14 +196,31 @@ impl NetworkBehaviour for DhtBehaviour {
 
     fn on_swarm_event(&mut self, event: FromSwarm) {
         // kad announces the node with its external addresses only, and
-        // go-libp2p with those it listens on. go drops an announcement without
-        // an address.
+        // go-libp2p also with those it listens on. go drops an announcement
+        // without an address. An address can be both, and stays until it is
+        // neither.
         let event = match event {
             FromSwarm::NewListenAddr(e) => {
+                self.listen_addrs.insert(e.addr.clone());
                 FromSwarm::ExternalAddrConfirmed(ExternalAddrConfirmed { addr: e.addr })
             }
             FromSwarm::ExpiredListenAddr(e) => {
+                self.listen_addrs.remove(e.addr);
+                if self.observed_addrs.contains(e.addr) {
+                    return;
+                }
                 FromSwarm::ExternalAddrExpired(ExternalAddrExpired { addr: e.addr })
+            }
+            FromSwarm::ExternalAddrConfirmed(e) => {
+                self.observed_addrs.insert(e.addr.clone());
+                event
+            }
+            FromSwarm::ExternalAddrExpired(e) => {
+                self.observed_addrs.remove(e.addr);
+                if self.listen_addrs.contains(e.addr) {
+                    return;
+                }
+                event
             }
             event => event,
         };

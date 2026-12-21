@@ -339,6 +339,11 @@ fn ipv6_in_any(ip: Ipv6Addr, cidrs: &[(Ipv6Addr, u32)]) -> bool {
     cidrs.iter().any(|&(net, len)| ipv6_in_cidr(ip, net, len))
 }
 
+/// Whether `ip` is in a NAT64 prefix. Go: `manet.IsNAT64IPv4ConvertedIPv6Addr`.
+pub(crate) fn is_nat64(ip: Ipv6Addr) -> bool {
+    ipv6_in_any(ip, NAT64)
+}
+
 /// Whether `addr`'s IP component is a publicly routable address, per
 /// go-multiaddr's classification tables. Go: `manet.IsPublicAddr`
 /// (restricted here to the `ip4`/`ip6` component cases — this crate never
