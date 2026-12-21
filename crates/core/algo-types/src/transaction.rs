@@ -236,6 +236,31 @@ pub struct SignedTransaction {
     pub apply_data_application_id: u64,
 }
 
+impl SignedTransaction {
+    /// Whether this transaction's inner transactions nest more than `levels`
+    /// deep. go's `innerTxnsNestDeeperThan` (`data/transactions/checks.go`).
+    pub fn inner_txns_nest_deeper_than(&self, levels: usize) -> bool {
+        fn field<'a>(v: &'a rmpv::Value, name: &str) -> Option<&'a rmpv::Value> {
+            let (_, value) = v.as_map()?.iter().find(|(k, _)| k.as_str() == Some(name))?;
+            Some(value)
+        }
+        fn deeper(dt: &rmpv::Value, levels: usize) -> bool {
+            let Some(inners) = field(dt, "itx").and_then(|v| v.as_array()) else {
+                return false;
+            };
+            !inners.is_empty()
+                && (levels == 0
+                    || inners
+                        .iter()
+                        .filter_map(|inner| field(inner, "dt"))
+                        .any(|dt| deeper(dt, levels - 1)))
+        }
+        self.eval_delta
+            .as_ref()
+            .is_some_and(|dt| deeper(dt, levels))
+    }
+}
+
 impl Default for SignedTransaction {
     fn default() -> Self {
         Self {

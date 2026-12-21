@@ -267,6 +267,33 @@ pub fn check_txn_group(
     Ok(())
 }
 
+/// go's `maxInnerTxnNesting` (`data/transactions/checks.go`, `v5.1.2-stable`):
+/// `logic.maxAppCallDepth` plus one.
+const MAX_INNER_TXN_NESTING: usize = 9;
+
+/// Screen a payset group as a proposal carries it, go's `CheckPaysetGroup`
+/// without the group-ID rules, which callers of [`check_txn_group`] run
+/// themselves: inner transactions may not nest deeper than evaluation
+/// produces, then the rules of [`check_txn_group`].
+///
+/// Block decoding accepts far deeper nesting (go's msgp depth limit,
+/// `check_block_msgpack_depth`), and so does block validation up to the
+/// comparison with the evaluated block; only proposals are screened.
+pub fn check_payset_group(
+    group: &[SignedTransaction],
+    allow_grouped_heartbeats: bool,
+) -> Result<(), AlgoError> {
+    if group
+        .iter()
+        .any(|stx| stx.inner_txns_nest_deeper_than(MAX_INNER_TXN_NESTING))
+    {
+        return Err(err(
+            "inner transactions are nested deeper than evaluation produces",
+        ));
+    }
+    check_txn_group(group, allow_grouped_heartbeats)
+}
+
 /// Screen a full payset for invalid transactions, mirroring go-algorand's
 /// `CheckPayset`: walks the payset in contiguous runs of the same non-zero
 /// group (a zero-group txn is its own singleton run) and runs

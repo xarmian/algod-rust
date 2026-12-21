@@ -18,7 +18,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Command checktxngroup-oracle is the go-algorand v5.1.1-stable oracle for the
+// Command checktxngroup-oracle is the go-algorand v5.1.2-stable oracle for the
 // group-validity decisions of data/transactions.CheckTxnGroup and
 // CheckPaysetGroup (issues #617, #2544). It builds crafted groups, runs them
 // through the real functions under both values of allowGroupedHeartbeats, and
@@ -27,11 +27,14 @@
 //	{"name":..., "allow_hb":bool, "func":"txn"|"payset", "group":[b64 msgpack...],
 //	 "ok":bool, "error":"...", "reason":N, "group_index":N}
 //
+// "func":"payset_ad" rows go through CheckPaysetGroup only and carry
+// SignedTxnWithADs, whose eval deltas nest inner transactions (issue #2803).
+//
 // crates/core/algo-validate/tests/check_txn_group_oracle_test.rs compares the
 // Rust port to the committed output
 // (crates/core/algo-validate/tests/fixtures/check_txn_group_oracle.jsonl).
 //
-// Regenerate (go checkout pinned to v5.1.1-stable at ../go-algorand):
+// Regenerate (go checkout pinned to v5.1.2-stable at ../go-algorand):
 //
 //	make -C ../go-algorand libsodium
 //	mkdir -p ../go-algorand/cmd/checktxngroup-oracle
@@ -243,4 +246,43 @@ func main() {
 	emit("near_duplicate_distinct_notes", regroup(g(pay(1), pay(2))))
 	emit("duplicate_heartbeat_pair", regroup(g(hb(1), hb(1))))
 	emit("duplicate_heartbeat_with_appl", regroup(g(hb(1), mk(protocol.ApplicationCallTx, 1), hb(1))))
+
+	// Inner transactions nested deeper than evaluation produces (v5.1.2).
+	emitAD := func(name string, group ...transactions.SignedTxnWithAD) {
+		r := row{Name: name, AllowHB: true, Func: "payset_ad", GroupIndex: -2}
+		for i := range group {
+			r.Group = append(r.Group, base64.StdEncoding.EncodeToString(protocol.Encode(&group[i])))
+		}
+		err := transactions.CheckPaysetGroup(group, true)
+		r.Ok = err == nil
+		if err != nil {
+			r.Error = err.Error()
+		}
+		if err := enc.Encode(r); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
+	// nested is an application call whose inner transactions nest `levels` deep.
+	var nested func(levels int) transactions.SignedTxnWithAD
+	nested = func(levels int) transactions.SignedTxnWithAD {
+		ad := mk(protocol.ApplicationCallTx, byte(levels)).WithAD()
+		if levels > 0 {
+			ad.EvalDelta.InnerTxns = []transactions.SignedTxnWithAD{nested(levels - 1)}
+		}
+		return ad
+	}
+	for _, levels := range []int{0, 1, 8, 9, 10, 11, 40} {
+		emitAD(fmt.Sprintf("inner_txns_nested_%d", levels), nested(levels))
+	}
+	wide := func(levels int) transactions.SignedTxnWithAD {
+		ad := mk(protocol.ApplicationCallTx, 77).WithAD()
+		ad.EvalDelta.InnerTxns = []transactions.SignedTxnWithAD{nested(0), nested(3), nested(levels - 1), nested(0)}
+		return ad
+	}
+	emitAD("inner_txns_nested_9_in_a_later_sibling", wide(9))
+	emitAD("inner_txns_nested_10_in_a_later_sibling", wide(10))
+	// The nesting is checked before the group ID, over the whole group.
+	emitAD("inner_txns_nested_9_in_second_member_of_a_bad_group", nested(0), nested(9))
+	emitAD("inner_txns_nested_10_in_second_member_of_a_bad_group", nested(0), nested(10))
 }
