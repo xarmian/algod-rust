@@ -275,12 +275,12 @@ where
     /// placeholder values are used.
     signing_keys: HashMap<Address, AccountSigningKeys>,
     /// Per-round signing secrets loaded from the key manager alongside the
-    /// public voting records (keyed by address, rebuilt each round in
+    /// public voting records (keyed by the record's `vote_id`, rebuilt each round in
     /// [`Self::load_round_participation_keys`]). Preferred over `signing_keys`
     /// so secrets track the public records across key validity-window
     /// boundaries / rotation (TASK-272). Empty when the key manager supplies
     /// none (then the static `signing_keys` fallback applies).
-    round_signing_keys: HashMap<Address, AccountSigningKeys>,
+    round_signing_keys: HashMap<[u8; 32], AccountSigningKeys>,
 }
 
 impl<F, K, L> AsyncPseudonode<F, K, L>
@@ -347,14 +347,10 @@ where
         // boundaries / rotation. The key manager returns `None` for accounts it
         // has no secrets for (e.g. test managers), leaving the static
         // `signing_keys` fallback to apply.
-        let addresses: Vec<Address> = self.participation_keys.iter().map(|r| r.address).collect();
         self.round_signing_keys.clear();
-        for address in addresses {
-            if let Some(keys) = self
-                .keys
-                .signing_keys_for(&address, vote_round, balance_round)
-            {
-                self.round_signing_keys.insert(address, keys);
+        for record in &self.participation_keys {
+            if let Some(keys) = self.keys.signing_keys_for(record, vote_round) {
+                self.round_signing_keys.insert(record.vote_id, keys);
             }
         }
 
@@ -398,7 +394,7 @@ where
             // registered keys.
             let signing = self
                 .round_signing_keys
-                .get(&acc.address)
+                .get(&acc.vote_id)
                 .or_else(|| self.signing_keys.get(&acc.address));
 
             // Create the proposal for this block/account.
@@ -476,7 +472,7 @@ where
 
             let signing = self
                 .round_signing_keys
-                .get(&part.address)
+                .get(&part.vote_id)
                 .or_else(|| self.signing_keys.get(&part.address));
             match make_vote(&rv, part, &self.ledger, signing) {
                 Ok(uv) => votes.push(uv),

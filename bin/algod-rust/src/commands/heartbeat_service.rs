@@ -128,7 +128,7 @@ pub fn find_and_build_heartbeats<L: LedgerStore>(
         return Vec::new();
     }
 
-    let records = match part_store.get_for_voting_round(current, current) {
+    let records = match part_store.get_for_voting_round(current) {
         Ok(r) => r,
         Err(e) => {
             warn!(round = current.0, error = %e, "heartbeat: failed to read participation store");

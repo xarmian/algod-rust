@@ -458,14 +458,12 @@ pub enum ParticipationAction {
 /// All methods take `&self` because `rusqlite::Connection` uses interior
 /// mutability — no `&mut self` is needed.
 pub trait KeyManager {
-    /// Get all participation records valid for the given voting round,
-    /// available as of `key_round`.
+    /// Get all participation records valid for the given voting round.
     ///
-    /// Corresponds to Go's `KeyManager.VotingKeys(votingRound, keysRound)`.
+    /// Corresponds to Go's `AccountManager.Keys(rnd)`.
     fn voting_keys_for_round(
         &self,
         voting_round: Round,
-        key_round: Round,
     ) -> Result<Vec<ParticipationRecord>, rusqlite::Error>;
 
     /// Delete old key material for forward security.
@@ -498,9 +496,8 @@ impl KeyManager for ParticipationStore {
     fn voting_keys_for_round(
         &self,
         voting_round: Round,
-        key_round: Round,
     ) -> Result<Vec<ParticipationRecord>, rusqlite::Error> {
-        self.get_for_voting_round(voting_round, key_round)
+        self.get_for_voting_round(voting_round)
     }
 
     fn delete_old_keys(
