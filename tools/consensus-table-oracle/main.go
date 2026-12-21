@@ -19,7 +19,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 // Command consensus-table-oracle is the whole-table ConsensusParams oracle of
-// algod-rust issue #2543: it prints go-algorand v5.1.1-stable's complete
+// algod-rust issue #2543: it prints go-algorand v5.1.2-stable's complete
 // `config.Consensus` table (every built-in protocol version, every field of
 // `ConsensusParams`, as encoding/json prints it) so the Rust test
 // crates/core/algo-types/tests/consensus_table_go_oracle_test.rs can compare

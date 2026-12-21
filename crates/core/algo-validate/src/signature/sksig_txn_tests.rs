@@ -18,7 +18,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Transaction-level `SaltedKeySig` tests ported from go-algorand v5.1.1's
+//! Transaction-level `SaltedKeySig` tests ported from go-algorand v5.1.2's
 //! `data/transactions/verify/txn_test.go` (`TestTxnValidation*SaltedKeySig*`,
 //! `TestTxnGroupSaltedKeySigMixedSignatures`; issues #2546, #2547): a transaction
 //! authorized by a top-level SaltedKeySig or one delegated through a LogicSig,
@@ -84,7 +84,7 @@ fn verify(stx: &SignedTransaction, consensus: &ConsensusParams) -> Result<(), St
     verify_transaction_signature(stx, &group, 0, &mut budget, consensus).map_err(validation_text)
 }
 
-const SCHEMES: [[u8; 2]; 3] = [*b"f1", *b"f5", *b"ed"];
+const SCHEMES: [[u8; 2]; 6] = super::sksig_tests::KEY_SCHEMES;
 
 fn batched(scheme: [u8; 2]) -> bool {
     &scheme == b"ed"
@@ -219,10 +219,16 @@ fn txn_validation_salted_key_sig_scheme_boundary_at_v42() {
     assert!(v42.sig_scheme_enabled(*b"f1"));
     assert!(!v42.sig_scheme_enabled(*b"f5"));
     assert!(!v42.sig_scheme_enabled(*b"ed"));
+    assert!(!v42.sig_scheme_enabled(*b"m4"));
+    assert!(!v42.sig_scheme_enabled(*b"m6"));
+    assert!(!v42.sig_scheme_enabled(*b"m8"));
 
     verify(&sksig_txn(0, *b"f1"), &v42).expect("falcon-1024 txn");
     verify(&delegated_txn(1, *b"f1"), &v42).expect("falcon-1024 lsig");
-    for (i, scheme) in [*b"f5", *b"ed"].into_iter().enumerate() {
+    for (i, scheme) in [*b"f5", *b"ed", *b"m4", *b"m6", *b"m8"]
+        .into_iter()
+        .enumerate()
+    {
         let e = verify(&sksig_txn(i as u8 + 2, scheme), &v42).unwrap_err();
         assert!(
             e.contains("salted-key signature validation failed"),

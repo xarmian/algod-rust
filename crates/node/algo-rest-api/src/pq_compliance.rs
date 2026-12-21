@@ -365,25 +365,26 @@ mod tests {
     /// A salted-key signature (scheme `f1`) whose authorizer address is off the
     /// Ed25519 curve (`off_curve`) or on it, found by trying salts: go's
     /// `makeSKsigSignedTxnWithOffCurveAuthorizer`.
-    fn sksig_with_authorizer(off_curve: bool) -> SaltedKeySig {
+    fn sksig_with_authorizer((scheme, pk_len): ([u8; 2], usize), off_curve: bool) -> SaltedKeySig {
         (0..=255u8)
             .map(|salt| SaltedKeySig {
-                scheme: *b"f1",
+                scheme,
                 salt: AddressSalt(salt),
-                public_key: ByteBuf::from(vec![7u8; 1793]),
+                public_key: ByteBuf::from(vec![7u8; pk_len]),
                 ..Default::default()
             })
             .find(|s| s.address().is_off_ed25519_curve() == off_curve)
             .expect("some salt gives each kind of address")
     }
 
-    /// go v5.1.1's `TestPostTransactionOffCurveAuthorizers` (and, through the
+    /// go v5.1.2's `TestPostTransactionOffCurveAuthorizers` (and, through the
     /// shared `enforceOffCurveAuthorizers`, `TestPostTransactionAsync...`): a
     /// salted-key authorizer on the curve is `transaction 0: salted-key
     /// signature authorizer address ...`, off the curve and with the skip flag
-    /// it is accepted, for a top-level signature and a delegated LogicSig one.
+    /// it is accepted, for a top-level signature and a delegated LogicSig one,
+    /// under every key scheme.
     #[test]
-    fn off_curve_authorizers_go_v5_1_1() {
+    fn off_curve_authorizers_match_go_for_every_scheme() {
         let top = |s: SaltedKeySig| SignedTransaction {
             txn: minimal_pay_txn(Address([1u8; 32])),
             pqsig: Some(s),
@@ -398,24 +399,29 @@ mod tests {
             }),
             ..Default::default()
         };
-        for make in [
-            &top as &dyn Fn(SaltedKeySig) -> SignedTransaction,
-            &delegated,
+        for scheme in [
+            (*b"f1", 1793),
+            (*b"f5", 897),
+            (*b"ed", 32),
+            (*b"m4", 1312),
+            (*b"m6", 1952),
+            (*b"m8", 2592),
         ] {
-            assert_eq!(
-                enforce_pq_compliance(&[make(sksig_with_authorizer(true))], None),
-                Ok(())
-            );
-            let err = enforce_pq_compliance(&[make(sksig_with_authorizer(false))], None)
-                .expect_err("an on-curve authorizer is refused");
-            assert!(
-                err.starts_with("transaction 0: salted-key signature authorizer address "),
-                "{err}"
-            );
-            assert_eq!(
-                enforce_pq_compliance(&[make(sksig_with_authorizer(false))], Some(true)),
-                Ok(())
-            );
+            for make in [
+                &top as &dyn Fn(SaltedKeySig) -> SignedTransaction,
+                &delegated,
+            ] {
+                let off_curve = make(sksig_with_authorizer(scheme, true));
+                let on_curve = make(sksig_with_authorizer(scheme, false));
+                assert_eq!(enforce_pq_compliance(&[off_curve], None), Ok(()));
+                let err = enforce_pq_compliance(std::slice::from_ref(&on_curve), None)
+                    .expect_err("an on-curve authorizer is refused");
+                assert!(
+                    err.starts_with("transaction 0: salted-key signature authorizer address "),
+                    "{scheme:?}: {err}"
+                );
+                assert_eq!(enforce_pq_compliance(&[on_curve], Some(true)), Ok(()));
+            }
         }
     }
 }

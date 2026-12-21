@@ -45,6 +45,18 @@ pub enum SigVerifyError {
         got: usize,
         want: usize,
     },
+    /// The signature is not the ML-DSA scheme's size. go:
+    /// `fmt.Errorf("%v %w: signature size %d, want %d", params, ErrSigInvalid, ...)`.
+    SignatureSize {
+        scheme: &'static str,
+        got: usize,
+        want: usize,
+    },
+    /// ML-DSA refused the key or signature, with Go's `crypto/mldsa` error text.
+    Rejected {
+        scheme: &'static str,
+        reason: &'static str,
+    },
     /// An empty signature. go's `cfalcon` `PublicKey.Verify`:
     /// `fmt.Errorf("empty signature: %w", ErrVerifyFail)`, wrapped.
     EmptySignature { scheme: &'static str },
@@ -66,6 +78,13 @@ impl std::fmt::Display for SigVerifyError {
                 f,
                 "{scheme} {ERR_SIG_INVALID}: public key size {got}, want {want}"
             ),
+            SigVerifyError::SignatureSize { scheme, got, want } => write!(
+                f,
+                "{scheme} {ERR_SIG_INVALID}: signature size {got}, want {want}"
+            ),
+            SigVerifyError::Rejected { scheme, reason } => {
+                write!(f, "{scheme} {ERR_SIG_INVALID}: {reason}")
+            }
             SigVerifyError::EmptySignature { scheme } => write!(
                 f,
                 "{scheme} {ERR_SIG_INVALID}: empty signature: falcon verify failed"

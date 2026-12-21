@@ -17,6 +17,7 @@ algo-falcon.workspace = true
 algo-types.workspace = true
 curve25519-dalek.workspace = true
 ed25519-dalek.workspace = true
+ml-dsa.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
 sha2.workspace = true

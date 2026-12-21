@@ -118,8 +118,10 @@ P26_CROSS_TYPE_TEAL = (
 # Direct salted-account payments for the schemes sc_pq (falcon-1024) does not
 # cover, and the schemes that delegate a LogicSig (`algokey salted
 # sign-program`).
-P26_DIRECT_SCHEMES = (("f5", "falcon-512"), ("ed", "ed25519"))
-P26_DELEGATING_SCHEMES = (("f1", "falcon-1024"), ("f5", "falcon-512"), ("ed", "ed25519"))
+# ML-DSA (m4/m6/m8) is go v5.1.2's, issue #2800.
+P27_MLDSA_SCHEMES = (("m4", "ml-dsa-44"), ("m6", "ml-dsa-65"), ("m8", "ml-dsa-87"))
+P26_DIRECT_SCHEMES = (("f5", "falcon-512"), ("ed", "ed25519")) + P27_MLDSA_SCHEMES
+P26_DELEGATING_SCHEMES = (("f1", "falcon-1024"),) + P26_DIRECT_SCHEMES
 # Issue #2698 item 8: tries of the pool-retry probe (a try that straddles a
 # block proves nothing), and the poll budget (x 0.25 s) for the next block.
 P26_POOL_RETRY_TRIES = 3
@@ -1091,13 +1093,13 @@ class Workload:
           as an asset is refused at admission (generate-only check, go text
           `cannot look up ... as an asset`); a sender that holds nothing
           there is admitted and committed;
-        * #2546: falcon-512 and ed25519 salted accounts, LogicSigs delegated
-          by falcon-1024 / falcon-512 / ed25519 accounts and an ls-scheme
+        * #2546, #2800: falcon-512, ed25519 and ML-DSA-44/65/87 salted accounts,
+          LogicSigs delegated by those and falcon-1024 accounts and an ls-scheme
           (salted program) account each pay once through a Go node and once
           through the Rust node, all committed (blockcompare then checks
-          every node applied them alike); a falcon-512 payment without the
-          scheme's extra min fee and a rejecting ls program are refused with
-          the same message by both nodes.
+          every node applied them alike); a falcon-512 and an ml-dsa-87 payment
+          below the scheme's extra min fees and a rejecting ls program are
+          refused with the same message by both nodes.
 
         * #2544 (issue #2698 item 6): a VALID heartbeat (signed with go-node-1's
           participation key by algo-hb-proof) grouped with an app creation is
@@ -1188,17 +1190,21 @@ class Workload:
             return self.env.goal("clerk send --from-program {} --salted -t {} -a {} --fee {} --note {} -o {}".format(
                 true_teal, dest, PQ_PAY_AMOUNT, fee, self.note(op), signed))
         self.pay_through_each_node("p26_ls_pay_via_", "p26_ls", salted_program)
-        # Rejections: the falcon-512 surcharge (one extra min fee) unpaid, and
-        # an ls program that rejects.
-        key, addr = self.salted_account("p26_f5", "falcon-512")
-        self.negative(
-            "p26_f5_fee_below_scheme_min",
-            "cd {w} && goal clerk send -f {a} -t {d} -a 1 --fee 1000 -o p26_neg.txn -d {dd} 2>&1 && "
-            "algokey salted sign -k {k} -t p26_neg.txn -o neg.stxn 2>&1".format(
-                w=WORK_DIR, a=addr, d=dest, dd=DATA_DIR, k=key),
-            WORK_DIR + "/neg.stxn",
-            compare_text=True,
-        )
+        # Rejections: the falcon-512 surcharge (one extra min fee) unpaid, the
+        # ml-dsa-87 one (four extra) paid one min fee short, and an ls program that rejects.
+        for tag, scheme, low_fee in (
+            ("f5", "falcon-512", 1000),
+            ("m8", "ml-dsa-87", 4 * (fee // PQ_FEE_FACTOR)),
+        ):
+            key, addr = self.salted_account("p26_" + tag, scheme)
+            self.negative(
+                "p26_{}_fee_below_scheme_min".format(tag),
+                "cd {w} && goal clerk send -f {a} -t {d} -a 1 --fee {f} -o p26_neg.txn -d {dd} 2>&1 && "
+                "algokey salted sign -k {k} -t p26_neg.txn -o neg.stxn 2>&1".format(
+                    w=WORK_DIR, a=addr, d=dest, f=low_fee, dd=DATA_DIR, k=key),
+                WORK_DIR + "/neg.stxn",
+                compare_text=True,
+            )
         false_teal = self.put_text("p26_false.teal", P26_FALSE_TEAL)
         self.negative(
             "p26_ls_program_rejects",

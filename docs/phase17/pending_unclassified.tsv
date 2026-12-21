@@ -16,9 +16,7 @@ parity_agreement.md	TestRestartKeepsCrashState	#2805
 parity_agreement.md	TestRestoredPayloadsAreRequestedOrHeld	#2805
 parity_agreement.md	TestServiceShutdownWithUndeliveredVoteResults	#2806
 parity_agreement.md	TestVerifiersQuitWithUndeliveredVoteResults	#2806
-parity_crypto.md	TestMLDSAKnownAnswer	#2800
 parity_crypto.md	TestSigCacheEvictsOldest	#2802
-parity_crypto.md	TestSigSchemeVerifierMLDSA	#2800
 parity_crypto.md	TestVerifyDoesNotRememberUnknownKeys	#2802
 parity_crypto.md	TestVerifyParticipantsBeforeSignatures	#2802
 parity_crypto.md	TestVerifySignatureRemembersOnlySuccess	#2802

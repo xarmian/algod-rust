@@ -32,7 +32,8 @@ use algo_types::consensus::{consensus_params_for_version, CONSENSUS_FUTURE};
 use algo_types::{
     canonical_address_salt, AccountData, Address, AddressSalt, LogicSig, SaltedKeySig,
     SignedTransaction, Transaction, SIG_SCHEME_ED25519, SIG_SCHEME_FALCON1024,
-    SIG_SCHEME_FALCON512, SIG_SCHEME_LOGIC_SIG,
+    SIG_SCHEME_FALCON512, SIG_SCHEME_LOGIC_SIG, SIG_SCHEME_MLDSA44, SIG_SCHEME_MLDSA65,
+    SIG_SCHEME_MLDSA87,
 };
 use algo_validate::fee::{required_fee_for_usage, summarize_fees};
 use serde_bytes::ByteBuf;
@@ -62,6 +63,9 @@ fn placeholder(scheme: [u8; 2], fill: u8) -> (Address, SaltedKeySig) {
         b"f1" => 1793,
         b"f5" => 897,
         b"ed" => 32,
+        b"m4" => 1312,
+        b"m6" => 1952,
+        b"m8" => 2592,
         other => panic!("{other:?}"),
     };
     let public_key = vec![fill; size];
@@ -125,6 +129,9 @@ fn placeholder_salted_key_signatures_for_every_signing_scheme() {
         SIG_SCHEME_FALCON1024,
         SIG_SCHEME_FALCON512,
         SIG_SCHEME_ED25519,
+        SIG_SCHEME_MLDSA44,
+        SIG_SCHEME_MLDSA65,
+        SIG_SCHEME_MLDSA87,
     ] {
         let name = String::from_utf8_lossy(&scheme).to_string();
         let receiver = Address([0xBB; 32]);

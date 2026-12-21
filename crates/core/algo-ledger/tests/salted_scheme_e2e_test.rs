@@ -32,6 +32,7 @@
 //! `future` consensus protocol where the new schemes are enabled.
 
 use algo_codec::canonical_encode_transaction;
+use algo_consensus_crypto::{mldsa_public_key, mldsa_sign, MlDsaParameterSet};
 use algo_consensus_crypto::{one_time_id_for_round, OneTimeSignatureSecrets};
 use algo_ledger::{
     apply_block_validating, build_heartbeat_transaction, HeartbeatParams, LedgerState, LedgerStore,
@@ -40,7 +41,7 @@ use algo_types::consensus::{consensus_params_for_version, ConsensusParams, CONSE
 use algo_types::{
     canonical_address_salt, AccountStatus, Address, AddressSalt, Block, Round, SaltedKeySig,
     SignedTransaction, SIG_SCHEME_ED25519, SIG_SCHEME_FALCON1024, SIG_SCHEME_FALCON512,
-    SIG_SCHEME_LOGIC_SIG,
+    SIG_SCHEME_LOGIC_SIG, SIG_SCHEME_MLDSA44, SIG_SCHEME_MLDSA65, SIG_SCHEME_MLDSA87,
 };
 use algo_validate::block::validate_block;
 use algo_validate::fee::{required_fee_for_txn, required_fee_for_usage, summarize_fees};
@@ -161,6 +162,7 @@ enum KeyKind {
     Falcon1024(Vec<u8>),
     Falcon512(Vec<u8>),
     Ed25519(SigningKey),
+    MlDsa(MlDsaParameterSet, [u8; 32]),
     /// the program's arguments
     LogicSig(Vec<Vec<u8>>),
 }
@@ -171,6 +173,13 @@ fn open_sesame() -> Vec<u8> {
     p.extend_from_slice(b"open sesame");
     p.extend_from_slice(&[0x2d, 0x12]);
     p
+}
+
+fn mldsa_key(params: MlDsaParameterSet, seed: [u8; 32]) -> (Vec<u8>, KeyKind) {
+    (
+        mldsa_public_key(params, &seed),
+        KeyKind::MlDsa(params, seed),
+    )
 }
 
 fn salted_account(scheme: [u8; 2], seed_byte: u8) -> SaltedAccount {
@@ -188,6 +197,9 @@ fn salted_account(scheme: [u8; 2], seed_byte: u8) -> SaltedAccount {
             let sk = SigningKey::from_bytes(&seed);
             (sk.verifying_key().to_bytes().to_vec(), KeyKind::Ed25519(sk))
         }
+        b"m4" => mldsa_key(MlDsaParameterSet::MlDsa44, seed),
+        b"m6" => mldsa_key(MlDsaParameterSet::MlDsa65, seed),
+        b"m8" => mldsa_key(MlDsaParameterSet::MlDsa87, seed),
         b"ls" => (
             open_sesame(),
             KeyKind::LogicSig(vec![b"open sesame".to_vec()]),
@@ -217,6 +229,9 @@ impl SaltedAccount {
                 algo_falcon::falcon512_sign(sk, &tx_sign_message(t)).expect("sign f5")
             }
             (KeyKind::Ed25519(sk), Some(t)) => sk.sign(&tx_sign_message(t)).to_bytes().to_vec(),
+            (KeyKind::MlDsa(params, seed), Some(t)) => {
+                mldsa_sign(*params, seed, &tx_sign_message(t), &[0u8; 32])
+            }
             (KeyKind::LogicSig(args), Some(_)) => {
                 let a: Vec<Option<Vec<u8>>> = args.iter().cloned().map(Some).collect();
                 algo_codec::encode_logic_sig_args(&a)
@@ -322,10 +337,13 @@ fn fresh_state(fee_sink: Address, accounts: &[(Address, u64)]) -> LedgerState {
     state
 }
 
-const SCHEMES: [[u8; 2]; 4] = [
+const SCHEMES: [[u8; 2]; 7] = [
     SIG_SCHEME_FALCON1024,
     SIG_SCHEME_FALCON512,
     SIG_SCHEME_ED25519,
+    SIG_SCHEME_MLDSA44,
+    SIG_SCHEME_MLDSA65,
+    SIG_SCHEME_MLDSA87,
     SIG_SCHEME_LOGIC_SIG,
 ];
 
@@ -431,6 +449,13 @@ fn salted_rekeyed_address_authorization_falcon512() {
 #[test]
 fn salted_rekeyed_address_authorization_ed25519() {
     rekeyed_authorization(SIG_SCHEME_ED25519);
+}
+
+#[test]
+fn salted_rekeyed_address_authorization_mldsa() {
+    rekeyed_authorization(SIG_SCHEME_MLDSA44);
+    rekeyed_authorization(SIG_SCHEME_MLDSA65);
+    rekeyed_authorization(SIG_SCHEME_MLDSA87);
 }
 
 #[test]

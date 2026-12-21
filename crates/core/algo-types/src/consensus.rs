@@ -373,6 +373,12 @@ pub struct ConsensusParams {
     pub enable_sig_scheme_falcon512: bool,
     /// Ed25519 authorization for the `ed` scheme's salted-address profile (Go: `EnableSigSchemeEd25519`, v5.1.0-beta, vFuture).
     pub enable_sig_scheme_ed25519: bool,
+    /// Native ML-DSA-44 transaction authorization for the `m4` scheme (Go: `EnableSigSchemeMLDSA44`, v5.1.2-beta, vFuture).
+    pub enable_sig_scheme_mldsa44: bool,
+    /// Native ML-DSA-65 transaction authorization for the `m6` scheme (Go: `EnableSigSchemeMLDSA65`, v5.1.2-beta, vFuture).
+    pub enable_sig_scheme_mldsa65: bool,
+    /// Native ML-DSA-87 transaction authorization for the `m8` scheme (Go: `EnableSigSchemeMLDSA87`, v5.1.2-beta, vFuture).
+    pub enable_sig_scheme_mldsa87: bool,
     /// Authorization by a LogicSig carried in a SaltedKeySig under the `ls` scheme (Go: `EnableSigSchemeLogicSig`, v5.1.0-beta, vFuture).
     pub enable_sig_scheme_logic_sig: bool,
     /// A LogicSig may carry no argument it did not read (Go: `RequireLogicSigArgAccess`, v5.1.0-beta, vFuture).
@@ -905,6 +911,9 @@ impl ConsensusParams {
             b"f1" => self.enable_pq_scheme_falcon1024,
             b"f5" => self.enable_sig_scheme_falcon512,
             b"ed" => self.enable_sig_scheme_ed25519,
+            b"m4" => self.enable_sig_scheme_mldsa44,
+            b"m6" => self.enable_sig_scheme_mldsa65,
+            b"m8" => self.enable_sig_scheme_mldsa87,
             b"ls" => self.enable_sig_scheme_logic_sig,
             _ => false,
         }
@@ -913,13 +922,16 @@ impl ConsensusParams {
     /// go v5.1's `SigSchemeFeeContribution` (`data/transactions/sig_scheme.go`):
     /// the additional fee factor (fixed-point `Micros`, `1_000_000` == one
     /// `MinTxnFee`) charged for a transaction authorized with `scheme`.
-    /// Falcon-1024 costs 2x, Falcon-512 1x; `ed` and `ls` are part of the min
+    /// Falcon-1024 costs 2x, Falcon-512 1x, ML-DSA-44/65/87 2x/3x/4x; `ed` and `ls` are part of the min
     /// fee. An unknown scheme contributes zero, which is safe because the
     /// transaction is rejected during verification.
     pub fn sig_scheme_fee_contribution(&self, scheme: [u8; 2]) -> u64 {
         match &scheme {
             b"f1" => 2_000_000,
             b"f5" => 1_000_000,
+            b"m4" => 2_000_000,
+            b"m6" => 3_000_000,
+            b"m8" => 4_000_000,
             _ => 0,
         }
     }
@@ -1133,6 +1145,9 @@ fn built_in_consensus_params(version: &str) -> Option<ConsensusParams> {
         allow_grouped_heartbeats: false,
         enable_sig_scheme_falcon512: false,
         enable_sig_scheme_ed25519: false,
+        enable_sig_scheme_mldsa44: false,
+        enable_sig_scheme_mldsa65: false,
+        enable_sig_scheme_mldsa87: false,
         enable_sig_scheme_logic_sig: false,
         require_logic_sig_arg_access: false,
         discard_failed_inner_clear_state_delta: false,
@@ -1749,6 +1764,10 @@ fn built_in_consensus_params(version: &str) -> Option<ConsensusParams> {
     v_future.allow_grouped_heartbeats = true;
     v_future.enable_sig_scheme_logic_sig = true;
     v_future.discard_failed_inner_clear_state_delta = true;
+    // go v5.1.2-beta (#2800): native ML-DSA accounts.
+    v_future.enable_sig_scheme_mldsa44 = true;
+    v_future.enable_sig_scheme_mldsa65 = true;
+    v_future.enable_sig_scheme_mldsa87 = true;
     if version == CONSENSUS_FUTURE {
         return Some(v_future);
     }
@@ -2000,6 +2019,12 @@ pub struct ConsensusParamsOverride {
     pub allow_grouped_heartbeats: bool,
     pub enable_sig_scheme_falcon512: bool,
     pub enable_sig_scheme_ed25519: bool,
+    #[serde(rename = "EnableSigSchemeMLDSA44")]
+    pub enable_sig_scheme_mldsa44: bool,
+    #[serde(rename = "EnableSigSchemeMLDSA65")]
+    pub enable_sig_scheme_mldsa65: bool,
+    #[serde(rename = "EnableSigSchemeMLDSA87")]
+    pub enable_sig_scheme_mldsa87: bool,
     pub enable_sig_scheme_logic_sig: bool,
     pub require_logic_sig_arg_access: bool,
     pub discard_failed_inner_clear_state_delta: bool,
@@ -2212,6 +2237,9 @@ impl ConsensusParamsOverride {
             allow_grouped_heartbeats: self.allow_grouped_heartbeats,
             enable_sig_scheme_falcon512: self.enable_sig_scheme_falcon512,
             enable_sig_scheme_ed25519: self.enable_sig_scheme_ed25519,
+            enable_sig_scheme_mldsa44: self.enable_sig_scheme_mldsa44,
+            enable_sig_scheme_mldsa65: self.enable_sig_scheme_mldsa65,
+            enable_sig_scheme_mldsa87: self.enable_sig_scheme_mldsa87,
             enable_sig_scheme_logic_sig: self.enable_sig_scheme_logic_sig,
             require_logic_sig_arg_access: self.require_logic_sig_arg_access,
             discard_failed_inner_clear_state_delta: self.discard_failed_inner_clear_state_delta,
@@ -2944,6 +2972,9 @@ mod tests {
         for flag in [
             |p: &ConsensusParams| p.enable_sig_scheme_falcon512,
             |p: &ConsensusParams| p.enable_sig_scheme_ed25519,
+            |p: &ConsensusParams| p.enable_sig_scheme_mldsa44,
+            |p: &ConsensusParams| p.enable_sig_scheme_mldsa65,
+            |p: &ConsensusParams| p.enable_sig_scheme_mldsa87,
             |p: &ConsensusParams| p.enable_sig_scheme_logic_sig,
             |p: &ConsensusParams| p.require_logic_sig_arg_access,
             |p: &ConsensusParams| p.allow_grouped_heartbeats,

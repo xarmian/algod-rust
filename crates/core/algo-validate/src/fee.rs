@@ -500,6 +500,9 @@ mod tests {
         assert_eq!(p.sig_scheme_fee_contribution(*b"f1"), m(2));
         assert_eq!(p.sig_scheme_fee_contribution(*b"f5"), m(1));
         assert_eq!(p.sig_scheme_fee_contribution(*b"ed"), 0);
+        assert_eq!(p.sig_scheme_fee_contribution(*b"m4"), m(2));
+        assert_eq!(p.sig_scheme_fee_contribution(*b"m6"), m(3));
+        assert_eq!(p.sig_scheme_fee_contribution(*b"m8"), m(4));
         let with_pqsig = |sk: algo_types::SaltedKeySig| {
             let mut s = pay();
             s.pqsig = Some(sk);
@@ -510,6 +513,19 @@ mod tests {
             s.lsig = lsig(Some(sk));
             s
         };
+        // every scheme's surcharge applies alike to direct and delegated authorization
+        for (scheme, fee) in [
+            (*b"f1", 2),
+            (*b"f5", 1),
+            (*b"m4", 2),
+            (*b"m6", 3),
+            (*b"m8", 4),
+            (*b"ed", 0),
+            (*b"ls", 0),
+        ] {
+            assert_eq!(fee_factor(&with_pqsig(sksig(scheme)), &p), m(1 + fee));
+            assert_eq!(fee_factor(&with_delegated(sksig(scheme)), &p), m(1 + fee));
+        }
         // unknown scheme: no surcharge (it is rejected at verification)
         assert_eq!(fee_factor(&with_pqsig(sksig(*b"x1")), &p), m(1));
         assert_eq!(fee_factor(&with_delegated(sksig(*b"x1")), &p), m(1));

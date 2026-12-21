@@ -287,6 +287,12 @@ pub enum SigScheme {
     Falcon512,
     /// `ed`: Ed25519 with a salted address.
     Ed25519,
+    /// `m4`: ML-DSA-44.
+    MlDsa44,
+    /// `m6`: ML-DSA-65.
+    MlDsa65,
+    /// `m8`: ML-DSA-87.
+    MlDsa87,
     /// `ls`: a LogicSig; the program is the key, its encoded arguments the
     /// signature, and authorization is the program's own evaluation.
     LogicSig,
@@ -299,6 +305,9 @@ impl SigScheme {
             b"f1" => Some(Self::Falcon1024),
             b"f5" => Some(Self::Falcon512),
             b"ed" => Some(Self::Ed25519),
+            b"m4" => Some(Self::MlDsa44),
+            b"m6" => Some(Self::MlDsa65),
+            b"m8" => Some(Self::MlDsa87),
             b"ls" => Some(Self::LogicSig),
             _ => None,
         }
@@ -311,6 +320,9 @@ impl SigScheme {
             Self::Falcon1024 => g::FALCON1024_PUBLIC_KEY_SIZE,
             Self::Falcon512 => g::FALCON512_PUBLIC_KEY_SIZE,
             Self::Ed25519 => g::ED25519_PUBLIC_KEY_SIZE,
+            Self::MlDsa44 => g::MLDSA44_PUBLIC_KEY_SIZE,
+            Self::MlDsa65 => g::MLDSA65_PUBLIC_KEY_SIZE,
+            Self::MlDsa87 => g::MLDSA87_PUBLIC_KEY_SIZE,
             Self::LogicSig => g::bounds::MAX_LOGIC_SIG_MAX_SIZE.get(),
         }
     }
@@ -322,6 +334,9 @@ impl SigScheme {
             Self::Falcon1024 => g::FALCON1024_MAX_SIGNATURE_SIZE,
             Self::Falcon512 => g::FALCON512_MAX_SIGNATURE_SIZE,
             Self::Ed25519 => g::ED25519_SIGNATURE_SIZE,
+            Self::MlDsa44 => g::MLDSA44_SIGNATURE_SIZE,
+            Self::MlDsa65 => g::MLDSA65_SIGNATURE_SIZE,
+            Self::MlDsa87 => g::MLDSA87_SIGNATURE_SIZE,
             Self::LogicSig => g::ls_max_signature_size(),
         }
     }
@@ -435,19 +450,30 @@ fn verify_sksig_bytes(
     if sksig.signature.is_empty() {
         return Err(prep("salted-key signature is empty"));
     }
-    let falcon =
+    let verified =
         |r: Result<(), algo_consensus_crypto::SigVerifyError>| r.map_err(|e| prep(&e.to_string()));
+    let mldsa = |params| {
+        verified(algo_consensus_crypto::verify_mldsa(
+            params,
+            message,
+            &sksig.public_key,
+            &sksig.signature,
+        ))
+    };
     match scheme {
-        SigScheme::Falcon1024 => falcon(algo_consensus_crypto::verify_falcon1024(
+        SigScheme::Falcon1024 => verified(algo_consensus_crypto::verify_falcon1024(
             message,
             &sksig.public_key,
             &sksig.signature,
         )),
-        SigScheme::Falcon512 => falcon(algo_consensus_crypto::verify_falcon512(
+        SigScheme::Falcon512 => verified(algo_consensus_crypto::verify_falcon512(
             message,
             &sksig.public_key,
             &sksig.signature,
         )),
+        SigScheme::MlDsa44 => mldsa(algo_consensus_crypto::MlDsaParameterSet::MlDsa44),
+        SigScheme::MlDsa65 => mldsa(algo_consensus_crypto::MlDsaParameterSet::MlDsa65),
+        SigScheme::MlDsa87 => mldsa(algo_consensus_crypto::MlDsaParameterSet::MlDsa87),
         SigScheme::Ed25519 => {
             // go's `parseEd25519Signature`: sizes at prep, the signature in the batch.
             use algo_types::go_msgp as g;

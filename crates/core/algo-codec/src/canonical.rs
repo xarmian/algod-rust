@@ -2547,7 +2547,7 @@ mod tests {
     /// SaltedKeySig of every scheme (and arguments) survives the round trip.
     #[test]
     fn logicsig_with_a_salted_key_sig_of_every_scheme_round_trips() {
-        for scheme in [*b"f1", *b"f5", *b"ed", *b"ls"] {
+        for scheme in [*b"f1", *b"f5", *b"ed", *b"m4", *b"m6", *b"m8", *b"ls"] {
             let lsig = LogicSig {
                 logic: serde_bytes::ByteBuf::from(vec![1u8, 32, 1]),
                 args: Some(vec![Some(serde_bytes::ByteBuf::from(vec![2u8, 3]))]),

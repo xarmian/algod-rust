@@ -18,13 +18,14 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! `data/basics/salted_address_test.go` (go-algorand v5.1.1, issue #2546):
-//! the salted-address preimage, the known-answer addresses of the three key
+//! `data/basics/salted_address_test.go` (go-algorand v5.1.2, issues #2546, #2800):
+//! the salted-address preimage, the known-answer addresses of the key
 //! schemes and of the `ls` scheme, and `CanonicalAddressSalt`.
 //!
 //! The expected addresses are the literals of go's own test (go computes them
 //! from `crypto.FalconSeed{firstSeedByte}` / `crypto.Seed{firstSeedByte}`).
 
+use algo_consensus_crypto::{mldsa_public_key, MlDsaParameterSet};
 use algo_types::{canonical_address_salt, salted_address, Address, AddressSalt};
 use sha2::{Digest, Sha512_256};
 
@@ -40,6 +41,9 @@ fn public_key_for(scheme: [u8; 2], first_seed_byte: u8) -> Vec<u8> {
             .verifying_key()
             .to_bytes()
             .to_vec(),
+        b"m4" => mldsa_public_key(MlDsaParameterSet::MlDsa44, &seed),
+        b"m6" => mldsa_public_key(MlDsaParameterSet::MlDsa65, &seed),
+        b"m8" => mldsa_public_key(MlDsaParameterSet::MlDsa87, &seed),
         _ => panic!("unknown scheme"),
     }
 }
@@ -52,6 +56,9 @@ fn salted_address_preimage() {
         ("falcon-1024", *b"f1", [b'f', b'1', 0x7f, 0xab, 0xcd, 0xef]),
         ("falcon-512", *b"f5", [b'f', b'5', 0x7f, 0xab, 0xcd, 0xef]),
         ("ed25519", *b"ed", [b'e', b'd', 0x7f, 0xab, 0xcd, 0xef]),
+        ("ml-dsa-44", *b"m4", [b'm', b'4', 0x7f, 0xab, 0xcd, 0xef]),
+        ("ml-dsa-65", *b"m6", [b'm', b'6', 0x7f, 0xab, 0xcd, 0xef]),
+        ("ml-dsa-87", *b"m8", [b'm', b'8', 0x7f, 0xab, 0xcd, 0xef]),
     ] {
         let mut hasher = Sha512_256::new();
         hasher.update(b"PQA");
@@ -248,6 +255,21 @@ fn canonical_address_salt_known_answers() {
             *b"ed",
             0,
             "52TWNOHFPAIAQPARIGBF3SXBHZ6NEX6QURSOTXYBUI5JXIO4DEBMZEF5AQ",
+        ),
+        (
+            *b"m4",
+            0,
+            "PDCDCHGZKINSZJKOFX5YJ5T76K4H5S4MYAULB4ZJ7DABB4WKSG72P75DG4",
+        ),
+        (
+            *b"m6",
+            1,
+            "6UXC3Y6S3HJRR77XBTS7RIRIQ33SY4EUZISSDVYHDETSSSZFHYFJHN4VPU",
+        ),
+        (
+            *b"m8",
+            1,
+            "R3DXWZJGSTNDGHV5SWRSMBFAHI6OD3J35XOV5WSZA2Z37OIVOA4L35ZRLI",
         ),
     ] {
         let pk = public_key_for(scheme, 1);

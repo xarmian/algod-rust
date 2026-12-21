@@ -59,6 +59,7 @@ pub use networks::{resolve_genesis_hash, Network, ResolveGenesisError, UnknownNe
 pub use pq::{
     canonical_address_salt, salted_address, AddressSalt, SKsigDelegatedProgram, SaltedKeySig,
     SIG_SCHEME_ED25519, SIG_SCHEME_FALCON1024, SIG_SCHEME_FALCON512, SIG_SCHEME_LOGIC_SIG,
+    SIG_SCHEME_MLDSA44, SIG_SCHEME_MLDSA65, SIG_SCHEME_MLDSA87,
 };
 pub use rmp_decode::{check_block_msgpack_depth, check_msgpack_depth, msgpack_value_len};
 /// go-msgp-compatible byte readers (`ReadBytesBytes` / `ReadExactBytes`) for
@@ -76,8 +77,10 @@ pub mod go_msgp {
         ENCODED_MAX_FOREIGN_ASSETS, EVAL_MAX_ARGS, FALCON1024_MAX_SIGNATURE_SIZE,
         FALCON1024_PUBLIC_KEY_SIZE, FALCON512_MAX_SIGNATURE_SIZE, FALCON512_PUBLIC_KEY_SIZE,
         MAX_GENESIS_ID_LEN, MAX_HASH_DIGEST_SIZE, MAX_LOGIC_SIG_ARG_SIZE, MAX_LOGIC_SIG_MAX_SIZE,
-        MAX_MULTISIG, MAX_PROOF_PATH_LEN, MAX_REVEALS, MAX_VOTE_THRESHOLD, SHA256_SIZE,
-        SUMHASH_DIGEST_SIZE, TX_TYPE_MAX_LEN,
+        MAX_MULTISIG, MAX_PROOF_PATH_LEN, MAX_REVEALS, MAX_VOTE_THRESHOLD, MLDSA44_PUBLIC_KEY_SIZE,
+        MLDSA44_SIGNATURE_SIZE, MLDSA65_PUBLIC_KEY_SIZE, MLDSA65_SIGNATURE_SIZE,
+        MLDSA87_PUBLIC_KEY_SIZE, MLDSA87_SIGNATURE_SIZE, SHA256_SIZE, SUMHASH_DIGEST_SIZE,
+        TX_TYPE_MAX_LEN,
     };
 }
 pub use rmp_decode::{

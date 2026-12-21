@@ -18,24 +18,29 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! `SaltedKeySig` unit tests ported from go-algorand v5.1.1's
+//! `SaltedKeySig` unit tests ported from go-algorand v5.1.2's
 //! `data/transactions/sksig_test.go` and `sig_scheme_test.go` (issues #2546,
-//! #2547): one fixture per signing scheme (`f1`, `f5`, `ed`), each test run for
+//! #2547, #2800): one fixture per signing scheme (`f1`, `f5`, `ed`, `m4`, `m6`, `m8`), each test run for
 //! every scheme, as go's `makeSaltedKeySigTestFixtures` does.
 //!
 //! Go's `Verify`/`BatchPrep` take the transaction; here the signed message is
 //! the same raw `"TX" || canonical(txn)` bytes ([`verify_sksig_bytes`]).
 
 use super::*;
+use algo_consensus_crypto::{mldsa_public_key, mldsa_sign, MlDsaParameterSet};
 use algo_types::{canonical_address_salt, salted_address, AddressSalt, Transaction, TxnType};
 use ed25519_dalek::Signer;
 use serde_bytes::ByteBuf;
+
+/// go's `basics_testing.SigSchemeTests`: every scheme that has a key to sign with.
+pub(super) const KEY_SCHEMES: [[u8; 2]; 6] = [*b"f1", *b"f5", *b"ed", *b"m4", *b"m6", *b"m8"];
 
 /// The signing side of a fixture: go's `basics_testing.SigSchemeSigner`.
 pub(super) enum TestSigner {
     Falcon1024(Vec<u8>),
     Falcon512(Vec<u8>),
     Ed25519(ed25519_dalek::SigningKey),
+    MlDsa(MlDsaParameterSet, [u8; 32]),
 }
 
 impl TestSigner {
@@ -44,6 +49,7 @@ impl TestSigner {
             TestSigner::Falcon1024(sk) => algo_falcon::falcon_sign(sk, msg).expect("sign f1"),
             TestSigner::Falcon512(sk) => algo_falcon::falcon512_sign(sk, msg).expect("sign f5"),
             TestSigner::Ed25519(sk) => sk.sign(msg).to_bytes().to_vec(),
+            TestSigner::MlDsa(params, seed) => mldsa_sign(*params, seed, msg, &[0u8; 32]),
         }
     }
 }
@@ -63,6 +69,9 @@ pub(super) fn future_proto() -> ConsensusParams {
         enable_pq_scheme_falcon1024: true,
         enable_sig_scheme_falcon512: true,
         enable_sig_scheme_ed25519: true,
+        enable_sig_scheme_mldsa44: true,
+        enable_sig_scheme_mldsa65: true,
+        enable_sig_scheme_mldsa87: true,
         enable_sig_scheme_logic_sig: true,
         ..Default::default()
     }
@@ -72,6 +81,15 @@ pub(super) fn tx_message(txn: &Transaction) -> Vec<u8> {
     let mut msg = TX_PREFIX.to_vec();
     msg.extend_from_slice(&canonical_encode_transaction(txn));
     msg
+}
+
+fn mldsa_signer(
+    name: &'static str,
+    params: MlDsaParameterSet,
+    seed: [u8; 32],
+) -> (&'static str, TestSigner, Vec<u8>) {
+    let pk = mldsa_public_key(params, &seed);
+    (name, TestSigner::MlDsa(params, seed), pk)
 }
 
 pub(super) fn make_fixture(first_seed_byte: u8, scheme: [u8; 2]) -> Fixture {
@@ -90,6 +108,9 @@ pub(super) fn make_fixture(first_seed_byte: u8, scheme: [u8; 2]) -> Fixture {
             let pk = sk.verifying_key().to_bytes().to_vec();
             ("Ed25519", TestSigner::Ed25519(sk), pk)
         }
+        b"m4" => mldsa_signer("MLDSA44", MlDsaParameterSet::MlDsa44, seed),
+        b"m6" => mldsa_signer("MLDSA65", MlDsaParameterSet::MlDsa65, seed),
+        b"m8" => mldsa_signer("MLDSA87", MlDsaParameterSet::MlDsa87, seed),
         other => panic!("no signing fixture for {other:?}"),
     };
     let (salt, authorizer) = canonical_address_salt(scheme, &pk).expect("canonical salt");
@@ -118,7 +139,7 @@ pub(super) fn make_fixture(first_seed_byte: u8, scheme: [u8; 2]) -> Fixture {
 }
 
 fn fixtures(first_seed_byte: u8) -> Vec<Fixture> {
-    [*b"f1", *b"f5", *b"ed"]
+    KEY_SCHEMES
         .into_iter()
         .map(|s| make_fixture(first_seed_byte, s))
         .collect()
@@ -130,6 +151,9 @@ pub(super) fn disable(proto: &ConsensusParams, scheme: [u8; 2]) -> ConsensusPara
         b"f1" => p.enable_pq_scheme_falcon1024 = false,
         b"f5" => p.enable_sig_scheme_falcon512 = false,
         b"ed" => p.enable_sig_scheme_ed25519 = false,
+        b"m4" => p.enable_sig_scheme_mldsa44 = false,
+        b"m6" => p.enable_sig_scheme_mldsa65 = false,
+        b"m8" => p.enable_sig_scheme_mldsa87 = false,
         b"ls" => p.enable_sig_scheme_logic_sig = false,
         _ => unreachable!(),
     }
@@ -165,13 +189,13 @@ const UNKNOWN: [u8; 2] = *b"x1";
 // unknown tag is not.
 #[test]
 fn sig_schemes_match_test_schemes() {
-    let signing = [*b"f1", *b"f5", *b"ed"];
+    let signing = KEY_SCHEMES;
     for tag in signing.into_iter().chain([*b"ls"]) {
         assert!(SigScheme::lookup(tag).is_some(), "{tag:?}");
     }
     assert_eq!(
         fixtures(1).len(),
-        3,
+        6,
         "go's SigSchemeTests holds the signing schemes: all but ls"
     );
     assert!(SigScheme::lookup(UNKNOWN).is_none());
@@ -226,7 +250,7 @@ fn salted_key_sig_blank() {
         ..Default::default()
     }
     .blank());
-    for scheme in [*b"f1", *b"f5", *b"ed"] {
+    for scheme in KEY_SCHEMES {
         assert!(!SaltedKeySig {
             scheme,
             ..Default::default()

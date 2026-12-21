@@ -132,6 +132,18 @@ pub const FALCON1024_MAX_SIGNATURE_SIZE: usize = 1423;
 pub const FALCON512_PUBLIC_KEY_SIZE: usize = 897;
 /// `crypto.Falcon512MaxSignatureSize` (`cfalcon.Det512SignatureMaxSize`).
 pub const FALCON512_MAX_SIGNATURE_SIZE: usize = 713;
+/// `mldsa.MLDSA44PublicKeySize`.
+pub const MLDSA44_PUBLIC_KEY_SIZE: usize = 1312;
+/// `mldsa.MLDSA44SignatureSize`.
+pub const MLDSA44_SIGNATURE_SIZE: usize = 2420;
+/// `mldsa.MLDSA65PublicKeySize`.
+pub const MLDSA65_PUBLIC_KEY_SIZE: usize = 1952;
+/// `mldsa.MLDSA65SignatureSize`.
+pub const MLDSA65_SIGNATURE_SIZE: usize = 3309;
+/// `mldsa.MLDSA87PublicKeySize`.
+pub const MLDSA87_PUBLIC_KEY_SIZE: usize = 2592;
+/// `mldsa.MLDSA87SignatureSize`.
+pub const MLDSA87_SIGNATURE_SIZE: usize = 4627;
 /// `len(crypto.PublicKey{})`, the `ed` scheme's key.
 pub const ED25519_PUBLIC_KEY_SIZE: usize = 32;
 /// `len(crypto.Signature{})`, the `ed` scheme's signature.
@@ -148,6 +160,9 @@ const MSGP_BYTES_PREFIX_SIZE: usize = 5;
 pub fn max_sig_scheme_public_key_size() -> usize {
     FALCON1024_PUBLIC_KEY_SIZE
         .max(FALCON512_PUBLIC_KEY_SIZE)
+        .max(MLDSA44_PUBLIC_KEY_SIZE)
+        .max(MLDSA65_PUBLIC_KEY_SIZE)
+        .max(MLDSA87_PUBLIC_KEY_SIZE)
         .max(ED25519_PUBLIC_KEY_SIZE)
         .max(bounds::MAX_LOGIC_SIG_MAX_SIZE.get())
 }
@@ -159,6 +174,9 @@ pub fn max_sig_scheme_public_key_size() -> usize {
 pub fn max_sig_scheme_signature_size() -> usize {
     FALCON1024_MAX_SIGNATURE_SIZE
         .max(FALCON512_MAX_SIGNATURE_SIZE)
+        .max(MLDSA44_SIGNATURE_SIZE)
+        .max(MLDSA65_SIGNATURE_SIZE)
+        .max(MLDSA87_SIGNATURE_SIZE)
         .max(ED25519_SIGNATURE_SIZE)
         .max(ls_max_signature_size())
 }

@@ -139,6 +139,18 @@ fn params_json(version: &str, p: &ConsensusParams) -> Json {
             Json::Bool(p.enable_sig_scheme_logic_sig),
         ),
         (
+            "EnableSigSchemeMLDSA44",
+            Json::Bool(p.enable_sig_scheme_mldsa44),
+        ),
+        (
+            "EnableSigSchemeMLDSA65",
+            Json::Bool(p.enable_sig_scheme_mldsa65),
+        ),
+        (
+            "EnableSigSchemeMLDSA87",
+            Json::Bool(p.enable_sig_scheme_mldsa87),
+        ),
+        (
             "RequireLogicSigArgAccess",
             Json::Bool(p.require_logic_sig_arg_access),
         ),

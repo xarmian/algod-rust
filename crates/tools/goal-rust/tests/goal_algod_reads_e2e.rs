@@ -3635,18 +3635,6 @@ fn goal_algod_reads_fixture_matches_goal_rust() {
     );
 }
 
-/// Stage-5a carve-out of the go v5.1.2 pin sweep (#2831): go v5.1.2 adds the
-/// vFuture `EnableSigSchemeMLDSA44/65/87` consensus params (go #6822), so go's
-/// `goal protocols` output grew. goal-rust prints them once #2800 adds them;
-/// #2800 then regenerates these rows and deletes this exception.
-fn pending_v512_row(fixture_row: &str) -> bool {
-    let row: serde_json::Value = serde_json::from_str(fixture_row).expect("fixture row is JSON");
-    matches!(
-        row["name"].as_str(),
-        Some("protocols" | "protocols with consensus.json")
-    )
-}
-
 #[test]
 fn goal_algod_reads_fixture_matches_go_goal() {
     if !mixed_cluster_enabled() {
@@ -3672,7 +3660,7 @@ fn goal_algod_reads_fixture_matches_go_goal() {
     let stale: Vec<String> = committed
         .lines()
         .zip(text.lines())
-        .filter(|(c, g)| c != g && !pending_v512_row(c))
+        .filter(|(c, g)| c != g)
         .map(|(c, g)| format!("  fixture: {c}\n  go:      {g}"))
         .collect();
     assert!(
