@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 libp2p = { version = "0.57", features = [
     "tcp",
+    "dns",
     "noise",
     "yamux",
     "tokio",
