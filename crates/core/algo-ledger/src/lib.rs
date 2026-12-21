@@ -149,3 +149,6 @@ pub use state_delta::{
     IncludedTransactions, KvValueDelta, LedgercoreAccountData, ModifiedCreatable, StateDelta,
     StateDeltaSubset, Txlease, VotingData,
 };
+
+#[cfg(test)]
+mod empty_account_tests;

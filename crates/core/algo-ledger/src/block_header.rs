@@ -368,7 +368,7 @@ pub fn with_valid_payout_header(mut block: algo_types::Block) -> algo_types::Blo
 /// go's `AccountData.IsZero`: a closed (all-default) account. Shared by
 /// `recordProposal` and the payout validation.
 pub fn is_closed_account(acct: &algo_types::AccountData) -> bool {
-    *acct == algo_types::AccountData::default()
+    acct.is_empty()
 }
 
 /// Compute the proposer bonus ("bi") for the round after `prev`.

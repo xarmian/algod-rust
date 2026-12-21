@@ -527,10 +527,7 @@ impl<B: OverlayBase + ?Sized> LedgerStore for OverlayStore<'_, B> {
 
     fn set_account(&mut self, addr: &Address, mut account: AccountData) {
         // As `SqliteLedger::set_account` (issue #2748).
-        let stamp = self.st.chain.update_round_stamp;
-        if stamp != 0 && account != AccountData::default() {
-            account.update_round = stamp;
-        }
+        account.stamp_update_round(self.st.chain.update_round_stamp);
         put!(self, accounts, Account, *addr, Some(account));
     }
 

@@ -5237,7 +5237,7 @@ pub(crate) fn apply_rewards_pass<L: crate::store_trait::LedgerStore>(
                 // record; go treats it exactly like a missing one.
                 || store
                     .get_account(addr)
-                    .is_none_or(|a| a == algo_types::AccountData::default()));
+                    .is_none_or(|a| a.is_empty()));
         if !skip_write {
             store.set_account(addr, account);
         }
@@ -5445,7 +5445,8 @@ fn apply_transaction_inner_body<L: crate::store_trait::LedgerStore>(
                 }
                 if let Some(account) = store.get_account(addr) {
                     // Zeroed-out accounts (will be deleted) are OK.
-                    if account == algo_types::AccountData::default() {
+                    // `update_round` does not count, as in go (issue #2860).
+                    if account.is_empty() {
                         continue;
                     }
                     // go's `checkMinBalance` covers `cow.modifiedAccounts()`, and
@@ -5552,7 +5553,7 @@ fn apply_transaction_inner_body<L: crate::store_trait::LedgerStore>(
             // 65668288): the same holds at depth 0 for an account that is only
             // a participant (an `aclose` target that was zeroed earlier) or
             // that this transaction closed out: go deletes a zeroed record.
-            if account == algo_types::AccountData::default() {
+            if account.is_empty() {
                 continue;
             }
             if account.update_round < ctx.round {
