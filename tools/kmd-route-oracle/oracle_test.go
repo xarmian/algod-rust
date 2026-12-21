@@ -18,7 +18,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Parity oracle for algod-rust issue #2556: how go-algorand v5.1.1-stable's
+// Parity oracle for algod-rust issue #2556: how go-algorand v5.1.2-stable's
 // kmd API (daemon/kmd/api.Handler, which moved from gorilla/mux to
 // http.ServeMux) answers requests: status, the headers that matter and the
 // body for every method x path x token x origin combination below, plus how

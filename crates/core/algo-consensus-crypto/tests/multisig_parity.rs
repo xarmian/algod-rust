@@ -18,9 +18,9 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Byte-equal parity vs go-algorand `crypto/multisig.go` (v4.6.0-stable).
+//! Byte-equal parity vs go-algorand `data/transactions/multisig.go` (v4.6.0-stable).
 //!
-//! Fixtures were captured by running `crypto.MultisigAddrGen` with
+//! Fixtures were captured by running `transactions.MultisigAddrGen` with
 //! ed25519 public keys derived deterministically from
 //! `crypto.GenerateSignatureSecrets(sha256(label))`. The same fixtures
 //! anchor `algokey-rust multisig` byte-equality in Phase B's

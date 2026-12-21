@@ -21,7 +21,7 @@
 //! A line-by-line port of what go-algorand's `protocol.Decode(bytes, &lsig)`
 //! does for a `transactions.LogicSig` (issue #2390): the msgp-generated
 //! `LogicSig.UnmarshalMsgWithState` (`data/transactions/msgp_gen.go`) with its
-//! members `crypto.MultisigSig` / `MultisigSubsig` (`crypto/msgp_gen.go`) and
+//! members `transactions.MultisigSig` / `MultisigSubsig` (`data/transactions/msgp_gen.go`) and
 //! `transactions.SaltedKeySig`, on top of algorand/msgp's read primitives
 //! (`msgp/read_bytes.go`).
 //!
@@ -294,7 +294,7 @@ mod logic_sig_args_tests {
 }
 
 /// Decode `bytes` as go's `protocol.Decode(bytes, &msig)` does for a
-/// `crypto.MultisigSig` (what `libgoal` runs on kmd's `multisig/sign` and
+/// `transactions.MultisigSig` (what `libgoal` runs on kmd's `multisig/sign` and
 /// `multisig/signprogram` responses): the same generated decoder
 /// [`decode_logicsig_go`] runs for `msig` / `lmsig`.
 pub fn decode_multisig_go(bytes: &[u8]) -> Result<MultisigSig, GoMsgpError> {

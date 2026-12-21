@@ -96,14 +96,14 @@ pub struct APIV1WalletHandle {
 
 // ---- Multisig wire shapes --------------------------------------------------
 //
-// Mirrors `crypto.MultisigSig` / `crypto.MultisigSubsig` (Go: `crypto/multisig.go`),
+// Mirrors `transactions.MultisigSig` / `transactions.MultisigSubsig` (Go: `data/transactions/multisig.go`),
 // duplicated here so this crate doesn't depend on `algo-types`. The kmd REST
 // surface accepts and returns multisigs in this shape on the wire.
 // Field tags match go-codec's `json:"..."` plus omitempty behavior.
 
 /// One subsig within a multisig — a public key plus its signature
-/// (zeroed when unsigned). Mirrors `crypto.MultisigSubsig`
-/// (`crypto/multisig.go`).
+/// (zeroed when unsigned). Mirrors `transactions.MultisigSubsig`
+/// (`data/transactions/multisig.go`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MultisigSubsig {
     /// 32-byte Ed25519 public key, base64-encoded on the wire.
@@ -130,7 +130,7 @@ fn is_zero_sig(s: &[u8; 64]) -> bool {
 }
 
 /// A multisig signature payload — version + threshold + the list of
-/// subsigs (one per signer in the preimage). Mirrors `crypto.MultisigSig`.
+/// subsigs (one per signer in the preimage). Mirrors `transactions.MultisigSig`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MultisigSig {
     #[serde(rename = "v", default, skip_serializing_if = "is_zero_u8")]

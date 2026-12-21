@@ -19,7 +19,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Issue #2393: `algo_codec::decode_multisig_go` is go's
-//! `protocol.Decode(blob, &crypto.MultisigSig)` (what `libgoal` runs on kmd's
+//! `protocol.Decode(blob, &transactions.MultisigSig)` (what `libgoal` runs on kmd's
 //! `multisig/sign` and `multisig/signprogram` responses). go's generated
 //! `MultisigSig.UnmarshalMsg` is the very function `LogicSig`'s decoder calls
 //! for `msig`/`lmsig`, so every record must decode exactly as the same record

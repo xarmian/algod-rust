@@ -371,7 +371,7 @@ fn key(b: u8) -> (String, String) {
 }
 
 /// The address of the 1-of-2 multisig of keys 1 and 2 (go's
-/// `crypto.MultisigAddrGen`).
+/// `transactions.MultisigAddrGen`).
 fn msig_addr() -> String {
     use sha2::{Digest, Sha512_256};
     let mut h = Sha512_256::new();

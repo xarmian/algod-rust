@@ -19,7 +19,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Typed errors for the `multisig` module. Variant names and Display
-//! strings mirror `../go-algorand/crypto/multisig.go` so operator
+//! strings mirror `../go-algorand/data/transactions/multisig.go` so operator
 //! tooling (CLI grep, logs, dashboards) sees identical wording across
 //! Rust and Go.
 //!

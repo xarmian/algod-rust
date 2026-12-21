@@ -22,7 +22,7 @@
 //! construction, single-signer signature production, and merge/
 //! assemble of subsigs across signers.
 //!
-//! Byte-for-byte parity with `../go-algorand/crypto/multisig.go`
+//! Byte-for-byte parity with `../go-algorand/data/transactions/multisig.go`
 //! (v4.6.0-stable). The companion verification side already lives in
 //! `algo-validate::signature::verify_multisig`; a future cleanup will
 //! refactor that module to call back into this one for address
@@ -57,12 +57,12 @@ use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha512_256};
 
 /// Domain separator for multisig address derivation. Matches Go's
-/// `multiSigString` constant at `crypto/multisig.go:90`.
+/// `multiSigString` constant at `data/transactions/multisig.go:135`.
 pub const MULTISIG_ADDR_PREFIX: &[u8] = b"MultisigAddr";
 
 /// Maximum number of multisig subsigs Go's `MultisigVerify` accepts
-/// (`crypto/multisig.go:260`, enforced by `MultisigBatchPrep`).
-/// Matches Go's `maxMultisig` constant at `crypto/multisig.go:91`.
+/// (`data/transactions/multisig.go:305`, enforced by `MultisigBatchPrep`).
+/// Matches Go's `maxMultisig` constant at `data/transactions/multisig.go:136`.
 ///
 /// This cap is **verify-time only** in Go: `MultisigAddrGen` and
 /// `MultisigAssemble` place no limit on pubkey/signature count, so
@@ -81,7 +81,7 @@ pub const MULTISIG_VERSION_V1: u8 = 1;
 ///
 /// `Address = SHA512/256("MultisigAddr" || version || threshold || pk1 || pk2 || ... || pkN)`
 ///
-/// Mirrors `MultisigAddrGen` (`crypto/multisig.go:96-112`). Rejects
+/// Mirrors `MultisigAddrGen` (`data/transactions/multisig.go:141-157`). Rejects
 /// `version != 1`, empty `pks`, `threshold == 0`, and `threshold >
 /// pks.len()`. Deliberately does **not** reject `pks.len() >
 /// [`MAX_MULTISIG`]` — Go's `MultisigAddrGen` has no such cap; only
@@ -108,7 +108,7 @@ pub fn multisig_addr_gen(version: u8, threshold: u8, pks: &[[u8; 32]]) -> Result
 
 /// Build an empty `MultisigSig` for `(version, threshold, pks)`. Each
 /// subsig has its public key populated and its signature zeroed.
-/// Mirrors `MultisigPreimageFromPKs` at `crypto/multisig.go:46-52`.
+/// Mirrors `MultisigPreimageFromPKs` at `data/transactions/multisig.go:91-97`.
 ///
 /// This function does NOT validate `version`/`threshold`/`pks` — Go
 /// doesn't either; the preimage is just a struct constructor. Callers
@@ -132,7 +132,7 @@ pub fn multisig_preimage_from_pks(version: u8, threshold: u8, pks: &[[u8; 32]]) 
 /// `signer.verifying_key()` is filled with a signature, the others
 /// remain blank.
 ///
-/// Mirrors `MultisigSign` at `crypto/multisig.go:137-179`.
+/// Mirrors `MultisigSign` at `data/transactions/multisig.go:182-224`.
 ///
 /// `msg` is the **already-hashed-ready bytes** the caller wants to
 /// sign. Algokey callers pre-pend the `"TX"` domain tag (see
@@ -151,12 +151,12 @@ pub fn multisig_sign(
         return Err(Error::UnknownVersion);
     }
     // Validate the (version, threshold, pks) triple by computing the
-    // address; this is the same guard Go applies (multisig.go:144-152).
+    // address; this is the same guard Go applies (multisig.go:189-197).
     let _ = multisig_addr_gen(version, threshold, pks)?;
 
     let signer_pk: [u8; 32] = signer.verifying_key().to_bytes();
     // Go's MultisigSign fills *every* subsig whose key matches the
-    // signer (multisig.go:172-176) — duplicates count. We mirror that
+    // signer (multisig.go:217-221) — duplicates count. We mirror that
     // exactly so that a duplicate-key preimage like 2-of-2 `[pk, pk]`
     // produces two filled subsigs (matching Go), not one.
     if !pks.iter().any(|pk| pk == &signer_pk) {
@@ -188,14 +188,14 @@ pub fn multisig_sign(
 /// MultisigSig. All partials must share the same `(version, threshold,
 /// pks)` preimage; only the populated `signature` fields are merged.
 ///
-/// Mirrors `MultisigAssemble` at `crypto/multisig.go:182-228`. Requires
+/// Mirrors `MultisigAssemble` at `data/transactions/multisig.go:227-273`. Requires
 /// at least 2 partials (matches Go's `len(unisig) < 2` check), rejects
 /// preimage mismatches with the same error variants Go uses.
 ///
 /// Note: when two partials each carry a sig for the same subsig
 /// position, the **last** writer wins — matches Go's behaviour where
 /// the inner loop unconditionally overwrites `msig.Subsigs[j].Sig` if
-/// the partial's sig is non-blank (multisig.go:220-225). This is
+/// the partial's sig is non-blank (multisig.go:265-270). This is
 /// rarely the case in practice (partials usually come from distinct
 /// signers), and Go does not validate that duplicate sigs agree.
 pub fn multisig_assemble(parts: &[MultisigSig]) -> Result<MultisigSig, Error> {
@@ -259,7 +259,7 @@ mod tests {
 
     /// Address derivation must match the hand-computed digest for a
     /// fixed (version, threshold, pks) triple. Pinned bytes come from
-    /// running `crypto.MultisigAddrGen(1, 2, [pk1, pk2, pk3])` against
+    /// running `transactions.MultisigAddrGen(1, 2, [pk1, pk2, pk3])` against
     /// go-algorand v4.6.0-stable with `pk_i = SignatureVerifier of
     /// crypto.GenerateSignatureSecrets(seed_i)` for known seeds.
     #[test]
@@ -285,9 +285,9 @@ mod tests {
 
     #[test]
     fn addr_gen_allows_more_than_max_multisig_keys() {
-        // go-algorand's `MultisigAddrGen` (`crypto/multisig.go:96-112`)
+        // go-algorand's `MultisigAddrGen` (`data/transactions/multisig.go:141-157`)
         // places no cap on pubkey count — only `MultisigVerify` (via
-        // `MultisigBatchPrep`, `crypto/multisig.go:260`) rejects an
+        // `MultisigBatchPrep`, `data/transactions/multisig.go:305`) rejects an
         // oversized set, at verify time. A 256+-pubkey address must
         // still generate successfully here (issue #1207); the cap
         // belongs solely to the verifier
@@ -465,7 +465,7 @@ mod tests {
     /// Go-parity edge case (Codex round 1 finding): a preimage with
     /// duplicate public keys fills every matching slot. A 2-of-2
     /// `[pk, pk]` signed by `pk`'s holder must produce two filled
-    /// subsigs, matching Go's MultisigSign at multisig.go:172-176.
+    /// subsigs, matching Go's MultisigSign at multisig.go:217-221.
     #[test]
     fn sign_fills_every_matching_subsig_for_duplicate_keys() {
         let (sk, pk) = fresh_signer();

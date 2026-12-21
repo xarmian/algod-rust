@@ -89,8 +89,8 @@ func main() {
 		skB.SignatureVerifier,
 		skC.SignatureVerifier,
 	}
-	msigAddr, _ := crypto.MultisigAddrGen(1, 2, pks)
-	msigPreimage := crypto.MultisigPreimageFromPKs(1, 2, pks)
+	msigAddr, _ := transactions.MultisigAddrGen(1, 2, pks)
+	msigPreimage := transactions.MultisigPreimageFromPKs(1, 2, pks)
 	msigPay := transactions.Transaction{
 		Type: protocol.PaymentTx,
 		Header: transactions.Header{
@@ -108,7 +108,7 @@ func main() {
 	unsignedMsig := transactions.SignedTxn{Txn: msigPay, Msig: msigPreimage}
 	os.WriteFile(outDir+"/multisig/unsigned.tx", protocol.Encode(&unsignedMsig), 0644)
 
-	signedByA, _ := crypto.MultisigSign(msigPay, msigAddr, 1, 2, pks, *skA)
+	signedByA, _ := transactions.MultisigSign(msigPay, msigAddr, 1, 2, pks, *skA)
 	signedTxn := transactions.SignedTxn{Txn: msigPay, Msig: signedByA}
 	os.WriteFile(outDir+"/multisig/go-signed-by-a.tx", protocol.Encode(&signedTxn), 0644)
 	// Keyfile = seed of signer A.
@@ -132,7 +132,7 @@ func main() {
 			GenesisHash: mustB64("SGO1GKSzyE7IEPItTxCByw9x8FmnrCDexi9/cOUJOiI="),
 		},
 	}
-	offlineSigned, _ := transactions.AssembleSignedTxn(offlineTxn, crypto.Signature{}, crypto.MultisigSig{})
+	offlineSigned, _ := transactions.AssembleSignedTxn(offlineTxn, crypto.Signature{}, transactions.MultisigSig{})
 	os.WriteFile(outDir+"/keyreg/offline-testnet.tx", protocol.Encode(&offlineSigned), 0644)
 	os.WriteFile(outDir+"/keyreg/offline-account.txt", []byte(addrA), 0644)
 	fmt.Printf("offline addr: %s\n", addrA)

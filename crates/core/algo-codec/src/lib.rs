@@ -86,7 +86,7 @@ pub fn decode_logicsig(bytes: &[u8]) -> Result<LogicSig> {
 
 /// Decode a single msgpack-encoded `MultisigSig`, as returned by kmd's
 /// `multisig/sign` and `multisig/signprogram` endpoints (a `protocol.Encode`d
-/// `crypto.MultisigSig` blob). Mirrors `protocol.Decode(blob, &msig)`.
+/// `transactions.MultisigSig` blob). Mirrors `protocol.Decode(blob, &msig)`.
 pub fn decode_multisig(bytes: &[u8]) -> Result<MultisigSig> {
     check_msgpack_depth(bytes)?;
     rmp_serde::from_slice(bytes).map_err(|e| AlgoError::Codec {

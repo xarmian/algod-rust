@@ -690,7 +690,7 @@ fn compute_multisig_address(msig: &MultisigSig) -> Address {
 }
 
 /// Verify a multisig signature on a signed transaction: go's
-/// `stxnCoreChecks` multisig case. `crypto.MultisigBatchPrep` runs its
+/// `stxnCoreChecks` multisig case. `transactions.MultisigBatchPrep` runs its
 /// structural checks against the authorizer (sender, or `auth_addr` when
 /// rekeyed) in go's order, a failure reported as `multisig validation
 /// failed: <err>` (issue #2451), then each non-blank subsignature goes to the
@@ -717,7 +717,7 @@ pub fn verify_multisig(stx: &SignedTransaction, msig: &MultisigSig) -> Result<()
     Ok(())
 }
 
-/// go's `crypto.MultisigBatchPrep` (`crypto/multisig.go`) of a multisig
+/// go's `transactions.MultisigBatchPrep` (`data/transactions/multisig.go`) of a multisig
 /// (a transaction's, or a LogicSig's delegation): the structural checks, with
 /// go's texts and in go's order. The signatures themselves are go's batch,
 /// verified after every structural check passed.
@@ -2527,7 +2527,7 @@ mod tests {
     }
 
     /// Go-parity (issue #1307): go-algorand's `MultisigBatchPrep`
-    /// (`crypto/multisig.go`) unconditionally rejects a `MultisigSig` whose
+    /// (`data/transactions/multisig.go`) unconditionally rejects a `MultisigSig` whose
     /// `Subsigs[0]` is the exact zero-valued `MultisigSubsig{}` (zero
     /// pubkey, zero sig) -- checked *before* the address is even computed
     /// -- regardless of whether the other subsigs are validly signed and
@@ -2603,7 +2603,7 @@ mod tests {
     }
 
     /// Go-parity placement (issue #1207): go-algorand's `MultisigVerify`
-    /// (via `MultisigBatchPrep`, `crypto/multisig.go:260`) is the ONLY
+    /// (via `MultisigBatchPrep`, `data/transactions/multisig.go:305`) is the ONLY
     /// place a >255-pubkey multisig is rejected -- `MultisigAddrGen`
     /// itself places no cap. A 256-key multisig address must therefore
     /// generate successfully (see `algo_consensus_crypto::multisig`'s

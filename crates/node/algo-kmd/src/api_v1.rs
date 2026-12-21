@@ -928,7 +928,7 @@ async fn post_multisig_import(
     //   - version != 1            → "unknown version"
     //   - threshold == 0 OR len(pks) == 0 OR threshold > len(pks)
     //                             → "Invalid threshold"
-    // (`crypto/multisig.go:97-105`).  Returning these distinct
+    // (`data/transactions/multisig.go:142-150`).  Returning these distinct
     // strings preserves wire-message parity for clients that match
     // on the exact text.
     if version != 1 {
@@ -945,10 +945,10 @@ async fn post_multisig_import(
     }
     // TASK-219 (issue #1207) resolved: `algo_consensus_crypto::multisig_addr_gen`
     // no longer caps `pks.len()` at 255 — matching Go's `MultisigAddrGen`
-    // (`crypto/multisig.go:96-112`), which places no such cap either. The
+    // (`data/transactions/multisig.go:141-157`), which places no such cap either. The
     // 255-subsig cap lives solely at verify time, in
     // `algo_validate::signature::verify_multisig` (mirroring Go's
-    // `MultisigVerify`/`MultisigBatchPrep`, `crypto/multisig.go:260`). A
+    // `MultisigVerify`/`MultisigBatchPrep`, `data/transactions/multisig.go:305`). A
     // 256+-pk import with a valid threshold now succeeds here, matching Go.
 
     let addr = match blocking(move || handle.wallet.import_multisig(version, threshold, &pks)).await
@@ -2782,7 +2782,7 @@ mod tests {
         // attached to the LogicSig field matching its own tag (`msig`
         // for legacy "Program"||data, `lmsig` for modern
         // "MultisigProgram"||addr||data), and must FAIL verification
-        // (`crypto.MultisigVerify` returning "At least one signature
+        // (`transactions.MultisigVerify` returning "At least one signature
         // didn't pass verification" in Go) when attached to the wrong
         // field.
         let msig_pk = Address::from_algorand_string(&msig_addr).unwrap();
@@ -2791,7 +2791,7 @@ mod tests {
             ..Default::default()
         };
         let lsig_program = serde_bytes::ByteBuf::from(program.to_vec());
-        // go's test runs `crypto.MultisigVerify` on each, with no consensus
+        // go's test runs `transactions.MultisigVerify` on each, with no consensus
         // gate: allow both the legacy `msig` and the `lmsig` field.
         let consensus = algo_types::consensus::ConsensusParams {
             logic_sig_msig: true,

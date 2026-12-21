@@ -136,7 +136,7 @@ fn import_rejects_invalid_preimage() {
 /// Parity with go-algorand's `TestZeroThreshold`
 /// (`test/e2e-go/features/multisig/multisig_test.go:113`): importing a
 /// multisig preimage with threshold 0 is rejected, matching
-/// `crypto.MultisigAddrGen`'s "bad threshold" check.
+/// `transactions.MultisigAddrGen`'s "bad threshold" check.
 #[test]
 fn zero_threshold_multisig_import_rejected() {
     let dir = TempDir::new().unwrap();
@@ -152,7 +152,7 @@ fn zero_threshold_multisig_import_rejected() {
 /// Parity with go-algorand's `TestZeroSigners`
 /// (`test/e2e-go/features/multisig/multisig_test.go:143`): importing a
 /// multisig preimage with zero potential signers (empty pks) is
-/// rejected, matching `crypto.MultisigAddrGen`'s "no public keys"
+/// rejected, matching `transactions.MultisigAddrGen`'s "no public keys"
 /// check.
 #[test]
 fn zero_signers_multisig_import_rejected() {

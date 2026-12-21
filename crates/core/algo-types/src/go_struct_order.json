@@ -1776,53 +1776,6 @@
    }
   }
  ],
- "crypto.MultisigSig": [
-  {
-   "go": "Version",
-   "key": "v",
-   "type": {
-    "k": "leaf",
-    "t": "uint8"
-   }
-  },
-  {
-   "go": "Threshold",
-   "key": "thr",
-   "type": {
-    "k": "leaf",
-    "t": "uint8"
-   }
-  },
-  {
-   "go": "Subsigs",
-   "key": "subsig",
-   "type": {
-    "e": {
-     "k": "struct",
-     "t": "crypto.MultisigSubsig"
-    },
-    "k": "list"
-   }
-  }
- ],
- "crypto.MultisigSubsig": [
-  {
-   "go": "Key",
-   "key": "pk",
-   "type": {
-    "k": "leaf",
-    "t": "bytes[32]"
-   }
-  },
-  {
-   "go": "Sig",
-   "key": "s",
-   "type": {
-    "k": "leaf",
-    "t": "bytes[64]"
-   }
-  }
- ],
  "crypto.OneTimeSignature": [
   {
    "go": "Sig",
@@ -3347,7 +3300,7 @@
    "key": "msig",
    "type": {
     "k": "struct",
-    "t": "crypto.MultisigSig"
+    "t": "transactions.MultisigSig"
    }
   },
   {
@@ -3355,7 +3308,7 @@
    "key": "lmsig",
    "type": {
     "k": "struct",
-    "t": "crypto.MultisigSig"
+    "t": "transactions.MultisigSig"
    }
   },
   {
@@ -3375,6 +3328,53 @@
      "t": "bytes"
     },
     "k": "list"
+   }
+  }
+ ],
+ "transactions.MultisigSig": [
+  {
+   "go": "Version",
+   "key": "v",
+   "type": {
+    "k": "leaf",
+    "t": "uint8"
+   }
+  },
+  {
+   "go": "Threshold",
+   "key": "thr",
+   "type": {
+    "k": "leaf",
+    "t": "uint8"
+   }
+  },
+  {
+   "go": "Subsigs",
+   "key": "subsig",
+   "type": {
+    "e": {
+     "k": "struct",
+     "t": "transactions.MultisigSubsig"
+    },
+    "k": "list"
+   }
+  }
+ ],
+ "transactions.MultisigSubsig": [
+  {
+   "go": "Key",
+   "key": "pk",
+   "type": {
+    "k": "leaf",
+    "t": "bytes[32]"
+   }
+  },
+  {
+   "go": "Sig",
+   "key": "s",
+   "type": {
+    "k": "leaf",
+    "t": "bytes[64]"
    }
   }
  ],
@@ -3476,7 +3476,7 @@
    "key": "msig",
    "type": {
     "k": "struct",
-    "t": "crypto.MultisigSig"
+    "t": "transactions.MultisigSig"
    }
   },
   {
@@ -3526,7 +3526,7 @@
    "key": "msig",
    "type": {
     "k": "struct",
-    "t": "crypto.MultisigSig"
+    "t": "transactions.MultisigSig"
    }
   },
   {
@@ -3656,7 +3656,7 @@
    "key": "msig",
    "type": {
     "k": "struct",
-    "t": "crypto.MultisigSig"
+    "t": "transactions.MultisigSig"
    }
   },
   {
