@@ -103,7 +103,10 @@ use crate::errors::P2pError;
 use crate::filtered_identify::AddressFilteringBehaviour;
 use crate::identity::{to_identity_signing_key, IdentityConfig};
 use crate::metrics::GossipsubMetrics;
-use crate::pubsub::{derive_algorand_gossipsub_params, GossipsubMeshParams, IWANT_FOLLOWUP_TIME};
+use crate::pubsub::{
+    derive_algorand_gossipsub_params, peer_score, subscription_filter, GossipsubMeshParams,
+    SubscriptionFilter, IWANT_FOLLOWUP_TIME,
+};
 
 /// Default timeout applied to an outbound dial attempt.
 ///
@@ -146,7 +149,7 @@ pub struct P2pBehaviour {
     /// wrapper exists at all (`rust-libp2p` has no `AddrsFactory`
     /// equivalent to hook into directly).
     identify: AddressFilteringBehaviour<identify::Behaviour>,
-    gossipsub: gossipsub::Behaviour,
+    gossipsub: gossipsub::Behaviour<gossipsub::IdentityTransform, SubscriptionFilter>,
     stream: libp2p_stream::Behaviour,
     /// Enforces [`derive_conn_limits`]'s output as hard admission control on
     /// established connections. Go: `network/p2p/p2p.go` `MakeHost`'s
@@ -278,6 +281,21 @@ fn apply_gossipsub_mesh_params(
         .iwant_followup_time(IWANT_FOLLOWUP_TIME);
 }
 
+/// Set what go-libp2p-pubsub and rust-libp2p have different defaults for to the
+/// values of the former.
+fn apply_go_pubsub_defaults(builder: &mut gossipsub::ConfigBuilder) {
+    builder
+        // `DefaultMaxMessageSize`
+        .max_transmit_size(1 << 20)
+        // `TimeCacheDuration`
+        .duplicate_cache_time(Duration::from_secs(120))
+        // `GossipSubHeartbeatInitialDelay`
+        .heartbeat_initial_delay(Duration::from_millis(100))
+        // `GossipSubIDontWantMessageThreshold`
+        .idontwant_message_size_threshold(1024)
+        .flood_publish(false);
+}
+
 /// Outcome a caller reports for a received gossipsub message, mirroring
 /// go-algorand's `pubsub.ValidationResult` (`ValidationAccept` /
 /// `ValidationReject` / `ValidationIgnore`, as returned by e.g.
@@ -402,15 +420,21 @@ impl P2pHost {
                     .validation_mode(gossipsub::ValidationMode::Anonymous)
                     .validate_messages()
                     .message_id_fn(message_id_fn);
+                apply_go_pubsub_defaults(&mut gossipsub_config_builder);
                 apply_gossipsub_mesh_params(&mut gossipsub_config_builder, gossipsub_params);
                 let gossipsub_config = gossipsub_config_builder
                     .build()
                     .map_err(|e| Box::<dyn std::error::Error + Send + Sync>::from(e.to_string()))?;
-                let gossipsub = gossipsub::Behaviour::new(
+                let mut gossipsub = gossipsub::Behaviour::new_with_subscription_filter(
                     gossipsub::MessageAuthenticity::Anonymous,
                     gossipsub_config,
+                    subscription_filter(),
                 )
                 .map_err(Box::<dyn std::error::Error + Send + Sync>::from)?;
+                let (score, thresholds) = peer_score();
+                gossipsub
+                    .with_peer_score(score, thresholds)
+                    .map_err(Box::<dyn std::error::Error + Send + Sync>::from)?;
                 let stream = libp2p_stream::Behaviour::new();
                 // Go: `MakeHost`'s `libp2p.ResourceManager(rm)`
                 // (`configureResourceManager(deriveConnLimits(cfg))`) — see
@@ -1758,9 +1782,7 @@ mod tests {
     /// comment on why `validate_messages(true)` requires that report).
     ///
     /// Two directly-connected peers subscribe to
-    /// [`crate::pubsub::PROPOSAL_PAYLOAD_TOPIC`] (chosen instead of the TX
-    /// topic to exercise a topic go-algorand itself does not yet gossip —
-    /// see the `pubsub` module doc comment) and wait for gossipsub's own
+    /// [`crate::pubsub::TX_TOPIC`] and wait for gossipsub's own
     /// heartbeat to graft each other into the topic mesh before publishing,
     /// since a freshly-subscribed peer is not immediately meshed.
     #[tokio::test]
@@ -1773,10 +1795,10 @@ mod tests {
         let dial_addr = listen_addr.with(libp2p::multiaddr::Protocol::P2p(subscriber_peer_id));
 
         publisher
-            .gossipsub_subscribe(crate::pubsub::PROPOSAL_PAYLOAD_TOPIC)
+            .gossipsub_subscribe(crate::pubsub::TX_TOPIC)
             .expect("publisher subscribe");
         subscriber
-            .gossipsub_subscribe(crate::pubsub::PROPOSAL_PAYLOAD_TOPIC)
+            .gossipsub_subscribe(crate::pubsub::TX_TOPIC)
             .expect("subscriber subscribe");
 
         publisher.dial(dial_addr).expect("dial should be accepted");
@@ -1849,9 +1871,10 @@ mod tests {
             }
         }
 
-        let payload = b"block proposal payload bytes".to_vec();
+        // go takes messages of up to 1 MiB
+        let payload: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
         publisher
-            .gossipsub_publish(crate::pubsub::PROPOSAL_PAYLOAD_TOPIC, payload.clone())
+            .gossipsub_publish(crate::pubsub::TX_TOPIC, payload.clone())
             .expect("publish should be accepted by a meshed topic");
 
         // Keep the publisher's swarm alive (gossipsub needs both sides
@@ -1882,11 +1905,7 @@ mod tests {
     /// `pubsubMetricsTracer` (`network/metrics.go`) — the publisher's
     /// `SendRPC`-equivalent count and the subscriber's `RecvRPC`-equivalent
     /// count, both keyed by the `TX` tag derived from
-    /// [`crate::pubsub::TX_TOPIC`]. Uses the real TX topic (rather than
-    /// [`crate::pubsub::PROPOSAL_PAYLOAD_TOPIC`], as
-    /// [`published_message_reaches_subscribed_peer_via_gossipsub`] does)
-    /// since `TX` is the one tag go-algorand v5.0.1-stable itself gossips
-    /// and tracks metrics for.
+    /// [`crate::pubsub::TX_TOPIC`].
     #[tokio::test]
     async fn gossipsub_publish_and_receive_update_per_tag_metrics() {
         let mut publisher = new_test_host();
@@ -2008,6 +2027,58 @@ mod tests {
             },
             "expected the subscriber's TX receive-side counter to record exactly one message of the published size"
         );
+    }
+
+    /// go-libp2p-pubsub ignores a peer once its score is below the graylist
+    /// threshold: -100 for the square of the number of invalid messages, against
+    /// -2500.
+    #[tokio::test]
+    async fn a_peer_is_ignored_after_its_sixth_invalid_message() {
+        let mut publisher = new_test_host();
+        let mut subscriber = new_test_host();
+        let listen_addr = start_listening(&mut subscriber).await;
+        let subscriber_id = subscriber.peer_id();
+        for host in [&mut publisher, &mut subscriber] {
+            host.gossipsub_subscribe(crate::pubsub::TX_TOPIC).unwrap();
+            let other = host.gossipsub_subscribe("algoav01");
+            assert!(other.is_err(), "the filter refuses other topics");
+        }
+        publisher
+            .dial(listen_addr.with(libp2p::multiaddr::Protocol::P2p(subscriber_id)))
+            .unwrap();
+        let mut received = 0;
+        let mut sent = 0u8;
+        let mut publish = tokio::time::interval(Duration::from_millis(200));
+        let deadline = tokio::time::sleep(Duration::from_secs(20));
+        tokio::pin!(deadline);
+        while sent < 12 {
+            tokio::select! {
+                _ = publisher.next_event() => {}
+                ev = subscriber.next_event() => {
+                    if let SwarmEvent::Behaviour(P2pBehaviourEvent::Gossipsub(gossipsub::Event::Message {
+                        propagation_source,
+                        message_id,
+                        ..
+                    })) = ev
+                    {
+                        received += 1;
+                        subscriber.report_message_validation_result(
+                            &message_id,
+                            &propagation_source,
+                            MessageValidationResult::Reject,
+                        );
+                    }
+                }
+                _ = publish.tick() => {
+                    // fails until the peers know each other's subscription
+                    if publisher.gossipsub_publish(crate::pubsub::TX_TOPIC, vec![sent]).is_ok() {
+                        sent += 1;
+                    }
+                }
+                () = &mut deadline => panic!("sent {sent}, received {received}"),
+            }
+        }
+        assert_eq!(received, 6);
     }
 
     /// The transaction topic name must be byte-for-byte identical to

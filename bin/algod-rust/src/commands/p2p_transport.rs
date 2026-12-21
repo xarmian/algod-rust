@@ -541,11 +541,21 @@ fn spawn_ws_peer(
             "P2P algorand-ws stream: vpack vote compression negotiated"
         );
 
+        // The tags the peer wants, which a message of interest replaces.
+        let send_tags = Mutex::new(algo_network::ws_peer::default_send_message_tags());
+
         let writer = async {
             // vpack stateful encoder state, owned exclusively by this task
             // — mirrors `ws_peer.rs`'s `write_loop`.
             let mut stateful_encoder: Option<StatefulEncoder> = None;
             while let Some((tag, payload, enqueued, _on_release)) = rx.recv().await {
+                if !send_tags
+                    .lock()
+                    .expect("send tags mutex poisoned")
+                    .contains(&tag)
+                {
+                    continue;
+                }
                 // Optionally vpack-compress AV (AgreementVote) tag
                 // payloads. Mirrors go-algorand's `wsPeerMsgCodec.compress()`
                 // via the exact same shared core `ws_peer.rs` uses for the
@@ -676,6 +686,23 @@ fn spawn_ws_peer(
                     Err(_) => break,
                 };
                 if let Ok((mut tag, raw_payload)) = algo_network::framing::decode_frame(&body) {
+                    if tag == Tag::MsgOfInterest {
+                        match algo_network::unmarshal_msg_of_interest(raw_payload) {
+                            Ok(tags) => {
+                                *send_tags.lock().expect("send tags mutex poisoned") = tags;
+                                continue;
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    %peer_id,
+                                    error = %e,
+                                    "P2P algorand-ws stream: bad message of interest, disconnecting"
+                                );
+                                break;
+                            }
+                        }
+                    }
+
                     // Request/response correlation (issue #591): a
                     // `TopicMsgResp` reply to one of *our* outbound unicast
                     // requests (see [`P2pUnicastPeer::request`]) is routed to
@@ -1050,24 +1077,10 @@ fn log_dispatch_error(peer_id: &PeerId, err: &DispatchError) {
     }
 }
 
-/// Map an `algo-network` protocol [`Tag`] to the gossipsub topic name it
-/// publishes/subscribes on, via `algo_p2p::pubsub`'s tag-code convention
-/// (see that module's doc comment). Returns `None` for a tag this crate
-/// does not carry over P2P (only TX/AV/PP/VB have a defined topic).
+/// The gossipsub topic of `tag`. Only transactions have one, as in go
+/// (`gossipSubTags`); the other tags use the peer streams.
 fn tag_to_topic(tag: Tag) -> Option<&'static str> {
     algo_p2p::topic_name_for_tag_code(tag.as_str())
-}
-
-/// Reverse of [`tag_to_topic`]: recover the `Tag` a received gossipsub
-/// message's topic name corresponds to.
-fn topic_to_tag(topic: &str) -> Option<Tag> {
-    match topic {
-        t if t == algo_p2p::TX_TOPIC => Some(Tag::Transaction),
-        t if t == algo_p2p::AGREEMENT_VOTE_TOPIC => Some(Tag::AgreementVote),
-        t if t == algo_p2p::PROPOSAL_PAYLOAD_TOPIC => Some(Tag::ProposalPayload),
-        t if t == algo_p2p::VOTE_BUNDLE_TOPIC => Some(Tag::VoteBundle),
-        _ => None,
-    }
 }
 
 /// A lightweight [`Peer`] implementation wrapping a libp2p [`PeerId`]'s
@@ -1616,10 +1629,8 @@ fn peer_id_to_verifying_key(peer_id: &PeerId) -> Option<ed25519_dalek::Verifying
 }
 
 /// A running libp2p P2P transport: owns a background task driving an
-/// `algo_p2p::P2pHost`'s swarm event loop, subscribed to every
-/// go-compatible-convention propagation topic this crate defines
-/// (`algo_p2p::pubsub::ALL_TOPICS` — TX, AV, PP, VB) so transactions and
-/// agreement (proposal/vote/bundle) traffic can propagate over P2P.
+/// `algo_p2p::P2pHost`'s swarm event loop. Transactions propagate over its
+/// gossipsub topic, agreement messages over the peer streams, as in go.
 ///
 /// Implements [`GossipNode`] directly (see the trait impl below) so it can
 /// be handed to [`algo_network::local_tx_broadcast::LocalTxBroadcaster`]
@@ -1912,10 +1923,8 @@ impl P2pTransport {
         } else {
             WANT_TX_GOSSIP_UNK
         };
-        for topic in algo_p2p::ALL_TOPICS {
-            if topic == algo_p2p::TX_TOPIC && want_tx_gossip_seed != WANT_TX_GOSSIP_YES {
-                continue;
-            }
+        if want_tx_gossip_seed == WANT_TX_GOSSIP_YES {
+            let topic = algo_p2p::TX_TOPIC;
             host.gossipsub_subscribe(topic)
                 .map_err(|e| anyhow::anyhow!("failed to subscribe to {topic}: {e}"))?;
         }
@@ -2483,85 +2492,48 @@ impl P2pTransport {
                                     message,
                                 },
                             )) => {
-                                let tag = topic_to_tag(message.topic.as_str());
                                 // go `txTopicValidator`: a transaction is
-                                // forwarded only once the pool has it.
-                                if tag == Some(Tag::Transaction) {
-                                    let Ok(permit) = Arc::clone(&validations).try_acquire_owned() else {
-                                        host.report_message_validation_result(
-                                            &message_id,
-                                            &propagation_source,
-                                            MessageValidationResult::Ignore,
-                                        );
-                                        continue;
-                                    };
-                                    let (routing_addr, dialed) = {
-                                        let streams = sp_for_task.lock().expect("stream_peers mutex poisoned");
-                                        (
-                                            streams.routing_addr(&propagation_source),
-                                            streams.is_outgoing(&propagation_source),
-                                        )
-                                    };
-                                    let msg = IncomingMessage::new(
-                                        Tag::Transaction,
-                                        message.data,
-                                        propagation_source.to_string(),
-                                        crate::timefmt::now_unix_nanos(),
-                                    )
-                                    .with_routing_addr(routing_addr)
-                                    // the node also dials peers it found through
-                                    // the DHT, so a dialed peer counts as outgoing
-                                    // only if it is in the relay list
-                                    .with_outgoing(
-                                        dialed && relay_list_for_task.contains(&propagation_source),
+                                // forwarded only once the pool has it. The
+                                // subscription filter lets no other topic in.
+                                let Ok(permit) = Arc::clone(&validations).try_acquire_owned() else {
+                                    host.report_message_validation_result(
+                                        &message_id,
+                                        &propagation_source,
+                                        MessageValidationResult::Ignore,
                                     );
-                                    let mux = Arc::clone(&mux);
-                                    let cmd_tx = cmd_tx_for_task.clone();
-                                    validation_rt.spawn(async move {
-                                        let action = mux.validate_handle(msg).await.action;
-                                        let _ = cmd_tx.send(P2pCommand::Validated {
-                                            message_id,
-                                            source: propagation_source,
-                                            action,
-                                        });
-                                        drop(permit);
-                                    });
                                     continue;
-                                }
-                                // Agreement messages: accepted before they are
-                                // handled. go does not carry them over pubsub.
-                                host.report_message_validation_result(
-                                    &message_id,
-                                    &propagation_source,
-                                    MessageValidationResult::Accept,
-                                );
-                                if let Some(tag) = tag {
-                                    let msg = IncomingMessage::new(
-                                        tag,
-                                        message.data,
-                                        propagation_source.to_string(),
-                                        crate::timefmt::now_unix_nanos(),
+                                };
+                                let (routing_addr, dialed) = {
+                                    let streams = sp_for_task.lock().expect("stream_peers mutex poisoned");
+                                    (
+                                        streams.routing_addr(&propagation_source),
+                                        streams.is_outgoing(&propagation_source),
                                     )
-                                    .with_routing_addr(
-                                        sp_for_task
-                                            .lock()
-                                            .expect("stream_peers mutex poisoned")
-                                            .routing_addr(&propagation_source),
-                                    );
-                                    let out = mux.handle(msg).await;
-                                    // Issue #1491: a registered handler may
-                                    // return `ForwardingPolicy::Disconnect`,
-                                    // handled as `wsPeer` does on the
-                                    // WS-gossip transport.
-                                    if out.action == ForwardingPolicy::Disconnect {
-                                        tracing::info!(
-                                            peer = %propagation_source,
-                                            tag = %tag,
-                                            "P2P gossipsub: handler requested disconnect"
-                                        );
-                                        host.disconnect_peer(propagation_source);
-                                    }
-                                }
+                                };
+                                let msg = IncomingMessage::new(
+                                    Tag::Transaction,
+                                    message.data,
+                                    propagation_source.to_string(),
+                                    crate::timefmt::now_unix_nanos(),
+                                )
+                                .with_routing_addr(routing_addr)
+                                // the node also dials peers it found through
+                                // the DHT, so a dialed peer counts as outgoing
+                                // only if it is in the relay list
+                                .with_outgoing(
+                                    dialed && relay_list_for_task.contains(&propagation_source),
+                                );
+                                let mux = Arc::clone(&mux);
+                                let cmd_tx = cmd_tx_for_task.clone();
+                                validation_rt.spawn(async move {
+                                    let action = mux.validate_handle(msg).await.action;
+                                    let _ = cmd_tx.send(P2pCommand::Validated {
+                                        message_id,
+                                        source: propagation_source,
+                                        action,
+                                    });
+                                    drop(permit);
+                                });
                             }
                             // A failed dial (connection refused, timeout,
                             // no route) is logged, so a persistently failing
@@ -3035,27 +3007,23 @@ impl P2pTransport {
         reply_rx.await.ok().flatten()
     }
 
-    /// Publish `data` on the gossipsub topic corresponding to `tag` and,
-    /// for AV/PP/VB, also fan it out over every established
-    /// `/algorand-ws/2.2.0` stream peer (see this module's doc comment on
-    /// why both paths matter: a real go-algorand peer never gossips
-    /// agreement traffic, only the stream carries it there).
+    /// Publish a transaction message on its gossipsub topic, and send any other
+    /// one to every established `/algorand-ws/2.2.0` stream peer but `except`
+    /// (go `P2PNetwork.Broadcast`).
     /// Fire-and-forget: the background task logs (rather than propagates)
     /// a publish failure, matching `GossipNode::broadcast`'s best-effort
-    /// semantics for other transports. Returns an error only if `tag` has
-    /// no defined P2P topic, or if the background task has already
-    /// stopped.
-    pub fn publish(&self, tag: Tag, data: Vec<u8>) -> Result<(), anyhow::Error> {
-        let topic = tag_to_topic(tag)
-            .ok_or_else(|| anyhow::anyhow!("no P2P gossipsub topic defined for tag {tag}"))?;
-
-        if matches!(
-            tag,
-            Tag::AgreementVote | Tag::ProposalPayload | Tag::VoteBundle
-        ) {
-            self.stream_broadcast(tag, &data);
-        }
-
+    /// semantics for other transports. Returns an error only if the background
+    /// task has already stopped.
+    pub fn publish(
+        &self,
+        tag: Tag,
+        data: Vec<u8>,
+        except: Option<&str>,
+    ) -> Result<(), anyhow::Error> {
+        let Some(topic) = tag_to_topic(tag) else {
+            self.stream_broadcast(tag, &data, except);
+            return Ok(());
+        };
         self.cmd_tx
             .send(P2pCommand::Publish(topic, data))
             .map_err(|_| anyhow::anyhow!("P2P transport task has stopped"))
@@ -3070,13 +3038,14 @@ impl P2pTransport {
     /// compression state is per-connection, so (unlike before issue #925) a
     /// single pre-framed buffer can no longer be computed once here and
     /// cloned out to every peer.
-    fn stream_broadcast(&self, tag: Tag, data: &[u8]) {
+    fn stream_broadcast(&self, tag: Tag, data: &[u8], except: Option<&str>) {
         let enqueued = Instant::now();
+        let except: Option<PeerId> = except.and_then(|id| id.parse().ok());
         let peers = self
             .stream_peers
             .lock()
             .expect("stream_peers mutex poisoned");
-        for (_, handle) in peers.iter() {
+        for (_, handle) in peers.iter().filter(|(id, _)| Some(**id) != except) {
             let _ = handle.tx.try_send((tag, data.to_vec(), enqueued, None));
         }
     }
@@ -3132,9 +3101,11 @@ impl GossipNode for P2pTransport {
         tag: Tag,
         data: Vec<u8>,
         _wait: bool,
-        _except: Option<Arc<dyn Peer>>,
+        except: Option<Arc<dyn Peer>>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.publish(tag, data)
+        // pubsub never returns a message to the peer that sent it, so `except`
+        // matters for the streams only
+        self.publish(tag, data, except.as_ref().map(|peer| peer.get_address()))
             .map_err(|e| Box::<dyn std::error::Error + Send + Sync>::from(e.to_string()))
     }
 
@@ -3149,17 +3120,7 @@ impl GossipNode for P2pTransport {
         if !self.relay_messages {
             return Ok(());
         }
-        // Gossipsub has no per-publish "except this peer" concept — the
-        // mesh already avoids echoing a message straight back to whichever
-        // peer it arrived from. Any `except` the caller supplies (e.g.
-        // `AgreementNetworkBridge::relay`'s sender-peer exclusion) can't be
-        // honored at this layer; behave like `broadcast` otherwise.
-        if except.is_some() {
-            tracing::trace!(
-                "P2P GossipNode::relay: 'except' peer cannot be honored over gossipsub"
-            );
-        }
-        self.broadcast(tag, data, wait, None).await
+        self.broadcast(tag, data, wait, except).await
     }
 
     fn disconnect(&self, peer: Arc<dyn Peer>) {
@@ -4108,7 +4069,7 @@ mod tests {
 
         let payload = b"a signed txn's msgpack bytes".to_vec();
         dialer
-            .publish(Tag::Transaction, payload.clone())
+            .publish(Tag::Transaction, payload.clone(), None)
             .expect("publish");
 
         let received = tokio::time::timeout(std::time::Duration::from_secs(10), rx_a.recv())
@@ -4278,7 +4239,7 @@ mod tests {
         const NUM_TXNS: usize = 10;
         for i in 0..NUM_TXNS {
             net_a
-                .publish(Tag::Transaction, format!("test {i}").into_bytes())
+                .publish(Tag::Transaction, format!("test {i}").into_bytes(), None)
                 .expect("publish");
         }
 
@@ -4423,18 +4384,66 @@ mod tests {
         listener
             .multiplexer()
             .register_handlers(vec![TaggedMessageHandler {
-                tag: Tag::StateProofSig,
+                tag: Tag::VoteBundle,
                 handler: Arc::new(RecordingHandler { tx }),
             }]);
         let test = async {
             while dialer.stream_peer_count() == 0 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            dialer.stream_broadcast(Tag::StateProofSig, b"sig");
+            dialer.stream_broadcast(Tag::VoteBundle, b"bundle", None);
             let sender = received.recv().await.unwrap().respond_to.unwrap();
             assert!(!sender.closed().is_cancelled());
             dialer.disconnect_peers();
             sender.closed().cancelled().await;
+        };
+        tokio::time::timeout(Duration::from_secs(30), test)
+            .await
+            .expect("timed out");
+    }
+
+    /// go's `wsPeer` read loop. go nodes do not send a message of interest over
+    /// P2P, but take one.
+    #[tokio::test]
+    async fn a_message_of_interest_selects_what_a_stream_peer_gets() {
+        let (listener, dialer) = connected_pair().await;
+        let record = |transport: &P2pTransport| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let handler = Arc::new(RecordingHandler { tx });
+            let tags = [Tag::VoteBundle, Tag::ProposalPayload];
+            transport.multiplexer().register_handlers(
+                tags.map(|tag| TaggedMessageHandler {
+                    tag,
+                    handler: handler.clone(),
+                })
+                .into(),
+            );
+            rx
+        };
+        let mut at_listener = record(&listener);
+        let mut at_dialer = record(&dialer);
+        let test = async {
+            while dialer.stream_peer_count() == 0 || listener.stream_peer_count() == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let interest = algo_network::marshal_msg_of_interest(&[Tag::VoteBundle]);
+            dialer.stream_broadcast(Tag::MsgOfInterest, &interest, None);
+            dialer.stream_broadcast(Tag::VoteBundle, b"after", None);
+            at_listener.recv().await.unwrap();
+            listener.stream_broadcast(Tag::ProposalPayload, b"unwanted", None);
+            listener.stream_broadcast(Tag::VoteBundle, b"wanted", None);
+            assert_eq!(at_dialer.recv().await.unwrap().tag, Tag::VoteBundle);
+
+            // a message is not sent to the peer it came from
+            let sender = dialer.peer_id().to_string();
+            listener.stream_broadcast(Tag::VoteBundle, b"excluded", Some(&sender));
+            listener.stream_broadcast(Tag::VoteBundle, b"last", None);
+            assert_eq!(at_dialer.recv().await.unwrap().data, b"last");
+
+            dialer.stream_broadcast(Tag::MsgOfInterest, b"invalid", None);
+            while listener.stream_peer_count() != 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         };
         tokio::time::timeout(Duration::from_secs(30), test)
             .await
@@ -5171,66 +5180,11 @@ mod tests {
     }
 
     #[test]
-    fn tag_topic_mapping_covers_all_gossipsub_tags() {
+    fn only_transactions_have_a_topic() {
         assert_eq!(tag_to_topic(Tag::Transaction), Some(algo_p2p::TX_TOPIC));
-        assert_eq!(
-            tag_to_topic(Tag::AgreementVote),
-            Some(algo_p2p::AGREEMENT_VOTE_TOPIC)
-        );
-        assert_eq!(
-            tag_to_topic(Tag::ProposalPayload),
-            Some(algo_p2p::PROPOSAL_PAYLOAD_TOPIC)
-        );
-        assert_eq!(
-            tag_to_topic(Tag::VoteBundle),
-            Some(algo_p2p::VOTE_BUNDLE_TOPIC)
-        );
-        assert_eq!(tag_to_topic(Tag::UniEnsBlockReq), None);
-
-        assert_eq!(topic_to_tag(algo_p2p::TX_TOPIC), Some(Tag::Transaction));
-        assert_eq!(
-            topic_to_tag(algo_p2p::AGREEMENT_VOTE_TOPIC),
-            Some(Tag::AgreementVote)
-        );
-        assert_eq!(
-            topic_to_tag(algo_p2p::PROPOSAL_PAYLOAD_TOPIC),
-            Some(Tag::ProposalPayload)
-        );
-        assert_eq!(
-            topic_to_tag(algo_p2p::VOTE_BUNDLE_TOPIC),
-            Some(Tag::VoteBundle)
-        );
-        assert_eq!(topic_to_tag("not-a-real-topic"), None);
-    }
-
-    #[tokio::test]
-    async fn publish_with_unmapped_tag_returns_error() {
-        let transport = P2pTransport::start(P2pTransportConfig {
-            network_id: "test-559".to_string(),
-            listen_multiaddr: None,
-            bootstrap_peers: vec![],
-            persist_peer_id: false,
-            data_dir: None,
-            private_key_path: None,
-            enable_dht_providers: true,
-            dht_mode: String::new(),
-            gossip_fanout: 4,
-            incoming_connections_limit: -1,
-            is_listen_server: false,
-            relay_messages: false,
-            force_fetch_transactions: false,
-            enable_vote_compression: true,
-            enable_gossip_service: true,
-            disable_v22_protocol: false,
-            dns_bootstrap: None,
-        })
-        .await
-        .expect("start transport");
-
-        let err = transport
-            .publish(Tag::UniEnsBlockReq, vec![1, 2, 3])
-            .expect_err("UniEnsBlockReq has no P2P gossipsub topic");
-        assert!(err.to_string().contains("no P2P gossipsub topic"));
+        for tag in [Tag::AgreementVote, Tag::ProposalPayload, Tag::VoteBundle] {
+            assert_eq!(tag_to_topic(tag), None);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -6763,7 +6717,9 @@ Connection: close
         tokio::time::sleep(Duration::from_secs(3)).await;
 
         let publish = |data: &[u8]| {
-            source.publish(Tag::Transaction, data.to_vec()).unwrap();
+            source
+                .publish(Tag::Transaction, data.to_vec(), None)
+                .unwrap();
         };
         publish(b"ignored");
         publish(b"accepted");
@@ -6794,5 +6750,46 @@ Connection: close
         for node in [source, far, middle] {
             node.stop().await;
         }
+    }
+
+    /// go `TestP2PTxTopicValidator_NoWsPeer`: a pubsub message can come before
+    /// its peer has a gossip stream.
+    #[tokio::test]
+    async fn a_pubsub_message_has_a_sender_without_a_gossip_stream() {
+        let network = "test-2867-no-stream";
+        let (node, addr) = relay_and_its_addr(plain_non_relay_config(network)).await;
+        let mut at_node = install_verdicts(&node);
+        let identity = IdentityConfig {
+            private_key_path: None,
+            data_dir: None,
+            persist_peer_id: false,
+        };
+        let mut host = P2pHost::new(&identity, network, &P2pHostConfig::default()).unwrap();
+        host.gossipsub_subscribe(algo_p2p::TX_TOPIC).unwrap();
+        host.dial(addr).unwrap();
+        let sender = host.peer_id().to_string();
+        let mut publish = tokio::time::interval(Duration::from_millis(200));
+        let mut n = 0;
+        let received = async {
+            loop {
+                tokio::select! {
+                    _ = host.next_event() => {}
+                    _ = publish.tick() => {
+                        // fails until the node's subscription is known
+                        n += 1;
+                        let message = format!("accepted {n}").into_bytes();
+                        let _ = host.gossipsub_publish(algo_p2p::TX_TOPIC, message);
+                    }
+                    msg = at_node.recv() => return msg.unwrap(),
+                }
+            }
+        };
+        let msg = tokio::time::timeout(Duration::from_secs(20), received)
+            .await
+            .expect("timed out");
+        assert_eq!(msg.sender, sender);
+        assert!(msg.sender_routing_addr.is_some());
+        assert_eq!(node.stream_peer_count(), 0);
+        node.stop().await;
     }
 }
