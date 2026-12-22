@@ -189,6 +189,7 @@ fn start_from_catchpoint(
         accounts_rebuild_synchronous_mode: sync_mode,
         catchup_block_download_retry_attempts: 0,
         handoff_min_lag_rounds: algo_ledger::sync::DEFAULT_HANDOFF_MIN_LAG_ROUNDS,
+        devmode_chain: false,
     };
     let backend = CorpusSyncBackend {
         fetcher,

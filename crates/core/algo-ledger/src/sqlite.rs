@@ -2014,12 +2014,9 @@ fn strip_asset_params_from_blob(data: &[u8]) -> Option<Vec<u8>> {
 
 /// Set or overwrite the `"z"` (UpdateRound) field in a resource msgpack blob.
 ///
-/// If `update_round` is 0, the blob is returned unmodified.
-/// Otherwise, the `"z"` key is added or replaced in the top-level msgpack map.
+/// The `"z"` key is added or replaced in the top-level msgpack map, or left out
+/// for 0, as go's `omitempty` encoding does.
 pub(crate) fn set_blob_update_round(blob: &[u8], update_round: u64) -> Vec<u8> {
-    if update_round == 0 {
-        return blob.to_vec();
-    }
     let val = match rmpv::decode::read_value(&mut &blob[..]) {
         Ok(v) => v,
         Err(_) => return blob.to_vec(),
@@ -2033,10 +2030,12 @@ pub(crate) fn set_blob_update_round(blob: &[u8], update_round: u64) -> Vec<u8> {
             pairs.push((k, v));
         }
     }
-    pairs.push((
-        rmpv::Value::String("z".into()),
-        rmpv::Value::from(update_round),
-    ));
+    if update_round != 0 {
+        pairs.push((
+            rmpv::Value::String("z".into()),
+            rmpv::Value::from(update_round),
+        ));
+    }
     let out = rmpv::Value::Map(pairs);
     let mut buf = Vec::new();
     // `write_value_str_preserving`, not `rmpv::encode::write_value`: the
@@ -2854,8 +2853,8 @@ pub struct SqliteLedger {
     /// holds a read-only snapshot connection and cannot write it directly.
     catchpoint_worker: Option<std::thread::JoinHandle<Option<String>>>,
 
-    /// Issue #2748: the `UpdateRound` stamped on accounts written while a
-    /// block is applied ([`LedgerStore::set_update_round_stamp`]); 0 outside
+    /// Issue #2748: the `UpdateRound` stamped on accounts and resources
+    /// written while a block is applied ([`LedgerStore::set_update_round_stamp`]); 0 outside
     /// of one. Cleared when the block commits or is rolled back.
     update_round_stamp: u64,
 
@@ -8917,7 +8916,7 @@ impl SqliteLedger {
     fn set_asset_holding_sql(&mut self, addr: &Address, asset_id: u64, holding: AssetHolding) {
         self.record_resource_pre_mutation(addr, asset_id, CTYPE_ASSET);
         let rowid = self.get_or_insert_rowid(addr).expect("get_or_insert_rowid");
-        let update_round = self.current_round.0;
+        let update_round = self.update_round_stamp;
 
         // Check if an existing blob has ownership (params) flag set; if so, merge.
         let data = if let Some(existing) = self.get_asset_resource_blob(rowid, asset_id) {
@@ -8931,7 +8930,6 @@ impl SqliteLedger {
         } else {
             encode_asset_holding(&holding)
         };
-        // Stamp the resource blob with the current round's UpdateRound.
         let data = set_blob_update_round(&data, update_round);
 
         self.conn
@@ -8944,7 +8942,7 @@ impl SqliteLedger {
 
     fn remove_asset_holding_sql(&mut self, addr: &Address, asset_id: u64) {
         self.record_resource_pre_mutation(addr, asset_id, CTYPE_ASSET);
-        let update_round = self.current_round.0;
+        let update_round = self.update_round_stamp;
         if let Some(rowid) = self.get_rowid(addr) {
             // Check if the blob also has ownership (asset params) data.
             if let Some(existing) = self.get_asset_resource_blob(rowid, asset_id) {
@@ -8995,7 +8993,7 @@ impl SqliteLedger {
         // Track which addresses had holdings removed for counter updates.
         let mut affected_addrs: Vec<Address> = Vec::new();
 
-        let update_round = self.current_round.0;
+        let update_round = self.update_round_stamp;
         for (rowid, data, addr_bytes) in &rows {
             let meta = inspect_resource_blob(data);
             if !meta.has_holding {
@@ -9067,7 +9065,7 @@ impl SqliteLedger {
         let rowid = self
             .get_or_insert_rowid(&record.creator)
             .expect("get_or_insert_rowid");
-        let update_round = self.current_round.0;
+        let update_round = self.update_round_stamp;
 
         // Check if an existing blob has holding flag set; if so, merge.
         let data = if let Some(existing) = self.get_asset_resource_blob(rowid, asset_id) {
@@ -9081,7 +9079,6 @@ impl SqliteLedger {
         } else {
             encode_asset_params(&record.params, &record.creator)
         };
-        // Stamp the resource blob with the current round's UpdateRound.
         let data = set_blob_update_round(&data, update_round);
 
         // Upsert into resources.
@@ -9108,7 +9105,7 @@ impl SqliteLedger {
                 self.record_resource_pre_mutation(&creator, asset_id, CTYPE_ASSET);
             }
         }
-        let update_round = self.current_round.0;
+        let update_round = self.update_round_stamp;
         // Get creator to find the rowid.
         if let Some(creator) = self.get_creator_from_assetcreators(asset_id) {
             if let Some(rowid) = self.get_rowid(&creator) {
@@ -9172,7 +9169,7 @@ impl SqliteLedger {
         let rowid = self
             .get_or_insert_rowid(&creator)
             .expect("get_or_insert_rowid");
-        let update_round = self.current_round.0;
+        let update_round = self.update_round_stamp;
 
         // Check if a local-state blob already exists at this key; if so, merge.
         let data = if let Some(existing) = self.get_app_resource_blob(rowid, app_id) {
@@ -9186,7 +9183,6 @@ impl SqliteLedger {
         } else {
             encode_app_params(&params)
         };
-        // Stamp the resource blob with the current round's UpdateRound.
         let data = set_blob_update_round(&data, update_round);
 
         self.conn
@@ -9211,7 +9207,7 @@ impl SqliteLedger {
                 self.record_resource_pre_mutation(&creator, app_id, CTYPE_APP);
             }
         }
-        let update_round = self.current_round.0;
+        let update_round = self.update_round_stamp;
         if let Some(creator) = self.get_creator_from_assetcreators(app_id) {
             if let Some(rowid) = self.get_rowid(&creator) {
                 // Check if the blob also has holding (local state) data.
@@ -9274,7 +9270,7 @@ impl SqliteLedger {
     fn set_app_local_state_sql(&mut self, addr: &Address, app_id: u64, local_state: AppLocalState) {
         self.record_resource_pre_mutation(addr, app_id, CTYPE_APP);
         let rowid = self.get_or_insert_rowid(addr).expect("get_or_insert_rowid");
-        let update_round = self.current_round.0;
+        let update_round = self.update_round_stamp;
 
         // Check if an app-params blob already exists at this key; if so, merge.
         let data = if let Some(existing) = self.get_app_resource_blob(rowid, app_id) {
@@ -9288,7 +9284,6 @@ impl SqliteLedger {
         } else {
             encode_app_local_state(&local_state)
         };
-        // Stamp the resource blob with the current round's UpdateRound.
         let data = set_blob_update_round(&data, update_round);
 
         self.conn
@@ -9301,7 +9296,7 @@ impl SqliteLedger {
 
     fn remove_app_local_state_sql(&mut self, addr: &Address, app_id: u64) {
         self.record_resource_pre_mutation(addr, app_id, CTYPE_APP);
-        let update_round = self.current_round.0;
+        let update_round = self.update_round_stamp;
         if let Some(rowid) = self.get_rowid(addr) {
             // Check if the blob also has ownership (app params) data.
             if let Some(existing) = self.get_app_resource_blob(rowid, app_id) {
@@ -9352,7 +9347,7 @@ impl SqliteLedger {
         // Track affected addresses and their local schemas for counter updates.
         let mut affected: Vec<(Address, StateSchema)> = Vec::new();
 
-        let update_round = self.current_round.0;
+        let update_round = self.update_round_stamp;
         for (rowid, data, addr_bytes) in &rows {
             let meta = inspect_resource_blob(data);
             if !meta.has_holding {

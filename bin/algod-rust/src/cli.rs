@@ -162,10 +162,6 @@ pub enum Commands {
         #[arg(long)]
         trie: bool,
 
-        /// Path to Go's tracker.db for trie root conformance comparison.
-        #[arg(long)]
-        compare_trie_db: Option<PathBuf>,
-
         /// Compare AVM-evaluated EvalDeltas against the recorded ones and report mismatch
         /// statistics. With this flag EVERY block is evaluated and compared; without it only
         /// blocks containing an application call are executed (like go-algorand) and the rest

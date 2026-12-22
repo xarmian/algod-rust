@@ -5018,23 +5018,6 @@ pub(crate) fn reward_participants(txn: &algo_types::Transaction) -> Vec<Address>
     addrs
 }
 
-/// Whether `addr` is credited by a `pay` through `apply_pay` (receiver or
-/// close-to) rather than being the sender.
-///
-/// This is the one place the two halves of go's `Move` meet: the rewards
-/// pass brings a credited account up to the rewards level *when it exists*,
-/// but skips the write for an empty/absent one (go's
-/// `!amt.IsZero() || units > 0 || !UnfundedSenders` write guard), and
-/// `apply_pay` then stamps the account it actually credits via
-/// `apply_rewards`. For an account the pass already updated that second call
-/// is a no-op (`rewards_base == level`); for a skipped account its balance is
-/// 0, so it earns nothing -- the two halves never both pay out.
-fn is_pay_credit_role(txn: &algo_types::Transaction, addr: &Address) -> bool {
-    txn.txn_type == "pay"
-        && *addr != txn.sender
-        && (*addr == txn.receiver || *addr == txn.close_remainder_to)
-}
-
 /// Testnet genesis hash (`JBR3KGFEWPEE5SAQ6IWU6EEBZMHXD4CZU6WCBXWGF57XBZIJHIRA`),
 /// the only network go's `workaroundOverspentRewards` patches.
 pub(crate) const TESTNET_GENESIS_HASH: [u8; 32] = [
@@ -5168,6 +5151,14 @@ pub(crate) struct RewardsPassOutcome {
     pub close_rewards: u64,
 }
 
+/// Whether go's `Move` (`ledger/eval/eval.go`) writes an account with `balance`
+/// when `amount` moves from or to it: "only write the change if it's meaningful
+/// (or required by old code)". An unwritten account is not part of the round's
+/// delta, so its `UpdateRound`, and with it the catchpoint label, stays.
+fn move_writes(amount: u64, balance: u64, consensus: &ConsensusParams) -> bool {
+    amount > 0 || balance / consensus.reward_unit.max(1) > 0 || !consensus.unfunded_senders
+}
+
 /// go's per-transaction `WithUpdatedRewards` pass over the transaction's
 /// participants (`roundCowState.Move`, `ledger/eval/eval.go` L567-618),
 /// shared by top-level transactions and inner transactions (go's
@@ -5187,58 +5178,11 @@ pub(crate) fn apply_rewards_pass<L: crate::store_trait::LedgerStore>(
         let mut account = account_before.clone();
         let reward = apply_rewards(&mut account, rewards_level)?;
 
-        // UnfundedSenders (go-algorand v34+, `config/consensus.go`):
-        // don't force a zero-balance account into on-disk existence
-        // merely by bumping its RewardsBase, when this transaction
-        // doesn't otherwise move algos through it. Mirrors go's
-        // `roundCowState.Move` (`ledger/eval/eval.go`), whose
-        // fee-payment call site (`cs.Move(tx.Sender, ep.Specials.FeeSink,
-        // tx.Fee, ...)`, `ledger/eval/eval.go`) writes the sender's
-        // updated account only if
-        // `!amt.IsZero() || fromBal.RewardUnits(...) > 0 ||
-        // !proto.UnfundedSenders`. Scoped here to the sender/fee case,
-        // the one universally-applicable across every txn type (every
-        // transaction's sender pays `txn.fee`, possibly zero under fee
-        // pooling); other reward_addrs roles keep the unconditional
-        // write.
-        //
-        // Issue #1654: the same `Move` guard applies to the payment
-        // receiver -- a zero-amount `pay` to a zero-balance account must
-        // not write it (live mainnet block 65539696 paid 0 to a
-        // non-existent account; the rewards write made it non-default
-        // and tripped the min-balance check).
-        //
-        // The pass only visits `reward_participants` (fee payer, pay receiver
-        // and close-to), so the asset-participant cases of issue #1654
-        // (live mainnet block 65582745) cannot arise here any more: go never
-        // runs `Move` on them (see `reward_participants`).
-        let unwritten_sender = *addr == txn.sender && txn.fee == 0;
-        let unwritten_pay_receiver = *addr != txn.sender
-            && *addr == txn.receiver
-            && txn.txn_type == "pay"
-            && txn.amount == 0;
-        // Issue #1729: the receiver and close-to target of a `pay` are
-        // written by go's `Move` only when it actually credits them
-        // (`!amt.IsZero() || units > 0 || !UnfundedSenders`), each time
-        // after `WithUpdatedRewards`. `apply_pay` performs that
-        // credit and brings both up to the current level via
-        // `apply_rewards`, so an empty (absent/default) receiver or
-        // close-to target is left untouched by this pass and stamped there.
-        let pay_credit_role = is_pay_credit_role(txn, addr);
-        let unwritten_role = unwritten_sender || pay_credit_role;
-        let skip_write = consensus.unfunded_senders
-            && unwritten_role
-            && account_before.micro_algos == 0
-            && reward == 0
-            && (unwritten_sender
-                || unwritten_pay_receiver
-                // Issue #1669 (live mainnet block 65668288): an account
-                // that was zeroed earlier may linger as a default
-                // record; go treats it exactly like a missing one.
-                || store
-                    .get_account(addr)
-                    .is_none_or(|a| a.is_empty()));
-        if !skip_write {
+        // Here only the fee has moved: `apply_pay` brings the accounts it
+        // credits up to the level itself (go runs `WithUpdatedRewards` in each
+        // `Move`), so an account the payment does not credit stays unwritten.
+        let moved = if *addr == txn.sender { txn.fee } else { 0 };
+        if move_writes(moved, account_before.micro_algos, consensus) {
             store.set_account(addr, account);
         }
 
@@ -5505,63 +5449,6 @@ fn apply_transaction_inner_body<L: crate::store_trait::LedgerStore>(
         // creatable IDs from subsequent app calls use fresh counter values.
         ctx.txn_counter.set(ctx.txn_counter.get() + 1);
 
-        // Set update_round on all touched accounts (including fee_sink).
-        // This tracks which round last modified each account, used by the
-        // Merkle trie V6 hash builder as affinity bytes.
-        for addr in snapshot_addrs {
-            // UnfundedSenders (v34+): the sender-specific skip-write above
-            // (rewards loop, `apply_fee`) is only meaningful if this
-            // bookkeeping pass doesn't independently force the same
-            // zero-balance sender into existence just to record
-            // `update_round`. Mirrors go's real update-round tracking,
-            // which only ever touches an account that some other write
-            // path actually persisted (`putAccount`) this round.
-            //
-            // Issue #1654: likewise for the receiver of a zero-amount `pay`
-            // (go's `Move` never writes it), otherwise this stamp leaves a
-            // zero-balance stub with a non-zero `update_round`, which is not
-            // `AccountData::default()` and trips the min-balance check on
-            // the next zero-amount pay to the same account (live mainnet
-            // block 65539712, after 65539696 created the stub).
-            let is_unwritten_pay_receiver = *addr == txn.receiver
-                && txn.txn_type == "pay"
-                && txn.amount == 0
-                && txn.close_remainder_to.is_zero();
-            if ctx.consensus.unfunded_senders
-                && (*addr == txn.sender || is_unwritten_pay_receiver)
-                && store.get_account(addr).is_none()
-            {
-                continue;
-            }
-            // Issue #1654 (live mainnet block 65560235): an address that is
-            // merely *referenced* (foreign accounts, app-call accounts) and
-            // that nothing wrote does not exist, and must not be created by
-            // this bookkeeping pass -- the resulting zero-balance stub has a
-            // non-zero `update_round`, is not `AccountData::default()`, and
-            // trips the min-balance check of the next transaction touching it.
-            if store.get_account(addr).is_none() {
-                continue;
-            }
-            let mut account = store.get_or_default_account(addr);
-            // Issue #1660: an inner transaction that closed its sender out
-            // (go's `CloseAccount` zeroes the whole record) leaves a zeroed
-            // account that go deletes and that its once-per-top-level
-            // `checkMinBalance` skips. Stamping `update_round` here would
-            // turn it into a non-default balance-0 record, which the
-            // post-top-level minimum-balance sweep over inner participants
-            // then rejects (live mainnet block 65589704). Issue #1669 (block
-            // 65668288): the same holds at depth 0 for an account that is only
-            // a participant (an `aclose` target that was zeroed earlier) or
-            // that this transaction closed out: go deletes a zeroed record.
-            if account.is_empty() {
-                continue;
-            }
-            if account.update_round < ctx.round {
-                account.update_round = ctx.round;
-                store.set_account(addr, account);
-            }
-        }
-
         Ok(apply_data)
     }
 }
@@ -5630,23 +5517,15 @@ fn apply_fee<L: crate::store_trait::LedgerStore>(
     }
     let mut sender_account = sender_account_before.clone();
     sender_account.micro_algos -= fee;
-    // UnfundedSenders (go-algorand v34+, `config/consensus.go`): mirrors
-    // go's `roundCowState.Move` (`ledger/eval/eval.go`) fee-payment call
-    // site (`cs.Move(tx.Sender, ep.Specials.FeeSink, tx.Fee, ...)`,
-    // `ledger/eval/eval.go`), which writes the sender's updated account only
-    // if `!amt.IsZero() || fromBal.RewardUnits(...) > 0 || !proto.
-    // UnfundedSenders`. A zero-fee transaction from a genuinely
-    // zero-balance sender must not be forced into on-disk existence by
-    // this fee no-op write. Before v34, the write always happens.
-    let skip_write =
-        consensus.unfunded_senders && fee == 0 && sender_account_before.micro_algos == 0;
-    if !skip_write {
+    if move_writes(fee, sender_account_before.micro_algos, consensus) {
         store.set_account(sender, sender_account);
     }
 
     let mut fee_sink_account = store.get_or_default_account(fee_sink);
-    fee_sink_account.micro_algos += fee;
-    store.set_account(fee_sink, fee_sink_account);
+    if move_writes(fee, fee_sink_account.micro_algos, consensus) {
+        fee_sink_account.micro_algos += fee;
+        store.set_account(fee_sink, fee_sink_account);
+    }
 
     if sender != fee_sink {
         ctx.fees_collected
@@ -5780,15 +5659,9 @@ pub fn apply_pay<L: crate::store_trait::LedgerStore>(
         if sender.micro_algos < txn.amount {
             return Err(overspend_rejected(&txn.sender, &sender, txn.amount));
         }
-        sender.micro_algos -= txn.amount;
-        // Issue #1654 (live mainnet block 65561121, zero-fee zero-amount
-        // self-payments from a non-existent account): go's `Move` writes the
-        // sender only when `!amt.IsZero() || rewardUnits > 0 ||
-        // !UnfundedSenders`. Writing an account that does not exist
-        // materialises a stub that the update-round pass then stamps,
-        // leaving a non-default zero-balance account that fails the
-        // min-balance check of the next transaction touching it.
-        if txn.amount > 0 || store.get_account(&txn.sender).is_some() {
+        if move_writes(txn.amount, sender.micro_algos, consensus) {
+            crate::rewards::apply_rewards(&mut sender, rewards_level)?;
+            sender.micro_algos -= txn.amount;
             store.set_account(&txn.sender, sender);
         }
 
