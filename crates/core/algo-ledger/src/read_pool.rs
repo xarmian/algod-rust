@@ -1154,19 +1154,14 @@ impl LedgerReadPool {
         Ok((round, out))
     }
 
-    /// Lock-free `SqliteLedger::online_circulation_at_round` (go's
-    /// `onlineCirculation`): the per-round supply snapshot else the current
-    /// aggregate, less the stake expired by `vote_rnd` when the committed
-    /// tip's protocol excludes it. Everything is read in one snapshot.
-    ///
-    /// [`PoolRead::Fallback`] when the answer is not certain to equal the
-    /// locked one: `round` above the committed round, no committed tip block
-    /// to take the protocol from, an unreadable header or row, or any SQL
-    /// error. The locked path then decides (and reports its own errors).
+    /// Lock-free `SqliteLedger::online_circulation_at_round`, read in one
+    /// snapshot. [`PoolRead::Fallback`] when that has no answer, as for a round
+    /// that is not committed: the locked path then decides, and reports its
+    /// own errors.
     pub fn online_circulation_at_round(&self, round: u64, vote_rnd: u64) -> PoolRead<u64> {
         let res = self.with_conn(|c| {
             let tx = c.unchecked_transaction()?;
-            let v = circulation_in_snapshot(&tx, round, vote_rnd)?;
+            let v = crate::sqlite::online_circulation(&tx, round, vote_rnd).ok();
             tx.commit()?;
             Ok(v)
         });
@@ -1175,105 +1170,6 @@ impl LedgerReadPool {
             _ => PoolRead::Fallback,
         }
     }
-}
-
-/// `Ok(None)` = cannot answer authoritatively (see
-/// [`LedgerReadPool::online_circulation_at_round`]).
-fn circulation_in_snapshot(
-    c: &Connection,
-    round: u64,
-    vote_rnd: u64,
-) -> Result<Option<u64>, rusqlite::Error> {
-    let committed: Option<i64> = c
-        .prepare_cached("SELECT rnd FROM acctrounds WHERE id = 'acctbase'")?
-        .query_row([], |row| row.get(0))
-        .optional()?;
-    let committed = match committed {
-        Some(v) if round <= v.max(0) as u64 => v.max(0) as u64,
-        _ => return Ok(None),
-    };
-
-    // Per-round supply snapshot, else the current aggregate.
-    let tail: Option<Vec<u8>> = c
-        .prepare_cached("SELECT data FROM onlineroundparamstail WHERE rnd = ?1")?
-        .query_row(params![round as i64], |row| row.get(0))
-        .optional()?;
-    let total = match tail {
-        Some(data) => {
-            let Ok(value) = rmpv::decode::read_value(&mut &data[..]) else {
-                return Ok(None);
-            };
-            let mut online = 0u64;
-            if let Some(map) = value.as_map() {
-                for (k, v) in map {
-                    if k.as_str() == Some("online") {
-                        online = v.as_u64().unwrap_or(0);
-                        break;
-                    }
-                }
-            }
-            online
-        }
-        // Issue #2701: a round outside the history is an error in go
-        // (`roundParamsOffset`); the locked path reports it.
-        None => return Ok(None),
-    };
-
-    // The ledger's current protocol is the committed tip block's.
-    let proto: Option<String> = c
-        .prepare_cached("SELECT proto FROM blockdb.blocks WHERE rnd = ?1")?
-        .query_row(params![committed as i64], |row| row.get(0))
-        .optional()?;
-    let Some(proto) = proto else {
-        return Ok(None);
-    };
-    let exclude = algo_types::consensus::consensus_params_for_version(&proto)
-        .map(|p| p.exclude_expired_circulation)
-        .unwrap_or(false);
-    if !exclude || round == 0 {
-        return Ok(Some(total));
-    }
-
-    let hdr: Option<Vec<u8>> = c
-        .prepare_cached("SELECT hdrdata FROM blockdb.blocks WHERE rnd = ?1")?
-        .query_row(params![round as i64], |row| row.get(0))
-        .optional()?;
-    let Some(rewards_level) = hdr
-        .and_then(|h| BlockHeader::decode_from_bytes(&h).ok())
-        .map(|h| h.rewards_level)
-    else {
-        return Ok(None);
-    };
-
-    let mut stmt = c.prepare_cached(
-        "SELECT o.data FROM onlineaccounts o \
-         WHERE o.votelastvalid != 0 AND o.votelastvalid < ?2 \
-           AND o.updround = (SELECT MAX(i.updround) FROM onlineaccounts i \
-                             WHERE i.address = o.address AND i.updround <= ?1)",
-    )?;
-    let rows = stmt.query_map(params![round as i64, vote_rnd as i64], |row| {
-        row.get::<_, Vec<u8>>(0)
-    })?;
-    let mut expired: u64 = 0;
-    for row in rows {
-        let data = row?;
-        let Ok(mut account) = decode_online_account_data(&data) else {
-            return Ok(None);
-        };
-        if account.vote_last_valid == 0 || vote_rnd <= account.vote_last_valid {
-            continue;
-        }
-        if rewards_level >= account.rewards_base
-            && crate::rewards::apply_rewards(&mut account, rewards_level).is_err()
-        {
-            return Ok(None);
-        }
-        let Some(sum) = expired.checked_add(account.micro_algos) else {
-            return Ok(None);
-        };
-        expired = sum;
-    }
-    Ok(Some(total.saturating_sub(expired)))
 }
 
 /// Lazily resolved handle to a ledger's [`LedgerReadPool`], held by the REST

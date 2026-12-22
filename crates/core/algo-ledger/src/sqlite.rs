@@ -36,6 +36,8 @@ use algo_types::{
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::catchpoint::msgp_compat;
+use crate::catchpoint::types::CatchpointResourcesData;
 use crate::catchpoint::verify::{encode_mixed_map, encode_msgpack_uint};
 use crate::lease::LeaseTable;
 use crate::rewards::{normalized_online_balance, REWARD_UNITS};
@@ -459,6 +461,131 @@ pub(crate) fn encode_online_round_params_data(
         entries.push(("rwdlvl", encode_msgpack_uint(rewards_level)));
     }
     encode_mixed_map(&entries)
+}
+
+/// What `onlineroundparamstail` has of `round` (go's `OnlineRoundParamsData`):
+/// the online supply, the rewards level and the protocol. A row written before
+/// algod-rust recorded the last two (issue #2748) has an empty protocol.
+fn online_round_params(
+    c: &Connection,
+    round: u64,
+) -> Result<Option<(u64, u64, String)>, AlgoError> {
+    let err = |e: &dyn std::fmt::Display| AlgoError::Ledger {
+        message: format!("read online round params of round {round}: {e}"),
+    };
+    let data: Option<Vec<u8>> = c
+        .prepare_cached("SELECT data FROM onlineroundparamstail WHERE rnd = ?1")
+        .and_then(|mut s| {
+            s.query_row(params![round as i64], |row| row.get(0))
+                .optional()
+        })
+        .map_err(|e| err(&e))?;
+    let Some(data) = data else {
+        return Ok(None);
+    };
+    let value = rmpv::decode::read_value(&mut &data[..]).map_err(|e| err(&e))?;
+    let field = |name: &str| {
+        let mut fields = value.as_map().into_iter().flatten();
+        fields.find_map(|(k, v)| (k.as_str() == Some(name)).then_some(v))
+    };
+    let number = |name| field(name).and_then(|v| v.as_u64()).unwrap_or(0);
+    let proto = field("proto").and_then(|v| v.as_str()).unwrap_or_default();
+    Ok(Some((number("online"), number("rwdlvl"), proto.to_owned())))
+}
+
+/// The stake online at `round` that can vote in `vote_rnd`, which agreement
+/// weighs sortition against: go `onlineAccounts.onlineCirculation`
+/// (`ledger/acctonline.go`). The protocol and the rewards level are those of
+/// `round`, and like go this fails for a round outside the history rather than
+/// answer with another round's stake (issue #2701).
+pub(crate) fn online_circulation(
+    c: &Connection,
+    round: u64,
+    vote_rnd: u64,
+) -> Result<u64, AlgoError> {
+    match online_round_params(c, round)? {
+        Some((supply, ..)) => exclude_expired(c, supply, round, vote_rnd),
+        None => Err(AlgoError::Ledger {
+            message: format!(
+                "online circulation: round {round} is not in the online round params \
+                 history (go: RoundOffsetError)"
+            ),
+        }),
+    }
+}
+
+/// `total`, the online stake of `round`, without that of accounts whose keys
+/// end before `vote_rnd`, if the protocol of `round` excludes it. go excludes
+/// nothing from round 0, whose balances are used for the first rounds.
+fn exclude_expired(
+    c: &Connection,
+    total: u64,
+    round: u64,
+    vote_rnd: u64,
+) -> Result<u64, AlgoError> {
+    if round == 0 {
+        return Ok(total);
+    }
+    let (level, proto) = match online_round_params(c, round)? {
+        Some((_, level, proto)) if !proto.is_empty() => (level, proto),
+        // The block they are taken from has them too.
+        _ => {
+            let hdr: Vec<u8> = c
+                .prepare_cached("SELECT hdrdata FROM blockdb.blocks WHERE rnd = ?1")
+                .and_then(|mut s| s.query_row(params![round as i64], |row| row.get(0)))
+                .map_err(|e| AlgoError::Ledger {
+                    message: format!("online circulation: header of round {round}: {e}"),
+                })?;
+            let hdr = BlockHeader::decode_from_bytes(&hdr)?;
+            (hdr.rewards_level, hdr.current_protocol)
+        }
+    };
+    let params = algo_types::consensus::consensus_params_for_version(&proto);
+    if !params.is_some_and(|p| p.exclude_expired_circulation) {
+        return Ok(total);
+    }
+    let expired = expired_online_stake(c, round, vote_rnd, level)?;
+    total.checked_sub(expired).ok_or_else(|| AlgoError::Ledger {
+        message: format!("onlineTotals: overflow subtracting {expired} from {total}"),
+    })
+}
+
+/// go `onlineAccounts.expiredOnlineCirculation`: the stake, with the rewards
+/// pending at `rewards_level`, of every account online at `round` whose keys end
+/// before `vote_rnd`.
+fn expired_online_stake(
+    c: &Connection,
+    round: u64,
+    vote_rnd: u64,
+    rewards_level: u64,
+) -> Result<u64, AlgoError> {
+    let err = |e: rusqlite::Error| AlgoError::Ledger {
+        message: format!("read the expired online accounts of round {round}: {e}"),
+    };
+    // A row of an account that went offline has no `votelastvalid`.
+    let mut stmt = c
+        .prepare_cached(
+            "SELECT o.data FROM onlineaccounts o \
+             WHERE o.votelastvalid != 0 AND o.votelastvalid < ?2 \
+               AND o.updround = (SELECT MAX(i.updround) FROM onlineaccounts i \
+                                 WHERE i.address = o.address AND i.updround <= ?1)",
+        )
+        .map_err(err)?;
+    let mut rows = stmt
+        .query(params![round as i64, vote_rnd as i64])
+        .map_err(err)?;
+    let mut expired: u64 = 0;
+    while let Some(row) = rows.next().map_err(err)? {
+        let data: Vec<u8> = row.get(0).map_err(err)?;
+        let account = decode_online_account_data(&data)?;
+        let stake = crate::rewards::balance_with_rewards(&account, rewards_level)?;
+        expired = expired
+            .checked_add(stake)
+            .ok_or_else(|| AlgoError::Ledger {
+                message: "ExpiredOnlineCirculation: overflow totaling expired stake".into(),
+            })?;
+    }
+    Ok(expired)
 }
 
 /// Directory of a ledger's catchpoint first stages (go: the tracker's
@@ -1061,100 +1188,57 @@ pub(crate) fn encode_account_data(acct: &AccountData) -> Vec<u8> {
     algo_codec::canonical_encode_base_account_data(acct)
 }
 
-/// `Value::as_slice` for the borrowed form: only msgpack `bin` counts.
-fn vref_bytes<'a>(v: &rmpv::ValueRef<'a>) -> Option<&'a [u8]> {
-    match v {
-        rmpv::ValueRef::Binary(b) => Some(b),
-        _ => None,
+pub(crate) fn decode_account_data(data: &[u8]) -> Result<AccountData, AlgoError> {
+    let d = msgp_compat::decode_base_account_data(data).map_err(|e| row_error("accountbase", e))?;
+    Ok(AccountData {
+        status: AccountStatus::from(d.status),
+        micro_algos: d.micro_algos,
+        rewards_base: d.rewards_base,
+        rewarded_micro_algos: d.rewarded_micro_algos,
+        auth_addr: set(d.auth_addr).map(Address),
+        total_app_schema: StateSchema {
+            num_uint: d.total_app_schema_num_uint,
+            num_byte_slice: d.total_app_schema_num_byte_slice,
+        },
+        total_extra_app_pages: d.total_extra_app_pages,
+        total_created_assets: d.total_asset_params,
+        total_assets_opted_in: d.total_assets,
+        total_created_apps: d.total_app_params,
+        total_apps_opted_in: d.total_app_local_states,
+        total_boxes: d.total_boxes,
+        total_box_bytes: d.total_box_bytes,
+        incentive_eligible: d.incentive_eligible,
+        last_proposed: d.last_proposed,
+        last_heartbeat: d.last_heartbeat,
+        vote_id: set(d.vote_id),
+        selection_id: set(d.selection_id),
+        vote_first_valid: d.vote_first_valid,
+        vote_last_valid: d.vote_last_valid,
+        vote_key_dilution: d.vote_key_dilution,
+        state_proof_id: set(d.state_proof_id),
+        update_round: d.update_round,
+        ..Default::default()
+    })
+}
+
+/// A field go leaves out of the row when it is all zero.
+fn set<const N: usize>(bytes: [u8; N]) -> Option<[u8; N]> {
+    (bytes != [0; N]).then_some(bytes)
+}
+
+fn row_error(table: &str, e: crate::catchpoint::CatchpointError) -> AlgoError {
+    AlgoError::Ledger {
+        message: format!("decode {table} data error: {e}"),
     }
 }
 
-pub(crate) fn decode_account_data(data: &[u8]) -> Result<AccountData, AlgoError> {
-    // Borrowed decode (`ValueRef`): no per-key/per-value allocation, which
-    // matters for scans over every online account (issue #1817).
-    let val: rmpv::ValueRef<'_> =
-        rmpv::decode::read_value_ref(&mut &data[..]).map_err(|e| AlgoError::Ledger {
-            message: format!("msgpack decode error: {e}"),
-        })?;
+/// A row of `resources`, read as go does.
+fn decode_resource(data: &[u8]) -> Result<CatchpointResourcesData, AlgoError> {
+    msgp_compat::decode_resources_data(data).map_err(|e| row_error("resources", e))
+}
 
-    let map = match val {
-        rmpv::ValueRef::Map(m) => m,
-        _ => {
-            return Err(AlgoError::Ledger {
-                message: "expected msgpack map for AccountData".into(),
-            })
-        }
-    };
-
-    let mut acct = AccountData::default();
-
-    for (k, v) in map {
-        let key = match &k {
-            rmpv::ValueRef::String(s) => s.as_str().unwrap_or(""),
-            _ => "",
-        };
-        match key {
-            "a" => acct.status = AccountStatus::from(v.as_u64().unwrap_or(0) as u8),
-            "b" => acct.micro_algos = v.as_u64().unwrap_or(0),
-            "c" => acct.rewards_base = v.as_u64().unwrap_or(0),
-            "d" => acct.rewarded_micro_algos = v.as_u64().unwrap_or(0),
-            "e" => {
-                if let Some(bytes) = vref_bytes(&v) {
-                    if bytes.len() == 32 {
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(bytes);
-                        acct.auth_addr = Some(Address(arr));
-                    }
-                }
-            }
-            "f" => acct.total_app_schema.num_uint = v.as_u64().unwrap_or(0),
-            "g" => acct.total_app_schema.num_byte_slice = v.as_u64().unwrap_or(0),
-            "h" => acct.total_extra_app_pages = v.as_u64().unwrap_or(0) as u32,
-            "i" => acct.total_created_assets = v.as_u64().unwrap_or(0),
-            "j" => acct.total_assets_opted_in = v.as_u64().unwrap_or(0),
-            "k" => acct.total_created_apps = v.as_u64().unwrap_or(0),
-            "l" => acct.total_apps_opted_in = v.as_u64().unwrap_or(0),
-            "m" => acct.total_boxes = v.as_u64().unwrap_or(0),
-            "n" => acct.total_box_bytes = v.as_u64().unwrap_or(0),
-            "o" => acct.incentive_eligible = matches!(v, rmpv::ValueRef::Boolean(true)),
-            "p" => acct.last_proposed = v.as_u64().unwrap_or(0),
-            "q" => acct.last_heartbeat = v.as_u64().unwrap_or(0),
-            "A" => {
-                if let Some(bytes) = vref_bytes(&v) {
-                    if bytes.len() == 32 {
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(bytes);
-                        acct.vote_id = Some(arr);
-                    }
-                }
-            }
-            "B" => {
-                if let Some(bytes) = vref_bytes(&v) {
-                    if bytes.len() == 32 {
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(bytes);
-                        acct.selection_id = Some(arr);
-                    }
-                }
-            }
-            "C" => acct.vote_first_valid = v.as_u64().unwrap_or(0),
-            "D" => acct.vote_last_valid = v.as_u64().unwrap_or(0),
-            "E" => acct.vote_key_dilution = v.as_u64().unwrap_or(0),
-            "F" => {
-                if let Some(bytes) = vref_bytes(&v) {
-                    if bytes.len() == 64 {
-                        let mut arr = [0u8; 64];
-                        arr.copy_from_slice(bytes);
-                        acct.state_proof_id = Some(arr);
-                    }
-                }
-            }
-            "z" => acct.update_round = v.as_u64().unwrap_or(0),
-            _ => {} // ignore unknown fields
-        }
-    }
-
-    Ok(acct)
+fn decode_teal_key_value(raw: &[u8]) -> Result<BTreeMap<Vec<u8>, TealValue>, AlgoError> {
+    msgp_compat::decode_teal_key_value(raw).map_err(|e| row_error("resources", e))
 }
 
 /// Encode `account`'s online-relevant fields to the byte form stored in
@@ -1218,25 +1302,14 @@ fn to_base_online_account_data(acct: &AccountData) -> algo_codec::BaseOnlineAcco
 /// `onlineAccountsNewRoundImpl` both use), so this reconstructs `status`
 /// from that rather than persisting it as a field.
 pub(crate) fn decode_online_account_data(data: &[u8]) -> Result<AccountData, AlgoError> {
-    let base =
-        crate::catchpoint::msgp_compat::decode_base_online_account_data(data).map_err(|e| {
-            AlgoError::Ledger {
-                message: format!("decode onlineaccounts data error: {e}"),
-            }
-        })?;
-
-    let zero32 = [0u8; 32];
-    let zero64 = [0u8; 64];
-    let vote_id = (base.vote_id != zero32).then_some(base.vote_id);
-    let selection_id = (base.selection_id != zero32).then_some(base.selection_id);
-    let state_proof_id = (base.state_proof_id != zero64).then_some(base.state_proof_id);
-
+    let base = msgp_compat::decode_base_online_account_data(data)
+        .map_err(|e| row_error("onlineaccounts", e))?;
     let mut acct = AccountData {
         micro_algos: base.micro_algos,
         rewards_base: base.rewards_base,
-        vote_id,
-        selection_id,
-        state_proof_id,
+        vote_id: set(base.vote_id),
+        selection_id: set(base.selection_id),
+        state_proof_id: set(base.state_proof_id),
         vote_first_valid: base.vote_first_valid,
         vote_last_valid: base.vote_last_valid,
         vote_key_dilution: base.vote_key_dilution,
@@ -1278,28 +1351,11 @@ pub fn encode_asset_holding_with_round(h: &AssetHolding, update_round: u64) -> V
 }
 
 pub(crate) fn decode_asset_holding(data: &[u8]) -> Result<AssetHolding, AlgoError> {
-    let val: rmpv::Value =
-        rmpv::decode::read_value(&mut &data[..]).map_err(|e| AlgoError::Ledger {
-            message: format!("msgpack decode: {e}"),
-        })?;
-    let map = match val {
-        rmpv::Value::Map(m) => m,
-        _ => {
-            return Err(AlgoError::Ledger {
-                message: "expected map for asset holding".into(),
-            })
-        }
-    };
-
-    let mut h = AssetHolding::default();
-    for (k, v) in map {
-        match k.as_str().unwrap_or("") {
-            "l" => h.amount = v.as_u64().unwrap_or(0),
-            "m" => h.frozen = v.as_bool().unwrap_or(false),
-            _ => {}
-        }
-    }
-    Ok(h)
+    let d = decode_resource(data)?;
+    Ok(AssetHolding {
+        amount: d.amount,
+        frozen: d.frozen,
+    })
 }
 
 pub(crate) fn encode_asset_params(p: &AssetParams, creator: &Address) -> Vec<u8> {
@@ -1337,147 +1393,20 @@ pub fn encode_asset_params_with_round(
 }
 
 pub(crate) fn decode_asset_params(data: &[u8]) -> Result<AssetParams, AlgoError> {
-    let val: rmpv::Value =
-        rmpv::decode::read_value(&mut &data[..]).map_err(|e| AlgoError::Ledger {
-            message: format!("msgpack decode: {e}"),
-        })?;
-    let map = match val {
-        rmpv::Value::Map(m) => m,
-        _ => {
-            return Err(AlgoError::Ledger {
-                message: "expected map for asset params".into(),
-            })
-        }
-    };
-
-    let mut p = AssetParams::default();
-    for (k, v) in map {
-        match k.as_str().unwrap_or("") {
-            "a" => p.total = v.as_u64().unwrap_or(0),
-            "b" => {
-                let raw = v.as_u64().unwrap_or(0);
-                p.decimals = u32::try_from(raw).map_err(|_| AlgoError::Ledger {
-                    message: format!("asset decimals {raw} exceeds u32::MAX"),
-                })?;
-            }
-            "c" => p.default_frozen = v.as_bool().unwrap_or(false),
-            // Issue #1608: `Value::as_slice()`, not `as_str()` -- go's
-            // `string`-typed unit_name/asset_name/url are not
-            // UTF-8-validated on the wire, and `as_str()` returns `None`
-            // for a msgpack "str" whose payload is invalid UTF-8 (unlike
-            // `as_slice()`, which returns the raw bytes for both `String`
-            // and `Binary` values regardless of validity).
-            "d" => {
-                if let Some(bytes) = v.as_slice() {
-                    p.unit_name = bytes.to_vec();
-                }
-            }
-            "e" => {
-                if let Some(bytes) = v.as_slice() {
-                    p.asset_name = bytes.to_vec();
-                }
-            }
-            "f" => {
-                if let Some(bytes) = v.as_slice() {
-                    p.url = bytes.to_vec();
-                }
-            }
-            "g" => {
-                if let Some(bytes) = v.as_slice() {
-                    let mut arr = [0u8; 32];
-                    let len = bytes.len().min(32);
-                    arr[..len].copy_from_slice(&bytes[..len]);
-                    p.metadata_hash = Some(arr);
-                }
-            }
-            "h" => {
-                if let Some(bytes) = v.as_slice() {
-                    if bytes.len() == 32 {
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(bytes);
-                        p.manager = Some(Address(arr));
-                    }
-                }
-            }
-            "i" => {
-                if let Some(bytes) = v.as_slice() {
-                    if bytes.len() == 32 {
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(bytes);
-                        p.reserve = Some(Address(arr));
-                    }
-                }
-            }
-            "j" => {
-                if let Some(bytes) = v.as_slice() {
-                    if bytes.len() == 32 {
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(bytes);
-                        p.freeze = Some(Address(arr));
-                    }
-                }
-            }
-            "k" => {
-                if let Some(bytes) = v.as_slice() {
-                    if bytes.len() == 32 {
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(bytes);
-                        p.clawback = Some(Address(arr));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(p)
-}
-
-// Note: pre-PLAN-189 `encode_teal_key_value` (which emitted binary-keyed
-// rmpv::Value::Maps) was deleted in TASK-193 — every TEAL kv write path
-// now flows through `algo_codec::canonical_encode_teal_key_value`, which
-// produces Go's `map[string]TealValue` shape (msgpack STRING keys with
-// raw byte content). `decode_teal_key_value` remains tolerant of both
-// shapes for back-compat with legacy on-disk rows.
-
-fn decode_teal_key_value(val: &rmpv::Value) -> BTreeMap<Vec<u8>, TealValue> {
-    let mut result = BTreeMap::new();
-    if let rmpv::Value::Map(pairs) = val {
-        for (k, v) in pairs {
-            // Canonical Go `map[string]TealValue` writes keys as msgpack
-            // STRINGS holding raw bytes (`rmpv::Utf8String::as_bytes`
-            // returns them regardless of UTF-8 validity). TASK-196
-            // removed the legacy binary-key tolerance — only canonical
-            // shape is accepted.
-            let key_bytes = match k {
-                rmpv::Value::String(s) => s.as_bytes().to_vec(),
-                _ => continue,
-            };
-            if let rmpv::Value::Map(inner) = v {
-                let mut tt = 0u64;
-                let mut ui = 0u64;
-                let mut tb = Vec::new();
-                for (ik, iv) in inner {
-                    match ik.as_str().unwrap_or("") {
-                        "tt" => tt = iv.as_u64().unwrap_or(0),
-                        "ui" => ui = iv.as_u64().unwrap_or(0),
-                        "tb" => {
-                            if let Some(b) = iv.as_slice() {
-                                tb = b.to_vec();
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let tval = match tt {
-                    1 => TealValue::Bytes(tb),
-                    2 => TealValue::Uint(ui),
-                    _ => TealValue::Uint(ui), // default to uint
-                };
-                result.insert(key_bytes, tval);
-            }
-        }
-    }
-    result
+    let d = decode_resource(data)?;
+    Ok(AssetParams {
+        total: d.total,
+        decimals: d.decimals,
+        default_frozen: d.default_frozen,
+        unit_name: d.unit_name,
+        asset_name: d.asset_name,
+        url: d.url,
+        metadata_hash: set(d.metadata_hash),
+        manager: set(d.manager).map(Address),
+        reserve: set(d.reserve).map(Address),
+        freeze: set(d.freeze).map(Address),
+        clawback: set(d.clawback).map(Address),
+    })
 }
 
 pub(crate) fn encode_app_params(p: &AppParams) -> Vec<u8> {
@@ -1548,76 +1477,26 @@ pub fn build_app_resource_data(
 }
 
 pub(crate) fn decode_app_params(data: &[u8], creator: Address) -> Result<AppParams, AlgoError> {
-    let val: rmpv::Value =
-        rmpv::decode::read_value(&mut &data[..]).map_err(|e| AlgoError::Ledger {
-            message: format!("msgpack decode: {e}"),
-        })?;
-    let map = match val {
-        rmpv::Value::Map(m) => m,
-        _ => {
-            return Err(AlgoError::Ledger {
-                message: "expected map for app params".into(),
-            })
-        }
-    };
-
-    let mut p = AppParams {
+    let d = decode_resource(data)?;
+    Ok(AppParams {
         creator,
-        approval_program: Vec::new(),
-        clear_state_program: Vec::new(),
-        global_state: BTreeMap::new(),
-        local_state_schema: StateSchema::default(),
-        global_state_schema: StateSchema::default(),
-        extra_program_pages: 0,
-        ..Default::default()
-    };
-
-    // Canonical Go layout only (TASK-196 removed legacy tolerance):
-    //   q = approval, r = clear_state, s = global_state,
-    //   t = local_state_schema.num_uint, u = local_state_schema.num_byte_slice,
-    //   v = global_state_schema.num_uint, w = global_state_schema.num_byte_slice,
-    //   x = extra_program_pages, A = version, B = size_sponsor,
-    //   C = foreign_box_reads, D = family_box_access.
-    for (k, v) in &map {
-        match k.as_str().unwrap_or("") {
-            "q" => {
-                if let Some(b) = v.as_slice() {
-                    p.approval_program = b.to_vec();
-                }
-            }
-            "r" => {
-                if let Some(b) = v.as_slice() {
-                    p.clear_state_program = b.to_vec();
-                }
-            }
-            "s" => p.global_state = decode_teal_key_value(v),
-            "t" => p.local_state_schema.num_uint = v.as_u64().unwrap_or(0),
-            "u" => p.local_state_schema.num_byte_slice = v.as_u64().unwrap_or(0),
-            "v" => p.global_state_schema.num_uint = v.as_u64().unwrap_or(0),
-            "w" => p.global_state_schema.num_byte_slice = v.as_u64().unwrap_or(0),
-            "x" => {
-                let raw = v.as_u64().unwrap_or(0);
-                p.extra_program_pages = u32::try_from(raw).map_err(|_| AlgoError::Ledger {
-                    message: format!("extra_program_pages {raw} exceeds u32::MAX"),
-                })?;
-            }
-            "A" => p.version = v.as_u64().unwrap_or(0),
-            "B" => {
-                if let Some(b) = v.as_slice() {
-                    if b.len() == 32 {
-                        let mut addr = [0u8; 32];
-                        addr.copy_from_slice(b);
-                        p.size_sponsor = Address(addr);
-                    }
-                }
-            }
-            "C" => p.foreign_box_reads = v.as_bool().unwrap_or(false),
-            "D" => p.family_box_access = v.as_bool().unwrap_or(false),
-            _ => {}
-        }
-    }
-
-    Ok(p)
+        approval_program: d.approval_program,
+        clear_state_program: d.clear_state_program,
+        global_state: decode_teal_key_value(&d.global_state)?,
+        local_state_schema: StateSchema {
+            num_uint: d.local_state_schema_num_uint,
+            num_byte_slice: d.local_state_schema_num_byte_slice,
+        },
+        global_state_schema: StateSchema {
+            num_uint: d.global_state_schema_num_uint,
+            num_byte_slice: d.global_state_schema_num_byte_slice,
+        },
+        extra_program_pages: d.extra_program_pages,
+        version: d.version,
+        size_sponsor: Address(d.size_sponsor),
+        foreign_box_reads: d.foreign_box_reads,
+        family_box_access: d.family_box_access,
+    })
 }
 
 pub(crate) fn encode_app_local_state(s: &AppLocalState) -> Vec<u8> {
@@ -1647,38 +1526,14 @@ pub fn encode_app_local_state_with_round(s: &AppLocalState, update_round: u64) -
 }
 
 pub(crate) fn decode_app_local_state(data: &[u8]) -> Result<AppLocalState, AlgoError> {
-    let val: rmpv::Value =
-        rmpv::decode::read_value(&mut &data[..]).map_err(|e| AlgoError::Ledger {
-            message: format!("msgpack decode: {e}"),
-        })?;
-    let map = match val {
-        rmpv::Value::Map(m) => m,
-        _ => {
-            return Err(AlgoError::Ledger {
-                message: "expected map for app local state".into(),
-            })
-        }
-    };
-
-    let mut s = AppLocalState {
-        schema: StateSchema::default(),
-        key_value: BTreeMap::new(),
-    };
-
-    // Canonical Go layout only (TASK-196 removed legacy tolerance):
-    //   n = schema.num_uint, o = schema.num_byte_slice, p = key_value map.
-    // `s` belongs to app params (global_state) on a combined row, never
-    // to the local-state subset.
-    for (k, v) in map {
-        match k.as_str().unwrap_or("") {
-            "n" => s.schema.num_uint = v.as_u64().unwrap_or(0),
-            "o" => s.schema.num_byte_slice = v.as_u64().unwrap_or(0),
-            "p" => s.key_value = decode_teal_key_value(&v),
-            _ => {}
-        }
-    }
-
-    Ok(s)
+    let d = decode_resource(data)?;
+    Ok(AppLocalState {
+        schema: StateSchema {
+            num_uint: d.schema_num_uint,
+            num_byte_slice: d.schema_num_byte_slice,
+        },
+        key_value: decode_teal_key_value(&d.key_value)?,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -6415,37 +6270,7 @@ impl SqliteLedger {
     ///
     /// Returns `Ok(None)` if the round is not in the tail table.
     pub fn online_supply_at_round(&self, round: u64) -> Result<Option<u64>, AlgoError> {
-        let data: Option<Vec<u8>> = self
-            .conn
-            .query_row_cached(
-                "SELECT data FROM onlineroundparamstail WHERE rnd = ?1",
-                params![round as i64],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| AlgoError::Ledger {
-                message: format!("query onlineroundparamstail error: {e}"),
-            })?;
-
-        let data = match data {
-            Some(d) => d,
-            None => return Ok(None),
-        };
-
-        // Parse msgpack to extract the "online" field.
-        let value: rmpv::Value =
-            rmpv::decode::read_value(&mut &data[..]).map_err(|e| AlgoError::Ledger {
-                message: format!("decode onlineroundparamstail msgpack error: {e}"),
-            })?;
-
-        if let Some(map) = value.as_map() {
-            for (k, v) in map {
-                if k.as_str() == Some("online") {
-                    return Ok(Some(v.as_u64().unwrap_or(0)));
-                }
-            }
-        }
-        Ok(Some(0))
+        Ok(online_round_params(&self.conn, round)?.map(|(supply, ..)| supply))
     }
 
     /// Record the total online stake for `round` in the per-round online-supply
@@ -6765,94 +6590,11 @@ impl SqliteLedger {
         Ok(())
     }
 
-    /// Returns the total online stake to report as "circulation" at `round`:
-    /// the per-round snapshot from [`Self::online_supply_at_round`] (an error
-    /// when the round has none, as go's `roundParamsOffset`, issue #2701),
-    /// minus the stake behind participation keys that will have expired by
-    /// `vote_rnd` when the current protocol's `exclude_expired_circulation`
-    /// is set.
-    ///
-    /// This is the single accessor behind both agreement's lookback-round
-    /// circulation query (`AgreementLedgerBridge::circulation`, used for
-    /// sortition/committee sizing) and `GET /v2/ledger/supply`'s `online-stake`
-    /// field -- mirrors go-algorand's `onlineAccounts.onlineCirculation`
-    /// (`ledger/acctonline.go`): `rnd` is the round the total is drawn from,
-    /// `vote_rnd` is the round agreement is voting for (a `VoteLastValid`
-    /// strictly less than `vote_rnd` counts as expired). Go skips the
-    /// subtraction entirely for `rnd == 0` (the first `MaxBalLookback`
-    /// rounds still use genesis balances); this mirrors that.
-    ///
-    /// Go computes the expired-stake subtraction from the exact historical
-    /// online-account snapshot at `rnd`. algod-rust does not yet persist a
-    /// live per-account online history (only catchpoint import populates
-    /// `onlineaccounts`), so -- consistent with this function's existing
-    /// current-aggregate fallback for the total itself -- the expired-stake
-    /// scan reads the *current* `accountbase` online-account set via
-    /// [`Self::expired_online_stake`] rather than a `rnd`-historical one.
-    ///
-    /// `total` and `expired` are drawn from two independently-maintained
-    /// bookkeeping paths -- `accounttotals`'s incrementally-updated
-    /// aggregate vs. a fresh per-account rewards-applied scan -- which can
-    /// disagree by a small amount when reward accrual has been applied to
-    /// one but not yet folded into the other (live-verified while adding
-    /// this exclusion: issue #518). Go's own `OverflowTracker.SubA` assumes
-    /// both figures come from one consistent snapshot and never diverge;
-    /// algod-rust's two-path approximation cannot make that same guarantee,
-    /// so unlike go this saturates at 0 rather than erroring -- a
-    /// public REST endpoint must never 500 over bookkeeping skew between
-    /// two otherwise-correct internal figures.
+    /// The stake online at `round` that can vote in `vote_rnd` (go
+    /// `OnlineCirculation`), for agreement (`AgreementLedgerBridge::circulation`)
+    /// and the `online-stake` of `GET /v2/ledger/supply`.
     pub fn online_circulation_at_round(&self, round: u64, vote_rnd: u64) -> Result<u64, AlgoError> {
-        // Issue #2701: no fallback. go's `onlineCirculation` -> `onlineTotals`
-        // -> `roundParamsOffset` returns a `RoundOffsetError` for a round
-        // outside the retained online-round-params window
-        // (`ledger/acctonline.go`); answering with the current aggregate
-        // instead weighed sortition against the wrong total.
-        let Some(total) = self.online_supply_at_round(round)? else {
-            return Err(AlgoError::Ledger {
-                message: format!(
-                    "online circulation: round {round} is not in the online round params \
-                     history (go: RoundOffsetError)"
-                ),
-            });
-        };
-        self.exclude_expired_from_total(total, round, vote_rnd)
-    }
-
-    /// `total` less the stake of accounts whose keys are expired by `vote_rnd`
-    /// (go `onlineCirculation`'s `expiredOnlineCirculation` subtraction).
-    fn exclude_expired_from_total(
-        &self,
-        total: u64,
-        round: u64,
-        vote_rnd: u64,
-    ) -> Result<u64, AlgoError> {
-        let exclude_expired = algo_types::consensus::consensus_params_for_version(&self.protocol)
-            .map(|p| p.exclude_expired_circulation)
-            .unwrap_or(false);
-        if !exclude_expired || round == 0 {
-            return Ok(total);
-        }
-
-        // Issue #1654: go's `expiredOnlineCirculation(rnd, voteRnd)` sums the
-        // stake (rewards applied at `rnd`'s level) of the accounts that were
-        // online *at round `rnd`* and whose keys are expired by `voteRnd` --
-        // historical, not today's accountbase. Using the current state made
-        // the circulation (and so every sortition weight) drift from go's by
-        // a few accounts' stake, failing a catchup certificate quorum by one
-        // vote (live soaks 36926581071 / 36961924125). Fall back to the
-        // current-state scan only if the history query fails.
-        let expired = match self.expired_online_stake_at_round(round, vote_rnd) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    round,
-                    "expired_online_stake_at_round failed; falling back to the current-state scan"
-                );
-                self.expired_online_stake(vote_rnd)?
-            }
-        };
-        Ok(total.saturating_sub(expired))
+        online_circulation(&self.conn, round, vote_rnd)
     }
 
     /// The online supply at `round` derived from the `onlineaccounts`
@@ -6896,108 +6638,6 @@ impl SqliteLedger {
             total += acct.micro_algos as u128 + pending as u128;
         }
         Ok((count > 0).then_some(total.min(u64::MAX as u128) as u64))
-    }
-
-    /// Sum the stake -- with the rewards pending at `round`'s rewards level
-    /// folded in (go's `MicroAlgosWithRewards`) -- of every account whose
-    /// latest `onlineaccounts` row at or before `round` is a real online row
-    /// with a nonzero `VoteLastValid` strictly below `vote_rnd`.
-    ///
-    /// Mirrors go's `onlineAccounts.expiredOnlineCirculation(rnd, voteRnd)` /
-    /// `onlineAcctsExpiredByRound` (`ledger/acctonline.go`).
-    fn expired_online_stake_at_round(&self, round: u64, vote_rnd: u64) -> Result<u64, AlgoError> {
-        let rewards_level = self
-            .get_block_header_data(round)
-            .ok()
-            .flatten()
-            .and_then(|hdr| BlockHeader::decode_from_bytes(&hdr).ok())
-            .map(|hdr| hdr.rewards_level)
-            .unwrap_or_else(|| self.rewards_level());
-
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT o.data FROM onlineaccounts o                  WHERE o.votelastvalid != 0 AND o.votelastvalid < ?2                    AND o.updround = (SELECT MAX(i.updround) FROM onlineaccounts i                                      WHERE i.address = o.address AND i.updround <= ?1)",
-            )
-            .map_err(|e| AlgoError::Ledger {
-                message: format!("prepare expired_online_stake_at_round query error: {e}"),
-            })?;
-        let rows = stmt
-            .query_map(params![round as i64, vote_rnd as i64], |row| {
-                row.get::<_, Vec<u8>>(0)
-            })
-            .map_err(|e| AlgoError::Ledger {
-                message: format!("query expired_online_stake_at_round error: {e}"),
-            })?;
-
-        let mut expired_stake: u64 = 0;
-        for row in rows {
-            let data = row.map_err(|e| AlgoError::Ledger {
-                message: format!("read expired_online_stake_at_round row error: {e}"),
-            })?;
-            let mut account = decode_online_account_data(&data).map_err(|e| AlgoError::Ledger {
-                message: format!("decode expired_online_stake_at_round account error: {e}"),
-            })?;
-            // A zero marker row (account went offline) has no stake.
-            if account.vote_last_valid == 0 || vote_rnd <= account.vote_last_valid {
-                continue;
-            }
-            if rewards_level >= account.rewards_base {
-                crate::rewards::apply_rewards(&mut account, rewards_level)?;
-            }
-            expired_stake = expired_stake
-                .checked_add(account.micro_algos)
-                .ok_or_else(|| AlgoError::Ledger {
-                    message: "expired_online_stake_at_round: overflow totaling expired stake"
-                        .to_string(),
-                })?;
-        }
-        Ok(expired_stake)
-    }
-
-    /// Sum the stake held by currently-online accounts (`accountbase`,
-    /// `normalizedonlinebalance > 0`) whose participation key has a nonzero
-    /// `VoteLastValid` strictly less than `vote_rnd`.
-    ///
-    /// Mirrors go-algorand's `onlineAccounts.expiredOnlineCirculation` /
-    /// `onlineAcctsExpiredByRound` predicate (`ledger/acctonline.go`):
-    /// `d.Status == basics.Online && d.VoteLastValid != 0 && voteRnd >
-    /// d.VoteLastValid`.
-    fn expired_online_stake(&self, vote_rnd: u64) -> Result<u64, AlgoError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT data FROM accountbase WHERE normalizedonlinebalance > 0")
-            .map_err(|e| AlgoError::Ledger {
-                message: format!("prepare expired_online_stake query error: {e}"),
-            })?;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, Vec<u8>>(0))
-            .map_err(|e| AlgoError::Ledger {
-                message: format!("query expired_online_stake error: {e}"),
-            })?;
-
-        let mut expired_stake: u64 = 0;
-        for row in rows {
-            let data = row.map_err(|e| AlgoError::Ledger {
-                message: format!("read expired_online_stake row error: {e}"),
-            })?;
-            let account = decode_account_data(&data).map_err(|e| AlgoError::Ledger {
-                message: format!("decode expired_online_stake account error: {e}"),
-            })?;
-            if account.status == AccountStatus::Online
-                && account.vote_last_valid != 0
-                && vote_rnd > account.vote_last_valid
-            {
-                expired_stake =
-                    expired_stake
-                        .checked_add(account.micro_algos)
-                        .ok_or_else(|| AlgoError::Ledger {
-                            message: "expired_online_stake: overflow totaling expired stake"
-                                .to_string(),
-                        })?;
-            }
-        }
-        Ok(expired_stake)
     }
 
     /// Test fixture: write a minimal block header carrying `rewards_level` at
@@ -11073,7 +10713,7 @@ impl LedgerStore for SqliteLedger {
                     ),
                 })?,
         };
-        self.exclude_expired_from_total(total, balance_round, vote_rnd)
+        exclude_expired(&self.conn, total, balance_round, vote_rnd)
     }
 }
 
@@ -12171,17 +11811,11 @@ mod tests {
         // Go's canonical TealKeyValue encodes raw byte keys as msgpack
         // STRINGS (Go's `string` is a byte sequence, not necessarily
         // UTF-8). Round-trip a key with invalid UTF-8 bytes through the
-        // canonical encoder + the (legacy) decoder.
+        // canonical encoder and the decoder.
         let key = vec![0xff, 0xfe, 0xfd];
-        let mut kv = BTreeMap::new();
-        kv.insert(key.clone(), TealValue::Uint(7));
+        let kv = BTreeMap::from([(key, TealValue::Uint(7))]);
         let encoded = algo_codec::canonical_encode_teal_key_value(&kv);
-        // Wrap it as a Value via rmpv decode and run our decoder.
-        let val = rmpv::decode::read_value(&mut &encoded[..]).expect("decode rmpv");
-        let decoded = decode_teal_key_value(&val);
-        let got = decoded.get(&key);
-        assert!(got.is_some(), "non-UTF-8 key must survive decode");
-        assert!(matches!(got.unwrap(), TealValue::Uint(7)));
+        assert_eq!(decode_teal_key_value(&encoded).unwrap(), kv);
     }
 
     /// Build a canonical app local-state blob using only the local-state
@@ -12860,29 +12494,6 @@ mod tests {
         assert_eq!(acctbase, 42);
     }
 
-    /// `online_circulation_at_round` (shared by `AgreementLedgerBridge::circulation`
-    /// -- sortition's lookback query -- and `GetSupply`'s `online-stake` field,
-    /// go-algorand v4.6.0-stable issue #508) must prefer a recorded per-round
-    /// snapshot over the current aggregate, so a caller asking for an OLD
-    /// round's circulation gets that round's value, not today's.
-    #[test]
-    fn online_circulation_at_round_prefers_per_round_snapshot_over_current_aggregate() {
-        let mut ledger = SqliteLedger::open_in_memory().unwrap();
-        // Current aggregate: 9,000,000 online microAlgos.
-        ledger
-            .put_account_totals_seed(9_000_000, 0, 0, 0, 0, 0)
-            .unwrap();
-        // A different value recorded for round 100 (as catchpoint import would
-        // populate `onlineroundparamstail`).
-        ledger.put_online_supply_at_round(100, 1_234_000).unwrap();
-
-        assert_eq!(
-            ledger.online_circulation_at_round(100, 100).unwrap(),
-            1_234_000,
-            "a recorded per-round snapshot must win over the current aggregate",
-        );
-    }
-
     /// Issue #2701: without a per-round snapshot (a round outside the retained
     /// online round params history) go's `onlineCirculation` returns
     /// `roundParamsOffset`'s `RoundOffsetError` (`ledger/acctonline.go`); it
@@ -12893,7 +12504,9 @@ mod tests {
         ledger
             .put_account_totals_seed(5_500_000, 0, 0, 0, 0, 0)
             .unwrap();
-        ledger.put_online_supply_at_round(201, 4_000_000).unwrap();
+        ledger
+            .put_online_round_params(201, 4_000_000, 0, algo_types::consensus::CONSENSUS_V41)
+            .unwrap();
 
         assert!(
             ledger.online_circulation_at_round(200, 200).is_err(),
@@ -13410,176 +13023,6 @@ mod tests {
             ledger.participating_money().unwrap(),
             5_000_020 + 3_000_012,
             "GetSupply's total-money (online+offline) must include the offline bump too"
-        );
-    }
-
-    /// Issue #518: `online_circulation_at_round` must exclude stake behind
-    /// expired-but-still-online participation keys when the current
-    /// protocol's `exclude_expired_circulation` is set (v38+), mirroring
-    /// go-algorand's `onlineAccounts.onlineCirculation` subtracting
-    /// `expiredOnlineCirculation` (`ledger/acctonline.go`). An online
-    /// account whose `VoteLastValid` is strictly less than the queried
-    /// `vote_rnd` must be excluded; an online account whose participation
-    /// key is still valid at `vote_rnd` must remain included.
-    #[test]
-    fn online_circulation_at_round_excludes_expired_participation_key_stake() {
-        let mut ledger = SqliteLedger::open_in_memory().unwrap();
-        ledger.set_protocol(algo_types::consensus::CONSENSUS_V41.to_string());
-
-        // Total online stake: 1,000,000 (expired) + 4,000,000 (still valid).
-        ledger
-            .put_account_totals_seed(5_000_000, 0, 0, 0, 0, 0)
-            .unwrap();
-        ledger.put_online_supply_at_round(50, 5_000_000).unwrap();
-
-        // Issue #1654: the exclusion is historical (as of `round`), so the
-        // accounts' online history rows must exist, not just accountbase.
-        let expired_addr = Address([21u8; 32]);
-        let expired_acct = AccountData {
-            micro_algos: 1_000_000,
-            status: AccountStatus::Online,
-            vote_last_valid: 100,
-            ..Default::default()
-        };
-        ledger.set_account(&expired_addr, expired_acct.clone());
-        ledger
-            .insert_online_account_row(&expired_addr, 10, &expired_acct)
-            .unwrap();
-
-        let valid_addr = Address([22u8; 32]);
-        let valid_acct = AccountData {
-            micro_algos: 4_000_000,
-            status: AccountStatus::Online,
-            vote_last_valid: 1_000,
-            ..Default::default()
-        };
-        ledger.set_account(&valid_addr, valid_acct.clone());
-        ledger
-            .insert_online_account_row(&valid_addr, 10, &valid_acct)
-            .unwrap();
-
-        // vote_rnd = 200: expired_addr's VoteLastValid (100) < 200, so its
-        // 1,000,000 stake must be excluded. valid_addr's VoteLastValid
-        // (1,000) >= 200, so its 4,000,000 stake remains included.
-        assert_eq!(
-            ledger.online_circulation_at_round(50, 200).unwrap(),
-            4_000_000,
-            "expired participation-key stake must be excluded from circulation"
-        );
-    }
-
-    /// Issue #1654: the exclusion is evaluated as of `round`: an account that
-    /// was online and expired at `round` counts, one that only went online
-    /// (or only had its key expire) *after* `round` does not.
-    #[test]
-    fn online_circulation_at_round_uses_online_state_as_of_the_round() {
-        let mut ledger = SqliteLedger::open_in_memory().unwrap();
-        ledger.set_protocol(algo_types::consensus::CONSENSUS_V41.to_string());
-        ledger
-            .put_account_totals_seed(5_000_000, 0, 0, 0, 0, 0)
-            .unwrap();
-        ledger.put_online_supply_at_round(50, 5_000_000).unwrap();
-        ledger.put_online_supply_at_round(70, 5_000_000).unwrap();
-        let acct = AccountData {
-            micro_algos: 1_000_000,
-            status: AccountStatus::Online,
-            vote_last_valid: 100,
-            ..Default::default()
-        };
-        let addr = Address([25u8; 32]);
-        // Registered at round 60 only: not online yet as of round 50.
-        ledger.insert_online_account_row(&addr, 60, &acct).unwrap();
-        assert_eq!(
-            ledger.online_circulation_at_round(50, 200).unwrap(),
-            5_000_000
-        );
-        // As of round 70 it is online with an expired key: excluded.
-        assert_eq!(
-            ledger.online_circulation_at_round(70, 200).unwrap(),
-            4_000_000
-        );
-    }
-
-    /// Issue #518: without the exclusion (pre-v38 protocol, or `round == 0`
-    /// per go's genesis-balance carve-out), `online_circulation_at_round`
-    /// must return the raw total with no subtraction.
-    #[test]
-    fn online_circulation_at_round_skips_exclusion_pre_v38_and_at_round_zero() {
-        let mut ledger = SqliteLedger::open_in_memory().unwrap();
-        ledger.set_protocol(algo_types::consensus::CONSENSUS_V41.to_string());
-        ledger
-            .put_account_totals_seed(5_000_000, 0, 0, 0, 0, 0)
-            .unwrap();
-        ledger.put_online_supply_at_round(0, 5_000_000).unwrap();
-        ledger.put_online_supply_at_round(50, 5_000_000).unwrap();
-        let expired_addr = Address([23u8; 32]);
-        ledger.set_account(
-            &expired_addr,
-            AccountData {
-                micro_algos: 1_000_000,
-                status: AccountStatus::Online,
-                vote_last_valid: 100,
-                ..Default::default()
-            },
-        );
-
-        // round == 0: go carves this out explicitly (still using genesis
-        // balances for the first MaxBalLookback rounds).
-        assert_eq!(
-            ledger.online_circulation_at_round(0, 200).unwrap(),
-            5_000_000,
-            "round == 0 must skip the expired-stake exclusion"
-        );
-
-        // Pre-v38 protocol: ExcludeExpiredCirculation defaults to false.
-        ledger.set_protocol(algo_types::consensus::CONSENSUS_V7.to_string());
-        assert_eq!(
-            ledger.online_circulation_at_round(50, 200).unwrap(),
-            5_000_000,
-            "pre-v38 protocol must skip the expired-stake exclusion"
-        );
-    }
-
-    /// Issue #518 (live-verified follow-up finding): `total`
-    /// (`accounttotals.online`, an incrementally-maintained aggregate) and
-    /// `expired` (a fresh per-account scan of `accountbase`, which folds
-    /// rewards eagerly) are computed via two independent bookkeeping paths
-    /// that can disagree by a small amount when reward accrual has been
-    /// applied to one but not yet folded into the other -- observed live
-    /// against a real dual-node dev-mode harness while adding this
-    /// exclusion (`bin/algod-rust/tests/live_online_circulation_expiry.rs`).
-    /// A public REST endpoint (`GET /v2/ledger/supply`'s `online-stake`)
-    /// must never 500 over that skew: `online_circulation_at_round` must
-    /// saturate at 0 rather than erroring when the scanned `expired` figure
-    /// exceeds the aggregate `total`.
-    #[test]
-    fn online_circulation_at_round_saturates_when_expired_exceeds_aggregate_total() {
-        let mut ledger = SqliteLedger::open_in_memory().unwrap();
-        ledger.set_protocol(algo_types::consensus::CONSENSUS_V41.to_string());
-        // Aggregate total (accounttotals.online) deliberately seeded LOWER
-        // than the expired account's own stored balance, reproducing the
-        // live-observed bookkeeping skew.
-        ledger
-            .put_account_totals_seed(1_000_000, 0, 0, 0, 0, 0)
-            .unwrap();
-        ledger.put_online_supply_at_round(50, 1_000_000).unwrap();
-        let expired_addr = Address([24u8; 32]);
-        let expired_acct = AccountData {
-            micro_algos: 4_000_000, // > the 1,000,000 aggregate total above
-            status: AccountStatus::Online,
-            vote_last_valid: 100,
-            ..Default::default()
-        };
-        ledger.set_account(&expired_addr, expired_acct.clone());
-        ledger
-            .insert_online_account_row(&expired_addr, 10, &expired_acct)
-            .unwrap();
-
-        let result = ledger.online_circulation_at_round(50, 200);
-        assert_eq!(
-            result.unwrap(),
-            0,
-            "expired stake exceeding the aggregate total must saturate to 0, not error"
         );
     }
 

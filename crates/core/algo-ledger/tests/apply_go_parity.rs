@@ -84,6 +84,7 @@ fn genesis(go: &GoLedger) -> SqliteLedger {
     store.set_genesis_hash(bytes32(&go.genesis_hash));
     // Money and reward units, as `seed_account_totals_from_genesis` sums them.
     let mut totals = [[0; 2]; 3];
+    store.begin_block().unwrap();
     for a in &go.accounts {
         let online = a.status == "Online" || a.incentive_eligible;
         let account = AccountData {
@@ -114,6 +115,8 @@ fn genesis(go: &GoLedger) -> SqliteLedger {
         .put_account_totals_seed(on[0], on[1], off[0], off[1], not[0], not[1])
         .unwrap();
     store.discard_pending_account_totals_delta();
+    // Round 0 is committed, as the node does: it is in the online history.
+    store.commit_block().unwrap();
     store
 }
 
@@ -435,4 +438,42 @@ fn balances_move_as_in_go() {
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// A row with go's `failed` is refused: there is none.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GoCirculation {
+    round: u64,
+    vote: u64,
+    /// Left out by go when every key has expired.
+    #[serde(default)]
+    algos: u64,
+}
+
+/// The online stake of each of 24 rounds for the rounds after it, over a switch
+/// from v37 to v38, which excludes that of keys expired by then. It is the
+/// protocol of the round asked for that decides, not that of the ledger.
+#[test]
+fn online_circulation_is_as_in_go() {
+    let rows = GzDecoder::new(&include_bytes!("fixtures/circulation_go.jsonl.gz")[..]);
+    let mut rows = BufReader::new(rows).lines().map(Result::unwrap);
+    let (store, _) = seed(&serde_json::from_str(&rows.next().unwrap()).unwrap());
+    let rows: Vec<GoCirculation> = rows.map(|r| serde_json::from_str(&r).unwrap()).collect();
+    assert_eq!(rows.len(), 575);
+    let compare = || {
+        for go in &rows {
+            let rust = store.online_circulation_at_round(go.round, go.vote);
+            assert_eq!(rust.unwrap(), go.algos, "{} for {}", go.round, go.vote);
+        }
+    };
+    compare();
+    // A history written before it had the protocol and the rewards level: they
+    // come from the header.
+    for round in 1..=24 {
+        let supply = store.online_supply_at_round(round).unwrap().unwrap();
+        store.put_online_supply_at_round(round, supply).unwrap();
+    }
+    compare();
+    assert!(store.online_circulation_at_round(25, 25).is_err());
 }

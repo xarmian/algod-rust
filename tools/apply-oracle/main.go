@@ -35,7 +35,9 @@
 //	  <algod-rust>/crates/core/algo-ledger/tests/fixtures/apply_go.jsonl.gz
 //
 // With the argument `moves` it prints blocks instead, and what accounts have
-// after each of them (moves.go): the fixture `moves_go.jsonl.gz`.
+// after each of them (moves.go): the fixture `moves_go.jsonl.gz`. With
+// `circulation` it prints the online stake of rounds (circulation.go): the
+// fixture `circulation_go.jsonl.gz`.
 package main
 
 import (
@@ -182,11 +184,9 @@ func (w *world) header(tx *txntest.Txn, n int) transactions.SignedTxn {
 	return transactions.SignedTxn{Txn: tx.Txn()}
 }
 
-// block appends a block holding those of txns that go accepts.
-func (w *world) block(txns ...txntest.Txn) {
-	hdr, err := w.l.BlockHdr(w.l.Latest())
-	must(err)
-	next := bookkeeping.MakeBlock(hdr).BlockHeader
+// generate makes the block after prev of those txns that go accepts.
+func (w *world) generate(prev bookkeeping.BlockHeader, txns []txntest.Txn) bookkeeping.Block {
+	next := bookkeeping.MakeBlock(prev).BlockHeader
 	next.TimeStamp = 1_700_000_000 + int64(next.Round)*5
 	ev, err := w.l.StartEvaluator(next, 0, 0, nil)
 	must(err)
@@ -198,7 +198,14 @@ func (w *world) block(txns ...txntest.Txn) {
 	}
 	ub, err := ev.GenerateBlock(nil)
 	must(err)
-	must(w.l.AddValidatedBlock(ledgercore.MakeValidatedBlock(ub.UnfinishedBlock(), ub.UnfinishedDeltas()), agreement.Certificate{}))
+	return ub.UnfinishedBlock()
+}
+
+// block appends a block holding those of txns that go accepts.
+func (w *world) block(txns ...txntest.Txn) {
+	hdr, err := w.l.BlockHdr(w.l.Latest())
+	must(err)
+	must(w.l.AddBlock(w.generate(hdr, txns), agreement.Certificate{}))
 	blk, err := w.l.Block(w.l.Latest())
 	must(err)
 	w.line.Blocks = append(w.line.Blocks, hex.EncodeToString(protocol.Encode(&blk)))
@@ -414,6 +421,10 @@ func print(line any) {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "circulation" {
+		circulation()
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "moves" {
 		for _, proto := range []protocol.ConsensusVersion{
 			protocol.ConsensusV24, protocol.ConsensusV30, protocol.ConsensusV39, protocol.ConsensusV40,
