@@ -143,7 +143,7 @@ fn msgp_varuint_remaining(first: u8) -> Result<usize, VpackError> {
         MSGP_UINT64 => Ok(8),
         _ if is_msgp_fixint(first) => Ok(0),
         _ => Err(VpackError::Parse(format!(
-            "expected fixint or varuint tag, got 0x{first:02x}"
+            "msgpVaruintRemaining: expected fixint or varuint tag, got 0x{first:02x}"
         ))),
     }
 }
@@ -250,17 +250,18 @@ pub enum VpackError {
     InvalidTableSize(String),
 }
 
+/// go's texts.
 impl fmt::Display for VpackError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Parse(msg) => write!(f, "vpack: failed to parse vote: {msg}"),
-            Self::MissingRequiredFields => write!(f, "vpack: missing required fields"),
-            Self::BufferTooSmall => write!(f, "vpack: destination buffer too small"),
-            Self::Decompress(msg) => write!(f, "vpack: failed to decompress vote: {msg}"),
+            Self::Parse(msg) => f.write_str(msg),
+            Self::MissingRequiredFields => write!(f, "missing required fields"),
+            Self::BufferTooSmall => write!(f, "destination buffer too small"),
+            Self::Decompress(msg) => f.write_str(msg),
             Self::LikelyUncompressed(msg) => {
-                write!(f, "vpack: data appears to be uncompressed msgpack: {msg}")
+                write!(f, "data appears to be uncompressed msgpack: {msg}")
             }
-            Self::InvalidTableSize(msg) => write!(f, "vpack: invalid table size: {msg}"),
+            Self::InvalidTableSize(msg) => f.write_str(msg),
         }
     }
 }
@@ -268,6 +269,31 @@ impl fmt::Display for VpackError {
 impl std::error::Error for VpackError {}
 
 // ── zero-allocation msgpack vote parser (mirrors msgpVoteParser) ───────────
+
+/// go's `%q` of a key. Non-ASCII runes are taken as printable.
+fn go_quote(key: &[u8]) -> String {
+    let mut out = String::from("\"");
+    for chunk in key.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '"' | '\\' => out.extend(['\\', c]),
+                '\x07' => out.push_str("\\a"),
+                '\x08' => out.push_str("\\b"),
+                '\x0b' => out.push_str("\\v"),
+                '\x0c' => out.push_str("\\f"),
+                '\t' => out.push_str("\\t"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                c if c.is_ascii_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        for b in chunk.invalid() {
+            out.push_str(&format!("\\x{b:02x}"));
+        }
+    }
+    out + "\""
+}
 
 struct MsgpVoteParser<'a> {
     data: &'a [u8],
@@ -318,15 +344,26 @@ impl<'a> MsgpVoteParser<'a> {
         Ok(s)
     }
 
+    fn read_map(&mut self, of: &str) -> Result<u8, VpackError> {
+        self.read_fixmap()
+            .map_err(|e| VpackError::Parse(format!("reading map for {of}: {e}")))
+    }
+
+    fn read_key(&mut self, of: &str) -> Result<&'a [u8], VpackError> {
+        self.read_string()
+            .map_err(|e| VpackError::Parse(format!("reading key for {of}: {e}")))
+    }
+
     fn expect_string(&mut self, expected: &str) -> Result<(), VpackError> {
-        let s = self.read_string()?;
-        if s != expected.as_bytes() {
-            return Err(VpackError::Parse(format!(
-                "expected string {expected}, got {}",
-                String::from_utf8_lossy(s)
-            )));
-        }
-        Ok(())
+        // go formats the nil error of a wrong string with %w
+        let (got, err) = match self.read_string() {
+            Ok(s) if s == expected.as_bytes() => return Ok(()),
+            Ok(s) => (String::from_utf8_lossy(s), "%!w(<nil>)".to_string()),
+            Err(e) => ("".into(), e.to_string()),
+        };
+        Err(VpackError::Parse(format!(
+            "expected string {expected}, got {got}: {err}"
+        )))
     }
 
     fn read_bin_n<const N: usize>(&mut self) -> Result<[u8; N], VpackError> {
@@ -418,7 +455,7 @@ fn parse_msgp_vote(msgp_data: &[u8], state: &mut EncodeState) -> Result<(), Vpac
     let mut p = MsgpVoteParser::new(msgp_data);
 
     // unauthenticatedVote: fixmap(3) { cred, r, sig }
-    let cnt = p.read_fixmap()?;
+    let cnt = p.read_map("unauthenticatedVote")?;
     if cnt != 3 {
         return Err(VpackError::Parse(format!(
             "expected fixed map size 3 for unauthenticatedVote, got {cnt}"
@@ -427,7 +464,7 @@ fn parse_msgp_vote(msgp_data: &[u8], state: &mut EncodeState) -> Result<(), Vpac
     p.expect_string("cred")?;
 
     // UnauthenticatedCredential: fixmap(1) { pf }
-    let cnt = p.read_fixmap()?;
+    let cnt = p.read_map("UnauthenticatedCredential")?;
     if cnt != 1 {
         return Err(VpackError::Parse(format!(
             "expected fixed map size 1 for UnauthenticatedCredential, got {cnt}"
@@ -442,14 +479,14 @@ fn parse_msgp_vote(msgp_data: &[u8], state: &mut EncodeState) -> Result<(), Vpac
     p.expect_string("r")?;
 
     // rawVote: fixmap { per?, prop?, rnd, snd, step? }
-    let cnt = p.read_fixmap()?;
+    let cnt = p.read_map("rawVote")?;
     if !(1..=5).contains(&cnt) {
         return Err(VpackError::Parse(format!(
             "expected fixmap size for rawVote 1 <= cnt <= 5, got {cnt}"
         )));
     }
     for _ in 0..cnt {
-        let vote_key = p.read_string()?;
+        let vote_key = p.read_key("rawVote")?;
         match vote_key {
             b"per" => {
                 let val = p
@@ -458,14 +495,14 @@ fn parse_msgp_vote(msgp_data: &[u8], state: &mut EncodeState) -> Result<(), Vpac
                 state.write_varuint(VoteValueType::RPer, val);
             }
             b"prop" => {
-                let prop_cnt = p.read_fixmap()?;
+                let prop_cnt = p.read_map("proposalValue")?;
                 if !(1..=4).contains(&prop_cnt) {
                     return Err(VpackError::Parse(format!(
                         "expected fixmap size for proposalValue 1 <= cnt <= 4, got {prop_cnt}"
                     )));
                 }
                 for _ in 0..prop_cnt {
-                    let prop_key = p.read_string()?;
+                    let prop_key = p.read_key("proposalValue")?;
                     match prop_key {
                         b"dig" => {
                             let val: [u8; 32] = p
@@ -493,8 +530,8 @@ fn parse_msgp_vote(msgp_data: &[u8], state: &mut EncodeState) -> Result<(), Vpac
                         }
                         other => {
                             return Err(VpackError::Parse(format!(
-                                "unexpected field in proposalValue: {:?}",
-                                String::from_utf8_lossy(other)
+                                "unexpected field in proposalValue: {}",
+                                go_quote(other)
                             )))
                         }
                     }
@@ -520,8 +557,8 @@ fn parse_msgp_vote(msgp_data: &[u8], state: &mut EncodeState) -> Result<(), Vpac
             }
             other => {
                 return Err(VpackError::Parse(format!(
-                    "unexpected field in rawVote: {:?}",
-                    String::from_utf8_lossy(other)
+                    "unexpected field in rawVote: {}",
+                    go_quote(other)
                 )))
             }
         }
@@ -530,7 +567,7 @@ fn parse_msgp_vote(msgp_data: &[u8], state: &mut EncodeState) -> Result<(), Vpac
     p.expect_string("sig")?;
 
     // OneTimeSignature: fixmap(6) { p, p1s, p2, p2s, ps, s }
-    let cnt = p.read_fixmap()?;
+    let cnt = p.read_map("OneTimeSignature")?;
     if cnt != 6 {
         return Err(VpackError::Parse(format!(
             "expected fixed map size 6 for OneTimeSignature, got {cnt}"
@@ -647,8 +684,13 @@ impl<'a> StatelessReader<'a> {
     fn bin_n<const N: usize>(&mut self, field_str: &[u8]) -> Result<[u8; N], VpackError> {
         if self.pos + N > self.src.len() {
             return Err(VpackError::Decompress(format!(
-                "not enough data to read value for field {}",
-                strip_fixstr_marker(field_str)
+                "not enough data to read value for field {}{}",
+                strip_fixstr_marker(field_str),
+                if N == 80 {
+                    format!(",  d.pos={}, len(src)={}", self.pos, self.src.len())
+                } else {
+                    String::new()
+                }
             )));
         }
         let mut out = [0u8; N];
@@ -665,9 +707,9 @@ impl<'a> StatelessReader<'a> {
             )));
         }
         let marker = self.src[self.pos];
-        let more_bytes = msgp_varuint_remaining(marker).map_err(|_| {
+        let more_bytes = msgp_varuint_remaining(marker).map_err(|e| {
             VpackError::Decompress(format!(
-                "invalid varuint marker {marker} for field {}",
+                "invalid varuint marker {marker} for field {}: {e}",
                 strip_fixstr_marker(field_name)
             ))
         })?;
@@ -1130,7 +1172,7 @@ impl<'a> StatefulReader<'a> {
             return Err(VpackError::Decompress(format!("truncated {field} marker")));
         }
         let more = msgp_varuint_remaining(self.src[self.pos])
-            .map_err(|_| VpackError::Decompress(format!("invalid {field} marker")))?;
+            .map_err(|e| VpackError::Decompress(format!("invalid {field} marker: {e}")))?;
         let total = 1 + more;
         if self.pos + total > self.src.len() {
             return Err(VpackError::Decompress(format!("truncated {field}")));

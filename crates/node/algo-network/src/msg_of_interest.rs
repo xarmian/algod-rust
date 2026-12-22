@@ -52,23 +52,17 @@ const MAX_MSG_OF_INTEREST_TAGS: usize = 1024;
 /// Errors arising from MI message encoding / decoding.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MsgOfInterestError {
-    #[error("could not unmarshal message: {0}")]
-    UnmarshalFailed(TopicsError),
+    #[error("unmarshalMessageOfInterest: could not unmarshall message")]
+    UnmarshalFailed(#[from] TopicsError),
 
-    #[error("message missing the tags key")]
+    #[error("unmarshalMessageOfInterest: message missing the tags key")]
     MissingTagsKey,
 
-    #[error("tags value length {0} exceeds maximum of {MAX_MSG_OF_INTEREST_TAGS}")]
-    TagsTooLong(usize),
+    #[error("unmarshalMessageOfInterest: message length is too long")]
+    TagsTooLong,
 
-    #[error("invalid tag: {0:?}")]
-    InvalidTag(String),
-}
-
-impl From<TopicsError> for MsgOfInterestError {
-    fn from(e: TopicsError) -> Self {
-        MsgOfInterestError::UnmarshalFailed(e)
-    }
+    #[error("unmarshalMessageOfInterest: invalid tag")]
+    InvalidTag,
 }
 
 // ---------------------------------------------------------------------------
@@ -96,7 +90,7 @@ pub fn marshal_msg_of_interest(tags: &[Tag]) -> Vec<u8> {
 /// Deserialize an MI message payload into a set of [`Tag`] values.
 ///
 /// Deprecated tags (`pi`, `pj`) are silently skipped. Unknown or malformed
-/// tags produce an error.
+/// tags produce an error, and so does an empty list.
 pub fn unmarshal_msg_of_interest(data: &[u8]) -> Result<HashSet<Tag>, MsgOfInterestError> {
     let topics = Topics::unmarshal(data)?;
 
@@ -105,32 +99,20 @@ pub fn unmarshal_msg_of_interest(data: &[u8]) -> Result<HashSet<Tag>, MsgOfInter
         .ok_or(MsgOfInterestError::MissingTagsKey)?;
 
     if tags_bytes.len() > MAX_MSG_OF_INTEREST_TAGS {
-        return Err(MsgOfInterestError::TagsTooLong(tags_bytes.len()));
+        return Err(MsgOfInterestError::TagsTooLong);
     }
-
-    let tags_str = std::str::from_utf8(tags_bytes)
-        .map_err(|_| MsgOfInterestError::InvalidTag("<non-utf8>".to_string()))?;
 
     let mut result = HashSet::new();
-
-    if tags_str.is_empty() {
-        return Ok(result);
-    }
-
-    for part in tags_str.split(SEPARATOR) {
-        // Go requires TagLength == 2
-        if part.len() != 2 {
-            return Err(MsgOfInterestError::InvalidTag(part.to_string()));
-        }
-
-        // Silently skip deprecated tags
-        if Tag::is_deprecated_code(part) {
+    // An empty value is one empty tag, which is invalid.
+    for part in tags_bytes.split(|&b| b == b',') {
+        let code = std::str::from_utf8(part)
+            .ok()
+            .filter(|code| code.len() == 2)
+            .ok_or(MsgOfInterestError::InvalidTag)?;
+        if Tag::is_deprecated_code(code) {
             continue;
         }
-
-        let tag =
-            Tag::from_code(part).ok_or_else(|| MsgOfInterestError::InvalidTag(part.to_string()))?;
-        result.insert(tag);
+        result.insert(Tag::from_code(code).ok_or(MsgOfInterestError::InvalidTag)?);
     }
 
     Ok(result)
@@ -165,11 +147,10 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_empty_tags() {
-        let tags: Vec<Tag> = vec![];
-        let bytes = marshal_msg_of_interest(&tags);
-        let decoded = unmarshal_msg_of_interest(&bytes).unwrap();
-        assert!(decoded.is_empty());
+    fn an_empty_tag_list_is_invalid() {
+        let bytes = marshal_msg_of_interest(&[]);
+        let err = unmarshal_msg_of_interest(&bytes).unwrap_err();
+        assert_eq!(err, MsgOfInterestError::InvalidTag);
     }
 
     #[test]
@@ -202,7 +183,7 @@ mod tests {
         let topics = Topics::from_vec(vec![Topic::new(TAGS_KEY, value.as_bytes().to_vec())]);
         let bytes = topics.marshal();
         let err = unmarshal_msg_of_interest(&bytes).unwrap_err();
-        assert!(matches!(err, MsgOfInterestError::InvalidTag(ref s) if s == "ZZ"));
+        assert_eq!(err, MsgOfInterestError::InvalidTag);
     }
 
     #[test]
@@ -211,7 +192,7 @@ mod tests {
         let topics = Topics::from_vec(vec![Topic::new(TAGS_KEY, value.as_bytes().to_vec())]);
         let bytes = topics.marshal();
         let err = unmarshal_msg_of_interest(&bytes).unwrap_err();
-        assert!(matches!(err, MsgOfInterestError::InvalidTag(_)));
+        assert!(matches!(err, MsgOfInterestError::InvalidTag));
     }
 
     #[test]
@@ -229,7 +210,7 @@ mod tests {
         let topics = Topics::from_vec(vec![Topic::new(TAGS_KEY, long_value.into_bytes())]);
         let bytes = topics.marshal();
         let err = unmarshal_msg_of_interest(&bytes).unwrap_err();
-        assert!(matches!(err, MsgOfInterestError::TagsTooLong(_)));
+        assert!(matches!(err, MsgOfInterestError::TagsTooLong));
     }
 
     #[test]

@@ -47,7 +47,6 @@ use crate::hashable::{hash_rep, Hashable};
 use crate::ledger_reader::LedgerReader;
 use crate::lookback;
 use crate::proposal::UnauthenticatedProposal;
-use crate::seed::Seed;
 use crate::step::{Period, Step, PROPOSE};
 use crate::traits::{
     AgreementKeyManager, BlockFactory, ParticipationAction, ParticipationRecord, UnfinishedBlock,
@@ -269,10 +268,7 @@ where
     participation_keys: Vec<ParticipationRecord>,
     /// Statically-registered per-account signing keys (VRF + OTS secrets),
     /// keyed by address. Used as a fallback when the key manager doesn't supply
-    /// per-round secrets (e.g. tests that inject keys directly). When an
-    /// account's signing keys are present, the pseudonode produces
-    /// cryptographically valid VRF proofs and OTS signatures; otherwise,
-    /// placeholder values are used.
+    /// per-round secrets (e.g. tests that inject keys directly).
     signing_keys: HashMap<Address, AccountSigningKeys>,
     /// Per-round signing secrets loaded from the key manager alongside the
     /// public voting records (keyed by the record's `vote_id`, rebuilt each round in
@@ -305,11 +301,7 @@ where
         }
     }
 
-    /// Register signing keys for an account.
-    ///
-    /// When signing keys are registered, the pseudonode will produce
-    /// real VRF proofs and OTS signatures for that account instead of
-    /// placeholder values.
+    /// Register signing keys for an account, for a key manager without any.
     pub fn register_signing_keys(&mut self, address: Address, keys: AccountSigningKeys) {
         self.signing_keys.insert(address, keys);
     }
@@ -357,6 +349,19 @@ where
         &self.participation_keys
     }
 
+    /// The secrets of a participation record: those the key manager has for the
+    /// round, else the registered ones. A record without any cannot vote.
+    fn signing_keys_of(&self, part: &ParticipationRecord) -> Option<&AccountSigningKeys> {
+        let keys = self
+            .round_signing_keys
+            .get(&part.vote_id)
+            .or_else(|| self.signing_keys.get(&part.address));
+        if keys.is_none() {
+            warn!(account = %part.address, "no secrets for a participation key");
+        }
+        keys
+    }
+
     /// Create proposals for the given round and period using all participating
     /// accounts.
     ///
@@ -389,13 +394,9 @@ where
         let mut proposals = Vec::with_capacity(accounts.len());
 
         for acc in accounts {
-            // Look up signing keys for this account: prefer the per-round
-            // secrets from the key manager, falling back to statically-
-            // registered keys.
-            let signing = self
-                .round_signing_keys
-                .get(&acc.vote_id)
-                .or_else(|| self.signing_keys.get(&acc.address));
+            let Some(signing) = self.signing_keys_of(acc) else {
+                continue;
+            };
 
             // Create the proposal for this block/account.
             match proposal_for_block(
@@ -470,16 +471,13 @@ where
                 proposal,
             };
 
-            let signing = self
-                .round_signing_keys
-                .get(&part.vote_id)
-                .or_else(|| self.signing_keys.get(&part.address));
+            let Some(signing) = self.signing_keys_of(part) else {
+                continue;
+            };
             match make_vote(&rv, part, &self.ledger, signing) {
                 Ok(uv) => votes.push(uv),
-                Err(_) => {
-                    // In Go, this is logged as a warning and we continue.
-                    continue;
-                }
+                Err(e) => warn!(round = round.0, period = period.0, step = step.0,
+                    account = %part.address, error = %e, "could not create vote"),
             }
         }
 
@@ -723,15 +721,13 @@ fn seed_history(
 /// Mirrors Go's `proposalForBlock` in agreement/proposal.go.
 ///
 /// This derives a new seed, finishes the block, and computes the proposal value.
-/// When `signing_keys` is provided, real VRF proofs are generated; otherwise
-/// placeholder values are used.
 fn proposal_for_block(
     address: &Address,
     _selection_id: &[u8; 32],
     unfinished_block: &dyn UnfinishedBlock,
     period: Period,
     ledger: &dyn LedgerReader,
-    signing_keys: Option<&AccountSigningKeys>,
+    keys: &AccountSigningKeys,
 ) -> Result<(ProposalData, ProposalValue), PseudonodeError> {
     let rnd = unfinished_block.round();
 
@@ -753,28 +749,21 @@ fn proposal_for_block(
 
     // Derive new seed and VRF proof.
     let (new_seed, seed_proof) = if period == Period(0) {
-        if let Some(keys) = signing_keys {
-            // Real VRF. Go's `deriveNewSeed` proves over the PREVIOUS
-            // SEED itself — `vrf.SK.Prove(prevSeed)`, i.e. the VRF alpha
-            // is `hashRep(prevSeed)` = "SD" || prevSeed — and
-            // `verifyProposer` checks it with
-            // `proposerRecord.SelectionID.Verify(p.SeedProof, prevSeed)`
-            // (../go-algorand/agreement/proposal.go). Proving over the
-            // sortition `Selector` instead makes every proposal we emit
-            // fail Go's check with "seed proof malformed", which is
-            // exactly what the 3-Go + 1-Rust cluster observed before
-            // issue #469.
-            let vrf_message = hash_rep(&prev_seed);
-            let (proof, output) = keys.vrf.sk.prove(&vrf_message);
+        // Go's `deriveNewSeed` proves over the PREVIOUS
+        // SEED itself — `vrf.SK.Prove(prevSeed)`, i.e. the VRF alpha
+        // is `hashRep(prevSeed)` = "SD" || prevSeed — and
+        // `verifyProposer` checks it with
+        // `proposerRecord.SelectionID.Verify(p.SeedProof, prevSeed)`
+        // (../go-algorand/agreement/proposal.go). Proving over the
+        // sortition `Selector` instead makes every proposal we emit
+        // fail Go's check with "seed proof malformed", which is
+        // exactly what the 3-Go + 1-Rust cluster observed before
+        // issue #469.
+        let vrf_message = hash_rep(&prev_seed);
+        let (proof, output) = keys.vrf.sk.prove(&vrf_message);
 
-            let seed = crate::seed::derive_seed_period_zero(address, output.as_bytes(), history);
-            (seed, *proof.as_bytes())
-        } else {
-            // Placeholder VRF: derive deterministically from seed + address.
-            let vrf_out = derive_placeholder_vrf_output(&prev_seed, address);
-            let seed = crate::seed::derive_seed_period_zero(address, &vrf_out, history);
-            (seed, [0u8; 80])
-        }
+        let seed = crate::seed::derive_seed_period_zero(address, output.as_bytes(), history);
+        (seed, *proof.as_bytes())
     } else {
         // Period > 0: seed is derived from previous seed, no VRF needed.
         let seed = crate::seed::derive_seed_period_nonzero(&prev_seed, history);
@@ -819,14 +808,12 @@ fn proposal_for_block(
 /// Mirrors Go's `makeVote` in agreement/vote.go.
 ///
 /// This looks up membership from the ledger, creates the VRF credential,
-/// and signs the vote with the OTS key. When `signing_keys` is provided,
-/// real cryptographic signatures are produced; otherwise placeholder values
-/// are used.
+/// and signs the vote with the OTS key.
 fn make_vote(
     rv: &RawVote,
     part: &ParticipationRecord,
     ledger: &dyn LedgerReader,
-    signing_keys: Option<&AccountSigningKeys>,
+    keys: &AccountSigningKeys,
 ) -> Result<UnauthenticatedVote, PseudonodeError> {
     // Look up membership from ledger.
     let (membership, _record, _cparams) = crate::ledger_reader::membership_from_ledger(
@@ -862,36 +849,19 @@ fn make_vote(
         _ => {}
     }
 
-    // Compute ephemeral key ID for OTS signing.
     let effective_kd =
         lookback::effective_key_dilution(part.vote_key_dilution, cparams.default_key_dilution);
-
-    // Sign the raw vote with OTS and create VRF credential.
-    let (sig, cred) = if let Some(keys) = signing_keys {
-        // Real OTS signing: domain-separated message = hash_id || canonical(rawVote).
-        let msg = [RawVote::hash_id(), rv.to_be_hashed().as_slice()].concat();
-        let ots_sig = keys.ots.sign(&msg, rv.round.0, effective_kd);
-
-        // Real VRF credential: VRF.Prove(hashRep(selector)) using the
-        // membership's selector.
-        let vrf_message = hash_rep(&membership.selector);
-        let (proof, _output) = keys.vrf.sk.prove(&vrf_message);
-        let vrf_cred = UnauthenticatedCredential::new(*proof.as_bytes());
-
-        (ots_sig, vrf_cred)
-    } else {
-        // Placeholder: zero signature and zero VRF proof.
-        let placeholder_sig = algo_consensus_crypto::OneTimeSignature {
-            sig: [0u8; 64],
-            pk: [0u8; 32],
-            pk_sig_old: [0u8; 64],
-            pk2: [0u8; 32],
-            pk1_sig: [0u8; 64],
-            pk2_sig: [0u8; 64],
-        };
-        let placeholder_cred = UnauthenticatedCredential::new([0u8; 80]);
-        (placeholder_sig, placeholder_cred)
-    };
+    // go signs hash_id || canonical(rawVote)
+    let msg = [RawVote::hash_id(), rv.to_be_hashed().as_slice()].concat();
+    let sig = keys.ots.sign(&msg, rv.round.0, effective_kd);
+    // Keys of a round that is behind are deleted already.
+    if sig.is_empty() {
+        return Err(PseudonodeError::VoteFailed(
+            "makeVote: got back empty signature for vote".into(),
+        ));
+    }
+    let (proof, _output) = keys.vrf.sk.prove(&hash_rep(&membership.selector));
+    let cred = UnauthenticatedCredential::new(*proof.as_bytes());
 
     Ok(UnauthenticatedVote {
         raw_vote: rv.clone(),
@@ -945,30 +915,6 @@ fn check_payout_eligible(
         Ok((eligible, _record)) => eligible,
         Err(_) => false,
     }
-}
-
-/// Derive a placeholder VRF output from a seed and address.
-///
-/// This is a temporary helper used until real VRF signing is integrated into
-/// the ParticipationRecord. It produces a deterministic 64-byte output by
-/// hashing the seed and address together.
-fn derive_placeholder_vrf_output(seed: &Seed, address: &Address) -> [u8; 64] {
-    use sha2::{Digest as _, Sha512_256};
-
-    let mut hasher = Sha512_256::new();
-    hasher.update(seed.as_bytes());
-    hasher.update(address.0);
-    let hash1 = hasher.finalize();
-
-    let mut hasher2 = Sha512_256::new();
-    hasher2.update(hash1);
-    hasher2.update(b"vrf-placeholder");
-    let hash2 = hasher2.finalize();
-
-    let mut output = [0u8; 64];
-    output[..32].copy_from_slice(&hash1);
-    output[32..].copy_from_slice(&hash2);
-    output
 }
 
 /// Helper: construct a `SerializableError` from a `PseudonodeError`.
@@ -1197,27 +1143,6 @@ mod tests {
         let err = PseudonodeError::NoVotes;
         let ser = make_ser_err(&err);
         assert!(ser.0.contains("no valid participation keys"));
-    }
-
-    // -- derive_placeholder_vrf_output --
-
-    #[test]
-    fn placeholder_vrf_output_deterministic() {
-        let seed = Seed([0xab; 32]);
-        let addr = Address([0x42; 32]);
-        let out1 = derive_placeholder_vrf_output(&seed, &addr);
-        let out2 = derive_placeholder_vrf_output(&seed, &addr);
-        assert_eq!(out1, out2);
-    }
-
-    #[test]
-    fn placeholder_vrf_output_different_inputs() {
-        let seed = Seed([0xab; 32]);
-        let addr1 = Address([0x42; 32]);
-        let addr2 = Address([0x43; 32]);
-        let out1 = derive_placeholder_vrf_output(&seed, &addr1);
-        let out2 = derive_placeholder_vrf_output(&seed, &addr2);
-        assert_ne!(out1, out2);
     }
 
     // -- Constants --
@@ -1598,7 +1523,7 @@ mod tests {
             &ub,
             Period(0),
             &ledger,
-            Some(&keys),
+            &keys,
         )
         .expect("proposal_for_block");
 
@@ -1692,5 +1617,47 @@ mod tests {
             }
             other => panic!("expected LedgerError, got {other:?}"),
         }
+    }
+
+    /// go's `makeVote`: a key that was deleted already (the ledger is ahead of
+    /// the round) gives an error, so the vote is left out.
+    #[test]
+    fn a_deleted_key_makes_no_vote() {
+        let rnd = Round(500);
+        let cparams = v41_params();
+        let mut ledger = seeded_ledger(Seed([0x5a; 32]), rnd);
+        let address = Address([0x11; 32]);
+        ledger.accounts.insert(
+            (lookback::balance_round(rnd, &cparams), address),
+            crate::ledger_reader::OnlineAccountData::default(),
+        );
+        let mut keys = AccountSigningKeys {
+            vrf: VrfKeypair::from_seed([7u8; 32]),
+            ots: OneTimeSignatureSecrets::generate(0, 10),
+        };
+        let part = ParticipationRecord {
+            address,
+            vote_id: keys.ots.verifier(),
+            selection_id: *keys.vrf.pk.as_bytes(),
+            vote_first_valid: Round(0),
+            vote_last_valid: Round(1000),
+            vote_key_dilution: 100,
+        };
+        let rv = RawVote {
+            sender: address,
+            round: rnd,
+            period: Period(0),
+            step: crate::step::DOWN,
+            proposal: BOTTOM,
+        };
+        assert!(make_vote(&rv, &part, &ledger, &keys).is_ok());
+        keys.ots.delete_before(rnd.0 + 1, 100);
+        assert_eq!(
+            make_vote(&rv, &part, &ledger, &keys)
+                .unwrap_err()
+                .to_string(),
+            PseudonodeError::VoteFailed("makeVote: got back empty signature for vote".into())
+                .to_string()
+        );
     }
 }

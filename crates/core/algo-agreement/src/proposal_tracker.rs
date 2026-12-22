@@ -72,7 +72,7 @@ impl fmt::Display for ErrProposalSeekerNotLess {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "proposalSeeker.accept: credential from {:?} is not less than credential from {:?}",
+            "proposalSeeker.accept: credential from {} is not less than credential from {}",
             self.new_sender, self.lowest_sender
         )
     }
@@ -94,7 +94,7 @@ impl fmt::Display for ErrProposalTrackerSenderDup {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "proposalTracker: filtered vote: sender {:?} had already sent a vote in round {} period {}",
+            "proposalTracker: filtered vote: sender {} had already sent a vote in round {} period {}",
             self.sender, self.round, self.period
         )
     }

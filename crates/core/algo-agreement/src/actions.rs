@@ -210,13 +210,7 @@ impl fmt::Display for NetworkAction {
         }
         write!(f, "{}: {:>2}", self.t, self.tag)?;
         if self.tag == PROPOSAL_PAYLOAD_TAG {
-            // go prints the struct, an empty `_struct` field first.
-            let v = self.compound_message.proposal.value();
-            write!(
-                f,
-                ": {{{{}} {:>5} {} {} {}}}",
-                v.original_period.0, v.original_proposer, v.block_digest, v.encoding_digest
-            )?;
+            write!(f, ": {:>5}", self.compound_message.proposal.value())?;
         }
         Ok(())
     }
@@ -508,10 +502,10 @@ pub fn handle_of(e: &MessageEvent) -> MessageHandle {
 /// [`MessageHandle`] for telemetry / attribution.
 ///
 /// Mirrors Go's `ignoreAction(e, err)` in `agreement/actions.go:459`.
-pub fn ignore_action(e: &MessageEvent, err: SerializableError) -> Action {
+pub fn ignore_action(e: &MessageEvent, err: impl Into<Option<SerializableError>>) -> Action {
     Action::Network(Box::new(NetworkAction {
         t: ActionType::Ignore,
-        err: Some(err),
+        err: err.into(),
         message_handle: handle_of(e),
         ..NetworkAction::default()
     }))
@@ -522,10 +516,10 @@ pub fn ignore_action(e: &MessageEvent, err: SerializableError) -> Action {
 /// call consults the handle to drop the right connection.
 ///
 /// Mirrors Go's `disconnectAction(e, err)` in `agreement/actions.go:463`.
-pub fn disconnect_action(e: &MessageEvent, err: SerializableError) -> Action {
+pub fn disconnect_action(e: &MessageEvent, err: impl Into<Option<SerializableError>>) -> Action {
     Action::Network(Box::new(NetworkAction {
         t: ActionType::Disconnect,
-        err: Some(err),
+        err: err.into(),
         message_handle: handle_of(e),
         ..NetworkAction::default()
     }))

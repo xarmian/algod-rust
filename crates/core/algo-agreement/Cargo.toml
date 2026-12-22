@@ -20,6 +20,7 @@ test-support = []
 # tests in `tests/` see the test_support module via the public API. This
 # mirrors the pattern used by tokio, tracing, and serde.
 algo-agreement = { path = ".", features = ["test-support"] }
+flate2.workspace = true
 proptest.workspace = true
 rand.workspace = true
 rand_chacha = "0.10"

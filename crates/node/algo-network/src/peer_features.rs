@@ -327,7 +327,7 @@ const ALL_FEATURES: &[(PeerFeatureFlags, &str)] = &[
 ///
 /// Returns `None` if the string does not have exactly two dot-separated integer
 /// components.
-fn parse_version(version: &str) -> Option<(i64, i64)> {
+fn parse_version(version: &str) -> Option<(i8, i8)> {
     let mut parts = version.split('.');
     let major_str = parts.next()?;
     let minor_str = parts.next()?;
@@ -335,25 +335,17 @@ fn parse_version(version: &str) -> Option<(i64, i64)> {
     if parts.next().is_some() {
         return None;
     }
-    let major = major_str.parse::<i64>().ok()?;
-    let minor = minor_str.parse::<i64>().ok()?;
+    // go reads both with strconv.ParseInt(_, 10, 8)
+    let major = major_str.parse::<i8>().ok()?;
+    let minor = minor_str.parse::<i8>().ok()?;
     Some((major, minor))
 }
 
-/// Returns `true` if `version` is at least [`VERSION_PEER_FEATURES`] (`"2.2"`).
+/// Whether go reads the feature header for this version: both the major and
+/// the minor number are at least those of [`VERSION_PEER_FEATURES`] (`"2.2"`),
+/// so `"3.0"` does not qualify.
 fn version_supports_features(version: &str) -> bool {
-    let Some((major, minor)) = parse_version(version) else {
-        return false;
-    };
-    // VERSION_PEER_FEATURES is "2.2"
-    let (req_major, req_minor) = (2, 2);
-    if major < req_major {
-        return false;
-    }
-    if major == req_major && minor < req_minor {
-        return false;
-    }
-    true
+    matches!(parse_version(version), Some((major, minor)) if major >= 2 && minor >= 2)
 }
 
 // ---------------------------------------------------------------------------
@@ -636,7 +628,7 @@ mod tests {
             PeerFeatureFlags::COMPRESSED_PROPOSAL
         );
         assert_eq!(
-            decode_peer_features("3.0", "ppzstd"),
+            decode_peer_features("3.2", "ppzstd"),
             PeerFeatureFlags::COMPRESSED_PROPOSAL
         );
     }
@@ -802,7 +794,8 @@ mod tests {
         assert!(!version_supports_features("2.1"));
         assert!(version_supports_features("2.2"));
         assert!(version_supports_features("2.3"));
-        assert!(version_supports_features("3.0"));
+        // go compares the major and the minor number separately
+        assert!(!version_supports_features("3.0"));
         assert!(!version_supports_features("a.b"));
         assert!(!version_supports_features("1.2.3"));
     }

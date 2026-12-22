@@ -45,7 +45,7 @@ use crate::events::{
     CheckpointEvent, CommittableEvent, CompoundMessage, DumpVotesRequestEvent, Event, EventType,
     FilterableMessageEvent, FreshestBundleRequestEvent, LateCredentialTrackingEffect, MessageEvent,
     NextThresholdStatusEvent, NextThresholdStatusRequestEvent, ProposalFrozenEvent,
-    ReadLowestEvent, RoundInterruptionEvent, ThresholdEvent, TimeoutEvent,
+    ReadLowestEvent, RoundInterruptionEvent, SerializableError, ThresholdEvent, TimeoutEvent,
 };
 use crate::router::{pinned_value, staged_value, RootRouter, StateMachineTag};
 use crate::step::{Period, Step, CERT, DOWN, LATE, NEXT, PROPOSE, REDO, SOFT};
@@ -71,6 +71,12 @@ pub struct ProposalTableImpl {
     pending: std::collections::HashMap<u64, Box<MessageEvent>>,
     /// Next sequence number.
     next_seq: u64,
+}
+
+/// go's text of a message whose verification failed with `err`.
+fn invalid_message(err: Option<SerializableError>) -> SerializableError {
+    let err = err.map_or("<nil>".to_string(), |e| e.to_string());
+    SerializableError::new(format!("rejected message since it was invalid: {err}"))
 }
 
 impl ProposalTableImpl {
@@ -352,7 +358,7 @@ impl Player {
             Event::NextThresholdStatusRequest(NextThresholdStatusRequestEvent),
             StateMachineTag::VoteMachinePeriod,
             self.round,
-            Period(self.period.0.saturating_sub(1)),
+            self.last_period(),
             Step(0),
             params,
         );
@@ -417,6 +423,11 @@ impl Player {
         })
     }
 
+    /// go's `p.Period-1`: in period 0 one that saw nothing, not period 0.
+    fn last_period(&self) -> Period {
+        Period(self.period.0.wrapping_sub(1))
+    }
+
     /// Issue a next vote.
     ///
     /// Mirrors Go's `player.issueNextVote`.
@@ -445,7 +456,7 @@ impl Player {
                 Event::NextThresholdStatusRequest(NextThresholdStatusRequestEvent),
                 StateMachineTag::VoteMachinePeriod,
                 self.round,
-                Period(self.period.0.saturating_sub(1)),
+                self.last_period(),
                 Step(0),
                 params,
             );
@@ -511,7 +522,7 @@ impl Player {
                 Event::NextThresholdStatusRequest(NextThresholdStatusRequestEvent),
                 StateMachineTag::VoteMachinePeriod,
                 self.round,
-                Period(self.period.0.saturating_sub(1)),
+                self.last_period(),
                 Step(0),
                 params,
             );
@@ -1273,7 +1284,7 @@ impl Player {
                         Err(err) => {
                             return vec![crate::actions::ignore_action(
                                 &e,
-                                crate::events::SerializableError::new(err),
+                                SerializableError::new(err),
                             )];
                         }
                     }
@@ -1295,10 +1306,7 @@ impl Player {
                 match ef.event_type() {
                     EventType::PayloadMalformed => {
                         if let Event::Filtered(fe) = ef {
-                            let err = crate::events::SerializableError::new(format!(
-                                "rejected message since it was invalid: {:?}",
-                                fe.err
-                            ));
+                            let err = invalid_message(fe.err);
                             return vec![crate::actions::ignore_action(&e, err)];
                         }
                     }
@@ -1462,18 +1470,13 @@ impl Player {
                 match ef.event_type() {
                     EventType::VoteMalformed => {
                         if let Event::Filtered(fe) = ef {
-                            let err = crate::events::SerializableError::new(format!(
-                                "rejected message since it was invalid: {:?}",
-                                fe.err
-                            ));
+                            let err = invalid_message(fe.err);
                             return vec![crate::actions::disconnect_action(&e, err)];
                         }
                     }
                     EventType::VoteFiltered => {
                         if let Event::Filtered(fe) = ef {
-                            let err = fe.err.unwrap_or_else(|| {
-                                crate::events::SerializableError::new("filtered")
-                            });
+                            let err = fe.err;
                             return vec![crate::actions::ignore_action(&e, err)];
                         }
                     }
@@ -1519,18 +1522,13 @@ impl Player {
                 match ef.event_type() {
                     EventType::BundleMalformed => {
                         if let Event::Filtered(fe) = ef {
-                            let err = crate::events::SerializableError::new(format!(
-                                "rejected message since it was invalid: {:?}",
-                                fe.err
-                            ));
+                            let err = invalid_message(fe.err);
                             return vec![crate::actions::disconnect_action(&e, err)];
                         }
                     }
                     EventType::BundleFiltered => {
                         if let Event::Filtered(fe) = ef {
-                            let err = fe.err.unwrap_or_else(|| {
-                                crate::events::SerializableError::new("filtered")
-                            });
+                            let err = fe.err;
                             return vec![crate::actions::ignore_action(&e, err)];
                         }
                     }
@@ -1629,19 +1627,14 @@ impl Player {
         match ef.event_type() {
             EventType::VoteMalformed => {
                 if let Event::Filtered(fe) = ef {
-                    let err = fe
-                        .err
-                        .unwrap_or_else(|| crate::events::SerializableError::new("malformed"));
+                    let err = fe.err;
                     return vec![crate::actions::disconnect_action(&e, err)];
                 }
             }
             EventType::VoteFiltered => {
                 if let Event::Filtered(ref fe) = ef {
                     if !params.dynamic_filter_timeout {
-                        let err = fe
-                            .err
-                            .clone()
-                            .unwrap_or_else(|| crate::events::SerializableError::new("filtered"));
+                        let err = fe.err.clone();
                         return vec![crate::actions::ignore_action(&e, err)];
                     }
                     match fe.late_credential_tracking_note {
@@ -1657,9 +1650,7 @@ impl Player {
                             }
                         }
                         LateCredentialTrackingEffect::NoLateCredentialTrackingImpact => {
-                            let err = fe.err.clone().unwrap_or_else(|| {
-                                crate::events::SerializableError::new("filtered")
-                            });
+                            let err = fe.err.clone();
                             return vec![crate::actions::ignore_action(&e, err)];
                         }
                         LateCredentialTrackingEffect::UnverifiedLateCredentialForTracking => {

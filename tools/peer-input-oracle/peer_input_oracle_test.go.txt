@@ -1,0 +1,229 @@
+// Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// algod-rust is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Issue #2875: how go reads the small messages a peer controls: topics, the
+// message of interest, the feature header, uvarints and bloom filters.
+// Run by run.sh in go-algorand's network package.
+
+package network
+
+import (
+	"bufio"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"math/rand"
+	"os"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/algorand/go-algorand/util/bloom"
+)
+
+type peerInputRow struct {
+	Kind string `json:"kind"`
+	In   string `json:"in"`
+	// features only
+	Version string `json:"version,omitempty"`
+	Err     string `json:"err,omitempty"`
+	// topics: key, data in hex
+	Topics [][2]string `json:"topics,omitempty"`
+	Again  string      `json:"again,omitempty"`
+	MoiErr string      `json:"moi_err,omitempty"`
+	Moi    []string    `json:"moi,omitempty"`
+	Flags  int         `json:"flags,omitempty"`
+	Value  string      `json:"value,omitempty"`
+	N      int         `json:"n,omitempty"`
+	// bloom: the probes are the bytes 0..=63, one each; '1' is present
+	Probes string `json:"probes,omitempty"`
+}
+
+func TestPeerInputOracle(t *testing.T) {
+	f, err := os.Create(os.Getenv("PEER_INPUT_OUT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	w := bufio.NewWriter(f)
+	defer w.Flush()
+	enc := json.NewEncoder(w)
+	r := rand.New(rand.NewSource(2875))
+	emit := func(row peerInputRow) {
+		if err := enc.Encode(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pick := func(s []string) string { return s[r.Intn(len(s))] }
+	bytesOf := func(n int) []byte {
+		b := make([]byte, n)
+		r.Read(b)
+		return b
+	}
+	damage := func(b []byte) []byte {
+		b = append([]byte{}, b...)
+		for k := r.Intn(3); k > 0 && len(b) > 0; k-- {
+			switch r.Intn(4) {
+			case 0:
+				b = b[:r.Intn(len(b)+1)]
+			case 1:
+				b[r.Intn(len(b))] = byte(r.Intn(256))
+			case 2:
+				b[r.Intn(len(b))] = []byte{0, 1, 0x7f, 0x80, 0xff, 0x20, 0x21, 0x40, 0x41}[r.Intn(9)]
+			case 3:
+				b = append(b, bytesOf(1+r.Intn(3))...)
+			}
+		}
+		return b
+	}
+
+	topics := func(in []byte) {
+		row := peerInputRow{Kind: "topics", In: hex.EncodeToString(in)}
+		ts, err := UnmarshallTopics(in)
+		if err != nil {
+			row.Err = err.Error()
+		} else {
+			for _, x := range ts {
+				row.Topics = append(row.Topics, [2]string{hex.EncodeToString([]byte(x.key)), hex.EncodeToString(x.data)})
+			}
+			row.Again = hex.EncodeToString(ts.MarshallTopics())
+		}
+		tags, err := unmarshallMessageOfInterest(in)
+		if err != nil {
+			row.MoiErr = err.Error()
+		} else {
+			for x := range tags {
+				row.Moi = append(row.Moi, string(x))
+			}
+			sort.Strings(row.Moi)
+		}
+		emit(row)
+	}
+	tagPool := []string{"AV", "MI", "MS", "NI", "NP", "PP", "SP", "TS", "TX", "UE", "VB", "VP", "pi", "pj"}
+	topics(nil)
+	topics([]byte{0})
+	for _, s := range []string{"", ",", "AV", "AV,", ",AV", "AV,,TX", "av", "AV, TX", "A", "AVX", "XX", "pi", "pi,pj", "\xff\xfe", "AV,\xff\xfe",
+		"\xc3\xa9", "AV,AV", strings.Repeat("AV,", 341) + "A", strings.Repeat("AV,", 341) + "AV", strings.Repeat("AV,", 341)} {
+		topics(Topics{MakeTopic("tags", []byte(s))}.MarshallTopics())
+		topics(Topics{MakeTopic("Tags", []byte(s)), MakeTopic("tags", []byte(s)), MakeTopic("tags", []byte("AV"))}.MarshallTopics())
+	}
+	for _, n := range []int{31, 32, 33} {
+		ts := make(Topics, n)
+		for i := range ts {
+			ts[i] = MakeTopic("k", []byte{byte(i)})
+		}
+		topics(ts.MarshallTopics())
+	}
+	for _, n := range []int{0, 1, 63, 64, 65} {
+		topics(Topics{MakeTopic(strings.Repeat("k", n), []byte("v"))}.MarshallTopics())
+	}
+	for _, n := range []uint64{MaxMessageLength - 1, MaxMessageLength, MaxMessageLength + 1, 1 << 31, 1 << 32, 1 << 63, 1<<64 - 1} {
+		topics(binary.AppendUvarint([]byte{1, 1, 'k'}, n))
+		topics(append(binary.AppendUvarint([]byte{1}, n), 'k', 0))
+		topics(binary.AppendUvarint(nil, n))
+	}
+	for i := 0; i < 2500; i++ {
+		ts := make(Topics, r.Intn(5))
+		for j := range ts {
+			key := pick([]string{"tags", "tags", "nonce", "Error", "RequestHash", "\xff\x00", "é", ""})
+			if key == "" {
+				key = string(bytesOf(r.Intn(67)))
+			}
+			data := bytesOf(r.Intn(12))
+			if r.Intn(2) == 0 {
+				var l []string
+				for k := 1 + r.Intn(5); k > 0; k-- {
+					l = append(l, pick(tagPool))
+				}
+				data = []byte(strings.Join(l, ","))
+			}
+			ts[j] = MakeTopic(key, data)
+		}
+		topics(damage(ts.MarshallTopics()))
+	}
+
+	uvarint := func(in []byte) {
+		v, n := binary.Uvarint(in)
+		row := peerInputRow{Kind: "uvarint", In: hex.EncodeToString(in)}
+		if n > 0 {
+			row.Value, row.N = hex.EncodeToString(binary.BigEndian.AppendUint64(nil, v)), n
+		}
+		emit(row)
+	}
+	for n := 0; n <= 12; n++ {
+		for _, last := range []byte{0, 1, 2, 0x7f, 0x80, 0x81, 0xff} {
+			for _, fill := range []byte{0x80, 0xff} {
+				b := []byte(strings.Repeat(string([]byte{fill}), n))
+				uvarint(append(b, last))
+			}
+		}
+	}
+	for i := 0; i < 300; i++ {
+		uvarint(damage(binary.AppendUvarint(nil, r.Uint64()>>uint(r.Intn(64)))))
+	}
+
+	names := []string{peerFeatureProposalCompression, peerFeatureVoteVpackCompression, peerFeatureVoteVpackStateful2048, peerFeatureVoteVpackStateful1024,
+		peerFeatureVoteVpackStateful512, peerFeatureVoteVpackStateful256, peerFeatureVoteVpackStateful128, peerFeatureVoteVpackStateful64,
+		peerFeatureVoteVpackStateful32, peerFeatureVoteVpackStateful16, "", "unknown", "PPZSTD", "avvpack4096"}
+	all := strings.Join(names, ",")
+	for _, v := range []string{"", ".", "2", "2.", ".2", "2.1", "2.2", "2.3", "2.10", "1.9", "1.2", "3.0", "3.1", "3.2", "10.2", "2.2.0", "2.2.", "+2.+2", "-2.2",
+		"2.-2", "02.02", "2.127", "2.128", "127.2", "128.2", " 2.2", "2.2 ", "2_0.2", "0x2.2", "a.b", "99999999999999999999.2", "2.99999999999999999999", "٢.٢"} {
+		for _, in := range append([]string{all}, names...) {
+			emit(peerInputRow{Kind: "features", Version: v, In: hex.EncodeToString([]byte(in)), Flags: int(decodePeerFeatures(v, in))})
+		}
+	}
+	spaces := []string{"", " ", "\t", "\n", "\v", "\f", "\r", "\u0085", "\u00a0", "\u2003", "\u200b", "\ufeff", "\u180e", "\x1c"}
+	for i := 0; i < 400; i++ {
+		var l []string
+		for k := r.Intn(5); k > 0; k-- {
+			l = append(l, pick(spaces)+pick(names)+pick(spaces))
+		}
+		in := strings.Join(l, ",")
+		emit(peerInputRow{Kind: "features", Version: "2.2", In: hex.EncodeToString([]byte(in)), Flags: int(decodePeerFeatures("2.2", in))})
+	}
+
+	for i := 0; i < 700; i++ {
+		elems := r.Intn(12)
+		bits, hashes := bloom.Optimal(1+elems, []float64{0.5, 0.1, 0.01, 1e-6, 1e-12}[r.Intn(5)])
+		if r.Intn(4) == 0 {
+			bits, hashes = 1+r.Intn(40), uint32(r.Intn(35))
+		}
+		bf := bloom.New(bits, hashes, r.Uint32())
+		for k := 0; k < elems; k++ {
+			bf.Set([]byte{byte(r.Intn(64))})
+		}
+		in, _ := bf.MarshalBinary()
+		if i%2 == 0 {
+			in = damage(in)
+		}
+		if i < 12 {
+			in = in[:min(i, len(in))]
+		}
+		row := peerInputRow{Kind: "bloom", In: hex.EncodeToString(in)}
+		got, err := bloom.UnmarshalBinary(in)
+		if err != nil {
+			row.Err = err.Error()
+		} else {
+			p := make([]byte, 64)
+			for k := range p {
+				p[k] = '0'
+				if got.Test([]byte{byte(k)}) {
+					p[k] = '1'
+				}
+			}
+			row.Probes = string(p)
+			again, _ := got.MarshalBinary()
+			row.Again = hex.EncodeToString(again)
+		}
+		emit(row)
+	}
+}

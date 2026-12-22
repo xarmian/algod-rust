@@ -36,7 +36,7 @@ use crate::events::{
     VoteAcceptedEvent, VoteFilterRequestEvent,
 };
 use crate::types;
-use crate::vote::{UnauthenticatedVote, Vote};
+use crate::vote::UnauthenticatedVote;
 use crate::vote_auxiliary::VoteTrackerRound;
 
 // ---------------------------------------------------------------------------
@@ -237,8 +237,8 @@ impl VoteAggregator {
                 Event::Filtered(FilteredEvent {
                     t: EventType::BundleFiltered,
                     err: Some(SerializableError::new(format!(
-                        "bundle for ({}, {}, {}: {:?}) failed to cause a significant state change",
-                        ub.round, ub.period, ub.step, ub.proposal
+                        "bundle for ({}, {}, {}: {}) failed to cause a significant state change",
+                        ub.round, ub.period, ub.step.0, ub.proposal
                     ))),
                     ..FilteredEvent::default()
                 })
@@ -252,60 +252,6 @@ impl VoteAggregator {
         }
     }
 
-    /// Handles a verified bundle by replaying its individual votes through the
-    /// round tracker.
-    ///
-    /// This is the proper implementation for bundle processing, called when
-    /// verified Vote objects are available.
-    ///
-    /// Mirrors the bundleVerified case in Go's `voteAggregator.handle()`.
-    pub fn handle_verified_bundle(
-        &mut self,
-        votes: &[Vote],
-        ub: &UnauthenticatedBundle,
-        fresh_data: &events::FreshnessData,
-        proto: &str,
-        params: &ConsensusParams,
-    ) -> Event {
-        if let Err(msg) = self.filter_bundle(ub, fresh_data) {
-            return Event::Filtered(FilteredEvent {
-                t: EventType::BundleFiltered,
-                err: Some(SerializableError::new(msg)),
-                ..FilteredEvent::default()
-            });
-        }
-
-        // Send each vote to the round tracker, track threshold events
-        let mut thresh_event: Option<Event> = None;
-        for vote in votes {
-            let deliver = Event::VoteAccepted(VoteAcceptedEvent {
-                vote: vote.clone(),
-                proto: proto.to_string(),
-            });
-            let round_tracker = self.tracker_for_round(vote.raw_vote.round);
-            let result = round_tracker.handle(&deliver, params);
-            match result.event_type() {
-                EventType::SoftThreshold | EventType::CertThreshold | EventType::NextThreshold => {
-                    thresh_event = Some(result);
-                }
-                _ => {}
-            }
-        }
-
-        if let Some(te) = thresh_event {
-            return te;
-        }
-
-        Event::Filtered(FilteredEvent {
-            t: EventType::BundleFiltered,
-            err: Some(SerializableError::new(format!(
-                "bundle for ({}, {}, {}: {:?}) failed to cause a significant state change",
-                ub.round, ub.period, ub.step, ub.proposal
-            ))),
-            ..FilteredEvent::default()
-        })
-    }
-
     /// Filters a vote, checking freshness and duplicate/equivocation status.
     ///
     /// Mirrors Go's `voteAggregator.filterVote()`.
@@ -315,7 +261,8 @@ impl VoteAggregator {
         uv: &UnauthenticatedVote,
         fresh_data: &events::FreshnessData,
     ) -> Result<(), String> {
-        types::vote_fresh(fresh_data, uv)?;
+        types::vote_fresh(fresh_data, uv)
+            .map_err(|e| format!("voteAggregator: rejected vote due to age: {e}"))?;
 
         // Check the step-level tracker for duplicates/equivocations
         let filter_req = Event::VoteFilterRequest(VoteFilterRequestEvent {
@@ -326,8 +273,8 @@ impl VoteAggregator {
 
         match filter_result.event_type() {
             EventType::VoteFilteredStep => Err(format!(
-                "voteAggregator: rejected vote: sender {:?} had already sent a vote in round {} period {} step {}",
-                uv.raw_vote.sender, uv.raw_vote.round, uv.raw_vote.period, uv.raw_vote.step
+                "voteAggregator: rejected vote: sender {} had already sent a vote in round {} period {} step {}",
+                uv.raw_vote.sender, uv.raw_vote.round, uv.raw_vote.period, uv.raw_vote.step.0
             )),
             EventType::None => Ok(()),
             other => panic!(
@@ -1228,6 +1175,68 @@ mod tests {
         assert_eq!(result.event_type(), EventType::SoftThreshold);
     }
 
+    /// go's `TestVoteAggregatorFiltersBundleVerifiedRelayStale`: a bundle of the
+    /// player's period counts, one of three periods back does not, and an
+    /// equivocator's weight counts for the bundle's proposal.
+    #[test]
+    fn vote_aggregator_verified_bundle_stale_or_with_an_equivocator() {
+        let mut agg = VoteAggregator::default();
+        let params = test_params();
+        let proposal = test_proposal();
+        let other = crate::vote::ProposalValue {
+            block_digest: Digest([0xcc; 32]),
+            ..proposal
+        };
+        let mut verified = |period: u64, votes: Vec<crate::vote::Vote>| {
+            let event = FilterableMessageEvent {
+                message_event: MessageEvent {
+                    t: EventType::BundleVerified,
+                    input: InternalMessage {
+                        unauthenticated_bundle: UnauthenticatedBundle {
+                            round: Round(2099),
+                            period: Period(period),
+                            step: votes[0].raw_vote.step,
+                            proposal,
+                            votes: vec![],
+                            equivocation_votes: vec![],
+                        },
+                        verified_bundle_votes: votes,
+                        ..InternalMessage::default()
+                    },
+                    proto: ConsensusVersionView {
+                        err: None,
+                        version: algo_types::CONSENSUS_V41.to_string(),
+                    },
+                    ..MessageEvent::default()
+                },
+                freshness_data: make_fresh_data(Round(2099), Period(201), SOFT),
+            };
+            agg.handle(&event, &params)
+        };
+        let vote = |i: u8, period, step, proposal, weight| {
+            let sender = Address([i; 32]);
+            make_verified_vote(sender, Round(2099), Period(period), step, proposal, weight)
+        };
+        let soft = SOFT.committee_threshold(&params);
+        let cert = CERT.committee_threshold(&params);
+
+        let e = verified(201, vec![vote(1, 201, SOFT, proposal, soft)]);
+        assert!(matches!(&e, Event::Threshold(t)
+            if t.t == EventType::SoftThreshold && t.proposal == proposal));
+        let e = verified(198, vec![vote(1, 198, SOFT, proposal, soft)]);
+        assert_eq!(e.event_type(), EventType::BundleFiltered);
+        let e = verified(
+            201,
+            vec![
+                vote(1, 201, CERT, proposal, 1),
+                vote(2, 201, CERT, other, cert - 1),
+                vote(2, 201, CERT, proposal, cert - 1),
+            ],
+        );
+        assert!(matches!(&e, Event::Threshold(t)
+            if t.t == EventType::CertThreshold && t.proposal == proposal));
+    }
+
     // ---- Equivocation handling ----
 
     #[test]
@@ -1280,28 +1289,6 @@ mod tests {
 
         // Equivocator is filtered at the step level
         assert_eq!(result.event_type(), EventType::VoteFiltered);
-    }
-
-    // ---- handle_verified_bundle ----
-
-    #[test]
-    fn vote_aggregator_handle_verified_bundle_stale() {
-        let mut agg = VoteAggregator::default();
-        let params = test_params();
-        let fresh_data = make_fresh_data(Round(10), Period(0), SOFT);
-
-        let ub = UnauthenticatedBundle {
-            round: Round(5),
-            period: crate::step::Period(0),
-            step: SOFT,
-            proposal: test_proposal(),
-            votes: vec![],
-            equivocation_votes: vec![],
-        };
-
-        let result =
-            agg.handle_verified_bundle(&[], &ub, &fresh_data, algo_types::CONSENSUS_V41, &params);
-        assert_eq!(result.event_type(), EventType::BundleFiltered);
     }
 
     // ---- Vote from next round pipelined ----

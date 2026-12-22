@@ -38,8 +38,9 @@
 //! - On error: `Error` → UTF-8 error message,
 //!   optionally `latest` → big-endian u64 of the latest available round
 
+use crate::request_response::encode_uvarint;
 use crate::topics::{
-    Topic, Topics, BLOCK_AND_CERT_VALUE, BLOCK_DATA_KEY, CERT_DATA_KEY, ERROR_KEY,
+    read_uvarint, Topic, Topics, BLOCK_AND_CERT_VALUE, BLOCK_DATA_KEY, CERT_DATA_KEY, ERROR_KEY,
     LATEST_ROUND_KEY, REQUEST_DATA_TYPE_KEY, ROUND_KEY,
 };
 
@@ -97,46 +98,6 @@ pub fn format_round_base36(round: u64) -> String {
     buf.reverse();
     // All bytes are ASCII digits/lowercase letters, so this cannot fail.
     String::from_utf8(buf).expect("base36 digits are valid UTF-8")
-}
-
-// ---------------------------------------------------------------------------
-// Uvarint encoding helper (LEB128, same as Go binary.PutUvarint)
-// ---------------------------------------------------------------------------
-
-/// Encode a `u64` as unsigned LEB128 (uvarint).
-fn encode_uvarint(mut value: u64) -> Vec<u8> {
-    // Maximum 10 bytes for u64
-    let mut buf = Vec::with_capacity(10);
-    loop {
-        let mut byte = (value & 0x7F) as u8;
-        value >>= 7;
-        if value != 0 {
-            byte |= 0x80;
-        }
-        buf.push(byte);
-        if value == 0 {
-            break;
-        }
-    }
-    buf
-}
-
-/// Decode an unsigned LEB128 (uvarint) from `buf`.
-/// Returns `(value, bytes_consumed)` or `None` on malformed input.
-fn decode_uvarint(buf: &[u8]) -> Option<(u64, usize)> {
-    let mut value: u64 = 0;
-    let mut shift: u32 = 0;
-    for (i, &byte) in buf.iter().enumerate() {
-        if shift >= 63 && byte > 1 {
-            return None; // overflow
-        }
-        value |= ((byte & 0x7F) as u64) << shift;
-        if byte & 0x80 == 0 {
-            return Some((value, i + 1));
-        }
-        shift += 7;
-    }
-    None
 }
 
 // ---------------------------------------------------------------------------
@@ -240,7 +201,7 @@ fn parse_latest_round(topics: &Topics) -> Result<Option<u64>, BlockFetchError> {
 /// Decode a uvarint-encoded round number from bytes (e.g. from a received
 /// `roundKey` topic value). Returns `None` if decoding fails.
 pub fn decode_round_from_uvarint(bytes: &[u8]) -> Option<u64> {
-    decode_uvarint(bytes).map(|(val, _)| val)
+    read_uvarint(bytes).map(|(val, _)| val)
 }
 
 // ---------------------------------------------------------------------------
@@ -300,7 +261,7 @@ mod tests {
         let values = [0, 1, 127, 128, 255, 256, 16383, 16384, 1_000_000, u64::MAX];
         for &v in &values {
             let encoded = encode_uvarint(v);
-            let (decoded, consumed) = decode_uvarint(&encoded).unwrap();
+            let (decoded, consumed) = read_uvarint(&encoded).unwrap();
             assert_eq!(decoded, v, "round-trip failed for {v}");
             assert_eq!(consumed, encoded.len());
         }

@@ -43,7 +43,7 @@ use sha2::{Digest as _, Sha512_256};
 use tokio::sync::{oneshot, Mutex};
 use tracing::warn;
 
-use crate::topics::{Topic, Topics, TopicsError};
+use crate::topics::{put_uvarint, read_uvarint, Topic, Topics, TopicsError};
 
 // ---------------------------------------------------------------------------
 // uvarint helpers (matching Go's binary.PutUvarint / binary.Uvarint)
@@ -57,38 +57,10 @@ use crate::topics::{Topic, Topics, TopicsError};
 /// topic value themselves — see `bin/algod-rust`'s P2P `/algorand-ws`
 /// stream reply path (issue #591), which cannot depend on `ws_peer`'s
 /// private read-loop internals.
-pub fn encode_uvarint(mut value: u64) -> Vec<u8> {
+pub fn encode_uvarint(value: u64) -> Vec<u8> {
     let mut buf = Vec::with_capacity(10);
-    loop {
-        let mut byte = (value & 0x7F) as u8;
-        value >>= 7;
-        if value != 0 {
-            byte |= 0x80;
-        }
-        buf.push(byte);
-        if value == 0 {
-            break;
-        }
-    }
+    put_uvarint(&mut buf, value);
     buf
-}
-
-/// Decode a `u64` from an unsigned variable-length integer (LEB128).
-/// Returns `(value, bytes_consumed)` or `None` if malformed.
-fn decode_uvarint(buf: &[u8]) -> Option<(u64, usize)> {
-    let mut value: u64 = 0;
-    let mut shift: u32 = 0;
-    for (i, &byte) in buf.iter().enumerate() {
-        if shift >= 63 && byte > 1 {
-            return None;
-        }
-        value |= ((byte & 0x7F) as u64) << shift;
-        if byte & 0x80 == 0 {
-            return Some((value, i + 1));
-        }
-        shift += 7;
-    }
-    None
 }
 
 // ---------------------------------------------------------------------------
@@ -336,7 +308,7 @@ impl RequestTracker {
 
         // Decode the hash as a uvarint (matching Go's binary.Uvarint)
         let (hash_key, _) =
-            decode_uvarint(hash_bytes).ok_or(RequestResponseError::InvalidHashEncoding)?;
+            read_uvarint(hash_bytes).ok_or(RequestResponseError::InvalidHashEncoding)?;
 
         // Look up and remove the pending request (lock re-taken only now).
         let sender = self.pending.lock().await.remove(&hash_key);
@@ -836,12 +808,12 @@ mod tests {
         // Deserialize and check nonce values (uvarint encoded)
         let decoded1 = Topics::unmarshal(&s1).unwrap();
         let nonce1_data = decoded1.get_value(REQUEST_NONCE_FIELD).unwrap();
-        let (nonce1, _) = decode_uvarint(nonce1_data).unwrap();
+        let (nonce1, _) = read_uvarint(nonce1_data).unwrap();
         assert_eq!(nonce1, 1);
 
         let decoded2 = Topics::unmarshal(&s2).unwrap();
         let nonce2_data = decoded2.get_value(REQUEST_NONCE_FIELD).unwrap();
-        let (nonce2, _) = decode_uvarint(nonce2_data).unwrap();
+        let (nonce2, _) = read_uvarint(nonce2_data).unwrap();
         assert_eq!(nonce2, 2);
     }
 
@@ -872,8 +844,8 @@ mod tests {
         // Deserialize and verify the nonce topic was added
         let decoded = Topics::unmarshal(&serialized).unwrap();
         assert_eq!(decoded.0.len(), 2); // original + nonce
-        assert_eq!(decoded.0[0].key, "foo");
-        assert_eq!(decoded.0[1].key, REQUEST_NONCE_FIELD);
+        assert_eq!(decoded.0[0].key, b"foo");
+        assert_eq!(decoded.0[1].key, REQUEST_NONCE_FIELD.as_bytes());
     }
 
     #[tokio::test]
@@ -898,7 +870,7 @@ mod tests {
     fn uvarint_round_trip() {
         for &val in &[0u64, 1, 127, 128, 255, 300, 65535, u64::MAX] {
             let encoded = encode_uvarint(val);
-            let (decoded, len) = decode_uvarint(&encoded).unwrap();
+            let (decoded, len) = read_uvarint(&encoded).unwrap();
             assert_eq!(decoded, val);
             assert_eq!(len, encoded.len());
         }

@@ -150,9 +150,9 @@ impl<L: LedgerReader + Send + Sync> NetPrioScheme for NodePrioScheme<L> {
         };
         // go sends the response without a signature when the key is used up
         let message = response.signed_bytes();
-        match key.voting.try_sign(&message, vote_round.0, key_dilution) {
-            Some(sig) => signed.sig = sig,
-            None => warn!(account = %key.parent, "no voting key left for a priority response"),
+        signed.sig = key.voting.sign(&message, vote_round.0, key_dilution);
+        if signed.sig.is_empty() {
+            warn!(account = %key.parent, "no voting key left for a priority response");
         }
         signed.response = response;
         Some(signed.encode())

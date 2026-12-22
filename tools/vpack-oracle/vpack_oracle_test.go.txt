@@ -1,0 +1,280 @@
+// Copyright (C) 2019-2026 Algorand Foundation Ltd.
+// Modifications Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// algod-rust is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// algod-rust is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with algod-rust.  If not, see <https://www.gnu.org/licenses/>.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// This file is NOT part of any Go module here: tools/vpack-oracle/run.sh copies
+// it into the network/vpack package of a go-algorand v5.1.2-stable checkout.
+// Issue #2875.
+//
+// Rows, bytes in hex, "e" the error text where there is one:
+//   {"k":"c","i":msgpack vote,"o":compressed}     StatelessEncoder
+//   {"k":"d","i":compressed,"o":msgpack vote}     StatelessDecoder
+//   {"k":"n","n":size}                            table size check
+//   {"k":"s","n":size,"s":[[in,out,err],..],"r":[[in,out,err],..]}
+//     one StatefulEncoder over "s", one StatefulDecoder over "r": the encoder's
+//     output, some of it damaged. Both go on after an error.
+
+package vpack
+
+import (
+	"bufio"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"math"
+	"math/rand"
+	"os"
+	"testing"
+)
+
+type vpRow struct {
+	K string      `json:"k"`
+	I string      `json:"i,omitempty"`
+	O string      `json:"o,omitempty"`
+	E string      `json:"e,omitempty"`
+	N uint        `json:"n,omitempty"`
+	S [][3]string `json:"s,omitempty"`
+	R [][3]string `json:"r,omitempty"`
+}
+
+type vpGen struct{ *rand.Rand }
+
+// fill gives n bytes that compress well: one of a few patterns.
+func (g vpGen) fill(n, pool int) []byte {
+	b := make([]byte, n)
+	x := g.Intn(pool)
+	for i := range b {
+		b[i] = byte(x*37 + 1 + (i%8)*x)
+	}
+	return b
+}
+
+func (g vpGen) bin(n, pool int) []byte { return append([]byte{msgpBin8, byte(n)}, g.fill(n, pool)...) }
+
+func vpUint(v uint64, width int) []byte {
+	switch width {
+	case 1:
+		return []byte{msgpUint8, byte(v)}
+	case 2:
+		return binary.BigEndian.AppendUint16([]byte{msgpUint16}, uint16(v))
+	case 4:
+		return binary.BigEndian.AppendUint32([]byte{msgpUint32}, uint32(v))
+	case 8:
+		return binary.BigEndian.AppendUint64([]byte{msgpUint64}, v)
+	}
+	return []byte{byte(v & 0x7f)}
+}
+
+// num writes v in its shortest form, now and then in a longer one.
+func (g vpGen) num(v uint64) []byte {
+	w := 0
+	switch {
+	case v > math.MaxUint32:
+		w = 8
+	case v > math.MaxUint16:
+		w = 4
+	case v > math.MaxUint8:
+		w = 2
+	case v > 127:
+		w = 1
+	}
+	if g.Intn(12) == 0 && w < 8 {
+		w = max(w*2, 1)
+	}
+	return vpUint(v, w)
+}
+
+func (g vpGen) smallNum() []byte {
+	return g.num([]uint64{0, 1, 2, 3, 127, 128, 253, 255, 256, 65535, 65536, math.MaxUint32, math.MaxUint32 + 1, math.MaxUint64}[g.Intn(14)])
+}
+
+// vote is a msgpack vote; odd ones repeat, drop or reorder keys.
+func (g vpGen) vote(rnd uint64, pool int, odd bool) []byte {
+	type kv struct {
+		k string
+		v []byte
+	}
+	join := func(kvs []kv) []byte {
+		if odd && len(kvs) > 0 {
+			switch g.Intn(4) {
+			case 0:
+				g.Shuffle(len(kvs), func(i, j int) { kvs[i], kvs[j] = kvs[j], kvs[i] })
+			case 1:
+				kvs[g.Intn(len(kvs))] = kvs[g.Intn(len(kvs))]
+			case 2:
+				i := g.Intn(len(kvs))
+				kvs = append(kvs[:i:i], kvs[i+1:]...)
+			case 3:
+				kvs = append(kvs, kvs[g.Intn(len(kvs))])
+			}
+		}
+		out := []byte{msgpFixMapMask | byte(len(kvs))}
+		for _, e := range kvs {
+			out = append(out, msgpFixStrMask|byte(len(e.k)))
+			out = append(append(out, e.k...), e.v...)
+		}
+		return out
+	}
+	var r, p []kv
+	if g.Intn(3) == 0 {
+		r = append(r, kv{"per", g.smallNum()})
+	}
+	if g.Intn(6) != 0 {
+		p = append(p, kv{"dig", g.bin(32, 6)})
+	}
+	if g.Intn(6) != 0 {
+		p = append(p, kv{"encdig", g.bin(32, 2)})
+	}
+	if g.Intn(4) == 0 {
+		p = append(p, kv{"oper", g.smallNum()})
+	}
+	if g.Intn(6) != 0 {
+		p = append(p, kv{"oprop", g.bin(32, 2)})
+	}
+	if len(p) > 0 && g.Intn(5) != 0 {
+		r = append(r, kv{"prop", join(p)})
+	}
+	r = append(r, kv{"rnd", g.num(rnd)}, kv{"snd", g.bin(32, pool)})
+	if g.Intn(4) != 0 {
+		r = append(r, kv{"step", g.smallNum()})
+	}
+	ps := append([]byte{msgpBin8, 64}, make([]byte, 64)...)
+	sig := []kv{{"p", g.bin(32, pool)}, {"p1s", g.bin(64, 2)}, {"p2", g.bin(32, pool)},
+		{"p2s", g.bin(64, 2)}, {"ps", ps}, {"s", g.bin(64, 5)}}
+	return join([]kv{{"cred", join([]kv{{"pf", g.bin(80, 5)}})}, {"r", join(r)}, {"sig", join(sig)}})
+}
+
+// damage changes, cuts or extends b. Headers are hit more often.
+func (g vpGen) damage(b []byte) []byte {
+	b = append([]byte(nil), b...)
+	for n := 1 + g.Intn(2); n > 0 && len(b) > 0; n-- {
+		i := g.Intn(len(b))
+		if g.Intn(3) == 0 {
+			i = g.Intn(min(len(b), 3))
+		}
+		switch g.Intn(6) {
+		case 0:
+			b[i] ^= 1 << g.Intn(7)
+		case 1:
+			b[i] = []byte{0, 1, 0x7f, 0x80, 0x83, 0xa1, 0xc4, 0xcc, 0xcd, 0xce, 0xcf, 0xd0, 0xe0, 0xff}[g.Intn(14)]
+		case 2:
+			b = b[:i]
+		case 3:
+			b = append(b[:i:i], b[i+1:]...)
+		case 4:
+			b = append(b, byte(g.Intn(256)))
+		case 5:
+			b = append(b[:i:i], append([]byte{byte(g.Intn(128))}, b[i:]...)...)
+		}
+	}
+	return b
+}
+
+func vpText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func TestVpackOracle(t *testing.T) {
+	path := os.Getenv("VPACK_OUT")
+	if path == "" {
+		t.Skip("VPACK_OUT not set")
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	w := bufio.NewWriter(f)
+	defer w.Flush()
+	put := func(r vpRow) {
+		b, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Write(append(b, '\n'))
+	}
+	g := vpGen{rand.New(rand.NewSource(2875))}
+	x := hex.EncodeToString
+	compress := func(in []byte) []byte {
+		out, err := NewStatelessEncoder().CompressVote(nil, in)
+		put(vpRow{K: "c", I: x(in), O: x(out), E: vpText(err)})
+		return out
+	}
+	decompress := func(in []byte) {
+		out, err := NewStatelessDecoder().DecompressVote(nil, in)
+		put(vpRow{K: "d", I: x(in), O: x(out), E: vpText(err)})
+	}
+	for i := 0; i < 1500; i++ {
+		in := g.vote(uint64(g.Intn(100000)), 40, i%3 == 1)
+		if i%3 == 2 {
+			in = g.damage(in)
+		}
+		if c := compress(in); c != nil {
+			decompress(c)
+			decompress(g.damage(c))
+			decompress(g.damage(c))
+		} else if i%7 == 0 {
+			decompress(in)
+		}
+	}
+	for n := uint(0); n <= 70; n++ {
+		_, err := NewStatefulEncoder(n)
+		put(vpRow{K: "n", N: n, E: vpText(err)})
+	}
+	for i := 0; i < 60; i++ {
+		row := vpRow{K: "s", N: uint(16) << (i % 5)}
+		enc, _ := NewStatefulEncoder(row.N)
+		dec, _ := NewStatefulDecoder(row.N)
+		rnd := []uint64{0, 1, 5000, math.MaxUint64 - 2}[g.Intn(4)]
+		read := func(in []byte) {
+			out, err := dec.Decompress(nil, in)
+			row.R = append(row.R, [3]string{x(in), x(out), vpText(err)})
+		}
+		for j := 0; j < 60; j++ {
+			switch g.Intn(6) {
+			case 0:
+				rnd++
+			case 1:
+				rnd--
+			case 2:
+				rnd = uint64(g.Intn(300))
+			}
+			in, err := NewStatelessEncoder().CompressVote(nil, g.vote(rnd, 60, g.Intn(8) == 0))
+			if err != nil {
+				continue
+			}
+			if g.Intn(12) == 0 {
+				in = g.damage(in)
+			}
+			out, err := enc.Compress(nil, in)
+			row.S = append(row.S, [3]string{x(in), x(out), vpText(err)})
+			if err != nil {
+				continue
+			}
+			if g.Intn(10) == 0 {
+				read(g.damage(out))
+			}
+			read(out)
+		}
+		put(row)
+	}
+}

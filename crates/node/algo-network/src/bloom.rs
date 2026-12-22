@@ -75,8 +75,8 @@ pub enum BloomDecodeError {
 impl fmt::Display for BloomDecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ShortData => write!(f, "bloom filter: short data"),
-            Self::TooManyHashes => write!(f, "bloom filter: too many hashes"),
+            Self::ShortData => write!(f, "short data"),
+            Self::TooManyHashes => write!(f, "too many hashes"),
         }
     }
 }
