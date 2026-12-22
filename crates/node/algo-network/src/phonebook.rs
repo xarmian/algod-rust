@@ -762,10 +762,12 @@ mod tests {
             "/x",
         ]
         .map(String::from);
-        assert_eq!(
-            websocket_addresses(&mixed),
-            ["127.0.0.1:1234", "http://relay.example.com"]
-        );
+        let want = ["127.0.0.1:1234", "http://relay.example.com"];
+        let pb = Phonebook::new(1, Duration::from_nanos(1));
+        pb.add_persistent_peers(&websocket_addresses(&mixed), "phonebook.json", RELAY_ROLE);
+        let mut got = pb.get_addresses(10, RELAY_ROLE);
+        got.sort();
+        assert_eq!(got, want);
     }
 
     // -----------------------------------------------------------------------
