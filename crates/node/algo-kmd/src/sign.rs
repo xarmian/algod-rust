@@ -37,9 +37,7 @@
 //! switches Go's API carries land alongside the REST handler that
 //! actually exposes them (TASK-216).
 
-use algo_consensus_crypto::multisig::{
-    multisig_addr_gen, multisig_assemble, multisig_sign, Error as MultisigError,
-};
+use algo_consensus_crypto::multisig::{multisig_addr_gen, multisig_merge, multisig_sign};
 use algo_types::{Address, MultisigSig, SignedTransaction, Transaction};
 use ed25519_dalek::SigningKey;
 
@@ -95,14 +93,6 @@ fn signing_key_from_expanded(expanded: &[u8; SECRET_KEY_LEN]) -> SigningKey {
     let mut seed = [0u8; 32];
     seed.copy_from_slice(&expanded[..32]);
     SigningKey::from_bytes(&seed)
-}
-
-/// Map a multisig-primitive error onto the wallet's coarse `Error`
-/// surface. We don't currently expose the multisig variant — Go's
-/// REST handlers map to generic 400/500 codes, and TASK-216 will pick
-/// a consistent mapping at the HTTP layer.
-fn map_multisig_err(_e: MultisigError) -> Error {
-    Error::MultisigInvalid
 }
 
 impl Wallet {
@@ -254,51 +244,35 @@ impl Wallet {
         signer_pk: [u8; ADDRESS_LEN],
         password: &[u8],
     ) -> Result<MultisigSig> {
-        let expanded = self.export_key(&signer_pk, password)?;
-        let signing = signing_key_from_expanded(&expanded);
-
-        let partial_is_empty =
-            partial.version == 0 && partial.threshold == 0 && partial.subsigs.is_empty();
-
-        let (version, threshold, pks) = if partial_is_empty {
-            // No partial — look up the preimage by the primary
-            // allowed address (sender for txns, msig_address for
-            // programs).
-            let lookup_addr = allowed_addrs[0];
-            let pre = self.lookup_multisig(&lookup_addr)?;
-            (pre.version, pre.threshold, pre.pks)
-        } else {
-            // Validate: derived address from partial must equal one
-            // of the allowed addresses. Matches Go's sqlite.go:1224
-            // (sender OR signer) and sqlite.go:1317 (just src) —
-            // passed in as a single- or two-element slice.
-            let derived = multisig_addr_gen_from_partial(partial).map_err(map_multisig_err)?;
-            if !allowed_addrs.contains(&derived.0) {
-                return Err(Error::MultisigInvalid);
-            }
-            // Signer's pk must appear in the preimage (Go: errMsigWrongKey
-            // at sqlite.go:1230/1322).
-            if !partial.subsigs.iter().any(|s| s.public_key == signer_pk) {
-                return Err(Error::MultisigInvalid);
-            }
-            let pks: Vec<[u8; 32]> = partial.subsigs.iter().map(|s| s.public_key).collect();
-            (partial.version, partial.threshold, pks)
+        let secret_key = |wallet: &Self| -> Result<SigningKey> {
+            Ok(signing_key_from_expanded(
+                &wallet.export_key(&signer_pk, password)?,
+            ))
         };
 
-        let fresh =
-            multisig_sign(msg, version, threshold, &pks, &signing).map_err(map_multisig_err)?;
-
-        if partial_is_empty {
-            Ok(fresh)
-        } else {
-            // Merge via the consensus-crypto primitive — both
-            // `partial` and `fresh` are `algo_types::MultisigSig`,
-            // which is what `multisig_assemble` accepts. No
-            // conversion needed.
-            let assembled =
-                multisig_assemble(&[partial.clone(), fresh]).map_err(map_multisig_err)?;
-            Ok(assembled)
+        if partial.version == 0 && partial.threshold == 0 && partial.subsigs.is_empty() {
+            let pre = self.lookup_multisig(&allowed_addrs[0])?;
+            let signing = secret_key(self)?;
+            return Ok(multisig_sign(
+                msg,
+                pre.version,
+                pre.threshold,
+                &pre.pks,
+                &signing,
+            )?);
         }
+
+        let pks: Vec<[u8; 32]> = partial.subsigs.iter().map(|s| s.public_key).collect();
+        let derived = multisig_addr_gen(partial.version, partial.threshold, &pks)?;
+        if !allowed_addrs.contains(&derived.0) {
+            return Err(Error::MsigWrongAddr);
+        }
+        if !pks.contains(&signer_pk) {
+            return Err(Error::MsigWrongKey);
+        }
+        let signing = secret_key(self)?;
+        let fresh = multisig_sign(msg, partial.version, partial.threshold, &pks, &signing)?;
+        Ok(multisig_merge(partial, &fresh)?)
     }
 }
 
@@ -306,16 +280,6 @@ impl Wallet {
 
 fn address_to_bytes(addr: &Address) -> [u8; ADDRESS_LEN] {
     addr.0
-}
-
-/// Derive the multisig address from a partial `MultisigSig` — uses
-/// the public keys embedded in each subsig. Mirrors Go's
-/// `transactions.MultisigAddrGenWithSubsigs`.
-fn multisig_addr_gen_from_partial(
-    partial: &MultisigSig,
-) -> std::result::Result<Address, MultisigError> {
-    let pks: Vec<[u8; 32]> = partial.subsigs.iter().map(|s| s.public_key).collect();
-    multisig_addr_gen(partial.version, partial.threshold, &pks)
 }
 
 #[cfg(test)]

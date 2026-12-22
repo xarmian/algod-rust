@@ -317,7 +317,7 @@ fn sign_multisig_transaction_rejects_outside_signer() {
     let err = wallet
         .sign_multisig_transaction(&txn, &part_a, pk_outside, b"pw", None)
         .unwrap_err();
-    assert!(matches!(err, Error::MultisigInvalid), "got {err:?}");
+    assert!(matches!(err, Error::MsigWrongKey), "got {err:?}");
 }
 
 #[test]
@@ -366,7 +366,7 @@ fn sign_multisig_transaction_accepts_auth_signer_for_rekey() {
     let err = wallet
         .sign_multisig_transaction(&txn, &part_a, pk_b, b"pw", None)
         .unwrap_err();
-    assert!(matches!(err, Error::MultisigInvalid), "got {err:?}");
+    assert!(matches!(err, Error::MsigWrongAddr), "got {err:?}");
 
     // With the right auth_signer the partial is accepted and B
     // extends it cleanly.

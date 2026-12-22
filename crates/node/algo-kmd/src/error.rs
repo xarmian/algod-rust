@@ -41,7 +41,7 @@ pub enum Error {
 
     /// A row violates a UNIQUE constraint. Matches `errKeyExists`
     /// (`daemon/kmd/wallet/driver/sqlite.go:354–357`).
-    #[error("key already exists")]
+    #[error("key already exists in wallet")]
     KeyExists,
 
     /// Generic database error — mirrors Go's coarse `errDatabase`.
@@ -49,16 +49,16 @@ pub enum Error {
     Database,
 
     /// Could not open the SQLite database. Mirrors `errDatabaseConnect`.
-    #[error("failed to connect to wallet database")]
+    #[error("error connecting to database")]
     DatabaseConnect,
 
     /// The DB's `driver_name` is not `sqlite`. Mirrors `errWrongDriver`.
-    #[error("wallet database has wrong driver name")]
+    #[error("found database with wrong driver name in wallets dir")]
     WrongDriver,
 
     /// The DB's `driver_version` is not the one this build expects.
     /// Mirrors `errWrongDriverVer`.
-    #[error("wallet database has wrong driver version")]
+    #[error("found database with wrong driver version in wallets dir")]
     WrongDriverVersion,
 
     /// Another wallet with the same name is already claimed. Mirrors
@@ -80,21 +80,21 @@ pub enum Error {
 
     /// Scrypt key derivation failed or was supplied invalid parameters.
     /// Mirrors `errDeriveKey` (`sqlite_crypto.go`).
-    #[error("failed to derive encryption key")]
+    #[error("scrypt lib could not derive key from password")]
     DeriveKey,
 
     /// OS RNG returned an error. Mirrors `errRandBytes`.
-    #[error("failed to read random bytes")]
+    #[error("error reading random bytes")]
     RandBytes,
 
     /// secretbox open failed (wrong key, corrupted blob, tampered
     /// nonce). Mirrors `errDecrypt`.
-    #[error("failed to decrypt blob")]
+    #[error("error decrypting. wrong password?")]
     Decrypt,
 
     /// `plaintext_type` on a decrypted envelope did not match what the
     /// caller expected. Mirrors `errTypeMismatch`.
-    #[error("decrypted plaintext type does not match expected type")]
+    #[error("error decrypting, found the wrong type of data. something fishy is going on with this wallet")]
     TypeMismatch,
 
     /// Generic crypto / msgpack envelope error (malformed blob, AEAD
@@ -106,22 +106,25 @@ pub enum Error {
 
     /// Configured scrypt parameter is below the production minimum and
     /// `allow_unsafe_scrypt` is not set. Mirrors the `errors.New(...)`
-    /// calls in `InitWithConfig` (sqlite.go:142–151). The carried
-    /// `&'static str` names which parameter (`"N"`, `"R"`, `"P"`).
-    #[error("scrypt parameter {0} is below the production minimum")]
-    ScryptTooWeak(&'static str),
+    /// calls in `InitWithConfig` (sqlite.go:142–151). Carries the
+    /// parameter (`"N"`, `"R"`, `"P"`) and its minimum.
+    #[error("slow scrypt {0} must be at least {1}")]
+    ScryptTooWeak(&'static str, u32),
 
     /// Wallet name longer than `sqliteMaxWalletNameLen`. Mirrors
     /// `errNameTooLong` (sqlite.go:415).
     #[error(
-        "wallet name exceeds {} bytes",
+        "wallet name too long, must be <= {} bytes",
         crate::sqlite::SQLITE_MAX_WALLET_NAME_LEN
     )]
     NameTooLong,
 
     /// Wallet id longer than `sqliteMaxWalletIDLen`. Mirrors
     /// `errIDTooLong` (sqlite.go:419).
-    #[error("wallet id exceeds {} bytes", crate::sqlite::SQLITE_MAX_WALLET_ID_LEN)]
+    #[error(
+        "wallet id too long, must be <= {} bytes",
+        crate::sqlite::SQLITE_MAX_WALLET_ID_LEN
+    )]
     IdTooLong,
 
     /// No wallet with the requested id exists. Mirrors
@@ -132,33 +135,37 @@ pub enum Error {
     /// Multiple wallets share the requested id (i.e. someone dropped a
     /// duplicate `.db` file into the wallets directory). Mirrors
     /// `errIDConflict` (sqlite.go:518).
-    #[error("multiple wallets with the same id")]
+    #[error("multiple wallets with the same ID exist. cannot continue")]
     IdConflict,
 
     /// Address not found in the `keys` table. Mirrors `errKeyNotFound`
     /// (`sqlite_errors.go`).
-    #[error("key not found")]
+    #[error("key does not exist in this wallet")]
     KeyNotFound,
 
     /// Re-deriving a public key from the decrypted secret key didn't
     /// match the address we used to look it up — indicates on-disk
     /// tampering. Mirrors `errTampering` (sqlite.go:829).
-    #[error("on-disk tampering detected")]
+    #[error("derived public key mismatch, something fishy is going on with this wallet")]
     Tampering,
 
     /// Reached the hard cap on derived-key indices (`sqliteIntOverflow`
     /// = `1 << 63`). Mirrors `errTooManyKeys` (sqlite.go:919).
-    #[error("wallet exceeded the derived-key index limit")]
+    #[error("too many keys")]
     TooManyKeys,
 
-    /// `(version, threshold, pks)` rejected by multisig address
-    /// derivation — version != 1, threshold == 0 or > len(pks), or
-    /// pks empty. Mirrors errors from `MultisigAddrGen`
-    /// (`data/transactions/multisig.go:141–157`), which places no cap on pubkey
-    /// count (unlike `MultisigVerify`'s verify-time cap — see
-    /// issue #1207).
-    #[error("invalid multisig preimage")]
-    MultisigInvalid,
+    /// A multisig that cannot be derived, signed or merged, with the text of
+    /// go's `data/transactions/multisig.go`.
+    #[error(transparent)]
+    Multisig(#[from] algo_consensus_crypto::multisig::Error),
+
+    /// Mirrors `errMsigWrongAddr`.
+    #[error("given multisig preimage hashes to neither Sender nor AuthAddr")]
+    MsigWrongAddr,
+
+    /// Mirrors `errMsigWrongKey`.
+    #[error("given key is not a possible signer for this multisig")]
+    MsigWrongKey,
 
     /// Multisig address not found in `msig_addrs`.  Mirrors
     /// `errMsigDataNotFound` (`daemon/kmd/wallet/driver/sqlite_errors.go:26`),
@@ -167,30 +174,18 @@ pub enum Error {
     #[error("multisig information (pks, threshold) for address does not exist in this wallet")]
     MultisigNotFound,
 
-    /// `MultisigAddrGen(version != 1, ...)` rejection — Go's
-    /// `errUnknownVersion` (`crypto/cryptoerror.go:32`).
-    #[error("unknown version")]
-    MultisigUnknownVersion,
-
-    /// `MultisigAddrGen(threshold == 0 || threshold > len(pks))`
-    /// rejection — Go's `errInvalidThreshold`
-    /// (`crypto/cryptoerror.go:24`).  Note the capital "I" — Go's
-    /// string is literally `"Invalid threshold"`.
-    #[error("Invalid threshold")]
-    MultisigInvalidThreshold,
-
     /// Wallet-handle token is malformed, the handle ID is unknown,
     /// or the secret doesn't match. Mirrors the "wrong number of
     /// token parts" / "invalid wallet handle id" / "handle does not
     /// exist" / "invalid token" errors in
     /// `daemon/kmd/session/auth.go`.
-    #[error("invalid wallet handle token")]
-    WalletHandleInvalid,
+    #[error("{0}")]
+    WalletHandleInvalid(&'static str),
 
     /// Wallet handle has expired (no use within the session lifetime).
     /// Mirrors `fmt.Errorf("handle expired")` at
     /// `daemon/kmd/session/auth.go:75`.
-    #[error("wallet handle expired")]
+    #[error("handle expired")]
     WalletHandleExpired,
 
     /// API token shorter than `minimumAPITokenLength` (64). Mirrors

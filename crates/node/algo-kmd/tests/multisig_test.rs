@@ -114,22 +114,22 @@ fn import_rejects_invalid_preimage() {
     // version != 1
     assert!(matches!(
         w.import_multisig(2, 1, &fixed_pks(2, 0)),
-        Err(Error::MultisigInvalid)
+        Err(Error::Multisig(_))
     ));
     // threshold > len(pks)
     assert!(matches!(
         w.import_multisig(1, 5, &fixed_pks(2, 0)),
-        Err(Error::MultisigInvalid)
+        Err(Error::Multisig(_))
     ));
     // threshold = 0
     assert!(matches!(
         w.import_multisig(1, 0, &fixed_pks(2, 0)),
-        Err(Error::MultisigInvalid)
+        Err(Error::Multisig(_))
     ));
     // empty pks
     assert!(matches!(
         w.import_multisig(1, 1, &[]),
-        Err(Error::MultisigInvalid)
+        Err(Error::Multisig(_))
     ));
 }
 
@@ -146,7 +146,7 @@ fn zero_threshold_multisig_import_rejected() {
 
     let pks = fixed_pks(3, 0x20);
     let err = w.import_multisig(1, 0, &pks).unwrap_err();
-    assert!(matches!(err, Error::MultisigInvalid), "got {err:?}");
+    assert!(matches!(err, Error::Multisig(_)), "got {err:?}");
 }
 
 /// Parity with go-algorand's `TestZeroSigners`
@@ -162,7 +162,7 @@ fn zero_signers_multisig_import_rejected() {
     let w = driver.fetch_wallet(b"id-zs").unwrap();
 
     let err = w.import_multisig(1, 3, &[]).unwrap_err();
-    assert!(matches!(err, Error::MultisigInvalid), "got {err:?}");
+    assert!(matches!(err, Error::Multisig(_)), "got {err:?}");
 }
 
 /// Parity with go-algorand's `TestMultisigExportDelete`

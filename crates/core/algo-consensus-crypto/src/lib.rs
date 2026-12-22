@@ -51,7 +51,7 @@ pub use mldsa::{mldsa_public_key, mldsa_sign, verify_mldsa, MlDsaParameterSet, M
 pub use sig_scheme::{verify_falcon1024, verify_falcon512, SigVerifyError, ERR_SIG_INVALID};
 
 pub use multisig::{
-    multisig_addr_gen, multisig_assemble, multisig_preimage_from_pks, multisig_sign,
+    multisig_addr_gen, multisig_assemble, multisig_merge, multisig_preimage_from_pks, multisig_sign,
 };
 pub use passphrase::{key_to_mnemonic, mnemonic_to_key, PassphraseError};
 

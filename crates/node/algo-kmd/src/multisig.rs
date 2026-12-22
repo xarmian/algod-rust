@@ -86,8 +86,7 @@ impl Wallet {
         threshold: u8,
         pks: &[[u8; ADDRESS_LEN]],
     ) -> Result<[u8; ADDRESS_LEN]> {
-        let addr = algo_consensus_crypto::multisig_addr_gen(version, threshold, pks)
-            .map_err(|_| Error::MultisigInvalid)?;
+        let addr = algo_consensus_crypto::multisig_addr_gen(version, threshold, pks)?;
 
         let pks_blob = encode_pks(pks)?;
         let db = WalletDb::open(self.db_path())?;
