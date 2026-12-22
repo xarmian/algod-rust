@@ -1,0 +1,84 @@
+// Copyright (C) 2019-2026 Algorand Foundation Ltd.
+// Modifications Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// algod-rust is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// algod-rust is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with algod-rust.  If not, see <https://www.gnu.org/licenses/>.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Parity oracle of algod-rust issue #2905: what a node reports about the next
+// protocol version (go's NextVersionInfo and StoppedAtUnsupportedRound) for a
+// latest block header. It runs node.catchpointCatchupStatus, which derives
+// these fields exactly as latestBlockStatus does. See run.sh.
+
+package node
+
+import (
+	"encoding/json"
+	"os"
+	"testing"
+
+	"github.com/algorand/go-algorand/catchup"
+	"github.com/algorand/go-algorand/data/basics"
+	"github.com/algorand/go-algorand/data/bookkeeping"
+	"github.com/algorand/go-algorand/protocol"
+)
+
+func TestNextVersionOracle(t *testing.T) {
+	f, err := os.Create(os.Getenv("NEXT_VERSION_OUT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	enc := json.NewEncoder(f)
+	type row struct {
+		Round      uint64 `json:"round"`
+		Proto      string `json:"proto"`
+		NextProto  string `json:"next_proto"`
+		VoteBefore uint64 `json:"vote_before"`
+		SwitchOn   uint64 `json:"switch_on"`
+
+		LastRound       uint64 `json:"last_round"`
+		LastVersion     string `json:"last_version"`
+		NextVersion     string `json:"next_version"`
+		NextRound       uint64 `json:"next_round"`
+		NextSupported   bool   `json:"next_supported"`
+		StoppedAtUnsupp bool   `json:"stopped"`
+	}
+	protos := []protocol.ConsensusVersion{protocol.ConsensusV41, protocol.ConsensusFuture, "", "unknown"}
+	next := []protocol.ConsensusVersion{"", protocol.ConsensusV41, protocol.ConsensusFuture, "unknown"}
+	windows := [][2]uint64{{0, 0}, {10, 20}, {10, 10}, {20, 10}, {0, 10}, {10, 11}, {10, 0}}
+	rounds := []uint64{0, 1, 9, 10, 11, 18, 19, 20, 21}
+	for _, p := range protos {
+		for _, n := range next {
+			for _, w := range windows {
+				for _, r := range rounds {
+					var h bookkeeping.BlockHeader
+					h.Round = basics.Round(r)
+					h.CurrentProtocol = p
+					h.NextProtocol = n
+					h.NextProtocolVoteBefore = basics.Round(w[0])
+					h.NextProtocolSwitchOn = basics.Round(w[1])
+					s := catchpointCatchupStatus(h, catchup.CatchpointCatchupStats{})
+					if err := enc.Encode(row{r, string(p), string(n), w[0], w[1],
+						uint64(s.LastRound), string(s.LastVersion), string(s.NextVersion),
+						uint64(s.NextVersionRound), s.NextVersionSupported, s.StoppedAtUnsupportedRound}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+		}
+	}
+}

@@ -434,6 +434,8 @@ pub struct AlgodNodeInterface {
     /// `None` everywhere else, in which case `start_catchup`/`abort_catchup`
     /// report [`NodeError::NotImplemented`], matching this trait's default.
     catchup_manager: Option<Arc<crate::live_catchup::LiveCatchupManager>>,
+    /// The normal sync's timer, for `catchup-time` (issue #2905).
+    sync_timer: algo_ledger::SyncTimer,
     /// Follower-node sync-round state (issue #951). `Some` only for a real
     /// in-process, ledger-owning follower node (`node start --follow
     /// <peer>`, see `commands/node.rs`) — `is_follower_mode()` returns
@@ -492,6 +494,7 @@ impl AlgodNodeInterface {
             enable_netdev_metrics_cfg: false,
             archival_cfg: false,
             catchup_manager: None,
+            sync_timer: algo_ledger::SyncTimer::default(),
             follower_sync_round: None,
         }
     }
@@ -896,6 +899,14 @@ impl AlgodNodeInterface {
         self
     }
 
+    /// Attach the timer the node's normal sync runs, reported as
+    /// `catchup-time` (go's `catchupService.SynchronizingTime()`).
+    #[must_use]
+    pub fn with_sync_timer(mut self, timer: algo_ledger::SyncTimer) -> Self {
+        self.sync_timer = timer;
+        self
+    }
+
     /// Attach a [`live_catchup::LiveCatchupManager`](crate::live_catchup::LiveCatchupManager)
     /// so `start_catchup`/`abort_catchup` (issue #937) actually toggle live
     /// catchpoint-catchup mode instead of reporting
@@ -1156,7 +1167,7 @@ impl AlgodNodeInterface {
 
     /// Snapshot of the ledger-visible status fields captured under a single
     /// `Mutex` acquisition — prevents tearing across an agreement commit that
-    /// would otherwise leave `last_round` and `latest_header` on different
+    /// would otherwise leave the latest header and its commit time on different
     /// rounds (a real risk when agreement/catchup commits are concurrent).
     fn read_status_snapshot(&self) -> Result<StatusSnapshot, NodeError> {
         let ledger = self.lock_ledger("status")?;
@@ -1165,9 +1176,15 @@ impl AlgodNodeInterface {
             .map_err(|e| NodeError::Internal(format!("last_committed_round: {e}")))?
             .unwrap_or(0);
         let protocol = self.resolve_protocol(&ledger);
-        let latest_header = ledger
+        let header = ledger
             .get_block_header(last_round)
-            .map_err(|e| NodeError::Internal(format!("get_block_header({last_round}): {e}")))?;
+            .map_err(|e| NodeError::Internal(format!("get_block_header({last_round}): {e}")))?
+            // A ledger without its genesis block: go always has one.
+            .unwrap_or_else(|| BlockHeader {
+                round: algo_types::Round(last_round),
+                current_protocol: protocol,
+                ..BlockHeader::default()
+            });
         // go: `ledger.GetLastCatchpointLabel()`, read unconditionally here
         // (not gated on whether a `LiveCatchupManager` is attached) —
         // `SqliteLedger::last_catchpoint_label` is the ledger's own
@@ -1177,14 +1194,71 @@ impl AlgodNodeInterface {
         let last_catchpoint_label = ledger
             .last_catchpoint_label()
             .map_err(|e| NodeError::Internal(format!("last_catchpoint_label: {e}")))?;
-        let last_commit_wall_time = ledger.last_commit_wall_time();
         Ok(StatusSnapshot {
-            last_round,
-            protocol,
-            latest_header,
+            last_block: crate::live_catchup::LastBlock {
+                header,
+                committed_at: ledger.last_commit_wall_time(),
+            },
             last_catchpoint_label,
-            last_commit_wall_time,
         })
+    }
+
+    /// The status fields derived from a header, as both of go's status
+    /// functions derive them; every other field is zero.
+    fn block_status(header: &BlockHeader, committed_at: Option<std::time::Instant>) -> NodeStatus {
+        let last_round = header.round.0;
+        let (next_version, next_version_round, next_version_supported) = header.next_version_info();
+        NodeStatus {
+            last_round,
+            // Issue #1592: the ledger stamped this at commit time (see
+            // `SqliteLedger::last_commit_wall_time`'s doc comment), not at
+            // whatever moment this status poll happens to land.
+            time_since_last_round: nanos(time_since_last_round(committed_at)),
+            last_version: header.current_protocol.clone(),
+            next_version: next_version.to_string(),
+            next_version_round: next_version_round.0,
+            next_version_supported,
+            stopped_at_unsupported_round: last_round.saturating_add(1) == next_version_round.0
+                && !next_version_supported,
+            ..NodeStatus::default()
+        }
+    }
+
+    /// go `latestBlockStatus` (`node/node.go`).
+    fn latest_block_status(&self) -> Result<NodeStatus, NodeError> {
+        let snap = self.read_status_snapshot()?;
+        let header = &snap.last_block.header;
+        Ok(NodeStatus {
+            last_catchpoint: snap.last_catchpoint_label,
+            catchup_time: nanos(self.sync_timer.synchronizing_time()),
+            upgrade_approve: header.upgrade_approve,
+            upgrade_delay: header.upgrade_delay,
+            next_protocol_vote_before: header.next_protocol_vote_before.0,
+            next_protocol_approvals: header.next_protocol_approvals,
+            ..Self::block_status(header, snap.last_block.committed_at)
+        })
+    }
+
+    /// go `catchpointCatchupStatus` (`node/node.go`): served from the block
+    /// the catchup started at, without the ledger. `last_catchpoint` and the
+    /// upgrade vote fields stay zero, as go leaves them.
+    fn catchpoint_catchup_status(
+        catchup: crate::live_catchup::CatchupStatus,
+        counters: crate::live_catchup::CatchpointCounters,
+    ) -> NodeStatus {
+        NodeStatus {
+            catchpoint: catchup.catchpoint,
+            catchup_time: nanos(catchup.started.elapsed()),
+            catchpoint_total_accounts: counters.total_accounts,
+            catchpoint_processed_accounts: counters.processed_accounts,
+            catchpoint_verified_accounts: counters.verified_accounts,
+            catchpoint_total_kvs: counters.total_kvs,
+            catchpoint_processed_kvs: counters.processed_kvs,
+            catchpoint_verified_kvs: counters.verified_kvs,
+            catchpoint_total_blocks: counters.total_blocks,
+            catchpoint_acquired_blocks: counters.acquired_blocks,
+            ..Self::block_status(&catchup.last_block.header, catchup.last_block.committed_at)
+        }
     }
 
     /// Return the last committed round for a lookup performed under an already
@@ -1215,15 +1289,8 @@ impl AlgodNodeInterface {
 /// Values captured by [`AlgodNodeInterface::read_status_snapshot`] under a
 /// single lock — see that helper's docs for why.
 struct StatusSnapshot {
-    last_round: u64,
-    protocol: String,
-    latest_header: Option<BlockHeader>,
+    last_block: crate::live_catchup::LastBlock,
     last_catchpoint_label: String,
-    /// Issue #1592: the ledger's own commit-time stamp
-    /// (`SqliteLedger::last_commit_wall_time`), captured under the same
-    /// lock as the rest of this snapshot so it can never disagree with
-    /// `last_round` about which commit it belongs to.
-    last_commit_wall_time: Option<std::time::Instant>,
 }
 
 // ---- Resource lookup compositions (issue #1893) ----
@@ -1550,6 +1617,11 @@ fn time_since_last_round(last_round_timestamp: Option<std::time::Instant>) -> Du
     }
 }
 
+/// A duration as go's `time.Duration` prints it on the wire.
+fn nanos(d: Duration) -> i64 {
+    d.as_nanos().try_into().unwrap_or(i64::MAX)
+}
+
 #[async_trait]
 impl NodeInterface for AlgodNodeInterface {
     // ---- Genesis / build metadata (cached, branch-free) ----
@@ -1573,105 +1645,15 @@ impl NodeInterface for AlgodNodeInterface {
     // ---- Status / upgrade vote ----
 
     async fn status(&self) -> Result<NodeStatus, NodeError> {
-        let snap = self.read_status_snapshot()?;
-
-        // Live catchpoint-catchup mode (issue #937): `catchpoint` is
-        // non-empty exactly while a catchup is in flight (mirrors go's
-        // `catchpointCatchupStatus`, `node/node.go`).
-        //
-        // Granular per-account/per-KV/per-block progress counters (issue
-        // #941) are read from `LiveCatchupManager::catchpoint_counters`,
-        // which `OrchestratorCatchupRunner` keeps live-updated from
-        // `SyncOrchestrator`'s `SyncProgress.catchpoint_*` fields. Gated on
-        // `catchpoint` being non-empty to mirror go: `catchpointCatchupStatus`
-        // is only on the reporting path while `node.catchpointCatchupService`
-        // is non-nil — once catchup ends, `StatusReport`'s zero value takes
-        // over and these fields report zero again, not stale last-run values.
-        let catchpoint = match &self.catchup_manager {
-            Some(mgr) => mgr.current_catchpoint().await.unwrap_or_default(),
-            None => String::new(),
+        // go `Status()`: `catchpointCatchupStatus` while a catchup is in
+        // flight, else `latestBlockStatus` (`node/node.go`).
+        let catchup = match &self.catchup_manager {
+            Some(mgr) => mgr.status().await.map(|c| (c, mgr.catchpoint_counters())),
+            None => None,
         };
-        // `last_catchpoint`: go's `node.go` has two call sites —
-        // `catchpointCatchupStatus` (while a catchup is in flight) leaves
-        // `LastCatchpoint` at its zero value (the `ledger.GetLastCatchpointLabel()`
-        // read there is *commented out*, per a "once we refactor some of
-        // the ledger locking mechanisms" note), while `latestBlockStatus`
-        // (normal, not-currently-catching-up operation) sets it from
-        // `ledger.GetLastCatchpointLabel()` — the ledger's own
-        // self-generated-catchpoint bookkeeping, tracked regardless of
-        // whether this same node also happens to consume catchpoints from
-        // a peer. Reproduced here rather than a `LiveCatchupManager`-scoped
-        // "last catchup I completed" value (which is not what go tracks).
-        let last_catchpoint = if catchpoint.is_empty() {
-            snap.last_catchpoint_label.clone()
-        } else {
-            String::new()
-        };
-        let catchpoint_counters = if catchpoint.is_empty() {
-            crate::live_catchup::CatchpointCounters::default()
-        } else {
-            self.catchup_manager
-                .as_ref()
-                .map(|mgr| mgr.catchpoint_counters())
-                .unwrap_or_default()
-        };
-
-        // Protocol-switch fields come from the latest block header when
-        // present; fall back to "next == current, next round = last + 1" when
-        // the ledger is empty.
-        let (next_version, next_version_round, next_version_supported) =
-            match snap.latest_header.as_ref() {
-                Some(h) if !h.next_protocol.is_empty() => (
-                    h.next_protocol.clone(),
-                    h.next_protocol_switch_on.0,
-                    consensus_params_for_version(&h.next_protocol).is_some(),
-                ),
-                _ => (
-                    snap.protocol.clone(),
-                    snap.last_round.saturating_add(1),
-                    true,
-                ),
-            };
-
-        // Issue #1592: the ledger stamped this at commit time (see
-        // `SqliteLedger::last_commit_wall_time`'s doc comment), not at
-        // whatever moment this status poll happens to land.
-        Ok(NodeStatus {
-            last_round: snap.last_round,
-            time_since_last_round: time_since_last_round(snap.last_commit_wall_time)
-                .as_nanos()
-                .try_into()
-                .unwrap_or(i64::MAX),
-            catchup_time: 0,
-            last_version: snap.protocol,
-            next_version,
-            next_version_round,
-            next_version_supported,
-            stopped_at_unsupported_round: false,
-            catchpoint,
-            last_catchpoint,
-            catchpoint_total_accounts: catchpoint_counters.total_accounts,
-            catchpoint_processed_accounts: catchpoint_counters.processed_accounts,
-            catchpoint_verified_accounts: catchpoint_counters.verified_accounts,
-            catchpoint_total_kvs: catchpoint_counters.total_kvs,
-            catchpoint_processed_kvs: catchpoint_counters.processed_kvs,
-            catchpoint_verified_kvs: catchpoint_counters.verified_kvs,
-            catchpoint_total_blocks: catchpoint_counters.total_blocks,
-            catchpoint_acquired_blocks: catchpoint_counters.acquired_blocks,
-            next_protocol_vote_before: snap
-                .latest_header
-                .as_ref()
-                .map(|h| h.next_protocol_vote_before.0)
-                .unwrap_or(0),
-            next_protocol_approvals: snap
-                .latest_header
-                .as_ref()
-                .map(|h| h.next_protocol_approvals)
-                .unwrap_or(0),
-            // This node's own upgrade vote is not yet configurable — report
-            // the conservative default (no-approve, no-delay).
-            upgrade_approve: false,
-            upgrade_delay: 0,
+        Ok(match catchup {
+            Some((catchup, counters)) => Self::catchpoint_catchup_status(catchup, counters),
+            None => self.latest_block_status()?,
         })
     }
 
@@ -1756,24 +1738,16 @@ impl NodeInterface for AlgodNodeInterface {
     }
 
     async fn latest_block_header_protocol_info(&self) -> Result<ProtocolSwitchInfo, NodeError> {
-        let snap = self.read_status_snapshot()?;
-        let info = match snap.latest_header {
-            Some(h) => ProtocolSwitchInfo {
-                // An upgrade is pending iff `next_protocol` is non-empty.
-                // When there's no pending upgrade we treat the current
-                // protocol as fully supported.
-                next_protocol_supported: h.next_protocol.is_empty()
-                    || consensus_params_for_version(&h.next_protocol).is_some(),
-                next_protocol_switch_on: h.next_protocol_switch_on.0,
-                next_protocol: h.next_protocol,
-            },
-            None => ProtocolSwitchInfo {
-                next_protocol: String::new(),
-                next_protocol_supported: true,
-                next_protocol_switch_on: 0,
-            },
-        };
-        Ok(info)
+        let h = self.read_status_snapshot()?.last_block.header;
+        Ok(ProtocolSwitchInfo {
+            // An upgrade is pending iff `next_protocol` is non-empty. When
+            // there's no pending upgrade we treat the current protocol as
+            // fully supported.
+            next_protocol_supported: h.next_protocol.is_empty()
+                || consensus_params_for_version(&h.next_protocol).is_some(),
+            next_protocol_switch_on: h.next_protocol_switch_on.0,
+            next_protocol: h.next_protocol,
+        })
     }
 
     // ---- Block lookup ----
@@ -3049,7 +3023,10 @@ impl NodeInterface for AlgodNodeInterface {
             ));
         }
         match &self.catchup_manager {
-            Some(mgr) => Ok(mgr.start_catchup(catchpoint).await),
+            Some(mgr) => {
+                let last_block = self.read_status_snapshot()?.last_block;
+                Ok(mgr.start_catchup(catchpoint, last_block).await)
+            }
             None => Err(NodeError::NotImplemented("start_catchup")),
         }
     }
@@ -8862,6 +8839,167 @@ err
         l.begin_block().unwrap();
         l.apply_block_caching_delta(&block).unwrap();
         l.commit_block().unwrap();
+    }
+
+    // ── go's status fields (issue #2905) ─────────────────────────────
+
+    /// A ledger whose latest block is round 1 with the given upgrade state
+    /// and vote.
+    fn ledger_with_upgrade_state(
+        next_protocol: &str,
+        vote_before: u64,
+        switch_on: u64,
+        approve: bool,
+        delay: u64,
+    ) -> Arc<Mutex<SqliteLedger>> {
+        let ledger = Arc::new(Mutex::new(
+            crate::commands::test_support::funded_sqlite_ledger(),
+        ));
+        let block = algo_ledger::block_header::with_valid_payout_header(algo_types::Block {
+            round: algo_types::Round(1),
+            fee_sink: Address([3u8; 32]),
+            current_protocol: CONSENSUS_V41.to_string(),
+            next_protocol: next_protocol.to_string(),
+            next_protocol_approvals: 7,
+            next_protocol_vote_before: algo_types::Round(vote_before),
+            next_protocol_switch_on: algo_types::Round(switch_on),
+            upgrade_approve: approve,
+            upgrade_delay: delay,
+            ..algo_types::Block::default()
+        });
+        {
+            let mut l = ledger.lock().unwrap();
+            l.begin_block().unwrap();
+            l.apply_block_caching_delta(&block).unwrap();
+            l.commit_block().unwrap();
+        }
+        ledger
+    }
+
+    /// go `NextVersionInfo`: a proposal still being voted on is not the next
+    /// version yet.
+    #[tokio::test]
+    async fn status_reports_the_current_version_while_an_upgrade_is_voted_on() {
+        let ledger = ledger_with_upgrade_state("unknown", 10, 20, false, 0);
+        let status = make_adapter_with_ledger(ledger).status().await.unwrap();
+        assert_eq!(status.last_version, CONSENSUS_V41);
+        assert_eq!(status.next_version, CONSENSUS_V41);
+        assert_eq!(status.next_version_round, 2);
+        assert!(status.next_version_supported);
+        assert!(!status.stopped_at_unsupported_round);
+        assert_eq!(status.next_protocol_vote_before, 10);
+        assert_eq!(status.next_protocol_approvals, 7);
+    }
+
+    /// go `latestBlockStatus`: `StoppedAtUnsupportedRound` is set at the last
+    /// round before a switch to a version the node does not know.
+    #[tokio::test]
+    async fn status_reports_a_stop_before_an_unsupported_version() {
+        for (switch_on, stopped) in [(2, true), (3, false)] {
+            let ledger = ledger_with_upgrade_state("unknown", 1, switch_on, false, 0);
+            let status = make_adapter_with_ledger(ledger).status().await.unwrap();
+            assert_eq!(status.next_version, "unknown");
+            assert_eq!(status.next_version_round, switch_on);
+            assert!(!status.next_version_supported);
+            assert_eq!(status.stopped_at_unsupported_round, stopped);
+        }
+    }
+
+    /// The round and version fields of every go row, `stopped` included.
+    #[test]
+    fn version_fields_are_the_same_as_in_go() {
+        use std::io::Read;
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(
+            &include_bytes!(
+                "../../../crates/core/algo-types/tests/fixtures/next_version_go.jsonl.gz"
+            )[..],
+        )
+        .read_to_string(&mut text)
+        .unwrap();
+        for line in text.lines() {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            let status = AlgodNodeInterface::block_status(
+                &BlockHeader {
+                    round: algo_types::Round(row["round"].as_u64().unwrap()),
+                    current_protocol: row["proto"].as_str().unwrap().into(),
+                    next_protocol: row["next_proto"].as_str().unwrap().into(),
+                    next_protocol_vote_before: algo_types::Round(
+                        row["vote_before"].as_u64().unwrap(),
+                    ),
+                    next_protocol_switch_on: algo_types::Round(row["switch_on"].as_u64().unwrap()),
+                    ..BlockHeader::default()
+                },
+                None,
+            );
+            assert_eq!(row["last_round"], status.last_round, "{line}");
+            assert_eq!(row["last_version"], status.last_version, "{line}");
+            assert_eq!(row["next_version"], status.next_version, "{line}");
+            assert_eq!(row["next_round"], status.next_version_round, "{line}");
+            assert_eq!(
+                row["next_supported"], status.next_version_supported,
+                "{line}"
+            );
+            assert_eq!(
+                row["stopped"], status.stopped_at_unsupported_round,
+                "{line}"
+            );
+        }
+    }
+
+    /// go `latestBlockStatus`: `CatchupTime` is the sync timer's, zero while
+    /// no sync runs.
+    #[tokio::test]
+    async fn status_reports_how_long_the_running_sync_has_taken() {
+        let timer = algo_ledger::SyncTimer::default();
+        let adapter = make_adapter().with_sync_timer(timer.clone());
+        assert_eq!(adapter.status().await.unwrap().catchup_time, 0);
+        timer.start();
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(adapter.status().await.unwrap().catchup_time >= 2_000_000);
+        timer.clear();
+        assert_eq!(adapter.status().await.unwrap().catchup_time, 0);
+    }
+
+    /// go `latestBlockStatus`: the vote reported is the latest header's.
+    #[tokio::test]
+    async fn status_reports_the_upgrade_vote_of_the_latest_header() {
+        let ledger = ledger_with_upgrade_state("unknown", 10, 20, true, 9);
+        let status = make_adapter_with_ledger(ledger).status().await.unwrap();
+        assert!(status.upgrade_approve);
+        assert_eq!(status.upgrade_delay, 9);
+    }
+
+    /// go `catchpointCatchupStatus`: the round and version fields are those of
+    /// the block the catchup started from, `CatchupTime` counts from its start
+    /// and the upgrade vote fields stay zero.
+    #[tokio::test]
+    async fn status_during_a_fast_catchup_reports_the_block_it_started_from() {
+        let ledger = ledger_with_upgrade_state("unknown", 1, 20, true, 9);
+        let manager = crate::live_catchup::LiveCatchupManager::new(
+            Arc::new(BlockingRunner {
+                cancel_observed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }),
+            Arc::new(crate::live_catchup::NoopSyncControl),
+        );
+        let adapter = make_adapter_with_ledger(ledger.clone()).with_catchup_manager(manager);
+        adapter.start_catchup("1000#deadbeef", 0).await.unwrap();
+        // The ledger moves underneath, as the catchup's own does.
+        apply_one_trivial_block(&ledger, 2);
+
+        let status = adapter.status().await.unwrap();
+        assert_eq!(status.last_round, 1);
+        assert_eq!(status.last_version, CONSENSUS_V41);
+        assert_eq!(status.next_version, "unknown");
+        assert_eq!(status.next_version_round, 20);
+        assert!(!status.next_version_supported);
+        assert!(status.catchup_time > 0);
+        assert!(!status.upgrade_approve);
+        assert_eq!(status.upgrade_delay, 0);
+        assert_eq!(status.next_protocol_vote_before, 0);
+        assert_eq!(status.next_protocol_approvals, 0);
+
+        adapter.abort_catchup("1000#deadbeef").await.unwrap();
     }
 
     /// Mirrors go's `TestSyncRound` (`node/follower_node_test.go`): a fresh

@@ -645,6 +645,9 @@ async fn run_start(
         node_interface = node_interface.with_pool(pool).with_dev_mode();
         info!("dev mode enabled — each submitted transaction group produces a block");
     }
+    if let Some(control) = &follow_control {
+        node_interface = node_interface.with_sync_timer(control.sync_timer.clone());
+    }
     if let Some(mgr) = &catchup_manager {
         node_interface = node_interface.with_catchup_manager(mgr.clone());
     }
@@ -731,15 +734,20 @@ const FOLLOW_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_mill
 /// Runs until `cancel` fires. Fetch/apply errors are logged and retried
 /// after [`FOLLOW_POLL_INTERVAL`] rather than aborting the loop, mirroring
 /// `commands/catchpoint_sync.rs`'s gossip-handoff follow loop.
+///
+/// `timer` runs from the first round the peer is ahead until its tip is
+/// reached or a round fails, as go's sync timer does over one pass.
 async fn run_follow_loop(
     ledger: Arc<Mutex<SqliteLedger>>,
     client: Arc<dyn algo_rest_client::BlockSource>,
     cancel: CancellationToken,
+    timer: algo_ledger::SyncTimer,
 ) {
     use algo_ledger::LedgerStore;
 
     loop {
         if cancel.is_cancelled() {
+            timer.clear();
             return;
         }
 
@@ -752,21 +760,25 @@ async fn run_follow_loop(
             Ok(s) => s,
             Err(e) => {
                 warn!(error = %e, "follow: failed to fetch peer status, retrying");
+                timer.clear();
                 tokio::time::sleep(FOLLOW_POLL_INTERVAL).await;
                 continue;
             }
         };
 
         if current >= status.last_round {
+            timer.clear();
             tokio::time::sleep(FOLLOW_POLL_INTERVAL).await;
             continue;
         }
 
+        timer.start();
         let next_round = current + 1;
         let block_resp = match client.get_block(algo_types::Round(next_round)).await {
             Ok(b) => b,
             Err(e) => {
                 warn!(round = next_round, error = %e, "follow: block fetch failed, retrying");
+                timer.clear();
                 tokio::time::sleep(FOLLOW_POLL_INTERVAL).await;
                 continue;
             }
@@ -778,6 +790,7 @@ async fn run_follow_loop(
         // this whole loop's future not `Send` and reject it from
         // `tokio::spawn`.
         if !apply_one_block(&ledger, next_round, &block_resp.block) {
+            timer.clear();
             tokio::time::sleep(FOLLOW_POLL_INTERVAL).await;
         }
     }
@@ -826,6 +839,8 @@ fn apply_one_block(ledger: &Mutex<SqliteLedger>, round: u64, block: &algo_types:
 struct FollowLoopControl {
     ledger: Arc<Mutex<SqliteLedger>>,
     client: Arc<dyn algo_rest_client::BlockSource>,
+    /// Read by the node's status.
+    sync_timer: algo_ledger::SyncTimer,
     running: tokio::sync::Mutex<Option<(CancellationToken, tokio::task::JoinHandle<()>)>>,
 }
 
@@ -837,6 +852,7 @@ impl FollowLoopControl {
         Arc::new(Self {
             ledger,
             client,
+            sync_timer: algo_ledger::SyncTimer::default(),
             running: tokio::sync::Mutex::new(None),
         })
     }
@@ -858,9 +874,12 @@ impl NormalSyncControl for FollowLoopControl {
             let cancel = CancellationToken::new();
             let ledger = self.ledger.clone();
             let client = self.client.clone();
+            let timer = self.sync_timer.clone();
             let cancel_task = cancel.clone();
             let handle =
-                tokio::spawn(async move { run_follow_loop(ledger, client, cancel_task).await });
+                tokio::spawn(
+                    async move { run_follow_loop(ledger, client, cancel_task, timer).await },
+                );
             *guard = Some((cancel, handle));
         }
     }
@@ -881,6 +900,9 @@ mod follow_loop_tests {
     struct MockPeer {
         blocks: RwLock<std::collections::BTreeMap<u64, algo_types::Block>>,
         fetch_count: AtomicU64,
+        /// The loop's sync timer, and the fetches that found it stopped.
+        timer: algo_ledger::SyncTimer,
+        fetches_without_timer: AtomicU64,
     }
 
     #[async_trait]
@@ -899,6 +921,10 @@ mod follow_loop_tests {
 
         async fn get_block(&self, round: algo_types::Round) -> algo_error::Result<BlockResponse> {
             self.fetch_count.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            if self.timer.synchronizing_time().is_zero() {
+                self.fetches_without_timer.fetch_add(1, Ordering::SeqCst);
+            }
             let blocks = self.blocks.read().unwrap();
             let block =
                 blocks
@@ -960,9 +986,12 @@ mod follow_loop_tests {
         }
 
         let store = crate::commands::test_support::funded_sqlite_ledger();
+        let timer = algo_ledger::SyncTimer::default();
         let peer = Arc::new(MockPeer {
             blocks: RwLock::new(blocks),
             fetch_count: AtomicU64::new(0),
+            timer: timer.clone(),
+            fetches_without_timer: AtomicU64::new(0),
         });
         let ledger = Arc::new(Mutex::new(store));
         let cancel = CancellationToken::new();
@@ -971,7 +1000,8 @@ mod follow_loop_tests {
             let ledger = ledger.clone();
             let peer: Arc<dyn algo_rest_client::BlockSource> = peer.clone();
             let cancel = cancel.clone();
-            tokio::spawn(async move { run_follow_loop(ledger, peer, cancel).await })
+            let timer = timer.clone();
+            tokio::spawn(async move { run_follow_loop(ledger, peer, cancel, timer).await })
         };
 
         // Wait until both blocks are applied (bounded poll, not a fixed sleep).
@@ -1011,6 +1041,17 @@ mod follow_loop_tests {
             2,
             "loop must fetch exactly the two available rounds, not re-fetch once caught up"
         );
+
+        // The sync timer ran while the loop was behind and stops at the tip
+        // (`catchup-time`, issue #2905).
+        assert_eq!(peer.fetches_without_timer.load(Ordering::SeqCst), 0);
+        while !timer.synchronizing_time().is_zero() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the timer still runs at the tip"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
 
         cancel.cancel();
         let _ = loop_handle.await;

@@ -422,6 +422,25 @@ macro_rules! header_key_match {
 pub(crate) use header_key_match;
 
 impl BlockHeader {
+    /// The next expected protocol version, the round it starts at and whether
+    /// this node knows it (go `BlockHeader.NextVersionInfo`,
+    /// `data/bookkeeping/block.go`): the proposed version only between the end
+    /// of its vote and its switch, else the current one.
+    pub fn next_version_info(&self) -> (&str, Round, bool) {
+        let (version, round) = if self.round >= self.next_protocol_vote_before
+            && self.round < self.next_protocol_switch_on
+        {
+            (&self.next_protocol, self.next_protocol_switch_on)
+        } else {
+            (
+                &self.current_protocol,
+                Round(self.round.0.saturating_add(1)),
+            )
+        };
+        let supported = crate::consensus::consensus_params_for_version(version).is_some();
+        (version, round, supported)
+    }
+
     /// Decode a BlockHeader from a msgpack map using raw rmp.
     ///
     /// Uses two-level key dispatch: (key_len, first_byte) for fast routing.

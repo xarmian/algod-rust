@@ -69,6 +69,7 @@ pub mod store_trait;
 #[cfg(test)]
 mod store_wrappers_test;
 pub mod sync;
+pub mod sync_timer;
 pub mod trie_hash;
 pub mod txn_group_delta_tracer;
 pub mod txtail_cache;
@@ -147,6 +148,7 @@ pub use state_delta::{
     IncludedTransactions, KvValueDelta, LedgercoreAccountData, ModifiedCreatable, StateDelta,
     StateDeltaSubset, Txlease, VotingData,
 };
+pub use sync_timer::SyncTimer;
 
 #[cfg(test)]
 mod empty_account_tests;

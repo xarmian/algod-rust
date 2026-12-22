@@ -864,6 +864,8 @@ struct RunningAgreementCycle {
 ///   instance, so the pair must be rebuilt together).
 struct ParticipateAgreementControl {
     ledger: Arc<Mutex<SqliteLedger>>,
+    /// Given to every catchup service and read by the node's status.
+    sync_timer: algo_ledger::SyncTimer,
     ledger_path: PathBuf,
     /// Resolved tracker/block/crash-DB paths and the loaded `config.json`
     /// storage settings, kept so [`Self::reload_ledger`] (issue #1616) can
@@ -1096,6 +1098,7 @@ impl ParticipateAgreementControl {
             Box::new(move || {
                 initial_sync_done.send_replace(true);
             }),
+            self.sync_timer.clone(),
         );
         info!("catchup service (re)started");
 
@@ -1367,6 +1370,7 @@ impl ParticipateAgreementControl {
     fn clone_for_rebuild(&self) -> Self {
         Self {
             ledger: self.ledger.clone(),
+            sync_timer: self.sync_timer.clone(),
             ledger_path: self.ledger_path.clone(),
             resolved_paths: self.resolved_paths.clone(),
             node_config: self.node_config.clone(),
@@ -8710,8 +8714,10 @@ pub async fn run(
     // once below, which are never restarted by a pause/resume cycle. See
     // `ParticipateAgreementControl`'s doc comment.
     let round_advanced = Arc::new(std::sync::Condvar::new());
+    let sync_timer = algo_ledger::SyncTimer::default();
     let agreement_control = Arc::new(ParticipateAgreementControl {
         ledger: ledger.clone(),
+        sync_timer: sync_timer.clone(),
         ledger_path: ledger_path.to_path_buf(),
         resolved_paths: resolved_paths.clone(),
         node_config: node_config.clone(),
@@ -8842,6 +8848,7 @@ pub async fn run(
 
         let mut adapter = AlgodNodeInterface::new(ledger.clone(), iface_config)
             .with_pool(pool.clone())
+            .with_sync_timer(sync_timer.clone())
             .with_broadcaster(broadcaster.clone())
             .with_shutdown_token(shutdown_token.clone())
             .with_participation_metrics(participation_metrics.clone())
@@ -17435,6 +17442,7 @@ mod tests {
         ));
         let control = ParticipateAgreementControl {
             ledger,
+            sync_timer: algo_ledger::SyncTimer::default(),
             ledger_path: ledger_path.clone(),
             resolved_paths: ResolvedResourcePaths {
                 tracker_path: algo_ledger::sqlite::tracker_path_for_prefix(&ledger_path),
