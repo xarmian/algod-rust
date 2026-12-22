@@ -104,6 +104,13 @@ pub trait LedgerStore {
     /// Get a copy of the account data, or `None` if the address has no record.
     fn get_account(&self, addr: &Address) -> Option<AccountData>;
 
+    /// Takes the first failure of the store since it was last asked for (issue
+    /// #2895). The getters stand in "absent" for what they cannot read, so
+    /// an evaluation or a request must end with this error, as go's does.
+    fn take_fault(&self) -> Option<AlgoError> {
+        None
+    }
+
     /// Like [`Self::get_account`], but a read or decode failure is an error
     /// instead of "no record" (`Ok(None)` is only a genuinely absent row).
     /// The default cannot tell them apart; stores that can override it.

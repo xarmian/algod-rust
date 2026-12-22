@@ -24,6 +24,7 @@
 //! trackerdb table layout. AccountData is serialized as msgpack blobs
 //! using Go-compatible codec keys.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1043,6 +1044,76 @@ fn delete_empty_account_rows_once(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+const EMPTY_RESOURCE_ROWS_FLAGGED_MARKER: &str = "algod_rust_empty_resource_rows_flagged_v1";
+
+/// Before issue #2900 a row whose fields are all zero (an opt-in without a
+/// balance or a local state) lacked go's `EmptyAsset` or `EmptyApp` flag, and
+/// stood for nothing. Give such rows their flag once per database, and drop the
+/// accounts trie, which has their old hashes: [`SqliteLedger::load_trie`]
+/// builds it anew. A `catchpointstate` marker (go ignores unknown keys) records
+/// it.
+fn flag_empty_resource_rows_once(conn: &Connection) -> Result<(), AlgoError> {
+    let failed = |e: rusqlite::Error| tracker_error(format!("flag the empty resources: {e}"));
+    let done: Option<i64> = conn
+        .query_row(
+            "SELECT intval FROM catchpointstate WHERE id = ?1",
+            [EMPTY_RESOURCE_ROWS_FLAGGED_MARKER],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(failed)?;
+    if done == Some(1) {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction().map_err(failed)?;
+    // Without fields a row has its flags (`y`) and its round (`z`), at most.
+    let rows: Vec<(i64, i64, i64, Vec<u8>)> = tx
+        .prepare(
+            "SELECT addrid, aidx, ctype, data FROM resources WHERE length(data) BETWEEN 1 AND 16",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect()
+        })
+        .map_err(failed)?;
+    let mut flagged = 0;
+    for (addrid, aidx, ctype, data) in rows {
+        // A damaged row stops whoever reads it, not the opening.
+        let Ok(mut row) = decode_resource(&data) else {
+            continue;
+        };
+        if row.is_asset() || row.is_app() || !(row.is_holding() || row.is_owning()) {
+            continue;
+        }
+        row.resource_flags |= match ctype {
+            CTYPE_ASSET => algo_codec::resource_flags::EMPTY_ASSET,
+            CTYPE_APP => algo_codec::resource_flags::EMPTY_APP,
+            _ => continue,
+        };
+        flagged += tx
+            .execute_cached(
+                "UPDATE resources SET data = ?3 WHERE addrid = ?1 AND aidx = ?2",
+                params![
+                    addrid,
+                    aidx,
+                    algo_codec::canonical_encode_resources_data(&row)
+                ],
+            )
+            .map_err(failed)?;
+    }
+    if flagged > 0 {
+        tx.execute("DELETE FROM accounthashes", [])
+            .map_err(failed)?;
+        tracing::info!(flagged, "flagged the rows of empty assets and apps");
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO catchpointstate (id, intval) VALUES (?1, 1)",
+        [EMPTY_RESOURCE_ROWS_FLAGGED_MARKER],
+    )
+    .map_err(failed)?;
+    tx.commit().map_err(failed)
+}
+
 /// Upgrade pre-G5 Rust DBs whose `resources.ctype` was declared `INTEGER`
 /// (nullable) to Go's post-migration shape `INTEGER NOT NULL DEFAULT -1`.
 /// SQLite can't change a column's `NOT NULL` in place, so we rebuild the
@@ -1189,6 +1260,12 @@ pub(crate) fn encode_account_data(acct: &AccountData) -> Vec<u8> {
 }
 
 pub(crate) fn decode_account_data(data: &[u8]) -> Result<AccountData, AlgoError> {
+    if data.is_empty() {
+        return Err(row_error(
+            "accountbase",
+            "account exists but has no data in the database",
+        ));
+    }
     let d = msgp_compat::decode_base_account_data(data).map_err(|e| row_error("accountbase", e))?;
     Ok(AccountData {
         status: AccountStatus::from(d.status),
@@ -1226,14 +1303,21 @@ fn set<const N: usize>(bytes: [u8; N]) -> Option<[u8; N]> {
     (bytes != [0; N]).then_some(bytes)
 }
 
-fn row_error(table: &str, e: crate::catchpoint::CatchpointError) -> AlgoError {
+fn row_error(table: &str, e: impl std::fmt::Display) -> AlgoError {
     AlgoError::Ledger {
         message: format!("decode {table} data error: {e}"),
     }
 }
 
-/// A row of `resources`, read as go does.
+/// A row of `resources`, read as go does (`LookupResources`): one without data
+/// stands for no resource.
 fn decode_resource(data: &[u8]) -> Result<CatchpointResourcesData, AlgoError> {
+    if data.is_empty() {
+        return Ok(CatchpointResourcesData {
+            resource_flags: algo_codec::resource_flags::NOT_HOLDING,
+            ..Default::default()
+        });
+    }
     msgp_compat::decode_resources_data(data).map_err(|e| row_error("resources", e))
 }
 
@@ -1330,71 +1414,25 @@ pub(crate) fn decode_online_account_data(data: &[u8]) -> Result<AccountData, Alg
 // Resource msgpack helpers
 // ---------------------------------------------------------------------------
 
-pub(crate) fn encode_asset_holding(h: &AssetHolding) -> Vec<u8> {
-    encode_asset_holding_with_round(h, 0)
-}
-
-pub fn encode_asset_holding_with_round(h: &AssetHolding, update_round: u64) -> Vec<u8> {
-    // Delegate to the canonical Go-compatible encoder. The output BLOB
-    // is byte-identical to what go-algorand's `trackerdb.ResourcesData.MarshalMsg`
-    // would write for the equivalent struct value, modulo Go's omitempty
-    // defaults (e.g. a zero-balance opt-in encodes to `{}`).
-    // PLAN-189 / TASK-191.
-    let rd = algo_codec::ResourcesData {
-        amount: h.amount,
-        frozen: h.frozen,
-        resource_flags: algo_codec::resource_flags::HOLDING,
-        update_round,
-        ..Default::default()
-    };
-    algo_codec::canonical_encode_resources_data(&rd)
-}
-
-pub(crate) fn decode_asset_holding(data: &[u8]) -> Result<AssetHolding, AlgoError> {
+/// The asset holding of a `resources` row, if it has any.
+pub(crate) fn decode_asset_holding(data: &[u8]) -> Result<Option<AssetHolding>, AlgoError> {
     let d = decode_resource(data)?;
-    Ok(AssetHolding {
+    if !(d.is_asset() && d.is_holding()) {
+        return Ok(None);
+    }
+    Ok(Some(AssetHolding {
         amount: d.amount,
         frozen: d.frozen,
-    })
+    }))
 }
 
-pub(crate) fn encode_asset_params(p: &AssetParams, creator: &Address) -> Vec<u8> {
-    encode_asset_params_with_round(p, creator, 0)
-}
-
-pub fn encode_asset_params_with_round(
-    p: &AssetParams,
-    creator: &Address,
-    update_round: u64,
-) -> Vec<u8> {
-    // Delegate to canonical encoder. Note: creator is NOT part of the
-    // BLOB — go-algorand stores creator in the `assetcreators` table,
-    // not in `resources.data`. We accept it in the signature only to
-    // match the legacy ABI; it's intentionally unused.
-    // PLAN-189 / TASK-191.
-    let _ = creator;
-    let rd = algo_codec::ResourcesData {
-        total: p.total,
-        decimals: p.decimals,
-        default_frozen: p.default_frozen,
-        unit_name: p.unit_name.clone(),
-        asset_name: p.asset_name.clone(),
-        url: p.url.clone(),
-        metadata_hash: p.metadata_hash.unwrap_or([0u8; 32]),
-        manager: p.manager.map(|a| a.0).unwrap_or([0u8; 32]),
-        reserve: p.reserve.map(|a| a.0).unwrap_or([0u8; 32]),
-        freeze: p.freeze.map(|a| a.0).unwrap_or([0u8; 32]),
-        clawback: p.clawback.map(|a| a.0).unwrap_or([0u8; 32]),
-        resource_flags: algo_codec::resource_flags::OWNERSHIP,
-        update_round,
-        ..Default::default()
-    };
-    algo_codec::canonical_encode_resources_data(&rd)
-}
-
-pub(crate) fn decode_asset_params(data: &[u8]) -> Result<AssetParams, AlgoError> {
+/// The asset parameters of a `resources` row, if it has any.
+pub(crate) fn decode_asset_params(data: &[u8]) -> Result<Option<AssetParams>, AlgoError> {
     let d = decode_resource(data)?;
-    Ok(AssetParams {
+    if !(d.is_asset() && d.is_owning()) {
+        return Ok(None);
+    }
+    Ok(Some(AssetParams {
         total: d.total,
         decimals: d.decimals,
         default_frozen: d.default_frozen,
@@ -1406,26 +1444,14 @@ pub(crate) fn decode_asset_params(data: &[u8]) -> Result<AssetParams, AlgoError>
         reserve: set(d.reserve).map(Address),
         freeze: set(d.freeze).map(Address),
         clawback: set(d.clawback).map(Address),
-    })
+    }))
 }
 
-pub(crate) fn encode_app_params(p: &AppParams) -> Vec<u8> {
-    encode_app_params_with_round(p, 0)
-}
-
-pub fn encode_app_params_with_round(p: &AppParams, update_round: u64) -> Vec<u8> {
-    // Delegate to canonical encoder. PLAN-189 / TASK-192.
-    //
-    // Field layout changes from the legacy hand-rolled encoder:
-    //   local_state_schema   t (nested {nui,nbs})  →  t (nui u64), u (nbs u64)
-    //   global_state_schema  u (nested {nui,nbs})  →  v (nui u64), w (nbs u64)
-    //   extra_program_pages  v (u64)               →  x (u64)
-    //   y (resource_flags)   4 (legacy OWNERSHIP)  →  2 (canonical OWNERSHIP)
-    //   global_state         encoded with binary keys (rmpv Map)
-    //                                              →  encoded with string keys
-    //                                                 (Go's `map[string]TealValue`)
-    let rd = build_app_resource_data(None, Some(p), update_round);
-    algo_codec::canonical_encode_resources_data(&rd)
+/// The flags of a row which has the holding (local state) and the parameters,
+/// but for [`algo_codec::resource_flags::EMPTY_ASSET`] and `EMPTY_APP`.
+fn resource_flags(holding: bool, params: bool) -> u8 {
+    use algo_codec::resource_flags::{HOLDING, NOT_HOLDING, OWNERSHIP};
+    (if holding { HOLDING } else { NOT_HOLDING }) | (if params { OWNERSHIP } else { 0 })
 }
 
 /// Build a canonical `algo_codec::ResourcesData` carrying the union of
@@ -1441,13 +1467,7 @@ pub fn build_app_resource_data(
         ..Default::default()
     };
 
-    rd.resource_flags = match (local_state.is_some(), params.is_some()) {
-        (true, true) => algo_codec::resource_flags::OWNERSHIP,
-        (false, true) => {
-            algo_codec::resource_flags::NOT_HOLDING | algo_codec::resource_flags::OWNERSHIP
-        }
-        (true, false) | (false, false) => algo_codec::resource_flags::HOLDING,
-    };
+    rd.resource_flags = resource_flags(local_state.is_some(), params.is_some());
 
     if let Some(s) = local_state {
         rd.schema_num_uint = s.schema.num_uint;
@@ -1473,12 +1493,23 @@ pub fn build_app_resource_data(
         rd.family_box_access = p.family_box_access;
     }
 
+    if rd.is_empty_app_fields() {
+        rd.resource_flags |= algo_codec::resource_flags::EMPTY_APP;
+    }
+
     rd
 }
 
-pub(crate) fn decode_app_params(data: &[u8], creator: Address) -> Result<AppParams, AlgoError> {
+/// The app parameters of a `resources` row, if it has any.
+pub(crate) fn decode_app_params(
+    data: &[u8],
+    creator: Address,
+) -> Result<Option<AppParams>, AlgoError> {
     let d = decode_resource(data)?;
-    Ok(AppParams {
+    if !(d.is_app() && d.is_owning()) {
+        return Ok(None);
+    }
+    Ok(Some(AppParams {
         creator,
         approval_program: d.approval_program,
         clear_state_program: d.clear_state_program,
@@ -1496,267 +1527,23 @@ pub(crate) fn decode_app_params(data: &[u8], creator: Address) -> Result<AppPara
         size_sponsor: Address(d.size_sponsor),
         foreign_box_reads: d.foreign_box_reads,
         family_box_access: d.family_box_access,
-    })
+    }))
 }
 
-pub(crate) fn encode_app_local_state(s: &AppLocalState) -> Vec<u8> {
-    encode_app_local_state_with_round(s, 0)
-}
-
-pub fn encode_app_local_state_with_round(s: &AppLocalState, update_round: u64) -> Vec<u8> {
-    // Delegate to canonical encoder. PLAN-189 / TASK-193.
-    //
-    // Field layout changes from the legacy hand-rolled encoder:
-    //   schema.num_uint        p.nui (nested submap)  →  n (u64)
-    //   schema.num_byte_slice  p.nbs (nested submap)  →  o (u64)
-    //   key_value              s (rmpv Map, BIN keys) →  p (rmpv Map, STR keys
-    //                                                       per Go's
-    //                                                       `map[string]TealValue`)
-    //   y (resource_flags)     1 (legacy HOLDING bit) →  0 (canonical HOLDING,
-    //                                                       omitted by canonical
-    //                                                       encoder)
-    //
-    // The standalone local-state row's canonical `y` is HOLDING (0), which
-    // the canonical encoder omits via add_u64; the resulting blob can be
-    // an empty map `{}` for an opted-in account with zero schema and no
-    // kv entries. `inspect_resource_blob` recognizes that shape as
-    // has_holding=true (TASK-191's empty-map fallback).
-    let rd = build_app_resource_data(Some(s), None, update_round);
-    algo_codec::canonical_encode_resources_data(&rd)
-}
-
-pub(crate) fn decode_app_local_state(data: &[u8]) -> Result<AppLocalState, AlgoError> {
+/// The local state of a `resources` row, if it has any.
+pub(crate) fn decode_app_local_state(data: &[u8]) -> Result<Option<AppLocalState>, AlgoError> {
     let d = decode_resource(data)?;
-    Ok(AppLocalState {
+    if !(d.is_app() && d.is_holding()) {
+        return Ok(None);
+    }
+    Ok(Some(AppLocalState {
         schema: StateSchema {
             num_uint: d.schema_num_uint,
             num_byte_slice: d.schema_num_byte_slice,
         },
         key_value: decode_teal_key_value(&d.key_value)?,
-    })
+    }))
 }
-
-// ---------------------------------------------------------------------------
-// App resource blob merging helpers
-// ---------------------------------------------------------------------------
-
-/// Semantic view of a canonical resources.data BLOB.
-///
-/// Derived by inspecting the `y` flag plus the set of top-level keys
-/// present in the BLOB. PLAN-189 / TASK-190; legacy-shape tolerance
-/// removed in TASK-196.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct ResourceMeta {
-    /// Raw `y` field value as stored on disk. See
-    /// [`algo_codec::resource_flags`] for the enum values. Prefer
-    /// `has_holding` / `has_ownership` for dispatch.
-    pub raw_flags: u64,
-    /// `true` if the row carries asset-holding or app-local-state data.
-    pub has_holding: bool,
-    /// `true` if the row carries asset-params or app-params data.
-    pub has_ownership: bool,
-}
-
-/// Inspect a raw `resources.data` BLOB and derive its semantic
-/// holding/ownership classification by walking the canonical
-/// top-level keys.
-///
-/// Field-presence rules (Go canonical layout):
-///
-/// * Asset holding: `l` (amount) or `m` (frozen) → `has_holding`.
-/// * Asset params: any of `a..k` → `has_ownership`.
-/// * App local-state schema: `n` (num_uint) or `o` (num_byte_slice)
-///   → `has_holding`.
-/// * App local-state kv: `p` (a `map[string]TealValue`) → `has_holding`.
-/// * App params: `q` (approval) / `r` (clear_state) / `s`
-///   (global_state) / `t..w` (flat u64 schemas) / `x` (extra_pages)
-///   → `has_ownership`.
-///
-/// Plus the canonical `y` enum (`HOLDING=0`, `NOT_HOLDING=1`,
-/// `OWNERSHIP=2`, `NOT_HOLDING|OWNERSHIP=3`, `EMPTY_ASSET=4`,
-/// `EMPTY_APP=8`) layered on top — see the `match meta.raw_flags`
-/// arm at the bottom of the function.
-pub(crate) fn inspect_resource_blob(data: &[u8]) -> ResourceMeta {
-    let val: rmpv::Value = match rmpv::decode::read_value(&mut &data[..]) {
-        Ok(v) => v,
-        Err(_) => return ResourceMeta::default(),
-    };
-    let pairs = match val {
-        rmpv::Value::Map(m) => m,
-        _ => return ResourceMeta::default(),
-    };
-
-    let mut meta = ResourceMeta::default();
-
-    for (k, v) in &pairs {
-        let Some(key) = k.as_str() else { continue };
-        match key {
-            "y" => meta.raw_flags = v.as_u64().unwrap_or(0),
-            // Asset holding fields.
-            "l" | "m" => meta.has_holding = true,
-            // Asset params fields.
-            "a" | "b" | "c" | "d" | "e" | "f" | "g" | "h" | "i" | "j" | "k" => {
-                meta.has_ownership = true;
-            }
-            // App local-state schema + kv.
-            "n" | "o" | "p" => meta.has_holding = true,
-            // App params (programs, global_state, flat schemas, extra_pages).
-            "q" | "r" | "s" | "t" | "u" | "v" | "w" | "x" => meta.has_ownership = true,
-            _ => {}
-        }
-    }
-
-    // Canonical default holding rows (e.g., zero-balance asset opt-ins
-    // with amount=0, frozen=false, resource_flags=HOLDING=0) encode to
-    // a completely empty map `{}` because every field is omitempty-
-    // dropped including `y=0`. Without a special case we'd classify
-    // such a row as having neither signal — but its existence in the
-    // resources table (with an asset-holding `ctype`) means it IS a
-    // holding row. Treat any blob that decoded as a non-empty *bytes*
-    // sequence but produced an entirely empty *key set* as a canonical-
-    // default holding row (set has_holding). PLAN-189 / TASK-191.
-    let saw_any_signal = meta.has_holding || meta.has_ownership;
-    let mut is_canonical_default_holding = false;
-    if !saw_any_signal && meta.raw_flags == 0 {
-        // We got here only after a successful msgpack decode, so the
-        // input bytes were a valid (possibly empty) map. Anything we
-        // saw in the key loop would have set a signal flag; reaching
-        // here means the map carried only metadata keys (z/A/B) or
-        // was literally `{}`.
-        is_canonical_default_holding = true;
-    }
-
-    // Canonical Go `ResourceFlags` enum (`../go-algorand/ledger/store/
-    // trackerdb/data.go:62-75`):
-    //   y == 0  HOLDING (default; usually omitted by canonical writer)
-    //   y == 1  NOT_HOLDING (no holding subset)
-    //   y == 2  OWNERSHIP (params + implicit holding; creator row)
-    //   y == 3  NOT_HOLDING | OWNERSHIP (params only)
-    //   y == 4  EMPTY_ASSET marker
-    //   y == 8  EMPTY_APP marker
-    //
-    // TASK-196 removed the legacy-y tolerance arms (1/4/5 read as
-    // legacy bitmask). The migrator + canonical encoders have been the
-    // only writers, so every on-disk row is canonical.
-    match meta.raw_flags {
-        2 => {
-            meta.has_ownership = true;
-            meta.has_holding = true;
-        }
-        3 => {
-            meta.has_ownership = true;
-            meta.has_holding = false;
-        }
-        // Issue #1654: go sets EmptyAsset (4) / EmptyApp (8) whenever the
-        // asset / app fields are all zero (`ResourcesData.SetAssetHolding`
-        // and friends, trackerdb/data.go) -- so a zero-balance, unfrozen
-        // asset opt-in, or an app opt-in with empty local state, arrives in
-        // a go catchpoint as a blob with *no* field keys and `y` = 4 / 8
-        // (plus 2 when it also owns the resource). Holding is the absence of
-        // NotHolding (1), ownership is bit 2. Without this those holdings
-        // were invisible and e.g. the first transfer into a freshly opted-in
-        // account failed with "receiver has no holding ... (not opted in)".
-        f if f & (4 | 8) != 0 => {
-            if f & 2 != 0 {
-                meta.has_ownership = true;
-            }
-            meta.has_holding = f & 1 == 0;
-        }
-        _ => {}
-    }
-
-    if is_canonical_default_holding && !meta.has_ownership {
-        meta.has_holding = true;
-    }
-
-    meta
-}
-
-/// Merge app-params blob fields into an existing local-state blob, producing a
-/// combined blob with both ownership and holding flags set.
-///
-/// `existing_blob` contains local-state fields (p, s) with holding flag.
-/// `new_params` is the AppParams to merge in.
-/// Returns the combined blob with flags = HOLDING | OWNERSHIP.
-fn merge_app_params_into_local_state(existing_blob: &[u8], new_params: &AppParams) -> Vec<u8> {
-    // Decode the existing local state (tolerates both legacy and
-    // canonical shapes via the updated `decode_app_local_state`), then
-    // re-encode via the canonical builder with both subsets. PLAN-189 / TASK-192.
-    //
-    // Canonical layout avoids the legacy `s` collision entirely:
-    //   local state key_value → `p`
-    //   app params global_state → `s`
-    // so the old hand-rolled "strip s if global_state present" logic
-    // is no longer needed.
-    let existing_local = decode_app_local_state(existing_blob).unwrap_or_else(|_| AppLocalState {
-        schema: StateSchema::default(),
-        key_value: BTreeMap::new(),
-    });
-    let update_round = extract_update_round(existing_blob);
-    let rd = build_app_resource_data(Some(&existing_local), Some(new_params), update_round);
-    algo_codec::canonical_encode_resources_data(&rd)
-}
-
-/// Merge local-state blob fields into an existing app-params blob, producing a
-/// canonical combined blob (`y = OWNERSHIP`). PLAN-189 / TASK-192.
-fn merge_app_local_state_into_params(existing_blob: &[u8], new_local: &AppLocalState) -> Vec<u8> {
-    // Decode existing params using the dummy creator placeholder; we only
-    // need the BLOB fields, not the creator address (creator lives in a
-    // separate column).
-    let existing_params =
-        decode_app_params(existing_blob, Address([0u8; 32])).unwrap_or_else(|_| AppParams {
-            creator: Address([0u8; 32]),
-            approval_program: Vec::new(),
-            clear_state_program: Vec::new(),
-            global_state: BTreeMap::new(),
-            local_state_schema: StateSchema::default(),
-            global_state_schema: StateSchema::default(),
-            extra_program_pages: 0,
-            ..Default::default()
-        });
-    let update_round = extract_update_round(existing_blob);
-    let rd = build_app_resource_data(Some(new_local), Some(&existing_params), update_round);
-    algo_codec::canonical_encode_resources_data(&rd)
-}
-
-/// Strip ownership (app params) fields from a combined app blob,
-/// keeping only the local-state subset. Returns a canonical
-/// local-state-only blob (`y = HOLDING`), or None if the input cannot
-/// be decoded. PLAN-189 / TASK-192.
-fn strip_ownership_from_blob(data: &[u8]) -> Option<Vec<u8>> {
-    rmpv::decode::read_value(&mut &data[..]).ok()?;
-    let local = decode_app_local_state(data).ok()?;
-    let update_round = extract_update_round(data);
-    let rd = build_app_resource_data(Some(&local), None, update_round);
-    Some(algo_codec::canonical_encode_resources_data(&rd))
-}
-
-/// Strip holding (app local-state) fields from a combined app blob,
-/// keeping only the app-params subset. Returns a canonical app-params-only
-/// blob (`y = NOT_HOLDING | OWNERSHIP`), or None if the input cannot
-/// be decoded. PLAN-189 / TASK-192.
-fn strip_holding_from_blob(data: &[u8]) -> Option<Vec<u8>> {
-    rmpv::decode::read_value(&mut &data[..]).ok()?;
-    let params = decode_app_params(data, Address([0u8; 32])).ok()?;
-    let update_round = extract_update_round(data);
-    let rd = build_app_resource_data(None, Some(&params), update_round);
-    Some(algo_codec::canonical_encode_resources_data(&rd))
-}
-
-// ---------------------------------------------------------------------------
-// Asset resource blob merging helpers
-// ---------------------------------------------------------------------------
-//
-// All helpers in this section delegate to
-// `algo_codec::canonical_encode_resources_data` for the final write so
-// that merged / stripped asset blobs are byte-identical to what
-// go-algorand would produce. The `y` flag follows Go's bitwise enum:
-//
-//   has_holding && has_ownership  → y = OWNERSHIP (NOT_HOLDING bit clear)
-//   !has_holding && has_ownership → y = NOT_HOLDING | OWNERSHIP
-//   has_holding && !has_ownership → y = HOLDING (omitted at canonical write)
-//
-// PLAN-189 / TASK-191.
 
 /// Build a canonical `algo_codec::ResourcesData` carrying the union of
 /// an optional `AssetHolding` and an optional `AssetParams`. The
@@ -1772,13 +1559,7 @@ pub fn build_asset_resource_data(
         ..Default::default()
     };
 
-    rd.resource_flags = match (holding.is_some(), params.is_some()) {
-        (true, true) => algo_codec::resource_flags::OWNERSHIP,
-        (false, true) => {
-            algo_codec::resource_flags::NOT_HOLDING | algo_codec::resource_flags::OWNERSHIP
-        }
-        (true, false) | (false, false) => algo_codec::resource_flags::HOLDING,
-    };
+    rd.resource_flags = resource_flags(holding.is_some(), params.is_some());
 
     if let Some(h) = holding {
         rd.amount = h.amount;
@@ -1798,107 +1579,11 @@ pub fn build_asset_resource_data(
         rd.clawback = p.clawback.map(|a| a.0).unwrap_or([0u8; 32]);
     }
 
+    if rd.is_empty_asset_fields() {
+        rd.resource_flags |= algo_codec::resource_flags::EMPTY_ASSET;
+    }
+
     rd
-}
-
-/// Extract the `z` (update_round) field from a raw resource blob, if
-/// present. Used by merge/strip helpers that must preserve metadata
-/// across the canonical re-encode.
-fn extract_update_round(data: &[u8]) -> u64 {
-    let Ok(val) = rmpv::decode::read_value(&mut &data[..]) else {
-        return 0;
-    };
-    let rmpv::Value::Map(pairs) = val else {
-        return 0;
-    };
-    for (k, v) in pairs {
-        if k.as_str() == Some("z") {
-            return v.as_u64().unwrap_or(0);
-        }
-    }
-    0
-}
-
-/// Merge asset holding fields into an existing params blob, producing
-/// a canonical combined blob (`y = OWNERSHIP`).
-fn merge_asset_holding_into_params(
-    existing_params_blob: &[u8],
-    new_holding: &AssetHolding,
-) -> Vec<u8> {
-    let existing_params = decode_asset_params(existing_params_blob).unwrap_or_default();
-    let update_round = extract_update_round(existing_params_blob);
-    let rd = build_asset_resource_data(Some(new_holding), Some(&existing_params), update_round);
-    algo_codec::canonical_encode_resources_data(&rd)
-}
-
-/// Merge asset params fields into an existing holding blob, producing
-/// a canonical combined blob (`y = OWNERSHIP`).
-fn merge_asset_params_into_holding(
-    existing_holding_blob: &[u8],
-    new_params: &AssetParams,
-    creator: &Address,
-) -> Vec<u8> {
-    let _ = creator;
-    let existing_holding = decode_asset_holding(existing_holding_blob).unwrap_or_default();
-    let update_round = extract_update_round(existing_holding_blob);
-    let rd = build_asset_resource_data(Some(&existing_holding), Some(new_params), update_round);
-    algo_codec::canonical_encode_resources_data(&rd)
-}
-
-/// Strip asset holding fields from a combined blob, keeping only
-/// params fields. Returns the params-only blob (`y = NOT_HOLDING |
-/// OWNERSHIP`), or None if the input cannot be decoded.
-fn strip_asset_holding_from_blob(data: &[u8]) -> Option<Vec<u8>> {
-    rmpv::decode::read_value(&mut &data[..]).ok()?;
-    let params = decode_asset_params(data).unwrap_or_default();
-    let update_round = extract_update_round(data);
-    let rd = build_asset_resource_data(None, Some(&params), update_round);
-    Some(algo_codec::canonical_encode_resources_data(&rd))
-}
-
-/// Strip asset params fields from a combined blob, keeping only
-/// holding fields. Returns the holding-only blob (`y = HOLDING`,
-/// omitted), or None if the input cannot be decoded.
-fn strip_asset_params_from_blob(data: &[u8]) -> Option<Vec<u8>> {
-    rmpv::decode::read_value(&mut &data[..]).ok()?;
-    let holding = decode_asset_holding(data).unwrap_or_default();
-    let update_round = extract_update_round(data);
-    let rd = build_asset_resource_data(Some(&holding), None, update_round);
-    Some(algo_codec::canonical_encode_resources_data(&rd))
-}
-
-/// Set or overwrite the `"z"` (UpdateRound) field in a resource msgpack blob.
-///
-/// The `"z"` key is added or replaced in the top-level msgpack map, or left out
-/// for 0, as go's `omitempty` encoding does.
-pub(crate) fn set_blob_update_round(blob: &[u8], update_round: u64) -> Vec<u8> {
-    let val = match rmpv::decode::read_value(&mut &blob[..]) {
-        Ok(v) => v,
-        Err(_) => return blob.to_vec(),
-    };
-    let mut pairs: Vec<(rmpv::Value, rmpv::Value)> = Vec::new();
-    if let rmpv::Value::Map(m) = val {
-        for (k, v) in m {
-            if k.as_str() == Some("z") {
-                continue; // will be rewritten below
-            }
-            pairs.push((k, v));
-        }
-    }
-    if update_round != 0 {
-        pairs.push((
-            rmpv::Value::String("z".into()),
-            rmpv::Value::from(update_round),
-        ));
-    }
-    let out = rmpv::Value::Map(pairs);
-    let mut buf = Vec::new();
-    // `write_value_str_preserving`, not `rmpv::encode::write_value`: the
-    // latter re-encodes a `str` whose bytes are not valid UTF-8 (e.g. a Go
-    // `TealKeyValue` global-state key) as `bin`, and the app-params reader
-    // then drops that key (issue #1664).
-    crate::catchpoint::types::write_value_str_preserving(&mut buf, &out).expect("msgpack encode");
-    buf
 }
 
 // ---------------------------------------------------------------------------
@@ -2304,6 +1989,23 @@ enum SqlitePreMutation {
     },
 }
 
+/// The first failure of a tracker table since it was last asked for. The
+/// getters and setters of [`LedgerStore`] have no error of their own; go stops
+/// the evaluation with one, so whoever evaluates asks for it at the end.
+#[derive(Default)]
+struct Faults {
+    /// For the evaluation in progress ([`LedgerStore::take_fault`]).
+    evaluation: RefCell<Option<String>>,
+    /// For the open block, which must not be committed.
+    block: RefCell<Option<String>>,
+}
+
+fn tracker_error(e: impl std::fmt::Display) -> AlgoError {
+    AlgoError::Ledger {
+        message: format!("tracker database: {e}"),
+    }
+}
+
 /// A read-only point-in-time snapshot of the ledger database.
 ///
 /// Holds a separate SQLite connection with a deferred read transaction,
@@ -2575,6 +2277,8 @@ pub struct SqliteLedger {
     in_block: bool,
     /// Block-scoped read memo (issue #1757), see `read_cache`.
     read_cache: crate::read_cache::BlockReadCache,
+    /// What a read or write of the tracker tables failed with (issue #2895).
+    faults: Faults,
     /// Merkle trie for account/resource state tracking.
     trie: Option<crate::merkle_trie::MerkleTrie>,
     /// Pre-mutation records for trie updates.
@@ -3266,6 +2970,8 @@ impl SqliteLedger {
             message: format!("kvstore NULL normalization error: {e}"),
         })?;
 
+        flag_empty_resource_rows_once(&conn)?;
+
         // Issue #1707: one-shot repair of stripped-form txtail txids.
         repair_txtail_restored_txids(&conn).map_err(|e| AlgoError::Ledger {
             message: format!("txtail restored-txid repair error: {e}"),
@@ -3494,6 +3200,7 @@ impl SqliteLedger {
             savepoint_counter: AtomicU64::new(0),
             in_block: false,
             read_cache: Default::default(),
+            faults: Default::default(),
             trie: None,
             pre_mutations: Vec::new(),
             lru_cache_disabled: false,
@@ -4076,24 +3783,22 @@ impl SqliteLedger {
     }
 
     /// Record the old resource blob before mutation, for trie tracking.
-    fn record_resource_pre_mutation(&mut self, addr: &Address, index: u64, ctype: i64) {
+    fn record_resource_pre_mutation(
+        &mut self,
+        addr: &Address,
+        index: u64,
+        ctype: i64,
+    ) -> Result<(), AlgoError> {
         if self.trie.is_some() {
-            let old_blob = self.get_rowid(addr).and_then(|rowid| {
-                self.conn
-                    .query_row_cached(
-                        "SELECT data FROM resources WHERE addrid = ?1 AND aidx = ?2 AND ctype = ?3",
-                        params![rowid, index as i64, ctype],
-                        |row| row.get::<_, Vec<u8>>(0),
-                    )
-                    .optional()
-                    .unwrap_or(None)
-            });
+            let old_blob = match self.get_rowid(addr)? {
+                Some(rowid) => self.resource_blob(rowid, index, ctype)?,
+                None => None,
+            };
             // Derive affinity from the resource blob, not the account,
             // matching Go's ResourcesHashBuilderV6 which uses resData.UpdateRound.
             let old_affinity = old_blob
                 .as_ref()
-                .map(|b| crate::trie_hash::extract_raw_affinity(b))
-                .unwrap_or(0);
+                .map_or(0, |b| crate::trie_hash::extract_raw_affinity(b));
             self.pre_mutations.push(SqlitePreMutation::Resource {
                 addr: *addr,
                 index,
@@ -4102,6 +3807,7 @@ impl SqliteLedger {
                 old_affinity,
             });
         }
+        Ok(())
     }
 
     /// Begin a block-level transaction.
@@ -4161,6 +3867,7 @@ impl SqliteLedger {
         self.lease_snapshot = Some(self.lease_table.clone());
         self.chain_snapshot = Some(self.capture_chain_snapshot(false));
         self.in_block = true;
+        self.faults = Faults::default();
         self.reset_span_txids();
         self.read_cache.clear();
         // Issue #523: start this block's `accounttotals` delta accumulator
@@ -5205,6 +4912,11 @@ impl SqliteLedger {
             }
         }
 
+        // go does not get here with a row it could not read (issue #2895).
+        if let Some(message) = self.faults.block.borrow_mut().take() {
+            return Err(AlgoError::Ledger { message });
+        }
+
         // DIVERGENCE DIV-009: the block archive becomes durable BEFORE the
         // tracker transaction commits (go: blockdb first, trackers lag).
         // DIVERGENCE DIV-011: during a bulk apply the archive writes are staged
@@ -6205,14 +5917,11 @@ impl SqliteLedger {
     /// Returns [`AccountTotals::default`] (all-zero) if the `accounttotals`
     /// row hasn't been seeded yet (fresh/catchpoint-only ledger) — matching
     /// [`Self::online_stake`]/[`Self::participating_money`]'s same
-    /// "unseeded ⇒ zero" convention, and if the query itself fails (should
-    /// not happen outside catastrophic DB corruption) — this is an
-    /// infallible accessor by design (mirroring `rewards_level()` and
-    /// friends), so a freak SQL error degrades to zero totals rather than
-    /// panicking or forcing a `Result` onto every caller.
+    /// "unseeded ⇒ zero" convention. A failed query is noted for
+    /// [`LedgerStore::take_fault`].
     pub fn account_totals(&self) -> crate::state_delta::AccountTotals {
         use crate::state_delta::{AccountTotals, AlgoCount};
-        let row: Option<(i64, i64, i64, i64, i64, i64, i64)> = self
+        let row: Result<Option<[i64; 7]>, AlgoError> = self
             .conn
             .query_row_cached(
                 "SELECT online, onlinerewardunits, offline, offlinerewardunits, \
@@ -6220,20 +5929,17 @@ impl SqliteLedger {
                  FROM accounttotals WHERE id = ''",
                 [],
                 |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                    ))
+                    let mut totals = [0; 7];
+                    for (i, total) in totals.iter_mut().enumerate() {
+                        *total = row.get(i)?;
+                    }
+                    Ok(totals)
                 },
             )
             .optional()
-            .unwrap_or(None);
-        let Some((online, online_ru, offline, offline_ru, notpart, notpart_ru, row_level)) = row
+            .map_err(tracker_error);
+        let Some([online, online_ru, offline, offline_ru, notpart, notpart_ru, row_level]) =
+            self.noted(row)
         else {
             return AccountTotals::default();
         };
@@ -6945,66 +6651,52 @@ impl SqliteLedger {
     /// ~0.1% online) held the ledger mutex for minutes (nightly soak
     /// 38364863591, issue #1909 follow-up). The online set is small, so the
     /// index scan plus sort is a few milliseconds.
-    fn online_addresses_after(&self, after: Option<&Address>) -> Vec<[u8; 32]> {
-        let mut out: Vec<[u8; 32]> = Vec::new();
-        let sql = if after.is_some() {
-            "SELECT address FROM accountbase WHERE normalizedonlinebalance > 0 AND address > ?1"
-        } else {
-            "SELECT address FROM accountbase WHERE normalizedonlinebalance > 0"
+    fn online_addresses_after(&self, after: Option<&Address>) -> Result<Vec<[u8; 32]>, AlgoError> {
+        let (address, params) = match after {
+            Some(after) => (" AND address > ?1", vec![after.0.to_vec()]),
+            None => ("", vec![]),
         };
-        let mut stmt = match self.conn.prepare_cached(sql) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!("online_addresses_after: prepare error: {e}");
-                return out;
-            }
-        };
-        fn read_addr(r: &rusqlite::Row<'_>) -> rusqlite::Result<Vec<u8>> {
-            r.get::<_, Vec<u8>>(0)
-        }
-        let mut push = |row: rusqlite::Result<Vec<u8>>| match row
-            .map(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
-        {
-            Ok(Some(a)) => out.push(a),
-            Ok(None) => tracing::error!("online_addresses_after: bad address length"),
-            Err(e) => tracing::error!("online_addresses_after: row read error: {e}"),
-        };
-        match after {
-            Some(a) => match stmt.query_map(params![a.0.to_vec()], read_addr) {
-                Ok(rows) => rows.for_each(&mut push),
-                Err(e) => tracing::error!("online_addresses_after: query error: {e}"),
-            },
-            None => match stmt.query_map([], read_addr) {
-                Ok(rows) => rows.for_each(&mut push),
-                Err(e) => tracing::error!("online_addresses_after: query error: {e}"),
-            },
-        }
+        let mut stmt = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT address FROM accountbase WHERE normalizedonlinebalance > 0{address}"
+            ))
+            .map_err(tracker_error)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params), |r| r.get(0));
+        let mut out: Vec<[u8; 32]> = rows
+            .and_then(|rows| rows.collect())
+            .map_err(tracker_error)?;
         out.sort_unstable();
-        out
+        Ok(out)
+    }
+
+    fn online_accounts_sql(&self) -> Result<Vec<(Address, AccountData)>, AlgoError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT address, data FROM accountbase WHERE normalizedonlinebalance > 0")
+            .map_err(tracker_error)?;
+        let mut rows = stmt.query([]).map_err(tracker_error)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(tracker_error)? {
+            let addr = row.get(0).map_err(tracker_error)?;
+            let data: Vec<u8> = row.get(1).map_err(tracker_error)?;
+            let account = decode_account_data(&data)?;
+            if account.status == AccountStatus::Online {
+                out.push((Address(addr), account));
+            }
+        }
+        Ok(out)
     }
 
     /// The `Online` account stored at `addr` (a point lookup on the unique
-    /// address index), `None` when absent, not online or undecodable.
-    fn online_account_at(&self, addr: &[u8; 32]) -> Option<AccountData> {
-        let data: Option<Vec<u8>> = self
-            .conn
-            .prepare_cached("SELECT data FROM accountbase WHERE address = ?1")
-            .and_then(|mut st| {
-                st.query_row(params![addr.as_slice()], |r| r.get::<_, Option<Vec<u8>>>(0))
-                    .optional()
-            })
-            .map_err(|e| tracing::error!("online_account_at: lookup error: {e}"))
-            .ok()
-            .flatten()
-            .flatten();
-        match decode_account_data(&data?) {
-            Ok(account) if account.status == AccountStatus::Online => Some(account),
-            Ok(_) => None,
-            Err(e) => {
-                tracing::error!("online_account_at: decode error: {e}");
-                None
-            }
-        }
+    /// address index).
+    fn online_account_at(&self, addr: &[u8; 32]) -> Result<Option<AccountData>, AlgoError> {
+        let data: Option<Vec<u8>> = self.row(
+            "SELECT data FROM accountbase WHERE address = ?1",
+            params![addr.as_slice()],
+        )?;
+        let account = data.map(|data| decode_account_data(&data)).transpose()?;
+        Ok(account.filter(|account| account.status == AccountStatus::Online))
     }
 
     /// Keyset page of the ordered online stream (issue #1895): the online
@@ -7017,14 +6709,14 @@ impl SqliteLedger {
         max_rows: usize,
         visit: &mut dyn FnMut(Address, AccountData) -> bool,
     ) -> Option<Address> {
-        let addrs = self.online_addresses_after(after);
+        let addrs = self.noted(self.online_addresses_after(after));
         let mut last: Option<Address> = None;
         for (scanned, addr) in addrs.iter().enumerate() {
             if scanned >= max_rows {
                 return last; // more remain
             }
             last = Some(Address(*addr));
-            if let Some(account) = self.online_account_at(addr) {
+            if let Some(account) = self.noted(self.online_account_at(addr)) {
                 if !visit(Address(*addr), account) {
                     return None;
                 }
@@ -7104,24 +6796,49 @@ impl SqliteLedger {
         *self.knock_index.get_mut() = None;
     }
 
-    /// Get the rowid for an address in accountbase, or None.
-    fn get_rowid(&self, addr: &Address) -> Option<i64> {
+    /// Keeps the first failure of a tracker table and stands in the default for
+    /// its value: the evaluation goes on, and fails when it asks for the fault.
+    fn noted<T: Default>(&self, result: Result<T, AlgoError>) -> T {
+        result.unwrap_or_else(|e| {
+            tracing::error!("{e}");
+            let keep = |slot: &RefCell<Option<String>>| {
+                slot.borrow_mut().get_or_insert_with(|| e.to_string());
+            };
+            keep(&self.faults.evaluation);
+            if self.in_block {
+                keep(&self.faults.block);
+            }
+            T::default()
+        })
+    }
+
+    /// The first column of the row `sql` finds, if there is one.
+    fn row<T: rusqlite::types::FromSql>(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Option<T>, AlgoError> {
         self.conn
-            .query_row_cached(
-                "SELECT rowid FROM accountbase WHERE address = ?1",
-                params![addr.0.as_slice()],
-                |row| row.get(0),
-            )
+            .query_row_cached(sql, params, |row| row.get(0))
             .optional()
-            .unwrap_or_else(|e| {
-                tracing::warn!("SQLite error querying rowid: {}", e);
-                None
-            })
+            .map_err(tracker_error)
+    }
+
+    fn write(&self, sql: &str, params: impl rusqlite::Params) -> Result<usize, AlgoError> {
+        self.conn.execute_cached(sql, params).map_err(tracker_error)
+    }
+
+    /// Get the rowid for an address in accountbase, or None.
+    fn get_rowid(&self, addr: &Address) -> Result<Option<i64>, AlgoError> {
+        self.row(
+            "SELECT rowid FROM accountbase WHERE address = ?1",
+            params![addr.0.as_slice()],
+        )
     }
 
     /// Get or insert an account row and return its rowid.
     fn get_or_insert_rowid(&self, addr: &Address) -> Result<i64, AlgoError> {
-        if let Some(rowid) = self.get_rowid(addr) {
+        if let Some(rowid) = self.get_rowid(addr)? {
             return Ok(rowid);
         }
         // Insert a default account (Offline, zero balance → NOB is 0).
@@ -7139,62 +6856,109 @@ impl SqliteLedger {
         Ok(self.conn.last_insert_rowid())
     }
 
-    /// Read the raw resource blob for an app resource (ctype=CTYPE_APP) at the given rowid/aidx.
-    /// Returns None if no row exists.
-    fn get_app_resource_blob(&self, rowid: i64, app_id: u64) -> Option<Vec<u8>> {
-        self.conn
-            .query_row_cached(
-                "SELECT data FROM resources WHERE addrid = ?1 AND aidx = ?2 AND ctype = ?3",
-                params![rowid, app_id as i64, CTYPE_APP],
-                |row| row.get(0),
-            )
-            .optional()
-            .unwrap_or_else(|e| {
-                tracing::warn!("SQLite error reading app resource blob: {}", e);
-                None
-            })
+    /// The row of an asset or app, by `ctype`, of the account at `rowid`.
+    fn resource_blob(&self, rowid: i64, id: u64, ctype: i64) -> Result<Option<Vec<u8>>, AlgoError> {
+        self.row(
+            "SELECT data FROM resources WHERE addrid = ?1 AND aidx = ?2 AND ctype = ?3",
+            params![rowid, id as i64, ctype],
+        )
     }
 
-    /// Read the raw resource blob for an asset resource (ctype=CTYPE_ASSET) at the given rowid/aidx.
-    /// Returns None if no row exists.
-    fn get_asset_resource_blob(&self, rowid: i64, asset_id: u64) -> Option<Vec<u8>> {
-        self.conn
-            .query_row_cached(
-                "SELECT data FROM resources WHERE addrid = ?1 AND aidx = ?2 AND ctype = ?3",
-                params![rowid, asset_id as i64, CTYPE_ASSET],
-                |row| row.get(0),
-            )
-            .optional()
-            .unwrap_or_else(|e| {
-                tracing::warn!("SQLite error reading asset resource blob: {}", e);
-                None
-            })
+    /// Writes the row of an asset or app, or deletes it.
+    fn put_resource(
+        &self,
+        rowid: i64,
+        id: u64,
+        ctype: i64,
+        row: Option<algo_codec::ResourcesData>,
+    ) -> Result<(), AlgoError> {
+        match row {
+            Some(row) => self.write(
+                "INSERT OR REPLACE INTO resources (addrid, aidx, data, ctype) VALUES (?1, ?2, ?3, ?4)",
+                params![rowid, id as i64, algo_codec::canonical_encode_resources_data(&row), ctype],
+            ),
+            None => self.write(
+                "DELETE FROM resources WHERE addrid = ?1 AND aidx = ?2 AND ctype = ?3",
+                params![rowid, id as i64, ctype],
+            ),
+        }?;
+        Ok(())
     }
 
-    /// Query the creator address from assetcreators for a given asset/app id.
-    fn get_creator_from_assetcreators(&self, id: u64) -> Option<Address> {
-        let result: Option<Vec<u8>> = self
+    /// The resources of a kind that `addr` has: the half that `half` reads.
+    fn resources_of<T>(
+        &self,
+        addr: &Address,
+        ctype: i64,
+        half: impl Fn(&[u8]) -> Result<Option<T>, AlgoError>,
+    ) -> Result<Vec<(u64, T)>, AlgoError> {
+        let Some(rowid) = self.get_rowid(addr)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self
             .conn
-            .query_row_cached(
-                "SELECT creator FROM assetcreators WHERE asset = ?1",
-                params![id as i64],
-                |row| row.get(0),
-            )
-            .optional()
-            .unwrap_or_else(|e| {
-                tracing::warn!("SQLite error querying assetcreators: {}", e);
-                None
-            });
-
-        result.and_then(|bytes| {
-            if bytes.len() == 32 {
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(&bytes);
-                Some(Address(arr))
-            } else {
-                None
+            .prepare("SELECT aidx, data FROM resources WHERE addrid = ?1 AND ctype = ?2")
+            .map_err(tracker_error)?;
+        let rows = stmt
+            .query_map(params![rowid, ctype], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(tracker_error)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, data) = row.map_err(tracker_error)?;
+            if let Some(value) = half(&data)? {
+                out.push((id as u64, value));
             }
-        })
+        }
+        Ok(out)
+    }
+
+    /// The accounts with a resource of `id`: `(rowid, data, address)`.
+    fn rows_of_resource(
+        &self,
+        id: u64,
+        ctype: i64,
+    ) -> Result<Vec<(i64, Vec<u8>, Address)>, AlgoError> {
+        self.conn
+            .prepare(
+                "SELECT r.addrid, r.data, a.address FROM resources r \
+                 JOIN accountbase a ON a.rowid = r.addrid \
+                 WHERE r.aidx = ?1 AND r.ctype = ?2",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map(params![id as i64, ctype], |row| {
+                    Ok((row.get(0)?, row.get(1)?, Address(row.get(2)?)))
+                })?
+                .collect()
+            })
+            .map_err(tracker_error)
+    }
+
+    /// The creator of the asset or app `id`.
+    fn creator(&self, id: u64, ctype: i64) -> Result<Option<Address>, AlgoError> {
+        let creator: Option<[u8; 32]> = self.row(
+            "SELECT creator FROM assetcreators WHERE asset = ?1 AND ctype = ?2",
+            params![id as i64, ctype],
+        )?;
+        Ok(creator.map(Address))
+    }
+
+    /// The row of `id` in its creator's account, with the creator.
+    fn created_blob(
+        &self,
+        id: u64,
+        ctype: i64,
+    ) -> Result<Option<(Address, i64, Vec<u8>)>, AlgoError> {
+        let Some(creator) = self.creator(id, ctype)? else {
+            return Ok(None);
+        };
+        let Some(rowid) = self.get_rowid(&creator)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .resource_blob(rowid, id, ctype)?
+            .map(|data| (creator, rowid, data)))
     }
 
     // ---- Catchpoint staging table helpers ----
@@ -8395,8 +8159,8 @@ impl SqliteLedger {
         data.map(|d| decode_account_data(&d)).transpose()
     }
 
-    fn set_account_sql(&mut self, addr: &Address, account: AccountData) {
-        let old = self.get_account(addr);
+    fn set_account_sql(&mut self, addr: &Address, account: AccountData) -> Result<(), AlgoError> {
+        let old = LedgerStore::try_get_account(self, addr)?;
         // Issue #960: record this address as touched this block so
         // `record_online_account_history` (called from `commit_block`)
         // considers it for a new `onlineaccounts` history row.
@@ -8429,17 +8193,16 @@ impl SqliteLedger {
         // Use ON CONFLICT ... DO UPDATE instead of INSERT OR REPLACE to preserve
         // the rowid. INSERT OR REPLACE deletes and re-inserts, which changes the
         // rowid and orphans resources table entries that reference addrid.
-        self.conn
-            .execute_cached(
-                "INSERT INTO accountbase (address, normalizedonlinebalance, data) VALUES (?1, ?2, ?3) \
-                 ON CONFLICT(address) DO UPDATE SET normalizedonlinebalance = excluded.normalizedonlinebalance, data = excluded.data",
-                params![addr.0.as_slice(), nob, data],
-            )
-            .expect("set_account");
+        self.write(
+            "INSERT INTO accountbase (address, normalizedonlinebalance, data) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(address) DO UPDATE SET normalizedonlinebalance = excluded.normalizedonlinebalance, data = excluded.data",
+            params![addr.0.as_slice(), nob, data],
+        )?;
+        Ok(())
     }
 
-    fn remove_account_sql(&mut self, addr: &Address) {
-        let old = self.get_account(addr);
+    fn remove_account_sql(&mut self, addr: &Address) -> Result<(), AlgoError> {
+        let old = LedgerStore::try_get_account(self, addr)?;
         // Issue #960: same reasoning as `set_account` — a closed account
         // that was previously online must still get an offline marker row.
         self.pending_online_touched.insert(*addr);
@@ -8458,572 +8221,261 @@ impl SqliteLedger {
             });
         }
         // Also remove all resources for this account.
-        if let Some(rowid) = self.get_rowid(addr) {
-            let _ = self
-                .conn
-                .execute_cached("DELETE FROM resources WHERE addrid = ?1", params![rowid]);
+        if let Some(rowid) = self.get_rowid(addr)? {
+            self.write("DELETE FROM resources WHERE addrid = ?1", params![rowid])?;
         }
-        let _ = self.conn.execute_cached(
+        self.write(
             "DELETE FROM accountbase WHERE address = ?1",
             params![addr.0.as_slice()],
-        );
+        )?;
+        Ok(())
     }
 
-    fn get_asset_holding_sql(&self, addr: &Address, asset_id: u64) -> Option<AssetHolding> {
-        let rowid = self.get_rowid(addr)?;
-        let data: Vec<u8> = self
-            .conn
-            .query_row_cached(
-                "SELECT data FROM resources WHERE addrid = ?1 AND aidx = ?2 AND ctype = ?3",
-                params![rowid, asset_id as i64, CTYPE_ASSET],
-                |row| row.get(0),
-            )
-            .optional()
-            .unwrap_or_else(|e| {
-                tracing::warn!("SQLite error querying asset holding: {}", e);
-                None
-            })?;
-
-        // Check that the blob has the holding flag set (could be params-only).
-        let meta = inspect_resource_blob(&data);
-        if !meta.has_holding {
-            return None;
-        }
-
-        decode_asset_holding(&data).ok()
-    }
-
-    fn set_asset_holding_sql(&mut self, addr: &Address, asset_id: u64, holding: AssetHolding) {
-        self.record_resource_pre_mutation(addr, asset_id, CTYPE_ASSET);
-        let rowid = self.get_or_insert_rowid(addr).expect("get_or_insert_rowid");
-        let update_round = self.update_round_stamp;
-
-        // Check if an existing blob has ownership (params) flag set; if so, merge.
-        let data = if let Some(existing) = self.get_asset_resource_blob(rowid, asset_id) {
-            let meta = inspect_resource_blob(&existing);
-            if meta.has_ownership {
-                // Existing blob has asset params — merge holding into it.
-                merge_asset_holding_into_params(&existing, &holding)
-            } else {
-                encode_asset_holding(&holding)
-            }
-        } else {
-            encode_asset_holding(&holding)
+    fn get_asset_holding_sql(
+        &self,
+        addr: &Address,
+        asset_id: u64,
+    ) -> Result<Option<AssetHolding>, AlgoError> {
+        let Some(rowid) = self.get_rowid(addr)? else {
+            return Ok(None);
         };
-        let data = set_blob_update_round(&data, update_round);
-
-        self.conn
-            .execute_cached(
-                "INSERT OR REPLACE INTO resources (addrid, aidx, data, ctype) VALUES (?1, ?2, ?3, ?4)",
-                params![rowid, asset_id as i64, data, CTYPE_ASSET],
-            )
-            .expect("set_asset_holding");
-    }
-
-    fn remove_asset_holding_sql(&mut self, addr: &Address, asset_id: u64) {
-        self.record_resource_pre_mutation(addr, asset_id, CTYPE_ASSET);
-        let update_round = self.update_round_stamp;
-        if let Some(rowid) = self.get_rowid(addr) {
-            // Check if the blob also has ownership (asset params) data.
-            if let Some(existing) = self.get_asset_resource_blob(rowid, asset_id) {
-                let meta = inspect_resource_blob(&existing);
-                if meta.has_ownership {
-                    // Both flags set — strip holding, keep asset params.
-                    if let Some(stripped) = strip_asset_holding_from_blob(&existing) {
-                        let stripped = set_blob_update_round(&stripped, update_round);
-                        let _ = self.conn.execute_cached(
-                            "UPDATE resources SET data = ?1 WHERE addrid = ?2 AND aidx = ?3 AND ctype = ?4",
-                            params![stripped, rowid, asset_id as i64, CTYPE_ASSET],
-                        );
-                    }
-                } else {
-                    // Only holding — delete the whole row.
-                    let _ = self.conn.execute_cached(
-                        "DELETE FROM resources WHERE addrid = ?1 AND aidx = ?2 AND ctype = ?3",
-                        params![rowid, asset_id as i64, CTYPE_ASSET],
-                    );
-                }
-            }
+        match self.resource_blob(rowid, asset_id, CTYPE_ASSET)? {
+            Some(data) => decode_asset_holding(&data),
+            None => Ok(None),
         }
     }
 
-    fn remove_all_asset_holdings_for_asset_sql(&mut self, asset_id: u64) {
-        // Find all (addrid, data, address) rows for this asset_id with a holding flag.
-        let rows: Vec<(i64, Vec<u8>, Vec<u8>)> = {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT r.addrid, r.data, a.address FROM resources r \
-                     JOIN accountbase a ON a.rowid = r.addrid \
-                     WHERE r.aidx = ?1 AND r.ctype = ?2",
-                )
-                .expect("prepare remove_all_asset_holdings_for_asset");
-            stmt.query_map(params![asset_id as i64, CTYPE_ASSET], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            })
-            .expect("query remove_all_asset_holdings_for_asset")
-            .filter_map(|r| r.ok())
-            .collect()
+    fn set_asset_holding_sql(
+        &mut self,
+        addr: &Address,
+        asset_id: u64,
+        holding: AssetHolding,
+    ) -> Result<(), AlgoError> {
+        self.record_resource_pre_mutation(addr, asset_id, CTYPE_ASSET)?;
+        let rowid = self.get_or_insert_rowid(addr)?;
+        let old = self.resource_blob(rowid, asset_id, CTYPE_ASSET)?;
+        let params = decode_asset_params(&old.unwrap_or_default())?;
+        let row =
+            build_asset_resource_data(Some(&holding), params.as_ref(), self.update_round_stamp);
+        self.put_resource(rowid, asset_id, CTYPE_ASSET, Some(row))
+    }
+
+    fn remove_asset_holding_sql(&mut self, addr: &Address, asset_id: u64) -> Result<(), AlgoError> {
+        self.record_resource_pre_mutation(addr, asset_id, CTYPE_ASSET)?;
+        let Some(rowid) = self.get_rowid(addr)? else {
+            return Ok(());
         };
-
-        // Track which addresses had holdings removed for counter updates.
-        let mut affected_addrs: Vec<Address> = Vec::new();
-
-        let update_round = self.update_round_stamp;
-        for (rowid, data, addr_bytes) in &rows {
-            let meta = inspect_resource_blob(data);
-            if !meta.has_holding {
-                continue; // no holding in this blob
-            }
-            // Record this address for counter update.
-            if addr_bytes.len() == 32 {
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(addr_bytes);
-                affected_addrs.push(Address(arr));
-            }
-            if meta.has_ownership {
-                // Both flags set — strip holding, keep asset params.
-                if let Some(stripped) = strip_asset_holding_from_blob(data) {
-                    let stripped = set_blob_update_round(&stripped, update_round);
-                    let _ = self.conn.execute_cached(
-                        "UPDATE resources SET data = ?1 WHERE addrid = ?2 AND aidx = ?3 AND ctype = ?4",
-                        params![stripped, rowid, asset_id as i64, CTYPE_ASSET],
-                    );
-                }
-            } else {
-                // Only holding — delete the whole row.
-                let _ = self.conn.execute_cached(
-                    "DELETE FROM resources WHERE addrid = ?1 AND aidx = ?2 AND ctype = ?3",
-                    params![rowid, asset_id as i64, CTYPE_ASSET],
-                );
-            }
+        match self.resource_blob(rowid, asset_id, CTYPE_ASSET)? {
+            Some(data) => self.drop_asset_holding(rowid, asset_id, &data),
+            None => Ok(()),
         }
+    }
 
-        // Decrement total_assets_opted_in for each affected account.
-        for addr in affected_addrs {
-            let mut acct = self.get_or_default_account(&addr);
+    /// Leaves the asset parameters of a row, if it has any.
+    fn drop_asset_holding(&self, rowid: i64, asset_id: u64, data: &[u8]) -> Result<(), AlgoError> {
+        let row = decode_asset_params(data)?
+            .map(|p| build_asset_resource_data(None, Some(&p), self.update_round_stamp));
+        self.put_resource(rowid, asset_id, CTYPE_ASSET, row)
+    }
+
+    fn remove_all_asset_holdings_for_asset_sql(&mut self, asset_id: u64) -> Result<(), AlgoError> {
+        for (rowid, data, addr) in self.rows_of_resource(asset_id, CTYPE_ASSET)? {
+            if decode_asset_holding(&data)?.is_none() {
+                continue;
+            }
+            self.drop_asset_holding(rowid, asset_id, &data)?;
+            let mut acct = LedgerStore::try_get_account(self, &addr)?.unwrap_or_default();
             acct.total_assets_opted_in = acct.total_assets_opted_in.saturating_sub(1);
             self.set_account(&addr, acct);
         }
+        Ok(())
     }
 
-    fn get_asset_params_sql(&self, asset_id: u64) -> Option<AssetParamsRecord> {
-        // Get creator from assetcreators table.
-        let creator = self.get_creator_from_assetcreators(asset_id)?;
-
-        // Get params from resources table using creator's rowid.
-        let rowid = self.get_rowid(&creator)?;
-        let data: Vec<u8> = self
-            .conn
-            .query_row_cached(
-                "SELECT data FROM resources WHERE addrid = ?1 AND aidx = ?2 AND ctype = ?3",
-                params![rowid, asset_id as i64, CTYPE_ASSET],
-                |row| row.get(0),
-            )
-            .optional()
-            .unwrap_or_else(|e| {
-                tracing::warn!("SQLite error querying asset params: {}", e);
-                None
-            })?;
-
-        // Check that the blob has the ownership flag set.
-        let meta = inspect_resource_blob(&data);
-        if !meta.has_ownership {
-            return None;
-        }
-
-        let params = decode_asset_params(&data).ok()?;
-        Some(AssetParamsRecord { params, creator })
-    }
-
-    fn set_asset_params_sql(&mut self, asset_id: u64, record: AssetParamsRecord) {
-        self.record_resource_pre_mutation(&record.creator, asset_id, CTYPE_ASSET);
-        let rowid = self
-            .get_or_insert_rowid(&record.creator)
-            .expect("get_or_insert_rowid");
-        let update_round = self.update_round_stamp;
-
-        // Check if an existing blob has holding flag set; if so, merge.
-        let data = if let Some(existing) = self.get_asset_resource_blob(rowid, asset_id) {
-            let meta = inspect_resource_blob(&existing);
-            if meta.has_holding {
-                // Existing blob has asset holding — merge params into it.
-                merge_asset_params_into_holding(&existing, &record.params, &record.creator)
-            } else {
-                encode_asset_params(&record.params, &record.creator)
-            }
-        } else {
-            encode_asset_params(&record.params, &record.creator)
+    fn get_asset_params_sql(&self, asset_id: u64) -> Result<Option<AssetParamsRecord>, AlgoError> {
+        let Some((creator, _, data)) = self.created_blob(asset_id, CTYPE_ASSET)? else {
+            return Ok(None);
         };
-        let data = set_blob_update_round(&data, update_round);
-
-        // Upsert into resources.
-        self.conn
-            .execute_cached(
-                "INSERT OR REPLACE INTO resources (addrid, aidx, data, ctype) VALUES (?1, ?2, ?3, ?4)",
-                params![rowid, asset_id as i64, data, CTYPE_ASSET],
-            )
-            .expect("set_asset_params resource");
-
-        // Upsert into assetcreators.
-        self.conn
-            .execute_cached(
-                "INSERT OR REPLACE INTO assetcreators (asset, creator, ctype) VALUES (?1, ?2, ?3)",
-                params![asset_id as i64, record.creator.0.as_slice(), CTYPE_ASSET],
-            )
-            .expect("set_asset_params assetcreators");
+        let params = decode_asset_params(&data)?;
+        Ok(params.map(|params| AssetParamsRecord { params, creator }))
     }
 
-    fn remove_asset_params_sql(&mut self, asset_id: u64) {
-        // Record pre-mutation for trie tracking.
-        if self.trie.is_some() {
-            if let Some(creator) = self.get_creator_from_assetcreators(asset_id) {
-                self.record_resource_pre_mutation(&creator, asset_id, CTYPE_ASSET);
-            }
-        }
-        let update_round = self.update_round_stamp;
-        // Get creator to find the rowid.
-        if let Some(creator) = self.get_creator_from_assetcreators(asset_id) {
-            if let Some(rowid) = self.get_rowid(&creator) {
-                // Check if the blob also has holding data.
-                if let Some(existing) = self.get_asset_resource_blob(rowid, asset_id) {
-                    let meta = inspect_resource_blob(&existing);
-                    if meta.has_holding {
-                        // Both flags set — strip params, keep holding.
-                        if let Some(stripped) = strip_asset_params_from_blob(&existing) {
-                            let stripped = set_blob_update_round(&stripped, update_round);
-                            let _ = self.conn.execute_cached(
-                                "UPDATE resources SET data = ?1 WHERE addrid = ?2 AND aidx = ?3 AND ctype = ?4",
-                                params![stripped, rowid, asset_id as i64, CTYPE_ASSET],
-                            );
-                        }
-                    } else {
-                        // Only ownership — delete the whole row.
-                        let _ = self.conn.execute_cached(
-                            "DELETE FROM resources WHERE addrid = ?1 AND aidx = ?2 AND ctype = ?3",
-                            params![rowid, asset_id as i64, CTYPE_ASSET],
-                        );
-                    }
-                }
-            }
-        }
-        // Always remove from assetcreators.
-        let _ = self.conn.execute_cached(
-            "DELETE FROM assetcreators WHERE asset = ?1",
-            params![asset_id as i64],
+    fn set_asset_params_sql(
+        &mut self,
+        asset_id: u64,
+        record: AssetParamsRecord,
+    ) -> Result<(), AlgoError> {
+        self.record_resource_pre_mutation(&record.creator, asset_id, CTYPE_ASSET)?;
+        let rowid = self.get_or_insert_rowid(&record.creator)?;
+        let old = self.resource_blob(rowid, asset_id, CTYPE_ASSET)?;
+        let holding = decode_asset_holding(&old.unwrap_or_default())?;
+        let row = build_asset_resource_data(
+            holding.as_ref(),
+            Some(&record.params),
+            self.update_round_stamp,
         );
+        self.put_resource(rowid, asset_id, CTYPE_ASSET, Some(row))?;
+        self.set_creator(asset_id, &record.creator, CTYPE_ASSET)
     }
 
-    fn get_app_params_sql(&self, app_id: u64) -> Option<AppParams> {
-        let creator = self.get_creator_from_assetcreators(app_id)?;
-        let rowid = self.get_rowid(&creator)?;
-        let data: Vec<u8> = self
-            .conn
-            .query_row_cached(
-                "SELECT data FROM resources WHERE addrid = ?1 AND aidx = ?2 AND ctype = ?3",
-                params![rowid, app_id as i64, CTYPE_APP],
-                |row| row.get(0),
-            )
-            .optional()
-            .unwrap_or_else(|e| {
-                tracing::warn!("SQLite error querying app params: {}", e);
-                None
-            })?;
-
-        // Check that the blob has the ownership flag set.
-        let meta = inspect_resource_blob(&data);
-        if !meta.has_ownership {
-            return None;
-        }
-
-        decode_app_params(&data, creator).ok()
+    fn set_creator(&self, id: u64, creator: &Address, ctype: i64) -> Result<(), AlgoError> {
+        self.write(
+            "INSERT OR REPLACE INTO assetcreators (asset, creator, ctype) VALUES (?1, ?2, ?3)",
+            params![id as i64, creator.0.as_slice(), ctype],
+        )?;
+        Ok(())
     }
 
-    fn set_app_params_sql(&mut self, app_id: u64, params: AppParams) {
-        let creator = params.creator;
-        self.record_resource_pre_mutation(&creator, app_id, CTYPE_APP);
-        let rowid = self
-            .get_or_insert_rowid(&creator)
-            .expect("get_or_insert_rowid");
-        let update_round = self.update_round_stamp;
-
-        // Check if a local-state blob already exists at this key; if so, merge.
-        let data = if let Some(existing) = self.get_app_resource_blob(rowid, app_id) {
-            let meta = inspect_resource_blob(&existing);
-            if meta.has_holding {
-                // Existing blob has local state — merge app params into it.
-                merge_app_params_into_local_state(&existing, &params)
-            } else {
-                encode_app_params(&params)
-            }
-        } else {
-            encode_app_params(&params)
-        };
-        let data = set_blob_update_round(&data, update_round);
-
-        self.conn
-            .execute_cached(
-                "INSERT OR REPLACE INTO resources (addrid, aidx, data, ctype) VALUES (?1, ?2, ?3, ?4)",
-                params![rowid, app_id as i64, data, CTYPE_APP],
-            )
-            .expect("set_app_params resource");
-
-        self.conn
-            .execute_cached(
-                "INSERT OR REPLACE INTO assetcreators (asset, creator, ctype) VALUES (?1, ?2, ?3)",
-                params![app_id as i64, creator.0.as_slice(), CTYPE_APP],
-            )
-            .expect("set_app_params assetcreators");
-    }
-
-    fn remove_app_params_sql(&mut self, app_id: u64) {
-        // Record pre-mutation for trie tracking.
-        if self.trie.is_some() {
-            if let Some(creator) = self.get_creator_from_assetcreators(app_id) {
-                self.record_resource_pre_mutation(&creator, app_id, CTYPE_APP);
-            }
-        }
-        let update_round = self.update_round_stamp;
-        if let Some(creator) = self.get_creator_from_assetcreators(app_id) {
-            if let Some(rowid) = self.get_rowid(&creator) {
-                // Check if the blob also has holding (local state) data.
-                if let Some(existing) = self.get_app_resource_blob(rowid, app_id) {
-                    let meta = inspect_resource_blob(&existing);
-                    if meta.has_holding {
-                        // Both flags set — strip ownership, keep local state.
-                        if let Some(stripped) = strip_ownership_from_blob(&existing) {
-                            let stripped = set_blob_update_round(&stripped, update_round);
-                            let _ = self.conn.execute_cached(
-                                "UPDATE resources SET data = ?1 WHERE addrid = ?2 AND aidx = ?3 AND ctype = ?4",
-                                params![stripped, rowid, app_id as i64, CTYPE_APP],
-                            );
-                        }
-                    } else {
-                        // Only ownership — delete the whole row.
-                        let _ = self.conn.execute_cached(
-                            "DELETE FROM resources WHERE addrid = ?1 AND aidx = ?2 AND ctype = ?3",
-                            params![rowid, app_id as i64, CTYPE_APP],
-                        );
-                    }
-                }
-            }
-        }
-        let _ = self.conn.execute_cached(
+    fn remove_creator(&self, id: u64, ctype: i64) -> Result<(), AlgoError> {
+        self.write(
             "DELETE FROM assetcreators WHERE asset = ?1 AND ctype = ?2",
-            params![app_id as i64, CTYPE_APP],
-        );
+            params![id as i64, ctype],
+        )?;
+        Ok(())
     }
 
-    fn get_app_local_state_sql(&self, addr: &Address, app_id: u64) -> Option<AppLocalState> {
-        let rowid = self.get_rowid(addr)?;
-        // Go stores both app params and app local state in the same resources
-        // table — params under creator's addrid, local state under the user's addrid,
-        // both with the same aidx (app_id) and ctype=CTYPE_APP.
-        // The resource blob's "y" flags distinguish them.
-        let data: Vec<u8> = self
-            .conn
-            .query_row_cached(
-                "SELECT data FROM resources WHERE addrid = ?1 AND aidx = ?2 AND ctype = ?3",
-                params![rowid, app_id as i64, CTYPE_APP],
-                |row| row.get(0),
-            )
-            .optional()
-            .unwrap_or_else(|e| {
-                tracing::warn!("SQLite error querying app local state: {}", e);
-                None
-            })?;
-
-        // Check that the blob has the holding flag set.
-        let meta = inspect_resource_blob(&data);
-        if !meta.has_holding {
-            // No holding flag — this is app params only, not local state.
-            return None;
+    fn remove_asset_params_sql(&mut self, asset_id: u64) -> Result<(), AlgoError> {
+        if let Some((creator, rowid, data)) = self.created_blob(asset_id, CTYPE_ASSET)? {
+            self.record_resource_pre_mutation(&creator, asset_id, CTYPE_ASSET)?;
+            let row = decode_asset_holding(&data)?
+                .map(|h| build_asset_resource_data(Some(&h), None, self.update_round_stamp));
+            self.put_resource(rowid, asset_id, CTYPE_ASSET, row)?;
         }
-
-        decode_app_local_state(&data).ok()
+        self.remove_creator(asset_id, CTYPE_ASSET)
     }
 
-    fn set_app_local_state_sql(&mut self, addr: &Address, app_id: u64, local_state: AppLocalState) {
-        self.record_resource_pre_mutation(addr, app_id, CTYPE_APP);
-        let rowid = self.get_or_insert_rowid(addr).expect("get_or_insert_rowid");
-        let update_round = self.update_round_stamp;
-
-        // Check if an app-params blob already exists at this key; if so, merge.
-        let data = if let Some(existing) = self.get_app_resource_blob(rowid, app_id) {
-            let meta = inspect_resource_blob(&existing);
-            if meta.has_ownership {
-                // Existing blob has app params — merge local state into it.
-                merge_app_local_state_into_params(&existing, &local_state)
-            } else {
-                encode_app_local_state(&local_state)
-            }
-        } else {
-            encode_app_local_state(&local_state)
+    fn get_app_params_sql(&self, app_id: u64) -> Result<Option<AppParams>, AlgoError> {
+        let Some(creator) = self.creator(app_id, CTYPE_APP)? else {
+            return Ok(None);
         };
-        let data = set_blob_update_round(&data, update_round);
-
-        self.conn
-            .execute_cached(
-                "INSERT OR REPLACE INTO resources (addrid, aidx, data, ctype) VALUES (?1, ?2, ?3, ?4)",
-                params![rowid, app_id as i64, data, CTYPE_APP],
-            )
-            .expect("set_app_local_state");
-    }
-
-    fn remove_app_local_state_sql(&mut self, addr: &Address, app_id: u64) {
-        self.record_resource_pre_mutation(addr, app_id, CTYPE_APP);
-        let update_round = self.update_round_stamp;
-        if let Some(rowid) = self.get_rowid(addr) {
-            // Check if the blob also has ownership (app params) data.
-            if let Some(existing) = self.get_app_resource_blob(rowid, app_id) {
-                let meta = inspect_resource_blob(&existing);
-                if meta.has_ownership {
-                    // Both flags set — strip holding, keep app params.
-                    if let Some(stripped) = strip_holding_from_blob(&existing) {
-                        let stripped = set_blob_update_round(&stripped, update_round);
-                        let _ = self.conn.execute_cached(
-                            "UPDATE resources SET data = ?1 WHERE addrid = ?2 AND aidx = ?3 AND ctype = ?4",
-                            params![stripped, rowid, app_id as i64, CTYPE_APP],
-                        );
-                    }
-                } else {
-                    // Only holding — delete the whole row.
-                    let _ = self.conn.execute_cached(
-                        "DELETE FROM resources WHERE addrid = ?1 AND aidx = ?2 AND ctype = ?3",
-                        params![rowid, app_id as i64, CTYPE_APP],
-                    );
-                }
-            }
+        let data = self.created_blob(app_id, CTYPE_APP)?;
+        match decode_app_params(&data.map(|(.., data)| data).unwrap_or_default(), creator)? {
+            Some(params) => Ok(Some(params)),
+            None => Err(tracker_error(format!(
+                "app {app_id} not found in account {creator}"
+            ))),
         }
     }
 
-    fn remove_all_app_local_states_for_app_sql(&mut self, app_id: u64) {
-        // Find all (addrid, data, address) rows for this app_id with a holding flag (local state).
-        let rows: Vec<(i64, Vec<u8>, Vec<u8>)> = {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT r.addrid, r.data, a.address FROM resources r \
-                     JOIN accountbase a ON a.rowid = r.addrid \
-                     WHERE r.aidx = ?1 AND r.ctype = ?2",
-                )
-                .expect("prepare remove_all_app_local_states_for_app");
-            stmt.query_map(params![app_id as i64, CTYPE_APP], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            })
-            .expect("query remove_all_app_local_states_for_app")
-            .filter_map(|r| r.ok())
-            .collect()
+    fn set_app_params_sql(&mut self, app_id: u64, params: AppParams) -> Result<(), AlgoError> {
+        self.record_resource_pre_mutation(&params.creator, app_id, CTYPE_APP)?;
+        let rowid = self.get_or_insert_rowid(&params.creator)?;
+        let old = self.resource_blob(rowid, app_id, CTYPE_APP)?;
+        let local = decode_app_local_state(&old.unwrap_or_default())?;
+        let row = build_app_resource_data(local.as_ref(), Some(&params), self.update_round_stamp);
+        self.put_resource(rowid, app_id, CTYPE_APP, Some(row))?;
+        self.set_creator(app_id, &params.creator, CTYPE_APP)
+    }
+
+    fn remove_app_params_sql(&mut self, app_id: u64) -> Result<(), AlgoError> {
+        if let Some((creator, rowid, data)) = self.created_blob(app_id, CTYPE_APP)? {
+            self.record_resource_pre_mutation(&creator, app_id, CTYPE_APP)?;
+            let row = decode_app_local_state(&data)?
+                .map(|s| build_app_resource_data(Some(&s), None, self.update_round_stamp));
+            self.put_resource(rowid, app_id, CTYPE_APP, row)?;
+        }
+        self.remove_creator(app_id, CTYPE_APP)
+    }
+
+    fn get_app_local_state_sql(
+        &self,
+        addr: &Address,
+        app_id: u64,
+    ) -> Result<Option<AppLocalState>, AlgoError> {
+        let Some(rowid) = self.get_rowid(addr)? else {
+            return Ok(None);
         };
-
-        // Track affected addresses and their local schemas for counter updates.
-        let mut affected: Vec<(Address, StateSchema)> = Vec::new();
-
-        let update_round = self.update_round_stamp;
-        for (rowid, data, addr_bytes) in &rows {
-            let meta = inspect_resource_blob(data);
-            if !meta.has_holding {
-                continue; // no local state in this blob
-            }
-            // Decode the local state schema before removing.
-            if addr_bytes.len() == 32 {
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(addr_bytes);
-                let local_schema = decode_app_local_state(data)
-                    .map(|ls| ls.schema)
-                    .unwrap_or_default();
-                affected.push((Address(arr), local_schema));
-            }
-            if meta.has_ownership {
-                // Both flags set — strip local state, keep app params.
-                if let Some(stripped) = strip_holding_from_blob(data) {
-                    let stripped = set_blob_update_round(&stripped, update_round);
-                    let _ = self.conn.execute_cached(
-                        "UPDATE resources SET data = ?1 WHERE addrid = ?2 AND aidx = ?3 AND ctype = ?4",
-                        params![stripped, rowid, app_id as i64, CTYPE_APP],
-                    );
-                }
-            } else {
-                // Only local state — delete the whole row.
-                let _ = self.conn.execute_cached(
-                    "DELETE FROM resources WHERE addrid = ?1 AND aidx = ?2 AND ctype = ?3",
-                    params![rowid, app_id as i64, CTYPE_APP],
-                );
-            }
+        match self.resource_blob(rowid, app_id, CTYPE_APP)? {
+            Some(data) => decode_app_local_state(&data),
+            None => Ok(None),
         }
+    }
 
-        // Decrement total_apps_opted_in and subtract local schema for each affected account.
-        for (addr, local_schema) in affected {
-            let mut acct = self.get_or_default_account(&addr);
+    fn set_app_local_state_sql(
+        &mut self,
+        addr: &Address,
+        app_id: u64,
+        local_state: AppLocalState,
+    ) -> Result<(), AlgoError> {
+        self.record_resource_pre_mutation(addr, app_id, CTYPE_APP)?;
+        let rowid = self.get_or_insert_rowid(addr)?;
+        let old = self.resource_blob(rowid, app_id, CTYPE_APP)?;
+        let params = decode_app_params(&old.unwrap_or_default(), *addr)?;
+        let row =
+            build_app_resource_data(Some(&local_state), params.as_ref(), self.update_round_stamp);
+        self.put_resource(rowid, app_id, CTYPE_APP, Some(row))
+    }
+
+    fn remove_app_local_state_sql(&mut self, addr: &Address, app_id: u64) -> Result<(), AlgoError> {
+        self.record_resource_pre_mutation(addr, app_id, CTYPE_APP)?;
+        let Some(rowid) = self.get_rowid(addr)? else {
+            return Ok(());
+        };
+        match self.resource_blob(rowid, app_id, CTYPE_APP)? {
+            Some(data) => self.drop_app_local_state(rowid, app_id, addr, &data),
+            None => Ok(()),
+        }
+    }
+
+    /// Leaves the app parameters of a row, if it has any.
+    fn drop_app_local_state(
+        &self,
+        rowid: i64,
+        app_id: u64,
+        addr: &Address,
+        data: &[u8],
+    ) -> Result<(), AlgoError> {
+        let row = decode_app_params(data, *addr)?
+            .map(|p| build_app_resource_data(None, Some(&p), self.update_round_stamp));
+        self.put_resource(rowid, app_id, CTYPE_APP, row)
+    }
+
+    fn remove_all_app_local_states_for_app_sql(&mut self, app_id: u64) -> Result<(), AlgoError> {
+        for (rowid, data, addr) in self.rows_of_resource(app_id, CTYPE_APP)? {
+            let Some(local) = decode_app_local_state(&data)? else {
+                continue;
+            };
+            self.drop_app_local_state(rowid, app_id, &addr, &data)?;
+            let mut acct = LedgerStore::try_get_account(self, &addr)?.unwrap_or_default();
             acct.total_apps_opted_in = acct.total_apps_opted_in.saturating_sub(1);
-            acct.total_app_schema = acct.total_app_schema.sub_schema(&local_schema);
+            acct.total_app_schema = acct.total_app_schema.sub_schema(&local.schema);
             self.set_account(&addr, acct);
         }
+        Ok(())
     }
 
-    fn get_box_sql(&self, app_id: u64, key: &[u8]) -> Option<Vec<u8>> {
-        let full_key = make_box_key(app_id, key);
-        self.conn
-            .query_row_cached(
-                "SELECT value FROM kvstore WHERE key = ?1",
-                params![full_key],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .optional()
-            .unwrap_or(None)
+    fn kv_value(&self, full_key: &[u8]) -> Result<Option<Vec<u8>>, AlgoError> {
+        self.row(
+            "SELECT value FROM kvstore WHERE key = ?1",
+            params![full_key],
+        )
     }
 
-    fn set_box_sql(&mut self, app_id: u64, key: &[u8], value: Vec<u8>) {
+    fn set_box_sql(&mut self, app_id: u64, key: &[u8], value: Vec<u8>) -> Result<(), AlgoError> {
         let full_key = make_box_key(app_id, key);
 
         // Record pre-mutation for trie tracking.
         if self.trie.is_some() {
-            let old_value = self
-                .conn
-                .query_row_cached(
-                    "SELECT value FROM kvstore WHERE key = ?1",
-                    params![full_key],
-                    |row| row.get::<_, Vec<u8>>(0),
-                )
-                .optional()
-                .unwrap_or(None);
+            let old_value = self.kv_value(&full_key)?;
             self.pre_mutations.push(SqlitePreMutation::Kv {
                 full_key: full_key.clone(),
                 old_value,
             });
         }
 
-        self.conn
-            .execute_cached(
-                "INSERT INTO kvstore (key, value) VALUES (?1, ?2) \
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![full_key, value],
-            )
-            .expect("set_box upsert");
+        self.write(
+            "INSERT INTO kvstore (key, value) VALUES (?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![full_key, value],
+        )?;
+        Ok(())
     }
 
-    fn delete_box_sql(&mut self, app_id: u64, key: &[u8]) -> bool {
+    fn delete_box_sql(&mut self, app_id: u64, key: &[u8]) -> Result<bool, AlgoError> {
         let full_key = make_box_key(app_id, key);
 
         // Record pre-mutation for trie tracking.
         if self.trie.is_some() {
-            let old_value = self
-                .conn
-                .query_row_cached(
-                    "SELECT value FROM kvstore WHERE key = ?1",
-                    params![full_key],
-                    |row| row.get::<_, Vec<u8>>(0),
-                )
-                .optional()
-                .unwrap_or(None);
+            let old_value = self.kv_value(&full_key)?;
             if old_value.is_some() {
                 self.pre_mutations.push(SqlitePreMutation::Kv {
                     full_key: full_key.clone(),
@@ -9032,11 +8484,8 @@ impl SqliteLedger {
             }
         }
 
-        let rows = self
-            .conn
-            .execute_cached("DELETE FROM kvstore WHERE key = ?1", params![full_key])
-            .expect("delete_box");
-        rows > 0
+        let rows = self.write("DELETE FROM kvstore WHERE key = ?1", params![full_key])?;
+        Ok(rows > 0)
     }
 }
 
@@ -9110,16 +8559,9 @@ impl SqliteLedger {
 
                     // Read current blob from DB and derive affinity from it,
                     // matching Go's ResourcesHashBuilderV6 which uses resData.UpdateRound.
-                    let new_blob = self.get_rowid(&addr).and_then(|rowid| {
-                        self.conn
-                            .query_row_cached(
-                                "SELECT data FROM resources WHERE addrid = ?1 AND aidx = ?2 AND ctype = ?3",
-                                params![rowid, index as i64, ctype],
-                                |row| row.get::<_, Vec<u8>>(0),
-                            )
-                            .optional()
-                            .unwrap_or(None)
-                    });
+                    let new_blob = self.noted(self.get_rowid(&addr).and_then(|rowid| {
+                        rowid.map_or(Ok(None), |rowid| self.resource_blob(rowid, index, ctype))
+                    }));
                     if let Some(ref new) = new_blob {
                         let new_affinity = extract_raw_affinity(new);
                         let new_elem =
@@ -9142,15 +8584,7 @@ impl SqliteLedger {
                     }
 
                     // Add new trie element if the key still exists in the kvstore.
-                    let new_value: Option<Vec<u8>> = self
-                        .conn
-                        .query_row_cached(
-                            "SELECT value FROM kvstore WHERE key = ?1",
-                            params![full_key],
-                            |row| row.get::<_, Vec<u8>>(0),
-                        )
-                        .optional()
-                        .unwrap_or(None);
+                    let new_value = self.noted(self.kv_value(&full_key));
                     if let Some(ref new_val) = new_value {
                         let new_elem = kv_hash_v6(&full_key, new_val);
                         if let Err(e) = trie.add(&new_elem) {
@@ -9225,13 +8659,12 @@ impl LedgerStore for SqliteLedger {
     }
 
     fn get_account(&self, addr: &Address) -> Option<AccountData> {
-        match LedgerStore::try_get_account(self, addr) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::error!("get_account: {e}");
-                None
-            }
-        }
+        self.noted(LedgerStore::try_get_account(self, addr))
+    }
+
+    fn take_fault(&self) -> Option<AlgoError> {
+        let message = self.faults.evaluation.borrow_mut().take()?;
+        Some(AlgoError::Ledger { message })
     }
 
     /// The committed tip's rewards level, from the SAME source as the lock-free
@@ -9267,7 +8700,8 @@ impl LedgerStore for SqliteLedger {
         let stored = self
             .cache_active()
             .then(|| decode_account_data(&encode_account_data(&account)).ok());
-        self.set_account_sql(addr, account);
+        let written = self.set_account_sql(addr, account);
+        self.noted(written);
         match stored {
             Some(v) => self.read_cache.put_account(addr, v),
             None => self.read_cache.inv_account(addr),
@@ -9277,7 +8711,8 @@ impl LedgerStore for SqliteLedger {
     fn remove_account(&mut self, addr: &Address) {
         self.undo_note_account(addr);
         let _st = crate::follow_timing::StateTimer::write();
-        self.remove_account_sql(addr);
+        let written = self.remove_account_sql(addr);
+        self.noted(written);
         self.read_cache.clear();
     }
 
@@ -9285,25 +8720,27 @@ impl LedgerStore for SqliteLedger {
 
     fn get_asset_holding(&self, addr: &Address, asset_id: u64) -> Option<AssetHolding> {
         let _st = crate::follow_timing::StateTimer::read();
-        self.read_cache.get_or_load(
+        self.noted(self.read_cache.get_or_try_load(
             self.cache_active(),
             |m| &mut m.holdings,
             (*addr, asset_id),
             || self.get_asset_holding_sql(addr, asset_id),
-        )
+        ))
     }
 
     fn set_asset_holding(&mut self, addr: &Address, asset_id: u64, holding: AssetHolding) {
         self.undo_note_holding(addr, asset_id);
         let _st = crate::follow_timing::StateTimer::write();
-        self.set_asset_holding_sql(addr, asset_id, holding);
+        let written = self.set_asset_holding_sql(addr, asset_id, holding);
+        self.noted(written);
         self.read_cache.inv_resource(addr, asset_id);
     }
 
     fn remove_asset_holding(&mut self, addr: &Address, asset_id: u64) {
         self.undo_note_holding(addr, asset_id);
         let _st = crate::follow_timing::StateTimer::write();
-        self.remove_asset_holding_sql(addr, asset_id);
+        let written = self.remove_asset_holding_sql(addr, asset_id);
+        self.noted(written);
         self.read_cache.inv_resource(addr, asset_id);
     }
 
@@ -9314,7 +8751,8 @@ impl LedgerStore for SqliteLedger {
 
     fn remove_all_asset_holdings_for_asset(&mut self, asset_id: u64) {
         let _st = crate::follow_timing::StateTimer::write();
-        self.remove_all_asset_holdings_for_asset_sql(asset_id);
+        let written = self.remove_all_asset_holdings_for_asset_sql(asset_id);
+        self.noted(written);
         self.read_cache.clear();
     }
 
@@ -9322,26 +8760,28 @@ impl LedgerStore for SqliteLedger {
 
     fn get_asset_params(&self, asset_id: u64) -> Option<AssetParamsRecord> {
         let _st = crate::follow_timing::StateTimer::read();
-        self.read_cache.get_or_load(
+        self.noted(self.read_cache.get_or_try_load(
             self.cache_active(),
             |m| &mut m.asset_params,
             asset_id,
             || self.get_asset_params_sql(asset_id),
-        )
+        ))
     }
 
     fn set_asset_params(&mut self, asset_id: u64, record: AssetParamsRecord) {
         self.undo_note_asset_params(asset_id);
         let _st = crate::follow_timing::StateTimer::write();
         let owner = record.creator;
-        self.set_asset_params_sql(asset_id, record);
+        let written = self.set_asset_params_sql(asset_id, record);
+        self.noted(written);
         self.read_cache.inv_resource(&owner, asset_id);
     }
 
     fn remove_asset_params(&mut self, asset_id: u64) {
         self.undo_note_asset_params(asset_id);
         let _st = crate::follow_timing::StateTimer::write();
-        self.remove_asset_params_sql(asset_id);
+        let written = self.remove_asset_params_sql(asset_id);
+        self.noted(written);
         self.read_cache.clear();
     }
 
@@ -9349,65 +8789,65 @@ impl LedgerStore for SqliteLedger {
 
     fn get_app_params(&self, app_id: u64) -> Option<AppParams> {
         let _st = crate::follow_timing::StateTimer::read();
-        self.read_cache.get_or_load(
+        self.noted(self.read_cache.get_or_try_load(
             self.cache_active(),
             |m| &mut m.app_params,
             app_id,
             || self.get_app_params_sql(app_id),
-        )
+        ))
     }
 
     fn set_app_params(&mut self, app_id: u64, params: AppParams) {
         self.undo_note_app_params(app_id);
         let _st = crate::follow_timing::StateTimer::write();
         let owner = params.creator;
-        self.set_app_params_sql(app_id, params);
+        let written = self.set_app_params_sql(app_id, params);
+        self.noted(written);
         self.read_cache.inv_resource(&owner, app_id);
     }
 
     fn remove_app_params(&mut self, app_id: u64) {
         self.undo_note_app_params(app_id);
         let _st = crate::follow_timing::StateTimer::write();
-        self.remove_app_params_sql(app_id);
+        let written = self.remove_app_params_sql(app_id);
+        self.noted(written);
         self.read_cache.clear();
     }
 
     fn has_app_params(&self, app_id: u64) -> bool {
         let _st = crate::follow_timing::StateTimer::read();
-        let count: i64 = self
-            .conn
-            .query_row_cached(
-                "SELECT COUNT(*) FROM assetcreators WHERE asset = ?1 AND ctype = ?2",
-                params![app_id as i64, CTYPE_APP],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
-        count > 0
+        let found: Option<i64> = self.noted(self.row(
+            "SELECT 1 FROM assetcreators WHERE asset = ?1 AND ctype = ?2",
+            params![app_id as i64, CTYPE_APP],
+        ));
+        found.is_some()
     }
 
     // ---- App Local States ----
 
     fn get_app_local_state(&self, addr: &Address, app_id: u64) -> Option<AppLocalState> {
         let _st = crate::follow_timing::StateTimer::read();
-        self.read_cache.get_or_load(
+        self.noted(self.read_cache.get_or_try_load(
             self.cache_active(),
             |m| &mut m.local_states,
             (*addr, app_id),
             || self.get_app_local_state_sql(addr, app_id),
-        )
+        ))
     }
 
     fn set_app_local_state(&mut self, addr: &Address, app_id: u64, local_state: AppLocalState) {
         self.undo_note_local_state(addr, app_id);
         let _st = crate::follow_timing::StateTimer::write();
-        self.set_app_local_state_sql(addr, app_id, local_state);
+        let written = self.set_app_local_state_sql(addr, app_id, local_state);
+        self.noted(written);
         self.read_cache.inv_resource(addr, app_id);
     }
 
     fn remove_app_local_state(&mut self, addr: &Address, app_id: u64) {
         self.undo_note_local_state(addr, app_id);
         let _st = crate::follow_timing::StateTimer::write();
-        self.remove_app_local_state_sql(addr, app_id);
+        let written = self.remove_app_local_state_sql(addr, app_id);
+        self.noted(written);
         self.read_cache.inv_resource(addr, app_id);
     }
 
@@ -9418,170 +8858,57 @@ impl LedgerStore for SqliteLedger {
 
     fn remove_all_app_local_states_for_app(&mut self, app_id: u64) {
         let _st = crate::follow_timing::StateTimer::write();
-        self.remove_all_app_local_states_for_app_sql(app_id);
+        let written = self.remove_all_app_local_states_for_app_sql(app_id);
+        self.noted(written);
         self.read_cache.clear();
     }
 
     fn app_local_states_for_addr(&self, addr: &Address) -> Vec<(u64, AppLocalState)> {
         let _st = crate::follow_timing::StateTimer::read();
-        let rowid = match self.get_rowid(addr) {
-            Some(r) => r,
-            None => return Vec::new(),
-        };
-
-        let mut stmt = self
-            .conn
-            .prepare("SELECT aidx, data FROM resources WHERE addrid = ?1 AND ctype = ?2")
-            .expect("prepare app_local_states_for_addr");
-
-        let results: Vec<(u64, AppLocalState)> = stmt
-            .query_map(params![rowid, CTYPE_APP], |row| {
-                let aidx: i64 = row.get(0)?;
-                let data: Vec<u8> = row.get(1)?;
-                Ok((aidx, data))
-            })
-            .expect("query app_local_states_for_addr")
-            .filter_map(|r| r.ok())
-            .filter_map(|(aidx, data)| {
-                // Check that the holding flag is set (local state present).
-                let meta = inspect_resource_blob(&data);
-                if !meta.has_holding {
-                    return None; // no local state in this blob
-                }
-                let local = decode_app_local_state(&data).ok()?;
-                Some((aidx as u64, local))
-            })
-            .collect();
-
-        results
+        self.noted(self.resources_of(addr, CTYPE_APP, decode_app_local_state))
     }
 
     fn asset_holdings_for_addr(&self, addr: &Address) -> Vec<(u64, AssetHolding)> {
         let _st = crate::follow_timing::StateTimer::read();
-        let rowid = match self.get_rowid(addr) {
-            Some(r) => r,
-            None => return Vec::new(),
-        };
-
-        let mut stmt = self
-            .conn
-            .prepare("SELECT aidx, data FROM resources WHERE addrid = ?1 AND ctype = ?2")
-            .expect("prepare asset_holdings_for_addr");
-
-        let results: Vec<(u64, AssetHolding)> = stmt
-            .query_map(params![rowid, CTYPE_ASSET], |row| {
-                let aidx: i64 = row.get(0)?;
-                let data: Vec<u8> = row.get(1)?;
-                Ok((aidx, data))
-            })
-            .expect("query asset_holdings_for_addr")
-            .filter_map(|r| r.ok())
-            .filter_map(|(aidx, data)| {
-                // Check that the holding flag is set.
-                let meta = inspect_resource_blob(&data);
-                if !meta.has_holding {
-                    return None;
-                }
-                let holding = decode_asset_holding(&data).ok()?;
-                Some((aidx as u64, holding))
-            })
-            .collect();
-
-        results
+        self.noted(self.resources_of(addr, CTYPE_ASSET, decode_asset_holding))
     }
 
     fn created_assets_for_addr(&self, addr: &Address) -> Vec<(u64, AssetParamsRecord)> {
         let _st = crate::follow_timing::StateTimer::read();
-        let rowid = match self.get_rowid(addr) {
-            Some(r) => r,
-            None => return Vec::new(),
+        let created = |data: &[u8]| {
+            let params = decode_asset_params(data)?;
+            Ok(params.map(|params| AssetParamsRecord {
+                params,
+                creator: *addr,
+            }))
         };
-
-        let mut stmt = self
-            .conn
-            .prepare("SELECT aidx, data FROM resources WHERE addrid = ?1 AND ctype = ?2")
-            .expect("prepare created_assets_for_addr");
-
-        let results: Vec<(u64, AssetParamsRecord)> = stmt
-            .query_map(params![rowid, CTYPE_ASSET], |row| {
-                let aidx: i64 = row.get(0)?;
-                let data: Vec<u8> = row.get(1)?;
-                Ok((aidx, data))
-            })
-            .expect("query created_assets_for_addr")
-            .filter_map(|r| r.ok())
-            .filter_map(|(aidx, data)| {
-                // Only include blobs with ownership flag (creator/params data).
-                let meta = inspect_resource_blob(&data);
-                if !meta.has_ownership {
-                    return None;
-                }
-                let params = decode_asset_params(&data).ok()?;
-                Some((
-                    aidx as u64,
-                    AssetParamsRecord {
-                        params,
-                        creator: *addr,
-                    },
-                ))
-            })
-            .collect();
-
-        results
+        self.noted(self.resources_of(addr, CTYPE_ASSET, created))
     }
 
     fn created_apps_for_addr(&self, addr: &Address) -> Vec<(u64, AppParams)> {
         let _st = crate::follow_timing::StateTimer::read();
-        let rowid = match self.get_rowid(addr) {
-            Some(r) => r,
-            None => return Vec::new(),
-        };
-
-        let mut stmt = self
-            .conn
-            .prepare("SELECT aidx, data FROM resources WHERE addrid = ?1 AND ctype = ?2")
-            .expect("prepare created_apps_for_addr");
-
-        let results: Vec<(u64, AppParams)> = stmt
-            .query_map(params![rowid, CTYPE_APP], |row| {
-                let aidx: i64 = row.get(0)?;
-                let data: Vec<u8> = row.get(1)?;
-                Ok((aidx, data))
-            })
-            .expect("query created_apps_for_addr")
-            .filter_map(|r| r.ok())
-            .filter_map(|(aidx, data)| {
-                // Only include blobs with ownership flag.
-                let meta = inspect_resource_blob(&data);
-                if !meta.has_ownership {
-                    return None;
-                }
-                decode_app_params(&data, *addr)
-                    .ok()
-                    .map(|p| (aidx as u64, p))
-            })
-            .collect();
-
-        results
+        let created = |data: &[u8]| decode_app_params(data, *addr);
+        self.noted(self.resources_of(addr, CTYPE_APP, created))
     }
 
     // ---- Box Storage ----
 
     fn get_box(&self, app_id: u64, key: &[u8]) -> Option<Vec<u8>> {
         let _st = crate::follow_timing::StateTimer::read();
-        self.read_cache.get_or_load(
+        self.noted(self.read_cache.get_or_try_load(
             self.cache_active(),
             |m| &mut m.boxes,
             (app_id, key.to_vec()),
-            || self.get_box_sql(app_id, key),
-        )
+            || self.kv_value(&make_box_key(app_id, key)),
+        ))
     }
 
     fn set_box(&mut self, app_id: u64, key: &[u8], value: Vec<u8>) {
         self.undo_note_box(app_id, key);
         let _st = crate::follow_timing::StateTimer::write();
         let stored = self.cache_active().then(|| value.clone());
-        self.set_box_sql(app_id, key, value);
+        let written = self.set_box_sql(app_id, key, value);
+        self.noted(written);
         match stored {
             Some(v) => self.read_cache.put_box(app_id, key, Some(v)),
             None => self.read_cache.inv_box(app_id, key),
@@ -9591,7 +8918,8 @@ impl LedgerStore for SqliteLedger {
     fn delete_box(&mut self, app_id: u64, key: &[u8]) -> bool {
         self.undo_note_box(app_id, key);
         let _st = crate::follow_timing::StateTimer::write();
-        let result = self.delete_box_sql(app_id, key);
+        let deleted = self.delete_box_sql(app_id, key);
+        let result = self.noted(deleted);
         if self.cache_active() {
             self.read_cache.put_box(app_id, key, None);
         }
@@ -9600,43 +8928,22 @@ impl LedgerStore for SqliteLedger {
 
     fn box_keys_for_app(&self, app_id: u64) -> Vec<Vec<u8>> {
         let _st = crate::follow_timing::StateTimer::read();
-        // Build the prefix: "bx:" + big-endian app_id
+        // The keys that start with "bx:" and the big-endian app id. After the
+        // last id comes the next prefix, "by:".
         let prefix = make_box_key(app_id, b"");
-        let prefix_len = prefix.len();
-
-        // Use a range query: keys that start with the prefix.
-        // SQLite BLOB comparison works lexicographically, so we query for
-        // keys >= prefix AND < prefix with the last byte incremented (or use
-        // LIKE with the X'...' hex literal). A simpler approach: fetch all
-        // matching keys and strip the prefix in Rust.
-        let mut stmt = self
+        let upper = app_id
+            .checked_add(1)
+            .map_or_else(|| b"by:".to_vec(), |next| make_box_key(next, b""));
+        let keys: Result<Vec<Vec<u8>>, _> = self
             .conn
             .prepare("SELECT key FROM kvstore WHERE key >= ?1 AND key < ?2")
-            .expect("prepare box_keys_for_app");
-
-        // Upper bound: increment the last byte of the app_id portion.
-        // Since the prefix is "bx:" + 8-byte BE app_id, the upper bound is
-        // "bx:" + BE(app_id + 1). For app_id == u64::MAX this would overflow,
-        // so handle that edge case by using "by:" as the upper bound (next
-        // prefix after "bx:"), which constrains results to keys that start
-        // with "bx:" and avoids matching unrelated kvstore keys.
-        let results: Vec<Vec<u8>> = if app_id == u64::MAX {
-            let upper = b"by:".to_vec();
-            stmt.query_map(params![prefix, upper], |row| row.get::<_, Vec<u8>>(0))
-                .expect("query box_keys_for_app")
-                .map(|r| r.expect("read box key row"))
-                .map(|full_key| full_key[prefix_len..].to_vec())
+            .and_then(|mut stmt| {
+                stmt.query_map(params![prefix, upper], |row| {
+                    Ok(row.get::<_, Vec<u8>>(0)?[prefix.len()..].to_vec())
+                })?
                 .collect()
-        } else {
-            let upper = make_box_key(app_id + 1, b"");
-            stmt.query_map(params![prefix, upper], |row| row.get::<_, Vec<u8>>(0))
-                .expect("query box_keys_for_app")
-                .map(|r| r.expect("read box key row"))
-                .map(|full_key| full_key[prefix_len..].to_vec())
-                .collect()
-        };
-
-        results
+            });
+        self.noted(keys.map_err(tracker_error))
     }
 
     // ---- Leases ----
@@ -10376,53 +9683,7 @@ impl LedgerStore for SqliteLedger {
     // ---- Voters snapshot cache (issue #780) ----
 
     fn online_accounts(&self) -> Vec<(Address, AccountData)> {
-        let mut stmt = match self
-            .conn
-            .prepare("SELECT address, data FROM accountbase WHERE normalizedonlinebalance > 0")
-        {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!("online_accounts: prepare error: {e}");
-                return Vec::new();
-            }
-        };
-        let rows = match stmt.query_map([], |row| {
-            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-        }) {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::error!("online_accounts: query error: {e}");
-                return Vec::new();
-            }
-        };
-
-        let mut out = Vec::new();
-        for row in rows {
-            let (addr_bytes, data) = match row {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::error!("online_accounts: row read error: {e}");
-                    continue;
-                }
-            };
-            let addr_len = addr_bytes.len();
-            let addr_arr: [u8; 32] = match addr_bytes.try_into() {
-                Ok(a) => a,
-                Err(_) => {
-                    tracing::error!("online_accounts: bad address length {addr_len} (expected 32)");
-                    continue;
-                }
-            };
-            match decode_account_data(&data) {
-                Ok(account) => {
-                    if account.status == AccountStatus::Online {
-                        out.push((Address(addr_arr), account));
-                    }
-                }
-                Err(e) => tracing::error!("online_accounts: decode error: {e}"),
-            }
-        }
-        out
+        self.noted(self.online_accounts_sql())
     }
 
     fn for_each_online_account_ordered(&self, visit: &mut dyn FnMut(Address, AccountData) -> bool) {
@@ -10430,8 +9691,8 @@ impl LedgerStore for SqliteLedger {
         // addresses come from the covering partial index and are sorted in
         // memory, the account rows are point-looked-up lazily (see
         // `online_addresses_after` for why not `ORDER BY address`).
-        for addr in self.online_addresses_after(None) {
-            if let Some(account) = self.online_account_at(&addr) {
+        for addr in self.noted(self.online_addresses_after(None)) {
+            if let Some(account) = self.noted(self.online_account_at(&addr)) {
                 if !visit(Address(addr), account) {
                     return;
                 }
@@ -10778,6 +10039,14 @@ pub fn wait_for_pending_catchpoint_export_off_lock(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn asset_row(holding: Option<&AssetHolding>, params: Option<&AssetParams>) -> Vec<u8> {
+        algo_codec::canonical_encode_resources_data(&build_asset_resource_data(holding, params, 0))
+    }
+
+    fn app_row(local: Option<&AppLocalState>, params: Option<&AppParams>) -> Vec<u8> {
+        algo_codec::canonical_encode_resources_data(&build_app_resource_data(local, params, 0))
+    }
 
     // ---------------------------------------------------------------------
     // Periodic AccountUpdates telemetry event (issue #1187)
@@ -11287,10 +10556,6 @@ mod tests {
         assert_eq!(ledger.total_reward_units().unwrap(), 42);
     }
 
-    // ---------------------------------------------------------------------
-    // ResourceMeta / inspect_resource_blob (TASK-190)
-    // ---------------------------------------------------------------------
-
     fn rmpv_map(pairs: &[(&str, rmpv::Value)]) -> Vec<u8> {
         let val = rmpv::Value::Map(
             pairs
@@ -11303,207 +10568,123 @@ mod tests {
         buf
     }
 
+    /// go's `AccountResource` for each value of the flags with a field of an
+    /// asset, of an app or of neither, and `LookupResources` without data.
     #[test]
-    fn inspect_canonical_asset_holding_row() {
-        // Canonical Go asset holding: y omitted (defaults to 0=HOLDING), l/m fields.
-        let bytes = rmpv_map(&[
-            ("l", rmpv::Value::from(1000u64)),
-            ("m", rmpv::Value::Boolean(false)),
-        ]);
-        let meta = inspect_resource_blob(&bytes);
-        assert!(meta.has_holding);
-        assert!(!meta.has_ownership);
-        assert_eq!(meta.raw_flags, 0);
+    fn the_flags_of_a_resources_row_say_what_it_has() {
+        let has = |data: &[u8]| {
+            let creator = Address::default();
+            [
+                decode_asset_holding(data).unwrap().is_some(),
+                decode_asset_params(data).unwrap().is_some(),
+                decode_app_local_state(data).unwrap().is_some(),
+                decode_app_params(data, creator).unwrap().is_some(),
+            ]
+        };
+        for flags in 0..16u64 {
+            for (field, asset, app) in [
+                ("a", true, false),
+                ("l", true, false),
+                ("n", false, true),
+                ("t", false, true),
+                ("z", false, false),
+            ] {
+                let row = rmpv_map(&[(field, 5u64.into()), ("y", flags.into())]);
+                let (holds, owns) = (flags & 1 == 0, flags & 2 != 0);
+                let (asset, app) = (asset || flags & 4 != 0, app || flags & 8 != 0);
+                let want = [asset && holds, asset && owns, app && holds, app && owns];
+                assert_eq!(has(&row), want, "{field} {flags}");
+            }
+        }
+        assert_eq!(has(&[0x80]), [false; 4]);
+        assert_eq!(has(&[]), [false; 4]);
+        assert!(decode_asset_holding(b"\xff\xff").is_err());
     }
 
+    /// A database from before issue #2900 is repaired when it is opened: its
+    /// opt-ins without a balance are there, and its trie is that of a database
+    /// which always had their flags.
     #[test]
-    fn inspect_canonical_asset_params_row() {
-        // Canonical Go asset params (creator's own row): y=2 (OWNERSHIP),
-        // a..k fields. Under Go semantics y=2 has NOT_HOLDING clear, so
-        // the row holds implicitly (creator carries amount/frozen even
-        // if both are zero and omitempty-dropped).
-        let bytes = rmpv_map(&[
-            ("a", rmpv::Value::from(1_000_000u64)),
-            ("y", rmpv::Value::from(2u64)),
-        ]);
-        let meta = inspect_resource_blob(&bytes);
-        assert!(
-            meta.has_holding,
-            "y=2 has NOT_HOLDING clear → implicit holding"
+    fn rows_of_empty_resources_get_their_flag_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.tracker.sqlite");
+        let addr = Address([7; 32]);
+        let mut ledger = SqliteLedger::open(&path).unwrap();
+        let account = AccountData {
+            micro_algos: 5,
+            ..Default::default()
+        };
+        ledger.set_account(&addr, account);
+        ledger.set_asset_holding(&addr, 1, AssetHolding::default());
+        ledger.set_asset_holding(
+            &addr,
+            2,
+            AssetHolding {
+                amount: 3,
+                frozen: false,
+            },
         );
-        assert!(meta.has_ownership);
-        assert_eq!(meta.raw_flags, 2);
-    }
-
-    #[test]
-    fn inspect_canonical_app_local_state_row() {
-        // Canonical app local state: y omitted/0, n/o flat u64 schema, p as kv map.
-        let bytes = rmpv_map(&[
-            ("n", rmpv::Value::from(3u64)),
-            ("o", rmpv::Value::from(0u64)),
-            (
-                "p",
-                rmpv::Value::Map(vec![(
-                    rmpv::Value::Binary(b"k".to_vec()),
-                    rmpv::Value::Map(vec![]),
-                )]),
-            ),
-        ]);
-        let meta = inspect_resource_blob(&bytes);
-        assert!(meta.has_holding);
-        assert!(!meta.has_ownership);
-    }
-
-    #[test]
-    fn inspect_canonical_app_params_row() {
-        // Canonical app params: y=2, q/r programs, t/u/v/w/x flat schema, s as global_state.
-        let bytes = rmpv_map(&[
-            ("q", rmpv::Value::Binary(vec![0x80])),
-            ("r", rmpv::Value::Binary(vec![0x80])),
-            (
-                "s",
-                rmpv::Value::Map(vec![(
-                    rmpv::Value::Binary(b"k".to_vec()),
-                    rmpv::Value::Map(vec![]),
-                )]),
-            ),
-            ("t", rmpv::Value::from(0u64)),
-            ("u", rmpv::Value::from(0u64)),
-            ("v", rmpv::Value::from(0u64)),
-            ("w", rmpv::Value::from(0u64)),
-            ("x", rmpv::Value::from(0u64)),
-            ("y", rmpv::Value::from(2u64)),
-        ]);
-        let meta = inspect_resource_blob(&bytes);
-        // y=2 implies holding under Go semantics — the creator's own
-        // local-state defaults to existing. Combined rows are valid.
-        assert!(meta.has_holding);
-        assert!(meta.has_ownership, "q/r/w/x must signal app params row");
-    }
-
-    #[test]
-    fn inspect_empty_blob_is_default() {
-        let meta = inspect_resource_blob(&[]);
-        assert!(!meta.has_holding);
-        assert!(!meta.has_ownership);
-        assert_eq!(meta.raw_flags, 0);
-    }
-
-    #[test]
-    fn inspect_canonical_default_holding_blob() {
-        // Canonical asset holding with all-default fields encodes to
-        // `{}` (empty map) because Go's omitempty drops y=0 along with
-        // amount=0/frozen=false. The inspector must still classify it
-        // as has_holding so callers don't drop the row.
-        let bytes = rmpv_map(&[]);
-        let meta = inspect_resource_blob(&bytes);
-        assert!(
-            meta.has_holding,
-            "empty canonical map must classify as has_holding"
+        ledger.set_app_local_state(
+            &addr,
+            3,
+            decode_app_local_state(b"\x81\xa1y\x08").unwrap().unwrap(),
         );
-        assert!(!meta.has_ownership);
-    }
+        let go = ledger.rebuild_trie_from_db().unwrap().root_hash().unwrap();
+        let rows = |ledger: &SqliteLedger| -> Vec<Vec<u8>> {
+            let mut rows = ledger
+                .conn
+                .prepare("SELECT data FROM resources ORDER BY aidx")
+                .unwrap();
+            let rows = rows.query_map([], |r| r.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        let flagged = rows(&ledger);
+        assert_eq!(
+            flagged,
+            [&b"\x81\xa1y\x04"[..], b"\x81\xa1l\x03", b"\x81\xa1y\x08"]
+        );
 
-    #[test]
-    fn inspect_canonical_default_holding_with_only_metadata() {
-        // Canonical holding row carrying only the optional `z`
-        // (update_round) metadata key — still has no data signals and
-        // y is omitted because resource_flags=HOLDING=0.
-        let bytes = rmpv_map(&[("z", rmpv::Value::from(1234u64))]);
-        let meta = inspect_resource_blob(&bytes);
-        assert!(meta.has_holding);
-        assert!(!meta.has_ownership);
-    }
+        ledger
+            .conn
+            .execute_batch(&format!(
+                "UPDATE resources SET data = x'80' WHERE aidx <> 2;
+                 INSERT INTO resources (addrid, aidx, data, ctype) VALUES (99, 9, x'ff', 0);
+                 INSERT INTO accounthashes (id, data) VALUES (1, x'00');
+                 DELETE FROM catchpointstate WHERE id = '{EMPTY_RESOURCE_ROWS_FLAGGED_MARKER}';"
+            ))
+            .unwrap();
+        assert!(ledger.get_asset_holding(&addr, 1).is_none());
+        drop(ledger);
 
-    #[test]
-    fn inspect_canonical_y2_implies_holding_plus_ownership() {
-        // y=2 (OWNERSHIP) under Go bitwise semantics: NOT_HOLDING clear,
-        // so the row holds AND carries params. Even with no field-presence
-        // signals (a default-valued creator row), both predicates must
-        // be true.
-        let bytes = rmpv_map(&[("y", rmpv::Value::from(2u64))]);
-        let meta = inspect_resource_blob(&bytes);
-        assert!(meta.has_ownership);
-        assert!(meta.has_holding);
-    }
+        let ledger = SqliteLedger::open(&path).unwrap();
+        assert_eq!(rows(&ledger)[..3], flagged);
+        assert!(ledger.get_asset_holding(&addr, 1).is_some());
+        assert!(ledger.get_app_local_state(&addr, 3).is_some());
+        let pages: i64 = ledger
+            .conn
+            .query_row("SELECT count(*) FROM accounthashes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pages, 0, "the trie has the hashes of the old rows");
+        ledger
+            .conn
+            .execute("DELETE FROM resources WHERE addrid = 99", [])
+            .unwrap();
+        let repaired = ledger.rebuild_trie_from_db().unwrap().root_hash().unwrap();
+        assert_eq!(repaired, go);
 
-    #[test]
-    fn inspect_canonical_y3_is_ownership_only() {
-        // y=3 (NOT_HOLDING | OWNERSHIP) — params row that does NOT hold.
-        // No field-presence required; raw_flags signal alone is enough.
-        let bytes = rmpv_map(&[("y", rmpv::Value::from(3u64))]);
-        let meta = inspect_resource_blob(&bytes);
-        assert!(meta.has_ownership);
-        assert!(!meta.has_holding);
-    }
-
-    #[test]
-    fn inspect_canonical_not_holding_ownership_clears_holding() {
-        // y=3 = NOT_HOLDING | OWNERSHIP. Even if a row somehow carried
-        // legacy holding fields, the canonical NOT_HOLDING bit must
-        // suppress has_holding.
-        let bytes = rmpv_map(&[
-            // Field-presence would otherwise set has_holding=true.
-            ("l", rmpv::Value::from(0u64)),
-            ("y", rmpv::Value::from(3u64)),
-        ]);
-        let meta = inspect_resource_blob(&bytes);
-        assert!(meta.has_ownership);
-        assert!(!meta.has_holding, "NOT_HOLDING bit must clear has_holding");
-    }
-
-    #[test]
-    fn inspect_malformed_blob_is_default() {
-        let meta = inspect_resource_blob(b"\xff\xff\xff\xff");
-        assert!(!meta.has_holding);
-        assert!(!meta.has_ownership);
+        // Once: a row that loses its flag later is not repaired.
+        ledger
+            .conn
+            .execute("UPDATE resources SET data = x'80' WHERE aidx = 1", [])
+            .unwrap();
+        drop(ledger);
+        let ledger = SqliteLedger::open(&path).unwrap();
+        assert!(ledger.get_asset_holding(&addr, 1).is_none());
     }
 
     // ---------------------------------------------------------------------
     // Asset encoder canonical delegation (TASK-191)
     // ---------------------------------------------------------------------
-
-    #[test]
-    fn encode_asset_holding_matches_canonical_encoder() {
-        let h = AssetHolding {
-            amount: 1_000_000,
-            frozen: false,
-        };
-        let actual = encode_asset_holding_with_round(&h, 42);
-
-        // Reference: build the equivalent ResourcesData and call
-        // the canonical encoder directly.
-        let rd = algo_codec::ResourcesData {
-            amount: 1_000_000,
-            frozen: false,
-            resource_flags: algo_codec::resource_flags::HOLDING,
-            update_round: 42,
-            ..Default::default()
-        };
-        let expected = algo_codec::canonical_encode_resources_data(&rd);
-
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn encode_asset_holding_default_is_empty_map() {
-        // Canonical zero-balance opt-in: amount=0, frozen=false,
-        // update_round=0 → every field omitempty-dropped → `{}` (0x80).
-        let h = AssetHolding {
-            amount: 0,
-            frozen: false,
-        };
-        let bytes = encode_asset_holding_with_round(&h, 0);
-        assert_eq!(
-            bytes,
-            vec![0x80],
-            "canonical default holding must be empty map"
-        );
-        // And the inspector must still classify it as has_holding so
-        // get_asset_holding doesn't silently drop it.
-        let meta = inspect_resource_blob(&bytes);
-        assert!(meta.has_holding);
-    }
 
     #[test]
     fn encode_asset_holding_round_trip_via_decoder() {
@@ -11526,55 +10707,15 @@ mod tests {
             },
         ];
         for h in cases {
-            let bytes = encode_asset_holding_with_round(&h, 0);
-            let decoded = decode_asset_holding(&bytes).expect("decode");
+            let bytes = asset_row(Some(&h), None);
+            let decoded = decode_asset_holding(&bytes).expect("decode").unwrap();
             assert_eq!(decoded.amount, h.amount);
             assert_eq!(decoded.frozen, h.frozen);
         }
     }
 
     #[test]
-    fn encode_asset_params_matches_canonical_encoder() {
-        let creator = Address([7u8; 32]);
-        let p = algo_types::AssetParams {
-            total: 1_000_000,
-            decimals: 6,
-            default_frozen: false,
-            unit_name: b"TST".to_vec(),
-            asset_name: b"TestAsset".to_vec(),
-            url: b"https://example".to_vec(),
-            metadata_hash: Some([9u8; 32]),
-            manager: Some(Address([1u8; 32])),
-            reserve: Some(Address([2u8; 32])),
-            freeze: None,
-            clawback: None,
-        };
-        let actual = encode_asset_params_with_round(&p, &creator, 100);
-
-        let rd = algo_codec::ResourcesData {
-            total: 1_000_000,
-            decimals: 6,
-            default_frozen: false,
-            unit_name: b"TST".to_vec(),
-            asset_name: b"TestAsset".to_vec(),
-            url: b"https://example".to_vec(),
-            metadata_hash: [9u8; 32],
-            manager: [1u8; 32],
-            reserve: [2u8; 32],
-            freeze: [0u8; 32],
-            clawback: [0u8; 32],
-            resource_flags: algo_codec::resource_flags::OWNERSHIP,
-            update_round: 100,
-            ..Default::default()
-        };
-        let expected = algo_codec::canonical_encode_resources_data(&rd);
-
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
     fn encode_asset_params_round_trip_via_decoder() {
-        let creator = Address([7u8; 32]);
         let p = algo_types::AssetParams {
             total: 5_000,
             decimals: 2,
@@ -11588,8 +10729,8 @@ mod tests {
             freeze: None,
             clawback: Some(Address([4u8; 32])),
         };
-        let bytes = encode_asset_params_with_round(&p, &creator, 0);
-        let decoded = decode_asset_params(&bytes).expect("decode");
+        let bytes = asset_row(None, Some(&p));
+        let decoded = decode_asset_params(&bytes).expect("decode").unwrap();
         assert_eq!(decoded.total, p.total);
         assert_eq!(decoded.decimals, p.decimals);
         assert_eq!(decoded.default_frozen, p.default_frozen);
@@ -11600,95 +10741,9 @@ mod tests {
         assert_eq!(decoded.clawback, p.clawback);
     }
 
-    #[test]
-    fn encode_asset_params_canonical_y_value() {
-        // Canonical OWNERSHIP = 2, NOT legacy 4. The on-disk y byte
-        // must reflect Go's enum value.
-        let creator = Address([7u8; 32]);
-        let p = algo_types::AssetParams {
-            total: 1,
-            ..Default::default()
-        };
-        let bytes = encode_asset_params_with_round(&p, &creator, 0);
-        let val: rmpv::Value = rmpv::decode::read_value(&mut &bytes[..]).expect("decode");
-        let rmpv::Value::Map(pairs) = val else {
-            panic!("not a map")
-        };
-        let y = pairs.iter().find(|(k, _)| k.as_str() == Some("y"));
-        let y_val = y.expect("y present").1.as_u64().expect("y u64");
-        assert_eq!(y_val, 2, "canonical OWNERSHIP = 2");
-    }
-
     // ---------------------------------------------------------------------
     // App params canonical delegation (TASK-192)
     // ---------------------------------------------------------------------
-
-    #[test]
-    fn encode_app_params_matches_canonical_encoder() {
-        let mut global = BTreeMap::new();
-        global.insert(b"k1".to_vec(), TealValue::Uint(42));
-        let p = AppParams {
-            creator: Address([0u8; 32]),
-            approval_program: vec![0x06, 0x81, 0x01],
-            clear_state_program: vec![0x06],
-            global_state: global.clone(),
-            local_state_schema: StateSchema {
-                num_uint: 5,
-                num_byte_slice: 7,
-            },
-            global_state_schema: StateSchema {
-                num_uint: 11,
-                num_byte_slice: 13,
-            },
-            extra_program_pages: 2,
-            ..Default::default()
-        };
-        let actual = encode_app_params_with_round(&p, 99);
-
-        let rd = algo_codec::ResourcesData {
-            approval_program: vec![0x06, 0x81, 0x01],
-            clear_state_program: vec![0x06],
-            global_state: algo_codec::canonical_encode_teal_key_value(&global),
-            local_state_schema_num_uint: 5,
-            local_state_schema_num_byte_slice: 7,
-            global_state_schema_num_uint: 11,
-            global_state_schema_num_byte_slice: 13,
-            extra_program_pages: 2,
-            resource_flags: algo_codec::resource_flags::NOT_HOLDING
-                | algo_codec::resource_flags::OWNERSHIP,
-            update_round: 99,
-            ..Default::default()
-        };
-        let expected = algo_codec::canonical_encode_resources_data(&rd);
-
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn encode_app_params_canonical_y_value() {
-        // Standalone app params row: NOT_HOLDING | OWNERSHIP = 3.
-        let p = AppParams {
-            creator: Address([0u8; 32]),
-            approval_program: vec![0x06],
-            clear_state_program: vec![0x06],
-            global_state: BTreeMap::new(),
-            local_state_schema: StateSchema::default(),
-            global_state_schema: StateSchema::default(),
-            extra_program_pages: 0,
-            ..Default::default()
-        };
-        let bytes = encode_app_params_with_round(&p, 0);
-        let val: rmpv::Value = rmpv::decode::read_value(&mut &bytes[..]).expect("decode");
-        let rmpv::Value::Map(pairs) = val else {
-            panic!("not a map")
-        };
-        let y = pairs.iter().find(|(k, _)| k.as_str() == Some("y"));
-        let y_val = y.expect("y present").1.as_u64().expect("y u64");
-        assert_eq!(
-            y_val, 3,
-            "canonical app params standalone = NOT_HOLDING|OWNERSHIP = 3"
-        );
-    }
 
     #[test]
     fn encode_app_params_round_trip_via_decoder() {
@@ -11713,8 +10768,10 @@ mod tests {
             foreign_box_reads: true,
             family_box_access: true,
         };
-        let bytes = encode_app_params_with_round(&p, 0);
-        let decoded = decode_app_params(&bytes, p.creator).expect("decode");
+        let bytes = app_row(None, Some(&p));
+        let decoded = decode_app_params(&bytes, p.creator)
+            .expect("decode")
+            .unwrap();
         assert_eq!(decoded.approval_program, p.approval_program);
         assert_eq!(decoded.clear_state_program, p.clear_state_program);
         assert_eq!(
@@ -11757,8 +10814,10 @@ mod tests {
         };
         assert!(!p.foreign_box_reads);
         assert!(!p.family_box_access);
-        let bytes = encode_app_params_with_round(&p, 0);
-        let decoded = decode_app_params(&bytes, p.creator).expect("decode");
+        let bytes = app_row(None, Some(&p));
+        let decoded = decode_app_params(&bytes, p.creator)
+            .expect("decode")
+            .unwrap();
         assert!(!decoded.foreign_box_reads);
         assert!(!decoded.family_box_access);
     }
@@ -11837,7 +10896,7 @@ mod tests {
             key_value: kv,
         };
         let bytes = build_canonical_app_local_state_blob(&als);
-        let decoded = decode_app_local_state(&bytes).expect("decode");
+        let decoded = decode_app_local_state(&bytes).expect("decode").unwrap();
         let got = decoded.key_value.get(b"nui".as_slice());
         assert!(matches!(got, Some(TealValue::Uint(123))));
         assert_eq!(decoded.schema.num_uint, 0);
@@ -11870,7 +10929,7 @@ mod tests {
         };
         let rd = build_app_resource_data(Some(&local), Some(&params), 0);
         let bytes = algo_codec::canonical_encode_resources_data(&rd);
-        let decoded = decode_app_local_state(&bytes).expect("decode");
+        let decoded = decode_app_local_state(&bytes).expect("decode").unwrap();
         assert_eq!(
             decoded.key_value.len(),
             1,
@@ -11888,49 +10947,6 @@ mod tests {
     // ---------------------------------------------------------------------
     // App local-state canonical delegation (TASK-193)
     // ---------------------------------------------------------------------
-
-    #[test]
-    fn encode_app_local_state_matches_canonical_encoder() {
-        let mut kv = BTreeMap::new();
-        kv.insert(b"key1".to_vec(), TealValue::Uint(42));
-        kv.insert(b"key2".to_vec(), TealValue::Bytes(b"value".to_vec()));
-        let s = AppLocalState {
-            schema: StateSchema {
-                num_uint: 3,
-                num_byte_slice: 5,
-            },
-            key_value: kv.clone(),
-        };
-        let actual = encode_app_local_state_with_round(&s, 77);
-
-        let rd = algo_codec::ResourcesData {
-            schema_num_uint: 3,
-            schema_num_byte_slice: 5,
-            key_value: algo_codec::canonical_encode_teal_key_value(&kv),
-            resource_flags: algo_codec::resource_flags::HOLDING,
-            update_round: 77,
-            ..Default::default()
-        };
-        let expected = algo_codec::canonical_encode_resources_data(&rd);
-
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn encode_app_local_state_default_is_empty_map() {
-        // Empty opted-in row with zero schema and no kv: every field
-        // is omitempty-dropped (n=0, o=0, p empty, y=HOLDING=0 → all gone).
-        // Resulting blob is just `{}` (0x80).
-        let s = AppLocalState {
-            schema: StateSchema::default(),
-            key_value: BTreeMap::new(),
-        };
-        let bytes = encode_app_local_state_with_round(&s, 0);
-        assert_eq!(bytes, vec![0x80]);
-        // And the inspector still sees has_holding=true.
-        let meta = inspect_resource_blob(&bytes);
-        assert!(meta.has_holding);
-    }
 
     /// TestIsEmptyAppFields (`ledger/store/trackerdb/data_test.go`): go
     /// sweeps `NearZeros(AppParams{})` -- one variant per field, each with
@@ -12014,13 +11030,16 @@ mod tests {
         ];
 
         for (i, variant) in variants.iter().enumerate() {
-            let bytes = encode_app_params_with_round(variant, 0);
+            assert!(!build_app_resource_data(None, Some(variant), 0).is_empty_app_fields());
+            let bytes = app_row(None, Some(variant));
             assert_ne!(
                 bytes,
-                encode_app_params_with_round(&base, 0),
+                app_row(None, Some(&base)),
                 "variant {i} must encode differently from the all-default baseline"
             );
-            let decoded = decode_app_params(&bytes, creator).expect("decode near-zero variant");
+            let decoded = decode_app_params(&bytes, creator)
+                .expect("decode near-zero variant")
+                .unwrap();
             let mut expected = variant.clone();
             expected.creator = creator; // creator isn't part of the params blob itself
             assert_eq!(
@@ -12062,13 +11081,16 @@ mod tests {
         ];
 
         for (i, variant) in variants.iter().enumerate() {
-            let bytes = encode_app_local_state_with_round(variant, 0);
+            assert!(!build_app_resource_data(Some(variant), None, 0).is_empty_app_fields());
+            let bytes = app_row(Some(variant), None);
             assert_ne!(
                 bytes,
-                encode_app_local_state_with_round(&base, 0),
+                app_row(Some(&base), None),
                 "variant {i} must encode differently from the all-default baseline"
             );
-            let decoded = decode_app_local_state(&bytes).expect("decode near-zero variant");
+            let decoded = decode_app_local_state(&bytes)
+                .expect("decode near-zero variant")
+                .unwrap();
             assert_eq!(
                 &decoded, variant,
                 "variant {i} must round-trip through encode/decode intact"
@@ -12087,8 +11109,8 @@ mod tests {
             },
             key_value: kv,
         };
-        let bytes = encode_app_local_state_with_round(&s, 0);
-        let decoded = decode_app_local_state(&bytes).expect("decode");
+        let bytes = app_row(Some(&s), None);
+        let decoded = decode_app_local_state(&bytes).expect("decode").unwrap();
         assert_eq!(decoded.schema.num_uint, 2);
         assert_eq!(decoded.schema.num_byte_slice, 1);
         let entry = decoded.key_value.get(b"hello".as_slice()).expect("kv key");
@@ -17024,27 +16046,6 @@ mod tests {
         assert_eq!(ledger.txn_counter, 33);
     }
 
-    /// Issue #1654: go encodes a zero-balance, unfrozen asset holding (and an
-    /// app opt-in with empty local state) as a resource blob with only the
-    /// `y` flags (4 = EmptyAsset, 8 = EmptyApp) -- it must still read back as
-    /// a holding, otherwise the first transfer into a freshly opted-in
-    /// account is rejected ("receiver has no holding ... not opted in").
-    #[test]
-    fn inspect_resource_blob_treats_empty_asset_and_app_flags_as_holdings() {
-        // {"y": 4}
-        let empty_asset = [0x81, 0xa1, b'y', 0x04];
-        let meta = inspect_resource_blob(&empty_asset);
-        assert!(meta.has_holding && !meta.has_ownership);
-        assert_eq!(decode_asset_holding(&empty_asset).unwrap().amount, 0);
-        // {"y": 8}
-        assert!(inspect_resource_blob(&[0x81, 0xa1, b'y', 0x08]).has_holding);
-        // {"y": 6}: owns an (all-zero-params) asset and holds it.
-        let m = inspect_resource_blob(&[0x81, 0xa1, b'y', 0x06]);
-        assert!(m.has_holding && m.has_ownership);
-        // {"y": 5}: EmptyAsset marker but NotHolding -> no holding.
-        assert!(!inspect_resource_blob(&[0x81, 0xa1, b'y', 0x05]).has_holding);
-    }
-
     #[test]
     fn last_committed_round_reads_acctrounds_when_meta_is_empty() {
         // G6 part 1 regression — `last_committed_round` previously
@@ -19161,6 +18162,7 @@ mod tests {
             savepoint_counter: _,
             in_block: _,
             read_cache: _,    // dropped at every block boundary and rollback
+            faults: _,        // dropped when a block begins
             trie: _,          // reloaded by rollback
             pre_mutations: _, // cleared by rollback
             lru_cache_disabled: _,

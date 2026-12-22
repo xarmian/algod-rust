@@ -217,6 +217,10 @@ impl<L: LedgerStore> LedgerStore for RecordingStore<'_, L> {
         self.inner.get_account(addr)
     }
 
+    fn take_fault(&self) -> Option<AlgoError> {
+        self.inner.take_fault()
+    }
+
     fn set_account(&mut self, addr: &Address, account: AccountData) {
         let pre = self.inner.get_account(addr);
         self.touches.accounts.entry(*addr).or_insert(pre);

@@ -531,8 +531,37 @@ impl AlgodNodeInterface {
         let level = ledger
             .committed_rewards_level()
             .map_err(|e| NodeError::Internal(format!("{method}: rewards level: {e}")))?;
-        let v = read(&*ledger, level)?;
+        let v = Self::whole(&ledger, method, |ledger| read(ledger, level))??;
         Ok((round, level, v))
+    }
+
+    /// What `read` makes of `ledger`, unless a row it needed is unreadable.
+    fn whole<T>(
+        ledger: &SqliteLedger,
+        method: &'static str,
+        read: impl FnOnce(&SqliteLedger) -> T,
+    ) -> Result<T, NodeError> {
+        ledger.take_fault();
+        let value = read(ledger);
+        match ledger.take_fault() {
+            Some(e) => Err(NodeError::Internal(format!("{method}: {e}"))),
+            None => Ok(value),
+        }
+    }
+
+    /// The committed round and what `read` makes of it, on one snapshot of the
+    /// read pool or, if that cannot answer, on the locked ledger.
+    fn resources<T>(
+        &self,
+        method: &'static str,
+        read: impl Fn(&dyn algo_ledger::ResourceReads) -> T,
+    ) -> Result<(u64, T), NodeError> {
+        if let Some(found) = self.pooled_resources(|r| read(r)) {
+            return Ok(found);
+        }
+        let ledger = self.lock_ledger(method)?;
+        let round = Self::committed_round(&ledger, method)?;
+        Ok((round, Self::whole(&ledger, method, |ledger| read(ledger))?))
     }
 
     /// `GET /v2/accounts/{addr}`'s lookup, go's `ledger.LookupAccount`: the
@@ -1468,7 +1497,7 @@ fn assets_page<R: algo_ledger::ResourceReads + ?Sized>(
 /// lookupApplicationResources). So the id set is the union of
 /// `app_local_states_for_addr` (has_holding) and `created_apps_for_addr`
 /// (has_ownership) -- each already gates on its own flag via
-/// `inspect_resource_blob`, so a row with neither flag can never surface.
+/// the flags of the row, so a row with neither flag can never surface.
 fn applications_page<R: algo_ledger::ResourceReads + ?Sized>(
     r: &R,
     addr: &Address,
@@ -2018,15 +2047,10 @@ impl NodeInterface for AlgodNodeInterface {
         addr: &Address,
         asset_id: u64,
     ) -> Result<AssetResourceLookup, NodeError> {
-        let (last_round, (asset_holding, asset_params)) =
-            match self.pooled_resources(|r| asset_resource_parts(r, addr, asset_id)) {
-                Some(v) => v,
-                None => {
-                    let ledger = self.lock_ledger("lookup_asset_resource")?;
-                    let last_round = Self::committed_round(&ledger, "lookup_asset_resource")?;
-                    (last_round, asset_resource_parts(&*ledger, addr, asset_id))
-                }
-            };
+        let (last_round, (asset_holding, asset_params)) = self
+            .resources("lookup_asset_resource", |r| {
+                asset_resource_parts(r, addr, asset_id)
+            })?;
         Ok(AssetResourceLookup {
             asset_holding,
             asset_params,
@@ -2039,15 +2063,10 @@ impl NodeInterface for AlgodNodeInterface {
         addr: &Address,
         app_id: u64,
     ) -> Result<AppResourceLookup, NodeError> {
-        let (last_round, (app_local_state, app_params)) =
-            match self.pooled_resources(|r| app_resource_parts(r, addr, app_id)) {
-                Some(v) => v,
-                None => {
-                    let ledger = self.lock_ledger("lookup_app_resource")?;
-                    let last_round = Self::committed_round(&ledger, "lookup_app_resource")?;
-                    (last_round, app_resource_parts(&*ledger, addr, app_id))
-                }
-            };
+        let (last_round, (app_local_state, app_params)) = self
+            .resources("lookup_app_resource", |r| {
+                app_resource_parts(r, addr, app_id)
+            })?;
         Ok(AppResourceLookup {
             app_local_state,
             app_params,
@@ -2056,14 +2075,8 @@ impl NodeInterface for AlgodNodeInterface {
     }
 
     async fn lookup_application(&self, app_id: u64) -> Result<ApplicationLookup, NodeError> {
-        let (last_round, app_params) = match self.pooled_resources(|r| app_params_of(r, app_id)) {
-            Some(v) => v,
-            None => {
-                let ledger = self.lock_ledger("lookup_application")?;
-                let last_round = Self::committed_round(&ledger, "lookup_application")?;
-                (last_round, app_params_of(&*ledger, app_id))
-            }
-        };
+        let (last_round, app_params) =
+            self.resources("lookup_application", |r| app_params_of(r, app_id))?;
         // Mirrors handlers.go:1690 GetApplicationByID: resolve the creator,
         // then look up AppParams. `get_app_params` returns `None` (→
         // `app_params: None`, the handler maps that to 404) when the app does
@@ -2077,14 +2090,8 @@ impl NodeInterface for AlgodNodeInterface {
     }
 
     async fn lookup_asset_by_id(&self, asset_id: u64) -> Result<AssetLookup, NodeError> {
-        let (last_round, rec) = match self.pooled_resources(|r| asset_params_of(r, asset_id)) {
-            Some(v) => v,
-            None => {
-                let ledger = self.lock_ledger("lookup_asset_by_id")?;
-                let last_round = Self::committed_round(&ledger, "lookup_asset_by_id")?;
-                (last_round, asset_params_of(&*ledger, asset_id))
-            }
-        };
+        let (last_round, rec) =
+            self.resources("lookup_asset_by_id", |r| asset_params_of(r, asset_id))?;
         // Mirrors handlers.go:1808 GetAssetByID: resolve the creator, then look
         // up AssetParams. `get_asset_params` returns `None` (→ 404 at the
         // handler) when the asset does not exist.
@@ -2105,15 +2112,9 @@ impl NodeInterface for AlgodNodeInterface {
         asset_id_gt: u64,
         limit: u64,
     ) -> Result<(Vec<AssetResourceWithIDs>, u64), NodeError> {
-        let (last_round, records) =
-            match self.pooled_resources(|r| assets_page(r, addr, asset_id_gt, limit)) {
-                Some(v) => v,
-                None => {
-                    let ledger = self.lock_ledger("lookup_assets")?;
-                    let last_round = Self::committed_round(&ledger, "lookup_assets")?;
-                    (last_round, assets_page(&*ledger, addr, asset_id_gt, limit))
-                }
-            };
+        let (last_round, records) = self.resources("lookup_assets", |r| {
+            assets_page(r, addr, asset_id_gt, limit)
+        })?;
         Ok((records, last_round))
     }
 
@@ -2124,19 +2125,9 @@ impl NodeInterface for AlgodNodeInterface {
         limit: u64,
         include_params: bool,
     ) -> Result<(Vec<AppResourceWithIDs>, u64), NodeError> {
-        let (last_round, records) = match self
-            .pooled_resources(|r| applications_page(r, addr, app_id_gt, limit, include_params))
-        {
-            Some(v) => v,
-            None => {
-                let ledger = self.lock_ledger("lookup_applications")?;
-                let last_round = Self::committed_round(&ledger, "lookup_applications")?;
-                (
-                    last_round,
-                    applications_page(&*ledger, addr, app_id_gt, limit, include_params),
-                )
-            }
-        };
+        let (last_round, records) = self.resources("lookup_applications", |r| {
+            applications_page(r, addr, app_id_gt, limit, include_params)
+        })?;
         Ok((records, last_round))
     }
 
@@ -2148,14 +2139,7 @@ impl NodeInterface for AlgodNodeInterface {
         // `get_box` constructs the full `bx:`-prefixed KV key internally
         // (sqlite.rs make_box_key), matching ledger.LookupKv + apps.MakeBoxKey
         // (handlers.go:1790 GetApplicationBoxByName). `key` is the raw box name.
-        let (last_round, value) = match self.pooled_resources(|r| box_of(r, app_id, key)) {
-            Some(v) => v,
-            None => {
-                let ledger = self.lock_ledger("lookup_kv")?;
-                let last_round = Self::committed_round(&ledger, "lookup_kv")?;
-                (last_round, box_of(&*ledger, app_id, key))
-            }
-        };
+        let (last_round, value) = self.resources("lookup_kv", |r| box_of(r, app_id, key))?;
         Ok((value, last_round))
     }
 
@@ -2164,15 +2148,9 @@ impl NodeInterface for AlgodNodeInterface {
         app_id: u64,
         prefix: &[u8],
     ) -> Result<(Vec<Vec<u8>>, u64), NodeError> {
-        let (last_round, keys) =
-            match self.pooled_resources(|r| box_keys_with_prefix(r, app_id, prefix)) {
-                Some(v) => v,
-                None => {
-                    let ledger = self.lock_ledger("lookup_keys_by_prefix")?;
-                    let last_round = Self::committed_round(&ledger, "lookup_keys_by_prefix")?;
-                    (last_round, box_keys_with_prefix(&*ledger, app_id, prefix))
-                }
-            };
+        let (last_round, keys) = self.resources("lookup_keys_by_prefix", |r| {
+            box_keys_with_prefix(r, app_id, prefix)
+        })?;
         Ok((keys, last_round))
     }
 
@@ -2188,19 +2166,10 @@ impl NodeInterface for AlgodNodeInterface {
         // of the KV prefix (store_trait.rs), matching
         // ledger.LookupKvPairsByPrefix (ledger.go) + apps.MakeBoxKey
         // (handlers.go:GetApplicationBoxes pagination branch).
-        let (last_round, (results, more_data)) = match self
-            .pooled_resources(|r| box_page_of(r, app_id, prefix, cursor, limit, include_values))
-        {
-            Some(v) => v,
-            None => {
-                let ledger = self.lock_ledger("lookup_kv_pairs_by_prefix")?;
-                let last_round = Self::committed_round(&ledger, "lookup_kv_pairs_by_prefix")?;
-                (
-                    last_round,
-                    box_page_of(&*ledger, app_id, prefix, cursor, limit, include_values),
-                )
-            }
-        };
+        let (last_round, (results, more_data)) = self
+            .resources("lookup_kv_pairs_by_prefix", |r| {
+                box_page_of(r, app_id, prefix, cursor, limit, include_values)
+            })?;
         Ok((results, last_round, more_data))
     }
 
@@ -2219,14 +2188,16 @@ impl NodeInterface for AlgodNodeInterface {
         // `None` here means "not reconstructable" (outside the retained
         // delta-cache window, or `round` isn't actually historical) --
         // the handler maps that to its existing 400 response (issue #570).
-        Ok(ledger.lookup_kv_pairs_by_prefix_at_round(
-            app_id,
-            round,
-            prefix,
-            cursor,
-            limit,
-            include_values,
-        ))
+        Self::whole(&ledger, "lookup_kv_pairs_by_prefix_at_round", |ledger| {
+            ledger.lookup_kv_pairs_by_prefix_at_round(
+                app_id,
+                round,
+                prefix,
+                cursor,
+                limit,
+                include_values,
+            )
+        })
     }
 
     async fn total_boxes(&self, app_id: u64) -> Result<(u64, u64), NodeError> {
@@ -2235,14 +2206,8 @@ impl NodeInterface for AlgodNodeInterface {
         // (handlers.go:1742 looks up `applicationID.Address()` and reads
         // `record.TotalBoxes`). O(1) account-record read, no key scan.
         let app_addr = Address(algo_ledger::avm_context::app_address(app_id));
-        let (last_round, total) = match self.pooled_resources(|r| total_boxes_of(r, &app_addr)) {
-            Some(v) => v,
-            None => {
-                let ledger = self.lock_ledger("total_boxes")?;
-                let last_round = Self::committed_round(&ledger, "total_boxes")?;
-                (last_round, total_boxes_of(&*ledger, &app_addr))
-            }
-        };
+        let (last_round, total) =
+            self.resources("total_boxes", |r| total_boxes_of(r, &app_addr))?;
         Ok((total, last_round))
     }
 
@@ -9712,6 +9677,47 @@ err
         // `exclude=all` stays resource-free.
         let basic = adapter.lookup_account_basic(&who).await.unwrap();
         assert!(basic.assets.is_empty() && basic.created_apps.is_empty());
+    }
+
+    /// A row that cannot be read is an error for every lookup that needs it, as
+    /// in go, not an account without it; the others go on.
+    #[tokio::test]
+    async fn lookups_that_need_a_damaged_row_fail() {
+        let (dir, ledger, who) = file_backed_ledger_with_seeded_account();
+        let adapter = make_adapter_with_ledger(ledger);
+        let other = adapter.lookup_asset_by_id(7).await.unwrap().creator;
+        let tracker = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .find(|path| path.to_string_lossy().ends_with(".tracker.sqlite"))
+            .unwrap();
+        let db = rusqlite::Connection::open(tracker).unwrap();
+        db.execute_batch("UPDATE resources SET data = x'81a179' WHERE aidx IN (8, 9, 10)")
+            .unwrap();
+
+        let error = |e: NodeError| {
+            let NodeError::Internal(e) = e else {
+                panic!("{e:?}")
+            };
+            assert!(e.contains("decode resources data error"), "{e}");
+        };
+        error(adapter.lookup_account(&who).await.unwrap_err());
+        error(adapter.lookup_asset_by_id(8).await.unwrap_err());
+        error(adapter.lookup_asset_resource(&who, 8).await.unwrap_err());
+        error(adapter.lookup_assets(&who, 0, 10).await.unwrap_err());
+        error(adapter.lookup_application(9).await.unwrap_err());
+        error(adapter.lookup_app_resource(&who, 10).await.unwrap_err());
+        let pages = adapter.lookup_applications(&who, 0, 10, true).await;
+        error(pages.unwrap_err());
+        // One answer does not depend on the error of another.
+        assert!(adapter.lookup_asset_by_id(7).await.is_ok());
+        assert!(adapter.lookup_account_basic(&other).await.is_ok());
+        assert!(adapter.lookup_account_basic(&who).await.is_ok());
+
+        db.execute_batch("UPDATE accountbase SET data = x'81a179'")
+            .unwrap();
+        assert!(adapter.lookup_account_basic(&who).await.is_err());
+        assert!(adapter.total_boxes(9).await.is_ok(), "it has no account");
     }
 
     /// Issue #2155 (locked path, in-memory ledger without a read pool): the

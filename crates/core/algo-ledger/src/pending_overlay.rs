@@ -266,6 +266,8 @@ pub trait OverlayBase {
     fn base_is_stale(&self) -> bool {
         false
     }
+    /// [`LedgerStore::take_fault`] of the base.
+    fn base_take_fault(&self) -> Option<AlgoError>;
     fn base_current_round(&self) -> Round;
     fn base_rewards_level(&self) -> u64;
     fn base_rewards_rate(&self) -> u64;
@@ -339,6 +341,7 @@ macro_rules! ledger_store_base {
 
 impl OverlayBase for SqliteLedger {
     ledger_store_base! {
+        base_take_fault() -> Option<AlgoError> = take_fault;
         base_current_round() -> Round = current_round;
         base_rewards_level() -> u64 = rewards_level;
         base_rewards_rate() -> u64 = rewards_rate;
@@ -499,6 +502,10 @@ impl<B: OverlayBase + ?Sized> LedgerStore for OverlayStore<'_, B> {
             Some(v) => v.clone(),
             None => self.base.base_get_account(addr),
         }
+    }
+
+    fn take_fault(&self) -> Option<AlgoError> {
+        self.base.base_take_fault()
     }
 
     fn set_account(&mut self, addr: &Address, mut account: AccountData) {

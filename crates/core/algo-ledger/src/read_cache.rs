@@ -101,30 +101,8 @@ impl BlockReadCache {
         )
     }
 
-    /// Returns the memoised value for `key`, else `load()`s and memoises it.
-    /// `active` is false outside a block: then nothing is read or stored.
-    pub fn get_or_load<K: Hash + Eq, V: Clone>(
-        &self,
-        active: bool,
-        pick: fn(&mut Maps) -> &mut HashMap<K, Option<V>>,
-        key: K,
-        load: impl FnOnce() -> Option<V>,
-    ) -> Option<V> {
-        if !(active && self.enabled) {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            return load();
-        }
-        if let Some(v) = pick(&mut self.lock()).get(&key) {
-            self.hits.fetch_add(1, Ordering::Relaxed);
-            return v.clone();
-        }
-        self.misses.fetch_add(1, Ordering::Relaxed);
-        let v = load();
-        pick(&mut self.lock()).insert(key, v.clone());
-        v
-    }
-
-    /// [`Self::get_or_load`] for a fallible load: a successful read (including
+    /// The memoised value for `key`, or what `load` reads; nothing is read or
+    /// stored when not `active` (outside a block). A successful read (including
     /// an absent row) is memoised, an `Err` is returned and NOT memoised, so a
     /// transient or corrupt-row failure is never remembered as "absent".
     pub fn get_or_try_load<K: Hash + Eq, V: Clone, E>(

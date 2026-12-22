@@ -604,6 +604,66 @@ pub struct ResourcesData {
     pub family_box_access: bool,
 }
 
+impl ResourcesData {
+    /// go's `IsHolding`: the asset holding or the local state of the account.
+    pub fn is_holding(&self) -> bool {
+        self.resource_flags & resource_flags::NOT_HOLDING == 0
+    }
+
+    /// go's `IsOwning`: the parameters of the asset or app.
+    pub fn is_owning(&self) -> bool {
+        self.resource_flags & resource_flags::OWNERSHIP != 0
+    }
+
+    /// go's `IsAsset`: an asset without any field needs its flag.
+    pub fn is_asset(&self) -> bool {
+        self.resource_flags & resource_flags::EMPTY_ASSET != 0 || !self.is_empty_asset_fields()
+    }
+
+    /// go's `IsApp`: an app without any field needs its flag.
+    pub fn is_app(&self) -> bool {
+        self.resource_flags & resource_flags::EMPTY_APP != 0 || !self.is_empty_app_fields()
+    }
+
+    /// go's `IsEmptyAssetFields`.
+    pub fn is_empty_asset_fields(&self) -> bool {
+        self.amount == 0
+            && !self.frozen
+            && self.total == 0
+            && self.decimals == 0
+            && !self.default_frozen
+            && self.unit_name.is_empty()
+            && self.asset_name.is_empty()
+            && self.url.is_empty()
+            && self.metadata_hash == [0u8; 32]
+            && self.manager == [0u8; 32]
+            && self.reserve == [0u8; 32]
+            && self.freeze == [0u8; 32]
+            && self.clawback == [0u8; 32]
+    }
+
+    /// go's `IsEmptyAppFields`.
+    pub fn is_empty_app_fields(&self) -> bool {
+        // The two maps are kept encoded: none, `{}` or nil.
+        let empty = |map: &[u8]| matches!(map, [] | [0x80] | [0xc0]);
+        self.schema_num_uint == 0
+            && self.schema_num_byte_slice == 0
+            && empty(&self.key_value)
+            && self.approval_program.is_empty()
+            && self.clear_state_program.is_empty()
+            && empty(&self.global_state)
+            && self.local_state_schema_num_uint == 0
+            && self.local_state_schema_num_byte_slice == 0
+            && self.global_state_schema_num_uint == 0
+            && self.global_state_schema_num_byte_slice == 0
+            && self.extra_program_pages == 0
+            && self.version == 0
+            && self.size_sponsor == [0u8; 32]
+            && !self.foreign_box_reads
+            && !self.family_box_access
+    }
+}
+
 /// Canonically encode the Go `trackerdb.ResourcesData` struct.
 ///
 /// Mirrors go-algorand's generated `ResourcesData.MarshalMsg`

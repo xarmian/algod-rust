@@ -600,85 +600,8 @@ impl From<&CatchpointBaseAccountData> for AccountData {
     }
 }
 
-/// Decoded form of Go's `resourcesData` from `trackerdb/data.go`.
-///
-/// Contains flattened asset params, asset holding, app local state, and app
-/// global params fields.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct CatchpointResourcesData {
-    // --- asset parameters (basics.AssetParams), codec a-k ---
-    /// Total supply. Codec: "a"
-    pub total: u64,
-    /// Decimals. Codec: "b"
-    pub decimals: u32,
-    /// Default frozen. Codec: "c"
-    pub default_frozen: bool,
-    /// Unit name. Codec: "d". Raw bytes, not `String` -- go's `string`-typed
-    /// `UnitName` is not UTF-8-validated on the wire (issue #1608).
-    pub unit_name: Vec<u8>,
-    /// Asset name. Codec: "e". Raw bytes; see `unit_name` (issue #1608).
-    pub asset_name: Vec<u8>,
-    /// URL. Codec: "f". Raw bytes; see `unit_name` (issue #1608).
-    pub url: Vec<u8>,
-    /// Metadata hash (32 bytes). Codec: "g"
-    pub metadata_hash: [u8; 32],
-    /// Manager address (32 bytes). Codec: "h"
-    pub manager: [u8; 32],
-    /// Reserve address (32 bytes). Codec: "i"
-    pub reserve: [u8; 32],
-    /// Freeze address (32 bytes). Codec: "j"
-    pub freeze: [u8; 32],
-    /// Clawback address (32 bytes). Codec: "k"
-    pub clawback: [u8; 32],
-
-    // --- asset holding (basics.AssetHolding), codec l-m ---
-    /// Amount held. Codec: "l"
-    pub amount: u64,
-    /// Frozen flag. Codec: "m"
-    pub frozen: bool,
-
-    // --- application local state (basics.AppLocalState), codec n-p ---
-    /// Local state schema num uint. Codec: "n"
-    pub schema_num_uint: u64,
-    /// Local state schema num byte slice. Codec: "o"
-    pub schema_num_byte_slice: u64,
-    /// Local key-value store. Codec: "p"
-    /// Stored as raw bytes; decoded separately if needed.
-    pub key_value: Vec<u8>,
-
-    // --- application global params (basics.AppParams), codec q-x ---
-    /// Approval program. Codec: "q"
-    pub approval_program: Vec<u8>,
-    /// Clear-state program. Codec: "r"
-    pub clear_state_program: Vec<u8>,
-    /// Global state key-value. Codec: "s"
-    /// Stored as raw bytes; decoded separately if needed.
-    pub global_state: Vec<u8>,
-    /// Local state schema num uint (from AppParams). Codec: "t"
-    pub local_state_schema_num_uint: u64,
-    /// Local state schema num byte slice (from AppParams). Codec: "u"
-    pub local_state_schema_num_byte_slice: u64,
-    /// Global state schema num uint. Codec: "v"
-    pub global_state_schema_num_uint: u64,
-    /// Global state schema num byte slice. Codec: "w"
-    pub global_state_schema_num_byte_slice: u64,
-    /// Extra program pages. Codec: "x"
-    pub extra_program_pages: u32,
-
-    // --- resource flags and metadata, codec y-z, A-B ---
-    /// Resource flags (bitmask). Codec: "y"
-    pub resource_flags: u8,
-    /// Update round. Codec: "z"
-    pub update_round: u64,
-    /// App version. Codec: "A"
-    pub version: u64,
-    /// Size sponsor address (32 bytes). Codec: "B"
-    pub size_sponsor: [u8; 32],
-    /// ForeignBoxReads flag. Codec: "C". Issue #659.
-    pub foreign_box_reads: bool,
-    /// FamilyBoxAccess flag. Codec: "D". Issue #659.
-    pub family_box_access: bool,
-}
+/// The row of a `resources` table, in the database and in a catchpoint file.
+pub type CatchpointResourcesData = algo_codec::ResourcesData;
 
 /// Decoded form of Go's `BaseOnlineAccountData` from `trackerdb/data.go`.
 ///
