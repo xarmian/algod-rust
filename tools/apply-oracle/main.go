@@ -33,6 +33,9 @@
 //
 //	go run ./cmd/apply-oracle | gzip -9n > \
 //	  <algod-rust>/crates/core/algo-ledger/tests/fixtures/apply_go.jsonl.gz
+//
+// With the argument `moves` it prints blocks instead, and what accounts have
+// after each of them (moves.go): the fixture `moves_go.jsonl.gz`.
 package main
 
 import (
@@ -68,7 +71,7 @@ type ledgerLine struct {
 	GenesisID   string    `json:"genesis_id"`
 	GenesisHash string    `json:"genesis_hash"`
 	Accounts    []account `json:"accounts"`
-	Blocks      []string  `json:"blocks"`
+	Blocks      []string  `json:"blocks,omitempty"`
 }
 
 type account struct {
@@ -79,6 +82,7 @@ type account struct {
 	SelectionID     string `json:"selection_id"`
 	VoteLastValid   uint64 `json:"vote_last_valid"`
 	VoteKeyDilution uint64 `json:"vote_key_dilution"`
+	Eligible        bool   `json:"incentive_eligible,omitempty"`
 }
 
 type groupLine struct {
@@ -201,6 +205,32 @@ func (w *world) block(txns ...txntest.Txn) {
 	w.next = blk.TxnCounter + 1
 }
 
+// openWorld makes a ledger of proto that holds accts and no block.
+func openWorld(proto protocol.ConsensusVersion, name string, accts map[basics.Address]basics.AccountData) *world {
+	w := &world{params: config.Consensus[proto]}
+	hash := crypto.Hash([]byte(genesisID))
+	genesis, err := bookkeeping.MakeGenesisBlock(proto, bookkeeping.MakeTimestampedGenesisBalances(accts, sink, pool, 0), genesisID, hash)
+	must(err)
+	genesis.TxnCommitments, err = genesis.PaysetCommit()
+	must(err)
+	log := logging.NewLogger()
+	log.SetLevel(logging.Error)
+	cfg := config.GetDefaultLocal()
+	cfg.Archival = true
+	l, err := ledger.OpenLedger(log, fmt.Sprintf("apply-oracle-%s-%s", proto, name), true, ledgercore.InitState{Block: genesis, Accounts: accts, GenesisHash: hash}, cfg)
+	must(err)
+	w.l = &data.Ledger{Ledger: l}
+	w.line = ledgerLine{Ledger: string(proto), GenesisID: genesisID, GenesisHash: hex.EncodeToString(hash[:])}
+	byAddress := func(x, y basics.Address) int { return bytes.Compare(x[:], y[:]) }
+	for _, at := range slices.SortedFunc(maps.Keys(accts), byAddress) {
+		ad := accts[at]
+		w.line.Accounts = append(w.line.Accounts, account{hex.EncodeToString(at[:]), ad.Status.String(), ad.MicroAlgos.Raw,
+			hex.EncodeToString(ad.VoteID[:]), hex.EncodeToString(ad.SelectionID[:]), uint64(ad.VoteLastValid), ad.VoteKeyDilution, ad.IncentiveEligible})
+	}
+	w.next = genesis.TxnCounter + 1
+	return w
+}
+
 // newWorld makes a ledger of proto. With rewards every account has some pending,
 // the zero address as well, which without them does not exist.
 func newWorld(proto protocol.ConsensusVersion, rewards bool) *world {
@@ -221,25 +251,8 @@ func newWorld(proto protocol.ConsensusVersion, rewards bool) *world {
 		accts[pool] = basics.AccountData{Status: basics.NotParticipating, MicroAlgos: basics.MicroAlgos{Raw: 1_000_000_000_000}}
 		accts[none] = algos(1_000_000_000)
 	}
-	hash := crypto.Hash([]byte(genesisID))
-	genesis, err := bookkeeping.MakeGenesisBlock(proto, bookkeeping.MakeTimestampedGenesisBalances(accts, sink, pool, 0), genesisID, hash)
-	must(err)
-	genesis.TxnCommitments, err = genesis.PaysetCommit()
-	must(err)
-	log := logging.NewLogger()
-	log.SetLevel(logging.Error)
-	cfg := config.GetDefaultLocal()
-	cfg.Archival = true
-	l, err := ledger.OpenLedger(log, fmt.Sprintf("apply-oracle-%s-%v", proto, rewards), true, ledgercore.InitState{Block: genesis, Accounts: accts, GenesisHash: hash}, cfg)
-	must(err)
-	w.l = &data.Ledger{Ledger: l}
-	w.line = ledgerLine{Ledger: string(proto), Rewards: rewards, GenesisID: genesisID, GenesisHash: hex.EncodeToString(hash[:])}
-	byAddress := func(x, y basics.Address) int { return bytes.Compare(x[:], y[:]) }
-	for _, at := range slices.SortedFunc(maps.Keys(accts), byAddress) {
-		ad := accts[at]
-		w.line.Accounts = append(w.line.Accounts, account{hex.EncodeToString(at[:]), ad.Status.String(), ad.MicroAlgos.Raw,
-			hex.EncodeToString(ad.VoteID[:]), hex.EncodeToString(ad.SelectionID[:]), uint64(ad.VoteLastValid), ad.VoteKeyDilution})
-	}
+	w = openWorld(proto, fmt.Sprint(rewards), accts)
+	w.line.Rewards = rewards
 
 	w.block()
 	w.x, w.y, w.z = basics.AssetIndex(w.next), basics.AssetIndex(w.next+1), basics.AssetIndex(w.next+2)
@@ -401,6 +414,17 @@ func print(line any) {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "moves" {
+		for _, proto := range []protocol.ConsensusVersion{
+			protocol.ConsensusV24, protocol.ConsensusV30, protocol.ConsensusV39, protocol.ConsensusV40,
+			protocol.ConsensusCurrentVersion, protocol.ConsensusFuture,
+		} {
+			for _, poolAlgos := range []uint64{100_000, 1_000_000_000_000, 10_000_000_000_000_000} {
+				moves(proto, poolAlgos)
+			}
+		}
+		return
+	}
 	for _, proto := range []protocol.ConsensusVersion{
 		protocol.ConsensusV24, protocol.ConsensusV28, protocol.ConsensusV30,
 		protocol.ConsensusCurrentVersion, protocol.ConsensusFuture,

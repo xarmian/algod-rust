@@ -475,7 +475,6 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
             rewards_level: next.rewards_level,
             prev_reward_units: reward_units,
             genesis_hash: ledger_genesis_hash,
-            min_balance: consensus.min_balance,
         };
         let block_genesis_hash = if consensus.support_genesis_hash {
             ledger_genesis_hash
@@ -985,7 +984,7 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
         // before the group runs. go never starts the evaluator for a group
         // that failed `check`.
         if precheck_failure.is_none() {
-            withdraw_block_rewards(&mut *self.store, &block.withdrawal)
+            withdraw_block_rewards(&mut *self.store, &block.withdrawal, &consensus)
                 .map_err(SimulatorError::Internal)?;
             #[cfg(any(test, feature = "test-hooks"))]
             test_hooks::maybe_panic_after_withdrawal();

@@ -9,9 +9,10 @@
 //! protocol versions: the failure text, or the ApplyData and the resources a
 //! permissive simulation adds (`tools/apply-oracle`, which documents the rows).
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 
-use algo_ledger::apply::{apply_block, ApplyData};
+use algo_ledger::apply::{apply_block, apply_block_capturing_apply_data, ApplyData, ApplyMode};
 use algo_ledger::rewards::REWARD_UNITS;
 use algo_ledger::shadow_execute::shadow_check_replay_block;
 use algo_ledger::simulation::trace::UnnamedResourcesAccessed;
@@ -19,6 +20,7 @@ use algo_ledger::simulation::{SimulationRequest, Simulator};
 use algo_ledger::sqlite::SqliteLedger;
 use algo_ledger::LedgerStore;
 use algo_types::{AccountData, AccountStatus, Address, Block, Round, SignedTransaction};
+use algo_validate::overspend::format_account_data;
 use flate2::read::GzDecoder;
 use serde::Deserialize;
 
@@ -31,6 +33,7 @@ struct GoLedger {
     genesis_id: String,
     genesis_hash: String,
     accounts: Vec<GoAccount>,
+    #[serde(default)]
     blocks: Vec<String>,
 }
 
@@ -43,6 +46,15 @@ struct GoAccount {
     selection_id: String,
     vote_last_valid: u64,
     vote_key_dilution: u64,
+    #[serde(default)]
+    incentive_eligible: bool,
+}
+
+/// A block and go's `%+v` of the accounts that differ after it.
+#[derive(Deserialize)]
+struct GoBlock {
+    block: String,
+    state: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -64,9 +76,8 @@ fn bytes32(hex: &str) -> [u8; 32] {
     hex::decode(hex).unwrap().try_into().unwrap()
 }
 
-/// The genesis of `go`, then go's blocks through the real apply path.
-fn seed(go: &GoLedger) -> (SqliteLedger, Block) {
-    let mut last = Block::default();
+/// The genesis of `go`.
+fn genesis(go: &GoLedger) -> SqliteLedger {
     let mut store = SqliteLedger::open_in_memory().unwrap();
     store.set_protocol(go.ledger.clone());
     store.set_genesis_id(go.genesis_id.clone());
@@ -74,7 +85,7 @@ fn seed(go: &GoLedger) -> (SqliteLedger, Block) {
     // Money and reward units, as `seed_account_totals_from_genesis` sums them.
     let mut totals = [[0; 2]; 3];
     for a in &go.accounts {
-        let online = a.status == "Online";
+        let online = a.status == "Online" || a.incentive_eligible;
         let account = AccountData {
             status: match a.status.as_str() {
                 "Offline" => AccountStatus::Offline,
@@ -86,6 +97,7 @@ fn seed(go: &GoLedger) -> (SqliteLedger, Block) {
             selection_id: online.then(|| bytes32(&a.selection_id)),
             vote_last_valid: a.vote_last_valid,
             vote_key_dilution: a.vote_key_dilution,
+            incentive_eligible: a.incentive_eligible,
             ..Default::default()
         };
         let sum = &mut totals[match account.status {
@@ -102,6 +114,13 @@ fn seed(go: &GoLedger) -> (SqliteLedger, Block) {
         .put_account_totals_seed(on[0], on[1], off[0], off[1], not[0], not[1])
         .unwrap();
     store.discard_pending_account_totals_delta();
+    store
+}
+
+/// The genesis of `go`, then go's blocks through the real apply path.
+fn seed(go: &GoLedger) -> (SqliteLedger, Block) {
+    let mut last = Block::default();
+    let mut store = genesis(go);
     for block in &go.blocks {
         let block = algo_codec::decode_block(&hex::decode(block).unwrap()).unwrap();
         store.set_fee_sink(block.fee_sink);
@@ -340,4 +359,80 @@ groups_as_in_go! {
     rewards_current_0: "373d10", true, 0 of 3;
     rewards_current_1: "373d10", true, 1 of 3;
     rewards_current_2: "373d10", true, 2 of 3;
+}
+
+/// Blocks of payments, closes, inner payments and payouts, under six protocols
+/// and three rates of rewards: every account is after each block what it is in
+/// go, whether the block's ApplyData is applied or its programs run.
+#[test]
+fn balances_move_as_in_go() {
+    let rows = GzDecoder::new(&include_bytes!("fixtures/moves_go.jsonl.gz")[..]);
+    let mut ledgers: Vec<(GoLedger, Vec<GoBlock>)> = Vec::new();
+    for row in BufReader::new(rows).lines().map(Result::unwrap) {
+        if row.starts_with(r#"{"ledger""#) {
+            ledgers.push((serde_json::from_str(&row).unwrap(), Vec::new()));
+        } else {
+            let blocks = &mut ledgers.last_mut().unwrap().1;
+            blocks.push(serde_json::from_str(&row).unwrap());
+        }
+    }
+    assert_eq!(ledgers.len(), 18);
+    let mut wrong = Vec::new();
+    for (go, blocks) in &ledgers {
+        for mode in [ApplyMode::Replay, ApplyMode::Execute] {
+            let mut store = genesis(go);
+            let mut state: BTreeMap<Address, String> = BTreeMap::new();
+            let before = wrong.len();
+            for go_block in blocks {
+                let block = algo_codec::decode_block(&hex::decode(&go_block.block).unwrap());
+                let block = block.unwrap();
+                store.set_fee_sink(block.fee_sink);
+                store.set_rewards_pool(block.rewards_pool);
+                store.begin_block().unwrap();
+                let applied = apply_block_capturing_apply_data(&mut store, &block, mode).unwrap();
+                store.commit_block().unwrap();
+                let at = format!("{} {mode:?} round {}", go.ledger, block.round.0);
+                for (i, (ad, stx)) in applied.iter().zip(&block.payset).enumerate() {
+                    let go_ad = SignedTransaction {
+                        closing_amount: stx.closing_amount,
+                        asset_closing_amount: stx.asset_closing_amount,
+                        sender_rewards: stx.sender_rewards,
+                        receiver_rewards: stx.receiver_rewards,
+                        close_rewards: stx.close_rewards,
+                        apply_data_config_asset: stx.apply_data_config_asset,
+                        apply_data_application_id: stx.apply_data_application_id,
+                        eval_delta: stx.eval_delta.clone(),
+                        ..Default::default()
+                    };
+                    let go_ad =
+                        hex::encode(algo_codec::canonical_encode_signed_txn_with_ad(&go_ad));
+                    if encoded(Some(ad)) != go_ad {
+                        wrong.push(format!(
+                            "{at} apply data {i}: {} {go_ad}",
+                            encoded(Some(ad))
+                        ));
+                    }
+                }
+                for (addr, account) in &go_block.state {
+                    state.insert(Address(bytes32(addr)), account.clone());
+                }
+                for (addr, account) in &state {
+                    let ours = store.get_account(addr).unwrap_or_default();
+                    let ours = format_account_data(&ours);
+                    if ours != *account {
+                        wrong.push(format!("{at} {addr}\n  rust {ours}\n  go   {account}"));
+                    }
+                }
+                if wrong.len() > before {
+                    break; // What follows is wrong for the same reason.
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
 }

@@ -30,15 +30,15 @@ use algo_avm::tracer::EvalTracer;
 use algo_error::AlgoError;
 use algo_types::consensus::{consensus_params_for_version, ConsensusParams};
 use algo_types::{
-    AccountStatus, Address, AppLocalState, AppParams, AssetHolding, AssetParams, AssetParamsRecord,
-    Block, Round, SignedTransaction, TealValue,
+    AccountData, AccountStatus, Address, AppLocalState, AppParams, AssetHolding, AssetParams,
+    AssetParamsRecord, Block, Round, SignedTransaction, TealValue,
 };
 use sha2::{Digest, Sha512_256};
 
 use crate::avm_context::LedgerAvmContext;
 use crate::eval_compare::{EvalDeltaMismatchDetail, EvalDeltaStats, FieldMismatch};
 use crate::eval_delta::{apply_eval_delta, parse_eval_delta};
-use crate::rewards::apply_rewards;
+use crate::rewards::{apply_rewards, balance_with_rewards};
 
 /// Box-modification deltas accumulated during a block apply, keyed by the
 /// raw KV-store key bytes (`make_box_key`). See [`apply_block_with_delta_mode`]
@@ -227,6 +227,14 @@ pub struct AvmEvalOverrides {
 }
 
 impl ApplyContext {
+    fn move_context(&self) -> MoveContext<'_> {
+        MoveContext {
+            round: self.round,
+            rewards_level: self.rewards_level,
+            consensus: &self.consensus,
+        }
+    }
+
     /// Create a Replay-mode context with zero timestamp and genesis hash.
     /// Primarily for tests and backward compatibility.
     pub fn new_replay(rewards_level: u64, fee_sink: Address, round: u64) -> Self {
@@ -2839,7 +2847,6 @@ pub(crate) fn apply_block_impl_probe<L: crate::store_trait::LedgerStore>(
         rewards_level: block.rewards_level,
         prev_reward_units,
         genesis_hash: *store.genesis_hash(),
-        min_balance: consensus.min_balance,
     };
     // go `Put`s the pool on every block, so the withdrawal always writes it;
     // the testnet bank only on its hotfix rounds.
@@ -2851,7 +2858,7 @@ pub(crate) fn apply_block_impl_probe<L: crate::store_trait::LedgerStore>(
         }
     });
     if !pool_withdrawn {
-        if let Err(e) = withdraw_block_rewards(store, &withdrawal) {
+        if let Err(e) = withdraw_block_rewards(store, &withdrawal, &consensus) {
             if let Some(s) = pool_snapshot {
                 store.restore_snapshot(s);
             }
@@ -3277,7 +3284,7 @@ pub(crate) fn apply_block_impl_probe<L: crate::store_trait::LedgerStore>(
             if ctx.validate {
                 validate_state_proof_tracking(store, &ctx, block, &consensus)?;
             }
-            apply_proposer_payout(store, block)?;
+            apply_proposer_payout(store, block, &consensus)?;
             record_proposal(store, block)
         })();
         if eob_result.is_err() {
@@ -4107,56 +4114,35 @@ fn validate_proposer_payout<L: crate::store_trait::LedgerStore>(
 /// applies what's in the header, exactly like a normal `Pay`-shaped
 /// transfer.
 ///
-/// Before this function existed, algod-rust's apply path only threaded
-/// `block.proposer_payout` into the stored header/hash — it never actually
-/// moved the money, so the proposer's balance and the ledger's
-/// online/total money supply (`accounttotals`, `GET /v2/ledger/supply`)
-/// silently diverged from go-algorand by the cumulative sum of every
-/// block's payout. See issue #523.
-///
 /// No-op when there is no proposer (payouts not enabled for this block, or
 /// a zero header) or the payout is zero, matching go's early return in
 /// `performPayout`.
 fn apply_proposer_payout<L: crate::store_trait::LedgerStore>(
     store: &mut L,
     block: &Block,
+    consensus: &ConsensusParams,
 ) -> Result<(), AlgoError> {
     if block.proposer.is_zero() || block.proposer_payout == 0 {
         return Ok(());
     }
-
-    let mut sink = store.get_or_default_account(&block.fee_sink);
     // The real limit (payout <= min(percent% * fees + bonus, sink balance
     // above MinBalance)) is enforced by `validate_proposer_payout` for
-    // validating evaluation, as in go's `validateForPayouts`. Replay trusts
-    // certified blocks, but the header is still peer-reachable data, so the
-    // money movement itself uses checked arithmetic and errors, never wraps.
-    let overflow = |what: &str| AlgoError::Ledger {
-        message: format!(
-            "proposer payout {} overflow: {} (round {})",
-            block.proposer_payout, what, block.round.0
-        ),
+    // validating evaluation, as in go's `validateForPayouts`.
+    let within = MoveContext {
+        round: block.round.0,
+        rewards_level: block.rewards_level,
+        consensus,
     };
-    let sink_balance = sink.micro_algos;
-    sink.micro_algos = sink_balance
-        .checked_sub(block.proposer_payout)
-        .ok_or_else(|| AlgoError::Ledger {
-            message: format!(
-                "fee sink {} balance {} insufficient for proposer payout {} (round {})",
-                block.fee_sink, sink_balance, block.proposer_payout, block.round.0
-            ),
-        })?;
-    // Write the debit before reading the proposer so a proposer that is the
-    // fee sink itself sees it.
-    store.set_account(&block.fee_sink, sink);
-    let mut proposer = store.get_or_default_account(&block.proposer);
-    proposer.micro_algos = proposer
-        .micro_algos
-        .checked_add(block.proposer_payout)
-        .ok_or_else(|| overflow("proposer balance"))?;
-    store.set_account(&block.proposer, proposer);
-
-    Ok(())
+    let (sink, proposer) = (&block.fee_sink, &block.proposer);
+    move_algos(
+        store,
+        sink,
+        proposer,
+        block.proposer_payout,
+        within,
+        None,
+        None,
+    )
 }
 
 /// Record the block's proposer bookkeeping: `LastProposed` and suspension
@@ -4766,14 +4752,15 @@ fn apply_transaction_inner_watched<L: crate::store_trait::LedgerStore>(
 ) -> Result<ApplyData, AlgoError> {
     let txn = &stx.txn;
 
-    // State proof transactions are protocol-injected: no rewards, no fees,
-    // no ledger state changes beyond the round-matching/crypto checks in
+    // State proof transactions are protocol-injected: their fee is zero (go
+    // still `Move`s it), and nothing else changes beyond the checks in
     // `apply_stateproof::apply_state_proof` (go's `apply.StateProof`,
     // `ledger/apply/stateproof.go:38`). See issue #626 -- this used to be an
     // unconditional no-op that accepted any state proof with zero
     // cryptographic verification.
     if txn.txn_type == "stpf" {
-        let ad = crate::apply_stateproof::apply_state_proof(store, ctx, txn)?;
+        let mut ad = crate::apply_stateproof::apply_state_proof(store, ctx, txn)?;
+        take_fee(store, txn, ctx, &mut ad.sender_rewards)?;
         // go's `roundCowState.addTx` counts a state proof like any other
         // top-level transaction; ids derived from the running counter later
         // in the block (inner app/asset creates) depend on it (issue #1664).
@@ -4795,13 +4782,9 @@ fn apply_transaction_inner_watched<L: crate::store_trait::LedgerStore>(
     // by validating block applies and simulate). A replayed certified block
     // (go `Ledger.AddBlock`) is never lease-checked (issue #2127).
 
-    // Addresses go's `Move` brings up to the rewards level (see
-    // `reward_participants`: strictly narrower than the touched set).
-    let reward_addrs = reward_participants(txn);
-
     // Every account the transaction may mutate (sender, receiver, close-to,
     // asset participants, freeze target) is snapshotted for rollback, plus
-    // the additional addresses below. Only `reward_addrs` receive rewards.
+    // the additional addresses below.
     let mut touched = txn_participants(txn);
     // Application accounts array: EvalDelta local deltas can mutate these.
     if let Some(ref accounts) = txn.accounts {
@@ -4927,30 +4910,21 @@ fn apply_transaction_inner_watched<L: crate::store_trait::LedgerStore>(
         group_box_budget,
         group_info,
         tracer,
-        &reward_addrs,
         &snapshot_addrs,
         &lease_arr,
         &mut apply_data,
     );
 
-    if let Err(mut e) = result {
+    // go `applyTransaction`: "If the protocol does not support rewards in
+    // ApplyData, clear them out." The accounts have them all the same.
+    if !ctx.consensus.rewards_in_apply_data {
+        apply_data.sender_rewards = 0;
+        apply_data.receiver_rewards = 0;
+        apply_data.close_rewards = 0;
+    }
+
+    if let Err(e) = result {
         store.restore_snapshot(snapshot);
-        if matches!(
-            &e,
-            AlgoError::Rejected {
-                class: algo_error::RejectClass::Overspend,
-                ..
-            }
-        ) {
-            // go's `Move` fails before it looks at who is paid.
-            apply_data.receiver_rewards = 0;
-            apply_data.close_rewards = 0;
-            // The `Move` of the fee reports the account without its rewards.
-            let unclaimed = store.get_or_default_account(&txn.sender);
-            if crate::rewards::balance_with_rewards(&unclaimed, ctx.rewards_level)? < txn.fee {
-                e = overspend_rejected(&txn.sender, &unclaimed, txn.fee);
-            }
-        }
         if let Some(program) = ctx.failed_apply_data.take() {
             apply_data.application_id = program.application_id;
             apply_data.eval_delta = apply_data.eval_delta.take().or(program.eval_delta);
@@ -4971,8 +4945,8 @@ fn receiver_takes_part(txn: &algo_types::Transaction) -> bool {
 
 /// Accounts a transaction directly names (sender, pay receiver/close-to,
 /// asset receiver/sender/close-to, freeze target): the set that must be
-/// snapshotted for rollback and min-balance checked. This is NOT the set that
-/// receives rewards -- see [`reward_participants`].
+/// snapshotted for rollback and min-balance checked. Only those an amount moves
+/// from or to ([`move_algos`]) receive rewards.
 pub(crate) fn txn_participants(txn: &algo_types::Transaction) -> Vec<Address> {
     let mut addrs = Vec::with_capacity(6);
     addrs.push(txn.sender);
@@ -4998,37 +4972,6 @@ pub(crate) fn txn_participants(txn: &algo_types::Transaction) -> Vec<Address> {
     if let Some(fa) = txn.freeze_account {
         if !fa.is_zero() && !addrs.contains(&fa) {
             addrs.push(fa);
-        }
-    }
-    addrs
-}
-
-/// The addresses go runs `WithUpdatedRewards` on for `txn`, and nothing else.
-/// Shared by the top-level pass and the inner-transaction pass (issue #1731).
-///
-/// go brings an account up to the rewards level only through
-/// `roundCowState.Move` (`ledger/eval/eval.go` L567-618), which is called
-/// for (a) the fee payer, `takeFee` -> `Move(tx.Sender, FeeSink, ...)`
-/// (L1330) -- every transaction type, inner transactions included
-/// (`Perform`, `ledger/eval/applications.go` L308) -- and (b) `pay`
-/// receiver and `CloseRemainderTo`
-/// (`ledger/apply/payment.go` L36/L50). Asset and application operations
-/// read their other accounts with `balances.Get(addr, false)`
-/// (`ledger/apply/asset.go` L59/L124/L294/L344,
-/// `ledger/apply/application.go`), i.e. WITHOUT pending rewards, and write
-/// them back unchanged, so an asset receiver / clawback source / asset
-/// close-to / freeze target keeps its stale `rewards_base` and balance.
-pub(crate) fn reward_participants(txn: &algo_types::Transaction) -> Vec<Address> {
-    let mut addrs = vec![txn.sender];
-    if txn.txn_type == "pay" {
-        if receiver_takes_part(txn) {
-            addrs.push(txn.receiver);
-        }
-        if !txn.close_remainder_to.is_zero()
-            && txn.close_remainder_to != txn.sender
-            && txn.close_remainder_to != txn.receiver
-        {
-            addrs.push(txn.close_remainder_to);
         }
     }
     addrs
@@ -5065,8 +5008,6 @@ pub(crate) struct BlockRewardsWithdrawal {
     pub prev_reward_units: u64,
     /// The ledger's genesis hash (go `eval.genesisHash`).
     pub genesis_hash: [u8; 32],
-    /// The block protocol's `MinBalance`.
-    pub min_balance: u64,
 }
 
 impl BlockRewardsWithdrawal {
@@ -5085,32 +5026,27 @@ impl BlockRewardsWithdrawal {
 fn workaround_overspent_rewards<L: crate::store_trait::LedgerStore>(
     store: &mut L,
     w: &BlockRewardsWithdrawal,
+    consensus: &ConsensusParams,
 ) -> Result<(), AlgoError> {
     if !w.is_testnet_hotfix_round() {
         return Ok(());
     }
-    let bank_addr = Address(TESTNET_BANK_ADDRESS);
-    let amount = TESTNET_OVERSPENT_REWARDS_AMOUNT;
-    let fail = |why: String| AlgoError::Ledger {
-        message: format!("unable to move funds from testnet bank to incentive pool: {why}"),
-    };
-    let mut bank = store.get_or_default_account(&bank_addr);
-    crate::rewards::apply_rewards(&mut bank, w.rewards_level)?;
-    bank.micro_algos = bank.micro_algos.checked_sub(amount).ok_or_else(|| {
-        fail(format!(
-            "overspend (account {bank_addr}, data {}, tried to spend {amount})",
-            bank.micro_algos
-        ))
-    })?;
-    store.set_account(&bank_addr, bank);
-    let mut pool = store.get_or_default_account(&w.pool);
-    crate::rewards::apply_rewards(&mut pool, w.rewards_level)?;
-    pool.micro_algos = pool
-        .micro_algos
-        .checked_add(amount)
-        .ok_or_else(|| fail(format!("overflowed account balance of {}", w.pool)))?;
-    store.set_account(&w.pool, pool);
-    Ok(())
+    move_algos(
+        store,
+        &Address(TESTNET_BANK_ADDRESS),
+        &w.pool,
+        TESTNET_OVERSPENT_REWARDS_AMOUNT,
+        MoveContext {
+            round: w.round,
+            rewards_level: w.rewards_level,
+            consensus,
+        },
+        None,
+        None,
+    )
+    .map_err(|e| AlgoError::Ledger {
+        message: format!("unable to move funds from testnet bank to incentive pool: {e}"),
+    })
 }
 
 /// go `StartEvaluator` (`ledger/eval/eval.go` L826-L860, issue #2116): at the
@@ -5126,6 +5062,7 @@ fn workaround_overspent_rewards<L: crate::store_trait::LedgerStore>(
 pub(crate) fn withdraw_block_rewards<L: crate::store_trait::LedgerStore>(
     store: &mut L,
     w: &BlockRewardsWithdrawal,
+    consensus: &ConsensusParams,
 ) -> Result<(), AlgoError> {
     let rewards_per_unit = w
         .rewards_level
@@ -5136,7 +5073,7 @@ pub(crate) fn withdraw_block_rewards<L: crate::store_trait::LedgerStore>(
                 w.rewards_level, w.prev_rewards_level, w.round
             ),
         })?;
-    workaround_overspent_rewards(store, w)?;
+    workaround_overspent_rewards(store, w, consensus)?;
     // go `eval.state.Get(poolAddr, true)`: the pool with its pending rewards.
     let mut pool = store.get_or_default_account(&w.pool);
     crate::rewards::apply_rewards(&mut pool, w.rewards_level)?;
@@ -5151,7 +5088,7 @@ pub(crate) fn withdraw_block_rewards<L: crate::store_trait::LedgerStore>(
     // even when nothing about it changes.
     store.set_account(&w.pool, pool.clone());
     // "ensure that we have at least MinBalance after withdrawing rewards"
-    if pool.micro_algos < w.min_balance {
+    if pool.micro_algos < consensus.min_balance {
         return Err(AlgoError::Ledger {
             message: format!("overflowed subtracting rewards for block {}", w.round),
         });
@@ -5159,67 +5096,86 @@ pub(crate) fn withdraw_block_rewards<L: crate::store_trait::LedgerStore>(
     Ok(())
 }
 
-/// Rewards earned per role by one rewards pass.
-#[derive(Default, Clone, Copy)]
-pub(crate) struct RewardsPassOutcome {
-    pub sender_rewards: u64,
-    pub receiver_rewards: u64,
-    pub close_rewards: u64,
+/// What go's `Move` takes from its `roundCowState`: the block it moves in.
+#[derive(Clone, Copy)]
+pub struct MoveContext<'a> {
+    pub round: u64,
+    pub rewards_level: u64,
+    pub consensus: &'a ConsensusParams,
 }
 
-/// Whether go's `Move` (`ledger/eval/eval.go`) writes an account with `balance`
-/// when `amount` moves from or to it: "only write the change if it's meaningful
-/// (or required by old code)". An unwritten account is not part of the round's
-/// delta, so its `UpdateRound`, and with it the catchpoint label, stays.
+/// Whether go's `Move` writes an account with `balance` when `amount` moves
+/// from or to it: "only write the change if it's meaningful (or required by old
+/// code)". An unwritten account is not part of the round's delta, so its
+/// `UpdateRound`, and with it the catchpoint label, stays.
 fn move_writes(amount: u64, balance: u64, consensus: &ConsensusParams) -> bool {
     amount > 0 || balance / consensus.reward_unit.max(1) > 0 || !consensus.unfunded_senders
 }
 
-/// go's per-transaction `WithUpdatedRewards` pass over the transaction's
-/// participants (`roundCowState.Move`, `ledger/eval/eval.go` L567-618),
-/// shared by top-level transactions and inner transactions (go's
-/// `roundCowState.Perform`, `ledger/eval/applications.go`, runs the very same
-/// `takeFee`/`apply.Payment` -> `Move` path). `rewards_level` is required so a
-/// caller cannot silently skip the pass (issue #1731).
-pub(crate) fn apply_rewards_pass<L: crate::store_trait::LedgerStore>(
-    store: &mut L,
-    txn: &algo_types::Transaction,
-    reward_addrs: &[Address],
-    rewards_level: u64,
-    consensus: &ConsensusParams,
-) -> Result<RewardsPassOutcome, AlgoError> {
-    let mut out = RewardsPassOutcome::default();
-    for addr in reward_addrs {
-        let account_before = store.get_or_default_account(addr);
-        let mut account = account_before.clone();
-        let reward = apply_rewards(&mut account, rewards_level)?;
-
-        // Here only the fee has moved: `apply_pay` brings the accounts it
-        // credits up to the level itself (go runs `WithUpdatedRewards` in each
-        // `Move`), so an account the payment does not credit stays unwritten.
-        let moved = if *addr == txn.sender { txn.fee } else { 0 };
-        if move_writes(moved, account_before.micro_algos, consensus) {
-            store.set_account(addr, account);
-        }
-
-        // Track per-address rewards.
-        // go-algorand's block evaluator (`ledger/eval/eval.go`): "If the
-        // protocol does not support rewards in ApplyData, clear them
-        // out" -- `if !params.RewardsInApplyData { ad.SenderRewards =
-        // ...; ad.ReceiverRewards = ...; ad.CloseRewards = ... }`.
-        // Before v15, ApplyData never carries these fields even though
-        // the account's actual reward accrual above is unaffected.
-        if consensus.rewards_in_apply_data {
-            if *addr == txn.sender {
-                out.sender_rewards += reward;
-            } else if *addr == txn.receiver {
-                out.receiver_rewards += reward;
-            } else if *addr == txn.close_remainder_to {
-                out.close_rewards += reward;
-            }
-        }
+/// go `roundCowState.autoHeartbeat`: an account that could be suspended counts
+/// as seen when its balance grew to twice `before` or more, as its share of the
+/// proposals expected of it does.
+fn auto_heartbeat(before: u64, after: &mut AccountData, block: MoveContext) {
+    if after.status == AccountStatus::Online
+        && after.incentive_eligible
+        && before
+            .checked_mul(2)
+            .is_some_and(|twice| after.micro_algos >= twice)
+    {
+        after.last_heartbeat = block.round + algo_agreement::balance_lookback(block.consensus);
     }
-    Ok(out)
+}
+
+/// go `roundCowState.Move` (`ledger/eval/eval.go`): every change of a balance,
+/// but for the block's withdrawal from the rewards pool, is one of these. Both
+/// accounts are brought up to the rewards level first, and what each claims is
+/// added to `from_rewards` and `to_rewards`, also when the move then fails.
+pub(crate) fn move_algos<L: crate::store_trait::LedgerStore>(
+    store: &mut L,
+    from: &Address,
+    to: &Address,
+    amount: u64,
+    block: MoveContext,
+    from_rewards: Option<&mut u64>,
+    to_rewards: Option<&mut u64>,
+) -> Result<(), AlgoError> {
+    // The sum of an account's claims is below the money supply.
+    let claim = |account: &mut AccountData, claimed: Option<&mut u64>| {
+        let rewards = apply_rewards(account, block.rewards_level)?;
+        if let Some(claimed) = claimed {
+            *claimed = claimed.saturating_add(rewards);
+        }
+        Ok::<_, AlgoError>(())
+    };
+
+    let before = store.get_or_default_account(from);
+    let mut account = before.clone();
+    claim(&mut account, from_rewards)?;
+    if move_writes(amount, before.micro_algos, block.consensus) {
+        account.micro_algos = account
+            .micro_algos
+            .checked_sub(amount)
+            .ok_or_else(|| overspend_rejected(from, &before, amount))?;
+        auto_heartbeat(before.micro_algos, &mut account, block);
+        store.set_account(from, account);
+    }
+
+    // Read after the debit is written: `to` may be `from`.
+    let before = store.get_or_default_account(to);
+    let mut account = before.clone();
+    claim(&mut account, to_rewards)?;
+    if move_writes(amount, before.micro_algos, block.consensus) {
+        account.micro_algos = account.micro_algos.checked_add(amount).ok_or_else(|| {
+            rejected(format!(
+                "balance overflow (account {to}, data {}, was going to receive {})",
+                algo_validate::overspend::format_account_data(&before),
+                algo_validate::fee::format_micro_algos(amount),
+            ))
+        })?;
+        auto_heartbeat(before.micro_algos, &mut account, block);
+        store.set_account(to, account);
+    }
+    Ok(())
 }
 
 /// Body of `apply_transaction_inner` extracted into a helper so the
@@ -5237,20 +5193,17 @@ fn apply_transaction_inner_body<L: crate::store_trait::LedgerStore>(
     mut group_box_budget: Option<&mut BoxBudgetState>,
     group_info: Option<&GroupInfo<'_>>,
     mut tracer: Option<&mut dyn EvalTracer>,
-    reward_addrs: &[Address],
     snapshot_addrs: &[Address],
     lease_arr: &[u8; 32],
     apply_data: &mut ApplyData,
 ) -> Result<(), AlgoError> {
     let txn = &stx.txn;
     {
-        let pass = apply_rewards_pass(store, txn, reward_addrs, ctx.rewards_level, &ctx.consensus)?;
-        apply_data.sender_rewards += pass.sender_rewards;
-        apply_data.receiver_rewards += pass.receiver_rewards;
-        apply_data.close_rewards += pass.close_rewards;
+        let closing = closing_record(store, txn, ctx.generate);
+        take_fee(store, txn, ctx, &mut apply_data.sender_rewards)?;
 
         // Handle rekey_to BEFORE type-specific apply (matching Go's ordering:
-        // rewards -> rekey -> type-specific dispatch). go's `apply.Rekey`
+        // fee -> rekey -> type-specific dispatch). go's `apply.Rekey`
         // ignores a zero RekeyTo rather than clearing AuthAddr (#2409).
         if let Some(rekey_addr) = txn.rekey_to.filter(|a| !a.is_zero()) {
             let mut account = store.get_or_default_account(&txn.sender);
@@ -5265,10 +5218,14 @@ fn apply_transaction_inner_body<L: crate::store_trait::LedgerStore>(
         // Dispatch by transaction type and capture InnerApplyData.
         match txn.txn_type.as_str() {
             "pay" => {
-                let closing = closing_record(store, &stx.txn, ctx.generate);
-                apply_fee(store, &txn.sender, txn.fee, ctx)?;
-                let mut ad = InnerApplyData::default();
-                let paid = apply_pay(store, &stx.txn, ctx.rewards_level, &ctx.consensus, &mut ad);
+                let mut ad = InnerApplyData {
+                    sender_rewards: apply_data.sender_rewards,
+                    ..Default::default()
+                };
+                let paid = apply_pay(store, &stx.txn, ctx.move_context(), &mut ad);
+                apply_data.sender_rewards = ad.sender_rewards;
+                apply_data.receiver_rewards = ad.receiver_rewards;
+                apply_data.close_rewards = ad.close_rewards;
                 apply_data.closing_amount = ad.closing_amount;
                 paid?;
                 if let Err(e) =
@@ -5281,7 +5238,6 @@ fn apply_transaction_inner_body<L: crate::store_trait::LedgerStore>(
                 }
             }
             "acfg" => {
-                apply_fee(store, &txn.sender, txn.fee, ctx)?;
                 // Replaying a committed block: the block records the created
                 // asset id (`caid`), which is authoritative. Deriving it from
                 // the running counter is off by one for an inner create (the
@@ -5299,14 +5255,12 @@ fn apply_transaction_inner_body<L: crate::store_trait::LedgerStore>(
                 apply_data.config_asset = ad.config_asset;
             }
             "axfer" => {
-                apply_fee(store, &txn.sender, txn.fee, ctx)?;
                 let mut ad = InnerApplyData::default();
                 let moved = apply_axfer(store, &stx.txn, &ctx.consensus, &mut ad);
                 apply_data.asset_closing_amount = ad.asset_closing_amount;
                 moved?;
             }
             "afrz" => {
-                apply_fee(store, &txn.sender, txn.fee, ctx)?;
                 apply_afrz(store, &stx.txn)?;
             }
             "appl" => {
@@ -5350,7 +5304,6 @@ fn apply_transaction_inner_body<L: crate::store_trait::LedgerStore>(
                 }
             }
             "keyreg" => {
-                apply_fee(store, &txn.sender, txn.fee, ctx)?;
                 apply_keyreg(store, &stx.txn, ctx.round, &ctx.consensus)?;
             }
             "hb" => {
@@ -5359,7 +5312,6 @@ fn apply_transaction_inner_body<L: crate::store_trait::LedgerStore>(
                         message: "heartbeat transaction not supported".to_string(),
                     });
                 }
-                apply_fee(store, &txn.sender, txn.fee, ctx)?;
                 apply_heartbeat(store, &stx.txn, ctx.round, &ctx.consensus)?;
             }
             other => {
@@ -5527,37 +5479,26 @@ fn overspend_rejected(account: &Address, data: &algo_types::AccountData, tried: 
     }
 }
 
-/// Debit fee from sender and credit to fee_sink.
-///
-/// Also counts the fee into `ctx.fees_collected` (go `takeFee`), unless the
-/// sender is the fee sink itself.
-fn apply_fee<L: crate::store_trait::LedgerStore>(
+/// go `roundCowState.takeFee`: moves the fee to the fee sink, and counts it as
+/// collected unless the sink itself pays it.
+fn take_fee<L: crate::store_trait::LedgerStore>(
     store: &mut L,
-    sender: &Address,
-    fee: u64,
+    txn: &algo_types::Transaction,
     ctx: &ApplyContext,
+    sender_rewards: &mut u64,
 ) -> Result<(), AlgoError> {
-    let fee_sink = &ctx.fee_sink;
-    let consensus = &ctx.consensus;
-    let sender_account_before = store.get_or_default_account(sender);
-    if sender_account_before.micro_algos < fee {
-        return Err(overspend_rejected(sender, &sender_account_before, fee));
-    }
-    let mut sender_account = sender_account_before.clone();
-    sender_account.micro_algos -= fee;
-    if move_writes(fee, sender_account_before.micro_algos, consensus) {
-        store.set_account(sender, sender_account);
-    }
-
-    let mut fee_sink_account = store.get_or_default_account(fee_sink);
-    if move_writes(fee, fee_sink_account.micro_algos, consensus) {
-        fee_sink_account.micro_algos += fee;
-        store.set_account(fee_sink, fee_sink_account);
-    }
-
-    if sender != fee_sink {
+    move_algos(
+        store,
+        &txn.sender,
+        &ctx.fee_sink,
+        txn.fee,
+        ctx.move_context(),
+        Some(sender_rewards),
+        None,
+    )?;
+    if txn.sender != ctx.fee_sink {
         ctx.fees_collected
-            .set(ctx.fees_collected.get().saturating_add(fee));
+            .set(ctx.fees_collected.get().saturating_add(txn.fee));
     }
     Ok(())
 }
@@ -5654,58 +5595,49 @@ fn legacy_close_checks(sender: &algo_types::AccountData) -> Result<(), AlgoError
     Ok(())
 }
 
-/// Apply a payment transaction (core state mutation only).
+/// Apply a payment (go `apply.Payment`, `ledger/apply/payment.go`): moves
+/// `amount` to the receiver, and with a `close_remainder_to` all the sender has
+/// left to that address, which ends the account.
 ///
-/// Debits `amount` from sender, credits `amount` to receiver.
-/// If `close_remainder_to` is set, moves the sender's remaining balance
-/// to that address and zeros the account.
-///
-/// Does NOT debit fees — the caller handles fee application separately.
-/// Returns `InnerApplyData` with `closing_amount` populated when applicable.
-///
-/// Used by both outer dispatch (after `apply_fee`) and inner transaction dispatch.
-///
-/// The receiver and close-to account are brought up to `rewards_level` when
-/// credited (issues #1729, #1731): go's `Move` (`ledger/eval/eval.go`
-/// ~L567-618) runs `WithUpdatedRewards` (`data/basics/userBalance.go`
-/// L453-473) on the target before crediting it, so an account the earlier
-/// rewards pass left untouched (empty, `UnfundedSenders`) ends up with
-/// `rewards_base` = the current level. When the pass already updated it the
-/// call is a no-op. The level is a required parameter so no caller (inner
-/// transactions included) can skip it.
+/// Does NOT debit the fee. What it did before it failed is in `ad`.
 pub fn apply_pay<L: crate::store_trait::LedgerStore>(
     store: &mut L,
     txn: &algo_types::Transaction,
-    rewards_level: u64,
-    consensus: &ConsensusParams,
+    block: MoveContext,
     ad: &mut InnerApplyData,
 ) -> Result<(), AlgoError> {
-    // Transfer amount from sender to receiver.
+    let consensus = block.consensus;
     if txn.amount > 0 || !txn.receiver.is_zero() {
-        let mut sender = store.get_or_default_account(&txn.sender);
-        if sender.micro_algos < txn.amount {
-            return Err(overspend_rejected(&txn.sender, &sender, txn.amount));
-        }
-        if move_writes(txn.amount, sender.micro_algos, consensus) {
-            crate::rewards::apply_rewards(&mut sender, rewards_level)?;
-            sender.micro_algos -= txn.amount;
-            store.set_account(&txn.sender, sender);
-        }
-
-        if txn.amount > 0 {
-            let mut receiver = store.get_or_default_account(&txn.receiver);
-            crate::rewards::apply_rewards(&mut receiver, rewards_level)?;
-            receiver.micro_algos += txn.amount;
-            store.set_account(&txn.receiver, receiver);
-        }
+        move_algos(
+            store,
+            &txn.sender,
+            &txn.receiver,
+            txn.amount,
+            block,
+            Some(&mut ad.sender_rewards),
+            Some(&mut ad.receiver_rewards),
+        )?;
     }
 
-    // Handle close_remainder_to.
     if !txn.close_remainder_to.is_zero() {
         let sender = store.get_or_default_account(&txn.sender);
-
-        let close_amount = sender.micro_algos;
-        ad.closing_amount = close_amount;
+        ad.closing_amount = balance_with_rewards(&sender, block.rewards_level)?;
+        move_algos(
+            store,
+            &txn.sender,
+            &txn.close_remainder_to,
+            ad.closing_amount,
+            block,
+            Some(&mut ad.sender_rewards),
+            Some(&mut ad.close_rewards),
+        )?;
+        let sender = store.get_or_default_account(&txn.sender);
+        let left = balance_with_rewards(&sender, block.rewards_level)?;
+        if left != 0 {
+            return Err(rejected(format!(
+                "balance {left} still not zero after CloseRemainderTo"
+            )));
+        }
 
         // Go `apply.Payment` (`ledger/apply/payment.go`): from
         // `CloseRequiresBaseMinBalance` (v43) the account may only be closed
@@ -5742,14 +5674,6 @@ pub fn apply_pay<L: crate::store_trait::LedgerStore>(
         // Go calls CloseAccount() which zeros the entire account record.
         // Reset to default to match that behavior.
         store.set_account(&txn.sender, algo_types::AccountData::default());
-
-        // Credit close-to address.
-        if close_amount > 0 {
-            let mut close_to = store.get_or_default_account(&txn.close_remainder_to);
-            crate::rewards::apply_rewards(&mut close_to, rewards_level)?;
-            close_to.micro_algos += close_amount;
-            store.set_account(&txn.close_remainder_to, close_to);
-        }
     }
 
     Ok(())
@@ -6695,9 +6619,6 @@ fn apply_appl<L: crate::store_trait::LedgerStore>(
     // mode (the caller uses the block's recorded delta instead).
     let mut captured_eval_delta: Option<rmpv::Value> = None;
 
-    // Debit fee first.
-    apply_fee(store, &txn.sender, txn.fee, ctx)?;
-
     let is_create = txn.application_id == 0;
     let app_id = if is_create {
         // In Replay mode, use the recorded ID from block data.
@@ -7387,11 +7308,8 @@ pub fn apply_keyreg<L: crate::store_trait::LedgerStore>(
         // D15: Incentive eligibility and last heartbeat (Go: Payouts.Enabled, since v40).
         // Go sets LastHeartbeat = round + lookback when Payouts.Enabled.
         // Go sets IncentiveEligible = true when fee >= Payouts.GoOnlineFee && Payouts.Enabled.
-        // lookback = 2 * SeedRefreshInterval * SeedLookback = 2 * 80 * 2 = 320.
-        const BALANCE_LOOKBACK: u64 = 320; // 2 * SeedRefreshInterval(80) * SeedLookback(2)
-
         if consensus.payouts_enabled {
-            account.last_heartbeat = round + BALANCE_LOOKBACK;
+            account.last_heartbeat = round + algo_agreement::balance_lookback(consensus);
 
             if txn.fee >= consensus.payouts_go_online_fee {
                 account.incentive_eligible = true;
@@ -7603,6 +7521,11 @@ pub struct InnerApplyData {
     pub application_id: u64,
     /// Closing amount for payment close-remainder-to.
     pub closing_amount: u64,
+    /// The rewards the sender, the receiver and the close-to account of a
+    /// payment claimed. Its caller starts with those of the sender's fee.
+    pub sender_rewards: u64,
+    pub receiver_rewards: u64,
+    pub close_rewards: u64,
     /// Closing amount for asset transfer close-to.
     pub asset_closing_amount: u64,
     /// Remaining fee credit after inner app call execution.
@@ -11387,7 +11310,8 @@ mod tests {
     fn apply_proposer_payout_errors_instead_of_wrapping_the_proposer_credit() {
         let (mut state, block, _, proposer) = payout_case(5_000_000, 0, 10);
         state.get_or_default_account_mut(&proposer).micro_algos = u64::MAX - 5;
-        let err = apply_proposer_payout(&mut state, &block).unwrap_err();
+        let err =
+            apply_proposer_payout(&mut state, &block, &ConsensusParams::default()).unwrap_err();
         assert!(err.to_string().contains("overflow"), "{err}");
     }
 
