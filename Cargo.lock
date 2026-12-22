@@ -2557,6 +2557,7 @@ dependencies = [
  "algo-txn-pipeline",
  "algo-types",
  "algo-validate",
+ "aws-lc-rs",
  "base64 0.23.1",
  "clap",
  "data-encoding",
