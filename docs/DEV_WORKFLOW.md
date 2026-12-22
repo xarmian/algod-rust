@@ -221,6 +221,25 @@ cp fixtures/block_{1,2,3,4,5}.msgpack crates/core/algo-codec/tests/fixtures/
 make canonical-extract
 ```
 
+## Disk cleanup
+
+Cargo never deletes old build output, and one worktree's `target` directory can
+pass 100 GB. On a Windows + WSL machine, register the cleanup once, from an
+administrator PowerShell:
+
+```powershell
+powershell -File scripts/cleanup_disk.ps1 -Register   # every 4 hours
+powershell -File scripts/cleanup_disk.ps1 -DryRun     # show what it would delete
+```
+
+It cleans this checkout, the clone in each `-WslDistro`, and this project's old
+Docker images and the unused build cache; the log is `logs/cleanup_disk.log`. On Linux, run
+`scripts/clean_rust_builds.sh --repo .` from cron. Worktrees with uncommitted
+or unmerged work are kept (listed as `KEPT` in the log); their builds are not.
+
+A WSL disk image never shrinks by itself: when the log warns about empty space,
+run `wsl --shutdown` and the printed `Optimize-VHD` command as administrator.
+
 ## Minimum supported Rust version (MSRV)
 
 The workspace declares `rust-version = "1.95"` in the root `Cargo.toml` (inherited by every crate), and `clippy.toml`'s `msrv` carries the same value so clippy rejects newer-than-MSRV APIs (e.g. `Duration::from_mins`, stabilised in 1.91). 1.95 is the *measured* minimum for the committed `Cargo.lock`, not a guess: the limiting crate is `sysinfo` 0.39 (declares 1.95; MSRV raised from 1.88 for the sysinfo/statrs bumps, issue #1869; `statrs` and its `nalgebra` tree left the lockfile in #2689), then `time`/`time-core`/`time-macros` (1.88; `time-core` also needs Cargo's edition-2024 support, so nothing below 1.85 can even parse the lockfile's manifests). `cargo +1.75.0 check --workspace --locked` fails at manifest parsing; `cargo +1.95.0 check --workspace --all-targets --locked` passes. List dependency floors with `cargo metadata --format-version 1 --locked` (the `rust_version` field).
