@@ -1,0 +1,120 @@
+{"name":"eventType 0","text":"none"}
+{"name":"eventType 1","text":"votePresent"}
+{"name":"eventType 2","text":"payloadPresent"}
+{"name":"eventType 3","text":"bundlePresent"}
+{"name":"eventType 4","text":"voteVerified"}
+{"name":"eventType 5","text":"payloadVerified"}
+{"name":"eventType 6","text":"bundleVerified"}
+{"name":"eventType 7","text":"roundInterruption"}
+{"name":"eventType 8","text":"timeout"}
+{"name":"eventType 9","text":"fastTimeout"}
+{"name":"eventType 10","text":"softThreshold"}
+{"name":"eventType 11","text":"certThreshold"}
+{"name":"eventType 12","text":"nextThreshold"}
+{"name":"eventType 13","text":"proposalCommittable"}
+{"name":"eventType 14","text":"proposalAccepted"}
+{"name":"eventType 15","text":"voteFiltered"}
+{"name":"eventType 16","text":"voteMalformed"}
+{"name":"eventType 17","text":"bundleFiltered"}
+{"name":"eventType 18","text":"bundleMalformed"}
+{"name":"eventType 19","text":"payloadRejected"}
+{"name":"eventType 20","text":"payloadMalformed"}
+{"name":"eventType 21","text":"payloadPipelined"}
+{"name":"eventType 22","text":"payloadAccepted"}
+{"name":"eventType 23","text":"proposalFrozen"}
+{"name":"eventType 24","text":"voteAccepted"}
+{"name":"eventType 25","text":"newRound"}
+{"name":"eventType 26","text":"newPeriod"}
+{"name":"eventType 27","text":"readStaging"}
+{"name":"eventType 28","text":"readPinned"}
+{"name":"eventType 29","text":"readLowestVote"}
+{"name":"eventType 30","text":"voteFilterRequest"}
+{"name":"eventType 31","text":"voteFilteredStep"}
+{"name":"eventType 32","text":"nextThresholdStatusRequest"}
+{"name":"eventType 33","text":"nextThresholdStatus"}
+{"name":"eventType 34","text":"freshestBundleRequest"}
+{"name":"eventType 35","text":"freshestBundle"}
+{"name":"eventType 36","text":"dumpVotesRequest"}
+{"name":"eventType 37","text":"dumpVotes"}
+{"name":"eventType 38","text":"wrappedAction"}
+{"name":"eventType 39","text":"checkpointReached"}
+{"name":"eventType 40","text":"readWantedPayloads"}
+{"name":"actionType 0","text":"noop"}
+{"name":"actionType 1","text":"ignore"}
+{"name":"actionType 2","text":"broadcast"}
+{"name":"actionType 3","text":"relay"}
+{"name":"actionType 4","text":"disconnect"}
+{"name":"actionType 5","text":"broadcastVotes"}
+{"name":"actionType 6","text":"verifyVote"}
+{"name":"actionType 7","text":"verifyPayload"}
+{"name":"actionType 8","text":"verifyBundle"}
+{"name":"actionType 9","text":"ensure"}
+{"name":"actionType 10","text":"stageDigest"}
+{"name":"actionType 11","text":"rezero"}
+{"name":"actionType 12","text":"attest"}
+{"name":"actionType 13","text":"assemble"}
+{"name":"actionType 14","text":"repropose"}
+{"name":"actionType 15","text":"checkpoint"}
+{"name":"empty","text":"none"}
+{"name":"message nil","text":"{T:voteVerified Err:<nil>}"}
+{"name":"filterableMessage nil","text":"{T:payloadPresent Err:<nil>}"}
+{"name":"payloadRejected nil","text":"payloadRejected: <nil>; CEIRC"}
+{"name":"payloadAccepted nil","text":"payloadAccepted: CEIRC"}
+{"name":"filtered nil","text":"bundleFiltered: <nil>"}
+{"name":"checkpoint nil","text":"checkpointReached"}
+{"name":"ignore nil","text":"ignore: <nil>"}
+{"name":"disconnect nil","text":"disconnect: <nil>"}
+{"name":"message short","text":"{T:voteVerified Err:bad}"}
+{"name":"filterableMessage short","text":"{T:payloadPresent Err:bad}"}
+{"name":"payloadRejected short","text":"payloadRejected: bad; CEIRC"}
+{"name":"payloadAccepted short","text":"payloadAccepted: CEIRC"}
+{"name":"filtered short","text":"bundleFiltered: bad"}
+{"name":"checkpoint short","text":"checkpointReached"}
+{"name":"ignore short","text":"ignore:   bad"}
+{"name":"disconnect short","text":"disconnect:   bad"}
+{"name":"message text","text":"{T:voteVerified Err:some \"quoted\" error}"}
+{"name":"filterableMessage text","text":"{T:payloadPresent Err:some \"quoted\" error}"}
+{"name":"payloadRejected text","text":"payloadRejected: some \"quoted\" error; CEIRC"}
+{"name":"payloadAccepted text","text":"payloadAccepted: CEIRC"}
+{"name":"filtered text","text":"bundleFiltered: some \"quoted\" error"}
+{"name":"checkpoint text","text":"checkpointReached"}
+{"name":"ignore text","text":"ignore: some \"quoted\" error"}
+{"name":"disconnect text","text":"disconnect: some \"quoted\" error"}
+{"name":"roundInterruption","text":"roundInterruption"}
+{"name":"timeout","text":"timeout"}
+{"name":"fastTimeout","text":"fastTimeout"}
+{"name":"newRound","text":"newRound"}
+{"name":"newPeriod","text":"newPeriod"}
+{"name":"readLowest","text":"readLowestVote: 1234 3"}
+{"name":"voteAccepted","text":"voteAccepted: 2\tIJBEEQSCIJ\tCEIRC"}
+{"name":"proposalAccepted","text":"proposalAccepted: CEIRC"}
+{"name":"proposalFrozen","text":"proposalFrozen"}
+{"name":"committable","text":"proposalCommittable"}
+{"name":"stagingValue","text":"readStaging: CEIRC"}
+{"name":"pinnedValue","text":"readPinned: CEIRC"}
+{"name":"wantedPayloads","text":"readWantedPayloads: 1234 3 IJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBDK4WCG4 2"}
+{"name":"threshold none","text":"none"}
+{"name":"threshold","text":"certThreshold: CEIRC"}
+{"name":"threshold bottom","text":"nextThreshold: AAAAA"}
+{"name":"voteFilterRequest","text":"voteFilterRequest: 2\tIJBEEQSCIJ\tCEIRC"}
+{"name":"filteredStep","text":"voteFilteredStep"}
+{"name":"nextThresholdStatusRequest","text":"nextThresholdStatusRequest"}
+{"name":"nextThresholdStatus","text":"nextThresholdStatus"}
+{"name":"freshestBundleRequest","text":"freshestBundleRequest"}
+{"name":"freshestBundle","text":"freshestBundle: (softThreshold: CEIRC)"}
+{"name":"dumpVotesRequest","text":"dumpVotesRequest"}
+{"name":"dumpVotes","text":"dumpVotes"}
+{"name":"noop","text":"noop"}
+{"name":"broadcast vote","text":"broadcast: AV"}
+{"name":"relay bundle","text":"relay: VB"}
+{"name":"relay payload","text":"relay: PP: {{}     3 IJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBDK4WCG4 IR3465CD7XW4WJYZAMCPUJVBYJYIT7A4ECWCK5XP3L73DMYAYZPA 2HWIKO546HCITK7N6CQXKZCDXOJZYO3VNARRFWRKE3KFB7ILGGKA}"}
+{"name":"broadcastVotes","text":"broadcastVotes: AV"}
+{"name":"verifyVote","text":"verifyVote"}
+{"name":"verifyPayload","text":"verifyPayload"}
+{"name":"verifyBundle","text":"verifyBundle"}
+{"name":"ensure","text":"ensure: IR346: 1234, 3, CEIRC"}
+{"name":"stageDigest","text":"stageDigest: CEIRC. 1234. 3"}
+{"name":"rezero","text":"rezero"}
+{"name":"attest","text":"attest 1234- 3- 2: CEIRC"}
+{"name":"assemble padded","text":"assemble   7- 0- 0: AAAAA"}
+{"name":"checkpointAction","text":"checkpoint"}

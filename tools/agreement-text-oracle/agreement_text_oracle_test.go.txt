@@ -1,0 +1,134 @@
+// Copyright (C) 2019-2026 Algorand Foundation Ltd.
+// Modifications Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// algod-rust is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// algod-rust is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with algod-rust.  If not, see <https://www.gnu.org/licenses/>.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// This file is NOT part of any Go module here: it is a template that
+// tools/agreement-text-oracle/run.sh copies, as
+// zz_agreement_text_oracle_test.go, into the pinned go-algorand checkout's
+// agreement package and runs there. Issue #2875.
+//
+// It writes what go's String() returns for the types of events and actions, and
+// for events and actions of every kind, to $TEXT_OUT as JSONL. The rows are
+// committed as crates/core/algo-agreement/tests/fixtures/texts.jsonl and
+// compared by crates/core/algo-agreement/tests/text_oracle_test.rs, which
+// builds the same values in the same order.
+
+package agreement
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/algorand/go-algorand/crypto"
+	"github.com/algorand/go-algorand/data/basics"
+	"github.com/algorand/go-algorand/protocol"
+)
+
+func TestAgreementTextOracle(t *testing.T) {
+	out, err := os.Create(os.Getenv("TEXT_OUT"))
+	require.NoError(t, err)
+	defer out.Close()
+	enc := json.NewEncoder(out)
+	enc.SetEscapeHTML(false)
+	row := func(name string, s fmt.Stringer) {
+		require.NoError(t, enc.Encode(struct {
+			Name string `json:"name"`
+			Text string `json:"text"`
+		}{name, s.String()}))
+	}
+
+	for i := none; i <= readWantedPayloads; i++ {
+		row(fmt.Sprintf("eventType %d", i), i)
+	}
+	for i := noop; i <= checkpoint; i++ {
+		row(fmt.Sprintf("actionType %d", i), i)
+	}
+
+	fill := func(b byte) (d crypto.Digest) {
+		for i := range d {
+			d[i] = b
+		}
+		return
+	}
+	pv := proposalValue{OriginalPeriod: 3, OriginalProposer: basics.Address(fill(0x42)), BlockDigest: fill(0x11), EncodingDigest: fill(0x22)}
+	rv := rawVote{Sender: basics.Address(fill(0x42)), Round: 1234, Period: 3, Step: cert, Proposal: pv}
+	var payload proposal
+	payload.unauthenticatedProposal.Block.BlockHeader.Round = 1234
+	payload.unauthenticatedProposal.OriginalPeriod = 3
+	payload.unauthenticatedProposal.OriginalProposer = basics.Address(fill(0x42))
+	certificate := Certificate{Round: 1234, Period: 3, Step: cert, Proposal: pv}
+
+	row("empty", emptyEvent{})
+	for _, e := range []struct {
+		name string
+		err  *serializableError
+	}{{"nil", nil}, {"short", makeSerErrStr("bad")}, {"text", makeSerErrStr(`some "quoted" error`)}} {
+		row("message "+e.name, messageEvent{T: voteVerified, Err: e.err})
+		row("filterableMessage "+e.name, filterableMessageEvent{messageEvent: messageEvent{T: payloadPresent, Err: e.err}})
+		row("payloadRejected "+e.name, payloadProcessedEvent{T: payloadRejected, Proposal: pv, Err: e.err})
+		row("payloadAccepted "+e.name, payloadProcessedEvent{T: payloadAccepted, Proposal: pv, Err: e.err})
+		row("filtered "+e.name, filteredEvent{T: bundleFiltered, Err: e.err})
+		row("checkpoint "+e.name, checkpointEvent{Round: 1234, Period: 3, Step: cert, Err: e.err})
+		row("ignore "+e.name, networkAction{T: ignore, Err: e.err})
+		row("disconnect "+e.name, networkAction{T: disconnect, Err: e.err})
+	}
+	row("roundInterruption", roundInterruptionEvent{Round: 1234})
+	row("timeout", timeoutEvent{T: timeout, Round: 1234})
+	row("fastTimeout", timeoutEvent{T: fastTimeout, Round: 1234})
+	row("newRound", newRoundEvent{})
+	row("newPeriod", newPeriodEvent{Period: 3, Proposal: pv})
+	row("readLowest", readLowestEvent{T: readLowestVote, Round: 1234, Period: 3})
+	row("voteAccepted", voteAcceptedEvent{Vote: vote{R: rv}})
+	row("proposalAccepted", proposalAcceptedEvent{Round: 1234, Period: 3, Proposal: pv})
+	row("proposalFrozen", proposalFrozenEvent{Proposal: pv})
+	row("committable", committableEvent{Proposal: pv})
+	row("stagingValue", stagingValueEvent{Round: 1234, Period: 3, Proposal: pv})
+	row("pinnedValue", pinnedValueEvent{Round: 1234, Proposal: pv})
+	row("wantedPayloads", wantedPayloadsEvent{Round: 1234, OriginalPeriod: 3, OriginalProposer: pv.OriginalProposer, EncodingDigests: []crypto.Digest{fill(1), fill(2)}})
+	row("threshold none", thresholdEvent{Proposal: pv})
+	row("threshold", thresholdEvent{T: certThreshold, Round: 1234, Period: 3, Step: cert, Proposal: pv})
+	row("threshold bottom", thresholdEvent{T: nextThreshold, Round: 1234, Period: 3, Step: next})
+	row("voteFilterRequest", voteFilterRequestEvent{RawVote: rv})
+	row("filteredStep", filteredStepEvent{T: voteFilteredStep})
+	row("nextThresholdStatusRequest", nextThresholdStatusRequestEvent{})
+	row("nextThresholdStatus", nextThresholdStatusEvent{Proposal: pv})
+	row("freshestBundleRequest", freshestBundleRequestEvent{})
+	row("freshestBundle", freshestBundleEvent{Ok: true, Event: thresholdEvent{T: softThreshold, Proposal: pv}})
+	row("dumpVotesRequest", dumpVotesRequestEvent{})
+	row("dumpVotes", dumpVotesEvent{})
+
+	row("noop", noopAction{})
+	row("broadcast vote", networkAction{T: broadcast, Tag: protocol.AgreementVoteTag, UnauthenticatedVote: unauthenticatedVote{R: rv}})
+	row("relay bundle", networkAction{T: relay, Tag: protocol.VoteBundleTag})
+	row("relay payload", networkAction{T: relay, Tag: protocol.ProposalPayloadTag, CompoundMessage: compoundMessage{Proposal: payload.unauthenticatedProposal}})
+	row("broadcastVotes", networkAction{T: broadcastVotes, Tag: protocol.AgreementVoteTag})
+	row("verifyVote", cryptoAction{T: verifyVote, Round: 1234, Period: 3, TaskIndex: 9})
+	row("verifyPayload", cryptoAction{T: verifyPayload, Round: 1234, Period: 3, Pinned: true})
+	row("verifyBundle", cryptoAction{T: verifyBundle, Round: 1234, Period: 3, Step: cert})
+	row("ensure", ensureAction{Payload: payload, Certificate: certificate})
+	row("stageDigest", stageDigestAction{Certificate: certificate})
+	row("rezero", rezeroAction{Round: 1234})
+	row("attest", pseudonodeAction{T: attest, Round: 1234, Period: 3, Step: cert, Proposal: pv})
+	row("assemble padded", pseudonodeAction{T: assemble, Round: 7, Period: 0, Step: propose})
+	row("checkpointAction", checkpointAction{Round: 1234, Period: 3, Step: cert})
+}

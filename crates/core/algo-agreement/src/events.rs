@@ -247,6 +247,11 @@ impl fmt::Display for SerializableError {
     }
 }
 
+/// An error as go's `%v` prints a `*serializableError`.
+pub(crate) fn error_text(err: &Option<SerializableError>) -> &str {
+    err.as_ref().map_or("<nil>", |e| &e.0)
+}
+
 impl std::error::Error for SerializableError {}
 
 impl SerializableError {
@@ -609,7 +614,7 @@ impl MessageEvent {
 
 impl fmt::Display for MessageEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{{T:{} Err:{:?}}}", self.t, self.err)
+        write!(f, "{{T:{} Err:{}}}", self.t, error_text(&self.err))
     }
 }
 
@@ -791,11 +796,11 @@ impl fmt::Display for VoteAcceptedEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}: {}\t{:?}\t{:?}",
+            "{}: {}\t{:.10}\t{:.5}",
             EventType::VoteAccepted,
-            self.vote.raw_vote.step,
-            self.vote.raw_vote.sender,
-            self.vote.raw_vote.proposal.block_digest,
+            self.vote.raw_vote.step.0,
+            self.vote.raw_vote.sender.to_string(),
+            self.vote.raw_vote.proposal.block_digest.to_string(),
         )
     }
 }
@@ -838,9 +843,9 @@ impl fmt::Display for ProposalAcceptedEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}: {:?}",
+            "{}: {:.5}",
             EventType::ProposalAccepted,
-            self.proposal.block_digest,
+            self.proposal.block_digest.to_string()
         )
     }
 }
@@ -943,15 +948,11 @@ impl Default for PayloadProcessedEvent {
 
 impl fmt::Display for PayloadProcessedEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: ", self.t)?;
         if self.t == EventType::PayloadRejected {
-            write!(
-                f,
-                "{}: {:?}; {:?}",
-                self.t, self.err, self.proposal.block_digest,
-            )
-        } else {
-            write!(f, "{}: {:?}", self.t, self.proposal.block_digest)
+            write!(f, "{}; ", error_text(&self.err))?;
         }
+        write!(f, "{:.5}", self.proposal.block_digest.to_string())
     }
 }
 
@@ -970,7 +971,7 @@ pub struct FilteredEvent {
 
 impl fmt::Display for FilteredEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {:?}", self.t, self.err)
+        write!(f, "{}: {}", self.t, error_text(&self.err))
     }
 }
 
@@ -1007,9 +1008,9 @@ impl fmt::Display for StagingValueEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}: {:?}",
+            "{}: {:.5}",
             EventType::ReadStaging,
-            self.proposal.block_digest
+            self.proposal.block_digest.to_string()
         )
     }
 }
@@ -1044,9 +1045,9 @@ impl fmt::Display for PinnedValueEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}: {:?}",
+            "{}: {:.5}",
             EventType::ReadPinned,
-            self.proposal.block_digest
+            self.proposal.block_digest.to_string()
         )
     }
 }
@@ -1077,7 +1078,7 @@ impl fmt::Display for WantedPayloadsEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}: {} {} {:?} {}",
+            "{}: {} {} {} {}",
             EventType::ReadWantedPayloads,
             self.round.0,
             self.original_period.0,
@@ -1199,10 +1200,11 @@ impl ThresholdEvent {
 
 impl fmt::Display for ThresholdEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.t {
-            EventType::None => write!(f, "{}", EventType::None),
-            _ => write!(f, "{}: {:?}", self.t, self.proposal.block_digest),
+        write!(f, "{}", self.t)?;
+        if self.t != EventType::None {
+            write!(f, ": {:.5}", self.proposal.block_digest.to_string())?;
         }
+        Ok(())
     }
 }
 
@@ -1219,11 +1221,11 @@ impl fmt::Display for VoteFilterRequestEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}: {}\t{:?}\t{:?}",
+            "{}: {}\t{:.10}\t{:.5}",
             EventType::VoteFilterRequest,
-            self.raw_vote.step,
-            self.raw_vote.sender,
-            self.raw_vote.proposal.block_digest,
+            self.raw_vote.step.0,
+            self.raw_vote.sender.to_string(),
+            self.raw_vote.proposal.block_digest.to_string(),
         )
     }
 }
@@ -1503,47 +1505,6 @@ impl fmt::Display for Event {
     }
 }
 
-/// Creates a zeroed event of a given type.
-///
-/// Mirrors Go's `zeroEvent`.
-pub fn zero_event(t: EventType) -> Event {
-    match t {
-        EventType::None => Event::Empty(EmptyEvent),
-        EventType::VotePresent
-        | EventType::VoteVerified
-        | EventType::PayloadPresent
-        | EventType::PayloadVerified
-        | EventType::BundlePresent
-        | EventType::BundleVerified => Event::Message(MessageEvent::default()),
-        EventType::RoundInterruption => Event::RoundInterruption(RoundInterruptionEvent::default()),
-        EventType::Timeout | EventType::FastTimeout => Event::Timeout(TimeoutEvent::default()),
-        EventType::NewRound => Event::NewRound(NewRoundEvent),
-        EventType::NewPeriod => Event::NewPeriod(NewPeriodEvent::default()),
-        EventType::VoteAccepted => Event::VoteAccepted(VoteAcceptedEvent {
-            vote: Vote::default(),
-            proto: String::new(),
-        }),
-        EventType::ProposalAccepted => Event::ProposalAccepted(ProposalAcceptedEvent::default()),
-        EventType::ProposalFrozen => Event::ProposalFrozen(ProposalFrozenEvent::default()),
-        EventType::ProposalCommittable => Event::Committable(CommittableEvent::default()),
-        EventType::PayloadRejected | EventType::PayloadPipelined | EventType::PayloadAccepted => {
-            Event::PayloadProcessed(PayloadProcessedEvent::default())
-        }
-        EventType::VoteFiltered | EventType::BundleFiltered => {
-            Event::Filtered(FilteredEvent::default())
-        }
-        EventType::SoftThreshold | EventType::CertThreshold | EventType::NextThreshold => {
-            Event::Threshold(ThresholdEvent::default())
-        }
-        EventType::CheckpointReached => Event::Checkpoint(CheckpointEvent::default()),
-        EventType::ReadStaging => Event::StagingValue(StagingValueEvent::default()),
-        EventType::ReadPinned => Event::PinnedValue(PinnedValueEvent::default()),
-        EventType::ReadLowestVote => Event::ReadLowest(ReadLowestEvent::default()),
-        EventType::ReadWantedPayloads => Event::WantedPayloads(WantedPayloadsEvent::default()),
-        _ => panic!("bad event type: {t}"),
-    }
-}
-
 /// The timestamp assigned to messages that arrive for round R+1 while the
 /// current player is still waiting for quorum on R.
 ///
@@ -1671,26 +1632,6 @@ mod tests {
     fn serializable_error_display() {
         let err = SerializableError::new("test error");
         assert_eq!(format!("{err}"), "test error");
-    }
-
-    #[test]
-    fn zero_event_none() {
-        let e = zero_event(EventType::None);
-        assert_eq!(e.event_type(), EventType::None);
-    }
-
-    #[test]
-    fn zero_event_vote_present() {
-        let e = zero_event(EventType::VotePresent);
-        // The event_type is determined by the inner MessageEvent's t field,
-        // which defaults to None. This matches Go's zeroEvent behavior.
-        assert!(matches!(e, Event::Message(_)));
-    }
-
-    #[test]
-    fn zero_event_threshold() {
-        let e = zero_event(EventType::SoftThreshold);
-        assert!(matches!(e, Event::Threshold(_)));
     }
 
     #[test]

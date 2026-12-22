@@ -61,7 +61,8 @@ use algo_agreement::router::RootRouter;
 use algo_agreement::stubs::StubBlockFactory;
 use algo_agreement::traits::{CryptoBundleRequest, CryptoVerifier, VOTE_BUNDLE_TAG};
 use algo_agreement::{
-    Period, Step, UnauthenticatedBundle, UnauthenticatedVote, Vote, VoteAuthenticator, BOTTOM, NEXT,
+    EquivocationVoteAuthenticator, Period, Step, UnauthenticatedBundle, UnauthenticatedVote, Vote,
+    VoteAuthenticator, BOTTOM, NEXT,
 };
 use algo_types::{ConsensusParams, Round};
 
@@ -92,6 +93,18 @@ fn make_next_votes(
     salt: u64,
     proposal: algo_agreement::ProposalValue,
 ) -> (TestLedger, Vec<Vote>, Vec<UnauthenticatedVote>) {
+    let (ledger, mut votes) = make_next_votes_for_each(n, salt, &[proposal]);
+    let (votes, unauth) = votes.remove(0);
+    (ledger, votes, unauth)
+}
+
+/// The votes of the same `n` accounts for each of `proposals`.
+#[allow(clippy::type_complexity)]
+fn make_next_votes_for_each(
+    n: usize,
+    salt: u64,
+    proposals: &[algo_agreement::ProposalValue],
+) -> (TestLedger, Vec<(Vec<Vote>, Vec<UnauthenticatedVote>)>) {
     let params = v41_params();
     let accounts = generate_n_accounts(n, Round(0), Round(1000), 10_000, salt);
     let ledger = TestLedger::new(
@@ -109,18 +122,21 @@ fn make_next_votes(
         pseudo.register_signing_keys(addr, keys);
     }
 
-    let events = pseudo
-        .make_votes(Round(1), Period(0), NEXT, proposal, None)
-        .expect("make_votes for next step");
-
-    let mut votes = Vec::new();
-    let mut unauth = Vec::new();
-    for ev in events {
-        let v = ev.input.vote.expect("make_votes emits verified votes");
-        votes.push(v);
-        unauth.push(ev.input.unauthenticated_vote);
-    }
-    (ledger, votes, unauth)
+    let votes = proposals
+        .iter()
+        .map(|proposal| {
+            pseudo
+                .make_votes(Round(1), Period(0), NEXT, *proposal, None)
+                .expect("make_votes for next step")
+                .into_iter()
+                .map(|ev| {
+                    let vote = ev.input.vote.expect("make_votes emits verified votes");
+                    (vote, ev.input.unauthenticated_vote)
+                })
+                .unzip()
+        })
+        .collect();
+    (ledger, votes)
 }
 
 fn bundle_from_votes(unauth: &[UnauthenticatedVote]) -> UnauthenticatedBundle {
@@ -450,4 +466,112 @@ fn partitioned_player_rebroadcasts_freshest_bundle() {
          (Go partitionPolicy); actions: {}",
         actions.len()
     );
+}
+
+/// The vote pair of `a` and `b`, two votes of one sender.
+fn equivocation_pair(
+    a: &UnauthenticatedVote,
+    b: &UnauthenticatedVote,
+) -> EquivocationVoteAuthenticator {
+    assert_eq!(a.raw_vote.sender, b.raw_vote.sender);
+    EquivocationVoteAuthenticator {
+        sender: a.raw_vote.sender,
+        cred: a.cred.clone(),
+        sigs: [a.sig.clone(), b.sig.clone()],
+        proposals: [a.raw_vote.proposal, b.raw_vote.proposal],
+    }
+}
+
+fn some_proposal(n: u8) -> algo_agreement::ProposalValue {
+    algo_agreement::ProposalValue {
+        block_digest: algo_types::Digest([n; 32]),
+        ..BOTTOM
+    }
+}
+
+/// go `TestBundleCertificationWithEquivocationVotes` and the pair checks of
+/// `unauthenticatedEquivocationVote.verify`, on a bundle received from a peer:
+/// a genuine pair counts its weight once and comes back as two votes, and a
+/// pair of two identical votes, a pair with a bad signature on either side and
+/// a second vote by the sender of a pair are refused.
+#[test]
+fn equivocation_pairs_in_a_bundle_are_judged_as_in_go() {
+    let (ledger, mut runs) =
+        make_next_votes_for_each(6, 0x2875, &[some_proposal(1), some_proposal(2)]);
+    let (_, b) = runs.remove(1);
+    let (votes, a) = runs.remove(0);
+    let vote_b_of = |uv: &UnauthenticatedVote| {
+        b.iter()
+            .find(|v| v.raw_vote.sender == uv.raw_vote.sender)
+            .expect("the same accounts are selected for both proposals")
+            .clone()
+    };
+    let params = v41_params();
+    let weight = |votes: &[Vote]| votes.iter().map(|v| v.cred.weight).sum::<u64>();
+    assert!(NEXT.reaches_quorum(&params, weight(&votes)));
+
+    let with_pairs = |pairs: Vec<EquivocationVoteAuthenticator>, votes: &[UnauthenticatedVote]| {
+        let mut ub = bundle_from_votes_for(votes, some_proposal(3));
+        ub.equivocation_votes = pairs;
+        ub
+    };
+    let genuine: Vec<_> = a
+        .iter()
+        .map(|uv| equivocation_pair(uv, &vote_b_of(uv)))
+        .collect();
+
+    // Every voter equivocated: the weight of the pairs alone is a quorum.
+    let result = verify_bundle_via(&ledger, with_pairs(genuine.clone(), &[]));
+    assert!(result.err.is_none(), "{:?}", result.err);
+    let out = result.message.verified_bundle_votes;
+    assert_eq!(out.len(), 2 * genuine.len());
+    for (pair, two) in genuine.iter().zip(out.chunks(2)) {
+        for (i, vote) in two.iter().enumerate() {
+            assert_eq!(vote.raw_vote.sender, pair.sender);
+            assert_eq!(vote.raw_vote.proposal, pair.proposals[i]);
+            assert_eq!(vote.sig, pair.sigs[i]);
+        }
+        assert_eq!(two[0].cred.weight, two[1].cred.weight);
+    }
+
+    let refused = |what: &str, ub: UnauthenticatedBundle| {
+        let result = verify_bundle_via(&ledger, ub);
+        assert!(result.err.is_some(), "{what} was accepted");
+        assert!(!result.cancelled);
+        assert!(result.message.verified_bundle_votes.is_empty());
+    };
+
+    // A pair counts once, not twice.
+    let mut few = 0;
+    while NEXT.reaches_quorum(&params, 2 * weight(&votes[..few]))
+        == NEXT.reaches_quorum(&params, weight(&votes[..few]))
+    {
+        few += 1;
+        assert!(few <= votes.len(), "no number of votes tells one from two");
+    }
+    refused(
+        "a quorum of doubled weight",
+        with_pairs(genuine[..few].to_vec(), &[]),
+    );
+
+    let mut pairs = genuine.clone();
+    pairs[0] = equivocation_pair(&a[0], &a[0]);
+    refused("a pair of identical votes", with_pairs(pairs, &[]));
+
+    for side in 0..2 {
+        let mut pairs = genuine.clone();
+        pairs[1].sigs[side] = pairs[1].sigs[1 - side].clone();
+        refused(
+            "a pair with a signature of the other vote",
+            with_pairs(pairs, &[]),
+        );
+    }
+
+    let mut pairs = genuine.clone();
+    pairs.push(genuine[0].clone());
+    refused("the same pair twice", with_pairs(pairs, &[]));
+
+    let mut ub = with_pairs(genuine.clone(), &a[..1]);
+    ub.proposal = some_proposal(1);
+    refused("a vote by the sender of a pair", ub);
 }
