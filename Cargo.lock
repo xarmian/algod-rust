@@ -80,7 +80,6 @@ name = "algo-abi"
 version = "0.1.0"
 dependencies = [
  "algo-avm",
- "algo-codec",
  "algo-types",
  "base64 0.23.1",
  "num-bigint 0.5.1",

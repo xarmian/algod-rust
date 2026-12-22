@@ -563,7 +563,7 @@ fn json_byte((kind, token): (&str, &[u8]), place: &str) -> Result<u8, String> {
 fn json_bytes(json: &[u8]) -> Result<Vec<u8>, String> {
     let (kind, token) = json_value(json)?;
     if kind == "string" {
-        return algo_codec::go_codec_json::go_base64_decode(&json_unquote(token)).map_err(|at| {
+        return algo_types::go_base64::decode(&json_unquote(token)).map_err(|at| {
             let error = cannot_unmarshal(kind, "[]uint8");
             format!("{error}: illegal base64 data at input byte {at}")
         });

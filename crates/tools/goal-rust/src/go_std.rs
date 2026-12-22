@@ -123,7 +123,7 @@ fn write_opened(
 
 /// go's `base64.StdEncoding.DecodeString`.
 pub fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
-    algo_codec::go_codec_json::go_base64_decode(text.as_bytes())
+    algo_types::go_base64::decode(text.as_bytes())
         .map_err(|at| format!("illegal base64 data at input byte {at}"))
 }
 
