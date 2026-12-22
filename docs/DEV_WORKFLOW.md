@@ -237,8 +237,9 @@ Docker images and the unused build cache; the log is `logs/cleanup_disk.log`. On
 `scripts/clean_rust_builds.sh --repo .` from cron. Worktrees with uncommitted
 or unmerged work are kept (listed as `KEPT` in the log); their builds are not.
 
-A WSL disk image never shrinks by itself: when the log warns about empty space,
-run `wsl --shutdown` and the printed `Optimize-VHD` command as administrator.
+A WSL disk image never shrinks by itself. The cleanup compacts it when the
+distro was not running; otherwise the log prints the command to run. It stops
+only that distro and needs no administrator.
 
 ## Minimum supported Rust version (MSRV)
 

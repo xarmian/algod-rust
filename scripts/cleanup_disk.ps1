@@ -18,9 +18,12 @@ See the LICENSE-MIT file in the repository root for the full license text.
        is shared by all projects on the machine; only cache is deleted.
        Volumes are never touched.
     4. Removes Claude session temp directories older than -TempRetentionDays.
-    5. Logs to logs/cleanup_disk.log, with a warning when free space stays low
-       or when a WSL disk image is much larger than its content (Windows only
-       gets that space back by compacting the image, which needs WSL stopped).
+    5. Logs to logs/cleanup_disk.log, with a warning when free space stays low.
+
+    Windows only gets space freed inside WSL back when the distro's disk image
+    is compacted, which stops that distro (no other one). Step 1 does it when
+    the image holds over 50 GB of empty space, but only for a distro that was
+    not running before this script started it; otherwise it logs the command.
 
     When free space is below -MinFreeGB, every build directory that has been
     idle for 2 hours is deleted, not only those over the age or size limit.
@@ -101,6 +104,7 @@ if (Test-Path $gitBash) {
 # 1b. WSL clones. The script is run from this checkout, not from the clone,
 # which may be older.
 $installed = @(wsl.exe --list --quiet 2>$null | ForEach-Object { $_.Trim() })
+$running = @(wsl.exe --list --running --quiet 2>$null | ForEach-Object { $_.Trim() })
 $full = [IO.Path]::GetFullPath("$PSScriptRoot\clean_rust_builds.sh")
 $wslScript = '/mnt/' + $full.Substring(0, 1).ToLower() + $full.Substring(2).Replace('\', '/')
 foreach ($d in $WslDistro) {
@@ -117,7 +121,14 @@ foreach ($d in $WslDistro) {
     if ($image -and $usedKB) {
         $slack = [math]::Round($image.Length / 1GB - [double]$usedKB / 1MB)
         if ($slack -gt 50) {
-            Write-Log "WARNING: $d image holds about $slack GB of empty space; to return it to Windows: wsl --shutdown, then (admin) Optimize-VHD -Path '$($image.FullName)' -Mode Full"
+            if ($DryRun -or $running -contains $d) {
+                Write-Log "WARNING: $d image holds about $slack GB of empty space; to return it to Windows, close $d and run: wsl --terminate $d; wsl --manage $d --compact"
+            } else {
+                wsl.exe --terminate $d | Out-Null
+                wsl.exe --manage $d --compact 2>&1 | Out-Null
+                if ($LASTEXITCODE -eq 0) { Write-Log "  ${d}: compacted the disk image (about $slack GB)" }
+                else { Write-Log "ERROR: compacting $d failed ($LASTEXITCODE)" }
+            }
         }
     }
 }
