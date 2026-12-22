@@ -6599,10 +6599,10 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
             // the comment above the `app_addr` computation for why this
             // must run here, per-txn, rather than once for the whole group
             // before any member executes).
-            let unclaimed = self.store.get_or_default_account(&txns[i].txn.sender);
+            let sender = txns[i].txn.sender;
             {
-                let sender = txns[i].txn.sender;
-                let authorizer = unclaimed.auth_addr.map_or(sender.0, |a| a.0);
+                let auth_addr = self.store.get_or_default_account(&sender).auth_addr;
+                let authorizer = auth_addr.map_or(sender.0, |a| a.0);
                 if authorizer != app_addr {
                     self.rollback_inner_group(
                         snapshot,
@@ -6623,98 +6623,37 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                 }
             }
 
-            // Rewards pass (issue #1731). go's `roundCowState.Perform`
-            // (`ledger/eval/applications.go`) runs `takeFee` -> `Move`
-            // (`ledger/eval/eval.go` L567-618) and `apply.Payment` -> `Move`
-            // for inner transactions exactly as for top-level ones, so every
-            // participant is brought up to the block's rewards level and the
-            // inner ApplyData records Sender/Receiver/CloseRewards. Runs
-            // before the fee, like the top-level pass.
-            {
-                let participants = crate::apply::reward_participants(&txns[i].txn);
-                let pass = match crate::apply::apply_rewards_pass(
-                    self.store,
-                    &txns[i].txn,
-                    &participants,
-                    self.rewards_level,
-                    &self.consensus,
-                ) {
-                    Ok(pass) => pass,
-                    Err(e) => {
-                        self.rollback_inner_group(
-                            snapshot,
-                            &mut txns,
-                            &extra_created_asset_ids,
-                            &extra_created_app_ids,
-                        );
-                        let err_msg = e.to_string();
-                        if let Some(p) = self.tracer_ptr {
-                            unsafe { &mut *p }.after_txn(i, Some(&err_msg));
-                            unsafe { &mut *p }.after_txn_group(Some(&err_msg));
-                        }
-                        return Err(e);
-                    }
-                };
-                txns[i].sender_rewards = pass.sender_rewards;
-                txns[i].receiver_rewards = pass.receiver_rewards;
-                txns[i].close_rewards = pass.close_rewards;
-                // The claim never touches the pool: go withdraws a block's
-                // rewards from it once, in `StartEvaluator` (issue #2116,
-                // `apply::withdraw_block_rewards`).
-            }
-
-            // Deduct fee from sender to fee_sink (matches go-algorand takeFee).
+            // go `roundCowState.Perform` takes the fee as for a top-level
+            // transaction, which claims the sender's rewards.
             let fee = txns[i].txn.fee;
-            if fee > 0 {
-                if fee_sink.is_zero() {
-                    self.rollback_inner_group(
-                        snapshot,
-                        &mut txns,
-                        &extra_created_asset_ids,
-                        &extra_created_app_ids,
-                    );
-                    let err_msg = format!("inner tx {}: fee_sink not configured (zero address)", i);
-                    if let Some(p) = self.tracer_ptr {
-                        unsafe { &mut *p }.after_txn_group(Some(&err_msg));
-                    }
-                    return Err(AlgoError::Avm { message: err_msg });
+            if let Err(e) = crate::apply::move_algos(
+                self.store,
+                &sender,
+                &fee_sink,
+                fee,
+                crate::apply::MoveContext {
+                    round,
+                    rewards_level: self.rewards_level,
+                    consensus: &self.consensus,
+                },
+                Some(&mut txns[i].sender_rewards),
+                None,
+            ) {
+                let (err_msg, failure) = inner_txn_failure(i, &txns[i].txn, &e);
+                self.rollback_inner_group(
+                    snapshot,
+                    &mut txns,
+                    &extra_created_asset_ids,
+                    &extra_created_app_ids,
+                );
+                if let Some(p) = self.tracer_ptr {
+                    unsafe { &mut *p }.after_txn(i, Some(&err_msg));
+                    unsafe { &mut *p }.after_txn_group(Some(&err_msg));
                 }
-                let sender = txns[i].txn.sender;
-                let mut sender_acct = self.store.get_or_default_account(&sender);
-                if sender_acct.micro_algos < fee {
-                    // go: the fee `Move` of `takeFee` fails with a
-                    // `ledgercore.OverspendError`, reported by the inner group
-                    // as `inner tx <i> failed: <err>`, with the account as it
-                    // was without its rewards.
-                    txns[i].receiver_rewards = 0;
-                    txns[i].close_rewards = 0;
-                    let overspend = AlgoError::Eval {
-                        message: algo_validate::overspend::overspend_error_text(
-                            &sender, &unclaimed, fee,
-                        ),
-                    };
-                    let (err_msg, failure) = inner_txn_failure(i, &txns[i].txn, &overspend);
-                    self.rollback_inner_group(
-                        snapshot,
-                        &mut txns,
-                        &extra_created_asset_ids,
-                        &extra_created_app_ids,
-                    );
-                    if let Some(p) = self.tracer_ptr {
-                        unsafe { &mut *p }.after_txn(i, Some(&err_msg));
-                        unsafe { &mut *p }.after_txn_group(Some(&err_msg));
-                    }
-                    return Err(failure);
-                }
-                sender_acct.micro_algos -= fee;
-                self.store.set_account(&sender, sender_acct);
-
-                let mut sink_acct = self.store.get_or_default_account(&fee_sink);
-                sink_acct.micro_algos += fee;
-                self.store.set_account(&fee_sink, sink_acct);
-                if sender != fee_sink {
-                    self.fees_collected = self.fees_collected.saturating_add(fee);
-                }
+                return Err(failure);
+            }
+            if sender != fee_sink {
+                self.fees_collected = self.fees_collected.saturating_add(fee);
             }
 
             // Handle RekeyTo BEFORE type-specific dispatch (matches
@@ -6945,19 +6884,20 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                 }
             } else {
                 let stxn = &mut txns[i];
-                let mut ad = crate::apply::InnerApplyData::default();
+                let mut ad = crate::apply::InnerApplyData {
+                    sender_rewards: stxn.sender_rewards,
+                    ..Default::default()
+                };
                 let result = match stxn.txn.txn_type.as_str() {
                     "pay" => {
                         let closing =
                             crate::apply::closing_record(&*self.store, &stxn.txn, self.generate);
-                        apply_pay(
-                            self.store,
-                            &stxn.txn,
-                            self.rewards_level,
-                            &self.consensus,
-                            &mut ad,
-                        )
-                        .and_then(|()| {
+                        let block = crate::apply::MoveContext {
+                            round,
+                            rewards_level: self.rewards_level,
+                            consensus: &self.consensus,
+                        };
+                        apply_pay(self.store, &stxn.txn, block, &mut ad).and_then(|()| {
                             crate::apply::check_close_min_balance(
                                 closing.as_ref(),
                                 &stxn.txn.sender,
@@ -6967,7 +6907,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                     }
                     "axfer" => apply_axfer(self.store, &stxn.txn, &self.consensus, &mut ad),
                     "acfg" => apply_acfg(self.store, &stxn.txn, self.txn_counter, &self.consensus)
-                        .map(|created| ad = created),
+                        .map(|created| ad.config_asset = created.config_asset),
                     "afrz" => apply_afrz(self.store, &stxn.txn).map(drop),
                     "keyreg" => {
                         apply_keyreg(self.store, &stxn.txn, round, &self.consensus).map(drop)
@@ -6995,6 +6935,9 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                 stxn.apply_data_config_asset = ad.config_asset;
                 stxn.closing_amount = ad.closing_amount;
                 stxn.asset_closing_amount = ad.asset_closing_amount;
+                stxn.sender_rewards = ad.sender_rewards;
+                stxn.receiver_rewards = ad.receiver_rewards;
+                stxn.close_rewards = ad.close_rewards;
                 match result {
                     Ok(()) => {
                         // P1-3: Track non-app creates too (acfg assets).
@@ -14916,51 +14859,6 @@ mod tests {
         assert_eq!(
             rcv_holding.amount, 0,
             "asset receiver holding should be rolled back to 0"
-        );
-    }
-
-    // ---- P1-2: fee deduction with zero fee_sink errors ----
-
-    #[test]
-    fn inner_txn_fee_deduction_errors_when_fee_sink_is_zero() {
-        // When fee_sink is Address::ZERO, inner txn submission with fee > 0
-        // should error rather than silently skipping fee deduction.
-        let txn = pay_txn_naming(&[[30u8; 32]], &[]);
-        let mut store = LedgerState::new();
-
-        let app_addr = Address(app_address(42));
-        store.set_account(
-            &app_addr,
-            AccountData {
-                micro_algos: 10_000_000,
-                ..Default::default()
-            },
-        );
-
-        let mut ctx = make_context(&mut store, vec![txn]);
-        // Do NOT set fee_sink — it stays as Address::ZERO.
-        // No fee_credit: per issue #988, credit shrinks the *default* fee
-        // at itxn_begin time, and this test's point is that a genuinely
-        // nonzero fee actually gets deducted (hitting the zero-fee_sink
-        // error) -- so leave nothing to shrink the default fee away.
-        ctx.fee_credit = 0;
-
-        ctx.itxn_begin().unwrap();
-        ctx.itxn_field(16, TealValue::Uint(1)).unwrap(); // TypeEnum = pay
-        ctx.itxn_field(7, TealValue::Bytes([30u8; 32].to_vec()))
-            .unwrap(); // Receiver
-        ctx.itxn_field(8, TealValue::Uint(100)).unwrap(); // Amount
-
-        let result = ctx.itxn_submit();
-        assert!(
-            result.is_err(),
-            "itxn_submit should fail when fee_sink is zero"
-        );
-        let err_msg = result.unwrap_err().to_string();
-        assert!(
-            err_msg.contains("fee_sink not configured"),
-            "error should mention fee_sink: {}",
-            err_msg
         );
     }
 

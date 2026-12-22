@@ -364,19 +364,18 @@ fn test_close_remainder_sender_eq_close_to() {
     );
     let ctx = ApplyContext::new_replay(0, fee_sink, 1);
 
-    // close_remainder_to == sender: after paying amount+fee, remainder goes
-    // back to sender. The close logic zeroes sender first, then credits close_to.
+    // `WellFormed` refuses it earlier; go's `Payment` finds the balance it
+    // moved back again and refuses it too.
     let mut stx = pay_txn(sender, receiver, 100_000, 1_000);
     stx.txn.close_remainder_to = sender;
 
-    apply_transaction(&mut state, &stx, &ctx, 0).unwrap();
-
-    // sender balance after debit: 1_000_000 - 100_000 - 1_000 = 899_000
-    // close logic: remainder = 899_000, set to 0, then credit close_to (== sender) += 899_000
-    // So sender ends with 899_000.
-    assert_eq!(state.get_account(&sender).unwrap().micro_algos, 899_000);
-    assert_eq!(state.get_account(&receiver).unwrap().micro_algos, 100_000);
-    assert_eq!(state.get_account(&fee_sink).unwrap().micro_algos, 1_000);
+    let e = apply_transaction(&mut state, &stx, &ctx, 0).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "balance 899000 still not zero after CloseRemainderTo"
+    );
+    assert_eq!(state.get_account(&sender).unwrap().micro_algos, 1_000_000);
+    assert_eq!(state.get_account(&receiver).unwrap().micro_algos, 0);
 }
 
 // ---------------------------------------------------------------------------

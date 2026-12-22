@@ -35,7 +35,7 @@ use std::path::PathBuf;
 
 use algo_ledger::apply_stateproof::apply_state_proof;
 use algo_ledger::{ApplyContext, LedgerState, LedgerStore};
-use algo_types::Address;
+use algo_types::{AccountData, Address};
 
 fn fixture(name: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -163,7 +163,13 @@ fn applying_a_genuine_state_proof_advances_the_transaction_counter() {
         consensus.state_proof_interval,
     )
     .unwrap();
-    let mut ctx = ApplyContext::new_replay(0, Address::ZERO, stpf_block.round.0);
+    let fee_sink = Address([0xfe; 32]);
+    let funded = AccountData {
+        micro_algos: 5_000_000,
+        ..Default::default()
+    };
+    store.set_account(&fee_sink, funded);
+    let mut ctx = ApplyContext::new_replay(7, fee_sink, stpf_block.round.0);
     ctx.validate = true;
     ctx.txn_counter.set(1000);
     algo_ledger::apply::apply_transaction(&mut store, &stpf_block.payset[0], &ctx, 0)
@@ -173,4 +179,7 @@ fn applying_a_genuine_state_proof_advances_the_transaction_counter() {
         1001,
         "a state proof transaction must advance the running transaction counter"
     );
+    // go takes its fee of zero like any other, which writes the fee sink.
+    let sink = store.get_account(&fee_sink).unwrap();
+    assert_eq!((sink.micro_algos, sink.rewards_base), (5_000_035, 7));
 }
