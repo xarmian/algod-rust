@@ -384,6 +384,7 @@ func main() {
 	groupEffectsOracle()
 	// The issue #2807 structured error data oracle (apperrdata.go) too.
 	appErrDataOracle()
+	appOpsOracle()
 	// The issue #2148 oracle (pastround.go) too.
 	pastRoundOracle()
 	// The issue #2499 ClearState pooled-budget oracle (clearstatepool.go) too.

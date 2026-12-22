@@ -28,6 +28,7 @@
 //!   with forward-secure deletion, matching go-algorand's `crypto/onetimesig.go`.
 //! - **Sortition** — VRF-based committee selection.
 
+pub mod ed25519;
 mod f128;
 pub mod kdf;
 mod keys_builder;

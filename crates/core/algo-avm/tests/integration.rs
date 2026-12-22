@@ -109,7 +109,7 @@ fn test_fibonacci_via_scratch() {
     // done:
     //   load a, return
     //
-    // We'll use version 3 (has pushint, store, load, bnz, bz, b).
+    // Version 4 is the first with backward branches.
     //
     // Instruction layout (byte offsets):
     //   0: pushint 0       (0x81, 0x00)  2 bytes
@@ -208,7 +208,7 @@ fn test_fibonacci_via_scratch() {
         0x12, // ==
         0x43, // return
     ];
-    let result = run_program(3, code).unwrap();
+    let result = run_program(4, code).unwrap();
     assert!(result, "fib(10) should be 55");
 }
 
@@ -341,7 +341,7 @@ fn test_budget_exhaustion() {
     //   0: pushint 1  (0x81, 0x01)  2 bytes
     //   2: pop         (0x48)        1 byte
     //   3: b -6        (0x42, 0xFF, 0xFA)  3 bytes -> target = 6 + (-6) = 0
-    let mut raw = vec![3u8]; // version
+    let mut raw = vec![4u8]; // backward branches start at version 4
     raw.extend_from_slice(&[
         0x81, 0x01, // pushint 1
         0x48, // pop

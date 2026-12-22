@@ -20,6 +20,8 @@ name: Simulate rewards oracle drift check
 # (fixtures/group_effects/oracle.json, groupeffects.go).
 # Issue #2807 adds the structured error data of refused groups
 # (fixtures/app_error_data/oracle.json, apperrdata.go).
+# Issue #2875 adds the application opcodes over generated programs
+# (fixtures/simulate_app_ops/oracle.jsonl, appops.go).
 #
 # Issue #2451: the same job re-runs tools/pq-failure-text-oracle (a test file
 # staged into the go-algorand checkout's ledger/simulation package) and diffs
@@ -55,6 +57,7 @@ on:
       - "crates/core/algo-ledger/tests/fixtures/simulate_past_round/**"
       - "crates/core/algo-ledger/tests/fixtures/group_effects/**"
       - "crates/core/algo-ledger/tests/fixtures/app_error_data/**"
+      - "crates/core/algo-ledger/tests/fixtures/simulate_app_ops/**"
       - "tools/pq-failure-text-oracle/**"
       - "crates/core/algo-validate/tests/fixtures/pq_failure_texts.jsonl"
       - ".github/workflows/simulate-rewards-oracle.yml"
@@ -75,6 +78,7 @@ on:
       - "crates/core/algo-ledger/tests/fixtures/simulate_past_round/**"
       - "crates/core/algo-ledger/tests/fixtures/group_effects/**"
       - "crates/core/algo-ledger/tests/fixtures/app_error_data/**"
+      - "crates/core/algo-ledger/tests/fixtures/simulate_app_ops/**"
       - "tools/pq-failure-text-oracle/**"
       - "crates/core/algo-validate/tests/fixtures/pq_failure_texts.jsonl"
       - ".github/workflows/simulate-rewards-oracle.yml"
@@ -136,7 +140,8 @@ jobs:
             crates/core/algo-ledger/tests/fixtures/simulate_app_errors/oracle.json \
             crates/core/algo-ledger/tests/fixtures/simulate_past_round/oracle.json \
             crates/core/algo-ledger/tests/fixtures/group_effects/oracle.json \
-            crates/core/algo-ledger/tests/fixtures/app_error_data/oracle.json || {
+            crates/core/algo-ledger/tests/fixtures/app_error_data/oracle.json \
+            crates/core/algo-ledger/tests/fixtures/simulate_app_ops/oracle.jsonl || {
             echo "::error::a committed oracle.json is stale -- regenerate via 'cd tools/simulate-rewards-oracle && go run .' against the pinned go-algorand checkout and commit the result"
             exit 1
           }

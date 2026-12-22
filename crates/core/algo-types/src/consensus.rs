@@ -761,13 +761,8 @@ pub struct ConsensusParams {
     /// affects `ApplyData.EvalDelta` content (REST/historical-replay), never
     /// block-hash consensus (`EvalDelta` isn't part of the payset commitment).
     ///
-    /// Go's real condition also carves out the historical
-    /// `ConsensusV24`-with-`NextProtocol != ConsensusV26` upgrade window
-    /// (a buggy period during the live V24→V26 mainnet upgrade transition
-    /// kept producing empty deltas); that carve-out needs the block header's
-    /// `NextProtocol` threaded through the apply/AVM-context boundary, which
-    /// nothing here currently models, so it is intentionally not
-    /// implemented — see issue #1280.
+    /// go also suppresses them in a v24 block that is not about to become v26:
+    /// see [`ConsensusParams::for_block`].
     pub no_empty_local_deltas: bool,
     /// When the rewards rate refreshes at a recalculation round, use the
     /// freshly-refreshed rate immediately for that same round's level
@@ -892,6 +887,14 @@ pub struct ConsensusParams {
 }
 
 impl ConsensusParams {
+    /// These parameters for the evaluation of a block of `protocol` whose header
+    /// names `next_protocol`: go's `noEmptyDeltas` (`ledger/eval/appcow.go`)
+    /// allows empty local deltas only while the version that made them was live.
+    pub fn for_block(mut self, protocol: &str, next_protocol: &str) -> Self {
+        self.no_empty_local_deltas |= protocol == CONSENSUS_V24 && next_protocol != CONSENSUS_V26;
+        self
+    }
+
     /// Mirrors go's `ConsensusParams.TxnSizePricingEnabled()` (`config/consensus.go`):
     /// transaction-size pricing (v42+) is enabled exactly when a non-zero
     /// per-byte surcharge is configured. This gates whether a heartbeat's

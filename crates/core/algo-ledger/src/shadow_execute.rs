@@ -1323,7 +1323,7 @@ pub fn apply_replay_block_with_shadow<L: LedgerStore>(
 // `ad.Equal(applyData)`, ledger/eval/eval.go).
 // ---------------------------------------------------------------------------
 
-type FieldDiff = (String, String, String);
+pub(crate) type FieldDiff = (String, String, String);
 
 fn show_value_delta(v: Option<&ValueDelta>) -> String {
     match v {
@@ -1450,8 +1450,8 @@ fn encoding_only_diff(path: &str, enc_rec: &[u8], enc_comp: &[u8], out: &mut Vec
 /// Compare one pair of recorded/computed `dt` values with `EvalDelta.Equal`
 /// semantics: nil and empty deltas are equal, local deltas are keyed by wire
 /// index, logs and shared accounts compare element-wise, inner transactions
-/// compare their `txn` and (recursively) their own ApplyData.
-fn diff_eval_delta(
+/// compare their signed transaction and (recursively) their own ApplyData.
+pub(crate) fn diff_eval_delta(
     path: &str,
     rec: Option<&rmpv::Value>,
     comp: Option<&rmpv::Value>,
@@ -1551,6 +1551,18 @@ fn diff_eval_delta(
     }
     for (i, (a, b)) in ri.iter().zip(ci).enumerate() {
         let p = format!("{path}.inner_txns[{i}]");
+        macro_rules! signature {
+            ($($f:ident),*) => {$(
+                if a.$f != b.$f {
+                    out.push((
+                        format!("{p}.{}", stringify!($f)),
+                        clip(format!("{:?}", a.$f)),
+                        clip(format!("{:?}", b.$f)),
+                    ));
+                }
+            )*};
+        }
+        signature!(sig, msig, lsig, pqsig, auth_addr);
         let (ea, eb) = (
             algo_codec::canonical_encode_transaction(&a.txn),
             algo_codec::canonical_encode_transaction(&b.txn),
@@ -1804,21 +1816,8 @@ fn log_apply_data_diffs(round: u64, diffs: &[ShadowDiff]) {
             None => groups.push((d.txn_index, pat, 1, i)),
         }
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
     for (txn, pat, count, idx) in groups {
-        let (emit, flushed) = match limiter().lock() {
-            Ok(mut l) => l.admit(&pat, now),
-            Err(_) => (true, 0),
-        };
-        if flushed > 0 {
-            tracing::warn!(
-                "{MISMATCH_LOG_TOKEN} kind=apply_data field=<rate-limited> suppressed_lines={flushed}"
-            );
-        }
-        if !emit {
+        if !admit_line(&pat) {
             APPLY_DATA_SUPPRESSED.fetch_add(1, Ordering::Relaxed);
             continue;
         }
@@ -2742,6 +2741,122 @@ return
     fn leak_surviving_rollback_trips_the_invariant() {
         let b = block(vec![pay()]);
         let _ = with_hook(5, || shadow_check_replay_block(&mut ledger(), &b));
+    }
+
+    /// Everything `f` logs, one event per line.
+    fn logged(f: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = Sink::default();
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let out = sink.0.lock().unwrap().clone();
+        String::from_utf8(out).unwrap()
+    }
+
+    /// A systematic difference is logged once per transaction up to the
+    /// window's budget, the rest only counted; the totals follow with the
+    /// progress line.
+    #[test]
+    fn recorded_apply_data_differences_are_logged_and_rate_limited() {
+        let budget = MAX_MISMATCH_LINES_PER_WINDOW as usize;
+        let mut pays = Vec::new();
+        for i in 0..budget as u64 + 2 {
+            let mut stx = pay();
+            stx.txn.amount = 100_000 + i;
+            stx.closing_amount = 5;
+            pays.push(stx);
+        }
+        let b = block(pays);
+        APPLY_DATA_BLOCKS.store(10 * PROGRESS_EVERY - 1, Ordering::Relaxed);
+        let log = logged(|| {
+            apply_execute_block_with_apply_data_check(&mut ledger(), &b).unwrap();
+        });
+        let lines = |text: &str| log.lines().filter(|l| l.contains(text)).count();
+        assert_eq!(lines("kind=apply_data round=1 txn="), budget, "{log}");
+        assert_eq!(
+            lines(
+                "txn=0 field=closing_amount recorded=5 computed=0 pattern=closing_amount count=1"
+            ),
+            1,
+            "{log}"
+        );
+        assert_eq!(lines("kind=rate_limited suppressed_lines=2"), 1, "{log}");
+        assert_eq!(lines("shadow_execute_progress"), 1, "{log}");
+        assert_eq!(
+            lines(&format!("top=[closing_amount={}]", budget + 2)),
+            1,
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn a_state_difference_is_logged_once_per_block() {
+        let b = block(vec![acfg_create(7)]);
+        let log = logged(|| apply_replay_block_with_shadow(&mut ledger(), &b).unwrap());
+        let line = log
+            .lines()
+            .find(|l| l.contains("shadow_execute_mismatch round=1 diffs="))
+            .unwrap_or_else(|| panic!("{log}"));
+        for diff in [
+            format!("asset_params txn=0 account={SENDER} id=7 "),
+            "apply_data txn=0 field=config_asset recorded=7 computed=1".to_owned(),
+        ] {
+            assert!(line.contains(&diff), "{diff}\n{line}");
+        }
+    }
+
+    /// `sync` / `replay` in Execute mode count every application call by how
+    /// its EvalDelta compares with the recorded one.
+    #[test]
+    fn execute_replay_counts_app_calls_by_outcome() {
+        use crate::apply::{apply_block_capturing_apply_data, apply_block_with_comparison};
+
+        let unrecorded = block(vec![app_create_stx()]);
+        let ads = apply_block_capturing_apply_data(&mut ledger(), &unrecorded, ApplyMode::Execute)
+            .unwrap();
+        let mut recorded = unrecorded.clone();
+        recorded.payset[0].eval_delta = ads[0].eval_delta.clone();
+        let mut rejected = unrecorded.clone();
+        rejected.payset[0].txn.approval_program =
+            Some(serde_bytes::ByteBuf::from(vec![8, 0x81, 0]));
+
+        let (result, mut stats) = apply_block_with_comparison(&mut ledger(), &recorded);
+        result.unwrap();
+        for _ in 0..101 {
+            let (result, more) = apply_block_with_comparison(&mut ledger(), &unrecorded);
+            result.unwrap();
+            stats += more;
+        }
+        let (result, more) = apply_block_with_comparison(&mut ledger(), &rejected);
+        assert!(result.is_err());
+        stats += more;
+
+        let text = stats.to_string();
+        let mut lines = text.lines().skip(2);
+        assert_eq!(lines.next(), Some("App calls total:      103"));
+        assert_eq!(lines.next(), Some("  Matching EvalDelta: 1"));
+        assert_eq!(lines.next(), Some("  Mismatching:        101"));
+        assert_eq!(lines.next(), Some("  AVM errors:         1"));
+        // bytec/pushbytes, pushint, app_global_put and return at least.
+        assert!(stats.opcode_coverage.hit_count() >= 4);
+        assert!(text.contains("Mismatch details (showing 100 of 101):"));
+        assert!(text.contains(
+            "\n  round=1 txn=0 app=1: 1 mismatches\n    - eval_delta.global_delta[6b]: expected="
+        ));
     }
 
     #[test]

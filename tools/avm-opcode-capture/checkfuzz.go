@@ -29,10 +29,7 @@ package main
 //   - logic.CheckContract (an application program, `checkPrograms`).
 //
 // The Rust replay (crates/tools/algo-conformance/tests/avm_check_corpus.rs)
-// requires algo_avm::check to be CONSERVATIVE against it: a program go accepts
-// is never rejected, and a rejection carries go's exact text. Programs the
-// port does not cover (pre-v4 static cost, prefix-family immediates, ...)
-// may pass in Rust where go rejects.
+// requires algo_avm::check to give the same verdict and text for every program.
 
 import (
 	"bufio"
@@ -49,8 +46,8 @@ import (
 	"github.com/algorand/go-algorand/protocol"
 )
 
-// checkCorpusProto is the consensus version of the corpus: its LogicSigVersion
-// (13) is the newest the Rust check ports (varint branches).
+// checkCorpusProto is the consensus version of the corpus (LogicSigVersion 13,
+// the first with varint branches).
 const checkCorpusProto = protocol.ConsensusV42
 
 type checkRecord struct {

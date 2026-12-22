@@ -27,7 +27,7 @@ use crate::context::AvmContext;
 use crate::fields::GlobalField;
 use crate::machine::{AvmMachine, AvmValue, ExecMode};
 
-use super::helpers::{get_uint8, teal_to_avm};
+use super::helpers::{avm_err, get_uint8, teal_to_avm};
 
 /// Returns `true` if the given global field is restricted to Application mode only.
 ///
@@ -56,45 +56,36 @@ pub fn op_global(
 ) -> Result<(), AlgoError> {
     let field_byte = get_uint8(instruction)?;
 
-    // Validate the field index is known.
-    let field = GlobalField::from_u8(field_byte)?;
-
-    // Enforce per-field version gating (Go: `opGlobal`'s
-    // `fs.version > cx.version` check, `data/transactions/logic/eval.go`).
-    if field.version() > machine.version {
-        return Err(AlgoError::Avm {
-            message: format!("invalid global field {field_byte}"),
-        });
-    }
+    let field = GlobalField::from_u8(field_byte)
+        .filter(|f| f.version() <= machine.version)
+        .ok_or_else(|| {
+            avm_err(format!(
+                "invalid global field {}",
+                GlobalField::GROUP.display(field_byte)
+            ))
+        })?;
 
     // Enforce per-field mode restrictions (Go: `if (cx.runMode & fs.mode) == 0`).
     if is_app_mode_only(field) && machine.mode == ExecMode::LogicSig {
-        return Err(AlgoError::Avm {
-            message: format!("global[{field:?}] not allowed in current mode"),
-        });
+        return Err(avm_err(format!(
+            "global[{field}] not allowed in current mode"
+        )));
     }
 
-    // OpcodeBudget (field 12): read directly from the machine's remaining
-    // budget rather than routing through the context, which has no access
-    // to the VM's budget counter.
-    if field_byte == 12 {
-        let remaining = if machine.budget > 0 {
-            machine.budget as u64
-        } else {
-            0
-        };
-        return machine.push(AvmValue::Uint64(remaining));
-    }
-
-    // CallerApplicationID (field 13): delegate to context method so that
-    // inner transaction depth is correctly reflected.
-    if field_byte == 13 {
-        return machine.push(AvmValue::Uint64(ctx.caller_app_id()));
-    }
-
-    // CallerApplicationAddress (field 14): delegate to context method.
-    if field_byte == 14 {
-        return machine.push(AvmValue::Bytes(ctx.caller_app_address().to_vec()));
+    match field {
+        // The machine keeps the budget, not the context. go's
+        // `remainingBudget()` is never negative while an opcode runs.
+        GlobalField::OpcodeBudget => {
+            return machine.push(AvmValue::Uint64(machine.budget as u64));
+        }
+        // The caller of an inner application call.
+        GlobalField::CallerApplicationID => {
+            return machine.push(AvmValue::Uint64(ctx.caller_app_id()));
+        }
+        GlobalField::CallerApplicationAddress => {
+            return machine.push(AvmValue::Bytes(ctx.caller_app_address().to_vec()));
+        }
+        _ => {}
     }
 
     // Delegate to the context for the actual value.
@@ -124,7 +115,7 @@ mod tests {
 
     impl AvmContext for TestGlobalContext {
         fn global_field(&self, field: u8) -> Result<TealValue, AlgoError> {
-            match GlobalField::from_u8(field)? {
+            match GlobalField::from_u8(field).unwrap() {
                 GlobalField::MinTxnFee => Ok(TealValue::Uint(1000)),
                 GlobalField::MinBalance => Ok(TealValue::Uint(100_000)),
                 GlobalField::MaxTxnLife => Ok(TealValue::Uint(1000)),

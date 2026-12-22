@@ -30,6 +30,7 @@ use serde_bytes::ByteBuf;
 
 use algo_ledger::catchpoint::importer::CatchpointImporter;
 use algo_ledger::catchpoint::types::{AccountTotals, AlgoCount, RESOURCE_FLAGS_OWNERSHIP};
+use algo_ledger::catchpoint::CatchpointEntry;
 use algo_ledger::catchpoint::{
     BalanceRecordV6, CatchpointError, CatchpointFileHeader, CatchpointSnapshotChunkV6, KVRecordV6,
     OnlineAccountRecordV6, OnlineRoundParamsRecordV6,
@@ -266,10 +267,12 @@ fn test_full_import_populates_all_tables() {
     let mut importer = CatchpointImporter::new(&conn, label, REWARD_UNITS).with_batch_size(10);
     importer.prepare_staging().unwrap();
 
-    let chunks: Vec<Result<(u64, CatchpointSnapshotChunkV6), CatchpointError>> =
-        vec![Ok((1, chunk1)), Ok((2, chunk2))];
+    let chunks: Vec<Result<CatchpointEntry, CatchpointError>> = vec![
+        Ok(CatchpointEntry::Chunk(chunk1)),
+        Ok(CatchpointEntry::Chunk(chunk2)),
+    ];
 
-    let stats = importer.import_chunks(chunks.into_iter(), 2).unwrap();
+    let stats = importer.import_entries(chunks.into_iter(), |_| {}).unwrap();
 
     // Verify stats
     assert_eq!(stats.accounts, 2);
@@ -459,10 +462,12 @@ fn test_fresh_restart_after_interruption() {
             online_round_params: vec![],
         };
 
-        let chunks: Vec<Result<(u64, CatchpointSnapshotChunkV6), CatchpointError>> =
-            vec![Ok((1, chunk1)), Ok((2, chunk2))];
+        let chunks: Vec<Result<CatchpointEntry, CatchpointError>> = vec![
+            Ok(CatchpointEntry::Chunk(chunk1)),
+            Ok(CatchpointEntry::Chunk(chunk2)),
+        ];
 
-        let stats = importer.import_chunks(chunks.into_iter(), 4).unwrap();
+        let stats = importer.import_entries(chunks.into_iter(), |_| {}).unwrap();
         assert_eq!(stats.chunks_processed, 2);
         assert_eq!(stats.kvs, 2);
 
@@ -484,8 +489,6 @@ fn test_fresh_restart_after_interruption() {
     {
         let mut importer =
             CatchpointImporter::new(&conn, label.clone(), REWARD_UNITS).with_batch_size(10);
-        assert_eq!(importer.checkpoint().last_chunk_ordinal, 0);
-
         importer.prepare_staging().unwrap();
 
         // Staging table must be empty after prepare_staging — the 2 rows
@@ -523,14 +526,14 @@ fn test_fresh_restart_after_interruption() {
             online_round_params: vec![],
         };
 
-        let chunks: Vec<Result<(u64, CatchpointSnapshotChunkV6), CatchpointError>> = vec![
-            Ok((1, chunk1)),
-            Ok((2, chunk2)),
-            Ok((3, chunk3)),
-            Ok((4, chunk4)),
+        let chunks: Vec<Result<CatchpointEntry, CatchpointError>> = vec![
+            Ok(CatchpointEntry::Chunk(chunk1)),
+            Ok(CatchpointEntry::Chunk(chunk2)),
+            Ok(CatchpointEntry::Chunk(chunk3)),
+            Ok(CatchpointEntry::Chunk(chunk4)),
         ];
 
-        let stats = importer.import_chunks(chunks.into_iter(), 4).unwrap();
+        let stats = importer.import_entries(chunks.into_iter(), |_| {}).unwrap();
 
         // All 4 chunks reprocessed from scratch.
         assert_eq!(stats.chunks_processed, 4);
@@ -543,10 +546,6 @@ fn test_fresh_restart_after_interruption() {
             })
             .unwrap();
         assert_eq!(kv_count, 4);
-
-        // In-memory checkpoint reflects completion.
-        assert_eq!(importer.checkpoint().last_chunk_ordinal, 4);
-        assert_eq!(importer.checkpoint().total_chunks, 4);
 
         // Perform cutover.
         let header = make_test_header(47_000_000, make_test_totals());
@@ -612,9 +611,9 @@ fn test_cutover_atomicity_on_failure() {
         online_round_params: vec![],
     };
 
-    let chunks: Vec<Result<(u64, CatchpointSnapshotChunkV6), CatchpointError>> =
-        vec![Ok((1, chunk))];
-    importer.import_chunks(chunks.into_iter(), 1).unwrap();
+    let chunks: Vec<Result<CatchpointEntry, CatchpointError>> =
+        vec![Ok(CatchpointEntry::Chunk(chunk))];
+    importer.import_entries(chunks.into_iter(), |_| {}).unwrap();
 
     // Perform cutover — should succeed and replace old data.
     let header = make_test_header(100, make_test_totals());
@@ -711,9 +710,9 @@ fn test_creator_table_population() {
     let mut importer = CatchpointImporter::new(&conn, label, REWARD_UNITS).with_batch_size(10);
     importer.prepare_staging().unwrap();
 
-    let chunks: Vec<Result<(u64, CatchpointSnapshotChunkV6), CatchpointError>> =
-        vec![Ok((1, chunk))];
-    importer.import_chunks(chunks.into_iter(), 1).unwrap();
+    let chunks: Vec<Result<CatchpointEntry, CatchpointError>> =
+        vec![Ok(CatchpointEntry::Chunk(chunk))];
+    importer.import_entries(chunks.into_iter(), |_| {}).unwrap();
 
     // Perform cutover to get live tables.
     let header = make_test_header(100, make_test_totals());
@@ -858,10 +857,13 @@ fn test_import_stats_tracking() {
     let mut importer = CatchpointImporter::new(&conn, label, REWARD_UNITS).with_batch_size(10);
     importer.prepare_staging().unwrap();
 
-    let chunks: Vec<Result<(u64, CatchpointSnapshotChunkV6), CatchpointError>> =
-        vec![Ok((1, chunk1)), Ok((2, chunk2)), Ok((3, chunk3))];
+    let chunks: Vec<Result<CatchpointEntry, CatchpointError>> = vec![
+        Ok(CatchpointEntry::Chunk(chunk1)),
+        Ok(CatchpointEntry::Chunk(chunk2)),
+        Ok(CatchpointEntry::Chunk(chunk3)),
+    ];
 
-    let stats = importer.import_chunks(chunks.into_iter(), 3).unwrap();
+    let stats = importer.import_entries(chunks.into_iter(), |_| {}).unwrap();
 
     // Verify counts.
     assert_eq!(stats.accounts, 3, "should have 3 total accounts (2+1+0)");

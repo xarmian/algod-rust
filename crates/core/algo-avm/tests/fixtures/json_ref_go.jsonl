@@ -2047,3 +2047,717 @@
 {"json":"{[\"b\"true\"a\"","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
 {"json":"][null]]]","key":"a","type":"JSONString","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
 {"json":"{\u00001\u0000\"a\"]\u0000\"]\"{null,","key":"a","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a7b2261223aff7d66616c7365225c227d","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":[1,2]\\ud800}}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a227b5c6e3ac080227d","key":"k","type":"JSONUint64","err":"json: cannot unmarshal string into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"k\":\"{\"a\":1}\\ud800\\u0041\"}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223aeda0807d","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":1,{\"a\":{{\"a\":1,\"a\":2}}:2}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"󠀁\\fals1\"}","key":"k","type":"JSONUint64","err":"json: cannot unmarshal string into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"k\":[]","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":1,{\"a\":€1e51e+}:2}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":NaN\\}}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a227b22612220317de222","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12-0\\ud800\\udc\"}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"\u2028/{\"}","key":"k","type":"JSONString","err":null,"bytes":"\u2028/{","uint":null}
+{"json":"{\"k\":\"{\"a\":\"\\q\"}\"\\\"\"}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c753132ff7b2261223aff7d5b5d227d","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"{1:2}\"","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"{\"a\":1,}0\"}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\n1.5{\"a\" 1}}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":[1e5\u2028�]","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":{\"a\":1,}.5}}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":\\udc00false\"\\\"}}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":1E-2\"\\\"}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a227de08080605b312c5d227d","key":"k","type":"JSONObject","err":"json: cannot unmarshal string into Go value of type map[string]jsontext.Value","bytes":null,"uint":null}
+{"json":"{\"k\":\"trux\u2028{\"a\":1 \"b\"}}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":falstrue18446744073709551616\n}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"\"\\\"\\ud800\\u{\"a\":\"\\q\"}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{\"k\":\"󠀁{\"a\" 1}}{1:2}}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a7b2261223a7b22612220317d5b312c325de282acf09f7d7d","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":1,{\"a\":é\\ud800}:2}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"}\\u12\"}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a7b2261223aff7b2261223a2201227d7d7d","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\\q\"\\\"}null}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":,�false}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\n []nul}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"nul\"}","key":"k","type":"JSONString","err":null,"bytes":"nul","uint":null}
+{"json":"{\"k\":\"{\"a\":1,}]nul}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"nulx [][]}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":'}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":[1 2]}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":1e5}","key":"k","type":"JSONString","err":"json: cannot unmarshal number into Go value of type string","bytes":null,"uint":null}
+{"json":"{\"k\":\" \t{\"a\":\"\\q\"}　\"}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\\}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"1e\"","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"\"\"a\"\"","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text, only json object is allowed","bytes":null,"uint":null}
+{"json":"{\"k\":\"-}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":nulx1e+nil\"\\u0000\"}}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"a\"\"\\\"-0}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\\"}.5true}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":[ \\ud800\\u]}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":1,/1E-2\\ud800\\x41:2}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":�a}}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\udc00{\"a\" 1}\"}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"\u2028\"}","key":"k","type":"JSONObject","err":"json: cannot unmarshal string into Go value of type map[string]jsontext.Value","bytes":null,"uint":null}
+{"json":"{\"k\":\"\"-0\"}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\\udc00}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":null1.5}}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\u:[1,]\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u:[1,` in string","bytes":null,"uint":null}
+{"json":"{\"k\":nulx1e}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":/}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":nulxnul}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{}}","key":"k","type":"JSONString","err":"json: cannot unmarshal object into Go value of type string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a7b2261223a31655c75643830305c7564383030e282097d","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\\u121e5}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":1,\"a\":2}}","key":"k","type":"JSONUint64","err":"json: cannot unmarshal object into Go value of type uint64","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a7b2261223a312e357b2261223a312c2261223a327dff7d7d","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":[1 2]\\ud800\\u}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":fals　\\udc00{\"a\":\"\\ud800x\"}}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":1 \"b\"}}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223aff7d","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":{1:2}\\ud800\\u12}}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a312c5be2822d31f49080805c75643830305c755d3a327d","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"{\"a\":\"\\ud800x\"}\"}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\":nul18446744073709551616{\"a\":1,}\"}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22f09f7d5c717f227d","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"\u0001\u0001-1\"}","key":"k","type":"JSONUint64","err":"invalid character '\\x01' in string","bytes":null,"uint":null}
+{"json":"{\"k\":\u2028\\ud800\\udc00}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":　}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":[\\u12\\udc00{]}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"-0{\"a\":}\"}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":false\" }","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"{\"a\":1,}a\"}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"true}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":1,01\\ud800:2}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\n\"}","key":"k","type":"JSONString","err":null,"bytes":"\n","uint":null}
+{"json":"{\"k\":\\u12}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223ae2e280a87d","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a66616c7365c0805b3120325d7d","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223ae27bc2857d607d","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\\"\"\\n1x}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"{\"a\":}\"}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":1.,\"\\\"[}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"\"\u2028{\"a\":\"\u0001\"}\"}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{-nil}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"{\"a\":1,\"a\":2}{\"a\":}\"","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22c0805c75643830305c7564383030f09f9880227d","key":"k","type":"JSONString","err":null,"bytes":"����😀","uint":null}
+{"json":"{\"k\":\"\\ud800\\u0041{\"a\":1,}\"}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a31f49080802d3165357d","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"€1\\u\"}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":\\ud800\\udc00}}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c7564383030226122e2827b2261223a312c2261223a327d227d","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\"::","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":1,1.5\"\\u0000\":2}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"\"a\"\\x41[]null\"}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":1E-2}","key":"k","type":"JSONUint64","err":"json: cannot unmarshal number 1E-2 into Go value of type uint64","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a7bc2857d7b2261223aff7de27d","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":1,\":\":2}","key":"k","type":"JSONString","err":"json: cannot unmarshal number into Go value of type string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c7564383030f09f31ff227d","key":"k","type":"JSONString","err":null,"bytes":"���1�","uint":null}
+{"json":"{\"k\":-0€{nulx}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"\n\"}","key":"k","type":"JSONUint64","err":"invalid character '\\n' in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"18446744073709551616\\ud800\\u\\ud800😀\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u\\ud8` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\u2028}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":[+1-0{}[1 2]]}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"-0nul\"{}\"}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":[1,]}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a5c7531323009e27d","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a223165ff227d","key":"k","type":"JSONString","err":null,"bytes":"1e�","uint":null}
+{"json":"{\"k\":\"-\\ud800\\u\"}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":�18446744073709551616}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":1,null󠀁null1e5:2}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":\\{\"}}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"\"\"}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":011.\\n}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":nul󠀁é{}}}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"99999999999999999999999{\"a\" 1}}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"01.5\"}","key":"k","type":"JSONString","err":null,"bytes":"01.5","uint":null}
+{"json":"","json_hex":"7b226b223a225c75313267345c75643830305c75646330307b2261223aff7d5c75643830305c756463227d","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\u20281e5\n}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b2261223a312c7dc080","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":[]\\ud800]}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":{\"a\":1,\"a\":2}[1,2]\\u12g4\\u}}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a7b2261223a7b2261223a7d3af09f2d317d7d","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12g4\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u12g4` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"󠀁\"a\"{\"a\":1}\"}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":[1,2]😀}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\u{1:2}-\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\u{1:2` in string","bytes":null,"uint":null}
+{"json":"{\"k\": ].5+1}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"'�{\"a\":}\"}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":[1E-2{\"a\":1,}a]}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\\n}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a7b2261223ac37b313a327d747275657b2261223a225c71227d7d","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\udc00�{\"a\":\"\u0001\"}}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\\udc00€\\u12g4}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22315c75643830305c7530303431f09f31227d","key":"k","type":"JSONString","err":null,"bytes":"1�A��1","uint":null}
+{"json":"{\"k\":\\ud800\\u}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a7b2261223a2d5c7531326734eda08031787d7d","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":`{\"a\":\"\u0001\"}}}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":01}:}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"NaN{\"a\":1}a{\"a\":1}\"}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":01}}","key":"k","type":"JSONString","err":"invalid character '1' after object key:value pair","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22e080807b22612220317d31657b2261223a312c2261223a327d227d","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"{\"a\":1,}false/\"}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\\ud800\\udc00　}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"{}{\"a\":\"\\ud800x\"}\"}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":1{}{\"a\":1,\"a\":2}}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\": }","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c7531326734f49080802d317d","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a5b2b31ff5d7d","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a222cee8080f09f7b2261223aff7d227d","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":}}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a7b2261223ae2827d7d","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\" 1}{\"a\":}{\"a\":1}{\"a\":\"\u0001\"}}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\udc00/\"}","key":"k","type":"JSONString","err":null,"bytes":"�/","uint":null}
+{"json":"{\"k\":nilé\\qnulx}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\u2028","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a7b2261227f3a317d5c75643830305c756463f49080807d","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a7b2261223a225c756438303078227de282e2607d","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"fals{1:2}\"}","key":"k","type":"JSONString","err":null,"bytes":"fals{1:2}","uint":null}
+{"json":"{\"k\":\"€\"a\"{\"}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"`{\"a\":\"\\q\"}\\ud800\\u1E-2\"}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{}1e5}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\ud800\\ud800\\u{\"a\":\"\\ud800x\"}\"}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":1,}{\"a\":1,\"a\":2}\\x41","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\\u12g4}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"{\"a\":}1.:\"}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"{}}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":trux{\"a\":1,}}}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"\"\\u0000\"\\n1e\"}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":1x+1\\ud800\\udc}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"-\\x41\u0001\\udc00\"}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a227b2261223a317d7b7d5c6ec3227d","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":[{}]}","key":"k","type":"JSONObject","err":"json: cannot unmarshal array into Go value of type map[string]jsontext.Value","bytes":null,"uint":null}
+{"json":"{\"k\":99999999999999999999999\"\\\"1x}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":[fals1e+]}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":1,\"tru{\"a\":1,}\\q\":2}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":1,[\u0001]{\"a\":\"\\ud800x\"}:2}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a2227e08080e2827b22612220317d7d","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a6e756c5c753132e2827d","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\\q}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12g4\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\u12g4` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223af09f7d","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":1,\"/\":2}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":1}
+{"json":"","json_hex":"7b226b223a22747275e0808030227d","key":"k","type":"JSONString","err":null,"bytes":"tru���0","uint":null}
+{"json":"{\"k\":{\"a\":\"\\q\"}1E-2}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":[nulx[1,]]}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c7834317b2261223aff7d227d","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"a\"/[\u0001]\"a\"}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":,�}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c756463f4908080ff227d","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\udc\\xf4\\x90\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a7b2261223aeda0807b2261227f3a317d7d7d","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a7b2261223af09f30317b2261223a312c7dee80807d7d","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":1,\"a\":2}}","key":"k","type":"JSONString","err":"json: cannot unmarshal object into Go value of type string","bytes":null,"uint":null}
+{"json":"{\"k\":\"[é}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a7fe282312e7d","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"€�{\\u\"}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"{1:2}\"}","key":"k","type":"JSONString","err":null,"bytes":"{1:2}","uint":null}
+{"json":"{\"k\":NaN[1,]}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223ae27d","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"{\"a\":}{\"a\":}{\"a\":1,\"a\":2}[1,]\"","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":1,]{\"a\":}:2}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a31653539393939393939393939393939393939393939393939397b2261223a225c71227dc37d","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a5bff605d7d","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"{[1,2]\"{\"a\":1,\"a\":2}\"}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":\\q\\u12g4}}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a7b2261223a2201227df09f207d","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"\".5\\u12g4\"}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"true1\"}","key":"k","type":"JSONString","err":null,"bytes":"true1","uint":null}
+{"json":"{\"k\":{\"a\":\\n{\"a\":1,}[}}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":[\n]}","key":"k","type":"JSONString","err":"json: cannot unmarshal array into Go value of type string","bytes":null,"uint":null}
+{"json":"{\"a\":'`}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"a\"\\q99999999999999999999999}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"{\"a\":\"\\q\"}{\"a\":1,}\t","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\ud80018446744073709551616\\ud800\\u0041\"}","key":"k","type":"JSONString","err":null,"bytes":"��18446744073709551616�A","uint":null}
+{"json":"","json_hex":"7b226b223a3939393939393939393939393939393939393939393939e2827b2261223a312c2261223a327d7b2261223a312c2261223a327d7d","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\\x41}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":\\u12g4[1,]1e\\ud800}}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22eda08074727578227d","key":"k","type":"JSONString","err":null,"bytes":"���trux","uint":null}
+{"json":"{\"k\":1,[1.{\"a\":1 \"b\"}]:2}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\\q1e󠀁\\ud800\\u0041","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"[\u0001]\"}","key":"k","type":"JSONString","err":"invalid character '\\x01' in string","bytes":null,"uint":null}
+{"json":"{\"k\":1,\"184467440737095516160null{\"a\":1}\":2}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"a\":{}{\"a\":\"\u0001\"}}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a7b2261223aff7d2d7d","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a5bc3a9f49080805c75313267345d7d","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":a}","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":-0\"\\u0000\"{\"a\":1,\"a\":2}}}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\\",}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":1}}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":'true\\u12}","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":\\ud800\\u0041}}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":fals}","key":"k","type":"JSONUint64","err":"error while parsing JSON text, invalid json text","bytes":null,"uint":null}
+{"json":"{\"k\":\"\t\nnulx\"}","key":"k","type":"JSONUint64","err":"invalid character '\\t' in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u\\u12g4 tru\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\u\\u12` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22ff7472756e696cc080227d","key":"k","type":"JSONString","err":null,"bytes":"�trunil��","uint":null}
+{"json":"{\"k\":\"[1,]\"}","key":"k","type":"JSONString","err":null,"bytes":"[1,]","uint":null}
+{"json":"{\"k\":\"1.5\"}","key":"k","type":"JSONString","err":null,"bytes":"1.5","uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c7501e282e38080227d","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u\\x01\\xe2\\x82\\xe3\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22c35c756463303074727566616c73227d","key":"k","type":"JSONString","err":null,"bytes":"��trufals","uint":null}
+{"json":"{\"k\":\"\\n'\"}","key":"k","type":"JSONString","err":null,"bytes":"\n'","uint":null}
+{"json":"{\"k\":[1,2]}","key":"k","type":"JSONObject","err":"json: cannot unmarshal array into Go value of type map[string]jsontext.Value","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":1}}","key":"k","type":"JSONObject","err":null,"bytes":"{\"a\":1}","uint":null}
+{"json":"{\"k\":\"\\udc00\"}","key":"k","type":"JSONString","err":null,"bytes":"�","uint":null}
+{"json":"{\"k\":1.}","key":"k","type":"JSONObject","err":"unexpected end of JSON input","bytes":null,"uint":null}
+{"json":"{\"k\":.5}","key":"k","type":"JSONObject","err":"invalid character '.' looking for beginning of value","bytes":null,"uint":null}
+{"json":"{\"k\":\"{}\\u12\\ud800\\udc1E-2\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\u12\\u` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"-0\"}","key":"k","type":"JSONString","err":null,"bytes":"-0","uint":null}
+{"json":"{\"k\":[{}]}","key":"k","type":"JSONUint64","err":"json: cannot unmarshal array into Go value of type uint64","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22eda0800a227d","key":"k","type":"JSONUint64","err":"invalid character '\\n' in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a223178c37b313a327d227d","key":"k","type":"JSONString","err":null,"bytes":"1x�{1:2}","uint":null}
+{"json":"{\"k\":\"-0\\ud800\\udc00　\"}","key":"k","type":"JSONString","err":null,"bytes":"-0𐀀　","uint":null}
+{"json":"{\"k\":\"😀\"}","key":"k","type":"JSONString","err":null,"bytes":"😀","uint":null}
+{"json":"{\"k\":\"+1/\"}","key":"k","type":"JSONString","err":null,"bytes":"+1/","uint":null}
+{"json":"{\"k\":null}","key":"k","type":"JSONUint64","err":"unexpected end of JSON input","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a2227e2227d","key":"k","type":"JSONString","err":null,"bytes":"'�","uint":null}
+{"json":"","json_hex":"7b226b223a227b7de08080e282ac227d","key":"k","type":"JSONString","err":null,"bytes":"{}���€","uint":null}
+{"json":"","json_hex":"7b226b223a312c22e38080f4908080223a327d","key":"k","type":"JSONObject","err":"json: cannot unmarshal number into Go value of type map[string]jsontext.Value","bytes":null,"uint":null}
+{"json":"{\"k\":18446744073709551616\n}","key":"k","type":"JSONUint64","err":"json: cannot unmarshal number 18446744073709551616 into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"k\":\", é\"}","key":"k","type":"JSONString","err":null,"bytes":", é","uint":null}
+{"json":"{\"k\":\":\"}","key":"k","type":"JSONString","err":null,"bytes":":","uint":null}
+{"json":"{\"k\":\".5+1\\utrue\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\utrue` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22e282227d","key":"k","type":"JSONString","err":null,"bytes":"��","uint":null}
+{"json":"{\"k\":1,\"`{1:2}nil\":2}","key":"k","type":"JSONObject","err":"json: cannot unmarshal number into Go value of type map[string]jsontext.Value","bytes":null,"uint":null}
+{"json":"{\"k\":\"18446744073709551616trux\"}","key":"k","type":"JSONString","err":null,"bytes":"18446744073709551616trux","uint":null}
+{"json":"{\"k\":\"€{\"}","key":"k","type":"JSONString","err":null,"bytes":"€{","uint":null}
+{"json":"{\"k\":\"€{1:2}[\"}","key":"k","type":"JSONString","err":null,"bytes":"€{1:2}[","uint":null}
+{"json":"","json_hex":"7b226b223a22e080806e756c78227d","key":"k","type":"JSONString","err":null,"bytes":"���nulx","uint":null}
+{"json":"{\"k\":\"01/\"}","key":"k","type":"JSONString","err":null,"bytes":"01/","uint":null}
+{"json":"{\"k\":false}","key":"k","type":"JSONUint64","err":"json: cannot unmarshal bool into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc\\u\u0001\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\udc\\u` in string","bytes":null,"uint":null}
+{"json":"{\"k\":+1}","key":"k","type":"JSONUint64","err":"invalid character '+' looking for beginning of value","bytes":null,"uint":null}
+{"json":"{\"k\":\"9999999999999999999999901e+󠀁\"}","key":"k","type":"JSONString","err":null,"bytes":"9999999999999999999999901e+󠀁","uint":null}
+{"json":"{\"k\":\"tru\\ud800\\udc\\ud800[1 2]\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\udc\\u` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\u2028{}\"}","key":"k","type":"JSONString","err":null,"bytes":"\u2028{}","uint":null}
+{"json":"{\"k\":\"�tru\"}","key":"k","type":"JSONString","err":null,"bytes":"�tru","uint":null}
+{"json":"{\"k\":[-1]}","key":"k","type":"JSONString","err":"json: cannot unmarshal array into Go value of type string","bytes":null,"uint":null}
+{"json":"{\"k\":\"nulx- \"}","key":"k","type":"JSONString","err":null,"bytes":"nulx- ","uint":null}
+{"json":"","json_hex":"7b226b223a222d30f09f9880c285eda080227d","key":"k","type":"JSONString","err":null,"bytes":"-0😀���","uint":null}
+{"json":"{\"a\":\"\u0001\"}[1,]1NaN","key":"k","type":"JSONUint64","err":"key k not found in JSON text","bytes":null,"uint":null}
+{"json":"{\"k\":\"true\"}","key":"k","type":"JSONString","err":null,"bytes":"true","uint":null}
+{"json":"{\"k\":\"\t\u0001\"}","key":"k","type":"JSONString","err":"invalid character '\\t' in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"0\"}","key":"k","type":"JSONString","err":null,"bytes":"0","uint":null}
+{"json":"{\"k\":\"1E-2NaN\"}","key":"k","type":"JSONString","err":null,"bytes":"1E-2NaN","uint":null}
+{"json":"{\"k\":1,\"\":2}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":1}
+{"json":"{\"k\":\"1x\"}","key":"k","type":"JSONString","err":null,"bytes":"1x","uint":null}
+{"json":"{\"k\":1e5\t}","key":"k","type":"JSONUint64","err":"json: cannot unmarshal number 1e5 into Go value of type uint64","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22f49080805c75c3f3a08081227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u\\xc3\\xf3\\xa0\\x80\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22ff227d","key":"k","type":"JSONString","err":null,"bytes":"�","uint":null}
+{"json":"{\"k\":\"+1\\ud800\\u\\ud800\\udc00fals\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\u\\ud8` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22efbfbdc3227d","key":"k","type":"JSONString","err":null,"bytes":"��","uint":null}
+{"json":"{\"k\":\"é\"}","key":"k","type":"JSONString","err":null,"bytes":"é","uint":null}
+{"json":"{\"k\":\"true[\"}","key":"k","type":"JSONString","err":null,"bytes":"true[","uint":null}
+{"json":"{\"k\":\"{}\"}","key":"k","type":"JSONString","err":null,"bytes":"{}","uint":null}
+{"json":"{\"k\":\"{}0󠀁\"}","key":"k","type":"JSONString","err":null,"bytes":"{}0󠀁","uint":null}
+{"json":"","json_hex":"7b226b223a22e080805b312c5d227d","key":"k","type":"JSONString","err":null,"bytes":"���[1,]","uint":null}
+{"json":"{\"k\":{\"a\":1.5}}","key":"k","type":"JSONObject","err":null,"bytes":"{\"a\":1.5}","uint":null}
+{"json":"{\"k\":\"[]1.5\"}","key":"k","type":"JSONString","err":null,"bytes":"[]1.5","uint":null}
+{"json":"{\"k\":\"01\"}","key":"k","type":"JSONString","err":null,"bytes":"01","uint":null}
+{"json":"{\"k\":1,\":trux\":2}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":1}
+{"json":"{\"k\":\"nulx\"}","key":"k","type":"JSONString","err":null,"bytes":"nulx","uint":null}
+{"json":"{\"k\":\"false,\"}","key":"k","type":"JSONString","err":null,"bytes":"false,","uint":null}
+{"json":"{\"k\":\"1.,-0\"}","key":"k","type":"JSONString","err":null,"bytes":"1.,-0","uint":null}
+{"json":"{\"k\":\"-0-1\"}","key":"k","type":"JSONString","err":null,"bytes":"-0-1","uint":null}
+{"json":"{\"k\":{\"a\":-}}","key":"k","type":"JSONUint64","err":"invalid character '}' in numeric literal","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225dc0803165227d","key":"k","type":"JSONString","err":null,"bytes":"]��1e","uint":null}
+{"json":"{\"k\":\"nil\"}","key":"k","type":"JSONString","err":null,"bytes":"nil","uint":null}
+{"json":"{\"k\":0}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":0}
+{"json":"{\"k\":\"{\"}","key":"k","type":"JSONString","err":null,"bytes":"{","uint":null}
+{"json":"{\"k\":{\"a\":{\"a\":1,\"a\":2}}}","key":"k","type":"JSONUint64","err":"json: cannot unmarshal object into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"k\":\"\"}","key":"k","type":"JSONString","err":null,"bytes":"","uint":null}
+{"json":"{\"k\":\"]\"}","key":"k","type":"JSONString","err":null,"bytes":"]","uint":null}
+{"json":"{\"k\":\"nulx󠀁null\"}","key":"k","type":"JSONString","err":null,"bytes":"nulx󠀁null","uint":null}
+{"json":"","json_hex":"7b226b223a22ff5c75643830305c752e355c7564383030227d","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u.5\\u` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"[1 2]-0tru\"}","key":"k","type":"JSONString","err":null,"bytes":"[1 2]-0tru","uint":null}
+{"json":"","json_hex":"7b226b223a22e282e08080c080227d","key":"k","type":"JSONString","err":null,"bytes":"�������","uint":null}
+{"json":"","json_hex":"7b226b223a225b312c5d60e2227d","key":"k","type":"JSONString","err":null,"bytes":"[1,]`�","uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c75f09f6e756c6c227d","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u\\xf0\\x9fnu\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"[1 2]\"}","key":"k","type":"JSONString","err":null,"bytes":"[1 2]","uint":null}
+{"json":"{\"k\":\ntrue}","key":"k","type":"JSONObject","err":"json: cannot unmarshal bool into Go value of type map[string]jsontext.Value","bytes":null,"uint":null}
+{"json":"{\"k\":\"[18446744073709551616\"}","key":"k","type":"JSONString","err":null,"bytes":"[18446744073709551616","uint":null}
+{"json":"{\"k\":1}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":1}
+{"json":"{\"k\":true}","key":"k","type":"JSONObject","err":"json: cannot unmarshal bool into Go value of type map[string]jsontext.Value","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a312c225c753132c32f223a327d","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":1}
+{"json":"","json_hex":"7b226b223a222d30e282eda080227d","key":"k","type":"JSONString","err":null,"bytes":"-0�����","uint":null}
+{"json":"{\"k\":\"\\ud800\\ud800fals\"}","key":"k","type":"JSONString","err":null,"bytes":"��fals","uint":null}
+{"json":"{\"k\":1,\"　-1[1 2]-\":2}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":1}
+{"json":"{\"k\":\"+1\"}","key":"k","type":"JSONString","err":null,"bytes":"+1","uint":null}
+{"json":"{\"k\":[true]}","key":"k","type":"JSONUint64","err":"json: cannot unmarshal array into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"k\":\"[[1,]-\"}","key":"k","type":"JSONString","err":null,"bytes":"[[1,]-","uint":null}
+{"json":"{\"k\":\"true-0\"}","key":"k","type":"JSONString","err":null,"bytes":"true-0","uint":null}
+{"json":"{\"k\":\"[]true[]\"}","key":"k","type":"JSONString","err":null,"bytes":"[]true[]","uint":null}
+{"json":"{\"k\":\"　\"}","key":"k","type":"JSONString","err":null,"bytes":"　","uint":null}
+{"json":"{\"k\":\"99999999999999999999999\"}","key":"k","type":"JSONString","err":null,"bytes":"99999999999999999999999","uint":null}
+{"json":"{\"k\":\"\\udc001e\"}","key":"k","type":"JSONString","err":null,"bytes":"�1e","uint":null}
+{"json":"","json_hex":"7b226b223a22ff5c75643830305c7564637b313a327d747275227d","key":"k","type":"JSONObject","err":"invalid escape sequence `\\udc{1` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22e08080227d","key":"k","type":"JSONString","err":null,"bytes":"���","uint":null}
+{"json":"{\"k\":true}","key":"k","type":"JSONString","err":"json: cannot unmarshal bool into Go value of type string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22ffe282ac7b7d747275227d","key":"k","type":"JSONString","err":null,"bytes":"�€{}tru","uint":null}
+{"json":"{\"k\":\"[]\"}","key":"k","type":"JSONString","err":null,"bytes":"[]","uint":null}
+{"json":"{\"k\":\"\\ud800\\u0041-0\\u12 \"}","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u12\\u00a0\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":1,\"1e\\ud800\\udc1e5+1\":2}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":1}
+{"json":"{\"k\":\"\\ud800\\udc00\"}","key":"k","type":"JSONString","err":null,"bytes":"𐀀","uint":null}
+{"json":"{\"k\":\" \"}","key":"k","type":"JSONString","err":null,"bytes":" ","uint":null}
+{"json":"{\"k\":1,\"}\":2}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":1}
+{"json":"{\"k\":\"-1\"}","key":"k","type":"JSONString","err":null,"bytes":"-1","uint":null}
+{"json":"{\"k\":.5}","key":"k","type":"JSONUint64","err":"invalid character '.' looking for beginning of value","bytes":null,"uint":null}
+{"json":"{\"k\":18446744073709551616 }","key":"k","type":"JSONUint64","err":"json: cannot unmarshal number 18446744073709551616 into Go value of type uint64","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22eda0806131227d","key":"k","type":"JSONString","err":null,"bytes":"���a1","uint":null}
+{"json":"{\"k\":\".5é\"}","key":"k","type":"JSONString","err":null,"bytes":".5é","uint":null}
+{"json":"{\"k\":\"tru\"}","key":"k","type":"JSONString","err":null,"bytes":"tru","uint":null}
+{"json":"{\"k\":\"trux\"}","key":"k","type":"JSONString","err":null,"bytes":"trux","uint":null}
+{"json":"{\"k\":\"\\ud800\\u0041trux\"}","key":"k","type":"JSONString","err":null,"bytes":"�Atrux","uint":null}
+{"json":"","json_hex":"7b226b223a225b5df09fe27bc2857d227d","key":"k","type":"JSONString","err":null,"bytes":"[]���{}","uint":null}
+{"json":"{\"k\":\"\\ud800\\udctrue\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\udctr` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"[]\\ud800\\ud800\"}","key":"k","type":"JSONString","err":null,"bytes":"[]��","uint":null}
+{"json":"{\"k\":[1.]}","key":"k","type":"JSONObject","err":"invalid character ']' in numeric literal","bytes":null,"uint":null}
+{"json":"{\"a\":\"\u0001\"}1e'","key":"k","type":"JSONUint64","err":"key k not found in JSON text","bytes":null,"uint":null}
+{"json":"{\"k\":\"false\"}","key":"k","type":"JSONString","err":null,"bytes":"false","uint":null}
+{"json":"{\"k\":\"1x1x\"}","key":"k","type":"JSONString","err":null,"bytes":"1x1x","uint":null}
+{"json":"{\"k\":\"\\ud800\\u\u0001[1 2]\"}","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u\\x01[1 \" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"1e+ \"}","key":"k","type":"JSONString","err":null,"bytes":"1e+ ","uint":null}
+{"json":"","json_hex":"7b226b223a2220e266616c73227d","key":"k","type":"JSONString","err":null,"bytes":" �fals","uint":null}
+{"json":"{\"k\":\"\"}","key":"k","type":"JSONString","err":null,"bytes":"","uint":null}
+{"json":"{\"k\":true}","key":"k","type":"JSONUint64","err":"json: cannot unmarshal bool into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"k\":\",\\ud800\\udc€\"}","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\udc\\xe2\\x82\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"-01.5\"}","key":"k","type":"JSONString","err":null,"bytes":"-01.5","uint":null}
+{"json":"","json_hex":"7b226b223a222b31f09f31652b227d","key":"k","type":"JSONString","err":null,"bytes":"+1��1e+","uint":null}
+{"json":"{\"k\":{\"a\":18446744073709551616}}","key":"k","type":"JSONObject","err":null,"bytes":"{\"a\":18446744073709551616}","uint":null}
+{"json":"{\"k\":\"\\ud800\\udc00{}\"}","key":"k","type":"JSONString","err":null,"bytes":"𐀀{}","uint":null}
+{"json":"","json_hex":"7b226b223a22fff09f227d","key":"k","type":"JSONString","err":null,"bytes":"���","uint":null}
+{"json":"{\"k\":\"\\ud800\\udcnulx[1 2]\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\udcnu` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"01-1\"}","key":"k","type":"JSONString","err":null,"bytes":"01-1","uint":null}
+{"json":"{\"k\":\"NaN {}\"}","key":"k","type":"JSONString","err":null,"bytes":"NaN {}","uint":null}
+{"json":"{\"k\":\"\\trux\"}","key":"k","type":"JSONString","err":null,"bytes":"\trux","uint":null}
+{"json":"","json_hex":"7b226b223a22eda0806e696c227d","key":"k","type":"JSONString","err":null,"bytes":"���nil","uint":null}
+{"json":"{\"k\":1,\"fals\":2}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":1}
+{"json":"{\"k\":\"\\u[]null\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u[]nu` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22eda0802f227d","key":"k","type":"JSONString","err":null,"bytes":"���/","uint":null}
+{"json":"{\"k\":\" \"}","key":"k","type":"JSONString","err":null,"bytes":" ","uint":null}
+{"json":"","json_hex":"7b226b223a22e282315c75643830305c7530303431227d","key":"k","type":"JSONString","err":null,"bytes":"��1�A","uint":null}
+{"json":"{\"k\":\"1e+\"}","key":"k","type":"JSONString","err":null,"bytes":"1e+","uint":null}
+{"json":"{\"k\":\"\\udc00tru\"}","key":"k","type":"JSONString","err":null,"bytes":"�tru","uint":null}
+{"json":"{\"k\":\"\\u€\\u12\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u€\\` in string","bytes":null,"uint":null}
+{"json":"{\"k\":+101}","key":"k","type":"JSONString","err":"invalid character '+' looking for beginning of value","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a2260e282c3a9227d","key":"k","type":"JSONString","err":null,"bytes":"`��é","uint":null}
+{"json":"{\"k\":{\"a\":1} }","key":"k","type":"JSONObject","err":null,"bytes":"{\"a\":1}","uint":null}
+{"json":"{\"k\":\"\\ud800\\udc\\n/-\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\udc\\n` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"[1,2]trux\"}","key":"k","type":"JSONString","err":null,"bytes":"[1,2]trux","uint":null}
+{"json":"{\"k\":\"\\ud800nul\\ud800[\"}","key":"k","type":"JSONString","err":null,"bytes":"�nul�[","uint":null}
+{"json":"{\"k\":\"false[1,]trux\\n\"}","key":"k","type":"JSONString","err":null,"bytes":"false[1,]trux\n","uint":null}
+{"json":"","json_hex":"7b226b223a22c35b5d227d","key":"k","type":"JSONString","err":null,"bytes":"�[]","uint":null}
+{"json":"{\"k\":\t-001}","key":"k","type":"JSONObject","err":"invalid character '0' after top-level value","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12{}\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u12{}` in string","bytes":null,"uint":null}
+{"json":"{\"k\":1,\" \":2}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":1}
+{"json":"{\"k\":\"nulxfalse�\"}","key":"k","type":"JSONString","err":null,"bytes":"nulxfalse�","uint":null}
+{"json":"{\"k\":\"{}+1\"}","key":"k","type":"JSONString","err":null,"bytes":"{}+1","uint":null}
+{"json":"{\"k\":\" \\\"\"}","key":"k","type":"JSONString","err":null,"bytes":" \"","uint":null}
+{"json":"{\"k\":\"\\ud800\\u0041\\ud800\\u00411.€\"}","key":"k","type":"JSONString","err":null,"bytes":"�A�A1.€","uint":null}
+{"json":"{\"k\":\"1.\"}","key":"k","type":"JSONString","err":null,"bytes":"1.","uint":null}
+{"json":"{\"k\":\"[true18446744073709551616\"}","key":"k","type":"JSONString","err":null,"bytes":"[true18446744073709551616","uint":null}
+{"json":"{\"k\":-1}","key":"k","type":"JSONUint64","err":"json: cannot unmarshal number -1 into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"k\":\"1x`\"}","key":"k","type":"JSONString","err":null,"bytes":"1x`","uint":null}
+{"json":"{\"k\":\"\"}","key":"k","type":"JSONString","err":null,"bytes":"","uint":null}
+{"json":"{\"k\":\"󠀁[\"}","key":"k","type":"JSONString","err":null,"bytes":"󠀁[","uint":null}
+{"json":"","json_hex":"7b226b223a312c22eda08031223a327d","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":1}
+{"json":"","json_hex":"7b226b223a2230315c7564383030e282227d","key":"k","type":"JSONString","err":null,"bytes":"01���","uint":null}
+{"json":"{\"k\":\"\\u12nul\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u12nu` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"null0\"}","key":"k","type":"JSONString","err":null,"bytes":"null0","uint":null}
+{"json":"{\"k\":\"nul{}nul\"}","key":"k","type":"JSONString","err":null,"bytes":"nul{}nul","uint":null}
+{"json":"","json_hex":"7b226b223a22f49080807b7d227d","key":"k","type":"JSONString","err":null,"bytes":"����{}","uint":null}
+{"json":"{\"k\":1,\"\\ud800\\udc18446744073709551616é\":2}","key":"k","type":"JSONUint64","err":null,"bytes":null,"uint":1}
+{"json":"","json_hex":"7b226b223a225c75643830305c75643830302dc3227d","key":"k","type":"JSONString","err":null,"bytes":"��-�","uint":null}
+{"json":"{\"k\":\"'\"}","key":"k","type":"JSONString","err":null,"bytes":"'","uint":null}
+{"json":"{\"k\":\"1e+}\\ud800\\u0041\"}","key":"k","type":"JSONString","err":null,"bytes":"1e+}�A","uint":null}
+{"json":"{\"k\":\"\\u12\\ud800\\u0041\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u12\\u` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"a1etrux\"}","key":"k","type":"JSONString","err":null,"bytes":"a1etrux","uint":null}
+{"json":"{\"k\":\"nulnul\"}","key":"k","type":"JSONString","err":null,"bytes":"nulnul","uint":null}
+{"json":"{\"k\":01}","key":"k","type":"JSONObject","err":"invalid character '1' after top-level value","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22315c75643830305c7564383030c08074727565227d","key":"k","type":"JSONString","err":null,"bytes":"1����true","uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c7564634e614ee2823939393939393939393939393939393939393939393939227d","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\udcNa` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c753132e25c75643830305c75643830302e35227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u12\\xe2\\\\\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75092de08080227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u\\t-\\xe0\\x80\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":01}","key":"k","type":"JSONUint64","err":"invalid character '1' after top-level value","bytes":null,"uint":null}
+{"json":"{\"k\":{1:2}}","key":"k","type":"JSONObject","err":"invalid character '1' looking for beginning of object key string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c756463e2e282c080227d","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\udc\\xe2\\xe2\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":1.5}","key":"k","type":"JSONUint64","err":"json: cannot unmarshal number 1.5 into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"k\":\"　\\unulx\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\unulx` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\unil0\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\unil0` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75c37b313a327dc3227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u\\xc3{1:\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":{1:2}}","key":"k","type":"JSONString","err":"invalid character '1' looking for beginning of object key string","bytes":null,"uint":null}
+{"json":"{\"k\":[-]}","key":"k","type":"JSONObject","err":"invalid character ']' in numeric literal","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\utrux\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\utrux` in string","bytes":null,"uint":null}
+{"json":"{\"k\":false}","key":"k","type":"JSONString","err":"json: cannot unmarshal bool into Go value of type string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc\u2028\\u12{}\"}","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\udc\\xe2\\x80\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75f09f3178227d","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u\\xf0\\x9f1x\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u01[\u0001] \"}","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u01[\\x01\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u{}\"}","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u{\\u0085}\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c75c3e0808027227d","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u\\xc3\\xe0\\x80\\x80\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c75e08080ff227d","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u\\xe0\\x80\\x80\\xff\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\u1e+󠀁\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u1e+\\xf3\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\'\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\'` in string","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":1.}}","key":"k","type":"JSONUint64","err":"invalid character '}' in numeric literal","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\utru'\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\utru'` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"NaN\\u12.51x\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u12.5` in string","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":011.5}}","key":"k","type":"JSONUint64","err":"invalid character '1' after object key:value pair","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c755b015deda0802e35227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u[\\x01]\\xed\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12　\\ud800\\ud800\"}","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u12\\xe3\\x80\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c75e38080ff227d","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u\\u3000\\xff\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12[1 2]\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u12[1` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22ff5c75643830305c754e614e31452d32227d","key":"k","type":"JSONObject","err":"invalid escape sequence `\\uNaN1` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\u{1:2}\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u{1:2` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc00\\u12€\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u12\\xe2\\x82\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc \"}","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\udc\\u00a0\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc\\q\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\udc\\q` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc:-\\ud800\\udc00\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\udc:-` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"]\\u[1 2] \"}","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u[1 2\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22ff5c75643830305c756463c3a9227d","key":"k","type":"JSONString","err":"invalid escape sequence `\\udcé` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c75c0804e614e227d","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u\\xc0\\x80Na\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c7564635c6ec080227d","key":"k","type":"JSONString","err":"invalid escape sequence `\\udc\\n` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"0\\u12nulx1x\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u12nu` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"[01\\ud800\\udc€\"}","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\udc\\xe2\\x82\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"tru\\ud800\\udc1.1e5\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\udc1.` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22205c75643830305c75f4908080c3a9227d","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u\\xf4\\x90\\x80\\x80\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12\t\tnil\"}","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u12\\t\\t\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\u\u2028\\ud800\"}","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u\\u2028\\\\\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u1x\\ud800\\u0041-1\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\u1x\\u` in string","bytes":null,"uint":null}
+{"json":"{\"k\":-0}","key":"k","type":"JSONUint64","err":"json: cannot unmarshal number -0 into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"k\":099999999999999999999999}","key":"k","type":"JSONString","err":"invalid character '9' after top-level value","bytes":null,"uint":null}
+{"json":"{\"a\":1,\"a\":2},\"\\u0000\"a","key":"k","type":"JSONString","err":"error while parsing JSON text, invalid json text, duplicate keys not allowed","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a227bc2857dff5c7531327b313a327d227d","key":"k","type":"JSONString","err":"invalid escape sequence `\\u12{1` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"true\\ud800\\udc\\q\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\udc\\q` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"1E-2\\u1e+\\x41\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\u1e+\\` in string","bytes":null,"uint":null}
+{"json":"{\"a\":1,\"a\":2}{\"a\" 1}😀","key":"k","type":"JSONObject","err":"error while parsing JSON text, invalid json text, duplicate keys not allowed","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12NaN99999999999999999999999\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u12Na` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"1. \\u12tru\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\u12tr` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"{}\\ud800\\unulx\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\unulx` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c753132f09f227d","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u12\\xf0\\x9f\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\uniltrux1\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\unilt` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"false\\u12trux\\ud800\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u12tr` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udcé\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\udcé` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c7530303431eda0805c75643830305c7531452d32227d","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u1E-2` in string","bytes":null,"uint":null}
+{"json":"{\"k\":[01]}","key":"k","type":"JSONUint64","err":"invalid character '1' after array element","bytes":null,"uint":null}
+{"json":"{\"k\":\"true\\ud800\\unil,\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\unil,` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75e2825c75313267342b31227d","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u\\xe2\\x82\\\\u\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c753165eda080227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u1e\\xed\\xa0\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\u\n1.\"\"}","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u\\n1.\\\"\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22e2825c7531325b3120325de282227d","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u12[1` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22e080805c75efbfbdf09f227d","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u�\\xf0\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc €1e\"}","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\udc\\u00a0\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c752e35c080227d","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u.5\\xc0\\x80\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u1E-2\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u1E-2` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12\\n1e5-0\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u12\\n` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc{}[\u0001]}\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\udc{\\xc2\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u\\u12\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u\\u12` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"[1,2]\\u121.a\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u121.` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc 011x\"}","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\udc 0\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\u \"}","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u\\ue000 \" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u€\\u12g4-0\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u€\\` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c756463312e35eda080227d","key":"k","type":"JSONString","err":"invalid escape sequence `\\udc1.` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udctru\\ud800\\udc001.\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\udctr` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc\\x41\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\udc\\x` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\".5\\uNaNfalse\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\uNaNf` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\utrue\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\utrue` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\u1e+\\ud800\\ud80001\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u1e+\\` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c755b015dc35c75643830305c7564383030227d","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u[\\x01]\\xc3\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75f09f31452d32227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u\\xf0\\x9f1E\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12\tnulxtrue\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u12\\tn\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c753132c0803031f09f9880227d","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u12\\xc0\\x80\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"　\\ud800\\u[1,2]\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u[1,2` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"1€\\ud800\\udc😀\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\udc\\xf0\\x9f\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c753132eda0806e696c227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u12\\xed\\xa0\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c753132e38080f09f227d","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u12\\xe3\\x80\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22eda080c35c7531327b313a327d227d","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u12{1` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22747275785c753132c34e614e227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u12\\xc3N\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u1\\u12\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u1\\u1` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c753132f09f227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u12\\xf0\\x9f\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\u01null\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\u01nu` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\u:true\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\u:tru` in string","bytes":null,"uint":null}
+{"json":"{\"k\":99999999999999999999999}","key":"k","type":"JSONUint64","err":"json: cannot unmarshal number 99999999999999999999999 into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\u[{1:2}\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u[{1:` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75313231e08080227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u121\\xe0\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c756463eda080227d","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\udc\\xed\\xa0\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u0nul-\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u0nul` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udcnul,\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\udcnu` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u12\\xee\\x80\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c753132c0805c753132673474727578227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u12\\xc0\\x80\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"}\\u12€\u2028\"}","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u12\\xe2\\x82\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u\\udc00[1 2]\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u\\u0085\\\\u\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":1e5}","key":"k","type":"JSONUint64","err":"json: cannot unmarshal number 1e5 into Go value of type uint64","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c755c71ffc3a9227d","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u\\\\q\\xff\\xc3\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc[nulx\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\udc[n` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udcnilfals\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\udcni` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c75e282acc3a9f09f227d","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u€\\xc3\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75c285ff20227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u\\u0085\\xff \" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c753132eda080227d","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u12\\xed\\xa0\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c753132e080807bc2857dc2a0227d","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u12\\xe0\\x80\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12\t\u2028é\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u12\\t\\xe2\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a227d5c75643830305c756463f09fe282227d","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\udc\\xf0\\x9f\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22f09f5c75643830305c7564633178227d","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\udc1x` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75c3ffe280a8227d","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u\\xc3\\xff\\xe2\\x80\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"😀\\u{}\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u\\ue000{\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12+1,nil\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u12+1` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c75ffe28227227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u\\xff\\xe2\\x82'\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\u\u2028a\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u\\u2028a\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc}+1\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\udc}+` in string","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":-.5}}","key":"k","type":"JSONObject","err":"invalid character '.' in numeric literal","bytes":null,"uint":null}
+{"json":"{\"k\":[-\n ]}","key":"k","type":"JSONUint64","err":"invalid character '\\n' in numeric literal","bytes":null,"uint":null}
+{"json":"{\"k\":\"+1\\u\\qfalse\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\u\\qfa` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22e280a85c753132ff2f227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u12\\xff/\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc[nil\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\udc[n` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"99999999999999999999999\\ud800\\udc `\"}","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\udc `\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\u2028\\u😀\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u😀` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c757b7deda080227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u{}\\xed\\xa0\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\u1.5\\n\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u1.5\\` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u[1,]　01\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u[1,]` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c7531325c6e2d31c3227d","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u12\\n` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12\\ :\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u12\\\\\\xc2\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc'\"\\n\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\udc'\"` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u😀\\ud800\\ud8001E-2\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u😀` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22c3a95c75643830305c752e35eda080227d","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u.5\\xed\\xa0\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c756463eda080227d","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\udc\\xed\\xa0\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\":\\ud800\\u/nul\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u/nul` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc\"}","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\udc\\u0085\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\u[]é\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\u[]é` in string","bytes":null,"uint":null}
+{"json":"{\"k\":[01]}","key":"k","type":"JSONObject","err":"invalid character '1' after array element","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c753132c33165355b312c5d227d","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u12\\xc31\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c753132c3a9e282227d","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u12é` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u[\"}","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u\\ue000[\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":1.1E-2}","key":"k","type":"JSONUint64","err":"json: cannot unmarshal number 1.1E-2 into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"k\":\"�\\u12{}'\"}","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u12{\\xc2\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u\u0001-\\u\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u\\x01-\\\\u\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\n999999999999999999999991E-2}","key":"k","type":"JSONUint64","err":"json: cannot unmarshal number 999999999999999999999991E-2 into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\u0041\\ud800\\u`[1 2]\"}","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u`[1 \" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\unil 󠀁\"}","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\unil \" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"[\\ud800\\u1€\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\u1€` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c754e614ee2822d227d","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\uNaN\\xe2\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\u+1{\"}","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u+1{\\xee\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc{}\\udc00\"}","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\udc{\\xc2\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c7564637b7dc2a0e08080227d","key":"k","type":"JSONObject","err":"invalid escape sequence `\\udc{}` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\uaNaN\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\uaNaN` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12,[\u0001]\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u12,[` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u+11e+[1,]\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\u+11e` in string","bytes":null,"uint":null}
+{"json":"{\"k\":1.5}}","key":"k","type":"JSONUint64","err":"json: cannot unmarshal number 1.5 into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":-\t}}","key":"k","type":"JSONObject","err":"invalid character '\\t' in numeric literal","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\u-😀\"}","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u-\\xf0\\x9f\\x98\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225b5c75643830305c755beda080227d","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u[\\xed\\xa0\\x80\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":99999999999999999999999\n}","key":"k","type":"JSONUint64","err":"json: cannot unmarshal number 99999999999999999999999 into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u[1,]1\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u[1,]` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22e282acff5c757bc2857d227d","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u{\\u0085}\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u}[\u0001]\"}","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u}[\\x01]\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\u\\udc00-\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u\\udc` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22e25c75643830305c7564635b3120325d74727565227d","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\udc[1` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc{}a-0\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\udc{}` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u[\\x41\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u[\\x4` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22eda0805c75643830305c756463efbfbd3031227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\udc\\xef\\xbf\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u-001\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\u-001` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c753132e08080227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u12\\xe0\\x80\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c752d30e08080227d","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u-0\\xe0\\x80\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":1e+1}","key":"k","type":"JSONUint64","err":"json: cannot unmarshal number 1e+1 into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"k\":\"-\\ud800\\udc󠀁a\"}","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\udc\\xf3\\xa0\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc　+1\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\udc\\xe3\\x80\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75c0803178227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u\\xc0\\x801x\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12NaN\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u12Na` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc1\t\"}","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\udc1\\t\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12{}\t\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u12{\\xc2\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc,+1\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\udc,+` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22615c753132c331452d32227d","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u12\\xc31\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c756463e08080227d","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\udc\\xe0\\x80\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"-0\\u121.5{1:2}\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u121.` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12 true01\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u12 t\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc\u0001\\u12\"}","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\udc\\x01\\\\\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\udc00\\ud800\\u[1 2]+1\"}","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u[1 2\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\utru\n\"}","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\utru\\n\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c755ceda080227d","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u\\\\\\xed\\xa0\\x80\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12`'NaN\"}","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u12`'\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75eda08074727565ee8080227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u\\xed\\xa0\\x80t\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"NaN\\ud800\\utrux\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\utrux` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c753132ffe280a85c7531326734227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u12\\xff\\xe2\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udcNaNNaN\\u12g4\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\udcNa` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c75eda080312e35227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u\\xed\\xa0\\x801\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\u/false`\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\u/fal` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c756463c08031452d32227d","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\udc\\xc0\\x80\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800[]\\u12[]\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u12[]` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\u[\u0001]1e+\"}","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u[\\x01]1\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"{}\\ud800\\u[1e5\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u[1e5` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12\tfals\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u12\\t\\xee\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12\u0001{}\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u12\\x01{\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":1E-2}étru}","key":"k","type":"JSONUint64","err":"json: cannot unmarshal number 1E-2 into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\u1e+😀\"}","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u1e+\\xf0\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c756463f49080800af09f9880227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\udc\\xf4\\x90\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\u[1,2]null\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u[1,2` in string","bytes":null,"uint":null}
+{"json":"{\"k\":0999999999999999999999990}","key":"k","type":"JSONUint64","err":"invalid character '9' after top-level value","bytes":null,"uint":null}
+{"json":"{\"k\":\"NaN\\ud800\\udc+118446744073709551616\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\udc+1` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc+1\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\udc+1` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc\u0001\\ud800\\u\\ud800\\udc00\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\udc\\x01\\\\\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22ee80805c75643830305c75eda080747275227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u\\xed\\xa0\\x80t\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u1tru\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u1tru` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\unil \"}","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\unil \" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12.5\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u12.5` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c75c2853138343436373434303733373039353531363136eda080227d","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u\\u008518\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u`fals \"}","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u`fal\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22eda0805c75efbfbd4e614e227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u�N\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\u2028\\ud800\\udc\n\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\udc\\n\\xee\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc-0\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\udc-0` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c7564636e696ce08080227d","key":"k","type":"JSONString","err":"invalid escape sequence `\\udcni` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u\\x41\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\u\\x41` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"1\\ud800\\u1.\\u12g4\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\u1.\\u` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"]\\ud800\\udc[1,]\"}","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\udc\\u0085\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12,\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u12\\xee\\x80\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc{\"\\\"\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\udc{\"` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u121]\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u121]` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"nulxtrux\\ud800\\udc-0\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\udc-0` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc[1,2]truea\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\udc[1` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12\n😀\"}","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u12\\n\\xf0\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\u�{}\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u�{\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c754e614ec3227d","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\uNaN\\xc3\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12\\q18446744073709551616\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\u12\\q` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\u\t\\x41+1\"}","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u\\t\\\\x4\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12[]\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u12[]` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a222e35c0805c7531326e696c227d","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u12ni` in string","bytes":null,"uint":null}
+{"json":"{\"k\":1.51E-2}","key":"k","type":"JSONUint64","err":"json: cannot unmarshal number 1.51E-2 into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u{null1E-2\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u{nul` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a227b7d5c753132e2c080227d","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u12\\xe2\\xc0\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c753132ff5b5d227d","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u12\\xff[\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c753132f4908080227d","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u12\\xf4\\x90\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"99999999999999999999999\\u󠀁€\"}","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u\\U000e0001\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc[]false　\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\udc[]` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22c080747275655c27227d","key":"k","type":"JSONObject","err":"invalid escape sequence `\\'` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"{}\\u121x\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u121x` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u\\udc00\\ud800\\u0041\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u\\udc` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c753132c35c75643830305c7564633030227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u12\\xc3\\\\\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75316535eda080227d","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u1e5\\xed\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc\u2028\t\"}","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\udc\\xe2\\x80\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\unull\t-1\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\unull` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"18446744073709551616\\ud800\\udc\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\udc\\xee\\x80\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":1E-29999999999999999999999918446744073709551616}","key":"k","type":"JSONUint64","err":"json: cannot unmarshal number 1E-29999999999999999999999918446744073709551616 into Go value of type uint64","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a222d31f49080805c75643830305c756463e38080227d","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\udc\\xe3\\x80\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c753132e24e614e227d","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u12\\xe2N\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":-00}","key":"k","type":"JSONObject","err":"invalid character '0' after top-level value","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc{1:2}\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\udc{1` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\unul\\1e5\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\unul\\` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc[\u0001]\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\udc[\\x01\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":1e51}","key":"k","type":"JSONUint64","err":"json: cannot unmarshal number 1e51 into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"k\":\"€1e+\\u121x\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u121x` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22e080805c75643830305c756463ffc285227d","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\udc\\xff\\xc2\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\ufalse\\ud800\\u0041\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\ufals` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"1.5\\ud800\\unull\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\unull` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\u12 \"}","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\u12\\u00a0\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"nil\\ud800\\udc\u00010\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence \"\\\\udc\\x010\" in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a22f09f5c755c7131452d32227d","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u\\q1E` in string","bytes":null,"uint":null}
+{"json":"{\"k\":0.5}","key":"k","type":"JSONUint64","err":"json: cannot unmarshal number 0.5 into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12nil\\ud800\\u0041\"}","key":"k","type":"JSONString","err":"invalid escape sequence \"\\\\u12\\x7fn\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"1E-2\\u121\\u12g4\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\u121\\` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c75643830305c750ae08080227d","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u\\n\\xe0\\x80\\x80\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc'\\u121E-2\"}","key":"k","type":"JSONUint64","err":"invalid escape sequence `\\udc'\\` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u12nil\u2028\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\u12ni` in string","bytes":null,"uint":null}
+{"json":"{\"k\":1.0}","key":"k","type":"JSONUint64","err":"json: cannot unmarshal number 1.0 into Go value of type uint64","bytes":null,"uint":null}
+{"json":"{\"k\":\"[1 2]\\u12\\x41\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u12\\x` in string","bytes":null,"uint":null}
+{"json":"","json_hex":"7b226b223a225c753132e2305c75643830305c7530303431227d","key":"k","type":"JSONObject","err":"invalid escape sequence \"\\\\u12\\xe20\" in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\u,\\\\ud800\\ud800\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\u,\\\\u` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\unil:\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\unil:` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"tru\\ud800\\unilnull\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\uniln` in string","bytes":null,"uint":null}
+{"json":"{\"k\":{\"a\":001}}","key":"k","type":"JSONString","err":"invalid character '0' after object key:value pair","bytes":null,"uint":null}
+{"json":"{\"k\":\" \\ud800\\udc\\x411e5\"}","key":"k","type":"JSONString","err":"invalid escape sequence `\\udc\\x` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\ud800\\udc[]\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\udc[]` in string","bytes":null,"uint":null}
+{"json":"{\"k\":\"\\u/\\udc00\"}","key":"k","type":"JSONObject","err":"invalid escape sequence `\\u/\\ud` in string","bytes":null,"uint":null}

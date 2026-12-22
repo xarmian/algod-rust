@@ -25,7 +25,10 @@ use algo_error::AlgoError;
 
 use crate::bytecode::{Immediates, Instruction};
 use crate::machine::{AvmMachine, CallFrame};
-use crate::validator::immediate_byte_len;
+use crate::ops::helpers::{get_uint8, get_uint8_pair, immediates};
+
+/// go's `backBranchEnabledVersion`.
+const BACK_BRANCH_ENABLED_VERSION: u8 = 4;
 
 /// `err` (0x00): always fail.
 pub fn op_err(_machine: &mut AvmMachine, _instruction: &Instruction) -> Result<(), AlgoError> {
@@ -39,11 +42,9 @@ pub fn op_bnz(machine: &mut AvmMachine, instruction: &Instruction) -> Result<(),
     let val = machine.pop_uint()?;
     validate_varint_target(machine, instruction)?;
     if val != 0 {
-        branch(machine, instruction)
-    } else {
-        machine.pc += 1;
-        Ok(())
+        branch(machine, instruction)?;
     }
+    Ok(())
 }
 
 /// `bz offset` (0x41): pop top of stack; branch if zero.
@@ -51,23 +52,25 @@ pub fn op_bz(machine: &mut AvmMachine, instruction: &Instruction) -> Result<(), 
     let val = machine.pop_uint()?;
     validate_varint_target(machine, instruction)?;
     if val == 0 {
-        branch(machine, instruction)
-    } else {
-        machine.pc += 1;
-        Ok(())
+        branch(machine, instruction)?;
     }
+    Ok(())
 }
 
 /// `b offset` (0x42): unconditional branch.
 pub fn op_b(machine: &mut AvmMachine, instruction: &Instruction) -> Result<(), AlgoError> {
-    branch(machine, instruction)
+    branch(machine, instruction)?;
+    Ok(())
 }
 
 /// `return` (0x43): pop uint64, finish execution. Non-zero = pass, zero = reject.
 pub fn op_return(machine: &mut AvmMachine, _instruction: &Instruction) -> Result<(), AlgoError> {
-    let val = machine.pop_uint()?;
-    machine.finished = true;
-    machine.pass = val != 0;
+    // go keeps the value as the only one on the stack and jumps to the end of
+    // the program, whose rules decide the outcome.
+    let last = machine.pop_any()?;
+    machine.stack.clear();
+    machine.stack.push(last);
+    machine.next_pc = Some(machine.program.instructions.len());
     Ok(())
 }
 
@@ -86,23 +89,19 @@ pub fn op_assert(machine: &mut AvmMachine, _instruction: &Instruction) -> Result
 
 /// `callsub offset` (0x88): push return address + frame pointer, branch to target.
 pub fn op_callsub(machine: &mut AvmMachine, instruction: &Instruction) -> Result<(), AlgoError> {
-    let return_pc = machine.pc + 1; // return to the instruction after callsub
-    let frame_pointer = machine.stack.len();
-    machine.push_call_frame(CallFrame {
-        return_pc,
-        frame_pointer,
+    machine.call_stack.push(CallFrame {
+        return_pc: machine.pc + 1,
+        frame_pointer: machine.stack.len(),
         clear: false,
         args: 0,
         returns: 0,
-    })?;
-    branch(machine, instruction)?;
+    });
+    let target = branch(machine, instruction)?;
 
     // Handshake with proto: set from_callsub if the branch target is a proto (0x8a).
     // Go: cx.fromCallsub = true only when cx.program[cx.nextpc] == protoByte
     const PROTO_BYTE: u8 = 0x8a;
-    if machine.pc < machine.program.instructions.len()
-        && machine.program.instructions[machine.pc].opcode == PROTO_BYTE
-    {
+    if (machine.program.instructions.get(target)).is_some_and(|i| i.opcode == PROTO_BYTE) {
         machine.from_callsub = true;
     }
 
@@ -114,7 +113,11 @@ pub fn op_callsub(machine: &mut AvmMachine, instruction: &Instruction) -> Result
 /// When `proto` was used (frame.clear == true), performs Go-style stack cleanup:
 /// copies the top `returns` values down over the arguments, then truncates the stack.
 pub fn op_retsub(machine: &mut AvmMachine, _instruction: &Instruction) -> Result<(), AlgoError> {
-    let frame = machine.pop_call_frame()?;
+    let Some(frame) = machine.call_stack.pop() else {
+        return Err(AlgoError::Avm {
+            message: "retsub with empty callstack".to_string(),
+        });
+    };
 
     if frame.clear {
         // Go: expect = frame.height + frame.returns
@@ -158,7 +161,7 @@ pub fn op_retsub(machine: &mut AvmMachine, _instruction: &Instruction) -> Result
         machine.stack.truncate(argstart + frame.returns);
     }
 
-    machine.pc = frame.return_pc;
+    machine.next_pc = Some(frame.return_pc);
     Ok(())
 }
 
@@ -175,31 +178,21 @@ pub fn op_proto(machine: &mut AvmMachine, instruction: &Instruction) -> Result<(
     }
     machine.from_callsub = false;
 
-    let (num_args, num_returns) = if let Immediates::Uint8Pair(a, r) = instruction.immediates {
-        (a as usize, r as usize)
-    } else {
-        return Err(AlgoError::Avm {
-            message: "proto: expected Uint8Pair immediate".to_string(),
-        });
-    };
+    let (num_args, num_returns) = get_uint8_pair(instruction)?;
+    let (num_args, num_returns) = (usize::from(num_args), usize::from(num_returns));
 
-    // Arguments were pushed before callsub, so they live below the frame pointer.
-    let frame = machine
-        .call_stack
-        .last_mut()
-        .ok_or_else(|| AlgoError::Avm {
-            message: "proto: no call frame (not inside a subroutine)".to_string(),
-        })?;
-
-    if frame.frame_pointer < num_args {
+    if num_args > machine.stack.len() {
         return Err(AlgoError::Avm {
             message: format!(
-                "proto: expected {num_args} args below frame pointer, but frame pointer is {}",
-                frame.frame_pointer
+                "callsub to proto that requires {num_args} args with stack height {}",
+                machine.stack.len()
             ),
         });
     }
-
+    let frame = machine
+        .call_stack
+        .last_mut()
+        .expect("`from_callsub` says callsub just pushed a frame");
     // Mark the frame for cleanup on retsub (Go: frame.clear = true).
     frame.clear = true;
     frame.args = num_args;
@@ -210,86 +203,28 @@ pub fn op_proto(machine: &mut AvmMachine, instruction: &Instruction) -> Result<(
 
 /// `frame_dig i` (0x8b): access value relative to frame pointer (signed int8 offset).
 pub fn op_frame_dig(machine: &mut AvmMachine, instruction: &Instruction) -> Result<(), AlgoError> {
-    let raw = if let Immediates::Uint8(v) = instruction.immediates {
-        v
-    } else {
-        return Err(AlgoError::Avm {
-            message: "frame_dig: expected Uint8 immediate".to_string(),
-        });
-    };
-
-    let frame_pointer = if let Some(frame) = machine.call_stack.last() {
-        frame.frame_pointer
-    } else {
-        return Err(AlgoError::Avm {
-            message: "frame_dig: no call frame".to_string(),
-        });
-    };
-
-    let idx = frame_index(frame_pointer, raw)?;
-    if idx >= machine.stack.len() {
-        return Err(AlgoError::Avm {
-            message: format!(
-                "frame_dig: index {idx} out of range (stack depth {})",
-                machine.stack.len()
-            ),
-        });
-    }
+    let idx = frame_index(machine, instruction, "frame_dig", machine.stack.len())?;
     let val = machine.stack[idx].clone();
-    machine.push(val)?;
-    Ok(())
+    machine.push(val)
 }
 
 /// `frame_bury i` (0x8c): pop top of stack and write to frame-relative position.
 pub fn op_frame_bury(machine: &mut AvmMachine, instruction: &Instruction) -> Result<(), AlgoError> {
-    let raw = if let Immediates::Uint8(v) = instruction.immediates {
-        v
-    } else {
-        return Err(AlgoError::Avm {
-            message: "frame_bury: expected Uint8 immediate".to_string(),
-        });
-    };
-
-    let frame_pointer = if let Some(frame) = machine.call_stack.last() {
-        frame.frame_pointer
-    } else {
-        return Err(AlgoError::Avm {
-            message: "frame_bury: no call frame".to_string(),
-        });
-    };
-
-    let val = machine.pop()?;
-    let idx = frame_index(frame_pointer, raw)?;
-    if idx >= machine.stack.len() {
-        return Err(AlgoError::Avm {
-            message: format!(
-                "frame_bury: index {idx} out of range (stack depth {})",
-                machine.stack.len()
-            ),
-        });
-    }
-    machine.stack[idx] = val;
+    let last = machine.stack.len() - 1;
+    let idx = frame_index(machine, instruction, "frame_bury", last)?;
+    machine.stack.swap_remove(idx);
     Ok(())
 }
 
 /// `switch` (0x8d): pop uint64 index; if index < n, branch to label[index].
 pub fn op_switch(machine: &mut AvmMachine, instruction: &Instruction) -> Result<(), AlgoError> {
-    let offsets = if let Immediates::Labels(ref labels) = instruction.immediates {
-        labels.clone()
-    } else {
-        return Err(AlgoError::Avm {
-            message: "switch: expected Labels immediate".to_string(),
-        });
-    };
+    let offsets = immediates!(instruction, Immediates::Labels(labels) => labels);
 
     let index = machine.pop_uint()? as usize;
 
     if index < offsets.len() {
-        let target = resolve_label(machine, instruction, offsets[index])?;
-        machine.pc = target;
-    } else {
-        // Fall through.
-        machine.pc += 1;
+        let target = machine.get_branch_target(instruction, offsets[index])?;
+        machine.next_pc = Some(target);
     }
     Ok(())
 }
@@ -300,15 +235,18 @@ pub fn op_switch(machine: &mut AvmMachine, instruction: &Instruction) -> Result<
 /// first), with the `N` case values `A1..AN` pushed before it in the same
 /// left-to-right order as the opcode's label list.
 pub fn op_match(machine: &mut AvmMachine, instruction: &Instruction) -> Result<(), AlgoError> {
-    let offsets = if let Immediates::Labels(ref labels) = instruction.immediates {
-        labels.clone()
-    } else {
-        return Err(AlgoError::Avm {
-            message: "match: expected Labels immediate".to_string(),
-        });
-    };
+    let offsets = immediates!(instruction, Immediates::Labels(labels) => labels);
 
     let n = offsets.len();
+    if n + 1 > machine.stack.len() {
+        return Err(AlgoError::Avm {
+            message: format!(
+                "match expects {} stack args while stack only contains {}",
+                n + 1,
+                machine.stack.len()
+            ),
+        });
+    }
 
     // Pop the target value (top of stack).
     let target_val = machine.pop()?;
@@ -323,55 +261,37 @@ pub fn op_match(machine: &mut AvmMachine, instruction: &Instruction) -> Result<(
     // Find first match.
     for (i, val) in match_values.iter().enumerate() {
         if *val == target_val {
-            let target = resolve_label(machine, instruction, offsets[i])?;
-            machine.pc = target;
+            let target = machine.get_branch_target(instruction, offsets[i])?;
+            machine.next_pc = Some(target);
             return Ok(());
         }
     }
 
-    // No match: fall through.
-    machine.pc += 1;
     Ok(())
 }
 
-/// Compute absolute stack index from frame_pointer and uint8 (interpreted as int8).
-fn frame_index(frame_pointer: usize, raw: u8) -> Result<usize, AlgoError> {
-    let offset = raw as i8;
-    let idx = if offset >= 0 {
-        frame_pointer.checked_add(offset as usize)
-    } else {
-        frame_pointer.checked_sub((-offset) as usize)
-    };
-    idx.ok_or_else(|| AlgoError::Avm {
-        message: format!("frame index overflow: frame_pointer={frame_pointer}, offset={offset}"),
-    })
-}
-
-/// Resolve a label offset from a Labels immediate to an instruction index.
-/// The offset is relative to the end of the current instruction (after all immediates).
-fn resolve_label(
+/// The stack index `frame_dig` and `frame_bury` name relative to the frame,
+/// which must be below `top`.
+fn frame_index(
     machine: &AvmMachine,
     instruction: &Instruction,
-    label_offset: i16,
+    name: &str,
+    top: usize,
 ) -> Result<usize, AlgoError> {
-    let imm_len = immediate_byte_len(&instruction.immediates);
-    let after_instr = instruction.offset + 1 + imm_len;
-    let target_byte_offset = (after_instr as isize + label_offset as isize) as usize;
-
-    if let Some(idx) = machine.index_of_offset(target_byte_offset) {
-        return Ok(idx);
+    let fail = |message: String| Err(AlgoError::Avm { message });
+    let i = isize::from(get_uint8(instruction)? as i8);
+    let Some(frame) = machine.call_stack.last() else {
+        return fail(format!("{name} with empty callstack"));
+    };
+    // With `proto`, nothing below the declared arguments can be reached.
+    if frame.clear && -i > frame.args as isize {
+        return fail(format!("{name} {i} in sub with {} args", frame.args));
     }
-
-    // Allow targeting end-of-program.
-    if target_byte_offset == machine.end_of_program_offset {
-        return Ok(machine.program.instructions.len());
+    let idx = frame.frame_pointer as isize + i;
+    if idx >= top as isize {
+        return fail(format!("{name} above stack"));
     }
-
-    Err(AlgoError::Avm {
-        message: format!(
-            "switch/match: branch target byte offset {target_byte_offset} does not match any instruction"
-        ),
-    })
+    usize::try_from(idx).or_else(|_| fail(format!("{name} below stack")))
 }
 
 /// go v5.1's varint branches (`opBnz`/`opBz`, LogicSigVersion 13+) work out and
@@ -383,27 +303,31 @@ fn validate_varint_target(
     instruction: &Instruction,
 ) -> Result<(), AlgoError> {
     if let Immediates::BranchVarint(offset, varint_len) = instruction.immediates {
-        machine.varint_branch_target_in_bounds(machine.pc, offset, varint_len)?;
+        machine.get_varint_branch_target(instruction, offset, varint_len)?;
     }
     Ok(())
 }
 
-/// Helper: resolve a branch offset (`Int16` below LogicSigVersion 13,
-/// `BranchVarint` at 13+ -- see `bytecode::parse`'s version gate) and set PC.
-fn branch(machine: &mut AvmMachine, instruction: &Instruction) -> Result<(), AlgoError> {
-    match instruction.immediates {
+/// Jump to the target of `b`/`bnz`/`bz`/`callsub`; the target is returned.
+fn branch(machine: &mut AvmMachine, instruction: &Instruction) -> Result<usize, AlgoError> {
+    let target = match instruction.immediates {
         Immediates::Int16(offset) => {
-            let target = machine.get_branch_target(machine.pc, offset)?;
-            machine.pc = target;
-            Ok(())
+            if offset < 0 && machine.version < BACK_BRANCH_ENABLED_VERSION {
+                return Err(AlgoError::Avm {
+                    message: format!("negative branch offset -{:x}", offset.unsigned_abs()),
+                });
+            }
+            machine.get_branch_target(instruction, offset)?
         }
         Immediates::BranchVarint(offset, varint_len) => {
-            let target = machine.get_varint_branch_target(machine.pc, offset, varint_len)?;
-            machine.pc = target;
-            Ok(())
+            machine.get_varint_branch_target(instruction, offset, varint_len)?
         }
-        _ => Err(AlgoError::Avm {
-            message: "branch: expected Int16 or BranchVarint immediate".to_string(),
-        }),
-    }
+        _ => {
+            return Err(AlgoError::Avm {
+                message: "branch: expected Int16 or BranchVarint immediate".to_string(),
+            })
+        }
+    };
+    machine.next_pc = Some(target);
+    Ok(target)
 }

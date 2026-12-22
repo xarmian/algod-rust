@@ -30,6 +30,7 @@
 
 use rusqlite::{params, Connection};
 
+use algo_ledger::catchpoint::parser;
 use algo_ledger::catchpoint::types::RESOURCE_FLAGS_OWNERSHIP;
 use algo_ledger::catchpoint::verify::{
     calculate_online_accounts_hash, calculate_online_round_params_hash,
@@ -37,8 +38,8 @@ use algo_ledger::catchpoint::verify::{
 };
 use algo_ledger::catchpoint::{
     export_catchpoint_file, import_catchpoint_file, import_catchpoint_file_with_cancel,
-    import_catchpoint_file_with_progress, verify_catchpoint, CatchpointEntry, ExportOptions,
-    ImportProgressUpdate, CATCHPOINT_FILE_VERSION_V8,
+    import_catchpoint_file_with_progress, validate_post_import, verify_catchpoint, CatchpointEntry,
+    ExportOptions, ImportProgressUpdate, CATCHPOINT_FILE_VERSION_V8,
 };
 use algo_ledger::rewards::REWARD_UNITS;
 
@@ -1296,4 +1297,217 @@ fn export_of_empty_ledger_produces_importable_file() {
     let import = import_catchpoint_file(&dst, &path, REWARD_UNITS).unwrap();
     assert_eq!(import.stats.accounts, 0);
     assert!(verify_catchpoint(&dst, &BLOCK_DIGEST).unwrap().success);
+}
+
+/// What is wrong in an imported database stops the verification (the errors go
+/// returns from `BuildMerkleTrie` / `GetVerifyData` / `VerifyCatchpoint`), or
+/// fails the comparison of the label.
+#[test]
+fn damaged_import_does_not_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catchpoint.tar.gz");
+    export_catchpoint_file(&build_source_db(), &path, &export_options()).unwrap();
+    let import = || {
+        let conn = Connection::open_in_memory().unwrap();
+        import_catchpoint_file(&conn, &path, REWARD_UNITS).unwrap();
+        conn
+    };
+
+    let version = format!(
+        "UPDATE catchpointstate SET intval = 1 WHERE id = '{}'",
+        algo_ledger::catchpoint::state_keys::CATCHUP_VERSION
+    );
+    for (damage, expected) in [
+        ("SELECT 1", "verified"),
+        ("UPDATE kvstore SET value = x'00'", "another label"),
+        ("UPDATE resources SET ctype = 0", "another label"),
+        ("UPDATE acctrounds SET rnd = 999", "acctrounds mismatch"),
+        (&version, "unsupported catchpoint version 1"),
+        (
+            "UPDATE accountbase SET address = x'0102' WHERE addrid = 1",
+            "bad address length: 2",
+        ),
+        (
+            "UPDATE accountbase SET data = x'c1' WHERE addrid = 1",
+            "decode",
+        ),
+        ("UPDATE resources SET data = x''", "too few bytes"),
+        ("UPDATE kvstore SET value = 'text'", "Invalid type"),
+        (
+            "UPDATE stateproofverification SET verificationcontext = x'c1'",
+            "decode state proof",
+        ),
+        ("DROP TABLE onlineaccounts", "no such table: onlineaccounts"),
+        (
+            "DROP TABLE onlineroundparamstail",
+            "no such table: onlineroundparamstail",
+        ),
+        ("DROP TABLE accounthashes", "no such table: accounthashes"),
+        ("DELETE FROM accounttotals", "Query returned no rows"),
+        (
+            "DELETE FROM catchpointstate",
+            "failed to read catchpointstate",
+        ),
+        ("DELETE FROM acctrounds", "failed to read acctrounds"),
+    ] {
+        let conn = import();
+        conn.execute_batch(damage).unwrap();
+        let got = match verify_catchpoint(&conn, &BLOCK_DIGEST) {
+            Ok(v) if v.success => "verified".to_string(),
+            Ok(_) => "another label".to_string(),
+            Err(e) => e.to_string(),
+        };
+        assert!(got.contains(expected), "{damage}: {got}");
+    }
+
+    for (damage, round, expected) in [
+        ("SELECT 1", BALANCES_ROUND, "[]"),
+        ("SELECT 1", 1, "'acctbase' is 1000, expected 1"),
+        (
+            "UPDATE accounttotals SET online = -1, offline = 1",
+            BALANCES_ROUND,
+            "overflow",
+        ),
+        (
+            "UPDATE accounttotals SET online = 0, offline = 0, notparticipating = 0",
+            BALANCES_ROUND,
+            "is zero",
+        ),
+        (
+            "INSERT INTO assetcreators(asset, creator, ctype) VALUES(9, x'09', 0)",
+            BALANCES_ROUND,
+            "1 assetcreators entries",
+        ),
+        (
+            "UPDATE acctrounds SET rnd = 7 WHERE id = 'hashbase'",
+            BALANCES_ROUND,
+            "hashbase round (7)",
+        ),
+        (
+            "DELETE FROM acctrounds WHERE id = 'hashbase'",
+            BALANCES_ROUND,
+            "hashbase entry missing",
+        ),
+    ] {
+        let conn = import();
+        conn.execute_batch(damage).unwrap();
+        let got = match validate_post_import(&conn, round) {
+            Ok(warnings) => format!("{warnings:?}"),
+            Err(e) => e.to_string(),
+        };
+        assert!(got.contains(expected), "{damage}: {got}");
+    }
+}
+
+/// Accounts and resources spread over the chunks of a file as go's
+/// `encodedAccountsBatchIter` spreads them
+/// (`tools/catchpoint-chunks-oracle/main.go`, which documents the row format).
+#[test]
+fn accounts_are_split_into_chunks_as_in_go() {
+    let dir = tempfile::tempdir().unwrap();
+    for (i, row) in include_str!("fixtures/catchpoint_chunks_go.txt")
+        .lines()
+        .enumerate()
+    {
+        let [accounts_per_chunk, resources_per_chunk, held, go] =
+            row.split(' ').collect::<Vec<_>>()[..]
+        else {
+            panic!("bad row {row}");
+        };
+        let src = build_source_db();
+        src.execute_batch("DELETE FROM accountbase; DELETE FROM resources; BEGIN")
+            .unwrap();
+        for (a, n) in held
+            .split(',')
+            .map(|n| n.parse::<u8>().unwrap())
+            .enumerate()
+        {
+            let id = a as u8 + 1;
+            src.execute(
+                "INSERT INTO accountbase(addrid, address, data) VALUES(?1, ?2, ?3)",
+                params![
+                    id,
+                    addr(id),
+                    account_blob_with_resource_totals(1, 0, n, 0, 0)
+                ],
+            )
+            .unwrap();
+            for r in 0..i64::from(n) {
+                // `{"l": 1}`: a holding of 1
+                src.execute(
+                    "INSERT INTO resources(addrid, aidx, data, ctype) VALUES(?1, ?2, x'81a16c01', 0)",
+                    params![id, 100 * a as i64 + r + 1],
+                )
+                .unwrap();
+            }
+        }
+        src.execute_batch("COMMIT").unwrap();
+
+        let path = dir.path().join(format!("{i}.tar"));
+        let opts = ExportOptions {
+            accounts_per_chunk: accounts_per_chunk.parse().unwrap(),
+            max_resources_per_chunk: resources_per_chunk.parse().unwrap(),
+            gzip: false,
+            ..export_options()
+        };
+        export_catchpoint_file(&src, &path, &opts).unwrap();
+        let mut chunks = Vec::new();
+        for entry in parser::open(&path).unwrap().collect_entries().unwrap() {
+            let CatchpointEntry::Chunk(chunk) = entry else {
+                continue;
+            };
+            let records = chunk.balances.iter().map(|b| {
+                let more = if b.expecting_more_entries { "+" } else { "" };
+                format!("{}:{}{more}", b.address[0], b.resources.len())
+            });
+            chunks.push(records.collect::<Vec<_>>().join(","));
+        }
+        chunks.retain(|c| !c.is_empty());
+        assert_eq!(chunks.join("|"), go, "{row}");
+    }
+}
+
+/// What the exporter cannot represent is an error, not a wrong file.
+#[test]
+fn damaged_ledger_is_not_exported() {
+    let dir = tempfile::tempdir().unwrap();
+    for (damage, expected) in [
+        (
+            "UPDATE accountbase SET address = x'01' WHERE addrid = 1",
+            "bad address length",
+        ),
+        (
+            "UPDATE onlineaccounts SET address = x'01' WHERE updround = 900",
+            "in onlineaccounts",
+        ),
+        (
+            "UPDATE onlineaccounts SET updround = 5, data = x'c1' WHERE updround = 900",
+            "decode",
+        ),
+        ("DROP TABLE kvstore", "no such table: kvstore"),
+    ] {
+        let src = build_source_db();
+        src.execute_batch(damage).unwrap();
+        let path = dir.path().join("nested/damaged.tar");
+        let err = export_catchpoint_file(&src, &path, &export_options()).unwrap_err();
+        assert!(err.to_string().contains(expected), "{damage}: {err}");
+        let left: Vec<_> = std::fs::read_dir(dir.path().join("nested"))
+            .unwrap()
+            .collect();
+        assert!(left.is_empty(), "{damage}: {left:?}");
+    }
+    for opts in [
+        ExportOptions {
+            accounts_per_chunk: 0,
+            ..export_options()
+        },
+        ExportOptions {
+            max_resources_per_chunk: 0,
+            ..export_options()
+        },
+    ] {
+        let path = dir.path().join("zero.tar");
+        let err = export_catchpoint_file(&build_source_db(), &path, &opts).unwrap_err();
+        assert!(err.to_string().contains("must be non-zero"), "{err}");
+    }
 }

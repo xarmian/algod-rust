@@ -753,17 +753,6 @@ pub struct CatchpointStateProofVerificationWrapper {
     pub data: Vec<algo_codec::StateProofVerificationContext>,
 }
 
-/// Decoded form of Go's `OnlineRoundParamsData` from `ledgercore/totals.go`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CatchpointOnlineRoundParamsData {
-    /// Online supply. Codec: "online"
-    pub online_supply: u64,
-    /// Rewards level. Codec: "rwdlvl"
-    pub rewards_level: u64,
-    /// Current protocol version string. Codec: "proto"
-    pub current_protocol: String,
-}
-
 // ---------------------------------------------------------------------------
 // ResourceFlags constants — re-exported from `algo_codec::resource_flags`
 // ---------------------------------------------------------------------------

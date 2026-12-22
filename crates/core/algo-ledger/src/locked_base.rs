@@ -287,27 +287,6 @@ impl OverlayBase for LockedBase<'_> {
     fn base_online_accounts(&self) -> Vec<(Address, AccountData)> {
         via_ledger_store!(self, online_accounts())
     }
-    fn base_for_each_online_account_ordered(
-        &self,
-        visit: &mut dyn FnMut(Address, AccountData) -> bool,
-    ) {
-        self.with(|l| crate::store_trait::LedgerStore::for_each_online_account_ordered(l, visit))
-    }
-    fn base_for_each_knock_offline_candidate_ordered(
-        &self,
-        round: u64,
-        challenge_round: u64,
-        visit: &mut dyn FnMut(Address, AccountData) -> bool,
-    ) {
-        self.with(|l| {
-            crate::store_trait::LedgerStore::for_each_knock_offline_candidate_ordered(
-                l,
-                round,
-                challenge_round,
-                visit,
-            )
-        })
-    }
     fn base_voter_agreement_data_at_round(
         &self,
         round: u64,

@@ -752,6 +752,25 @@ pub struct AssetParams {
     pub clawback: Option<Address>,
 }
 
+impl AssetParams {
+    /// go's `AssetParams == (AssetParams{})`: every field has its zero value,
+    /// whether it was absent or present with that value.
+    pub fn is_zero(&self) -> bool {
+        let unset = |a: &Option<Address>| a.as_ref().is_none_or(|a| a.is_zero());
+        self.total == 0
+            && self.decimals == 0
+            && !self.default_frozen
+            && self.unit_name.is_empty()
+            && self.asset_name.is_empty()
+            && self.url.is_empty()
+            && self.metadata_hash.is_none_or(|h| h == [0; 32])
+            && unset(&self.manager)
+            && unset(&self.reserve)
+            && unset(&self.freeze)
+            && unset(&self.clawback)
+    }
+}
+
 /// State schema for application calls.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]

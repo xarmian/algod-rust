@@ -31,7 +31,7 @@
 use super::element_sort::{ElementSortDir, SortedRunMerger};
 use data_encoding::BASE32_NOPAD;
 use rusqlite::Connection;
-use sha2::{Digest, Sha256, Sha512_256};
+use sha2::{Digest, Sha512_256};
 
 use super::types::{
     AccountTotals, AlgoCount, CatchpointError, CatchpointLabel, CATCHPOINT_FILE_VERSION_V6,
@@ -149,38 +149,11 @@ fn encode_string_uint_map(entries: &[(&str, u64)]) -> Vec<u8> {
 /// Encode a msgpack map with string keys and pre-encoded msgpack values.
 pub(crate) fn encode_mixed_map(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
     let mut buf = Vec::new();
-    let len = entries.len();
-
-    // Map header
-    if len <= 15 {
-        buf.push(0x80 | len as u8); // fixmap
-    } else if len <= 0xFFFF {
-        buf.push(0xDE);
-        buf.extend_from_slice(&(len as u16).to_be_bytes());
-    } else {
-        buf.push(0xDF);
-        buf.extend_from_slice(&(len as u32).to_be_bytes());
-    }
-
+    rmp::encode::write_map_len(&mut buf, entries.len() as u32).expect("a Vec never fails");
     for (key, value) in entries {
-        // String key
-        let key_bytes = key.as_bytes();
-        let klen = key_bytes.len();
-        if klen <= 31 {
-            buf.push(0xA0 | klen as u8); // fixstr
-        } else if klen <= 0xFF {
-            buf.push(0xD9);
-            buf.push(klen as u8);
-        } else {
-            buf.push(0xDA);
-            buf.extend_from_slice(&(klen as u16).to_be_bytes());
-        }
-        buf.extend_from_slice(key_bytes);
-
-        // Pre-encoded value
+        rmp::encode::write_str(&mut buf, key).expect("a Vec never fails");
         buf.extend_from_slice(value);
     }
-
     buf
 }
 
@@ -396,29 +369,19 @@ pub fn build_sp_verification_blob(conn: &Connection) -> Result<Vec<u8>, Catchpoi
 fn read_sp_verification_contexts(
     conn: &Connection,
 ) -> Result<Vec<algo_codec::StateProofVerificationContext>, CatchpointError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT verificationContext FROM stateproofverification \
+    let mut stmt = conn.prepare(
+        "SELECT verificationContext FROM stateproofverification \
              ORDER BY lastattestedround",
-        )
-        .map_err(|e| {
-            CatchpointError::VerificationError(format!("prepare stateproofverification query: {e}"))
-        })?;
+    )?;
 
-    let rows = stmt
-        .query_map([], |row| {
-            let blob: Vec<u8> = row.get(0)?;
-            Ok(blob)
-        })
-        .map_err(|e| {
-            CatchpointError::VerificationError(format!("query stateproofverification: {e}"))
-        })?;
+    let rows = stmt.query_map([], |row| {
+        let blob: Vec<u8> = row.get(0)?;
+        Ok(blob)
+    })?;
 
     let mut contexts = Vec::new();
     for row in rows {
-        let blob = row.map_err(|e| {
-            CatchpointError::VerificationError(format!("read stateproofverification row: {e}"))
-        })?;
+        let blob = row?;
         let ctx = algo_codec::decode_state_proof_verification_context(&blob).map_err(|e| {
             CatchpointError::VerificationError(format!(
                 "decode state proof verification context: {e}"
@@ -482,33 +445,25 @@ pub(crate) fn encode_online_account_record(
 ///
 /// Reference: `go-algorand/ledger/catchupaccessor.go` -- `calculateVerificationHash`
 pub fn calculate_online_accounts_hash(conn: &Connection) -> Result<[u8; 32], CatchpointError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT address, updround, normalizedonlinebalance, votelastvalid, data \
+    let mut stmt = conn.prepare(
+        "SELECT address, updround, normalizedonlinebalance, votelastvalid, data \
              FROM onlineaccounts ORDER BY address, updround",
-        )
-        .map_err(|e| {
-            CatchpointError::VerificationError(format!("prepare onlineaccounts query: {e}"))
-        })?;
+    )?;
 
-    let rows = stmt
-        .query_map([], |row| {
-            let address: Vec<u8> = row.get(0)?;
-            let updround: i64 = row.get(1)?;
-            let norm_bal: i64 = row.get(2)?;
-            let vlv: i64 = row.get(3)?;
-            let data: Vec<u8> = row.get(4)?;
-            Ok((address, updround as u64, norm_bal as u64, vlv as u64, data))
-        })
-        .map_err(|e| CatchpointError::VerificationError(format!("query onlineaccounts: {e}")))?;
+    let rows = stmt.query_map([], |row| {
+        let address: Vec<u8> = row.get(0)?;
+        let updround: i64 = row.get(1)?;
+        let norm_bal: i64 = row.get(2)?;
+        let vlv: i64 = row.get(3)?;
+        let data: Vec<u8> = row.get(4)?;
+        Ok((address, updround as u64, norm_bal as u64, vlv as u64, data))
+    })?;
 
     // Streaming hasher: feeds each per-row hash into an aggregate hash.
     let mut aggregate_hasher = Sha512_256::new();
 
     for row in rows {
-        let (address, updround, norm_bal, vlv, data) = row.map_err(|e| {
-            CatchpointError::VerificationError(format!("read onlineaccounts row: {e}"))
-        })?;
+        let (address, updround, norm_bal, vlv, data) = row?;
 
         let encoded = encode_online_account_record(&address, updround, norm_bal, vlv, &data);
 
@@ -559,29 +514,19 @@ pub(crate) fn encode_online_round_params_record(round: u64, data: &[u8]) -> Vec<
 ///
 /// Reference: `go-algorand/ledger/catchupaccessor.go` -- `calculateVerificationHash`
 pub fn calculate_online_round_params_hash(conn: &Connection) -> Result<[u8; 32], CatchpointError> {
-    let mut stmt = conn
-        .prepare("SELECT rnd, data FROM onlineroundparamstail ORDER BY rnd")
-        .map_err(|e| {
-            CatchpointError::VerificationError(format!("prepare onlineroundparamstail query: {e}"))
-        })?;
+    let mut stmt = conn.prepare("SELECT rnd, data FROM onlineroundparamstail ORDER BY rnd")?;
 
-    let rows = stmt
-        .query_map([], |row| {
-            let rnd: i64 = row.get(0)?;
-            let data: Vec<u8> = row.get(1)?;
-            Ok((rnd as u64, data))
-        })
-        .map_err(|e| {
-            CatchpointError::VerificationError(format!("query onlineroundparamstail: {e}"))
-        })?;
+    let rows = stmt.query_map([], |row| {
+        let rnd: i64 = row.get(0)?;
+        let data: Vec<u8> = row.get(1)?;
+        Ok((rnd as u64, data))
+    })?;
 
     // Streaming hasher: feeds each per-row hash into an aggregate hash.
     let mut aggregate_hasher = Sha512_256::new();
 
     for row in rows {
-        let (rnd, data) = row.map_err(|e| {
-            CatchpointError::VerificationError(format!("read onlineroundparamstail row: {e}"))
-        })?;
+        let (rnd, data) = row?;
 
         let encoded = encode_online_round_params_record(rnd, &data);
 
@@ -651,211 +596,148 @@ fn raw_resource_element(
     element
 }
 
-/// Rebuild the account Merkle trie from the database and return the root hash.
-///
-/// Iterates over all accounts in `accountbase`, all resources in `resources`,
-/// and all key-value entries in `kvstore`, computing trie elements using the
-/// V6 hash functions and inserting them into a new `MerkleTrie`.
-///
-/// Uses raw encoded blobs directly from the database for hashing (matching
-/// Go's `AccountHashBuilderV6` which hashes the raw encoded data, not a
-/// decoded-then-reencoded version). Affinity values are extracted from the
-/// raw msgpack without full decode.
-///
-/// This is the standalone equivalent of `SqliteLedger::rebuild_trie_from_db`,
-/// designed for use during catchpoint import where a full `SqliteLedger` is not
-/// available.
-///
-/// This does **not** persist the rebuilt trie anywhere — it is also used by
-/// [`crate::catchpoint::writer::export_catchpoint_file`] against a *live*
-/// node's own tracker DB (which already has its own independently-committed
-/// `accounthashes` state that must not be clobbered with a differently-IDed
-/// from-scratch trie). Callers that specifically want the rebuilt trie
-/// persisted to `accounthashes` for later reuse (currently only
-/// [`verify_catchpoint`], for the reasons in issue #1626) must do so
-/// themselves via [`build_trie_from_db`] + [`persist_rebuilt_trie`].
-pub fn rebuild_trie_from_db(conn: &Connection) -> Result<[u8; 32], CatchpointError> {
-    let mut trie = build_trie_from_db(conn)?;
-    trie.root_hash()
-        .map_err(|e| CatchpointError::ImportError(format!("trie root_hash: {e}")))
+fn import_err(what: &str, e: impl std::fmt::Display) -> CatchpointError {
+    CatchpointError::ImportError(format!("{what}: {e}"))
 }
 
-/// Rebuild the account Merkle trie from the database and return the
-/// in-memory [`crate::merkle_trie::MerkleTrie`] itself (not just its root
-/// hash), so a caller can additionally persist it. See
-/// [`rebuild_trie_from_db`] for the element-construction details this
-/// shares.
-fn build_trie_from_db(
-    conn: &Connection,
-) -> Result<crate::merkle_trie::MerkleTrie, CatchpointError> {
-    use crate::merkle_trie::MerkleTrie;
-    use crate::trie_hash::{
-        extract_raw_affinity, extract_raw_resource_affinity, kv_hash_v6, HashKind, ELEMENT_SIZE,
+/// The account rows (`lo <= rowid`, `rowid < hi` or `<= hi`) whose trie
+/// elements [`for_each_element`] computes, with or without the boxes.
+#[derive(Clone, Copy)]
+struct ElementRange {
+    lo: i64,
+    hi: i64,
+    include_hi: bool,
+    kvs: bool,
+}
+
+impl ElementRange {
+    const ALL: Self = Self {
+        lo: i64::MIN,
+        hi: i64::MAX,
+        include_hi: true,
+        kvs: true,
     };
+}
+
+/// Elements computed per kind.
+#[derive(Default)]
+struct ElementCounts {
+    accounts: u64,
+    resources: u64,
+    kvs: u64,
+}
+
+impl ElementCounts {
+    fn total(&self) -> u64 {
+        self.accounts + self.resources + self.kvs
+    }
+}
+
+/// The trie elements of the accounts in `range`, of the resources they hold (a
+/// resource without an account row has none) and of the boxes.
+///
+/// The raw blobs are hashed, not a re-encoding of them, and the affinity comes
+/// from the decoded value, both as go's `AccountHashBuilderV6` and
+/// `ResourcesHashBuilderV6` do: `UpdateRound`, and only for an account
+/// `RewardsBase` when that is zero.
+fn for_each_element(
+    conn: &Connection,
+    range: ElementRange,
+    mut f: impl FnMut([u8; 36]) -> Result<(), CatchpointError>,
+) -> Result<ElementCounts, CatchpointError> {
+    use crate::catchpoint::msgp_compat::{decode_base_account_data, decode_resources_data};
+    use crate::trie_hash::{kv_hash_v6, HashKind};
 
     const CTYPE_APP: i64 = 1;
 
-    let mut trie = MerkleTrie::new(ELEMENT_SIZE);
-
-    // 1. Process all accounts from accountbase.
-    {
-        let mut stmt = conn
-            .prepare("SELECT address, data FROM accountbase")
-            .map_err(|e| {
-                CatchpointError::ImportError(format!("prepare accounts for trie rebuild: {e}"))
-            })?;
-
-        let rows = stmt
-            .query_map([], |row| {
-                let addr_bytes: Vec<u8> = row.get(0)?;
-                let data: Vec<u8> = row.get(1)?;
-                Ok((addr_bytes, data))
-            })
-            .map_err(|e| {
-                CatchpointError::ImportError(format!("query accounts for trie rebuild: {e}"))
-            })?;
-
-        for row in rows {
-            let (addr_bytes, data) =
-                row.map_err(|e| CatchpointError::ImportError(format!("read account row: {e}")))?;
-            if addr_bytes.len() != 32 {
-                return Err(CatchpointError::ImportError(format!(
-                    "bad address length {} (expected 32) in accountbase",
-                    addr_bytes.len()
-                )));
-            }
-            let mut addr = [0u8; 32];
-            addr.copy_from_slice(&addr_bytes);
-            let affinity = extract_raw_affinity(&data);
-            let elem = raw_account_element(&addr, &data, affinity);
-            trie.add(&elem)
-                .map_err(|e| CatchpointError::ImportError(format!("trie add account: {e}")))?;
-        }
+    fn blob<'a>(row: &'a rusqlite::Row<'_>, column: usize) -> rusqlite::Result<&'a [u8]> {
+        row.get_ref(column)?.as_blob().map_err(Into::into)
+    }
+    fn address<'a>(row: &'a rusqlite::Row<'_>) -> Result<&'a [u8; 32], CatchpointError> {
+        let bytes = blob(row, 0)?;
+        bytes
+            .try_into()
+            .map_err(|_| import_err("bad address length", bytes.len()))
     }
 
-    // 2. Process all resources.
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT r.addrid, r.aidx, r.ctype, r.data, a.address, a.data \
-                 FROM resources r \
-                 JOIN accountbase a ON a.rowid = r.addrid",
-            )
-            .map_err(|e| {
-                CatchpointError::ImportError(format!("prepare resources for trie rebuild: {e}"))
-            })?;
+    let mut counts = ElementCounts::default();
+    let below = if range.include_hi { "<=" } else { "<" };
 
-        let rows = stmt
-            .query_map([], |row| {
-                let _addrid: i64 = row.get(0)?;
-                let aidx: i64 = row.get(1)?;
-                let ctype: i64 = row.get(2)?;
-                let rdata: Vec<u8> = row.get(3)?;
-                let addr_bytes: Vec<u8> = row.get(4)?;
-                let acct_data: Vec<u8> = row.get(5)?;
-                Ok((aidx, ctype, rdata, addr_bytes, acct_data))
-            })
-            .map_err(|e| {
-                CatchpointError::ImportError(format!("query resources for trie rebuild: {e}"))
-            })?;
-
-        for row in rows {
-            let (aidx, ctype, rdata, addr_bytes, _acct_data) =
-                row.map_err(|e| CatchpointError::ImportError(format!("read resource row: {e}")))?;
-            if addr_bytes.len() != 32 {
-                return Err(CatchpointError::ImportError(format!(
-                    "bad address length {} (expected 32) for resource aidx={aidx}",
-                    addr_bytes.len()
-                )));
-            }
-            let mut addr = [0u8; 32];
-            addr.copy_from_slice(&addr_bytes);
-
-            // Use the resource's own UpdateRound for affinity, matching Go's
-            // ResourcesHashBuilderV6 which passes resData.UpdateRound
-            // directly with no fallback (issue #1636 sixth round —
-            // extract_raw_resource_affinity, unlike extract_raw_affinity,
-            // never treats resources' `"c"` = AssetParams.DefaultFrozen as
-            // a RewardsBase-style fallback).
-            let affinity = extract_raw_resource_affinity(&rdata);
-
-            let kind = if ctype == CTYPE_APP {
-                HashKind::App as u8
-            } else {
-                HashKind::Asset as u8
-            };
-
-            let elem = raw_resource_element(&addr, aidx as u64, &rdata, affinity, kind);
-            trie.add(&elem)
-                .map_err(|e| CatchpointError::ImportError(format!("trie add resource: {e}")))?;
-        }
+    let mut stmt = conn.prepare(&format!(
+        "SELECT address, data FROM accountbase \
+         WHERE rowid >= ?1 AND rowid {below} ?2 ORDER BY rowid"
+    ))?;
+    let mut rows = stmt.query([range.lo, range.hi])?;
+    while let Some(row) = rows.next()? {
+        let data = blob(row, 1)?;
+        let account = decode_base_account_data(data)?;
+        let affinity = match account.update_round {
+            0 => account.rewards_base,
+            round => round,
+        };
+        f(raw_account_element(address(row)?, data, affinity as u32))?;
+        counts.accounts += 1;
     }
 
-    // 3. Process all KV (box) entries from kvstore.
-    {
-        let mut stmt = conn
-            .prepare("SELECT key, value FROM kvstore")
-            .map_err(|e| {
-                CatchpointError::ImportError(format!("prepare kvstore for trie rebuild: {e}"))
-            })?;
-
-        let rows = stmt
-            .query_map([], |row| {
-                let key: Vec<u8> = row.get(0)?;
-                let value: Vec<u8> = row.get(1)?;
-                Ok((key, value))
-            })
-            .map_err(|e| {
-                CatchpointError::ImportError(format!("query kvstore for trie rebuild: {e}"))
-            })?;
-
-        for row in rows {
-            let (key, value) =
-                row.map_err(|e| CatchpointError::ImportError(format!("read kvstore row: {e}")))?;
-            let elem = kv_hash_v6(&key, &value);
-            trie.add(&elem)
-                .map_err(|e| CatchpointError::ImportError(format!("trie add kv: {e}")))?;
-        }
+    let mut stmt = conn.prepare(&format!(
+        "SELECT a.address, r.data, r.aidx, r.ctype \
+         FROM resources r JOIN accountbase a ON a.rowid = r.addrid \
+         WHERE r.addrid >= ?1 AND r.addrid {below} ?2"
+    ))?;
+    let mut rows = stmt.query([range.lo, range.hi])?;
+    while let Some(row) = rows.next()? {
+        let data = blob(row, 1)?;
+        let affinity = decode_resources_data(data)?.update_round as u32;
+        let kind = if row.get::<_, i64>(3)? == CTYPE_APP {
+            HashKind::App
+        } else {
+            HashKind::Asset
+        };
+        let index = row.get::<_, i64>(2)? as u64;
+        f(raw_resource_element(
+            address(row)?,
+            index,
+            data,
+            affinity,
+            kind as u8,
+        ))?;
+        counts.resources += 1;
     }
 
-    Ok(trie)
+    if range.kvs {
+        let mut stmt = conn.prepare("SELECT key, value FROM kvstore")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            f(kv_hash_v6(blob(row, 0)?, blob(row, 1)?))?;
+            counts.kvs += 1;
+        }
+    }
+    Ok(counts)
 }
 
-/// Persist a freshly-built (never-before-committed) [`MerkleTrie`] to the
-/// `accounthashes` table so it can be lazily reloaded by
-/// [`crate::merkle_committer::SqliteMerkleCommitter::active`] /
-/// `MerkleTrie::load` afterward, instead of being silently discarded (see
-/// [`rebuild_trie_from_db`]'s doc comment on issue #1626 for why this
-/// matters).
+/// Rebuild the account Merkle trie from the accounts, resources and boxes of
+/// the database and return its root hash.
 ///
-/// Wrapped in its own transaction: `conn` is not assumed to already be
-/// inside one (catchpoint verify runs against a plain autocommit
-/// connection), and writing on the order of hundreds of thousands of page
-/// rows one autocommit at a time would be far slower than the rebuild it's
-/// trying to avoid repeating.
-fn persist_rebuilt_trie(
+/// This does **not** persist the rebuilt trie anywhere — it is also used by
+/// [`crate::catchpoint::writer::export_catchpoint_file`] against a *live*
+/// node's own tracker DB, whose independently committed `accounthashes` must
+/// not be clobbered with a differently-IDed from-scratch trie.
+pub fn rebuild_trie_from_db(conn: &Connection) -> Result<[u8; 32], CatchpointError> {
+    build_trie_from_db(conn)?
+        .root_hash()
+        .map_err(|e| import_err("trie root_hash", e))
+}
+
+/// The in-memory trie of [`rebuild_trie_from_db`].
+fn build_trie_from_db(
     conn: &Connection,
-    trie: &mut crate::merkle_trie::MerkleTrie,
-) -> Result<(), CatchpointError> {
-    conn.execute_batch("BEGIN IMMEDIATE")
-        .map_err(|e| CatchpointError::ImportError(format!("begin accounthashes commit: {e}")))?;
-
-    let result = (|| -> Result<(), CatchpointError> {
-        let committer = crate::merkle_committer::SqliteMerkleCommitter::active(conn);
-        trie.commit(&committer)
-            .map_err(|e| CatchpointError::ImportError(format!("persist rebuilt trie: {e}")))?;
-        Ok(())
-    })();
-
-    match result {
-        Ok(()) => conn.execute_batch("COMMIT").map_err(|e| {
-            CatchpointError::ImportError(format!("commit accounthashes transaction: {e}"))
-        }),
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(e)
-        }
-    }
+) -> Result<crate::merkle_trie::MerkleTrie, CatchpointError> {
+    let mut trie = crate::merkle_trie::MerkleTrie::new(crate::trie_hash::ELEMENT_SIZE);
+    for_each_element(conn, ElementRange::ALL, |element| {
+        let added = trie.add(&element);
+        added.map(drop).map_err(|e| import_err("trie add", e))
+    })?;
+    Ok(trie)
 }
 
 /// Rebuild the account trie from the database and replace the persisted
@@ -863,13 +745,19 @@ fn persist_rebuilt_trie(
 /// after a post-verification edit of `accountbase`, see
 /// `importer::finish_pre_v8_catchpoint_migration`, so both land atomically).
 pub(crate) fn rebuild_and_persist_trie_in_tx(conn: &Connection) -> Result<(), CatchpointError> {
-    conn.execute_batch("DELETE FROM accounthashes")
-        .map_err(|e| CatchpointError::ImportError(format!("clear accounthashes: {e}")))?;
+    persist_trie_in_tx(conn).map(drop)
+}
+
+fn persist_trie_in_tx(
+    conn: &Connection,
+) -> Result<crate::merkle_trie::MerkleTrie, CatchpointError> {
+    conn.execute_batch("DELETE FROM accounthashes")?;
     let mut trie = build_trie_from_db(conn)?;
-    let committer = crate::merkle_committer::SqliteMerkleCommitter::active(conn);
-    trie.commit(&committer)
-        .map_err(|e| CatchpointError::ImportError(format!("persist rebuilt trie: {e}")))?;
-    Ok(())
+    trie.commit(&crate::merkle_committer::SqliteMerkleCommitter::active(
+        conn,
+    ))
+    .map_err(|e| import_err("persist rebuilt trie", e))?;
+    Ok(trie)
 }
 
 /// Elements held in memory per worker before a sorted run is spilled to disk
@@ -879,49 +767,20 @@ const TRIE_REBUILD_RUN_CAPACITY: usize = 1 << 20;
 /// Upper bound on parallel hashing workers for the verify rebuild.
 const TRIE_REBUILD_MAX_WORKERS: usize = 4;
 
-/// Whether the opt-in #1636 diagnostics (source-table `COUNT(*)` cross-check,
-/// 256-bucket fingerprint) are enabled.
-fn verify_diagnostics_enabled() -> bool {
-    std::env::var_os("ALGOD_CATCHPOINT_VERIFY_DIAGNOSTICS")
-        .map(|v| !v.is_empty() && v != "0")
-        .unwrap_or(false)
-}
+/// Number of elements added between periodic `commit()` + `evict()` passes
+/// during [`build_and_persist_trie_chunked`]. Matches go-algorand's
+/// `trieRebuildCommitFrequency` (`ledger/catchpointtracker.go:57`) exactly —
+/// "the number of accounts that would get added before we call evict to
+/// commit the changes and adjust the memory cache."
+const TRIE_REBUILD_COMMIT_FREQUENCY: u64 = 65536;
 
-/// Number of hashing workers: the machine's parallelism, capped. The trie
-/// root does not depend on this value.
-fn default_trie_rebuild_workers() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, TRIE_REBUILD_MAX_WORKERS)
-}
-
-/// Result of [`stage_sorted_elements`].
-struct StagedElements {
-    runs: Vec<std::path::PathBuf>,
-    total_elements: u64,
-    accounts: u64,
-    resources: u64,
-    kvs: u64,
-    affinity_tracker: crate::trie_hash::AffinityAnomalyTracker,
-    unexpected_ctype_count: u64,
-    unexpected_ctype_samples: Vec<(i64, i64)>,
-}
-
-#[derive(Default)]
-struct WorkerStats {
-    runs: Vec<std::path::PathBuf>,
-    total_elements: u64,
-    accounts: u64,
-    resources: u64,
-    kvs: u64,
-    affinity_tracker: crate::trie_hash::AffinityAnomalyTracker,
-    unexpected_ctype_count: u64,
-    unexpected_ctype_samples: Vec<(i64, i64)>,
-}
-
-fn import_err(what: &str, e: impl std::fmt::Display) -> CatchpointError {
-    CatchpointError::ImportError(format!("{what}: {e}"))
+/// The tuning of [`build_and_persist_trie_chunked_with`]; the resulting trie
+/// never depends on it (tests use tiny values to force many runs, workers and
+/// commits).
+struct TrieRebuild {
+    workers: usize,
+    run_capacity: usize,
+    commit_frequency: u64,
 }
 
 /// Compute every trie element (accounts, resources, kvs) of the database at
@@ -935,319 +794,67 @@ fn stage_sorted_elements(
     workers: usize,
     run_capacity: usize,
     dir: &std::path::Path,
-    dump_path: Option<&std::ffi::OsStr>,
-) -> Result<StagedElements, CatchpointError> {
-    use rusqlite::OpenFlags;
-
-    let workers = if dump_path.is_some() {
-        1
-    } else {
-        workers.max(1)
+) -> Result<(Vec<std::path::PathBuf>, ElementCounts), CatchpointError> {
+    let open = || {
+        use rusqlite::OpenFlags;
+        Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
     };
 
     // Split points over the accountbase rowid space.
-    let bounds: Option<(i64, i64)> = {
-        let c = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| import_err("open trie-rebuild bounds connection", e))?;
-        c.query_row("SELECT MIN(rowid), MAX(rowid) FROM accountbase", [], |r| {
-            Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))
-        })
-        .map_err(|e| import_err("query accountbase rowid bounds", e))
-        .map(|(lo, hi)| lo.zip(hi))?
-    };
-    let mut ranges: Vec<(i64, i64)> = Vec::with_capacity(workers);
-    match bounds {
-        Some((lo, hi)) if workers > 1 => {
-            let span = (hi as i128 - lo as i128 + 1).max(1);
-            for w in 0..workers as i128 {
-                let start = lo as i128 + span * w / workers as i128;
-                let end = lo as i128 + span * (w + 1) / workers as i128;
-                let start = if w == 0 { i64::MIN as i128 } else { start };
-                let end = if w == workers as i128 - 1 {
-                    i64::MAX as i128
-                } else {
-                    end
-                };
-                ranges.push((start as i64, end as i64));
-            }
+    let (lo, hi): (Option<i64>, Option<i64>) =
+        open()?.query_row("SELECT MIN(rowid), MAX(rowid) FROM accountbase", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+    let mut ranges = vec![ElementRange::ALL];
+    if let (Some(lo), Some(hi)) = (lo, hi) {
+        let span = hi as i128 - lo as i128 + 1;
+        for w in 1..workers as i128 {
+            let at = (lo as i128 + span * w / workers as i128) as i64;
+            let last = ranges.last_mut().expect("never empty");
+            (last.hi, last.include_hi) = (at, false);
+            ranges.push(ElementRange {
+                lo: at,
+                kvs: false,
+                ..ElementRange::ALL
+            });
         }
-        _ => ranges.push((i64::MIN, i64::MAX)),
     }
-    let last_range = ranges.len() - 1;
 
-    let outputs: Vec<Result<WorkerStats, CatchpointError>> = std::thread::scope(|scope| {
+    let outputs: Vec<Result<_, CatchpointError>> = std::thread::scope(|scope| {
         let handles: Vec<_> = ranges
             .iter()
             .enumerate()
-            .map(|(w, &(lo, hi))| {
-                let include_end = w == last_range;
+            .map(|(worker, &range)| {
                 scope.spawn(move || {
-                    stage_worker(
-                        db_path,
-                        w,
-                        lo,
-                        hi,
-                        include_end,
-                        w == 0,
-                        run_capacity,
-                        dir,
-                        dump_path.filter(|_| w == 0),
-                    )
+                    let mut buf = super::element_sort::RunBuffer::new(dir, worker, run_capacity);
+                    let counts = for_each_element(&open()?, range, |element| buf.push(element))?;
+                    Ok((buf.finish()?.0, counts))
                 })
             })
             .collect();
         handles
             .into_iter()
             .map(|h| {
-                h.join().unwrap_or_else(|_| {
-                    Err(CatchpointError::ImportError(
-                        "trie rebuild hashing worker panicked".to_string(),
-                    ))
-                })
+                h.join()
+                    .unwrap_or_else(|_| Err(import_err("trie rebuild", "hashing worker panicked")))
             })
             .collect()
     });
 
-    // Merge in worker order so the aggregate (diagnostic) state is
-    // deterministic too.
-    let mut out = StagedElements {
-        runs: Vec::new(),
-        total_elements: 0,
-        accounts: 0,
-        resources: 0,
-        kvs: 0,
-        affinity_tracker: Default::default(),
-        unexpected_ctype_count: 0,
-        unexpected_ctype_samples: Vec::new(),
-    };
-    for r in outputs {
-        let w = r?;
-        out.runs.extend(w.runs);
-        out.total_elements += w.total_elements;
-        out.accounts += w.accounts;
-        out.resources += w.resources;
-        out.kvs += w.kvs;
-        let t = &mut out.affinity_tracker;
-        t.decode_failures += w.affinity_tracker.decode_failures;
-        t.non_map_values += w.affinity_tracker.non_map_values;
-        t.z_present_not_u64 += w.affinity_tracker.z_present_not_u64;
-        t.c_present_not_u64 += w.affinity_tracker.c_present_not_u64;
-        for s in w.affinity_tracker.samples {
-            if t.samples.len() < 32 {
-                t.samples.push(s);
-            }
-        }
-        out.unexpected_ctype_count += w.unexpected_ctype_count;
-        for s in w.unexpected_ctype_samples {
-            if out.unexpected_ctype_samples.len() < 32 {
-                out.unexpected_ctype_samples.push(s);
-            }
-        }
+    let mut runs = Vec::new();
+    let mut counts = ElementCounts::default();
+    for output in outputs {
+        let (worker_runs, c) = output?;
+        runs.extend(worker_runs);
+        counts.accounts += c.accounts;
+        counts.resources += c.resources;
+        counts.kvs += c.kvs;
     }
-    Ok(out)
+    Ok((runs, counts))
 }
-
-#[allow(clippy::too_many_arguments)]
-fn stage_worker(
-    db_path: &str,
-    worker: usize,
-    lo: i64,
-    hi: i64,
-    include_hi: bool,
-    do_kvs: bool,
-    run_capacity: usize,
-    dir: &std::path::Path,
-    dump_path: Option<&std::ffi::OsStr>,
-) -> Result<WorkerStats, CatchpointError> {
-    use crate::trie_hash::{
-        extract_raw_affinity_tracked, extract_raw_resource_affinity_tracked, kv_hash_v6, HashKind,
-    };
-    use rusqlite::OpenFlags;
-    use std::io::Write;
-
-    const CTYPE_APP: i64 = 1;
-    const CTYPE_ASSET: i64 = 0;
-    const CTYPE_SAMPLE_CAP: usize = 32;
-
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| import_err("open trie-rebuild worker connection", e))?;
-
-    // Issue #1636 (seventh round): optional raw per-element hash+locator
-    // dump (`<72-hex 36-byte element> <locator>`), single-worker only.
-    let mut hash_dump = dump_path
-        .map(|path| -> Result<_, CatchpointError> {
-            let f = std::fs::File::create(path)
-                .map_err(|e| import_err("open ALGOD_CATCHPOINT_DUMP_HASHES file", e))?;
-            Ok(std::io::BufWriter::with_capacity(8 * 1024 * 1024, f))
-        })
-        .transpose()?;
-
-    let mut stats = WorkerStats::default();
-    let mut buf = super::element_sort::RunBuffer::new(dir, worker, run_capacity);
-
-    // `hi` is exclusive except for the last range (i64::MAX, inclusive).
-    let hi_sql = if include_hi { "<=" } else { "<" };
-
-    // Accounts.
-    {
-        let mut stmt = conn
-            .prepare(&format!(
-                "SELECT rowid, address, data FROM accountbase \
-                 WHERE rowid >= ?1 AND rowid {hi_sql} ?2 ORDER BY rowid"
-            ))
-            .map_err(|e| import_err("prepare accounts for trie rebuild", e))?;
-        let mut rows = stmt
-            .query(rusqlite::params![lo, hi])
-            .map_err(|e| import_err("query accounts for trie rebuild", e))?;
-        while let Some(row) = rows.next().map_err(|e| import_err("read account row", e))? {
-            let rowid: i64 = row
-                .get(0)
-                .map_err(|e| import_err("read account rowid", e))?;
-            let addr_bytes = row
-                .get_ref(1)
-                .and_then(|v| v.as_blob().map_err(Into::into))
-                .map_err(|e| import_err("read account address", e))?;
-            let data = row
-                .get_ref(2)
-                .and_then(|v| v.as_blob().map_err(Into::into))
-                .map_err(|e| import_err("read account data", e))?;
-            if addr_bytes.len() != 32 {
-                return Err(CatchpointError::ImportError(format!(
-                    "bad address length {} (expected 32) in accountbase",
-                    addr_bytes.len()
-                )));
-            }
-            let mut addr = [0u8; 32];
-            addr.copy_from_slice(addr_bytes);
-            let affinity = extract_raw_affinity_tracked(
-                data,
-                format!("account rowid={rowid}"),
-                &mut stats.affinity_tracker,
-            );
-            let elem = raw_account_element(&addr, data, affinity);
-            if let Some(w) = hash_dump.as_mut() {
-                writeln!(w, "{} A {}", hex::encode(elem), hex::encode(addr))
-                    .map_err(|e| import_err("hash dump write", e))?;
-            }
-            buf.push(elem)?;
-            stats.accounts += 1;
-        }
-    }
-
-    // Resources (inner join: a resource without an account row is dropped,
-    // exactly as before).
-    {
-        let mut stmt = conn
-            .prepare(&format!(
-                "SELECT r.aidx, r.ctype, r.data, a.address \
-                 FROM resources r JOIN accountbase a ON a.rowid = r.addrid \
-                 WHERE r.addrid >= ?1 AND r.addrid {hi_sql} ?2"
-            ))
-            .map_err(|e| import_err("prepare resources for trie rebuild", e))?;
-        let mut rows = stmt
-            .query(rusqlite::params![lo, hi])
-            .map_err(|e| import_err("query resources for trie rebuild", e))?;
-        while let Some(row) = rows
-            .next()
-            .map_err(|e| import_err("read resource row", e))?
-        {
-            let aidx: i64 = row
-                .get(0)
-                .map_err(|e| import_err("read resource aidx", e))?;
-            let ctype: i64 = row
-                .get(1)
-                .map_err(|e| import_err("read resource ctype", e))?;
-            let rdata = row
-                .get_ref(2)
-                .and_then(|v| v.as_blob().map_err(Into::into))
-                .map_err(|e| import_err("read resource data", e))?;
-            let addr_bytes = row
-                .get_ref(3)
-                .and_then(|v| v.as_blob().map_err(Into::into))
-                .map_err(|e| import_err("read resource address", e))?;
-            if addr_bytes.len() != 32 {
-                return Err(CatchpointError::ImportError(format!(
-                    "bad address length {} (expected 32) for resource aidx={aidx}",
-                    addr_bytes.len()
-                )));
-            }
-            let mut addr = [0u8; 32];
-            addr.copy_from_slice(addr_bytes);
-            // Issue #1636: count (don't silently fold into Asset) any ctype
-            // outside the two values go's resources table uses.
-            if ctype != CTYPE_APP && ctype != CTYPE_ASSET {
-                stats.unexpected_ctype_count += 1;
-                if stats.unexpected_ctype_samples.len() < CTYPE_SAMPLE_CAP {
-                    stats.unexpected_ctype_samples.push((aidx, ctype));
-                }
-            }
-            // The resource's own UpdateRound, no fallback (matches go's
-            // ResourcesHashBuilderV6; issue #1636 sixth round).
-            let affinity = extract_raw_resource_affinity_tracked(
-                rdata,
-                format!("resource aidx={aidx} ctype={ctype}"),
-                &mut stats.affinity_tracker,
-            );
-            let kind = if ctype == CTYPE_APP {
-                HashKind::App as u8
-            } else {
-                HashKind::Asset as u8
-            };
-            let elem = raw_resource_element(&addr, aidx as u64, rdata, affinity, kind);
-            if let Some(w) = hash_dump.as_mut() {
-                writeln!(w, "{} R {}:{}", hex::encode(elem), hex::encode(addr), aidx)
-                    .map_err(|e| import_err("hash dump write", e))?;
-            }
-            buf.push(elem)?;
-            stats.resources += 1;
-        }
-    }
-
-    // KV (box) entries.
-    if do_kvs {
-        let mut stmt = conn
-            .prepare("SELECT key, value FROM kvstore")
-            .map_err(|e| import_err("prepare kvstore for trie rebuild", e))?;
-        let mut rows = stmt
-            .query([])
-            .map_err(|e| import_err("query kvstore for trie rebuild", e))?;
-        while let Some(row) = rows.next().map_err(|e| import_err("read kvstore row", e))? {
-            let key = row
-                .get_ref(0)
-                .and_then(|v| v.as_blob().map_err(Into::into))
-                .map_err(|e| import_err("read kvstore key", e))?;
-            let value = row
-                .get_ref(1)
-                .and_then(|v| v.as_blob().map_err(Into::into))
-                .map_err(|e| import_err("read kvstore value", e))?;
-            let elem = kv_hash_v6(key, value);
-            if let Some(w) = hash_dump.as_mut() {
-                writeln!(w, "{} K {}", hex::encode(elem), hex::encode(key))
-                    .map_err(|e| import_err("hash dump write", e))?;
-            }
-            buf.push(elem)?;
-            stats.kvs += 1;
-        }
-    }
-    if let Some(w) = hash_dump.as_mut() {
-        w.flush().map_err(|e| import_err("hash dump flush", e))?;
-    }
-
-    let (runs, total) = buf.finish()?;
-    stats.runs = runs;
-    stats.total_elements = total;
-    Ok(stats)
-}
-
-/// Number of elements added between periodic `commit()` + `evict()` passes
-/// during [`build_and_persist_trie_chunked`]. Matches go-algorand's
-/// `trieRebuildCommitFrequency` (`ledger/catchpointtracker.go:57`) exactly —
-/// "the number of accounts that would get added before we call evict to
-/// commit the changes and adjust the memory cache."
-const TRIE_REBUILD_COMMIT_FREQUENCY: u64 = 65536;
 
 /// Rebuild the account Merkle trie from the database with **bounded peak
 /// memory**, persisting it to `accounthashes` incrementally as it goes,
@@ -1255,414 +862,122 @@ const TRIE_REBUILD_COMMIT_FREQUENCY: u64 = 65536;
 /// accounts/resources/kvs resident in a single from-scratch in-memory pass
 /// before persisting once at the end (issue #1626).
 ///
-/// Mirrors go-algorand's real `BuildMerkleTrie`
-/// (`ledger/catchupaccessor.go:793-940`) at the architectural level: elements
-/// are added in chunks, and every [`TRIE_REBUILD_COMMIT_FREQUENCY`] elements
-/// the trie is committed (dirty pages flushed to `accounthashes` through a
-/// second, owned, read-write [`crate::merkle_committer::OwnedSqliteCommitter`]
-/// pointed at the same database file) and evicted (LRU-trimmed back to the
-/// cache's default resident-node target), so memory stops growing once the
-/// working set stabilizes — go's `trie.Evict(true)` does exactly this pairing
-/// (commit-then-evict) via `catchupaccessor.go:922-940`.
+/// Mirrors go-algorand's `BuildMerkleTrie` (`ledger/catchupaccessor.go`): the
+/// elements are first all computed and sorted, then added in **sorted order**
+/// (go: `SELECT data FROM catchpointpendinghashes ORDER BY data`), and every
+/// [`TRIE_REBUILD_COMMIT_FREQUENCY`] elements the trie is committed and
+/// evicted. The order matters: consecutive inserts land in the same or
+/// adjacent pages, so the small resident cache stays hot, while inserting in
+/// table order reloads an evicted page for nearly every element once the trie
+/// has outgrown the cache (issue #1631).
 ///
-/// This is safe from the O(N²) trap a naive "just call `commit()` more
-/// often" chunking would hit: `MerkleTrie::commit` recomputes hashes only for
-/// nodes structurally touched since the *previous* commit (PLAN-144/issue
-/// #1626's `recompute_hash_at` pruning — see `merkle_trie.rs`), so each
-/// periodic commit costs O(elements added since the last commit), not
-/// O(total elements in the trie).
+/// The sort is an external one over temp files ([`super::element_sort`])
+/// rather than go's scratch table: its order depends only on the multiset of
+/// elements, never on the thread count or scheduling, and it saves ~900 s and
+/// tens of GB of WAL on the mainnet catchpoint.
 ///
-/// Evicted pages are transparently reloaded on demand (a later chunk's
-/// insertion path may still need to traverse into an already-committed,
-/// now-evicted subtree — the account/resource/kv keyspace is not inserted in
-/// trie-sorted order) via a lazy loader installed on the trie itself, backed
-/// by a *third* owned connection to the same file.
+/// `MerkleTrie::commit` recomputes hashes only for nodes touched since the
+/// previous commit, so each periodic commit costs O(elements added since), and
+/// evicted pages are reloaded on demand through the trie's lazy loader.
 ///
 /// `conn` must be a real file-backed connection (`conn.path()` returns
-/// `Some`) — in-memory test databases can't be reopened by path, so this
-/// falls back to the simpler, fully in-memory [`build_trie_from_db`] +
-/// [`persist_rebuilt_trie`] pair in that case (test datasets are always
-/// small enough that unbounded memory is a non-issue; the bounded-memory
-/// path exists specifically for mainnet-scale real catchpoints).
+/// `Some`) — in-memory test databases can't be reopened by path, so they get
+/// the simple in-memory build.
 fn build_and_persist_trie_chunked(
     conn: &Connection,
 ) -> Result<crate::merkle_trie::MerkleTrie, CatchpointError> {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     build_and_persist_trie_chunked_with(
         conn,
-        default_trie_rebuild_workers(),
-        TRIE_REBUILD_RUN_CAPACITY,
+        TrieRebuild {
+            workers: cores.min(TRIE_REBUILD_MAX_WORKERS),
+            run_capacity: TRIE_REBUILD_RUN_CAPACITY,
+            commit_frequency: TRIE_REBUILD_COMMIT_FREQUENCY,
+        },
     )
 }
 
-/// [`build_and_persist_trie_chunked`] with an explicit hashing worker count
-/// and per-worker sorted-run capacity (tests use tiny values to force many
-/// runs and several workers; the resulting trie never depends on them).
 fn build_and_persist_trie_chunked_with(
     conn: &Connection,
-    workers: usize,
-    run_capacity: usize,
+    tuning: TrieRebuild,
 ) -> Result<crate::merkle_trie::MerkleTrie, CatchpointError> {
     use crate::merkle_committer::{CommitterTable, OwnedSqliteCommitter};
     use crate::merkle_trie::MerkleTrie;
-    use crate::trie_hash::ELEMENT_SIZE;
 
-    // Issue #1636 (sixth investigation round): real-data bisection. Every
-    // element inserted in pass 2 is bucketed by the high byte of its
-    // 36-byte trie-key (`data[0]`, the top byte of `affinity` — the same
-    // byte the `(data, rowid)` pagination sort already orders by), and a
-    // running SHA-256 is kept per bucket over the sorted-order
-    // concatenation of every element's bytes landing in it. This gives a
-    // compact (256-entry), permanently-cheap fingerprint of exactly what
-    // real data this run's trie was built from, logged unconditionally so
-    // a future comparison run (or a captured real catchpoint tarball) has
-    // something concrete to diff against, without needing to persist the
-    // full 76.9M-row scratch table as a workflow artifact.
-    const N_BUCKETS: usize = 256;
-
-    // Workers read through their own connections, so they can only see
-    // committed data; with an open transaction on `conn` (or no file path)
-    // use the simple in-memory build instead.
     // An in-memory / temp database reports an empty path.
-    let db_path_opt = if conn.is_autocommit() {
-        conn.path().filter(|p| !p.is_empty())
-    } else {
-        None
-    };
-    let Some(db_path) = db_path_opt else {
-        // In-memory connection (tests) — no path to reopen. Fall back to
-        // the unbounded single-pass build; test fixtures are small.
-        let mut trie = build_trie_from_db(conn)?;
-        persist_rebuilt_trie(conn, &mut trie)?;
+    let Some(db_path) = conn.path().filter(|p| !p.is_empty()) else {
+        let tx = conn.unchecked_transaction()?;
+        let trie = persist_trie_in_tx(&tx)?;
+        tx.commit()?;
         return Ok(trie);
     };
-    let db_path = db_path.to_string();
-    let dump_path = std::env::var_os("ALGOD_CATCHPOINT_DUMP_HASHES");
 
-    let write_committer = OwnedSqliteCommitter::open_writable(&db_path, CommitterTable::Active)
-        .map_err(|e| CatchpointError::ImportError(format!("open writable trie committer: {e}")))?;
-    let load_committer = OwnedSqliteCommitter::open_writable(&db_path, CommitterTable::Active)
-        .map_err(|e| CatchpointError::ImportError(format!("open lazy-load trie committer: {e}")))?;
+    let open = || {
+        OwnedSqliteCommitter::open_writable(db_path, CommitterTable::Active)
+            .map_err(|e| import_err("open trie committer", e))
+    };
+    let committer = open()?;
+    let mut trie = MerkleTrie::new(crate::trie_hash::ELEMENT_SIZE);
+    trie.set_lazy_loader(Box::new(open()?));
 
-    let mut trie = MerkleTrie::new(ELEMENT_SIZE);
-    trie.set_lazy_loader(Box::new(load_committer));
-
-    let mut since_last_commit: u64 = 0;
-    // Issue #1631: fine-grained chunk-boundary timing, to distinguish a
-    // uniform per-run slowdown (external/CI variance) from a pattern that
-    // grows or spikes as the rebuild progresses (an algorithmic issue in
-    // the eviction/reload path that only shows up at mainnet scale/access
-    // patterns, not in the smaller synthetic test suite). Cheap relative to
-    // a chunk commit (one syscall + one log line per 65536 elements), so
-    // this stays on permanently rather than being a throwaway debug patch.
-    // `total_elements_added` is tracked by the caller (not captured inside
-    // the closure) so it stays readable between chunk commits for the
-    // phase-boundary log lines below.
-    let rebuild_start = std::time::Instant::now();
-    let mut total_elements_added: u64 = 0;
-    // Every periodic flush's dirty-page writes are wrapped in ONE explicit
-    // transaction (issue #1626 live-dispatch finding: without this, each
-    // `store_page` call is its own autocommit transaction — a separate WAL
-    // fsync per page — which turned a single chunk-commit's hundreds-to-
-    // thousands of page writes into thousands of serialized fsyncs, slow
-    // enough that `mainnet-node-soak`'s halt detector flagged the run
-    // `stuck` even after the OOM/SIGTERM was already fixed). `evict()` only
-    // touches in-memory state, so it happens after the transaction commits.
-    let mut chunk_index: u64 = 0;
-    let mut last_chunk_at = rebuild_start;
-    let mut commit_and_evict = |trie: &mut MerkleTrie,
-                                elements_in_chunk: u64,
-                                total_so_far: u64|
-     -> Result<(), CatchpointError> {
-        write_committer
-            .begin_immediate()
-            .map_err(|e| CatchpointError::ImportError(format!("begin chunked trie commit: {e}")))?;
-        let commit_result = trie.commit(&write_committer);
-        match commit_result {
-            Ok(_) => write_committer.commit_txn().map_err(|e| {
-                CatchpointError::ImportError(format!("commit chunked trie transaction: {e}"))
-            })?,
-            Err(e) => {
-                write_committer.rollback_txn();
-                return Err(CatchpointError::ImportError(format!(
-                    "chunked trie commit: {e}"
-                )));
-            }
-        }
-        trie.evict()
-            .map_err(|e| CatchpointError::ImportError(format!("chunked trie evict: {e}")))?;
-        // Issue #1631: give SQLite a chance to reclaim WAL space now,
-        // right after this chunk's writes landed — see
-        // `OwnedSqliteCommitter::checkpoint_passive`'s doc comment.
-        write_committer.checkpoint_passive();
-        chunk_index += 1;
-        let now = std::time::Instant::now();
-        let chunk_elapsed = now.duration_since(last_chunk_at);
-        let total_elapsed = now.duration_since(rebuild_start);
-        last_chunk_at = now;
-        tracing::info!(
-            chunk_index,
-            elements_in_chunk,
-            total_elements_added = total_so_far,
-            resident_nodes = trie.cached_node_count(),
-            chunk_elapsed_ms = chunk_elapsed.as_millis() as u64,
-            total_elapsed_s = total_elapsed.as_secs_f64(),
-            "catchpoint verify: trie rebuild chunk committed"
-        );
-        Ok(())
+    // One explicit transaction per flush: as autocommits, each page write
+    // would be its own WAL fsync (issue #1626).
+    let flush = |trie: &mut MerkleTrie| {
+        committer.begin_immediate()?;
+        trie.commit(&committer)
+            .and_then(|_| committer.commit_txn())
+            .inspect_err(|_| committer.rollback_txn())
     };
 
-    // Issue #1631's real root cause (confirmed against go-algorand's own
-    // reference implementation, not just plausible-sounding guesswork):
-    // `ledger/catchupaccessor.go`'s real `BuildMerkleTrie` never inserts
-    // straight from `accountbase`/`resources`/`kvstore` in table order.
-    // It first computes every element's raw hash bytes into a scratch
-    // `catchpointpendinghashes(data BLOB)` table, builds an index on
-    // `data` (`CreateCatchpointStagingHashesIndex`,
-    // `ledger/store/trackerdb/sqlitedriver/catchpoint.go:616-619`), and
-    // only then drives the trie from
-    // `SELECT data FROM catchpointpendinghashes ORDER BY data`
-    // (`catchpointPendingHashesIter.go:44`) — i.e. it inserts into the
-    // trie in **hash-sorted (trie-key-sorted) order**, not table order.
-    // That is not an incidental detail: consecutive inserts in trie-key
-    // order land in the same or adjacent trie pages, so a tiny resident
-    // cache (go's own `TrieCachedNodesCount = 9000`, mirrored by this
-    // crate's `DEFAULT_CACHED_NODES_TARGET`) stays hot across a long
-    // run. Reading `accountbase`/`resources`/`kvstore` in table/rowid
-    // order — table order has no relationship to trie-key order, since
-    // the trie key is a hash of the element, not the address bytes —
-    // means each insert lands in an effectively random trie location
-    // once the trie has grown past the resident cache's size, so nearly
-    // every insert past the first ~9000 elements needs a fresh
-    // evicted-page reload from disk. That reload volume grows with the
-    // trie's total size (more of it has already been evicted to make
-    // room), exactly matching this issue's live-dispatch evidence: three
-    // separate live mainnet dispatches (runs 36256977265, 36261425064,
-    // 36266932748) all showed the same signature regardless of two
-    // earlier, now-reverted/superseded fix attempts (a larger SQLite
-    // page cache, which made it *worse* by adding overhead with no
-    // fewer reloads; paginating the reads to shorten each read
-    // transaction's lifetime, which changed nothing) — `chunk_elapsed_ms`
-    // climbing 20-40x smoothly over a run while `resident_nodes` (the
-    // in-process LRU target from issue #1626) stayed flat and process
-    // RSS grew continuously, i.e. cost tracked *cumulative* elements
-    // processed even though the resident working set never grew. That
-    // is precisely the shape of steadily worsening cache-miss volume
-    // against a fixed-size cache as the addressable (trie-key) space
-    // covered by already-committed data keeps growing — not a memory
-    // leak, not I/O contention, not WAL-checkpoint starvation.
-    //
-    // Fix: mirror go's two-pass shape exactly. Pass 1 computes every
-    // account/resource/kv element's raw hash bytes (the exact same
-    // `raw_account_element`/`raw_resource_element`/`kv_hash_v6` calls
-    // this function always made) into a scratch table. Pass 2 builds an
-    // index on it and drives the trie from it in hash-sorted order, in
-    // batches of TRIE_REBUILD_COMMIT_FREQUENCY rows via a `(data, rowid)`
-    // keyset seek (an index seek, not an `OFFSET` skip) — periodic
-    // commit/evict is unchanged from before. The scratch table is
-    // process-local (created and dropped inside this function) and never
-    // touches `accountbase`/`resources`/`kvstore`/`accounthashes`.
-    // Pass 1 (parallel, deterministic): hash every account / resource / kv
-    // element on `workers` threads, each over a disjoint `accountbase` rowid
-    // range (workers read through their own read-only connections), and
-    // spill sorted runs of raw 36-byte elements to temp files. Pass 2
-    // k-way-merges the runs back into one globally sorted stream, which is
-    // exactly the order `SELECT data FROM catchpointpendinghashes ORDER BY
-    // data` yields in go -- the merged order depends only on the multiset of
-    // elements, never on the thread count or scheduling.
-    //
-    // This replaces a 77M-row SQLite scratch table + `CREATE INDEX` + keyset
-    // read-back (~900 s on the mainnet catchpoint, plus tens of GB of WAL)
-    // with the same hash-sorted insertion order (see the long comment above
-    // on why that order matters for the trie's resident-page working set).
-    let sort_dir = ElementSortDir::create(&db_path)?;
-    let stage_start = std::time::Instant::now();
-    let staged = stage_sorted_elements(
-        &db_path,
-        workers,
-        run_capacity,
+    let start = std::time::Instant::now();
+    let sort_dir = ElementSortDir::create(db_path)?;
+    let (runs, staged) = stage_sorted_elements(
+        db_path,
+        tuning.workers,
+        tuning.run_capacity,
         sort_dir.path(),
-        dump_path.as_deref(),
     )?;
+    let elapsed_s = start.elapsed().as_secs_f64();
+    let (accounts, resources, kvs) = (staged.accounts, staged.resources, staged.kvs);
     tracing::info!(
-        elapsed_s = rebuild_start.elapsed().as_secs_f64(),
-        stage_s = stage_start.elapsed().as_secs_f64(),
-        workers,
-        runs = staged.runs.len(),
-        staged_count = staged.total_elements,
-        accounts = staged.accounts,
-        resources = staged.resources,
-        kvs = staged.kvs,
-        "catchpoint verify: trie rebuild sorted element runs staged"
+        elapsed_s,
+        accounts,
+        resources,
+        kvs,
+        "catchpoint verify: trie elements sorted"
     );
 
-    // Issue #1636 diagnostics. The cheap in-process counters are always
-    // logged; the `COUNT(*)` cross-check of the source tables (which cost
-    // ~149 s of full-table scans on mainnet) and the 256-bucket fingerprint
-    // only run when ALGOD_CATCHPOINT_VERIFY_DIAGNOSTICS is set.
-    let diagnostics = verify_diagnostics_enabled();
-    if diagnostics {
-        let accounts_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM accountbase", [], |row| row.get(0))
-            .unwrap_or(-1);
-        let resources_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM resources", [], |row| row.get(0))
-            .unwrap_or(-1);
-        let kvs_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM kvstore", [], |row| row.get(0))
-            .unwrap_or(-1);
-        let expected_total = accounts_count + resources_count + kvs_count;
-        let matches = staged.total_elements as i64 == expected_total;
-        tracing::info!(
-            staged_count = staged.total_elements,
-            accounts_count,
-            resources_count,
-            kvs_count,
-            expected_total,
-            staged_count_matches_source_tables = matches,
-            "catchpoint verify (issue #1636 diagnostic): staged element count vs source tables"
-        );
-        if !matches {
-            tracing::error!(
-                staged_count = staged.total_elements,
-                expected_total,
-                "catchpoint verify (issue #1636 diagnostic): STAGED ROW COUNT MISMATCH -- \
-                 possible silent row loss during trie-rebuild hash staging"
+    let mut merger = SortedRunMerger::open(&runs)?;
+    let mut added: u64 = 0;
+    while let Some(element) = merger.next_element()? {
+        trie.add(&element).map_err(|e| import_err("trie add", e))?;
+        added += 1;
+        if added.is_multiple_of(tuning.commit_frequency) {
+            flush(&mut trie).map_err(|e| import_err("chunked trie commit", e))?;
+            trie.evict().map_err(|e| import_err("trie evict", e))?;
+            // Let SQLite reclaim the WAL space of this chunk now (issue #1631).
+            committer.checkpoint_passive();
+            let elapsed_s = start.elapsed().as_secs_f64();
+            let resident_nodes = trie.cached_node_count();
+            tracing::info!(
+                added,
+                resident_nodes,
+                elapsed_s,
+                "catchpoint verify: trie chunk committed"
             );
         }
     }
-    let affinity_tracker = &staged.affinity_tracker;
-    let unexpected_ctype_count = staged.unexpected_ctype_count;
-    tracing::info!(
-        decode_failures = affinity_tracker.decode_failures,
-        non_map_values = affinity_tracker.non_map_values,
-        z_present_not_u64 = affinity_tracker.z_present_not_u64,
-        c_present_not_u64 = affinity_tracker.c_present_not_u64,
-        unexpected_ctype_count,
-        "catchpoint verify (issue #1636 diagnostic): affinity-decode + ctype anomaly counters"
-    );
-    if affinity_tracker.any_anomaly() {
-        tracing::error!(
-            decode_failures = affinity_tracker.decode_failures,
-            non_map_values = affinity_tracker.non_map_values,
-            z_present_not_u64 = affinity_tracker.z_present_not_u64,
-            c_present_not_u64 = affinity_tracker.c_present_not_u64,
-            "catchpoint verify (issue #1636 diagnostic): AFFINITY DECODE ANOMALY DETECTED on \
-             real data -- see per-sample lines below for exact raw bytes"
-        );
-        for (context, hex) in &affinity_tracker.samples {
-            tracing::error!(
-                context = %context,
-                data_hex = %hex,
-                "catchpoint verify (issue #1636 diagnostic): affinity anomaly sample"
-            );
-        }
-    }
-    if unexpected_ctype_count > 0 {
-        tracing::error!(
-            unexpected_ctype_count,
-            "catchpoint verify (issue #1636 diagnostic): UNEXPECTED CTYPE VALUE(S) DETECTED \
-             on real data (neither Asset=0 nor App=1) -- see per-sample lines below"
-        );
-        for (aidx, ctype) in &staged.unexpected_ctype_samples {
-            tracing::error!(
-                aidx,
-                ctype,
-                "catchpoint verify (issue #1636 diagnostic): unexpected ctype sample"
-            );
-        }
-    }
-
-    // Pass 2: drive the trie from the merged, globally sorted stream.
-    //
-    // Issue #1636 real-data bisection (opt-in, see above): one running
-    // SHA-256 per bucket (`data[5]`, the first byte of the SHA512/256 hash
-    // tail) fed every element in the exact sorted order it is inserted.
-    let mut bucket_hashers: Vec<Sha256> = if diagnostics {
-        (0..N_BUCKETS).map(|_| Sha256::new()).collect()
-    } else {
-        Vec::new()
-    };
-    let mut bucket_counts: Vec<u64> = vec![0; if diagnostics { N_BUCKETS } else { 0 }];
-    {
-        let mut merger = SortedRunMerger::open(&staged.runs)?;
-        let mut merged: u64 = 0;
-        while let Some(elem) = merger.next_element()? {
-            merged += 1;
-            if diagnostics {
-                let bucket = elem[5] as usize;
-                bucket_hashers[bucket].update(elem);
-                bucket_counts[bucket] += 1;
-            }
-            trie.add(&elem)
-                .map_err(|e| CatchpointError::ImportError(format!("trie add element: {e}")))?;
-            since_last_commit += 1;
-            if since_last_commit >= TRIE_REBUILD_COMMIT_FREQUENCY {
-                total_elements_added += since_last_commit;
-                commit_and_evict(&mut trie, since_last_commit, total_elements_added)?;
-                since_last_commit = 0;
-            }
-        }
-        // Integrity guard (always on, O(1)): every staged element must have
-        // come back out of the sorted runs.
-        if merged != staged.total_elements {
-            return Err(CatchpointError::ImportError(format!(
-                "trie rebuild merged {merged} elements but staged {}",
-                staged.total_elements
-            )));
-        }
-    }
-    tracing::info!(
-        total_elements_added = total_elements_added + since_last_commit,
-        elapsed_s = rebuild_start.elapsed().as_secs_f64(),
-        "catchpoint verify: trie rebuild hash-sorted insertion pass done"
-    );
-    if diagnostics {
-        let fingerprint = bucket_hashers
-            .into_iter()
-            .zip(bucket_counts.iter())
-            .enumerate()
-            .map(|(bucket, (hasher, count))| {
-                let digest = hasher.finalize();
-                let hex = digest
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>();
-                format!("{bucket}:{count}:{hex}")
-            })
-            .collect::<Vec<_>>()
-            .join(";");
-        tracing::info!(
-            n_buckets = N_BUCKETS,
-            fingerprint = %fingerprint,
-            "catchpoint verify (issue #1636 diagnostic): per-bucket real-data fingerprint"
-        );
+    // Every staged element must have come back out of the sorted runs.
+    if added != staged.total() {
+        let what = format!("{added} elements merged, {} staged", staged.total());
+        return Err(import_err("trie rebuild", what));
     }
     // Remove the temp run files now (also done on drop for error paths).
     drop(sort_dir);
 
-    // Final flush of whatever remains uncommitted (no eviction needed —
-    // the build is done). Same explicit-transaction wrapping as every
-    // periodic flush above.
-    write_committer.begin_immediate().map_err(|e| {
-        CatchpointError::ImportError(format!("begin final chunked trie commit: {e}"))
-    })?;
-    match trie.commit(&write_committer) {
-        Ok(_) => write_committer.commit_txn().map_err(|e| {
-            CatchpointError::ImportError(format!("commit final chunked trie transaction: {e}"))
-        })?,
-        Err(e) => {
-            write_committer.rollback_txn();
-            return Err(CatchpointError::ImportError(format!(
-                "final chunked trie commit: {e}"
-            )));
-        }
-    }
-    tracing::info!(
-        total_elements_added = total_elements_added + since_last_commit,
-        total_elapsed_s = rebuild_start.elapsed().as_secs_f64(),
-        "catchpoint verify: trie rebuild complete (final commit done)"
-    );
-
+    flush(&mut trie).map_err(|e| import_err("final trie commit", e))?;
+    let elapsed_s = start.elapsed().as_secs_f64();
+    tracing::info!(added, elapsed_s, "catchpoint verify: trie rebuild complete");
     Ok(trie)
 }
 
@@ -1884,20 +1199,17 @@ pub fn reconstruct_lease_table(
     let start_round = current_round.saturating_sub(MAX_TXN_LIFE);
 
     // Read all txtail entries in the lookback window.
-    let mut stmt = conn
-        .prepare("SELECT rnd, data FROM txtail WHERE rnd >= ?1 AND rnd <= ?2 ORDER BY rnd")
-        .map_err(|e| CatchpointError::VerificationError(format!("prepare txtail query: {e}")))?;
+    let mut stmt =
+        conn.prepare("SELECT rnd, data FROM txtail WHERE rnd >= ?1 AND rnd <= ?2 ORDER BY rnd")?;
 
-    let rows = stmt
-        .query_map(
-            rusqlite::params![start_round as i64, current_round as i64],
-            |row| {
-                let rnd: i64 = row.get(0)?;
-                let data: Vec<u8> = row.get(1)?;
-                Ok((rnd as u64, data))
-            },
-        )
-        .map_err(|e| CatchpointError::VerificationError(format!("query txtail: {e}")))?;
+    let rows = stmt.query_map(
+        rusqlite::params![start_round as i64, current_round as i64],
+        |row| {
+            let rnd: i64 = row.get(0)?;
+            let data: Vec<u8> = row.get(1)?;
+            Ok((rnd as u64, data))
+        },
+    )?;
 
     for row in rows {
         let (_rnd, data) =
@@ -1934,20 +1246,6 @@ pub struct CatchpointVerifyResult {
     pub accounts_count: u64,
     /// Number of key-value ("box") entries found in the `kvstore` table.
     pub kvs_count: u64,
-    /// Diagnostic only (issue #1636): when the label comparison failed,
-    /// whether a *second*, independent in-process rerun of
-    /// `build_and_persist_trie_chunked` against the exact same
-    /// already-imported tables (before any rollback) reproduced the same
-    /// wrong trie root/label as the first run.
-    ///
-    /// `Some(true)` — deterministic: the second run computed the identical
-    /// (wrong) root, pointing at a bug specific to this data's actual
-    /// characteristics rather than a race/non-determinism.
-    /// `Some(false)` — non-deterministic: the two in-run recomputations
-    /// disagree, pointing at a race condition, unstable iteration order, or
-    /// a flaky read somewhere in the rebuild path.
-    /// `None` — verification succeeded, so no rerun was performed.
-    pub diagnostic_rerun_matched: Option<bool>,
 }
 
 /// A non-critical warning found during post-import validation.
@@ -2009,27 +1307,23 @@ pub(crate) fn read_account_totals(conn: &Connection) -> Result<AccountTotals, Ca
         i64,
         i64,
         i64,
-    ) = conn
-        .query_row(
-            "SELECT online, onlinerewardunits, offline, offlinerewardunits, \
+    ) = conn.query_row(
+        "SELECT online, onlinerewardunits, offline, offlinerewardunits, \
              notparticipating, notparticipatingrewardunits, rewardslevel \
              FROM accounttotals WHERE id = ''",
-            [],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                ))
-            },
-        )
-        .map_err(|e| {
-            CatchpointError::VerificationError(format!("failed to read accounttotals: {e}"))
-        })?;
+        [],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))
+        },
+    )?;
 
     Ok(AccountTotals {
         online: AlgoCount {
@@ -2050,19 +1344,13 @@ pub(crate) fn read_account_totals(conn: &Connection) -> Result<AccountTotals, Ca
 
 /// Count rows in the `accountbase` table.
 pub(crate) fn count_accounts(conn: &Connection) -> Result<u64, CatchpointError> {
-    let count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM accountbase", [], |row| row.get(0))
-        .map_err(|e| {
-            CatchpointError::VerificationError(format!("failed to count accounts: {e}"))
-        })?;
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM accountbase", [], |row| row.get(0))?;
     Ok(count as u64)
 }
 
 /// Count rows in the `kvstore` table.
 pub(crate) fn count_kvs(conn: &Connection) -> Result<u64, CatchpointError> {
-    let count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM kvstore", [], |row| row.get(0))
-        .map_err(|e| CatchpointError::VerificationError(format!("failed to count kvs: {e}")))?;
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM kvstore", [], |row| row.get(0))?;
     Ok(count as u64)
 }
 
@@ -2189,92 +1477,6 @@ pub fn verify_catchpoint(
     // Step 9: Compare.
     let success = computed_label == stored_label;
 
-    // Issue #1636 diagnostic: on a label mismatch, immediately rerun the
-    // trie rebuild + label reconstruction a SECOND time against the exact
-    // same already-imported (live, cut-over) tables — before any rollback
-    // happens — to determine whether the wrong hash is deterministic
-    // (same wrong answer both times, pointing at a real bug in how this
-    // data's actual characteristics are processed) or non-deterministic
-    // (different answer, pointing at a race/iteration-order/flaky-read
-    // issue). This doubles verify's cost on the failure path only, which
-    // is already about to error out and roll back, so the extra work is
-    // free in every case that matters.
-    let diagnostic_rerun_matched = if success {
-        None
-    } else {
-        tracing::warn!(
-            round,
-            %stored_label,
-            %computed_label,
-            "catchpoint verify (issue #1636 diagnostic): label mismatch detected — \
-             rerunning trie rebuild a second time against the same imported tables"
-        );
-        match build_and_persist_trie_chunked(conn) {
-            Ok(mut trie2) => match trie2.root_hash() {
-                Ok(trie_root2) => {
-                    let computed_label2 = match version {
-                        CATCHPOINT_FILE_VERSION_V6 => make_catchpoint_label_v6(
-                            round,
-                            block_header_digest,
-                            &trie_root2,
-                            &totals,
-                        ),
-                        CATCHPOINT_FILE_VERSION_V7 => make_catchpoint_label_v7(
-                            round,
-                            block_header_digest,
-                            &trie_root2,
-                            &totals,
-                            &sp_hash,
-                        ),
-                        CATCHPOINT_FILE_VERSION_V8 => make_catchpoint_label_v8(
-                            round,
-                            block_header_digest,
-                            &trie_root2,
-                            &totals,
-                            &sp_hash,
-                            &online_accts_hash,
-                            &online_round_params_hash,
-                        ),
-                        _ => computed_label.clone(),
-                    };
-                    let rerun_matched = computed_label2 == computed_label;
-                    let verdict = if rerun_matched {
-                        "DETERMINISTIC: second run reproduced the identical wrong hash"
-                    } else {
-                        "NON-DETERMINISTIC: second run computed a DIFFERENT hash than the first"
-                    };
-                    tracing::error!(
-                        round,
-                        %stored_label,
-                        first_computed_label = %computed_label,
-                        second_computed_label = %computed_label2,
-                        first_trie_root = ?trie_root,
-                        second_trie_root = ?trie_root2,
-                        rerun_matched,
-                        verdict,
-                        "catchpoint verify (issue #1636 diagnostic): second in-process rerun result"
-                    );
-                    Some(rerun_matched)
-                }
-                Err(e) => {
-                    tracing::error!(
-                        error = %e,
-                        "catchpoint verify (issue #1636 diagnostic): second rerun's root_hash() failed"
-                    );
-                    None
-                }
-            },
-            Err(e) => {
-                tracing::error!(
-                    error = %e,
-                    "catchpoint verify (issue #1636 diagnostic): second rerun of \
-                     build_and_persist_trie_chunked failed"
-                );
-                None
-            }
-        }
-    };
-
     Ok(CatchpointVerifyResult {
         success,
         expected_label: stored_label,
@@ -2282,7 +1484,6 @@ pub fn verify_catchpoint(
         trie_root,
         accounts_count,
         kvs_count,
-        diagnostic_rerun_matched,
     })
 }
 
@@ -3498,6 +2699,7 @@ mod tests {
     fn download_lookback_blocks_retries_a_transient_fetch_failure_then_succeeds() {
         use std::sync::atomic::{AtomicU64, Ordering};
         let attempts_at_7 = AtomicU64::new(0);
+        let mut store_failed = false;
         let mut stored: Vec<u64> = Vec::new();
 
         let count = download_lookback_blocks_with_lookback(
@@ -3517,13 +2719,17 @@ mod tests {
                 Ok((format!("v{rnd}"), vec![], vec![]))
             },
             |rnd, _proto, _hdr, _blk| {
+                if rnd == 4 && !std::mem::replace(&mut store_failed, true) {
+                    return Err(CatchpointError::VerificationError("database busy".into()));
+                }
                 stored.push(rnd);
                 Ok(())
             },
         )
         .unwrap();
 
-        // Rounds 0..=10 inclusive = 11 blocks, despite the transient failure.
+        // Rounds 0..=10 inclusive = 11 blocks, despite the transient failures.
+        assert!(store_failed);
         assert_eq!(count, 11);
         assert_eq!(stored.len(), 11);
         // Round 7 was retried (not skipped) and ultimately stored exactly once.
@@ -3700,6 +2906,15 @@ mod tests {
         };
 
         rmp_serde::to_vec_named(&txtail).unwrap()
+    }
+
+    #[test]
+    fn reconstruct_lease_table_rejects_an_undecodable_tail() {
+        let conn = create_txtail_test_db();
+        conn.execute("INSERT INTO txtail (rnd, data) VALUES (500, x'c1')", [])
+            .unwrap();
+        let err = reconstruct_lease_table(&conn, 1000).unwrap_err();
+        assert!(err.to_string().contains("decode txtail entry"), "{err}");
     }
 
     #[test]
@@ -4007,10 +3222,20 @@ mod tests {
         )
         .unwrap();
 
+        conn.execute_batch("BEGIN").unwrap();
         for i in 0..n_accounts {
             let mut addr = [0u8; 32];
             addr[..4].copy_from_slice(&i.to_be_bytes());
-            let data = format!("acct-data-{i}").into_bytes();
+            // half of the accounts have no update round (`z`), so their
+            // affinity is the rewards base (`c`)
+            let mut fields = vec![
+                ("b", encode_msgpack_uint(i.into())),
+                ("c", encode_msgpack_uint(1000 + u64::from(i))),
+            ];
+            if i % 2 == 0 {
+                fields.push(("z", encode_msgpack_uint(7 * u64::from(i) + 1)));
+            }
+            let data = encode_mixed_map(&fields);
             conn.execute(
                 "INSERT INTO accountbase (addrid, address, data, normalizedonlinebalance) \
                  VALUES (?1, ?2, ?3, 0)",
@@ -4024,7 +3249,10 @@ mod tests {
             } else {
                 (i % n_accounts) as i64 + 1
             };
-            let data = format!("resource-data-{i}").into_bytes();
+            let data = encode_mixed_map(&[
+                ("a", encode_msgpack_uint(i.into())),
+                ("z", encode_msgpack_uint(3 * u64::from(i))),
+            ]);
             conn.execute(
                 "INSERT INTO resources (addrid, aidx, data, ctype) VALUES (?1, ?2, ?3, 0)",
                 rusqlite::params![addrid, i as i64 + 1, data],
@@ -4040,6 +3268,7 @@ mod tests {
             )
             .unwrap();
         }
+        conn.execute_batch("COMMIT").unwrap();
         (conn, dir)
     }
 
@@ -4091,47 +3320,34 @@ mod tests {
     }
 
     #[test]
-    fn chunked_trie_rebuild_survives_multiple_commit_evict_cycles() {
-        // More elements than a single chunk, forced through several
-        // periodic commit+evict passes by using a large enough n relative
-        // to a plausible small in-test cache target. This doesn't hit the
-        // real 65536 `TRIE_REBUILD_COMMIT_FREQUENCY` (too slow for a unit
-        // test against real SQLite I/O), but exercises the exact same
-        // code path end-to-end (real file DB, real second/third SQLite
-        // connections, real lazy reload) at a smaller scale — the
-        // algorithmic chunking property itself (many small forced cycles)
-        // is covered exhaustively and cheaply at the pure in-memory
-        // `merkle_trie` level in
-        // `test_chunked_commit_evict_matches_single_pass_root_hash`.
-        let (conn, dir) = build_file_backed_trie_test_db(600, 200, 100);
-        let reference_root = rebuild_trie_from_db(&conn).unwrap();
-        let mut chunked_trie = build_and_persist_trie_chunked(&conn).unwrap();
-        assert_eq!(chunked_trie.root_hash().unwrap(), reference_root);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn chunked_trie_rebuild_is_independent_of_worker_count_and_run_size() {
         // The hashing pass is parallel and spills sorted runs; the trie root
         // must equal the single-pass in-memory reference for every worker
         // count / run size, and the temp run files must be cleaned up.
         let (conn, dir) = build_file_backed_trie_test_db(500, 300, 60);
         let reference_root = rebuild_trie_from_db(&conn).unwrap();
-        let mut first_pages: Option<Vec<(i64, Vec<u8>)>> = None;
-        for &(workers, cap) in &[
-            (1usize, 1usize << 20),
-            (1, 5),
-            (2, 7),
-            (3, 64),
-            (4, 1),
-            (8, 100),
+        // the page numbers depend on how often the trie is committed
+        let mut pages_by_frequency = std::collections::HashMap::new();
+        for (workers, run_capacity, commit_frequency) in [
+            (1, 1 << 20, 65536),
+            (2, 7, 65536),
+            (8, 1, 65536),
+            (1, 5, 100),
+            (4, 64, 100),
+            (3, 64, 1),
+            (1, 1000, 860),
         ] {
             conn.execute_batch("DELETE FROM accounthashes").unwrap();
-            let mut trie = build_and_persist_trie_chunked_with(&conn, workers, cap).unwrap();
+            let tuning = TrieRebuild {
+                workers,
+                run_capacity,
+                commit_frequency,
+            };
+            let mut trie = build_and_persist_trie_chunked_with(&conn, tuning).unwrap();
             assert_eq!(
                 trie.root_hash().unwrap(),
                 reference_root,
-                "workers={workers} run_capacity={cap}"
+                "{workers} {run_capacity} {commit_frequency}"
             );
             // The persisted pages must be byte-identical across settings.
             let mut stmt = conn
@@ -4142,13 +3358,10 @@ mod tests {
                 .unwrap()
                 .map(|r| r.unwrap())
                 .collect();
-            match &first_pages {
-                None => first_pages = Some(pages),
-                Some(first) => assert_eq!(
-                    &pages, first,
-                    "accounthashes pages differ for workers={workers} run_capacity={cap}"
-                ),
-            }
+            let first = pages_by_frequency
+                .entry(commit_frequency)
+                .or_insert_with(|| pages.clone());
+            assert_eq!(&pages, first, "{workers} {run_capacity} {commit_frequency}");
             let leftovers: Vec<_> = std::fs::read_dir(&dir)
                 .unwrap()
                 .filter_map(|e| e.ok())
@@ -4167,7 +3380,15 @@ mod tests {
     fn chunked_trie_rebuild_handles_empty_database_with_many_workers() {
         let (conn, dir) = build_file_backed_trie_test_db(0, 0, 0);
         let reference_root = rebuild_trie_from_db(&conn).unwrap();
-        let mut trie = build_and_persist_trie_chunked_with(&conn, 4, 8).unwrap();
+        let mut trie = build_and_persist_trie_chunked_with(
+            &conn,
+            TrieRebuild {
+                workers: 4,
+                run_capacity: 8,
+                commit_frequency: 1,
+            },
+        )
+        .unwrap();
         assert_eq!(trie.root_hash().unwrap(), reference_root);
         let _ = std::fs::remove_dir_all(&dir);
     }

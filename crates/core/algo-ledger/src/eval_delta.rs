@@ -117,14 +117,7 @@ pub struct EvalDelta {
 /// - "sa": shared accounts (array of 32-byte addresses) for local-delta indices
 ///   that fall past the transaction's Accounts array
 pub fn parse_eval_delta(val: &rmpv::Value) -> Result<EvalDelta, AlgoError> {
-    let map = match val {
-        rmpv::Value::Map(m) => m,
-        _ => {
-            return Err(AlgoError::Ledger {
-                message: format!("eval_delta: expected map, got {:?}", val),
-            });
-        }
-    };
+    let map = map_entries(val, "eval_delta")?;
 
     let mut global_delta = None;
     let mut local_deltas = None;
@@ -155,12 +148,12 @@ pub fn parse_eval_delta(val: &rmpv::Value) -> Result<EvalDelta, AlgoError> {
                     logs = Some(parse_logs(v)?);
                 }
             }
-            "sa" if !is_empty_value(v) => {
-                shared_accts = Some(parse_shared_accts(v)?);
+            "sa" => {
+                if !is_empty_value(v) {
+                    shared_accts = Some(parse_shared_accts(v)?);
+                }
             }
-            _ => {
-                // Ignore unknown fields for forward compatibility.
-            }
+            _ => return Err(unknown_field("eval_delta", key)),
         }
     }
 
@@ -192,8 +185,8 @@ pub fn parse_eval_delta(val: &rmpv::Value) -> Result<EvalDelta, AlgoError> {
 ///
 /// `no_empty_local_deltas` mirrors go-algorand's `ConsensusParams.
 /// NoEmptyLocalDeltas` (v27+, `config/consensus.go`): when true, an address
-/// whose local-state delta map is empty (e.g. an `ApplicationOptIn` call
-/// that writes no local-state key) is omitted from the `"ld"` map entirely,
+/// whose local-state delta map is empty (every key ended as it
+/// started) is omitted from the `"ld"` map entirely,
 /// rather than being recorded as a real empty entry. Pass the calling
 /// transaction's active `ConsensusParams::no_empty_local_deltas`.
 pub fn encode_eval_delta(
@@ -270,8 +263,7 @@ pub fn encode_eval_delta(
         // NoEmptyLocalDeltas (v27+, issue #1280): drop an address whose
         // per-key delta map is empty before it ever reaches the wire —
         // mirrors go's `buildEvalDelta`'s `if !noEmptyDeltas || len(d) != 0`
-        // guard (`ledger/eval/appcow.go`). Pre-v27 (`no_empty_local_deltas`
-        // false), an opt-in-only touch's empty map is kept as a real entry.
+        // guard (`ledger/eval/appcow.go`).
         let mut items: Vec<_> = result
             .local_deltas
             .iter()
@@ -501,16 +493,41 @@ pub fn apply_eval_delta<L: crate::store_trait::LedgerStore>(
     Ok(())
 }
 
+/// go's decoder takes no key it does not know (msgp `ErrNoField`).
+fn unknown_field(what: &str, key: &str) -> AlgoError {
+    AlgoError::Ledger {
+        message: format!("{what}: unknown field {key}"),
+    }
+}
+
+/// The entries of a map; go's decoder reads `nil` as the empty one.
+fn map_entries<'a>(
+    val: &'a rmpv::Value,
+    what: &str,
+) -> Result<&'a [(rmpv::Value, rmpv::Value)], AlgoError> {
+    match val {
+        rmpv::Value::Map(m) => Ok(m),
+        rmpv::Value::Nil => Ok(&[]),
+        _ => Err(AlgoError::Ledger {
+            message: format!("{what}: expected map, got {val:?}"),
+        }),
+    }
+}
+
+/// The items of an array; go's decoder reads `nil` as the empty one.
+fn array_items<'a>(val: &'a rmpv::Value, what: &str) -> Result<&'a [rmpv::Value], AlgoError> {
+    match val {
+        rmpv::Value::Array(a) => Ok(a),
+        rmpv::Value::Nil => Ok(&[]),
+        _ => Err(AlgoError::Ledger {
+            message: format!("{what}: expected array, got {val:?}"),
+        }),
+    }
+}
+
 /// Parse a state delta map: map of key -> ValueDelta.
 fn parse_state_delta(val: &rmpv::Value) -> Result<HashMap<Vec<u8>, ValueDelta>, AlgoError> {
-    let map = match val {
-        rmpv::Value::Map(m) => m,
-        _ => {
-            return Err(AlgoError::Ledger {
-                message: format!("state_delta: expected map, got {:?}", val),
-            });
-        }
-    };
+    let map = map_entries(val, "state_delta")?;
 
     let mut result = HashMap::new();
     for (k, v) in map {
@@ -523,14 +540,7 @@ fn parse_state_delta(val: &rmpv::Value) -> Result<HashMap<Vec<u8>, ValueDelta>, 
 
 /// Parse a ValueDelta from a map with keys "at", "ui", "bs".
 fn parse_value_delta(val: &rmpv::Value) -> Result<ValueDelta, AlgoError> {
-    let map = match val {
-        rmpv::Value::Map(m) => m,
-        _ => {
-            return Err(AlgoError::Ledger {
-                message: format!("value_delta: expected map, got {:?}", val),
-            });
-        }
-    };
+    let map = map_entries(val, "value_delta")?;
 
     let mut action: u64 = 0;
     let mut uint: u64 = 0;
@@ -548,7 +558,7 @@ fn parse_value_delta(val: &rmpv::Value) -> Result<ValueDelta, AlgoError> {
             "bs" => {
                 bytes = value_as_bytes(v)?;
             }
-            _ => {}
+            _ => return Err(unknown_field("value_delta", key)),
         }
     }
 
@@ -563,14 +573,7 @@ fn parse_value_delta(val: &rmpv::Value) -> Result<ValueDelta, AlgoError> {
 fn parse_local_deltas(
     val: &rmpv::Value,
 ) -> Result<HashMap<u64, HashMap<Vec<u8>, ValueDelta>>, AlgoError> {
-    let map = match val {
-        rmpv::Value::Map(m) => m,
-        _ => {
-            return Err(AlgoError::Ledger {
-                message: format!("local_deltas: expected map, got {:?}", val),
-            });
-        }
-    };
+    let map = map_entries(val, "local_deltas")?;
 
     let mut result = HashMap::new();
     for (k, v) in map {
@@ -584,14 +587,7 @@ fn parse_local_deltas(
 /// Parse inner transactions by deserializing each rmpv::Value into SignedTransaction
 /// via msgpack round-trip.
 fn parse_inner_txns(val: &rmpv::Value) -> Result<Vec<SignedTransaction>, AlgoError> {
-    let arr = match val {
-        rmpv::Value::Array(a) => a,
-        _ => {
-            return Err(AlgoError::Ledger {
-                message: format!("inner_txns: expected array, got {:?}", val),
-            });
-        }
-    };
+    let arr = array_items(val, "inner_txns")?;
 
     let mut txns = Vec::with_capacity(arr.len());
     for item in arr {
@@ -660,14 +656,7 @@ fn parse_inner_txn(item: &rmpv::Value) -> Result<SignedTransaction, AlgoError> {
 
 /// Parse shared accounts: array of 32-byte addresses (the `sa` key).
 fn parse_shared_accts(val: &rmpv::Value) -> Result<Vec<Address>, AlgoError> {
-    let arr = match val {
-        rmpv::Value::Array(a) => a,
-        _ => {
-            return Err(AlgoError::Ledger {
-                message: format!("shared_accts: expected array, got {:?}", val),
-            });
-        }
-    };
+    let arr = array_items(val, "shared_accts")?;
 
     let mut result = Vec::with_capacity(arr.len());
     for item in arr {
@@ -689,14 +678,7 @@ fn parse_shared_accts(val: &rmpv::Value) -> Result<Vec<Address>, AlgoError> {
 
 /// Parse logs array.
 fn parse_logs(val: &rmpv::Value) -> Result<Vec<Vec<u8>>, AlgoError> {
-    let arr = match val {
-        rmpv::Value::Array(a) => a,
-        _ => {
-            return Err(AlgoError::Ledger {
-                message: format!("logs: expected array, got {:?}", val),
-            });
-        }
-    };
+    let arr = array_items(val, "logs")?;
 
     let mut result = Vec::with_capacity(arr.len());
     for item in arr {
@@ -712,7 +694,7 @@ fn value_as_str(val: &rmpv::Value) -> Result<&str, AlgoError> {
             message: "invalid UTF-8 in map key".to_string(),
         }),
         _ => Err(AlgoError::Ledger {
-            message: format!("expected string key, got {:?}", val),
+            message: format!("expected string key, got {val:?}"),
         }),
     }
 }
@@ -1055,30 +1037,20 @@ mod tests {
         assert!(DeltaAction::try_from(4).is_err());
     }
 
+    /// go's codec returns `ErrNoField` for a field a struct does not have.
     #[test]
-    fn test_unknown_fields_ignored() {
-        let val = Value::Map(vec![
-            (
-                Value::String("gd".into()),
-                Value::Map(vec![(
-                    Value::String("k".into()),
-                    Value::Map(vec![
-                        (Value::String("at".into()), Value::Integer(2.into())),
-                        (Value::String("ui".into()), Value::Integer(5.into())),
-                        // Unknown field in ValueDelta
-                        (Value::String("zz".into()), Value::String("ignored".into())),
-                    ]),
-                )]),
-            ),
-            // Unknown top-level field
-            (Value::String("xx".into()), Value::Integer(999.into())),
-        ]);
-
-        let ed = parse_eval_delta(&val).unwrap();
-        let gd = ed.global_delta.unwrap();
-        let vd = gd.get(b"k".as_slice()).unwrap();
-        assert_eq!(vd.action, DeltaAction::SetUint);
-        assert_eq!(vd.uint, 5);
+    fn unknown_fields_are_rejected() {
+        let value_delta = |extra: &str| {
+            Value::Map(vec![
+                (Value::from("at"), Value::from(2)),
+                (Value::from(extra), Value::from(5)),
+            ])
+        };
+        let global = |value: Value| (Value::from("gd"), Value::Map(vec![("k".into(), value)]));
+        assert!(parse_eval_delta(&Value::Map(vec![global(value_delta("ui"))])).is_ok());
+        assert!(parse_eval_delta(&Value::Map(vec![global(value_delta("zz"))])).is_err());
+        let unknown = (Value::from("xx"), Value::from(999));
+        assert!(parse_eval_delta(&Value::Map(vec![global(value_delta("ui")), unknown])).is_err());
     }
 
     fn avm_result(
@@ -1332,23 +1304,17 @@ mod tests {
         assert!(encode_eval_delta(&result, &Transaction::default(), false).is_none());
     }
 
-    /// Issue #1280: an opt-in-only touch (address present in `local_deltas`
-    /// with an empty per-key map, matching how `LedgerAvmContext::
-    /// take_local_deltas` now records `ApplicationOptIn`) must encode as a
-    /// real empty `"ld"` entry when `no_empty_local_deltas` is false
-    /// (pre-v27), and must be omitted from `"ld"` entirely — and the whole
-    /// `"ld"`/`"dt"` map must vanish along with it, since nothing else is
-    /// present — when `no_empty_local_deltas` is true (v27+, go's
-    /// `ConsensusParams.NoEmptyLocalDeltas`).
+    /// An account whose keys all ended as they started has an empty `"ld"` entry
+    /// before `NoEmptyLocalDeltas` (v27) and none from then on.
     #[test]
-    fn encode_eval_delta_opt_in_only_touch_no_empty_local_deltas_gate() {
+    fn empty_local_delta_is_kept_until_v27() {
         let sender = Address([1u8; 32]);
         let txn = Transaction {
             sender,
             ..Default::default()
         };
         let mut local_deltas = HashMap::new();
-        local_deltas.insert(sender, HashMap::new()); // opt-in touch, no kv writes
+        local_deltas.insert(sender, HashMap::new());
         let result = avm_result(HashMap::new(), local_deltas, vec![], vec![]);
 
         // Pre-v27: the empty local delta is a real "ld" entry.
@@ -1359,16 +1325,13 @@ mod tests {
             .local_deltas
             .expect("pre-v27 local_deltas must be Some");
         let sender_delta = ld_pre_v27.get(&0).expect("sender (index 0) entry");
-        assert!(
-            sender_delta.is_empty(),
-            "opt-in-only touch must be an empty per-key map"
-        );
+        assert!(sender_delta.is_empty(), "must be an empty per-key map");
 
         // v27+: NoEmptyLocalDeltas suppresses the entry -- with nothing else
         // in the delta, the whole encoding is None.
         assert!(
             encode_eval_delta(&result, &txn, true).is_none(),
-            "v27+ must omit an opt-in-only touch's empty ld entry entirely"
+            "v27+ must omit the empty ld entry entirely"
         );
     }
 

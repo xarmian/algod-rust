@@ -207,6 +207,8 @@ mod tests {
     fn make_machine() -> AvmMachine {
         let program = Program {
             version: 6,
+            header_len: 1,
+            code_len: 0,
             instructions: vec![],
         };
         AvmMachine::new(program, ExecMode::LogicSig, 700)

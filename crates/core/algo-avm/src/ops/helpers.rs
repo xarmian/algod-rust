@@ -26,6 +26,13 @@ use algo_types::TealValue;
 use crate::bytecode::{Immediates, Instruction};
 use crate::machine::AvmValue;
 
+/// An evaluation error with go's text.
+pub(crate) fn avm_err(msg: impl Into<String>) -> AlgoError {
+    AlgoError::Avm {
+        message: msg.into(),
+    }
+}
+
 /// Convert a [`TealValue`] (external state representation) to an [`AvmValue`]
 /// (stack representation).
 pub fn teal_to_avm(tv: TealValue) -> AvmValue {
@@ -44,43 +51,34 @@ pub fn avm_to_teal(av: AvmValue) -> TealValue {
     }
 }
 
-/// Extract the single Uint8 immediate from an instruction.
+/// Take the immediates of an instruction apart. `bytecode::parse` picks the
+/// shape by opcode, so another shape is a bug in the opcode table.
+macro_rules! immediates {
+    ($instruction:expr, $shape:pat => $value:expr) => {
+        match &$instruction.immediates {
+            $shape => $value,
+            other => {
+                let message = format!("unexpected immediates {other:?}");
+                return Err($crate::ops::helpers::avm_err(message));
+            }
+        }
+    };
+}
+pub(crate) use immediates;
+
+/// The single Uint8 immediate of an instruction.
 pub fn get_uint8(instruction: &Instruction) -> Result<u8, AlgoError> {
-    if let Immediates::Uint8(v) = instruction.immediates {
-        Ok(v)
-    } else {
-        Err(AlgoError::Avm {
-            message: format!("expected Uint8 immediate, got {:?}", instruction.immediates),
-        })
-    }
+    Ok(immediates!(instruction, Immediates::Uint8(v) => *v))
 }
 
-/// Extract the Uint8Pair immediate from an instruction.
+/// The Uint8Pair immediate of an instruction.
 pub fn get_uint8_pair(instruction: &Instruction) -> Result<(u8, u8), AlgoError> {
-    if let Immediates::Uint8Pair(a, b) = instruction.immediates {
-        Ok((a, b))
-    } else {
-        Err(AlgoError::Avm {
-            message: format!(
-                "expected Uint8Pair immediate, got {:?}",
-                instruction.immediates
-            ),
-        })
-    }
+    Ok(immediates!(instruction, Immediates::Uint8Pair(a, b) => (*a, *b)))
 }
 
-/// Extract the Uint8Triple immediate from an instruction.
+/// The Uint8Triple immediate of an instruction.
 pub fn get_uint8_triple(instruction: &Instruction) -> Result<(u8, u8, u8), AlgoError> {
-    if let Immediates::Uint8Triple(a, b, c) = instruction.immediates {
-        Ok((a, b, c))
-    } else {
-        Err(AlgoError::Avm {
-            message: format!(
-                "expected Uint8Triple immediate, got {:?}",
-                instruction.immediates
-            ),
-        })
-    }
+    Ok(immediates!(instruction, Immediates::Uint8Triple(a, b, c) => (*a, *b, *c)))
 }
 
 /// Build raw program bytes from version + code (test helper).

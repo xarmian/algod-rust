@@ -2418,6 +2418,25 @@ mod recompute_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `AssembleBlock*` constants of go's logging/telemetryspec/metric.go.
+    #[test]
+    fn stop_reasons_are_the_constants_of_go() {
+        use AssembleStopReason as R;
+        for (reason, text) in [
+            (R::Timeout, "timeout"),
+            (R::TimeoutEmpty, "timeout-empty"),
+            (R::Full, "block-full"),
+            (R::Empty, "pool-empty"),
+            (R::PoolBehind, "pool-behind"),
+            (R::EvalOld, "eval-old"),
+            (R::Abandon, "block-abandon"),
+            (R::GenerationError, "generation-error"),
+            (R::NoProposers, "no-proposers"),
+        ] {
+            assert_eq!(reason.as_str(), text);
+        }
+    }
     use crate::traits::{BlockEvaluator, PoolLedger};
     use algo_types::{
         Block, BlockHeader, ConsensusParams, Reveal, StateProofBody, StateProofMessage, TxnType,

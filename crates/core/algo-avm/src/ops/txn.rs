@@ -26,178 +26,178 @@ use algo_error::AlgoError;
 use crate::bytecode::Instruction;
 use crate::context::AvmContext;
 use crate::fields::TxnField;
-use crate::machine::{AvmMachine, AvmValue};
+use crate::logicsig_context::is_effects_field;
+use crate::machine::{AvmMachine, AvmValue, ExecMode};
 
-use super::helpers::{get_uint8, get_uint8_pair, get_uint8_triple, teal_to_avm};
+use super::helpers::{avm_err, get_uint8, get_uint8_pair, get_uint8_triple, teal_to_avm};
 
 // ---------------------------------------------------------------------------
 // Transaction field opcodes
 // ---------------------------------------------------------------------------
 
-/// Enforce per-field version gating and array-ness validation shared by
-/// every `txn`/`gtxn`/`txna`/etc. opcode. Matches go-algorand's shared
-/// `(*EvalContext).fetchField` (`data/transactions/logic/eval.go`):
-/// `fs.version > cx.version`, then `expectArray != fs.array` (erroring
-/// `"unsupported array field %s"` when an array form is used on a
-/// non-array field, or `"invalid txn field %s"` when a scalar form is used
-/// on an array-only field).
-fn check_txn_field_access(
+/// Effects of an earlier transaction of the group can be read from this
+/// version, as can `GroupIndex` and `TxID` of an inner one (go's
+/// `txnEffectsVersion` and `innerAppsEnabledVersion`).
+const EFFECTS_VERSION: u8 = 6;
+
+/// Which group a transaction field is read from.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum TxnSource {
+    /// Transaction `n` of the group that is evaluated.
+    Group(usize),
+    /// The inner transaction submitted last.
+    LastInner,
+    /// Transaction `n` of the inner group submitted last.
+    InnerGroup(usize),
+}
+
+/// go's `txnImpl`: check that `field` can be read like this (`fetchField`), and
+/// push it. `array_index` is given by the opcodes that read an array.
+pub(super) fn push_txn_field(
+    machine: &mut AvmMachine,
+    ctx: &dyn AvmContext,
+    source: TxnSource,
     field_byte: u8,
-    machine_version: u8,
-    expect_array: bool,
+    array_index: Option<u64>,
 ) -> Result<(), AlgoError> {
-    let field = match TxnField::from_u8(field_byte) {
-        Ok(field) if field.version() <= machine_version => field,
-        Ok(field) => {
-            return Err(AlgoError::Avm {
-                message: format!("invalid txn field {field}"),
-            });
-        }
-        Err(_) => {
-            return Err(AlgoError::Avm {
-                message: format!(
-                    "invalid txn field {}",
-                    TxnField::unknown_display(field_byte)
-                ),
-            });
+    let invalid = || {
+        let name = TxnField::GROUP.display(field_byte);
+        avm_err(format!("invalid txn field {name}"))
+    };
+    let field = TxnField::from_u8(field_byte)
+        .filter(|f| f.version() <= machine.version)
+        .ok_or_else(invalid)?;
+    match (array_index, field.is_array()) {
+        (Some(_), false) => return Err(avm_err(format!("unsupported array field {field}"))),
+        (None, true) => return Err(invalid()),
+        _ => {}
+    }
+    let read = |field: TxnField, index: Option<u64>| {
+        let (field, index) = (field as u8, index.map(|i| i as usize));
+        match source {
+            TxnSource::Group(n) => ctx.txn_field(n, field, index),
+            TxnSource::LastInner => ctx.last_itxn_field(field, index),
+            TxnSource::InnerGroup(n) => ctx.last_itxn_group_field(n, field, index),
         }
     };
-    if field.is_array() != expect_array {
-        let message = if expect_array {
-            format!("unsupported array field {field}")
-        } else {
-            format!("invalid txn field {field}")
-        };
-        return Err(AlgoError::Avm { message });
+    if machine.version < EFFECTS_VERSION {
+        let inner = !matches!(source, TxnSource::Group(_));
+        // go looks for the transaction first, so that failure is the one shown.
+        if inner && matches!(field, TxnField::GroupIndex | TxnField::TxID) {
+            read(field, None)?;
+            let message = format!("illegal field for inner transaction {field}");
+            return Err(avm_err(message));
+        }
+        if !inner && machine.mode == ExecMode::Application && is_effects_field(field_byte) {
+            read(TxnField::NumLogs, None)?;
+            let message = "Unable to obtain effects from top-level transactions";
+            return Err(avm_err(message));
+        }
     }
-    Ok(())
+    machine.push(teal_to_avm(read(field, array_index)?))
 }
 
 /// `txn f` (0x31): push Txn.Fields[f] for the current transaction.
-/// 1 immediate: field byte.
 pub fn op_txn(
     machine: &mut AvmMachine,
     instruction: &Instruction,
     ctx: &dyn AvmContext,
 ) -> Result<(), AlgoError> {
     let field = get_uint8(instruction)?;
-    check_txn_field_access(field, machine.version, false)?;
-    let group_index = ctx.group_index();
-    let val = ctx.txn_field(group_index, field, None)?;
-    machine.push(teal_to_avm(val))
+    let source = TxnSource::Group(ctx.group_index());
+    push_txn_field(machine, ctx, source, field, None)
 }
 
 /// `gtxn t f` (0x33): push GroupTxn[t].Fields[f].
-/// 2 immediates: group_index, field byte.
 pub fn op_gtxn(
     machine: &mut AvmMachine,
     instruction: &Instruction,
     ctx: &dyn AvmContext,
 ) -> Result<(), AlgoError> {
     let (group_index, field) = get_uint8_pair(instruction)?;
-    check_txn_field_access(field, machine.version, false)?;
-    let val = ctx.txn_field(group_index as usize, field, None)?;
-    machine.push(teal_to_avm(val))
+    let source = TxnSource::Group(group_index.into());
+    push_txn_field(machine, ctx, source, field, None)
 }
 
 /// `txna f i` (0x36): push Txn.Fields[f][i] (array field access).
-/// 2 immediates: field byte, array_index.
 pub fn op_txna(
     machine: &mut AvmMachine,
     instruction: &Instruction,
     ctx: &dyn AvmContext,
 ) -> Result<(), AlgoError> {
-    let (field, array_index) = get_uint8_pair(instruction)?;
-    check_txn_field_access(field, machine.version, true)?;
-    let group_index = ctx.group_index();
-    let val = ctx.txn_field(group_index, field, Some(array_index as usize))?;
-    machine.push(teal_to_avm(val))
+    let (field, index) = get_uint8_pair(instruction)?;
+    let source = TxnSource::Group(ctx.group_index());
+    push_txn_field(machine, ctx, source, field, Some(index.into()))
 }
 
 /// `gtxna t f i` (0x37): push GroupTxn[t].Fields[f][i] (array field access).
-/// 3 immediates: group_index, field byte, array_index.
 pub fn op_gtxna(
     machine: &mut AvmMachine,
     instruction: &Instruction,
     ctx: &dyn AvmContext,
 ) -> Result<(), AlgoError> {
-    let (group_index, field, array_index) = get_uint8_triple(instruction)?;
-    check_txn_field_access(field, machine.version, true)?;
-    let val = ctx.txn_field(group_index as usize, field, Some(array_index as usize))?;
-    machine.push(teal_to_avm(val))
+    let (group_index, field, index) = get_uint8_triple(instruction)?;
+    let source = TxnSource::Group(group_index.into());
+    push_txn_field(machine, ctx, source, field, Some(index.into()))
 }
 
 /// `gtxns f` (0x38): pop group_index from stack, push GroupTxn[group_index].Fields[f].
-/// 1 immediate: field byte.
 pub fn op_gtxns(
     machine: &mut AvmMachine,
     instruction: &Instruction,
     ctx: &dyn AvmContext,
 ) -> Result<(), AlgoError> {
     let field = get_uint8(instruction)?;
-    check_txn_field_access(field, machine.version, false)?;
-    let group_index = machine.pop_uint()? as usize;
-    let val = ctx.txn_field(group_index, field, None)?;
-    machine.push(teal_to_avm(val))
+    let source = TxnSource::Group(machine.pop_uint()? as usize);
+    push_txn_field(machine, ctx, source, field, None)
 }
 
 /// `gtxnsa f i` (0x39): pop group_index from stack, push GroupTxn[group_index].Fields[f][i].
-/// 2 immediates: field byte, array_index.
 pub fn op_gtxnsa(
     machine: &mut AvmMachine,
     instruction: &Instruction,
     ctx: &dyn AvmContext,
 ) -> Result<(), AlgoError> {
-    let (field, array_index) = get_uint8_pair(instruction)?;
-    check_txn_field_access(field, machine.version, true)?;
-    let group_index = machine.pop_uint()? as usize;
-    let val = ctx.txn_field(group_index, field, Some(array_index as usize))?;
-    machine.push(teal_to_avm(val))
+    let (field, index) = get_uint8_pair(instruction)?;
+    let source = TxnSource::Group(machine.pop_uint()? as usize);
+    push_txn_field(machine, ctx, source, field, Some(index.into()))
 }
 
 /// `txnas f` (0xc0): pop array_index from stack, push Txn.Fields[f][array_index].
-/// 1 immediate: field byte.
 pub fn op_txnas(
     machine: &mut AvmMachine,
     instruction: &Instruction,
     ctx: &dyn AvmContext,
 ) -> Result<(), AlgoError> {
     let field = get_uint8(instruction)?;
-    check_txn_field_access(field, machine.version, true)?;
-    let array_index = machine.pop_uint()? as usize;
-    let group_index = ctx.group_index();
-    let val = ctx.txn_field(group_index, field, Some(array_index))?;
-    machine.push(teal_to_avm(val))
+    let index = machine.pop_uint()?;
+    let source = TxnSource::Group(ctx.group_index());
+    push_txn_field(machine, ctx, source, field, Some(index))
 }
 
 /// `gtxnas t f` (0xc1): pop array_index from stack, push GroupTxn[t].Fields[f][array_index].
-/// 2 immediates: group_index, field byte.
 pub fn op_gtxnas(
     machine: &mut AvmMachine,
     instruction: &Instruction,
     ctx: &dyn AvmContext,
 ) -> Result<(), AlgoError> {
     let (group_index, field) = get_uint8_pair(instruction)?;
-    check_txn_field_access(field, machine.version, true)?;
-    let array_index = machine.pop_uint()? as usize;
-    let val = ctx.txn_field(group_index as usize, field, Some(array_index))?;
-    machine.push(teal_to_avm(val))
+    let index = machine.pop_uint()?;
+    let source = TxnSource::Group(group_index.into());
+    push_txn_field(machine, ctx, source, field, Some(index))
 }
 
 /// `gtxnsas f` (0xc2): pop array_index then group_index from stack,
 /// push GroupTxn[group_index].Fields[f][array_index].
-/// 1 immediate: field byte.
 pub fn op_gtxnsas(
     machine: &mut AvmMachine,
     instruction: &Instruction,
     ctx: &dyn AvmContext,
 ) -> Result<(), AlgoError> {
     let field = get_uint8(instruction)?;
-    check_txn_field_access(field, machine.version, true)?;
-    let array_index = machine.pop_uint()? as usize;
-    let group_index = machine.pop_uint()? as usize;
-    let val = ctx.txn_field(group_index, field, Some(array_index))?;
-    machine.push(teal_to_avm(val))
+    let index = machine.pop_uint()?;
+    let source = TxnSource::Group(machine.pop_uint()? as usize);
+    push_txn_field(machine, ctx, source, field, Some(index))
 }
 
 // ---------------------------------------------------------------------------
@@ -256,18 +256,13 @@ mod tests {
         /// Current transaction's group index.
         group_idx: usize,
         /// Group size.
-        group_sz: usize,
         /// LogicSig arguments.
         args: Vec<Vec<u8>>,
     }
 
     impl TestTxnContext {
-        fn new(group_idx: usize, group_sz: usize, args: Vec<Vec<u8>>) -> Self {
-            Self {
-                group_idx,
-                group_sz,
-                args,
-            }
+        fn new(group_idx: usize, args: Vec<Vec<u8>>) -> Self {
+            Self { group_idx, args }
         }
     }
 
@@ -290,10 +285,6 @@ mod tests {
             }
         }
 
-        fn group_size(&self) -> usize {
-            self.group_sz
-        }
-
         fn group_index(&self) -> usize {
             self.group_idx
         }
@@ -307,8 +298,8 @@ mod tests {
             })
         }
 
-        fn num_args(&self) -> usize {
-            self.args.len()
+        fn args(&self) -> &[Vec<u8>] {
+            &self.args
         }
     }
 
@@ -341,7 +332,7 @@ mod tests {
     fn test_txn_sender() {
         // txn Sender (field=0), current group_index=1
         // Expected: ctx.txn_field(1, 0, None) => Uint(1*256 + 0) = 256
-        let mut ctx = TestTxnContext::new(1, 2, vec![]);
+        let mut ctx = TestTxnContext::new(1, vec![]);
         let m = run_with_ctx(
             1,
             &[
@@ -358,7 +349,7 @@ mod tests {
     fn test_txn_fee() {
         // txn Fee (field=1), current group_index=0
         // Expected: ctx.txn_field(0, 1, None) => Uint(0*256 + 1) = 1
-        let mut ctx = TestTxnContext::new(0, 1, vec![]);
+        let mut ctx = TestTxnContext::new(0, vec![]);
         let m = run_with_ctx(
             1,
             &[
@@ -377,7 +368,7 @@ mod tests {
     fn test_gtxn_different_group() {
         // gtxn 2 7 (group=2, field=7 Amount)
         // Expected: ctx.txn_field(2, 7, None) => Uint(2*256 + 7) = 519
-        let mut ctx = TestTxnContext::new(0, 3, vec![]);
+        let mut ctx = TestTxnContext::new(0, vec![]);
         let m = run_with_ctx(
             1,
             &[
@@ -396,7 +387,7 @@ mod tests {
     fn test_txna_application_args() {
         // txna ApplicationArgs 2 (field=26, array_index=2), group_index=0
         // Expected: ctx.txn_field(0, 26, Some(2)) => Bytes("0:26:2")
-        let mut ctx = TestTxnContext::new(0, 1, vec![]);
+        let mut ctx = TestTxnContext::new(0, vec![]);
         let m = run_with_ctx(
             2,
             &[
@@ -415,7 +406,7 @@ mod tests {
     fn test_gtxna() {
         // gtxna 1 26 3 (group=1, field=26, array_index=3)
         // Expected: ctx.txn_field(1, 26, Some(3)) => Bytes("1:26:3")
-        let mut ctx = TestTxnContext::new(0, 2, vec![]);
+        let mut ctx = TestTxnContext::new(0, vec![]);
         let m = run_with_ctx(
             2,
             &[
@@ -434,7 +425,7 @@ mod tests {
     fn test_gtxns() {
         // pushint 2, gtxns 7 (pop group_index=2, field=7)
         // Expected: ctx.txn_field(2, 7, None) => Uint(2*256 + 7) = 519
-        let mut ctx = TestTxnContext::new(0, 3, vec![]);
+        let mut ctx = TestTxnContext::new(0, vec![]);
         let m = run_with_ctx(
             3,
             &[
@@ -454,7 +445,7 @@ mod tests {
     fn test_gtxnsa() {
         // pushint 1, gtxnsa 26 0 (pop group_index=1, field=26, array_index=0)
         // Expected: ctx.txn_field(1, 26, Some(0)) => Bytes("1:26:0")
-        let mut ctx = TestTxnContext::new(0, 2, vec![]);
+        let mut ctx = TestTxnContext::new(0, vec![]);
         let m = run_with_ctx(
             3,
             &[
@@ -474,7 +465,7 @@ mod tests {
     fn test_txnas() {
         // pushint 3, txnas 26 (pop array_index=3, field=26, group_index=0)
         // Expected: ctx.txn_field(0, 26, Some(3)) => Bytes("0:26:3")
-        let mut ctx = TestTxnContext::new(0, 1, vec![]);
+        let mut ctx = TestTxnContext::new(0, vec![]);
         let m = run_with_ctx(
             5,
             &[
@@ -494,7 +485,7 @@ mod tests {
     fn test_gtxnas() {
         // pushint 2, gtxnas 1 26 (pop array_index=2, group=1, field=26)
         // Expected: ctx.txn_field(1, 26, Some(2)) => Bytes("1:26:2")
-        let mut ctx = TestTxnContext::new(0, 2, vec![]);
+        let mut ctx = TestTxnContext::new(0, vec![]);
         let m = run_with_ctx(
             5,
             &[
@@ -515,7 +506,7 @@ mod tests {
         // pushint 1, pushint 2, gtxnsas 26
         // pop array_index=2, pop group_index=1, field=26
         // Expected: ctx.txn_field(1, 26, Some(2)) => Bytes("1:26:2")
-        let mut ctx = TestTxnContext::new(0, 2, vec![]);
+        let mut ctx = TestTxnContext::new(0, vec![]);
         let m = run_with_ctx(
             5,
             &[
@@ -535,7 +526,7 @@ mod tests {
     #[test]
     fn test_arg_immediate() {
         // arg 1 (index=1)
-        let mut ctx = TestTxnContext::new(0, 1, vec![b"zero".to_vec(), b"one".to_vec()]);
+        let mut ctx = TestTxnContext::new(0, vec![b"zero".to_vec(), b"one".to_vec()]);
         let m = run_with_ctx(
             1,
             &[
@@ -550,7 +541,7 @@ mod tests {
 
     #[test]
     fn test_arg_0() {
-        let mut ctx = TestTxnContext::new(0, 1, vec![b"first".to_vec()]);
+        let mut ctx = TestTxnContext::new(0, vec![b"first".to_vec()]);
         let m = run_with_ctx(
             1,
             &[
@@ -567,7 +558,6 @@ mod tests {
     fn test_arg_3() {
         let mut ctx = TestTxnContext::new(
             0,
-            1,
             vec![
                 b"a0".to_vec(),
                 b"a1".to_vec(),
@@ -590,7 +580,7 @@ mod tests {
     #[test]
     fn test_args_stack() {
         // pushint 1, args (pop index=1)
-        let mut ctx = TestTxnContext::new(0, 1, vec![b"zero".to_vec(), b"one".to_vec()]);
+        let mut ctx = TestTxnContext::new(0, vec![b"zero".to_vec(), b"one".to_vec()]);
         let m = run_with_ctx(
             5,
             &[
@@ -607,7 +597,7 @@ mod tests {
     #[test]
     fn test_arg_out_of_range() {
         // arg 5 with only 2 args available
-        let mut ctx = TestTxnContext::new(0, 1, vec![b"a".to_vec(), b"b".to_vec()]);
+        let mut ctx = TestTxnContext::new(0, vec![b"a".to_vec(), b"b".to_vec()]);
         let raw = prog(
             1,
             &[
@@ -627,7 +617,7 @@ mod tests {
         let raw: &[u8] = &[0x01, 0x31, 0x7f]; // version 1, txn, field 127
         let program = bytecode::parse(raw).unwrap();
         let mut m = AvmMachine::new(program, ExecMode::LogicSig, 20000);
-        let mut ctx = TestTxnContext::new(0, 1, vec![]);
+        let mut ctx = TestTxnContext::new(0, vec![]);
         let result = m.run(&mut ctx);
         assert!(result.is_err(), "txn with field 127 should error");
         let msg = format!("{}", result.unwrap_err());
@@ -643,7 +633,7 @@ mod tests {
         let raw: &[u8] = &[0x01, 0x33, 0x00, 0x7f]; // version 1, gtxn 0, field 127
         let program = bytecode::parse(raw).unwrap();
         let mut m = AvmMachine::new(program, ExecMode::LogicSig, 20000);
-        let mut ctx = TestTxnContext::new(0, 1, vec![]);
+        let mut ctx = TestTxnContext::new(0, vec![]);
         let result = m.run(&mut ctx);
         assert!(result.is_err(), "gtxn with field 127 should error");
         let msg = format!("{}", result.unwrap_err());
@@ -661,7 +651,7 @@ mod tests {
     // `txnFieldSpecs`.
 
     fn txn_field_at_version(version: u8, field: u8) -> Result<AvmMachine, AlgoError> {
-        let mut ctx = TestTxnContext::new(0, 1, vec![]);
+        let mut ctx = TestTxnContext::new(0, vec![]);
         run_with_ctx(version, &[0x31, field], &mut ctx)
     }
 
@@ -725,7 +715,7 @@ mod tests {
     #[test]
     fn test_gtxn_field_version_gating_applies_too() {
         // gtxn (0x33) shares the same per-field version check as txn.
-        let mut ctx = TestTxnContext::new(0, 2, vec![]);
+        let mut ctx = TestTxnContext::new(0, vec![]);
         // ApplicationID (field 24) requires v2; gtxn target=0.
         assert!(run_with_ctx(1, &[0x33, 0x00, 24], &mut ctx).is_err());
         assert!(run_with_ctx(2, &[0x33, 0x00, 24], &mut ctx).is_ok());
@@ -753,7 +743,7 @@ mod tests {
         // txna Fee 0 -- Fee (field 1) is not an array field, so the `txna`
         // (array-indexed) form must reject it rather than silently ignoring
         // the index and returning plain Fee.
-        let mut ctx = TestTxnContext::new(0, 1, vec![]);
+        let mut ctx = TestTxnContext::new(0, vec![]);
         let result = run_with_ctx(2, &[0x36, 1, 0], &mut ctx); // txna Fee 0
         let msg = expect_err_msg(result);
         assert!(
@@ -767,7 +757,7 @@ mod tests {
         // txn ApplicationArgs -- ApplicationArgs (field 26) is array-only
         // and must be accessed via `txna`/`txnas`; the scalar `txn` form
         // must reject it rather than silently returning the array length.
-        let mut ctx = TestTxnContext::new(0, 1, vec![]);
+        let mut ctx = TestTxnContext::new(0, vec![]);
         let result = run_with_ctx(2, &[0x31, 26], &mut ctx); // txn ApplicationArgs
         let msg = expect_err_msg(result);
         assert!(
@@ -779,7 +769,7 @@ mod tests {
     #[test]
     fn test_gtxn_application_args_rejected_array_only_field() {
         // gtxn 0 ApplicationArgs -- same as above, via the gtxn scalar form.
-        let mut ctx = TestTxnContext::new(0, 1, vec![]);
+        let mut ctx = TestTxnContext::new(0, vec![]);
         let result = run_with_ctx(2, &[0x33, 0, 26], &mut ctx);
         let msg = expect_err_msg(result);
         assert!(msg.contains("invalid txn field"), "got: {msg}");
@@ -788,7 +778,7 @@ mod tests {
     #[test]
     fn test_gtxns_application_args_rejected_array_only_field() {
         // pushint 0, gtxns ApplicationArgs -- same, via gtxns.
-        let mut ctx = TestTxnContext::new(0, 1, vec![]);
+        let mut ctx = TestTxnContext::new(0, vec![]);
         let result = run_with_ctx(3, &[0x81, 0x00, 0x38, 26], &mut ctx);
         let msg = expect_err_msg(result);
         assert!(msg.contains("invalid txn field"), "got: {msg}");
@@ -797,7 +787,7 @@ mod tests {
     #[test]
     fn test_gtxna_fee_rejected_not_an_array_field() {
         // gtxna 0 Fee 0 -- Fee is not an array field.
-        let mut ctx = TestTxnContext::new(0, 1, vec![]);
+        let mut ctx = TestTxnContext::new(0, vec![]);
         let result = run_with_ctx(2, &[0x37, 0, 1, 0], &mut ctx);
         let msg = expect_err_msg(result);
         assert!(msg.contains("unsupported array field"), "got: {msg}");
@@ -806,7 +796,7 @@ mod tests {
     #[test]
     fn test_gtxnsa_fee_rejected_not_an_array_field() {
         // pushint 0, gtxnsa Fee 0 -- Fee is not an array field.
-        let mut ctx = TestTxnContext::new(0, 1, vec![]);
+        let mut ctx = TestTxnContext::new(0, vec![]);
         let result = run_with_ctx(3, &[0x81, 0x00, 0x39, 1, 0], &mut ctx);
         let msg = expect_err_msg(result);
         assert!(msg.contains("unsupported array field"), "got: {msg}");
@@ -815,7 +805,7 @@ mod tests {
     #[test]
     fn test_txnas_fee_rejected_not_an_array_field() {
         // pushint 0, txnas Fee -- Fee is not an array field.
-        let mut ctx = TestTxnContext::new(0, 1, vec![]);
+        let mut ctx = TestTxnContext::new(0, vec![]);
         let result = run_with_ctx(5, &[0x81, 0x00, 0xc0, 1], &mut ctx);
         let msg = expect_err_msg(result);
         assert!(msg.contains("unsupported array field"), "got: {msg}");
@@ -824,7 +814,7 @@ mod tests {
     #[test]
     fn test_gtxnas_fee_rejected_not_an_array_field() {
         // pushint 0, gtxnas 0 Fee -- Fee is not an array field.
-        let mut ctx = TestTxnContext::new(0, 1, vec![]);
+        let mut ctx = TestTxnContext::new(0, vec![]);
         let result = run_with_ctx(5, &[0x81, 0x00, 0xc1, 0, 1], &mut ctx);
         let msg = expect_err_msg(result);
         assert!(msg.contains("unsupported array field"), "got: {msg}");
@@ -833,7 +823,7 @@ mod tests {
     #[test]
     fn test_gtxnsas_fee_rejected_not_an_array_field() {
         // pushint 0, pushint 0, gtxnsas Fee -- Fee is not an array field.
-        let mut ctx = TestTxnContext::new(0, 1, vec![]);
+        let mut ctx = TestTxnContext::new(0, vec![]);
         let result = run_with_ctx(5, &[0x81, 0x00, 0x81, 0x00, 0xc2, 1], &mut ctx);
         let msg = expect_err_msg(result);
         assert!(msg.contains("unsupported array field"), "got: {msg}");
@@ -842,7 +832,7 @@ mod tests {
     #[test]
     fn test_txn_sender_scalar_field_still_works() {
         // Existing valid scalar access (txn Sender) must keep working.
-        let mut ctx = TestTxnContext::new(1, 2, vec![]);
+        let mut ctx = TestTxnContext::new(1, vec![]);
         let m = run_with_ctx(2, &[0x31, 0], &mut ctx).unwrap();
         assert_eq!(m.stack.len(), 1);
         assert_eq!(m.stack[0], AvmValue::Uint64(256));
@@ -851,7 +841,7 @@ mod tests {
     #[test]
     fn test_txna_accounts_array_field_still_works() {
         // Existing valid array access (txna Accounts 0) must keep working.
-        let mut ctx = TestTxnContext::new(0, 1, vec![]);
+        let mut ctx = TestTxnContext::new(0, vec![]);
         let m = run_with_ctx(2, &[0x36, 28, 0], &mut ctx).unwrap();
         assert_eq!(m.stack.len(), 1);
         assert_eq!(m.stack[0], AvmValue::Bytes(b"0:28:0".to_vec()));

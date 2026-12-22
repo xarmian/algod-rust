@@ -147,43 +147,37 @@ fn set_not_before_get_checker_catches_synthetic_regression() {
 
 #[test]
 fn global_field_table_is_contiguous_and_versioned() {
-    let entries = field_versions(|b| GlobalField::from_u8(b).ok(), GlobalField::version);
+    let entries = field_versions(GlobalField::from_u8, GlobalField::version);
     check_contiguous_and_versioned(&entries).expect("GlobalField table");
 }
 
 #[test]
 fn txn_field_table_is_contiguous_and_versioned() {
-    let entries = field_versions(|b| TxnField::from_u8(b).ok(), TxnField::version);
+    let entries = field_versions(TxnField::from_u8, TxnField::version);
     check_contiguous_and_versioned(&entries).expect("TxnField table");
 }
 
 #[test]
 fn asset_params_field_table_is_contiguous_and_versioned() {
-    let entries = field_versions(
-        |b| AssetParamsField::from_u8(b).ok(),
-        AssetParamsField::version,
-    );
+    let entries = field_versions(AssetParamsField::from_u8, AssetParamsField::version);
     check_contiguous_and_versioned(&entries).expect("AssetParamsField table");
 }
 
 #[test]
 fn app_params_field_table_is_contiguous_and_versioned() {
-    let entries = field_versions(|b| AppParamsField::from_u8(b).ok(), AppParamsField::version);
+    let entries = field_versions(AppParamsField::from_u8, AppParamsField::version);
     check_contiguous_and_versioned(&entries).expect("AppParamsField table");
 }
 
 #[test]
 fn acct_params_field_table_is_contiguous_and_versioned() {
-    let entries = field_versions(
-        |b| AcctParamsField::from_u8(b).ok(),
-        AcctParamsField::version,
-    );
+    let entries = field_versions(AcctParamsField::from_u8, AcctParamsField::version);
     check_contiguous_and_versioned(&entries).expect("AcctParamsField table");
 }
 
 #[test]
 fn block_field_table_is_contiguous_and_versioned() {
-    let entries = field_versions(|b| BlockField::from_u8(b).ok(), BlockField::version);
+    let entries = field_versions(BlockField::from_u8, BlockField::version);
     check_contiguous_and_versioned(&entries).expect("BlockField table");
 }
 
@@ -193,11 +187,7 @@ fn block_field_table_is_contiguous_and_versioned() {
 #[test]
 fn txn_field_itx_version_never_precedes_read_version() {
     let entries: Vec<(u8, u8, u8)> = (0u16..=255)
-        .filter_map(|b| {
-            TxnField::from_u8(b as u8)
-                .ok()
-                .map(|f| (b as u8, f.version(), f.itx_version()))
-        })
+        .filter_map(|b| TxnField::from_u8(b as u8).map(|f| (b as u8, f.version(), f.itx_version())))
         .collect();
     assert!(!entries.is_empty());
     check_set_not_before_get(&entries).expect("TxnField itx_version ordering");
@@ -210,9 +200,7 @@ fn txn_field_itx_version_never_precedes_read_version() {
 fn app_params_field_set_version_never_precedes_get_version() {
     let entries: Vec<(u8, u8, u8)> = (0u16..=255)
         .filter_map(|b| {
-            AppParamsField::from_u8(b as u8)
-                .ok()
-                .map(|f| (b as u8, f.version(), f.set_version()))
+            AppParamsField::from_u8(b as u8).map(|f| (b as u8, f.version(), f.set_version()))
         })
         .collect();
     assert!(!entries.is_empty());
@@ -259,7 +247,6 @@ fn app_params_field_settable_fields_all_gate_at_the_opcodes_own_version() {
     let settable: Vec<(u8, u8)> = (0u16..=255)
         .filter_map(|b| {
             AppParamsField::from_u8(b as u8)
-                .ok()
                 .map(|f| (b as u8, f.set_version()))
                 .filter(|&(_, set_version)| set_version > 0)
         })
@@ -317,7 +304,7 @@ fn asset_holding_field_table_matches_opcode_debut_version_with_no_separate_gate(
         AssetHoldingField::AssetFrozen
     );
     assert!(
-        AssetHoldingField::from_u8(2).is_err(),
+        AssetHoldingField::from_u8(2).is_none(),
         "AssetHoldingField must define no field beyond index 1 -- a new field here \
          would need its own version-gate test, mirroring go's comment on TestFieldVersions"
     );

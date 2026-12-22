@@ -223,8 +223,8 @@ pub struct PaysetCommitments {
 /// own encodes the whole payset three times). go builds them separately
 /// (`data/bookkeeping/txn_merkle.go`, one `merklearray.Build` per hash
 /// type); the results are identical to
-/// [`compute_payset_merkle_root`] / [`compute_vector_commitment`] (and their
-/// `_raw` variants when `raw_stibs` is given).
+/// [`compute_payset_merkle_root`] / [`compute_vector_commitment`]. With
+/// `raw_stibs` the `SignedTxnInBlock` hashes are over those stored bytes.
 pub fn compute_payset_commitments(
     block: &Block,
     want_txn: bool,
@@ -615,31 +615,6 @@ pub fn compute_vector_commitment(block: &Block, algo: HashAlgo) -> Vec<u8> {
 // Rust structs. This preserves any fields our structs don't model,
 // producing byte-identical STIB hashes to go-algorand.
 
-/// Compute the payset Merkle root using raw STIB blobs for STIB hashing
-/// and typed structs for txid computation.
-///
-/// `raw_blobs` must have the same length as `block.payset` and correspond
-/// 1:1 to the payset entries.
-pub fn compute_payset_merkle_root_raw(block: &Block, raw_blobs: &[Vec<u8>]) -> Hash {
-    assert_eq!(
-        block.payset.len(),
-        raw_blobs.len(),
-        "raw_blobs length must match payset length"
-    );
-
-    if block.payset.is_empty() {
-        return ZERO_HASH;
-    }
-
-    let mut layer: Vec<Hash> = merkle_leaves(block, Some(raw_blobs));
-
-    while layer.len() > 1 {
-        layer = build_next_layer(&layer);
-    }
-
-    layer[0]
-}
-
 /// Compute the flat payset commitment using raw STIB blobs.
 ///
 /// SHA512/256("PF" || msgpack_array_of_raw_blobs)
@@ -667,33 +642,6 @@ pub fn compute_payset_flat_commitment_raw(raw_blobs: &[Vec<u8>]) -> Hash {
     hasher.finalize().into()
 }
 
-/// Compute the vector commitment root using raw STIB blobs.
-///
-/// Same algorithm as `compute_vector_commitment` but uses raw bytes for
-/// STIB hashing instead of re-encoding from typed structs.
-pub fn compute_vector_commitment_raw(
-    block: &Block,
-    algo: HashAlgo,
-    raw_blobs: &[Vec<u8>],
-) -> Vec<u8> {
-    assert_eq!(
-        block.payset.len(),
-        raw_blobs.len(),
-        "raw_blobs length must match payset length"
-    );
-
-    if block.payset.is_empty() {
-        // go-algorand's generateVectorCommitmentArray returns paddedLen=1 for
-        // arrayLen=0, creating a single bottomElement leaf that hashes to H("MB").
-        return vc_hash(algo, &[MB_PREFIX]);
-    }
-
-    // go-algorand's RawLeaf() uses SHA-256 for leaf data (txid, stib_hash)
-    // when the tree hash type is Sha256 or Sha512. Only Sha512_256 uses
-    // SHA-512/256 for leaf data. See data/bookkeeping/txn_merkle.go.
-    vc_root(algo, vc_leaves(block, algo, Some(raw_blobs)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -715,19 +663,10 @@ mod tests {
                 .iter()
                 .map(canonical_encode_signed_txn_in_block)
                 .collect();
+            let txn = compute_payset_merkle_root(&block);
+            let v256 = compute_vector_commitment(&block, HashAlgo::Sha256);
+            let v512 = compute_vector_commitment(&block, HashAlgo::Sha512);
             for raw_stibs in [None, Some(raw.as_slice())] {
-                let (txn, v256, v512) = match raw_stibs {
-                    None => (
-                        compute_payset_merkle_root(&block),
-                        compute_vector_commitment(&block, HashAlgo::Sha256),
-                        compute_vector_commitment(&block, HashAlgo::Sha512),
-                    ),
-                    Some(r) => (
-                        compute_payset_merkle_root_raw(&block, r),
-                        compute_vector_commitment_raw(&block, HashAlgo::Sha256, r),
-                        compute_vector_commitment_raw(&block, HashAlgo::Sha512, r),
-                    ),
-                };
                 for mask in 0..8u8 {
                     let got = compute_payset_commitments(
                         &block,
@@ -1261,7 +1200,7 @@ mod tests {
         let stib_hash = vc_hash_sha256(&[STIB_PREFIX, &raw_blob]);
         let expected_leaf = vc_hash(HashAlgo::Sha512, &[TL_PREFIX, &txid, &stib_hash]);
 
-        let root = compute_vector_commitment_raw(&block, HashAlgo::Sha512, &[raw_blob]);
-        assert_eq!(root, expected_leaf);
+        let root = compute_payset_commitments(&block, false, false, true, Some(&[raw_blob]));
+        assert_eq!(root.txn512, Some(expected_leaf));
     }
 }

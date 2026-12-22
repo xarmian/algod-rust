@@ -49,6 +49,10 @@ exclude = ["fuzz", "crates/third_party/libp2p-stream"]
 lto = "thin"
 codegen-units = 1
 
+# The tests verify thousands of signatures, 10 ms each when not optimized.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
 [workspace.package]
 edition = "2021"
 rust-version = "1.95"

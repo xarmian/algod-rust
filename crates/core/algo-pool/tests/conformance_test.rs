@@ -771,14 +771,12 @@ fn test_pool_error_classification() {
 /// (`data/pools/transactionPool_test.go`): a transfer of more of an asset
 /// than the sender holds must classify as `AssetBalance`, mirroring Go's
 /// `ledgercore.AssetBalanceError` case in `ClassifyTxPoolError`. The
-/// message text pinned here is `algo-ledger`'s `apply.rs` axfer
-/// insufficient-holding message (`"axfer: {sender} holding {held}
-/// insufficient for transfer {amount} of asset {id}"`), which is what a
-/// real evaluator would surface through `PoolError::Evaluator`.
+/// message text is go's `takeOut` (`ledger/apply/asset.go`), which is what a
+/// real evaluator surfaces through `PoolError::Evaluator`.
 #[test]
 fn test_pool_asset_balance_classification() {
     let err = PoolError::Evaluator(
-        "axfer: SENDERADDR holding 0 insufficient for transfer 10 of asset 1".to_string(),
+        "transaction TXID: underflow on subtracting 10 from sender amount 0".to_string(),
     );
     assert_eq!(classify_pool_error(&err), PoolErrorTag::AssetBalance);
 }

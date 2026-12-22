@@ -82,7 +82,6 @@
 //! used because it emits every field, in declaration order, and wraps
 //! `msgp.Raw` blobs in a msgpack `bin` header.
 
-use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -663,7 +662,10 @@ fn append_entry<W: Write>(
     builder.append(&header, data).map_err(CatchpointError::Io)
 }
 
-/// Stream `accountbase` (+ its `resources`) into balances chunks.
+/// Stream `accountbase` (+ its `resources`) into balances chunks, split as go's
+/// `encodedAccountsBatchIter` (`sqlitedriver/encodedAccountsIter.go`) splits
+/// them: a chunk ends after `accounts_per_chunk` accounts or, in the middle of
+/// an account if need be, after `max_resources_per_chunk` resources.
 fn write_account_chunks(
     conn: &Connection,
     opts: &ExportOptions,
@@ -674,83 +676,64 @@ fn write_account_chunks(
     let mut res_stmt =
         conn.prepare("SELECT aidx, data FROM resources WHERE addrid = ?1 ORDER BY aidx")?;
 
-    let mut pending: Vec<Vec<u8>> = Vec::new();
-    let mut pending_resources = 0usize;
+    let mut records: Vec<Vec<u8>> = Vec::new();
+    let mut accounts = 0;
+    let mut resources_left = opts.max_resources_per_chunk;
+    let mut flush = |records: &mut Vec<Vec<u8>>| {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let chunk = encode_chunk(&as_slices(records), &[], &[], &[]);
+        records.clear();
+        emit(chunk)
+    };
 
     let mut rows = acct_stmt.query([])?;
     while let Some(row) = rows.next()? {
         let addrid: i64 = row.get(0)?;
         let address: Vec<u8> = row.get(1)?;
         let account_data: Vec<u8> = row.get(2)?;
+        check_address_len(&address, "accountbase")?;
 
-        if address.len() != 32 {
-            return Err(CatchpointError::ImportError(format!(
-                "bad address length {} (expected 32) in accountbase",
-                address.len()
-            )));
-        }
+        let mut resources = res_stmt
+            .query_map([addrid], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))?
+            .collect::<Result<Vec<(u64, Vec<u8>)>, _>>()?;
+        // ascending as `map[uint64]`, go's `SortUint64`
+        resources.sort_unstable_by_key(|r| r.0);
 
-        // Resources are read into a BTreeMap so the encoded map keys come out
-        // ascending, matching go's `SortUint64` on `map[uint64]msgp.Raw`.
-        let mut resources: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
-        let mut res_rows = res_stmt.query(rusqlite::params![addrid])?;
-        while let Some(res_row) = res_rows.next()? {
-            let aidx: i64 = res_row.get(0)?;
-            let data: Vec<u8> = res_row.get(1)?;
-            resources.insert(aidx as u64, data);
-        }
-
-        let resources: Vec<(u64, Vec<u8>)> = resources.into_iter().collect();
-
-        if resources.len() > opts.max_resources_per_chunk {
-            // Oversized account: flush whatever is pending, then emit one
-            // chunk per resource slice with ExpectingMoreEntries set on all
-            // but the last — go's `resCb` in
-            // `sqlitedriver/encodedAccountsIter.go` does the same.
-            if !pending.is_empty() {
-                emit(encode_chunk(&as_slices(&pending), &[], &[], &[]))?;
-                pending.clear();
-                pending_resources = 0;
+        let mut rest = &resources[..];
+        loop {
+            let (now, later) = rest.split_at(rest.len().min(resources_left));
+            // An account whose last resource filled the previous chunk is
+            // visited again: it has no record, but counts as an account.
+            if resources.is_empty() || !now.is_empty() {
+                let more = !later.is_empty();
+                records.push(encode_balance_record(&address, &account_data, now, more));
             }
-            let slices: Vec<&[(u64, Vec<u8>)]> =
-                resources.chunks(opts.max_resources_per_chunk).collect();
-            let last = slices.len() - 1;
-            for (i, slice) in slices.into_iter().enumerate() {
-                let record = encode_balance_record(&address, &account_data, slice, i != last);
-                emit(encode_chunk(&[record.as_slice()], &[], &[], &[]))?;
+            accounts += 1;
+            resources_left -= now.len();
+            let full = resources_left == 0;
+            if full || accounts == opts.accounts_per_chunk {
+                flush(&mut records)?;
+                accounts = 0;
+                resources_left = opts.max_resources_per_chunk;
             }
-            continue;
-        }
-
-        if !pending.is_empty() && pending_resources + resources.len() > opts.max_resources_per_chunk
-        {
-            emit(encode_chunk(&as_slices(&pending), &[], &[], &[]))?;
-            pending.clear();
-            pending_resources = 0;
-        }
-
-        pending.push(encode_balance_record(
-            &address,
-            &account_data,
-            &resources,
-            false,
-        ));
-        pending_resources += resources.len();
-
-        if pending.len() >= opts.accounts_per_chunk
-            || pending_resources >= opts.max_resources_per_chunk
-        {
-            emit(encode_chunk(&as_slices(&pending), &[], &[], &[]))?;
-            pending.clear();
-            pending_resources = 0;
+            if !full {
+                break;
+            }
+            rest = later;
         }
     }
+    flush(&mut records)
+}
 
-    if !pending.is_empty() {
-        emit(encode_chunk(&as_slices(&pending), &[], &[], &[]))?;
+fn check_address_len(address: &[u8], table: &str) -> Result<(), CatchpointError> {
+    match address.len() {
+        32 => Ok(()),
+        len => Err(CatchpointError::ImportError(format!(
+            "bad address length {len} (expected 32) in {table}"
+        ))),
     }
-
-    Ok(())
 }
 
 /// Stream `kvstore` into balances chunks. Returns the number of rows written.
@@ -942,12 +925,7 @@ fn read_online_accounts(
         let vlv: i64 = row.get(3)?;
         let data: Vec<u8> = row.get(4)?;
 
-        if address.len() != 32 {
-            return Err(CatchpointError::ImportError(format!(
-                "bad address length {} (expected 32) in onlineaccounts",
-                address.len()
-            )));
-        }
+        check_address_len(&address, "onlineaccounts")?;
         let mut addr = [0u8; 32];
         addr.copy_from_slice(&address);
         let updround = updround as u64;
@@ -975,37 +953,15 @@ fn read_online_accounts(
     }
     drop_voting_empty_horizon_row(&mut kept, pending_horizon_row.take())?;
 
-    let mut out = Vec::with_capacity(kept.len());
-    let mut prev_address: Option<[u8; 32]> = None;
-    for row in kept {
-        let mut updround = row.updround;
-        if let Some(horizon) = horizon {
-            if updround < horizon {
-                let first_row_for_address = prev_address != Some(row.address);
-                if first_row_for_address {
-                    updround = 0;
-                } else {
-                    // go returns an error here: there must be at most one
-                    // pre-horizon ("horizon") row per address.
-                    return Err(CatchpointError::ImportError(format!(
-                        "bad online account data: multiple horizon rows for {}",
-                        hex::encode(row.address)
-                    )));
-                }
-            }
-        }
-        prev_address = Some(row.address);
-
-        out.push(encode_online_account_record(
-            &row.address,
-            updround,
-            row.nob,
-            row.vlv,
-            &row.data,
-        ));
-    }
-
-    Ok(out)
+    let records = kept.iter().map(|row| {
+        // the one row an address keeps from before the horizon has no round
+        let updround = match horizon {
+            Some(h) if row.updround < h => 0,
+            _ => row.updround,
+        };
+        encode_online_account_record(&row.address, updround, row.nob, row.vlv, &row.data)
+    });
+    Ok(records.collect())
 }
 
 /// One `onlineaccounts` row.
@@ -1113,7 +1069,7 @@ pub(crate) fn encode_balance_record(
 /// Encode `map[uint64]msgp.Raw` with ascending integer keys.
 fn encode_uint_keyed_raw_map(entries: &[(u64, Vec<u8>)]) -> Vec<u8> {
     let mut buf = Vec::new();
-    write_map_header(&mut buf, entries.len());
+    rmp::encode::write_map_len(&mut buf, entries.len() as u32).expect("a Vec never fails");
     for (key, value) in entries {
         buf.extend_from_slice(&encode_msgpack_uint(*key));
         buf.extend_from_slice(value);
@@ -1213,51 +1169,16 @@ pub(crate) fn encode_catchpoint_file_header(header: &CatchpointFileHeader) -> Ve
 
 fn encode_raw_array(elements: &[&[u8]]) -> Vec<u8> {
     let mut buf = Vec::new();
-    let len = elements.len();
-    if len <= 15 {
-        buf.push(0x90 | len as u8);
-    } else if len <= 0xFFFF {
-        buf.push(0xDC);
-        buf.extend_from_slice(&(len as u16).to_be_bytes());
-    } else {
-        buf.push(0xDD);
-        buf.extend_from_slice(&(len as u32).to_be_bytes());
-    }
+    rmp::encode::write_array_len(&mut buf, elements.len() as u32).expect("a Vec never fails");
     for element in elements {
         buf.extend_from_slice(element);
     }
     buf
 }
 
-fn write_map_header(buf: &mut Vec<u8>, len: usize) {
-    if len <= 15 {
-        buf.push(0x80 | len as u8);
-    } else if len <= 0xFFFF {
-        buf.push(0xDE);
-        buf.extend_from_slice(&(len as u16).to_be_bytes());
-    } else {
-        buf.push(0xDF);
-        buf.extend_from_slice(&(len as u32).to_be_bytes());
-    }
-}
-
 fn encode_msgpack_str(s: &str) -> Vec<u8> {
     let mut buf = Vec::new();
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    if len <= 31 {
-        buf.push(0xA0 | len as u8);
-    } else if len <= 0xFF {
-        buf.push(0xD9);
-        buf.push(len as u8);
-    } else if len <= 0xFFFF {
-        buf.push(0xDA);
-        buf.extend_from_slice(&(len as u16).to_be_bytes());
-    } else {
-        buf.push(0xDB);
-        buf.extend_from_slice(&(len as u32).to_be_bytes());
-    }
-    buf.extend_from_slice(bytes);
+    rmp::encode::write_str(&mut buf, s).expect("a Vec never fails");
     buf
 }
 

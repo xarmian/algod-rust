@@ -21,7 +21,7 @@
 //! Integration tests for simulation tracing (issue #187).
 //!
 //! Verifies that the `Simulator` wires the `SimulationTracer` through
-//! `apply_transaction_with_tracer` so that execution traces contain
+//! `apply_transaction_with_budget` so that execution traces contain
 //! opcode-level entries when tracing is enabled.
 
 use algo_ledger::apply::pool_fixtures::{funded_simulation_state, TEST_GENESIS_HASH};

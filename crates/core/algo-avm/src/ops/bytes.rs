@@ -25,8 +25,9 @@
 use algo_error::AlgoError;
 use num_bigint::BigUint;
 
-use crate::bytecode::{Immediates, Instruction};
+use crate::bytecode::Instruction;
 use crate::machine::AvmMachine;
+use crate::ops::helpers::{avm_err, get_uint8, get_uint8_pair};
 
 /// Maximum byte string length in the AVM.
 const MAX_BYTES_LEN: usize = 4096;
@@ -37,12 +38,6 @@ const MAX_BIGINT_LEN: usize = 64;
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-fn avm_err(msg: impl Into<String>) -> AlgoError {
-    AlgoError::Avm {
-        message: msg.into(),
-    }
-}
 
 /// Convert a BigUint to big-endian bytes. Zero produces empty bytes,
 /// matching Go's `big.Int.Bytes()` semantics used by the AVM.
@@ -61,7 +56,7 @@ fn biguint_to_bytes(v: &BigUint) -> Vec<u8> {
 /// go's `maxByteMathSize` input check (`opBytesBinOp`, `opBytesSqrt`, ...).
 /// From `fullByteMathVersion` (14) there is no limit (`checkByteMathOperands`).
 fn check_bigint_input(bytes: &[u8], version: u8) -> Result<BigUint, AlgoError> {
-    if version < crate::cost14::FULL_BYTE_MATH_VERSION && bytes.len() > MAX_BIGINT_LEN {
+    if version < crate::cost::FULL_BYTE_MATH_VERSION && bytes.len() > MAX_BIGINT_LEN {
         return Err(avm_err("math attempted on large byte-array"));
     }
     Ok(BigUint::from_bytes_be(bytes))
@@ -144,10 +139,8 @@ pub fn op_concat(machine: &mut AvmMachine, _instruction: &Instruction) -> Result
 
 /// `substring s e` (0x51): immediate Uint8Pair(s, e). Pop a, push a[s..e].
 pub fn op_substring(machine: &mut AvmMachine, instruction: &Instruction) -> Result<(), AlgoError> {
-    let (s, e) = match instruction.immediates {
-        Immediates::Uint8Pair(s, e) => (s as usize, e as usize),
-        _ => return Err(avm_err("substring: expected Uint8Pair immediate")),
-    };
+    let (s, e) = get_uint8_pair(instruction)?;
+    let (s, e) = (usize::from(s), usize::from(e));
     let a = machine.pop_bytes()?;
     // go `substring`: end before start, then the range check.
     if e < s {
@@ -183,10 +176,8 @@ pub fn op_substring3(
 
 /// `extract s l` (0x57): immediate Uint8Pair(s, l). Pop a, push a[s..s+l]. If l==0, push a[s..].
 pub fn op_extract(machine: &mut AvmMachine, instruction: &Instruction) -> Result<(), AlgoError> {
-    let (s, l) = match instruction.immediates {
-        Immediates::Uint8Pair(s, l) => (s as usize, l as usize),
-        _ => return Err(avm_err("extract: expected Uint8Pair immediate")),
-    };
+    let (s, l) = get_uint8_pair(instruction)?;
+    let (s, l) = (usize::from(s), usize::from(l));
     let a = machine.pop_bytes()?;
     if l == 0 {
         if s > a.len() {
@@ -202,7 +193,7 @@ pub fn op_extract(machine: &mut AvmMachine, instruction: &Instruction) -> Result
 /// go's `extractCarefully` bounds checks (`eval.go`), in go's order and with
 /// go's texts: start beyond the length, end overflowing uint64, end beyond the
 /// length. Returns the exclusive end offset.
-fn check_extract(len: usize, start: usize, length: usize) -> Result<usize, AlgoError> {
+pub fn check_extract(len: usize, start: usize, length: usize) -> Result<usize, AlgoError> {
     if start > len {
         return Err(extraction_start_error(start, len));
     }
@@ -223,7 +214,7 @@ fn extraction_start_error(start: usize, len: usize) -> AlgoError {
 
 /// go's `opReplace` bounds checks (`eval.go`), in go's order and with go's
 /// texts. Returns the exclusive end offset of the replaced range.
-fn check_replace(len: usize, start: usize, replacement_len: usize) -> Result<usize, AlgoError> {
+pub fn check_replace(len: usize, start: usize, replacement_len: usize) -> Result<usize, AlgoError> {
     if start > len {
         return Err(avm_err(format!(
             "replacement start {start} beyond length: {len}"
@@ -296,10 +287,7 @@ pub fn op_extract_uint64(
 
 /// `replace2 s` (0x5c): immediate Uint8(s). Pop b (bytes), pop a (bytes), replace a[s..s+b.len()] with b.
 pub fn op_replace2(machine: &mut AvmMachine, instruction: &Instruction) -> Result<(), AlgoError> {
-    let s = match instruction.immediates {
-        Immediates::Uint8(s) => s as usize,
-        _ => return Err(avm_err("replace2: expected Uint8 immediate")),
-    };
+    let s = usize::from(get_uint8(instruction)?);
     let b = machine.pop_bytes()?;
     let mut a = machine.pop_bytes()?;
     let end = check_replace(a.len(), s, b.len())?;
@@ -514,6 +502,8 @@ mod tests {
     fn machine_with_stack_at(version: u8, stack: Vec<AvmValue>) -> AvmMachine {
         let program = Program {
             version,
+            header_len: 1,
+            code_len: 0,
             instructions: vec![],
         };
         let mut m = AvmMachine::new(program, ExecMode::Application, 20000);

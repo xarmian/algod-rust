@@ -22,7 +22,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use algo_ledger::{LedgerStore, SqliteLedger};
+use algo_ledger::SqliteLedger;
 use algo_network::{
     Discovery, GossipNode, HickorySrvResolver, Phonebook, WebsocketNetwork, WebsocketNetworkConfig,
     RELAY_ROLE,

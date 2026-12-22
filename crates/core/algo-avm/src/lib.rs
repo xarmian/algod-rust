@@ -32,7 +32,7 @@ pub mod assembler;
 pub mod bytecode;
 pub mod check;
 pub mod context;
-pub mod cost14;
+pub mod cost;
 pub mod disassembler;
 pub mod eval;
 pub mod fields;
@@ -57,10 +57,10 @@ pub use bytecode::{parse, Immediates, Instruction, Program};
 pub use context::{AvmContext, NullContext};
 pub use eval::{
     run_approval_program, run_approval_program_with_tracer, run_clear_state_program,
-    run_clear_state_program_with_tracer, run_logicsig_program, run_logicsig_program_with_tracer,
-    AvmResult, APP_BUDGET_PER_CALL, LOGICSIG_BUDGET, MAX_APP_PROGRAM_COST,
+    run_logicsig_program, run_logicsig_program_with_tracer, AvmResult, APP_BUDGET_PER_CALL,
+    LOGICSIG_BUDGET, MAX_APP_PROGRAM_COST,
 };
-pub use group::{GroupBudget, GroupContext};
+pub use group::GroupBudget;
 pub use itxn::compute_inner_txn_id;
 pub use logicsig_context::LogicSigAvmContext;
 pub use machine::{AvmMachine, AvmValue, CallFrame, ExecMode, OpcodeCoverage};
@@ -70,8 +70,7 @@ pub use opcode::{
 pub use tracer::{EvalTracer, NullTracer, ProgramType};
 pub use txn_fields::{read_txn_field, type_enum};
 pub use validator::{
-    check_min_avm_version, check_pre_shared_resources_access, check_program,
-    check_program_version_allowed,
+    check_min_avm_version, check_pre_shared_resources_access, check_program_version_allowed,
 };
 
 // Assembler / disassembler / source map re-exports.

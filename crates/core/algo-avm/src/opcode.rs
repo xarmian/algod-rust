@@ -110,6 +110,11 @@ pub enum ImmKind {
 /// unaffected at any version — they keep their fixed 2-byte-per-target
 /// encoding.
 pub const VARINT_BRANCH_VERSION: u8 = 13;
+/// The `LogicSigVersion` from which go's `byteImmArgs` (`eval.go`) refuses a
+/// constant over [`MAX_STRING_SIZE`] in `bytecblock`/`pushbytess`, and accepts an
+/// empty last constant that ends the program. It is the protocol's version that
+/// counts, not the program's.
+pub const CHECKED_BYTE_CONSTANTS_VERSION: u64 = 13;
 
 /// The AVM version at which `falcon_verify` gains its one-byte config
 /// immediate (`FalconDet1024` / `FalconDet512`; go `f512Version`). v12/v13
@@ -687,17 +692,17 @@ pub fn lookup(byte: u8) -> Option<&'static OpSpec> {
 /// from this version on".
 pub fn effective_cost(spec: &OpSpec, version: u8) -> CostKind {
     // `falcon_verify` costs 1700 (FalconDet1024) or 850 (FalconDet512) from v14,
-    // by its immediate: charged by the opcode itself.
+    // by its immediate.
     if spec.opcode == 0x85 && version >= FALCON_CONFIG_VERSION {
         return CostKind::Dynamic;
     }
     // go v5.1 `fullByteMathVersion`/`lengthCostVersion` (14): length-dependent
-    // costs, computed from the stack by `crate::cost14` when the machine
+    // costs, computed from the stack by `crate::cost` when the machine
     // charges the instruction; `divmodw` and `expw` become cheaper.
-    if crate::cost14::has_dynamic_cost(spec.opcode, version) {
+    if crate::cost::has_v14_cost(spec.opcode, version) {
         return CostKind::Dynamic;
     }
-    if version >= crate::cost14::FULL_BYTE_MATH_VERSION {
+    if version >= crate::cost::FULL_BYTE_MATH_VERSION {
         match spec.opcode {
             0x1f => return CostKind::Static(2), // divmodw
             0x95 => return CostKind::Static(1), // expw
@@ -730,21 +735,7 @@ pub fn effective_cost(spec: &OpSpec, version: u8) -> CostKind {
 /// raw program bytes; this function instead re-resolves an already-decoded
 /// [`crate::bytecode::Instruction`]'s two fields.
 pub fn resolve_spec(opcode_byte: u8, sub_opcode: Option<u8>) -> Option<&'static OpSpec> {
-    resolve_spec_in(&OPCODE_TABLE, opcode_byte, sub_opcode)
-}
-
-/// Same as [`resolve_spec`], but against an explicit table. Exists so tests
-/// (in this module and in `machine.rs`) can exercise the prefix/sub-opcode
-/// resolution logic used by cost-charging against a private table with a
-/// deliberately mismatched sub-opcode cost, without needing a real
-/// cost-mismatched multi-byte family registered in the production
-/// [`OPCODE_TABLE`] (mirrors the [`resolve`]/[`resolve_in`] split above).
-pub(crate) fn resolve_spec_in(
-    table: &[Option<OpSpec>; 256],
-    opcode_byte: u8,
-    sub_opcode: Option<u8>,
-) -> Option<&OpSpec> {
-    let top = table[opcode_byte as usize].as_ref()?;
+    let top = OPCODE_TABLE[opcode_byte as usize].as_ref()?;
     match (top.sub_ops, sub_opcode) {
         (Some(subs), Some(sub)) => subs.get(sub as usize).and_then(|o| o.as_ref()),
         _ => Some(top),
@@ -1044,10 +1035,10 @@ mod tests {
                     assert_eq!(effective_cost(entry, version), CostKind::Dynamic);
                     continue;
                 }
-                // v14 length costs (`crate::cost14`) and the cheaper
+                // v14 length costs (`crate::cost`) and the cheaper
                 // divmodw/expw.
-                if version >= crate::cost14::FULL_BYTE_MATH_VERSION
-                    && (crate::cost14::has_dynamic_cost(entry.opcode, version)
+                if version >= crate::cost::FULL_BYTE_MATH_VERSION
+                    && (crate::cost::has_v14_cost(entry.opcode, version)
                         || matches!(entry.opcode, 0x1f | 0x95))
                 {
                     continue;

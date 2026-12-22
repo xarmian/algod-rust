@@ -288,7 +288,7 @@ fn run_approval_program_rejects_v13_under_v41_ceiling() {
         .expect_err("v13 program under V41-ceiling consensus must be rejected");
     let msg = format!("{err}");
     assert!(
-        msg.contains("exceeds consensus LogicSigVersion ceiling"),
+        msg.contains("greater than protocol supported version"),
         "unexpected error: {msg}"
     );
 }
@@ -305,7 +305,7 @@ fn run_logicsig_program_rejects_v13_under_v41_ceiling() {
         .expect_err("v13 logicsig under V41-ceiling consensus must be rejected");
     let msg = format!("{err}");
     assert!(
-        msg.contains("exceeds consensus LogicSigVersion ceiling"),
+        msg.contains("greater than protocol supported version"),
         "unexpected error: {msg}"
     );
 }
@@ -336,7 +336,7 @@ fn run_logicsig_program_rejects_v14_sumhash512_under_released_ceiling_13() {
     let err = run_logicsig_program(&raw, &mut ctx, &mut budget)
         .expect_err("a v14 program must be rejected under a v13 ceiling");
     assert!(
-        format!("{err}").contains("exceeds consensus LogicSigVersion ceiling"),
+        format!("{err}").contains("greater than protocol supported version"),
         "unexpected error: {err}"
     );
 }
