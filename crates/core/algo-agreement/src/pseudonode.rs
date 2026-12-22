@@ -749,23 +749,21 @@ fn proposal_for_block(
 
     // Derive new seed and VRF proof.
     let (new_seed, seed_proof) = if period == Period(0) {
-        {
-            // Go's `deriveNewSeed` proves over the PREVIOUS
-            // SEED itself — `vrf.SK.Prove(prevSeed)`, i.e. the VRF alpha
-            // is `hashRep(prevSeed)` = "SD" || prevSeed — and
-            // `verifyProposer` checks it with
-            // `proposerRecord.SelectionID.Verify(p.SeedProof, prevSeed)`
-            // (../go-algorand/agreement/proposal.go). Proving over the
-            // sortition `Selector` instead makes every proposal we emit
-            // fail Go's check with "seed proof malformed", which is
-            // exactly what the 3-Go + 1-Rust cluster observed before
-            // issue #469.
-            let vrf_message = hash_rep(&prev_seed);
-            let (proof, output) = keys.vrf.sk.prove(&vrf_message);
+        // Go's `deriveNewSeed` proves over the PREVIOUS
+        // SEED itself — `vrf.SK.Prove(prevSeed)`, i.e. the VRF alpha
+        // is `hashRep(prevSeed)` = "SD" || prevSeed — and
+        // `verifyProposer` checks it with
+        // `proposerRecord.SelectionID.Verify(p.SeedProof, prevSeed)`
+        // (../go-algorand/agreement/proposal.go). Proving over the
+        // sortition `Selector` instead makes every proposal we emit
+        // fail Go's check with "seed proof malformed", which is
+        // exactly what the 3-Go + 1-Rust cluster observed before
+        // issue #469.
+        let vrf_message = hash_rep(&prev_seed);
+        let (proof, output) = keys.vrf.sk.prove(&vrf_message);
 
-            let seed = crate::seed::derive_seed_period_zero(address, output.as_bytes(), history);
-            (seed, *proof.as_bytes())
-        }
+        let seed = crate::seed::derive_seed_period_zero(address, output.as_bytes(), history);
+        (seed, *proof.as_bytes())
     } else {
         // Period > 0: seed is derived from previous seed, no VRF needed.
         let seed = crate::seed::derive_seed_period_nonzero(&prev_seed, history);
