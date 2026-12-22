@@ -561,14 +561,18 @@ const MIN_PROPOSAL_REQUESTS: usize = 128;
 /// Uses `crossbeam_channel::select!` on both input recv and output send so
 /// that a quit signal can interrupt the worker even when blocked on a full
 /// output channel.
-fn proposal_worker<BV: BlockValidator + Send + Sync + 'static>(
+fn proposal_worker<L, BV>(
     rx: crossbeam_channel::Receiver<InternalProposalRequest>,
     tx: crossbeam_channel::Sender<CryptoResult>,
     quit_rx: crossbeam_channel::Receiver<()>,
+    ledger: Arc<L>,
     validator: Arc<BV>,
     pending_validations: Arc<AtomicUsize>,
     cancelled_results: Arc<AtomicUsize>,
-) {
+) where
+    L: LedgerReader + Send + Sync + 'static,
+    BV: BlockValidator + Send + Sync + 'static,
+{
     loop {
         let internal = crossbeam_channel::select! {
             recv(rx) -> msg => match msg {
@@ -632,7 +636,12 @@ fn proposal_worker<BV: BlockValidator + Send + Sync + 'static>(
         }
         pending_validations.fetch_add(1, Ordering::SeqCst);
         let _guard = PendingGuard(&pending_validations);
-        let mut result = verify_proposal_impl(validator.as_ref(), request, &internal.cancel);
+        let mut result = verify_proposal_impl(
+            ledger.as_ref(),
+            validator.as_ref(),
+            request,
+            &internal.cancel,
+        );
         drop(_guard);
 
         // Check cancellation again after verification.
@@ -836,13 +845,13 @@ fn log_ots_failure<L: LedgerReader>(
     );
 }
 
-/// Verify a proposal via the BlockValidator.
+/// go's `verifyProposalPayload`.
 ///
-/// Mirrors Go's `verifyProposalPayload` which calls `up.validate(ctx, round, ledger, validator)`.
 /// On success, attaches the `ValidatedBlock` to the `Proposal` so that
 /// the ensure action can call `ensure_validated_block` instead of the
 /// slower `ensure_block` (which would re-validate from scratch).
-fn verify_proposal_impl<BV: BlockValidator>(
+fn verify_proposal_impl<L: LedgerReader, BV: BlockValidator>(
+    ledger: &L,
     validator: &BV,
     request: &CryptoProposalRequest,
     cancel: &Arc<AtomicBool>,
@@ -850,7 +859,7 @@ fn verify_proposal_impl<BV: BlockValidator>(
     let up = &request.message.unauthenticated_proposal;
     let mut m = request.message.clone();
 
-    match validator.validate_cancellable(&up.block, cancel) {
+    match up.validate(request.round, ledger, validator, cancel) {
         Ok(validated) => {
             // Attach the validated block to the proposal, mirroring Go's
             // `makeProposalFromValidatedBlock` which stores `ve` in the
@@ -1037,13 +1046,14 @@ impl<L: LedgerReader + Send + Sync + 'static, BV: BlockValidator + Send + Sync +
             let rx = proposal_in_rx.clone();
             let tx = proposal_out_tx.clone();
             let qrx = quit_signal_rx.clone();
+            let l = ledger.clone();
             let v = validator.clone();
             let pv = Arc::clone(&pending_proposal_validations);
             let cr = Arc::clone(&cancelled_proposal_results);
             handles.push(
                 thread::Builder::new()
                     .name(format!("proposal-worker-{i}"))
-                    .spawn(move || proposal_worker(rx, tx, qrx, v, pv, cr))
+                    .spawn(move || proposal_worker(rx, tx, qrx, l, v, pv, cr))
                     .expect("failed to spawn proposal worker thread"),
             );
         }
@@ -1379,6 +1389,8 @@ mod tests {
     use crate::stubs::{StubBlockValidator, StubLedger};
     use crate::traits::AgreementError;
     use crate::vote::UnauthenticatedVote;
+    use crate::{OnlineAccountData, Seed};
+    use algo_types::Address;
     use algo_types::{Block, ConsensusParams, Round};
     use std::time::Duration;
 
@@ -1429,20 +1441,11 @@ mod tests {
 
     #[test]
     fn async_crypto_verifier_proposal_passthrough() {
-        let ledger = Arc::new(StubLedger::new(v41_params(), Round(100)));
+        let ledger = proposer_ledger();
         let validator = Arc::new(StubBlockValidator::accepting());
         let verifier = AsyncCryptoVerifier::new_with_validator(ledger, validator);
 
-        let request = CryptoProposalRequest {
-            message: InternalMessage {
-                tag: "PP".to_string(),
-                ..InternalMessage::default()
-            },
-            task_index: 7,
-            round: Round(5),
-            period: Period(0),
-            pinned: false,
-        };
+        let request = make_proposal_request(7, Round(5), Period(0), false);
 
         verifier.verify_proposal(request);
 
@@ -1490,7 +1493,7 @@ mod tests {
     /// resolved.
     #[test]
     fn pending_proposal_validations_tracks_in_flight_requests() {
-        let ledger = Arc::new(StubLedger::new(v41_params(), Round(100)));
+        let ledger = proposer_ledger();
         let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
         let validator = Arc::new(BlockingValidator {
             release: release_rx,
@@ -1499,16 +1502,7 @@ mod tests {
 
         assert_eq!(verifier.pending_proposal_validations(), 0);
 
-        verifier.verify_proposal(CryptoProposalRequest {
-            message: InternalMessage {
-                tag: "PP".to_string(),
-                ..InternalMessage::default()
-            },
-            task_index: 1,
-            round: Round(5),
-            period: Period(0),
-            pinned: false,
-        });
+        verifier.verify_proposal(make_proposal_request(1, Round(5), Period(0), false));
 
         // Poll until the worker thread has actually entered `validate()`
         // (dequeuing from a crossbeam channel is not instantaneous).
@@ -1536,20 +1530,11 @@ mod tests {
     /// return an error and NOT attach a validated block.
     #[test]
     fn async_crypto_verifier_proposal_rejected_no_validated_block() {
-        let ledger = Arc::new(StubLedger::new(v41_params(), Round(100)));
+        let ledger = proposer_ledger();
         let validator = Arc::new(StubBlockValidator::rejecting("bad block"));
         let verifier = AsyncCryptoVerifier::new_with_validator(ledger, validator);
 
-        let request = CryptoProposalRequest {
-            message: InternalMessage {
-                tag: "PP".to_string(),
-                ..InternalMessage::default()
-            },
-            task_index: 8,
-            round: Round(5),
-            period: Period(0),
-            pinned: false,
-        };
+        let request = make_proposal_request(8, Round(5), Period(0), false);
 
         verifier.verify_proposal(request);
 
@@ -1821,69 +1806,6 @@ mod tests {
         assert_eq!(ctx.rounds.len(), 2);
     }
 
-    #[test]
-    fn async_crypto_verifier_with_validator() {
-        let ledger = Arc::new(StubLedger::new(v41_params(), Round(100)));
-        let validator = Arc::new(StubBlockValidator::accepting());
-        let verifier = AsyncCryptoVerifier::new_with_validator(ledger, validator);
-
-        let request = CryptoProposalRequest {
-            message: InternalMessage {
-                tag: "PP".to_string(),
-                ..InternalMessage::default()
-            },
-            task_index: 99,
-            round: Round(5),
-            period: Period(0),
-            pinned: false,
-        };
-
-        verifier.verify_proposal(request);
-
-        let result = verifier
-            .verified(PROPOSAL_PAYLOAD_TAG)
-            .recv_timeout(Duration::from_secs(5))
-            .expect("should have a result within 5s");
-        assert_eq!(result.task_index, 99);
-        assert!(
-            result.err.is_none(),
-            "accepting validator should pass: {:?}",
-            result.err
-        );
-    }
-
-    #[test]
-    fn async_crypto_verifier_rejecting_validator() {
-        let ledger = Arc::new(StubLedger::new(v41_params(), Round(100)));
-        let validator = Arc::new(StubBlockValidator::rejecting("bad block"));
-        let verifier = AsyncCryptoVerifier::new_with_validator(ledger, validator);
-
-        let request = CryptoProposalRequest {
-            message: InternalMessage {
-                tag: "PP".to_string(),
-                ..InternalMessage::default()
-            },
-            task_index: 50,
-            round: Round(5),
-            period: Period(0),
-            pinned: false,
-        };
-
-        verifier.verify_proposal(request);
-
-        let result = verifier
-            .verified(PROPOSAL_PAYLOAD_TAG)
-            .recv_timeout(Duration::from_secs(5))
-            .expect("should have a result within 5s");
-        assert_eq!(result.task_index, 50);
-        assert!(result.err.is_some(), "rejecting validator should fail");
-        let err_msg = format!("{}", result.err.unwrap());
-        assert!(
-            err_msg.contains("bad block"),
-            "error should contain reject reason: {err_msg}"
-        );
-    }
-
     // -----------------------------------------------------------------------
     // Additional comprehensive tests
     // -----------------------------------------------------------------------
@@ -1902,7 +1824,20 @@ mod tests {
         }
     }
 
-    /// Helper: create a proposal request with the given task_index, round, and period.
+    /// A ledger that has what the header check of [`make_proposal_request`]'s
+    /// proposals needs.
+    fn proposer_ledger() -> Arc<StubLedger> {
+        let mut ledger = StubLedger::new(v41_params(), Round(100));
+        for r in 0..100 {
+            ledger.seeds.insert(Round(r), Seed([r as u8; 32]));
+        }
+        ledger
+            .accounts
+            .insert((Round(0), Address::default()), OnlineAccountData::default());
+        Arc::new(ledger)
+    }
+
+    /// Helper: create a request to verify a proposal with a valid header.
     fn make_proposal_request(
         task_index: u64,
         round: Round,
@@ -1912,6 +1847,11 @@ mod tests {
         CryptoProposalRequest {
             message: InternalMessage {
                 tag: "PP".to_string(),
+                unauthenticated_proposal: crate::test_support::valid_proposal(
+                    proposer_ledger().as_ref(),
+                    round,
+                    Address::default(),
+                ),
                 ..InternalMessage::default()
             },
             task_index,
@@ -2090,7 +2030,7 @@ mod tests {
     #[test]
     fn proposal_validation_accepting_and_rejecting() {
         // Test with accepting validator.
-        let ledger = Arc::new(StubLedger::new(v41_params(), Round(100)));
+        let ledger = proposer_ledger();
         let accepting = Arc::new(StubBlockValidator::accepting());
         let verifier = AsyncCryptoVerifier::new_with_validator(ledger, accepting);
 
@@ -2105,7 +2045,7 @@ mod tests {
         verifier.quit();
 
         // Test with rejecting validator.
-        let ledger2 = Arc::new(StubLedger::new(v41_params(), Round(100)));
+        let ledger2 = proposer_ledger();
         let rejecting = Arc::new(StubBlockValidator::rejecting("invalid block content"));
         let verifier2 = AsyncCryptoVerifier::new_with_validator(ledger2, rejecting);
 
@@ -2258,7 +2198,7 @@ mod tests {
     // Additional: verify concurrent proposal + vote + bundle processing.
     #[test]
     fn concurrent_mixed_request_types() {
-        let ledger = Arc::new(StubLedger::new(v41_params(), Round(100)));
+        let ledger = proposer_ledger();
         let validator = Arc::new(StubBlockValidator::accepting());
         let verifier = AsyncCryptoVerifier::new_with_validator(ledger, validator);
 

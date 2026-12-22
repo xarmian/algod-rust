@@ -79,3 +79,33 @@ pub use setup::{
     CONSENSUS_VERSION_FOR_TEST,
 };
 pub use vote_maker::{make_random_proposal_payload, random_block_hash, VoteMakerHelper};
+
+use algo_types::{Address, Block, Round};
+
+use crate::{LedgerReader, Period, UnauthenticatedProposal};
+
+/// A proposal of period 1 by `proposer`, with the seed that `ledger` makes its
+/// round's next one, so the header is valid. Period 1 needs no seed proof.
+pub fn valid_proposal(
+    ledger: &dyn LedgerReader,
+    round: Round,
+    proposer: Address,
+) -> UnauthenticatedProposal {
+    let params = ledger
+        .consensus_params(crate::lookback::params_round(round))
+        .expect("params");
+    let prev_seed = ledger
+        .seed(crate::lookback::seed_round(round, &params))
+        .expect("the previous seed");
+    let history = crate::seed::seed_history(round, &params, ledger).expect("the old digest");
+    UnauthenticatedProposal {
+        block: Block {
+            round,
+            seed: crate::seed::derive_seed_period_nonzero(&prev_seed, history).0,
+            ..Block::default()
+        },
+        original_period: Period(1),
+        original_proposer: proposer,
+        ..UnauthenticatedProposal::default()
+    }
+}

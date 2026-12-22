@@ -1,0 +1,249 @@
+// Copyright (C) 2019-2026 Algorand Foundation Ltd.
+// Modifications Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// algod-rust is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// algod-rust is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with algod-rust.  If not, see <https://www.gnu.org/licenses/>.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// This file is NOT part of any Go module here: tools/proposal-oracle/run.sh
+// copies it into the pinned go-algorand checkout's agreement package, as
+// zz_proposal_oracle_test.go, and runs it there. Issue #2875.
+//
+// It makes proposals with go's proposalForBlock, changes most of them in one
+// place, and writes what go's unauthenticatedProposal.validate answers, with
+// the ledger lookups it made and in which order. The rows (PROPOSAL_OUT, JSONL)
+// are replayed by crates/core/algo-agreement/tests/proposal_oracle_test.rs.
+
+package agreement
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math/rand"
+	"os"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/algorand/go-algorand/config"
+	"github.com/algorand/go-algorand/crypto"
+	"github.com/algorand/go-algorand/data/basics"
+	"github.com/algorand/go-algorand/data/bookkeeping"
+	"github.com/algorand/go-algorand/data/committee"
+	"github.com/algorand/go-algorand/protocol"
+)
+
+type proposalOracleRow struct {
+	Name    string   `json:"name"`
+	Current uint64   `json:"current"`
+	VerA    string   `json:"verA"`
+	VerB    string   `json:"verB"`
+	Switch  uint64   `json:"switch"`
+	Addr    string   `json:"addr"`
+	Sel     string   `json:"sel"`
+	Elig    bool     `json:"elig"`
+	Micro   uint64   `json:"micro"`
+	Fail    string   `json:"fail"`
+	Payload string   `json:"payload"`
+	Lookups []string `json:"lookups"`
+	Err     string   `json:"err"`
+}
+
+// proposalOracleLedger answers from the row alone; the replay computes the
+// same answers.
+type proposalOracleLedger struct {
+	Ledger
+	row     *proposalOracleRow
+	addr    basics.Address
+	sel     crypto.VRFVerifier
+	lookups []string
+}
+
+func (l *proposalOracleLedger) lookup(what string, r basics.Round) error {
+	l.lookups = append(l.lookups, fmt.Sprintf("%s %d", what, r))
+	if l.row.Fail == what {
+		return fmt.Errorf("no %s", what)
+	}
+	return nil
+}
+
+func proposalOracleBytes(k, r uint64) (b [32]byte) {
+	for i := range b {
+		b[i] = byte(k + 7*r + r/256 + 13*uint64(i))
+	}
+	return
+}
+
+func (l *proposalOracleLedger) Seed(r basics.Round) (committee.Seed, error) {
+	return committee.Seed(proposalOracleBytes(1, uint64(r))), l.lookup("seed", r)
+}
+
+func (l *proposalOracleLedger) LookupDigest(r basics.Round) (crypto.Digest, error) {
+	return crypto.Digest(proposalOracleBytes(2, uint64(r))), l.lookup("digest", r)
+}
+
+func (l *proposalOracleLedger) LookupAgreement(r basics.Round, a basics.Address) (d basics.OnlineAccountData, err error) {
+	if a == l.addr {
+		d.SelectionID = l.sel
+		d.IncentiveEligible = l.row.Elig
+		d.MicroAlgosWithRewards.Raw = l.row.Micro
+	}
+	return d, l.lookup("account", r)
+}
+
+func (l *proposalOracleLedger) ConsensusParams(r basics.Round) (config.ConsensusParams, error) {
+	v := l.row.VerA
+	if uint64(r) >= l.row.Switch {
+		v = l.row.VerB
+	}
+	return config.Consensus[protocol.ConsensusVersion(v)], l.lookup("params", r)
+}
+
+type proposalOracleBlock struct{ bookkeeping.Block }
+
+func (b proposalOracleBlock) Round() basics.Round { return b.Block.Round() }
+
+func (b proposalOracleBlock) FinishBlock(s committee.Seed, proposer basics.Address, eligible bool) Block {
+	b.Block.BlockHeader.Seed = s
+	b.Block.BlockHeader.Proposer = proposer
+	if eligible {
+		b.Block.BlockHeader.ProposerPayout.Raw = 12_345_678
+	}
+	return Block(b.Block)
+}
+
+func TestProposalOracle(t *testing.T) {
+	out, err := os.Create(os.Getenv("PROPOSAL_OUT"))
+	require.NoError(t, err)
+	defer out.Close()
+	enc := json.NewEncoder(out)
+	rng := rand.New(rand.NewSource(2875))
+
+	versions := []protocol.ConsensusVersion{
+		protocol.ConsensusV7, protocol.ConsensusV30, protocol.ConsensusV39,
+		protocol.ConsensusV40, protocol.ConsensusV41, protocol.ConsensusCurrentVersion,
+		protocol.ConsensusFuture,
+	}
+	flip := func(b []byte) { b[rng.Intn(len(b))] ^= 1 << rng.Intn(8) }
+	changes := []struct {
+		name string
+		f    func(p *unauthenticatedProposal, row *proposalOracleRow, l *proposalOracleLedger)
+	}{
+		{"honest", func(*unauthenticatedProposal, *proposalOracleRow, *proposalOracleLedger) {}},
+		{"header-seed", func(p *unauthenticatedProposal, _ *proposalOracleRow, _ *proposalOracleLedger) {
+			flip(p.Block.BlockHeader.Seed[:])
+		}},
+		{"seed-proof", func(p *unauthenticatedProposal, _ *proposalOracleRow, _ *proposalOracleLedger) { flip(p.SeedProof[:]) }},
+		{"no-seed-proof", func(p *unauthenticatedProposal, _ *proposalOracleRow, _ *proposalOracleLedger) {
+			p.SeedProof = crypto.VrfProof{}
+		}},
+		{"header-proposer", func(p *unauthenticatedProposal, _ *proposalOracleRow, _ *proposalOracleLedger) {
+			flip(p.Block.BlockHeader.Proposer[:])
+		}},
+		{"no-header-proposer", func(p *unauthenticatedProposal, _ *proposalOracleRow, _ *proposalOracleLedger) {
+			p.Block.BlockHeader.Proposer = basics.Address{}
+		}},
+		{"original-proposer", func(p *unauthenticatedProposal, _ *proposalOracleRow, _ *proposalOracleLedger) {
+			flip(p.OriginalProposer[:])
+		}},
+		{"both-proposers", func(p *unauthenticatedProposal, _ *proposalOracleRow, _ *proposalOracleLedger) {
+			flip(p.OriginalProposer[:])
+			p.Block.BlockHeader.Proposer = p.OriginalProposer
+		}},
+		{"original-period", func(p *unauthenticatedProposal, _ *proposalOracleRow, _ *proposalOracleLedger) {
+			p.OriginalPeriod = period(rng.Intn(3))
+		}},
+		{"payout", func(p *unauthenticatedProposal, _ *proposalOracleRow, _ *proposalOracleLedger) {
+			p.Block.BlockHeader.ProposerPayout.Raw = []uint64{0, 1, 999_999, 1_000_000, 71_234_567, 1<<64 - 1}[rng.Intn(6)]
+		}},
+		{"block-round", func(p *unauthenticatedProposal, _ *proposalOracleRow, _ *proposalOracleLedger) {
+			p.Block.BlockHeader.Round++
+		}},
+		{"current-round", func(_ *unauthenticatedProposal, row *proposalOracleRow, _ *proposalOracleLedger) { row.Current++ }},
+		{"key", func(_ *unauthenticatedProposal, row *proposalOracleRow, l *proposalOracleLedger) {
+			flip(l.sel[:])
+			row.Sel = hex.EncodeToString(l.sel[:])
+		}},
+		{"eligibility", func(_ *unauthenticatedProposal, row *proposalOracleRow, _ *proposalOracleLedger) { row.Elig = !row.Elig }},
+		{"failed-lookup", func(_ *unauthenticatedProposal, row *proposalOracleRow, _ *proposalOracleLedger) {
+			row.Fail = []string{"seed", "digest", "account", "params"}[rng.Intn(4)]
+		}},
+	}
+
+	perError := map[string]int{}
+	for i := 0; i < 1800; i++ {
+		var keySeed [32]byte
+		rng.Read(keySeed[:])
+		pk, sk := crypto.VrfKeygenFromSeed(keySeed)
+		var addr basics.Address
+		rng.Read(addr[:])
+
+		verA, verB := versions[rng.Intn(len(versions))], versions[rng.Intn(len(versions))]
+		round := uint64(rng.Intn(3000))
+		switch rng.Intn(4) {
+		case 0:
+			round = uint64(rng.Intn(6))
+		case 1: // around a re-randomization
+			interval := config.Consensus[verA].SeedLookback * config.Consensus[verA].SeedRefreshInterval
+			round = interval*uint64(1+rng.Intn(20)) + uint64(rng.Intn(5)) - 1
+		}
+		pay := config.Consensus[protocol.ConsensusCurrentVersion].Payouts
+		row := &proposalOracleRow{
+			Current: round, VerA: string(verA), VerB: string(verB),
+			Switch: round - min(round, uint64(rng.Intn(500))),
+			Addr:   hex.EncodeToString(addr[:]), Sel: hex.EncodeToString(pk[:]),
+			Elig: rng.Intn(4) != 0,
+			Micro: []uint64{0, pay.MinBalance - 1, pay.MinBalance, pay.MinBalance + 1, pay.MaxBalance - 1,
+				pay.MaxBalance, pay.MaxBalance + 1}[rng.Intn(7)],
+		}
+		l := &proposalOracleLedger{row: row, addr: addr, sel: pk}
+
+		var blk bookkeeping.Block
+		blk.BlockHeader.Round = basics.Round(round)
+		blk.BlockHeader.CurrentProtocol = verB
+		blk.BlockHeader.TimeStamp = int64(rng.Intn(1 << 30))
+		p, _, err := proposalForBlock(addr, &crypto.VRFSecrets{PK: pk, SK: sk}, proposalOracleBlock{blk},
+			period(max(0, rng.Intn(5)-2)), l)
+		require.NoError(t, err)
+
+		up := p.u()
+		c := changes[i%len(changes)]
+		row.Name = c.name
+		c.f(&up, row, l)
+		row.Payload = hex.EncodeToString(protocol.Encode(&up))
+		l.lookups = []string{}
+		_, err = up.validate(context.Background(), round2(row.Current), l, testBlockValidator{})
+		row.Lookups = l.lookups
+		kind := "accepted"
+		if err != nil {
+			row.Err = err.Error()
+			kind = row.Err[:min(34, len(row.Err))]
+		}
+		perError[c.name+": "+kind]++
+		require.NoError(t, enc.Encode(row))
+	}
+	for _, c := range changes {
+		for k, n := range perError {
+			if len(k) > len(c.name) && k[:len(c.name)+1] == c.name+":" {
+				t.Logf("%5d %s", n, k)
+			}
+		}
+	}
+}
+
+func round2(r uint64) round { return basics.Round(r) }
