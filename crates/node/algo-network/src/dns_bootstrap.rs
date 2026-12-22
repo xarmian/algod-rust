@@ -30,11 +30,11 @@
 //! into a [`DnsBootstrap`] containing the primary SRV domain, an optional
 //! backup SRV domain, and an optional deduplication regex.
 
-use std::sync::OnceLock;
-
 use algo_types::go_url::{go_parse_query, go_to_lower, go_url_parse};
-use regex::Regex;
+use algo_types::raw_text::go_lossy;
 use thiserror::Error;
+
+use crate::go_regexp::GoRegexp;
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -81,7 +81,7 @@ pub struct DnsBootstrap {
 
     /// Optional regex used to deduplicate SRV records returned from the
     /// primary and backup DNS servers.
-    pub dedup_exp: Option<Regex>,
+    pub dedup_exp: Option<GoRegexp>,
 }
 
 // ---------------------------------------------------------------------------
@@ -109,18 +109,6 @@ fn network_bootstrap_override(network: &str) -> Option<DnsBootstrap> {
         }),
         _ => None,
     }
-}
-
-// ---------------------------------------------------------------------------
-// Regex for the `<name>` macro
-// ---------------------------------------------------------------------------
-
-/// Returns the compiled `<name>` macro regex, initialised once on first
-/// access.  Matches the `<name>` macro with an optional trailing dot,
-/// exactly like Go's `regexp.MustCompile(`<name>\.?`)`.
-fn name_exp() -> &'static Regex {
-    static NAME_EXP: OnceLock<Regex> = OnceLock::new();
-    NAME_EXP.get_or_init(|| Regex::new(r"<name>\.?").expect("<name> regex must compile"))
 }
 
 // ---------------------------------------------------------------------------
@@ -170,25 +158,19 @@ pub fn parse_dns_bootstrap(
     let host = parsed.host();
 
     // 4. Parse query params.
-    let query_pairs: Vec<(String, String)> = go_parse_query(&parsed.raw_query)
-        .map_err(|e| DnsBootstrapError::InvalidQueryParams(format!("{id}, error: {e}")))?
-        .into_iter()
-        .map(|(k, v)| {
-            let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
-            (text(k), text(v))
-        })
-        .collect();
+    let query_pairs = go_parse_query(&parsed.raw_query)
+        .map_err(|e| DnsBootstrapError::InvalidQueryParams(format!("{id}, error: {e}")))?;
+    let param = |name: &[u8]| {
+        let first = query_pairs.iter().find(|(k, _)| k == name);
+        first.map_or(&[][..], |(_, v)| v.as_slice())
+    };
 
     // 5. Extract backup param.
-    let backup_srv_bootstrap = query_pairs
-        .iter()
-        .find(|(k, _)| k == "backup")
-        .map(|(_, v)| v.clone())
-        .unwrap_or_default();
+    let backup_srv_bootstrap = go_lossy(param(b"backup"));
 
     // 6. Build optional dedup regex (only considered when backup is non-empty).
     let dedup_exp = if !backup_srv_bootstrap.is_empty() {
-        build_dedup_regex(&query_pairs, &id)?
+        build_dedup_regex(param(b"dedup"), &id)?
     } else {
         None
     };
@@ -224,43 +206,26 @@ pub fn parse_dns_bootstrap_array(
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Build an optional dedup [`Regex`] from the query parameters.
+/// Build an optional dedup expression from the `dedup` parameter.
 ///
 /// The `<name>` macro, if present, must appear only at the start of the dedup
 /// expression (with an optional trailing dot).  After stripping `<name>`, the
-/// remaining string is wrapped in parentheses and compiled as a regex.
-fn build_dedup_regex(
-    query_pairs: &[(String, String)],
-    id: &str,
-) -> Result<Option<Regex>, DnsBootstrapError> {
-    let dedup_param = query_pairs
-        .iter()
-        .find(|(k, _)| k == "dedup")
-        .map(|(_, v)| v.as_str())
-        .unwrap_or("");
-
-    if dedup_param.is_empty() {
+/// remaining text is wrapped in parentheses and compiled.
+fn build_dedup_regex(dedup: &[u8], id: &str) -> Result<Option<GoRegexp>, DnsBootstrapError> {
+    const NAME_MACRO: &[u8] = b"<name>";
+    if dedup.is_empty() {
         return Ok(None);
     }
-
-    let name_re = name_exp();
-
-    // Validate that <name> only appears at position 0.
-    for m in name_re.find_iter(dedup_param) {
-        if m.start() != 0 {
-            return Err(DnsBootstrapError::InvalidNameMacro(id.to_string()));
-        }
+    let expr = match dedup.strip_prefix(NAME_MACRO) {
+        Some(rest) => rest.strip_prefix(b".").unwrap_or(rest),
+        None => dedup,
+    };
+    if expr.windows(NAME_MACRO.len()).any(|w| w == NAME_MACRO) {
+        return Err(DnsBootstrapError::InvalidNameMacro(id.to_string()));
     }
-
-    // Strip the leading <name> (with optional dot) from the dedup expression.
-    let stripped = name_re.replace_all(dedup_param, "").to_string();
-
-    // Wrap in parens and compile.
-    let pattern = format!("({})", stripped);
-    let re = Regex::new(&pattern)
-        .map_err(|e| DnsBootstrapError::DedupRegexInvalid(format!("{}, error: {}", id, e)))?;
-
-    Ok(Some(re))
+    GoRegexp::compile(&[b"(", expr, b")"].concat())
+        .map(Some)
+        .map_err(|e| DnsBootstrapError::DedupRegexInvalid(format!("{id}, error: {e}")))
 }
 
 // ---------------------------------------------------------------------------
@@ -593,17 +558,6 @@ mod tests {
         assert!(network_bootstrap_override("alphanet").is_some());
         assert!(network_bootstrap_override("mainnet").is_none());
         assert!(network_bootstrap_override("testnet").is_none());
-    }
-
-    // -- name_exp regex --
-
-    #[test]
-    fn name_exp_matches_with_and_without_dot() {
-        let re = name_exp();
-        assert!(re.is_match("<name>"));
-        assert!(re.is_match("<name>."));
-        assert!(!re.is_match("name"));
-        assert!(!re.is_match("<Name>"));
     }
 
     // -- Error display messages --

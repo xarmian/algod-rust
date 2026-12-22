@@ -4920,6 +4920,15 @@ mod p2p_relay_tests {
     /// it nor lets pubsub forward it.
     #[tokio::test]
     async fn group_over_the_relay_limits_is_kept_but_not_forwarded() {
+        // The limits count per window of the wall clock, and the next window has
+        // room again: do not start near the end of one.
+        let window = algo_pool::p2p_bridge_limiter::P2P_BRIDGE_WINDOW.as_nanos();
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let left = window - now % window;
+        if left < window / 2 {
+            tokio::time::sleep(Duration::from_nanos(left as u64)).await;
+        }
+
         let h = hybrid(|h| h);
         let app_call = |note: usize| {
             let mut tx = make_app_call_txn(7, 0);

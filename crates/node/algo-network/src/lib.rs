@@ -56,6 +56,7 @@ pub mod ws_peer;
 
 pub mod discovery;
 pub mod dns_bootstrap;
+pub mod go_regexp;
 pub mod gossip_node;
 pub mod local_tx_broadcast;
 pub mod mesh;
