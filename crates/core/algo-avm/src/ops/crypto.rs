@@ -28,16 +28,13 @@ use sha3::{Keccak256, Sha3_256};
 
 use crate::bytecode::Instruction;
 use crate::context::AvmContext;
-use crate::fields::{Base64Encoding, EcdsaCurve, JSONRefType, VrfStandard};
+use crate::fields::{
+    Base64Encoding, EcdsaCurve, FalconConfig, JSONRefType, MLDSAConfig, MimcConfig,
+    Poseidon2Config, VrfStandard,
+};
 use crate::machine::{AvmMachine, AvmValue};
-use crate::ops::helpers::{be_lt, get_uint8};
+use crate::ops::helpers::{avm_err, be_lt, get_uint8};
 use crate::ops::json_ref;
-
-fn avm_err(msg: impl Into<String>) -> AlgoError {
-    AlgoError::Avm {
-        message: msg.into(),
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Hash opcodes
@@ -96,9 +93,6 @@ pub fn op_sumhash512(
     _instruction: &Instruction,
 ) -> Result<(), AlgoError> {
     let data = machine.pop_bytes()?;
-    // Dynamic cost: baseCost=150, chunkCost=4, chunkSize=7, depth=0.
-    let cost = 150u64 + 4u64 * (data.len() as u64).div_ceil(7);
-    machine.charge_cost(cost)?;
     let hash = algo_consensus_crypto::sumhash::sumhash512(&data);
     machine.push(AvmValue::Bytes(hash.to_vec()))
 }
@@ -116,9 +110,6 @@ pub fn op_sumhash512(
 /// Reference: go-algorand `data/transactions/logic/crypto.go:128` (`opSHA512`).
 pub fn op_sha512(machine: &mut AvmMachine, _instruction: &Instruction) -> Result<(), AlgoError> {
     let data = machine.pop_bytes()?;
-    // Dynamic cost: baseCost=15, chunkCost=2, chunkSize=32, depth=0.
-    let cost = 15u64 + 2u64 * (data.len() as u64).div_ceil(32);
-    machine.charge_cost(cost)?;
     let hash = Sha512::digest(&data);
     machine.push(AvmValue::Bytes(hash.to_vec()))
 }
@@ -140,52 +131,102 @@ fn base64_padded(encoded: &[u8]) -> bool {
     false
 }
 
+/// The value of a base64 digit; `url` selects RFC 4648's URL alphabet.
+fn base64_digit(c: u8, url: bool) -> Option<u32> {
+    let digit = match c {
+        b'A'..=b'Z' => c - b'A',
+        b'a'..=b'z' => c - b'a' + 26,
+        b'0'..=b'9' => c - b'0' + 52,
+        b'-' if url => 62,
+        b'_' if url => 63,
+        b'+' if !url => 62,
+        b'/' if !url => 63,
+        _ => return None,
+    };
+    Some(u32::from(digit))
+}
+
+/// go's `encoding/base64` strict decoder, padded or `NoPadding` (`padded`
+/// false). It skips CR and LF, and its error names the input byte that go's
+/// does (`Encoding.decodeQuantum`).
+fn base64_decode(src: &[u8], url: bool, padded: bool) -> Result<Vec<u8>, AlgoError> {
+    let corrupt = |at: usize| avm_err(format!("illegal base64 data at input byte {at}"));
+    let skip_newlines = |mut si: usize| {
+        while matches!(src.get(si), Some(b'\n' | b'\r')) {
+            si += 1;
+        }
+        si
+    };
+    let mut out = Vec::with_capacity(src.len() / 4 * 3 + 3);
+    let mut si = 0;
+    while si < src.len() {
+        let (mut digits, mut bits) = (0, 0);
+        let mut garbage = None;
+        while digits < 4 {
+            let Some(&c) = src.get(si) else {
+                if digits == 0 {
+                    return Ok(out);
+                }
+                if digits == 1 || padded {
+                    return Err(corrupt(si - digits));
+                }
+                break;
+            };
+            si += 1;
+            if let Some(digit) = base64_digit(c, url) {
+                bits = bits << 6 | digit;
+                digits += 1;
+                continue;
+            }
+            if c == b'\n' || c == b'\r' {
+                continue;
+            }
+            if c != b'=' || !padded || digits < 2 {
+                return Err(corrupt(si - 1));
+            }
+            if digits == 2 {
+                // The second '=' may follow newlines.
+                si = skip_newlines(si);
+                match src.get(si) {
+                    None => return Err(corrupt(src.len())),
+                    Some(b'=') => si += 1,
+                    Some(_) => return Err(corrupt(si - 1)),
+                }
+            }
+            si = skip_newlines(si);
+            garbage = (si < src.len()).then_some(si);
+            break;
+        }
+        let bytes = (bits << (6 * (4 - digits))).to_be_bytes();
+        let (kept, rest) = bytes[1..].split_at(digits - 1);
+        if rest.iter().any(|&b| b != 0) {
+            return Err(corrupt(si - (4 - digits)));
+        }
+        out.extend_from_slice(kept);
+        if let Some(at) = garbage {
+            return Err(corrupt(at));
+        }
+    }
+    Ok(out)
+}
+
 /// `base64_decode` (0x5e): pop bytes, decode base64, push result.
-/// Immediate selects encoding: 0=URLEncoding, 1=StdEncoding.
-/// Dynamic cost: 1 + DivCeil(len, 16).
 pub fn op_base64_decode(
     machine: &mut AvmMachine,
     instruction: &Instruction,
 ) -> Result<(), AlgoError> {
-    let encoding_byte = get_uint8(instruction)?;
-    let encoding = Base64Encoding::from_u8(encoding_byte)?;
-
-    let raw_encoded = machine.pop_bytes()?;
-
-    // Charge dynamic cost: 1 + DivCeil(len, 16)
-    let cost = 1 + raw_encoded.len().div_ceil(16);
-    machine.charge_cost(cost as u64)?;
-
-    // Strip CR/LF before decoding — Go's base64 decoder silently tolerates
-    // newlines, but the Rust `base64` crate rejects them as InvalidByte.
-    let encoded: Vec<u8> = raw_encoded
-        .iter()
-        .copied()
-        .filter(|&b| b != b'\n' && b != b'\r')
-        .collect();
-
-    // Determine the base64 engine based on encoding and padding.
-    use base64::engine::general_purpose;
-    use base64::Engine;
-
-    let decoded = match encoding {
-        Base64Encoding::URLEncoding => {
-            if base64_padded(&encoded) {
-                general_purpose::URL_SAFE.decode(&encoded)
-            } else {
-                general_purpose::URL_SAFE_NO_PAD.decode(&encoded)
-            }
-        }
-        Base64Encoding::StdEncoding => {
-            if base64_padded(&encoded) {
-                general_purpose::STANDARD.decode(&encoded)
-            } else {
-                general_purpose::STANDARD_NO_PAD.decode(&encoded)
-            }
+    let encoding = get_uint8(instruction)?;
+    let url = match Base64Encoding::from_u8(encoding) {
+        Some(e) => e == Base64Encoding::URLEncoding,
+        None => {
+            return Err(avm_err(format!(
+                "invalid base64_decode encoding {}",
+                Base64Encoding::GROUP.display(encoding)
+            )))
         }
     };
-
-    let decoded = decoded.map_err(|e| avm_err(format!("base64 decode error: {e}")))?;
+    let encoded = machine.pop_bytes()?;
+    let decoded = base64_decode(&encoded, url, base64_padded(&encoded))?;
     machine.push(AvmValue::Bytes(decoded))
 }
 
@@ -202,14 +243,23 @@ fn parse_json_object(json_text: &[u8]) -> Result<json_ref::JsonObject, AlgoError
 
 /// `json_ref` (0x5f): pop key (bytes) and JSON object (bytes) from stack.
 /// Immediate selects return type: 0=JSONString, 1=JSONUint64, 2=JSONObject.
-/// Dynamic cost: 25 + 2 * DivCeil(len_json, 7).
 ///
 /// The text is parsed exactly as go-algorand does (go-codec's lenient JSON
 /// decoder, then encoding/json on the value that is read), see
 /// `ops/json_ref.rs` (issue #2674).
 pub fn op_json_ref(machine: &mut AvmMachine, instruction: &Instruction) -> Result<(), AlgoError> {
     let type_byte = get_uint8(instruction)?;
-    let ref_type = JSONRefType::from_u8(type_byte)?;
+    let ty = match JSONRefType::from_u8(type_byte) {
+        Some(JSONRefType::JSONString) => json_ref::ValueType::String,
+        Some(JSONRefType::JSONUint64) => json_ref::ValueType::Uint64,
+        Some(JSONRefType::JSONObject) => json_ref::ValueType::Object,
+        None => {
+            return Err(avm_err(format!(
+                "invalid json_ref type {}",
+                JSONRefType::GROUP.display(type_byte)
+            )))
+        }
+    };
 
     // Pop key (top of stack). go uses the bytes as a Go string, whatever
     // they are: a key that is not UTF-8 is matched byte for byte.
@@ -218,15 +268,6 @@ pub fn op_json_ref(machine: &mut AvmMachine, instruction: &Instruction) -> Resul
     // Pop JSON text (second on stack, now top after popping key).
     let json_text = machine.pop_bytes()?;
 
-    // Charge dynamic cost: 25 + 2 * DivCeil(len, 7)
-    let cost = 25 + 2 * json_text.len().div_ceil(7);
-    machine.charge_cost(cost as u64)?;
-
-    let ty = match ref_type {
-        JSONRefType::JSONString => json_ref::ValueType::String,
-        JSONRefType::JSONUint64 => json_ref::ValueType::Uint64,
-        JSONRefType::JSONObject => json_ref::ValueType::Object,
-    };
     match json_ref::json_ref(&json_text, &key_bytes, ty).map_err(avm_err)? {
         json_ref::Decoded::Bytes(b) => machine.push(AvmValue::Bytes(b)),
         json_ref::Decoded::Uint(u) => machine.push(AvmValue::Uint64(u)),
@@ -295,31 +336,25 @@ pub fn op_ed25519verify_bare(
     machine.push(AvmValue::Uint64(if result { 1 } else { 0 }))
 }
 
-/// Internal ed25519 verification using ed25519-dalek with non-strict `verify`.
+/// go's `SignatureVerifier.VerifyBytes` (`crypto/curve25519.go`).
 fn ed25519_verify_raw(pubkey_bytes: &[u8], sig_bytes: &[u8], msg: &[u8]) -> bool {
-    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-
-    let Ok(pk_array) = <[u8; 32]>::try_from(pubkey_bytes) else {
+    let (Ok(pk), Ok(sig)) = (pubkey_bytes.try_into(), sig_bytes.try_into()) else {
         return false;
     };
-    let Ok(vk) = VerifyingKey::from_bytes(&pk_array) else {
-        return false;
-    };
-    let Ok(sig_array) = <[u8; 64]>::try_from(sig_bytes) else {
-        return false;
-    };
-    let sig = Signature::from_bytes(&sig_array);
-
-    // Use non-strict verify (matching Go's ed25519.Verify which is RFC 8032).
-    vk.verify(msg, &sig).is_ok()
+    algo_consensus_crypto::ed25519::ed25519_bv_compatible_verify(pk, msg, sig)
 }
 
 // ---------------------------------------------------------------------------
 // ECDSA opcodes
 // ---------------------------------------------------------------------------
 
-/// Version at which Secp256r1 becomes available (fidoVersion in Go).
-const SECP256R1_VERSION: u8 = 7;
+/// The curve an `ecdsa_*` opcode names, if the program's version has it.
+fn ecdsa_curve(machine: &AvmMachine, instruction: &Instruction) -> Result<EcdsaCurve, AlgoError> {
+    let curve = get_uint8(instruction)?;
+    EcdsaCurve::from_u8(curve)
+        .filter(|c| c.version() <= machine.version)
+        .ok_or_else(|| avm_err(format!("invalid curve {curve}")))
+}
 
 /// `ecdsa_verify` (0x05): verify ECDSA signature.
 /// Immediate: curve index. Stack: pop Y, X, S, R, data (all bytes).
@@ -327,22 +362,8 @@ const SECP256R1_VERSION: u8 = 7;
 pub fn op_ecdsa_verify(
     machine: &mut AvmMachine,
     instruction: &Instruction,
-    ctx: &dyn crate::context::AvmContext,
 ) -> Result<(), AlgoError> {
-    let curve_byte = get_uint8(instruction)?;
-    let curve = EcdsaCurve::from_u8(curve_byte)?;
-
-    // Version gating for Secp256r1
-    if curve == EcdsaCurve::Secp256r1 && machine.version < SECP256R1_VERSION {
-        return Err(avm_err(format!("invalid curve {curve_byte}")));
-    }
-
-    // Charge dynamic cost based on curve
-    let cost = match curve {
-        EcdsaCurve::Secp256k1 => 1700u64,
-        EcdsaCurve::Secp256r1 => 2500u64,
-    };
-    machine.charge_cost(cost)?;
+    let curve = ecdsa_curve(machine, instruction)?;
 
     // Pop stack: Y, X, S, R, data
     let pk_y = machine.pop_bytes()?;
@@ -360,14 +381,7 @@ pub fn op_ecdsa_verify(
 
     let result = match curve {
         EcdsaCurve::Secp256k1 => ecdsa_verify_secp256k1(&data, &sig_r, &sig_s, &pk_x, &pk_y),
-        EcdsaCurve::Secp256r1 => ecdsa_verify_secp256r1(
-            &data,
-            &sig_r,
-            &sig_s,
-            &pk_x,
-            &pk_y,
-            ctx.enable_precheck_ecdsa_curve(),
-        ),
+        EcdsaCurve::Secp256r1 => ecdsa_verify_secp256r1(&data, &sig_r, &sig_s, &pk_x, &pk_y),
     };
 
     machine.push(AvmValue::Uint64(if result { 1 } else { 0 }))
@@ -382,21 +396,7 @@ pub fn op_ecdsa_pk_decompress(
     machine: &mut AvmMachine,
     instruction: &Instruction,
 ) -> Result<(), AlgoError> {
-    let curve_byte = get_uint8(instruction)?;
-    let curve = EcdsaCurve::from_u8(curve_byte)?;
-
-    // Version gating for Secp256r1
-    if curve == EcdsaCurve::Secp256r1 && machine.version < SECP256R1_VERSION {
-        return Err(avm_err(format!("invalid curve {curve_byte}")));
-    }
-
-    // Charge dynamic cost based on curve
-    let cost = match curve {
-        EcdsaCurve::Secp256k1 => 650u64,
-        EcdsaCurve::Secp256r1 => 2400u64,
-    };
-    machine.charge_cost(cost)?;
-
+    let curve = ecdsa_curve(machine, instruction)?;
     let compressed = machine.pop_bytes()?;
 
     let (x, y) = match curve {
@@ -425,11 +425,9 @@ pub fn op_ecdsa_pk_recover(
     machine: &mut AvmMachine,
     instruction: &Instruction,
 ) -> Result<(), AlgoError> {
-    let curve_byte = get_uint8(instruction)?;
-    let curve = EcdsaCurve::from_u8(curve_byte)?;
-
+    let curve = ecdsa_curve(machine, instruction)?;
     if curve != EcdsaCurve::Secp256k1 {
-        return Err(avm_err(format!("unsupported curve {curve_byte}")));
+        return Err(avm_err(format!("unsupported curve {}", curve as u8)));
     }
 
     // Pop stack: S, R, recovery_id, data (go: crypto.go:395-403)
@@ -456,8 +454,7 @@ pub fn op_ecdsa_pk_recover(
 // ECDSA internal helpers
 // ---------------------------------------------------------------------------
 
-/// Verify ECDSA signature on secp256k1.
-/// Go uses libsecp256k1 which normalizes S to low-S internally before verify.
+/// go's `secp256k1.VerifySignature` (`crypto/secp256k1/secp256.go`).
 fn ecdsa_verify_secp256k1(
     data: &[u8],
     sig_r: &[u8],
@@ -466,162 +463,72 @@ fn ecdsa_verify_secp256k1(
     pk_y: &[u8],
 ) -> bool {
     use k256::ecdsa::signature::hazmat::PrehashVerifier;
-    use k256::elliptic_curve::sec1::FromSec1Point;
-    use k256::{AffinePoint, Sec1Point};
 
-    // Build the uncompressed point (0x04 || x || y)
-    let mut uncompressed = Vec::with_capacity(1 + 32 + 32);
-    uncompressed.push(0x04);
-    // Pad x and y to 32 bytes; reject overlong values
-    let Some(x_padded) = pad_to_32(pk_x) else {
+    // `BitCurve.Marshal` writes the low 32 bytes of a coordinate, however long.
+    let mut point = [0x04; 65];
+    point[1..33].copy_from_slice(&low_32(pk_x));
+    point[33..].copy_from_slice(&low_32(pk_y));
+    let Ok(key) = k256::ecdsa::VerifyingKey::from_sec1_bytes(&point) else {
         return false;
     };
-    let Some(y_padded) = pad_to_32(pk_y) else {
+    // Only the length of R || S is checked, not where one ends.
+    let signature = [sig_r, sig_s].concat();
+    let Ok(sig) = k256::ecdsa::Signature::from_slice(&signature) else {
         return false;
     };
-    uncompressed.extend_from_slice(&x_padded);
-    uncompressed.extend_from_slice(&y_padded);
-
-    let Ok(encoded_point) = Sec1Point::from_bytes(&uncompressed) else {
-        return false;
-    };
-
-    let maybe_point = AffinePoint::from_sec1_point(&encoded_point);
-    if maybe_point.is_none().into() {
-        return false;
-    }
-    let point = maybe_point.unwrap();
-
-    let vk = k256::ecdsa::VerifyingKey::from_affine(point);
-    let Ok(vk) = vk else {
-        return false;
-    };
-
-    // Build signature from R || S, normalizing S to low-S if needed.
-    let Some(r_padded) = pad_to_32(sig_r) else {
-        return false;
-    };
-    let Some(s_padded) = pad_to_32(sig_s) else {
-        return false;
-    };
-    let mut sig_bytes = [0u8; 64];
-    sig_bytes[..32].copy_from_slice(&r_padded);
-    sig_bytes[32..].copy_from_slice(&s_padded);
-
-    let Ok(mut sig) = k256::ecdsa::Signature::from_slice(&sig_bytes) else {
-        // If the signature bytes can't be parsed (e.g., r or s is zero or >= order),
-        // try normalizing. If it's still bad, return false.
-        return false;
-    };
-
-    // Normalize S to low-S (matching Go's libsecp256k1 behavior).
-    sig = sig.normalize_s();
-
-    vk.verify_prehash(data, &sig).is_ok()
+    // libsecp256k1 accepts the lower of the two S values only.
+    sig.normalize_s() == sig && key.verify_prehash(data, &sig).is_ok()
 }
 
-/// Verify ECDSA signature on secp256r1 (P-256 / NIST).
-///
-/// `enable_precheck` mirrors go-algorand's `EnablePrecheckECDSACurve`
-/// consensus flag (v38+, `config/consensus.go`): `data/transactions/logic/
-/// crypto.go` reads `if !cx.Proto.EnablePrecheckECDSACurve ||
-/// secp256r1.IsOnCurve(x, y) { ... verify ... }` -- pre-v38, an off-curve
-/// public key is passed straight to Go's (non-validating) `ecdsa.Verify`;
-/// v38+ bails to `false` immediately without the expensive verify call.
-///
-/// Known limitation: the underlying `p256` crate's safe API
-/// (`AffinePoint::from_sec1_point`) *always* validates that a decoded
-/// point lies on the curve, by design -- there is no supported way to
-/// construct an off-curve `AffinePoint` and feed it through verification
-/// the way pre-fix go-algorand's non-validating `ecdsa.Verify` could. This
-/// means both branches below always reject an off-curve public key,
-/// matching go's v38+ behavior even when asked for the pre-fix path. For
-/// every genuinely on-curve key (i.e. every real signature ever produced by
-/// legitimate key generation, and hence every actual historical
-/// transaction), `enable_precheck` has no effect on the result either way,
-/// so this is a historical-replay gap only for a maliciously-crafted
-/// off-curve point -- tracked as a follow-up rather than fixed here (see
-/// issue tracking this gap in the PR/issue description).
+/// go's `ecdsa.Verify` over P-256, which accepts both S values. It refuses a key
+/// that is not on the curve, so go's `EnablePrecheckECDSACurve` (the same test
+/// ahead of it, from v38 on) changes no result.
 fn ecdsa_verify_secp256r1(
     data: &[u8],
     sig_r: &[u8],
     sig_s: &[u8],
     pk_x: &[u8],
     pk_y: &[u8],
-    enable_precheck: bool,
 ) -> bool {
     use p256::ecdsa::signature::hazmat::PrehashVerifier;
-    use p256::elliptic_curve::sec1::FromSec1Point;
-    use p256::{AffinePoint, Sec1Point};
-    let _ = enable_precheck; // see doc comment: both branches validate on-curve today.
 
-    // Build the uncompressed point (0x04 || x || y)
-    let Some(x_padded) = pad_to_32(pk_x) else {
+    let [Some(x), Some(y), Some(r), Some(s)] = [pk_x, pk_y, sig_r, sig_s].map(pad_to_32) else {
         return false;
     };
-    let Some(y_padded) = pad_to_32(pk_y) else {
+    let mut point = [0x04; 65];
+    point[1..33].copy_from_slice(&x);
+    point[33..].copy_from_slice(&y);
+    let Ok(key) = p256::ecdsa::VerifyingKey::from_sec1_bytes(&point) else {
         return false;
     };
-    let mut uncompressed = Vec::with_capacity(1 + 32 + 32);
-    uncompressed.push(0x04);
-    uncompressed.extend_from_slice(&x_padded);
-    uncompressed.extend_from_slice(&y_padded);
-
-    let Ok(encoded_point) = Sec1Point::from_bytes(&uncompressed) else {
+    let Ok(sig) = p256::ecdsa::Signature::from_slice(&[r, s].concat()) else {
         return false;
     };
+    key.verify_prehash(data, &sig).is_ok()
+}
 
-    let maybe_point = AffinePoint::from_sec1_point(&encoded_point);
-    if maybe_point.is_none().into() {
-        return false;
-    }
-    let point = maybe_point.unwrap();
-
-    let Ok(vk) = p256::ecdsa::VerifyingKey::from_affine(point) else {
-        return false;
-    };
-
-    // Build signature from R || S
-    let Some(r_padded) = pad_to_32(sig_r) else {
-        return false;
-    };
-    let Some(s_padded) = pad_to_32(sig_s) else {
-        return false;
-    };
-    let mut sig_bytes = [0u8; 64];
-    sig_bytes[..32].copy_from_slice(&r_padded);
-    sig_bytes[32..].copy_from_slice(&s_padded);
-
-    let Ok(sig) = p256::ecdsa::Signature::from_slice(&sig_bytes) else {
-        return false;
-    };
-
-    // Go uses ecdsa.Verify which does NOT normalize S for p256.
-    vk.verify_prehash(data, &sig).is_ok()
+/// Whether go takes `key` for a compressed point. The sec1 crate has further
+/// encodings.
+fn is_compressed(key: &[u8]) -> bool {
+    key.len() == 33 && matches!(key[0], 2 | 3)
 }
 
 /// Decompress a secp256k1 compressed public key (33 bytes) to (x, y) 32-byte components.
 fn ecdsa_decompress_secp256k1(compressed: &[u8]) -> Result<(Vec<u8>, Vec<u8>), AlgoError> {
-    let vk = k256::ecdsa::VerifyingKey::from_sec1_bytes(compressed)
-        .map_err(|_| avm_err("invalid pubkey"))?;
-    let uncompressed = vk.to_sec1_point(false);
-    let x = uncompressed.x().ok_or_else(|| avm_err("invalid pubkey"))?;
-    let y = uncompressed.y().ok_or_else(|| avm_err("invalid pubkey"))?;
-    Ok((x.to_vec(), y.to_vec()))
+    let key = Some(compressed)
+        .filter(|key| is_compressed(key))
+        .and_then(|key| k256::ecdsa::VerifyingKey::from_sec1_bytes(key).ok())
+        .ok_or_else(|| avm_err("invalid pubkey"))?;
+    Ok(coordinates(key.to_sec1_point(false).as_bytes()))
 }
 
 /// Decompress a secp256r1 (P-256) compressed public key (33 bytes) to (x, y) 32-byte components.
 fn ecdsa_decompress_secp256r1(compressed: &[u8]) -> Result<(Vec<u8>, Vec<u8>), AlgoError> {
-    let vk = p256::ecdsa::VerifyingKey::from_sec1_bytes(compressed)
-        .map_err(|_| avm_err("invalid compressed pubkey"))?;
-    let uncompressed = vk.to_sec1_point(false);
-    let x = uncompressed
-        .x()
+    let key = Some(compressed)
+        .filter(|key| is_compressed(key))
+        .and_then(|key| p256::ecdsa::VerifyingKey::from_sec1_bytes(key).ok())
         .ok_or_else(|| avm_err("invalid compressed pubkey"))?;
-    let y = uncompressed
-        .y()
-        .ok_or_else(|| avm_err("invalid compressed pubkey"))?;
-    Ok((x.to_vec(), y.to_vec()))
+    Ok(coordinates(key.to_sec1_point(false).as_bytes()))
 }
 
 /// Recover a secp256k1 public key from an ECDSA signature and recovery ID.
@@ -660,38 +567,30 @@ fn ecdsa_recover_secp256k1(
     let vk = VerifyingKey::recover_from_prehash(data, &sig, recovery_id)
         .map_err(|_| avm_err("pubkey recover failed: recovery failed"))?;
 
-    let encoded = vk.to_sec1_point(false);
-    let x = encoded
-        .x()
-        .ok_or_else(|| avm_err("pubkey unmarshal failed"))?;
-    let y = encoded
-        .y()
-        .ok_or_else(|| avm_err("pubkey unmarshal failed"))?;
-    Ok((x.to_vec(), y.to_vec()))
+    Ok(coordinates(vk.to_sec1_point(false).as_bytes()))
 }
 
-/// Interpret a byte slice as a big-endian 32-byte scalar, matching Go's
-/// `new(big.Int).SetBytes(b)` → `FillBytes(buf[:32])` semantics.
-///
-/// - If input ≤ 32 bytes, left-pad with zeros.
-/// - If input > 32 bytes but leading bytes are all zero, strip them.
-/// - If input > 32 bytes with non-zero leading bytes, return `None`
-///   (the value exceeds the curve field/order and any operation will fail).
+/// The coordinates of an uncompressed SEC1 point (`0x04 || x || y`).
+fn coordinates(point: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let (x, y) = point[1..].split_at(32);
+    (x.to_vec(), y.to_vec())
+}
+
+/// The low 32 bytes of a big-endian number.
+fn low_32(input: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let n = input.len().min(32);
+    out[32 - n..].copy_from_slice(&input[input.len() - n..]);
+    out
+}
+
+/// A big-endian number of any length as 32 bytes, `None` if it needs more.
 fn pad_to_32(input: &[u8]) -> Option<[u8; 32]> {
-    let mut result = [0u8; 32];
-    if input.len() <= 32 {
-        result[32 - input.len()..].copy_from_slice(input);
-        Some(result)
-    } else {
-        // Check if the extra leading bytes are all zero.
-        let excess = input.len() - 32;
-        if input[..excess].iter().all(|&b| b == 0) {
-            result.copy_from_slice(&input[excess..]);
-            Some(result)
-        } else {
-            None // Value exceeds 32 bytes — will fail any curve operation
-        }
-    }
+    let excess = input.len().saturating_sub(32);
+    input[..excess]
+        .iter()
+        .all(|&b| b == 0)
+        .then(|| low_32(input))
 }
 
 // ---------------------------------------------------------------------------
@@ -704,40 +603,24 @@ fn pad_to_32(input: &[u8]) -> Option<[u8; 32]> {
 /// Stack: ..., A (data), B (proof 80 bytes), C (pubkey 32 bytes) -> ..., X (output 64 bytes), Y (verified flag)
 /// Cost: 5700 (static, charged by dispatch).
 pub fn op_vrf_verify(machine: &mut AvmMachine, instruction: &Instruction) -> Result<(), AlgoError> {
-    let std_byte = get_uint8(instruction)?;
-    let _std = VrfStandard::from_u8(std_byte)?;
-
-    // VrfStandard version gating: VrfAlgorand requires AVM v7, which is the
-    // same version that introduces the vrf_verify opcode itself. Since the
-    // opcode dispatch already rejects versions < 7, no additional field-level
-    // version check is needed here (unlike ECDSA curves where Secp256r1 was
-    // added in a later version than the ecdsa_verify opcode).
-
-    // Pop the three arguments in reverse stack order (top first).
     let pubkey_bytes = machine.pop_bytes()?;
     let proof_bytes = machine.pop_bytes()?;
     let data = machine.pop_bytes()?;
 
-    // Validate sizes (matching go-algorand's error messages).
-    if proof_bytes.len() != 80 {
-        return Err(avm_err(format!(
-            "vrf proof wrong size {} != 80",
-            proof_bytes.len()
-        )));
-    }
-    if pubkey_bytes.len() != 32 {
-        return Err(avm_err(format!(
-            "vrf pubkey wrong size {} != 32",
-            pubkey_bytes.len()
-        )));
-    }
-
-    let pk: [u8; 32] = pubkey_bytes
-        .try_into()
-        .map_err(|_| avm_err("vrf pubkey wrong size != 32"))?;
     let pi: [u8; 80] = proof_bytes
         .try_into()
-        .map_err(|_| avm_err("vrf proof wrong size != 80"))?;
+        .map_err(|b: Vec<u8>| avm_err(format!("vrf proof wrong size {} != 80", b.len())))?;
+    let pk: [u8; 32] = pubkey_bytes
+        .try_into()
+        .map_err(|b: Vec<u8>| avm_err(format!("vrf pubkey wrong size {} != 32", b.len())))?;
+    // go looks at the standard last.
+    let standard = get_uint8(instruction)?;
+    if VrfStandard::from_u8(standard).is_none() {
+        return Err(avm_err(format!(
+            "invalid VRF standard {}",
+            VrfStandard::GROUP.display(standard)
+        )));
+    }
 
     let (output, verified) = match super::vrf::vrf_verify(&pk, &pi, &data) {
         Some(output) => (output.to_vec(), 1u64),
@@ -778,22 +661,26 @@ fn mldsa_verify_with<P: ml_dsa::MlDsaParams>(
     vk.verify_with_context(msg, ctx, &sig)
 }
 
+/// The field of an immediate that decides the cost: [`crate::machine`] refused an
+/// unknown one, which costs nothing, before the opcode ran.
+pub(crate) fn known_config<T>(field: Option<T>) -> T {
+    field.expect("an immediate without a cost never runs")
+}
+
 /// `mldsa_verify` (0xe8, v14; go's `opMLDSAVerify`): stack `data, signature,
 /// public key, context -> bool`, with a one-byte config (`MLDSA44` = 0,
 /// `MLDSA65` = 1). Inputs of the wrong length fail the program (as in
 /// `ed25519verify_bare`) instead of pushing 0; the cost is charged by
-/// [`crate::cost14`] before this runs.
+/// [`crate::cost`] before this runs.
 pub fn op_mldsa_verify(
     machine: &mut AvmMachine,
     instruction: &Instruction,
 ) -> Result<(), AlgoError> {
-    let config = get_uint8(instruction)?;
+    let config = known_config(MLDSAConfig::from_u8(get_uint8(instruction)?));
     // (public key size, signature size) of the parameter set
     let (pk_size, sig_size) = match config {
-        0 => (1312usize, 2420usize),
-        1 => (1952, 3309),
-        // go: `invalid mldsa config %s` (MLDSAConfig's stringer text)
-        c => return Err(avm_err(format!("invalid mldsa config MLDSAConfig({c})"))),
+        MLDSAConfig::MLDSA44 => (1312, 2420),
+        MLDSAConfig::MLDSA65 => (1952, 3309),
     };
     let ctx = machine.pop_bytes()?;
     let pk = machine.pop_bytes()?;
@@ -817,10 +704,9 @@ pub fn op_mldsa_verify(
             ctx.len()
         )));
     }
-    let valid = if config == 0 {
-        mldsa_verify_with::<ml_dsa::MlDsa44>(&pk, &sig, &msg, &ctx)
-    } else {
-        mldsa_verify_with::<ml_dsa::MlDsa65>(&pk, &sig, &msg, &ctx)
+    let valid = match config {
+        MLDSAConfig::MLDSA44 => mldsa_verify_with::<ml_dsa::MlDsa44>(&pk, &sig, &msg, &ctx),
+        MLDSAConfig::MLDSA65 => mldsa_verify_with::<ml_dsa::MlDsa65>(&pk, &sig, &msg, &ctx),
     };
     machine.push(AvmValue::Uint64(valid as u64))
 }
@@ -856,20 +742,11 @@ pub fn op_falcon_verify(
 
     // go v5.1 `falconVerify`: v12/v13 have no immediate and mean
     // FalconDet1024 at the table's static 1700; from v14 the immediate names
-    // the scheme and the cost (1700 / 850) is charged here.
+    // the scheme.
     let config = if machine.version >= crate::opcode::FALCON_CONFIG_VERSION {
-        let config = get_uint8(instruction)?;
-        let cost = match config {
-            0 => 1700,
-            1 => 850,
-            // go's `costByField` has cost 0 for an unknown field value; the run
-            // then reports `invalid falcon config` below
-            _ => 0,
-        };
-        machine.charge_cost(cost)?;
-        config
+        known_config(FalconConfig::from_u8(get_uint8(instruction)?))
     } else {
-        0
+        FalconConfig::FalconDet1024
     };
 
     // Pop the three arguments in reverse stack order (top first):
@@ -879,10 +756,8 @@ pub fn op_falcon_verify(
     let data = machine.pop_bytes()?;
 
     let want = match config {
-        0 => falcon::FALCON_DET1024_PUBKEY_SIZE,
-        1 => algo_falcon::FALCON_DET512_PUBKEY_SIZE,
-        // go: `invalid falcon config %s` (FalconConfig's stringer text)
-        c => return Err(avm_err(format!("invalid falcon config FalconConfig({c})"))),
+        FalconConfig::FalconDet1024 => falcon::FALCON_DET1024_PUBKEY_SIZE,
+        FalconConfig::FalconDet512 => algo_falcon::FALCON_DET512_PUBKEY_SIZE,
     };
     // Invalid pubkey size is a hard error, matching Go's falconVerify which
     // returns fmt.Errorf("invalid public key size %d != %d", ...).
@@ -896,19 +771,19 @@ pub fn op_falcon_verify(
     // Attempt verification. Any failure (bad sig, wrong data, bad sig size)
     // results in pushing 0, matching Go behavior where VerifyBytes error
     // maps to boolToSV(false).
-    let verified = if config == 0 {
-        match falcon::falcon_verify(&pubkey, &sig, &data) {
-            Ok(true) => 1u64,
-            Ok(false) | Err(_) => 0u64,
+    let verified = match config {
+        FalconConfig::FalconDet1024 => {
+            matches!(falcon::falcon_verify(&pubkey, &sig, &data), Ok(true))
         }
-    } else {
-        match algo_falcon::falcon512_verify_code(&pubkey, &sig, &data) {
-            Ok(0) => 1u64,
-            _ => 0u64,
+        FalconConfig::FalconDet512 => {
+            matches!(
+                algo_falcon::falcon512_verify_code(&pubkey, &sig, &data),
+                Ok(0)
+            )
         }
     };
 
-    machine.push(AvmValue::Uint64(verified))
+    machine.push(AvmValue::Uint64(u64::from(verified)))
 }
 
 // ---------------------------------------------------------------------------
@@ -925,7 +800,7 @@ pub fn op_falcon_verify(
 /// Each 32-byte chunk must be a valid field element (< modulus).
 /// Uses Miyaguchi-Preneel mode: h = encrypt(m, h) + h + m
 pub fn op_mimc(machine: &mut AvmMachine, instruction: &Instruction) -> Result<(), AlgoError> {
-    let config = get_uint8(instruction)?;
+    let config = known_config(MimcConfig::from_u8(get_uint8(instruction)?));
 
     let data = machine.pop_bytes()?;
     if data.is_empty() {
@@ -935,16 +810,9 @@ pub fn op_mimc(machine: &mut AvmMachine, instruction: &Instruction) -> Result<()
         return Err(avm_err("the input data must be a multiple of 32 bytes"));
     }
 
-    // Charge dynamic cost: baseCost + chunkCost * (len / chunkSize)
-    // Both configs: base=10, chunkCost=550, chunkSize=32
-    let num_chunks = data.len() / 32;
-    let cost = 10u64 + 550 * num_chunks as u64;
-    machine.charge_cost(cost)?;
-
     let result = match config {
-        0 => mimc_bn254(&data)?,
-        1 => mimc_bls12_381(&data)?,
-        _ => return Err(avm_err(format!("invalid mimc config {config}"))),
+        MimcConfig::BN254Mp110 => mimc_bn254(&data)?,
+        MimcConfig::BLS12_381Mp111 => mimc_bls12_381(&data)?,
     };
 
     machine.push(AvmValue::Bytes(result))
@@ -1081,7 +949,7 @@ fn mimc_miyaguchi_preneel<F: ark_ff::Field>(data: &[F], constants: &[F]) -> F {
 /// big-endian chunk must be a valid field element (< modulus) — Poseidon2
 /// hashes field elements, not arbitrary byte strings.
 pub fn op_poseidon2(machine: &mut AvmMachine, instruction: &Instruction) -> Result<(), AlgoError> {
-    let config = get_uint8(instruction)?;
+    let config = known_config(Poseidon2Config::from_u8(get_uint8(instruction)?));
 
     let data = machine.pop_bytes()?;
     if data.is_empty() {
@@ -1091,16 +959,9 @@ pub fn op_poseidon2(machine: &mut AvmMachine, instruction: &Instruction) -> Resu
         return Err(avm_err("the input data must be a multiple of 32 bytes"));
     }
 
-    // Charge dynamic cost: baseCost + chunkCost * (len / chunkSize)
-    // Both configs: base=7, chunkCost=350, chunkSize=32
-    let num_chunks = data.len() / 32;
-    let cost = 7u64 + 350 * num_chunks as u64;
-    machine.charge_cost(cost)?;
-
     let result = match config {
-        0 => poseidon2_bn254(&data)?,
-        1 => poseidon2_bls12_381(&data)?,
-        _ => return Err(avm_err(format!("invalid poseidon2 config {config}"))),
+        Poseidon2Config::BN254t2 => poseidon2_bn254(&data)?,
+        Poseidon2Config::BLS12_381t2 => poseidon2_bls12_381(&data)?,
     };
 
     machine.push(AvmValue::Bytes(result))
@@ -2644,40 +2505,6 @@ mod tests {
         );
     }
 
-    /// `EnablePrecheckECDSACurve` (go-algorand v38+, `config/consensus.go`):
-    /// for every genuinely on-curve public key (i.e. every real signature
-    /// produced by legitimate key generation -- the only case any real
-    /// historical transaction could exercise), the flag must have no effect
-    /// on the verify result, in either direction. See the doc comment on
-    /// `ecdsa_verify_secp256r1` for the known limitation that an off-curve
-    /// point can't currently be constructed to test the true divergence.
-    #[test]
-    fn test_ecdsa_verify_secp256r1_precheck_flag_is_a_no_op_for_on_curve_keys() {
-        use p256::ecdsa::{signature::hazmat::PrehashSigner, SigningKey};
-
-        let sk = SigningKey::from_bytes(&[9u8; 32].into()).unwrap();
-        let vk = sk.verifying_key();
-        let msg = [0x11u8; 32];
-        let (sig, _recid) = sk.sign_prehash(&msg).unwrap();
-        let sig_bytes = sig.to_bytes();
-        let encoded = vk.to_sec1_point(false);
-        let x = encoded.x().unwrap();
-        let y = encoded.y().unwrap();
-
-        let with_precheck =
-            ecdsa_verify_secp256r1(&msg, &sig_bytes[..32], &sig_bytes[32..], x, y, true);
-        let without_precheck =
-            ecdsa_verify_secp256r1(&msg, &sig_bytes[..32], &sig_bytes[32..], x, y, false);
-        assert!(
-            with_precheck,
-            "v38+ must verify a genuine on-curve signature"
-        );
-        assert_eq!(
-            with_precheck, without_precheck,
-            "the flag must not change the result for a genuinely on-curve key"
-        );
-    }
-
     #[test]
     fn test_ecdsa_verify_secp256r1_version_gating() {
         // Secp256r1 requires version 7+, should fail on version 5
@@ -3102,9 +2929,9 @@ mod tests {
     }
 
     #[test]
-    fn test_ecdsa_verify_secp256k1_high_s_normalized() {
-        // Test that high-S signatures are normalized and still verify
-        // (matching Go's libsecp256k1 behavior which normalizes internally).
+    fn test_ecdsa_verify_secp256k1_high_s_rejected() {
+        // go's `TestVerifySignatureMalleable` (`crypto/secp256k1/secp256_test.go`):
+        // libsecp256k1 refuses the higher of the two S values.
         use k256::ecdsa::{signature::hazmat::PrehashSigner, SigningKey};
         use k256::elliptic_curve::ops::Reduce;
         use k256::{FieldBytes, Scalar};
@@ -3123,18 +2950,18 @@ mod tests {
         let neg_s = -s_scalar;
         let high_s_bytes = neg_s.to_bytes();
 
-        // Verify with the high-S value -- should still work due to normalization
-        let result = ecdsa_verify_secp256k1(
-            &msg,
-            &r_component,
-            &high_s_bytes,
-            vk.to_sec1_point(false).x().unwrap(),
-            vk.to_sec1_point(false).y().unwrap(),
-        );
-        assert!(
-            result,
-            "secp256k1 verification should succeed after normalizing high-S"
-        );
+        let point = vk.to_sec1_point(false);
+        let verify = |s: &[u8]| {
+            ecdsa_verify_secp256k1(
+                &msg,
+                &r_component,
+                s,
+                point.x().unwrap(),
+                point.y().unwrap(),
+            )
+        };
+        assert!(verify(&s_component));
+        assert!(!verify(&high_s_bytes));
     }
 
     #[test]
@@ -3586,7 +3413,7 @@ mod tests {
         assert!(err(mldsa_code(&msg, &sig, &pk, &ctx, 1))
             .contains("invalid public key size 1312 != 1952"));
         assert!(err(mldsa_code(&msg, &sig, &pk, &ctx, 2))
-            .contains("invalid mldsa config MLDSAConfig(2)"));
+            .contains("mldsa_verify reported non-positive cost 0"));
     }
 
     // go's `TestMLDSAVerifyCost`: 3700 / 5850 + 5 per 64 bytes of the message,
@@ -3702,13 +3529,13 @@ mod tests {
                 .contains("invalid public key size 897 != 1793"),
             "{e}"
         );
-        // go: `invalid falcon config %s` with FalconConfig's stringer text
+        // go's `step`: an unknown config has no cost
         let e = run_prog(14, &falcon_verify_v14_code(msg, &sig512, &pk512, 2))
             .err()
             .expect("errors");
         assert!(
             e.to_string()
-                .contains("invalid falcon config FalconConfig(2)"),
+                .contains("falcon_verify reported non-positive cost 0"),
             "{e}"
         );
     }
@@ -4179,7 +4006,6 @@ mod tests {
             &high_s_bytes,
             vk.to_sec1_point(false).x().unwrap(),
             vk.to_sec1_point(false).y().unwrap(),
-            true,
         );
         assert!(
             result,
@@ -4265,7 +4091,7 @@ mod tests {
         let (sig_raw, _) = sk.sign_prehash(&data).unwrap();
         let raw_bytes = sig_raw.to_bytes();
         assert!(
-            ecdsa_verify_secp256r1(&data, &raw_bytes[..32], &raw_bytes[32..], x, y, true),
+            ecdsa_verify_secp256r1(&data, &raw_bytes[..32], &raw_bytes[32..], x, y),
             "secp256r1 must verify a signature made over the raw 32-byte data"
         );
 
@@ -4273,7 +4099,7 @@ mod tests {
         let (sig_ph, _) = sk.sign_prehash(&prehashed).unwrap();
         let ph_bytes = sig_ph.to_bytes();
         assert!(
-            !ecdsa_verify_secp256r1(&data, &ph_bytes[..32], &ph_bytes[32..], x, y, true),
+            !ecdsa_verify_secp256r1(&data, &ph_bytes[..32], &ph_bytes[32..], x, y),
             "secp256r1 must NOT verify a signature made over SHA-512/256(data) \
              (would indicate an erroneous application-level prehash; BT-294 class)"
         );

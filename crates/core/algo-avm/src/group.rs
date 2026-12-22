@@ -29,9 +29,6 @@ use algo_error::AlgoError;
 
 use crate::eval::{APP_BUDGET_PER_CALL, LOGICSIG_BUDGET};
 
-/// Maximum number of transactions in an atomic group (per go-algorand).
-pub const MAX_GROUP_SIZE: usize = 16;
-
 // ---------------------------------------------------------------------------
 // GroupBudget
 // ---------------------------------------------------------------------------
@@ -70,7 +67,7 @@ impl GroupBudget {
     /// Create a budget with an arbitrary starting `remaining` value.
     ///
     /// Test-only: exercises budget-boundary behavior (e.g. the pre-v4
-    /// static-cost preflight in `eval::static_cost_check`) against small,
+    /// static-cost bound of `check::static_check`) against small,
     /// pinned budget values that the real `LOGICSIG_BUDGET`/
     /// `APP_BUDGET_PER_CALL` constants can't reach.
     #[cfg(test)]
@@ -103,44 +100,6 @@ impl GroupBudget {
     /// Add extra budget (e.g. when an inner app call adds to the pool).
     pub fn add(&mut self, extra: i64) {
         self.remaining += extra;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// GroupContext
-// ---------------------------------------------------------------------------
-
-/// Tracks group-level state during evaluation of an atomic transaction group.
-///
-/// Holds the pooled budget and the current app call index within the group.
-#[derive(Debug)]
-pub struct GroupContext {
-    /// Pooled opcode budget shared across all app calls in the group.
-    pub budget: GroupBudget,
-    /// Total number of app calls in this group.
-    pub num_app_calls: usize,
-    /// Index of the app call currently being evaluated (0-based).
-    pub app_call_index: usize,
-}
-
-impl GroupContext {
-    /// Create a new group context for a group with `num_app_calls` top-level
-    /// application call transactions.
-    pub fn new(num_app_calls: usize) -> Self {
-        debug_assert!(
-            num_app_calls <= MAX_GROUP_SIZE,
-            "num_app_calls ({num_app_calls}) exceeds MAX_GROUP_SIZE ({MAX_GROUP_SIZE})"
-        );
-        GroupContext {
-            budget: GroupBudget::new(num_app_calls),
-            num_app_calls,
-            app_call_index: 0,
-        }
-    }
-
-    /// Advance to the next app call in the group.
-    pub fn advance_app_call(&mut self) {
-        self.app_call_index += 1;
     }
 }
 
@@ -207,25 +166,5 @@ mod tests {
         assert_eq!(budget.remaining(), 1200);
         budget.consume(500).unwrap();
         assert_eq!(budget.remaining(), 700);
-    }
-
-    #[test]
-    fn test_group_context_new() {
-        let ctx = GroupContext::new(4);
-        assert_eq!(ctx.num_app_calls, 4);
-        assert_eq!(ctx.app_call_index, 0);
-        assert_eq!(ctx.budget.remaining(), 2800);
-    }
-
-    #[test]
-    fn test_group_context_advance() {
-        let mut ctx = GroupContext::new(3);
-        assert_eq!(ctx.app_call_index, 0);
-        ctx.advance_app_call();
-        assert_eq!(ctx.app_call_index, 1);
-        ctx.advance_app_call();
-        assert_eq!(ctx.app_call_index, 2);
-        ctx.advance_app_call();
-        assert_eq!(ctx.app_call_index, 3);
     }
 }

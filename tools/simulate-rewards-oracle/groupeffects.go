@@ -64,7 +64,10 @@ type oneAccountLedger struct {
 // newOneAccountLedger opens an in-memory ledger where only sender has funds
 // and adds an empty block 1 to it.
 func newOneAccountLedger(genesisID string, sender basics.Address) (*ledger.Ledger, crypto.Digest, oneAccountLedger) {
-	proto := protocol.ConsensusCurrentVersion
+	return newOneAccountLedgerAt(protocol.ConsensusCurrentVersion, genesisID, sender)
+}
+
+func newOneAccountLedgerAt(proto protocol.ConsensusVersion, genesisID string, sender basics.Address) (*ledger.Ledger, crypto.Digest, oneAccountLedger) {
 	accts := map[basics.Address]basics.AccountData{
 		sender: {Status: basics.Offline, MicroAlgos: basics.MicroAlgos{Raw: 1_000_000_000}},
 		pool:   {Status: basics.NotParticipating, MicroAlgos: basics.MicroAlgos{Raw: config.Consensus[proto].MinBalance}},

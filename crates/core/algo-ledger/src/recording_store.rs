@@ -320,10 +320,6 @@ impl<L: LedgerStore> LedgerStore for RecordingStore<'_, L> {
         self.inner.remove_app_params(app_id);
     }
 
-    fn app_params_created_by(&self, creator: &Address) -> Vec<AppParams> {
-        self.inner.app_params_created_by(creator)
-    }
-
     // ---- App Local States ----
 
     fn get_app_local_state(&self, addr: &Address, app_id: u64) -> Option<AppLocalState> {
@@ -582,10 +578,6 @@ impl<L: LedgerStore> LedgerStore for RecordingStore<'_, L> {
         has
     }
 
-    fn has_asset_params(&self, asset_id: u64) -> bool {
-        self.inner.has_asset_params(asset_id)
-    }
-
     fn has_app_params(&self, app_id: u64) -> bool {
         self.inner.has_app_params(app_id)
     }
@@ -597,10 +589,6 @@ impl<L: LedgerStore> LedgerStore for RecordingStore<'_, L> {
             self.note_miss(addr, app_id, true);
         }
         has
-    }
-
-    fn box_len(&self, app_id: u64, key: &[u8]) -> Option<usize> {
-        self.inner.box_len(app_id, key)
     }
 
     fn retention_config(&self) -> crate::store_trait::RetentionConfig {
@@ -660,18 +648,6 @@ impl<L: LedgerStore> LedgerStore for RecordingStore<'_, L> {
     }
 
     // ---- Trie integration ----
-
-    fn enable_trie(&mut self) {
-        self.inner.enable_trie();
-    }
-
-    fn trie_enabled(&self) -> bool {
-        self.inner.trie_enabled()
-    }
-
-    fn finalize_trie_updates(&mut self) -> Option<[u8; 32]> {
-        self.inner.finalize_trie_updates()
-    }
 
     // ---- Block / Certificate Storage ----
 
@@ -768,20 +744,6 @@ impl<L: LedgerStore> LedgerStore for RecordingStore<'_, L> {
 
     fn online_accounts(&self) -> Vec<(Address, AccountData)> {
         self.inner.online_accounts()
-    }
-
-    fn for_each_online_account_ordered(&self, visit: &mut dyn FnMut(Address, AccountData) -> bool) {
-        self.inner.for_each_online_account_ordered(visit)
-    }
-
-    fn for_each_knock_offline_candidate_ordered(
-        &self,
-        round: u64,
-        challenge_round: u64,
-        visit: &mut dyn FnMut(Address, AccountData) -> bool,
-    ) {
-        self.inner
-            .for_each_knock_offline_candidate_ordered(round, challenge_round, visit)
     }
 
     fn for_each_knock_offline_candidate_page(

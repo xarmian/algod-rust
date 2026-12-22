@@ -2493,7 +2493,7 @@ fn combined_fibonacci_10() {
         0x12, // 42: ==
         0x43, // 43: return
     ];
-    assert!(run_pass(3, code).unwrap());
+    assert!(run_pass(4, code).unwrap());
 }
 
 #[test]

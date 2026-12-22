@@ -36,8 +36,7 @@ use algo_ledger::catchpoint::{
 
 // We import the msgp decoders
 use algo_ledger::catchpoint::msgp_compat::{
-    decode_base_account_data, decode_base_online_account_data, decode_online_round_params_data,
-    decode_resources_data,
+    decode_base_account_data, decode_base_online_account_data, decode_resources_data,
 };
 
 // ---------------------------------------------------------------------------
@@ -49,6 +48,43 @@ fn encode_header(header: &CatchpointFileHeader) -> Vec<u8> {
     rmp_serde::to_vec_named(header).expect("failed to encode header")
 }
 
+/// Serialize a `CatchpointSnapshotChunkV6` to named-key msgpack with its
+/// `msgp.Raw` fields (`b`, the values of `c`, `data`) spliced in, as go writes
+/// them: serde alone writes the `ByteBuf`s as `bin`.
+fn encode_chunk_msgpack(chunk: &CatchpointSnapshotChunkV6) -> Vec<u8> {
+    fn splice(v: &mut rmpv::Value) {
+        if let rmpv::Value::Binary(raw) = v {
+            *v = rmpv::decode::read_value(&mut &raw[..]).unwrap_or(rmpv::Value::Nil);
+        }
+    }
+    let raw = rmp_serde::to_vec_named(chunk).expect("failed to encode chunk");
+    let mut chunk = rmpv::decode::read_value(&mut &raw[..]).unwrap();
+    for (_, records) in chunk_entries(&mut chunk) {
+        let rmpv::Value::Array(records) = records else {
+            continue;
+        };
+        for record in records {
+            for (k, v) in chunk_entries(record) {
+                match k.as_str() {
+                    Some("b" | "data") => splice(v),
+                    Some("c") => chunk_entries(v).iter_mut().for_each(|(_, r)| splice(r)),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    rmpv::encode::write_value(&mut out, &chunk).unwrap();
+    out
+}
+
+fn chunk_entries(v: &mut rmpv::Value) -> &mut Vec<(rmpv::Value, rmpv::Value)> {
+    match v {
+        rmpv::Value::Map(m) => m,
+        other => panic!("not a map: {other}"),
+    }
+}
+
 /// Serialize a `CatchpointSnapshotChunkV6` to named-key msgpack, then
 /// Snappy-compress the result using framing format (matching Go's encoding).
 ///
@@ -56,7 +92,7 @@ fn encode_header(header: &CatchpointFileHeader) -> Vec<u8> {
 /// compression. The frame format starts with a stream identifier chunk
 /// (`0xff` + `sNaPpY`) which the parser uses to detect compressed data.
 fn encode_chunk_snappy(chunk: &CatchpointSnapshotChunkV6) -> Vec<u8> {
-    let raw = rmp_serde::to_vec_named(chunk).expect("failed to encode chunk");
+    let raw = encode_chunk_msgpack(chunk);
     let mut compressed = Vec::new();
     {
         let mut encoder = snap::write::FrameEncoder::new(&mut compressed);
@@ -1358,31 +1394,6 @@ fn test_decode_online_account_data_roundtrip() {
     assert_eq!(decoded.rewards_base, 42);
 }
 
-#[test]
-fn test_decode_online_round_params_roundtrip() {
-    use rmpv::Value;
-
-    let fields = vec![
-        (Value::from("online"), Value::from(5_000_000_000u64)),
-        (Value::from("rwdlvl"), Value::from(12345u64)),
-        (
-            Value::from("proto"),
-            Value::from("https://github.com/algorandfoundation/specs/tree/v41"),
-        ),
-    ];
-    let map = Value::Map(fields);
-    let mut buf = Vec::new();
-    rmpv::encode::write_value(&mut buf, &map).expect("encode");
-
-    let decoded = decode_online_round_params_data(&buf).unwrap();
-    assert_eq!(decoded.online_supply, 5_000_000_000);
-    assert_eq!(decoded.rewards_level, 12345);
-    assert_eq!(
-        decoded.current_protocol,
-        "https://github.com/algorandfoundation/specs/tree/v41"
-    );
-}
-
 // ===========================================================================
 // Chunk with mixed record types
 // ===========================================================================
@@ -1542,7 +1553,7 @@ fn test_snappy_roundtrip() {
         ..Default::default()
     };
 
-    let original_msgpack = rmp_serde::to_vec_named(&chunk).unwrap();
+    let original_msgpack = encode_chunk_msgpack(&chunk);
     let compressed = encode_chunk_snappy(&chunk);
 
     // Verify the Snappy framing header is present

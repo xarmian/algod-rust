@@ -9400,6 +9400,172 @@ impl SqliteLedger {
     }
 }
 
+impl SqliteLedger {
+    /// Enable Merkle trie tracking for this store.
+    ///
+    /// When enabled, mutations to accounts and resources are tracked so that
+    /// the trie can be incrementally updated after each block.
+    pub fn enable_trie(&mut self) {
+        // Try to load persisted trie from DB; fall back to empty on error.
+        if self.load_trie().is_err() {
+            self.trie = Some(crate::merkle_trie::MerkleTrie::new(
+                crate::trie_hash::ELEMENT_SIZE,
+            ));
+        }
+        self.apply_trie_cache_target();
+        self.pre_mutations.clear();
+    }
+
+    /// After a block is applied, process all recorded mutations and update the
+    /// Merkle trie. Returns the new trie root hash, or `None` if the trie is
+    /// not enabled.
+    pub fn finalize_trie_updates(&mut self) -> Option<[u8; 32]> {
+        use crate::trie_hash::{
+            account_hash_v6, extract_raw_affinity, kv_hash_v6, resource_hash_v6_with_kind, HashKind,
+        };
+
+        // Take the trie out of self to avoid borrow conflicts.
+        let mut trie = self.trie.take()?;
+        let mutations = std::mem::take(&mut self.pre_mutations);
+
+        for mutation in mutations {
+            match mutation {
+                SqlitePreMutation::Account { addr, old_data } => {
+                    // Delete old element.
+                    if let Some(old) = old_data.as_ref().filter(|a| !a.is_empty()) {
+                        let old_elem = account_hash_v6(&addr, old);
+                        if let Err(e) = trie.delete(&old_elem) {
+                            tracing::warn!("trie delete account failed: {}", e);
+                        }
+                    }
+                    // Add new element if account still exists.
+                    if let Some(new_data) = self.get_account(&addr).filter(|a| !a.is_empty()) {
+                        let new_elem = account_hash_v6(&addr, &new_data);
+                        if let Err(e) = trie.add(&new_elem) {
+                            tracing::warn!("trie add account failed: {}", e);
+                        }
+                    }
+                }
+                SqlitePreMutation::Resource {
+                    addr,
+                    index,
+                    old_blob,
+                    ctype,
+                    old_affinity,
+                } => {
+                    let kind = if ctype == CTYPE_APP {
+                        HashKind::App
+                    } else {
+                        HashKind::Asset
+                    };
+
+                    // Delete old element using captured old_affinity (from old blob).
+                    if let Some(ref old) = old_blob {
+                        let old_elem =
+                            resource_hash_v6_with_kind(&addr, index, old, old_affinity, kind);
+                        if let Err(e) = trie.delete(&old_elem) {
+                            tracing::warn!("trie delete resource failed: {}", e);
+                        }
+                    }
+
+                    // Read current blob from DB and derive affinity from it,
+                    // matching Go's ResourcesHashBuilderV6 which uses resData.UpdateRound.
+                    let new_blob = self.get_rowid(&addr).and_then(|rowid| {
+                        self.conn
+                            .query_row_cached(
+                                "SELECT data FROM resources WHERE addrid = ?1 AND aidx = ?2 AND ctype = ?3",
+                                params![rowid, index as i64, ctype],
+                                |row| row.get::<_, Vec<u8>>(0),
+                            )
+                            .optional()
+                            .unwrap_or(None)
+                    });
+                    if let Some(ref new) = new_blob {
+                        let new_affinity = extract_raw_affinity(new);
+                        let new_elem =
+                            resource_hash_v6_with_kind(&addr, index, new, new_affinity, kind);
+                        if let Err(e) = trie.add(&new_elem) {
+                            tracing::warn!("trie add resource failed: {}", e);
+                        }
+                    }
+                }
+                SqlitePreMutation::Kv {
+                    full_key,
+                    old_value,
+                } => {
+                    // Delete old trie element if the key previously existed.
+                    if let Some(ref old_val) = old_value {
+                        let old_elem = kv_hash_v6(&full_key, old_val);
+                        if let Err(e) = trie.delete(&old_elem) {
+                            tracing::warn!("trie delete kv failed: {}", e);
+                        }
+                    }
+
+                    // Add new trie element if the key still exists in the kvstore.
+                    let new_value: Option<Vec<u8>> = self
+                        .conn
+                        .query_row_cached(
+                            "SELECT value FROM kvstore WHERE key = ?1",
+                            params![full_key],
+                            |row| row.get::<_, Vec<u8>>(0),
+                        )
+                        .optional()
+                        .unwrap_or(None);
+                    if let Some(ref new_val) = new_value {
+                        let new_elem = kv_hash_v6(&full_key, new_val);
+                        if let Err(e) = trie.add(&new_elem) {
+                            tracing::warn!("trie add kv failed: {}", e);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Note: No H2 cascade needed. Resource trie elements use the resource's
+        // own UpdateRound for affinity (extracted from the blob via extract_raw_affinity),
+        // not the account's. This matches Go's ResourcesHashBuilderV6 which passes
+        // resData.UpdateRound. Account affinity changes do not affect resource elements.
+
+        let root = match trie.root_hash() {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("merkle_trie: root_hash failed during apply: {e}");
+                // Restore the trie so the caller can recover / retry.
+                self.trie = Some(trie);
+                return None;
+            }
+        };
+        self.trie = Some(trie);
+        Some(root)
+    }
+
+    /// How many recent rounds of undo data (pre-images, issue #2148) this
+    /// store retains for `simulate` at a past round; `0` = none.
+    pub fn undo_window(&self) -> u64 {
+        self.undo.window()
+    }
+
+    /// The estimated bytes and the number of rounds of undo data retained.
+    pub fn undo_retained(&self) -> (usize, usize) {
+        self.undo.retained()
+    }
+
+    /// Set the memory budget of the undo data (oldest rounds are evicted
+    /// beyond it). A store without a journal ignores it.
+    pub fn set_undo_budget_bytes(&mut self, budget: usize) {
+        self.undo.set_budget_bytes(budget);
+    }
+
+    /// Set how many recent rounds of undo data are retained; `0` turns the
+    /// journal off. A store without a journal ignores it.
+    pub fn set_undo_window(&mut self, window: u64) {
+        self.undo.set_window(window);
+        if window == 0 {
+            self.undo_capture = None;
+        }
+    }
+}
+
 impl LedgerStore for SqliteLedger {
     type Snapshot = SqliteSnapshot; // SAVEPOINT name + in-memory totals-delta state
 
@@ -9539,19 +9705,6 @@ impl LedgerStore for SqliteLedger {
         self.read_cache.clear();
     }
 
-    fn has_asset_params(&self, asset_id: u64) -> bool {
-        let _st = crate::follow_timing::StateTimer::read();
-        let count: i64 = self
-            .conn
-            .query_row_cached(
-                "SELECT COUNT(*) FROM assetcreators WHERE asset = ?1 AND ctype = ?2",
-                params![asset_id as i64, CTYPE_ASSET],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
-        count > 0
-    }
-
     // ---- App Params ----
 
     fn get_app_params(&self, app_id: u64) -> Option<AppParams> {
@@ -9590,38 +9743,6 @@ impl LedgerStore for SqliteLedger {
             )
             .unwrap_or(0);
         count > 0
-    }
-
-    fn app_params_created_by(&self, creator: &Address) -> Vec<AppParams> {
-        let _st = crate::follow_timing::StateTimer::read();
-        let rowid = match self.get_rowid(creator) {
-            Some(r) => r,
-            None => return Vec::new(),
-        };
-
-        let mut stmt = self
-            .conn
-            .prepare("SELECT aidx, data FROM resources WHERE addrid = ?1 AND ctype = ?2")
-            .expect("prepare app_params_created_by");
-
-        let results: Vec<AppParams> = stmt
-            .query_map(params![rowid, CTYPE_APP], |row| {
-                let data: Vec<u8> = row.get(1)?;
-                Ok(data)
-            })
-            .expect("query app_params_created_by")
-            .filter_map(|r| r.ok())
-            .filter_map(|data| {
-                // Only include blobs with ownership flag.
-                let meta = inspect_resource_blob(&data);
-                if !meta.has_ownership {
-                    return None;
-                }
-                decode_app_params(&data, *creator).ok()
-            })
-            .collect();
-
-        results
     }
 
     // ---- App Local States ----
@@ -9967,25 +10088,6 @@ impl LedgerStore for SqliteLedger {
         self.current_round = round;
     }
 
-    fn undo_window(&self) -> u64 {
-        self.undo.window()
-    }
-
-    fn undo_retained(&self) -> (usize, usize) {
-        self.undo.retained()
-    }
-
-    fn set_undo_budget_bytes(&mut self, budget: usize) {
-        self.undo.set_budget_bytes(budget);
-    }
-
-    fn set_undo_window(&mut self, window: u64) {
-        self.undo.set_window(window);
-        if window == 0 {
-            self.undo_capture = None;
-        }
-    }
-
     fn earliest_simulate_round(&mut self) -> Round {
         self.undo_flush_complete_round();
         self.undo.earliest_start(self.current_round)
@@ -10310,141 +10412,6 @@ impl LedgerStore for SqliteLedger {
     }
 
     // ---- Trie integration ----
-
-    fn enable_trie(&mut self) {
-        // Try to load persisted trie from DB; fall back to empty on error.
-        if self.load_trie().is_err() {
-            self.trie = Some(crate::merkle_trie::MerkleTrie::new(
-                crate::trie_hash::ELEMENT_SIZE,
-            ));
-        }
-        self.apply_trie_cache_target();
-        self.pre_mutations.clear();
-    }
-
-    fn trie_enabled(&self) -> bool {
-        self.trie.is_some()
-    }
-
-    fn finalize_trie_updates(&mut self) -> Option<[u8; 32]> {
-        use crate::trie_hash::{
-            account_hash_v6, extract_raw_affinity, kv_hash_v6, resource_hash_v6_with_kind, HashKind,
-        };
-
-        // Take the trie out of self to avoid borrow conflicts.
-        let mut trie = self.trie.take()?;
-        let mutations = std::mem::take(&mut self.pre_mutations);
-
-        for mutation in mutations {
-            match mutation {
-                SqlitePreMutation::Account { addr, old_data } => {
-                    // Delete old element.
-                    if let Some(old) = old_data.as_ref().filter(|a| !a.is_empty()) {
-                        let old_elem = account_hash_v6(&addr, old);
-                        if let Err(e) = trie.delete(&old_elem) {
-                            tracing::warn!("trie delete account failed: {}", e);
-                        }
-                    }
-                    // Add new element if account still exists.
-                    if let Some(new_data) = self.get_account(&addr).filter(|a| !a.is_empty()) {
-                        let new_elem = account_hash_v6(&addr, &new_data);
-                        if let Err(e) = trie.add(&new_elem) {
-                            tracing::warn!("trie add account failed: {}", e);
-                        }
-                    }
-                }
-                SqlitePreMutation::Resource {
-                    addr,
-                    index,
-                    old_blob,
-                    ctype,
-                    old_affinity,
-                } => {
-                    let kind = if ctype == CTYPE_APP {
-                        HashKind::App
-                    } else {
-                        HashKind::Asset
-                    };
-
-                    // Delete old element using captured old_affinity (from old blob).
-                    if let Some(ref old) = old_blob {
-                        let old_elem =
-                            resource_hash_v6_with_kind(&addr, index, old, old_affinity, kind);
-                        if let Err(e) = trie.delete(&old_elem) {
-                            tracing::warn!("trie delete resource failed: {}", e);
-                        }
-                    }
-
-                    // Read current blob from DB and derive affinity from it,
-                    // matching Go's ResourcesHashBuilderV6 which uses resData.UpdateRound.
-                    let new_blob = self.get_rowid(&addr).and_then(|rowid| {
-                        self.conn
-                            .query_row_cached(
-                                "SELECT data FROM resources WHERE addrid = ?1 AND aidx = ?2 AND ctype = ?3",
-                                params![rowid, index as i64, ctype],
-                                |row| row.get::<_, Vec<u8>>(0),
-                            )
-                            .optional()
-                            .unwrap_or(None)
-                    });
-                    if let Some(ref new) = new_blob {
-                        let new_affinity = extract_raw_affinity(new);
-                        let new_elem =
-                            resource_hash_v6_with_kind(&addr, index, new, new_affinity, kind);
-                        if let Err(e) = trie.add(&new_elem) {
-                            tracing::warn!("trie add resource failed: {}", e);
-                        }
-                    }
-                }
-                SqlitePreMutation::Kv {
-                    full_key,
-                    old_value,
-                } => {
-                    // Delete old trie element if the key previously existed.
-                    if let Some(ref old_val) = old_value {
-                        let old_elem = kv_hash_v6(&full_key, old_val);
-                        if let Err(e) = trie.delete(&old_elem) {
-                            tracing::warn!("trie delete kv failed: {}", e);
-                        }
-                    }
-
-                    // Add new trie element if the key still exists in the kvstore.
-                    let new_value: Option<Vec<u8>> = self
-                        .conn
-                        .query_row_cached(
-                            "SELECT value FROM kvstore WHERE key = ?1",
-                            params![full_key],
-                            |row| row.get::<_, Vec<u8>>(0),
-                        )
-                        .optional()
-                        .unwrap_or(None);
-                    if let Some(ref new_val) = new_value {
-                        let new_elem = kv_hash_v6(&full_key, new_val);
-                        if let Err(e) = trie.add(&new_elem) {
-                            tracing::warn!("trie add kv failed: {}", e);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Note: No H2 cascade needed. Resource trie elements use the resource's
-        // own UpdateRound for affinity (extracted from the blob via extract_raw_affinity),
-        // not the account's. This matches Go's ResourcesHashBuilderV6 which passes
-        // resData.UpdateRound. Account affinity changes do not affect resource elements.
-
-        let root = match trie.root_hash() {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!("merkle_trie: root_hash failed during apply: {e}");
-                // Restore the trie so the caller can recover / retry.
-                self.trie = Some(trie);
-                return None;
-            }
-        };
-        self.trie = Some(trie);
-        Some(root)
-    }
 
     // ---- Block / Certificate Storage ----
 
@@ -10844,10 +10811,15 @@ impl LedgerStore for SqliteLedger {
         max_rows: usize,
         visit: &mut dyn FnMut(Address, AccountData) -> bool,
     ) -> Option<Address> {
-        // Issue #1895: keyset-paginated twin of
-        // `for_each_knock_offline_candidate_ordered` (same selection, same
-        // order, resumable strictly after `after`), so the proposer can drop
-        // the ledger mutex between bounded chunks.
+        // Issue #1895: paginated by address (resumable strictly after
+        // `after`), so the proposer can drop the ledger mutex between bounded
+        // chunks.
+        //
+        // Issue #1885: answer from the candidate index; only candidates are
+        // read and decoded. Addresses with uncommitted writes (this block /
+        // scratch pass) or unsettled entries are never answered from the
+        // index: they are re-read from the connection, which sees (and
+        // correctly rolls back) the in-flight writes.
         let max_rows = max_rows.max(1);
         self.ensure_knock_index();
         let mut overlay = self.knock_pending_addresses();
@@ -10861,6 +10833,8 @@ impl LedgerStore for SqliteLedger {
             };
             index.candidates(round, challenge_round, &overlay, limit)
         };
+        // Beyond the threshold most of the online set is a candidate: streaming
+        // it is cheaper than a point lookup per candidate.
         let Some(mut order) = candidates else {
             return self.online_account_page(after, max_rows, visit);
         };
@@ -10886,51 +10860,6 @@ impl LedgerStore for SqliteLedger {
             }
         }
         None
-    }
-
-    fn for_each_knock_offline_candidate_ordered(
-        &self,
-        round: u64,
-        challenge_round: u64,
-        visit: &mut dyn FnMut(Address, AccountData) -> bool,
-    ) {
-        // Issue #1885: answer from the candidate index; only candidates are
-        // read and decoded. Addresses with uncommitted writes (this block /
-        // scratch pass) or unsettled entries are never answered from the
-        // index: they are re-read from the connection, which sees (and
-        // correctly rolls back) the in-flight writes.
-        self.ensure_knock_index();
-        let mut overlay = self.knock_pending_addresses();
-        let candidates = {
-            let guard = self.knock_index.borrow();
-            let index = guard.as_ref().expect("built above");
-            overlay.extend(index.unsettled.iter().copied());
-            let limit = match self.knock_fallback_divisor {
-                0 => usize::MAX,
-                d => index.len() / d,
-            };
-            index.candidates(round, challenge_round, &overlay, limit)
-        };
-        // Beyond the threshold most of the online set is a candidate: streaming
-        // it is cheaper than a point lookup per candidate.
-        let Some(mut order) = candidates else {
-            self.for_each_online_account_ordered(visit);
-            return;
-        };
-        order.extend(overlay.iter().map(|a| a.0));
-        for a in order {
-            let addr = Address(a);
-            let Some(acct) = self.get_account(&addr) else {
-                continue;
-            };
-            // Same membership as the full ordered stream.
-            if account_nob_i64(&acct) <= 0 || acct.status != AccountStatus::Online {
-                continue;
-            }
-            if !visit(addr, acct) {
-                return;
-            }
-        }
     }
 
     fn put_voters_snapshot(
@@ -12661,7 +12590,7 @@ mod tests {
             },
         );
 
-        assert!(ledger.has_asset_params(10));
+        assert!(ledger.get_asset_params(10).is_some());
         let loaded = ledger.get_asset_params(10).unwrap();
         assert_eq!(loaded.params.total, 1_000_000);
         assert_eq!(loaded.params.decimals, 6);
@@ -12669,7 +12598,7 @@ mod tests {
         assert_eq!(loaded.creator, creator);
 
         ledger.remove_asset_params(10);
-        assert!(!ledger.has_asset_params(10));
+        assert!(ledger.get_asset_params(10).is_none());
     }
 
     #[test]
@@ -12706,7 +12635,7 @@ mod tests {
         assert_eq!(loaded.extra_program_pages, 1);
 
         // Test app_params_created_by
-        let created = ledger.app_params_created_by(&creator);
+        let created = ledger.created_apps_for_addr(&creator);
         assert_eq!(created.len(), 1);
 
         ledger.remove_app_params(20);
@@ -15223,12 +15152,12 @@ mod tests {
         assert!(!loaded_holding.frozen);
 
         // Verify has_* methods work.
-        assert!(ledger.has_asset_params(70));
+        assert!(ledger.get_asset_params(70).is_some());
         assert!(ledger.has_asset_holding(&addr, 70));
 
         // Remove holding — asset params should survive.
         ledger.remove_asset_holding(&addr, 70);
-        assert!(ledger.has_asset_params(70));
+        assert!(ledger.get_asset_params(70).is_some());
         assert!(!ledger.has_asset_holding(&addr, 70));
 
         let loaded_params2 = ledger.get_asset_params(70).unwrap();
@@ -15266,7 +15195,7 @@ mod tests {
             },
         );
 
-        assert!(ledger.has_asset_params(80));
+        assert!(ledger.get_asset_params(80).is_some());
         assert!(ledger.has_asset_holding(&addr, 80));
 
         let loaded_params = ledger.get_asset_params(80).unwrap();
@@ -15280,7 +15209,7 @@ mod tests {
 
         // Remove params — holding should survive.
         ledger.remove_asset_params(80);
-        assert!(!ledger.has_asset_params(80));
+        assert!(ledger.get_asset_params(80).is_none());
         assert!(ledger.has_asset_holding(&addr, 80));
 
         let loaded_holding2 = ledger.get_asset_holding(&addr, 80).unwrap();
@@ -15306,7 +15235,7 @@ mod tests {
         ledger.set_account(&addr, AccountData::default());
 
         assert!(
-            !ledger.has_asset_params(90),
+            ledger.get_asset_params(90).is_none(),
             "never-set params must report absent"
         );
 
@@ -15319,7 +15248,7 @@ mod tests {
             },
         );
         assert!(
-            ledger.has_asset_params(90),
+            ledger.get_asset_params(90).is_some(),
             "an explicitly-set zero-valued AssetParams must still report present"
         );
         assert_eq!(
@@ -15330,7 +15259,7 @@ mod tests {
         // "del": removing it afterward must report absent again.
         ledger.remove_asset_params(90);
         assert!(
-            !ledger.has_asset_params(90),
+            ledger.get_asset_params(90).is_none(),
             "removed params must report absent, distinct from present-but-empty"
         );
     }
@@ -15424,7 +15353,6 @@ mod tests {
 
         let mut ledger = SqliteLedger::open_in_memory().unwrap();
         ledger.enable_trie();
-        assert!(ledger.trie_enabled());
 
         // Add some accounts.
         let addr1 = Address([20u8; 32]);
@@ -15489,7 +15417,6 @@ mod tests {
 
         // Now enable trie — should rebuild from DB since no persisted trie exists.
         ledger.enable_trie();
-        assert!(ledger.trie_enabled());
 
         let trie = ledger.trie.as_mut().unwrap();
         let root = trie.root_hash().unwrap();
@@ -15651,6 +15578,13 @@ mod tests {
             },
         );
         ledger.set_account(&fee_sink, AccountData::default());
+        ledger.set_account(
+            &Address(crate::avm_context::app_address(app_id)),
+            AccountData {
+                micro_algos: 1_000_000,
+                ..Default::default()
+            },
+        );
         ledger.set_app_params(
             app_id,
             AppParams {
@@ -16066,6 +16000,13 @@ mod tests {
             },
         );
         ledger.set_account(&fee_sink, AccountData::default());
+        ledger.set_account(
+            &Address(crate::avm_context::app_address(app_id)),
+            AccountData {
+                micro_algos: 1_000_000,
+                ..Default::default()
+            },
+        );
         ledger.set_app_params(
             app_id,
             AppParams {
@@ -18310,13 +18251,13 @@ mod tests {
         assert_eq!(asset.params.total, 42);
         assert_eq!(asset.params.unit_name, b"ARC");
 
-        let apps_by_creator = ledger.app_params_created_by(&creator);
+        let apps_by_creator = ledger.created_apps_for_addr(&creator);
         assert_eq!(
             apps_by_creator.len(),
             1,
             "app creatable index must survive close/reopen"
         );
-        assert_eq!(apps_by_creator[0].approval_program, vec![0x06]);
+        assert_eq!(apps_by_creator[0].1.approval_program, vec![0x06]);
     }
 
     #[test]
@@ -18973,7 +18914,10 @@ mod tests {
             CatchpointImporter::new(&ledger.conn, "5000#TEST".to_string(), REWARD_UNITS);
         importer.prepare_staging().unwrap();
         importer
-            .import_chunks(vec![Ok((1, chunk))].into_iter(), 1)
+            .import_entries(
+                [Ok(crate::catchpoint::CatchpointEntry::Chunk(chunk))].into_iter(),
+                |_| {},
+            )
             .unwrap();
         let header = CatchpointFileHeader {
             version: 131,

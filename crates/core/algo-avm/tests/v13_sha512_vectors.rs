@@ -22,31 +22,17 @@
 //!
 //! Consumes vectors captured from go-algorand's underlying `crypto/sha512`
 //! primitive (the same one `data/transactions/logic/crypto.go:128` calls into)
-//! and drives them through the Rust AVM opcode handler directly.
-//!
-//! These tests exercise the handler directly with a pre-pushed stack; the
+//! and runs the opcode on them, with a pre-pushed stack; the
 //! end-to-end v13 program path is covered by `v13_gating_matrix.rs`.
 
-use algo_avm::bytecode::{Immediates, Instruction};
+use algo_avm::context::NullContext;
 use algo_avm::machine::ExecMode;
-use algo_avm::ops::crypto::op_sha512;
-use algo_avm::{parse, AvmMachine, AvmValue, Program};
+use algo_avm::{parse, AvmMachine, AvmValue};
 
-fn empty_program() -> Program {
-    parse(&[0x01]).expect("v1 empty program must parse")
-}
-
+/// A machine about to run the opcode, the only one of the program.
 fn new_machine(budget: i64) -> AvmMachine {
-    AvmMachine::new(empty_program(), ExecMode::LogicSig, budget)
-}
-
-fn fake_instr() -> Instruction {
-    Instruction {
-        opcode: 0x87,
-        sub_opcode: None,
-        offset: 0,
-        immediates: Immediates::None,
-    }
+    let program = parse(&[13, 0x87]).expect("parses");
+    AvmMachine::new(program, ExecMode::LogicSig, budget)
 }
 
 #[derive(serde::Deserialize)]
@@ -79,7 +65,8 @@ fn sha512_parity_all_fixture_vectors() {
         let mut machine = new_machine(32_000_000);
         machine.push(AvmValue::Bytes(input)).expect("push input");
 
-        op_sha512(&mut machine, &fake_instr())
+        machine
+            .step(&mut NullContext)
             .unwrap_or_else(|e| panic!("op_sha512 failed on vector {}: {e}", v.name));
 
         let top = machine.pop_bytes().expect("pop result");
@@ -103,7 +90,7 @@ fn sha512_costs_15_plus_2_per_32_byte_chunk() {
     // size 0 -> 15
     let mut machine = new_machine(starting_budget);
     machine.push(AvmValue::Bytes(vec![])).unwrap();
-    op_sha512(&mut machine, &fake_instr()).unwrap();
+    machine.step(&mut NullContext).unwrap();
     assert_eq!(
         starting_budget - machine.budget,
         15,
@@ -113,7 +100,7 @@ fn sha512_costs_15_plus_2_per_32_byte_chunk() {
     // size 1 -> 17
     let mut machine = new_machine(starting_budget);
     machine.push(AvmValue::Bytes(vec![0xaa])).unwrap();
-    op_sha512(&mut machine, &fake_instr()).unwrap();
+    machine.step(&mut NullContext).unwrap();
     assert_eq!(
         starting_budget - machine.budget,
         17,
@@ -123,7 +110,7 @@ fn sha512_costs_15_plus_2_per_32_byte_chunk() {
     // size 64 -> 19
     let mut machine = new_machine(starting_budget);
     machine.push(AvmValue::Bytes(vec![0xaa; 64])).unwrap();
-    op_sha512(&mut machine, &fake_instr()).unwrap();
+    machine.step(&mut NullContext).unwrap();
     assert_eq!(
         starting_budget - machine.budget,
         19,
@@ -133,7 +120,7 @@ fn sha512_costs_15_plus_2_per_32_byte_chunk() {
     // size 1000 -> 79
     let mut machine = new_machine(starting_budget);
     machine.push(AvmValue::Bytes(vec![0xaa; 1000])).unwrap();
-    op_sha512(&mut machine, &fake_instr()).unwrap();
+    machine.step(&mut NullContext).unwrap();
     assert_eq!(
         starting_budget - machine.budget,
         79,
@@ -146,5 +133,5 @@ fn sha512_budget_exhaustion_is_an_error() {
     // Budget less than the base cost of 15: must error.
     let mut machine = new_machine(10);
     machine.push(AvmValue::Bytes(vec![])).unwrap();
-    assert!(op_sha512(&mut machine, &fake_instr()).is_err());
+    assert!(machine.step(&mut NullContext).is_err());
 }

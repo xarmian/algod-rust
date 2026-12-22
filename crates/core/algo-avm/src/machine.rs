@@ -78,9 +78,6 @@ const MAX_STACK_DEPTH: usize = 1000;
 /// Number of scratch space slots.
 const SCRATCH_SPACE_SIZE: usize = 256;
 
-/// Maximum call stack depth.
-const MAX_CALL_STACK_DEPTH: usize = 256;
-
 /// A value on the AVM stack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AvmValue {
@@ -243,24 +240,16 @@ pub struct AvmMachine {
     pub finished: bool,
     /// Final result: true = pass (approve), false = reject.
     pub pass: bool,
-    /// Byte offset just past the last instruction (valid branch-to-end target).
-    pub(crate) end_of_program_offset: usize,
     /// Tracks which opcode bytes have been executed during this run.
     pub opcode_hits: [bool; 256],
     /// Set by `callsub` when the branch target is a `proto` instruction.
     /// Cleared by `proto` after checking. Mirrors Go's `cx.fromCallsub`.
     pub from_callsub: bool,
-    /// Test-only seam: when set, cost-charging resolves opcode specs
-    /// against this table instead of the real production `OPCODE_TABLE`.
-    /// Lets unit tests pin `step`/`step_with_tracer`'s exact cost-resolution
-    /// logic against a private table with a deliberately mismatched
-    /// sub-opcode cost (see issue #698) -- the production table has no such
-    /// mismatch today (every `app_box_*` sub-opcode and the `0xd4` prefix
-    /// stub declare the same `CostKind::Static(1)`), so there is otherwise
-    /// no externally observable divergence to regression-test against.
-    /// Does not exist in non-test builds; absent from the public API.
-    #[cfg(test)]
-    cost_table_override: Option<&'static [Option<opcode::OpSpec>; 256]>,
+    /// Where the running instruction jumps (go's `cx.nextpc`), as an
+    /// instruction index: a jump to the instruction itself is a jump too.
+    pub(crate) next_pc: Option<usize>,
+    /// The protocol's `LogicSigVersion`.
+    pub logic_sig_version: u64,
 }
 
 impl AvmMachine {
@@ -273,13 +262,6 @@ impl AvmMachine {
         for _ in 0..SCRATCH_SPACE_SIZE {
             scratch.push(AvmValue::Uint64(0));
         }
-        // Compute end-of-program byte offset (after last instruction + its immediates).
-        let end_of_program_offset = if let Some(last) = program.instructions.last() {
-            let imm_len = crate::validator::immediate_byte_len(&last.immediates);
-            last.offset + 1 + imm_len
-        } else {
-            0
-        };
         AvmMachine {
             stack: Vec::new(),
             call_stack: Vec::new(),
@@ -295,28 +277,11 @@ impl AvmMachine {
             program: std::sync::Arc::new(program),
             finished: false,
             pass: false,
-            end_of_program_offset,
             opcode_hits: [false; 256],
             from_callsub: false,
-            #[cfg(test)]
-            cost_table_override: None,
+            next_pc: None,
+            logic_sig_version: u64::from(opcode::MAX_AVM_VERSION),
         }
-    }
-
-    /// Resolve the [`opcode::OpSpec`] to use for cost-charging `(opcode_byte,
-    /// sub_opcode)`. Always [`opcode::resolve_spec`] (the real production
-    /// table) except in test builds where [`Self::cost_table_override`] has
-    /// been set.
-    fn resolve_cost_spec(
-        &self,
-        opcode_byte: u8,
-        sub_opcode: Option<u8>,
-    ) -> Option<&'static opcode::OpSpec> {
-        #[cfg(test)]
-        if let Some(table) = self.cost_table_override {
-            return opcode::resolve_spec_in(table, opcode_byte, sub_opcode);
-        }
-        opcode::resolve_spec(opcode_byte, sub_opcode)
     }
 
     /// Mark `instr` as the instruction being executed (see
@@ -329,11 +294,11 @@ impl AvmMachine {
     /// The spec of the instruction being executed, if any.
     fn current_spec(&self) -> Option<&'static opcode::OpSpec> {
         let (byte, sub) = self.current_instr?;
-        self.resolve_cost_spec(byte, sub)
+        opcode::resolve_spec(byte, sub)
     }
 
     /// The current opcode's mnemonic (`""` outside an instruction).
-    fn current_op_name(&self) -> &'static str {
+    pub(crate) fn current_op_name(&self) -> &'static str {
         self.current_spec().map_or("", |spec| spec.name)
     }
 
@@ -343,10 +308,7 @@ impl AvmMachine {
     /// error is built here (see [`AvmMachine::arg_gate_error`]).
     #[inline(always)]
     fn arg_gate_passes(&self, instr: &Instruction) -> bool {
-        if instr.sub_opcode.is_some() {
-            return true;
-        }
-        let Some(types) = crate::arg_gate::gate_for(instr.opcode, self.version) else {
+        let Some(types) = crate::arg_gate::gate_for(instr, self.version) else {
             return true;
         };
         let len = self.stack.len();
@@ -367,14 +329,11 @@ impl AvmMachine {
         true
     }
 
-    /// Whether go lets `opcode` run in this machine's mode: the version-dependent
-    /// mode sets (`ed25519verify`) and the opcodes the argument gate lists as
-    /// application-only, whose mode error precedes their argument gate in a
-    /// LogicSig.
+    /// Whether go lets `opcode` run in this machine's mode.
     #[inline(always)]
-    fn mode_permits(&self, opcode: u8) -> bool {
-        crate::arg_gate::mode_allows(opcode, self.version, self.mode)
-            && !(self.mode == ExecMode::LogicSig && crate::arg_gate::app_only(opcode))
+    fn mode_permits(&self, instr: &Instruction) -> bool {
+        opcode::resolve_spec(instr.opcode, instr.sub_opcode)
+            .is_none_or(|spec| crate::arg_gate::mode_allows(spec, self.version, self.mode))
     }
 
     /// go's `<op> not allowed in current mode` for the instruction being
@@ -394,7 +353,7 @@ impl AvmMachine {
     #[cold]
     #[inline(never)]
     fn arg_gate_error(&self, instr: &Instruction) -> AlgoError {
-        let types = crate::arg_gate::gate_for(instr.opcode, self.version).unwrap_or(&[]);
+        let types = crate::arg_gate::gate_for(instr, self.version).unwrap_or(&[]);
         let name = self.current_op_name();
         if self.stack.len() < types.len() {
             return AlgoError::Avm {
@@ -424,62 +383,81 @@ impl AvmMachine {
     /// Pure-opcode tests can pass `&mut NullContext`.
     pub fn step(&mut self, ctx: &mut dyn AvmContext) -> Result<(), AlgoError> {
         let program = std::sync::Arc::clone(&self.program);
-        let result = self.step_inner(&program, ctx);
+        let result = self.step_inner(&program, ctx, None);
         // No instruction is current once it ran (or failed): a pop outside an
         // instruction must not print a stale mnemonic.
         self.current_instr = None;
         result
     }
 
-    fn step_inner(&mut self, program: &Program, ctx: &mut dyn AvmContext) -> Result<(), AlgoError> {
+    /// One instruction, as go's `step` runs it: the mode, the arguments, the
+    /// cost, the opcode, its results. The tracer hears of it before and after.
+    #[inline(always)]
+    fn step_inner(
+        &mut self,
+        program: &Program,
+        ctx: &mut dyn AvmContext,
+        mut tracer: Option<&mut dyn EvalTracer>,
+    ) -> Result<(), AlgoError> {
         if self.finished {
             return Err(AlgoError::Avm {
                 message: "step called after execution finished".to_string(),
             });
         }
-
-        // If PC is past end of instructions, program finishes.
-        if self.pc >= program.instructions.len() {
+        let Some(instr) = program.instructions.get(self.pc) else {
             return self.finish_implicit();
-        }
-
-        let instr = &program.instructions[self.pc];
-        let old_pc = self.pc;
-
-        // Record opcode hit for coverage tracking.
+        };
         self.opcode_hits[instr.opcode as usize] = true;
         self.begin_instruction(instr);
+        if let Some(t) = tracer.as_deref_mut() {
+            t.before_opcode(self.byte_pc(), instr.opcode);
+        }
+        let result = self.execute(instr, ctx, tracer.is_some());
+        if let Some(t) = tracer {
+            // Before `after_opcode`, which closes the opcode's trace unit.
+            if let Ok(Some(slot)) = result {
+                t.record_scratch_write(slot);
+            }
+            let error = result.as_ref().err().map(AlgoError::to_string);
+            t.after_opcode(
+                self.byte_pc(),
+                instr.opcode,
+                &self.stack,
+                &self.scratch,
+                error.as_deref(),
+            );
+        }
+        result?;
+        self.pc = self.next_pc.take().unwrap_or(self.pc + 1);
+        Ok(())
+    }
 
-        // go checks the opcode's run mode for the program's version first
-        // (`<op> not allowed in current mode`), then the arguments, both
-        // before the cost is charged.
-        if !self.mode_permits(instr.opcode) {
+    /// Returns the scratch slot the instruction wrote, for a tracer.
+    #[inline(always)]
+    fn execute(
+        &mut self,
+        instr: &Instruction,
+        ctx: &mut dyn AvmContext,
+        traced: bool,
+    ) -> Result<Option<usize>, AlgoError> {
+        if !self.mode_permits(instr) {
             return Err(self.mode_error());
         }
         if !self.arg_gate_passes(instr) {
             return Err(self.arg_gate_error(instr));
         }
-
-        // Charge static cost. Must resolve through `resolve_spec` (not the
-        // bare prefix-byte `lookup`) so a multi-byte "prefix opcode" family
-        // (e.g. `app_box_*` at 0xd4) charges its actual sub-opcode's own
-        // declared cost, not the synthetic prefix-family stub's -- see
-        // issue #698.
-        if let Some(cost) = self.instruction_cost(instr) {
-            self.charge_cost(cost)?;
-        }
-        // Other dynamic costs are charged by the handler.
-
-        // Dispatch to opcode handler.
+        // `stores` takes the slot from the stack, so it is read before the opcode
+        // runs.
+        let slot = traced
+            .then(|| scratch_write_slot(instr, &self.stack))
+            .flatten();
+        self.charge_cost(self.instruction_cost(instr)?)?;
         ops::dispatch(self, instr, ctx)?;
         self.check_produced_sizes(instr)?;
-
-        // If the handler didn't change the PC (no branch), advance by 1.
-        if !self.finished && self.pc == old_pc {
-            self.pc += 1;
+        if self.stack.len() > MAX_STACK_DEPTH {
+            return Err(Self::stack_overflow_error());
         }
-
-        Ok(())
+        Ok(slot)
     }
 
     /// Run the program to completion. Returns `true` for pass, `false` for reject.
@@ -490,7 +468,7 @@ impl AvmMachine {
         // One reference count for the whole run, not one per instruction.
         let program = std::sync::Arc::clone(&self.program);
         while !self.finished {
-            let result = self.step_inner(&program, ctx);
+            let result = self.step_inner(&program, ctx, None);
             self.current_instr = None;
             result?;
         }
@@ -507,135 +485,9 @@ impl AvmMachine {
         tracer: &mut dyn EvalTracer,
     ) -> Result<(), AlgoError> {
         let program = std::sync::Arc::clone(&self.program);
-        let result = self.step_with_tracer_inner(&program, ctx, tracer);
+        let result = self.step_inner(&program, ctx, Some(tracer));
         self.current_instr = None;
         result
-    }
-
-    fn step_with_tracer_inner(
-        &mut self,
-        program: &Program,
-        ctx: &mut dyn AvmContext,
-        tracer: &mut dyn EvalTracer,
-    ) -> Result<(), AlgoError> {
-        if self.finished {
-            return Err(AlgoError::Avm {
-                message: "step called after execution finished".to_string(),
-            });
-        }
-
-        // If PC is past end of instructions, program finishes.
-        if self.pc >= program.instructions.len() {
-            return self.finish_implicit();
-        }
-
-        let instr = &program.instructions[self.pc];
-        let old_pc = self.pc;
-        // go's tracer reports the program counter as a BYTE offset into the
-        // program (the version header counts), not an instruction index.
-        let old_byte_pc = self.byte_pc();
-
-        // Record opcode hit for coverage tracking.
-        self.opcode_hits[instr.opcode as usize] = true;
-        self.begin_instruction(instr);
-
-        // Tracer: before opcode (called before cost charge so budget-
-        // exhaustion opcodes are visible in the trace, matching go-algorand).
-        tracer.before_opcode(old_byte_pc, instr.opcode);
-
-        // Mode, then arguments, both before the cost (see `step_inner`).
-        if !self.mode_permits(instr.opcode) {
-            let e = self.mode_error();
-            let msg = e.to_string();
-            tracer.after_opcode(
-                old_byte_pc,
-                instr.opcode,
-                &self.stack,
-                &self.scratch,
-                Some(&msg),
-            );
-            return Err(e);
-        }
-        if !self.arg_gate_passes(instr) {
-            let e = self.arg_gate_error(instr);
-            let msg = e.to_string();
-            tracer.after_opcode(
-                old_byte_pc,
-                instr.opcode,
-                &self.stack,
-                &self.scratch,
-                Some(&msg),
-            );
-            return Err(e);
-        }
-
-        // After the argument gate (no stack-dependent precompute before the
-        // underflow check): capture the scratch slot a `store`/`stores` instruction is about to
-        // write, *before* dispatch mutates the stack/immediates state (issue
-        // #1225). Reported to the tracer only if dispatch actually succeeds
-        // (see below) -- go-algorand's tracer only records the write once the
-        // opcode has actually run. `store`'s slot is a static immediate;
-        // `stores`' slot is popped dynamically from the stack (value on top,
-        // index directly beneath it -- see `ops::stack::op_stores`), so it
-        // must be read from the pre-dispatch stack here since `ops::dispatch`
-        // does not currently thread a tracer through to the opcode handlers.
-        let scratch_write_slot = scratch_write_slot(instr, &self.stack);
-
-        // Charge static cost. Must resolve through `resolve_spec` (not the
-        // bare prefix-byte `lookup`) so a multi-byte "prefix opcode" family
-        // (e.g. `app_box_*` at 0xd4) charges its actual sub-opcode's own
-        // declared cost, not the synthetic prefix-family stub's -- see
-        // issue #698.
-        if let Some(cost) = self.instruction_cost(instr) {
-            if let Err(e) = self.charge_cost(cost) {
-                let msg = e.to_string();
-                tracer.after_opcode(
-                    old_byte_pc,
-                    instr.opcode,
-                    &self.stack,
-                    &self.scratch,
-                    Some(&msg),
-                );
-                return Err(e);
-            }
-        }
-
-        // Dispatch to opcode handler. go's `step()` runs its result-size
-        // check before the tracer's `AfterOpcode`, which gets that error.
-        let result =
-            ops::dispatch(self, instr, ctx).and_then(|()| self.check_produced_sizes(instr));
-
-        // Tracer: after opcode (with error if any).
-        match &result {
-            Ok(()) => {
-                // Report the scratch write (if any) before `after_opcode` so
-                // a tracer building its opcode trace unit inside
-                // `after_opcode` can incorporate it into that same unit.
-                if let Some(slot) = scratch_write_slot {
-                    tracer.record_scratch_write(slot);
-                }
-                tracer.after_opcode(old_byte_pc, instr.opcode, &self.stack, &self.scratch, None);
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                tracer.after_opcode(
-                    old_byte_pc,
-                    instr.opcode,
-                    &self.stack,
-                    &self.scratch,
-                    Some(&msg),
-                );
-            }
-        }
-
-        result?;
-
-        // If the handler didn't change the PC (no branch), advance by 1.
-        if !self.finished && self.pc == old_pc {
-            self.pc += 1;
-        }
-
-        Ok(())
     }
 
     /// Run the program to completion with tracer callbacks.
@@ -650,24 +502,19 @@ impl AvmMachine {
     ) -> Result<bool, AlgoError> {
         let program = std::sync::Arc::clone(&self.program);
         while !self.finished {
-            let result = self.step_with_tracer_inner(&program, ctx, tracer);
+            let result = self.step_inner(&program, ctx, Some(tracer));
             self.current_instr = None;
             result?;
         }
         Ok(self.pass)
     }
 
-    /// go's `cx.pc`: the BYTE offset of the current instruction in the whole
-    /// program (the version byte counts), which is what an `EvalError`'s
-    /// `pc=` reports. Past the last instruction (the implicit end of the
-    /// program) it is the program length, like go's.
+    /// The program counter as go counts it: a byte offset into the program.
     pub fn byte_pc(&self) -> usize {
-        // The version header is a uvarint: one byte below 128, two above.
-        let header = if self.version < 128 { 1 } else { 2 };
-        header
+        self.program.header_len
             + match self.program.instructions.get(self.pc) {
                 Some(instr) => instr.offset,
-                None => self.end_of_program_offset,
+                None => self.program.code_len,
             }
     }
 
@@ -683,12 +530,10 @@ impl AvmMachine {
         }
     }
 
-    /// Push a value onto the stack.
+    /// Push a value; the depth is checked once the instruction is done, as go
+    /// does.
     #[inline]
     pub fn push(&mut self, val: AvmValue) -> Result<(), AlgoError> {
-        if self.stack.len() >= MAX_STACK_DEPTH {
-            return Err(Self::stack_overflow_error());
-        }
         self.stack.push(val);
         Ok(())
     }
@@ -697,7 +542,7 @@ impl AvmMachine {
     #[inline(never)]
     fn stack_overflow_error() -> AlgoError {
         AlgoError::Avm {
-            message: format!("stack overflow: depth exceeds {MAX_STACK_DEPTH}"),
+            message: "stack overflow".to_string(),
         }
     }
 
@@ -761,10 +606,6 @@ impl AvmMachine {
         }
     }
 
-    /// The cost to charge before `instr` runs: its static cost, or for the v14
-    /// length-costed opcodes the cost computed from the stack
-    /// ([`crate::cost14`], go's `deets.Cost(program, pc, stack)`). `None` when
-    /// the handler charges its own dynamic cost.
     /// go's `step()` (`data/transactions/logic/eval.go`), after an opcode
     /// succeeds: each value it returned (the top `len(spec.Return.Types)`
     /// stack entries) must be at most `maxStringSize` bytes, else
@@ -774,16 +615,19 @@ impl AvmMachine {
     ///
     /// `stack_pushes` equals go's return count for every opcode go checks
     /// here. The `-1` (dynamic) entries are go's `trusted` opcodes (`dupn`,
-    /// `pushbytess`, `pushints`, ...), which go skips, and the pure movers
-    /// `dig`/`cover`/`uncover`, which only reorder values that were checked
-    /// when they were produced.
+    /// `pushbytess`, `pushints`, ...), which go skips, and `dig`, `cover` and
+    /// `uncover`, which go checks like the others: before `LogicSigVersion` 13
+    /// `pushbytess` can have pushed something bigger.
     #[inline]
     fn check_produced_sizes(&self, instr: &Instruction) -> Result<(), AlgoError> {
-        let Some(spec) = self.resolve_cost_spec(instr.opcode, instr.sub_opcode) else {
+        let Some(spec) = opcode::resolve_spec(instr.opcode, instr.sub_opcode) else {
             return Ok(());
         };
-        let Ok(n) = usize::try_from(spec.stack_pushes) else {
-            return Ok(());
+        let n = match (spec.name, usize::try_from(spec.stack_pushes)) {
+            (_, Ok(n)) => n,
+            ("dig", _) => 2,
+            ("cover" | "uncover", _) => 1,
+            _ => return Ok(()),
         };
         let first = self.stack.len().saturating_sub(n);
         for value in &self.stack[first..] {
@@ -802,17 +646,21 @@ impl AvmMachine {
         Ok(())
     }
 
-    fn instruction_cost(&self, instr: &Instruction) -> Option<u64> {
-        let spec = self.resolve_cost_spec(instr.opcode, instr.sub_opcode)?;
+    /// The cost to charge before `instr` runs (go's `deets.Cost(program, pc,
+    /// stack)`).
+    fn instruction_cost(&self, instr: &Instruction) -> Result<u64, AlgoError> {
+        let Some(spec) = opcode::resolve_spec(instr.opcode, instr.sub_opcode) else {
+            return Ok(0);
+        };
         match opcode::effective_cost(spec, self.version) {
-            CostKind::Static(cost) => Some(cost),
-            CostKind::Dynamic => {
-                if crate::cost14::has_dynamic_cost(instr.opcode, self.version) {
-                    crate::cost14::dynamic_cost(instr, &self.stack)
-                } else {
-                    None
-                }
-            }
+            CostKind::Static(cost) => Ok(cost),
+            CostKind::Dynamic => match crate::cost::dynamic_cost(instr, &self.stack) {
+                // An immediate that names no field.
+                0 => Err(AlgoError::Avm {
+                    message: format!("{} reported non-positive cost 0", spec.name),
+                }),
+                cost => Ok(cost),
+            },
         }
     }
 
@@ -879,110 +727,68 @@ impl AvmMachine {
             .ok()
     }
 
-    pub fn get_branch_target(
-        &self,
-        from_instruction: usize,
-        offset: i16,
-    ) -> Result<usize, AlgoError> {
-        let instr = &self.program.instructions[from_instruction];
-        let imm_len = crate::validator::immediate_byte_len(&instr.immediates);
-        let after_instr = instr.offset + 1 + imm_len;
-        let target_offset = (after_instr as isize + offset as isize) as usize;
-
-        // Check if target is an instruction boundary.
-        if let Some(idx) = self.index_of_offset(target_offset) {
-            return Ok(idx);
-        }
-
-        // Allow branching to end-of-program (triggers implicit termination).
-        if target_offset == self.end_of_program_offset {
+    /// The instruction index of the branch target `target`, a byte offset from
+    /// the first instruction. The static check refused a target that is no
+    /// instruction, for a program from outside.
+    fn branch_index(&self, target: i64) -> Result<usize, AlgoError> {
+        let end = self.program.code_len as i64;
+        // Version 1 has no branch to the end of the program.
+        if target == end && self.version >= 2 {
             return Ok(self.program.instructions.len());
         }
-
-        Err(AlgoError::Avm {
-            message: format!(
-                "branch target byte offset {target_offset} does not match any instruction"
-            ),
-        })
+        let shown = target + self.program.header_len as i64;
+        usize::try_from(target)
+            .ok()
+            .filter(|_| target < end)
+            .map(|t| self.index_of_offset(t))
+            .unwrap_or(None)
+            .ok_or_else(|| AlgoError::Avm {
+                message: if (0..end).contains(&target) {
+                    format!("branch target {shown} is not an aligned instruction")
+                } else {
+                    format!("branch target {shown} outside of program")
+                },
+            })
     }
 
-    /// go v5.1 `branchTargetVarint`'s bounds checks, which a varint branch makes
-    /// whether or not it is taken: an offset beyond the program's length is
-    /// rejected before a target is computed (a 32-bit `int` must not truncate it
-    /// into a valid one), then a target outside `0..=len`. Returns the target's
-    /// byte offset.
-    pub fn varint_branch_target_in_bounds(
+    /// go's `branchTarget` / `switchTarget`: `offset` counts from the end of
+    /// `instr`.
+    pub(crate) fn get_branch_target(
         &self,
-        from_instruction: usize,
+        instr: &Instruction,
+        offset: i16,
+    ) -> Result<usize, AlgoError> {
+        let immediates = match &instr.immediates {
+            Immediates::Labels(offsets) => 1 + 2 * offsets.len(),
+            _ => 2,
+        };
+        let end = instr.offset + 1 + immediates;
+        self.branch_index(end as i64 + i64::from(offset))
+    }
+
+    /// go's `branchTargetVarint`.
+    pub(crate) fn get_varint_branch_target(
+        &self,
+        instr: &Instruction,
         offset: i64,
         varint_len: usize,
     ) -> Result<usize, AlgoError> {
-        let len = self.end_of_program_offset as i64;
+        let len = (self.program.header_len + self.program.code_len) as i64;
         if offset > len || offset < -len {
             return Err(AlgoError::Avm {
                 message: format!("branch offset {offset} outside of program"),
             });
         }
-        let instr = &self.program.instructions[from_instruction];
         let target = crate::bytecode::varint_branch_target(instr.offset, varint_len, offset);
-        if target < 0 || target > self.end_of_program_offset as i128 {
-            return Err(AlgoError::Avm {
-                message: format!("branch target {target} outside of program"),
-            });
-        }
-        Ok(target as usize)
+        self.branch_index(target as i64)
     }
 
-    /// Resolve a branch target from an instruction index + varint-encoded
-    /// (zigzag+ULEB128) offset -- `bnz`/`bz`/`b`/`callsub` at
-    /// `LogicSigVersion >= opcode::VARINT_BRANCH_VERSION`.
-    ///
-    /// Sign-dependent base point (see [`crate::bytecode::varint_branch_target`]):
-    /// a negative offset back-jumps from the start of the instruction; a
-    /// non-negative offset forward-jumps from the end of the instruction
-    /// (opcode byte + `varint_len` encoded bytes).
-    pub fn get_varint_branch_target(
-        &self,
-        from_instruction: usize,
-        offset: i64,
-        varint_len: usize,
-    ) -> Result<usize, AlgoError> {
-        let target_offset =
-            self.varint_branch_target_in_bounds(from_instruction, offset, varint_len)?;
-
-        // Check if target is an instruction boundary.
-        if let Some(idx) = self.index_of_offset(target_offset) {
-            return Ok(idx);
+    /// go's `ensureStackCap` for an opcode that pushes `n` values at once.
+    pub(crate) fn ensure_stack_room(&self, n: usize) -> Result<(), AlgoError> {
+        if self.stack.len() + n > MAX_STACK_DEPTH {
+            return Err(Self::stack_overflow_error());
         }
-
-        // Allow branching to end-of-program (triggers implicit termination).
-        if target_offset == self.end_of_program_offset {
-            return Ok(self.program.instructions.len());
-        }
-
-        Err(AlgoError::Avm {
-            message: format!(
-                "branch target byte offset {target_offset} does not match any instruction"
-            ),
-        })
-    }
-
-    /// Push a frame onto the call stack.
-    pub fn push_call_frame(&mut self, frame: CallFrame) -> Result<(), AlgoError> {
-        if self.call_stack.len() >= MAX_CALL_STACK_DEPTH {
-            return Err(AlgoError::Avm {
-                message: format!("call stack overflow: depth exceeds {MAX_CALL_STACK_DEPTH}"),
-            });
-        }
-        self.call_stack.push(frame);
         Ok(())
-    }
-
-    /// Pop a frame from the call stack.
-    pub fn pop_call_frame(&mut self) -> Result<CallFrame, AlgoError> {
-        self.call_stack.pop().ok_or_else(|| AlgoError::Avm {
-            message: "retsub with empty callstack".to_string(),
-        })
     }
 
     /// Return a coverage snapshot from this machine's execution.
@@ -1054,6 +860,8 @@ mod tests {
     fn test_push_pop() {
         let program = Program {
             version: 1,
+            header_len: 1,
+            code_len: 0,
             instructions: vec![],
         };
         let mut m = AvmMachine::new(program, ExecMode::LogicSig, 700);
@@ -1076,6 +884,8 @@ mod tests {
         // unconditional rejection, not coerce empty bytes to 0.
         let program = Program {
             version: 1,
+            header_len: 1,
+            code_len: 0,
             instructions: vec![],
         };
         let mut m = AvmMachine::new(program, ExecMode::LogicSig, 700);
@@ -1087,6 +897,8 @@ mod tests {
     fn test_pop_nonempty_bytes_as_uint_fails() {
         let program = Program {
             version: 1,
+            header_len: 1,
+            code_len: 0,
             instructions: vec![],
         };
         let mut m = AvmMachine::new(program, ExecMode::LogicSig, 700);
@@ -1098,6 +910,8 @@ mod tests {
     fn test_stack_underflow() {
         let program = Program {
             version: 1,
+            header_len: 1,
+            code_len: 0,
             instructions: vec![],
         };
         let mut m = AvmMachine::new(program, ExecMode::LogicSig, 700);
@@ -1105,23 +919,11 @@ mod tests {
     }
 
     #[test]
-    fn test_stack_overflow() {
-        let program = Program {
-            version: 1,
-            instructions: vec![],
-        };
-        let mut m = AvmMachine::new(program, ExecMode::LogicSig, 700);
-        for i in 0..1000 {
-            m.push(AvmValue::Uint64(i)).unwrap();
-        }
-        // 1001st push should fail.
-        assert!(m.push(AvmValue::Uint64(0)).is_err());
-    }
-
-    #[test]
     fn test_charge_cost() {
         let program = Program {
             version: 1,
+            header_len: 1,
+            code_len: 0,
             instructions: vec![],
         };
         let mut m = AvmMachine::new(program, ExecMode::LogicSig, 10);
@@ -1186,7 +988,7 @@ mod tests {
             offsets.windows(2).all(|w| w[0] < w[1]),
             "ascending: {offsets:?}"
         );
-        let last_end = m.end_of_program_offset;
+        let last_end = m.program.code_len;
         for offset in 0..=last_end + 3 {
             let want = offsets.iter().position(|&o| o == offset);
             assert_eq!(m.index_of_offset(offset), want, "offset {offset}");
@@ -1209,138 +1011,6 @@ mod tests {
         );
     }
 
-    /// Build a private single-prefix-family opcode table (mirroring the
-    /// pattern in `opcode.rs`'s own `resolve()` tests) where sub-opcode `6`
-    /// declares a *different* static cost (7) than its prefix entry `0xf0`'s
-    /// synthetic stub (1). Leaked to get the `'static` lifetime
-    /// `AvmMachine::cost_table_override` requires.
-    fn mismatched_cost_test_table() -> &'static [Option<opcode::OpSpec>; 256] {
-        use crate::opcode::{CostKind as CK, ImmKind, Mode, OpSpec, SubOpTable, MAX_SUB_OPCODES};
-
-        const EMPTY: Option<OpSpec> = None;
-        let mut subs: SubOpTable = [EMPTY; MAX_SUB_OPCODES];
-        subs[6] = Some(OpSpec {
-            opcode: 0xf0,
-            name: "test_sub_expensive",
-            version: 13,
-            cost: CK::Static(7),
-            stack_pops: 0,
-            stack_pushes: 0,
-            mode: Mode::Any,
-            imm: ImmKind::None,
-            sub_opcode: 6,
-            sub_ops: None,
-        });
-        let subs: &'static SubOpTable = Box::leak(Box::new(subs));
-
-        let mut table: [Option<OpSpec>; 256] = [EMPTY; 256];
-        table[0xf0] = Some(OpSpec {
-            opcode: 0xf0,
-            name: "test_prefix",
-            version: 13,
-            cost: CK::Static(1), // the stub's own declared cost
-            stack_pops: 0,
-            stack_pushes: 0,
-            mode: Mode::Any,
-            imm: ImmKind::None,
-            sub_opcode: 0,
-            sub_ops: Some(subs),
-        });
-        Box::leak(Box::new(table))
-    }
-
-    #[test]
-    fn test_step_charges_sub_opcode_cost_not_prefix_stub() {
-        // Regression pin for issue #698: `AvmMachine::step` must charge cost
-        // via `opcode::resolve_spec(instr.opcode, instr.sub_opcode)` (through
-        // `resolve_cost_spec`), not the bare prefix-byte `opcode::lookup
-        // (instr.opcode)`. The latter returns only the synthetic
-        // prefix-family stub entry for a multi-byte "prefix opcode" family
-        // (e.g. `app_box_*` at 0xd4), which is harmless in production only
-        // because every registered `app_box_*` sub-opcode happens to share
-        // the same `CostKind::Static(1)` as the `0xd4` stub -- so this test
-        // injects a private table (`cost_table_override`, test-only) with a
-        // deliberate mismatch to make the divergence externally observable
-        // via `step`'s own budget accounting.
-        use crate::bytecode::{Immediates, Instruction};
-
-        let program = Program {
-            version: 13,
-            instructions: vec![Instruction {
-                opcode: 0xf0,
-                sub_opcode: Some(6),
-                offset: 0,
-                immediates: Immediates::None,
-            }],
-        };
-        let mut m = AvmMachine::new(program, ExecMode::Application, 700);
-        m.cost_table_override = Some(mismatched_cost_test_table());
-
-        // Dispatch will error afterward (0xf0 isn't a real opcode `ops::dispatch`
-        // knows how to run) -- irrelevant here, since cost is charged before
-        // dispatch runs.
-        let _ = m.step(&mut NullContext);
-        assert_eq!(
-            m.budget, 693,
-            "must charge the sub-opcode's own cost (7), not the prefix stub's (1)"
-        );
-    }
-
-    #[test]
-    fn test_step_with_tracer_charges_sub_opcode_cost_not_prefix_stub() {
-        // Same as `test_step_charges_sub_opcode_cost_not_prefix_stub`, but
-        // for `step_with_tracer`'s separate (near-identical) cost-charging
-        // block -- issue #698 covers both call sites.
-        use crate::bytecode::{Immediates, Instruction};
-        use crate::tracer::EvalTracer;
-
-        struct NullTracer;
-        impl EvalTracer for NullTracer {}
-
-        let program = Program {
-            version: 13,
-            instructions: vec![Instruction {
-                opcode: 0xf0,
-                sub_opcode: Some(6),
-                offset: 0,
-                immediates: Immediates::None,
-            }],
-        };
-        let mut m = AvmMachine::new(program, ExecMode::Application, 700);
-        m.cost_table_override = Some(mismatched_cost_test_table());
-
-        let _ = m.step_with_tracer(&mut NullContext, &mut NullTracer);
-        assert_eq!(
-            m.budget, 693,
-            "must charge the sub-opcode's own cost (7), not the prefix stub's (1)"
-        );
-    }
-
-    #[test]
-    fn test_app_box_get_charges_its_own_declared_cost_via_machine_step() {
-        // End-to-end sanity check against the *production* opcode table:
-        // `app_box_get` (0xd4/0x06) must be charged through
-        // `AvmMachine::step` at its own declared static cost (1), resolved
-        // via `opcode::resolve_spec`, not just the `0xd4` prefix stub's cost
-        // (also 1 today -- see issue #698 and the injected-table tests above
-        // for why identical costs today can't alone prove the resolution is
-        // correct).
-        let raw = prog(13, &[0xd4, 0x06]);
-        let program = parse(&raw).unwrap();
-        assert_eq!(program.instructions[0].opcode, 0xd4);
-        assert_eq!(program.instructions[0].sub_opcode, Some(6));
-
-        let mut m = AvmMachine::new(program, ExecMode::Application, 700);
-        // Dispatch itself will error (NullContext has no box storage and the
-        // stack is empty) -- irrelevant here, since cost is charged before
-        // dispatch runs.
-        let _ = m.step(&mut NullContext);
-        assert_eq!(
-            m.budget, 699,
-            "app_box_get must charge cost 1, its own declared static cost"
-        );
-    }
-
     #[test]
     fn test_avm_value_truthiness() {
         assert!(AvmValue::Uint64(1).is_truthy());
@@ -1356,6 +1026,8 @@ mod tests {
         // error ("stack len is 0 instead of 1"), not a silent reject.
         let program = Program {
             version: 1,
+            header_len: 1,
+            code_len: 0,
             instructions: vec![],
         };
         let mut m = AvmMachine::new(program, ExecMode::LogicSig, 700);
@@ -1645,28 +1317,5 @@ mod tests {
             result.err()
         );
         assert!(result.unwrap(), "program should approve");
-    }
-
-    /// A typed pop in an opcode outside the arg-gate table carries no
-    /// positional `arg N`: popping top-first it could name the wrong argument
-    /// (issue #2200). `args` (LogicSig-only, so not in the table) pops a
-    /// wrong-typed value.
-    #[test]
-    fn an_ungated_opcode_has_no_positional_arg_index() {
-        use crate::arg_gate::arg_types;
-        assert!(
-            arg_types(0xc3).is_none(),
-            "args must stay ungated for this test"
-        );
-        let program = Program {
-            version: 8,
-            instructions: vec![],
-        };
-        let mut m = AvmMachine::new(program, ExecMode::LogicSig, 700);
-        m.push(AvmValue::Bytes(vec![1])).unwrap();
-        m.current_instr = Some((0xc3, None));
-        let err = m.pop_uint().unwrap_err().to_string();
-        assert_eq!(err, "AVM: expected uint64 on stack, got []byte");
-        assert!(!err.contains("arg "));
     }
 }

@@ -29,7 +29,8 @@ use crate::context::AvmContext;
 use crate::fields::TxnField;
 use crate::machine::AvmMachine;
 
-use super::helpers::{avm_to_teal, get_uint8, get_uint8_pair, get_uint8_triple, teal_to_avm};
+use super::helpers::{avm_err, avm_to_teal, get_uint8, get_uint8_pair, get_uint8_triple};
+use super::txn::{push_txn_field, TxnSource};
 
 // ---------------------------------------------------------------------------
 // Construction opcodes
@@ -64,23 +65,13 @@ pub fn op_itxn_field(
     // Matches go-algorand opItxnField:
     //   fs, ok := txnFieldSpecByField(field)
     //   if !ok || fs.itxVersion == 0 || fs.itxVersion > cx.version { error }
-    match TxnField::from_u8(field_byte) {
-        Ok(field) => {
-            let itx_ver = field.itx_version();
-            if itx_ver == 0 || itx_ver > machine.version {
-                return Err(AlgoError::Avm {
-                    message: format!("invalid itxn_field {}", field),
-                });
-            }
-        }
-        Err(_) => {
-            return Err(AlgoError::Avm {
-                message: format!(
-                    "invalid itxn_field {}",
-                    TxnField::unknown_display(field_byte)
-                ),
-            });
-        }
+    if !TxnField::from_u8(field_byte)
+        .is_some_and(|f| f.itx_version() != 0 && f.itx_version() <= machine.version)
+    {
+        return Err(avm_err(format!(
+            "invalid itxn_field {}",
+            TxnField::GROUP.display(field_byte)
+        )));
     }
 
     let value = machine.pop()?;
@@ -134,82 +125,74 @@ pub fn op_itxn_next(
 // ---------------------------------------------------------------------------
 
 /// `itxn f` (0xb4): read a field from the last submitted inner transaction.
-/// 1 immediate: field byte. Pushes one value.
 pub fn op_itxn(
     machine: &mut AvmMachine,
     instruction: &Instruction,
     ctx: &dyn AvmContext,
 ) -> Result<(), AlgoError> {
-    let field_byte = get_uint8(instruction)?;
-    let val = ctx.last_itxn_field(field_byte, None)?;
-    machine.push(teal_to_avm(val))
+    let field = get_uint8(instruction)?;
+    push_txn_field(machine, ctx, TxnSource::LastInner, field, None)
 }
 
 /// `itxna f i` (0xb5): read an array field from the last submitted inner transaction.
-/// 2 immediates: field byte, array_index. Pushes one value.
 pub fn op_itxna(
     machine: &mut AvmMachine,
     instruction: &Instruction,
     ctx: &dyn AvmContext,
 ) -> Result<(), AlgoError> {
-    let (field_byte, array_index) = get_uint8_pair(instruction)?;
-    let val = ctx.last_itxn_field(field_byte, Some(array_index as usize))?;
-    machine.push(teal_to_avm(val))
+    let (field, index) = get_uint8_pair(instruction)?;
+    let source = TxnSource::LastInner;
+    push_txn_field(machine, ctx, source, field, Some(index.into()))
 }
 
 /// `gitxn t f` (0xb7): read a field from a specific inner transaction in the
-/// last submitted inner group.
-/// 2 immediates: group_index, field byte. Pushes one value. AVM v6+.
+/// last submitted inner group. AVM v6+.
 pub fn op_gitxn(
     machine: &mut AvmMachine,
     instruction: &Instruction,
     ctx: &dyn AvmContext,
 ) -> Result<(), AlgoError> {
-    let (group_index, field_byte) = get_uint8_pair(instruction)?;
-    let val = ctx.last_itxn_group_field(group_index as usize, field_byte, None)?;
-    machine.push(teal_to_avm(val))
+    let (group_index, field) = get_uint8_pair(instruction)?;
+    let source = TxnSource::InnerGroup(group_index.into());
+    push_txn_field(machine, ctx, source, field, None)
 }
 
 /// `gitxna t f i` (0xb8): read an array field from a specific inner transaction
-/// in the last submitted inner group.
-/// 3 immediates: group_index, field byte, array_index. Pushes one value. AVM v6+.
+/// in the last submitted inner group. AVM v6+.
 pub fn op_gitxna(
     machine: &mut AvmMachine,
     instruction: &Instruction,
     ctx: &dyn AvmContext,
 ) -> Result<(), AlgoError> {
-    let (group_index, field_byte, array_index) = get_uint8_triple(instruction)?;
-    let val =
-        ctx.last_itxn_group_field(group_index as usize, field_byte, Some(array_index as usize))?;
-    machine.push(teal_to_avm(val))
+    let (group_index, field, index) = get_uint8_triple(instruction)?;
+    let source = TxnSource::InnerGroup(group_index.into());
+    push_txn_field(machine, ctx, source, field, Some(index.into()))
 }
 
 /// `itxnas f` (0xc5): read an array field from the last submitted inner transaction,
-/// with the array index popped from the stack.
-/// 1 immediate: field byte. Pops array_index, pushes one value. AVM v6+.
+/// with the array index popped from the stack. AVM v6+.
 pub fn op_itxnas(
     machine: &mut AvmMachine,
     instruction: &Instruction,
     ctx: &dyn AvmContext,
 ) -> Result<(), AlgoError> {
-    let field_byte = get_uint8(instruction)?;
-    let array_index = machine.pop_uint()? as usize;
-    let val = ctx.last_itxn_field(field_byte, Some(array_index))?;
-    machine.push(teal_to_avm(val))
+    let field = get_uint8(instruction)?;
+    let index = machine.pop_uint()?;
+    push_txn_field(machine, ctx, TxnSource::LastInner, field, Some(index))
 }
 
 /// `gitxnas t f` (0xc6): read an array field from a specific inner transaction
-/// in the last submitted inner group, with the array index popped from the stack.
-/// 2 immediates: group_index, field byte. Pops array_index, pushes one value. AVM v6+.
+/// in the last submitted inner group, with the array index popped from the
+/// stack. AVM v6+.
 pub fn op_gitxnas(
     machine: &mut AvmMachine,
     instruction: &Instruction,
     ctx: &dyn AvmContext,
 ) -> Result<(), AlgoError> {
-    let (group_index, field_byte) = get_uint8_pair(instruction)?;
-    let array_index = machine.pop_uint()? as usize;
-    let val = ctx.last_itxn_group_field(group_index as usize, field_byte, Some(array_index))?;
-    machine.push(teal_to_avm(val))
+    let (group_index, field) = get_uint8_pair(instruction)?;
+    let index = machine.pop_uint()?;
+    let source = TxnSource::InnerGroup(group_index.into());
+    push_txn_field(machine, ctx, source, field, Some(index))
 }
 
 // ---------------------------------------------------------------------------
@@ -481,12 +464,12 @@ mod tests {
 
     #[test]
     fn test_itxna_array_field_read() {
-        // itxna ApplicationArgs 2 (field 25, array_index 2) -> 0xb5 0x19 0x02
-        // Expected: last_itxn_field(25, Some(2)) => Uint(25*256 + 2) = 6402
+        // itxna ApplicationArgs 2 (field 26, array_index 2) -> 0xb5 0x1a 0x02
+        // Expected: last_itxn_field(26, Some(2)) => Uint(26*256 + 2) = 6658
         let mut ctx = TestItxnContext::new();
-        let m = step_with_ctx(5, &[0xb5, 0x19, 0x02], &mut ctx).unwrap();
+        let m = step_with_ctx(5, &[0xb5, 0x1a, 0x02], &mut ctx).unwrap();
         assert_eq!(m.stack.len(), 1);
-        assert_eq!(m.stack[0], AvmValue::Uint64(25 * 256 + 2));
+        assert_eq!(m.stack[0], AvmValue::Uint64(26 * 256 + 2));
     }
 
     // -- gitxn group inner txn field tests --
@@ -505,45 +488,45 @@ mod tests {
 
     #[test]
     fn test_gitxna() {
-        // gitxna 0 25 3 (group 0, field 25, array_index 3) -> 0xb8 0x00 0x19 0x03
-        // Expected: last_itxn_group_field(0, 25, Some(3)) => Uint(0*65536 + 25*256 + 3) = 6403
+        // gitxna 0 26 3 (group 0, field 26, array_index 3) -> 0xb8 0x00 0x1a 0x03
+        // Expected: last_itxn_group_field(0, 26, Some(3)) => Uint(0*65536 + 26*256 + 3) = 6659
         let mut ctx = TestItxnContext::new();
-        let m = step_with_ctx(6, &[0xb8, 0x00, 0x19, 0x03], &mut ctx).unwrap();
+        let m = step_with_ctx(6, &[0xb8, 0x00, 0x1a, 0x03], &mut ctx).unwrap();
         assert_eq!(m.stack.len(), 1);
-        assert_eq!(m.stack[0], AvmValue::Uint64(25 * 256 + 3));
+        assert_eq!(m.stack[0], AvmValue::Uint64(26 * 256 + 3));
     }
 
     // -- itxnas stack-based array index tests --
 
     #[test]
     fn test_itxnas_stack_array_index() {
-        // pushint 4, itxnas ApplicationArgs (field 25) -> 0x81 0x04, 0xc5 0x19
-        // Pops array_index=4, calls last_itxn_field(25, Some(4))
-        // Expected: Uint(25*256 + 4) = 6404
+        // pushint 4, itxnas ApplicationArgs (field 26) -> 0x81 0x04, 0xc5 0x1a
+        // Pops array_index=4, calls last_itxn_field(26, Some(4))
+        // Expected: Uint(26*256 + 4) = 6660
         let mut ctx = TestItxnContext::new();
-        let raw = prog(6, &[0x81, 0x04, 0xc5, 0x19]);
+        let raw = prog(6, &[0x81, 0x04, 0xc5, 0x1a]);
         let program = bytecode::parse(&raw).unwrap();
         let mut m = AvmMachine::new(program, ExecMode::Application, 20000);
         m.step(&mut ctx).unwrap(); // pushint 4
-        m.step(&mut ctx).unwrap(); // itxnas 25
+        m.step(&mut ctx).unwrap(); // itxnas 26
         assert_eq!(m.stack.len(), 1);
-        assert_eq!(m.stack[0], AvmValue::Uint64(25 * 256 + 4));
+        assert_eq!(m.stack[0], AvmValue::Uint64(26 * 256 + 4));
     }
 
     // -- gitxnas stack-based array index tests --
 
     #[test]
     fn test_gitxnas_stack_array_index() {
-        // pushint 2, gitxnas 1 25 (group 1, field 25, pop array_index=2) -> 0x81 0x02, 0xc6 0x01 0x19
-        // Expected: last_itxn_group_field(1, 25, Some(2)) => Uint(1*65536 + 25*256 + 2) = 72194
+        // pushint 2, gitxnas 1 26 (group 1, field 26, pop array_index=2) -> 0x81 0x02, 0xc6 0x01 0x1a
+        // Expected: last_itxn_group_field(1, 26, Some(2)) => Uint(1*65536 + 26*256 + 2) = 72194
         let mut ctx = TestItxnContext::new();
-        let raw = prog(6, &[0x81, 0x02, 0xc6, 0x01, 0x19]);
+        let raw = prog(6, &[0x81, 0x02, 0xc6, 0x01, 0x1a]);
         let program = bytecode::parse(&raw).unwrap();
         let mut m = AvmMachine::new(program, ExecMode::Application, 20000);
         m.step(&mut ctx).unwrap(); // pushint 2
-        m.step(&mut ctx).unwrap(); // gitxnas 1 25
+        m.step(&mut ctx).unwrap(); // gitxnas 1 26
         assert_eq!(m.stack.len(), 1);
-        assert_eq!(m.stack[0], AvmValue::Uint64(65536 + 25 * 256 + 2));
+        assert_eq!(m.stack[0], AvmValue::Uint64(65536 + 26 * 256 + 2));
     }
 
     // -- itxn_field validation tests --
@@ -571,7 +554,8 @@ mod tests {
         // Field index 69 (invalidTxnField) and 200 are not valid TxnField values.
         let err = try_itxn_field(10, 69).unwrap_err();
         assert!(
-            err.to_string().contains("invalid itxn_field TxnField(69)"),
+            err.to_string()
+                .contains("invalid itxn_field invalidTxnField"),
             "expected unknown field error, got: {}",
             err
         );
@@ -682,7 +666,6 @@ mod tests {
         let settable_fields: Vec<(u8, crate::fields::TxnField)> = (0u16..=255)
             .filter_map(|b| {
                 crate::fields::TxnField::from_u8(b as u8)
-                    .ok()
                     .filter(|f| f.itx_version() > 0)
                     .map(|f| (b as u8, f))
             })

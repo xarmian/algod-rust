@@ -35,6 +35,14 @@ use algo_types::{Address, SignedTransaction, TealValue};
 
 use crate::machine::AvmValue;
 
+/// What a context without the state an opcode asks for returns. The mode gate
+/// refuses such an opcode before it runs.
+fn unavailable<T>(what: &str) -> Result<T, AlgoError> {
+    Err(AlgoError::Avm {
+        message: format!("context unavailable: {what}"),
+    })
+}
+
 /// Trait providing external state access to the AVM.
 ///
 /// Passed as `&mut dyn AvmContext` to `step()` / `run()` so the machine
@@ -56,14 +64,7 @@ pub trait AvmContext {
         field: u8,
         array_index: Option<usize>,
     ) -> Result<TealValue, AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: txn_field".into(),
-        })
-    }
-
-    /// Number of transactions in the current group.
-    fn group_size(&self) -> usize {
-        0
+        unavailable("txn_field")
     }
 
     /// Index of the current transaction within its group.
@@ -83,23 +84,19 @@ pub trait AvmContext {
 
     /// Get a global field value by raw field byte.
     fn global_field(&self, field: u8) -> Result<TealValue, AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: global_field".into(),
-        })
+        unavailable("global_field")
     }
 
     // ---- LogicSig arguments ----
 
     /// Get LogicSig argument at `index`.
     fn arg(&self, index: usize) -> Result<Vec<u8>, AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: arg".into(),
-        })
+        unavailable("arg")
     }
 
-    /// Number of LogicSig arguments.
-    fn num_args(&self) -> usize {
-        0
+    /// The arguments of a LogicSig.
+    fn args(&self) -> &[Vec<u8>] {
+        &[]
     }
 
     // ---- Account / asset / app reference resolution ----
@@ -107,16 +104,12 @@ pub trait AvmContext {
     /// Resolve an `apat` (accounts) array index to an address.
     /// Index 0 = sender.
     fn resolve_account(&self, index: u64) -> Result<[u8; 32], AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: resolve_account".into(),
-        })
+        unavailable("resolve_account")
     }
 
     /// Resolve an `apas` (foreign assets) array index to an asset ID.
     fn resolve_asset(&self, index: u64) -> Result<u64, AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: resolve_asset".into(),
-        })
+        unavailable("resolve_asset")
     }
 
     /// Pre-v4 ("direct reference not yet enabled") asset reference, matching
@@ -143,18 +136,14 @@ pub trait AvmContext {
     /// Resolve an `apfa` (foreign apps) array index to an app ID.
     /// Index 0 = current app.
     fn resolve_app(&self, index: u64) -> Result<u64, AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: resolve_app".into(),
-        })
+        unavailable("resolve_app")
     }
 
     // ---- State reads ----
 
     /// Check whether `account` has opted in to `app_id`.
     fn app_opted_in(&self, account: &[u8; 32], app_id: u64) -> Result<bool, AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: app_opted_in".into(),
-        })
+        unavailable("app_opted_in")
     }
 
     /// Read a key from an app's local state for `account`.
@@ -164,16 +153,12 @@ pub trait AvmContext {
         app_id: u64,
         key: &[u8],
     ) -> Result<Option<TealValue>, AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: app_local_get".into(),
-        })
+        unavailable("app_local_get")
     }
 
     /// Read a key from an app's global state.
     fn app_global_get(&self, app_id: u64, key: &[u8]) -> Result<Option<TealValue>, AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: app_global_get".into(),
-        })
+        unavailable("app_global_get")
     }
 
     // ---- State writes ----
@@ -186,9 +171,7 @@ pub trait AvmContext {
         key: &[u8],
         value: TealValue,
     ) -> Result<(), AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: app_local_put".into(),
-        })
+        unavailable("app_local_put")
     }
 
     /// Delete a key from an app's local state for `account`.
@@ -198,9 +181,7 @@ pub trait AvmContext {
         app_id: u64,
         key: &[u8],
     ) -> Result<(), AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: app_local_del".into(),
-        })
+        unavailable("app_local_del")
     }
 
     /// Write a key/value to an app's global state.
@@ -210,32 +191,24 @@ pub trait AvmContext {
         key: &[u8],
         value: TealValue,
     ) -> Result<(), AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: app_global_put".into(),
-        })
+        unavailable("app_global_put")
     }
 
     /// Delete a key from an app's global state.
     fn app_global_del(&mut self, app_id: u64, key: &[u8]) -> Result<(), AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: app_global_del".into(),
-        })
+        unavailable("app_global_del")
     }
 
     // ---- Account / asset / app parameter queries ----
 
     /// Account balance in microAlgos.
     fn balance(&self, account: &[u8; 32]) -> Result<u64, AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: balance".into(),
-        })
+        unavailable("balance")
     }
 
     /// Minimum balance for `account`.
     fn min_balance(&self, account: &[u8; 32]) -> Result<u64, AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: min_balance".into(),
-        })
+        unavailable("min_balance")
     }
 
     /// Get an asset holding field. Returns `(value, exists)`.
@@ -245,23 +218,17 @@ pub trait AvmContext {
         asset_id: u64,
         field: u8,
     ) -> Result<(TealValue, bool), AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: asset_holding_get".into(),
-        })
+        unavailable("asset_holding_get")
     }
 
     /// Get an asset params field. Returns `(value, exists)`.
     fn asset_params_get(&self, asset_id: u64, field: u8) -> Result<(TealValue, bool), AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: asset_params_get".into(),
-        })
+        unavailable("asset_params_get")
     }
 
     /// Get an app params field. Returns `(value, exists)`.
     fn app_params_get(&self, app_id: u64, field: u8) -> Result<(TealValue, bool), AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: app_params_get".into(),
-        })
+        unavailable("app_params_get")
     }
 
     /// Get an account params field. Returns `(value, exists)`.
@@ -270,9 +237,7 @@ pub trait AvmContext {
         account: &[u8; 32],
         field: u8,
     ) -> Result<(TealValue, bool), AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: acct_params_get".into(),
-        })
+        unavailable("acct_params_get")
     }
 
     /// Set the `ForeignBoxReads` flag on `app_id`'s params
@@ -280,10 +245,7 @@ pub trait AvmContext {
     /// (but not write) this app's boxes. Matches go-algorand's
     /// `LedgerForLogic.SetForeignBoxReads` (`data/transactions/logic/eval.go`).
     fn set_foreign_box_reads(&mut self, app_id: u64, enable: bool) -> Result<(), AlgoError> {
-        let _ = (app_id, enable);
-        Err(AlgoError::Avm {
-            message: "context unavailable: set_foreign_box_reads".into(),
-        })
+        unavailable("set_foreign_box_reads")
     }
 
     /// Set the `FamilyBoxAccess` flag on `app_id`'s params
@@ -292,19 +254,14 @@ pub trait AvmContext {
     /// Matches go-algorand's `LedgerForLogic.SetFamilyBoxAccess`
     /// (`data/transactions/logic/eval.go`).
     fn set_family_box_access(&mut self, app_id: u64, enable: bool) -> Result<(), AlgoError> {
-        let _ = (app_id, enable);
-        Err(AlgoError::Avm {
-            message: "context unavailable: set_family_box_access".into(),
-        })
+        unavailable("set_family_box_access")
     }
 
     // ---- Logging ----
 
     /// Append a log message.
     fn log(&mut self, data: Vec<u8>) -> Result<(), AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: log".into(),
-        })
+        unavailable("log")
     }
 
     // ---- Group scratch space ----
@@ -313,10 +270,8 @@ pub trait AvmContext {
     /// (`gload`/`gloads`/`gloadss`). `op_name` is the calling opcode's name
     /// (`"gload"`, `"gloads"`, or `"gloadss"`), used to build error messages
     /// that match go-algorand's `opGloadImpl` (`data/transactions/logic/eval.go`).
-    fn gload(&self, op_name: &str, group_index: usize, slot: u8) -> Result<TealValue, AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: gload".into(),
-        })
+    fn gload(&self, op_name: &str, group_index: usize, slot: u64) -> Result<TealValue, AlgoError> {
+        unavailable("gload")
     }
 
     // ---- Group created IDs (gaid/gaids) ----
@@ -324,50 +279,44 @@ pub trait AvmContext {
     /// Get the created asset or app ID from a prior transaction in the group.
     /// Used by `gaid` (0x3c) and `gaids` (0x3d).
     fn created_id(&self, group_index: usize) -> Result<u64, AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: created_id".into(),
-        })
+        unavailable("created_id")
     }
 
     // ---- Block field access ----
 
-    /// Get a field from a past block header.
+    /// go's `availableRound`: `round`, if the current transaction may look at
+    /// its header.
+    fn available_round(&self, round: u64) -> Result<u64, AlgoError> {
+        Ok(round)
+    }
+
+    /// Get a field from the header of an [available](Self::available_round) block.
     /// Used by `block` (0xd1).
     /// `field` values: 0=BlkSeed, 1=BlkTimestamp, etc.
     fn block_field(&self, round: u64, field: u8) -> Result<AvmValue, AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: block_field".into(),
-        })
+        unavailable("block_field")
     }
 
     // ---- Inner transactions ----
 
     /// Begin building an inner transaction.
     fn itxn_begin(&mut self) -> Result<(), AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: itxn_begin".into(),
-        })
+        unavailable("itxn_begin")
     }
 
     /// Set a field on the inner transaction being built.
     fn itxn_field(&mut self, field: u8, value: TealValue) -> Result<(), AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: itxn_field".into(),
-        })
+        unavailable("itxn_field")
     }
 
     /// Finish the current inner transaction and begin the next one in a group.
     fn itxn_next(&mut self) -> Result<(), AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: itxn_next".into(),
-        })
+        unavailable("itxn_next")
     }
 
     /// Submit the inner transaction (group).
     fn itxn_submit(&mut self) -> Result<(), AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: itxn_submit".into(),
-        })
+        unavailable("itxn_submit")
     }
 
     /// Set the context's tracked opcode budget (for budget sharing with
@@ -391,26 +340,13 @@ pub trait AvmContext {
         false
     }
 
-    /// `EnablePrecheckECDSACurve` (go-algorand v38+, `config/consensus.go`):
-    /// the `ecdsa_verify` opcode bails early, returning `false`, if the
-    /// supplied Secp256r1 public key is not on the curve, instead of
-    /// (pre-fix) proceeding directly to signature verification with a
-    /// possibly-invalid point. Defaults to `true` (the modern/always-fixed
-    /// behavior) so stub/test contexts that don't wire consensus params get
-    /// the safe, current behavior.
-    fn enable_precheck_ecdsa_curve(&self) -> bool {
-        true
-    }
-
     /// Read a field from the last submitted inner transaction.
     fn last_itxn_field(
         &self,
         field: u8,
         array_index: Option<usize>,
     ) -> Result<TealValue, AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: last_itxn_field".into(),
-        })
+        unavailable("last_itxn_field")
     }
 
     /// Read a field from a specific inner transaction within the last submitted group.
@@ -420,9 +356,7 @@ pub trait AvmContext {
         field: u8,
         array_index: Option<usize>,
     ) -> Result<TealValue, AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: last_itxn_group_field".into(),
-        })
+        unavailable("last_itxn_group_field")
     }
 
     /// Number of inner transactions submitted so far.
@@ -459,12 +393,6 @@ pub trait AvmContext {
     /// Returns the zero address if this is a top-level execution.
     fn caller_app_address(&self) -> [u8; 32] {
         [0u8; 32]
-    }
-
-    /// Current inner transaction call depth.
-    /// 0 for top-level app calls, incremented for each level of inner app call.
-    fn inner_txn_depth(&self) -> u32 {
-        0
     }
 
     /// Active consensus protocol's `LogicSigVersion` ceiling, if known.
@@ -519,60 +447,44 @@ pub trait AvmContext {
     /// Get a box's contents. Returns `(value, exists)`.
     /// If the box does not exist, returns `(vec![], false)`.
     fn box_get(&mut self, name: &[u8]) -> Result<(Vec<u8>, bool), AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: box_get".into(),
-        })
+        unavailable("box_get")
     }
 
     /// Write a value to an existing box (must already exist and size must match),
     /// or create a new box if it does not exist.
     fn box_put(&mut self, name: &[u8], value: &[u8]) -> Result<(), AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: box_put".into(),
-        })
+        unavailable("box_put")
     }
 
     /// Delete a box. Returns whether the box existed.
     fn box_del(&mut self, name: &[u8]) -> Result<bool, AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: box_del".into(),
-        })
+        unavailable("box_del")
     }
 
     /// Get a box's length. Returns `(length, exists)`.
     fn box_len(&mut self, name: &[u8]) -> Result<(u64, bool), AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: box_len".into(),
-        })
+        unavailable("box_len")
     }
 
     /// Create a box of the given size (zero-filled). Returns `true` if newly
     /// created, `false` if the box already existed (with matching size).
     fn box_create(&mut self, name: &[u8], size: u64) -> Result<bool, AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: box_create".into(),
-        })
+        unavailable("box_create")
     }
 
     /// Extract a slice from a box's contents.
     fn box_extract(&mut self, name: &[u8], offset: u64, length: u64) -> Result<Vec<u8>, AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: box_extract".into(),
-        })
+        unavailable("box_extract")
     }
 
     /// Replace bytes within a box starting at `offset`.
     fn box_replace(&mut self, name: &[u8], offset: u64, value: &[u8]) -> Result<(), AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: box_replace".into(),
-        })
+        unavailable("box_replace")
     }
 
     /// Resize a box, preserving existing content (truncating or zero-extending).
     fn box_resize(&mut self, name: &[u8], new_size: u64) -> Result<(), AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: box_resize".into(),
-        })
+        unavailable("box_resize")
     }
 
     /// Splice bytes within a box: remove `length` bytes at `start`, insert
@@ -585,9 +497,7 @@ pub trait AvmContext {
         length: u64,
         value: &[u8],
     ) -> Result<(), AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: box_splice".into(),
-        })
+        unavailable("box_splice")
     }
 
     // ---- Foreign box storage (`app_box_*`, v5.0.0-stable / foreignBoxVersion) ----
@@ -606,42 +516,27 @@ pub trait AvmContext {
 
     /// `app_box_get` (0xd4/0x06): get a box's contents. Returns `(value, exists)`.
     fn app_box_get(&mut self, app_id: u64, name: &[u8]) -> Result<(Vec<u8>, bool), AlgoError> {
-        let _ = (app_id, name);
-        Err(AlgoError::Avm {
-            message: "context unavailable: app_box_get".into(),
-        })
+        unavailable("app_box_get")
     }
 
     /// `app_box_put` (0xd4/0x07): write or create a box on `app_id`.
     fn app_box_put(&mut self, app_id: u64, name: &[u8], value: &[u8]) -> Result<(), AlgoError> {
-        let _ = (app_id, name, value);
-        Err(AlgoError::Avm {
-            message: "context unavailable: app_box_put".into(),
-        })
+        unavailable("app_box_put")
     }
 
     /// `app_box_del` (0xd4/0x04): delete a box on `app_id`. Returns whether it existed.
     fn app_box_del(&mut self, app_id: u64, name: &[u8]) -> Result<bool, AlgoError> {
-        let _ = (app_id, name);
-        Err(AlgoError::Avm {
-            message: "context unavailable: app_box_del".into(),
-        })
+        unavailable("app_box_del")
     }
 
     /// `app_box_len` (0xd4/0x05): get a box's length on `app_id`. Returns `(length, exists)`.
     fn app_box_len(&mut self, app_id: u64, name: &[u8]) -> Result<(u64, bool), AlgoError> {
-        let _ = (app_id, name);
-        Err(AlgoError::Avm {
-            message: "context unavailable: app_box_len".into(),
-        })
+        unavailable("app_box_len")
     }
 
     /// `app_box_create` (0xd4/0x01): create a box of the given size on `app_id`.
     fn app_box_create(&mut self, app_id: u64, name: &[u8], size: u64) -> Result<bool, AlgoError> {
-        let _ = (app_id, name, size);
-        Err(AlgoError::Avm {
-            message: "context unavailable: app_box_create".into(),
-        })
+        unavailable("app_box_create")
     }
 
     /// `app_box_extract` (0xd4/0x02): extract a slice from a box on `app_id`.
@@ -652,10 +547,7 @@ pub trait AvmContext {
         offset: u64,
         length: u64,
     ) -> Result<Vec<u8>, AlgoError> {
-        let _ = (app_id, name, offset, length);
-        Err(AlgoError::Avm {
-            message: "context unavailable: app_box_extract".into(),
-        })
+        unavailable("app_box_extract")
     }
 
     /// `app_box_replace` (0xd4/0x03): replace bytes within a box on `app_id`.
@@ -666,18 +558,12 @@ pub trait AvmContext {
         offset: u64,
         value: &[u8],
     ) -> Result<(), AlgoError> {
-        let _ = (app_id, name, offset, value);
-        Err(AlgoError::Avm {
-            message: "context unavailable: app_box_replace".into(),
-        })
+        unavailable("app_box_replace")
     }
 
     /// `app_box_resize` (0xd4/0x09): resize a box on `app_id`.
     fn app_box_resize(&mut self, app_id: u64, name: &[u8], new_size: u64) -> Result<(), AlgoError> {
-        let _ = (app_id, name, new_size);
-        Err(AlgoError::Avm {
-            message: "context unavailable: app_box_resize".into(),
-        })
+        unavailable("app_box_resize")
     }
 
     /// `app_box_splice` (0xd4/0x08): splice bytes within a box on `app_id`.
@@ -689,10 +575,7 @@ pub trait AvmContext {
         length: u64,
         value: &[u8],
     ) -> Result<(), AlgoError> {
-        let _ = (app_id, name, start, length, value);
-        Err(AlgoError::Avm {
-            message: "context unavailable: app_box_splice".into(),
-        })
+        unavailable("app_box_splice")
     }
 
     // ---- Resource availability ----
@@ -700,16 +583,12 @@ pub trait AvmContext {
     /// Check if an asset is available (in foreign arrays or created by a prior
     /// inner transaction). Used for resource availability checking.
     fn is_asset_available(&self, asset_id: u64) -> bool {
-        // Default: not available. Overridden by LedgerAvmContext.
-        let _ = asset_id;
         false
     }
 
     /// Check if an app is available (in foreign arrays, is the current app,
     /// or was created by a prior inner transaction).
     fn is_app_available(&self, app_id: u64) -> bool {
-        // Default: not available. Overridden by LedgerAvmContext.
-        let _ = app_id;
         false
     }
 
@@ -725,7 +604,6 @@ pub trait AvmContext {
     /// actually grants access to anything a LogicSig context can act on.
     /// `LedgerAvmContext` overrides this with the real check.
     fn is_account_available(&self, addr: &[u8; 32]) -> bool {
-        let _ = addr;
         true
     }
 
@@ -749,7 +627,6 @@ pub trait AvmContext {
     /// group resources at all has no sender/`Accounts` array to consult).
     /// `LedgerAvmContext` overrides this with the real check.
     fn is_named_account_for_mutation(&self, addr: &[u8; 32]) -> bool {
-        let _ = addr;
         false
     }
 
@@ -764,7 +641,6 @@ pub trait AvmContext {
     /// independently gate on the AVM version before consulting this --
     /// `LedgerAvmContext` overrides it with the real cross-product check.
     fn is_holding_available(&self, addr: &[u8; 32], asset_id: u64) -> bool {
-        let _ = (addr, asset_id);
         true
     }
 
@@ -772,7 +648,6 @@ pub trait AvmContext {
     /// available. Matches go-algorand's `allowsLocals`. See
     /// [`Self::is_holding_available`] for the shared rationale.
     fn is_local_available(&self, addr: &[u8; 32], app_id: u64) -> bool {
-        let _ = (addr, app_id);
         true
     }
 
@@ -786,16 +661,12 @@ pub trait AvmContext {
         account: &[u8; 32],
         field: u8,
     ) -> Result<(TealValue, bool), AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: voter_params_get".into(),
-        })
+        unavailable("voter_params_get")
     }
 
     /// Get the total online stake in microAlgos (from the balance round).
     fn online_stake(&self) -> Result<u64, AlgoError> {
-        Err(AlgoError::Avm {
-            message: "context unavailable: online_stake".into(),
-        })
+        unavailable("online_stake")
     }
 
     // ---- Result extraction ----
@@ -864,15 +735,13 @@ mod tests {
     #[test]
     fn null_context_trivial_getters() {
         let ctx = NullContext;
-        assert_eq!(ctx.group_size(), 0);
         assert_eq!(ctx.group_index(), 0);
-        assert_eq!(ctx.num_args(), 0);
+        assert!(ctx.args().is_empty());
         assert_eq!(ctx.num_inner_txns(), 0);
         assert!(!ctx.is_app_mode());
         assert_eq!(ctx.current_app_id(), 0);
         assert_eq!(ctx.program_hash(), [0u8; 32]);
         assert_eq!(ctx.caller_app_id(), 0);
         assert_eq!(ctx.caller_app_address(), [0u8; 32]);
-        assert_eq!(ctx.inner_txn_depth(), 0);
     }
 }

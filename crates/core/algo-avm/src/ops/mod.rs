@@ -20,8 +20,7 @@
 
 //! Opcode implementations -- dispatch from opcode byte to handler functions.
 //!
-//! Each sub-module groups related opcodes. Most handlers are stubs that will
-//! be implemented in Wave 3.
+//! Each sub-module groups related opcodes.
 
 pub mod arithmetic;
 pub mod bytes;
@@ -45,8 +44,7 @@ use algo_error::AlgoError;
 
 use crate::bytecode::Instruction;
 use crate::context::AvmContext;
-use crate::machine::{AvmMachine, ExecMode};
-use crate::opcode::{self, Mode};
+use crate::machine::AvmMachine;
 
 /// Shared hex decoder for test code across ops sub-modules.
 #[cfg(test)]
@@ -57,43 +55,15 @@ pub(crate) fn hex_decode(s: &str) -> Vec<u8> {
         .collect()
 }
 
-/// Check that the opcode is allowed in the current execution mode.
-///
-/// This is a defense-in-depth runtime check. The validator's `check_mode()`
-/// already rejects mode-incompatible opcodes at parse time, but we enforce
-/// again at dispatch time to match go-algorand's eval loop behavior.
-fn check_runtime_mode(machine: &AvmMachine, opcode_byte: u8) -> Result<(), AlgoError> {
-    if let Some(spec) = opcode::lookup(opcode_byte) {
-        match (machine.mode, spec.mode) {
-            (_, Mode::Any) | (ExecMode::Application, Mode::Application) => {}
-            (ExecMode::LogicSig, Mode::Application) => {
-                return Err(AlgoError::Avm {
-                    message: format!("{} not allowed in current mode", spec.name),
-                });
-            }
-            (ExecMode::Application, Mode::LogicSig) => {
-                return Err(AlgoError::Avm {
-                    message: format!("{} not allowed in current mode", spec.name),
-                });
-            }
-            (ExecMode::LogicSig, Mode::LogicSig) => {}
-        }
-    }
-    Ok(())
-}
-
 /// Dispatch an instruction to its handler.
 ///
-/// The `ctx` parameter provides external state access.  Existing pure-opcode
-/// handlers ignore it; future state-access opcodes will use it.
+/// `AvmMachine::execute` has done go's checks by now: the opcode exists at the
+/// program's version, may run in this mode, and its arguments and cost are fine.
 pub fn dispatch(
     machine: &mut AvmMachine,
     instruction: &Instruction,
     ctx: &mut dyn AvmContext,
 ) -> Result<(), AlgoError> {
-    // Defense-in-depth: enforce mode restrictions at runtime.
-    check_runtime_mode(machine, instruction.opcode)?;
-
     match instruction.opcode {
         // ---- Error ----
         0x00 => flow::op_err(machine, instruction),
@@ -103,7 +73,7 @@ pub fn dispatch(
         0x02 => crypto::op_keccak256(machine, instruction),
         0x03 => crypto::op_sha512_256(machine, instruction),
         0x04 => crypto::op_ed25519verify(machine, instruction, ctx),
-        0x05 => crypto::op_ecdsa_verify(machine, instruction, ctx),
+        0x05 => crypto::op_ecdsa_verify(machine, instruction),
         0x06 => crypto::op_ecdsa_pk_decompress(machine, instruction),
         0x07 => crypto::op_ecdsa_pk_recover(machine, instruction),
 
@@ -341,12 +311,7 @@ pub fn dispatch(
             Some(0x07) => state::op_app_box_put(machine, instruction, ctx),
             Some(0x08) => state::op_app_box_splice(machine, instruction, ctx),
             Some(0x09) => state::op_app_box_resize(machine, instruction, ctx),
-            // Unreachable in practice: `opcode::resolve` (used by
-            // `bytecode::parse`) already rejects any other sub-opcode byte
-            // for prefix 0xd4 before an `Instruction` can exist.
-            other => Err(AlgoError::Avm {
-                message: format!("app_box_* opcode with invalid sub-opcode {other:?}"),
-            }),
+            _ => Err(no_handler(instruction)),
         },
 
         // ---- Elliptic curve opcodes (v10+) ----
@@ -364,19 +329,13 @@ pub fn dispatch(
         0xe7 => crypto::op_poseidon2(machine, instruction),
         0xe8 => crypto::op_mldsa_verify(machine, instruction),
 
-        // ---- Everything else: not yet implemented ----
-        _ => {
-            let name = crate::opcode::lookup(instruction.opcode)
-                .map(|s| s.name)
-                .unwrap_or("unknown");
-            Err(AlgoError::Avm {
-                message: format!(
-                    "opcode {} (0x{:02x}) not yet implemented",
-                    name, instruction.opcode
-                ),
-            })
-        }
+        _ => Err(no_handler(instruction)),
     }
+}
+
+/// `bytecode::parse` only yields opcodes of the table, and each has an arm above.
+fn no_handler(instruction: &Instruction) -> AlgoError {
+    helpers::avm_err(format!("no handler for {instruction:?}"))
 }
 
 #[cfg(test)]

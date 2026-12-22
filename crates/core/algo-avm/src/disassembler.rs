@@ -253,42 +253,21 @@ enum Group {
 /// non-array fields (`gitxn` since go v5.1), the `*a`/`*as` opcodes only
 /// array fields, and `itxn_field` every field.
 fn group_name(op: &str, imm_idx: usize, b: u8) -> Group {
-    let txn_names = |want_array: Option<bool>| match fields::txn_field_name(b) {
-        Some(n) => {
-            let array = fields::TxnField::from_u8(b).is_ok_and(|f| f.is_array());
-            if want_array.is_none_or(|w| w == array) {
-                Group::Name(n)
-            } else {
-                Group::Invalid
-            }
-        }
-        None => Group::Invalid,
+    let Some(group) = fields::field_group(op, imm_idx) else {
+        return Group::None;
     };
-    match (op, imm_idx) {
+    let is_array = || fields::TxnField::from_u8(b).is_some_and(|f| f.is_array());
+    let listed = match op {
         // go v5.1 lists `gitxn` among the scalar-field opcodes (`TxnScalarFields`).
-        ("txn", 0) | ("gtxn", 1) | ("gtxns", 0) | ("itxn", 0) | ("gitxn", 1) => {
-            txn_names(Some(false))
-        }
-        ("txna", 0)
-        | ("gtxna", 1)
-        | ("gtxnsa", 0)
-        | ("txnas", 0)
-        | ("gtxnas", 1)
-        | ("gtxnsas", 0)
-        | ("itxna", 0)
-        | ("itxnas", 0)
-        | ("gitxna", 1)
-        | ("gitxnas", 1) => txn_names(Some(true)),
-        ("itxn_field", 0) => txn_names(None),
-        // Only the box-access fields are settable with app_params_set.
-        ("app_params_set", 0) if b < 11 => Group::Invalid,
-        _ if fields::opcode_immediate_is_field(op, imm_idx) => {
-            match fields::field_name_for_opcode(op, imm_idx, b) {
-                Some(n) => Group::Name(n),
-                None => Group::Invalid,
-            }
-        }
-        _ => Group::None,
+        "txn" | "gtxn" | "gtxns" | "itxn" | "gitxn" => !is_array(),
+        "txna" | "gtxna" | "gtxnsa" | "txnas" | "gtxnas" | "gtxnsas" | "itxna" | "itxnas"
+        | "gitxna" | "gitxnas" => is_array(),
+        "app_params_set" => fields::AppParamsField::from_u8(b).is_some_and(|f| f.set_version() > 0),
+        _ => true,
+    };
+    match group.name(b) {
+        Some(name) if listed => Group::Name(name),
+        _ => Group::Invalid,
     }
 }
 

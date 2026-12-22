@@ -19,7 +19,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 pub mod auto;
-pub mod checkpoint;
 pub(crate) mod element_sort;
 pub mod fsutil;
 pub mod importer;
@@ -48,9 +47,9 @@ pub use stream::{get_catchpoint_stream, make_catchpoint_file_path, CatchpointStr
 pub use types::{
     AccountTotals, AlgoCount, BalanceRecordV6, CatchpointBaseAccountData,
     CatchpointBaseOnlineAccountData, CatchpointError, CatchpointFileHeader, CatchpointLabel,
-    CatchpointOnlineRoundParamsData, CatchpointResourcesData, CatchpointSnapshotChunkV6,
-    KVRecordV6, OnlineAccountRecordV6, OnlineRoundParamsRecordV6, CATCHPOINT_FILE_VERSION_V5,
-    CATCHPOINT_FILE_VERSION_V6, CATCHPOINT_FILE_VERSION_V7, CATCHPOINT_FILE_VERSION_V8,
+    CatchpointResourcesData, CatchpointSnapshotChunkV6, KVRecordV6, OnlineAccountRecordV6,
+    OnlineRoundParamsRecordV6, CATCHPOINT_FILE_VERSION_V5, CATCHPOINT_FILE_VERSION_V6,
+    CATCHPOINT_FILE_VERSION_V7, CATCHPOINT_FILE_VERSION_V8,
 };
 pub use verify::{
     build_sp_verification_blob, download_lookback_blocks, download_lookback_blocks_with_lookback,

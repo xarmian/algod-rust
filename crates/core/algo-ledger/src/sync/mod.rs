@@ -54,7 +54,6 @@ use crate::catchpoint::{
     CatchpointFileHeader, ImportProgressUpdate,
 };
 use crate::EvalDeltaStats;
-use crate::LedgerStore;
 
 /// Callback type for progress reporting.
 ///
@@ -2201,7 +2200,6 @@ impl SyncOrchestrator {
 
         if !verify_result.success {
             tracing::error!(
-                diagnostic_rerun_matched = ?verify_result.diagnostic_rerun_matched,
                 "issue #1636 diagnostic: see build_and_persist_trie_chunked's second-rerun \
                  result above for whether this mismatch is deterministic or not"
             );
@@ -4898,6 +4896,7 @@ impl SyncBackend for NoopBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::LedgerStore;
 
     /// Issue #1707: the catchpoint lookback path decodes `blkdata` as stored
     /// (`decode_block`) before building the entry; the decoded `hgi`/`hgh`

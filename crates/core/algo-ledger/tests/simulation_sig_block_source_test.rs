@@ -199,9 +199,9 @@ fn store_sig_block_source_resolves_seeded_round_and_errors_on_missing_header() {
     let state = base_state();
     let source = algo_ledger::avm_context::StoreSigBlockSource::new(&state);
 
-    assert_eq!(source.block_timestamp(9).unwrap(), SEEDED_TIMESTAMP);
+    assert_eq!(source.block_header(9).unwrap().timestamp, SEEDED_TIMESTAMP);
     assert!(
-        source.block_timestamp(8).is_err(),
+        source.block_header(8).is_err(),
         "round 8 has no seeded header and must error, not silently return a default"
     );
 }

@@ -32,21 +32,11 @@
 //! implementations (they cannot be reached by any program), so they have no
 //! counterpart here.
 //!
-//! [`static_check`] ports the part of `checkStep` that walks the instruction
-//! stream: the opcode is known at the program's version, the run mode allows
-//! it, the immediates (fixed-size and the variable-length ones) fit in the
-//! program, the branch targets lie inside the program on instruction
-//! boundaries, and the program's version is not above the node's maximum.
-//!
-//! The rule of this module is CONSERVATIVE: a construct that is not ported
-//! (the pre-v4 static cost bound, the immediates of prefix families, the
-//! transaction-group version minimums, ...) makes the check return `None`, it
-//! never rejects a program go accepts. Every rejection is validated against
-//! go's own verdict by the `check/` vectors of `avm-opcode-capture`, and every
-//! vector go's check passes must pass here too (`avm_opcode_conformance`).
+//! The verdict and the text equal go's for every program: `algo-conformance`'s
+//! check corpus and `tests/program_oracle_parity.rs` compare both.
 
 use crate::machine::ExecMode;
-use crate::opcode::{self, ImmKind, Mode};
+use crate::opcode::{self, CostKind, ImmKind};
 
 /// Go's `binary.Uvarint`: `(value, bytes read)`; the count is `0` when the
 /// buffer ends first and negative on 64-bit overflow.
@@ -103,8 +93,16 @@ fn int_block_end(program: &[u8], mut pos: usize) -> Result<usize, String> {
     Ok(pos)
 }
 
-/// go's `parseByteImmArgs` (`assembler.go`) for `bytecblock` / `pushbytess`.
-fn byte_block_end(program: &[u8], mut pos: usize) -> Result<usize, String> {
+/// go's `byteImmArgs` (`eval.go`) for `bytecblock` / `pushbytess`: the end of
+/// the immediate, or go's error text. The rules around it depend on the
+/// protocol's `LogicSigVersion`, not on the version of the program.
+fn byte_block_end(
+    program: &[u8],
+    mut pos: usize,
+    name: &str,
+    logic_sig_version: u64,
+) -> Result<usize, String> {
+    const RAN_PAST: &str = "const bytes list ran past end of program";
     let (count, used) = uvarint(&program[pos.min(program.len())..]);
     if used <= 0 {
         return Err(format!("could not decode length of bytes list at pc={pos}"));
@@ -113,9 +111,11 @@ fn byte_block_end(program: &[u8], mut pos: usize) -> Result<usize, String> {
     if count > program.len() as u64 {
         return Err("const bytes list with too many items".to_string());
     }
+    let mut too_big = None;
+    let mut last_empty = false;
     for i in 0..count {
         if pos >= program.len() {
-            return Err("const bytes list ran past end of program".to_string());
+            return Err(RAN_PAST.to_string());
         }
         let (len, used) = uvarint(&program[pos..]);
         if used <= 0 {
@@ -125,23 +125,74 @@ fn byte_block_end(program: &[u8], mut pos: usize) -> Result<usize, String> {
         let end = (pos as u64).checked_add(len);
         match end {
             Some(end) if end <= program.len() as u64 => pos = end as usize,
-            _ => return Err("const bytes list ran past end of program".to_string()),
+            _ => return Err(RAN_PAST.to_string()),
         }
+        last_empty = len == 0;
+        if len > opcode::MAX_STRING_SIZE as u64 {
+            too_big.get_or_insert((i, len));
+        }
+    }
+    if logic_sig_version >= opcode::CHECKED_BYTE_CONSTANTS_VERSION {
+        if let Some((i, len)) = too_big {
+            return Err(format!(
+                "{name} arg {i} is too big ({len} bytes, limit {})",
+                opcode::MAX_STRING_SIZE
+            ));
+        }
+    } else if last_empty && pos == program.len() {
+        return Err(RAN_PAST.to_string());
     }
     Ok(pos)
 }
 
-/// go's `appsEnabledVersion`: the lowest program version an application call
-/// may run (`data/transactions/logic/eval.go`).
-const APPS_ENABLED_VERSION: u8 = 2;
+/// go's `sharedResourcesVersion`.
+const SHARED_RESOURCES_VERSION: u8 = 9;
+/// go's `backBranchEnabledVersion`: from here on a program may loop, so the
+/// static cost bounds nothing.
+const BACK_BRANCH_ENABLED_VERSION: u8 = 4;
 
-/// Opcodes whose static cost is looked up by an immediate field
-/// (`costByField` / `field(..).costs(..)`): go reports `<op> reported
-/// non-positive cost` for a field value it has no cost for, before any other
-/// check of the instruction. That text is not ported, so the walk ends here.
-const COST_BY_IMMEDIATE: [u8; 14] = [
-    0x05, 0x06, 0x07, 0x5e, 0x5f, 0xd0, 0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7,
-];
+/// What go's `check` reads from its `EvalParams` and transaction.
+#[derive(Debug, Clone, Copy)]
+pub struct CheckParams {
+    /// `Proto.LogicSigVersion`.
+    pub logic_sig_version: u64,
+    /// `computeMinAvmVersion` of the group.
+    pub min_avm_version: u64,
+    /// `remainingBudget()` when the check starts.
+    pub budget: i64,
+    /// The application call has a `tx.Access` list.
+    pub tx_access: bool,
+}
+
+impl CheckParams {
+    /// The parameters of a LogicSig of `group`, `budget` being what the
+    /// LogicSigs before it left of the group's pool.
+    pub fn logicsig(
+        group: &[algo_types::SignedTransaction],
+        consensus: &algo_types::consensus::ConsensusParams,
+        budget: i64,
+    ) -> Self {
+        Self {
+            logic_sig_version: consensus.logic_sig_version,
+            min_avm_version: crate::logicsig_context::compute_min_avm_version(group),
+            budget,
+            tx_access: false,
+        }
+    }
+}
+
+/// How many field values have a cost, for the opcodes whose cost depends on
+/// their immediate (go's `costByField` and `costs`).
+fn costed_fields(op: u8, version: u8) -> Option<u8> {
+    Some(match op {
+        0x05 | 0x06 => 2, // ecdsa_verify, _pk_decompress
+        0xe0..=0xe5 => 4, // ec_*
+        0xe6 | 0xe7 => 2, // mimc, poseidon2
+        0x85 if version >= opcode::FALCON_CONFIG_VERSION => 2, // falcon_verify
+        0xe8 => 2,        // mldsa_verify
+        _ => return None,
+    })
+}
 
 /// The branch bookkeeping of `check`: which offsets began an instruction and
 /// which are targeted by a branch (go's `instructionStarts`/`branchTargets`).
@@ -164,31 +215,42 @@ impl Targets {
     }
 }
 
-/// go's `check` of a program run in `mode`: `Some("pc=%3d <err>")` for the
-/// first instruction go's static check rejects, among the cases this module
-/// ports (see the module docs); `None` otherwise.
-pub fn static_check(program: &[u8], mode: ExecMode) -> Option<String> {
-    let (version, vlen) = uvarint(program);
-    if vlen <= 0 || version > u64::from(u8::MAX) {
-        return None;
+/// go's `check` of a program run in `mode`: its error text, `None` when the
+/// program is fine.
+pub fn static_check(program: &[u8], mode: ExecMode, params: &CheckParams) -> Option<String> {
+    if params.logic_sig_version == 0 {
+        return Some("LogicSig not supported".to_string());
     }
-    let version = version as u8;
-    // go's `begin`: a version beyond the newest the node supports.
-    if version > opcode::MAX_AVM_VERSION {
+    if program.is_empty() {
+        return Some("invalid program (empty)".to_string());
+    }
+    let (version, vlen) = uvarint(program);
+    if vlen <= 0 {
+        return Some("invalid version".to_string());
+    }
+    if version > u64::from(opcode::MAX_AVM_VERSION) {
         return Some(format!(
             "program version {version} greater than max supported version {}",
             opcode::MAX_AVM_VERSION
         ));
     }
-    // go's `begin`: an application call in the group needs `appsEnabledVersion`
-    // (`computeMinAvmVersion`), returned without a `pc=` frame. A LogicSig's
-    // minimum depends on the rest of its group (rekeying), which is not
-    // known here.
-    if mode == ExecMode::Application && version < APPS_ENABLED_VERSION {
+    if version > params.logic_sig_version {
         return Some(format!(
-            "program version must be >= {APPS_ENABLED_VERSION} for this transaction group, but have version {version}"
+            "program version {version} greater than protocol supported version {}",
+            params.logic_sig_version
         ));
     }
+    let version = version as u8;
+    if version < SHARED_RESOURCES_VERSION && mode == ExecMode::Application && params.tx_access {
+        return Some("pre-sharedResources program cannot be invoked with tx.Access".to_string());
+    }
+    if u64::from(version) < params.min_avm_version {
+        return Some(format!(
+            "program version must be >= {} for this transaction group, but have version {version}",
+            params.min_avm_version
+        ));
+    }
+    let mut static_cost = 0;
     let len = program.len();
     let mut pc = vlen as usize;
     let mut t = Targets {
@@ -199,40 +261,15 @@ pub fn static_check(program: &[u8], mode: ExecMode) -> Option<String> {
     while pc < len {
         t.starts[pc] = true;
         let op = program[pc];
-        let spec = opcode::lookup(op).filter(|s| s.version <= version);
-        let Some(spec) = spec else {
+        // Version 0 runs the opcodes of version 1.
+        if opcode::lookup(op).is_none_or(|s| s.version > version.max(1)) {
             return fail(pc, format!("illegal opcode 0x{op:02x}"));
-        };
-        if spec.sub_ops.is_some() {
-            // A prefix family: resolve the sub-opcode as go does, but its
-            // immediates are not ported.
-            let Some(&sub) = program.get(pc + 1) else {
-                return fail(pc, format!("prefix opcode 0x{op:02x} missing sub-opcode"));
-            };
-            let known = spec
-                .sub_ops
-                .and_then(|subs| subs.get(sub as usize))
-                .is_some_and(|s| s.is_some());
-            if !known {
-                return fail(
-                    pc,
-                    format!("prefix opcode 0x{op:02x} with improper sub-opcode 0x{sub:02x}"),
-                );
-            }
-            return None;
         }
-        // go: `(cx.runMode & spec.Modes) == 0` for the spec of the program's
-        // version. The per-version mode sets (`ed25519verify`) come from the
-        // generated table; every other opcode has one mode set.
-        let mode_ok = if crate::arg_gate_table::MODE_VARIANTS[op as usize].is_some() {
-            crate::arg_gate::mode_allows(op, version, mode)
-        } else {
-            !matches!(
-                (spec.mode, mode),
-                (Mode::Application, ExecMode::LogicSig) | (Mode::LogicSig, ExecMode::Application)
-            )
+        let (spec, header) = match opcode::resolve(program, pc) {
+            Ok(found) => found,
+            Err(e) => return fail(pc, e),
         };
-        if !mode_ok {
+        if !crate::arg_gate::mode_allows(spec, version, mode) {
             return fail(pc, format!("{} not allowed in current mode", spec.name));
         }
         let varint_branch =
@@ -241,31 +278,20 @@ pub fn static_check(program: &[u8], mode: ExecMode) -> Option<String> {
             None
         } else {
             match opcode::effective_imm(spec, version) {
-                ImmKind::None => Some(1),
-                ImmKind::Uint8 => Some(2),
-                ImmKind::Uint8Uint8 | ImmKind::Int16 => Some(3),
-                ImmKind::Uint8Uint8Uint8 => Some(4),
+                ImmKind::None => Some(header),
+                ImmKind::Uint8 => Some(header + 1),
+                ImmKind::Uint8Uint8 | ImmKind::Int16 => Some(header + 2),
+                ImmKind::Uint8Uint8Uint8 => Some(header + 3),
                 _ => None,
             }
         };
         let next;
         if let Some(size) = size {
-            if size > 1 && pc + size > len {
+            if pc + size > len {
                 return fail(pc, "program ends without immediate value(s)".to_string());
             }
-            if COST_BY_IMMEDIATE.contains(&op) {
-                return None;
-            }
-            // go v5.1 `falcon_verify <config>`: costs 1700/850 by config; a
-            // config with no cost entry is `non-positive cost 0` (go's
-            // `costByField` leaves the other 254 entries zero). The walk goes on
-            // for a known config.
-            if op == 0x85 && version >= opcode::FALCON_CONFIG_VERSION && program[pc + 1] >= 2 {
-                return fail(pc, "falcon_verify reported non-positive cost 0".to_string());
-            }
-            // likewise `mldsa_verify <p>`: 3700/5850 for the two parameter sets
-            if op == 0xe8 && program[pc + 1] >= 2 {
-                return fail(pc, "mldsa_verify reported non-positive cost 0".to_string());
+            if costed_fields(op, version).is_some_and(|n| program[pc + 1] >= n) {
+                return fail(pc, format!("{} reported non-positive cost 0", spec.name));
             }
             if spec.imm == ImmKind::Int16 {
                 // go's `checkBranch` for `bnz`/`bz`/`b`/`callsub`.
@@ -341,7 +367,7 @@ pub fn static_check(program: &[u8], mode: ExecMode) -> Option<String> {
                     Err(e) => return fail(pc, e),
                 },
                 ImmKind::BytecBlock | ImmKind::PushBytess => {
-                    match byte_block_end(program, pc + 1) {
+                    match byte_block_end(program, pc + 1, spec.name, params.logic_sig_version) {
                         Ok(end) => next = end,
                         Err(e) => return fail(pc, e),
                     }
@@ -372,7 +398,7 @@ pub fn static_check(program: &[u8], mode: ExecMode) -> Option<String> {
                     }
                     next = eoi;
                 }
-                _ => return None,
+                _ => unreachable!("every other immediate has a fixed size"),
             }
         }
         // go: a branch target inside the instruction just walked is not an
@@ -387,22 +413,41 @@ pub fn static_check(program: &[u8], mode: ExecMode) -> Option<String> {
             );
         }
         pc = next;
+        if version < BACK_BRANCH_ENABLED_VERSION {
+            // Nothing these versions have costs by length or field.
+            if let CostKind::Static(cost) = opcode::effective_cost(spec, version) {
+                static_cost += cost as i64;
+            }
+            if static_cost > params.budget {
+                return fail(
+                    pc,
+                    format!("static cost budget of {} exceeded", params.budget),
+                );
+            }
+        }
     }
     None
 }
 
 /// [`static_check`] of a LogicSig program (`logic.CheckSignature`).
-pub fn logicsig_static_check(program: &[u8]) -> Option<String> {
-    static_check(program, ExecMode::LogicSig)
+pub fn logicsig_static_check(program: &[u8], params: &CheckParams) -> Option<String> {
+    static_check(program, ExecMode::LogicSig, params)
 }
 
 /// [`static_check`] of an application program (`logic.CheckContract`).
-pub fn contract_static_check(program: &[u8]) -> Option<String> {
-    static_check(program, ExecMode::Application)
+pub fn contract_static_check(program: &[u8], params: &CheckParams) -> Option<String> {
+    static_check(program, ExecMode::Application, params)
 }
 
 #[cfg(test)]
 mod tests {
+    pub(super) const PARAMS: super::CheckParams = super::CheckParams {
+        logic_sig_version: 14,
+        min_avm_version: 0,
+        budget: 20_000,
+        tx_access: false,
+    };
+
     // Issue #2576: go's `TestBranchOffsetTruncation`. Varint branch offsets too
     // large for a 32-bit int are rejected by the checker, the evaluator and the
     // disassembler alike, rather than truncated into a valid target.
@@ -434,7 +479,7 @@ mod tests {
                 program.extend(varint(offset));
                 program.extend_from_slice(&[0x81, 0x01, 0x81, 0x01]);
                 let what = format!("{op:#x} {offset}");
-                let e = super::static_check(&program, super::ExecMode::LogicSig)
+                let e = super::static_check(&program, super::ExecMode::LogicSig, &PARAMS)
                     .unwrap_or_else(|| panic!("check accepted {what}"));
                 assert!(e.contains("outside of program"), "{what}: {e}");
                 let e = crate::disassembler::disassemble(&program)
@@ -463,7 +508,7 @@ mod tests {
         // pushint <cond>; <op> 0; pushint 1
         for (op, cond) in [(0x40u8, 0u8), (0x40, 1), (0x41, 0), (0x41, 1)] {
             let program = vec![13u8, 0x81, cond, op, 0x00, 0x81, 0x01];
-            assert!(super::static_check(&program, super::ExecMode::LogicSig).is_none());
+            assert!(super::static_check(&program, super::ExecMode::LogicSig, &PARAMS).is_none());
             let parsed = crate::bytecode::parse(&program).unwrap();
             let mut m = AvmMachine::new(parsed, ExecMode::LogicSig, 1000);
             assert!(
@@ -484,12 +529,12 @@ mod tests {
             p.extend_from_slice(&[0xe8, cfg, 0x22]);
             p
         };
-        let e = super::static_check(&prog(2), super::ExecMode::LogicSig).unwrap();
+        let e = super::static_check(&prog(2), super::ExecMode::LogicSig, &PARAMS).unwrap();
         assert!(
             e.contains("mldsa_verify reported non-positive cost 0"),
             "{e}"
         );
-        assert!(super::static_check(&prog(1), super::ExecMode::LogicSig).is_none());
+        assert!(super::static_check(&prog(1), super::ExecMode::LogicSig, &PARAMS).is_none());
     }
 
     // Issue #2572: v14 `falcon_verify <config>` in go's `check`.
@@ -502,13 +547,13 @@ mod tests {
             p
         };
         // config 2 has no cost: go reports `non-positive cost 0`
-        let e = super::static_check(&prog(2, &[0x22]), super::ExecMode::LogicSig).unwrap();
+        let e = super::static_check(&prog(2, &[0x22]), super::ExecMode::LogicSig, &PARAMS).unwrap();
         assert!(
             e.contains("falcon_verify reported non-positive cost 0"),
             "{e}"
         );
         // a known config continues the walk: a bad opcode after it is found
-        let e = super::static_check(&prog(1, &[0xff]), super::ExecMode::LogicSig);
+        let e = super::static_check(&prog(1, &[0xff]), super::ExecMode::LogicSig, &PARAMS);
         assert!(
             e.is_some(),
             "the walk must continue past a costed falcon_verify"
@@ -520,15 +565,15 @@ mod tests {
     #[test]
     fn a_valid_program_passes() {
         // v8: int 1
-        assert_eq!(logicsig_static_check(&[8, 0x81, 1]), None);
-        assert_eq!(contract_static_check(&[8, 0x81, 1]), None);
+        assert_eq!(logicsig_static_check(&[8, 0x81, 1], &PARAMS), None);
+        assert_eq!(contract_static_check(&[8, 0x81, 1], &PARAMS), None);
     }
 
     #[test]
     fn a_truncated_fixed_size_immediate_is_go_s_text_and_pc() {
         // v8: pushint 1; txn <missing field>
         assert_eq!(
-            logicsig_static_check(&[8, 0x81, 1, 0x31]).as_deref(),
+            logicsig_static_check(&[8, 0x81, 1, 0x31], &PARAMS).as_deref(),
             Some("pc=  3 program ends without immediate value(s)")
         );
     }
@@ -537,22 +582,22 @@ mod tests {
     fn the_run_mode_decides_which_opcodes_are_allowed() {
         // v8: `balance` (application only) and `arg_0` (LogicSig only).
         assert_eq!(
-            logicsig_static_check(&[8, 0x60]).as_deref(),
+            logicsig_static_check(&[8, 0x60], &PARAMS).as_deref(),
             Some("pc=  1 balance not allowed in current mode")
         );
-        assert_eq!(contract_static_check(&[8, 0x60]), None);
-        assert_eq!(logicsig_static_check(&[8, 0x2d]), None);
-        assert!(contract_static_check(&[8, 0x2d])
+        assert_eq!(contract_static_check(&[8, 0x60], &PARAMS), None);
+        assert_eq!(logicsig_static_check(&[8, 0x2d], &PARAMS), None);
+        assert!(contract_static_check(&[8, 0x2d], &PARAMS)
             .is_some_and(|e| e.ends_with("not allowed in current mode")));
     }
 
     #[test]
     fn a_forward_branch_to_the_end_of_the_program_is_fine_and_past_it_is_not() {
         // v8: b +0 (to the end of the program, 4)
-        assert_eq!(logicsig_static_check(&[8, 0x42, 0, 0]), None);
+        assert_eq!(logicsig_static_check(&[8, 0x42, 0, 0], &PARAMS), None);
         // b +1: one byte past the end.
         assert_eq!(
-            logicsig_static_check(&[8, 0x42, 0, 1]).as_deref(),
+            logicsig_static_check(&[8, 0x42, 0, 1], &PARAMS).as_deref(),
             Some("pc=  1 branch target 5 outside of program")
         );
     }
@@ -562,12 +607,12 @@ mod tests {
         // v13 `b` with varint offset +10 (zigzag 0x14) in a 3-byte program:
         // go v5.1 reports the offset, not the computed target.
         assert_eq!(
-            logicsig_static_check(&[13, 0x42, 0x14]).as_deref(),
+            logicsig_static_check(&[13, 0x42, 0x14], &PARAMS).as_deref(),
             Some("pc=  1 branch offset 10 outside of program")
         );
         // Within the length bound the target message is unchanged.
         assert_eq!(
-            logicsig_static_check(&[13, 0x42, 0x04]).as_deref(),
+            logicsig_static_check(&[13, 0x42, 0x04], &PARAMS).as_deref(),
             Some("pc=  1 branch target 5 outside of program")
         );
     }
@@ -580,5 +625,67 @@ mod tests {
         assert!(uvarint(&[0xff; 11]).1 < 0);
         assert_eq!(varint(&[0x03]), (-2, 1));
         assert_eq!(varint(&[0x04]), (2, 1));
+    }
+
+    fn costs(program: &[u8], budget: i64) -> Option<String> {
+        logicsig_static_check(program, &CheckParams { budget, ..PARAMS })
+    }
+
+    /// go's `TestBackwardCompatTEALv1` (`backwardCompat_test.go`): the static cost
+    /// of its `programV1` is 2140 for versions 0 and 1 (cheaper hashes), 2308
+    /// for 2 and 3, and is not bounded from version 4 on.
+    #[test]
+    fn static_cost_bounds_programs_without_back_branches() {
+        let mut program = hex::decode(PROGRAM_V1_HEX).unwrap();
+        for (version, cost) in [(0, 2140), (1, 2140), (2, 2308), (3, 2308)] {
+            program[0] = version;
+            let e = costs(&program, cost - 1).unwrap();
+            assert!(
+                e.ends_with(&format!("static cost budget of {} exceeded", cost - 1)),
+                "{e}"
+            );
+            assert_eq!(costs(&program, cost), None, "version {version}");
+        }
+        program[0] = 4;
+        assert_eq!(costs(&program, 0), None);
+    }
+
+    const PROGRAM_V1_HEX: &str = "01200500010220ffffffffffffffffff012608014120559aead08264d5795d3909718cdd05abd49572e84fe55590eef31a88a08fdffd0142201f675bff07515f5df96737194ea945c36c41e7b4fcef307b7cd4d0e602a6911101432034b99f8dde1ba273c0a28cf5b2e4dbe497f8cb2453de0c8ba6d578c9431a62cb0100200000000000000000000000000000000000000000000000000000000000000000280129122a022b1210270403270512102d2e2f041022082209230a230b240c220d230e230f231022112312231314301525121617182319231a221b21041c1d12222312242512102104231210482829122a2b121027042706121048310031071331013102121022310413103105310613103108311613103109310a1210310b310f1310310c310d1210310e31101310311131121310311331141210311531171210483300003300071333000133000212102233000413103300053300061310330008330016131033000933000a121033000b33000f131033000c33000d121033000e3300101310330011330012131033001333001412103300153300171210483200320112320232041310320327071210350034001040000100234912";
+
+    /// go's `TestSlowLogic` (`eval_test.go`): a program that repeats `keccak256`
+    /// as often as version 2 cannot afford still fits under version 1's cost.
+    #[test]
+    fn slow_logic_is_grandfathered_by_version() {
+        const MAX_COST: i64 = 25_000;
+        let fragment = "byte 0x666E6F7264\nkeccak256\n\
+             byte 0xc195eca25a6f4c82bfba0287082ddb0d602ae9230f9cf1f1a40b68f8e2c41567\n==\n";
+        let build = |reps: i64, version: u8| {
+            let mut source = format!("#pragma version {version}\n{fragment}");
+            for _ in 0..reps {
+                source.push_str(fragment);
+                source.push_str("&&\n");
+            }
+            crate::assembler::assemble_string(&source).unwrap().program
+        };
+        let (v1, v2) = (MAX_COST / 30, MAX_COST / 134);
+        assert!(costs(&build(v1, 1), MAX_COST).is_some());
+        assert_eq!(costs(&build(v2, 1), MAX_COST), None);
+        assert!(costs(&build(v2, 2), MAX_COST).is_some());
+        // From version 4 on the evaluation itself runs out of budget.
+        for reps in [v1, v2] {
+            let program = build(reps, 4);
+            assert_eq!(costs(&program, 0), None);
+            let mut budget = crate::group::GroupBudget::with_remaining(MAX_COST);
+            let e = crate::run_logicsig_program(
+                &program,
+                &mut crate::context::NullContext,
+                &mut budget,
+            )
+            .unwrap_err();
+            assert!(
+                e.to_string().contains("dynamic cost budget exceeded"),
+                "{e}"
+            );
+        }
     }
 }

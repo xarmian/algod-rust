@@ -96,6 +96,12 @@ func heartbeatProtoRows(e wfEnv) []wfRow {
 	pay := transactions.Transaction{Type: protocol.PaymentTx, Header: header("pay")}
 	pay.Receiver = e.receiver
 	pay.Amount = basics.MicroAlgos{Raw: 1}
+	// Before payouts the fee sink may pay the rewards pool, and only that.
+	sinkPay := func(name string, receiver, closeTo basics.Address) wfRow {
+		t := pay
+		t.Sender, t.Receiver, t.CloseRemainderTo = e.sink, receiver, closeTo
+		return wfRow{name: name, tx: e.sign(t)}
+	}
 	return []wfRow{
 		hb("proto_hb_valid_fields", func(*transactions.HeartbeatTxnFields) {}),
 		hb("proto_hb_proof_only_pk2", func(h *transactions.HeartbeatTxnFields) {
@@ -103,6 +109,9 @@ func heartbeatProtoRows(e wfEnv) []wfRow {
 			h.HbProof.PK2[0] = 1
 		}),
 		{name: "proto_pay_control", tx: e.sign(pay)},
+		sinkPay("proto_pay_fee_sink_to_pool", e.pool, basics.Address{}),
+		sinkPay("proto_pay_fee_sink_to_other", e.receiver, basics.Address{}),
+		sinkPay("proto_pay_fee_sink_close", e.pool, e.receiver),
 	}
 }
 
@@ -476,6 +485,45 @@ func wellFormedRows(e wfEnv) []wfRow {
 		add("appl_access_locals_zero_app_on_create", ap("ap-acz", 0, func(t *transactions.Transaction) {
 			t.Access = []transactions.ResourceRef{{Locals: transactions.LocalsRef{Address: 1, App: 0}}, {Address: someAddr()}}
 		}))
+		for _, r := range []struct {
+			name string
+			ref  transactions.ResourceRef
+		}{
+			{"holding_address_kind", transactions.ResourceRef{Holding: transactions.HoldingRef{Address: 3, Asset: 3}}},
+			{"holding_address_outside", transactions.ResourceRef{Holding: transactions.HoldingRef{Address: 9, Asset: 3}}},
+			{"holding_asset_kind", transactions.ResourceRef{Holding: transactions.HoldingRef{Address: 2, Asset: 2}}},
+			{"holding_asset_outside", transactions.ResourceRef{Holding: transactions.HoldingRef{Address: 2, Asset: 9}}},
+			{"holding_valid", transactions.ResourceRef{Holding: transactions.HoldingRef{Address: 2, Asset: 3}}},
+			{"locals_address_kind", transactions.ResourceRef{Locals: transactions.LocalsRef{Address: 3, App: 4}}},
+			{"locals_address_outside", transactions.ResourceRef{Locals: transactions.LocalsRef{Address: 9, App: 4}}},
+			{"locals_app_kind", transactions.ResourceRef{Locals: transactions.LocalsRef{Address: 2, App: 2}}},
+			{"locals_app_outside", transactions.ResourceRef{Locals: transactions.LocalsRef{Address: 2, App: 9}}},
+			{"locals_zero_app", transactions.ResourceRef{Locals: transactions.LocalsRef{Address: 2, App: 0}}},
+			{"locals_valid", transactions.ResourceRef{Locals: transactions.LocalsRef{Address: 2, App: 4}}},
+			{"box_index_kind", transactions.ResourceRef{Box: transactions.BoxRef{Index: 2, Name: []byte("n")}}},
+			{"box_index_outside", transactions.ResourceRef{Box: transactions.BoxRef{Index: 9, Name: []byte("n")}}},
+			{"empty_entry", transactions.ResourceRef{}},
+		} {
+			add("appl_access_"+r.name, ap("ap-ac-"+r.name, 1, func(t *transactions.Transaction) {
+				t.Access = []transactions.ResourceRef{r.ref, {Address: someAddr()}, {Asset: 7}, {App: 8}}
+			}))
+		}
+		// the program version is a varint of at most ten bytes
+		ff := strings.Repeat("\xff", 9)
+		for _, v := range []struct{ name, version string }{
+			{"cut", "\x80"},
+			{"overlong", ff + "\xff\x01"},
+			{"overflow", ff + "\x02"},
+			{"max", ff + "\x01"},
+			{"padded", "\x88\x00"},
+		} {
+			add("appl_version_"+v.name, ap("ap-v-"+v.name, 0, func(t *transactions.Transaction) {
+				t.ApprovalProgram = []byte(v.version)
+			}))
+			add("appl_clear_version_"+v.name, ap("ap-cv-"+v.name, 0, func(t *transactions.Transaction) {
+				t.ClearStateProgram = []byte(v.version)
+			}))
+		}
 		add("appl_access_box_name_too_long", ap("ap-acn", 1, func(t *transactions.Transaction) {
 			t.Access = []transactions.ResourceRef{{Box: transactions.BoxRef{Index: 0, Name: filler(p.MaxAppKeyLen + 1)}}}
 		}))

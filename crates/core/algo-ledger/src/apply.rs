@@ -36,9 +36,7 @@ use algo_types::{
 use sha2::{Digest, Sha512_256};
 
 use crate::avm_context::LedgerAvmContext;
-use crate::eval_compare::{
-    compare_eval_delta, EvalDeltaMismatchDetail, EvalDeltaStats, MismatchCategory,
-};
+use crate::eval_compare::{EvalDeltaMismatchDetail, EvalDeltaStats, FieldMismatch};
 use crate::eval_delta::{apply_eval_delta, parse_eval_delta};
 use crate::rewards::apply_rewards;
 
@@ -187,24 +185,13 @@ pub struct ApplyContext {
     /// unnamed-resource tracking). Defaults leave consensus behaviour
     /// unchanged.
     pub avm_overrides: AvmEvalOverrides,
-    /// Side channel for the partial EvalDelta of a top-level `appl` call that
-    /// was rejected or errored during execution.
+    /// The ApplyData a failed top-level transaction had by then, for the
+    /// simulation (go's `BlockEvaluator.transaction` keeps it for a tracer): the
+    /// id of the application it created, and what a rejected or failed approval
+    /// program had written, logged and submitted. Nothing of it is applied.
     ///
-    /// `apply_appl` sets this immediately before returning `Err` for a
-    /// rejected/erroring approval program, carrying whatever global/local
-    /// state, logs, and inner transactions the AVM had already accumulated
-    /// (see `algo_avm::eval::run_approval_program`'s error-preservation, and
-    /// go-algorand's `evalTracer.saveEvalDelta` — `tracer.go:263`). The
-    /// transaction still fails and its state changes are rolled back
-    /// (nothing here is ever applied to the ledger); this exists purely so
-    /// callers that need failure visibility (the simulation engine) can
-    /// surface the partial delta in `TxnResult.apply_data` instead of `None`.
-    ///
-    /// Uses `Cell` for the same reason as `fee_credit`/`txn_counter`: the
-    /// context is shared via `&` across the call chain. Consumed with
-    /// `.take()` by the caller so a stale value never leaks into an
-    /// unrelated later transaction.
-    pub failed_eval_delta: Cell<Option<rmpv::Value>>,
+    /// The caller `take`s it, so that it never reaches a later transaction.
+    pub failed_apply_data: Cell<Option<ApplyData>>,
     /// Shared per-round box-modification recorder for `StateDelta.kv_mods`
     /// (issue #570). Only set (by [`apply_block_with_delta_mode`]) when the
     /// caller runs in [`ApplyMode::Execute`] and wants box deltas back —
@@ -263,7 +250,7 @@ impl ApplyContext {
             txn_index: Cell::new(0),
             consensus: ConsensusParams::default(),
             avm_overrides: AvmEvalOverrides::default(),
-            failed_eval_delta: Cell::new(None),
+            failed_apply_data: Cell::new(None),
             kv_mods_recorder: None,
             avm_timing: Default::default(),
         }
@@ -1741,12 +1728,12 @@ fn check_authorizer_for<L: crate::store_trait::LedgerStore>(
 /// a successful apply), the proposer's per-group pass builds a fresh context
 /// per call (`proposal_eval`, which reads `final_txn_counter` only on success),
 /// and the simulator does not go through this function at all (it applies the
-/// members itself and only reads `failed_eval_delta` / `txn_index` after a
+/// members itself and only reads `failed_apply_data` / `txn_index` after a
 /// failure). The restore keeps the context consistent for any future caller.
 ///
 /// Deliberately NOT restored:
-/// * `failed_eval_delta`: it exists to carry the failing member's partial
-///   EvalDelta out to the tracer / simulator (CLAUDE.md, "Simulation
+/// * `failed_apply_data`: it exists to carry the failing member's partial
+///   ApplyData out to the tracer / simulator (CLAUDE.md, "Simulation
 ///   EvalDelta-on-Error Semantics"); it is only written on failure.
 /// * `kv_mods_recorder`: an append-only recorder read by the caller only after
 ///   a successful block (a failed block drops it).
@@ -2910,9 +2897,11 @@ pub(crate) fn apply_block_impl_probe<L: crate::store_trait::LedgerStore>(
         fee_credit: Cell::new(0),
         fee_residue: Cell::new(0),
         txn_index: Cell::new(0),
-        consensus: consensus.clone(),
+        consensus: consensus
+            .clone()
+            .for_block(&block.current_protocol, &block.next_protocol),
         avm_overrides: Default::default(),
-        failed_eval_delta: Cell::new(None),
+        failed_apply_data: Cell::new(None),
         kv_mods_recorder: kv_mods_recorder.clone(),
         avm_timing: Default::default(),
     };
@@ -3003,9 +2992,7 @@ pub(crate) fn apply_block_impl_probe<L: crate::store_trait::LedgerStore>(
                     // existing `BoxBudgetState` propagation already
                     // handled).
                     let mut group_box_budget = BoxBudgetState {
-                        pooled_inners: ctx.consensus.enable_inner_transaction_pooling.then(|| {
-                            ctx.consensus.max_tx_group_size * ctx.consensus.max_inner_transactions
-                        }),
+                        pooled_inners: pooled_inners(&ctx.consensus),
                         ..BoxBudgetState::default()
                     };
 
@@ -4269,43 +4256,55 @@ thread_local! {
     static EVAL_DELTA_STATS_SLOT: RefCell<Option<EvalDeltaStats>> = const { RefCell::new(None) };
 }
 
-/// Record an EvalDelta comparison result into the thread-local stats slot.
+/// Compare the EvalDelta an app call produced with the one the block recorded
+/// (`stx.eval_delta`) and count the result in the thread-local stats slot.
+/// `rejected`: the approval program rejected or failed, so the transaction has
+/// no EvalDelta.
 ///
 /// Called from the AVM Execute path in `apply_appl`. No-op if stats
 /// collection is not active (i.e., called via `apply_block_with_mode`
 /// directly rather than `apply_block_with_comparison`).
 fn record_eval_delta_comparison(
     stx: &SignedTransaction,
-    avm_result: &algo_avm::eval::AvmResult,
-    round: u64,
-    txn_index: usize,
+    computed: Option<&rmpv::Value>,
+    coverage: &algo_avm::OpcodeCoverage,
+    rejected: bool,
+    ctx: &ApplyContext,
     app_id: u64,
 ) {
     EVAL_DELTA_STATS_SLOT.with(|slot| {
         let mut guard = slot.borrow_mut();
-        if let Some(ref mut stats) = *guard {
-            // Parse the recorded EvalDelta from block data.
-            let recorded = stx
-                .eval_delta
-                .as_ref()
-                .and_then(|dt| parse_eval_delta(dt).ok());
-
-            let cmp = compare_eval_delta(avm_result, recorded.as_ref(), stx);
-            if cmp.matches {
-                stats.record_match_with_coverage(&avm_result.coverage);
-            } else {
-                stats.record_mismatch_with_coverage(
-                    EvalDeltaMismatchDetail {
-                        round,
-                        txn_index,
-                        app_id,
-                        mismatches: cmp.mismatches,
-                    },
-                    &avm_result.coverage,
-                    MismatchCategory::SemanticMismatch,
-                );
-            }
+        let Some(stats) = guard.as_mut() else {
+            return;
+        };
+        if rejected {
+            stats.record_error(coverage);
+            return;
         }
+        let mut diffs = Vec::new();
+        crate::shadow_execute::diff_eval_delta(
+            "eval_delta",
+            stx.eval_delta.as_ref(),
+            computed,
+            &mut diffs,
+        );
+        let mismatches = diffs
+            .into_iter()
+            .map(|(field, expected, actual)| FieldMismatch {
+                field,
+                expected,
+                actual,
+            })
+            .collect();
+        stats.record_comparison(
+            EvalDeltaMismatchDetail {
+                round: ctx.round,
+                txn_index: ctx.txn_index.get(),
+                app_id,
+                mismatches,
+            },
+            coverage,
+        );
     });
 }
 
@@ -4704,27 +4703,13 @@ pub fn apply_transaction<L: crate::store_trait::LedgerStore>(
     apply_transaction_inner(store, stx, ctx, depth, None, None, None, None)
 }
 
-/// Apply a single signed transaction with an optional execution tracer.
-///
-/// Like [`apply_transaction`] but accepts an [`EvalTracer`] for capturing
-/// opcode-level execution details (used by the simulation engine).
-pub fn apply_transaction_with_tracer<L: crate::store_trait::LedgerStore>(
-    store: &mut L,
-    stx: &SignedTransaction,
-    ctx: &ApplyContext,
-    depth: u32,
-    tracer: &mut dyn EvalTracer,
-) -> Result<ApplyData, AlgoError> {
-    apply_transaction_inner(store, stx, ctx, depth, None, None, None, Some(tracer))
-}
-
 /// The start of the generate-only cross-type lookup failure (go's `noteMiss`
 /// text). It leaves apply bare, as go's `BlockEvaluator.transaction` frames it
 /// (`transaction <txid>: ...`) in its caller; simulate frames it on that prefix.
 pub const CROSS_TYPE_LOOKUP_PREFIX: &str = "cannot look up ";
 
-/// Core transaction application logic, shared by `apply_transaction`,
-/// `apply_transaction_with_tracer`, and `apply_transaction_with_budget`.
+/// Core transaction application logic, shared by `apply_transaction` and
+/// `apply_transaction_with_budget`.
 ///
 /// go `BlockEvaluator.transaction`'s generate-only cross-type check (v5.1.1,
 /// issue #2545): while generating, a top-level transaction that applied but
@@ -4932,6 +4917,7 @@ fn apply_transaction_inner_watched<L: crate::store_trait::LedgerStore>(
     // appl branch can do a fresh `tracer.as_deref_mut()` per call without
     // the lifetime tangles a closure capture would create. Resolves
     // GH #209 — replaces the previous `*mut dyn EvalTracer` round-trip.
+    let mut apply_data = ApplyData::default();
     let result = apply_transaction_inner_body(
         store,
         stx,
@@ -4944,13 +4930,43 @@ fn apply_transaction_inner_watched<L: crate::store_trait::LedgerStore>(
         &reward_addrs,
         &snapshot_addrs,
         &lease_arr,
+        &mut apply_data,
     );
 
-    if result.is_err() {
+    if let Err(mut e) = result {
         store.restore_snapshot(snapshot);
+        if matches!(
+            &e,
+            AlgoError::Rejected {
+                class: algo_error::RejectClass::Overspend,
+                ..
+            }
+        ) {
+            // go's `Move` fails before it looks at who is paid.
+            apply_data.receiver_rewards = 0;
+            apply_data.close_rewards = 0;
+            // The `Move` of the fee reports the account without its rewards.
+            let unclaimed = store.get_or_default_account(&txn.sender);
+            if crate::rewards::balance_with_rewards(&unclaimed, ctx.rewards_level)? < txn.fee {
+                e = overspend_rejected(&txn.sender, &unclaimed, txn.fee);
+            }
+        }
+        if let Some(program) = ctx.failed_apply_data.take() {
+            apply_data.application_id = program.application_id;
+            apply_data.eval_delta = apply_data.eval_delta.take().or(program.eval_delta);
+        }
+        ctx.failed_apply_data.set(Some(apply_data));
+        return Err(e);
     }
+    ctx.failed_apply_data.take();
+    Ok(apply_data)
+}
 
-    result
+/// Whether go's `Payment` (`ledger/apply/payment.go`) moves something to a
+/// receiver other than the sender. An amount goes to the zero address too; no
+/// amount and no receiver, as in a payment that only closes, is no `Move`.
+fn receiver_takes_part(txn: &algo_types::Transaction) -> bool {
+    (txn.amount != 0 || !txn.receiver.is_zero()) && txn.receiver != txn.sender
 }
 
 /// Accounts a transaction directly names (sender, pay receiver/close-to,
@@ -4960,7 +4976,7 @@ fn apply_transaction_inner_watched<L: crate::store_trait::LedgerStore>(
 pub(crate) fn txn_participants(txn: &algo_types::Transaction) -> Vec<Address> {
     let mut addrs = Vec::with_capacity(6);
     addrs.push(txn.sender);
-    if !txn.receiver.is_zero() && txn.receiver != txn.sender {
+    if receiver_takes_part(txn) {
         addrs.push(txn.receiver);
     }
     if !txn.close_remainder_to.is_zero()
@@ -5005,7 +5021,7 @@ pub(crate) fn txn_participants(txn: &algo_types::Transaction) -> Vec<Address> {
 pub(crate) fn reward_participants(txn: &algo_types::Transaction) -> Vec<Address> {
     let mut addrs = vec![txn.sender];
     if txn.txn_type == "pay" {
-        if !txn.receiver.is_zero() && txn.receiver != txn.sender {
+        if receiver_takes_part(txn) {
             addrs.push(txn.receiver);
         }
         if !txn.close_remainder_to.is_zero()
@@ -5218,17 +5234,16 @@ fn apply_transaction_inner_body<L: crate::store_trait::LedgerStore>(
     ctx: &ApplyContext,
     depth: u32,
     group_budget: Option<&mut GroupBudget>,
-    group_box_budget: Option<&mut BoxBudgetState>,
+    mut group_box_budget: Option<&mut BoxBudgetState>,
     group_info: Option<&GroupInfo<'_>>,
     mut tracer: Option<&mut dyn EvalTracer>,
     reward_addrs: &[Address],
     snapshot_addrs: &[Address],
     lease_arr: &[u8; 32],
-) -> Result<ApplyData, AlgoError> {
+    apply_data: &mut ApplyData,
+) -> Result<(), AlgoError> {
     let txn = &stx.txn;
     {
-        let mut apply_data = ApplyData::default();
-
         let pass = apply_rewards_pass(store, txn, reward_addrs, ctx.rewards_level, &ctx.consensus)?;
         apply_data.sender_rewards += pass.sender_rewards;
         apply_data.receiver_rewards += pass.receiver_rewards;
@@ -5252,9 +5267,18 @@ fn apply_transaction_inner_body<L: crate::store_trait::LedgerStore>(
             "pay" => {
                 let closing = closing_record(store, &stx.txn, ctx.generate);
                 apply_fee(store, &txn.sender, txn.fee, ctx)?;
-                let ad = apply_pay(store, &stx.txn, ctx.rewards_level, &ctx.consensus)?;
-                check_close_min_balance(closing.as_ref(), &txn.sender, &ctx.consensus)?;
+                let mut ad = InnerApplyData::default();
+                let paid = apply_pay(store, &stx.txn, ctx.rewards_level, &ctx.consensus, &mut ad);
                 apply_data.closing_amount = ad.closing_amount;
+                paid?;
+                if let Err(e) =
+                    check_close_min_balance(closing.as_ref(), &txn.sender, &ctx.consensus)
+                {
+                    // go `transaction` checks this after `applyTransaction` and
+                    // gives its tracer no ApplyData then.
+                    *apply_data = ApplyData::default();
+                    return Err(e);
+                }
             }
             "acfg" => {
                 apply_fee(store, &txn.sender, txn.fee, ctx)?;
@@ -5276,8 +5300,10 @@ fn apply_transaction_inner_body<L: crate::store_trait::LedgerStore>(
             }
             "axfer" => {
                 apply_fee(store, &txn.sender, txn.fee, ctx)?;
-                let ad = apply_axfer(store, &stx.txn, &ctx.consensus)?;
+                let mut ad = InnerApplyData::default();
+                let moved = apply_axfer(store, &stx.txn, &ctx.consensus, &mut ad);
                 apply_data.asset_closing_amount = ad.asset_closing_amount;
+                moved?;
             }
             "afrz" => {
                 apply_fee(store, &txn.sender, txn.fee, ctx)?;
@@ -5301,7 +5327,7 @@ fn apply_transaction_inner_body<L: crate::store_trait::LedgerStore>(
                     ctx,
                     depth,
                     group_budget,
-                    group_box_budget,
+                    group_box_budget.as_deref_mut(),
                     group_info,
                     tracer_ref,
                 )?;
@@ -5382,9 +5408,22 @@ fn apply_transaction_inner_body<L: crate::store_trait::LedgerStore>(
             if let Some(dt) = apply_data.eval_delta.as_ref() {
                 collect_inner_participants(dt, &mut check_addrs, 0);
             }
+            // A box raises the minimum of its application's account, which
+            // need not take part in a transaction.
+            if let Some(boxes) = &group_box_budget {
+                for ((app, _), _) in boxes.available_boxes.iter().filter(|(_, dirty)| **dirty) {
+                    let owner = Address(crate::avm_context::app_address(*app));
+                    if !check_addrs.contains(&owner) {
+                        check_addrs.push(owner);
+                    }
+                }
+            }
             for addr in &check_addrs {
                 // Skip special accounts that are exempt from min balance checks.
-                if *addr == ctx.fee_sink || *addr == rewards_pool_addr {
+                if *addr == ctx.fee_sink
+                    || *addr == rewards_pool_addr
+                    || *addr == Address::STATE_PROOF_SENDER
+                {
                     continue;
                 }
                 if let Some(account) = store.get_account(addr) {
@@ -5449,13 +5488,12 @@ fn apply_transaction_inner_body<L: crate::store_trait::LedgerStore>(
         // creatable IDs from subsequent app calls use fresh counter values.
         ctx.txn_counter.set(ctx.txn_counter.get() + 1);
 
-        Ok(apply_data)
+        Ok(())
     }
 }
 
 /// Append every account participating in the inner transactions recorded in
-/// `eval_delta` (recursively) to `out`, skipping duplicates and the zero
-/// address. Used by the once-per-top-level-transaction minimum-balance check
+/// `eval_delta` (recursively) to `out`, skipping duplicates. Used by the once-per-top-level-transaction minimum-balance check
 /// (issue #1660), which in go covers all modified accounts.
 fn collect_inner_participants(eval_delta: &rmpv::Value, out: &mut Vec<Address>, nesting: u32) {
     // Inner transactions nest at most a few levels; bound recursion defensively.
@@ -5466,18 +5504,8 @@ fn collect_inner_participants(eval_delta: &rmpv::Value, out: &mut Vec<Address>, 
         return;
     };
     for inner in delta.inner_txns.iter().flatten() {
-        let t = &inner.txn;
-        let candidates = [
-            Some(t.sender),
-            Some(t.receiver),
-            Some(t.close_remainder_to),
-            t.asset_receiver,
-            t.asset_sender,
-            t.asset_close_to,
-            t.freeze_account,
-        ];
-        for a in candidates.into_iter().flatten() {
-            if !a.is_zero() && !out.contains(&a) {
+        for a in txn_participants(&inner.txn) {
+            if !out.contains(&a) {
                 out.push(a);
             }
         }
@@ -5650,9 +5678,8 @@ pub fn apply_pay<L: crate::store_trait::LedgerStore>(
     txn: &algo_types::Transaction,
     rewards_level: u64,
     consensus: &ConsensusParams,
-) -> Result<InnerApplyData, AlgoError> {
-    let mut ad = InnerApplyData::default();
-
+    ad: &mut InnerApplyData,
+) -> Result<(), AlgoError> {
     // Transfer amount from sender to receiver.
     if txn.amount > 0 || !txn.receiver.is_zero() {
         let mut sender = store.get_or_default_account(&txn.sender);
@@ -5725,7 +5752,76 @@ pub fn apply_pay<L: crate::store_trait::LedgerStore>(
         }
     }
 
-    Ok(ad)
+    Ok(())
+}
+
+/// A rejection in the words go's `ledger/apply` returns it.
+fn rejected(message: String) -> AlgoError {
+    AlgoError::Eval { message }
+}
+
+fn missing_asset(asset_id: u64) -> AlgoError {
+    rejected(format!(
+        "asset {asset_id} does not exist or has been deleted"
+    ))
+}
+
+fn too_many_assets(total_assets: u64, consensus: &ConsensusParams) -> AlgoError {
+    rejected(format!(
+        "too many assets in account: {total_assets} >= {}",
+        consensus.max_assets_per_account
+    ))
+}
+
+/// go `takeOut` (`ledger/apply/asset.go`) of a non-zero amount.
+fn take_out<L: crate::store_trait::LedgerStore>(
+    store: &mut L,
+    addr: &Address,
+    asset_id: u64,
+    amount: u64,
+    bypass_freeze: bool,
+) -> Result<(), AlgoError> {
+    let mut holding = store
+        .get_asset_holding(addr, asset_id)
+        .ok_or_else(|| rejected(format!("asset {asset_id} missing from {addr}")))?;
+    if holding.frozen && !bypass_freeze {
+        return Err(rejected(format!("asset {asset_id} frozen in {addr}")));
+    }
+    holding.amount = holding.amount.checked_sub(amount).ok_or_else(|| {
+        rejected(format!(
+            "underflow on subtracting {amount} from sender amount {}",
+            holding.amount
+        ))
+    })?;
+    store.set_asset_holding(addr, asset_id, holding);
+    Ok(())
+}
+
+/// go `putIn` (`ledger/apply/asset.go`) of a non-zero amount.
+fn put_in<L: crate::store_trait::LedgerStore>(
+    store: &mut L,
+    addr: &Address,
+    asset_id: u64,
+    amount: u64,
+    bypass_freeze: bool,
+) -> Result<(), AlgoError> {
+    let mut holding = store.get_asset_holding(addr, asset_id).ok_or_else(|| {
+        rejected(format!(
+            "receiver error: must optin, asset {asset_id} missing from {addr}"
+        ))
+    })?;
+    if holding.frozen && !bypass_freeze {
+        return Err(rejected("asset frozen in recipient".to_string()));
+    }
+    // go prints the sum that wrapped.
+    holding.amount = holding.amount.checked_add(amount).ok_or_else(|| {
+        rejected(format!(
+            "overflow on adding {amount} to receiver amount {}",
+            holding.amount.wrapping_add(amount)
+        ))
+    })?;
+    store.set_asset_holding(addr, asset_id, holding);
+    Ok(())
 }
 
 /// Apply an asset config transaction (core state mutation only).
@@ -5757,12 +5853,7 @@ pub fn apply_acfg<L: crate::store_trait::LedgerStore>(
         if consensus.max_assets_per_account > 0
             && total_assets >= consensus.max_assets_per_account as u64
         {
-            return Err(AlgoError::Ledger {
-                message: format!(
-                    "acfg: too many assets in account: {} >= {}",
-                    total_assets, consensus.max_assets_per_account
-                ),
-            });
+            return Err(too_many_assets(total_assets, consensus));
         }
 
         let txn_params = txn.asset_params.as_ref().cloned().unwrap_or_default();
@@ -5795,44 +5886,29 @@ pub fn apply_acfg<L: crate::store_trait::LedgerStore>(
         let asset_id = txn.config_asset;
         let existing = store
             .get_asset_params(asset_id)
-            .ok_or_else(|| AlgoError::Ledger {
-                message: format!("acfg: asset {} does not exist", asset_id),
-            })?;
+            .ok_or_else(|| missing_asset(asset_id))?;
 
         // Sender must be the manager.
         let existing_manager = existing.params.manager.unwrap_or(Address::ZERO);
         if existing_manager.is_zero() || txn.sender != existing_manager {
-            return Err(AlgoError::Ledger {
-                message: format!(
-                    "acfg: sender {} is not the manager of asset {}",
-                    txn.sender, asset_id,
-                ),
-            });
+            return Err(rejected(format!("this transaction should be issued by the manager. It is issued by {}, manager key {}", txn.sender, existing_manager)));
         }
 
         let creator = existing.creator;
         let txn_params = txn.asset_params.as_ref().cloned().unwrap_or_default();
 
-        if txn_params == AssetParams::default() {
+        if txn_params.is_zero() {
             // ── Destroy ──
             // Verify creator holds full supply.
-            let holding =
-                store
-                    .get_asset_holding(&creator, asset_id)
-                    .ok_or_else(|| AlgoError::Ledger {
-                        message: format!(
-                            "acfg destroy: creator {} has no holding for asset {}",
-                            creator, asset_id,
-                        ),
-                    })?;
+            let holding = store
+                .get_asset_holding(&creator, asset_id)
+                .unwrap_or_default();
             let params_total = existing.params.total;
             if holding.amount != params_total {
-                return Err(AlgoError::Ledger {
-                    message: format!(
-                        "acfg destroy: creator holds {} but total supply is {} for asset {}",
-                        holding.amount, params_total, asset_id,
-                    ),
-                });
+                return Err(rejected(format!(
+                    "cannot destroy asset: creator is holding only {}/{}",
+                    holding.amount, params_total
+                )));
             }
 
             // Remove asset params and creator holding.
@@ -5854,28 +5930,17 @@ pub fn apply_acfg<L: crate::store_trait::LedgerStore>(
             // ── Reconfigure ──
             let mut updated_params = existing.params.clone();
 
-            // Only update a role when the existing on-chain role is non-zero
-            // AND the transaction explicitly set the field (is_some()).
-            // In go-algorand, unset inner txn fields are zero-valued Address{},
-            // but Rust uses Option<Address> where None = "not set via itxn_field".
-            // The is_some() guard prevents None from clearing existing roles.
-            // For outer transactions, all fields are always Some(...), so the
-            // guard is transparent.
-            if updated_params.manager.is_some_and(|a| !a.is_zero()) && txn_params.manager.is_some()
-            {
-                updated_params.manager = txn_params.manager;
-            }
-            if updated_params.reserve.is_some_and(|a| !a.is_zero()) && txn_params.reserve.is_some()
-            {
-                updated_params.reserve = txn_params.reserve;
-            }
-            if updated_params.freeze.is_some_and(|a| !a.is_zero()) && txn_params.freeze.is_some() {
-                updated_params.freeze = txn_params.freeze;
-            }
-            if updated_params.clawback.is_some_and(|a| !a.is_zero())
-                && txn_params.clawback.is_some()
-            {
-                updated_params.clawback = txn_params.clawback;
+            // A role that is set takes the transaction's value, and the zero
+            // address, which an omitted one is, gives it up for good.
+            for (role, new) in [
+                (&mut updated_params.manager, txn_params.manager),
+                (&mut updated_params.reserve, txn_params.reserve),
+                (&mut updated_params.freeze, txn_params.freeze),
+                (&mut updated_params.clawback, txn_params.clawback),
+            ] {
+                if role.is_some_and(|a| !a.is_zero()) {
+                    *role = new;
+                }
             }
 
             let mut record = existing;
@@ -5899,15 +5964,9 @@ pub fn apply_axfer<L: crate::store_trait::LedgerStore>(
     store: &mut L,
     txn: &algo_types::Transaction,
     consensus: &ConsensusParams,
-) -> Result<InnerApplyData, AlgoError> {
-    let mut ad = InnerApplyData::default();
-
+    ad: &mut InnerApplyData,
+) -> Result<(), AlgoError> {
     let asset_id = txn.xaid;
-    if asset_id == 0 {
-        return Err(AlgoError::Ledger {
-            message: "axfer: asset ID (xaid) is zero".to_string(),
-        });
-    }
 
     // An omitted receiver IS the zero address (go `AssetTransfer`): a zero
     // transfer to it is a no-op, so a close-out can carry only `AssetCloseTo`
@@ -5923,17 +5982,13 @@ pub fn apply_axfer<L: crate::store_trait::LedgerStore>(
     if is_clawback {
         let params = store
             .get_asset_params(asset_id)
-            .ok_or_else(|| AlgoError::Ledger {
-                message: format!("axfer: asset {} does not exist", asset_id),
-            })?;
+            .ok_or_else(|| missing_asset(asset_id))?;
         let clawback = params.params.clawback.unwrap_or(Address::ZERO);
-        if txn.sender != clawback {
-            return Err(AlgoError::Ledger {
-                message: format!(
-                    "axfer clawback: sender {} is not the clawback address for asset {}",
-                    txn.sender, asset_id,
-                ),
-            });
+        if clawback.is_zero() || txn.sender != clawback {
+            return Err(rejected(format!(
+                "clawback not allowed: sender {}, clawback {}",
+                txn.sender, clawback
+            )));
         }
     }
 
@@ -5948,9 +6003,7 @@ pub fn apply_axfer<L: crate::store_trait::LedgerStore>(
     if is_optin && !store.has_asset_holding(&from_addr, asset_id) {
         let params = store
             .get_asset_params(asset_id)
-            .ok_or_else(|| AlgoError::Ledger {
-                message: format!("axfer opt-in: asset {} does not exist", asset_id),
-            })?;
+            .ok_or_else(|| missing_asset(asset_id))?;
         let default_frozen = params.params.default_frozen;
 
         // go-algorand (ledger/apply/asset.go `AssetTransfer`): reject a new
@@ -5964,12 +6017,7 @@ pub fn apply_axfer<L: crate::store_trait::LedgerStore>(
         if consensus.max_assets_per_account > 0
             && total_assets >= consensus.max_assets_per_account as u64
         {
-            return Err(AlgoError::Ledger {
-                message: format!(
-                    "axfer opt-in: too many assets in account: {} >= {}",
-                    total_assets, consensus.max_assets_per_account
-                ),
-            });
+            return Err(too_many_assets(total_assets, consensus));
         }
 
         store.set_asset_holding(
@@ -5989,50 +6037,14 @@ pub fn apply_axfer<L: crate::store_trait::LedgerStore>(
     // go-algorand always runs takeOut/putIn after opt-in (they short-circuit on amount==0).
     // Frozen checks and balance checks happen inside takeOut/putIn when amount > 0.
     if txn.asset_amount > 0 {
-        // takeOut: debit from source
-        let mut from_holding = store
-            .get_asset_holding(&from_addr, asset_id)
-            .ok_or_else(|| AlgoError::Ledger {
-                message: format!("axfer: {} has no holding for asset {}", from_addr, asset_id),
-            })?;
-        if from_holding.frozen && !is_clawback {
-            return Err(AlgoError::Ledger {
-                message: format!(
-                    "axfer: {} holding for asset {} is frozen",
-                    from_addr, asset_id,
-                ),
-            });
-        }
-        if from_holding.amount < txn.asset_amount {
-            return Err(AlgoError::Ledger {
-                message: format!(
-                    "axfer: {} holding {} insufficient for transfer {} of asset {}",
-                    from_addr, from_holding.amount, txn.asset_amount, asset_id,
-                ),
-            });
-        }
-        from_holding.amount -= txn.asset_amount;
-        store.set_asset_holding(&from_addr, asset_id, from_holding);
-
-        // putIn: credit receiver
-        let mut recv_holding = store
-            .get_asset_holding(&asset_receiver, asset_id)
-            .ok_or_else(|| AlgoError::Ledger {
-                message: format!(
-                    "axfer: receiver {} has no holding for asset {} (not opted in)",
-                    asset_receiver, asset_id,
-                ),
-            })?;
-        if recv_holding.frozen && !is_clawback {
-            return Err(AlgoError::Ledger {
-                message: format!(
-                    "axfer: receiver {} holding for asset {} is frozen",
-                    asset_receiver, asset_id,
-                ),
-            });
-        }
-        recv_holding.amount += txn.asset_amount;
-        store.set_asset_holding(&asset_receiver, asset_id, recv_holding);
+        take_out(store, &from_addr, asset_id, txn.asset_amount, is_clawback)?;
+        put_in(
+            store,
+            &asset_receiver,
+            asset_id,
+            txn.asset_amount,
+            is_clawback,
+        )?;
     }
 
     // ── Close-to ──
@@ -6040,12 +6052,18 @@ pub fn apply_axfer<L: crate::store_trait::LedgerStore>(
         if !close_to.is_zero() {
             // Cannot close by clawback (go-algorand: "cannot close asset by clawback").
             if is_clawback {
-                return Err(AlgoError::Ledger {
-                    message: format!("axfer: cannot close asset by clawback (asset {})", asset_id,),
-                });
+                return Err(rejected("cannot close asset by clawback".to_string()));
             }
 
             let close_from = from_addr;
+
+            if store
+                .get_or_default_account(&close_from)
+                .total_assets_opted_in
+                == 0
+            {
+                return Err(rejected(format!("cannot close asset holding on account {close_from} : account is not opted in asset {asset_id} ")));
+            }
 
             // The creator of the asset cannot close their holding.
             // go-algorand: HasAssetParams(source, ct.XferAsset) -> "cannot close asset ID in allocating account"
@@ -6063,11 +6081,10 @@ pub fn apply_axfer<L: crate::store_trait::LedgerStore>(
 
             let from_holding = store
                 .get_asset_holding(&close_from, asset_id)
-                .ok_or_else(|| AlgoError::Ledger {
-                    message: format!(
-                        "axfer close: {} has no holding for asset {}",
-                        close_from, asset_id,
-                    ),
+                .ok_or_else(|| {
+                    rejected(format!(
+                        "asset {asset_id} not present in account {close_from}"
+                    ))
                 })?;
             let remaining = from_holding.amount;
             // go-algorand's asset-transfer close-to handling
@@ -6080,43 +6097,24 @@ pub fn apply_axfer<L: crate::store_trait::LedgerStore>(
                 ad.asset_closing_amount = remaining;
             }
 
-            // Check frozen on the sender's holding (unless bypassed). go's
-            // `takeOut` short-circuits on a zero amount before looking at
-            // the holding ("If we are closing out 0 units of the asset, then
-            // takeOut and putIn will short circuit (so bypassFreeze doesn't
-            // matter)"), so a frozen holding with nothing left in it can
-            // always be closed out (issue #1654, live mainnet block
-            // 65596480).
-            if remaining > 0 && from_holding.frozen && !bypass_freeze {
-                return Err(AlgoError::Ledger {
-                    message: format!(
-                        "axfer close: {} holding for asset {} is frozen",
-                        close_from, asset_id,
-                    ),
-                });
-            }
-
+            // go's `takeOut` and `putIn` short-circuit on a zero amount before
+            // looking at the holding ("If we are closing out 0 units of the
+            // asset, then takeOut and putIn will short circuit (so
+            // bypassFreeze doesn't matter)"), so a frozen holding with nothing
+            // left in it can always be closed out (issue #1654, live mainnet
+            // block 65596480).
             if remaining > 0 {
-                // Check frozen on close-to's holding (unless bypassed).
-                let mut close_holding =
-                    store
-                        .get_asset_holding(&close_to, asset_id)
-                        .ok_or_else(|| AlgoError::Ledger {
-                            message: format!(
-                                "axfer close: {} has no holding for asset {} (not opted in)",
-                                close_to, asset_id,
-                            ),
-                        })?;
-                if close_holding.frozen && !bypass_freeze {
-                    return Err(AlgoError::Ledger {
-                        message: format!(
-                            "axfer close: receiver {} holding for asset {} is frozen",
-                            close_to, asset_id,
-                        ),
-                    });
-                }
-                close_holding.amount += remaining;
-                store.set_asset_holding(&close_to, asset_id, close_holding);
+                take_out(store, &close_from, asset_id, remaining, bypass_freeze)?;
+                put_in(store, &close_to, asset_id, remaining, bypass_freeze)?;
+            }
+            // Closing to itself puts the units back.
+            let left = store
+                .get_asset_holding(&close_from, asset_id)
+                .map_or(0, |h| h.amount);
+            if left != 0 {
+                return Err(rejected(format!(
+                    "asset {asset_id} not zero ({left}) after closing"
+                )));
             }
 
             // Remove sender holding.
@@ -6128,7 +6126,7 @@ pub fn apply_axfer<L: crate::store_trait::LedgerStore>(
         }
     }
 
-    Ok(ad)
+    Ok(())
 }
 
 /// Apply an asset freeze transaction (core state mutation only).
@@ -6150,29 +6148,19 @@ pub fn apply_afrz<L: crate::store_trait::LedgerStore>(
     // Look up asset params to verify sender is the freeze address.
     let params = store
         .get_asset_params(asset_id)
-        .ok_or_else(|| AlgoError::Ledger {
-            message: format!("afrz: asset {} does not exist", asset_id),
-        })?;
+        .ok_or_else(|| missing_asset(asset_id))?;
     let freeze_addr = params.params.freeze.unwrap_or(Address::ZERO);
     if freeze_addr.is_zero() || txn.sender != freeze_addr {
-        return Err(AlgoError::Ledger {
-            message: format!(
-                "afrz: sender {} is not the freeze address for asset {}",
-                txn.sender, asset_id,
-            ),
-        });
+        return Err(rejected(format!(
+            "freeze not allowed: sender {}, freeze {}",
+            txn.sender, freeze_addr
+        )));
     }
 
-    let target = txn.freeze_account.ok_or_else(|| AlgoError::Ledger {
-        message: "afrz: freeze_account (fadd) is missing".to_string(),
-    })?;
-
-    let mut holding =
-        store
-            .get_asset_holding(&target, asset_id)
-            .ok_or_else(|| AlgoError::Ledger {
-                message: format!("afrz: {} has no holding for asset {}", target, asset_id,),
-            })?;
+    let target = txn.freeze_account.unwrap_or(Address::ZERO);
+    let mut holding = store
+        .get_asset_holding(&target, asset_id)
+        .ok_or_else(|| rejected("asset not found in account".to_string()))?;
     holding.frozen = txn.asset_frozen;
     store.set_asset_holding(&target, asset_id, holding);
 
@@ -6195,53 +6183,80 @@ pub(crate) fn program_hash(program: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// Discriminates the error context for shared application call helpers.
-///
-/// Used by shared helpers to produce `AlgoError::Ledger` (outer transactions)
-/// or `AlgoError::Avm` (inner transactions) as appropriate.
-#[derive(Clone, Copy)]
-pub(crate) enum ApplErrorContext {
-    Outer,
-    Inner,
-}
-
-impl ApplErrorContext {
-    /// Create an `AlgoError` with the appropriate variant for this context.
-    #[inline]
-    fn error(&self, message: String) -> AlgoError {
-        match self {
-            ApplErrorContext::Outer => AlgoError::Ledger { message },
-            ApplErrorContext::Inner => AlgoError::Avm { message },
-        }
-    }
-
-    /// Prefix for error messages.
-    #[inline]
-    fn prefix(&self) -> &'static str {
-        match self {
-            ApplErrorContext::Outer => "appl",
-            ApplErrorContext::Inner => "inner appl",
-        }
-    }
-}
-
-/// go's `checkPrograms` (`ledger/apply/application.go`): the static check of an
-/// application's programs when it is created or updated, approval first. Only
-/// the constructs `algo_avm::check` ports are rejected (issue #2286).
-fn check_programs<A: AsRef<[u8]>, C: AsRef<[u8]>>(
-    approval: Option<&A>,
-    clear: Option<&C>,
+/// go's `checkPrograms` (`ledger/apply/application.go`): the static check of the
+/// programs an application is created or updated with, approval first.
+/// `budget` is what go's `remainingBudget()` is before the programs run: what
+/// the group's pool still holds, or `MaxAppProgramCost` without a pool.
+pub(crate) fn check_programs(
+    txn: &algo_types::Transaction,
+    consensus: &algo_types::ConsensusParams,
+    budget: i64,
 ) -> Result<(), AlgoError> {
+    let params = algo_avm::check::CheckParams {
+        logic_sig_version: consensus.logic_sig_version,
+        // The group has an application call.
+        min_avm_version: algo_avm::logicsig_context::APPS_ENABLED_VERSION,
+        budget,
+        tx_access: txn.access.as_ref().is_some_and(|a| !a.is_empty()),
+    };
     let programs = [
-        ("ApprovalProgram", approval.map(|p| p.as_ref())),
-        ("ClearStateProgram", clear.map(|p| p.as_ref())),
+        ("ApprovalProgram", &txn.approval_program),
+        ("ClearStateProgram", &txn.clear_state_program),
     ];
     for (which, program) in programs {
-        if let Some(err) = program.and_then(algo_avm::check::contract_static_check) {
+        let program = program.as_ref().map_or(&[][..], |p| p.as_ref());
+        if let Some(err) = algo_avm::check::contract_static_check(program, &params) {
             return Err(algo_error::program_check_rejected(which, err));
         }
     }
     Ok(())
+}
+
+/// What a call of an existing application must pass before its program runs, as in
+/// go's `ApplicationCall` (`ledger/apply/application.go`): the application's version
+/// is below `RejectVersion`, and an update passes `CheckContractVersions`
+/// (`data/transactions/transaction.go`) and `checkPrograms`.
+///
+/// Once a program version reaches `MinInnerApplVersion` (callable as an
+/// inner-app target) it must not be downgraded: an app that opted its account
+/// into this app must always be able to ClearState back out.
+pub(crate) fn check_app_call<L: crate::store_trait::LedgerStore>(
+    store: &L,
+    txn: &algo_types::Transaction,
+    app_id: u64,
+    consensus: &ConsensusParams,
+    budget: i64,
+) -> Result<(), AlgoError> {
+    let Some(app) = store.get_app_params(app_id) else {
+        return Ok(());
+    };
+    if txn.reject_version > 0 && app.version >= txn.reject_version {
+        return Err(rejected(format!(
+            "app version ({}) >= reject version ({})",
+            app.version, txn.reject_version
+        )));
+    }
+    if txn.on_completion != ON_COMPLETION_UPDATE {
+        return Ok(());
+    }
+    let version = |program: &[u8]| algo_avm::bytecode::declared_version(program).unwrap_or(0);
+    for (which, new, previous) in [
+        ("approval", &txn.approval_program, &app.approval_program),
+        (
+            "clearstate",
+            &txn.clear_state_program,
+            &app.clear_state_program,
+        ),
+    ] {
+        let Some(new) = new else { continue };
+        let (new, previous) = (version(new), version(previous));
+        if previous >= consensus.min_inner_appl_version && new < previous {
+            return Err(rejected(format!(
+                "{which} program version downgrade: {new} < {previous}"
+            )));
+        }
+    }
+    check_programs(txn, consensus, budget)
 }
 
 /// Create a new application in the store.
@@ -6253,22 +6268,8 @@ pub(crate) fn create_application<L: crate::store_trait::LedgerStore>(
     store: &mut L,
     txn: &algo_types::Transaction,
     app_id: u64,
-    err_ctx: ApplErrorContext,
     consensus: &algo_types::ConsensusParams,
 ) -> Result<(), AlgoError> {
-    if app_id == 0 {
-        return Err(err_ctx.error(format!(
-            "{} create: application id is zero",
-            err_ctx.prefix()
-        )));
-    }
-
-    // go's `ApplicationCall` runs `checkPrograms` before `createApplication`.
-    check_programs(
-        txn.approval_program.as_ref(),
-        txn.clear_state_program.as_ref(),
-    )?;
-
     // go-algorand's `createApplication` (`ledger/apply/application.go`):
     // `maxAppsCreated := balances.ConsensusParams().MaxAppsCreated`
     // `if maxAppsCreated > 0 && totalAppParams >= uint64(maxAppsCreated) { ... }`
@@ -6276,11 +6277,9 @@ pub(crate) fn create_application<L: crate::store_trait::LedgerStore>(
     if consensus.max_apps_created > 0 {
         let creator_account = store.get_or_default_account(&txn.sender);
         if creator_account.total_created_apps >= consensus.max_apps_created as u64 {
-            return Err(err_ctx.error(format!(
-                "{} create: cannot create app for {}: max created apps per acct is {}",
-                err_ctx.prefix(),
-                txn.sender,
-                consensus.max_apps_created,
+            return Err(rejected(format!(
+                "cannot create app for {}: max created apps per acct is {}",
+                txn.sender, consensus.max_apps_created,
             )));
         }
     }
@@ -6325,6 +6324,54 @@ pub(crate) fn create_application<L: crate::store_trait::LedgerStore>(
     Ok(())
 }
 
+/// What go's `optInApplication` (`ledger/apply/application.go`) rejects.
+/// `MaxAppsOptedIn` is 0, no limit, from v32 on. `opted_in` is whether
+/// `sender` already holds local state of the application.
+fn check_opt_in<L: crate::store_trait::LedgerStore>(
+    store: &L,
+    sender: &Address,
+    app_id: u64,
+    opted_in: bool,
+    consensus: &ConsensusParams,
+) -> Result<(), AlgoError> {
+    if opted_in {
+        return Err(rejected(format!(
+            "account {sender} has already opted in to app {app_id}"
+        )));
+    }
+    let max = consensus.max_apps_opted_in;
+    if max > 0 && store.get_or_default_account(sender).total_apps_opted_in >= max as u64 {
+        return Err(rejected(format!(
+            "cannot opt in app {app_id} for {sender}: max opted-in apps per acct is {max}"
+        )));
+    }
+    Ok(())
+}
+
+/// go's `closeOutApplication`: `sender` no longer holds local state of `app_id`.
+fn close_out_application<L: crate::store_trait::LedgerStore>(
+    store: &mut L,
+    sender: &Address,
+    app_id: u64,
+) -> Result<(), AlgoError> {
+    let mut account = store.get_or_default_account(sender);
+    if account.total_apps_opted_in == 0 {
+        return Err(rejected(format!(
+            "account {sender} is not opted in to any app, and in particular {app_id}"
+        )));
+    }
+    let Some(local) = store.get_app_local_state(sender, app_id) else {
+        return Err(rejected(format!(
+            "account {sender} is not opted in to app {app_id}"
+        )));
+    };
+    store.remove_app_local_state(sender, app_id);
+    account.total_apps_opted_in -= 1;
+    account.total_app_schema = account.total_app_schema.sub_schema(&local.schema);
+    store.set_account(sender, account);
+    Ok(())
+}
+
 /// Pre-program opt-in: create local state before running the called app's program.
 ///
 /// Used by the inner transaction path where opt-in happens before program execution
@@ -6334,38 +6381,13 @@ pub(crate) fn apply_appl_opt_in_pre_program<L: crate::store_trait::LedgerStore>(
     store: &mut L,
     sender: &Address,
     app_id: u64,
-    err_ctx: ApplErrorContext,
     consensus: &ConsensusParams,
 ) -> Result<(), AlgoError> {
-    if store.has_app_local_state(sender, app_id) {
-        return Err(err_ctx.error(format!(
-            "{} opt-in: {} is already opted into app {}",
-            err_ctx.prefix(),
-            sender,
-            app_id,
-        )));
-    }
-    // Go: `optInApplication` -- "Make sure the user isn't already at the app
-    // opt-in max" (`ledger/apply/application.go`). `MaxAppsOptedIn == 0` means
-    // unlimited (true for every protocol version from v32 on); the cap only
-    // ever bites on a historical pre-v32 block being replayed.
-    let max_apps_opted_in = consensus.max_apps_opted_in;
-    if max_apps_opted_in > 0 {
-        let total_apps_opted_in = store.get_or_default_account(sender).total_apps_opted_in;
-        if total_apps_opted_in >= max_apps_opted_in as u64 {
-            return Err(err_ctx.error(format!(
-                "cannot opt in app {} for {}: max opted-in apps per acct is {}",
-                app_id, sender, max_apps_opted_in,
-            )));
-        }
-    }
-    let app = store.get_app_params(app_id).ok_or_else(|| {
-        err_ctx.error(format!(
-            "{} opt-in: app {} not found",
-            err_ctx.prefix(),
-            app_id
-        ))
-    })?;
+    let opted_in = store.has_app_local_state(sender, app_id);
+    check_opt_in(store, sender, app_id, opted_in, consensus)?;
+    let app = store
+        .get_app_params(app_id)
+        .ok_or(AlgoError::AppDoesNotExist { app_id })?;
     let local = AppLocalState {
         schema: app.local_state_schema.clone(),
         key_value: std::collections::BTreeMap::new(),
@@ -6386,14 +6408,10 @@ pub(crate) fn apply_appl_opt_in_pre_program<L: crate::store_trait::LedgerStore>(
 /// Handles NoOp, OptIn (post-program, outer path only — `had_local_state` + `is_create`
 /// semantics), CloseOut, ClearState, Delete, and Update.
 ///
-/// For ClearState, local state is required (the caller must have already
-/// verified the sender is opted in). This matches go-algorand's
-/// `closeOutApplication`, which errors if local state is absent.
 pub(crate) fn apply_appl_on_completion<L: crate::store_trait::LedgerStore>(
     store: &mut L,
     txn: &algo_types::Transaction,
     app_id: u64,
-    err_ctx: ApplErrorContext,
     consensus: &ConsensusParams,
 ) -> Result<(), AlgoError> {
     match txn.on_completion {
@@ -6405,48 +6423,8 @@ pub(crate) fn apply_appl_on_completion<L: crate::store_trait::LedgerStore>(
             // or handled separately by outer path's `had_local_state` logic.
             // Nothing to do here.
         }
-        ON_COMPLETION_CLOSE_OUT => {
-            let local_state = store
-                .get_app_local_state(&txn.sender, app_id)
-                .ok_or_else(|| {
-                    err_ctx.error(format!(
-                        "{} close-out: {} is not opted into app {}",
-                        err_ctx.prefix(),
-                        txn.sender,
-                        app_id,
-                    ))
-                })?;
-            let local_schema = local_state.schema.clone();
-            store.remove_app_local_state(&txn.sender, app_id);
-            let mut sender_account = store.get_or_default_account(&txn.sender);
-            sender_account.total_apps_opted_in =
-                sender_account.total_apps_opted_in.saturating_sub(1);
-            sender_account.total_app_schema =
-                sender_account.total_app_schema.sub_schema(&local_schema);
-            store.set_account(&txn.sender, sender_account);
-        }
-        ON_COMPLETION_CLEAR_STATE => {
-            // ClearState removes local state. The caller must have already
-            // verified that the sender is opted in (has local state) before
-            // reaching this point, matching go-algorand's closeOutApplication.
-            let local_state = store
-                .get_app_local_state(&txn.sender, app_id)
-                .ok_or_else(|| {
-                    err_ctx.error(format!(
-                        "{} clear-state: {} is not opted into app {}",
-                        err_ctx.prefix(),
-                        txn.sender,
-                        app_id,
-                    ))
-                })?;
-            let local_schema = local_state.schema.clone();
-            store.remove_app_local_state(&txn.sender, app_id);
-            let mut sender_account = store.get_or_default_account(&txn.sender);
-            sender_account.total_apps_opted_in =
-                sender_account.total_apps_opted_in.saturating_sub(1);
-            sender_account.total_app_schema =
-                sender_account.total_app_schema.sub_schema(&local_schema);
-            store.set_account(&txn.sender, sender_account);
+        ON_COMPLETION_CLOSE_OUT | ON_COMPLETION_CLEAR_STATE => {
+            close_out_application(store, &txn.sender, app_id)?;
         }
         ON_COMPLETION_DELETE => {
             if let Some(existing) = store.get_app_params(app_id) {
@@ -6511,52 +6489,6 @@ pub(crate) fn apply_appl_on_completion<L: crate::store_trait::LedgerStore>(
                 // header.Sender)` unconditionally. Permissioning an update
                 // to a particular admin address (or to the creator) is left
                 // entirely to the approval program's own TEAL logic.
-                // go-algorand `transactions.CheckContractVersions`
-                // (`data/transactions/transaction.go`): once a program
-                // version reaches `MinInnerApplVersion` (callable as an
-                // inner-app target), it must not be downgraded below that
-                // version on update -- an app A that opted its account into
-                // this app's account (requiring a callable ClearStateProgram)
-                // must always be able to ClearState back out.
-                if let Some(ref approval) = txn.approval_program {
-                    let prev_version = algo_avm::bytecode::parse(&app.approval_program)
-                        .map(|p| p.version as u64)
-                        .unwrap_or(0);
-                    let new_version = algo_avm::bytecode::parse(approval)
-                        .map(|p| p.version as u64)
-                        .unwrap_or(0);
-                    if prev_version >= consensus.min_inner_appl_version
-                        && new_version < prev_version
-                    {
-                        return Err(err_ctx.error(format!(
-                            "approval program version downgrade: {} < {}",
-                            new_version, prev_version
-                        )));
-                    }
-                }
-                if let Some(ref clear) = txn.clear_state_program {
-                    let prev_version = algo_avm::bytecode::parse(&app.clear_state_program)
-                        .map(|p| p.version as u64)
-                        .unwrap_or(0);
-                    let new_version = algo_avm::bytecode::parse(clear)
-                        .map(|p| p.version as u64)
-                        .unwrap_or(0);
-                    if prev_version >= consensus.min_inner_appl_version
-                        && new_version < prev_version
-                    {
-                        return Err(err_ctx.error(format!(
-                            "clearstate program version downgrade: {} < {}",
-                            new_version, prev_version
-                        )));
-                    }
-                }
-
-                // `checkPrograms` follows `CheckContractVersions`.
-                check_programs(
-                    txn.approval_program.as_ref(),
-                    txn.clear_state_program.as_ref(),
-                )?;
-
                 // go-algorand `ledger/apply/application.go`'s
                 // `updateApplication`: `sizeChange := ac.UpdatingSizes()`,
                 // computed before the program-size recheck below so the
@@ -6605,20 +6537,20 @@ pub(crate) fn apply_appl_on_completion<L: crate::store_trait::LedgerStore>(
                     let pages = 1usize + app.extra_program_pages as usize;
                     let max_program_len = pages * consensus.max_app_program_len;
                     if new_approval_len > max_program_len {
-                        return Err(err_ctx.error(format!(
+                        return Err(rejected(format!(
                             "approval program too long. ({} > {})",
                             new_approval_len, max_program_len
                         )));
                     }
                     if new_clear_len > max_program_len {
-                        return Err(err_ctx.error(format!(
+                        return Err(rejected(format!(
                             "clear state program too long. ({} > {})",
                             new_clear_len, max_program_len
                         )));
                     }
                     let max_total_program_len = pages * consensus.max_app_total_program_len;
                     if new_approval_len + new_clear_len > max_total_program_len {
-                        return Err(err_ctx.error(format!(
+                        return Err(rejected(format!(
                             "app programs too long. ({} + {} > {})",
                             new_approval_len, new_clear_len, max_total_program_len
                         )));
@@ -6668,9 +6600,10 @@ pub(crate) fn apply_appl_on_completion<L: crate::store_trait::LedgerStore>(
                             &new_global_schema,
                         )
                     {
-                        return Err(
-                            err_ctx.error(format!("unable to change global schema: {}", message))
-                        );
+                        return Err(rejected(format!(
+                            "unable to change global schema: {}",
+                            message
+                        )));
                     }
 
                     let sponsor = if app.size_sponsor.is_zero() {
@@ -6720,11 +6653,7 @@ pub(crate) fn apply_appl_on_completion<L: crate::store_trait::LedgerStore>(
             }
         }
         other => {
-            return Err(err_ctx.error(format!(
-                "{}: unknown on_completion value {}",
-                err_ctx.prefix(),
-                other,
-            )));
+            return Err(rejected(format!("unknown on_completion value {other}")));
         }
     }
 
@@ -6790,8 +6719,15 @@ fn apply_appl<L: crate::store_trait::LedgerStore>(
         return Err(AlgoError::AppDoesNotExist { app_id });
     }
 
+    // A replayed transaction already passed go's check, against a pool this mode
+    // does not track.
+    let check_budget = match (ctx.mode, &group_budget) {
+        (ApplyMode::Replay, _) => i64::MAX,
+        (_, Some(pool)) => pool.remaining(),
+        (_, None) => ctx.consensus.max_app_program_cost as i64,
+    };
     if is_create {
-        create_application(store, txn, app_id, ApplErrorContext::Outer, &ctx.consensus)?;
+        create_application(store, txn, app_id, &ctx.consensus)?;
         // During simulation with state-change tracing, apps created
         // mid-simulation are excluded from initial-state capture (they have no
         // pre-existing on-chain state). No-op when no tracer is attached, so the
@@ -6800,6 +6736,13 @@ fn apply_appl<L: crate::store_trait::LedgerStore>(
         if let Some(ref mut t) = tracer {
             t.record_created_app(app_id);
         }
+        ctx.failed_apply_data.set(Some(ApplyData {
+            application_id: app_id,
+            ..Default::default()
+        }));
+        check_programs(txn, &ctx.consensus, check_budget)?;
+    } else {
+        check_app_call(store, txn, app_id, &ctx.consensus, check_budget)?;
     }
 
     // ClearState requires the sender to be opted in (have local state).
@@ -7039,14 +6982,6 @@ fn apply_appl<L: crate::store_trait::LedgerStore>(
                                 .saturating_add(avm_ctx.fees_collected),
                         );
                     }
-                    // Record EvalDelta comparison (clear-state).
-                    record_eval_delta_comparison(
-                        stx,
-                        &result,
-                        ctx.round,
-                        ctx.txn_index.get(),
-                        app_id,
-                    );
                     if !result.approved {
                         // ClearState rejection: roll back any state changes the
                         // program made during execution. The on-completion branch
@@ -7060,6 +6995,14 @@ fn apply_appl<L: crate::store_trait::LedgerStore>(
                             ctx.consensus.no_empty_local_deltas,
                         );
                     }
+                    record_eval_delta_comparison(
+                        stx,
+                        captured_eval_delta.as_ref(),
+                        &result.coverage,
+                        false,
+                        ctx,
+                        app_id,
+                    );
                 }
             } else {
                 // Non-ClearState: run approval program.
@@ -7075,13 +7018,7 @@ fn apply_appl<L: crate::store_trait::LedgerStore>(
                 // This lets the approval program read/write the sender's local
                 // state in the same transaction that opts them in.
                 if txn.on_completion == ON_COMPLETION_OPT_IN {
-                    apply_appl_opt_in_pre_program(
-                        store,
-                        &txn.sender,
-                        app_id,
-                        ApplErrorContext::Outer,
-                        &ctx.consensus,
-                    )?;
+                    apply_appl_opt_in_pre_program(store, &txn.sender, app_id, &ctx.consensus)?;
                 }
 
                 let approval_program = app_params
@@ -7116,13 +7053,6 @@ fn apply_appl<L: crate::store_trait::LedgerStore>(
                         .map(|p| p.version)
                         .unwrap_or(0),
                 );
-                // Record the opt-in touch (issue #1280) now that `avm_ctx`
-                // exists, so an opt-in-only top-level call (no local-state
-                // writes) still surfaces an entry in `take_local_deltas` for
-                // pre-v27 `EvalDelta` encoding.
-                if txn.on_completion == ON_COMPLETION_OPT_IN {
-                    avm_ctx.mark_local_delta_touch(txn.sender);
-                }
                 // Issue #1128: this is a top-level call (no caller), so
                 // unnamed-resource group sharing is purely this
                 // transaction's own program-version eligibility.
@@ -7223,10 +7153,8 @@ fn apply_appl<L: crate::store_trait::LedgerStore>(
                         .saturating_add(avm_ctx.fees_collected),
                 );
 
-                // Record EvalDelta comparison (approval program).
-                record_eval_delta_comparison(stx, &result, ctx.round, ctx.txn_index.get(), app_id);
-
                 if !result.approved {
+                    record_eval_delta_comparison(stx, None, &result.coverage, true, ctx, app_id);
                     // Surface whatever global/local state, logs, and inner
                     // transactions accumulated before the program rejected or
                     // errored (algo_avm::eval preserves these rather than
@@ -7236,12 +7164,18 @@ fn apply_appl<L: crate::store_trait::LedgerStore>(
                     // need failure visibility (the simulation engine) can
                     // report the partial delta instead of `None`. Mirrors
                     // go-algorand's `evalTracer.saveEvalDelta`.
-                    ctx.failed_eval_delta
-                        .set(crate::eval_delta::encode_eval_delta(
+                    result
+                        .inner_transactions
+                        .append(&mut avm_ctx.failed_inner_group);
+                    ctx.failed_apply_data.set(Some(ApplyData {
+                        application_id: if is_create { app_id } else { 0 },
+                        eval_delta: crate::eval_delta::encode_eval_delta(
                             &result,
                             txn,
                             ctx.consensus.no_empty_local_deltas,
-                        ));
+                        ),
+                        ..Default::default()
+                    }));
                     let rejected = AlgoError::ApprovalRejected {
                         app_id,
                         reason: result.error.clone(),
@@ -7279,6 +7213,14 @@ fn apply_appl<L: crate::store_trait::LedgerStore>(
                     txn,
                     ctx.consensus.no_empty_local_deltas,
                 );
+                record_eval_delta_comparison(
+                    stx,
+                    captured_eval_delta.as_ref(),
+                    &result.coverage,
+                    false,
+                    ctx,
+                    app_id,
+                );
             }
         }
     }
@@ -7288,33 +7230,7 @@ fn apply_appl<L: crate::store_trait::LedgerStore>(
     // handled pre-program via `apply_appl_opt_in_pre_program` (matching
     // go-algorand's `optInApplication()` before `StatefulEval()`).
     if txn.on_completion == ON_COMPLETION_OPT_IN && ctx.mode == ApplyMode::Replay {
-        if had_local_state {
-            return Err(AlgoError::Ledger {
-                message: format!(
-                    "appl opt-in: {} is already opted into app {}",
-                    txn.sender, app_id,
-                ),
-            });
-        }
-        // Go: `optInApplication`'s `MaxAppsOptedIn` cap (v32+ unlimited, see
-        // `apply_appl_opt_in_pre_program`'s doc comment for the historical
-        // rationale). Replay mode has its own opt-in branch (this one)
-        // rather than going through `apply_appl_opt_in_pre_program`, so the
-        // cap must be checked here too.
-        let max_apps_opted_in = ctx.consensus.max_apps_opted_in;
-        if max_apps_opted_in > 0 {
-            let total_apps_opted_in = store
-                .get_or_default_account(&txn.sender)
-                .total_apps_opted_in;
-            if total_apps_opted_in >= max_apps_opted_in as u64 {
-                return Err(AlgoError::Ledger {
-                    message: format!(
-                        "cannot opt in app {} for {}: max opted-in apps per acct is {}",
-                        app_id, txn.sender, max_apps_opted_in,
-                    ),
-                });
-            }
-        }
+        check_opt_in(store, &txn.sender, app_id, had_local_state, &ctx.consensus)?;
         let local_schema = if is_create {
             txn.local_state_schema.clone().unwrap_or_default()
         } else {
@@ -7344,7 +7260,14 @@ fn apply_appl<L: crate::store_trait::LedgerStore>(
 
     // Apply remaining on-completion side effects via the shared helper.
     // ON_COMPLETION_OPT_IN is a no-op in the shared helper (handled above).
-    apply_appl_on_completion(store, txn, app_id, ApplErrorContext::Outer, &ctx.consensus)?;
+    if let Err(e) = apply_appl_on_completion(store, txn, app_id, &ctx.consensus) {
+        ctx.failed_apply_data.set(Some(ApplyData {
+            application_id: if is_create { app_id } else { 0 },
+            eval_delta: captured_eval_delta,
+            ..Default::default()
+        }));
+        return Err(e);
+    }
 
     Ok(captured_eval_delta)
 }
@@ -7373,7 +7296,7 @@ pub fn apply_keyreg<L: crate::store_trait::LedgerStore>(
         if account.status == AccountStatus::NotParticipating {
             return Err(AlgoError::Ledger {
                 message: format!(
-                    "keyreg: account {} has status NotParticipating (irreversible)",
+                    "cannot change online/offline status of non-participating account {}",
                     txn.sender,
                 ),
             });
@@ -7449,20 +7372,10 @@ pub fn apply_keyreg<L: crate::store_trait::LedgerStore>(
                 });
             }
             if txn.vote_last <= round {
-                return Err(AlgoError::Ledger {
-                    message: format!(
-                        "keyreg online: vote_last {} <= current round {} (expired participation key)",
-                        txn.vote_last, round,
-                    ),
-                });
+                return Err(rejected("transaction tries to mark an account as online with last voting round in the past".into()));
             }
             if txn.vote_first > round + 1 {
-                return Err(AlgoError::Ledger {
-                    message: format!(
-                        "keyreg online: vote_first {} > round+1 {} (first voting round too far in future)",
-                        txn.vote_first, round + 1,
-                    ),
-                });
+                return Err(rejected("transaction tries to mark an account as online with first voting round beyond the next voting round".into()));
             }
         }
 
@@ -7715,6 +7628,14 @@ pub struct InnerApplyData {
     /// In go-algorand, box state is shared by pointer; in Rust we pass it
     /// through and propagate back.
     pub box_state: Option<BoxBudgetState>,
+}
+
+/// The inner transactions a whole group may submit (go `NewAppEvalParams`,
+/// `pooledAllowedInners`); `None` before `EnableInnerTransactionPooling`.
+pub(crate) fn pooled_inners(consensus: &ConsensusParams) -> Option<usize> {
+    consensus
+        .enable_inner_transaction_pooling
+        .then_some(consensus.max_tx_group_size * consensus.max_inner_transactions)
 }
 
 /// Shared box budget state that is passed between parent and inner app calls.
@@ -9366,7 +9287,10 @@ mod tests {
 
         let result = apply_transaction(&mut state, &stx, &ctx, 0);
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("total supply"));
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("cannot destroy asset: creator is holding only "));
     }
 
     #[test]
@@ -9448,7 +9372,10 @@ mod tests {
 
         let result = apply_transaction(&mut state, &stx, &ctx, 0);
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("not the manager"));
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("this transaction should be issued by the manager. It is issued by "));
     }
 
     #[test]
@@ -9498,26 +9425,22 @@ mod tests {
 
         let result = apply_transaction(&mut state, &stx2, &ctx, 0);
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("not the manager"));
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("this transaction should be issued by the manager. It is issued by "));
     }
 
-    // -----------------------------------------------------------------------
-    // Inner acfg reconfig: P1-2 — unset fields must not clear existing roles
-    // -----------------------------------------------------------------------
-
+    /// go's `reconfigure` (`ledger/apply/asset.go`) takes every role from the
+    /// transaction, so one that it leaves out is cleared.
     #[test]
-    fn p1_2_inner_acfg_reconfig_preserves_unset_roles() {
-        // Create an asset with all four role addresses set.
-        // Then do an inner acfg reconfig that only sets the manager field.
-        // The reserve, freeze, and clawback should remain unchanged.
+    fn acfg_reconfig_clears_the_roles_it_leaves_out() {
         let creator = Address([1u8; 32]);
         let new_manager = Address([5u8; 32]);
         let fee_sink = Address([3u8; 32]);
-
         let mut state = make_state_with_accounts(&[(creator, 10_000_000), (fee_sink, 0)], fee_sink);
         let ctx = ApplyContext::new_replay(0, fee_sink, 1);
-
-        let original_params = AssetParams {
+        let original = AssetParams {
             total: 1_000,
             manager: Some(creator),
             reserve: Some(Address([10u8; 32])),
@@ -9525,101 +9448,27 @@ mod tests {
             clawback: Some(Address([12u8; 32])),
             ..Default::default()
         };
-        create_asset_in_state(&mut state, &ctx, creator, 42, original_params.clone());
-
-        // Build an inner acfg transaction that ONLY sets the manager field.
-        // Other role fields are None (not set via itxn_field).
-        let inner_txn = algo_types::Transaction {
+        create_asset_in_state(&mut state, &ctx, creator, 42, original);
+        let reconfig = algo_types::Transaction {
             txn_type: "acfg".into(),
             sender: creator,
             config_asset: 42,
             asset_params: Some(AssetParams {
                 manager: Some(new_manager),
-                // reserve, freeze, clawback are None (not set by itxn_field)
+                reserve: Some(Address::ZERO),
                 ..Default::default()
             }),
             ..Default::default()
         };
 
-        let _ad = apply_acfg(&mut state, &inner_txn, 100, &ctx.consensus).unwrap();
+        apply_acfg(&mut state, &reconfig, 100, &ctx.consensus).unwrap();
 
-        let record = state.get_asset_params(42).unwrap();
-        // Manager should be updated.
-        assert_eq!(record.params.manager, Some(new_manager));
-        // Reserve, freeze, clawback should be PRESERVED (not cleared to None).
-        assert_eq!(
-            record.params.reserve,
-            Some(Address([10u8; 32])),
-            "reserve should be preserved when not set in inner txn"
-        );
-        assert_eq!(
-            record.params.freeze,
-            Some(Address([11u8; 32])),
-            "freeze should be preserved when not set in inner txn"
-        );
-        assert_eq!(
-            record.params.clawback,
-            Some(Address([12u8; 32])),
-            "clawback should be preserved when not set in inner txn"
-        );
-    }
-
-    #[test]
-    fn p1_2_inner_acfg_reconfig_explicit_zero_clears_role() {
-        // When an inner acfg explicitly sets a role to the zero address
-        // (via itxn_field), it should clear that role.
-        let creator = Address([1u8; 32]);
-        let fee_sink = Address([3u8; 32]);
-
-        let mut state = make_state_with_accounts(&[(creator, 10_000_000), (fee_sink, 0)], fee_sink);
-        let ctx = ApplyContext::new_replay(0, fee_sink, 1);
-
-        let original_params = AssetParams {
-            total: 1_000,
-            manager: Some(creator),
-            reserve: Some(Address([10u8; 32])),
-            freeze: Some(Address([11u8; 32])),
-            clawback: Some(Address([12u8; 32])),
-            ..Default::default()
-        };
-        create_asset_in_state(&mut state, &ctx, creator, 42, original_params);
-
-        // Inner txn sets reserve to zero address (explicitly clearing it)
-        // and also sets manager to keep it valid.
-        let inner_txn = algo_types::Transaction {
-            txn_type: "acfg".into(),
-            sender: creator,
-            config_asset: 42,
-            asset_params: Some(AssetParams {
-                manager: Some(creator),
-                reserve: Some(Address::ZERO), // explicit clear
-                // freeze, clawback are None (not set)
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-
-        let _ad = apply_acfg(&mut state, &inner_txn, 100, &ctx.consensus).unwrap();
-
-        let record = state.get_asset_params(42).unwrap();
-        assert_eq!(record.params.manager, Some(creator));
-        // Reserve should be cleared to zero address.
-        assert_eq!(
-            record.params.reserve,
-            Some(Address::ZERO),
-            "reserve should be cleared when explicitly set to zero"
-        );
-        // Freeze and clawback should be preserved.
-        assert_eq!(
-            record.params.freeze,
-            Some(Address([11u8; 32])),
-            "freeze should be preserved when not set in inner txn"
-        );
-        assert_eq!(
-            record.params.clawback,
-            Some(Address([12u8; 32])),
-            "clawback should be preserved when not set in inner txn"
-        );
+        let params = &state.get_asset_params(42).unwrap().params;
+        assert_eq!(params.manager, Some(new_manager));
+        for role in [params.reserve, params.freeze, params.clawback] {
+            assert!(role.unwrap_or_default().is_zero(), "{role:?}");
+        }
+        assert_eq!(params.total, 1_000);
     }
 
     // -----------------------------------------------------------------------
@@ -9745,7 +9594,7 @@ mod tests {
             asset_receiver: Some(user),
             ..Default::default()
         };
-        let err = apply_axfer(&mut state, &txn, &consensus).unwrap_err();
+        let err = apply_axfer(&mut state, &txn, &consensus, &mut Default::default()).unwrap_err();
         assert!(
             format!("{err}").contains("too many assets"),
             "expected a too-many-assets rejection, got: {err}"
@@ -9789,7 +9638,7 @@ mod tests {
             asset_receiver: Some(user),
             ..Default::default()
         };
-        apply_axfer(&mut state, &txn, &consensus).unwrap();
+        apply_axfer(&mut state, &txn, &consensus, &mut Default::default()).unwrap();
         use crate::store_trait::LedgerStore;
         assert!(state.has_asset_holding(&user, 42));
     }
@@ -9843,8 +9692,13 @@ mod tests {
             asset_close_to: Some(creator),
             ..Default::default()
         };
-        apply_axfer(&mut state, &txn, &ConsensusParams::default())
-            .expect("a zero-receiver close-out is valid in go");
+        apply_axfer(
+            &mut state,
+            &txn,
+            &ConsensusParams::default(),
+            &mut Default::default(),
+        )
+        .expect("a zero-receiver close-out is valid in go");
         assert!(!state.has_asset_holding(&holder, 42), "holding closed");
         assert_eq!(
             state.get_or_default_account(&holder).total_assets_opted_in,
@@ -9940,7 +9794,10 @@ mod tests {
 
         let result = apply_transaction(&mut state, &stx, &ctx, 0);
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("insufficient"));
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("underflow on subtracting "));
     }
 
     #[test]
@@ -9973,7 +9830,7 @@ mod tests {
 
         let result = apply_transaction(&mut state, &stx, &ctx, 0);
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("not opted in"));
+        assert!(result.unwrap_err().to_string().contains(" missing from "));
     }
 
     #[test]
@@ -10082,7 +9939,10 @@ mod tests {
 
         let result = apply_transaction(&mut state, &stx, &ctx, 0);
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("not the clawback"));
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("clawback not allowed: sender "));
     }
 
     #[test]
@@ -10353,7 +10213,7 @@ mod tests {
         assert!(result
             .unwrap_err()
             .to_string()
-            .contains("not the freeze address"));
+            .contains("freeze not allowed: sender "));
     }
 
     #[test]
@@ -10387,7 +10247,10 @@ mod tests {
 
         let result = apply_transaction(&mut state, &stx, &ctx, 0);
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("no holding"));
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("asset not found in account"));
     }
 
     // -----------------------------------------------------------------------
@@ -10613,8 +10476,8 @@ mod tests {
         assert!(result.is_err());
         let err_msg = result.unwrap_err().to_string();
         assert!(
-            err_msg.contains("NotParticipating"),
-            "expected NotParticipating error, got: {}",
+            err_msg.contains("cannot change online/offline status of non-participating account "),
+            "expected go's text, got: {}",
             err_msg,
         );
 
@@ -12106,7 +11969,7 @@ mod tests {
             txn_index: Cell::new(0),
             consensus,
             avm_overrides: Default::default(),
-            failed_eval_delta: Cell::new(None),
+            failed_apply_data: Cell::new(None),
             kv_mods_recorder: None,
             avm_timing: Default::default(),
         }
@@ -12818,7 +12681,7 @@ mod tests {
             txn_index: Cell::new(0),
             consensus,
             avm_overrides: Default::default(),
-            failed_eval_delta: Cell::new(None),
+            failed_apply_data: Cell::new(None),
             kv_mods_recorder: None,
             avm_timing: Default::default(),
         };
@@ -13008,7 +12871,7 @@ mod tests {
             txn_index: Cell::new(0),
             consensus,
             avm_overrides: Default::default(),
-            failed_eval_delta: Cell::new(None),
+            failed_apply_data: Cell::new(None),
             kv_mods_recorder: None,
             avm_timing: Default::default(),
         }
@@ -13037,7 +12900,7 @@ mod tests {
             txn_index: Cell::new(0),
             consensus,
             avm_overrides: Default::default(),
-            failed_eval_delta: Cell::new(None),
+            failed_apply_data: Cell::new(None),
             kv_mods_recorder: None,
             avm_timing: Default::default(),
         }
@@ -14674,7 +14537,7 @@ return
             txn_index: Cell::new(0),
             consensus,
             avm_overrides: Default::default(),
-            failed_eval_delta: Cell::new(None),
+            failed_apply_data: Cell::new(None),
             kv_mods_recorder: None,
             avm_timing: Default::default(),
         }
@@ -16747,7 +16610,7 @@ return
             txn_index: Cell::new(0),
             consensus,
             avm_overrides: Default::default(),
-            failed_eval_delta: Cell::new(None),
+            failed_apply_data: Cell::new(None),
             kv_mods_recorder: None,
             avm_timing: Default::default(),
         };
@@ -17746,7 +17609,8 @@ return
             "the app is no longer the asset's manager -- this reconfigure must be rejected",
         );
         assert!(
-            err.to_string().contains("not the manager"),
+            err.to_string()
+                .contains("this transaction should be issued by the manager. It is issued by "),
             "expected a manager-authorization error, got: {err}"
         );
 
@@ -18994,14 +18858,11 @@ return
         );
     }
 
-    /// Issue #1280: an `ApplicationOptIn` call whose approval program writes
-    /// no local-state key must still produce a real (empty) `"ld"` entry in
-    /// the resulting `EvalDelta` pre-v27 -- go-algorand's `roundCowState.
-    /// buildEvalDelta` (`ledger/eval/appcow.go`) creates a `storageDelta`
-    /// purely from the opt-in touch, and only suppresses the empty entry
-    /// once `ConsensusParams.NoEmptyLocalDeltas` activates at v27.
+    /// An opt-in whose program writes nothing has no `EvalDelta` in any version:
+    /// go allocates the local state before the program's own changes begin
+    /// (`StatefulEval`). Whether empty local deltas are kept makes no difference.
     #[test]
-    fn test_no_empty_local_deltas_pre_v27_opt_in_only_call_keeps_empty_ld_entry() {
+    fn opt_in_that_writes_nothing_has_no_eval_delta() {
         let creator = Address([1u8; 32]);
         let sender = Address([2u8; 32]);
         let fee_sink = Address([3u8; 32]);
@@ -19012,55 +18873,7 @@ return
 
         let mut ctx = ApplyContext::new_replay(0, fee_sink, 1);
         ctx.mode = ApplyMode::Execute;
-        // Explicit pre-v27: `no_empty_local_deltas` defaults false, but spell
-        // it out so this test doesn't silently rot if the default changes.
         ctx.consensus.no_empty_local_deltas = false;
-
-        apply_transaction(&mut state, &appl_create_txn(creator, 1_000, 0), &ctx, 0)
-            .expect("app create must succeed");
-
-        let mut opt_in = SignedTransaction::default();
-        opt_in.txn.txn_type = "appl".into();
-        opt_in.txn.sender = sender;
-        opt_in.txn.fee = 1_000;
-        opt_in.txn.application_id = 1; // first txn_counter-derived app id
-        opt_in.txn.on_completion = ON_COMPLETION_OPT_IN;
-
-        let applied =
-            apply_transaction(&mut state, &opt_in, &ctx, 0).expect("opt-in-only call must succeed");
-        let dt = applied
-            .eval_delta
-            .expect("pre-v27 opt-in-only call must produce a non-empty EvalDelta");
-        let parsed = crate::eval_delta::parse_eval_delta(&dt).expect("dt must parse");
-        let ld = parsed
-            .local_deltas
-            .expect("pre-v27 must record a local_deltas map");
-        let sender_delta = ld
-            .get(&0)
-            .expect("sender (index 0, own opt-in) must have an entry");
-        assert!(
-            sender_delta.is_empty(),
-            "opt-in-only touch must be an empty per-key delta map"
-        );
-    }
-
-    /// Issue #1280: the v27+ counterpart of the test above -- once
-    /// `NoEmptyLocalDeltas` activates, the same opt-in-only scenario must
-    /// produce no `"ld"` entry at all (and, since nothing else changed,
-    /// no `EvalDelta` at all).
-    #[test]
-    fn test_no_empty_local_deltas_v27_opt_in_only_call_omits_ld_entry() {
-        let creator = Address([1u8; 32]);
-        let sender = Address([2u8; 32]);
-        let fee_sink = Address([3u8; 32]);
-        let mut state = make_state_with_accounts(
-            &[(creator, 10_000_000), (sender, 10_000_000), (fee_sink, 0)],
-            fee_sink,
-        );
-
-        let mut ctx = ApplyContext::new_replay(0, fee_sink, 1);
-        ctx.mode = ApplyMode::Execute;
-        ctx.consensus.no_empty_local_deltas = true;
 
         apply_transaction(&mut state, &appl_create_txn(creator, 1_000, 0), &ctx, 0)
             .expect("app create must succeed");
@@ -19074,12 +18887,7 @@ return
 
         let applied =
             apply_transaction(&mut state, &opt_in, &ctx, 0).expect("opt-in-only call must succeed");
-        assert!(
-            applied.eval_delta.is_none(),
-            "v27+ opt-in-only call must produce no EvalDelta at all \
-             (the empty ld entry is suppressed and nothing else is present), got {:?}",
-            applied.eval_delta
-        );
+        assert_eq!(applied.eval_delta, None);
     }
 
     /// Issue #1266: pre-v25, an axfer close-to must still perform the close

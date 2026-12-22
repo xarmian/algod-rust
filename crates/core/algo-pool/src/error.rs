@@ -451,7 +451,7 @@ pub fn classify_pool_error(err: &PoolError) -> PoolErrorTag {
 /// - `"...approval program rejected transaction"` (no runtime error
 ///   appended — the program simply returned false) => `TealReject`,
 ///   mirroring Go's `ledgercore.ApprovalProgramRejectedError` case.
-/// - `"...holding ... insufficient for transfer ..."` => `AssetBalance`,
+/// - `"underflow on subtracting <n> from sender amount <m>"` => `AssetBalance`,
 ///   mirroring Go's `ledgercore.AssetBalanceError` case.
 /// - `"account <a> balance <n> below min <m> (<k> assets)"` => `MinBalance`,
 ///   mirroring Go's `ledgercore.MinBalanceError` case.
@@ -496,7 +496,7 @@ fn classify_evaluator_message(msg: &str) -> PoolErrorTag {
     } else if msg.contains(": overspend (account ") {
         // go: `ledgercore.OverspendError` (the algo balance is short)
         PoolErrorTag::Overspend
-    } else if msg.contains("insufficient for transfer") {
+    } else if msg.contains("underflow on subtracting ") {
         PoolErrorTag::AssetBalance
     } else if algo_error::is_min_balance_error_text(msg) {
         PoolErrorTag::MinBalance
@@ -580,6 +580,49 @@ mod tests {
             classify_pool_error(&typed("txgroup required fee overflow")),
             PoolErrorTag::Fee
         );
+    }
+
+    /// The tags of go's `ClassifyTxPoolError` (data/pools/errors.go) for the
+    /// errors the pool types itself, alone and under the `Remember` frame.
+    #[test]
+    fn typed_errors_have_the_tags_of_go() {
+        use algo_error::{RejectClass, VerifyKind};
+        let rejected = |class| PoolError::TxnRejected {
+            message: String::new(),
+            class,
+            detail: None,
+        };
+        for (err, tag) in [
+            (PoolError::NodeCatchingUp, "pending_eval"),
+            (
+                PoolError::InBlockOnlyField {
+                    index: 0,
+                    field: "ca",
+                },
+                "not_well",
+            ),
+            (
+                rejected(RejectClass::Verify(VerifyKind::NotWell)),
+                "not_well",
+            ),
+            (
+                rejected(RejectClass::Verify(VerifyKind::GroupId)),
+                "groupid",
+            ),
+            (
+                rejected(RejectClass::Verify(VerifyKind::TooLarge)),
+                "too_large",
+            ),
+            (rejected(RejectClass::Verify(VerifyKind::Other)), "eval"),
+            (PoolError::EvaluatorRebuildFailed("x".into()), "eval"),
+        ] {
+            let rebuild = matches!(err, PoolError::EvaluatorRebuildFailed(_));
+            assert_eq!(classify_pool_error(&err).to_string(), tag, "{err:?}");
+            let framed = PoolError::Remember(Box::new(err));
+            assert_eq!(classify_pool_error(&framed).to_string(), tag, "{framed:?}");
+            assert_eq!(framed.is_evaluator_rebuild_failed(), rebuild);
+            assert!(framed.avm_eval_detail().is_none());
+        }
     }
 
     #[test]
@@ -797,7 +840,9 @@ mod tests {
             ),
             (
                 "asset_balance",
-                PoolError::Evaluator("holding insufficient for transfer".to_string()),
+                PoolError::Evaluator(
+                    "underflow on subtracting 10 from sender amount 0".to_string(),
+                ),
                 PoolErrorTag::AssetBalance,
             ),
             (
