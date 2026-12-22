@@ -29,6 +29,7 @@ pub mod canonical;
 pub mod consensus;
 mod digest;
 pub mod genesis_restore;
+pub mod go_base64;
 mod go_eval_delta;
 mod header;
 pub(crate) mod msgp_schema;
@@ -66,26 +67,26 @@ pub use rmp_decode::{check_block_msgpack_depth, check_msgpack_depth, msgpack_val
 /// wire decoders in other crates (issue #2063); see `docs/BYTES_DECODE_PARITY.md`.
 pub mod go_msgp {
     pub use crate::rmp_decode::{
-        bounds, check_go_bytes_bound, decode_session, go_struct_order, ls_max_signature_size,
+        bounds, check_go_bytes_bound, decode_session, ls_max_signature_size,
         max_sig_scheme_public_key_size, max_sig_scheme_signature_size, no_matching_field_error,
-        read_address_go_compat, read_bounded_string, read_bytes_go_compat, read_fixed_array_into,
-        read_fixed_bytes_go_compat, read_fixed_bytes_into_go_compat, read_go_array_header,
-        read_key_bytes, read_map_len, read_slice_into, read_str_bytes, read_string, read_u64,
-        read_u8_val, skip_value, struct_keys, struct_keys_with, DecodeSession, StructKeys,
-        ED25519_PUBLIC_KEY_SIZE, ED25519_SIGNATURE_SIZE, ENCODED_MAX_ACCOUNTS,
-        ENCODED_MAX_APPLICATION_ARGS, ENCODED_MAX_BOXES, ENCODED_MAX_FOREIGN_APPS,
-        ENCODED_MAX_FOREIGN_ASSETS, EVAL_MAX_ARGS, FALCON1024_MAX_SIGNATURE_SIZE,
-        FALCON1024_PUBLIC_KEY_SIZE, FALCON512_MAX_SIGNATURE_SIZE, FALCON512_PUBLIC_KEY_SIZE,
-        MAX_GENESIS_ID_LEN, MAX_HASH_DIGEST_SIZE, MAX_LOGIC_SIG_ARG_SIZE, MAX_LOGIC_SIG_MAX_SIZE,
-        MAX_MULTISIG, MAX_PROOF_PATH_LEN, MAX_REVEALS, MAX_VOTE_THRESHOLD, MLDSA44_PUBLIC_KEY_SIZE,
-        MLDSA44_SIGNATURE_SIZE, MLDSA65_PUBLIC_KEY_SIZE, MLDSA65_SIGNATURE_SIZE,
-        MLDSA87_PUBLIC_KEY_SIZE, MLDSA87_SIGNATURE_SIZE, SHA256_SIZE, SUMHASH_DIGEST_SIZE,
-        TX_TYPE_MAX_LEN,
+        read_address_go_compat, read_bool, read_bounded_string, read_bytes_go_compat,
+        read_fixed_array_into, read_fixed_bytes_go_compat, read_fixed_bytes_into_go_compat,
+        read_go_array_header, read_key_bytes, read_map_len, read_slice_into, read_str_bytes,
+        read_string, read_u64, read_u8_val, skip_value, struct_keys, struct_keys_with,
+        DecodeSession, StructKeys, ED25519_PUBLIC_KEY_SIZE, ED25519_SIGNATURE_SIZE,
+        ENCODED_MAX_ACCOUNTS, ENCODED_MAX_APPLICATION_ARGS, ENCODED_MAX_BOXES,
+        ENCODED_MAX_FOREIGN_APPS, ENCODED_MAX_FOREIGN_ASSETS, EVAL_MAX_ARGS,
+        FALCON1024_MAX_SIGNATURE_SIZE, FALCON1024_PUBLIC_KEY_SIZE, FALCON512_MAX_SIGNATURE_SIZE,
+        FALCON512_PUBLIC_KEY_SIZE, MAX_GENESIS_ID_LEN, MAX_HASH_DIGEST_SIZE,
+        MAX_LOGIC_SIG_ARG_SIZE, MAX_LOGIC_SIG_MAX_SIZE, MAX_MULTISIG, MAX_PROOF_PATH_LEN,
+        MAX_REVEALS, MAX_VOTE_THRESHOLD, MLDSA44_PUBLIC_KEY_SIZE, MLDSA44_SIGNATURE_SIZE,
+        MLDSA65_PUBLIC_KEY_SIZE, MLDSA65_SIGNATURE_SIZE, MLDSA87_PUBLIC_KEY_SIZE,
+        MLDSA87_SIGNATURE_SIZE, SHA256_SIZE, SUMHASH_DIGEST_SIZE, TX_TYPE_MAX_LEN,
     };
 }
 pub use rmp_decode::{
-    go_codec_reflect, strict_unknown_fields, strict_unknown_fields_scan, StrictUnknownFieldsGuard,
-    UnknownFieldError,
+    strict_unknown_fields, strict_unknown_fields_scan, without_msgp_checks,
+    StrictUnknownFieldsGuard, UnknownFieldError,
 };
 pub use round::Round;
 pub use transaction::{

@@ -31,7 +31,7 @@
 #[path = "common/lsig_cases.rs"]
 mod lsig_cases;
 
-use algo_codec::{decode_logicsig, decode_logicsig_go, GoLogicSig};
+use algo_codec::{decode_logicsig_go, GoLogicSig};
 use algo_types::{strict_unknown_fields, LogicSig};
 use lsig_cases::{lsig_decode_cases, lsig_mutant_cases, mp};
 
@@ -187,19 +187,6 @@ fn consensus_reader_never_accepts_what_go_rejects() {
     assert!(differs.is_empty(), "decoded values differ: {differs:#?}");
 }
 
-/// The records of the issue, through the plain-serde `decode_logicsig` that
-/// goal used before: the reason for the strict port.
-#[test]
-fn serde_decode_is_not_go() {
-    let by_name: std::collections::HashMap<_, _> = lsig_decode_cases().into_iter().collect();
-    // serde accepts an unknown key, go does not.
-    assert!(decode_logicsig(&by_name["unknown key"]).is_ok());
-    assert!(decode_logicsig_go(&by_name["unknown key"]).is_err());
-    // serde rejects a subsignature without `pk`, go decodes it.
-    assert!(decode_logicsig(&by_name["subsig zero pk written without pk"]).is_err());
-    assert!(decode_logicsig_go(&by_name["subsig zero pk written without pk"]).is_ok());
-}
-
 fn pay_txn() -> Vec<u8> {
     mp::rec(&[("type", mp::str_(b"pay")), ("snd", mp::bin(&[1u8; 32]))])
 }
@@ -300,4 +287,29 @@ fn rejections_carry_go_msgp_error_text() {
     );
     // An unknown key is printed as its raw bytes.
     assert_eq!(text("key l then nul"), b"Unknown field: l\0");
+}
+
+/// go's `EncodeLogicSigArgs` (`data/transactions/logicsig.go`) through
+/// `msgp.AppendArrayHeader` and `msgp.AppendBytes`, at each header width.
+#[test]
+fn logic_sig_args_headers() {
+    for (n, head) in [
+        (15usize, &[0x9f][..]),
+        (16, &[0xdc, 0, 16]),
+        (0xffff, &[0xdc, 0xff, 0xff]),
+        (0x1_0000, &[0xdd, 0, 1, 0, 0]),
+    ] {
+        let out = algo_codec::encode_logic_sig_args(&vec![None; n]);
+        assert_eq!(out.len(), head.len() + n);
+        assert_eq!(&out[..head.len()], head);
+    }
+    for (n, head) in [
+        (0xffusize, &[0x91, 0xc4, 0xff][..]),
+        (0x100, &[0x91, 0xc5, 1, 0]),
+        (0x1_0000, &[0x91, 0xc6, 0, 1, 0, 0]),
+    ] {
+        let out = algo_codec::encode_logic_sig_args(&[Some(vec![7; n])]);
+        assert_eq!(out.len(), head.len() + n);
+        assert_eq!(&out[..head.len()], head);
+    }
 }

@@ -119,13 +119,6 @@ impl PartialEq<&str> for TxnType {
     }
 }
 
-/// Allow `"pay" == TxnType` comparisons.
-impl PartialEq<TxnType> for &str {
-    fn eq(&self, other: &TxnType) -> bool {
-        *self == other.as_str()
-    }
-}
-
 impl Serialize for TxnType {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.as_str())
@@ -1891,7 +1884,9 @@ impl HeartbeatTxnFields {
 impl HashFactory {
     decode_via_into!();
 
-    pub(crate) fn decode_into(rd: &mut &[u8], s: &mut Self) -> DecodeResult<()> {
+    /// Decode into an already decoded value, as go's generated `UnmarshalMsg`
+    /// does.
+    pub fn decode_into(rd: &mut &[u8], s: &mut Self) -> DecodeResult<()> {
         let mut keys = rmp_decode::struct_keys(rd, s, "crypto.HashFactory")?;
         while let Some(key) = keys.next(rd)? {
             match key {
@@ -2194,7 +2189,6 @@ impl StateProofBody {
                 // msgp: a map is reused, a repeated `r` adds entries, each
                 // value fresh; go-codec decodes a repeated entry into the
                 // existing one (see `Reveal::decode_into_map_entry`)
-                b"r" if rmp_decode::reflect_mode() => read_reveals_reflect(rd, &mut s.reveals)?,
                 b"r" => rmp_decode::read_u64_map_into(
                     rd,
                     &mut s.reveals,
@@ -2220,221 +2214,6 @@ impl StateProofBody {
         }
         Ok(())
     }
-}
-
-// ── go-codec (`protocol.DecodeReflect`) map entries (issue #2424) ──────
-//
-// go-codec decodes a repeated key of a `map[uint64]Reveal` INTO the entry
-// already there, which reflection sees as an unaddressable value: it can
-// still write integers (and copy into an existing `[]byte`), but any `nil`,
-// any `[N]byte` and any slice it would have to grow fail the whole decode.
-// Read from go's go-codec decoder with the strict-decode oracle; only a body
-// go reads with `protocol.DecodeReflect` (`go_codec_reflect`: the simulate
-// request, #2555) decodes this way. go v5.1.1's tx-sync response is generated
-// msgp (`protocol.Decode`, rpcs/httpTxSync.go) and has no such path (#2609).
-
-/// go-codec's error for a value it cannot set.
-fn unaddressable() -> algo_error::AlgoError {
-    algo_error::AlgoError::Codec {
-        source: "reflect: reflect.Value.Set using unaddressable value".into(),
-        context: "rmp_decode".into(),
-    }
-}
-
-/// The keys of a struct inside an unaddressable map entry (a map, or go-codec's
-/// positional array form, issue #2426): `nil` cannot be set.
-fn unaddr_struct_keys(
-    rd: &mut &[u8],
-    go_type: &'static str,
-) -> DecodeResult<rmp_decode::StructKeys> {
-    if rmp_decode::is_nil(rd) {
-        return Err(unaddressable());
-    }
-    rmp_decode::struct_keys(rd, &mut (), go_type)
-}
-
-/// An integer inside an unaddressable map entry (`nil` cannot be set).
-fn unaddr_u64(rd: &mut &[u8]) -> DecodeResult<u64> {
-    if rmp_decode::is_nil(rd) {
-        return Err(unaddressable());
-    }
-    rmp_decode::read_u64(rd)
-}
-
-/// A `[]byte` inside an unaddressable map entry: the decoded bytes are
-/// copied over the existing slice's prefix, its length unchanged.
-fn unaddr_bytes(rd: &mut &[u8], dst: &mut ByteBuf) -> DecodeResult<()> {
-    if rmp_decode::is_nil(rd) {
-        return Err(unaddressable());
-    }
-    let b = rmp_decode::read_bytes_go_compat(rd)?;
-    let n = b.len().min(dst.len());
-    dst[..n].copy_from_slice(&b[..n]);
-    Ok(())
-}
-
-/// A `[N]byte` inside an unaddressable map entry: go-codec cannot slice it.
-fn unaddr_array(rd: &mut &[u8]) -> algo_error::AlgoError {
-    if rmp_decode::is_nil(rd) {
-        unaddressable()
-    } else {
-        algo_error::AlgoError::Codec {
-            source: "reflect.Value.Slice: slice of unaddressable array".into(),
-            context: "rmp_decode".into(),
-        }
-    }
-}
-
-/// The `map[uint64]Reveal` of a state proof, decoded the way go-codec does.
-fn read_reveals_reflect(
-    rd: &mut &[u8],
-    slot: &mut Option<std::collections::BTreeMap<u64, Reveal>>,
-) -> DecodeResult<()> {
-    if rmp_decode::try_read_nil(rd) {
-        *slot = None;
-        return Ok(());
-    }
-    let n = rmp_decode::read_map_len(rd)?;
-    let map = slot.get_or_insert_with(std::collections::BTreeMap::new);
-    for _ in 0..n {
-        let key = rmp_decode::read_u64(rd)?;
-        match map.get_mut(&key) {
-            // a nil entry is stored as the zero value
-            Some(r) if rmp_decode::try_read_nil(rd) => *r = Reveal::default(),
-            Some(r) => Reveal::decode_into_map_entry(rd, r)?,
-            None => {
-                let mut r = Reveal::default();
-                Reveal::decode_into(rd, &mut r)?;
-                map.insert(key, r);
-            }
-        }
-    }
-    Ok(())
-}
-
-impl Reveal {
-    /// go-codec's decode of a repeated `Reveals` entry into the existing
-    /// (unaddressable) one; see the section comment.
-    fn decode_into_map_entry(rd: &mut &[u8], r: &mut Self) -> DecodeResult<()> {
-        let mut keys = rmp_decode::struct_keys(rd, &mut (), "stateproof.Reveal")?;
-        while let Some(key) = keys.next(rd)? {
-            match key {
-                b"s" => {
-                    let slot = r.sig_slot.get_or_insert_with(SigSlotCommit::default);
-                    let mut keys = unaddr_struct_keys(rd, "stateproof.sigslotCommit")?;
-                    while let Some(key) = keys.next(rd)? {
-                        match key {
-                            b"s" => {
-                                let sig = slot.sig.get_or_insert_with(MerkleSignature::default);
-                                merkle_signature_into_map_entry(rd, sig)?;
-                            }
-                            b"l" => slot.l = unaddr_u64(rd)?,
-                            other => rmp_decode::unknown_key(rd, other)?,
-                        }
-                    }
-                }
-                b"p" => {
-                    let part = r.part.get_or_insert_with(Participant::default);
-                    let mut keys = unaddr_struct_keys(rd, "basics.Participant")?;
-                    while let Some(key) = keys.next(rd)? {
-                        match key {
-                            b"p" => {
-                                let pk =
-                                    part.pk.get_or_insert_with(MerkleSignatureVerifier::default);
-                                let mut keys = unaddr_struct_keys(rd, "merklesignature.Verifier")?;
-                                while let Some(key) = keys.next(rd)? {
-                                    match key {
-                                        b"cmt" => return Err(unaddr_array(rd)),
-                                        b"lf" => pk.key_lifetime = unaddr_u64(rd)?,
-                                        other => rmp_decode::unknown_key(rd, other)?,
-                                    }
-                                }
-                            }
-                            b"w" => part.weight = unaddr_u64(rd)?,
-                            other => rmp_decode::unknown_key(rd, other)?,
-                        }
-                    }
-                }
-                other => rmp_decode::unknown_key(rd, other)?,
-            }
-        }
-        Ok(())
-    }
-}
-
-/// [`Reveal::decode_into_map_entry`] for the entry's `MerkleSignature`.
-fn merkle_signature_into_map_entry(rd: &mut &[u8], sig: &mut MerkleSignature) -> DecodeResult<()> {
-    let mut keys = unaddr_struct_keys(rd, "merklesignature.Signature")?;
-    while let Some(key) = keys.next(rd)? {
-        match key {
-            b"sig" => unaddr_bytes(rd, &mut sig.signature)?,
-            b"idx" => sig.vector_commitment_index = unaddr_u64(rd)?,
-            b"prf" => {
-                let prf = sig.proof.get_or_insert_with(MerkleProof::default);
-                let mut keys = unaddr_struct_keys(rd, "merklearray.SingleLeafProof")?;
-                while let Some(key) = keys.next(rd)? {
-                    match key {
-                        // a slice it cannot grow: at most its length, each
-                        // element (addressable) decoded as usual
-                        b"pth" => {
-                            if rmp_decode::is_nil(rd) {
-                                return Err(unaddressable());
-                            }
-                            let (n, _) = rmp_decode::read_go_array_header(rd)?;
-                            let path = prf.path.get_or_insert_with(Vec::new);
-                            if n > path.len() {
-                                return Err(algo_error::AlgoError::Codec {
-                                    source: "cannot decode into non-settable slice".into(),
-                                    context: "rmp_decode".into(),
-                                });
-                            }
-                            for e in &mut path[..n] {
-                                read_bytes_elem_into(rd, e)?;
-                            }
-                        }
-                        b"hsh" => {
-                            let hf = prf.hash_factory.get_or_insert_with(HashFactory::default);
-                            let mut keys = unaddr_struct_keys(rd, "crypto.HashFactory")?;
-                            while let Some(key) = keys.next(rd)? {
-                                match key {
-                                    b"t" => {
-                                        let v = unaddr_u64(rd)?;
-                                        hf.hash_type = u16::try_from(v).map_err(|_| {
-                                            algo_error::AlgoError::Codec {
-                                                source: format!("value {v} overflows u16").into(),
-                                                context: "rmp_decode".into(),
-                                            }
-                                        })?;
-                                    }
-                                    other => rmp_decode::unknown_key(rd, other)?,
-                                }
-                            }
-                        }
-                        b"td" => {
-                            let v = unaddr_u64(rd)?;
-                            prf.tree_depth =
-                                u8::try_from(v).map_err(|_| algo_error::AlgoError::Codec {
-                                    source: format!("value {v} overflows u8").into(),
-                                    context: "rmp_decode".into(),
-                                })?;
-                        }
-                        other => rmp_decode::unknown_key(rd, other)?,
-                    }
-                }
-            }
-            b"vkey" => {
-                let mut keys = unaddr_struct_keys(rd, "crypto.Falcon1024Verifier")?;
-                while let Some(key) = keys.next(rd)? {
-                    match key {
-                        b"k" => return Err(unaddr_array(rd)),
-                        other => rmp_decode::unknown_key(rd, other)?,
-                    }
-                }
-            }
-            other => rmp_decode::unknown_key(rd, other)?,
-        }
-    }
-    Ok(())
 }
 
 impl StateProofMessage {
@@ -2545,10 +2324,9 @@ impl Transaction {
                 }
             }
             TxnType::Axfer => {
-                if let Some(ref a) = self.asset_receiver {
-                    if a == addr {
-                        return true;
-                    }
+                // absent is go's zero address, which matches one
+                if self.asset_receiver.unwrap_or_default() == *addr {
+                    return true;
                 }
                 if let Some(ref a) = self.asset_close_to {
                     if !a.is_zero() && a == addr {
@@ -2845,8 +2623,7 @@ impl SignedTransaction {
     ) -> DecodeResult<()> {
         // go's type: the REST submit and gossip decode a `SignedTxn` (strict
         // mode), a block a `SignedTxnInBlock`, an inner transaction of an eval
-        // delta a `SignedTxnWithAD`; they differ in which fields exist and so
-        // in the positional order of the array form.
+        // delta a `SignedTxnWithAD`; they differ in which fields exist.
         let go_type = if rmp_decode::is_strict() {
             "transactions.SignedTxn"
         } else if genesis_flags {

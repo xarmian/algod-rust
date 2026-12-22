@@ -41,7 +41,7 @@ fn codec_err(msg: impl Into<String>) -> AlgoError {
 pub fn read_map_len(rd: &mut &[u8]) -> Result<u32> {
     // nil: go's ReadMapHeaderBytes decodes nil as an empty map / zeroed struct
     // (issue #2065). A map-typed field only: a go struct is read through
-    // `struct_keys`, which also reads go's array form (issue #2426).
+    // `struct_keys`.
     if let [0xc0, rest @ ..] = *rd {
         *rd = rest;
         return Ok(0);
@@ -412,8 +412,8 @@ thread_local! {
     /// Scan mode: required-field checks are skipped (see
     /// [`strict_unknown_fields_scan`]).
     static SCAN_ONLY: Cell<bool> = const { Cell::new(false) };
-    /// go-codec reflection mode (see [`go_codec_reflect`]).
-    static REFLECT: Cell<bool> = const { Cell::new(false) };
+    /// The msgp `allocbound`s are not enforced (see [`without_msgp_checks`]).
+    static NO_BOUNDS: Cell<bool> = const { Cell::new(false) };
     /// (address of the first byte, length) of the body being decoded in strict mode.
     static STRICT_BASE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
 }
@@ -443,7 +443,7 @@ impl std::error::Error for UnknownFieldError {}
 pub struct StrictUnknownFieldsGuard {
     prev: Option<(usize, usize)>,
     prev_scan: bool,
-    prev_reflect: bool,
+    prev_no_bounds: bool,
     /// `!Send`: the mode is per-thread, so a guard held across an `.await`
     /// (which may resume on another worker) must not compile.
     _not_send: std::marker::PhantomData<*const ()>,
@@ -453,7 +453,7 @@ impl Drop for StrictUnknownFieldsGuard {
     fn drop(&mut self) {
         STRICT_BASE.with(|c| c.set(self.prev));
         SCAN_ONLY.with(|c| c.set(self.prev_scan));
-        REFLECT.with(|c| c.set(self.prev_reflect));
+        NO_BOUNDS.with(|c| c.set(self.prev_no_bounds));
     }
 }
 
@@ -465,11 +465,11 @@ pub fn strict_unknown_fields(body: &[u8]) -> StrictUnknownFieldsGuard {
     // a plain strict guard always enforces required fields, even when it is
     // created while a scan guard is alive
     let prev_scan = SCAN_ONLY.with(|c| c.replace(false));
-    let prev_reflect = REFLECT.with(|c| c.replace(false));
+    let prev_no_bounds = NO_BOUNDS.with(|c| c.replace(false));
     StrictUnknownFieldsGuard {
         prev,
         prev_scan,
-        prev_reflect,
+        prev_no_bounds,
         _not_send: std::marker::PhantomData,
     }
 }
@@ -486,34 +486,14 @@ pub fn strict_unknown_fields_scan(body: &[u8]) -> StrictUnknownFieldsGuard {
     guard
 }
 
-/// Decode the way go's `protocol.DecodeReflect` does (go-codec reflection,
-/// `protocol.CodecHandle`: `ErrorIfNoField`, the tx-sync response in
-/// `rpcs/httpTxSync.go`), not the generated msgp decoders, while the guard is
-/// alive (issue #2424, every rule below read from go v5.0.5-stable with the
-/// strict-decode oracle):
-///
-/// - unknown keys fail, as with [`strict_unknown_fields`];
-/// - `codec:",required"` and the msgp `allocbound`s are msgp-only: go-codec
-///   checks neither;
-/// - a repeated key of a `map[K]struct` decodes INTO the existing entry, an
-///   unaddressable map value: see `Reveal::decode_into_map_entry`;
-/// - a repeated slice longer than its capacity keeps its elements (go-codec
-///   copies them into the grown slice, msgp makes a fresh one, issue #2427):
-///   see [`read_slice_into`].
-///
-/// Everything else (a repeated struct field merges, a slice within its
-/// capacity, `[N]byte`) the two decoders do alike.
-pub fn go_codec_reflect(body: &[u8]) -> StrictUnknownFieldsGuard {
-    let guard = strict_unknown_fields(body);
-    SCAN_ONLY.with(|c| c.set(true));
-    REFLECT.with(|c| c.set(true));
+/// Read a value without the checks that are go's generated msgp decoders' only
+/// (`codec:",required"` and the `allocbound`s, issue #2424) while the guard is
+/// alive: for one that go took from its reflection codec (go-codec), which has
+/// neither. Unknown keys fail, as with [`strict_unknown_fields`].
+pub fn without_msgp_checks(body: &[u8]) -> StrictUnknownFieldsGuard {
+    let guard = strict_unknown_fields_scan(body);
+    NO_BOUNDS.with(|c| c.set(true));
     guard
-}
-
-/// Whether a [`go_codec_reflect`] guard is alive.
-#[inline]
-pub fn reflect_mode() -> bool {
-    REFLECT.with(Cell::get)
 }
 
 /// Whether the readers enforce `codec:",required"` fields (false in scan mode).
@@ -522,11 +502,11 @@ pub fn required_fields_checked() -> bool {
     !SCAN_ONLY.with(Cell::get)
 }
 
-/// Whether the readers enforce go's msgp `allocbound`s (false in
-/// [`go_codec_reflect`] mode: go-codec has none).
+/// Whether the readers enforce go's msgp `allocbound`s (false
+/// under [`without_msgp_checks`]).
 #[inline]
 pub fn alloc_bounds_checked() -> bool {
-    !REFLECT.with(Cell::get)
+    !NO_BOUNDS.with(Cell::get)
 }
 
 fn unknown_field_error(rd: &[u8], key: &[u8], (base, len): (usize, usize)) -> AlgoError {
@@ -1302,13 +1282,6 @@ pub fn is_nil(rd: &[u8]) -> bool {
     !rd.is_empty() && rd[0] == 0xc0
 }
 
-/// Consume a nil marker. Returns error if next byte is not nil.
-#[inline]
-#[allow(dead_code)]
-pub fn read_nil(rd: &mut &[u8]) -> Result<()> {
-    rmp::decode::read_nil(rd).map_err(|e| codec_err(format!("read_nil: {e}")))
-}
-
 /// If the next byte is nil (0xc0), consume it and return true. Otherwise return false.
 #[inline]
 pub fn try_read_nil(rd: &mut &[u8]) -> bool {
@@ -1417,7 +1390,7 @@ pub fn read_bounded_bytebuf(rd: &mut &[u8], bound: usize) -> Result<ByteBuf> {
 }
 
 /// go's check of a map field's `allocbound` on the entry count of its header
-/// (`msgp.ErrOverflow`); none in [`go_codec_reflect`] mode.
+/// (`msgp.ErrOverflow`); none under [`without_msgp_checks`].
 #[inline]
 pub fn check_go_map_bound(n: usize, bound: usize) -> Result<()> {
     if n > bound && alloc_bounds_checked() {
@@ -1434,28 +1407,18 @@ pub fn read_rmpv_value(rd: &mut &[u8]) -> Result<rmpv::Value> {
     rmpv::decode::read_value(rd).map_err(|e| codec_err(format!("read_rmpv_value: {e}")))
 }
 
-/// Read an optional rmpv::Value. If nil, return None.
-#[inline]
-pub fn read_optional_rmpv(rd: &mut &[u8]) -> Result<Option<rmpv::Value>> {
-    if try_read_nil(rd) {
-        Ok(None)
-    } else {
-        read_rmpv_value(rd).map(Some)
-    }
-}
-
-/// [`read_optional_rmpv`] for a value go decodes with a generated msgp
+/// Read an optional rmpv::Value (nil is `None`) that go decodes with a generated msgp
 /// decoder: first check, against `sch`, that it holds no key go's struct lacks
 /// (issue #2394), since the value itself is carried opaque.
 pub(crate) fn read_checked_optional_rmpv(
     rd: &mut &[u8],
     sch: &crate::msgp_schema::Sch,
 ) -> Result<Option<rmpv::Value>> {
-    if !is_nil(rd) {
-        let mut probe = *rd;
-        crate::msgp_schema::validate(&mut probe, sch)?;
+    if try_read_nil(rd) {
+        return Ok(None);
     }
-    read_optional_rmpv(rd)
+    crate::msgp_schema::validate(&mut &**rd, sch)?;
+    read_rmpv_value(rd).map(Some)
 }
 
 // ── Decoding INTO an already decoded value (issues #2421, #2424) ─────
@@ -1481,86 +1444,27 @@ pub(crate) fn read_checked_optional_rmpv(
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
 
-// ── Struct from array (issues #2426, #2609) ──────────────────────────
-//
-// go-codec's reflection decode (`protocol.DecodeReflect`, `kStruct`) reads a
-// struct from an ARRAY whose elements are the fields in go's declaration order
-// (embedded structs flattened in place); more elements than fields is an
-// error, fewer leave the remaining fields alone. go's GENERATED msgp decoders
-// read it too up to v5.0.5 (`UnmarshalMsgWithState`'s "struct-from-array"
-// branch), but v5.1.1 (algorand/msgp 1.1.66, go #6774) generates map-only
-// decoders: an array is `ReadMapHeaderBytes`'s TypeError there. So the array
-// form is read only under [`go_codec_reflect`] (its one caller is the simulate
-// request, `simulate_strict.rs`); every other reader rejects an array like any
-// non-map. `go_struct_order.json` holds that order of every struct (dumped from
-// go's types by `tools/strict-decode-oracle`), and [`struct_keys`] yields a
-// struct's keys the same way for both forms, so a reader's `match key { ... }`
-// serves both.
-
-/// `type name -> keys in go's positional order` of `go_struct_order.json`.
-fn go_struct_orders() -> &'static std::collections::HashMap<String, Vec<Vec<u8>>> {
-    static ORDERS: std::sync::OnceLock<std::collections::HashMap<String, Vec<Vec<u8>>>> =
-        std::sync::OnceLock::new();
-    ORDERS.get_or_init(|| {
-        #[derive(serde::Deserialize)]
-        struct Field {
-            key: String,
-        }
-        let all: std::collections::HashMap<String, Vec<Field>> =
-            serde_json::from_str(include_str!("go_struct_order.json"))
-                .expect("go_struct_order.json is the field layout of go's structs");
-        all.into_iter()
-            .map(|(t, fs)| (t, fs.into_iter().map(|f| f.key.into_bytes()).collect()))
-            .collect()
-    })
-}
-
-/// go's positional field order of the struct `go_type` (`"pkg.Type"`), or
-/// `None` for a type not in `go_struct_order.json`.
-pub fn go_struct_order(go_type: &str) -> Option<&'static [Vec<u8>]> {
-    go_struct_orders().get(go_type).map(Vec::as_slice)
-}
-
-/// The keys of one struct value being decoded: read from the stream for a map,
-/// positional (go's declaration order) for an array.
+/// The keys of one struct value being decoded.
 pub struct StructKeys {
     left: u32,
-    /// The positional order, for the array form.
-    order: Option<&'static [Vec<u8>]>,
-    /// The next position in `order`.
-    pos: usize,
 }
 
 impl StructKeys {
-    /// The next field's key, or `None` when the struct is done. In the array
-    /// form no key is on the stream: the field's value is next.
+    /// The next field's key, or `None` when the struct is done.
     #[inline(always)]
     pub fn next<'a>(&mut self, rd: &mut &'a [u8]) -> Result<Option<&'a [u8]>> {
         if self.left == 0 {
             return Ok(None);
         }
         self.left -= 1;
-        if self.order.is_none() {
-            return read_key_bytes(rd).map(Some);
-        }
-        Ok(Some(self.positional_key()))
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn positional_key(&mut self) -> &'static [u8] {
-        let order = self.order.expect("the array form has an order");
-        let key = &order[self.pos][..];
-        self.pos += 1;
-        key
+        read_key_bytes(rd).map(Some)
     }
 }
 
 /// The header of a struct value of go type `go_type` decoded into `s`: a
 /// `nil` resets `s` to its zero value and reads as no fields (go
-/// `(*z) = T{}`), a map yields its keys, an array yields go's positional
-/// field order under [`go_codec_reflect`] only (go v5.1.1's generated decoders
-/// reject an array like any other non-map value, issue #2609).
+/// `(*z) = T{}`), a map yields its keys. An array is refused like any other
+/// value, as go's generated decoders do since v5.1.1 (issue #2609).
 #[inline]
 pub fn struct_keys<T: Default>(
     rd: &mut &[u8],
@@ -1578,50 +1482,13 @@ pub fn struct_keys_with<T>(
     zero: impl FnOnce() -> T,
     go_type: &'static str,
 ) -> Result<StructKeys> {
-    match rd.first() {
-        Some(0xc0) => {
-            *rd = &rd[1..];
-            *s = zero();
-            Ok(StructKeys {
-                left: 0,
-                order: None,
-                pos: 0,
-            })
-        }
-        // go-codec's struct decode (`reflect_mode`) reads the array form:
-        // positionally in the source order of the struct's encodable fields
-        // (`kStruct`, `sfiSrc`), a `nil` element zeroing the field like a `nil`
-        // map value does, and an element more than the fields an error
-        // (`ErrorIfNoField`). Any other array is `ReadMapHeaderBytes`'s
-        // TypeError (go v5.1.1, msgp 1.1.66, #6774), as any non-map.
-        Some(0x90..=0x9f | 0xdc | 0xdd) if reflect_mode() => array_struct_keys(rd, go_type),
-        _ => Ok(StructKeys {
-            left: rmp::decode::read_map_len(rd)
-                .map_err(|e| codec_err(format!("read_map_len: {e}")))?,
-            order: None,
-            pos: 0,
-        }),
+    if try_read_nil(rd) {
+        *s = zero();
+        return Ok(StructKeys { left: 0 });
     }
-}
-
-#[cold]
-fn array_struct_keys(rd: &mut &[u8], go_type: &'static str) -> Result<StructKeys> {
-    let n =
-        rmp::decode::read_array_len(rd).map_err(|e| codec_err(format!("read_array_len: {e}")))?;
-    let order = go_struct_orders()
-        .get(go_type)
-        .unwrap_or_else(|| panic!("go_struct_order.json has no struct {go_type}"));
-    if n as usize > order.len() {
-        return Err(codec_err(format!(
-            "{go_type}: too many array fields: {n} > {}",
-            order.len()
-        )));
-    }
-    Ok(StructKeys {
-        left: n,
-        order: Some(order),
-        pos: 0,
-    })
+    let left = rmp::decode::read_map_len(rd)
+        .map_err(|e| codec_err(format!("{go_type}: read_map_len: {e}")))?;
+    Ok(StructKeys { left })
 }
 
 /// A go value-typed struct field kept as an `Option` (`None` is its zero
@@ -1871,16 +1738,11 @@ pub fn read_slice_into<T: 'static>(
                 rd.len()
             )));
         }
-        // (an empty slice grows alike in both decoders: the common case)
-        if !v.is_empty() && reflect_mode() {
-            grow_keeping_elements(v, n, &zero);
-        } else {
-            let mut fresh = Vec::with_capacity(n);
-            fresh.extend((0..n).map(|_| zero()));
-            // a stale record for a freed buffer at the same address
-            drop(take_spare(&fresh));
-            *v = fresh;
-        }
+        let mut fresh = Vec::with_capacity(n);
+        fresh.extend((0..n).map(|_| zero()));
+        // a stale record for a freed buffer at the same address
+        drop(take_spare(&fresh));
+        *v = fresh;
         spare = Vec::new();
     }
     if !spare.is_empty() {
@@ -1890,19 +1752,6 @@ pub fn read_slice_into<T: 'static>(
         item(rd, e)?;
     }
     Ok(false)
-}
-
-/// go-codec (`kSlice`) grows a repeated slice past its capacity by copying its
-/// elements (up to its length, not its capacity: the hidden ones are dropped)
-/// into the new one, then decodes each element INTO what is there (issue
-/// #2427, read with the strict-decode oracle); msgp makes a fresh slice.
-#[cold]
-#[inline(never)]
-fn grow_keeping_elements<T: 'static>(v: &mut Vec<T>, n: usize, zero: &impl Fn() -> T) {
-    v.reserve_exact(n - v.len());
-    v.resize_with(n, zero);
-    // a stale record for a freed buffer at the same address
-    drop(take_spare(v));
 }
 
 /// [`read_slice_into`] for a slice kept as an `Option` (`None` is go's nil).
@@ -2674,5 +2523,43 @@ mod tests {
         assert!(
             read_fixed_bytes_into_go_compat(&mut &b"\x95\x01\x01\x01\x01\x01"[..], &mut a).is_err()
         );
+    }
+
+    /// go's `msgp.AppendInt64` (shortest form, positive values unsigned) and
+    /// `msgp.ReadInt64Bytes` (every width; `write_bytes.go`, `read_bytes.go`).
+    #[test]
+    fn int64_forms() {
+        for (v, bytes) in [
+            (0, &[0x00][..]),
+            (127, &[0x7f]),
+            (128, &[0xcc, 0x80]),
+            (256, &[0xcd, 1, 0]),
+            (65536, &[0xce, 0, 1, 0, 0]),
+            (1 << 32, &[0xcf, 0, 0, 0, 1, 0, 0, 0, 0]),
+            (-1, &[0xff]),
+            (-32, &[0xe0]),
+            (-33, &[0xd0, 0xdf]),
+            (-128, &[0xd0, 0x80]),
+            (-129, &[0xd1, 0xff, 0x7f]),
+            (-32768, &[0xd1, 0x80, 0]),
+            (-32769, &[0xd2, 0xff, 0xff, 0x7f, 0xff]),
+            (i64::from(i32::MIN), &[0xd2, 0x80, 0, 0, 0]),
+            (
+                i64::from(i32::MIN) - 1,
+                &[0xd3, 0xff, 0xff, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff],
+            ),
+            (i64::MIN, &[0xd3, 0x80, 0, 0, 0, 0, 0, 0, 0]),
+        ] {
+            let mut out = Vec::new();
+            crate::canonical::write_int(&mut out, v);
+            assert_eq!(out, bytes, "{v}");
+            assert_eq!(read_i64(&mut &bytes[..]).unwrap(), v);
+            // cut short
+            assert!(read_i64(&mut &bytes[..bytes.len() - 1]).is_err(), "{v}");
+        }
+        assert_eq!(read_i64(&mut &[0xc0][..]).unwrap(), 0);
+        // `UintOverflow`, `TypeError`
+        assert!(read_i64(&mut &[0xcf, 0x80, 0, 0, 0, 0, 0, 0, 0][..]).is_err());
+        assert!(read_i64(&mut &[0xa0][..]).is_err());
     }
 }

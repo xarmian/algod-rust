@@ -700,6 +700,8 @@ pub(crate) fn binomial_cdf_walk_f128(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use num_bigint::BigUint;
+    use rand::{RngExt as _, SeedableRng as _};
     use serde::Deserialize;
     use std::fs;
     use std::path::PathBuf;
@@ -865,6 +867,147 @@ mod tests {
 
     // ----- cmp / is_zero sanity (not separately fixture-captured; these
     // are simple enough to pin directly) -----
+
+    /// The value `num / den * 2^exp2` rounded to nearest, ties to even: the
+    /// integer oracle of sortition v1.1.1's `f128_integer_oracle_test.go`
+    /// (`roundExactRatToF128`).
+    fn exact(num: BigUint, den: BigUint, exp2: i64) -> F128 {
+        if num == BigUint::ZERO {
+            return F128::ZERO;
+        }
+        // One bit more than the mantissa, or two.
+        let shift = 129 + den.bits() as i64 - num.bits() as i64;
+        let (n, d) = if shift >= 0 {
+            (num << shift as u64, den)
+        } else {
+            (num, den << -shift as u64)
+        };
+        let quotient = &n / &d;
+        let sticky = n % d != BigUint::ZERO;
+        let drop = quotient.bits() - 128;
+        let mut mantissa = &quotient >> drop;
+        let rest = &quotient - (&mantissa << drop);
+        let half = BigUint::from(1u32) << (drop - 1);
+        if rest > half || (rest == half && (sticky || mantissa.bit(0))) {
+            mantissa += 1u32;
+        }
+        let mut exp = exp2 - shift + drop as i64;
+        if mantissa.bits() == 129 {
+            mantissa >>= 1;
+            exp += 1;
+        }
+        let mantissa = u128::try_from(mantissa).unwrap();
+        F128 {
+            hi: (mantissa >> 64) as u64,
+            lo: mantissa as u64,
+            exp,
+        }
+    }
+
+    fn mantissa(x: F128) -> BigUint {
+        BigUint::from(u128::from(x.hi) << 64 | u128::from(x.lo))
+    }
+
+    /// A word of 64 bits, often one at the edge of a carry.
+    fn word(rng: &mut impl rand::RngExt) -> u64 {
+        match rng.random_range(0..8) {
+            0 => 0,
+            1 => u64::MAX,
+            2 => 1,
+            3 => 1 << 63,
+            4 => (1 << 63) - 1,
+            _ => rng.random(),
+        }
+    }
+
+    /// `TestF128OpsExactIntegerOracle` and `TestF128ConversionsExactIntegerOracle`.
+    #[test]
+    fn ops_match_the_exact_integer_oracle() {
+        let one = || BigUint::from(1u32);
+        let rng = &mut rand::rngs::StdRng::seed_from_u64(10);
+        let gaps = [0, 1, 63, 64, 65, 127, 128, 129, 511, 2000];
+        for i in 0..4000usize {
+            let exp = rng.random_range(-2000..=2000);
+            let gap = gaps[i % gaps.len()] * [1, -1][i / gaps.len() % 2];
+            let mut operand = |exp, zero: bool| match zero {
+                true => F128::ZERO,
+                false => F128 {
+                    hi: word(rng) | 1 << 63,
+                    lo: word(rng),
+                    exp,
+                },
+            };
+            let a = operand(exp, i % 97 == 0);
+            let b = operand(exp - gap, i % 91 == 0);
+            let u = word(rng);
+            let (ma, mb) = (mantissa(a), mantissa(b));
+            assert_eq!(
+                a.mul(b),
+                exact(&ma * &mb, one(), a.exp + b.exp),
+                "{a:?} * {b:?}"
+            );
+            let base = a.exp.min(b.exp);
+            let sum = (&ma << (a.exp - base) as u64) + (&mb << (b.exp - base) as u64);
+            let sum = match (a.is_zero(), b.is_zero()) {
+                (true, _) => b,
+                (_, true) => a,
+                _ => exact(sum, one(), base),
+            };
+            assert_eq!(a.add(b), sum, "{a:?} + {b:?}");
+            if b.is_zero() {
+                assert_eq!(a.div(b), F128::ZERO);
+            } else {
+                assert_eq!(
+                    a.div(b),
+                    exact(ma.clone(), mb, a.exp - b.exp),
+                    "{a:?} / {b:?}"
+                );
+            }
+            if u == 0 {
+                assert_eq!(a.div_u(u), F128::ZERO);
+            } else {
+                assert_eq!(a.div_u(u), exact(ma, u.into(), a.exp), "{a:?} / {u}");
+            }
+
+            assert_eq!(F128::from_u64(u), exact(u.into(), one(), 0));
+            let mut digest = [0u8; 32];
+            for (k, w) in digest.chunks_mut(8).enumerate() {
+                if k >= i % 5 {
+                    w.copy_from_slice(&word(rng).to_be_bytes());
+                }
+            }
+            let den = (one() << 256u32) - 1u32;
+            let ratio = exact(BigUint::from_bytes_be(&digest), den, 0);
+            assert_eq!(f128_from_digest_ratio(&digest), ratio, "{digest:?}");
+        }
+    }
+
+    /// `TestDivStepExactCertificate` (sortition v1.1.1,
+    /// `f128_integer_oracle_test.go`): the digit and the remainder are those of
+    /// the 192-by-128-bit division.
+    #[test]
+    fn div_step_is_the_euclidean_division() {
+        let rng = &mut rand::rngs::StdRng::seed_from_u64(12);
+        let check = |v: u128, prefix: u128, u_lo: u64| {
+            assert!(prefix < v);
+            let (hi, lo) = ((prefix >> 64) as u64, prefix as u64);
+            let (q, r_hi, r_lo) = div_step(hi, lo, u_lo, (v >> 64) as u64, v as u64);
+            let u = (BigUint::from(prefix) << 64u32) + u_lo;
+            assert_eq!(BigUint::from(q), &u / v, "{prefix:#x} {u_lo:#x} / {v:#x}");
+            let r = u128::from(r_hi) << 64 | u128::from(r_lo);
+            assert_eq!(BigUint::from(r), u % v, "{prefix:#x} {u_lo:#x} / {v:#x}");
+        };
+        for i in 0..20_000 {
+            let v = u128::from(word(rng) | 1 << 63) << 64 | u128::from(word(rng));
+            let prefix = match i % 16 {
+                0 => v - 1,
+                _ => (u128::from(word(rng)) << 64 | u128::from(word(rng))) % v,
+            };
+            check(v, prefix, word(rng));
+        }
+        // The capped digit whose remainder carries out of 64 bits.
+        check(1 << 127 | u128::from(u64::MAX), 1 << 127 | 1 << 63, 0);
+    }
 
     #[test]
     fn test_cmp_zero_ordering() {

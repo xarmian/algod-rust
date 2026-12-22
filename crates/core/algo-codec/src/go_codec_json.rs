@@ -54,6 +54,12 @@
 //! would print the decoded struct: every non-pointer field (its zero value
 //! when absent), a nil pointer left out, a nil slice `null`, `[]byte` base64;
 //! the types only a request body has print as noted on their [`Ty`] variant.
+//!
+//! Not ported is part of what go-codec does with a repeated key: a second
+//! `map[K]struct` entry is decoded into a copy that cannot be set (a `[N]byte`
+//! or `null` in it is an error), a slice that grows again shows the elements
+//! it was cut to before, and an `interface{}` that holds a value is decoded
+//! as that value's type.
 
 use base64::Engine as _;
 use serde_json::{Map, Value};
@@ -377,26 +383,22 @@ impl<'a> Dec<'a> {
 
     fn unreadn1(&mut self) -> Result<(), Error> {
         if self.mode == Mode::Bytes {
-            if self.off == 0 || self.src.is_empty() {
-                return self.err("cannot unread last byte read");
-            }
             self.off -= 1;
             self.n = self.off;
             return Ok(());
         }
-        match self.ls {
-            LastByte::CanUnread => {
-                self.ls = LastByte::CanRead;
-                self.n -= 1;
-                Ok(())
-            }
-            LastByte::CanRead => self.err("cannot unread - last byte has not been read"),
-            LastByte::Undefined => self.err("cannot unread - nothing has been read"),
+        // (never a byte already handed back: only a token just read is)
+        if self.ls == LastByte::Undefined {
+            return self.err("cannot unread - nothing has been read");
         }
+        self.ls = LastByte::CanRead;
+        self.n -= 1;
+        Ok(())
     }
 
     /// `readx(k)`: `decReadFull` of `k` bytes, `EOF` when the body ends
-    /// first.
+    /// first. Only the rest of a literal is read so, right after its first
+    /// byte: no byte is waiting to be read again.
     fn readx(&mut self, k: usize) -> Result<Vec<u8>, Error> {
         if self.mode == Mode::Bytes {
             if self.off + k > self.src.len() {
@@ -409,24 +411,18 @@ impl<'a> Dec<'a> {
             self.n = self.off;
             return Ok(out);
         }
-        let mut out = Vec::with_capacity(k);
-        if self.ls == LastByte::CanRead {
-            self.ls = LastByte::CanUnread;
-            out.push(self.last);
-        }
-        let avail = (k - out.len()).min(self.src.len() - self.off);
-        if avail > 0 {
-            out.extend_from_slice(&self.src[self.off..self.off + avail]);
-            self.off += avail;
-            self.last = out[out.len() - 1];
-            self.ls = LastByte::CanUnread;
+        let rest = &self.src[self.off..];
+        let out = &rest[..k.min(rest.len())];
+        if let Some(&b) = out.last() {
+            self.off += out.len();
+            self.last = b;
         }
         if out.len() < k {
             self.hit_end = true;
             return Err(Error::Eof);
         }
         self.n += k;
-        Ok(out)
+        Ok(out.to_vec())
     }
 
     /// `skip(&jsonCharWhitespaceSet)`: the first byte that is not
@@ -497,7 +493,7 @@ impl<'a> Dec<'a> {
         loop {
             let b = self.readn1eof().ok_or(Error::Eof)?;
             if out.len() == cap {
-                cap = go_grow_bytes(cap, cap + 1);
+                cap = go_grow_bytes(cap);
             }
             out.push(b);
             if b == b'"' {
@@ -933,7 +929,7 @@ impl<'a> Dec<'a> {
                 Value::String(String::new())
             });
         }
-        match go_base64_decode(&bs) {
+        match algo_types::go_base64::decode(&bs) {
             Ok(out) => Ok(Value::String(
                 base64::engine::general_purpose::STANDARD.encode(out),
             )),
@@ -1131,10 +1127,8 @@ impl<'a> Dec<'a> {
     /// over its first bytes, or the bytes one by one, never more than `N`.
     fn decode_byte_array(&mut self, n: usize, v: &mut Value) -> Result<(), Error> {
         let b64 = base64::engine::general_purpose::STANDARD;
-        let mut arr = match v {
-            Value::String(s) => b64.decode(s.as_bytes()).unwrap_or_default(),
-            _ => Vec::new(),
-        };
+        let held = v.as_str().unwrap_or_default();
+        let mut arr = b64.decode(held).unwrap_or_default();
         arr.resize(n, 0);
         if self.container_type()? == VALUE_TYPE_STRING {
             // `DecodeBytes` then `copy(rvbs, bs2)`
@@ -1660,12 +1654,8 @@ fn read_float(s: &[u8]) -> Option<ReadFloat> {
 /// integral value below 1e21 is printed without a fraction or exponent.
 fn go_marshaled_float(f: f64) -> Value {
     if f.fract() == 0.0 && f.abs() < 1e21 {
-        if (0.0..18_446_744_073_709_551_616.0).contains(&f) {
-            return Value::from(f as u64);
-        }
-        if f < 0.0 && f >= i64::MIN as f64 {
-            return Value::from(f as i64);
-        }
+        // the shortest digits, then zeros: 2^63 is 9223372036854776000
+        return serde_json::from_str(&f.to_string()).expect("digits");
     }
     serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number)
 }
@@ -1696,21 +1686,14 @@ fn go_parse_float(s: &[u8]) -> Option<f64> {
     (!f.is_infinite()).then_some(f)
 }
 
-/// The capacity go's `append` gives a `[]byte` of capacity `old` that must
-/// hold `need` bytes (`runtime.growslice` with the malloc size classes).
-fn go_grow_bytes(old: usize, need: usize) -> usize {
-    let mut newcap = old;
-    let doublecap = newcap + newcap;
-    if need > doublecap {
-        newcap = need;
-    } else if old < 256 {
-        newcap = doublecap;
+/// The capacity go's `append` of one byte gives a full `[]byte` of capacity
+/// `old` (`runtime.growslice` with the malloc size classes).
+fn go_grow_bytes(old: usize) -> usize {
+    round_up_size(if old < 256 {
+        2 * old
     } else {
-        while newcap < need {
-            newcap += (newcap + 3 * 256) >> 2;
-        }
-    }
-    round_up_size(newcap)
+        old + ((old + 3 * 256) >> 2)
+    })
 }
 
 /// `runtime.roundupsize` for a no-pointer allocation.
@@ -1819,84 +1802,6 @@ fn go_unmarshal_checksum_address(text: &[u8]) -> Result<[u8; 32], Vec<u8>> {
         return Err(cat(&[b"address ", text, b" is non-canonical"]));
     }
     Ok(short)
-}
-
-/// Go's `base64.StdEncoding.Decode`: the bytes, or the offset of its
-/// `illegal base64 data at input byte N` (`\r` and `\n` are skipped).
-fn go_base64_decode(src: &[u8]) -> Result<Vec<u8>, usize> {
-    fn val(c: u8) -> Option<u8> {
-        match c {
-            b'A'..=b'Z' => Some(c - b'A'),
-            b'a'..=b'z' => Some(c - b'a' + 26),
-            b'0'..=b'9' => Some(c - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-    let mut out = Vec::new();
-    let mut si = 0;
-    while si < src.len() {
-        let mut dbuf = [0u8; 4];
-        let mut dlen = 4;
-        let mut j = 0;
-        let mut trailing = None;
-        while j < 4 {
-            if si == src.len() {
-                if j == 0 {
-                    return Ok(out);
-                }
-                return Err(si - j);
-            }
-            let c = src[si];
-            si += 1;
-            if let Some(v) = val(c) {
-                dbuf[j] = v;
-                j += 1;
-                continue;
-            }
-            if c == b'\n' || c == b'\r' {
-                continue;
-            }
-            if c != b'=' {
-                return Err(si - 1);
-            }
-            match j {
-                0 | 1 => return Err(si - 1),
-                2 => {
-                    while si < src.len() && (src[si] == b'\n' || src[si] == b'\r') {
-                        si += 1;
-                    }
-                    if si == src.len() {
-                        return Err(src.len());
-                    }
-                    if src[si] != b'=' {
-                        return Err(si - 1);
-                    }
-                    si += 1;
-                }
-                _ => {}
-            }
-            while si < src.len() && (src[si] == b'\n' || src[si] == b'\r') {
-                si += 1;
-            }
-            if si < src.len() {
-                trailing = Some(si);
-            }
-            dlen = j;
-            break;
-        }
-        let v = u32::from(dbuf[0]) << 18
-            | u32::from(dbuf[1]) << 12
-            | u32::from(dbuf[2]) << 6
-            | u32::from(dbuf[3]);
-        let bytes = [(v >> 16) as u8, (v >> 8) as u8, v as u8];
-        out.extend_from_slice(&bytes[..dlen - 1]);
-        if let Some(at) = trailing {
-            return Err(at);
-        }
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -2011,17 +1916,6 @@ mod tests {
         assert_eq!(go_base32_nopad_decode(b"AEA"), Some(vec![]));
         assert_eq!(go_base32_nopad_decode(b"AEAQ"), Some(vec![1, 1]));
         assert_eq!(go_base32_nopad_decode(b"A1"), None);
-    }
-
-    #[test]
-    fn go_base64_errors() {
-        assert_eq!(go_base64_decode(b"!!"), Err(0));
-        assert_eq!(go_base64_decode(b"QQ=="), Ok(b"A".to_vec()));
-        assert_eq!(go_base64_decode(b"QQ="), Err(3));
-        assert_eq!(go_base64_decode(b"QQ==x"), Err(4));
-        assert_eq!(go_base64_decode(b"Q\nQ=\r="), Ok(b"A".to_vec()));
-        assert_eq!(go_base64_decode(b"QUJD"), Ok(b"ABC".to_vec()));
-        assert_eq!(go_base64_decode(b"QUJ"), Err(0));
     }
 
     #[test]

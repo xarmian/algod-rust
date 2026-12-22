@@ -159,7 +159,7 @@ fn get_algorand_table() -> &'static LookupTable {
 
 impl Sumhash512 {
     /// Create a new unsalted Sumhash-512 hasher (default Algorand mode).
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut s = Self {
             table: get_algorand_table(),
             h: [0u8; OUTPUT_LEN],
@@ -261,12 +261,6 @@ impl Sumhash512 {
         d.pad_and_finalize()
     }
 
-    /// Finalize, appending digest to the given prefix.
-    pub fn finalize_into(&self, prefix: &mut Vec<u8>) {
-        let digest = self.finalize();
-        prefix.extend_from_slice(&digest);
-    }
-
     fn clone_state(&self) -> Self {
         Self {
             table: self.table,
@@ -307,12 +301,6 @@ impl Sumhash512 {
         debug_assert_eq!(self.buf_len, 0, "buffer must be empty after padding");
 
         self.h
-    }
-}
-
-impl Default for Sumhash512 {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
