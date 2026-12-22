@@ -447,10 +447,15 @@ pub fn acceptable_state_proof_weight(
     voters_hdr: &algo_types::BlockHeader,
     first_valid: u64,
 ) -> u64 {
-    // A version go does not know has the zero parameters, which ask for none.
-    let Some(params) = consensus_params_for_version(&voters_hdr.current_protocol) else {
-        return 0;
-    };
+    // go's `config.Consensus` gives a version it does not know the zero
+    // parameters.
+    let params = consensus_params_for_version(&voters_hdr.current_protocol).unwrap_or_else(|| {
+        ConsensusParams {
+            state_proof_interval: 0,
+            state_proof_weight_threshold: 0,
+            ..Default::default()
+        }
+    });
     calculate_acceptable_state_proof_weight(
         crate::block_header::state_proof_online_total_weight(&voters_hdr.state_proof_tracking),
         &params,
