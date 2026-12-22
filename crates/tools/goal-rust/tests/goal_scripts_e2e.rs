@@ -722,4 +722,4 @@ macro_rules! areas {
     };
 }
 
-areas!(clerk);
+areas!(app, asset, clerk);

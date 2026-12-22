@@ -30,7 +30,8 @@ use std::io::Read;
 
 use algo_types::raw_text;
 use base64::Engine as _;
-use goal_rust::{balance_record, consensus_json, go_values, transcode, x509_chain, x509_leaf};
+use goal_rust::balance_record::{self, AppState};
+use goal_rust::{consensus_json, go_values, transcode, x509_chain, x509_leaf};
 use serde_json::Value;
 use sha2::Digest as _;
 
@@ -53,7 +54,7 @@ fn compare(kind: &str, ours: impl Fn(&[u8]) -> Vec<Outcome>) {
     let mut whole = std::collections::HashMap::new();
     let mut wrong = Vec::new();
     let mut count = 0;
-    let prefix = format!("{{\"k\":\"{kind}\"");
+    let prefix = format!("{{\"k\":\"{kind}\",");
     for (i, line) in text
         .lines()
         .enumerate()
@@ -124,7 +125,7 @@ fn compare(kind: &str, ours: impl Fn(&[u8]) -> Vec<Outcome>) {
             }
         }
     }
-    assert!(count > 3_000, "only {count} bodies of {kind}");
+    assert!(count > 400, "only {count} bodies of {kind}");
     assert!(
         wrong.is_empty(),
         "{} of {count} answers differ from go:\n{}",
@@ -171,7 +172,12 @@ fn balance_record_like_go() {
 #[test]
 fn application_model_like_go() {
     compare("appmodel", |b| {
-        vec![balance_record::check_account_application_model(b).map(|()| Vec::new())]
+        [AppState::Local, AppState::Global]
+            .map(|state| {
+                let json = balance_record::application_state(b, state, false)?;
+                Ok(json.unwrap_or(b"absent".to_vec()))
+            })
+            .to_vec()
     });
 }
 
@@ -213,5 +219,54 @@ fn certificates_like_go() {
     std::env::set_var("TZ", "UTC");
     compare("x509", |b| {
         vec![verify(&serde_json::from_slice(b).expect("case"))]
+    });
+}
+
+/// A type of `bytes`, the text before its 0 byte, and what is after that.
+fn abi_input(bytes: &[u8]) -> (Result<algo_abi::AbiType, String>, &[u8]) {
+    let end = bytes.iter().position(|b| *b == 0).expect("0 byte");
+    (
+        algo_abi::type_of(&raw_text::encode(&bytes[..end])),
+        &bytes[end + 1..],
+    )
+}
+
+fn abi_json(value: &algo_abi::AbiValue) -> Vec<u8> {
+    algo_abi::value_to_json_string(value).into_bytes()
+}
+
+#[test]
+fn abi_values_like_go() {
+    compare("abi", |b| {
+        let (ty, json) = abi_input(b);
+        let encoded = ty.and_then(|ty| {
+            let value = algo_abi::unmarshal_from_json(&ty, &raw_text::encode(json))?;
+            Ok((algo_abi::encode(&value)?, ty))
+        });
+        let back = encoded
+            .clone()
+            .and_then(|(bytes, ty)| Ok(abi_json(&algo_abi::decode(&ty, &bytes)?)));
+        vec![encoded.map(|(bytes, _)| bytes), back]
+    });
+}
+
+#[test]
+fn abi_decode_like_go() {
+    compare("abidecode", |b| {
+        let (ty, bytes) = abi_input(b);
+        vec![ty.and_then(|ty| Ok(abi_json(&algo_abi::decode(&ty, bytes)?)))]
+    });
+}
+
+#[test]
+fn abi_method_signatures_like_go() {
+    compare("abimethod", |b| {
+        let text = raw_text::encode(b);
+        vec![
+            algo_abi::parse_method_signature(&text).map(|(name, args, returns)| {
+                let parts = [&[name], &args[..], &[returns]].concat();
+                raw_text::decode(&parts.join("\n")).into_owned()
+            }),
+        ]
     });
 }

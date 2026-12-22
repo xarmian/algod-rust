@@ -20,10 +20,12 @@
 
 //! `goal app` — port of `../go-algorand/cmd/goal/application.go` (+ `box.go`).
 
-use std::path::PathBuf;
+use std::ffi::OsString;
 use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
+
+use super::TxnArgs;
 
 #[derive(Subcommand, Debug)]
 // `Call`/`Method`/the lifecycle leaves carry the full application-call flag
@@ -152,53 +154,6 @@ pub struct AppRefsArgs {
     pub access: bool,
 }
 
-/// The transaction-header flag surface shared by every `app` leaf (fee /
-/// validity / note / lease / rekey, output-file, wait behavior). Mirrors the
-/// common flags `addTxnFlags` wires onto every `goal app` leaf plus the
-/// `-o`/`-s`/`-N`/`-S` conventions already established by `clerk send`.
-#[derive(Args, Debug, Default)]
-pub struct AppTxnArgs {
-    /// Transaction fee in microAlgos (Go `--fee`; suggested when unset).
-    #[arg(long = "fee")]
-    pub fee: Option<u64>,
-    /// First round at which the transaction is valid (Go `--firstvalid`).
-    #[arg(long = "firstvalid")]
-    pub first_valid: Option<u64>,
-    /// Last round at which the transaction is valid (Go `--lastvalid`).
-    #[arg(long = "lastvalid")]
-    pub last_valid: Option<u64>,
-    /// Number of rounds for which the transaction is valid
-    /// (Go `--validrounds`; mutually exclusive with `--lastvalid`).
-    #[arg(long = "validrounds")]
-    pub valid_rounds: Option<u64>,
-    /// Note text (Go `-n/--note`; ignored if `--noteb64` is also given).
-    #[arg(short = 'n', long = "note")]
-    pub note: Option<String>,
-    /// Note bytes, base64-encoded (Go `--noteb64`).
-    #[arg(long = "noteb64")]
-    pub note_b64: Option<String>,
-    /// Lease value, base64-encoded, must decode to 32 bytes (Go `-x/--lease`).
-    #[arg(short = 'x', long = "lease")]
-    pub lease: Option<String>,
-    /// Rekey the sender to this spending key/address (Go `--rekey-to`).
-    #[arg(long = "rekey-to")]
-    pub rekey_to: Option<String>,
-    /// Write the transaction(s) to this file instead of broadcasting
-    /// (Go `-o/--outfile`).
-    #[arg(short = 'o', long = "out")]
-    pub out: Option<PathBuf>,
-    /// With `-o`, sign the written transaction(s) (Go `-s/--sign`).
-    #[arg(short = 's', long = "sign")]
-    pub sign: bool,
-    /// Don't wait for the transaction to commit (Go `-N/--no-wait`).
-    #[arg(short = 'N', long = "no-wait")]
-    pub no_wait: bool,
-    /// Address of the key to sign with, if different from the sender due to
-    /// rekeying (Go `-S/--signer`).
-    #[arg(short = 'S', long = "signer")]
-    pub signer: Option<String>,
-}
-
 /// The `--app-arg` flag shared by every `app` leaf that submits an
 /// application-call transaction (Go's persistent `appCmd.PersistentFlags()
 /// .StringArrayVar(&appArgs, "app-arg", ...)`, `application.go:118`).
@@ -222,19 +177,40 @@ pub struct AppProgramArgs {
     /// `--approval-prog`). Mutually exclusive with `--approval-prog-raw`;
     /// exactly one of the pair is required.
     #[arg(long = "approval-prog")]
-    pub approval_prog: Option<PathBuf>,
+    pub approval_prog: Option<OsString>,
     /// (Uncompiled) TEAL assembly for the clear-state program (Go
     /// `--clear-prog`). Mutually exclusive with `--clear-prog-raw`.
     #[arg(long = "clear-prog")]
-    pub clear_prog: Option<PathBuf>,
+    pub clear_prog: Option<OsString>,
     /// Compiled AVM bytecode for the approval program (Go
     /// `--approval-prog-raw`). Mutually exclusive with `--approval-prog`.
     #[arg(long = "approval-prog-raw")]
-    pub approval_prog_raw: Option<PathBuf>,
+    pub approval_prog_raw: Option<OsString>,
     /// Compiled AVM bytecode for the clear-state program (Go
     /// `--clear-prog-raw`). Mutually exclusive with `--clear-prog`.
     #[arg(long = "clear-prog-raw")]
-    pub clear_prog_raw: Option<PathBuf>,
+    pub clear_prog_raw: Option<OsString>,
+}
+
+/// The state schemas and program pages of a new application (`app create`,
+/// `app method`).
+#[derive(Args, Debug, Default)]
+pub struct SchemaArgs {
+    /// Maximum global integer values (Go `--global-ints`).
+    #[arg(long = "global-ints", default_value_t = 0)]
+    pub global_ints: u64,
+    /// Maximum global byte-slice values (Go `--global-byteslices`).
+    #[arg(long = "global-byteslices", default_value_t = 0)]
+    pub global_byteslices: u64,
+    /// Maximum local integer values (Go `--local-ints`). Immutable.
+    #[arg(long = "local-ints", default_value_t = 0)]
+    pub local_ints: u64,
+    /// Maximum local byte-slice values (Go `--local-byteslices`). Immutable.
+    #[arg(long = "local-byteslices", default_value_t = 0)]
+    pub local_byteslices: u64,
+    /// Additional program pages (Go `--extra-pages`).
+    #[arg(long = "extra-pages", default_value_t = 0)]
+    pub extra_pages: u32,
 }
 
 /// `app optin`/`app closeout`/`app clear`/`app delete` -f <from> --app-id
@@ -262,7 +238,7 @@ pub struct LifecycleArgs {
     #[command(flatten)]
     pub refs: AppRefsArgs,
     #[command(flatten)]
-    pub txn: AppTxnArgs,
+    pub txn: TxnArgs,
 }
 
 /// `app create --creator <addr> --approval-prog <f> --clear-prog <f>
@@ -286,21 +262,8 @@ pub struct CreateArgs {
     /// `--on-completion`).
     #[arg(long = "on-completion", default_value = "NoOp")]
     pub on_completion: String,
-    /// Maximum global integer values (Go `--global-ints`).
-    #[arg(long = "global-ints", default_value_t = 0)]
-    pub global_ints: u64,
-    /// Maximum global byte-slice values (Go `--global-byteslices`).
-    #[arg(long = "global-byteslices", default_value_t = 0)]
-    pub global_byteslices: u64,
-    /// Maximum local integer values (Go `--local-ints`). Immutable.
-    #[arg(long = "local-ints", default_value_t = 0)]
-    pub local_ints: u64,
-    /// Maximum local byte-slice values (Go `--local-byteslices`). Immutable.
-    #[arg(long = "local-byteslices", default_value_t = 0)]
-    pub local_byteslices: u64,
-    /// Additional program pages (Go `--extra-pages`).
-    #[arg(long = "extra-pages", default_value_t = 0)]
-    pub extra_pages: u32,
+    #[command(flatten)]
+    pub schema: SchemaArgs,
     #[command(flatten)]
     pub programs: AppProgramArgs,
     #[command(flatten)]
@@ -308,7 +271,7 @@ pub struct CreateArgs {
     #[command(flatten)]
     pub refs: AppRefsArgs,
     #[command(flatten)]
-    pub txn: AppTxnArgs,
+    pub txn: TxnArgs,
 }
 
 /// `app update --app-id <id> -f <from> --approval-prog <f> --clear-prog <f>
@@ -347,7 +310,7 @@ pub struct UpdateArgs {
     #[command(flatten)]
     pub refs: AppRefsArgs,
     #[command(flatten)]
-    pub txn: AppTxnArgs,
+    pub txn: TxnArgs,
 }
 
 /// `app info --app-id <id>`.
@@ -414,7 +377,7 @@ pub struct CallArgs {
     #[command(flatten)]
     pub refs: AppRefsArgs,
     #[command(flatten)]
-    pub txn: AppTxnArgs,
+    pub txn: TxnArgs,
 }
 
 /// `app method -f <from> --app-id <id> --method <sig> [--arg ...]
@@ -463,46 +426,14 @@ pub struct MethodArgs {
     /// Create an application in this method call (Go `--create`).
     #[arg(long = "create")]
     pub create: bool,
-    /// Maximum global integer values (Go `--global-ints`; valid with
-    /// `--create` or when updating).
-    #[arg(long = "global-ints", default_value_t = 0)]
-    pub global_ints: u64,
-    /// Maximum global byte-slice values (Go `--global-byteslices`).
-    #[arg(long = "global-byteslices", default_value_t = 0)]
-    pub global_byteslices: u64,
-    /// Maximum local integer values (Go `--local-ints`; only valid with
-    /// `--create`).
-    #[arg(long = "local-ints", default_value_t = 0)]
-    pub local_ints: u64,
-    /// Maximum local byte-slice values (Go `--local-byteslices`).
-    #[arg(long = "local-byteslices", default_value_t = 0)]
-    pub local_byteslices: u64,
-    /// Additional program pages (Go `--extra-pages`; valid with `--create`
-    /// or when updating).
-    #[arg(long = "extra-pages", default_value_t = 0)]
-    pub extra_pages: u32,
-    /// (Uncompiled) TEAL assembly for the approval program (Go
-    /// `--approval-prog`). Required with `--create` or
-    /// `--on-completion UpdateApplication`, mutually exclusive with
-    /// `--approval-prog-raw`.
-    #[arg(long = "approval-prog")]
-    pub approval_prog: Option<PathBuf>,
-    /// (Uncompiled) TEAL assembly for the clear-state program (Go
-    /// `--clear-prog`). Mutually exclusive with `--clear-prog-raw`.
-    #[arg(long = "clear-prog")]
-    pub clear_prog: Option<PathBuf>,
-    /// Compiled AVM bytecode for the approval program (Go
-    /// `--approval-prog-raw`). Mutually exclusive with `--approval-prog`.
-    #[arg(long = "approval-prog-raw")]
-    pub approval_prog_raw: Option<PathBuf>,
-    /// Compiled AVM bytecode for the clear-state program (Go
-    /// `--clear-prog-raw`). Mutually exclusive with `--clear-prog`.
-    #[arg(long = "clear-prog-raw")]
-    pub clear_prog_raw: Option<PathBuf>,
+    #[command(flatten)]
+    pub schema: SchemaArgs,
+    #[command(flatten)]
+    pub programs: AppProgramArgs,
     #[command(flatten)]
     pub refs: AppRefsArgs,
     #[command(flatten)]
-    pub txn: AppTxnArgs,
+    pub txn: TxnArgs,
 }
 
 pub fn run(cmd: AppCmd, wallet: Option<String>) -> ExitCode {

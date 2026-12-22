@@ -36,6 +36,11 @@ pub mod cost14;
 pub mod disassembler;
 pub mod eval;
 pub mod fields;
+pub mod go_json {
+    //! Go's `encoding/json` (go1.27) reading one value: its syntax errors and its
+    //! strings and unsigned numbers.
+    pub use crate::ops::json_ref::{json_array_items, json_uint, json_unquote, json_value};
+}
 pub mod group;
 pub mod itxn;
 pub mod limited_bytes;

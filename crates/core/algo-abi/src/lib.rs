@@ -42,11 +42,14 @@
 //!
 //! Reference: `github.com/algorand/avm-abi/abi/type.go`, `encode.go`, `json.go`
 
+mod go_big;
+
 use std::fmt;
 
-use algo_types::Address;
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use num_bigint::BigUint;
+use algo_avm::go_json::{json_array_items, json_uint, json_unquote, json_value};
+use algo_types::raw_text;
+use base64::Engine as _;
+use num_bigint::{BigInt, BigUint};
 use sha2::{Digest, Sha512_256};
 
 // ---------------------------------------------------------------------------
@@ -227,12 +230,7 @@ fn type_of_inner(s: &str, depth: usize) -> Result<AbiType, String> {
 
     // uint<N>
     if let Some(rest) = s.strip_prefix("uint") {
-        if rest.is_empty() {
-            return Err(format!("ill formed uint type: \"{s}\""));
-        }
-        let bits: u16 = rest
-            .parse()
-            .map_err(|_| format!("ill formed uint type: \"{s}\""))?;
+        let bits = parse_u16(rest).map_err(|_| format!("ill formed uint type: \"{s}\""))?;
         if !(8..=512).contains(&bits) || !bits.is_multiple_of(8) {
             return Err(format!("unsupported uint type bitSize: {bits}"));
         }
@@ -281,35 +279,34 @@ fn type_of_inner(s: &str, depth: usize) -> Result<AbiType, String> {
     Err(format!("cannot convert the string \"{s}\" to an ABI type"))
 }
 
-/// Parse a static array type string like `uint64[3]`.
+/// go's `strconv.ParseUint(s, 10, 16)`.
+fn parse_u16(s: &str) -> Result<u16, String> {
+    let fail = |reason| Err(format!("strconv.ParseUint: parsing \"{s}\": {reason}"));
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return fail("invalid syntax");
+    }
+    s.parse().or_else(|_| fail("value out of range"))
+}
+
+/// A number without leading zeros: `[1-9][0-9]*`.
+fn is_positive(s: &str) -> bool {
+    !s.starts_with('0') && !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// go's `^([a-z\d\[\](),]+)\[(0|[1-9][\d]*)]$`: the element type and the length.
 fn parse_static_array(s: &str, depth: usize) -> Result<AbiType, String> {
-    // Find the matching '[' by scanning from the end.
-    // The regex from Go is: ^([a-z\d\[\](),]+)\[(0|[1-9][\d]*)]$
-    // We replicate the logic: find the last '[', validate the length part,
-    // and recursively parse the element type.
-    let bracket_pos = s
-        .rfind('[')
+    let (elem, len) = s
+        .strip_suffix(']')
+        .and_then(|s| s.rsplit_once('['))
+        .filter(|(elem, len)| {
+            let of_a_type =
+                |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"[](),".contains(&b);
+            !elem.is_empty() && elem.bytes().all(of_a_type) && (*len == "0" || is_positive(len))
+        })
         .ok_or_else(|| format!("static array ill formated: \"{s}\""))?;
-
-    let len_str = &s[bracket_pos + 1..s.len() - 1];
-    if len_str.is_empty() {
-        return Err(format!("static array ill formated: \"{s}\""));
-    }
-
-    // Validate: no leading zeros (unless the length is exactly "0").
-    if len_str.len() > 1 && len_str.starts_with('0') {
-        return Err(format!("static array ill formated: \"{s}\""));
-    }
-
-    let array_len: usize = len_str
-        .parse::<u16>()
-        .map_err(|_| format!("static array ill formated: \"{s}\""))?
-        as usize;
-
-    let elem_str = &s[..bracket_pos];
-    let elem = type_of_inner(elem_str, depth + 1)?;
-
-    check_static_size(AbiType::ArrayStatic(Box::new(elem), array_len))
+    let len = usize::from(parse_u16(len)?);
+    let elem = type_of_inner(elem, depth + 1)?;
+    check_static_size(AbiType::ArrayStatic(Box::new(elem), len))
 }
 
 /// Reject a static type whose encoded size overflows `usize` (FIND-ba9c86e5-03,
@@ -323,51 +320,31 @@ fn check_static_size(t: AbiType) -> Result<AbiType, String> {
     Ok(t)
 }
 
-/// Parse the `<N>x<M>` part of a `ufixed<N>x<M>` type string.
+/// go's `^ufixed([1-9][\d]*)x([1-9][\d]*)$`, after its `ufixed`.
 fn parse_ufixed(rest: &str, original: &str) -> Result<AbiType, String> {
-    let parts: Vec<&str> = rest.splitn(2, 'x').collect();
-    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
-        return Err(format!("ill formed ufixed type: \"{original}\""));
-    }
-
-    // Reject leading zeros.
-    if (parts[0].len() > 1 && parts[0].starts_with('0'))
-        || (parts[1].len() > 1 && parts[1].starts_with('0'))
-    {
-        return Err(format!("ill formed ufixed type: \"{original}\""));
-    }
-
-    let bits: u16 = parts[0]
-        .parse()
-        .map_err(|_| format!("ill formed ufixed type: \"{original}\""))?;
-    let precision: u8 = parts[1]
-        .parse()
-        .map_err(|_| format!("ill formed ufixed type: \"{original}\""))?;
-
+    let (bits, precision) = rest
+        .split_once('x')
+        .filter(|(bits, precision)| is_positive(bits) && is_positive(precision))
+        .ok_or_else(|| format!("ill formed ufixed type: \"{original}\""))?;
+    let bits = parse_u16(bits)?;
+    let precision = parse_u16(precision)?;
     if !(8..=512).contains(&bits) || !bits.is_multiple_of(8) {
         return Err(format!("unsupported ufixed type bitSize: {bits}"));
     }
-    if !(1..=160).contains(&precision) {
-        return Err(format!("unsupported ufixed type precision: {precision}"));
+    match u8::try_from(precision) {
+        Ok(p @ 1..=160) => Ok(AbiType::Ufixed(bits, p)),
+        _ => Err(format!("unsupported ufixed type precision: {precision}")),
     }
-
-    Ok(AbiType::Ufixed(bits, precision))
 }
 
-/// Split tuple content string by commas, respecting nested parentheses.
-///
-/// This is a Rust port of go-algorand's `parseTupleContent`. The input `s`
-/// is the content between the outer parentheses of a tuple type string,
-/// e.g. for `"(uint64,(bool,address))"` the input would be
-/// `"uint64,(bool,address)"`.
-///
-/// Returns an empty `Vec` for an empty tuple `()`.
+/// go's `parseTupleContent`: the elements of a tuple's text. go cuts the
+/// parenthesized elements out, splits the rest at the commas and puts them back
+/// where nothing is left between two commas, so what stands before such an
+/// element is all it keeps of it (`x(a),b` is `x` and `b`).
 fn parse_tuple_content(s: &str) -> Result<Vec<&str>, String> {
     if s.is_empty() {
         return Ok(Vec::new());
     }
-
-    // Validate: no leading/trailing comma, no consecutive commas.
     if s.starts_with(',') || s.ends_with(',') {
         return Err("parsing error: tuple content should not start or end with comma".into());
     }
@@ -375,32 +352,54 @@ fn parse_tuple_content(s: &str) -> Result<Vec<&str>, String> {
         return Err("no consecutive commas".into());
     }
 
-    // Walk `s` and split by top-level commas.
-    let mut result = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0;
-
-    for (idx, ch) in s.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                if depth == 0 {
-                    return Err(format!("unpaired parentheses: {s}"));
+    let unpaired = || format!("unpaired parentheses: {s}");
+    let bytes = s.as_bytes();
+    let mut segments: Vec<(usize, usize)> = Vec::new();
+    let mut open = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => open.push(i),
+            b')' => {
+                let left = open.pop().ok_or_else(unpaired)?;
+                if open.is_empty() {
+                    // an array of tuples: up to the next comma
+                    let end = bytes[i..].iter().position(|b| *b == b',');
+                    i = end.map_or(bytes.len(), |n| i + n);
+                    segments.push((left, i));
+                    continue;
                 }
-                depth -= 1;
-            }
-            ',' if depth == 0 => {
-                result.push(&s[start..idx]);
-                start = idx + 1;
             }
             _ => {}
         }
+        i += 1;
     }
-    if depth != 0 {
-        return Err(format!("unpaired parentheses: {s}"));
+    if !open.is_empty() {
+        return Err(unpaired());
     }
-    result.push(&s[start..]);
 
+    let mut result = Vec::new();
+    let mut cut = segments.iter();
+    let mut start = 0;
+    let mut next = segments.iter().peekable();
+    while start <= s.len() {
+        // the element's text up to a cut segment or a comma
+        let comma = s[start..].find(',').map_or(s.len(), |n| start + n);
+        let (text, end) = match next.peek() {
+            Some((left, right)) if *left < comma => {
+                next.next();
+                (&s[start..*left], *right)
+            }
+            _ => (&s[start..comma], comma),
+        };
+        result.push(if text.is_empty() {
+            let (left, right) = cut.next().ok_or_else(unpaired)?;
+            &s[*left..*right]
+        } else {
+            text
+        });
+        start = end + 1;
+    }
     Ok(result)
 }
 
@@ -435,222 +434,195 @@ pub enum AbiValue {
 // JSON Unmarshaling
 // ---------------------------------------------------------------------------
 
-/// Parse a JSON string into an [`AbiValue`] given the ABI type.
-///
-/// This mirrors go-algorand's `Type.UnmarshalFromJSON`.
+/// go's `Type.UnmarshalFromJSON`.
 pub fn unmarshal_from_json(abi_type: &AbiType, json_str: &str) -> Result<AbiValue, String> {
-    let json_bytes = json_str.as_bytes();
+    from_json(abi_type, &raw_text::decode(json_str))
+}
 
+fn from_json(abi_type: &AbiType, json: &[u8]) -> Result<AbiValue, String> {
+    let cast = |what: &str, e: String| {
+        format!(
+            "cannot cast JSON encoded ({}) to {what}: {e}",
+            raw_text::encode(json)
+        )
+    };
     match abi_type {
         AbiType::Uint(bits) => {
-            let num = parse_json_biguint(json_str, *bits)?;
-            validate_uint_fits(&num, *bits)?;
-            Ok(AbiValue::Uint(num, *bits))
+            let num = go_big::int(json).map_err(|e| cast("uint", e))?;
+            Ok(AbiValue::Uint(to_uint(num, *bits)?, *bits))
         }
         AbiType::Ufixed(bits, precision) => {
-            // Go parses ufixed as a rational number, multiplies by 10^precision,
-            // and checks the result is an integer that fits in bit_size bits.
-            // E.g. ufixed64x1 with "1.5" → 15.
-            let num = parse_ufixed_json(json_str, *precision)?;
-            validate_uint_fits(&num, *bits)?;
-            Ok(AbiValue::Ufixed(num, *bits, *precision))
+            let rat = go_big::rat(json).map_err(|e| cast("ufixed", e))?;
+            let num = rat
+                .scaled(BigInt::from(10u32).pow(u32::from(*precision)))
+                .ok_or_else(|| cast("ufixed", "precision out of range".to_string()))?;
+            Ok(AbiValue::Ufixed(to_uint(num, *bits)?, *bits, *precision))
         }
-        AbiType::Bool => {
-            let val: bool = serde_json::from_slice(json_bytes)
-                .map_err(|e| format!("cannot cast JSON encoded ({json_str}) to bool: {e}"))?;
-            Ok(AbiValue::Bool(val))
-        }
-        AbiType::Byte => {
-            let val: u8 = serde_json::from_slice(json_bytes)
-                .map_err(|e| format!("cannot cast JSON encoded ({json_str}) to byte: {e}"))?;
-            Ok(AbiValue::Byte(val))
-        }
+        AbiType::Bool => match json_value(json).map_err(|e| cast("bool", e))? {
+            ("bool", token) => Ok(AbiValue::Bool(token == b"true")),
+            ("null", _) => Ok(AbiValue::Bool(false)),
+            (kind, _) => Err(cast("bool", cannot_unmarshal(kind, "bool"))),
+        },
+        AbiType::Byte => json_value(json)
+            .and_then(|value| json_byte(value, "Go value"))
+            .map(AbiValue::Byte)
+            .map_err(|e| format!("cannot cast JSON encoded to byte: {e}")),
         AbiType::Address => {
-            let addr_str: std::string::String =
-                serde_json::from_slice(json_bytes).map_err(|e| {
-                    format!("cannot cast JSON encoded ({json_str}) to address string: {e}")
-                })?;
-            let addr = Address::from_algorand_string(&addr_str)
-                .map_err(|e| format!("invalid address ({addr_str}): {e}"))?;
-            Ok(AbiValue::Address(addr.0))
+            let text = match json_value(json).map_err(|e| cast("address string", e))? {
+                ("string", token) => json_unquote(token),
+                ("null", _) => Vec::new(),
+                (kind, _) => return Err(cast("address string", cannot_unmarshal(kind, "string"))),
+            };
+            address_from_string(&raw_text::encode(&text)).map(AbiValue::Address)
         }
-        AbiType::String => {
-            let trimmed = json_str.trim();
-            if trimmed.starts_with('"') {
-                let s: std::string::String = serde_json::from_slice(json_bytes)
-                    .map_err(|e| format!("cannot cast JSON encoded ({json_str}) to string: {e}"))?;
-                Ok(AbiValue::String(s.into_bytes()))
-            } else if trimmed.starts_with('[') {
-                let elems: Vec<u8> = serde_json::from_slice(json_bytes)
-                    .map_err(|e| format!("cannot cast JSON encoded ({json_str}) to string: {e}"))?;
-                Ok(AbiValue::String(elems))
-            } else {
-                Err(format!("cannot cast JSON encoded ({json_str}) to string"))
-            }
-        }
-        AbiType::ArrayStatic(elem_type, len) => {
-            // If element type is Byte and input is a JSON string, decode as base64
-            // (matching Go's json.Unmarshal into []byte).
-            if **elem_type == AbiType::Byte && json_str.trim().starts_with('"') {
-                let s: std::string::String = serde_json::from_slice(json_bytes)
-                    .map_err(|e| format!("cannot cast JSON encoded ({json_str}) to string: {e}"))?;
-                let decoded = BASE64
-                    .decode(s.as_bytes())
-                    .map_err(|e| format!("cannot decode base64 for byte array: {e}"))?;
-                if decoded.len() != *len {
+        AbiType::ArrayStatic(elem, len) => {
+            let values = if **elem == AbiType::Byte && json.first() == Some(&b'"') {
+                let bytes = json_bytes(json).map_err(|e| cast("bytes", e))?;
+                if bytes.len() != *len {
                     return Err(format!(
-                        "base64 decoded length {} != ABI array elem number {len}",
-                        decoded.len()
+                        "length of slice {} != type specific length {len}",
+                        bytes.len()
                     ));
                 }
-                let values: Vec<AbiValue> = decoded.into_iter().map(AbiValue::Byte).collect();
-                return Ok(AbiValue::ArrayStatic(values, *elem_type.clone()));
-            }
-            let elems: Vec<serde_json::Value> = serde_json::from_slice(json_bytes)
-                .map_err(|e| format!("cannot cast JSON encoded ({json_str}) to array: {e}"))?;
-            if elems.len() != *len {
-                return Err(format!(
-                    "JSON array element number {} != ABI array elem number {len}",
-                    elems.len()
-                ));
-            }
-            let mut values = Vec::with_capacity(elems.len());
-            for elem in &elems {
-                let elem_json = serde_json::to_string(elem)
-                    .map_err(|e| format!("cannot serialize JSON element: {e}"))?;
-                values.push(unmarshal_from_json(elem_type, &elem_json)?);
-            }
-            Ok(AbiValue::ArrayStatic(values, *elem_type.clone()))
-        }
-        AbiType::ArrayDynamic(elem_type) => {
-            // If element type is Byte and input is a JSON string, decode as base64
-            // (matching Go's json.Unmarshal into []byte).
-            if **elem_type == AbiType::Byte && json_str.trim().starts_with('"') {
-                let s: std::string::String = serde_json::from_slice(json_bytes)
-                    .map_err(|e| format!("cannot cast JSON encoded ({json_str}) to string: {e}"))?;
-                let decoded = BASE64
-                    .decode(s.as_bytes())
-                    .map_err(|e| format!("cannot decode base64 for byte array: {e}"))?;
-                let values: Vec<AbiValue> = decoded.into_iter().map(AbiValue::Byte).collect();
-                return Ok(AbiValue::ArrayDynamic(values, *elem_type.clone()));
-            }
-            let elems: Vec<serde_json::Value> = serde_json::from_slice(json_bytes)
-                .map_err(|e| format!("cannot cast JSON encoded ({json_str}) to array: {e}"))?;
-            let mut values = Vec::with_capacity(elems.len());
-            for elem in &elems {
-                let elem_json = serde_json::to_string(elem)
-                    .map_err(|e| format!("cannot serialize JSON element: {e}"))?;
-                values.push(unmarshal_from_json(elem_type, &elem_json)?);
-            }
-            Ok(AbiValue::ArrayDynamic(values, *elem_type.clone()))
-        }
-        AbiType::Tuple(child_types) => {
-            let elems: Vec<serde_json::Value> =
-                serde_json::from_slice(json_bytes).map_err(|e| {
-                    format!("cannot cast JSON encoded ({json_str}) to array for tuple: {e}")
-                })?;
-            if elems.len() != child_types.len() {
-                return Err(format!(
-                    "JSON array element number {} != ABI tuple elem number {}",
-                    elems.len(),
-                    child_types.len()
-                ));
-            }
-            let mut values = Vec::with_capacity(elems.len());
-            for (elem, child_type) in elems.iter().zip(child_types.iter()) {
-                let elem_json = serde_json::to_string(elem)
-                    .map_err(|e| format!("cannot serialize JSON element: {e}"))?;
-                values.push(unmarshal_from_json(child_type, &elem_json)?);
-            }
-            Ok(AbiValue::Tuple(values))
-        }
-    }
-}
-
-/// Parse a JSON number or string as a `BigUint`.
-///
-/// go decodes the JSON into a `*big.Int` and then casts it to the type's
-/// primitive (`castBigIntToNearestPrimitive`): a text `big.Int` does not
-/// take is `math/big: cannot unmarshal "<text>" into a *big.Int`, and a
-/// negative number fails the cast.
-fn parse_json_biguint(json_str: &str, bits: u16) -> Result<BigUint, String> {
-    let trimmed = json_str.trim();
-    // Accept both JSON numbers and quoted strings
-    let num_str = trimmed.trim_matches('"');
-    let cast_err =
-        |detail: String| format!("cannot cast JSON encoded ({json_str}) to uint: {detail}");
-    if let Some(magnitude) = num_str.strip_prefix('-') {
-        if let Ok(m) = magnitude.parse::<BigUint>() {
-            return Err(if m.bits() > u64::from(bits) {
-                format!("cast big int to nearest primitive failure: -{m} >= 2^{bits}")
+                bytes.into_iter().map(AbiValue::Byte).collect()
             } else {
-                format!("cannot cast big int to near primitive: -{m} < 0")
-            });
+                let items = json_items(json).map_err(|e| cast("array", e))?;
+                if items.len() != *len {
+                    return Err("JSON array element number != ABI array elem number".to_string());
+                }
+                items
+                    .into_iter()
+                    .map(|item| from_json(elem, item))
+                    .collect::<Result<_, _>>()?
+            };
+            Ok(AbiValue::ArrayStatic(values, (**elem).clone()))
+        }
+        AbiType::ArrayDynamic(elem) => {
+            let values = if **elem == AbiType::Byte && json.first() == Some(&b'"') {
+                let bytes = json_bytes(json).map_err(|e| cast("bytes", e))?;
+                bytes.into_iter().map(AbiValue::Byte).collect()
+            } else {
+                json_items(json)
+                    .map_err(|e| cast("array", e))?
+                    .into_iter()
+                    .map(|item| from_json(elem, item))
+                    .collect::<Result<_, _>>()?
+            };
+            Ok(AbiValue::ArrayDynamic(values, (**elem).clone()))
+        }
+        AbiType::String => match json.first() {
+            Some(b'"') => json_value(json)
+                .map(|(_, token)| AbiValue::String(json_unquote(token)))
+                .map_err(|e| cast("string", e)),
+            Some(b'[') => json_bytes(json)
+                .map(AbiValue::String)
+                .map_err(|e| cast("string", e)),
+            _ => Err(format!(
+                "cannot cast JSON encoded ({}) to string",
+                raw_text::encode(json)
+            )),
+        },
+        AbiType::Tuple(types) => {
+            let items = json_items(json).map_err(|e| cast("array for tuple", e))?;
+            if items.len() != types.len() {
+                return Err("JSON array element number != ABI tuple elem number".to_string());
+            }
+            types
+                .iter()
+                .zip(items)
+                .map(|(ty, item)| from_json(ty, item))
+                .collect::<Result<_, _>>()
+                .map(AbiValue::Tuple)
         }
     }
-    num_str.parse::<BigUint>().map_err(|_| {
-        cast_err(format!(
-            "math/big: cannot unmarshal \"{num_str}\" into a *big.Int"
-        ))
-    })
 }
 
-/// Validate that a `BigUint` value fits in `bits` bits.
-fn validate_uint_fits(num: &BigUint, bits: u16) -> Result<(), String> {
+fn cannot_unmarshal(kind: &str, go_type: &str) -> String {
+    cannot_unmarshal_into(kind, "Go value", go_type)
+}
+
+fn cannot_unmarshal_into(kind: &str, place: &str, go_type: &str) -> String {
+    format!("json: cannot unmarshal {kind} into {place} of type {go_type}")
+}
+
+/// A value `json.Unmarshal` reads into a `byte`.
+fn json_byte((kind, token): (&str, &[u8]), place: &str) -> Result<u8, String> {
+    match kind {
+        "null" => Ok(0),
+        "number" => json_uint(token)
+            .and_then(|n| u8::try_from(n).ok())
+            .ok_or_else(|| {
+                let number = format!("number {}", String::from_utf8_lossy(token));
+                cannot_unmarshal_into(&number, place, "uint8")
+            }),
+        _ => Err(cannot_unmarshal_into(kind, place, "uint8")),
+    }
+}
+
+/// `json.Unmarshal` into a `[]byte`: base64 or an array of numbers.
+fn json_bytes(json: &[u8]) -> Result<Vec<u8>, String> {
+    let (kind, token) = json_value(json)?;
+    if kind == "string" {
+        return algo_codec::go_codec_json::go_base64_decode(&json_unquote(token)).map_err(|at| {
+            let error = cannot_unmarshal(kind, "[]uint8");
+            format!("{error}: illegal base64 data at input byte {at}")
+        });
+    }
+    json_array_items(token)
+        .into_iter()
+        .enumerate()
+        .map(|(i, item)| json_value(item).and_then(|value| json_byte(value, &format!(".{i}"))))
+        .collect()
+}
+
+/// `json.Unmarshal` into a `[]json.RawMessage`.
+fn json_items(json: &[u8]) -> Result<Vec<&[u8]>, String> {
+    match json_value(json)? {
+        ("array", token) => Ok(json_array_items(token)),
+        ("null", _) => Ok(Vec::new()),
+        (kind, _) => Err(cannot_unmarshal(kind, "[]jsontext.Value")),
+    }
+}
+
+/// go's `castBigIntToNearestPrimitive`.
+fn to_uint(num: BigInt, bits: u16) -> Result<BigUint, String> {
     if num.bits() > u64::from(bits) {
         return Err(format!(
             "cast big int to nearest primitive failure: {num} >= 2^{bits}"
         ));
     }
-    Ok(())
+    num.to_biguint()
+        .ok_or_else(|| format!("cannot cast big int to near primitive: {num} < 0"))
 }
 
-/// Parse a JSON value as a ufixed decimal: multiply by 10^precision and return
-/// the resulting integer. Matches Go's `UnmarshalFromJSON` for Ufixed types.
-fn parse_ufixed_json(json_str: &str, precision: u8) -> Result<BigUint, String> {
-    let trimmed = json_str.trim().trim_matches('"');
-    let prec = precision as usize;
-
-    if let Some(dot_pos) = trimmed.find('.') {
-        let int_part = &trimmed[..dot_pos];
-        let frac_part = &trimmed[dot_pos + 1..];
-
-        if frac_part.is_empty() {
-            return Err(format!(
-                "cannot cast JSON encoded ({json_str}) to ufixed: trailing decimal point"
-            ));
-        }
-        if frac_part.len() > prec {
-            return Err(format!(
-                "cannot cast JSON encoded ({json_str}) to ufixed: fractional part has {} digits but precision is {precision}",
-                frac_part.len()
-            ));
-        }
-
-        let int_val: BigUint = if int_part.is_empty() {
-            BigUint::ZERO
-        } else {
-            int_part
-                .parse::<BigUint>()
-                .map_err(|e| format!("cannot cast JSON encoded ({json_str}) to ufixed: {e}"))?
-        };
-
-        let frac_val: BigUint = frac_part
-            .parse::<BigUint>()
-            .map_err(|e| format!("cannot cast JSON encoded ({json_str}) to ufixed: {e}"))?;
-
-        // value = int_part * 10^precision + frac_part * 10^(precision - frac_digits)
-        let scale = BigUint::from(10u32).pow(prec as u32);
-        let frac_scale = BigUint::from(10u32).pow((prec - frac_part.len()) as u32);
-        Ok(int_val * scale + frac_val * frac_scale)
-    } else {
-        // No decimal point — integer value, multiply by 10^precision
-        let int_val: BigUint = trimmed
-            .parse::<BigUint>()
-            .map_err(|e| format!("cannot cast JSON encoded ({json_str}) to ufixed: {e}"))?;
-        let scale = BigUint::from(10u32).pow(prec as u32);
-        Ok(int_val * scale)
+/// go's `address.FromString` (`avm-abi/address`): unpadded base32 of the 32
+/// byte address and its 4 byte checksum (the last 4 bytes of SHA-512/256).
+pub fn address_from_string(s: &str) -> Result<[u8; 32], String> {
+    let cast =
+        |detail: String| format!("cannot cast encoded address string ({s}) to address: {detail}");
+    let decoded = algo_avm::assembler::go_base32_decode_string(s, false)
+        .map_err(|e| cast(format!("base32 decode error: {e}")))?;
+    if decoded.len() != 36 {
+        return Err(cast(
+            "decoded byte length should equal 36 with address and checksum".to_string(),
+        ));
     }
+    let mut addr = [0u8; 32];
+    addr.copy_from_slice(&decoded[..32]);
+    let hash = Sha512_256::digest(addr);
+    let checksum = &hash[28..32];
+    if checksum != &decoded[32..] {
+        let show = |b: &[u8]| {
+            let numbers: Vec<_> = b.iter().map(u8::to_string).collect();
+            format!("[{}]", numbers.join(" "))
+        };
+        return Err(cast(format!(
+            "decoded checksum mismatch, {} != {}",
+            show(checksum),
+            show(&decoded[32..])
+        )));
+    }
+    Ok(addr)
 }
 
 // ---------------------------------------------------------------------------
@@ -674,9 +646,7 @@ pub fn encode(value: &AbiValue) -> Result<Vec<u8>, String> {
         AbiValue::Byte(b) => Ok(vec![*b]),
         AbiValue::Address(addr) => Ok(addr.to_vec()),
         AbiValue::String(bytes) => {
-            if bytes.len() > u16::MAX as usize {
-                return Err("string length exceeds ABI uint16 maximum".into());
-            }
+            check_length(bytes.len())?;
             let mut result = Vec::with_capacity(2 + bytes.len());
             result.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
             result.extend_from_slice(bytes);
@@ -684,9 +654,6 @@ pub fn encode(value: &AbiValue) -> Result<Vec<u8>, String> {
         }
         AbiValue::ArrayStatic(values, elem_type) => encode_array_as_tuple(values, elem_type),
         AbiValue::ArrayDynamic(values, elem_type) => {
-            if values.len() > u16::MAX as usize {
-                return Err("dynamic array length exceeds ABI uint16 maximum".into());
-            }
             let mut result = Vec::new();
             result.extend_from_slice(&(values.len() as u16).to_be_bytes());
             let tuple_bytes = encode_array_as_tuple(values, elem_type)?;
@@ -695,6 +662,14 @@ pub fn encode(value: &AbiValue) -> Result<Vec<u8>, String> {
         }
         AbiValue::Tuple(values) => encode_tuple_values(values),
     }
+}
+
+/// go encodes an array as a tuple of as many types (`MakeTupleType`).
+fn check_length(len: usize) -> Result<(), String> {
+    if len >= usize::from(u16::MAX) {
+        return Err("tuple type child type number larger than maximum uint16 error".into());
+    }
+    Ok(())
 }
 
 /// Encode a BigUint as a big-endian byte array, zero-padded to `bits/8` bytes.
@@ -715,6 +690,7 @@ fn encode_uint(num: &BigUint, bits: u16) -> Result<Vec<u8>, String> {
 
 /// Encode an array (static or dynamic body) as a tuple of homogeneous elements.
 fn encode_array_as_tuple(values: &[AbiValue], elem_type: &AbiType) -> Result<Vec<u8>, String> {
+    check_length(values.len())?;
     // Build child types list (all the same elem_type)
     let child_types: Vec<AbiType> = vec![elem_type.clone(); values.len()];
     encode_tuple_with_types(values, &child_types)
@@ -873,713 +849,341 @@ pub fn parse_and_encode_abi(type_str: &str, value_str: &str) -> Result<Vec<u8>, 
 // ABI Decoding
 // ---------------------------------------------------------------------------
 
-/// ABI-decode `data` as `abi_type`, the inverse of [`encode`].
-///
-/// Mirrors go-algorand's `Type.Decode` (`avm-abi/abi/type.go`): a straight
-/// byte-length read for static scalar types, a length-prefixed read for
-/// `string`/dynamic arrays, and the tuple head/tail (with consecutive-bool
-/// bit-packing) scheme for tuples and arrays — see [`decode_tuple_types`].
+/// go's `Type.Decode`. Where go reads past the end of the value and panics,
+/// or picks up what its buffer holds there, the value is too short.
 pub fn decode(abi_type: &AbiType, data: &[u8]) -> Result<AbiValue, String> {
-    let mut budget = MAX_ZERO_SIZE_ELEMS;
-    decode_inner(abi_type, data, &mut budget)
+    decode_inner(abi_type, data, &mut { MAX_ZERO_SIZE_ELEMS })
 }
 
-/// Total number of zero-byte array elements one [`decode`] call may expand.
-/// Elements that occupy no bytes (`()`, `uint8[0]`, nesting thereof) are the
-/// only ones not bounded by the input length, so `()[65535][65535]` would
-/// otherwise expand billions of values from empty data.
+/// Total number of zero-byte array elements one [`decode`] call may expand:
+/// elements that occupy no bytes (`()`, `uint8[0]`, nesting thereof) are the
+/// only ones the input's length does not bound.
 // DIVERGENCE DIV-003: cap on zero-size ABI array element expansion in decode
 const MAX_ZERO_SIZE_ELEMS: usize = 1 << 20;
 
 fn decode_inner(abi_type: &AbiType, data: &[u8], budget: &mut usize) -> Result<AbiValue, String> {
+    let uint = |bits: u16| {
+        let len = usize::from(bits) / 8;
+        if data.len() != len {
+            return Err(format!(
+                "uint/ufixed decode: expected byte length {len}, but got byte length {}",
+                data.len()
+            ));
+        }
+        Ok(BigUint::from_bytes_be(data))
+    };
     match abi_type {
-        AbiType::Uint(bits) => {
-            let byte_len = *bits as usize / 8;
-            if data.len() != byte_len {
-                return Err(format!(
-                    "decode uint{bits}: expected {byte_len} bytes, got {}",
-                    data.len()
-                ));
-            }
-            Ok(AbiValue::Uint(BigUint::from_bytes_be(data), *bits))
-        }
-        AbiType::Ufixed(bits, precision) => {
-            let byte_len = *bits as usize / 8;
-            if data.len() != byte_len {
-                return Err(format!(
-                    "decode ufixed{bits}x{precision}: expected {byte_len} bytes, got {}",
-                    data.len()
-                ));
-            }
-            Ok(AbiValue::Ufixed(
-                BigUint::from_bytes_be(data),
-                *bits,
-                *precision,
-            ))
-        }
-        AbiType::Bool => {
-            if data.len() != 1 {
-                return Err(format!("decode bool: expected 1 byte, got {}", data.len()));
-            }
-            Ok(AbiValue::Bool(data[0] & 0x80 != 0))
-        }
-        AbiType::Byte => {
-            if data.len() != 1 {
-                return Err(format!("decode byte: expected 1 byte, got {}", data.len()));
-            }
-            Ok(AbiValue::Byte(data[0]))
-        }
-        AbiType::Address => {
-            if data.len() != 32 {
-                return Err(format!(
-                    "decode address: expected 32 bytes, got {}",
-                    data.len()
-                ));
-            }
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(data);
-            Ok(AbiValue::Address(arr))
-        }
+        AbiType::Uint(bits) => Ok(AbiValue::Uint(uint(*bits)?, *bits)),
+        AbiType::Ufixed(bits, precision) => Ok(AbiValue::Ufixed(uint(*bits)?, *bits, *precision)),
+        AbiType::Bool => match data {
+            [0x00] => Ok(AbiValue::Bool(false)),
+            [0x80] => Ok(AbiValue::Bool(true)),
+            [_] => Err("single boolean encoded byte should be of form 0x80 or 0x00".into()),
+            _ => Err("boolean byte should be length 1 byte".into()),
+        },
+        AbiType::Byte => match data {
+            [b] => Ok(AbiValue::Byte(*b)),
+            _ => Err("byte should be length 1".into()),
+        },
+        AbiType::Address => data
+            .try_into()
+            .map(AbiValue::Address)
+            .map_err(|_| "address should be length 32".into()),
         AbiType::String => {
-            if data.len() < 2 {
-                return Err("decode string: missing 2-byte length prefix".into());
+            let (len, text) = data.split_first_chunk().ok_or("string format corrupted")?;
+            if text.len() != usize::from(u16::from_be_bytes(*len)) {
+                return Err("string representation in byte: length not matching".into());
             }
-            let len = u16::from_be_bytes([data[0], data[1]]) as usize;
-            if data.len() != 2 + len {
-                return Err(format!(
-                    "decode string: length prefix {len} does not match remaining {} bytes",
-                    data.len() - 2
-                ));
-            }
-            Ok(AbiValue::String(data[2..].to_vec()))
+            Ok(AbiValue::String(text.to_vec()))
         }
         AbiType::ArrayStatic(elem, len) => {
-            check_repeated_min_len(elem, *len, data.len(), budget)?;
-            let child_types: Vec<AbiType> = vec![(**elem).clone(); *len];
-            let values = decode_tuple_types(&child_types, data, budget)?;
+            check_length(*len)?;
+            let values = decode_tuple(&vec![&**elem; *len], data, budget)?;
             Ok(AbiValue::ArrayStatic(values, (**elem).clone()))
         }
         AbiType::ArrayDynamic(elem) => {
-            if data.len() < 2 {
-                return Err("decode dynamic array: missing 2-byte length prefix".into());
-            }
-            let len = u16::from_be_bytes([data[0], data[1]]) as usize;
-            check_repeated_min_len(elem, len, data.len() - 2, budget)?;
-            let child_types: Vec<AbiType> = vec![(**elem).clone(); len];
-            let values = decode_tuple_types(&child_types, &data[2..], budget)?;
+            let (len, items) = data
+                .split_first_chunk()
+                .ok_or("dynamic array format corrupted")?;
+            let len = usize::from(u16::from_be_bytes(*len));
+            check_length(len)?;
+            let values = decode_tuple(&vec![&**elem; len], items, budget)?;
             Ok(AbiValue::ArrayDynamic(values, (**elem).clone()))
         }
-        AbiType::Tuple(children) => {
-            let values = decode_tuple_types(children, data, budget)?;
-            Ok(AbiValue::Tuple(values))
+        AbiType::Tuple(types) => {
+            decode_tuple(&types.iter().collect::<Vec<_>>(), data, budget).map(AbiValue::Tuple)
         }
     }
 }
 
-/// Minimum encoded size of `len` copies of `elem`: the head only (packed
-/// bools, 2-byte offsets for dynamic children, full size for static ones).
-/// `None` on arithmetic overflow.
-fn repeated_min_len(elem: &AbiType, len: usize) -> Option<usize> {
-    if *elem == AbiType::Bool {
-        Some(len.div_ceil(8))
-    } else if elem.is_dynamic() {
-        len.checked_mul(2)
-    } else {
-        elem.byte_len()?.checked_mul(len)
-    }
-}
-
-/// Reject `len` copies of `elem` before expanding them when `available` bytes
-/// cannot possibly hold even their heads (FIND-ba9c86e5-03, #2057).
-fn check_repeated_min_len(
-    elem: &AbiType,
-    len: usize,
-    available: usize,
-    budget: &mut usize,
-) -> Result<(), String> {
-    match repeated_min_len(elem, len) {
-        Some(0) => {
-            // Zero-byte elements are not bounded by the input length.
-            *budget = budget.checked_sub(len).ok_or_else(|| {
-                "cannot decode abi array: too many zero-size elements".to_string()
-            })?;
-            Ok(())
-        }
-        Some(min) if min <= available => Ok(()),
-        Some(min) => Err(format!(
-            "cannot decode abi array: need at least {min} bytes for {len} elements, got {available}"
-        )),
-        None => Err("cannot decode abi array: encoded size overflows".into()),
-    }
-}
-
-/// Decode the head/tail-encoded body of a tuple (or a homogeneous array
-/// treated as a tuple of `children.len()` copies of the element type) into
-/// one [`AbiValue`] per child type.
-///
-/// This is the exact inverse of `encode_tuple_with_types`: consecutive
-/// `bool` children are unpacked from a single bit-packed byte, dynamic
-/// children read a 2-byte offset from the head and resolve their content
-/// from the tail (bounded by the next dynamic child's offset, or the end of
-/// `data` for the last dynamic child — offsets are non-decreasing because
-/// `encode` appends tails in child order), and static non-bool children read
-/// their fixed byte length directly from the head.
-fn decode_tuple_types(
-    children: &[AbiType],
+/// go's `decodeTuple`: a value for each of `types`.
+fn decode_tuple(
+    types: &[&AbiType],
     data: &[u8],
     budget: &mut usize,
 ) -> Result<Vec<AbiValue>, String> {
-    let n = children.len();
-    let mut segments: Vec<Vec<u8>> = vec![Vec::new(); n];
-    let mut dynamic_indices: Vec<usize> = Vec::new();
-    let mut dynamic_offsets: Vec<usize> = Vec::new();
-    let mut pos = 0usize;
-    let mut i = 0usize;
+    const TOO_SHORT: &str = "input byte not enough to decode";
+    const TOO_MANY: &str = "too many zero-size ABI array elements";
+    /// The encoding of one value.
+    enum Part {
+        Bool(bool),
+        Bytes(usize, usize),
+        /// From this offset to the next dynamic value's.
+        Dynamic(usize),
+    }
 
-    while i < n {
-        if children[i] == AbiType::Bool {
-            let before = find_bool_lr(children, i, -1);
-            if !before.is_multiple_of(8) {
-                return Err(
-                    "cannot decode abi tuple: expected before has number of bool mod 8 == 0".into(),
-                );
-            }
-            let mut after = find_bool_lr(children, i, 1);
-            if after > 7 {
-                after = 7;
-            }
-            if pos >= data.len() {
-                return Err("cannot decode abi tuple: bool byte index out of bounds".into());
-            }
-            let b = data[pos];
-            for b_index in 0..=after {
-                let mask = 0x80u8 >> b_index;
-                segments[i + b_index] = vec![if b & mask != 0 { 0x80 } else { 0x00 }];
-            }
-            i += after + 1;
-            pos += 1;
-        } else if children[i].is_dynamic() {
-            if pos + 2 > data.len() {
-                return Err("cannot decode abi tuple: dynamic offset out of bounds".into());
-            }
-            let offset = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
-            dynamic_indices.push(i);
-            dynamic_offsets.push(offset);
+    let mut parts = Vec::with_capacity(types.len());
+    let mut pos = 0;
+    while parts.len() < types.len() {
+        let ty = types[parts.len()];
+        if ty.is_dynamic() {
+            let offset = data
+                .get(pos..pos + 2)
+                .ok_or("ill formed tuple dynamic typed value encoding")?;
+            parts.push(Part::Dynamic(usize::from(u16::from_be_bytes([
+                offset[0], offset[1],
+            ]))));
             pos += 2;
-            i += 1;
+        } else if *ty == AbiType::Bool {
+            let byte = *data.get(pos).ok_or(TOO_SHORT)?;
+            let bools = types[parts.len()..]
+                .iter()
+                .take(8)
+                .take_while(|t| ***t == AbiType::Bool)
+                .count();
+            parts.extend((0..bools).map(|bit| Part::Bool(byte & (0x80 >> bit) != 0)));
+            pos += 1;
         } else {
-            let len = children[i]
+            let end = ty
                 .byte_len()
-                .ok_or_else(|| "cannot decode abi tuple: static type size overflows".to_string())?;
-            if pos.checked_add(len).is_none_or(|end| end > data.len()) {
-                return Err("cannot decode abi tuple: static field out of bounds".into());
+                .and_then(|len| pos.checked_add(len))
+                .filter(|end| *end <= data.len())
+                .ok_or(TOO_SHORT)?;
+            if end == pos {
+                *budget = budget.checked_sub(1).ok_or(TOO_MANY)?;
             }
-            segments[i] = data[pos..pos + len].to_vec();
-            pos += len;
-            i += 1;
+            parts.push(Part::Bytes(pos, end));
+            pos = end;
+        }
+        if parts.len() < types.len() && pos >= data.len() {
+            return Err(TOO_SHORT.into());
         }
     }
 
-    for (k, &idx) in dynamic_indices.iter().enumerate() {
-        let start = dynamic_offsets[k];
-        let end = if k + 1 < dynamic_offsets.len() {
-            dynamic_offsets[k + 1]
-        } else {
-            data.len()
-        };
-        if start > end || end > data.len() {
-            return Err("cannot decode abi tuple: dynamic segment out of bounds".into());
-        }
-        segments[idx] = data[start..end].to_vec();
+    let offsets: Vec<usize> = parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Dynamic(offset) => Some(*offset),
+            _ => None,
+        })
+        .chain([data.len()])
+        .collect();
+    if offsets.len() == 1 && pos < data.len() {
+        return Err("input byte not fully consumed".into());
+    }
+    if offsets.windows(2).any(|w| w[0] > w[1]) {
+        return Err("dynamic segment should display a [l, r] space with l <= r".into());
     }
 
-    let mut values = Vec::with_capacity(n);
-    for (idx, child) in children.iter().enumerate() {
-        values.push(decode_inner(child, &segments[idx], budget)?);
-    }
-    Ok(values)
+    let mut ends = offsets.iter().skip(1);
+    types
+        .iter()
+        .zip(parts)
+        .map(|(ty, part)| match part {
+            Part::Bool(b) => Ok(AbiValue::Bool(b)),
+            Part::Bytes(start, end) => decode_inner(ty, &data[start..end], budget),
+            Part::Dynamic(start) => {
+                let end = ends.next().copied().unwrap_or(data.len());
+                decode_inner(ty, &data[start..end], budget)
+            }
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
-// JSON display (for CLI output, e.g. `goal app method ... succeeded with
-// output: <value>`)
+// JSON display
 // ---------------------------------------------------------------------------
 
-/// Render a decoded [`AbiValue`] the way go's `goal app method` prints a
-/// method's return value: JSON-ish, with `Address` rendered as its base32
-/// Algorand string and `Uint`/`Ufixed` rendered as a bare (unquoted)
-/// decimal literal — including values wider than 53 bits (`uint256`/
-/// `uint512`), which a `serde_json::Value::Number` cannot hold exactly
-/// without the `arbitrary_precision` feature, so this builds the JSON text
-/// directly instead of going through `serde_json::Value`.
+/// go's `Type.MarshalToJSON`.
 pub fn value_to_json_string(value: &AbiValue) -> String {
-    let mut out = std::string::String::new();
-    write_value_json(value, &mut out);
+    match value {
+        AbiValue::Uint(n, _) => n.to_string(),
+        AbiValue::Ufixed(n, _, precision) => {
+            let precision = usize::from(*precision);
+            let digits = format!("{n:0>width$}", n = n.to_string(), width = precision + 1);
+            let (int, frac) = digits.split_at(digits.len() - precision);
+            format!("{int}.{frac}")
+        }
+        AbiValue::Bool(b) => b.to_string(),
+        AbiValue::Byte(b) => b.to_string(),
+        AbiValue::Address(addr) => {
+            json_string(algo_types::Address(*addr).to_algorand_string().as_bytes())
+        }
+        AbiValue::String(bytes) => json_string(bytes),
+        AbiValue::ArrayStatic(values, AbiType::Byte)
+        | AbiValue::ArrayDynamic(values, AbiType::Byte) => {
+            let bytes: Vec<u8> = values
+                .iter()
+                .filter_map(|v| match v {
+                    AbiValue::Byte(b) => Some(*b),
+                    _ => None,
+                })
+                .collect();
+            json_string(
+                base64::engine::general_purpose::STANDARD
+                    .encode(bytes)
+                    .as_bytes(),
+            )
+        }
+        AbiValue::ArrayStatic(values, _)
+        | AbiValue::ArrayDynamic(values, _)
+        | AbiValue::Tuple(values) => {
+            let items: Vec<_> = values.iter().map(value_to_json_string).collect();
+            format!("[{}]", items.join(","))
+        }
+    }
+}
+
+/// `json.Marshal` of a string.
+fn json_string(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("\"");
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '"' | '\\' => out.extend(['\\', c]),
+                '\u{8}' => out.push_str("\\b"),
+                '\u{c}' => out.push_str("\\f"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\0'..='\u{1f}' | '<' | '>' | '&' | '\u{2028}' | '\u{2029}' => {
+                    let _ = write!(out, "\\u{:04x}", u32::from(c));
+                }
+                c => out.push(c),
+            }
+        }
+        out.extend(chunk.invalid().iter().map(|_| char::REPLACEMENT_CHARACTER));
+    }
+    out.push('"');
     out
 }
 
-fn write_json_string_literal(s: &str, out: &mut std::string::String) {
-    // Delegate escaping to serde_json (its string `Value` serialization has
-    // no numeric-precision pitfalls), then embed the resulting literal.
-    out.push_str(&serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string()));
-}
-
-fn write_value_json(value: &AbiValue, out: &mut std::string::String) {
-    match value {
-        AbiValue::Uint(n, _) | AbiValue::Ufixed(n, _, _) => out.push_str(&n.to_string()),
-        AbiValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        AbiValue::Byte(b) => out.push_str(&b.to_string()),
-        AbiValue::Address(addr) => {
-            write_json_string_literal(&algo_types::Address(*addr).to_algorand_string(), out)
-        }
-        AbiValue::String(bytes) => {
-            write_json_string_literal(&std::string::String::from_utf8_lossy(bytes), out)
-        }
-        AbiValue::ArrayStatic(values, _) | AbiValue::ArrayDynamic(values, _) => {
-            write_json_array(values, out)
-        }
-        AbiValue::Tuple(values) => write_json_array(values, out),
-    }
-}
-
-fn write_json_array(values: &[AbiValue], out: &mut std::string::String) {
-    out.push('[');
-    for (i, v) in values.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        write_value_json(v, out);
-    }
-    out.push(']');
-}
-
 // ---------------------------------------------------------------------------
-// Method-argument-to-appArgs encoding (the AVM's 16-appArgs limit)
+// Methods
 // ---------------------------------------------------------------------------
 
-/// The AVM hard-caps a transaction at 16 `ApplicationArgs` entries. `appArgs[0]`
-/// is always the method selector, leaving 15 slots for a method's ABI-value
-/// arguments. A method with more than 15 such arguments bundles argument 15
-/// onward into a single ARC-4 tuple placed in the 15th slot.
-const MAX_INDIVIDUAL_METHOD_ARGS: usize = 15;
+/// The most arguments of an application call ARC-4 uses, the method's selector
+/// included.
+const MAX_APP_ARGS: usize = 16;
 
-/// ABI-encode each of a method's (non-reference, non-transaction) argument
-/// values from its JSON CLI representation, applying go-algorand's
-/// more-than-15-arguments tuple-bundling rule: with `arg_types.len() <= 15`,
-/// each value becomes its own `Vec<u8>` (one `ApplicationArgs` entry each);
-/// with more than 15, only the first 14 stay individual and everything from
-/// the 15th argument onward is packed into one ARC-4 tuple value (so the
-/// result never exceeds 15 entries — leaving room for the selector at
-/// `appArgs[0]`).
-///
-/// Mirrors go-algorand's `cmd/goal/application.go`
-/// `parseMethodArgJSONtoByteSlice`, test-for-test against its own
-/// `TestParseMethodArgJSONtoByteSlice` (`cmd/goal/application_test.go`).
-/// Note this function only handles [`MethodArgType::Abi`] arguments —
-/// [`MethodArgType::Reference`]/[`MethodArgType::Transaction`] arguments are
-/// resolved through a different path (resource-reference resolution /
-/// transaction-group construction) before reaching here, matching go's own
-/// split between `addMethodCallArgs`'s ABI-value handling and its
-/// reference/transaction-argument handling.
-pub fn encode_method_args(
-    arg_types: &[AbiType],
-    json_args: &[&str],
-) -> Result<Vec<Vec<u8>>, String> {
-    if arg_types.len() != json_args.len() {
-        return Err(format!(
-            "cannot encode method args: {} arg types but {} json args",
-            arg_types.len(),
-            json_args.len()
-        ));
-    }
-    let n = arg_types.len();
-    let split = if n > MAX_INDIVIDUAL_METHOD_ARGS {
-        MAX_INDIVIDUAL_METHOD_ARGS - 1
+/// go's `parseMethodArgJSONtoByteSlice` (`cmd/goal/application.go`): the
+/// application arguments of a method's arguments, each a type and a JSON value.
+/// Of more than 15 the ones from the 15th on share the last application
+/// argument, as a tuple.
+pub fn encode_method_args(args: &[(String, String)]) -> Result<Vec<Vec<u8>>, String> {
+    let args = args
+        .iter()
+        .map(|(ty, json)| Ok((type_of(ty)?, json.as_str())))
+        .collect::<Result<Vec<_>, String>>()?;
+    let alone = if args.len() > MAX_APP_ARGS - 1 {
+        MAX_APP_ARGS - 2
     } else {
-        n
+        args.len()
     };
-
-    let mut out = Vec::with_capacity(split + usize::from(n > MAX_INDIVIDUAL_METHOD_ARGS));
-    for i in 0..split {
-        let value = unmarshal_from_json(&arg_types[i], json_args[i])?;
-        out.push(encode(&value)?);
+    let (alone, tuple) = args.split_at(alone);
+    // go puts the values of the tuple into a JSON array and reads them back
+    let tuple = tuple
+        .iter()
+        .map(|(ty, json)| Ok((ty, compact_json(&raw_text::decode(json))?)))
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut encoded = alone
+        .iter()
+        .map(|(ty, json)| encode(&unmarshal_from_json(ty, json)?))
+        .collect::<Result<Vec<_>, String>>()?;
+    if !tuple.is_empty() {
+        let values = tuple
+            .iter()
+            .map(|(ty, json)| from_json(ty, json))
+            .collect::<Result<_, _>>()?;
+        encoded.push(encode(&AbiValue::Tuple(values))?);
     }
-    if n > MAX_INDIVIDUAL_METHOD_ARGS {
-        let mut values = Vec::with_capacity(n - split);
-        for i in split..n {
-            values.push(unmarshal_from_json(&arg_types[i], json_args[i])?);
+    Ok(encoded)
+}
+
+/// `json.Marshal` of a `json.RawMessage`: the value without white space and
+/// with the characters escaped that mean something to HTML.
+fn compact_json(json: &[u8]) -> Result<Vec<u8>, String> {
+    let (_, value) = json_value(json)
+        .map_err(|e| format!("json: error calling MarshalJSON for type json.RawMessage: {e}"))?;
+    let mut out = Vec::with_capacity(value.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for &b in value {
+        match b {
+            b' ' | b'\t' | b'\r' | b'\n' if !in_string => continue,
+            b'<' | b'>' | b'&' => out.extend_from_slice(format!("\\u{b:04x}").as_bytes()),
+            _ => out.push(b),
         }
-        out.push(encode(&AbiValue::Tuple(values))?);
+        if b == b'"' && !escaped {
+            in_string = !in_string;
+        }
+        escaped = b == b'\\' && !escaped;
     }
     Ok(out)
 }
 
-// ---------------------------------------------------------------------------
-// ARC-4 method signatures and selectors
-// ---------------------------------------------------------------------------
-
-/// One argument type in an ARC-4 method signature: an ordinary ABI value
-/// type, an on-chain *reference* type (`account`/`asset`/`application`,
-/// encoded on the wire as a single `uint8` index into the transaction's
-/// `Accounts`/`ForeignAssets`/`ForeignApps` arrays rather than an ABI
-/// value), or a *transaction* type (`pay`/`keyreg`/`acfg`/`axfer`/`afrz`/
-/// `appl`/generic `txn`) that consumes a preceding transaction in the
-/// enclosing group instead of contributing an application argument at all.
-///
-/// Mirrors go-algorand's `avm-abi/abi.TransactionType`/`ReferenceType`
-/// method-argument handling, as observed in `cmd/goal`'s ABI method-call
-/// support (`d3bbe62ca` et al., see issue #888) and the AVM `method`
-/// pseudo-op's selector computation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MethodArgType {
-    /// An ordinary ABI value type: contributes one ABI-encoded application
-    /// argument.
-    Abi(AbiType),
-    /// A reference to an account/asset/application: contributes one
-    /// `uint8` application argument holding the resolved index.
-    Reference(ReferenceType),
-    /// A transaction argument: no application argument at all; the
-    /// argument is satisfied by the transaction immediately preceding this
-    /// one in the atomic group.
-    Transaction(TransactionType),
-}
-
-impl fmt::Display for MethodArgType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            MethodArgType::Abi(t) => write!(f, "{t}"),
-            MethodArgType::Reference(r) => write!(f, "{r}"),
-            MethodArgType::Transaction(t) => write!(f, "{t}"),
-        }
-    }
-}
-
-/// An ARC-4 on-chain reference argument type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReferenceType {
-    Account,
-    Asset,
-    Application,
-}
-
-impl fmt::Display for ReferenceType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            ReferenceType::Account => "account",
-            ReferenceType::Asset => "asset",
-            ReferenceType::Application => "application",
-        })
-    }
-}
-
-/// An ARC-4 transaction argument type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransactionType {
-    /// `txn` — any transaction type.
-    Any,
-    Pay,
-    KeyRegistration,
-    AssetConfig,
-    AssetTransfer,
-    AssetFreeze,
-    ApplicationCall,
-}
-
-impl fmt::Display for TransactionType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            TransactionType::Any => "txn",
-            TransactionType::Pay => "pay",
-            TransactionType::KeyRegistration => "keyreg",
-            TransactionType::AssetConfig => "acfg",
-            TransactionType::AssetTransfer => "axfer",
-            TransactionType::AssetFreeze => "afrz",
-            TransactionType::ApplicationCall => "appl",
-        })
-    }
-}
-
-/// Parse one top-level method-argument type token: a reference type, a
-/// transaction type, or (falling through to the general parser) an ABI
-/// value type. Reference/transaction types are recognized by exact keyword
-/// match, matching go-algorand's `abi.TypeOf`-adjacent method-arg parsing —
-/// they are never valid inside a tuple/array, so this dispatch only
-/// applies at the top level of a method signature's argument list.
-pub fn parse_method_arg_type(s: &str) -> Result<MethodArgType, String> {
-    match s {
-        "account" => Ok(MethodArgType::Reference(ReferenceType::Account)),
-        "asset" => Ok(MethodArgType::Reference(ReferenceType::Asset)),
-        "application" => Ok(MethodArgType::Reference(ReferenceType::Application)),
-        "txn" => Ok(MethodArgType::Transaction(TransactionType::Any)),
-        "pay" => Ok(MethodArgType::Transaction(TransactionType::Pay)),
-        "keyreg" => Ok(MethodArgType::Transaction(TransactionType::KeyRegistration)),
-        "acfg" => Ok(MethodArgType::Transaction(TransactionType::AssetConfig)),
-        "axfer" => Ok(MethodArgType::Transaction(TransactionType::AssetTransfer)),
-        "afrz" => Ok(MethodArgType::Transaction(TransactionType::AssetFreeze)),
-        "appl" => Ok(MethodArgType::Transaction(TransactionType::ApplicationCall)),
-        _ => type_of(s).map(MethodArgType::Abi),
-    }
-}
-
-/// A parsed ARC-4 method: name, argument types, and return type (`None` for
-/// `void`).
-///
-/// Mirrors go-algorand's `avm-abi/abi.Method` (the parsed form of a
-/// `goal app method --method "name(t1,t2)ret"` inline signature, or one
-/// entry of an ARC-4 Contract/Interface JSON file's `methods` array).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Method {
-    pub name: std::string::String,
-    pub args: Vec<MethodArgType>,
-    /// `None` for a `void`-returning method.
-    pub returns: Option<AbiType>,
-}
-
-impl Method {
-    /// Reconstruct the canonical ARC-4 signature string, e.g.
-    /// `"add(uint64,uint64)uint64"` or `"empty()void"`.
-    pub fn signature(&self) -> std::string::String {
-        let args = self
-            .args
-            .iter()
-            .map(|a| a.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        let ret = match &self.returns {
-            Some(t) => t.to_string(),
-            None => "void".to_string(),
-        };
-        format!("{}({args}){ret}", self.name)
-    }
-
-    /// The ARC-4 method selector: the first 4 bytes of
-    /// `SHA512/256(self.signature())`.
-    pub fn selector(&self) -> [u8; 4] {
-        method_selector(&self.signature())
-    }
-
-    /// The number of application-call arguments (`appArgs[1..]`) this
-    /// method consumes: one per [`MethodArgType::Abi`] or
-    /// [`MethodArgType::Reference`] argument (a `uint8` index for
-    /// references), zero for [`MethodArgType::Transaction`] arguments
-    /// (which instead consume a slot in the enclosing transaction group).
-    ///
-    /// Mirrors go-algorand's `Method.GetTxCount`/app-arg-count split.
-    pub fn app_arg_count(&self) -> usize {
-        self.args
-            .iter()
-            .filter(|a| !matches!(a, MethodArgType::Transaction(_)))
-            .count()
-    }
-
-    /// The number of leading transactions in the atomic group this method's
-    /// [`MethodArgType::Transaction`] arguments consume (immediately
-    /// preceding the app-call transaction, in argument order).
-    pub fn transaction_arg_count(&self) -> usize {
-        self.args
-            .iter()
-            .filter(|a| matches!(a, MethodArgType::Transaction(_)))
-            .count()
-    }
-}
-
-/// Parse an inline ARC-4 method signature, e.g. `"add(uint64,uint64)uint64"`
-/// or `"empty()void"`, as accepted by `goal app method --method`.
-///
-/// Mirrors go-algorand's `abi.Method`'s signature-string constructor path
-/// used by `cmd/goal`'s `--method` flag.
-pub fn parse_method_signature(sig: &str) -> Result<Method, String> {
-    let open = sig
-        .find('(')
-        .ok_or_else(|| format!("ill formed method signature: \"{sig}\" (missing '(')"))?;
-    let name = &sig[..open];
-    if name.is_empty() {
-        return Err(format!(
-            "ill formed method signature: \"{sig}\" (empty method name)"
-        ));
-    }
-
-    // Find the matching top-level ')' by paren-depth scan (arg types may
-    // themselves contain parenthesized tuples).
-    let rest = &sig[open + 1..];
-    let mut depth = 1i32;
-    let mut close_rel = None;
-    for (idx, ch) in rest.char_indices() {
-        match ch {
+/// go's `abi.ParseMethodSignature`: the name, the types of the arguments and
+/// the return type, none of them looked at.
+pub fn parse_method_signature(sig: &str) -> Result<(&str, Vec<&str>, &str), String> {
+    let start = match sig.find('(') {
+        None => return Err(format!("No parenthesis in method signature: \"{sig}\"")),
+        Some(0) => return Err(format!("Method signature has no name: \"{sig}\"")),
+        Some(start) => start,
+    };
+    let unpaired = || format!("Unpaired parenthesis in method signature: \"{sig}\"");
+    let mut depth = 0;
+    let mut end = None;
+    for (i, c) in sig.char_indices() {
+        match c {
             '(' => depth += 1,
+            ')' if depth == 0 => return Err(unpaired()),
             ')' => {
                 depth -= 1;
                 if depth == 0 {
-                    close_rel = Some(idx);
+                    end = Some(i);
                     break;
                 }
             }
             _ => {}
         }
     }
-    let close_rel = close_rel.ok_or_else(|| {
-        format!("ill formed method signature: \"{sig}\" (unbalanced parentheses)")
-    })?;
+    let end = end.ok_or_else(unpaired)?;
+    let args = parse_tuple_content(&sig[start + 1..end])?;
+    Ok((&sig[..start], args, &sig[end + 1..]))
+}
 
-    let args_str = &rest[..close_rel];
-    let ret_str = &rest[close_rel + 1..];
-    if ret_str.is_empty() {
-        return Err(format!(
-            "ill formed method signature: \"{sig}\" (missing return type)"
-        ));
-    }
+/// go's `abi.IsTransactionType`: a method argument that is a transaction before
+/// the call in its group.
+pub fn is_transaction_type(s: &str) -> bool {
+    matches!(
+        s,
+        "txn" | "pay" | "keyreg" | "acfg" | "axfer" | "afrz" | "appl"
+    )
+}
 
-    let arg_tokens = parse_tuple_content(args_str)?;
-    let mut args = Vec::with_capacity(arg_tokens.len());
-    for tok in &arg_tokens {
-        args.push(parse_method_arg_type(tok)?);
-    }
-
-    let returns = if ret_str == "void" {
-        None
-    } else {
-        Some(type_of(ret_str)?)
-    };
-
-    Ok(Method {
-        name: name.to_string(),
-        args,
-        returns,
-    })
+/// go's `abi.IsReferenceType`: a method argument that is an index into the
+/// call's accounts, assets or applications.
+pub fn is_reference_type(s: &str) -> bool {
+    matches!(s, "account" | "asset" | "application")
 }
 
 /// Compute the ARC-4 method selector for a signature string: the first 4
 /// bytes of `SHA512/256(signature)`.
-///
-/// Mirrors go-algorand's `avm-abi/abi.Method.GetMethodID` and the AVM
-/// `method "..."` pseudo-op (`crates/core/algo-avm/src/assembler.rs`'s
-/// `asm_method`, which computes the identical value at TEAL-assembly time
-/// for a program's own hardcoded selector comparisons).
 pub fn method_selector(signature: &str) -> [u8; 4] {
     let hash = Sha512_256::digest(signature.as_bytes());
-    let mut selector = [0u8; 4];
-    selector.copy_from_slice(&hash[..4]);
-    selector
+    [hash[0], hash[1], hash[2], hash[3]]
 }
-
-// ---------------------------------------------------------------------------
-// ARC-4 Contract / Interface JSON (application.json)
-// ---------------------------------------------------------------------------
-
-/// One `args[]` entry in an ARC-4 Contract/Interface JSON method
-/// description.
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-pub struct MethodArgSpec {
-    #[serde(rename = "type")]
-    pub type_str: std::string::String,
-    #[serde(default)]
-    pub name: std::string::String,
-    #[serde(default)]
-    pub desc: std::string::String,
-}
-
-/// The `returns` entry in an ARC-4 Contract/Interface JSON method
-/// description.
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-pub struct MethodReturnSpec {
-    #[serde(rename = "type")]
-    pub type_str: std::string::String,
-    #[serde(default)]
-    pub desc: std::string::String,
-}
-
-/// One `methods[]` entry in an ARC-4 Contract/Interface JSON file.
-///
-/// Mirrors the ARC-4 (`https://arc.algorand.foundation/ARCs/arc-0004`)
-/// `method` JSON object: `{"name", "desc", "args": [...], "returns": {...}}`.
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-pub struct MethodSpec {
-    pub name: std::string::String,
-    #[serde(default)]
-    pub desc: std::string::String,
-    #[serde(default)]
-    pub args: Vec<MethodArgSpec>,
-    pub returns: MethodReturnSpec,
-}
-
-impl MethodSpec {
-    /// Resolve this JSON spec into a parsed [`Method`] (arg/return type
-    /// strings parsed into [`MethodArgType`]/[`AbiType`]).
-    pub fn to_method(&self) -> Result<Method, String> {
-        let mut args = Vec::with_capacity(self.args.len());
-        for a in &self.args {
-            args.push(parse_method_arg_type(&a.type_str)?);
-        }
-        let returns = if self.returns.type_str == "void" {
-            None
-        } else {
-            Some(type_of(&self.returns.type_str)?)
-        };
-        Ok(Method {
-            name: self.name.clone(),
-            args,
-            returns,
-        })
-    }
-}
-
-/// An ARC-4 Contract JSON file (`{"name", "desc", "networks", "methods"}`):
-/// what `goal app method --abi <contract.json>` / the `--method`-by-name
-/// lookup path reads.
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-pub struct Contract {
-    pub name: std::string::String,
-    #[serde(default)]
-    pub desc: std::string::String,
-    #[serde(default)]
-    pub networks: std::collections::HashMap<std::string::String, serde_json::Value>,
-    pub methods: Vec<MethodSpec>,
-}
-
-/// An ARC-4 Interface JSON file (`{"name", "desc", "methods"}`, no
-/// `networks`): the app-id-agnostic sibling of [`Contract`].
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-pub struct Interface {
-    pub name: std::string::String,
-    #[serde(default)]
-    pub desc: std::string::String,
-    pub methods: Vec<MethodSpec>,
-}
-
-impl Contract {
-    /// Find a method by exact name. Errors if zero or more than one method
-    /// shares that name (ARC-4 allows overloading by signature; a caller
-    /// with an ambiguous name must disambiguate, matching go's `goal`
-    /// behavior of requiring an unambiguous `--method` match).
-    pub fn find_method(&self, name: &str) -> Result<&MethodSpec, String> {
-        let matches: Vec<&MethodSpec> = self.methods.iter().filter(|m| m.name == name).collect();
-        match matches.len() {
-            0 => Err(format!("no method named \"{name}\" found in contract")),
-            1 => Ok(matches[0]),
-            _ => Err(format!(
-                "multiple methods named \"{name}\" found in contract; specify the full signature"
-            )),
-        }
-    }
-}
-
-impl Interface {
-    /// Find a method by exact name (see [`Contract::find_method`]).
-    pub fn find_method(&self, name: &str) -> Result<&MethodSpec, String> {
-        let matches: Vec<&MethodSpec> = self.methods.iter().filter(|m| m.name == name).collect();
-        match matches.len() {
-            0 => Err(format!("no method named \"{name}\" found in interface")),
-            1 => Ok(matches[0]),
-            _ => Err(format!(
-                "multiple methods named \"{name}\" found in interface; specify the full signature"
-            )),
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -2294,18 +1898,10 @@ mod tests {
     }
 
     #[test]
-    fn test_unmarshal_uint_from_json_string() {
-        // Accept quoted strings for large numbers
-        let ty = type_of("uint256").unwrap();
-        let val = unmarshal_from_json(&ty, "\"999\"").unwrap();
-        assert_eq!(val, AbiValue::Uint(BigUint::from(999u64), 256));
-    }
-
-    #[test]
     fn test_unmarshal_uint256_large_value() {
         let ty = type_of("uint256").unwrap();
         // 2^128
-        let val = unmarshal_from_json(&ty, "\"340282366920938463463374607431768211456\"").unwrap();
+        let val = unmarshal_from_json(&ty, "340282366920938463463374607431768211456").unwrap();
         assert_eq!(val, AbiValue::Uint(BigUint::from(1u64) << 128, 256));
     }
 
@@ -2503,7 +2099,7 @@ mod tests {
     fn test_encode_uint256_large_value() {
         // 2^128 = 340282366920938463463374607431768211456
         let result =
-            parse_and_encode_abi("uint256", "\"340282366920938463463374607431768211456\"").unwrap();
+            parse_and_encode_abi("uint256", "340282366920938463463374607431768211456").unwrap();
         // 32 bytes total, byte 16 should be 1, rest 0
         assert_eq!(result.len(), 32);
         assert_eq!(result[15], 1);
@@ -2516,8 +2112,7 @@ mod tests {
     #[test]
     fn test_encode_uint256_max_value() {
         // 2^256 - 1
-        let max =
-            "\"115792089237316195423570985008687907853269984665640564039457584007913129639935\"";
+        let max = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
         let result = parse_and_encode_abi("uint256", max).unwrap();
         assert_eq!(result.len(), 32);
         assert!(result.iter().all(|&b| b == 0xFF));
@@ -2533,7 +2128,7 @@ mod tests {
     #[test]
     fn test_encode_ufixed64x10() {
         // ufixed64x10 with "0.0000000001" → 0.0000000001 * 10^10 = 1
-        let result = parse_and_encode_abi("ufixed64x10", "\"0.0000000001\"").unwrap();
+        let result = parse_and_encode_abi("ufixed64x10", "0.0000000001").unwrap();
         assert_eq!(result, vec![0, 0, 0, 0, 0, 0, 0, 1]);
     }
 
@@ -2939,14 +2534,14 @@ mod tests {
     #[test]
     fn test_unmarshal_ufixed64x1_decimal() {
         // ufixed64x1 with "1.5" → 1*10 + 5 = 15
-        let result = parse_and_encode_abi("ufixed64x1", "\"1.5\"").unwrap();
+        let result = parse_and_encode_abi("ufixed64x1", "1.5").unwrap();
         assert_eq!(result, vec![0, 0, 0, 0, 0, 0, 0, 15]);
     }
 
     #[test]
     fn test_unmarshal_ufixed128x3_decimal() {
         // ufixed128x3 with "1.234" → 1*1000 + 234 = 1234
-        let result = parse_and_encode_abi("ufixed128x3", "\"1.234\"").unwrap();
+        let result = parse_and_encode_abi("ufixed128x3", "1.234").unwrap();
         assert_eq!(result.len(), 16);
         // 1234 in big-endian 16 bytes
         assert_eq!(result[14], 0x04);
@@ -2958,7 +2553,7 @@ mod tests {
     fn test_unmarshal_ufixed_too_many_decimals() {
         // ufixed64x1 with "1.55" should fail — 2 fractional digits > precision 1
         let ty = type_of("ufixed64x1").unwrap();
-        assert!(unmarshal_from_json(&ty, "\"1.55\"").is_err());
+        assert!(unmarshal_from_json(&ty, "1.55").is_err());
     }
 
     #[test]
@@ -3116,7 +2711,7 @@ mod tests {
         roundtrip("(bool,bool,bool)", "[true,false,true]");
         roundtrip(
             "(uint32,(address,byte,bool[10],ufixed256x10[]),byte[])",
-            "[7,[\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY5HFKQ\",9,[true,false,true,false,true,false,true,false,true,false],[\"1.5\"]],\"AQID\"]",
+            "[7,[\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY5HFKQ\",9,[true,false,true,false,true,false,true,false,true,false],[1.5]],\"AQID\"]",
         );
     }
 
@@ -3153,43 +2748,6 @@ mod tests {
         assert!(decode(&AbiType::Uint(64), &[0u8; 4]).is_err());
         assert!(decode(&AbiType::Bool, &[0u8; 2]).is_err());
         assert!(decode(&AbiType::Address, &[0u8; 10]).is_err());
-    }
-
-    // -----------------------------------------------------------------------
-    // JSON display
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn test_value_to_json_string_uint() {
-        assert_eq!(
-            value_to_json_string(&AbiValue::Uint(BigUint::from(2468u32), 64)),
-            "2468"
-        );
-    }
-
-    #[test]
-    fn test_value_to_json_string_bool() {
-        assert_eq!(value_to_json_string(&AbiValue::Bool(true)), "true");
-        assert_eq!(value_to_json_string(&AbiValue::Bool(false)), "false");
-    }
-
-    #[test]
-    fn test_value_to_json_string_string() {
-        // Matches the go-algorand e2e fixture's printed output for
-        // `optIn(string)string`: `"hello Algorand Fan"`.
-        assert_eq!(
-            value_to_json_string(&AbiValue::String(b"hello Algorand Fan".to_vec())),
-            "\"hello Algorand Fan\""
-        );
-    }
-
-    #[test]
-    fn test_value_to_json_string_big_uint() {
-        // A uint256 value wider than a JSON-safe integer must not silently
-        // lose precision.
-        let big = BigUint::from(10u32).pow(30);
-        let json = value_to_json_string(&AbiValue::Uint(big.clone(), 256));
-        assert_eq!(json, big.to_string());
     }
 
     // -----------------------------------------------------------------------
@@ -3248,254 +2806,49 @@ mod tests {
         assert_ne!(b, c);
     }
 
-    // -----------------------------------------------------------------------
-    // Method-signature parsing
-    // -----------------------------------------------------------------------
+    // Ports of go's `TestParseMethodArgJSONtoByteSlice`
+    // (`cmd/goal/application_test.go`).
 
-    #[test]
-    fn test_parse_method_signature_simple() {
-        let m = parse_method_signature("add(uint64,uint64)uint64").unwrap();
-        assert_eq!(m.name, "add");
-        assert_eq!(
-            m.args,
-            vec![
-                MethodArgType::Abi(AbiType::Uint(64)),
-                MethodArgType::Abi(AbiType::Uint(64)),
-            ]
-        );
-        assert_eq!(m.returns, Some(AbiType::Uint(64)));
-        assert_eq!(m.signature(), "add(uint64,uint64)uint64");
-    }
-
-    #[test]
-    fn test_parse_method_signature_void_no_args() {
-        let m = parse_method_signature("empty()void").unwrap();
-        assert_eq!(m.name, "empty");
-        assert!(m.args.is_empty());
-        assert_eq!(m.returns, None);
-        assert_eq!(m.signature(), "empty()void");
-    }
-
-    #[test]
-    fn test_parse_method_signature_reference_and_transaction_args() {
-        // From go-algorand's e2e ABI fixture.
-        let m = parse_method_signature(
-            "referenceTest(account,application,account,asset,account,asset,asset,application,application)uint8[9]",
-        )
-        .unwrap();
-        assert_eq!(m.name, "referenceTest");
-        assert_eq!(m.args.len(), 9);
-        assert_eq!(m.args[0], MethodArgType::Reference(ReferenceType::Account));
-        assert_eq!(
-            m.args[1],
-            MethodArgType::Reference(ReferenceType::Application)
-        );
-        assert_eq!(m.args[3], MethodArgType::Reference(ReferenceType::Asset));
-        assert_eq!(
-            m.returns,
-            Some(AbiType::ArrayStatic(Box::new(AbiType::Uint(8)), 9))
-        );
-        assert_eq!(m.app_arg_count(), 9);
-        assert_eq!(m.transaction_arg_count(), 0);
-
-        let m2 = parse_method_signature("payment(pay,uint64)bool").unwrap();
-        assert_eq!(
-            m2.args,
-            vec![
-                MethodArgType::Transaction(TransactionType::Pay),
-                MethodArgType::Abi(AbiType::Uint(64)),
-            ]
-        );
-        assert_eq!(m2.app_arg_count(), 1);
-        assert_eq!(m2.transaction_arg_count(), 1);
-    }
-
-    #[test]
-    fn test_parse_method_signature_tuple_args() {
-        let m = parse_method_signature("f((uint64,bool),string)void").unwrap();
-        assert_eq!(m.name, "f");
-        assert_eq!(
-            m.args,
-            vec![
-                MethodArgType::Abi(AbiType::Tuple(vec![AbiType::Uint(64), AbiType::Bool])),
-                MethodArgType::Abi(AbiType::String),
-            ]
-        );
-    }
-
-    #[test]
-    fn test_parse_method_signature_invalid() {
-        assert!(parse_method_signature("noparens").is_err());
-        assert!(parse_method_signature("f(uint64").is_err());
-        assert!(parse_method_signature("(uint64)void").is_err());
-        assert!(parse_method_signature("f(uint64)").is_err());
-    }
-
-    #[test]
-    fn test_parse_method_arg_type_transaction_variants() {
-        assert_eq!(
-            parse_method_arg_type("txn").unwrap(),
-            MethodArgType::Transaction(TransactionType::Any)
-        );
-        assert_eq!(
-            parse_method_arg_type("keyreg").unwrap(),
-            MethodArgType::Transaction(TransactionType::KeyRegistration)
-        );
-        assert_eq!(
-            parse_method_arg_type("acfg").unwrap(),
-            MethodArgType::Transaction(TransactionType::AssetConfig)
-        );
-        assert_eq!(
-            parse_method_arg_type("axfer").unwrap(),
-            MethodArgType::Transaction(TransactionType::AssetTransfer)
-        );
-        assert_eq!(
-            parse_method_arg_type("afrz").unwrap(),
-            MethodArgType::Transaction(TransactionType::AssetFreeze)
-        );
-        assert_eq!(
-            parse_method_arg_type("appl").unwrap(),
-            MethodArgType::Transaction(TransactionType::ApplicationCall)
-        );
-    }
-
-    #[test]
-    fn test_method_arg_type_display_roundtrip() {
-        for (s, expected) in [
-            ("account", MethodArgType::Reference(ReferenceType::Account)),
-            ("asset", MethodArgType::Reference(ReferenceType::Asset)),
-            (
-                "application",
-                MethodArgType::Reference(ReferenceType::Application),
-            ),
-            ("txn", MethodArgType::Transaction(TransactionType::Any)),
-            ("pay", MethodArgType::Transaction(TransactionType::Pay)),
-            ("uint64", MethodArgType::Abi(AbiType::Uint(64))),
-        ] {
-            let parsed = parse_method_arg_type(s).unwrap();
-            assert_eq!(parsed, expected);
-            assert_eq!(parsed.to_string(), s);
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Contract / Interface JSON parsing
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn test_parse_contract_json() {
-        // Shape mirrors ARC-4's Application.json / Contract JSON schema.
-        let json = r#"{
-            "name": "ExampleContract",
-            "desc": "An example",
-            "networks": {},
-            "methods": [
-                {
-                    "name": "add",
-                    "desc": "adds two numbers",
-                    "args": [
-                        {"type": "uint64", "name": "a", "desc": "first"},
-                        {"type": "uint64", "name": "b", "desc": "second"}
-                    ],
-                    "returns": {"type": "uint64", "desc": "sum"}
-                },
-                {
-                    "name": "empty",
-                    "args": [],
-                    "returns": {"type": "void", "desc": ""}
-                }
-            ]
-        }"#;
-        let contract: Contract = serde_json::from_str(json).unwrap();
-        assert_eq!(contract.name, "ExampleContract");
-        assert_eq!(contract.methods.len(), 2);
-
-        let add = contract.find_method("add").unwrap();
-        let method = add.to_method().unwrap();
-        assert_eq!(method.signature(), "add(uint64,uint64)uint64");
-        assert_eq!(
-            method.selector(),
-            method_selector("add(uint64,uint64)uint64")
-        );
-
-        let empty = contract.find_method("empty").unwrap();
-        let method = empty.to_method().unwrap();
-        assert_eq!(method.signature(), "empty()void");
-
-        assert!(contract.find_method("missing").is_err());
-    }
-
-    #[test]
-    fn test_parse_interface_json() {
-        let json = r#"{
-            "name": "ExampleInterface",
-            "methods": [
-                {
-                    "name": "f",
-                    "args": [{"type": "string", "name": "s", "desc": ""}],
-                    "returns": {"type": "string", "desc": ""}
-                }
-            ]
-        }"#;
-        let iface: Interface = serde_json::from_str(json).unwrap();
-        assert_eq!(iface.name, "ExampleInterface");
-        let m = iface.find_method("f").unwrap().to_method().unwrap();
-        assert_eq!(m.signature(), "f(string)string");
-    }
-
-    #[test]
-    fn test_contract_find_method_ambiguous() {
-        let json = r#"{
-            "name": "Overloaded",
-            "methods": [
-                {"name": "f", "args": [{"type":"uint64","name":"a","desc":""}], "returns": {"type":"void","desc":""}},
-                {"name": "f", "args": [{"type":"string","name":"a","desc":""}], "returns": {"type":"void","desc":""}}
-            ]
-        }"#;
-        let contract: Contract = serde_json::from_str(json).unwrap();
-        assert!(contract.find_method("f").is_err());
-    }
-
-    // -----------------------------------------------------------------------
-    // encode_method_args — port of go-algorand's
-    // `TestParseMethodArgJSONtoByteSlice` (`cmd/goal/application_test.go`).
-    // -----------------------------------------------------------------------
-
-    fn types_of(strs: &[&str]) -> Vec<AbiType> {
-        strs.iter().map(|s| type_of(s).unwrap()).collect()
+    fn encode_args(types: &[&str], json: &[&str]) -> Result<Vec<Vec<u8>>, String> {
+        let args: Vec<_> = types
+            .iter()
+            .zip(json)
+            .map(|(ty, json)| (ty.to_string(), json.to_string()))
+            .collect();
+        encode_method_args(&args)
     }
 
     #[test]
     fn test_encode_method_args_empty() {
-        let out = encode_method_args(&[], &[]).unwrap();
+        let out = encode_args(&[], &[]).unwrap();
         assert_eq!(out, Vec::<Vec<u8>>::new());
     }
 
     #[test]
     fn test_encode_method_args_single_uint8() {
-        let types = types_of(&["uint8"]);
-        let out = encode_method_args(&types, &["100"]).unwrap();
+        let types = ["uint8"];
+        let out = encode_args(&types, &["100"]).unwrap();
         assert_eq!(out, vec![vec![100u8]]);
     }
 
     #[test]
     fn test_encode_method_args_uint8_uint16() {
-        let types = types_of(&["uint8", "uint16"]);
-        let out = encode_method_args(&types, &["100", "65535"]).unwrap();
+        let types = ["uint8", "uint16"];
+        let out = encode_args(&types, &["100", "65535"]).unwrap();
         assert_eq!(out, vec![vec![100u8], vec![255u8, 255u8]]);
     }
 
     #[test]
     fn test_encode_method_args_15_strings_no_packing() {
         // Exactly at the 15-argument ceiling: still one appArg per value.
-        let types = types_of(&["string"; 15]);
+        let types = ["string"; 15];
         let letters = [
             "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o",
         ];
         let json_args: Vec<std::string::String> =
             letters.iter().map(|l| format!("\"{l}\"")).collect();
         let json_arg_refs: Vec<&str> = json_args.iter().map(std::string::String::as_str).collect();
-        let out = encode_method_args(&types, &json_arg_refs).unwrap();
+        let out = encode_args(&types, &json_arg_refs).unwrap();
         assert_eq!(out.len(), 15);
         for (i, l) in letters.iter().enumerate() {
             let mut expected = vec![0u8, 1u8];
@@ -3510,14 +2863,14 @@ mod tests {
         // ("a".."n"), and the 15th output entry is a 2-element ARC-4 tuple
         // bundling the remaining two values ("o", "p") — go-algorand's exact
         // fixture bytes from `TestParseMethodArgJSONtoByteSlice`.
-        let types = types_of(&["string"; 16]);
+        let types = ["string"; 16];
         let letters = [
             "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p",
         ];
         let json_args: Vec<std::string::String> =
             letters.iter().map(|l| format!("\"{l}\"")).collect();
         let json_arg_refs: Vec<&str> = json_args.iter().map(std::string::String::as_str).collect();
-        let out = encode_method_args(&types, &json_arg_refs).unwrap();
+        let out = encode_args(&types, &json_arg_refs).unwrap();
         assert_eq!(out.len(), 15);
         for (i, l) in letters.iter().take(14).enumerate() {
             let mut expected = vec![0u8, 1u8];
@@ -3527,13 +2880,6 @@ mod tests {
         // Tuple of ("o","p"): head = [0,4] [0,7] (2 dynamic-string offsets),
         // tail = string("o") ++ string("p").
         assert_eq!(out[14], vec![0u8, 4, 0, 7, 0, 1, b'o', 0, 1, b'p'],);
-    }
-
-    #[test]
-    fn test_encode_method_args_mismatched_lengths_errors() {
-        let types = types_of(&["uint64"]);
-        assert!(encode_method_args(&types, &[]).is_err());
-        assert!(encode_method_args(&[], &["1"]).is_err());
     }
 
     // --- FIND-ba9c86e5-03 (#2057): byte_len overflow / unbounded expansion ---
@@ -3682,13 +3028,11 @@ mod tests {
         assert!(decode(&t, &[0u8; 8]).is_err());
         let t = type_of("string[]").unwrap();
         assert!(decode(&t, &[0xFF, 0xFF, 0, 0]).is_err());
-        // Zero-sized elements legitimately decode from empty data...
-        let t = type_of("()[65535]").unwrap();
-        assert!(decode(&t, &[]).is_ok());
-        // ...but nested zero-size expansion is capped, not 4.3e9 values.
-        let t = type_of("()[65535][65535]").unwrap();
-        assert!(decode(&t, &[]).is_err());
-        let t = type_of("()[3][4]").unwrap();
-        assert!(decode(&t, &[]).is_ok());
+        // go has every element but the last leave some input, so neither do
+        // more than one of no size.
+        for ty in ["()[65535]", "()[65535][65535]", "()[3][4]"] {
+            assert!(decode(&type_of(ty).unwrap(), &[]).is_err(), "{ty}");
+        }
+        assert!(decode(&type_of("()[1][1]").unwrap(), &[]).is_ok());
     }
 }

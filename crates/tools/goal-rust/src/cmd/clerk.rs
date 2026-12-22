@@ -60,7 +60,7 @@ pub(crate) fn error_signing_tx(e: impl std::fmt::Display) -> String {
 }
 
 /// go's `fileReadError`.
-fn file_read_error(path: &OsStr, e: impl std::fmt::Display) -> String {
+pub(crate) fn file_read_error(path: &OsStr, e: impl std::fmt::Display) -> String {
     format!("Cannot read file {}: {e}", path_text(path))
 }
 
@@ -70,21 +70,21 @@ fn file_write_error(path: &OsStr, e: impl std::fmt::Display) -> String {
 }
 
 /// go's `txDecodeError`.
-fn tx_decode_error(path: &OsStr, e: impl std::fmt::Display) -> String {
+pub(crate) fn tx_decode_error(path: &OsStr, e: impl std::fmt::Display) -> String {
     format!("Cannot decode transactions from {}: {e}", path_text(path))
 }
 
 /// A string flag's value: go does not tell an empty one from one not given.
-fn set(flag: Option<&str>) -> Option<&str> {
+pub(crate) fn set(flag: Option<&str>) -> Option<&str> {
     flag.filter(|v| !v.is_empty())
 }
 
 /// [`set`] of a file name.
-fn set_file(flag: Option<&OsString>) -> Option<&OsStr> {
+pub(crate) fn set_file(flag: Option<&OsString>) -> Option<&OsStr> {
     flag.map(OsString::as_os_str).filter(|v| !v.is_empty())
 }
 
-fn runtime() -> Result<tokio::runtime::Runtime, String> {
+pub(crate) fn runtime() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -92,7 +92,7 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
 }
 
 /// The end of a command: go's `reportErrorln` and exit status 1 on an error.
-fn exit(result: Result<ExitCode, String>) -> ExitCode {
+pub(crate) fn exit(result: Result<ExitCode, String>) -> ExitCode {
     result.unwrap_or_else(|msg| {
         eprintln!("{}", report_error_text(&msg));
         ExitCode::from(1)
@@ -100,7 +100,7 @@ fn exit(result: Result<ExitCode, String>) -> ExitCode {
 }
 
 /// go's `reportWarnf`: `Warning: <msg>` on stderr.
-fn report_warn(msg: &str) {
+pub(crate) fn report_warn(msg: &str) {
     report_warn_raw(&format!("Warning: {msg}"));
 }
 
@@ -110,7 +110,7 @@ fn report_warn_raw(msg: &str) {
 }
 
 /// go's `reportInfof`.
-fn report_info(msg: &str) {
+pub(crate) fn report_info(msg: &str) {
     print!("{}", report_info_text(msg));
 }
 
@@ -154,7 +154,9 @@ fn decode_txns_from_file(file: &OsStr) -> Result<Vec<SignedTransaction>, String>
 }
 
 /// `stxns` as go's `writeSignedTxnsToFile` writes them.
-fn encode_signed_txns<'a>(stxns: impl IntoIterator<Item = &'a SignedTransaction>) -> Vec<u8> {
+pub(crate) fn encode_signed_txns<'a>(
+    stxns: impl IntoIterator<Item = &'a SignedTransaction>,
+) -> Vec<u8> {
     stxns
         .into_iter()
         .flat_map(canonical_encode_signed_transaction)
@@ -173,7 +175,7 @@ fn unless_blank(msig: algo_types::MultisigSig) -> Option<algo_types::MultisigSig
 /// table with `<data_dir>/consensus.json` merged onto it
 /// (`config.PreloadConfigurableConsensusProtocols`). A version it does not have
 /// is go's `ComputeValidityRounds` error (`libgoal/libgoal.go:509`).
-fn client_consensus_params(
+pub(crate) fn client_consensus_params(
     data_dir: &Path,
     consensus_version: &str,
 ) -> Result<algo_types::consensus::ConsensusParams, String> {
@@ -442,7 +444,7 @@ fn logicsig_sanity_check(
 }
 
 /// `--signer`: the address that authorizes instead of `sender`.
-fn parse_signer(signer: &str, sender: &Address) -> Result<Address, String> {
+pub(crate) fn parse_signer(signer: &str, sender: &Address) -> Result<Address, String> {
     let addr =
         go_std::unmarshal_address(signer).map_err(|e| format!("Signer invalid ({signer}): {e}"))?;
     if addr == *sender {
@@ -453,7 +455,7 @@ fn parse_signer(signer: &str, sender: &Address) -> Result<Address, String> {
 
 /// go's `SignTransactionWithWallet` / `SignTransactionWithWalletAndSigner`
 /// (`libgoal/transactions.go:38,57`), whose zero `signer` is kmd's "the sender".
-fn sign_with_wallet(
+pub(crate) fn sign_with_wallet(
     rt: &tokio::runtime::Runtime,
     kmd: &KmdClient,
     handle: &str,

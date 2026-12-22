@@ -20,10 +20,11 @@
 
 //! `goal asset` — port of `../go-algorand/cmd/goal/asset.go` (issue #1466).
 
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
+
+use super::TxnArgs;
 
 #[derive(Subcommand, Debug)]
 pub enum AssetCmd {
@@ -43,63 +44,14 @@ pub enum AssetCmd {
     Send(SendArgs),
 }
 
-/// The common fee/validity/note/lease/rekey/output-file flag surface every
-/// txn-generating `asset` leaf shares (Go's `addTxnFlags`, applied uniformly
-/// to `createAssetCmd`/`destroyAssetCmd`/`configAssetCmd`/`sendAssetCmd`/
-/// `freezeAssetCmd`/`optinAssetCmd` — `asset.go:109-114`). Field-for-field
-/// identical to `groups::app::AppTxnArgs`; kept as its own type so this
-/// module has no dependency on `groups::app`.
-#[derive(Args, Debug, Default)]
-pub struct AssetTxnArgs {
-    /// Transaction fee in microAlgos (Go `--fee`; suggested when unset).
-    #[arg(long = "fee")]
-    pub fee: Option<u64>,
-    /// First round at which the transaction is valid (Go `--firstvalid`).
-    #[arg(long = "firstvalid")]
-    pub first_valid: Option<u64>,
-    /// Last round at which the transaction is valid (Go `--lastvalid`).
-    #[arg(long = "lastvalid")]
-    pub last_valid: Option<u64>,
-    /// Number of rounds for which the transaction is valid
-    /// (Go `--validrounds`; mutually exclusive with `--lastvalid`).
-    #[arg(long = "validrounds")]
-    pub valid_rounds: Option<u64>,
-    /// Note text (Go `-n/--note`; ignored if `--noteb64` is also given).
-    #[arg(short = 'n', long = "note")]
-    pub note: Option<String>,
-    /// Note bytes, base64-encoded (Go `--noteb64`).
-    #[arg(long = "noteb64")]
-    pub note_b64: Option<String>,
-    /// Lease value, base64-encoded, must decode to 32 bytes (Go `-x/--lease`).
-    #[arg(short = 'x', long = "lease")]
-    pub lease: Option<String>,
-    /// Rekey the sender to this spending key/address (Go `--rekey-to`).
-    #[arg(long = "rekey-to")]
-    pub rekey_to: Option<String>,
-    /// Write the transaction(s) to this file instead of broadcasting
-    /// (Go `-o/--outfile`).
-    #[arg(short = 'o', long = "out")]
-    pub out: Option<PathBuf>,
-    /// With `-o`, sign the written transaction(s) (Go `-s/--sign`).
-    #[arg(short = 's', long = "sign")]
-    pub sign: bool,
-    /// Don't wait for the transaction to commit (Go `-N/--no-wait`).
-    #[arg(short = 'N', long = "no-wait")]
-    pub no_wait: bool,
-    /// Address of the key to sign with, if different from the sender due to
-    /// rekeying (Go `-S/--signer`).
-    #[arg(short = 'S', long = "signer")]
-    pub signer: Option<String>,
-}
-
 /// The `[--assetid <id> | --unitname <name> --creator <addr>]` asset-lookup
 /// flags shared by every non-`create` leaf (Go's `lookupAssetID`,
 /// `asset.go:150-186`).
 #[derive(Args, Debug, Default)]
 pub struct AssetLookupArgs {
     /// Asset ID (Go `--assetid`). Mutually exclusive with `--unitname`.
-    #[arg(long = "assetid", default_value_t = 0)]
-    pub asset_id: u64,
+    #[arg(long = "assetid")]
+    pub asset_id: Option<u64>,
     /// Unit name of the asset, resolved via `--creator`'s created-assets
     /// list (Go `--unitname`). Mutually exclusive with `--assetid`.
     #[arg(long = "unitname")]
@@ -143,18 +95,18 @@ pub struct CreateArgs {
     pub asset_metadata_b64: String,
     /// Manager account that can reconfigure/destroy the asset (Go
     /// `--manager`).
-    #[arg(long = "manager", default_value = "")]
-    pub manager: String,
+    #[arg(long = "manager")]
+    pub manager: Option<String>,
     /// Reserve account that non-minted assets reside in (Go `--reserve`).
-    #[arg(long = "reserve", default_value = "")]
-    pub reserve: String,
+    #[arg(long = "reserve")]
+    pub reserve: Option<String>,
     /// Freezer account that can freeze/unfreeze holdings (Go `--freezer`).
-    #[arg(long = "freezer", default_value = "")]
-    pub freezer: String,
+    #[arg(long = "freezer")]
+    pub freezer: Option<String>,
     /// Clawback account allowed to transfer assets between any holders (Go
     /// `--clawback`).
-    #[arg(long = "clawback", default_value = "")]
-    pub clawback: String,
+    #[arg(long = "clawback")]
+    pub clawback: Option<String>,
     /// Explicitly declare the lack of a manager (Go `--no-manager`).
     #[arg(long = "no-manager")]
     pub no_manager: bool,
@@ -168,7 +120,7 @@ pub struct CreateArgs {
     #[arg(long = "no-clawback")]
     pub no_clawback: bool,
     #[command(flatten)]
-    pub txn: AssetTxnArgs,
+    pub txn: TxnArgs,
 }
 
 /// `asset destroy [--manager addr] [--creator addr] [--assetid id |
@@ -182,12 +134,12 @@ pub struct DestroyArgs {
     #[arg(long = "manager", default_value = "")]
     pub manager: String,
     /// Creator account address for the asset to destroy (Go `--creator`).
-    #[arg(long = "creator", default_value = "")]
-    pub creator: String,
+    #[arg(long = "creator")]
+    pub creator: Option<String>,
     #[command(flatten)]
     pub lookup: AssetLookupArgs,
     #[command(flatten)]
-    pub txn: AssetTxnArgs,
+    pub txn: TxnArgs,
 }
 
 /// `asset config --manager <addr> [--creator addr] [--assetid id |
@@ -203,8 +155,8 @@ pub struct ConfigArgs {
     pub manager: String,
     /// Account address for the asset to configure (Go `--creator`; defaults
     /// to `--manager`).
-    #[arg(long = "creator", default_value = "")]
-    pub creator: String,
+    #[arg(long = "creator")]
+    pub creator: Option<String>,
     #[command(flatten)]
     pub lookup: AssetLookupArgs,
     /// New manager address (Go `--new-manager`).
@@ -220,7 +172,7 @@ pub struct ConfigArgs {
     #[arg(long = "new-clawback")]
     pub new_clawback: Option<String>,
     #[command(flatten)]
-    pub txn: AssetTxnArgs,
+    pub txn: TxnArgs,
 }
 
 /// `asset send [--clawback addr] [--creator addr] [--assetid id |
@@ -234,8 +186,8 @@ pub struct SendArgs {
     #[arg(long = "clawback", default_value = "")]
     pub clawback: String,
     /// Account address for asset creator (Go `--creator`).
-    #[arg(long = "creator", default_value = "")]
-    pub creator: String,
+    #[arg(long = "creator")]
+    pub creator: Option<String>,
     #[command(flatten)]
     pub lookup: AssetLookupArgs,
     /// Account address to send from (Go `-f/--from`; defaults to the
@@ -254,7 +206,7 @@ pub struct SendArgs {
     #[arg(short = 'c', long = "close-to", default_value = "")]
     pub close_to: String,
     #[command(flatten)]
-    pub txn: AssetTxnArgs,
+    pub txn: TxnArgs,
 }
 
 /// `asset freeze --freezer <addr> [--creator addr] [--assetid id |
@@ -268,8 +220,8 @@ pub struct FreezeArgs {
     #[arg(long = "freezer")]
     pub freezer: String,
     /// Account address for asset creator (Go `--creator`).
-    #[arg(long = "creator", default_value = "")]
-    pub creator: String,
+    #[arg(long = "creator")]
+    pub creator: Option<String>,
     #[command(flatten)]
     pub lookup: AssetLookupArgs,
     /// Account address to freeze/unfreeze (Go `--account`). Required.
@@ -287,7 +239,7 @@ pub struct FreezeArgs {
     )]
     pub freeze: bool,
     #[command(flatten)]
-    pub txn: AssetTxnArgs,
+    pub txn: TxnArgs,
 }
 
 /// `asset optin [--unitname s] [--assetid id] [-a <account>]
@@ -303,10 +255,10 @@ pub struct OptinArgs {
     #[arg(short = 'a', long = "account", default_value = "")]
     pub account: String,
     /// Account address for asset creator (Go `--creator`).
-    #[arg(long = "creator", default_value = "")]
-    pub creator: String,
+    #[arg(long = "creator")]
+    pub creator: Option<String>,
     #[command(flatten)]
-    pub txn: AssetTxnArgs,
+    pub txn: TxnArgs,
 }
 
 /// `asset info [--assetid id | --unitname s] [--creator addr]`.
@@ -317,8 +269,8 @@ pub struct InfoArgs {
     #[command(flatten)]
     pub lookup: AssetLookupArgs,
     /// Account address of the asset creator (Go `--creator`).
-    #[arg(long = "creator", default_value = "")]
-    pub creator: String,
+    #[arg(long = "creator")]
+    pub creator: Option<String>,
 }
 
 pub fn run(cmd: AssetCmd, wallet: Option<String>) -> ExitCode {

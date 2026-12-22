@@ -30,11 +30,18 @@
 //     --strict, with --b32 and with both;
 //   - balance: protocol.Decode into a basics.AccountData
 //     and the encodings of its BalanceRecord (`goal account dump`);
-//   - appmodel: protocol.Decode into a v2.AccountApplicationModel, only "err";
+//   - appmodel: protocol.Decode into a v2.AccountApplicationModel and
+//     protocol.EncodeJSON of the local and the global state in it (`goal app
+//     read`), "absent" when it is not there;
 //   - simulate: protocol.DecodeReflect into a v2.PreEncodedSimulateResponse and
 //     protocol.EncodeJSON of it (`goal clerk simulate`);
 //   - x509: Certificate.Verify of a server certificate that is a certificate
-//     authority, as crypto/tls calls it, "in" holds the certificates.
+//     authority, as crypto/tls calls it, "in" holds the certificates;
+//   - abi: abi.TypeOf, UnmarshalFromJSON and Encode of a value ("in" is the
+//     type, a 0 byte and the JSON), and the JSON of the encoding read back;
+//   - abidecode: abi.Decode and MarshalToJSON ("in" is the type, a 0 byte and
+//     the encoding);
+//   - abimethod: abi.ParseMethodSignature, "out" has a line for each part.
 //
 // One JSON line per body: {"k": kind, "in": base64, "out"|"err": base64}. A
 // body like an earlier one is {"b": its line, "at": offset, "del": bytes to
@@ -70,8 +77,10 @@ import (
 	"net"
 	"os"
 	"reflect"
+	"strings"
 	"time"
 
+	"github.com/algorand/avm-abi/abi"
 	"github.com/algorand/go-algorand/config"
 	v2 "github.com/algorand/go-algorand/daemon/algod/api/server/v2"
 	specv2 "github.com/algorand/go-algorand/daemon/algod/api/spec/v2"
@@ -131,9 +140,12 @@ func outcome(run func([]byte) ([]byte, error), in []byte, whole bool) (r result)
 	return
 }
 
+// abis is set for the abi kinds: no maps, so no need to ask twice.
+var abis bool
+
 func steady(run func([]byte) ([]byte, error), in []byte, whole bool) result {
 	r := outcome(run, in, whole)
-	for i := 0; i < 12 && len(in) < 2000; i++ {
+	for i := 0; i < 12 && len(in) < 2000 && !abis; i++ {
 		if !reflect.DeepEqual(outcome(run, in, whole), r) {
 			return result{Any: true}
 		}
@@ -506,13 +518,23 @@ func msgpackCorpora() {
 		balance(protocol.Encode(&basics.AccountData{Status: basics.Status(s)}))
 	}
 
-	model := func(in []byte) ([]byte, error) {
+	localState := func(in []byte) ([]byte, error) {
 		var m specv2.AccountApplicationModel
-		return nil, protocol.Decode(in, &m)
+		if err := protocol.Decode(in, &m); err != nil || m.AppLocalState == nil {
+			return []byte("absent"), err
+		}
+		return protocol.EncodeJSON(m.AppLocalState.KeyValue), nil
+	}
+	globalState := func(in []byte) ([]byte, error) {
+		var m specv2.AccountApplicationModel
+		if err := protocol.Decode(in, &m); err != nil || m.AppParams == nil {
+			return []byte("absent"), err
+		}
+		return protocol.EncodeJSON(m.AppParams.GlobalState), nil
 	}
 	local := basics.AppLocalState{Schema: basics.StateSchema{NumUint: 1}, KeyValue: kv}
 	mutate(protocol.Encode(&specv2.AccountApplicationModel{AppLocalState: &local, AppParams: &app}), msgpValues,
-		func(in []byte) { emit("appmodel", in, model) })
+		func(in []byte) { emit("appmodel", in, localState, globalState) })
 
 	simulate := func(in []byte) {
 		emit("simulate", in, func(in []byte) ([]byte, error) {
@@ -996,6 +1018,197 @@ func x509Corpus() {
 	verify(plainLeaf, many2, list(root), host, now)
 }
 
+func abiValue(in []byte) (abi.Type, interface{}, []byte, error) {
+	ty, text, _ := bytes.Cut(in, []byte{0})
+	t, err := abi.TypeOf(string(ty))
+	if err != nil {
+		return t, nil, nil, err
+	}
+	v, err := t.UnmarshalFromJSON(text)
+	if err != nil {
+		return t, nil, nil, err
+	}
+	b, err := t.Encode(v)
+	return t, v, b, err
+}
+
+func abiEncode(in []byte) ([]byte, error) {
+	_, _, b, err := abiValue(in)
+	return b, err
+}
+
+func abiBack(in []byte) ([]byte, error) {
+	t, _, b, err := abiValue(in)
+	if err != nil {
+		return nil, err
+	}
+	v, err := t.Decode(b)
+	if err != nil {
+		return nil, err
+	}
+	return t.MarshalToJSON(v)
+}
+
+func abiDecode(in []byte) ([]byte, error) {
+	ty, b, _ := bytes.Cut(in, []byte{0})
+	t, err := abi.TypeOf(string(ty))
+	if err != nil {
+		return nil, err
+	}
+	// no spare capacity: go slices past the end of a value that has some
+	v, err := t.Decode(append(make([]byte, 0, len(b)), b...)[:len(b):len(b)])
+	if err != nil {
+		return nil, err
+	}
+	return t.MarshalToJSON(v)
+}
+
+func abiMethod(in []byte) ([]byte, error) {
+	name, args, ret, err := abi.ParseMethodSignature(string(in))
+	return []byte(strings.Join(append(append([]string{name}, args...), ret), "\n")), err
+}
+
+func panics(run func([]byte) ([]byte, error), in []byte) (bad bool) {
+	defer func() { bad = recover() != nil }()
+	_, _ = run(in)
+	return
+}
+
+func abiCorpora() {
+	abis = true
+	encode := func(ty, text string) {
+		in := []byte(ty + "\x00" + text)
+		if endless([]byte(text)) || panics(abiEncode, in) || panics(abiBack, in) {
+			return
+		}
+		emit("abi", in, abiEncode, abiBack)
+	}
+	decode := func(in []byte) {
+		if !panics(abiDecode, in) {
+			emit("abidecode", in, abiDecode)
+		}
+	}
+	long := func(n int) string { return strings.Repeat("0,", n-1) + "0" }
+	addr := basics.Address{1, 2, 3}.String()
+
+	types := []string{
+		"", " ", "uint", "uint0", "uint8", "uint08", "uint+8", "uint-8", "uint8 ", "uint12", "uint16", "uint64",
+		"uint512", "uint520", "uint65535", "uint65536", "uint99999999999999999999", "uint_8", "uint8x", "uintx",
+		"ufixed", "ufixed8", "ufixed8x", "ufixedx8", "ufixed8x1", "ufixed08x1", "ufixed8x01", "ufixed128x160",
+		"ufixed8x161", "ufixed8x300", "ufixed8x65536", "ufixed65536x1", "ufixed9x1", "ufixed0x1", "ufixed520x1",
+		"ufixed8x0", "ufixed8x1x1", "ufixed8x1 ", "ufixed+8x1", "bool", "boolean", "Bool", "byte", "bytes", "address",
+		"addresses", "string", "strings", "account", "asset", "application", "txn", "pay", "void",
+		"[]", "[3]", "uint8[]", "uint8[][]", "uint8[][3]", "uint8[3][]", "uint8[0]", "uint8[00]", "uint8[03]",
+		"uint8[-1]", "uint8[+1]", "uint8[ 1]", "uint8[65535]", "uint8[65536]", "uint8[70000]", "bad[70000]",
+		"uint8[99999999999999999999999]", "bad[3]", "bad[]", "BAD[3]", "BAD[]", "uint8[3", "uint8]", "uint8[3]]",
+		"uint8[[3]", "uint8[3]x", "uint8 [3]", "(uint8)[3]", "(uint8)[]", "(uint8,bool)[2][]", "u-8[3]", "\u00e9[3]",
+		"\xff", "\xff[3]", "\xff[]", "(\xff)", "()", "(", ")", "())", "(()", "(())", "((),())", "(,)", "(uint8,)", "(,uint8)",
+		"(uint8,,bool)", "(uint8, bool)", "(uint8,bool)", "(uint8,(bool,string),byte)", "(uint8,(bool,string)[],byte)",
+		"(uint8,(bool,string)[2][],byte)", "((uint8),(bool))", "((uint8)(bool))", "(uint8(bool))", "(uint8(bool),byte)",
+		"(uint8(bool),byte,(string))", "((bool)uint8)", "((bool)uint8,byte)", "(byte,uint8(bool)[],(string))",
+		"((byte),uint8(bool)[],string)", "((bool)x(byte),string)", "(uint8)x", "x(uint8)", "(uint8)(bool)", "(uint8),(bool)",
+		"((uint8)", "(uint8))", "(uint8)),(bool)", "()()", "(()())", "(()[],())", "((((uint8))))", "((((uint8)))",
+		"(uint8,bool", "uint8,bool)", "(a)", "(a,b)", "(uint8,b)", "(b,uint8)", "((),,())", "(),", ",()",
+	}
+	for _, ty := range types {
+		for _, text := range []string{"1", "[]", "[1]", "null"} {
+			encode(ty, text)
+		}
+	}
+	for _, n := range []int{65533, 65534, 65535, 65536} {
+		encode("("+strings.Repeat("bool,", n)+"bool)", "[]")
+		encode("byte[]", "["+long(n)+"]")
+		encode("byte[65535]", "["+long(n)+"]")
+		encode("byte[65534]", "["+long(n)+"]")
+		encode("string", "\""+strings.Repeat("a", n)+"\"")
+		encode("string[]", "[\""+strings.Repeat("a", n-10)+"\",\"b\"]")
+	}
+
+	numbers := []string{
+		"", "0", "-0", "+0", "00", "01", "-1", "+1", "1", "7", "8", "08", "010", "255", "256", "-255", "65535", "65536",
+		"18446744073709551615", "18446744073709551616", "1" + strings.Repeat("0", 155), "null", "nul", "nullx", " null", "true", "\"1\"", "\"0x1\"", "[1]", "{}",
+		"0x1", "0X1f", "0xff", "0x100", "0x", "0xg", "0b1", "0B101", "0b2", "0b", "0o7", "0O17", "0o8", "0o", "0_", "_0", "0_1", "1_0",
+		"1__0", "1_", "_1", "0x_1", "0x1_", "0b_1", "0_7", "0_8", "-_1", " 1", "1 ", "1\n", "1.0", "1.5", ".5", "5.", ".", "-.5", "+.5", "-0.0",
+		"0.05", "00.5", "0.", "0.1_1", "0._1", "0_.1", "1_.1", "1e1", "1E1", "1e+1", "1e-1", "1e", "1e+", "1e_1", "1e1_0", "1e1_", "1e1__0", "1e0", "25e-1",
+		"1p1", "1p-1", "1P2", "3p-1", "0x1p1", "0x1p-1", "0x.8", "0x1.8", "0x1.8p1", "0x1e1", "0x1p", "0b1.1", "0b1.1p1", "0b1.1e1", "0o1.4", "0b1e1",
+		"1/2", "10/4", "10/2", "1/0", "0/1", "0/0", "1/-2", "-1/2", "-1/-2", "1/+2", "/2", "1/", "0x10/0x4", "1.5/2", "1/2.5", "1 /2", "1/2/2", "010/2", "10/010", "1_0/2",
+		"1e400", "1e-400", "1e-1000000", "1e-1000001", "1e1000001", "1e10000000", "1p-10000000", "1p-10000001", "1p10000001", "1e9223372036854775807", "1e9223372036854775808",
+		"1e-9223372036854775808", "1p9223372036854775807", "0e9223372036854775808", "0e9223372036854775807", "0.0e99999999", "1e-99999999",
+		"NaN", "Inf", "inf", "-", "+", "--1", "+-1", "1a", "1,", "a", "\xff", "\u00e9", "1\x00",
+	}
+	for _, ty := range []string{"uint8", "uint64", "uint512", "ufixed8x1", "ufixed64x2", "ufixed512x160", "byte"} {
+		for _, n := range numbers {
+			encode(ty, n)
+			encode("("+ty+")", "["+n+"]")
+			encode(ty+"[]", "[ "+n+" , 1 ]")
+		}
+	}
+
+	texts := []string{
+		`""`, `"a"`, `"a`, `a`, ` "a"`, `"a" `, `"a"b`, `"\n\t\b\f\r\\\"\/\u0041\u00e9\ud83d\ude00\ud83d\u2028\u2029<>&"`, `"\x"`, `"\u12"`, "\"\x01\"", "\"\xff\"",
+		"\"\u00e9\u2028\x7f\"", `"AQID"`, `"AQI="`, `"AQI"`, `"AQ=="`, `"AR=="`, `"A"`, `"AQID AQID"`, `"AQ\nID"`, `"A-_D"`, `"===="`, `"QUJD"`,
+		`[]`, `[1]`, `[1,2,3]`, `[ 1 , 2 , 3 ]`, ` [1,2,3]`, "[1,2,3]\n", `[1,2,3]x`, `[1,2,3`, `[1,2,3}`, `[1 2]`, `[256,1,2]`, `[-1,1,2]`, `[1,"2",3]`, `[1,2,-3]`, `[1,2,[3]]`, `[0,1,2,3,4,5,6,7,8,9,10,300]`, `[1.0,2,3]`,
+		`[1e0,2,3]`, `[null,1,2]`, `["1",2,3]`, `[true,1,2]`, `[[1],2,3]`, `[{},2,3]`, `[1,2,3,4]`, `[0]`, `null`, `null `, `nul`, `true`, `false`, ` true`, `true `,
+		`truex`, `tru`, `1`, `0`, `{}`, `{"a":1}`, `{"a":1,"a":2}`, `[{"a":1,"a":2},1,2]`, `{`, ``, ` `, `[true,false,true]`, `[true,1,false]`, `[true,null,false]`, `["a","b","c"]`, `["a",["b"],"c"]`,
+		`["a",[98],null]`, `[[1],[2],[3]]`, `[[1,2,3],[1,2,3],[1,2,3]]`, `[" a",1,2]`, "\xef\xbb\xbf1", `'a'`,
+		`"` + addr + `"`, `"` + addr[:57] + `B"`, `"` + addr[:57] + `"`, `"` + addr + `A"`, `"` + strings.ToLower(addr) + `"`, `"` + addr + `======"`, ` "` + addr + `"`, `"` + addr[:20] + `\n` + addr[20:] + `"`,
+		`["` + addr + `","` + addr + `",null]`, `"` + strings.Repeat("A", 58) + `"`,
+	}
+	for _, ty := range []string{
+		"string", "byte", "bool", "address", "byte[]", "byte[3]", "byte[0]", "bool[]", "bool[3]", "string[]", "string[3]", "address[3]", "uint8[]", "uint8[3]",
+		"byte[][]", "byte[3][3]", "(byte,byte,byte)", "(bool,bool,bool)", "(string,string,string)", "(byte)[]", "()", "(string)", "()[]", "()[3]",
+	} {
+		for _, text := range texts {
+			encode(ty, text)
+			encode("("+ty+",bool)", "["+text+",true]")
+		}
+	}
+
+	bools := "bool,bool,bool,bool,bool,bool,bool,bool,bool"
+	for _, v := range [][2]string{
+		{"uint16", "258"}, {"ufixed64x3", "1.5"}, {"ufixed64x3", "0"}, {"ufixed64x3", "0.001"}, {"byte", "7"}, {"bool", "true"}, {"bool", "false"},
+		{"address", `"` + addr + `"`}, {"string", `"a<b>\u0001\u2028\"\\"`}, {"byte[]", "[1,2,3]"}, {"byte[3]", "[1,2,3]"}, {"byte[0]", "[]"},
+		{"string[]", `["a","bc",""]`}, {"string[2]", `["a","bc"]`}, {"bool[]", "[true,false,true,true,false,false,true,true,true]"}, {"bool[9]", "[true,false,true,true,false,false,true,true,true]"},
+		{"(uint8,bool,bool,byte)", "[1,true,true,2]"}, {"(string,bool,string,uint16[])", `["a",true,"b",[1,2]]`}, {"(" + bools + ")", "[true,false,true,true,false,false,true,true,true]"},
+		{"(bool,string,bool)", `[true,"x",true]`}, {"((bool,string)[],(uint8,uint8))", `[[[true,"x"],[false,"y"]],[1,2]]`}, {"()", "[]"}, {"()[]", "[[],[]]"}, {"(string,())", `["a",[]]`},
+		{"(byte[][],bool[2][])", "[[[1],[2,3]],[[true,false],[false,true]]]"},
+	} {
+		in := []byte(v[0] + "\x00" + v[1])
+		_, _, b, err := abiValue(in)
+		if err != nil {
+			panic(v[0] + ": " + err.Error())
+		}
+		encode(v[0], v[1])
+		head := []byte(v[0] + "\x00")
+		decode(append(head[:len(head):len(head)], b...))
+		for i := 0; i <= len(b); i++ {
+			decode(cat(head, b[:i]))
+			decode(cat(head, b[:i], []byte{0}, b[i:]))
+			decode(cat(head, b[:i], []byte{0xff}, b[i:]))
+			if i < len(b) {
+				decode(cat(head, b[:i], b[i+1:]))
+				for _, x := range []byte{0, 1, 2, 3, 4, 5, 6, 8, 0x10, 0x40, 0x7f, 0x80, 0x81, 0xc0, 0xff, b[i] + 1, b[i] - 1} {
+					decode(cat(head, b[:i], []byte{x}, b[i+1:]))
+				}
+			}
+		}
+	}
+	for _, text := range []string{"\xff", "\xe9a", "\xf0\x9f\x98\x80", "\xed\xa0\x80", "\x00\x08\x09\x0a\x0b\x0c\x0d\x1f \x7f", "\ufffd", "\xe2\x80\xa8\xe2\x80", "'`<>&\"\\/"} {
+		decode(cat([]byte("string\x00"), []byte{0, byte(len(text))}, []byte(text)))
+	}
+	decode(cat([]byte("byte[]\x00\xff\xff"), make([]byte, 65535)))
+	decode(cat([]byte("byte[]\x00\xff\xfe"), make([]byte, 65534)))
+
+	for _, sig := range append([]string{
+		"add(uint64,uint64)uint128", "a()", "a()void", "a", "(", "()", "(a)b", "a(", "a)", "a)(", "a(b", "a(b))", "a(b)c)", "a(b)(c)", "a((b,c),d)e", "a((b,c)[],d)(e,f)", "a((b,c)",
+		"a(,)", "a(b,)", "a(,b)", "a(b,,c)", "a b(c, d) e", "a(x(b),c)", "a(x(b),c,(d))", "a((b)x)", "\xff(\xff)\xff", "\u00e9(\u00e9)", "\xff", "(\xff", "\xff(", "a(pay,account,asset,application)void", "a(\n)\n",
+	}, types...) {
+		emit("abimethod", []byte(sig), abiMethod)
+		emit("abimethod", []byte("m("+sig+")"), abiMethod)
+		emit("abimethod", []byte("m"+sig+"uint8"), abiMethod)
+	}
+}
+
 func main() {
 	out := bufio.NewWriter(os.Stdout)
 	defer out.Flush()
@@ -1003,4 +1216,5 @@ func main() {
 	msgpackCorpora()
 	jsonCorpora()
 	x509Corpus()
+	abiCorpora()
 }

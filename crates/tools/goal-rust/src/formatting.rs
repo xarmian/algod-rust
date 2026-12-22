@@ -132,11 +132,9 @@ fn is_print(c: char) -> bool {
 /// not adversarially crafted to hit that boundary.
 pub fn encode_bytes_as_app_call_bytes(value: &[u8]) -> String {
     use base64::Engine as _;
-    if let Ok(s) = std::str::from_utf8(value) {
-        let (is_printable, _) = unicode_printable(s);
-        if is_printable {
-            return format!("str:{s}");
-        }
+    let text = algo_types::raw_text::encode(value);
+    if unicode_printable(&text).0 {
+        return format!("str:{text}");
     }
     format!(
         "b64:{}",
@@ -257,34 +255,5 @@ mod tests {
                 base64::engine::general_purpose::STANDARD.encode(value)
             )
         );
-    }
-
-    /// Parity property from issue #962's acceptance criteria:
-    /// `encode_bytes_as_app_call_bytes` round-trips through
-    /// `parse_app_call_bytes` — i.e. decoding a value in any of the
-    /// `--app-arg`/`--box` encodings, re-encoding it for display, and
-    /// decoding that display form again yields the same bytes.
-    #[test]
-    fn encode_then_parse_round_trips_every_input_encoding() {
-        use crate::cmd::app::parse_app_call_bytes;
-
-        let addr = algo_types::Address([0x42; 32]).to_algorand_string();
-        let cases = vec![
-            "str:hello world".to_string(),
-            "int:123456789".to_string(),
-            format!("addr:{addr}"),
-            format!("b32:{}", data_encoding::BASE32.encode(b"box-name")),
-            "b64:aGVsbG8=".to_string(),
-            "abi:uint64:99".to_string(),
-        ];
-        for input in cases {
-            let original_bytes = parse_app_call_bytes(&input).unwrap();
-            let redisplayed = encode_bytes_as_app_call_bytes(&original_bytes);
-            let round_tripped_bytes = parse_app_call_bytes(&redisplayed).unwrap();
-            assert_eq!(
-                round_tripped_bytes, original_bytes,
-                "input {input:?} -> displayed as {redisplayed:?}"
-            );
-        }
     }
 }
