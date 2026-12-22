@@ -888,7 +888,7 @@ none does). Unit tests: `python3 ops/mixed-cluster/scripts/late_join_test.py`.
 `ARRAY_FORM_SERVER=1` (`consensus-cluster.yml` input `array_form_server`) runs
 `scripts/array_form_server.py` after the negative stage: `scripts/array_form_proxy.py`
 (a `python:3.12-alpine` container on the cluster network) relays to go-node-1 and is
-the only peer of two fresh client nodes, a go v5.1.1 one and an algod-rust one. In
+the only peer of two fresh client nodes, a go v5.1.2 one and an algod-rust one. In
 `blocks: array` mode it answers catchup block requests, over HTTP (`{block, cert}`)
 and over the gossip websocket (`TS` topics `blockData`), with the array form of the
 struct; both clients must stay at round 0. In pass mode both must catch up, then

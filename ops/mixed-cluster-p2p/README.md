@@ -159,7 +159,7 @@ directly-known peer.
 
 `scripts/hostile-p2p.sh` (`make p2p-interop-hostile`, workflow input
 `hostile=yes` of `p2p-consensus-soak.yml`) runs against a running cluster.
-It starts a go v5.1.1 node and an algod-rust node that both listen for P2P,
+It starts a go v5.1.2 node and an algod-rust node that both listen for P2P,
 and drives them with `algo-p2p-hostile`
 (`crates/tools/algo-agreement-fuzz/src/bin/algo-p2p-hostile.rs`):
 
@@ -184,7 +184,7 @@ and drives them with `algo-p2p-hostile`
 
 - It starts two catchpoint relays that listen for P2P, with
   `EnableGossipService` false, `CatchpointInterval` 16 and
-  `CatchpointTracking` 2: one go v5.1.1, one algod-rust. Both sync from
+  `CatchpointTracking` 2: one go v5.1.2, one algod-rust. Both sync from
   go-node-1.
 - When both have a catchpoint for the same round (the first is round 336,
   after the 320-round catchpoint lookback, about 20 minutes), their labels

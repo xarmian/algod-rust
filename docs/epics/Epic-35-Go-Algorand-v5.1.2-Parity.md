@@ -91,34 +91,37 @@ re-verification: #2820 (crypto), #2821 (txn_core), #2822 (daemon_node), #2823
 
 ## Stage 6 — Sub-issues (dependency order)
 
-- [ ] #2799 — pin sweep + `repin`
-- [ ] #2800 — ML-DSA native accounts (consensus params first)
-- [ ] #2801 — state-proof required fields
-- [ ] #2802 — state-proof verifier order / cache
-- [ ] #2803 — payset inner-txn nesting cap
-- [ ] #2804 — deferred payload decode-once / canonical check
-- [ ] #2805 — agreement restart / crash-state
-- [ ] #2806 — crypto verifier quit
-- [ ] #2807 — inner-error attrs / approval-program-hash
-- [ ] #2808 — txpool
-- [ ] #2809 — txHandler / bridge limiter
-- [ ] #2810 — WS incoming limits / 412 / ReadTimeout
-- [ ] #2811 — per-origin accept limit
-- [ ] #2812 — rpcs deadlines / block memory
-- [ ] #2813 — wsPeer / Respond / netprio
-- [ ] #2814 — rate limiter / IsEmpty
-- [ ] #2815 — DHT address filter
-- [ ] #2816 — P2P stream setup
-- [ ] #2817 — P2P protection
-- [ ] #2818 — algokey
-- [ ] #2819 — kmd swagger
-- [ ] #2820–#2826 — residual test-parity re-verification
+- [x] #2799 — pin sweep + `repin`
+- [x] #2800 — ML-DSA native accounts (consensus params first)
+- [x] #2801 — state-proof required fields
+- [x] #2802 — state-proof verifier order / cache
+- [x] #2803 — payset inner-txn nesting cap
+- [x] #2804 — deferred payload decode-once / canonical check
+- [x] #2805 — agreement restart / crash-state
+- [x] #2806 — crypto verifier quit
+- [x] #2807 — inner-error attrs / approval-program-hash
+- [x] #2808 — txpool
+- [x] #2809 — txHandler / bridge limiter
+- [x] #2810 — WS incoming limits / 412 / ReadTimeout
+- [x] #2811 — per-origin accept limit
+- [x] #2812 — rpcs deadlines / block memory
+- [x] #2813 — wsPeer / Respond / netprio
+- [x] #2814 — rate limiter / IsEmpty
+- [x] #2815 — DHT address filter
+- [x] #2816 — P2P stream setup
+- [x] #2817 — P2P protection
+- [x] #2818 — algokey
+- [x] #2819 — kmd swagger
+- [x] #2834 — effects of earlier group members when executing a group (found in #2803)
+- [x] #2838 — stake-priority handshake (found in #2813)
+- [x] #2839 — close tx-backlog reservations with the connection (found in #2814)
+- [x] #2820–#2826 — residual test-parity re-verification
 
 ## Epic-level acceptance criteria
 
-- [ ] No `phase:27` issue open.
-- [ ] `python3 scripts/phase17_parity_delta.py check --tag v5.1.2-stable --go-algorand ../go-algorand` exits 0 (map pinned to v5.1.2-stable, complete, not-implemented = missing-test = unclassified = 0, partial = 0 except the 3 accepted named rows).
-- [ ] Live dual-node REST conformance and mixed-cluster soak green against go `v5.1.2-stable`.
-- [ ] `docs/PHASE27_VALIDATION.md` written; CLAUDE.md pin + Phase 17 sentence refreshed.
-- [ ] Close-out completeness re-check of the upstream releases page (re-derive `TAGS_IN_RANGE`).
-- [ ] No new `DIV-` register entries (DIV-001 Falcon evidence untouched by this range).
+- [x] No `phase:27` issue open.
+- [x] `python3 scripts/phase17_parity_delta.py check --tag v5.1.2-stable --go-algorand ../go-algorand` exits 0 (map pinned to v5.1.2-stable, complete, not-implemented = missing-test = unclassified = 0, partial = 0 except the 3 accepted named rows).
+- [x] Live dual-node REST conformance and mixed-cluster soak green against go `v5.1.2-stable`.
+- [x] `docs/PHASE27_VALIDATION.md` written; CLAUDE.md pin + Phase 17 sentence refreshed.
+- [x] Close-out completeness re-check of the upstream releases page (re-derive `TAGS_IN_RANGE`).
+- [x] No new `DIV-` register entries (DIV-001 Falcon evidence untouched by this range).

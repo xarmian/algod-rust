@@ -209,7 +209,7 @@ jobs:
           done
           make p2p-interop-status
 
-      # Issue #2698 item 1: a hostile libp2p peer against a go v5.1.1 and an
+      # Issue #2698 item 1: a hostile libp2p peer against a go v5.1.2 and an
       # algod-rust P2P node of this cluster (per-peer stream caps, the 10 s
       # handshake / request deadlines, closeWithoutStream). Opt-in.
       - name: Tier 1 — hostile P2P peer (#2698 item 1)
