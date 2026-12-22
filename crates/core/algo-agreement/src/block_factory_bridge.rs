@@ -107,14 +107,6 @@ impl BlockFactoryBridge {
             proposal_assembly_duration: DEFAULT_PROPOSAL_ASSEMBLY_DURATION,
         }
     }
-
-    /// Create a new bridge with a custom assembly duration.
-    pub fn with_duration(pool: Arc<TransactionPool>, duration: Duration) -> Self {
-        Self {
-            pool,
-            proposal_assembly_duration: duration,
-        }
-    }
 }
 
 impl BlockFactory for BlockFactoryBridge {

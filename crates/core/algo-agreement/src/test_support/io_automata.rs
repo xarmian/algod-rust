@@ -34,7 +34,6 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use algo_types::{ConsensusParams, Round};
 
-use crate::actions::Action;
 use crate::events::{Event, EventType, ThresholdEvent};
 use crate::player::Player;
 use crate::proposal_store::BlockAssembler;
@@ -114,11 +113,6 @@ impl IoAutomataConcretePlayer {
     /// Borrow the underlying router.
     pub fn router(&self) -> &RootRouter {
         &self.router
-    }
-
-    /// Borrow the underlying router mutably. Used by setup helpers.
-    pub fn router_mut(&mut self) -> &mut RootRouter {
-        &mut self.router
     }
 
     /// Borrow the recorded trace.
@@ -372,7 +366,3 @@ impl IoAutomataConcretePlayer {
             .force_freshest_for_test(te);
     }
 }
-
-// Eagerly drop unused imports if the actions module is later restructured.
-#[allow(dead_code)]
-fn _action_lints(_: &Action) {}

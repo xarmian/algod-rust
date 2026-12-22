@@ -113,9 +113,6 @@ pub trait EvalTracer {
     /// Called before a block is evaluated.
     fn before_block(&mut self, _round: u64) {}
 
-    /// Called after a block has been evaluated.
-    fn after_block(&mut self, _round: u64) {}
-
     /// Called before a transaction group is executed (top-level or inner).
     fn before_txn_group(&mut self, _group_size: usize, _app_calls: usize) {}
 

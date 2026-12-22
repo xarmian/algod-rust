@@ -305,21 +305,6 @@ impl VoteTrackerRound {
         Event::Empty(EmptyEvent)
     }
 
-    /// Returns the NextThresholdStatusEvent for a specific period.
-    ///
-    /// This is a convenience method for direct queries to a period tracker.
-    pub fn next_threshold_status(&mut self, period: Period) -> NextThresholdStatusEvent {
-        let period_tracker = self.tracker_for_period(period);
-        let result = period_tracker.handle(
-            &Event::NextThresholdStatusRequest(crate::events::NextThresholdStatusRequestEvent),
-            &ConsensusParams::default(),
-        );
-        match result {
-            Event::NextThresholdStatus(status) => status,
-            _ => NextThresholdStatusEvent::default(),
-        }
-    }
-
     /// Returns the FreshestBundleEvent for this round.
     pub fn freshest_bundle(&self) -> FreshestBundleEvent {
         FreshestBundleEvent {

@@ -886,16 +886,6 @@ impl PeerHandle {
         &self.version
     }
 
-    /// Override the timeout used for unicast requests.
-    ///
-    /// This allows callers to set a shorter timeout (e.g. 4s for block
-    /// fetching) after construction.  The timeout is applied inside
-    /// [`UnicastPeer::request()`] so that cleanup of pending tracker
-    /// entries happens correctly even on timeout.
-    pub fn set_request_timeout(&mut self, timeout: Duration) {
-        self.request_timeout = timeout;
-    }
-
     /// Returns the currently configured request timeout.
     pub fn request_timeout(&self) -> Duration {
         self.request_timeout

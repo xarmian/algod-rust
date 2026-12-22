@@ -210,11 +210,6 @@ impl InMemoryPageCommitter {
         self.pages.lock().unwrap().len()
     }
 
-    /// Total `load_page` invocations across every page id.
-    pub fn total_load_page_calls(&self) -> u64 {
-        self.load_page_hits.lock().unwrap().values().sum()
-    }
-
     /// Per-page `load_page` invocation counts.
     pub fn load_page_hits(&self) -> HashMap<u64, u64> {
         self.load_page_hits.lock().unwrap().clone()
@@ -420,9 +415,7 @@ impl MerkleTrieCache {
     }
 
     /// Set the in-memory node-count target used by [`MerkleTrieCache::evict`].
-    /// Production calls this on every load to apply
-    /// `SqliteLedger::trie_cache_target` (default
-    /// [`DEFAULT_CACHED_NODES_TARGET`]). Tests use a small value
+    /// Production applies [`DEFAULT_CACHED_NODES_TARGET`] on every load. Tests use a small value
     /// (e.g. 200) to make the eviction path testable.
     pub fn set_cache_target(&mut self, target: usize) {
         self.cached_node_count_target = target;

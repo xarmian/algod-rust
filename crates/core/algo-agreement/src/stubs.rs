@@ -297,28 +297,6 @@ impl StubLedger {
     pub fn get_ensured_digests(&self) -> Vec<Certificate> {
         self.ensured_digests.lock().unwrap().clone()
     }
-
-    /// Advance the stub ledger to the given round and fire any pending
-    /// round-notify waiters whose requested round has been reached.
-    ///
-    /// This is a test helper that mirrors the real ledger's round advancement
-    /// triggered by `ensure_block`.
-    pub fn advance_round(&mut self, new_next_round: Round) {
-        self.next_rnd = new_next_round;
-
-        // Drain waiters whose requested round is now available
-        // (i.e., requested_round < new_next_round, since next_round = latest + 1).
-        let mut waiters = self.round_waiters.lock().unwrap();
-        waiters.retain(|(requested_round, sender)| {
-            if requested_round.0 < new_next_round.0 {
-                // Round is available — fire the notification.
-                let _ = sender.send(*requested_round);
-                false // remove from list
-            } else {
-                true // keep waiting
-            }
-        });
-    }
 }
 
 impl LedgerReader for StubLedger {

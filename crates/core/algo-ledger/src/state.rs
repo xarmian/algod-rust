@@ -196,10 +196,6 @@ impl LedgerState {
         self.accounts.get(addr)
     }
 
-    pub fn get_account_mut(&mut self, addr: &Address) -> Option<&mut AccountData> {
-        self.accounts.get_mut(addr)
-    }
-
     /// Get a mutable reference to the account, inserting a default if missing.
     pub fn get_or_default_account_mut(&mut self, addr: &Address) -> &mut AccountData {
         self.accounts.entry(*addr).or_default()

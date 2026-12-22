@@ -5506,6 +5506,17 @@ impl PoolLedgerAdapter {
 }
 
 impl algo_pool::traits::PoolLedger for PoolLedgerAdapter {
+    fn pin_verified(&self, tx_group: &[algo_types::SignedTransaction]) {
+        if let Err(e) = self.verified_txn_cache.pin(tx_group) {
+            info!("unable to pin transaction: {e}");
+        }
+    }
+
+    fn update_pinned_verified(&self, pending: &HashMap<Digest, algo_types::SignedTransaction>) {
+        // go ignores the error: a group not in the cache is verified again.
+        let _ = self.verified_txn_cache.update_pinned(pending);
+    }
+
     fn latest(&self) -> Round {
         self.ledger
             .lock()

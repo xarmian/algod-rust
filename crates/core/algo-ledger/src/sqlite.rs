@@ -2724,16 +2724,9 @@ pub struct SqliteLedger {
     trie: Option<crate::merkle_trie::MerkleTrie>,
     /// Pre-mutation records for trie updates.
     pre_mutations: Vec<SqlitePreMutation>,
-    /// Eviction target for the trie's in-memory page cache. `None` →
-    /// [`crate::merkle_cache::DEFAULT_CACHED_NODES_TARGET`] (9000,
-    /// matching go-algorand's `TrieCachedNodesCount`). Applied at
-    /// `load_trie` time and to any trie set via `enable_trie` /
-    /// `rebuild_trie_from_db`. PLAN-144 TASK-147.
-    trie_cache_target: Option<usize>,
     /// Whether the trie's LRU page cache eviction is disabled — go's
     /// `DisableLedgerLRUCache` (`config.Local`, issue #749). Applied
-    /// alongside `trie_cache_target` at `load_trie` time and to any trie
-    /// set via `enable_trie` / `rebuild_trie_from_db`.
+    /// at `load_trie` time and to any trie set via `enable_trie` / `rebuild_trie_from_db`.
     lru_cache_disabled: bool,
     /// go's `config.Local.MaxAcctLookback` (default 4): how far go's tracker
     /// `dbRound` trails the latest round (`produceCommittingTask`:
@@ -3648,7 +3641,6 @@ impl SqliteLedger {
             read_cache: Default::default(),
             trie: None,
             pre_mutations: Vec::new(),
-            trie_cache_target: None,
             lru_cache_disabled: false,
             max_acct_lookback: DEFAULT_MAX_ACCT_LOOKBACK,
             delta_cache: crate::delta_cache::DeltaCache::with_default_window(),
@@ -4329,18 +4321,6 @@ impl SqliteLedger {
         Ok(())
     }
 
-    /// Commit the current block-level transaction and flush chain state.
-    /// Override the in-memory page-cache size for the trie. Takes
-    /// effect immediately on the currently loaded trie (if any) and is
-    /// applied to any future trie reloaded via `load_trie` /
-    /// `enable_trie`. Eviction occurs at the end of every successful
-    /// [`SqliteLedger::commit_block`] so the in-memory cache is
-    /// bounded by `target` after every block. PLAN-144 TASK-147.
-    pub fn set_trie_cache_target(&mut self, target: usize) {
-        self.trie_cache_target = Some(target);
-        self.apply_trie_cache_target();
-    }
-
     /// Enable/disable the trie's LRU page-cache eviction — go's
     /// `DisableLedgerLRUCache` (`config.Local`, issue #749). Takes effect
     /// immediately on the currently loaded trie (if any) and is applied to
@@ -4406,15 +4386,12 @@ impl SqliteLedger {
         )
     }
 
-    /// Apply the configured `trie_cache_target` (or
-    /// [`crate::merkle_cache::DEFAULT_CACHED_NODES_TARGET`] when unset)
-    /// and `lru_cache_disabled` to the currently loaded trie, if any.
+    /// Apply [`crate::merkle_cache::DEFAULT_CACHED_NODES_TARGET`] (go's
+    /// `TrieCachedNodesCount`) and `lru_cache_disabled` to the currently
+    /// loaded trie, if any.
     fn apply_trie_cache_target(&mut self) {
-        let target = self
-            .trie_cache_target
-            .unwrap_or(crate::merkle_cache::DEFAULT_CACHED_NODES_TARGET);
         if let Some(t) = self.trie.as_mut() {
-            t.set_cache_target(target);
+            t.set_cache_target(crate::merkle_cache::DEFAULT_CACHED_NODES_TARGET);
             t.set_lru_disabled(self.lru_cache_disabled);
         }
     }
@@ -6139,10 +6116,6 @@ impl SqliteLedger {
         Ok(raw.map(|v| v as u64))
     }
 
-    /// Result of cross-file (tracker vs `blockdb`) consistency checks
-    /// at startup. See [`Self::reconcile_cross_file`].
-    fn _consistency_state_doc(&self) {}
-
     /// Inspect the tracker / block-DB round pair and report the disk-
     /// layout state.
     ///
@@ -7590,39 +7563,6 @@ impl SqliteLedger {
     #[allow(dead_code)] // Used by catchpoint importer (Wave 2+).
     pub(crate) fn conn(&self) -> &Connection {
         &self.conn
-    }
-
-    /// Create all catchpoint staging tables in a single transaction.
-    ///
-    /// These tables mirror the Go `catchpoint*` staging tables used during
-    /// catchpoint import. Data is staged here before the cutover to live tables.
-    pub fn create_catchpoint_staging_tables(&self) -> Result<(), AlgoError> {
-        self.conn
-            .execute_batch(CATCHPOINT_STAGING_TABLES_SQL)
-            .map_err(|e| AlgoError::Ledger {
-                message: format!("create catchpoint staging tables error: {e}"),
-            })
-    }
-
-    /// Drop all catchpoint staging tables.
-    pub fn drop_catchpoint_staging_tables(&self) -> Result<(), AlgoError> {
-        self.conn
-            .execute_batch(
-                "
-                DROP TABLE IF EXISTS catchpointassetcreators;
-                DROP TABLE IF EXISTS catchpointbalances;
-                DROP TABLE IF EXISTS catchpointpendinghashes;
-                DROP TABLE IF EXISTS catchpointaccounthashes;
-                DROP TABLE IF EXISTS catchpointresources;
-                DROP TABLE IF EXISTS catchpointkvstore;
-                DROP TABLE IF EXISTS catchpointonlineaccounts;
-                DROP TABLE IF EXISTS catchpointonlineroundparamstail;
-                DROP TABLE IF EXISTS catchpointstateproofverification;
-                ",
-            )
-            .map_err(|e| AlgoError::Ledger {
-                message: format!("drop catchpoint staging tables error: {e}"),
-            })
     }
 }
 
@@ -19836,7 +19776,6 @@ mod tests {
             read_cache: _,    // dropped at every block boundary and rollback
             trie: _,          // reloaded by rollback
             pre_mutations: _, // cleared by rollback
-            trie_cache_target: _,
             lru_cache_disabled: _,
             max_acct_lookback: _, // node config, not block-scoped
             delta_cache: _,

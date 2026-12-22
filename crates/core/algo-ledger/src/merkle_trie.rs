@@ -198,11 +198,6 @@ impl TrieNode {
             .binary_search_by_key(&b, |c| c.hash_index)
             .unwrap_or_else(|i| i)
     }
-
-    /// Reset hash invalidation tracking. Kept for API compatibility with the
-    /// previous design's `invalidate()`; under the cache-based design,
-    /// dirty tracking lives at the trie level, not per-node.
-    pub fn invalidate(&mut self) {}
 }
 
 /// Build a "missing node" `AlgoError` for an id the trie's algorithm
