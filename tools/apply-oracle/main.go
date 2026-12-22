@@ -39,7 +39,8 @@
 // `circulation` it prints the online stake of rounds (circulation.go): the
 // fixture `circulation_go.jsonl.gz`. With
 // `damaged` it prints what a block gives that needs an unreadable row
-// (damaged.go): the fixture `damaged_go.jsonl.gz`.
+// (damaged.go): the fixture `damaged_go.jsonl.gz`. With `rows` it prints
+// the rows of `resources` (rows.go): `resource_rows_go.jsonl.gz`.
 package main
 
 import (
@@ -439,6 +440,10 @@ func print(line any) {
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "circulation" {
 		circulation()
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "rows" {
+		rows()
 		return
 	}
 	if len(os.Args) > 1 && os.Args[1] == "damaged" {

@@ -1044,6 +1044,76 @@ fn delete_empty_account_rows_once(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+const EMPTY_RESOURCE_ROWS_FLAGGED_MARKER: &str = "algod_rust_empty_resource_rows_flagged_v1";
+
+/// Before issue #2900 a row whose fields are all zero (an opt-in without a
+/// balance or a local state) lacked go's `EmptyAsset` or `EmptyApp` flag, and
+/// stood for nothing. Give such rows their flag once per database, and drop the
+/// accounts trie, which has their old hashes: [`SqliteLedger::load_trie`]
+/// builds it anew. A `catchpointstate` marker (go ignores unknown keys) records
+/// it.
+fn flag_empty_resource_rows_once(conn: &Connection) -> Result<(), AlgoError> {
+    let failed = |e: rusqlite::Error| tracker_error(format!("flag the empty resources: {e}"));
+    let done: Option<i64> = conn
+        .query_row(
+            "SELECT intval FROM catchpointstate WHERE id = ?1",
+            [EMPTY_RESOURCE_ROWS_FLAGGED_MARKER],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(failed)?;
+    if done == Some(1) {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction().map_err(failed)?;
+    // Without fields a row has its flags (`y`) and its round (`z`), at most.
+    let rows: Vec<(i64, i64, i64, Vec<u8>)> = tx
+        .prepare(
+            "SELECT addrid, aidx, ctype, data FROM resources WHERE length(data) BETWEEN 1 AND 16",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect()
+        })
+        .map_err(failed)?;
+    let mut flagged = 0;
+    for (addrid, aidx, ctype, data) in rows {
+        // A damaged row stops whoever reads it, not the opening.
+        let Ok(mut row) = decode_resource(&data) else {
+            continue;
+        };
+        if row.is_asset() || row.is_app() || !(row.is_holding() || row.is_owning()) {
+            continue;
+        }
+        row.resource_flags |= match ctype {
+            CTYPE_ASSET => algo_codec::resource_flags::EMPTY_ASSET,
+            CTYPE_APP => algo_codec::resource_flags::EMPTY_APP,
+            _ => continue,
+        };
+        flagged += tx
+            .execute_cached(
+                "UPDATE resources SET data = ?3 WHERE addrid = ?1 AND aidx = ?2",
+                params![
+                    addrid,
+                    aidx,
+                    algo_codec::canonical_encode_resources_data(&row)
+                ],
+            )
+            .map_err(failed)?;
+    }
+    if flagged > 0 {
+        tx.execute("DELETE FROM accounthashes", [])
+            .map_err(failed)?;
+        tracing::info!(flagged, "flagged the rows of empty assets and apps");
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO catchpointstate (id, intval) VALUES (?1, 1)",
+        [EMPTY_RESOURCE_ROWS_FLAGGED_MARKER],
+    )
+    .map_err(failed)?;
+    tx.commit().map_err(failed)
+}
+
 /// Upgrade pre-G5 Rust DBs whose `resources.ctype` was declared `INTEGER`
 /// (nullable) to Go's post-migration shape `INTEGER NOT NULL DEFAULT -1`.
 /// SQLite can't change a column's `NOT NULL` in place, so we rebuild the
@@ -1190,6 +1260,12 @@ pub(crate) fn encode_account_data(acct: &AccountData) -> Vec<u8> {
 }
 
 pub(crate) fn decode_account_data(data: &[u8]) -> Result<AccountData, AlgoError> {
+    if data.is_empty() {
+        return Err(row_error(
+            "accountbase",
+            "account exists but has no data in the database",
+        ));
+    }
     let d = msgp_compat::decode_base_account_data(data).map_err(|e| row_error("accountbase", e))?;
     Ok(AccountData {
         status: AccountStatus::from(d.status),
@@ -1227,7 +1303,7 @@ fn set<const N: usize>(bytes: [u8; N]) -> Option<[u8; N]> {
     (bytes != [0; N]).then_some(bytes)
 }
 
-fn row_error(table: &str, e: crate::catchpoint::CatchpointError) -> AlgoError {
+fn row_error(table: &str, e: impl std::fmt::Display) -> AlgoError {
     AlgoError::Ledger {
         message: format!("decode {table} data error: {e}"),
     }
@@ -1247,17 +1323,6 @@ fn decode_resource(data: &[u8]) -> Result<CatchpointResourcesData, AlgoError> {
 
 fn decode_teal_key_value(raw: &[u8]) -> Result<BTreeMap<Vec<u8>, TealValue>, AlgoError> {
     msgp_compat::decode_teal_key_value(raw).map_err(|e| row_error("resources", e))
-}
-
-/// go's `ResourcesData.IsHolding`: the row has the asset holding or the local
-/// state of its account.
-fn is_holding(d: &CatchpointResourcesData) -> bool {
-    d.resource_flags & algo_codec::resource_flags::NOT_HOLDING == 0
-}
-
-/// go's `ResourcesData.IsOwning`: the row has the parameters of the asset or app.
-fn is_owning(d: &CatchpointResourcesData) -> bool {
-    d.resource_flags & algo_codec::resource_flags::OWNERSHIP != 0
 }
 
 /// Encode `account`'s online-relevant fields to the byte form stored in
@@ -1349,26 +1414,10 @@ pub(crate) fn decode_online_account_data(data: &[u8]) -> Result<AccountData, Alg
 // Resource msgpack helpers
 // ---------------------------------------------------------------------------
 
-pub fn encode_asset_holding_with_round(h: &AssetHolding, update_round: u64) -> Vec<u8> {
-    // Delegate to the canonical Go-compatible encoder. The output BLOB
-    // is byte-identical to what go-algorand's `trackerdb.ResourcesData.MarshalMsg`
-    // would write for the equivalent struct value, modulo Go's omitempty
-    // defaults (e.g. a zero-balance opt-in encodes to `{}`).
-    // PLAN-189 / TASK-191.
-    let rd = algo_codec::ResourcesData {
-        amount: h.amount,
-        frozen: h.frozen,
-        resource_flags: algo_codec::resource_flags::HOLDING,
-        update_round,
-        ..Default::default()
-    };
-    algo_codec::canonical_encode_resources_data(&rd)
-}
-
 /// The asset holding of a `resources` row, if it has any.
 pub(crate) fn decode_asset_holding(data: &[u8]) -> Result<Option<AssetHolding>, AlgoError> {
     let d = decode_resource(data)?;
-    if !is_holding(&d) {
+    if !(d.is_asset() && d.is_holding()) {
         return Ok(None);
     }
     Ok(Some(AssetHolding {
@@ -1377,40 +1426,10 @@ pub(crate) fn decode_asset_holding(data: &[u8]) -> Result<Option<AssetHolding>, 
     }))
 }
 
-pub fn encode_asset_params_with_round(
-    p: &AssetParams,
-    creator: &Address,
-    update_round: u64,
-) -> Vec<u8> {
-    // Delegate to canonical encoder. Note: creator is NOT part of the
-    // BLOB — go-algorand stores creator in the `assetcreators` table,
-    // not in `resources.data`. We accept it in the signature only to
-    // match the legacy ABI; it's intentionally unused.
-    // PLAN-189 / TASK-191.
-    let _ = creator;
-    let rd = algo_codec::ResourcesData {
-        total: p.total,
-        decimals: p.decimals,
-        default_frozen: p.default_frozen,
-        unit_name: p.unit_name.clone(),
-        asset_name: p.asset_name.clone(),
-        url: p.url.clone(),
-        metadata_hash: p.metadata_hash.unwrap_or([0u8; 32]),
-        manager: p.manager.map(|a| a.0).unwrap_or([0u8; 32]),
-        reserve: p.reserve.map(|a| a.0).unwrap_or([0u8; 32]),
-        freeze: p.freeze.map(|a| a.0).unwrap_or([0u8; 32]),
-        clawback: p.clawback.map(|a| a.0).unwrap_or([0u8; 32]),
-        resource_flags: algo_codec::resource_flags::OWNERSHIP,
-        update_round,
-        ..Default::default()
-    };
-    algo_codec::canonical_encode_resources_data(&rd)
-}
-
 /// The asset parameters of a `resources` row, if it has any.
 pub(crate) fn decode_asset_params(data: &[u8]) -> Result<Option<AssetParams>, AlgoError> {
     let d = decode_resource(data)?;
-    if !is_owning(&d) {
+    if !(d.is_asset() && d.is_owning()) {
         return Ok(None);
     }
     Ok(Some(AssetParams {
@@ -1428,19 +1447,11 @@ pub(crate) fn decode_asset_params(data: &[u8]) -> Result<Option<AssetParams>, Al
     }))
 }
 
-pub fn encode_app_params_with_round(p: &AppParams, update_round: u64) -> Vec<u8> {
-    // Delegate to canonical encoder. PLAN-189 / TASK-192.
-    //
-    // Field layout changes from the legacy hand-rolled encoder:
-    //   local_state_schema   t (nested {nui,nbs})  →  t (nui u64), u (nbs u64)
-    //   global_state_schema  u (nested {nui,nbs})  →  v (nui u64), w (nbs u64)
-    //   extra_program_pages  v (u64)               →  x (u64)
-    //   y (resource_flags)   4 (legacy OWNERSHIP)  →  2 (canonical OWNERSHIP)
-    //   global_state         encoded with binary keys (rmpv Map)
-    //                                              →  encoded with string keys
-    //                                                 (Go's `map[string]TealValue`)
-    let rd = build_app_resource_data(None, Some(p), update_round);
-    algo_codec::canonical_encode_resources_data(&rd)
+/// The flags of a row which has the holding (local state) and the parameters,
+/// but for [`algo_codec::resource_flags::EMPTY_ASSET`] and `EMPTY_APP`.
+fn resource_flags(holding: bool, params: bool) -> u8 {
+    use algo_codec::resource_flags::{HOLDING, NOT_HOLDING, OWNERSHIP};
+    (if holding { HOLDING } else { NOT_HOLDING }) | (if params { OWNERSHIP } else { 0 })
 }
 
 /// Build a canonical `algo_codec::ResourcesData` carrying the union of
@@ -1456,13 +1467,7 @@ pub fn build_app_resource_data(
         ..Default::default()
     };
 
-    rd.resource_flags = match (local_state.is_some(), params.is_some()) {
-        (true, true) => algo_codec::resource_flags::OWNERSHIP,
-        (false, true) => {
-            algo_codec::resource_flags::NOT_HOLDING | algo_codec::resource_flags::OWNERSHIP
-        }
-        (true, false) | (false, false) => algo_codec::resource_flags::HOLDING,
-    };
+    rd.resource_flags = resource_flags(local_state.is_some(), params.is_some());
 
     if let Some(s) = local_state {
         rd.schema_num_uint = s.schema.num_uint;
@@ -1488,6 +1493,10 @@ pub fn build_app_resource_data(
         rd.family_box_access = p.family_box_access;
     }
 
+    if rd.is_empty_app_fields() {
+        rd.resource_flags |= algo_codec::resource_flags::EMPTY_APP;
+    }
+
     rd
 }
 
@@ -1497,7 +1506,7 @@ pub(crate) fn decode_app_params(
     creator: Address,
 ) -> Result<Option<AppParams>, AlgoError> {
     let d = decode_resource(data)?;
-    if !is_owning(&d) {
+    if !(d.is_app() && d.is_owning()) {
         return Ok(None);
     }
     Ok(Some(AppParams {
@@ -1521,31 +1530,10 @@ pub(crate) fn decode_app_params(
     }))
 }
 
-pub fn encode_app_local_state_with_round(s: &AppLocalState, update_round: u64) -> Vec<u8> {
-    // Delegate to canonical encoder. PLAN-189 / TASK-193.
-    //
-    // Field layout changes from the legacy hand-rolled encoder:
-    //   schema.num_uint        p.nui (nested submap)  →  n (u64)
-    //   schema.num_byte_slice  p.nbs (nested submap)  →  o (u64)
-    //   key_value              s (rmpv Map, BIN keys) →  p (rmpv Map, STR keys
-    //                                                       per Go's
-    //                                                       `map[string]TealValue`)
-    //   y (resource_flags)     1 (legacy HOLDING bit) →  0 (canonical HOLDING,
-    //                                                       omitted by canonical
-    //                                                       encoder)
-    //
-    // The standalone local-state row's canonical `y` is HOLDING (0), which
-    // the canonical encoder omits via add_u64; the resulting blob can be
-    // an empty map `{}` for an opted-in account with zero schema and no
-    // kv entries. Its flags still say that it holds.
-    let rd = build_app_resource_data(Some(s), None, update_round);
-    algo_codec::canonical_encode_resources_data(&rd)
-}
-
 /// The local state of a `resources` row, if it has any.
 pub(crate) fn decode_app_local_state(data: &[u8]) -> Result<Option<AppLocalState>, AlgoError> {
     let d = decode_resource(data)?;
-    if !is_holding(&d) {
+    if !(d.is_app() && d.is_holding()) {
         return Ok(None);
     }
     Ok(Some(AppLocalState {
@@ -1571,13 +1559,7 @@ pub fn build_asset_resource_data(
         ..Default::default()
     };
 
-    rd.resource_flags = match (holding.is_some(), params.is_some()) {
-        (true, true) => algo_codec::resource_flags::OWNERSHIP,
-        (false, true) => {
-            algo_codec::resource_flags::NOT_HOLDING | algo_codec::resource_flags::OWNERSHIP
-        }
-        (true, false) | (false, false) => algo_codec::resource_flags::HOLDING,
-    };
+    rd.resource_flags = resource_flags(holding.is_some(), params.is_some());
 
     if let Some(h) = holding {
         rd.amount = h.amount;
@@ -1595,6 +1577,10 @@ pub fn build_asset_resource_data(
         rd.reserve = p.reserve.map(|a| a.0).unwrap_or([0u8; 32]);
         rd.freeze = p.freeze.map(|a| a.0).unwrap_or([0u8; 32]);
         rd.clawback = p.clawback.map(|a| a.0).unwrap_or([0u8; 32]);
+    }
+
+    if rd.is_empty_asset_fields() {
+        rd.resource_flags |= algo_codec::resource_flags::EMPTY_ASSET;
     }
 
     rd
@@ -2983,6 +2969,8 @@ impl SqliteLedger {
         normalize_kvstore_nulls(&conn).map_err(|e| AlgoError::Ledger {
             message: format!("kvstore NULL normalization error: {e}"),
         })?;
+
+        flag_empty_resource_rows_once(&conn)?;
 
         // Issue #1707: one-shot repair of stripped-form txtail txids.
         repair_txtail_restored_txids(&conn).map_err(|e| AlgoError::Ledger {
@@ -5929,14 +5917,11 @@ impl SqliteLedger {
     /// Returns [`AccountTotals::default`] (all-zero) if the `accounttotals`
     /// row hasn't been seeded yet (fresh/catchpoint-only ledger) — matching
     /// [`Self::online_stake`]/[`Self::participating_money`]'s same
-    /// "unseeded ⇒ zero" convention, and if the query itself fails (should
-    /// not happen outside catastrophic DB corruption) — this is an
-    /// infallible accessor by design (mirroring `rewards_level()` and
-    /// friends), so a freak SQL error degrades to zero totals rather than
-    /// panicking or forcing a `Result` onto every caller.
+    /// "unseeded ⇒ zero" convention. A failed query is noted for
+    /// [`LedgerStore::take_fault`].
     pub fn account_totals(&self) -> crate::state_delta::AccountTotals {
         use crate::state_delta::{AccountTotals, AlgoCount};
-        let row: Option<(i64, i64, i64, i64, i64, i64, i64)> = self
+        let row: Result<Option<[i64; 7]>, AlgoError> = self
             .conn
             .query_row_cached(
                 "SELECT online, onlinerewardunits, offline, offlinerewardunits, \
@@ -5944,20 +5929,17 @@ impl SqliteLedger {
                  FROM accounttotals WHERE id = ''",
                 [],
                 |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                    ))
+                    let mut totals = [0; 7];
+                    for (i, total) in totals.iter_mut().enumerate() {
+                        *total = row.get(i)?;
+                    }
+                    Ok(totals)
                 },
             )
             .optional()
-            .unwrap_or(None);
-        let Some((online, online_ru, offline, offline_ru, notpart, notpart_ru, row_level)) = row
+            .map_err(tracker_error);
+        let Some([online, online_ru, offline, offline_ru, notpart, notpart_ru, row_level]) =
+            self.noted(row)
         else {
             return AccountTotals::default();
         };
@@ -6669,66 +6651,52 @@ impl SqliteLedger {
     /// ~0.1% online) held the ledger mutex for minutes (nightly soak
     /// 38364863591, issue #1909 follow-up). The online set is small, so the
     /// index scan plus sort is a few milliseconds.
-    fn online_addresses_after(&self, after: Option<&Address>) -> Vec<[u8; 32]> {
-        let mut out: Vec<[u8; 32]> = Vec::new();
-        let sql = if after.is_some() {
-            "SELECT address FROM accountbase WHERE normalizedonlinebalance > 0 AND address > ?1"
-        } else {
-            "SELECT address FROM accountbase WHERE normalizedonlinebalance > 0"
+    fn online_addresses_after(&self, after: Option<&Address>) -> Result<Vec<[u8; 32]>, AlgoError> {
+        let (address, params) = match after {
+            Some(after) => (" AND address > ?1", vec![after.0.to_vec()]),
+            None => ("", vec![]),
         };
-        let mut stmt = match self.conn.prepare_cached(sql) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!("online_addresses_after: prepare error: {e}");
-                return out;
-            }
-        };
-        fn read_addr(r: &rusqlite::Row<'_>) -> rusqlite::Result<Vec<u8>> {
-            r.get::<_, Vec<u8>>(0)
-        }
-        let mut push = |row: rusqlite::Result<Vec<u8>>| match row
-            .map(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
-        {
-            Ok(Some(a)) => out.push(a),
-            Ok(None) => tracing::error!("online_addresses_after: bad address length"),
-            Err(e) => tracing::error!("online_addresses_after: row read error: {e}"),
-        };
-        match after {
-            Some(a) => match stmt.query_map(params![a.0.to_vec()], read_addr) {
-                Ok(rows) => rows.for_each(&mut push),
-                Err(e) => tracing::error!("online_addresses_after: query error: {e}"),
-            },
-            None => match stmt.query_map([], read_addr) {
-                Ok(rows) => rows.for_each(&mut push),
-                Err(e) => tracing::error!("online_addresses_after: query error: {e}"),
-            },
-        }
+        let mut stmt = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT address FROM accountbase WHERE normalizedonlinebalance > 0{address}"
+            ))
+            .map_err(tracker_error)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params), |r| r.get(0));
+        let mut out: Vec<[u8; 32]> = rows
+            .and_then(|rows| rows.collect())
+            .map_err(tracker_error)?;
         out.sort_unstable();
-        out
+        Ok(out)
+    }
+
+    fn online_accounts_sql(&self) -> Result<Vec<(Address, AccountData)>, AlgoError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT address, data FROM accountbase WHERE normalizedonlinebalance > 0")
+            .map_err(tracker_error)?;
+        let mut rows = stmt.query([]).map_err(tracker_error)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(tracker_error)? {
+            let addr = row.get(0).map_err(tracker_error)?;
+            let data: Vec<u8> = row.get(1).map_err(tracker_error)?;
+            let account = decode_account_data(&data)?;
+            if account.status == AccountStatus::Online {
+                out.push((Address(addr), account));
+            }
+        }
+        Ok(out)
     }
 
     /// The `Online` account stored at `addr` (a point lookup on the unique
-    /// address index), `None` when absent, not online or undecodable.
-    fn online_account_at(&self, addr: &[u8; 32]) -> Option<AccountData> {
-        let data: Option<Vec<u8>> = self
-            .conn
-            .prepare_cached("SELECT data FROM accountbase WHERE address = ?1")
-            .and_then(|mut st| {
-                st.query_row(params![addr.as_slice()], |r| r.get::<_, Option<Vec<u8>>>(0))
-                    .optional()
-            })
-            .map_err(|e| tracing::error!("online_account_at: lookup error: {e}"))
-            .ok()
-            .flatten()
-            .flatten();
-        match decode_account_data(&data?) {
-            Ok(account) if account.status == AccountStatus::Online => Some(account),
-            Ok(_) => None,
-            Err(e) => {
-                tracing::error!("online_account_at: decode error: {e}");
-                None
-            }
-        }
+    /// address index).
+    fn online_account_at(&self, addr: &[u8; 32]) -> Result<Option<AccountData>, AlgoError> {
+        let data: Option<Vec<u8>> = self.row(
+            "SELECT data FROM accountbase WHERE address = ?1",
+            params![addr.as_slice()],
+        )?;
+        let account = data.map(|data| decode_account_data(&data)).transpose()?;
+        Ok(account.filter(|account| account.status == AccountStatus::Online))
     }
 
     /// Keyset page of the ordered online stream (issue #1895): the online
@@ -6741,14 +6709,14 @@ impl SqliteLedger {
         max_rows: usize,
         visit: &mut dyn FnMut(Address, AccountData) -> bool,
     ) -> Option<Address> {
-        let addrs = self.online_addresses_after(after);
+        let addrs = self.noted(self.online_addresses_after(after));
         let mut last: Option<Address> = None;
         for (scanned, addr) in addrs.iter().enumerate() {
             if scanned >= max_rows {
                 return last; // more remain
             }
             last = Some(Address(*addr));
-            if let Some(account) = self.online_account_at(addr) {
+            if let Some(account) = self.noted(self.online_account_at(addr)) {
                 if !visit(Address(*addr), account) {
                     return None;
                 }
@@ -6967,11 +6935,11 @@ impl SqliteLedger {
             .map_err(tracker_error)
     }
 
-    /// Query the creator address from assetcreators for a given asset/app id.
-    fn get_creator_from_assetcreators(&self, id: u64) -> Result<Option<Address>, AlgoError> {
+    /// The creator of the asset or app `id`.
+    fn creator(&self, id: u64, ctype: i64) -> Result<Option<Address>, AlgoError> {
         let creator: Option<[u8; 32]> = self.row(
-            "SELECT creator FROM assetcreators WHERE asset = ?1",
-            params![id as i64],
+            "SELECT creator FROM assetcreators WHERE asset = ?1 AND ctype = ?2",
+            params![id as i64, ctype],
         )?;
         Ok(creator.map(Address))
     }
@@ -6982,7 +6950,7 @@ impl SqliteLedger {
         id: u64,
         ctype: i64,
     ) -> Result<Option<(Address, i64, Vec<u8>)>, AlgoError> {
-        let Some(creator) = self.get_creator_from_assetcreators(id)? else {
+        let Some(creator) = self.creator(id, ctype)? else {
             return Ok(None);
         };
         let Some(rowid) = self.get_rowid(&creator)? else {
@@ -8376,9 +8344,15 @@ impl SqliteLedger {
     }
 
     fn get_app_params_sql(&self, app_id: u64) -> Result<Option<AppParams>, AlgoError> {
-        match self.created_blob(app_id, CTYPE_APP)? {
-            Some((creator, _, data)) => decode_app_params(&data, creator),
-            None => Ok(None),
+        let Some(creator) = self.creator(app_id, CTYPE_APP)? else {
+            return Ok(None);
+        };
+        let data = self.created_blob(app_id, CTYPE_APP)?;
+        match decode_app_params(&data.map(|(.., data)| data).unwrap_or_default(), creator)? {
+            Some(params) => Ok(Some(params)),
+            None => Err(tracker_error(format!(
+                "app {app_id} not found in account {creator}"
+            ))),
         }
     }
 
@@ -9709,53 +9683,7 @@ impl LedgerStore for SqliteLedger {
     // ---- Voters snapshot cache (issue #780) ----
 
     fn online_accounts(&self) -> Vec<(Address, AccountData)> {
-        let mut stmt = match self
-            .conn
-            .prepare("SELECT address, data FROM accountbase WHERE normalizedonlinebalance > 0")
-        {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!("online_accounts: prepare error: {e}");
-                return Vec::new();
-            }
-        };
-        let rows = match stmt.query_map([], |row| {
-            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-        }) {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::error!("online_accounts: query error: {e}");
-                return Vec::new();
-            }
-        };
-
-        let mut out = Vec::new();
-        for row in rows {
-            let (addr_bytes, data) = match row {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::error!("online_accounts: row read error: {e}");
-                    continue;
-                }
-            };
-            let addr_len = addr_bytes.len();
-            let addr_arr: [u8; 32] = match addr_bytes.try_into() {
-                Ok(a) => a,
-                Err(_) => {
-                    tracing::error!("online_accounts: bad address length {addr_len} (expected 32)");
-                    continue;
-                }
-            };
-            match decode_account_data(&data) {
-                Ok(account) => {
-                    if account.status == AccountStatus::Online {
-                        out.push((Address(addr_arr), account));
-                    }
-                }
-                Err(e) => tracing::error!("online_accounts: decode error: {e}"),
-            }
-        }
-        out
+        self.noted(self.online_accounts_sql())
     }
 
     fn for_each_online_account_ordered(&self, visit: &mut dyn FnMut(Address, AccountData) -> bool) {
@@ -9763,8 +9691,8 @@ impl LedgerStore for SqliteLedger {
         // addresses come from the covering partial index and are sorted in
         // memory, the account rows are point-looked-up lazily (see
         // `online_addresses_after` for why not `ORDER BY address`).
-        for addr in self.online_addresses_after(None) {
-            if let Some(account) = self.online_account_at(&addr) {
+        for addr in self.noted(self.online_addresses_after(None)) {
+            if let Some(account) = self.noted(self.online_account_at(&addr)) {
                 if !visit(Address(addr), account) {
                     return;
                 }
@@ -10111,6 +10039,14 @@ pub fn wait_for_pending_catchpoint_export_off_lock(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn asset_row(holding: Option<&AssetHolding>, params: Option<&AssetParams>) -> Vec<u8> {
+        algo_codec::canonical_encode_resources_data(&build_asset_resource_data(holding, params, 0))
+    }
+
+    fn app_row(local: Option<&AppLocalState>, params: Option<&AppParams>) -> Vec<u8> {
+        algo_codec::canonical_encode_resources_data(&build_app_resource_data(local, params, 0))
+    }
 
     // ---------------------------------------------------------------------
     // Periodic AccountUpdates telemetry event (issue #1187)
@@ -10632,78 +10568,123 @@ mod tests {
         buf
     }
 
-    /// go's `IsHolding` and `IsOwning` for each value of the flags, whatever
-    /// else is in the row, and `LookupResources` for a row without data.
+    /// go's `AccountResource` for each value of the flags with a field of an
+    /// asset, of an app or of neither, and `LookupResources` without data.
     #[test]
     fn the_flags_of_a_resources_row_say_what_it_has() {
         let has = |data: &[u8]| {
-            let asset = (
+            let creator = Address::default();
+            [
                 decode_asset_holding(data).unwrap().is_some(),
                 decode_asset_params(data).unwrap().is_some(),
-            );
-            let app = (
                 decode_app_local_state(data).unwrap().is_some(),
-                decode_app_params(data, Address::default())
-                    .unwrap()
-                    .is_some(),
-            );
-            assert_eq!(asset, app);
-            asset
+                decode_app_params(data, creator).unwrap().is_some(),
+            ]
         };
         for flags in 0..16u64 {
-            for field in [None, Some("a"), Some("l"), Some("z")] {
-                let mut pairs: Vec<_> = field.map(|f| (f, 5u64.into())).into_iter().collect();
-                pairs.push(("y", flags.into()));
-                assert_eq!(has(&rmpv_map(&pairs)), (flags & 1 == 0, flags & 2 != 0));
+            for (field, asset, app) in [
+                ("a", true, false),
+                ("l", true, false),
+                ("n", false, true),
+                ("t", false, true),
+                ("z", false, false),
+            ] {
+                let row = rmpv_map(&[(field, 5u64.into()), ("y", flags.into())]);
+                let (holds, owns) = (flags & 1 == 0, flags & 2 != 0);
+                let (asset, app) = (asset || flags & 4 != 0, app || flags & 8 != 0);
+                let want = [asset && holds, asset && owns, app && holds, app && owns];
+                assert_eq!(has(&row), want, "{field} {flags}");
             }
         }
-        assert_eq!(has(&[0x80]), (true, false));
-        assert_eq!(has(&[]), (false, false));
+        assert_eq!(has(&[0x80]), [false; 4]);
+        assert_eq!(has(&[]), [false; 4]);
         assert!(decode_asset_holding(b"\xff\xff").is_err());
+    }
+
+    /// A database from before issue #2900 is repaired when it is opened: its
+    /// opt-ins without a balance are there, and its trie is that of a database
+    /// which always had their flags.
+    #[test]
+    fn rows_of_empty_resources_get_their_flag_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.tracker.sqlite");
+        let addr = Address([7; 32]);
+        let mut ledger = SqliteLedger::open(&path).unwrap();
+        let account = AccountData {
+            micro_algos: 5,
+            ..Default::default()
+        };
+        ledger.set_account(&addr, account);
+        ledger.set_asset_holding(&addr, 1, AssetHolding::default());
+        ledger.set_asset_holding(
+            &addr,
+            2,
+            AssetHolding {
+                amount: 3,
+                frozen: false,
+            },
+        );
+        ledger.set_app_local_state(
+            &addr,
+            3,
+            decode_app_local_state(b"\x81\xa1y\x08").unwrap().unwrap(),
+        );
+        let go = ledger.rebuild_trie_from_db().unwrap().root_hash().unwrap();
+        let rows = |ledger: &SqliteLedger| -> Vec<Vec<u8>> {
+            let mut rows = ledger
+                .conn
+                .prepare("SELECT data FROM resources ORDER BY aidx")
+                .unwrap();
+            let rows = rows.query_map([], |r| r.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        let flagged = rows(&ledger);
+        assert_eq!(
+            flagged,
+            [&b"\x81\xa1y\x04"[..], b"\x81\xa1l\x03", b"\x81\xa1y\x08"]
+        );
+
+        ledger
+            .conn
+            .execute_batch(&format!(
+                "UPDATE resources SET data = x'80' WHERE aidx <> 2;
+                 INSERT INTO resources (addrid, aidx, data, ctype) VALUES (99, 9, x'ff', 0);
+                 INSERT INTO accounthashes (id, data) VALUES (1, x'00');
+                 DELETE FROM catchpointstate WHERE id = '{EMPTY_RESOURCE_ROWS_FLAGGED_MARKER}';"
+            ))
+            .unwrap();
+        assert!(ledger.get_asset_holding(&addr, 1).is_none());
+        drop(ledger);
+
+        let ledger = SqliteLedger::open(&path).unwrap();
+        assert_eq!(rows(&ledger)[..3], flagged);
+        assert!(ledger.get_asset_holding(&addr, 1).is_some());
+        assert!(ledger.get_app_local_state(&addr, 3).is_some());
+        let pages: i64 = ledger
+            .conn
+            .query_row("SELECT count(*) FROM accounthashes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pages, 0, "the trie has the hashes of the old rows");
+        ledger
+            .conn
+            .execute("DELETE FROM resources WHERE addrid = 99", [])
+            .unwrap();
+        let repaired = ledger.rebuild_trie_from_db().unwrap().root_hash().unwrap();
+        assert_eq!(repaired, go);
+
+        // Once: a row that loses its flag later is not repaired.
+        ledger
+            .conn
+            .execute("UPDATE resources SET data = x'80' WHERE aidx = 1", [])
+            .unwrap();
+        drop(ledger);
+        let ledger = SqliteLedger::open(&path).unwrap();
+        assert!(ledger.get_asset_holding(&addr, 1).is_none());
     }
 
     // ---------------------------------------------------------------------
     // Asset encoder canonical delegation (TASK-191)
     // ---------------------------------------------------------------------
-
-    #[test]
-    fn encode_asset_holding_matches_canonical_encoder() {
-        let h = AssetHolding {
-            amount: 1_000_000,
-            frozen: false,
-        };
-        let actual = encode_asset_holding_with_round(&h, 42);
-
-        // Reference: build the equivalent ResourcesData and call
-        // the canonical encoder directly.
-        let rd = algo_codec::ResourcesData {
-            amount: 1_000_000,
-            frozen: false,
-            resource_flags: algo_codec::resource_flags::HOLDING,
-            update_round: 42,
-            ..Default::default()
-        };
-        let expected = algo_codec::canonical_encode_resources_data(&rd);
-
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn encode_asset_holding_default_is_empty_map() {
-        // Canonical zero-balance opt-in: amount=0, frozen=false,
-        // update_round=0 → every field omitempty-dropped → `{}` (0x80).
-        let h = AssetHolding {
-            amount: 0,
-            frozen: false,
-        };
-        let bytes = encode_asset_holding_with_round(&h, 0);
-        assert_eq!(
-            bytes,
-            vec![0x80],
-            "canonical default holding must be empty map"
-        );
-        assert!(decode_asset_holding(&bytes).unwrap().is_some());
-    }
 
     #[test]
     fn encode_asset_holding_round_trip_via_decoder() {
@@ -10726,7 +10707,7 @@ mod tests {
             },
         ];
         for h in cases {
-            let bytes = encode_asset_holding_with_round(&h, 0);
+            let bytes = asset_row(Some(&h), None);
             let decoded = decode_asset_holding(&bytes).expect("decode").unwrap();
             assert_eq!(decoded.amount, h.amount);
             assert_eq!(decoded.frozen, h.frozen);
@@ -10734,47 +10715,7 @@ mod tests {
     }
 
     #[test]
-    fn encode_asset_params_matches_canonical_encoder() {
-        let creator = Address([7u8; 32]);
-        let p = algo_types::AssetParams {
-            total: 1_000_000,
-            decimals: 6,
-            default_frozen: false,
-            unit_name: b"TST".to_vec(),
-            asset_name: b"TestAsset".to_vec(),
-            url: b"https://example".to_vec(),
-            metadata_hash: Some([9u8; 32]),
-            manager: Some(Address([1u8; 32])),
-            reserve: Some(Address([2u8; 32])),
-            freeze: None,
-            clawback: None,
-        };
-        let actual = encode_asset_params_with_round(&p, &creator, 100);
-
-        let rd = algo_codec::ResourcesData {
-            total: 1_000_000,
-            decimals: 6,
-            default_frozen: false,
-            unit_name: b"TST".to_vec(),
-            asset_name: b"TestAsset".to_vec(),
-            url: b"https://example".to_vec(),
-            metadata_hash: [9u8; 32],
-            manager: [1u8; 32],
-            reserve: [2u8; 32],
-            freeze: [0u8; 32],
-            clawback: [0u8; 32],
-            resource_flags: algo_codec::resource_flags::OWNERSHIP,
-            update_round: 100,
-            ..Default::default()
-        };
-        let expected = algo_codec::canonical_encode_resources_data(&rd);
-
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
     fn encode_asset_params_round_trip_via_decoder() {
-        let creator = Address([7u8; 32]);
         let p = algo_types::AssetParams {
             total: 5_000,
             decimals: 2,
@@ -10788,7 +10729,7 @@ mod tests {
             freeze: None,
             clawback: Some(Address([4u8; 32])),
         };
-        let bytes = encode_asset_params_with_round(&p, &creator, 0);
+        let bytes = asset_row(None, Some(&p));
         let decoded = decode_asset_params(&bytes).expect("decode").unwrap();
         assert_eq!(decoded.total, p.total);
         assert_eq!(decoded.decimals, p.decimals);
@@ -10800,95 +10741,9 @@ mod tests {
         assert_eq!(decoded.clawback, p.clawback);
     }
 
-    #[test]
-    fn encode_asset_params_canonical_y_value() {
-        // Canonical OWNERSHIP = 2, NOT legacy 4. The on-disk y byte
-        // must reflect Go's enum value.
-        let creator = Address([7u8; 32]);
-        let p = algo_types::AssetParams {
-            total: 1,
-            ..Default::default()
-        };
-        let bytes = encode_asset_params_with_round(&p, &creator, 0);
-        let val: rmpv::Value = rmpv::decode::read_value(&mut &bytes[..]).expect("decode");
-        let rmpv::Value::Map(pairs) = val else {
-            panic!("not a map")
-        };
-        let y = pairs.iter().find(|(k, _)| k.as_str() == Some("y"));
-        let y_val = y.expect("y present").1.as_u64().expect("y u64");
-        assert_eq!(y_val, 2, "canonical OWNERSHIP = 2");
-    }
-
     // ---------------------------------------------------------------------
     // App params canonical delegation (TASK-192)
     // ---------------------------------------------------------------------
-
-    #[test]
-    fn encode_app_params_matches_canonical_encoder() {
-        let mut global = BTreeMap::new();
-        global.insert(b"k1".to_vec(), TealValue::Uint(42));
-        let p = AppParams {
-            creator: Address([0u8; 32]),
-            approval_program: vec![0x06, 0x81, 0x01],
-            clear_state_program: vec![0x06],
-            global_state: global.clone(),
-            local_state_schema: StateSchema {
-                num_uint: 5,
-                num_byte_slice: 7,
-            },
-            global_state_schema: StateSchema {
-                num_uint: 11,
-                num_byte_slice: 13,
-            },
-            extra_program_pages: 2,
-            ..Default::default()
-        };
-        let actual = encode_app_params_with_round(&p, 99);
-
-        let rd = algo_codec::ResourcesData {
-            approval_program: vec![0x06, 0x81, 0x01],
-            clear_state_program: vec![0x06],
-            global_state: algo_codec::canonical_encode_teal_key_value(&global),
-            local_state_schema_num_uint: 5,
-            local_state_schema_num_byte_slice: 7,
-            global_state_schema_num_uint: 11,
-            global_state_schema_num_byte_slice: 13,
-            extra_program_pages: 2,
-            resource_flags: algo_codec::resource_flags::NOT_HOLDING
-                | algo_codec::resource_flags::OWNERSHIP,
-            update_round: 99,
-            ..Default::default()
-        };
-        let expected = algo_codec::canonical_encode_resources_data(&rd);
-
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn encode_app_params_canonical_y_value() {
-        // Standalone app params row: NOT_HOLDING | OWNERSHIP = 3.
-        let p = AppParams {
-            creator: Address([0u8; 32]),
-            approval_program: vec![0x06],
-            clear_state_program: vec![0x06],
-            global_state: BTreeMap::new(),
-            local_state_schema: StateSchema::default(),
-            global_state_schema: StateSchema::default(),
-            extra_program_pages: 0,
-            ..Default::default()
-        };
-        let bytes = encode_app_params_with_round(&p, 0);
-        let val: rmpv::Value = rmpv::decode::read_value(&mut &bytes[..]).expect("decode");
-        let rmpv::Value::Map(pairs) = val else {
-            panic!("not a map")
-        };
-        let y = pairs.iter().find(|(k, _)| k.as_str() == Some("y"));
-        let y_val = y.expect("y present").1.as_u64().expect("y u64");
-        assert_eq!(
-            y_val, 3,
-            "canonical app params standalone = NOT_HOLDING|OWNERSHIP = 3"
-        );
-    }
 
     #[test]
     fn encode_app_params_round_trip_via_decoder() {
@@ -10913,7 +10768,7 @@ mod tests {
             foreign_box_reads: true,
             family_box_access: true,
         };
-        let bytes = encode_app_params_with_round(&p, 0);
+        let bytes = app_row(None, Some(&p));
         let decoded = decode_app_params(&bytes, p.creator)
             .expect("decode")
             .unwrap();
@@ -10959,7 +10814,7 @@ mod tests {
         };
         assert!(!p.foreign_box_reads);
         assert!(!p.family_box_access);
-        let bytes = encode_app_params_with_round(&p, 0);
+        let bytes = app_row(None, Some(&p));
         let decoded = decode_app_params(&bytes, p.creator)
             .expect("decode")
             .unwrap();
@@ -11093,47 +10948,6 @@ mod tests {
     // App local-state canonical delegation (TASK-193)
     // ---------------------------------------------------------------------
 
-    #[test]
-    fn encode_app_local_state_matches_canonical_encoder() {
-        let mut kv = BTreeMap::new();
-        kv.insert(b"key1".to_vec(), TealValue::Uint(42));
-        kv.insert(b"key2".to_vec(), TealValue::Bytes(b"value".to_vec()));
-        let s = AppLocalState {
-            schema: StateSchema {
-                num_uint: 3,
-                num_byte_slice: 5,
-            },
-            key_value: kv.clone(),
-        };
-        let actual = encode_app_local_state_with_round(&s, 77);
-
-        let rd = algo_codec::ResourcesData {
-            schema_num_uint: 3,
-            schema_num_byte_slice: 5,
-            key_value: algo_codec::canonical_encode_teal_key_value(&kv),
-            resource_flags: algo_codec::resource_flags::HOLDING,
-            update_round: 77,
-            ..Default::default()
-        };
-        let expected = algo_codec::canonical_encode_resources_data(&rd);
-
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn encode_app_local_state_default_is_empty_map() {
-        // Empty opted-in row with zero schema and no kv: every field
-        // is omitempty-dropped (n=0, o=0, p empty, y=HOLDING=0 → all gone).
-        // Resulting blob is just `{}` (0x80).
-        let s = AppLocalState {
-            schema: StateSchema::default(),
-            key_value: BTreeMap::new(),
-        };
-        let bytes = encode_app_local_state_with_round(&s, 0);
-        assert_eq!(bytes, vec![0x80]);
-        assert!(decode_app_local_state(&bytes).unwrap().is_some());
-    }
-
     /// TestIsEmptyAppFields (`ledger/store/trackerdb/data_test.go`): go
     /// sweeps `NearZeros(AppParams{})` -- one variant per field, each with
     /// exactly that field minimally non-default -- and asserts
@@ -11216,10 +11030,11 @@ mod tests {
         ];
 
         for (i, variant) in variants.iter().enumerate() {
-            let bytes = encode_app_params_with_round(variant, 0);
+            assert!(!build_app_resource_data(None, Some(variant), 0).is_empty_app_fields());
+            let bytes = app_row(None, Some(variant));
             assert_ne!(
                 bytes,
-                encode_app_params_with_round(&base, 0),
+                app_row(None, Some(&base)),
                 "variant {i} must encode differently from the all-default baseline"
             );
             let decoded = decode_app_params(&bytes, creator)
@@ -11266,10 +11081,11 @@ mod tests {
         ];
 
         for (i, variant) in variants.iter().enumerate() {
-            let bytes = encode_app_local_state_with_round(variant, 0);
+            assert!(!build_app_resource_data(Some(variant), None, 0).is_empty_app_fields());
+            let bytes = app_row(Some(variant), None);
             assert_ne!(
                 bytes,
-                encode_app_local_state_with_round(&base, 0),
+                app_row(Some(&base), None),
                 "variant {i} must encode differently from the all-default baseline"
             );
             let decoded = decode_app_local_state(&bytes)
@@ -11293,7 +11109,7 @@ mod tests {
             },
             key_value: kv,
         };
-        let bytes = encode_app_local_state_with_round(&s, 0);
+        let bytes = app_row(Some(&s), None);
         let decoded = decode_app_local_state(&bytes).expect("decode").unwrap();
         assert_eq!(decoded.schema.num_uint, 2);
         assert_eq!(decoded.schema.num_byte_slice, 1);

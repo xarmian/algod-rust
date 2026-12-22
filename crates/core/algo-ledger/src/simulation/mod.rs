@@ -860,6 +860,7 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
             }
         }
 
+        self.store.take_fault();
         let snapshot = if asset_ids.is_empty() && app_ids.is_empty() {
             self.store.snapshot(&addrs)
         } else {
@@ -988,6 +989,9 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
                 .map_err(SimulatorError::Internal)?;
             #[cfg(any(test, feature = "test-hooks"))]
             test_hooks::maybe_panic_after_withdrawal();
+        }
+        if let Some(fault) = self.store.take_fault() {
+            return Err(SimulatorError::Internal(fault));
         }
 
         // The request's transactions are not stripped: `Alive` sees them as
@@ -1215,6 +1219,7 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
                 &eval_group[i],
                 i,
             );
+            let checked = self.store.take_fault().map_or(checked, Err);
             // go frames whatever the apply returns `transaction <txid>: `
             // (`BlockEvaluator.transaction`), and none of the checks before.
             let prologue_failed = checked.is_err();
@@ -1247,7 +1252,7 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
                         Some(&mut tracer),
                     );
                     cross_type_touches = watched.into_touches();
-                    applied
+                    self.store.take_fault().map_or(applied, Err)
                 }
             };
             // Per-transaction app budget consumed = the sum of every approval /

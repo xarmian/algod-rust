@@ -76,9 +76,8 @@ fn bytes32(hex: &str) -> [u8; 32] {
     hex::decode(hex).unwrap().try_into().unwrap()
 }
 
-/// The genesis of `go`.
-fn genesis(go: &GoLedger) -> SqliteLedger {
-    let mut store = SqliteLedger::open_in_memory().unwrap();
+/// The genesis of `go` in the empty `store`.
+fn genesis(go: &GoLedger, mut store: SqliteLedger) -> SqliteLedger {
     store.set_protocol(go.ledger.clone());
     store.set_genesis_id(go.genesis_id.clone());
     store.set_genesis_hash(bytes32(&go.genesis_hash));
@@ -122,8 +121,12 @@ fn genesis(go: &GoLedger) -> SqliteLedger {
 
 /// The genesis of `go`, then go's blocks through the real apply path.
 fn seed(go: &GoLedger) -> (SqliteLedger, Block) {
+    seed_in(go, SqliteLedger::open_in_memory().unwrap())
+}
+
+fn seed_in(go: &GoLedger, empty: SqliteLedger) -> (SqliteLedger, Block) {
     let mut last = Block::default();
-    let mut store = genesis(go);
+    let mut store = genesis(go, empty);
     for block in &go.blocks {
         let block = algo_codec::decode_block(&hex::decode(block).unwrap()).unwrap();
         store.set_fee_sink(block.fee_sink);
@@ -383,7 +386,7 @@ fn balances_move_as_in_go() {
     let mut wrong = Vec::new();
     for (go, blocks) in &ledgers {
         for mode in [ApplyMode::Replay, ApplyMode::Execute] {
-            let mut store = genesis(go);
+            let mut store = genesis(go, SqliteLedger::open_in_memory().unwrap());
             let mut state: BTreeMap<Address, String> = BTreeMap::new();
             let before = wrong.len();
             for go_block in blocks {
@@ -476,4 +479,144 @@ fn online_circulation_is_as_in_go() {
     }
     compare();
     assert!(store.online_circulation_at_round(25, 25).is_err());
+}
+
+/// A transaction that needs a row which was overwritten.
+#[derive(Deserialize)]
+struct GoDamaged {
+    table: String,
+    addr: String,
+    #[serde(default)]
+    id: i64,
+    row: String,
+    txn: String,
+    #[serde(default)]
+    err: String,
+}
+
+/// Overwrites the row and returns what it was.
+fn overwrite(db: &rusqlite::Connection, at: &GoDamaged, row: &[u8]) -> Vec<u8> {
+    let addr = hex::decode(&at.addr).unwrap();
+    let rowid: i64 = db
+        .query_row(
+            "SELECT rowid FROM accountbase WHERE address = ?1",
+            [&addr],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let (what, params) = match at.table.as_str() {
+        "accountbase" => ("accountbase WHERE rowid = ?1 AND 0 = ?2", (rowid, 0)),
+        _ => ("resources WHERE addrid = ?1 AND aidx = ?2", (rowid, at.id)),
+    };
+    let was = db
+        .query_row(&format!("SELECT data FROM {what}"), params, |r| r.get(0))
+        .unwrap();
+    let what = what.replace(" WHERE", " SET data = ?3 WHERE");
+    let n = db.execute(&format!("UPDATE {what}"), (params.0, params.1, row));
+    assert_eq!(n.unwrap(), 1);
+    was
+}
+
+/// Every row of the tracker tables a block writes.
+fn tables(db: &rusqlite::Connection) -> Vec<String> {
+    let mut out = Vec::new();
+    for table in ["acctrounds", "accountbase", "resources", "accounttotals"] {
+        let mut stmt = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
+        let columns = stmt.column_count();
+        let mut rows = stmt.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            let values = (0..columns).map(|i| row.get_ref(i).unwrap());
+            out.push(format!("{table} {:?}", values.collect::<Vec<_>>()));
+        }
+    }
+    out
+}
+
+/// A row that cannot be read stops the evaluation with go's error, and the
+/// block that needs it is not applied; one that go reads is read alike.
+#[test]
+fn damaged_rows_as_in_go() {
+    let fixture = GzDecoder::new(&include_bytes!("fixtures/damaged_go.jsonl.gz")[..]);
+    let mut rows = BufReader::new(fixture).lines().map(Result::unwrap);
+    let go: GoLedger = serde_json::from_str(&rows.next().unwrap()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.tracker.sqlite");
+    let (store, last) = seed_in(&go, SqliteLedger::open(&path).unwrap());
+    drop(store);
+    let db = rusqlite::Connection::open(&path).unwrap();
+
+    let (mut wrong, mut refused, mut n) = (0, 0, 0);
+    for row in rows {
+        let go: GoDamaged = serde_json::from_str(&row).unwrap();
+        let was = overwrite(&db, &go, &hex::decode(&go.row).unwrap());
+        let before = tables(&db);
+        let mut store = SqliteLedger::open(&path).unwrap();
+        store.set_fee_sink(last.fee_sink);
+        store.set_rewards_pool(last.rewards_pool);
+        let payset = algo_codec::decode_signed_txn_stream(&hex::decode(&go.txn).unwrap()).unwrap();
+        let request = SimulationRequest {
+            txn_groups: vec![payset.clone()],
+            allow_empty_signatures: true,
+            ..Default::default()
+        };
+        let simulated = match Simulator::new(&mut store).simulate(request) {
+            Ok(mut result) => result
+                .txn_groups
+                .remove(0)
+                .failure_message
+                .unwrap_or_default(),
+            Err(e) => format!("request: {e}"),
+        };
+
+        // go's words for a row that is no msgpack are not ours.
+        let unreadable = go.err.contains("msgp:") || go.err.contains("Unknown field");
+        // The account has no data, the created app no parameters.
+        let words = [
+            "exists but has no data in the database",
+            "app 1004 not found in account",
+        ];
+        let missing = words.into_iter().find(|words| go.err.contains(words));
+        let as_in_go = if unreadable {
+            simulated.contains(&format!("decode {} data error", go.table))
+        } else if let Some(words) = missing {
+            simulated.contains(words)
+        } else {
+            // Only a simulation names the opcodes.
+            simulated.split(", opcodes=").next().unwrap() == go.err
+        };
+
+        let mut block = Block {
+            round: Round(last.round.0 + 1),
+            timestamp: last.timestamp + 5,
+            payset,
+            ..last.clone()
+        };
+        block.payset[0].txn.genesis_hash = [0; 32];
+        store.begin_block().unwrap();
+        let applied = apply_block(&mut store, &block).map(|_| ());
+        let stopped = if unreadable || missing.is_some() {
+            // Even whoever overlooks the error cannot commit the block.
+            applied.as_ref().is_err_and(|e| {
+                let e = e.to_string();
+                e.contains("data error") || e.contains(missing.unwrap_or("data error"))
+            }) && store.commit_block().is_err()
+        } else {
+            store.rollback_block().unwrap();
+            true
+        };
+        drop(store);
+        let unchanged = tables(&db) == before;
+        n += 1;
+        refused += usize::from(unreadable || missing.is_some());
+        if !(as_in_go && stopped && unchanged) {
+            wrong += 1;
+            println!(
+                "@@ {} {} {} row {}\n  rust {simulated}\n  go   {}\n  block {applied:?} stopped {stopped} unchanged {unchanged}",
+                go.table, &go.addr[..2], go.id, go.row, go.err
+            );
+        }
+        overwrite(&db, &go, &was);
+    }
+    assert_eq!(wrong, 0, "of {n}");
+    assert!(refused > 20, "{refused}");
 }

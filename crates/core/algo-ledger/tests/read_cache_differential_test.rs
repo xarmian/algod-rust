@@ -209,7 +209,16 @@ impl Side {
         let l = &mut self.l;
         match op {
             Op::SetAccount(a, v) => l.set_account(&addr(*a), account(*v)),
-            Op::RemoveAccount(a) => l.remove_account(&addr(*a)),
+            Op::RemoveAccount(a) => {
+                // An account that created something cannot be closed.
+                for (id, _) in l.created_assets_for_addr(&addr(*a)) {
+                    l.remove_asset_params(id);
+                }
+                for (id, _) in l.created_apps_for_addr(&addr(*a)) {
+                    l.remove_app_params(id);
+                }
+                l.remove_account(&addr(*a));
+            }
             Op::SetHolding(a, id, v) => l.set_asset_holding(
                 &addr(*a),
                 *id,

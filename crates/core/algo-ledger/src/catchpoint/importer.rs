@@ -47,7 +47,6 @@ use super::parser::{self, CatchpointEntry};
 use super::types::{
     BalanceRecordV6, CatchpointBaseAccountData, CatchpointError, CatchpointFileHeader,
     CatchpointSnapshotChunkV6, KVRecordV6, OnlineAccountRecordV6, OnlineRoundParamsRecordV6,
-    RESOURCE_FLAGS_EMPTY_APP, RESOURCE_FLAGS_EMPTY_ASSET, RESOURCE_FLAGS_OWNERSHIP,
 };
 use super::types::{CATCHPOINT_FILE_VERSION_V5, CATCHPOINT_FILE_VERSION_V7};
 use crate::rewards::normalized_online_balance;
@@ -860,8 +859,8 @@ impl<'a> CatchpointImporter<'a> {
 
             // `decode_balance_record_blobs` rejected a resource that is neither
             // an app nor an asset (as go does).
-            let resource_is_asset = is_asset(rd.resource_flags, rd);
-            let resource_is_app = is_app(rd.resource_flags, rd);
+            let resource_is_asset = rd.is_asset();
+            let resource_is_app = rd.is_app();
             let ctype: i64 = if resource_is_app {
                 CTYPE_APP
             } else {
@@ -879,7 +878,7 @@ impl<'a> CatchpointImporter<'a> {
                     ctype
                 ])?;
 
-            let owning = is_owning(rd.resource_flags);
+            let owning = rd.is_owning();
             if owning {
                 if resource_is_asset {
                     self.conn
@@ -899,7 +898,7 @@ impl<'a> CatchpointImporter<'a> {
 
             // Accumulate per-account resource counters, matching go-algorand's
             // catchupaccessor.go per-record accounting (`c.acctResCnt.*++`).
-            let holding = is_holding(rd.resource_flags);
+            let holding = rd.is_holding();
             if resource_is_app && owning {
                 self.acct_res_cnt.total_app_params += 1;
             }
@@ -1506,20 +1505,6 @@ pub fn fill_pre_v8_tail_protocol(conn: &Connection) -> Result<bool, CatchpointEr
     Ok(true)
 }
 
-/// Returns `true` if the ownership bit is set.
-fn is_owning(flags: u8) -> bool {
-    (flags & RESOURCE_FLAGS_OWNERSHIP) == RESOURCE_FLAGS_OWNERSHIP
-}
-
-/// Returns `true` if the resource represents a holding (i.e. the "not
-/// holding" bit is clear). Matches Go's `ResourcesData.IsHolding`:
-/// `(flags & ResourceFlagsNotHolding) == ResourceFlagsHolding`, where
-/// `ResourceFlagsHolding == 0`, so holding is the *default* unless the
-/// not-holding bit is explicitly set.
-fn is_holding(flags: u8) -> bool {
-    (flags & super::types::RESOURCE_FLAGS_NOT_HOLDING) == super::types::RESOURCE_FLAGS_HOLDING
-}
-
 /// A balance record's decoded account blob and resource blobs (ascending
 /// creatable index).
 pub type DecodedBalanceRecordBlobs = (
@@ -1546,7 +1531,7 @@ pub fn decode_balance_record_blobs(
         let blob = &record.resources[&aidx];
         let rd = decode_resources_data(blob)
             .map_err(|e| CatchpointError::ImportError(format!("decode resource data: {e}")))?;
-        if !is_asset(rd.resource_flags, &rd) && !is_app(rd.resource_flags, &rd) {
+        if !rd.is_asset() && !rd.is_app() {
             return Err(CatchpointError::ImportError(format!(
                 "unknown creatable for aidx {aidx}: neither an asset nor an app"
             )));
@@ -1554,59 +1539,6 @@ pub fn decode_balance_record_blobs(
         resources.push((aidx, rd));
     }
     Ok((acct_data, resources))
-}
-
-/// Returns `true` if the resource is an asset resource.
-///
-/// Matches Go logic: either the `EmptyAsset` flag is set, or the asset fields
-/// are non-empty.
-fn is_asset(flags: u8, rd: &super::types::CatchpointResourcesData) -> bool {
-    if (flags & RESOURCE_FLAGS_EMPTY_ASSET) == RESOURCE_FLAGS_EMPTY_ASSET {
-        return true;
-    }
-    !is_empty_asset_fields(rd)
-}
-
-/// Returns `true` if the resource is an app resource.
-fn is_app(flags: u8, rd: &super::types::CatchpointResourcesData) -> bool {
-    if (flags & RESOURCE_FLAGS_EMPTY_APP) == RESOURCE_FLAGS_EMPTY_APP {
-        return true;
-    }
-    !is_empty_app_fields(rd)
-}
-
-fn is_empty_asset_fields(rd: &super::types::CatchpointResourcesData) -> bool {
-    rd.amount == 0
-        && !rd.frozen
-        && rd.total == 0
-        && rd.decimals == 0
-        && !rd.default_frozen
-        && rd.unit_name.is_empty()
-        && rd.asset_name.is_empty()
-        && rd.url.is_empty()
-        && rd.metadata_hash == [0u8; 32]
-        && rd.manager == [0u8; 32]
-        && rd.reserve == [0u8; 32]
-        && rd.freeze == [0u8; 32]
-        && rd.clawback == [0u8; 32]
-}
-
-fn is_empty_app_fields(rd: &super::types::CatchpointResourcesData) -> bool {
-    rd.schema_num_uint == 0
-        && rd.schema_num_byte_slice == 0
-        && rd.key_value.is_empty()
-        && rd.approval_program.is_empty()
-        && rd.clear_state_program.is_empty()
-        && rd.global_state.is_empty()
-        && rd.local_state_schema_num_uint == 0
-        && rd.local_state_schema_num_byte_slice == 0
-        && rd.global_state_schema_num_uint == 0
-        && rd.global_state_schema_num_byte_slice == 0
-        && rd.extra_program_pages == 0
-        && rd.version == 0
-        && rd.size_sponsor == [0u8; 32]
-        && !rd.foreign_box_reads
-        && !rd.family_box_access
 }
 
 // Staging table DDL is defined once in crate::sqlite::CATCHPOINT_STAGING_TABLES_SQL.
