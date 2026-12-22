@@ -64,12 +64,13 @@ fn write_genesis(dir: &Path, funded: &str) {
     std::fs::write(dir.join("genesis.json"), genesis).unwrap();
 }
 
-fn spawn_node(dir: &Path) -> NodeGuard {
+fn spawn_node(dir: &Path, args: &[&str]) -> NodeGuard {
     let bin = env!("CARGO_BIN_EXE_algod-rust");
     let child = Command::new(bin)
         .args(["node", "start", "-d"])
         .arg(dir)
         .args(["--listen", "127.0.0.1:0"])
+        .args(args)
         .spawn()
         .expect("spawn algod-rust node start");
     NodeGuard(child)
@@ -115,7 +116,7 @@ async fn node_start_serves_reads_and_accepts_both_tokens() {
     let funded = Address([0x11; 32]).to_algorand_string();
     write_genesis(dir, &funded);
 
-    let _node = spawn_node(dir);
+    let _node = spawn_node(dir, &[]);
     let (base, api_token, admin_token) = wait_ready(dir);
     let client = reqwest::Client::new();
 
@@ -184,7 +185,7 @@ async fn node_start_reopens_existing_ledger_without_reseeding() {
 
     // First boot seeds genesis; drop it, then boot again on the same data dir.
     {
-        let _node = spawn_node(dir);
+        let _node = spawn_node(dir, &[]);
         let (base, api_token, _admin) = wait_ready(dir);
         let client = reqwest::Client::new();
         let r = get(&client, &format!("{base}/v2/accounts/{funded}"), &api_token).await;
@@ -195,7 +196,7 @@ async fn node_start_reopens_existing_ledger_without_reseeding() {
     std::fs::remove_file(dir.join("algod.net")).ok();
 
     // Second boot must reopen (not re-seed / not error) and still serve.
-    let _node = spawn_node(dir);
+    let _node = spawn_node(dir, &[]);
     let (base, api_token, _admin) = wait_ready(dir);
     let client = reqwest::Client::new();
     let r = get(&client, &format!("{base}/v2/accounts/{funded}"), &api_token).await;
@@ -206,4 +207,171 @@ async fn node_start_reopens_existing_ledger_without_reseeding() {
     );
     let acct: serde_json::Value = r.json().await.unwrap();
     assert_eq!(acct["amount"], FUNDED_AMOUNT);
+}
+
+fn loadgen(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_algod-rust"))
+        .arg("loadgen")
+        .args(args)
+        .output()
+        .expect("run loadgen")
+}
+
+/// `loadgen` against a dev node: every transaction it counts is in a block, and
+/// a second node that follows the first ends with the same accounts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loadgen_drives_a_dev_node_and_a_follower_reaches_its_state() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = |name: &str| tmp.path().join(name).to_str().unwrap().to_string();
+    let keys = path("keys.json");
+    let made = loadgen(&[
+        "gen-accounts",
+        "--count",
+        "8",
+        "--deterministic",
+        "-o",
+        &keys,
+    ]);
+    assert!(made.status.success(), "{made:?}");
+    let file: serde_json::Value = serde_json::from_slice(&std::fs::read(&keys).unwrap()).unwrap();
+    let addresses: Vec<&str> = file["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["address"].as_str().unwrap())
+        .collect();
+    assert_eq!(addresses.len(), 8);
+
+    let (leader, follower) = (tmp.path().join("leader"), tmp.path().join("follower"));
+    for dir in [&leader, &follower] {
+        std::fs::create_dir(dir).unwrap();
+        write_genesis(dir, addresses[0]);
+        let file = dir.join("genesis.json");
+        let mut genesis: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        genesis["devmode"] = true.into();
+        let alloc = genesis["alloc"].as_array_mut().unwrap();
+        alloc.truncate(1);
+        for address in &addresses {
+            alloc.push(serde_json::json!({
+                "addr": address, "comment": "load", "state": {"algo": 1_000_000_000, "onl": 0},
+            }));
+        }
+        std::fs::write(file, genesis.to_string()).unwrap();
+    }
+    let _leader = spawn_node(&leader, &[]);
+    let (url, token, _) = wait_ready(&leader);
+
+    let (report, txids) = (path("fixed.json"), path("txids"));
+    let common = ["--algod-urls", &url, "--token", &token, "--keys", &keys];
+    let run = |args: &[&str], report: &str| {
+        let out = loadgen(&[&["run"], &common[..], &["--output", report], args].concat());
+        assert!(out.status.success(), "{out:?}");
+        let text = std::fs::read(report).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&text).unwrap()
+    };
+    let fixed = [
+        "--fixed-count",
+        "12",
+        "--group-size",
+        "2",
+        "--txids-out",
+        &txids,
+        "--duration-secs",
+        "60",
+    ];
+    let fixed = run(&fixed, &report)["fixed"].clone();
+    assert_eq!(fixed["expected_txns"], 24);
+    assert_eq!(fixed["submitted_txns"], 24);
+    assert_eq!(fixed["confirmed_txns"], 24);
+    assert_eq!(
+        fixed["submitted_txid_set_sha256"],
+        fixed["confirmed_txid_set_sha256"]
+    );
+
+    // The same transactions are in the blocks.
+    let client = reqwest::Client::new();
+    let json = |url: String, token: String| {
+        let client = client.clone();
+        async move {
+            let answer = get(&client, &url, &token).await;
+            assert_eq!(answer.status(), 200, "{url}");
+            answer.json::<serde_json::Value>().await.unwrap()
+        }
+    };
+    let mut in_blocks = Vec::new();
+    for round in 1..=fixed["last_confirmed_round"].as_u64().unwrap() {
+        let ids = json(format!("{url}/v2/blocks/{round}/txids"), token.clone()).await;
+        let ids = ids["blockTxids"].as_array().unwrap();
+        in_blocks.extend(ids.iter().map(|id| id.as_str().unwrap().to_string()));
+    }
+    in_blocks.sort();
+    let listed = std::fs::read_to_string(&txids).unwrap();
+    assert_eq!(listed.lines().collect::<Vec<_>>(), in_blocks);
+
+    let timed = [
+        "--target-tps",
+        "40",
+        "--duration-secs",
+        "3",
+        "--ramp-secs",
+        "1",
+        "--confirm-sample",
+        "5",
+    ];
+    let timed = run(&timed, &path("timed.json"));
+    let submission = &timed["submission"];
+    let accepted = submission["accepted_txns"].as_u64().unwrap();
+    assert!(accepted > 0, "{timed}");
+    assert_eq!(submission["failed_groups"], 0, "{timed}");
+    assert!(timed["confirmation"]["samples"].as_u64().unwrap() > 0);
+    let status = json(format!("{url}/v2/status"), token.clone()).await;
+    // A dev node makes one block for each group.
+    assert_eq!(status["last-round"], 12 + accepted);
+
+    let _follower = spawn_node(&follower, &["--follow", &url, "--follow-token", &token]);
+    let (own_url, own_token, _) = wait_ready(&follower);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let own = json(format!("{own_url}/v2/status"), own_token.clone()).await;
+        if own["last-round"] == status["last-round"] {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{own} is behind {status}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for address in &addresses {
+        let account = |url: &str, token: &str| {
+            json(format!("{url}/v2/accounts/{address}"), token.to_string())
+        };
+        assert_eq!(
+            account(&url, &token).await,
+            account(&own_url, &own_token).await
+        );
+    }
+}
+
+#[test]
+fn loadgen_refuses_a_key_file_it_cannot_sign_with() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let keys = tmp.path().join("keys.json");
+    let address = Address([0x11; 32]).to_algorand_string();
+    for (accounts, want) in [
+        (serde_json::json!([]), "key file contains no accounts"),
+        (
+            serde_json::json!([{"address": address, "seed": "00".repeat(32)}]),
+            "does not match its seed",
+        ),
+        (
+            serde_json::json!([{"address": address, "seed": "00"}]),
+            "seed must be 32 bytes, got 1",
+        ),
+    ] {
+        let file = serde_json::json!({ "accounts": accounts });
+        std::fs::write(&keys, file.to_string()).unwrap();
+        let keys = keys.to_str().unwrap();
+        let out = loadgen(&["run", "--algod-urls", "http://127.0.0.1:1", "--keys", keys]);
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && text.contains(want), "{text}");
+    }
 }
