@@ -1468,7 +1468,7 @@ fn assets_page<R: algo_ledger::ResourceReads + ?Sized>(
 /// lookupApplicationResources). So the id set is the union of
 /// `app_local_states_for_addr` (has_holding) and `created_apps_for_addr`
 /// (has_ownership) -- each already gates on its own flag via
-/// `inspect_resource_blob`, so a row with neither flag can never surface.
+/// the flags of the row, so a row with neither flag can never surface.
 fn applications_page<R: algo_ledger::ResourceReads + ?Sized>(
     r: &R,
     addr: &Address,

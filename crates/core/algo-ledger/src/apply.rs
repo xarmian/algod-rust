@@ -2666,6 +2666,40 @@ pub(crate) fn apply_block_impl_probe<L: crate::store_trait::LedgerStore>(
     block: &Block,
     mode: ApplyMode,
     validate: bool,
+    tracer: Option<&mut dyn EvalTracer>,
+    group_deltas: Option<&mut crate::txn_group_delta_tracer::TxnGroupDeltaTracer>,
+    apply_data_out: Option<&mut Vec<ApplyData>>,
+    kv_mods_out: Option<&mut KvModsMap>,
+    scratch: bool,
+    probe: Option<&mut ExecProbe>,
+) -> Result<(), AlgoError> {
+    // One left by an earlier read is not this evaluation's.
+    store.take_fault();
+    let applied = apply_block_probing(
+        &mut *store,
+        block,
+        mode,
+        validate,
+        tracer,
+        group_deltas,
+        apply_data_out,
+        kv_mods_out,
+        scratch,
+        probe,
+    );
+    match store.take_fault() {
+        Some(fault) => Err(fault),
+        None => applied,
+    }
+}
+
+/// [`apply_block_impl_probe`], which does not ask whether the store failed.
+#[allow(clippy::too_many_arguments)]
+fn apply_block_probing<L: crate::store_trait::LedgerStore>(
+    store: &mut L,
+    block: &Block,
+    mode: ApplyMode,
+    validate: bool,
     mut tracer: Option<&mut dyn EvalTracer>,
     mut group_deltas: Option<&mut crate::txn_group_delta_tracer::TxnGroupDeltaTracer>,
     mut apply_data_out: Option<&mut Vec<ApplyData>>,

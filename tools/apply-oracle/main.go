@@ -37,7 +37,9 @@
 // With the argument `moves` it prints blocks instead, and what accounts have
 // after each of them (moves.go): the fixture `moves_go.jsonl.gz`. With
 // `circulation` it prints the online stake of rounds (circulation.go): the
-// fixture `circulation_go.jsonl.gz`.
+// fixture `circulation_go.jsonl.gz`. With
+// `damaged` it prints what a block gives that needs an unreadable row
+// (damaged.go): the fixture `damaged_go.jsonl.gz`.
 package main
 
 import (
@@ -133,7 +135,16 @@ type world struct {
 	app, app2 basics.AppIndex
 	// next is the id the first transaction of the next block would create.
 	next uint64
+
+	// What reopening the ledger takes.
+	log     logging.Logger
+	cfg     config.Local
+	genesis bookkeeping.Block
+	accts   map[basics.Address]basics.AccountData
 }
+
+// onDisk is the prefix of the ledger's files, if it is not in memory.
+var onDisk string
 
 const appSource = `
 txn ApplicationID; bz ok
@@ -224,7 +235,12 @@ func openWorld(proto protocol.ConsensusVersion, name string, accts map[basics.Ad
 	log.SetLevel(logging.Error)
 	cfg := config.GetDefaultLocal()
 	cfg.Archival = true
-	l, err := ledger.OpenLedger(log, fmt.Sprintf("apply-oracle-%s-%s", proto, name), true, ledgercore.InitState{Block: genesis, Accounts: accts, GenesisHash: hash}, cfg)
+	path := onDisk
+	if path == "" {
+		path = fmt.Sprintf("apply-oracle-%s-%s", proto, name)
+	}
+	w.log, w.cfg, w.genesis, w.accts = log, cfg, genesis, accts
+	l, err := ledger.OpenLedger(log, path, onDisk == "", ledgercore.InitState{Block: genesis, Accounts: accts, GenesisHash: hash}, cfg)
 	must(err)
 	w.l = &data.Ledger{Ledger: l}
 	w.line = ledgerLine{Ledger: string(proto), GenesisID: genesisID, GenesisHash: hex.EncodeToString(hash[:])}
@@ -423,6 +439,10 @@ func print(line any) {
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "circulation" {
 		circulation()
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "damaged" {
+		damaged()
 		return
 	}
 	if len(os.Args) > 1 && os.Args[1] == "moves" {

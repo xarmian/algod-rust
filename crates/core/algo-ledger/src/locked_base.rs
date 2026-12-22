@@ -76,6 +76,8 @@ pub struct LockedBase<'a> {
     base_round: Round,
     stale: Cell<bool>,
     poisoned: Cell<bool>,
+    /// The first read of ours that the ledger could not answer.
+    fault: std::cell::RefCell<Option<AlgoError>>,
     stats: Cell<LockStats>,
     /// Test hook: run once, just before the `n`-th mutex acquisition.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -90,6 +92,7 @@ impl<'a> LockedBase<'a> {
             base_round,
             stale: Cell::new(false),
             poisoned: Cell::new(false),
+            fault: std::cell::RefCell::new(None),
             stats: Cell::new(LockStats::default()),
             #[cfg(any(test, feature = "test-hooks"))]
             hook: std::cell::RefCell::new(None),
@@ -150,7 +153,12 @@ impl<'a> LockedBase<'a> {
         if crate::store_trait::LedgerStore::current_round(&*guard) != self.base_round {
             self.stale.set(true);
         }
+        // One left by a reader that did not ask for it is not ours.
+        crate::store_trait::LedgerStore::take_fault(&*guard);
         let r = f(&guard);
+        if let Some(fault) = crate::store_trait::LedgerStore::take_fault(&*guard) {
+            self.fault.borrow_mut().get_or_insert(fault);
+        }
         drop(guard);
         let hold = held.elapsed();
         let mut s = self.stats.get();
@@ -172,6 +180,9 @@ macro_rules! via_ledger_store {
 impl OverlayBase for LockedBase<'_> {
     fn base_is_stale(&self) -> bool {
         self.stale.get()
+    }
+    fn base_take_fault(&self) -> Option<AlgoError> {
+        self.fault.borrow_mut().take()
     }
     fn base_current_round(&self) -> Round {
         via_ledger_store!(self, current_round())

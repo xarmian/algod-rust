@@ -74,8 +74,8 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use crate::sqlite::{
     decode_account_data, decode_app_local_state, decode_app_params, decode_asset_holding,
-    decode_asset_params, decode_online_account_data, inspect_resource_blob, make_box_key,
-    SqliteLedger, CTYPE_APP, CTYPE_ASSET,
+    decode_asset_params, decode_online_account_data, make_box_key, SqliteLedger, CTYPE_APP,
+    CTYPE_ASSET,
 };
 use crate::store_trait::{BoxPage, LedgerStore};
 
@@ -867,26 +867,20 @@ impl ResourceReads for PoolReader<'_> {
                         .optional()
                 }))
             .flatten()?;
-        decode_account_data(&data).ok()
+        self.decoded(decode_account_data(&data))
     }
 
     fn get_asset_holding(&self, addr: &Address, asset_id: u64) -> Option<AssetHolding> {
         let rowid = self.rowid(addr)?;
         let data = self.resource_blob(rowid, asset_id, CTYPE_ASSET)?;
-        if !inspect_resource_blob(&data).has_holding {
-            return None;
-        }
-        decode_asset_holding(&data).ok()
+        self.decoded(decode_asset_holding(&data)).flatten()
     }
 
     fn get_asset_params(&self, asset_id: u64) -> Option<AssetParamsRecord> {
         let creator = self.creator_of(asset_id)?;
         let rowid = self.rowid(&creator)?;
         let data = self.resource_blob(rowid, asset_id, CTYPE_ASSET)?;
-        if !inspect_resource_blob(&data).has_ownership {
-            return None;
-        }
-        let params = decode_asset_params(&data).ok()?;
+        let params = self.decoded(decode_asset_params(&data)).flatten()?;
         Some(AssetParamsRecord { params, creator })
     }
 
@@ -894,29 +888,20 @@ impl ResourceReads for PoolReader<'_> {
         let creator = self.creator_of(app_id)?;
         let rowid = self.rowid(&creator)?;
         let data = self.resource_blob(rowid, app_id, CTYPE_APP)?;
-        if !inspect_resource_blob(&data).has_ownership {
-            return None;
-        }
-        decode_app_params(&data, creator).ok()
+        self.decoded(decode_app_params(&data, creator)).flatten()
     }
 
     fn get_app_local_state(&self, addr: &Address, app_id: u64) -> Option<AppLocalState> {
         let rowid = self.rowid(addr)?;
         let data = self.resource_blob(rowid, app_id, CTYPE_APP)?;
-        if !inspect_resource_blob(&data).has_holding {
-            return None;
-        }
-        decode_app_local_state(&data).ok()
+        self.decoded(decode_app_local_state(&data)).flatten()
     }
 
     fn app_local_states_for_addr(&self, addr: &Address) -> Vec<(u64, AppLocalState)> {
         self.resource_rows(addr, CTYPE_APP)
             .into_iter()
             .filter_map(|(aidx, data)| {
-                if !inspect_resource_blob(&data).has_holding {
-                    return None;
-                }
-                Some((aidx, self.decoded(decode_app_local_state(&data))?))
+                Some((aidx, self.decoded(decode_app_local_state(&data)).flatten()?))
             })
             .collect()
     }
@@ -925,10 +910,7 @@ impl ResourceReads for PoolReader<'_> {
         self.resource_rows(addr, CTYPE_ASSET)
             .into_iter()
             .filter_map(|(aidx, data)| {
-                if !inspect_resource_blob(&data).has_holding {
-                    return None;
-                }
-                Some((aidx, self.decoded(decode_asset_holding(&data))?))
+                Some((aidx, self.decoded(decode_asset_holding(&data)).flatten()?))
             })
             .collect()
     }
@@ -937,10 +919,7 @@ impl ResourceReads for PoolReader<'_> {
         self.resource_rows(addr, CTYPE_ASSET)
             .into_iter()
             .filter_map(|(aidx, data)| {
-                if !inspect_resource_blob(&data).has_ownership {
-                    return None;
-                }
-                let params = self.decoded(decode_asset_params(&data))?;
+                let params = self.decoded(decode_asset_params(&data)).flatten()?;
                 Some((
                     aidx,
                     AssetParamsRecord {
@@ -956,10 +935,10 @@ impl ResourceReads for PoolReader<'_> {
         self.resource_rows(addr, CTYPE_APP)
             .into_iter()
             .filter_map(|(aidx, data)| {
-                if !inspect_resource_blob(&data).has_ownership {
-                    return None;
-                }
-                Some((aidx, self.decoded(decode_app_params(&data, *addr))?))
+                Some((
+                    aidx,
+                    self.decoded(decode_app_params(&data, *addr)).flatten()?,
+                ))
             })
             .collect()
     }
