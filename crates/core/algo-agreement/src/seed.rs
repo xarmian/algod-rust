@@ -26,7 +26,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use algo_types::{Address, Digest};
+use algo_types::{Address, ConsensusParams, Digest, Round};
+
+use crate::ledger_reader::LedgerReader;
 
 use crate::hashable::{hash_obj, Hashable};
 
@@ -259,30 +261,23 @@ pub fn derive_seed_period_nonzero(prev_seed: &Seed, history: Option<Digest>) -> 
     Seed::from(hash_obj(&input))
 }
 
-/// Returns whether history mixing should be applied for the given round,
-/// and if so, the round from which to look up the old block digest.
-///
-/// Mirrors Go's logic:
-/// ```go
-/// rerand := rnd % (SeedLookback * SeedRefreshInterval)
-/// if rerand < SeedLookback {
-///     digrnd := rnd.SubSaturate(SeedLookback * SeedRefreshInterval)
-///     // use ledger.LookupDigest(digrnd)
-/// }
-/// ```
-///
-/// Returns `Some(digest_round)` if history mixing applies, `None` otherwise.
-pub fn history_mix_round(rnd: u64, seed_lookback: u64, seed_refresh_interval: u64) -> Option<u64> {
-    let cycle = seed_lookback * seed_refresh_interval;
-    if cycle == 0 {
-        return None;
+/// The `History` of a seed: every `SeedLookback * SeedRefreshInterval` rounds
+/// the seeds of `SeedLookback` rounds are re-randomized with an old block
+/// digest (go's `deriveNewSeed` and `verifyProposer`). `None` otherwise.
+pub(crate) fn seed_history(
+    rnd: Round,
+    cparams: &ConsensusParams,
+    ledger: &dyn LedgerReader,
+) -> Result<Option<Digest>, String> {
+    let interval = cparams.seed_lookback * cparams.seed_refresh_interval;
+    if interval == 0 || rnd.0 % interval >= cparams.seed_lookback {
+        return Ok(None);
     }
-    let rerand = rnd % cycle;
-    if rerand < seed_lookback {
-        Some(rnd.saturating_sub(cycle))
-    } else {
-        None
-    }
+    let digrnd = rnd.sub_saturate(interval);
+    let digest = ledger.lookup_digest(digrnd).map_err(|e| {
+        format!("could not lookup old entry digest (for seed) from round {digrnd}: {e}")
+    })?;
+    Ok(Some(digest))
 }
 
 #[cfg(test)]
@@ -558,55 +553,5 @@ mod tests {
         let s0 = derive_seed_period_zero(&addr, &vrf_output, None);
         let sn = derive_seed_period_nonzero(&prev, None);
         assert_ne!(s0, sn);
-    }
-
-    // ── History mixing logic ───────────────────────────────────
-
-    #[test]
-    fn history_mix_round_no_mixing() {
-        // seed_lookback=2, seed_refresh_interval=80 → cycle=160
-        // rnd=5 → rerand = 5 % 160 = 5, 5 >= 2, no mixing
-        assert_eq!(history_mix_round(5, 2, 80), None);
-    }
-
-    #[test]
-    fn history_mix_round_mixing_at_zero() {
-        // rnd=160 → rerand = 160 % 160 = 0, 0 < 2, mixing applies
-        // digrnd = 160 - 160 = 0
-        assert_eq!(history_mix_round(160, 2, 80), Some(0));
-    }
-
-    #[test]
-    fn history_mix_round_mixing_at_one() {
-        // rnd=161 → rerand = 161 % 160 = 1, 1 < 2, mixing applies
-        // digrnd = 161 - 160 = 1
-        assert_eq!(history_mix_round(161, 2, 80), Some(1));
-    }
-
-    #[test]
-    fn history_mix_round_no_mixing_at_boundary() {
-        // rnd=162 → rerand = 162 % 160 = 2, 2 >= 2, no mixing
-        assert_eq!(history_mix_round(162, 2, 80), None);
-    }
-
-    #[test]
-    fn history_mix_round_saturates_at_zero() {
-        // rnd=0 → rerand = 0 % 160 = 0, 0 < 2, mixing applies
-        // digrnd = 0.saturating_sub(160) = 0
-        assert_eq!(history_mix_round(0, 2, 80), Some(0));
-    }
-
-    #[test]
-    fn history_mix_round_second_cycle() {
-        // rnd=320 → rerand = 320 % 160 = 0, 0 < 2, mixing applies
-        // digrnd = 320 - 160 = 160
-        assert_eq!(history_mix_round(320, 2, 80), Some(160));
-    }
-
-    #[test]
-    fn history_mix_round_zero_cycle() {
-        // Edge case: zero seed_lookback or seed_refresh_interval
-        assert_eq!(history_mix_round(100, 0, 80), None);
-        assert_eq!(history_mix_round(100, 2, 0), None);
     }
 }

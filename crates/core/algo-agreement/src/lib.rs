@@ -87,10 +87,9 @@ pub use ledger_reader::{
 pub use lookback::{
     balance_lookback, balance_round, effective_key_dilution, params_round, seed_round,
 };
-pub use proposal::{payout_eligible, verify_proposer, ProposalError, UnauthenticatedProposal};
+pub use proposal::{ProposalError, UnauthenticatedProposal};
 pub use seed::{
-    derive_seed_period_nonzero, derive_seed_period_zero, history_mix_round, ProposerSeed, Seed,
-    SeedInput, VrfOutput,
+    derive_seed_period_nonzero, derive_seed_period_zero, ProposerSeed, Seed, SeedInput, VrfOutput,
 };
 pub use selector::Selector;
 pub use step::{Period, Step, CERT, DOWN, LATE, NEXT, PROPOSE, REDO, SOFT};

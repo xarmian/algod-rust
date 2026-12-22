@@ -43,6 +43,7 @@ use algo_agreement::crypto_verifier::AsyncCryptoVerifier;
 use algo_agreement::events::InternalMessage;
 use algo_agreement::pseudonode::{AsyncPseudonode, Pseudonode};
 use algo_agreement::stubs::{StubBlockFactory, StubBlockValidator, StubEventsProcessingMonitor};
+use algo_agreement::test_support::valid_proposal;
 use algo_agreement::traits::{
     AgreementError, AgreementNetwork, BlockValidator, CryptoBundleRequest, CryptoProposalRequest,
     CryptoVerifier, CryptoVoteRequest, Message, MessageHandle, Tag, ValidatedBlock,
@@ -220,10 +221,11 @@ fn vote_request(n: u64) -> CryptoVoteRequest {
     }
 }
 
-fn proposal_request() -> CryptoProposalRequest {
+fn proposal_request(ledger: &TestLedger, proposer: Address) -> CryptoProposalRequest {
     CryptoProposalRequest {
         message: InternalMessage {
             tag: PROPOSAL_PAYLOAD_TAG.to_string(),
+            unauthenticated_proposal: valid_proposal(ledger, Round(1), proposer),
             ..InternalMessage::default()
         },
         task_index: 0,
@@ -283,7 +285,8 @@ impl BlockValidator for UntilCancelled {
 /// go `TestCryptoVerifierQuitCancelsPayloadValidation`.
 #[test]
 fn quit_cancels_a_running_payload_validation() {
-    let (ledger, _) = ledger_and_bundle();
+    let (ledger, bundle) = ledger_and_bundle();
+    let request = proposal_request(&ledger, bundle.votes[0].sender);
     let (entered_tx, entered) = crossbeam_channel::bounded(1);
     // through an `Arc`, as the node shares its validator
     let validator = Arc::new(Arc::new(UntilCancelled(entered_tx)));
@@ -291,7 +294,7 @@ fn quit_cancels_a_running_payload_validation() {
         Arc::new(ledger),
         validator,
     ));
-    v.verify_proposal(proposal_request());
+    v.verify_proposal(request);
     entered
         .recv_timeout(TIMEOUT)
         .expect("validation did not start");
@@ -379,6 +382,7 @@ fn bundles_do_not_starve_votes() {
 #[test]
 fn unread_vote_results_hold_back_neither_other_results_nor_quit() {
     let (ledger, bundle) = ledger_and_bundle();
+    let proposal = proposal_request(&ledger, bundle.votes[0].sender);
     let v = Arc::new(AsyncCryptoVerifier::new(Arc::new(ledger)));
     // The output is full and every vote worker is blocked on it.
     for i in 0..(VOTES_OUT + VOTE_WORKERS + VOTES_IN) as u64 {
@@ -391,7 +395,7 @@ fn unread_vote_results_hold_back_neither_other_results_nor_quit() {
     v.verify_bundle(bundle_request(&bundle, 0));
     let res = v.verified(VOTE_BUNDLE_TAG).recv_timeout(TIMEOUT);
     assert!(res.expect("bundle result").err.is_none());
-    v.verify_proposal(proposal_request());
+    v.verify_proposal(proposal);
     let res = v.verified(PROPOSAL_PAYLOAD_TAG).recv_timeout(TIMEOUT);
     assert!(res.expect("payload result").err.is_none());
 

@@ -677,45 +677,6 @@ struct ProposalData {
     proposal_value: ProposalValue,
 }
 
-// ---------------------------------------------------------------------------
-// Helper functions
-// ---------------------------------------------------------------------------
-
-/// The optional `History` term folded into `seedInput` when the round
-/// falls in a seed re-randomization window.
-///
-/// Mirrors the shared tail of Go's `deriveNewSeed` and `verifyProposer`
-/// (`../go-algorand/agreement/proposal.go`):
-///
-/// ```go
-/// rerand := rnd % basics.Round(cparams.SeedLookback*cparams.SeedRefreshInterval)
-/// if rerand < basics.Round(cparams.SeedLookback) {
-///     digrnd := rnd.SubSaturate(basics.Round(cparams.SeedLookback * cparams.SeedRefreshInterval))
-///     input.History, err = ledger.LookupDigest(digrnd)
-/// }
-/// ```
-///
-/// Returns `None` outside those windows, which is the overwhelming
-/// majority of rounds (8 in every 640 under ConsensusFuture).
-fn seed_history(
-    rnd: Round,
-    cparams: &algo_types::ConsensusParams,
-    ledger: &dyn LedgerReader,
-) -> Result<Option<algo_types::Digest>, PseudonodeError> {
-    let interval = cparams.seed_lookback * cparams.seed_refresh_interval;
-    if interval == 0 || rnd.0 % interval >= cparams.seed_lookback {
-        return Ok(None);
-    }
-    let digrnd = rnd.sub_saturate(interval);
-    let digest = ledger.lookup_digest(digrnd).map_err(|e| {
-        PseudonodeError::LedgerError(format!(
-            "could not lookup old entry digest (for seed) from round {}: {e}",
-            digrnd.0
-        ))
-    })?;
-    Ok(Some(digest))
-}
-
 /// Create a proposal for a block using the given account's VRF key.
 ///
 /// Mirrors Go's `proposalForBlock` in agreement/proposal.go.
@@ -745,7 +706,8 @@ fn proposal_for_block(
     // that `History` term into `seedInput` and `verifyProposer` recomputes
     // it the same way, so a proposer that always passes `None` produces a
     // block whose seed the network rejects on those rounds.
-    let history = seed_history(rnd, &cparams, ledger)?;
+    let history =
+        crate::seed::seed_history(rnd, &cparams, ledger).map_err(PseudonodeError::LedgerError)?;
 
     // Derive new seed and VRF proof.
     let (new_seed, seed_proof) = if period == Period(0) {
@@ -771,7 +733,8 @@ fn proposal_for_block(
     };
 
     // Check payout eligibility.
-    let eligible = check_payout_eligible(rnd, address, ledger, &cparams);
+    let (eligible, _) = crate::proposal::payout_eligible(rnd, address, ledger, &cparams)
+        .map_err(|e| PseudonodeError::LedgerError(e.to_string()))?;
 
     // Finish the block.
     let block = unfinished_block.finish_block(new_seed, *address, eligible);
@@ -900,23 +863,6 @@ fn verify_vote_from_ledger(
         .map_err(|e| PseudonodeError::VoteFailed(e.to_string()))
 }
 
-/// Check whether a proposer is eligible for block incentive payouts.
-///
-/// Mirrors Go's `payoutEligible` check. Returns true if the account is eligible.
-fn check_payout_eligible(
-    round: Round,
-    address: &Address,
-    ledger: &dyn LedgerReader,
-    cparams: &algo_types::ConsensusParams,
-) -> bool {
-    // Attempt to use the existing payout_eligible function from proposal.rs.
-    // If the ledger lookup fails, default to false.
-    match crate::proposal::payout_eligible(round, address, ledger, cparams) {
-        Ok((eligible, _record)) => eligible,
-        Err(_) => false,
-    }
-}
-
 /// Helper: construct a `SerializableError` from a `PseudonodeError`.
 pub fn make_ser_err(err: &PseudonodeError) -> SerializableError {
     SerializableError::new(err.to_string())
@@ -933,6 +879,7 @@ mod tests {
     use crate::step::Period;
     use crate::traits::{ParticipationAction, ParticipationRecord};
     use crate::vote::BOTTOM;
+    use crate::OnlineAccountData;
     use algo_types::{Address, ConsensusParams, Digest, Round};
     use std::cell::RefCell;
 
@@ -1509,8 +1456,11 @@ mod tests {
     fn proposal_seed_proof_verifies_against_previous_seed() {
         let rnd = Round(100);
         let prev_seed = Seed([0x5a; 32]);
-        let ledger = seeded_ledger(prev_seed, rnd);
+        let mut ledger = seeded_ledger(prev_seed, rnd);
         let address = Address([0x11; 32]);
+        ledger
+            .accounts
+            .insert((Round(0), address), OnlineAccountData::default());
         let keys = AccountSigningKeys {
             vrf: VrfKeypair::from_seed([7u8; 32]),
             ots: OneTimeSignatureSecrets::generate(0, 4),
@@ -1567,56 +1517,6 @@ mod tests {
             keys.vrf.pk.verify(&proof, &hash_rep(&prev_seed)).is_none(),
             "a selector-derived proof must not satisfy Go's prevSeed check"
         );
-    }
-
-    /// Outside a re-randomization window there is no History term, and the
-    /// ledger is never consulted for an old digest.
-    #[test]
-    fn seed_history_is_none_outside_rerand_window() {
-        let cparams = v41_params();
-        let interval = cparams.seed_lookback * cparams.seed_refresh_interval;
-        // An empty StubLedger errors on every lookup_digest, so a None
-        // result also proves no lookup was attempted.
-        let ledger = crate::stubs::StubLedger::new(cparams.clone(), Round(1));
-        let rnd = Round(interval + cparams.seed_lookback);
-        assert_eq!(seed_history(rnd, &cparams, &ledger).unwrap(), None);
-    }
-
-    /// Inside the window the History term is the digest of the round
-    /// exactly one full interval back.
-    #[test]
-    fn seed_history_reads_old_digest_inside_rerand_window() {
-        let cparams = v41_params();
-        let interval = cparams.seed_lookback * cparams.seed_refresh_interval;
-        let rnd = Round(2 * interval + 1);
-        let digrnd = Round(interval + 1);
-        let mut ledger = crate::stubs::StubLedger::new(cparams.clone(), Round(rnd.0 + 1));
-        ledger.digests.insert(digrnd, Digest([0xc3; 32]));
-        assert_eq!(
-            seed_history(rnd, &cparams, &ledger).unwrap(),
-            Some(Digest([0xc3; 32]))
-        );
-    }
-
-    /// Error path: inside the window with no digest on file, the proposer
-    /// must surface a ledger error rather than silently dropping History
-    /// and proposing a block the network will reject.
-    #[test]
-    fn seed_history_propagates_missing_digest_error() {
-        let cparams = v41_params();
-        let interval = cparams.seed_lookback * cparams.seed_refresh_interval;
-        let rnd = Round(2 * interval + 1);
-        let ledger = crate::stubs::StubLedger::new(cparams.clone(), Round(rnd.0 + 1));
-        let err = seed_history(rnd, &cparams, &ledger).unwrap_err();
-        match err {
-            PseudonodeError::LedgerError(msg) => {
-                assert!(
-                    msg.contains("old entry digest"),
-                    "unexpected message: {msg}"
-                );
-            }
-            other => panic!("expected LedgerError, got {other:?}"),
-        }
     }
 
     /// go's `makeVote`: a key that was deleted already (the ledger is ahead of
