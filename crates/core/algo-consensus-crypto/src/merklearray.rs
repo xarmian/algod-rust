@@ -31,6 +31,10 @@
 //!   - `go-algorand/crypto/merklearray/vectorCommitmentArray.go`
 //!   - `go-algorand/crypto/hashes.go`
 
+use algo_types::go_msgp::{
+    check_go_bytes_bound, no_matching_field_error, read_bool, read_bytes_go_compat,
+    read_slice_into, read_u64, struct_keys,
+};
 use sha2::{Digest as _, Sha512_256};
 
 use crate::sumhash::Sumhash512;
@@ -256,10 +260,14 @@ fn generic_hash_obj(factory: &HashFactory, h: &dyn Hashable) -> GenericDigest {
 pub enum MerkleError {
     RootMismatch,
     ProvingZeroCommitment,
-    ProofIsNil,
     NonEmptyProofForEmptyElements,
-    UnexpectedTreeDepth,
+    /// [`Tree::prove`] of a position the array does not have.
     PosOutOfBound {
+        pos: u64,
+        bound: u64,
+    },
+    /// [`verify`] of a position that does not fit the proof's tree.
+    LeafOutOfTree {
         pos: u64,
         bound: u64,
     },
@@ -280,21 +288,8 @@ pub enum MerkleError {
         digest_size: usize,
     },
     NoMoreSiblingHints,
-    LevelBeyondTreeHeight {
-        level: u64,
-        height: usize,
-    },
-    InternalError(String),
+    /// The error of an [`Array`], as it is.
     ArrayError(String),
-    /// A decoded length prefix exceeded the field's allocation bound
-    /// (matching go-algorand's msgp `allocbound` decode-time checks).
-    /// Rejected before allocating, so a malicious length prefix can't be
-    /// used to force a huge allocation from a small message.
-    DecodeBoundExceeded {
-        field: &'static str,
-        len: usize,
-        max: usize,
-    },
     /// A hash-type name did not match any known `HashType`, matching
     /// go-algorand's `crypto.UnmarshalHashType` error.
     UnsupportedHashType(String),
@@ -305,13 +300,17 @@ impl std::fmt::Display for MerkleError {
         match self {
             Self::RootMismatch => write!(f, "root mismatch"),
             Self::ProvingZeroCommitment => write!(f, "proving in zero-length commitment"),
-            Self::ProofIsNil => write!(f, "proof should not be nil"),
             Self::NonEmptyProofForEmptyElements => {
                 write!(f, "non-empty proof for empty set of elements")
             }
-            Self::UnexpectedTreeDepth => write!(f, "unexpected tree depth"),
             Self::PosOutOfBound { pos, bound } => {
-                write!(f, "pos {pos} out of bound {bound}")
+                write!(
+                    f,
+                    "idxs[i] {pos} >= tree.NumOfElements {bound}: pos out of bound"
+                )
+            }
+            Self::LeafOutOfTree { pos, bound } => {
+                write!(f, "pos {pos} >= 1^treeDepth {bound}: pos out of bound")
             }
             Self::MsbIndexOutOfBound { msb_index, bound } => {
                 write!(
@@ -333,15 +332,7 @@ impl std::fmt::Display for MerkleError {
                 )
             }
             Self::NoMoreSiblingHints => write!(f, "no more sibling hints"),
-            Self::LevelBeyondTreeHeight { level, height } => {
-                write!(f, "level {level} beyond tree height {height}")
-            }
-            Self::InternalError(msg) => write!(f, "internal error: {msg}"),
-            Self::ArrayError(msg) => write!(f, "array error: {msg}"),
-            Self::DecodeBoundExceeded { field, len, max } => write!(
-                f,
-                "decoded length {len} for field {field} exceeds allocation bound {max}"
-            ),
+            Self::ArrayError(msg) => write!(f, "{msg}"),
             Self::UnsupportedHashType(name) => write!(f, "HashType not supported: {name}"),
         }
     }
@@ -622,13 +613,6 @@ impl Tree {
             )?;
         }
 
-        if pl.len() != 1 {
-            return Err(MerkleError::InternalError(format!(
-                "partial layer produced {} hashes",
-                pl.len()
-            )));
-        }
-
         Ok(Proof {
             path: hints,
             hash_factory: self.hash,
@@ -648,42 +632,12 @@ impl Tree {
 
     fn build_next_layer(&mut self) {
         let top = self.levels.last().unwrap();
-        let n = top.len();
-        let new_len = n.div_ceil(2);
-        let mut new_layer = Vec::with_capacity(new_len);
+        let mut new_layer = Vec::with_capacity(top.len().div_ceil(2));
         let digest_size = self.hash.digest_size();
-
-        let mut i = 0;
-        while i < n {
-            let left = &top[i];
-            let right = if i + 1 < n {
-                &top[i + 1]
-            } else {
-                // Missing child: zero bytes of digest_size length
-                &vec![0u8; 0] // placeholder, handled below
-            };
-
-            // Build the pair hash: H("MA" || left_padded || right_padded)
-            let mut buf = Vec::with_capacity(2 * digest_size);
-            // Left child, padded to digest_size
-            buf.extend_from_slice(left);
-            if left.len() < digest_size {
-                buf.resize(digest_size, 0);
-            }
-            // Right child, padded to digest_size
-            if i + 1 < n {
-                buf.extend_from_slice(right);
-                if right.len() < digest_size {
-                    buf.resize(2 * digest_size, 0);
-                }
-            } else {
-                buf.resize(2 * digest_size, 0);
-            }
-
-            let hash = self.hash.hash_bytes(&[MA_PREFIX, &buf]);
-            new_layer.push(hash);
-
-            i += 2;
+        for children in top.chunks(2) {
+            let right = children.get(1).map_or(&[][..], |r| r);
+            let pair = pair_to_be_hashed(&children[0], right, digest_size);
+            new_layer.push(self.hash.hash_bytes(&[MA_PREFIX, &pair]));
         }
 
         self.levels.push(new_layer);
@@ -696,9 +650,7 @@ pub fn build(array: &dyn Array, factory: HashFactory) -> Result<Tree, MerkleErro
     let mut leaves = Vec::with_capacity(array_len as usize);
 
     for i in 0..array_len {
-        let elem = array
-            .marshal(i)
-            .map_err(|e| MerkleError::ArrayError(e.to_string()))?;
+        let elem = array.marshal(i)?;
         let hash = generic_hash_obj(&factory, elem.as_ref());
         leaves.push(hash);
     }
@@ -777,13 +729,6 @@ impl<'a> Array for VectorCommitmentArray<'a> {
 
     fn marshal(&self, pos: u64) -> Result<Box<dyn Hashable>, MerkleError> {
         let lsb_index = merkle_tree_to_vector_commitment_index(pos, self.path_len)?;
-        if lsb_index >= self.padded_len {
-            return Err(MerkleError::PosOutOfBound {
-                pos,
-                bound: self.padded_len,
-            });
-        }
-
         if lsb_index < self.inner.length() {
             self.inner.marshal(lsb_index)
         } else {
@@ -799,23 +744,20 @@ pub fn merkle_tree_to_vector_commitment_index(
     msb_index: u64,
     path_len: u8,
 ) -> Result<u64, MerkleError> {
-    if path_len == 0 {
-        // Tree depth 0 means only index 0 is valid.
-        if msb_index != 0 {
-            return Err(MerkleError::MsbIndexOutOfBound {
-                msb_index,
-                bound: 1,
-            });
-        }
-        return Ok(0);
+    let bound = tree_width(path_len);
+    if msb_index >= bound {
+        return Err(MerkleError::MsbIndexOutOfBound { msb_index, bound });
     }
-    if msb_index >= (1u64 << path_len) {
-        return Err(MerkleError::MsbIndexOutOfBound {
-            msb_index,
-            bound: 1u64 << path_len,
-        });
-    }
-    Ok(msb_index.reverse_bits() >> (64 - path_len))
+    // Only index 0 fits a tree of depth 0.
+    Ok(msb_index
+        .reverse_bits()
+        .checked_shr(64 - u32::from(path_len))
+        .unwrap_or(0))
+}
+
+/// The leaves of a tree of `depth` levels.
+fn tree_width(depth: u8) -> u64 {
+    1u64 << depth
 }
 
 // ── Verification ─────────────────────────────────────────────────────
@@ -837,12 +779,10 @@ pub fn verify(
 
     // Hash all leaf elements.
     let mut hashed_leaves: Vec<(u64, GenericDigest)> = Vec::with_capacity(elems.len());
+    let bound = tree_width(proof.tree_depth);
     for &(pos, elem) in elems {
-        if pos >= (1u64 << proof.tree_depth) {
-            return Err(MerkleError::PosOutOfBound {
-                pos,
-                bound: 1u64 << proof.tree_depth,
-            });
+        if pos >= bound {
+            return Err(MerkleError::LeafOutOfTree { pos, bound });
         }
         let hash = generic_hash_obj(&proof.hash_factory, elem);
         hashed_leaves.push((pos, hash));
@@ -919,11 +859,6 @@ fn verify_path(
 }
 
 fn inspect_root(root: &GenericDigest, pl: &[LayerItem]) -> Result<(), MerkleError> {
-    if pl.is_empty() {
-        return Err(MerkleError::InternalError(
-            "empty partial layer".to_string(),
-        ));
-    }
     let computed = &pl[0];
     if computed.pos != 0 || computed.hash != *root {
         return Err(MerkleError::RootMismatch);
@@ -953,13 +888,6 @@ struct SiblingsProve<'a> {
 
 impl<'a> Siblings for SiblingsProve<'a> {
     fn get(&mut self, level: u64, pos: u64) -> Result<GenericDigest, MerkleError> {
-        if level >= self.tree.levels.len() as u64 {
-            return Err(MerkleError::LevelBeyondTreeHeight {
-                level,
-                height: self.tree.levels.len(),
-            });
-        }
-
         let layer = &self.tree.levels[level as usize];
         let result = if (pos as usize) < layer.len() {
             layer[pos as usize].clone()
@@ -1087,42 +1015,6 @@ impl HashFactory {
         }
         buf
     }
-
-    /// Decode from canonical msgpack.
-    pub fn decode_msgpack(data: &[u8]) -> Result<(Self, usize), MerkleError> {
-        let mut offset = 0;
-
-        let (map_len, bytes_read) = read_map_header(data)
-            .map_err(|e| MerkleError::InternalError(format!("HashFactory decode: {e}")))?;
-        offset += bytes_read;
-
-        let mut hash_type = HashType::Sha512_256;
-
-        for _ in 0..map_len {
-            let (key, bytes_read) = read_str(&data[offset..])
-                .map_err(|e| MerkleError::InternalError(format!("HashFactory key: {e}")))?;
-            offset += bytes_read;
-
-            match key.as_str() {
-                "t" => {
-                    let (val, bytes_read) = read_u16(&data[offset..]).map_err(|e| {
-                        MerkleError::InternalError(format!("HashFactory value: {e}"))
-                    })?;
-                    offset += bytes_read;
-                    hash_type = HashType::from_u16(val).ok_or_else(|| {
-                        MerkleError::InternalError(format!("unknown hash type: {val}"))
-                    })?;
-                }
-                other => {
-                    return Err(MerkleError::InternalError(format!(
-                        "unknown HashFactory field: {other}"
-                    )));
-                }
-            }
-        }
-
-        Ok((Self { hash_type }, offset))
-    }
 }
 
 impl Proof {
@@ -1247,501 +1139,48 @@ fn encode_generic_digest(buf: &mut Vec<u8>, digest: &GenericDigest) {
     }
 }
 
-// ── Msgpack decoding helpers ─────────────────────────────────────────
-
-fn read_map_header(data: &[u8]) -> Result<(usize, usize), String> {
-    if data.is_empty() {
-        return Err("empty data".into());
-    }
-    let b = data[0];
-    if b & 0x80 == 0x80 && b & 0xf0 == 0x80 {
-        // fixmap
-        Ok(((b & 0x0f) as usize, 1))
-    } else {
-        Err(format!("expected map header, got 0x{b:02x}"))
-    }
-}
-
-fn read_str(data: &[u8]) -> Result<(String, usize), String> {
-    if data.is_empty() {
-        return Err("empty data".into());
-    }
-    let b = data[0];
-    if b & 0xe0 == 0xa0 {
-        // fixstr
-        let len = (b & 0x1f) as usize;
-        if data.len() < 1 + len {
-            return Err("str truncated".into());
-        }
-        let s = std::str::from_utf8(&data[1..1 + len])
-            .map_err(|e| format!("invalid utf8: {e}"))?
-            .to_string();
-        Ok((s, 1 + len))
-    } else {
-        Err(format!("expected fixstr, got 0x{b:02x}"))
-    }
-}
-
-fn read_u16(data: &[u8]) -> Result<(u16, usize), String> {
-    if data.is_empty() {
-        return Err("empty data".into());
-    }
-    let b = data[0];
-    match b {
-        // positive fixint
-        0x00..=0x7f => Ok((b as u16, 1)),
-        // uint8
-        0xcc => {
-            if data.len() < 2 {
-                return Err("u8 truncated".into());
-            }
-            Ok((data[1] as u16, 2))
-        }
-        // uint16
-        0xcd => {
-            if data.len() < 3 {
-                return Err("u16 truncated".into());
-            }
-            Ok((u16::from_be_bytes([data[1], data[2]]), 3))
-        }
-        _ => Err(format!("expected uint, got 0x{b:02x}")),
-    }
-}
-
-impl Proof {
-    /// Decode from canonical msgpack.
-    ///
-    /// Returns (Proof, bytes_consumed).
-    pub fn decode_msgpack(data: &[u8]) -> Result<(Self, usize), MerkleError> {
-        let mut offset = 0;
-
-        let (map_len, bytes_read) = read_map_header(data)
-            .map_err(|e| MerkleError::InternalError(format!("Proof map header: {e}")))?;
-        offset += bytes_read;
-
-        let mut proof = Proof::default();
-
-        for _ in 0..map_len {
-            let (key, bytes_read) = read_str(&data[offset..])
-                .map_err(|e| MerkleError::InternalError(format!("Proof key: {e}")))?;
-            offset += bytes_read;
-
-            match key.as_str() {
-                "hsh" => {
-                    let (hf, bytes_read) = HashFactory::decode_msgpack(&data[offset..])?;
-                    proof.hash_factory = hf;
-                    offset += bytes_read;
-                }
-                "pth" => {
-                    let (arr_len, bytes_read) = read_array_header(&data[offset..])
-                        .map_err(|e| MerkleError::InternalError(format!("Proof pth: {e}")))?;
-                    offset += bytes_read;
-                    if arr_len > MAX_PROOF_PATH_LEN {
-                        return Err(MerkleError::DecodeBoundExceeded {
-                            field: "Proof.path",
-                            len: arr_len,
-                            max: MAX_PROOF_PATH_LEN,
-                        });
-                    }
-                    let mut path = Vec::with_capacity(arr_len);
-                    for _ in 0..arr_len {
-                        let (digest, bytes_read) =
-                            read_bin_or_nil(&data[offset..]).map_err(|e| {
-                                MerkleError::InternalError(format!("Proof pth elem: {e}"))
-                            })?;
-                        offset += bytes_read;
-                        path.push(digest);
-                    }
-                    proof.path = path;
-                }
-                "td" => {
-                    let (val, bytes_read) = read_u8(&data[offset..])
-                        .map_err(|e| MerkleError::InternalError(format!("Proof td: {e}")))?;
-                    proof.tree_depth = val;
-                    offset += bytes_read;
-                }
-                _ => {
-                    let bytes_read = skip_msgpack_value(&data[offset..])
-                        .map_err(|e| MerkleError::InternalError(format!("Proof skip: {e}")))?;
-                    offset += bytes_read;
-                }
-            }
-        }
-
-        Ok((proof, offset))
-    }
-}
-
-impl SingleLeafProof {
-    /// Decode from canonical msgpack (same layout as Proof — Go embeds Proof).
-    pub fn decode_msgpack(data: &[u8]) -> Result<(Self, usize), MerkleError> {
-        let (proof, consumed) = Proof::decode_msgpack(data)?;
-        Ok((SingleLeafProof { proof }, consumed))
-    }
-}
-
 impl Tree {
-    /// Decode from canonical msgpack.
-    ///
-    /// Returns (Tree, bytes_consumed).
-    pub fn decode_msgpack(data: &[u8]) -> Result<(Self, usize), MerkleError> {
-        let mut offset = 0;
-
-        let (map_len, bytes_read) = read_map_header(data)
-            .map_err(|e| MerkleError::InternalError(format!("Tree map header: {e}")))?;
-        offset += bytes_read;
-
-        let mut tree = Tree::default();
-
-        for _ in 0..map_len {
-            let (key, bytes_read) = read_str(&data[offset..])
-                .map_err(|e| MerkleError::InternalError(format!("Tree key: {e}")))?;
-            offset += bytes_read;
-
-            match key.as_str() {
-                "hsh" => {
-                    let (hf, bytes_read) = HashFactory::decode_msgpack(&data[offset..])?;
-                    tree.hash = hf;
-                    offset += bytes_read;
+    /// Decode into an already decoded tree, as go's generated `UnmarshalMsg`
+    /// does.
+    pub(crate) fn decode_into(rd: &mut &[u8], s: &mut Self) -> algo_error::Result<()> {
+        let digest = |rd: &mut &[u8], d: &mut GenericDigest| {
+            check_go_bytes_bound(rd, MAX_HASH_DIGEST_SIZE)?;
+            *d = read_bytes_go_compat(rd)?;
+            Ok(())
+        };
+        let mut keys = struct_keys(rd, s, "merklearray.Tree")?;
+        while let Some(key) = keys.next(rd)? {
+            match key {
+                b"lvls" => {
+                    read_slice_into(rd, &mut s.levels, MAX_TREE_LEVELS, Layer::new, |rd, l| {
+                        read_slice_into(rd, l, MAX_LAYER_LEN, GenericDigest::new, digest)?;
+                        Ok(())
+                    })?;
                 }
-                "lvls" => {
-                    let (arr_len, bytes_read) = read_array_header(&data[offset..])
-                        .map_err(|e| MerkleError::InternalError(format!("Tree lvls: {e}")))?;
-                    offset += bytes_read;
-                    if arr_len > MAX_TREE_LEVELS {
-                        return Err(MerkleError::DecodeBoundExceeded {
-                            field: "Tree.levels",
-                            len: arr_len,
-                            max: MAX_TREE_LEVELS,
-                        });
-                    }
-                    let mut levels = Vec::with_capacity(arr_len);
-                    for _ in 0..arr_len {
-                        let (inner_len, bytes_read) = read_array_header(&data[offset..])
-                            .map_err(|e| MerkleError::InternalError(format!("Tree layer: {e}")))?;
-                        offset += bytes_read;
-                        if inner_len > MAX_LAYER_LEN {
-                            return Err(MerkleError::DecodeBoundExceeded {
-                                field: "Tree.levels[].layer",
-                                len: inner_len,
-                                max: MAX_LAYER_LEN,
-                            });
+                b"nl" => s.num_of_elements = read_u64(rd)?,
+                b"hsh" => {
+                    let mut hf = algo_types::HashFactory {
+                        hash_type: s.hash.hash_type as u16,
+                    };
+                    algo_types::HashFactory::decode_into(rd, &mut hf)?;
+                    s.hash = HashFactory::from_wire(Some(&hf)).map_err(|e| {
+                        algo_error::AlgoError::Codec {
+                            source: e.into(),
+                            context: "merklearray.Tree".into(),
                         }
-                        let mut layer = Vec::with_capacity(inner_len);
-                        for _ in 0..inner_len {
-                            let (digest, bytes_read) =
-                                read_bin_or_nil(&data[offset..]).map_err(|e| {
-                                    MerkleError::InternalError(format!("Tree digest: {e}"))
-                                })?;
-                            offset += bytes_read;
-                            layer.push(digest);
-                        }
-                        levels.push(layer);
-                    }
-                    tree.levels = levels;
+                    })?;
                 }
-                "nl" => {
-                    let (val, bytes_read) = read_u64(&data[offset..])
-                        .map_err(|e| MerkleError::InternalError(format!("Tree nl: {e}")))?;
-                    tree.num_of_elements = val;
-                    offset += bytes_read;
-                }
-                "vc" => {
-                    let (val, bytes_read) = read_bool(&data[offset..])
-                        .map_err(|e| MerkleError::InternalError(format!("Tree vc: {e}")))?;
-                    tree.is_vector_commitment = val;
-                    offset += bytes_read;
-                }
-                _ => {
-                    let bytes_read = skip_msgpack_value(&data[offset..])
-                        .map_err(|e| MerkleError::InternalError(format!("Tree skip: {e}")))?;
-                    offset += bytes_read;
-                }
+                b"vc" => s.is_vector_commitment = read_bool(rd)?,
+                other => return Err(no_matching_field_error(other)),
             }
         }
+        Ok(())
+    }
 
-        Ok((tree, offset))
-    }
-}
-
-// ── Additional msgpack reading helpers ───────────────────────────────
-
-fn read_array_header(data: &[u8]) -> Result<(usize, usize), String> {
-    if data.is_empty() {
-        return Err("empty data".into());
-    }
-    let b = data[0];
-    if b & 0xf0 == 0x90 {
-        // fixarray
-        Ok(((b & 0x0f) as usize, 1))
-    } else if b == 0xdc {
-        // array16
-        if data.len() < 3 {
-            return Err("array16 truncated".into());
-        }
-        Ok((u16::from_be_bytes([data[1], data[2]]) as usize, 3))
-    } else if b == 0xdd {
-        // array32
-        if data.len() < 5 {
-            return Err("array32 truncated".into());
-        }
-        Ok((
-            u32::from_be_bytes([data[1], data[2], data[3], data[4]]) as usize,
-            5,
-        ))
-    } else if b == 0xc0 {
-        // nil => empty array
-        Ok((0, 1))
-    } else {
-        Err(format!("expected array header, got 0x{b:02x}"))
-    }
-}
-
-fn read_bin_or_nil(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
-    if data.is_empty() {
-        return Err("empty data".into());
-    }
-    let b = data[0];
-    if b == 0xc0 {
-        // nil => empty digest
-        return Ok((Vec::new(), 1));
-    }
-    let (len, hdr_size) = match b {
-        0xc4 => {
-            if data.len() < 2 {
-                return Err("bin8 truncated".into());
-            }
-            (data[1] as usize, 2)
-        }
-        0xc5 => {
-            if data.len() < 3 {
-                return Err("bin16 truncated".into());
-            }
-            (u16::from_be_bytes([data[1], data[2]]) as usize, 3)
-        }
-        0xc6 => {
-            if data.len() < 5 {
-                return Err("bin32 truncated".into());
-            }
-            (
-                u32::from_be_bytes([data[1], data[2], data[3], data[4]]) as usize,
-                5,
-            )
-        }
-        _ => return Err(format!("expected bin or nil, got 0x{b:02x}")),
-    };
-    if len > MAX_HASH_DIGEST_SIZE {
-        return Err(format!(
-            "digest length {len} exceeds allocation bound {MAX_HASH_DIGEST_SIZE}"
-        ));
-    }
-    if data.len() < hdr_size + len {
-        return Err("bin truncated".into());
-    }
-    Ok((data[hdr_size..hdr_size + len].to_vec(), hdr_size + len))
-}
-
-fn read_u8(data: &[u8]) -> Result<(u8, usize), String> {
-    if data.is_empty() {
-        return Err("empty data".into());
-    }
-    let b = data[0];
-    match b {
-        0x00..=0x7f => Ok((b, 1)),
-        0xcc => {
-            if data.len() < 2 {
-                return Err("u8 truncated".into());
-            }
-            Ok((data[1], 2))
-        }
-        _ => Err(format!("expected uint8, got 0x{b:02x}")),
-    }
-}
-
-fn read_u64(data: &[u8]) -> Result<(u64, usize), String> {
-    if data.is_empty() {
-        return Err("empty data".into());
-    }
-    let b = data[0];
-    match b {
-        0x00..=0x7f => Ok((b as u64, 1)),
-        0xcc => {
-            if data.len() < 2 {
-                return Err("u8 truncated".into());
-            }
-            Ok((data[1] as u64, 2))
-        }
-        0xcd => {
-            if data.len() < 3 {
-                return Err("u16 truncated".into());
-            }
-            Ok((u16::from_be_bytes([data[1], data[2]]) as u64, 3))
-        }
-        0xce => {
-            if data.len() < 5 {
-                return Err("u32 truncated".into());
-            }
-            Ok((
-                u32::from_be_bytes([data[1], data[2], data[3], data[4]]) as u64,
-                5,
-            ))
-        }
-        0xcf => {
-            if data.len() < 9 {
-                return Err("u64 truncated".into());
-            }
-            Ok((
-                u64::from_be_bytes([
-                    data[1], data[2], data[3], data[4], data[5], data[6], data[7], data[8],
-                ]),
-                9,
-            ))
-        }
-        _ => Err(format!("expected uint64, got 0x{b:02x}")),
-    }
-}
-
-fn read_bool(data: &[u8]) -> Result<(bool, usize), String> {
-    if data.is_empty() {
-        return Err("empty data".into());
-    }
-    match data[0] {
-        0xc2 => Ok((false, 1)),
-        0xc3 => Ok((true, 1)),
-        b => Err(format!("expected bool, got 0x{b:02x}")),
-    }
-}
-
-/// Skip a single msgpack value, returning the number of bytes consumed.
-fn skip_msgpack_value(data: &[u8]) -> Result<usize, String> {
-    if data.is_empty() {
-        return Err("empty data".into());
-    }
-    let b = data[0];
-    // positive fixint
-    if b <= 0x7f {
-        return Ok(1);
-    }
-    // negative fixint
-    if b >= 0xe0 {
-        return Ok(1);
-    }
-    // fixmap
-    if b & 0xf0 == 0x80 {
-        let count = (b & 0x0f) as usize;
-        let mut off = 1;
-        for _ in 0..count * 2 {
-            off += skip_msgpack_value(&data[off..])?;
-        }
-        return Ok(off);
-    }
-    // fixarray
-    if b & 0xf0 == 0x90 {
-        let count = (b & 0x0f) as usize;
-        let mut off = 1;
-        for _ in 0..count {
-            off += skip_msgpack_value(&data[off..])?;
-        }
-        return Ok(off);
-    }
-    // fixstr
-    if b & 0xe0 == 0xa0 {
-        let len = (b & 0x1f) as usize;
-        return Ok(1 + len);
-    }
-    match b {
-        0xc0 | 0xc2 | 0xc3 => Ok(1),
-        0xc4 => {
-            if data.len() < 2 {
-                return Err("truncated".into());
-            }
-            Ok(2 + data[1] as usize)
-        }
-        0xc5 => {
-            if data.len() < 3 {
-                return Err("truncated".into());
-            }
-            Ok(3 + u16::from_be_bytes([data[1], data[2]]) as usize)
-        }
-        0xc6 => {
-            if data.len() < 5 {
-                return Err("truncated".into());
-            }
-            Ok(5 + u32::from_be_bytes([data[1], data[2], data[3], data[4]]) as usize)
-        }
-        0xca => Ok(5),
-        0xcb => Ok(9),
-        0xcc => Ok(2),
-        0xcd => Ok(3),
-        0xce => Ok(5),
-        0xcf => Ok(9),
-        0xd0 => Ok(2),
-        0xd1 => Ok(3),
-        0xd2 => Ok(5),
-        0xd3 => Ok(9),
-        0xd9 => {
-            if data.len() < 2 {
-                return Err("truncated".into());
-            }
-            Ok(2 + data[1] as usize)
-        }
-        0xda => {
-            if data.len() < 3 {
-                return Err("truncated".into());
-            }
-            Ok(3 + u16::from_be_bytes([data[1], data[2]]) as usize)
-        }
-        0xdb => {
-            if data.len() < 5 {
-                return Err("truncated".into());
-            }
-            Ok(5 + u32::from_be_bytes([data[1], data[2], data[3], data[4]]) as usize)
-        }
-        0xdc => {
-            if data.len() < 3 {
-                return Err("truncated".into());
-            }
-            let count = u16::from_be_bytes([data[1], data[2]]) as usize;
-            let mut off = 3;
-            for _ in 0..count {
-                off += skip_msgpack_value(&data[off..])?;
-            }
-            Ok(off)
-        }
-        0xdd => {
-            if data.len() < 5 {
-                return Err("truncated".into());
-            }
-            let count = u32::from_be_bytes([data[1], data[2], data[3], data[4]]) as usize;
-            let mut off = 5;
-            for _ in 0..count {
-                off += skip_msgpack_value(&data[off..])?;
-            }
-            Ok(off)
-        }
-        0xde => {
-            if data.len() < 3 {
-                return Err("truncated".into());
-            }
-            let count = u16::from_be_bytes([data[1], data[2]]) as usize;
-            let mut off = 3;
-            for _ in 0..count * 2 {
-                off += skip_msgpack_value(&data[off..])?;
-            }
-            Ok(off)
-        }
-        0xdf => {
-            if data.len() < 5 {
-                return Err("truncated".into());
-            }
-            let count = u32::from_be_bytes([data[1], data[2], data[3], data[4]]) as usize;
-            let mut off = 5;
-            for _ in 0..count * 2 {
-                off += skip_msgpack_value(&data[off..])?;
-            }
-            Ok(off)
-        }
-        _ => Err(format!("unknown msgpack type 0x{b:02x}")),
+    /// Decode as go's generated `UnmarshalMsg` does; returns the bytes after
+    /// the value.
+    pub fn from_msgpack(data: &[u8]) -> Result<(Self, &[u8]), String> {
+        crate::msgp::decode("Tree", data, Self::default(), Self::decode_into)
     }
 }
 
@@ -2174,7 +1613,7 @@ mod tests {
     /// Mirrors part of go's `TestMerkleVerifyEdgeCases`
     /// (`crypto/merklearray/merkle_test.go:299`): a proof for one valid
     /// position, verified against a map that also contains an extra
-    /// out-of-bounds position, must fail with `PosOutOfBound` rather than
+    /// out-of-bounds position, must fail with `LeafOutOfTree` rather than
     /// silently ignoring the extra entry.
     #[test]
     fn verify_extra_out_of_bounds_position_in_map_fails() {
@@ -2189,11 +1628,11 @@ mod tests {
 
         // Out-of-bounds alone.
         let result = verify(&root, &[(4, &elem3)], &proof);
-        assert!(matches!(result, Err(MerkleError::PosOutOfBound { .. })));
+        assert!(matches!(result, Err(MerkleError::LeafOutOfTree { .. })));
 
         // Valid position plus an extra out-of-bounds position.
         let result = verify(&root, &[(3, &elem3), (4, &elem3)], &proof);
-        assert!(matches!(result, Err(MerkleError::PosOutOfBound { .. })));
+        assert!(matches!(result, Err(MerkleError::LeafOutOfTree { .. })));
     }
 
     /// Mirrors go's `TestVerifyRejectsOversizedPathElement`
@@ -2318,29 +1757,6 @@ mod tests {
         let encoded = hf.encode_msgpack();
         // Empty map: 0x80
         assert_eq!(encoded, vec![0x80]);
-    }
-
-    #[test]
-    fn hash_factory_encode_sumhash() {
-        let hf = HashFactory::new(HashType::Sumhash);
-        let encoded = hf.encode_msgpack();
-        let (decoded, _) = HashFactory::decode_msgpack(&encoded).unwrap();
-        assert_eq!(decoded.hash_type, HashType::Sumhash);
-    }
-
-    #[test]
-    fn hash_factory_roundtrip() {
-        for ht in &[
-            HashType::Sha512_256,
-            HashType::Sumhash,
-            HashType::Sha256,
-            HashType::Sha512,
-        ] {
-            let hf = HashFactory::new(*ht);
-            let encoded = hf.encode_msgpack();
-            let (decoded, _) = HashFactory::decode_msgpack(&encoded).unwrap();
-            assert_eq!(decoded, hf);
-        }
     }
 
     #[test]
@@ -2665,113 +2081,6 @@ mod tests {
         }
     }
 
-    // ── Decode-time allocation-bound enforcement ─────────────────────
-    //
-    // A malicious/corrupted proof (e.g. arriving over gossip or in a
-    // catchpoint file) must be rejected before the decoder attempts to
-    // allocate space for a claimed element count, not after.
-
-    #[test]
-    fn test_proof_path_decode_rejects_oversized_length_prefix() {
-        // msgpack: map{"pth": array32(u32::MAX)} — a length prefix claiming
-        // far more elements than any tree bounded by MAX_ENCODED_TREE_DEPTH
-        // could ever produce, with no actual element bytes following (if the
-        // bound check didn't fire first, this would need gigabytes of
-        // "digest" bytes that aren't present).
-        let mut data = vec![0x81u8]; // fixmap, 1 entry
-        data.push(0xa3); // fixstr, len 3
-        data.extend_from_slice(b"pth");
-        data.push(0xdd); // array32
-        data.extend_from_slice(&u32::MAX.to_be_bytes());
-
-        let result = Proof::decode_msgpack(&data);
-        assert!(
-            matches!(
-                result,
-                Err(MerkleError::DecodeBoundExceeded {
-                    field: "Proof.path",
-                    ..
-                })
-            ),
-            "expected DecodeBoundExceeded for Proof.path, got {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_tree_levels_decode_rejects_oversized_length_prefix() {
-        // msgpack: map{"lvls": array32(u32::MAX)}
-        let mut data = vec![0x81u8]; // fixmap, 1 entry
-        data.push(0xa4); // fixstr, len 4
-        data.extend_from_slice(b"lvls");
-        data.push(0xdd); // array32
-        data.extend_from_slice(&u32::MAX.to_be_bytes());
-
-        let result = Tree::decode_msgpack(&data);
-        assert!(
-            matches!(
-                result,
-                Err(MerkleError::DecodeBoundExceeded {
-                    field: "Tree.levels",
-                    ..
-                })
-            ),
-            "expected DecodeBoundExceeded for Tree.levels, got {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_tree_layer_decode_rejects_oversized_length_prefix() {
-        // msgpack: map{"lvls": array(1)[ array32(u32::MAX) ]} — one level
-        // whose inner layer claims far more digests than MAX_LAYER_LEN.
-        let mut data = vec![0x81u8]; // fixmap, 1 entry
-        data.push(0xa4); // fixstr, len 4
-        data.extend_from_slice(b"lvls");
-        data.push(0x91); // fixarray, 1 entry (one level)
-        data.push(0xdd); // array32 (the layer itself)
-        data.extend_from_slice(&u32::MAX.to_be_bytes());
-
-        let result = Tree::decode_msgpack(&data);
-        assert!(
-            matches!(
-                result,
-                Err(MerkleError::DecodeBoundExceeded {
-                    field: "Tree.levels[].layer",
-                    ..
-                })
-            ),
-            "expected DecodeBoundExceeded for Tree.levels[].layer, got {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_digest_decode_rejects_oversized_length_prefix() {
-        // A "bin" field whose length prefix exceeds MAX_HASH_DIGEST_SIZE
-        // must be rejected before allocating, via read_bin_or_nil.
-        let mut data = vec![0xc6u8]; // bin32
-        data.extend_from_slice(&u32::MAX.to_be_bytes());
-
-        let result = read_bin_or_nil(&data);
-        assert!(result.is_err());
-        let msg = result.unwrap_err();
-        assert!(
-            msg.contains("exceeds allocation bound"),
-            "unexpected message: {msg}"
-        );
-    }
-
-    #[test]
-    fn test_proof_path_decode_accepts_in_bound_length() {
-        // A small, valid proof (empty path, tree depth 0) still round-trips
-        // through the new bound check without being rejected.
-        let mut data = vec![0x81u8]; // fixmap, 1 entry
-        data.push(0xa3); // fixstr, len 3
-        data.extend_from_slice(b"pth");
-        data.push(0x90); // fixarray, 0 entries
-
-        let (proof, _) = Proof::decode_msgpack(&data).expect("in-bound empty path must decode");
-        assert!(proof.path.is_empty());
-    }
-
     // ── Phase 17 missing-test sweep (batch 6, docs/phase17/parity_crypto.md) ──
 
     #[test]
@@ -2782,11 +2091,110 @@ mod tests {
             (HashType::Sha512_256, 32usize),
             (HashType::Sumhash, 64),
             (HashType::Sha256, 32),
+            (HashType::Sha512, 64),
         ] {
             let factory = HashFactory::new(hash_type);
             assert_eq!(factory.digest_size(), expected_size);
             let digest = factory.hash_bytes(&[b""]);
             assert_eq!(digest.len(), expected_size);
+        }
+    }
+
+    /// go `TestHashFactoryCreatingNewHashes`, `HashType.String` and
+    /// `UnmarshalHashType` (`crypto/hashes.go`).
+    #[test]
+    fn hash_type_names_read_like_go() {
+        for (v, name) in ["sha512_256", "sumhash", "sha256", "sha512"]
+            .into_iter()
+            .enumerate()
+        {
+            let t = HashType::from_u16(v as u16).unwrap();
+            assert_eq!(t.as_str(), name);
+            assert_eq!(HashType::from_name(name), Ok(t));
+        }
+        assert_eq!(HashType::from_u16(4), None);
+        assert_eq!(
+            HashType::from_name("md5").unwrap_err().to_string(),
+            "HashType not supported: md5"
+        );
+        // FIPS 180-2, "abc".
+        assert_eq!(
+            hex::encode(HashFactory::new(HashType::Sha512).hash_bytes(&[b"a", b"bc"])),
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a\
+             2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        );
+    }
+
+    /// The texts of go's `crypto/merklearray` errors (`merkle.go`,
+    /// `partial.go`, `vectorCommitmentArray.go`), each from the call that
+    /// returns it there.
+    #[test]
+    fn errors_read_like_go() {
+        let elements = TestArray((0..4u8).map(|i| [i; 32]).collect());
+        let factory = HashFactory::new(HashType::Sha512_256);
+        let tree = build(&elements, factory).unwrap();
+        let vc = build_vector_commitment_tree(&elements, factory).unwrap();
+        let leaf = TestMessage(vec![1; 32]);
+        let root = tree.root();
+        let check = |pos: u64, change: &dyn Fn(&mut Proof)| {
+            let mut proof = tree.prove(&[1]).unwrap();
+            change(&mut proof);
+            verify(&root, &[(pos, &leaf)], &proof).map_err(|e| e.to_string())
+        };
+        let vc_check = |pos: u64, depth: u8| {
+            let mut proof = vc.prove(&[1]).unwrap();
+            proof.tree_depth = depth;
+            verify_vector_commitment(&vc.root(), &[(pos, &leaf)], &proof).map_err(|e| e.to_string())
+        };
+        assert_eq!(check(1, &|_| ()), Ok(()));
+        assert_eq!(vc_check(1, 2), Ok(()));
+
+        let rows: Vec<(Result<(), String>, &str)> = vec![
+            (check(0, &|_| ()), "root mismatch"),
+            (check(1, &|p| p.path.clear()), "root mismatch"),
+            (
+                check(1, &|p| p.path[1].truncate(31)),
+                "proof path element length does not match digest size: path element 1 length 31, digest size 32",
+            ),
+            (
+                check(4, &|_| ()),
+                "pos 4 >= 1^treeDepth 4: pos out of bound",
+            ),
+            (vc_check(1, 0), "msbIndex 1 >= 1^pathLen 1: pos out of bound"),
+            (vc_check(4, 2), "msbIndex 4 >= 1^pathLen 4: pos out of bound"),
+            (
+                verify(&root, &[], &tree.prove(&[1]).unwrap()).map_err(|e| e.to_string()),
+                "non-empty proof for empty set of elements",
+            ),
+            (
+                {
+                    let mut proof = tree.prove(&[0, 2]).unwrap();
+                    proof.path.truncate(1);
+                    let (a, b) = (TestMessage(vec![0; 32]), TestMessage(vec![2; 32]));
+                    verify(&root, &[(0, &a), (2, &b)], &proof).map_err(|e| e.to_string())
+                },
+                "no more sibling hints",
+            ),
+            (
+                tree.prove(&[4]).map(|_| ()).map_err(|e| e.to_string()),
+                "idxs[i] 4 >= tree.NumOfElements 4: pos out of bound",
+            ),
+            (
+                Tree::default()
+                    .prove(&[0])
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                "proving in zero-length commitment",
+            ),
+            (
+                proof_data_to_single_leaf_proof("sha256", b"01234567890")
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                "proof length and digest size mismatched",
+            ),
+        ];
+        for (i, (got, want)) in rows.into_iter().enumerate() {
+            assert_eq!(got, Err(want.to_string()), "row {i}");
         }
     }
 
@@ -2938,9 +2346,8 @@ mod tests {
         let slp = tree.prove_single_leaf(3).unwrap();
 
         let encoded = slp.encode_msgpack();
-        let (decoded, consumed) = SingleLeafProof::decode_msgpack(&encoded).expect("decode");
-        assert_eq!(consumed, encoded.len());
-        assert_eq!(decoded, slp);
+        let wire = algo_types::MerkleProof::decode_from_bytes(&encoded).expect("decode");
+        assert_eq!(Proof::from_wire(Some(&wire)).unwrap(), slp.proof);
     }
 
     #[test]

@@ -23,12 +23,7 @@
 //!
 //! The writer accepts [`algo_consensus_crypto::merklesig::Secrets`] (the
 //! type the participation pipeline produces and stores in
-//! `Participation::state_proof_secrets`), NOT the parallel-keygen
-//! [`algo_consensus_crypto::merklesignature::Secrets`] introduced in
-//! TASK-174. TASK-174's `Secrets` is a primitive used by future writer
-//! paths that want parallel Falcon keygen; the existing participation
-//! flow continues to use `merklesig::Secrets`, which is what this
-//! writer must persist.
+//! `Participation::state_proof_secrets`).
 //!
 //! Mirrors `../go-algorand/crypto/merklesignature/persistentMerkleSignatureScheme.go`
 //! lines 39-135 (v4.6.0-stable). The schema-version tracking row lives in
@@ -38,8 +33,7 @@
 //!
 //! ## Architectural note
 //!
-//! The Phase C plan suggested co-locating this writer with the in-memory
-//! `merklesignature::Secrets` inside `algo-consensus-crypto`. That would
+//! Next to `merklesig::Secrets` in `algo-consensus-crypto` this writer would
 //! pull `rusqlite` into a pure-crypto crate, which violates the existing
 //! layering (compare TASK-175's `participation::install` / `::persist` in
 //! `algo-ledger`). The writer therefore lives in `algo-ledger` next to the

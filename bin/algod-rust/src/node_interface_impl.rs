@@ -2618,11 +2618,10 @@ impl NodeInterface for AlgodNodeInterface {
     /// (`[]merklesignature.KeyRoundPair`) msgpack body POSTed to
     /// `/v2/participation/{id}`; we decode it and insert each key with its
     /// explicit round, matching go's `appendKeysOp.apply`
-    /// (`../go-algorand/data/account/registeryDbOps.go:268`). An unknown ID
-    /// returns [`NodeError::NotFound`], matching go's public `Registry.AppendKeys`
-    /// which rejects an id missing from its cache with
-    /// `ErrParticipationIDNotFound` before queuing the DB op
-    /// (`../go-algorand/data/account/participationRegistry.go:560`).
+    /// (`../go-algorand/data/account/registeryDbOps.go:304`). An unknown ID is
+    /// go's `ErrParticipationIDNotFound` (`Registry.AppendKeys`,
+    /// `../go-algorand/data/account/participationRegistry.go:746`), which the
+    /// handler answers with a 500 like every error of the node.
     async fn append_participation_keys(
         &self,
         id: &ParticipationID,
@@ -2631,13 +2630,20 @@ impl NodeInterface for AlgodNodeInterface {
         // A malformed body or an empty key list is a client error (go's
         // AppendKeys handler `badRequest`s on both — handlers.go:378), so these
         // surface as 400, not 500.
-        let pairs = algo_consensus_crypto::merklesig::decode_state_proof_keys(&keys)
+        let pairs = algo_ledger::participation::decode_state_proof_keys(&keys)
             .map_err(|e| NodeError::BadRequest(format!("unable to parse keys from body: {e}")))?;
         if pairs.is_empty() {
             return Err(NodeError::BadRequest(
                 "empty request, please attach keys to request body".into(),
             ));
         }
+        // go stores the pair without a look at the key, and its write thread
+        // dies on the nil pointer
+        let pairs = pairs
+            .into_iter()
+            .map(|(round, key)| key.map(|key| (round, key)))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| NodeError::BadRequest("a key round pair has no key".into()))?;
         let store = self.lock_part_store("append_participation_keys")?;
         let appended = store
             .append_state_proof_keys_with_rounds(id, &pairs)
@@ -2645,7 +2651,9 @@ impl NodeInterface for AlgodNodeInterface {
         if appended {
             Ok(())
         } else {
-            Err(NodeError::NotFound("participation id not found".into()))
+            Err(NodeError::Internal(
+                "the participation ID was not found".into(),
+            ))
         }
     }
 
@@ -7167,12 +7175,12 @@ err
     }
 
     #[tokio::test]
-    async fn append_participation_keys_unknown_id_is_not_found() {
+    async fn append_participation_keys_refuses_unknown_id_and_missing_key() {
         let adapter = adapter_with_part_store();
         let id = ParticipationID([0x22; 32]);
         // One well-formed KeyRoundPair for an id that isn't installed: go's
         // public Registry.AppendKeys rejects it with ErrParticipationIDNotFound
-        // (participationRegistry.go:560), so we return NotFound → 404.
+        // (participationRegistry.go:750) and its handler answers 500.
         let mut signer = algo_consensus_crypto::merklesig::FalconSigner::default();
         signer.pk[0] = 0x01;
         let mut body = Vec::new();
@@ -7188,7 +7196,19 @@ err
             .append_participation_keys(&id, body)
             .await
             .unwrap_err();
-        assert!(matches!(err, NodeError::NotFound(_)));
+        assert!(
+            matches!(&err, NodeError::Internal(m) if m == "the participation ID was not found"),
+            "{err:?}"
+        );
+
+        // go would take these: a pair of no key kills its write thread
+        for body in [&b"\x91\x80"[..], b"\x91\x92\x01\xc0"] {
+            let err = adapter
+                .append_participation_keys(&id, body.to_vec())
+                .await
+                .unwrap_err();
+            assert!(matches!(err, NodeError::BadRequest(_)), "{err:?}");
+        }
     }
 
     // ---- Asset / app / box resource lookups (TASK-266) ----

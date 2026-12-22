@@ -29,7 +29,7 @@
 //! - every failure reads as go's does: `<scheme> invalid signature: <why>`
 //!   (`ErrSigInvalid` wrapped with the scheme name).
 
-use algo_falcon::{FalconError, FALCON_DET1024_PUBKEY_SIZE, FALCON_DET512_PUBKEY_SIZE};
+use algo_falcon::{FALCON_DET1024_PUBKEY_SIZE, FALCON_DET512_PUBKEY_SIZE};
 
 /// go's `crypto.ErrSigInvalid`.
 pub const ERR_SIG_INVALID: &str = "invalid signature";
@@ -63,12 +63,6 @@ pub enum SigVerifyError {
     /// The verifier rejected the signature with this `FALCON_ERR_*` code.
     /// go's `cfalcon`: `fmt.Errorf("error code %d: %w", r, ErrVerifyFail)`.
     VerifyFailed { scheme: &'static str, code: i32 },
-    /// Any other failure of the Falcon layer (not produced for inputs that
-    /// passed the size checks).
-    Backend {
-        scheme: &'static str,
-        message: String,
-    },
 }
 
 impl std::fmt::Display for SigVerifyError {
@@ -93,24 +87,11 @@ impl std::fmt::Display for SigVerifyError {
                 f,
                 "{scheme} {ERR_SIG_INVALID}: error code {code}: falcon verify failed"
             ),
-            SigVerifyError::Backend { scheme, message } => {
-                write!(f, "{scheme} {ERR_SIG_INVALID}: {message}")
-            }
         }
     }
 }
 
 impl std::error::Error for SigVerifyError {}
-
-fn falcon_error(scheme: &'static str, want: usize, e: FalconError) -> SigVerifyError {
-    match e {
-        FalconError::InvalidPubkeySize(got) => SigVerifyError::PublicKeySize { scheme, got, want },
-        other => SigVerifyError::Backend {
-            scheme,
-            message: other.to_string(),
-        },
-    }
-}
 
 /// go's `crypto.VerifyFalcon1024` over raw to-be-signed `message` bytes: the
 /// key size, then the verifier, which rejects an empty signature before any work.
@@ -120,20 +101,16 @@ pub fn verify_falcon1024(
     signature: &[u8],
 ) -> Result<(), SigVerifyError> {
     const NAME: &str = "falcon-1024";
-    if public_key.len() != FALCON_DET1024_PUBKEY_SIZE {
-        return Err(SigVerifyError::PublicKeySize {
+    let code = algo_falcon::falcon_verify_code(public_key, signature, message).map_err(|_| {
+        SigVerifyError::PublicKeySize {
             scheme: NAME,
             got: public_key.len(),
             want: FALCON_DET1024_PUBKEY_SIZE,
-        });
-    }
-    if signature.is_empty() {
-        return Err(SigVerifyError::EmptySignature { scheme: NAME });
-    }
-    match algo_falcon::falcon_verify_code(public_key, signature, message)
-        .map_err(|e| falcon_error(NAME, FALCON_DET1024_PUBKEY_SIZE, e))?
-    {
+        }
+    })?;
+    match code {
         0 => Ok(()),
+        _ if signature.is_empty() => Err(SigVerifyError::EmptySignature { scheme: NAME }),
         code => Err(SigVerifyError::VerifyFailed { scheme: NAME, code }),
     }
 }
@@ -145,20 +122,17 @@ pub fn verify_falcon512(
     signature: &[u8],
 ) -> Result<(), SigVerifyError> {
     const NAME: &str = "falcon-512";
-    if public_key.len() != FALCON_DET512_PUBKEY_SIZE {
-        return Err(SigVerifyError::PublicKeySize {
-            scheme: NAME,
-            got: public_key.len(),
-            want: FALCON_DET512_PUBKEY_SIZE,
-        });
-    }
-    if signature.is_empty() {
-        return Err(SigVerifyError::EmptySignature { scheme: NAME });
-    }
-    match algo_falcon::falcon512_verify_code(public_key, signature, message)
-        .map_err(|e| falcon_error(NAME, FALCON_DET512_PUBKEY_SIZE, e))?
-    {
+    let code =
+        algo_falcon::falcon512_verify_code(public_key, signature, message).map_err(|_| {
+            SigVerifyError::PublicKeySize {
+                scheme: NAME,
+                got: public_key.len(),
+                want: FALCON_DET512_PUBKEY_SIZE,
+            }
+        })?;
+    match code {
         0 => Ok(()),
+        _ if signature.is_empty() => Err(SigVerifyError::EmptySignature { scheme: NAME }),
         code => Err(SigVerifyError::VerifyFailed { scheme: NAME, code }),
     }
 }
