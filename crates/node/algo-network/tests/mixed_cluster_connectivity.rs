@@ -124,6 +124,7 @@ async fn build_connect_config() -> ConnectConfig {
     let genesis_id = discover_genesis_id().await;
     let signing_key = random_signing_key();
     ConnectConfig {
+        messages_of_interest: Some(algo_network::Tag::active_tags()),
         genesis_id,
         node_random: rand::random(),
         our_identity_key: Some(signing_key),

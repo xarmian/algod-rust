@@ -98,6 +98,7 @@ fn throwaway_config(cfg: &InjectorConfig) -> ConnectConfig {
     let mut seed = [0u8; 32];
     rand::RngExt::fill(&mut rand::rng(), &mut seed);
     ConnectConfig {
+        messages_of_interest: Some(Tag::active_tags()),
         genesis_id: cfg.genesis_id.clone(),
         node_random: rand::random(),
         our_identity_key: Some(ed25519_dalek::SigningKey::from_bytes(&seed)),

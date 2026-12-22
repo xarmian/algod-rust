@@ -382,8 +382,8 @@ mod tests {
             .map(String::as_str)
             .filter(|k| !go.contains(k))
             .collect();
-        assert_eq!(own, ["EnableStateProofWorker", "FalconBackend"]);
-        assert_eq!(ours.len(), go.len() + 2);
+        assert_eq!(own, ["FalconBackend"]);
+        assert_eq!(ours.len(), go.len() + own.len());
     }
 
     /// `string` is this program's own: `get`, quoted for a shell.

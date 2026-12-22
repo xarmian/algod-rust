@@ -541,11 +541,27 @@ async fn relay_forwards_messages() {
     // registered and returns `ForwardingPolicy::Broadcast`, so the relay
     // has no excuse not to forward. Exact-outcome assertion (not "any
     // outcome passes").
-    let receive_result = tokio::time::timeout(Duration::from_secs(3), read_b.next())
-        .await
-        .expect("peer B should receive the forwarded message within 3s")
-        .expect("read should not error")
-        .expect("read should produce a message");
+    let mut frames = Vec::new();
+    // The relay first says which tags it wants (go `setup`: the default ones
+    // and state proof signatures).
+    for _ in 0..2 {
+        frames.push(
+            tokio::time::timeout(Duration::from_secs(3), read_b.next())
+                .await
+                .expect("peer B should receive the forwarded message within 3s")
+                .expect("read should not error")
+                .expect("read should produce a message"),
+        );
+    }
+    let receive_result = frames.pop().unwrap();
+    let tungstenite::Message::Binary(interest) = frames.pop().unwrap() else {
+        panic!("the interest message is binary");
+    };
+    let (tag, payload) = algo_network::framing::decode_frame(&interest).unwrap();
+    assert_eq!(tag, Tag::MsgOfInterest);
+    assert!(algo_network::unmarshal_msg_of_interest(payload)
+        .unwrap()
+        .contains(&Tag::StateProofSig));
 
     match receive_result {
         tungstenite::Message::Binary(data) => {

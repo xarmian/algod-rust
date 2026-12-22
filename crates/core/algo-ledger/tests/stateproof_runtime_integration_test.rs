@@ -224,15 +224,13 @@ fn runtime_signs_gathers_builds_and_verifies_a_real_state_proof() {
     );
 
     // ── 5. Build the proof and verify it independently. ──
-    let built = runtime.try_build();
-    assert_eq!(built.len(), 1, "exactly one round ready to build");
-    let (round, proof, built_message) = &built[0];
+    let built = runtime
+        .next_proof(0, STATE_PROOF_ROUND)
+        .expect("one round is ready");
+    let (round, proof, built_message) = &built;
     assert_eq!(*round, STATE_PROOF_ROUND);
     assert_eq!(built_message, &msg);
-    runtime.mark_submitted(*round);
-    assert!(runtime.is_submitted(STATE_PROOF_ROUND));
-    // A second try_build call must not re-emit the already-submitted round.
-    assert!(runtime.try_build().is_empty());
+    assert!(runtime.next_proof(round + 1, STATE_PROOF_ROUND).is_none());
 
     // Convert to wire format (what actually goes into the StateProofTx) --
     // a lossy-free sanity check that the conversion preserves the signed

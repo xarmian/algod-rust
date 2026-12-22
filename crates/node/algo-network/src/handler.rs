@@ -100,6 +100,7 @@ pub trait MessageValidatorHandler: Send + Sync + 'static {
 /// which handler services which message type.
 ///
 /// Mirrors Go's `network.TaggedMessageHandler`.
+#[derive(Clone)]
 pub struct TaggedMessageHandler {
     /// The protocol tag this handler services.
     pub tag: Tag,

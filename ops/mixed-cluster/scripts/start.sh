@@ -289,16 +289,6 @@ if [ -n "${PHASE6_CONSENSUS_OVERRIDE:-}" ]; then
     cp "$PHASE6_CONSENSUS_OVERRIDE" "$RUST_DATA_DIR/consensus.json"
 fi
 
-# -- 4c. Optional opt-in state-proof worker (issue #814) -------------------
-# Off by default (go's own always-on worker has no analog here yet — see
-# `EnableStateProofWorker` in `bin/algod-rust`'s config.json schema). Set
-# PHASE6_ENABLE_STATE_PROOF_WORKER=1 to have the Rust node run its
-# signing/gossip/build/submit background service for this soak.
-if [ "${PHASE6_ENABLE_STATE_PROOF_WORKER:-0}" = "1" ]; then
-    echo "==> enabling EnableStateProofWorker on rust-node-4"
-    printf '{"EnableStateProofWorker": true}' > "$RUST_DATA_DIR/config.json"
-fi
-
 # -- 4d. Optional opt-in catchpoint-interop harness (issue #955) -----------
 # Off by default. Set PHASE6_ENABLE_CATCHPOINT_INTEROP=1 to have
 # rust-node-4 generate real catchpoint files every
