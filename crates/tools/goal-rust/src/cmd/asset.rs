@@ -16,6 +16,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with algod-rust.  If not, see <https://www.gnu.org/licenses/>.
 //
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! `goal asset`: `../go-algorand/cmd/goal/asset.go`, each command in go's
 //! order of reads, checks and requests, with go's texts.

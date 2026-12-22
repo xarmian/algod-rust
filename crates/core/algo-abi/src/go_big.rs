@@ -16,6 +16,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with algod-rust.  If not, see <https://www.gnu.org/licenses/>.
 //
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // This file contains Rust ports of code from the Go standard library
 // (math/big, https://go.dev), Copyright 2009 The Go Authors, licensed under

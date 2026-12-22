@@ -16,6 +16,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with algod-rust.  If not, see <https://www.gnu.org/licenses/>.
 //
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! The way of every transaction the `goal app` and `goal asset` commands make:
 //! go spells it out in each of them (`cmd/goal/application.go`, `asset.go`),
