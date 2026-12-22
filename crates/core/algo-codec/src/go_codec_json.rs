@@ -1797,7 +1797,7 @@ fn go_base32_nopad_decode(src: &[u8]) -> Option<Vec<u8>> {
 
 /// go's `basics.UnmarshalChecksumAddress(string(text))`: the address, or its
 /// error text.
-fn go_unmarshal_checksum_address(text: &[u8]) -> Result<[u8; 32], Vec<u8>> {
+pub fn go_unmarshal_checksum_address(text: &[u8]) -> Result<[u8; 32], Vec<u8>> {
     use sha2::Digest as _;
     let Some(decoded) = go_base32_nopad_decode(text) else {
         return Err(cat(&[b"failed to decode address ", text, b" from base 32"]));
@@ -1823,7 +1823,7 @@ fn go_unmarshal_checksum_address(text: &[u8]) -> Result<[u8; 32], Vec<u8>> {
 
 /// Go's `base64.StdEncoding.Decode`: the bytes, or the offset of its
 /// `illegal base64 data at input byte N` (`\r` and `\n` are skipped).
-fn go_base64_decode(src: &[u8]) -> Result<Vec<u8>, usize> {
+pub fn go_base64_decode(src: &[u8]) -> Result<Vec<u8>, usize> {
     fn val(c: u8) -> Option<u8> {
         match c {
             b'A'..=b'Z' => Some(c - b'A'),

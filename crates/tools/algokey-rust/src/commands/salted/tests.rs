@@ -104,7 +104,7 @@ fn sign_options(txfile: &Path, outfile: &Path) -> SaltedSignOptions {
 
 fn decode_signed(path: &Path) -> SignedTransaction {
     let data = std::fs::read(path).unwrap();
-    let (stxn, used) = super::sign::decode_signed_txn_like_go(&data).unwrap();
+    let (stxn, used) = algo_codec::read_signed_txn_go(&data).unwrap();
     assert_eq!(used, data.len());
     stxn
 }

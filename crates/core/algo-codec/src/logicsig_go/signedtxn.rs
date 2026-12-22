@@ -48,6 +48,7 @@ use algo_types::go_msgp::{
     FALCON1024_PUBLIC_KEY_SIZE, MAX_GENESIS_ID_LEN, MAX_HASH_DIGEST_SIZE, MAX_PROOF_PATH_LEN,
     MAX_REVEALS, SHA256_SIZE, SUMHASH_DIGEST_SIZE, TX_TYPE_MAX_LEN,
 };
+use algo_types::SignedTransaction;
 
 use super::{
     lead, map_header_strict, overflow, read_array_header, read_bounded_bytes, read_exact,
@@ -60,6 +61,67 @@ pub fn decode_signed_txn_go(bytes: &[u8]) -> Result<usize, GoMsgpError> {
     let mut b = bytes;
     signed_txn(&mut b).map_err(GoMsgpError)?;
     Ok(bytes.len() - b.len())
+}
+
+/// One `SignedTxn` from the front of `bytes` as go's `protocol.Decode` /
+/// `MsgpDecoderBytes.Decode` reads it: the generated decoder's verdict
+/// ([`decode_signed_txn_go`]), then the value read by algod-rust's strict
+/// reader, which takes exactly the bytes go's decoder takes. Returns the value
+/// and the number of bytes it took.
+pub fn read_signed_txn_go(bytes: &[u8]) -> Result<(SignedTransaction, usize), GoMsgpError> {
+    let used = decode_signed_txn_go(bytes)?;
+    Ok((read_accepted_signed_txn(&bytes[..used]), used))
+}
+
+/// Read one `SignedTxn` that go's generated decoder accepted. go's
+/// `ReadMapKeyZC` also takes a key spelled as an array of uint8; the strict
+/// reader takes the string spellings (`str`, `bin`, `nil`) only, so a value it
+/// refuses is read again with its keys rewritten as strings.
+fn read_accepted_signed_txn(bytes: &[u8]) -> SignedTransaction {
+    let read = |bytes: &[u8]| {
+        let _strict = algo_types::strict_unknown_fields(bytes);
+        let mut cursor = bytes;
+        SignedTransaction::decode_from_reader(&mut cursor)
+    };
+    read(bytes).unwrap_or_else(|_| {
+        let mut cursor = bytes;
+        let value = rmpv::decode::read_value(&mut cursor).expect("go read it as msgpack");
+        let mut rewritten = Vec::with_capacity(bytes.len());
+        rmpv::encode::write_value(&mut rewritten, &string_keys(value)).expect("a Vec grows");
+        read(&rewritten).expect("the strict reader takes what go's decoder takes")
+    })
+}
+
+/// `value` with every map key that is an array of uint8 spelled as a string.
+fn string_keys(value: rmpv::Value) -> rmpv::Value {
+    use rmpv::Value;
+    match value {
+        Value::Map(pairs) => Value::Map(
+            pairs
+                .into_iter()
+                .map(|(k, v)| {
+                    let key = match k {
+                        Value::Array(items) => {
+                            let bytes: Option<Vec<u8>> = items
+                                .iter()
+                                .map(|i| i.as_u64().and_then(|n| u8::try_from(n).ok()))
+                                .collect();
+                            match bytes {
+                                Some(b) => {
+                                    Value::String(String::from_utf8_lossy(&b).into_owned().into())
+                                }
+                                None => Value::Array(items),
+                            }
+                        }
+                        other => other,
+                    };
+                    (key, string_keys(v))
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(string_keys).collect()),
+        other => other,
+    }
 }
 
 /// What go v5.1.1's `protocol.Decode(data, &specv2.SimulateRequest)` does with

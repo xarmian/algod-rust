@@ -29,7 +29,8 @@ mod sp_prover;
 pub use json_escape::escape_json_like_go;
 pub use logicsig_go::{
     decode_logic_sig_args, decode_logicsig_go, decode_multisig_go, decode_signed_txn_go,
-    decode_simulate_request_go, encode_logic_sig_args, GoLogicSig, LogicSigArgsError,
+    decode_simulate_request_go, encode_logic_sig_args, read_signed_txn_go, GoLogicSig,
+    LogicSigArgsError,
 };
 pub use sp_prover::{
     canonical_encode_merkle_array_tree, canonical_encode_prover_persisted_fields,
