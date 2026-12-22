@@ -93,7 +93,7 @@ use std::time::Duration;
 use ed25519_dalek::SigningKey;
 use libp2p::connection_limits::{self, ConnectionLimits};
 use libp2p::core::{upgrade, ConnectedPoint, Transport};
-use libp2p::gossipsub::{self, MessageId, TopicHash};
+use libp2p::gossipsub::{self, MessageId};
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
 use libp2p::{identify, kad, noise, yamux, Multiaddr, PeerId, Swarm, SwarmBuilder};
 
@@ -1017,20 +1017,6 @@ impl P2pHost {
                 "gossipsub message validation result not applied (message not in cache)"
             );
         }
-    }
-
-    /// Peers this host has in its gossipsub mesh for `topic_name` (i.e.
-    /// peers messages on this topic are actively forwarded to/from, as
-    /// opposed to merely being subscribed peers known via metadata
-    /// exchange). Useful for tests and diagnostics.
-    pub fn gossipsub_mesh_peers(&self, topic_name: &str) -> Vec<PeerId> {
-        let hash: TopicHash = crate::pubsub::ident_topic(topic_name).hash();
-        self.swarm
-            .behaviour()
-            .gossipsub
-            .mesh_peers(&hash)
-            .copied()
-            .collect()
     }
 
     /// Explicitly set this host's DHT mode, or `None` to return to

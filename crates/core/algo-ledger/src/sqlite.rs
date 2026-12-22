@@ -4329,18 +4329,6 @@ impl SqliteLedger {
         Ok(())
     }
 
-    /// Commit the current block-level transaction and flush chain state.
-    /// Override the in-memory page-cache size for the trie. Takes
-    /// effect immediately on the currently loaded trie (if any) and is
-    /// applied to any future trie reloaded via `load_trie` /
-    /// `enable_trie`. Eviction occurs at the end of every successful
-    /// [`SqliteLedger::commit_block`] so the in-memory cache is
-    /// bounded by `target` after every block. PLAN-144 TASK-147.
-    pub fn set_trie_cache_target(&mut self, target: usize) {
-        self.trie_cache_target = Some(target);
-        self.apply_trie_cache_target();
-    }
-
     /// Enable/disable the trie's LRU page-cache eviction — go's
     /// `DisableLedgerLRUCache` (`config.Local`, issue #749). Takes effect
     /// immediately on the currently loaded trie (if any) and is applied to
@@ -6139,10 +6127,6 @@ impl SqliteLedger {
         Ok(raw.map(|v| v as u64))
     }
 
-    /// Result of cross-file (tracker vs `blockdb`) consistency checks
-    /// at startup. See [`Self::reconcile_cross_file`].
-    fn _consistency_state_doc(&self) {}
-
     /// Inspect the tracker / block-DB round pair and report the disk-
     /// layout state.
     ///
@@ -7590,39 +7574,6 @@ impl SqliteLedger {
     #[allow(dead_code)] // Used by catchpoint importer (Wave 2+).
     pub(crate) fn conn(&self) -> &Connection {
         &self.conn
-    }
-
-    /// Create all catchpoint staging tables in a single transaction.
-    ///
-    /// These tables mirror the Go `catchpoint*` staging tables used during
-    /// catchpoint import. Data is staged here before the cutover to live tables.
-    pub fn create_catchpoint_staging_tables(&self) -> Result<(), AlgoError> {
-        self.conn
-            .execute_batch(CATCHPOINT_STAGING_TABLES_SQL)
-            .map_err(|e| AlgoError::Ledger {
-                message: format!("create catchpoint staging tables error: {e}"),
-            })
-    }
-
-    /// Drop all catchpoint staging tables.
-    pub fn drop_catchpoint_staging_tables(&self) -> Result<(), AlgoError> {
-        self.conn
-            .execute_batch(
-                "
-                DROP TABLE IF EXISTS catchpointassetcreators;
-                DROP TABLE IF EXISTS catchpointbalances;
-                DROP TABLE IF EXISTS catchpointpendinghashes;
-                DROP TABLE IF EXISTS catchpointaccounthashes;
-                DROP TABLE IF EXISTS catchpointresources;
-                DROP TABLE IF EXISTS catchpointkvstore;
-                DROP TABLE IF EXISTS catchpointonlineaccounts;
-                DROP TABLE IF EXISTS catchpointonlineroundparamstail;
-                DROP TABLE IF EXISTS catchpointstateproofverification;
-                ",
-            )
-            .map_err(|e| AlgoError::Ledger {
-                message: format!("drop catchpoint staging tables error: {e}"),
-            })
     }
 }
 

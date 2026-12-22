@@ -378,12 +378,6 @@ impl ReconnectSupervisor {
         }
     }
 
-    /// Return a reference to the cancellation token so callers can trigger
-    /// shutdown externally.
-    pub fn cancel_token(&self) -> &CancellationToken {
-        &self.cancel
-    }
-
     /// Run the reconnection loop.
     ///
     /// `connect_fn` is an async function that attempts to connect and run the

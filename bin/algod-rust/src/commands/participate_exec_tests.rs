@@ -2606,6 +2606,57 @@ fn evicting_an_unknown_group_changes_nothing() {
     assert!(found, "the pending transaction is still indexed");
 }
 
+/// go pins the transactions the pool holds in the verified transaction cache
+/// (`node.broadcastSignedTxGroup`, the transaction handler) and unpins them
+/// when the pool drops them (`rememberCommit`), so later traffic never makes
+/// the node verify a pending transaction again.
+#[test]
+fn pending_transactions_stay_in_the_verified_cache() {
+    let a = key(1);
+    let b = key(2);
+    let (ledger, _pool) = fixture(&[(a.0, funded(50_000_000)), (b.0, funded(1_000_000))], &[]);
+    let adapter = Arc::new(PoolLedgerAdapter::with_verified_txn_cache_size(
+        ledger.clone(),
+        3,
+    ));
+    let cache = adapter.verified_txn_cache.clone();
+    let pool = Arc::new(TransactionPool::new(PoolConfig::default(), adapter));
+    pool.ensure_evaluator_primed();
+    let context = algo_validate::VerificationContext {
+        spec_addrs: algo_validate::SpecialAddresses {
+            fee_sink: FEE_SINK,
+            rewards_pool: REWARDS_POOL,
+        },
+        consensus_version: CONSENSUS_V41.to_string(),
+    };
+    let traffic = |from: u64| {
+        for amount in from..from + 20 {
+            cache.add(Arc::new(algo_validate::GroupContext::new(
+                context.clone(),
+                vec![pay(&b, a.0, amount, None)],
+            )));
+        }
+    };
+    let cached = |stx: &SignedTransaction| {
+        cache
+            .get_unverified_transaction_groups(&[vec![stx.clone()]], &context)
+            .is_empty()
+    };
+
+    let (first, second) = (pay(&a, b.0, 1, None), pay(&a, b.0, 2, None));
+    pool.remember_one(first.clone()).expect("admitted");
+    traffic(100);
+    assert!(cached(&first), "pending, so pinned");
+    assert!(!cached(&pay(&b, a.0, 100, None)), "the traffic evicts");
+
+    crate::dev_producer::produce_dev_block(&pool, &ledger, None).expect("dev block");
+    assert_eq!(pool.pending_count(), 0);
+    pool.remember_one(second.clone()).expect("admitted");
+    traffic(200);
+    assert!(cached(&second));
+    assert!(!cached(&first), "committed, so no longer pinned");
+}
+
 /// The pool's own `checkDup` copy always runs, so a lease the snapshot holds
 /// is rejected even when the real apply cannot run (stale base): go's typed
 /// `LeaseInLedgerError`, tagged `lease` (issue #2127).

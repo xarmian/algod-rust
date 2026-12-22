@@ -896,34 +896,6 @@ impl Demux {
 // Helper: setupCompoundMessage
 // ---------------------------------------------------------------------------
 
-/// Process compound messages from the network: a proposal payload that may
-/// also contain a proposal-vote.
-///
-/// When a compound message has a non-default vote, the vote becomes the
-/// primary event (VotePresent) with the payload as a tail (PayloadPresent).
-/// When there is no vote, only a PayloadPresent event is returned.
-///
-/// Mirrors Go's `setupCompoundMessage`.
-pub fn setup_compound_message(
-    vote_present: bool,
-    payload_event: MessageEvent,
-    vote_event: Option<MessageEvent>,
-) -> ExternalEvent {
-    if !vote_present {
-        // No vote attached: just a payload
-        ExternalEvent {
-            event: Event::Message(payload_event),
-        }
-    } else {
-        // Vote + payload: vote is primary, payload is the tail
-        let mut ve = vote_event.unwrap_or_default();
-        ve.tail = Some(Box::new(payload_event));
-        ExternalEvent {
-            event: Event::Message(ve),
-        }
-    }
-}
-
 /// Internal helper to construct a compound message event from a decoded
 /// `CompoundMessage` and its network handle.
 ///

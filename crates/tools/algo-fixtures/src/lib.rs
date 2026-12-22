@@ -168,17 +168,3 @@ pub async fn capture_state_delta(
     info!(round = %round, path = %json_path.display(), "captured state delta fixture");
     Ok(json_path)
 }
-
-/// Load a raw fixture from disk.
-pub fn load_fixture_sync(path: &Path) -> Result<Vec<u8>> {
-    std::fs::read(path).map_err(Into::into)
-}
-
-/// Load fixture metadata from disk.
-pub fn load_metadata_sync(path: &Path) -> Result<FixtureMetadata> {
-    let data = std::fs::read_to_string(path)?;
-    serde_json::from_str(&data).map_err(|e| algo_error::AlgoError::Codec {
-        source: Box::new(e),
-        context: format!("parsing fixture metadata from {}", path.display()),
-    })
-}

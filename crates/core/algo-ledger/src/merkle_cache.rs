@@ -210,11 +210,6 @@ impl InMemoryPageCommitter {
         self.pages.lock().unwrap().len()
     }
 
-    /// Total `load_page` invocations across every page id.
-    pub fn total_load_page_calls(&self) -> u64 {
-        self.load_page_hits.lock().unwrap().values().sum()
-    }
-
     /// Per-page `load_page` invocation counts.
     pub fn load_page_hits(&self) -> HashMap<u64, u64> {
         self.load_page_hits.lock().unwrap().clone()

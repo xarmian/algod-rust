@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use algo_types::{Block, Round};
+use algo_types::Round;
 use serde::Serialize;
 use tracing::{debug, info, warn};
 
@@ -396,21 +396,6 @@ pub struct TxnTypeCoverage {
 }
 
 impl TxnTypeCoverage {
-    /// Count transaction types from a block's payset.
-    pub fn from_block(block: &Block) -> Self {
-        let mut counts: HashMap<String, usize> = HashMap::new();
-        for stxn in &block.payset {
-            let ttype = if stxn.txn.txn_type.is_empty() {
-                "unknown".to_string()
-            } else {
-                stxn.txn.txn_type.to_string()
-            };
-            *counts.entry(ttype).or_insert(0) += 1;
-        }
-        let total = block.payset.len();
-        Self { counts, total }
-    }
-
     /// Merge another coverage into this one.
     pub fn merge(&mut self, other: &TxnTypeCoverage) {
         for (k, v) in &other.counts {

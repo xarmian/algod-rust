@@ -419,26 +419,6 @@ impl OneTimeSignatureSecrets {
         }
     }
 
-    /// Access the master signing key, asserting that it is available.
-    ///
-    /// Currently unused but provided as the canonical guarded accessor for any
-    /// future code path that needs the master key for signing (e.g., generating
-    /// new batch subkeys at runtime).
-    ///
-    /// # Panics
-    ///
-    /// Panics (debug builds) if this instance was deserialized from msgpack,
-    /// because the master private key is not persisted and the `master` field
-    /// contains a zeroed dummy key.
-    #[allow(dead_code)]
-    fn master_for_signing(&self) -> &SigningKey {
-        debug_assert!(
-            !self.is_restored,
-            "cannot use master key on restored secrets"
-        );
-        &self.master
-    }
-
     /// Return the master public key (the `OneTimeSignatureVerifier`).
     ///
     /// If this struct was deserialized from msgpack, the restored verifier

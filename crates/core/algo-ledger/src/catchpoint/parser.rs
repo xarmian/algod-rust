@@ -165,22 +165,6 @@ impl<R: Read> CatchpointReader<R> {
     }
 }
 
-// Convenience constructors for specific compression wrappers.
-
-impl CatchpointReader<GzDecoder<BufReader<File>>> {
-    /// Create a reader that wraps a buffered file in a gzip decompressor.
-    pub fn from_gzip(reader: BufReader<File>) -> Result<Self, CatchpointError> {
-        Self::new(GzDecoder::new(reader))
-    }
-}
-
-impl CatchpointReader<snap::read::FrameDecoder<BufReader<File>>> {
-    /// Create a reader that wraps a buffered file in a Snappy frame decompressor.
-    pub fn from_snappy(reader: BufReader<File>) -> Result<Self, CatchpointError> {
-        Self::new(snap::read::FrameDecoder::new(reader))
-    }
-}
-
 // ---------------------------------------------------------------------------
 // CatchpointReaderFile — file-based reader with auto-detection
 // ---------------------------------------------------------------------------

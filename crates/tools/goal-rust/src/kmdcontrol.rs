@@ -286,14 +286,6 @@ impl KmdController {
     }
 }
 
-/// libgoal's `getKMDClient`: make sure kmd is running for `kmd_dir` before a
-/// command talks to it.
-pub fn ensure_kmd_running(kmd_dir: &Path) -> Result<(), String> {
-    KmdController::new(kmd_dir)
-        .start(DEFAULT_KMD_TIMEOUT_SECS)
-        .map(|_| ())
-}
-
 /// go: `os.OpenFile(name, O_WRONLY|O_CREATE|O_APPEND, 0600)`.
 fn open_log_append(path: &Path) -> Option<File> {
     let mut options = fs::OpenOptions::new();

@@ -1761,15 +1761,6 @@ pub fn report_multiple_errors_bytes(
     raw_text::decode(&report_multiple_errors(fname, errors, warnings)).into_owned()
 }
 
-/// [`assemble_string_checked`] that also returns the warnings of a failed
-/// assembly (go keeps `OpStream.Warnings` on failure and
-/// [`report_multiple_errors`] prints them).
-pub fn assemble_string_reported(
-    text: &str,
-) -> Result<OpStream, (AssembleFailure, Vec<AssemblyWarning>)> {
-    assemble_encoded_reported(&raw_text::encode_str(text))
-}
-
 /// [`assemble_string_reported`] for source that is not valid UTF-8.
 pub fn assemble_bytes_reported(
     text: &[u8],

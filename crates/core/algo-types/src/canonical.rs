@@ -184,18 +184,6 @@ impl CanonicalMap {
         }
     }
 
-    #[allow(dead_code)] // Will be used for payset encoding in Epic 5b
-    pub fn add_array_of_maps(&mut self, key: &'static str, maps: &[Vec<u8>]) {
-        if !maps.is_empty() {
-            let start = self.arena.len();
-            rmp::encode::write_array_len(&mut self.arena, maps.len() as u32).unwrap();
-            for m in maps {
-                self.arena.extend_from_slice(m);
-            }
-            self.fields.push((key, start, self.arena.len()));
-        }
-    }
-
     pub fn add_option_address(&mut self, key: &'static str, val: &Option<Address>) {
         if let Some(addr) = val {
             if !addr.is_zero() {

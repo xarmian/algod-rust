@@ -261,12 +261,6 @@ impl Sumhash512 {
         d.pad_and_finalize()
     }
 
-    /// Finalize, appending digest to the given prefix.
-    pub fn finalize_into(&self, prefix: &mut Vec<u8>) {
-        let digest = self.finalize();
-        prefix.extend_from_slice(&digest);
-    }
-
     fn clone_state(&self) -> Self {
         Self {
             table: self.table,

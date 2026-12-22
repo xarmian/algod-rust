@@ -865,6 +865,7 @@ impl TransactionPool {
             pending.tx_groups = std::mem::take(&mut inner.remembered_tx_groups);
             pending.txids = std::mem::take(&mut inner.remembered_txids);
             pending.stateproof_overflowed = false;
+            self.ledger.update_pinned_verified(&pending.txids);
         } else {
             pending.tx_groups.append(&mut inner.remembered_tx_groups);
             for (txid, txn) in inner.remembered_txids.drain() {
@@ -1567,6 +1568,8 @@ impl TransactionPool {
 
         // Flush remembered to pending (non-flush mode).
         self.remember_commit(&mut guard, false);
+        drop(guard);
+        self.ledger.pin_verified(&tx_group);
         Ok(())
     }
 

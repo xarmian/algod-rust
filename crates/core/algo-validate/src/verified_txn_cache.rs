@@ -417,17 +417,6 @@ impl VerifiedTransactionCache {
         add_locked(&mut inner, &group_ctx);
     }
 
-    /// Add several transaction groups at once. Mirrors go's `AddPayset`.
-    pub fn add_payset(&self, group_ctxs: &[Arc<GroupContext>]) {
-        let mut inner = self
-            .inner
-            .lock()
-            .expect("verified txn cache mutex poisoned");
-        for group_ctx in group_ctxs {
-            add_locked(&mut inner, group_ctx);
-        }
-    }
-
     /// Compare `txn_groups` against the cache under `context` and return the
     /// subset of groups that are *not* fully covered by a cached entry —
     /// i.e. the groups that still need real signature verification. Mirrors

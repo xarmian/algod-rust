@@ -24,6 +24,8 @@
 //! `go-algorand/data/pools/transactionPool.go`.  We keep them minimal:
 //! only the methods the pool actually calls are included.
 
+use std::collections::HashMap;
+
 use algo_error::AlgoError;
 use algo_types::{Address, Block, BlockHeader, ConsensusParams, Digest, Round, SignedTransaction};
 
@@ -155,6 +157,14 @@ pub trait PoolLedger: Send + Sync {
         payset_hint: usize,
         max_txn_bytes_per_block: usize,
     ) -> Result<Box<dyn BlockEvaluator>, AlgoError>;
+
+    /// Keep the verification of a group the pool has just taken: go's callers of
+    /// `Remember` pin it in the ledger's `VerifiedTransactionCache`.
+    fn pin_verified(&self, _tx_group: &[SignedTransaction]) {}
+
+    /// Keep the verification of exactly the transactions still pending: go's
+    /// `VerifiedTransactionCache().UpdatePinned` in `rememberCommit`.
+    fn update_pinned_verified(&self, _pending: &HashMap<Digest, SignedTransaction>) {}
 
     /// Whether `txid` is already confirmed in a recently-committed block.
     ///

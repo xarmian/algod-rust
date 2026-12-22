@@ -688,23 +688,6 @@ impl EvalDeltaStats {
             .or_insert(0) += 1;
     }
 
-    /// Record an AVM execution error with coverage data.
-    pub fn record_error_with_coverage(
-        &mut self,
-        coverage: &algo_avm::OpcodeCoverage,
-        is_unimplemented: bool,
-    ) {
-        self.app_calls_total += 1;
-        self.app_calls_errored += 1;
-        self.opcode_coverage.merge(coverage);
-        let cat = if is_unimplemented {
-            MismatchCategory::UnimplementedOpcode
-        } else {
-            MismatchCategory::InfraError
-        };
-        *self.mismatch_categories.entry(cat).or_insert(0) += 1;
-    }
-
     /// Record a LogicSig result.
     pub fn record_logicsig(&mut self, passed: bool) {
         self.logicsig_total += 1;
