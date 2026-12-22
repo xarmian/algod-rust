@@ -238,6 +238,8 @@ pub struct ClusterOptions {
     pub unstaked: Vec<usize>,
     /// The crash databases of the nodes that have one.
     pub crash_dbs: HashMap<usize, rusqlite::Connection>,
+    /// The tracers of the nodes that have their own.
+    pub tracers: HashMap<usize, algo_agreement::Tracer>,
 }
 
 /// Like [`setup_agreement`], with `options`.
@@ -247,6 +249,7 @@ pub fn setup_agreement_with_options(n: usize, options: ClusterOptions) -> Agreem
         propose_gate,
         unstaked,
         mut crash_dbs,
+        mut tracers,
     } = options;
     let buf_capacity = 1000;
     let consensus_version = algo_types::CONSENSUS_V41;
@@ -329,6 +332,9 @@ pub fn setup_agreement_with_options(n: usize, options: ClusterOptions) -> Agreem
         };
 
         let mut service = Service::new(this_params);
+        if let Some(tracer) = tracers.remove(&i) {
+            service = service.with_tracer(tracer);
+        }
         if let Some(gate) = propose_gate.clone() {
             let hook: ProposeBroadcastHook = Arc::new(move || gate.on_broadcast());
             service = service.with_propose_broadcast_hook(hook);

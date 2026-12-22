@@ -899,8 +899,8 @@ struct ParticipateAgreementControl {
     /// Block-apply stall tracker (issue #1677), shared by every ledger
     /// bridge rebuilt by `build_cycle` and the REST adapter.
     apply_stall_tracker: Arc<algo_ledger::ApplyStallTracker>,
-    enable_agreement_reporting: bool,
-    enable_agreement_time_metrics: bool,
+    /// Every service gets this one, so that the cadaver goes on after a pause.
+    agreement_tracer: algo_agreement::Tracer,
     network_mode: NetworkMode,
     p2p_transport: Option<Arc<P2pTransport>>,
     catchup_parallel_blocks: u64,
@@ -1117,13 +1117,9 @@ impl ParticipateAgreementControl {
             // the key manager supplies the secrets of each round
             signing_keys: HashMap::new(),
         };
-        let agreement_tracer = algo_agreement::Tracer::new(
-            self.enable_agreement_reporting,
-            self.enable_agreement_time_metrics,
-        );
         let service = Service::new(params)
             .with_metrics(self.participation_metrics.clone())
-            .with_tracer(agreement_tracer);
+            .with_tracer(self.agreement_tracer.clone());
         let handle = service.start();
         info!(
             genesis_id = %self.resolved_genesis_id,
@@ -1388,8 +1384,7 @@ impl ParticipateAgreementControl {
             participation_metrics: self.participation_metrics.clone(),
             agreement_message_counters: self.agreement_message_counters.clone(),
             apply_stall_tracker: self.apply_stall_tracker.clone(),
-            enable_agreement_reporting: self.enable_agreement_reporting,
-            enable_agreement_time_metrics: self.enable_agreement_time_metrics,
+            agreement_tracer: self.agreement_tracer.clone(),
             network_mode: self.network_mode,
             p2p_transport: self.p2p_transport.clone(),
             catchup_parallel_blocks: self.catchup_parallel_blocks,
@@ -6456,6 +6451,24 @@ pub struct CatchupPeerOptions {
 /// `netdeploy`) can hand a relay's address to the nodes that follow it.
 const LISTEN_NET_FILE: &str = "algod-listen.net";
 
+/// Opens the agreement cadaver the node's configuration asks for, in
+/// `CadaverDirectory`, else `ColdDataDir`, else the data directory (go
+/// `agreement.MakeService` and `cadaver.filename`).
+fn open_cadaver(
+    cfg: &algo_config::Local,
+    data_dir: &Path,
+) -> anyhow::Result<Option<Arc<Mutex<algo_agreement::trace::Cadaver>>>> {
+    let dirs = [&cfg.cadaver_directory, &cfg.cold_data_dir];
+    let dir = dirs.into_iter().find(|d| !d.is_empty());
+    let cadaver = algo_agreement::trace::Cadaver::open(
+        cfg.cadaver_size_target,
+        dir.map_or(data_dir, Path::new),
+        &BuildVersion::from_build_env().commit_hash,
+    )
+    .map_err(|e| anyhow::Error::new(e).context("unable to initialize agreement"))?;
+    Ok(cadaver.map(|c| Arc::new(Mutex::new(c))))
+}
+
 /// Writes `<data_dir>/algod-listen.net` (`addr` and a newline, like go).
 fn write_listen_net_file(data_dir: &Path, addr: &str) {
     let path = data_dir.join(LISTEN_NET_FILE);
@@ -8724,6 +8737,13 @@ pub async fn run(
     // `ParticipateAgreementControl`'s doc comment.
     let round_advanced = Arc::new(std::sync::Condvar::new());
     let sync_timer = algo_ledger::SyncTimer::default();
+    let data_dir = rest_opts.data_dir.as_deref();
+    let data_dir = data_dir.or(ledger_path.parent()).unwrap_or(Path::new("."));
+    let agreement_tracer = algo_agreement::Tracer::new(
+        node_config.enable_agreement_reporting,
+        node_config.enable_agreement_time_metrics,
+    )
+    .with_cadaver(open_cadaver(&node_config, data_dir)?);
     let agreement_control = Arc::new(ParticipateAgreementControl {
         ledger: ledger.clone(),
         sync_timer: sync_timer.clone(),
@@ -8744,8 +8764,7 @@ pub async fn run(
         participation_metrics: participation_metrics.clone(),
         agreement_message_counters: agreement_message_counters.clone(),
         apply_stall_tracker: apply_stall_tracker.clone(),
-        enable_agreement_reporting: node_config.enable_agreement_reporting,
-        enable_agreement_time_metrics: node_config.enable_agreement_time_metrics,
+        agreement_tracer,
         network_mode,
         p2p_transport: p2p_transport.clone(),
         catchup_parallel_blocks: node_config.catchup_parallel_blocks,
@@ -17499,8 +17518,7 @@ mod tests {
             participation_metrics: Arc::new(algo_agreement::ParticipationMetrics::new()),
             agreement_message_counters: Arc::new(algo_network::AgreementMessageCounters::new()),
             apply_stall_tracker: Arc::new(algo_ledger::ApplyStallTracker::new()),
-            enable_agreement_reporting: false,
-            enable_agreement_time_metrics: false,
+            agreement_tracer: algo_agreement::Tracer::default(),
             network_mode: NetworkMode::WsOnly,
             p2p_transport: None,
             catchup_parallel_blocks: 4,
@@ -17510,6 +17528,58 @@ mod tests {
             reload_in_flight: std::sync::atomic::AtomicBool::new(false),
         };
         (control, tmp_dir)
+    }
+
+    /// go falls back from `CadaverDirectory` to `ColdDataDir` to the data
+    /// directory, and does not start with a size it refuses (issue #2907).
+    #[test]
+    fn cadaver_is_opened_where_go_opens_it() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = |name: &str| {
+            let dir = root.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            dir
+        };
+        let [data, cold, own] = ["data", "cold", "own"].map(dir);
+        let mut cfg = algo_config::Local::default();
+        assert!(open_cadaver(&cfg, &data).unwrap().is_none());
+        cfg.cadaver_size_target = 1 << 20;
+        for (expected, configure) in [(&data, None), (&cold, Some(0)), (&own, Some(1))] {
+            match configure {
+                Some(0) => cfg.cold_data_dir = cold.display().to_string(),
+                Some(_) => cfg.cadaver_directory = own.display().to_string(),
+                None => {}
+            }
+            assert!(!expected.join("agreement.cdv").exists());
+            assert!(open_cadaver(&cfg, &data).unwrap().is_some());
+            assert!(expected.join("agreement.cdv").exists());
+        }
+        cfg.cadaver_size_target = 1;
+        let err = open_cadaver(&cfg, &data).unwrap_err();
+        let text = "agreement: cadaver filesize too small: 1 < 102400";
+        assert_eq!(err.root_cause().to_string(), text);
+    }
+
+    /// A pause and a restart of the service do not start the cadaver anew: go
+    /// keeps its tracer (issue #2907).
+    #[tokio::test]
+    async fn cadaver_goes_on_after_a_pause() {
+        use algo_agreement::trace::{Cadaver, CadaverReader, CadaverRecord};
+        let (mut control, tmp_dir) = test_agreement_control();
+        let cadaver = Cadaver::open(1 << 30, &tmp_dir, "").unwrap().unwrap();
+        control.agreement_tracer =
+            algo_agreement::Tracer::default().with_cadaver(Some(Arc::new(Mutex::new(cadaver))));
+        for _ in 0..2 {
+            control.resume().await;
+            control.pause().await;
+        }
+        let file = std::fs::read(tmp_dir.join("agreement.cdv")).unwrap();
+        let records = CadaverReader::new(&file[..]).read_all().unwrap();
+        let metas = records
+            .iter()
+            .filter(|r| matches!(r, CadaverRecord::Meta(_) | CadaverRecord::EndOfSequence));
+        assert_eq!(metas.count(), 1);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     /// TDD anchor for issue #940: `resume()` must actually start a live

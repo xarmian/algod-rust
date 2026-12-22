@@ -193,6 +193,9 @@ impl RootRouter {
         params: &ConsensusParams,
         tracer: Option<&mut crate::player::Tracer>,
     ) -> (Player, Vec<Action>) {
+        if let Some(t) = &tracer {
+            t.trace_input(&state, &e);
+        }
         self.update(&state, Round(0), true);
         let mut player = state;
         if let Some(t) = tracer {
@@ -203,6 +206,7 @@ impl RootRouter {
             );
             let actions = player.handle(self, e, params);
             t.log_actions(&actions);
+            t.trace_output(&actions);
             (player, actions)
         } else {
             let actions = player.handle(self, e, params);

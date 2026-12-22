@@ -1,0 +1,11 @@
+{"name":"filling","size":102400,"files":{"agreement.cdv":"9518c6ee5204b31fe227ec6c0fec520043df7fbfc200b90374943cc766092270"},"sizes":{"agreement.cdv":65000}}
+{"name":"rotated","size":102400,"files":{"agreement.cdv":"d8b1b2794afdab2bf368350dd5d6ecd44713e091f6112da52dadbfd0f82ec0fb","agreement.cdv.archive":"ef8ba4d913a0b936275e37597e5b1239d257a7771f292665c2b211811d8a769c"},"sizes":{"agreement.cdv":60057,"agreement.cdv.archive":102439}}
+{"name":"rotated twice","size":102400,"files":{"agreement.cdv":"5f6ff3d48438e0f4d4bb231c7101ba173f9491e53f3d7b0318f48d2260692f3e","agreement.cdv.archive":"bc89af54df274384ffa3200abf43b82c5e4f87de98f0fe8c7d6b159f8204639e"},"sizes":{"agreement.cdv":55456,"agreement.cdv.archive":102505}}
+{"name":"restarted","size":102400,"files":{"agreement.cdv":"3d253860b3a92d6ce0845792c5b30f94bd16b1ed00a817e37c7ae5f7a8913f29","agreement.cdv.archive":"bc89af54df274384ffa3200abf43b82c5e4f87de98f0fe8c7d6b159f8204639e"},"sizes":{"agreement.cdv":57201,"agreement.cdv.archive":102505}}
+{"name":"refused","size":1,"err":"agreement: cadaver filesize too small: 1 \u003c 102400"}
+{"name":"refused","size":102399,"err":"agreement: cadaver filesize too small: 102399 \u003c 102400"}
+{"name":"refused","size":9223372036854775808,"err":"agreement: cadaver filesize too large: int64(9223372036854775808) \u003c 0"}
+{"name":"refused","size":18446744073709551615,"err":"agreement: cadaver filesize too large: int64(18446744073709551615) \u003c 0"}
+{"name":"missing","size":102400,"err":"cadaver: failed to create file DIR/missing/agreement.cdv: open DIR/missing/agreement.cdv: no such file or directory"}
+{"name":"off"}
+{"name":"service","commit":"0123abc","counts":{"assemble":3,"attest":7,"ensure":3,"ignore":44,"payload":13,"payloadVerified":7,"player":4,"relay":32,"rezero":3,"timeout":4,"verifyPayload":3,"verifyVote":41,"votePresent":49,"voteVerified":51}}

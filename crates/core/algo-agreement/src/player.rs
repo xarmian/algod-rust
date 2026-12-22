@@ -29,6 +29,7 @@
 // The player is deterministic: the same event sequence always produces the
 // same actions.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use algo_types::{ConsensusParams, Round};
@@ -49,6 +50,7 @@ use crate::events::{
 };
 use crate::router::{pinned_value, staged_value, RootRouter, StateMachineTag};
 use crate::step::{Period, Step, CERT, DOWN, LATE, NEXT, PROPOSE, REDO, SOFT};
+use crate::trace::Cadaver;
 use crate::types::{
     credential_round_lag, deadline_timeout, default_deadline_timeout, filter_timeout,
     CredentialArrivalHistory, Deadline, TimeoutType, DYNAMIC_FILTER_CREDENTIAL_ARRIVAL_HISTORY,
@@ -68,7 +70,7 @@ use crate::vote::{UnauthenticatedVote, BOTTOM};
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProposalTableImpl {
     /// Pending tail events, indexed by task index.
-    pending: std::collections::HashMap<u64, Box<MessageEvent>>,
+    pending: std::collections::HashMap<u64, Option<Box<MessageEvent>>>,
     /// Next sequence number.
     next_seq: u64,
 }
@@ -90,9 +92,7 @@ impl ProposalTableImpl {
     pub fn push(&mut self, tail: Option<Box<MessageEvent>>) -> u64 {
         self.next_seq += 1;
         let seq = self.next_seq;
-        if let Some(t) = tail {
-            self.pending.insert(seq, t);
-        }
+        self.pending.insert(seq, tail);
         seq
     }
 
@@ -100,7 +100,18 @@ impl ProposalTableImpl {
     ///
     /// Mirrors Go's `proposalTable.pop`.
     pub fn pop(&mut self, seq: u64) -> Option<Box<MessageEvent>> {
-        self.pending.remove(&seq)
+        self.pending.remove(&seq).flatten()
+    }
+
+    /// The table in the order of the sequence numbers.
+    pub(crate) fn entries(&self) -> std::collections::BTreeMap<u64, Option<&MessageEvent>> {
+        let entries = self.pending.iter();
+        entries.map(|(seq, tail)| (*seq, tail.as_deref())).collect()
+    }
+
+    /// The last sequence number.
+    pub(crate) fn next_seq(&self) -> u64 {
+        self.next_seq
     }
 }
 
@@ -1740,8 +1751,7 @@ impl Player {
 /// Tracer provides structured logging for the agreement state machine.
 ///
 /// Uses Rust's `tracing` crate rather than implementing the full Go tracer
-/// infrastructure. The Go tracer writes to cadaver files and produces telemetry
-/// events; our Rust equivalent uses structured tracing spans and events.
+/// infrastructure, and writes the cadaver if the node has one.
 ///
 /// Mirrors Go's `tracer` in agreement/trace.go.
 #[derive(Debug, Clone, Default)]
@@ -1752,6 +1762,9 @@ pub struct Tracer {
     pub verbose_reports: bool,
     /// Whether timing reports are enabled.
     pub timing_reports: bool,
+    /// The node's cadaver. It outlives a restart of the service, as go's
+    /// tracer does.
+    cadaver: Option<Arc<Mutex<Cadaver>>>,
 }
 
 impl Tracer {
@@ -1761,7 +1774,35 @@ impl Tracer {
             seq: 0,
             verbose_reports,
             timing_reports,
+            cadaver: None,
         }
+    }
+
+    /// Records every event and what came out of it in `cadaver`.
+    pub fn with_cadaver(mut self, cadaver: Option<Arc<Mutex<Cadaver>>>) -> Self {
+        self.cadaver = cadaver;
+        self
+    }
+
+    /// go's encoder panics when it cannot write, which stops the node.
+    fn trace(&self, write: impl FnOnce(&mut Cadaver) -> std::io::Result<()>) {
+        let Some(cadaver) = &self.cadaver else {
+            return;
+        };
+        let mut cadaver = cadaver.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = write(&mut cadaver) {
+            tracing::error!("cadaver: {e}");
+            eprintln!("panic: cadaver: {e}");
+            std::process::exit(2);
+        }
+    }
+
+    pub(crate) fn trace_input(&self, player: &Player, event: &Event) {
+        self.trace(|c| c.trace_input(player, event));
+    }
+
+    pub(crate) fn trace_output(&self, actions: &[Action]) {
+        self.trace(|c| c.trace_output(actions));
     }
 
     /// Log an event entering a state machine.
