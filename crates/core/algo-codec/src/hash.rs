@@ -47,43 +47,7 @@ pub fn sha512_256(parts: &[&[u8]]) -> [u8; 32] {
     for part in parts {
         ctx.update(part);
     }
-    finish(ctx)
-}
-
-/// Incremental SHA-512/256, for callers that feed data as they produce it.
-#[derive(Clone)]
-pub struct Sha512_256Hasher(Context);
-
-impl Default for Sha512_256Hasher {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Sha512_256Hasher {
-    /// A hasher over the empty input.
-    #[inline]
-    pub fn new() -> Self {
-        Self(Context::new(&SHA512_256))
-    }
-
-    /// Append `data`.
-    #[inline]
-    pub fn update(&mut self, data: &[u8]) {
-        self.0.update(data);
-    }
-
-    /// The digest of everything appended so far.
-    #[inline]
-    pub fn finalize(self) -> [u8; 32] {
-        finish(self.0)
-    }
-}
-
-#[inline]
-fn finish(ctx: Context) -> [u8; 32] {
-    let digest = ctx.finish();
     let mut out = [0u8; 32];
-    out.copy_from_slice(digest.as_ref());
+    out.copy_from_slice(ctx.finish().as_ref());
     out
 }
