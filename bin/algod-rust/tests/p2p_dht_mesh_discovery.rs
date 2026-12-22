@@ -68,6 +68,8 @@
 //! immediate lookup plus real DHT provider-record propagation + closest-peers
 //! address resolution across three real, independently-scheduled processes).
 
+mod common;
+
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -165,8 +167,7 @@ struct NodeProcess {
 
 impl NodeProcess {
     fn shutdown(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        common::stop_node(&mut self.child);
     }
 }
 
@@ -203,9 +204,7 @@ fn spawn_dht_p2p_node(
     // also has a listen address, matching go's own default, so this test
     // does not need to set it explicitly for `r1`/`r2` (`n` has no listen
     // address, so it stays client mode either way).
-    let config_path = data_dir_path.join("config.json");
-    std::fs::write(&config_path, r#"{"EnableDHTProviders": true}"#)
-        .expect("write config.json enabling DHT providers");
+    common::write_local_config(&data_dir_path, r#"{"EnableDHTProviders": true}"#);
 
     let ledger_path = data_dir_path.join("ledger.sqlite");
     let partkey_path = data_dir_path.join("partkey.sqlite");

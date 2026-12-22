@@ -11,7 +11,8 @@ name: Coverage
 # An HTML report is attached as a workflow artifact so coverage is
 # inspectable even without the Codecov UI.
 #
-# Scope: default `cargo test --workspace` targets only. Docker-backed e2e
+# Scope: the default `cargo test --workspace` targets plus the tests that start
+# several algod-rust processes on loopback (issue #2875). Docker-backed e2e
 # suites (localnet, mixed-cluster, relay) are feature/env-gated and stay out
 # of coverage, so this job needs neither go-algorand binaries nor libsodium.
 #
@@ -81,18 +82,41 @@ jobs:
       # nextest does not run doctests, matching the previous
       # `cargo test --tests` scope.
       - name: Run workspace tests with coverage
-        run: >-
-          cargo llvm-cov nextest --workspace --release
-          --no-fail-fast
-          --ignore-filename-regex '(^|[/\\])(tests|benches)[/\\]'
-          --lcov --output-path lcov.info
+        run: |
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov nextest --no-report --workspace --release --no-fail-fast
 
-      # Reuses the profraw data from the run above — no second test pass.
-      - name: Generate HTML report
+      # Tests that start real algod-rust nodes: agreement, block sync, live
+      # catchpoint catchup, libp2p and hybrid topologies. They are `#[ignore]`d
+      # because they need quiet cores, so they run after the others and few at a
+      # time. No other job runs them. The nodes are stopped with SIGTERM: a
+      # killed process writes no coverage profile.
+      - name: Run multi-process tests with coverage
         run: >-
-          cargo llvm-cov report --release
-          --ignore-filename-regex '(^|[/\\])(tests|benches)[/\\]'
-          --html --output-dir coverage-html
+          cargo llvm-cov nextest --no-report -p algod-rust --release
+          --run-ignored only --no-fail-fast --test-threads 2
+          --test multi_node_consensus_sync
+          --test p2p_dht_mesh_discovery
+          --test p2p_hybrid_dual_transport
+          --test p2p_multi_node_consensus
+          --test tx_propagation_two_binary
+
+      # Both reports are made from the data of the two runs above.
+      - name: Generate LCOV and HTML reports
+        run: |
+          cargo llvm-cov report --release \
+            --ignore-filename-regex '(^|[/\\])(tests|benches)[/\\]' \
+            --lcov --output-path lcov.info
+          cargo llvm-cov report --release \
+            --ignore-filename-regex '(^|[/\\])(tests|benches)[/\\]' \
+            --html --output-dir coverage-html
+
+      # Codecov counts the `#[cfg(test)]` code inside `src` as well. This puts
+      # the figure for production code alone into the job summary.
+      - name: Report production code coverage
+        run: |
+          python3 scripts/coverage_production_test.py
+          python3 scripts/coverage_production.py lcov.info --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Upload HTML report artifact
         uses: actions/upload-artifact@v7

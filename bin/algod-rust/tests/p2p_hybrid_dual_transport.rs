@@ -94,6 +94,8 @@
 //! `#[ignore]` for the same reason every other file in this family is: real
 //! child processes, real BFT agreement, tens of seconds of wall clock.
 
+mod common;
+
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -241,8 +243,7 @@ struct NodeProcess {
 
 impl NodeProcess {
     fn shutdown(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        common::stop_node(&mut self.child);
     }
 }
 
@@ -274,6 +275,7 @@ fn spawn_node(rest_port: u16, genesis_json: &str, role: Role) -> NodeProcess {
 
     let genesis_path = data_dir_path.join("genesis.json");
     std::fs::write(&genesis_path, genesis_json).expect("write genesis.json");
+    common::write_local_config(&data_dir_path, "{}");
 
     let ledger_path = data_dir_path.join("ledger.sqlite");
     let partkey_path = data_dir_path.join("partkey.sqlite");
@@ -618,12 +620,10 @@ fn spawn_hybrid_leader_with_identity(
     // `ValidateP2PHybridConfig`) -- there is no CLI flag for it, only
     // `config.json`. Mirrors go's own `TestNodeHybridTopology`
     // `cfg.PublicAddress = ni.wsNetAddr()`.
-    let config_path = data_dir_path.join("config.json");
-    std::fs::write(
-        &config_path,
-        format!(r#"{{"PublicAddress": "127.0.0.1:{ws_listen_port}"}}"#),
-    )
-    .expect("write config.json with PublicAddress");
+    common::write_local_config(
+        &data_dir_path,
+        &format!(r#"{{"PublicAddress": "127.0.0.1:{ws_listen_port}"}}"#),
+    );
 
     let ledger_path = data_dir_path.join("ledger.sqlite");
     let partkey_path = data_dir_path.join("partkey.sqlite");

@@ -86,6 +86,8 @@
 //! voting) end to end -- tens of seconds of wall clock, not appropriate for
 //! the default `cargo test --workspace` path.
 
+mod common;
+
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -350,8 +352,7 @@ struct NodeProcess {
 
 impl NodeProcess {
     fn shutdown(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        common::stop_node(&mut self.child);
     }
 }
 
@@ -447,9 +448,7 @@ fn spawn_participate_node_full(
         std::fs::write(data_dir_path.join("consensus.json"), overrides)
             .expect("write consensus.json");
     }
-    if let Some(config) = config_json {
-        std::fs::write(data_dir_path.join("config.json"), config).expect("write config.json");
-    }
+    common::write_local_config(&data_dir_path, config_json.unwrap_or("{}"));
 
     let ledger_path = data_dir_path.join("ledger.sqlite");
     let partkey_path = data_dir_path.join("partkey.sqlite");
@@ -789,6 +788,29 @@ fn build_simple_upgrade_consensus_override() -> String {
 
     let overrides = serde_json::json!({ "test0": test0, "test1": test1 });
     serde_json::to_string_pretty(&overrides).expect("encode consensus.json override")
+}
+
+/// go's `applyCatchpointConsensusChanges`
+/// (`test/e2e-go/features/catchup/catchpointCatchup_test.go`), under the same
+/// protocol name: short lookbacks and 1 s rounds, so that the first usable
+/// catchpoint comes after some 30 rounds instead of 322.
+const CATCHPOINT_PROTOCOL: &str = "catchpointtestingprotocol";
+
+fn build_catchpoint_consensus_override() -> String {
+    const FIXTURE: &str = include_str!("../../../docker/config/vfuture-consensus.json");
+    let fixture: serde_json::Value = serde_json::from_str(FIXTURE)
+        .expect("docker/config/vfuture-consensus.json must be valid JSON");
+    let mut params = fixture["future"].clone();
+    params["SeedLookback"] = serde_json::json!(2);
+    params["SeedRefreshInterval"] = serde_json::json!(2);
+    params["MaxBalLookback"] = serde_json::json!(8);
+    params["MaxTxnLife"] = serde_json::json!(13);
+    params["CatchpointLookback"] = serde_json::json!(8);
+    params["EnableCatchpointsWithSPContexts"] = serde_json::json!(true);
+    params["AgreementFilterTimeoutPeriod0"] = serde_json::json!(1_000_000_000u64);
+    params["AgreementFilterTimeout"] = serde_json::json!(1_000_000_000u64);
+    params["ApprovedUpgrades"] = serde_json::json!({});
+    serde_json::json!({ CATCHPOINT_PROTOCOL: params }).to_string()
 }
 
 async fn get_block_hash(
@@ -1317,7 +1339,8 @@ async fn two_nodes_stay_in_sync_through_consensus_protocol_upgrade() {
 #[tokio::test]
 #[ignore = "spawns child algod-rust processes and runs real BFT agreement; run with --ignored"]
 async fn follower_catches_up_via_live_catchpoint_catchup_from_a_real_catchpoint() {
-    let online = build_online_genesis();
+    let online = build_online_genesis_with_proto(CATCHPOINT_PROTOCOL);
+    let consensus_override = build_catchpoint_consensus_override();
 
     let gossip_a = alloc_loopback_port();
     let rest_a = alloc_loopback_port();
@@ -1335,15 +1358,18 @@ async fn follower_catches_up_via_live_catchpoint_catchup_from_a_real_catchpoint(
         .expect("tempdir for catchpoint export");
     std::fs::create_dir_all(catchpoint_dir.path()).expect("ensure catchpoint dir exists");
 
-    // A short interval so a handful of real agreement rounds already
-    // produces several catchpoints; `Stored` (2) forces `stores_catchpoints()`
-    // to `true` unconditionally (go: `config.Local.StoresCatchpoints`),
+    // go's `configureCatchpointGeneration`. `Stored` (2) forces
+    // `stores_catchpoints()` to `true` (go: `config.Local.StoresCatchpoints`),
     // independent of `Archival`.
     let config_a = serde_json::json!({
         "EnableLedgerService": true,
+        "EnableBlockService": true,
         "CatchpointDir": catchpoint_dir.path().to_string_lossy(),
-        "CatchpointInterval": 2,
+        "CatchpointInterval": 4,
         "CatchpointTracking": 2,
+        "CatchpointFileHistoryLength": 30,
+        "MaxBlockHistoryLookback": 20000,
+        "MaxAcctLookback": 2,
     })
     .to_string();
 
@@ -1353,49 +1379,35 @@ async fn follower_catches_up_via_live_catchpoint_catchup_from_a_real_catchpoint(
         &online.genesis_json,
         Some(&online.participation),
         None,
-        None,
+        Some(&consensus_override),
         Some(&config_a),
         None,
     );
 
     let client = http_client();
-    // Issue #1054 introduced a `CatchpointLookback` floor of 320 rounds
-    // (`p.catchpoint_lookback` for V41 -- `crates/core/algo-types/src/
-    // consensus.rs`), so `maybe_spawn_automatic_catchpoint`
-    // (`crates/core/algo-ledger/src/sqlite.rs`) now unconditionally skips
-    // exporting a catchpoint for any round `<= catchpoint_lookback`, and
-    // `update_reenable_catchpoints_round`'s post-genesis latch (issue
-    // #1285) pushes the first eligible round to
-    // `round_of_first_sp_contexts_block + catchpoint_lookback` (~round
-    // 321 here, since the chain runs V41 -- `enable_catchpoints_with_sp_
-    // contexts` -- from genesis). Reaching several hundred rounds of real
-    // BFT agreement takes much longer wall-clock than the handful of
-    // rounds the rest of this file's tests need, hence the generous
-    // deadline.
-    let overall_deadline = Instant::now() + Duration::from_secs(5400);
+    let overall_deadline = Instant::now() + Duration::from_secs(600);
     let test_start = Instant::now();
 
     wait_for_rest_ready(&client, &node_a.rest_addr, overall_deadline).await;
     let token_a = read_api_token(&node_a.data_dir_path, overall_deadline).await;
 
-    // Reach round 324 -- past the interval-2 boundary a second time *after*
-    // clearing the `CatchpointLookback` floor (round 322 is the first
-    // interval-2 boundary strictly greater than 321, the first round the
-    // lookback/reenable-latch guards above allow an export at all), which
-    // is what actually joins round 322's export thread and persists its
-    // label (see `wait_for_last_catchpoint`'s doc comment). Comfortable
-    // margin past the minimum needed.
+    // go's `getFirstCatchpointRound` gives 28 for these parameters: far
+    // enough from genesis that a catchup from it needs no block near round 0.
+    // The label of an export is stored at the next interval boundary (see
+    // `wait_for_last_catchpoint`), so two more intervals make it at least 28.
+    const FIRST_CATCHPOINT: u64 = 28;
+    const TARGET_ROUND: u64 = FIRST_CATCHPOINT + 8;
     wait_for_round(
         &client,
         &node_a.rest_addr,
         &token_a,
-        324,
+        TARGET_ROUND,
         overall_deadline,
         "node A",
     )
     .await;
     eprintln!(
-        "[timing] node A reached round 324 at +{:?}",
+        "[timing] node A reached round {TARGET_ROUND} at +{:?}",
         test_start.elapsed()
     );
     let label = wait_for_last_catchpoint(
@@ -1416,8 +1428,8 @@ async fn follower_catches_up_via_live_catchpoint_catchup_from_a_real_catchpoint(
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(|| panic!("could not parse round out of catchpoint label {label:?}"));
     assert!(
-        catchpoint_round > 320,
-        "catchpoint label {label:?} must be past the CatchpointLookback floor (320)"
+        catchpoint_round >= FIRST_CATCHPOINT,
+        "catchpoint label {label:?} must be from round {FIRST_CATCHPOINT} or later"
     );
 
     // Node B: same genesis, empty partkey registry, deliberately **not**
@@ -1431,8 +1443,8 @@ async fn follower_catches_up_via_live_catchpoint_catchup_from_a_real_catchpoint(
         &online.genesis_json,
         None,
         None,
-        None,
-        None,
+        Some(&consensus_override),
+        Some(r#"{"CatchpointInterval": 0, "MaxAcctLookback": 2}"#),
         Some((&node_a_rest_url, &token_a)),
     );
 
