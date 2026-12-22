@@ -141,22 +141,8 @@ fn raw_app_call_bytes(encoding: &str, value: &str) -> Result<Vec<u8>, String> {
             algo_avm::assembler::go_base32_decode_string(value, true)
                 .map_err(|e| format!("Could not decode base32-encoded string ({value}): {e}"))
         }
-        "b64" | "base64" | "byte base64" => {
-            if let Err(at) = crate::go_json::go_base64_check(value.as_bytes()) {
-                return Err(format!(
-                    "Could not decode base64-encoded string ({value}): illegal base64 data at input byte {at}"
-                ));
-            }
-            use base64::Engine as _;
-            base64::engine::general_purpose::GeneralPurpose::new(
-                &base64::alphabet::STANDARD,
-                base64::engine::GeneralPurposeConfig::new()
-                    .with_decode_allow_trailing_bits(true)
-                    .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
-            )
-            .decode(value.replace(['\r', '\n'], ""))
-            .map_err(|e| format!("Could not decode base64-encoded string ({value}): {e}"))
-        }
+        "b64" | "base64" | "byte base64" => crate::go_std::base64_decode(value)
+            .map_err(|e| format!("Could not decode base64-encoded string ({value}): {e}")),
         "abi" => {
             let (type_str, json_val) = value.split_once(':').ok_or_else(|| {
                 format!("Could not decode abi string ({value}): should split abi-type and abi-value with colon")
@@ -389,14 +375,14 @@ fn resolve_programs(
         return Err("Exactly one of --clear-prog or --clear-prog-raw is required".into());
     }
     let approval = match approval_prog {
-        Some(p) => crate::cmd::clerk::assemble_file(&p.to_string_lossy())?,
+        Some(p) => crate::cmd::clerk::assemble_file(p)?,
         None => {
             let p = approval_prog_raw.expect("checked above");
             std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?
         }
     };
     let clear = match clear_prog {
-        Some(p) => crate::cmd::clerk::assemble_file(&p.to_string_lossy())?,
+        Some(p) => crate::cmd::clerk::assemble_file(p)?,
         None => {
             let p = clear_prog_raw.expect("checked above");
             std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?

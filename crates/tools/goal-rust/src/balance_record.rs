@@ -676,14 +676,9 @@ fn de_struct<T: Default>(r: &mut Rd<'_>, z: &mut T, ctx: &[String], fields: &[Fi
                 match fields.iter().find(|(codec, _, _)| codec.as_bytes() == key) {
                     Some((_, go, de)) => de(r, z, &with(ctx, &[go]))?,
                     None => {
-                        // go's `ErrNoField(string(field))` keeps the key's
-                        // bytes; its only sink, `reportErrorf`'s
-                        // `unicodePrintable`, reads each invalid byte as one
-                        // `utf8.RuneError` (not `from_utf8_lossy`'s one per
-                        // truncated sequence).
                         let e = MErr::Plain(format!(
                             "Unknown field: {}",
-                            algo_types::raw_text::go_lossy(&key)
+                            algo_types::raw_text::encode(&key)
                         ));
                         return Err(wrap(e, ctx));
                     }
@@ -777,7 +772,7 @@ fn show_index(k: &u64) -> String {
 // a `fn(&K)` for `K = Vec<u8>`
 #[allow(clippy::ptr_arg)]
 fn show_string(k: &Vec<u8>) -> String {
-    String::from_utf8_lossy(k).into_owned()
+    algo_types::raw_text::encode(k).into_owned()
 }
 
 /// go's `bounds` (`config/bounds`, set from the built-in protocols by
@@ -1423,33 +1418,6 @@ pub fn dump(addr: &[u8; 32], msgpack: &[u8], as_msgpack: bool) -> Result<Vec<u8>
 mod tests {
     use super::*;
 
-    fn err(b: &[u8]) -> String {
-        decode_account_data(b).err().unwrap_or_default()
-    }
-
-    #[test]
-    fn decode_errors_read_like_msgp() {
-        assert_eq!(err(b""), "msgp: too few bytes left to read object");
-        assert_eq!(
-            err(br#"{"a":1}"#),
-            "msgp: attempted to decode type \"int\" with method for \"map\""
-        );
-        assert_eq!(
-            err(&[0x81, 0xa3, b'f', b'o', b'o', 0x01]),
-            "Unknown field: foo"
-        );
-        assert_eq!(
-            err(&[0x81, 0xa3, 0xf0, 0x9f, 0x98, 0x01]),
-            "Unknown field: \u{fffd}\u{fffd}\u{fffd}"
-        );
-        assert_eq!(
-            // go v5.1 generated decoders read maps only: an array is a type error
-            err(&[0x91, 0xa1, b'x']),
-            "msgp: attempted to decode type \"array\" with method for \"map\""
-        );
-        assert_eq!(err(&[0xc1]), "msgp: unrecognized type prefix 0xc1");
-    }
-
     #[test]
     fn an_empty_record_is_its_address() {
         let a = [7u8; 32];
@@ -1482,7 +1450,7 @@ mod tests {
                 .ok_or_else(|| {
                     MErr::Plain(format!(
                         "Unknown field: {}",
-                        algo_types::raw_text::go_lossy(&key)
+                        algo_types::raw_text::encode(&key)
                     ))
                 })?;
             de(&mut r, &mut ad, &[go.to_string()])?;

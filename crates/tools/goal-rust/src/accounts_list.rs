@@ -179,7 +179,9 @@ impl AccountsList {
         } else {
             data_dir::global_config_file_root().ok_or(AccountsListError::NoConfigRoot)?
         };
-        Ok(base.join(genesis_id).join("accountList.json"))
+        Ok(base
+            .join(crate::go_std::raw_path(&genesis_id))
+            .join("accountList.json"))
     }
 
     /// Write the current state to disk. Mirrors Go's `dumpList`

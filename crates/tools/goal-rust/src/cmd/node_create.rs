@@ -345,6 +345,7 @@ fn clone_node(data_dir: &Path, target: &str, copy_ledger: bool) -> Result<(), St
 
     if copy_ledger {
         let genesis_id = data_dir::read_genesis_id(data_dir).map_err(|e| e.to_string())?;
+        let genesis_id = crate::go_std::raw_path(&genesis_id);
         let genesis_folder = data_dir.join(&genesis_id);
         let folder_mode = {
             use std::os::unix::fs::PermissionsExt;

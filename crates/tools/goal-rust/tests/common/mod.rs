@@ -34,6 +34,7 @@
 pub mod pty;
 
 use std::path::PathBuf;
+use std::process::Command;
 
 /// Absolute path of `tests/fixtures/parity/<name>.txt`.
 pub fn fixture_path(name: &str) -> PathBuf {
@@ -75,4 +76,65 @@ pub fn assert_matches_fixture(name: &str, actual: &str) {
          and inspect the diff before committing.",
         fixture_path(name).display(),
     );
+}
+
+pub fn mixed_cluster_enabled() -> bool {
+    matches!(std::env::var("MIXED_CLUSTER").as_deref(), Ok(v) if !v.is_empty() && v != "0")
+}
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("workspace root resolves")
+}
+
+/// `<env>` names a prebuilt Go binary; otherwise build
+/// `../go-algorand/cmd/<name>`.
+pub fn try_ensure_go_binary(env: &str, name: &str) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var(env) {
+        return Some(PathBuf::from(p));
+    }
+    let target_dir = workspace_root().join("target/algod-interop");
+    std::fs::create_dir_all(&target_dir).expect("mkdir algod-interop");
+    let bin = target_dir.join(name);
+    let goalg = workspace_root().join("../go-algorand");
+    if !goalg.join("cmd").join(name).exists() {
+        eprintln!("Go-parity SKIPPED: ../go-algorand/cmd/{name} not found");
+        return None;
+    }
+    match Command::new("go")
+        .args(["build", "-o"])
+        .arg(&bin)
+        .arg(format!("./cmd/{name}"))
+        .current_dir(&goalg)
+        .status()
+    {
+        Ok(s) if s.success() => Some(bin),
+        _ => {
+            eprintln!("Go-parity SKIPPED: `go build ./cmd/{name}` failed");
+            None
+        }
+    }
+}
+
+/// Build kmd-rust and return its path.
+pub fn kmd_rust_binary() -> PathBuf {
+    let root = workspace_root();
+    let status = Command::new("cargo")
+        .args(["build", "-p", "kmd-rust"])
+        .current_dir(&root)
+        .status()
+        .expect("cargo build kmd-rust");
+    assert!(status.success());
+    for c in ["debug/kmd-rust", "release/kmd-rust"] {
+        let p = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join("target"))
+            .join(c);
+        if p.exists() {
+            return p;
+        }
+    }
+    panic!("kmd-rust binary not found");
 }

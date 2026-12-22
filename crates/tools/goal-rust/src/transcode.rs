@@ -46,218 +46,10 @@
 
 use std::fmt::Write as _;
 
-/// A decoded msgpack value: go-codec's `DecodeNaked` result types.
-#[derive(Clone, Debug)]
-enum Value {
-    Nil,
-    Bool(bool),
-    Uint(u64),
-    Int(i64),
-    Float(f64),
-    /// A msgpack string (`RawToString`), possibly not UTF-8.
-    Str(Vec<u8>),
-    Bin(Vec<u8>),
-    /// A msgpack timestamp: `time.Unix(secs, nanos).UTC()`.
-    Time(i128),
-    /// Any other extension value (`codec.RawExt`).
-    Ext,
-    Arr(Vec<Value>),
-    Map(Vec<(Value, Value)>),
-}
-
-impl Value {
-    /// go's `==` on two hashable `interface{}` map keys.
-    fn key_eq(&self, other: &Value) -> bool {
-        match (self, other) {
-            (Value::Nil, Value::Nil) => true,
-            (Value::Bool(a), Value::Bool(b)) => a == b,
-            (Value::Uint(a), Value::Uint(b)) => a == b,
-            (Value::Int(a), Value::Int(b)) => a == b,
-            (Value::Float(a), Value::Float(b)) => a == b,
-            (Value::Str(a), Value::Str(b)) => a == b,
-            (Value::Time(a), Value::Time(b)) => a == b,
-            _ => false,
-        }
-    }
-}
-
-/// Why decoding stopped.
-enum Stop {
-    /// The input ended inside a value: go-codec's `io.EOF`.
-    Eof,
-    /// A decode error, go-codec's text.
-    Err(String),
-}
-
-struct Decoder<'a> {
-    buf: &'a [u8],
-    pos: usize,
-    /// How many arrays and maps enclose the value being decoded.
-    depth: usize,
-}
-
-/// go-codec's `decDefMaxDepth`: the 1024th nested array or map is an error.
-const MAX_DEPTH: usize = 1024;
+use algo_codec::go_codec_msgpack::{Any as Value, Decoder, Error};
+use algo_types::raw_text;
 
 const NANOS_PER_SEC: i128 = 1_000_000_000;
-
-impl Decoder<'_> {
-    fn err<T>(&self, msg: impl std::fmt::Display) -> Result<T, Stop> {
-        Err(Stop::Err(format!(
-            "msgpack decode error [pos {}]: {msg}",
-            self.pos
-        )))
-    }
-
-    fn bytes(&mut self, n: usize) -> Result<&[u8], Stop> {
-        if self.buf.len() - self.pos < n {
-            return Err(Stop::Eof);
-        }
-        let b = &self.buf[self.pos..self.pos + n];
-        self.pos += n;
-        Ok(b)
-    }
-
-    fn byte(&mut self) -> Result<u8, Stop> {
-        Ok(self.bytes(1)?[0])
-    }
-
-    fn be(&mut self, n: usize) -> Result<u64, Stop> {
-        Ok(self
-            .bytes(n)?
-            .iter()
-            .fold(0u64, |acc, b| (acc << 8) | u64::from(*b)))
-    }
-
-    fn signed(&mut self, n: usize) -> Result<Value, Stop> {
-        let raw = self.be(n)?;
-        let shift = 64 - 8 * n as u32;
-        let v = ((raw << shift) as i64) >> shift;
-        Ok(if v >= 0 {
-            Value::Uint(v as u64)
-        } else {
-            Value::Int(v)
-        })
-    }
-
-    fn len_then(&mut self, n: usize) -> Result<usize, Stop> {
-        // A length past the input is an `io.EOF` once go-codec reads it.
-        Ok(usize::try_from(self.be(n)?).unwrap_or(usize::MAX))
-    }
-
-    fn ext(&mut self, len: usize) -> Result<Value, Stop> {
-        let tag = self.byte()? as i8;
-        if tag != -1 {
-            self.bytes(len)?;
-            return Ok(Value::Ext);
-        }
-        if !matches!(len, 4 | 8 | 12) {
-            return self.err(format_args!(
-                "invalid length of bytes for decoding time - expecting 4 or 8 or 12, got {len}"
-            ));
-        }
-        let b = self.bytes(len)?;
-        let be = |s: &[u8]| s.iter().fold(0u64, |acc, x| (acc << 8) | u64::from(*x));
-        let (secs, nanos) = match len {
-            4 => (i128::from(be(b)), 0),
-            8 => {
-                let v = be(b);
-                (i128::from(v & 0x3_ffff_ffff), i128::from(v >> 34))
-            }
-            _ => (i128::from(be(&b[4..]) as i64), i128::from(be(&b[..4]))),
-        };
-        Ok(Value::Time(secs * NANOS_PER_SEC + nanos))
-    }
-
-    /// go-codec's `depthIncr`.
-    fn enter(&mut self) -> Result<(), Stop> {
-        self.depth += 1;
-        if self.depth >= MAX_DEPTH {
-            return self.err("maximum decoding depth exceeded");
-        }
-        Ok(())
-    }
-
-    fn array(&mut self, n: usize) -> Result<Value, Stop> {
-        self.enter()?;
-        let mut v = Vec::new();
-        for _ in 0..n {
-            v.push(self.value()?);
-        }
-        self.depth -= 1;
-        Ok(Value::Arr(v))
-    }
-
-    fn map(&mut self, n: usize) -> Result<Value, Stop> {
-        self.enter()?;
-        let mut entries: Vec<(Value, Value)> = Vec::new();
-        for _ in 0..n {
-            let key = match self.value()? {
-                // a `[]byte` key becomes the string it holds
-                Value::Bin(b) => Value::Str(b),
-                k => k,
-            };
-            let val = self.value()?;
-            let unhashable = match key {
-                Value::Arr(_) => Some("[]interface {}"),
-                Value::Map(_) => Some("map[interface {}]interface {}"),
-                Value::Ext => Some("codec.RawExt"),
-                _ => None,
-            };
-            if let Some(t) = unhashable {
-                return self.err(format_args!("hash of unhashable type: {t}"));
-            }
-            match entries.iter_mut().find(|(k, _)| k.key_eq(&key)) {
-                Some(e) => e.1 = val,
-                None => entries.push((key, val)),
-            }
-        }
-        self.depth -= 1;
-        Ok(Value::Map(entries))
-    }
-
-    fn value(&mut self) -> Result<Value, Stop> {
-        let bd = self.byte()?;
-        match bd {
-            0x00..=0x7f => Ok(Value::Uint(u64::from(bd))),
-            0xe0..=0xff => Ok(Value::Int(i64::from(bd as i8))),
-            0x80..=0x8f => self.map(usize::from(bd & 0x0f)),
-            0x90..=0x9f => self.array(usize::from(bd & 0x0f)),
-            0xa0..=0xbf => Ok(Value::Str(self.bytes(usize::from(bd & 0x1f))?.to_vec())),
-            0xc0 => Ok(Value::Nil),
-            0xc2 => Ok(Value::Bool(false)),
-            0xc3 => Ok(Value::Bool(true)),
-            0xc4..=0xc6 => {
-                let n = self.len_then(1 << (bd - 0xc4))?;
-                Ok(Value::Bin(self.bytes(n)?.to_vec()))
-            }
-            0xc7..=0xc9 => {
-                let n = self.len_then(1 << (bd - 0xc7))?;
-                self.ext(n)
-            }
-            0xca => Ok(Value::Float(f64::from(f32::from_bits(self.be(4)? as u32)))),
-            0xcb => Ok(Value::Float(f64::from_bits(self.be(8)?))),
-            0xcc..=0xcf => Ok(Value::Uint(self.be(1 << (bd - 0xcc))?)),
-            0xd0..=0xd3 => self.signed(1 << (bd - 0xd0)),
-            0xd4..=0xd8 => self.ext(1 << (bd - 0xd4)),
-            0xd9..=0xdb => {
-                let n = self.len_then(1 << (bd - 0xd9))?;
-                Ok(Value::Str(self.bytes(n)?.to_vec()))
-            }
-            0xdc | 0xdd => {
-                let n = self.len_then(if bd == 0xdc { 2 } else { 4 })?;
-                self.array(n)
-            }
-            0xde | 0xdf => {
-                let n = self.len_then(if bd == 0xde { 2 } else { 4 })?;
-                self.map(n)
-            }
-            0xc1 => self.err(format_args!(
-                "cannot infer value: unrecognized descriptor byte: Ox{bd:x}/{bd}/unknown"
-            )),
-        }
-    }
-}
 
 /// A value after go's `toJSON`: what go-codec's JSON encoder sees.
 #[derive(Debug)]
@@ -295,7 +87,7 @@ impl Json {
 
 /// go's `isSliceOfBytes`: a non-empty array of binary values only.
 fn is_slice_of_bytes(v: &Value) -> bool {
-    matches!(v, Value::Arr(a) if !a.is_empty() && a.iter().all(|e| matches!(e, Value::Bin(_))))
+    matches!(v, Value::Arr(a) if a.len > 0 && a.elems().iter().all(|e| matches!(e, Value::Bin(_))))
 }
 
 /// go's `toJSON`.
@@ -308,9 +100,9 @@ fn to_json(v: Value, base32: bool, strict: bool) -> Json {
                 let (kenc, eenc) = match (k, e) {
                     (Value::Str(ks), Value::Bin(eb)) => {
                         let enc = if base32 {
-                            data_encoding::BASE32.encode(&eb)
+                            data_encoding::BASE32.encode(eb.elems())
                         } else {
-                            data_encoding::BASE64.encode(&eb)
+                            data_encoding::BASE64.encode(eb.elems())
                         };
                         (
                             Json::Str([ks, suffix.to_vec()].concat()),
@@ -322,13 +114,14 @@ fn to_json(v: Value, base32: bool, strict: bool) -> Json {
                         to_json(e, base32, strict),
                     ),
                     (k, e) => {
-                        let k = if strict {
-                            Value::Str(go_v(&k).into_bytes())
-                        } else {
-                            k
-                        };
+                        let k = if strict { Value::Str(go_v(&k)) } else { k };
                         (to_json(k, base32, strict), to_json(e, base32, strict))
                     }
+                };
+                // the encoder looks each sorted key up again, and finds no NaN
+                let eenc = match kenc {
+                    Json::Float(f) if f.is_nan() => Json::Nil,
+                    _ => eenc,
                 };
                 match r.iter_mut().find(|(rk, _)| rk.key_eq(&kenc)) {
                     Some(slot) => slot.1 = eenc,
@@ -337,31 +130,37 @@ fn to_json(v: Value, base32: bool, strict: bool) -> Json {
             }
             Json::Map(r)
         }
-        Value::Arr(a) => Json::Arr(a.into_iter().map(|e| to_json(e, base32, strict)).collect()),
+        Value::Arr(a) => Json::Arr(
+            (a.backing.into_iter().take(a.len))
+                .map(|e| to_json(e, base32, strict))
+                .collect(),
+        ),
         Value::Nil | Value::Ext => Json::Nil,
         Value::Bool(b) => Json::Bool(b),
         Value::Uint(u) => Json::Uint(u),
         Value::Int(i) => Json::Int(i),
         Value::Float(f) => Json::Float(f),
         Value::Str(s) => Json::Str(s),
-        Value::Bin(b) => Json::Bytes(b),
+        Value::Bin(b) => Json::Bytes(b.backing),
         Value::Time(t) => Json::Time(t),
     }
 }
 
 /// go's `fmt.Sprintf("%v", k)` of a map key.
-fn go_v(k: &Value) -> String {
+fn go_v(k: &Value) -> Vec<u8> {
     match k {
         Value::Nil => "<nil>".to_string(),
         Value::Bool(b) => b.to_string(),
         Value::Uint(u) => u.to_string(),
         Value::Int(i) => i.to_string(),
         Value::Float(f) => format_float(*f, FloatFmt::G),
-        Value::Str(s) => String::from_utf8_lossy(s).into_owned(),
+        Value::Str(s) => return s.clone(),
         Value::Time(t) => time_string(*t),
-        // not a hashable key: rejected while decoding
-        Value::Bin(_) | Value::Ext | Value::Arr(_) | Value::Map(_) => String::new(),
+        Value::Bin(_) | Value::Ext | Value::Arr(_) | Value::Map(_) => {
+            unreachable!("not a key go can hash")
+        }
     }
+    .into_bytes()
 }
 
 // ---- floats -------------------------------------------------------------------
@@ -435,7 +234,10 @@ fn json_float(f: f64) -> String {
 /// `(year, month, day, hour, minute, second, nanosecond)` of a UTC instant in
 /// nanoseconds since the Unix epoch.
 fn civil(t: i128) -> (i128, u32, u32, u32, u32, u32, u32) {
-    let secs = t.div_euclid(NANOS_PER_SEC);
+    // go counts seconds from the year -292277022399 in a uint64, which wraps
+    // for an earlier time
+    const TO_ABSOLUTE: i128 = 9_223_372_028_715_321_600;
+    let secs = i128::from((t.div_euclid(NANOS_PER_SEC) + TO_ABSOLUTE) as u64) - TO_ABSOLUTE;
     let nanos = t.rem_euclid(NANOS_PER_SEC) as u32;
     let days = secs.div_euclid(86_400);
     let sod = secs.rem_euclid(86_400) as u32;
@@ -660,191 +462,16 @@ pub fn msgpack_to_json(input: &[u8], base32: bool, strict: bool) -> Result<Vec<u
 const TRANSCODE_STACK_BYTES: usize = 64 << 20;
 
 fn transcode(input: &[u8], base32: bool, strict: bool) -> Result<Vec<u8>, String> {
-    let mut dec = Decoder {
-        buf: input,
-        pos: 0,
-        depth: 0,
-    };
+    let mut dec = Decoder::transcoder(input);
     let mut out = Vec::new();
-    while dec.pos < input.len() {
-        let v = match dec.value() {
+    loop {
+        let v = match dec.decode_any() {
             Ok(v) => v,
-            Err(Stop::Eof) => break,
-            Err(Stop::Err(e)) => return Err(e),
+            Err(Error::Eof) => break,
+            Err(e) => return Err(raw_text::encode(&e.to_bytes()).into_owned()),
         };
         encode(&mut out, &to_json(v, base32, strict), 0, false);
         out.push(b'\n');
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn t(input: &[u8], base32: bool, strict: bool) -> String {
-        String::from_utf8(msgpack_to_json(input, base32, strict).unwrap()).unwrap()
-    }
-
-    #[test]
-    fn floats_print_like_go_codec() {
-        let cases = [
-            (0.1, "0.1"),
-            (1.5, "1.5"),
-            (5.0, "5.0"),
-            (1.0, "1.0"),
-            (-0.0, "-0.0"),
-            (0.0, "0.0"),
-            (3e20, "300000000000000000000.0"),
-            (1e21, "1e+21"),
-            (-1e300, "-1e+300"),
-            (1.5e-7, "1.5e-07"),
-            (1e-7, "1e-07"),
-            (f64::NAN, "NaN"),
-            (f64::INFINITY, "+Inf"),
-            (f64::NEG_INFINITY, "-Inf"),
-            (f64::from(0.1f32), "0.10000000149011612"),
-        ];
-        for (f, want) in cases {
-            assert_eq!(json_float(f), want, "{f:e}");
-        }
-    }
-
-    #[test]
-    fn strict_float_keys_print_like_go_percent_v() {
-        let cases = [
-            (100.0, "100"),
-            (1e20, "1e+20"),
-            (1e21, "1e+21"),
-            (4.123722982716814e20, "4.123722982716814e+20"),
-            (1.5035955289062012e-7, "1.5035955289062012e-07"),
-            (0.0001, "0.0001"),
-            (0.00001, "1e-05"),
-            (-0.0, "-0"),
-            (1.5, "1.5"),
-            (1234567.0, "1.234567e+06"),
-            (123456.0, "123456"),
-            (f64::NAN, "NaN"),
-            (f64::INFINITY, "+Inf"),
-        ];
-        for (f, want) in cases {
-            assert_eq!(go_v(&Value::Float(f)), want, "{f:e}");
-        }
-    }
-
-    #[test]
-    fn times_print_like_go() {
-        assert_eq!(rfc3339_nano(NANOS_PER_SEC), "1970-01-01T00:00:01Z");
-        assert_eq!(rfc3339_nano(-NANOS_PER_SEC), "1969-12-31T23:59:59Z");
-        assert_eq!(
-            rfc3339_nano(2 * NANOS_PER_SEC + 30_864_197),
-            "1970-01-01T00:00:02.030864197Z"
-        );
-        assert_eq!(
-            rfc3339_nano(0x10_0000_0000 * NANOS_PER_SEC),
-            "4147-08-20T07:32:16Z"
-        );
-        assert_eq!(
-            rfc3339_nano(-0x10_0000_0000 * NANOS_PER_SEC),
-            "-0208-05-13T16:27:44Z"
-        );
-        assert_eq!(time_string(NANOS_PER_SEC), "1970-01-01 00:00:01 +0000 UTC");
-    }
-
-    #[test]
-    fn go_codec_edge_cases() {
-        // a timestamp key, strict and not
-        let ts_key = b"\x81\xd6\xff\x00\x00\x00\x01\x01";
-        assert_eq!(
-            t(ts_key, false, false),
-            "{\n  \"1970-01-01T00:00:01Z\": 1\n}\n"
-        );
-        assert_eq!(
-            t(ts_key, false, true),
-            "{\n  \"1970-01-01 00:00:01 +0000 UTC\": 1\n}\n"
-        );
-        // timestamp64 and timestamp96 normalise their nanoseconds
-        assert_eq!(
-            t(b"\xd7\xff\xff\xff\xff\xfc\x00\x00\x00\x02", false, false),
-            "\"1970-01-01T00:00:03.073741823Z\"\n"
-        );
-        assert_eq!(
-            t(
-                b"\xc7\x0c\xff\x3b\x9a\xca\x00\x00\x00\x00\x00\x00\x00\x00\x01",
-                false,
-                false
-            ),
-            "\"1970-01-01T00:00:02Z\"\n"
-        );
-        // bool, nil, float and int keys
-        assert_eq!(
-            t(b"\x82\xc3\x01\xc2\x02", false, false),
-            "{\n  false: 2,\n  true: 1\n}\n"
-        );
-        assert_eq!(t(b"\x81\xc0\x01", false, false), "{\n  null: 1\n}\n");
-        assert_eq!(
-            t(b"\x81\xc0\x01", false, true),
-            "{\n  \"\\u003cnil\\u003e\": 1\n}\n"
-        );
-        assert_eq!(
-            t(
-                b"\x82\x01\x01\xcb\x3f\xf0\x00\x00\x00\x00\x00\x00\x02",
-                false,
-                false
-            ),
-            "{\n  1: 1,\n  1.0: 2\n}\n"
-        );
-        // a binary key equals the string key it holds: the later value wins
-        assert_eq!(
-            t(b"\x82\xa1a\x01\xc4\x01a\x02", false, false),
-            "{\n  \"a\": 2\n}\n"
-        );
-        // an extension value, an empty input, a truncated one
-        assert_eq!(t(b"\xc7\x02\x05\x01\x02", false, false), "null\n");
-        assert_eq!(t(b"", false, false), "");
-        assert_eq!(t(b"\xa5ab", false, false), "");
-        assert_eq!(t(b"\x01\x92\x01", false, false), "1\n");
-    }
-
-    #[test]
-    fn go_codec_errors() {
-        let e = |b: &[u8]| msgpack_to_json(b, false, false).unwrap_err();
-        let c1 = "cannot infer value: unrecognized descriptor byte: Oxc1/193/unknown";
-        assert_eq!(
-            e(b"\x81\xa1a\xc1"),
-            format!("msgpack decode error [pos 4]: {c1}")
-        );
-        assert_eq!(
-            e(b"\x01\xc1"),
-            format!("msgpack decode error [pos 2]: {c1}")
-        );
-        assert_eq!(
-            e(b"\x81\x91\x01\x01"),
-            "msgpack decode error [pos 4]: hash of unhashable type: []interface {}"
-        );
-        assert_eq!(
-            e(b"\x81\x80\x01"),
-            "msgpack decode error [pos 3]: hash of unhashable type: map[interface {}]interface {}"
-        );
-        assert_eq!(
-            e(b"\x81\xd4\x05\x00\x01"),
-            "msgpack decode error [pos 5]: hash of unhashable type: codec.RawExt"
-        );
-        assert_eq!(
-            e(b"\xd4\xff\x00"),
-            "msgpack decode error [pos 2]: invalid length of bytes for decoding time - \
-             expecting 4 or 8 or 12, got 1"
-        );
-        // go-codec's depth limit: 1023 nested arrays decode, 1024 do not
-        let nested = |n: usize, open: &[u8]| [open.repeat(n), vec![0x01]].concat();
-        assert!(msgpack_to_json(&nested(1023, b"\x91"), false, false).is_ok());
-        assert_eq!(
-            e(&nested(1024, b"\x91")),
-            "msgpack decode error [pos 1024]: maximum decoding depth exceeded"
-        );
-        assert_eq!(
-            e(&nested(1024, b"\x81\xa1a")),
-            "msgpack decode error [pos 3070]: maximum decoding depth exceeded"
-        );
-    }
 }

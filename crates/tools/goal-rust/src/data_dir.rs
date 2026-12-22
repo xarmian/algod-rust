@@ -326,14 +326,14 @@ pub fn is_algorand_data_private(data_dir: &Path) -> bool {
 /// Read `<data_dir>/genesis.json` and return the effective Genesis ID
 /// (`"<network>-<schema_id>"`, `../go-algorand/data/bookkeeping/genesis.go`
 /// `ID`), decoding the file as go's `protocol.DecodeJSON` does
-/// ([`crate::go_json`]), so a malformed file fails with go's text (#2449).
+/// ([`crate::go_codec_json`]), so a malformed file fails with go's text (#2449).
 pub fn read_genesis_id(data_dir: &Path) -> Result<String, DataDirError> {
     let path = data_dir.join(GENESIS_JSON_FILE);
     let text = fs::read(&path).map_err(|source| DataDirError::Io {
         path: path.clone(),
         source,
     })?;
-    crate::go_json::decode_genesis_id(&text)
+    crate::go_codec_json::decode_genesis_id(&text)
         .map_err(|message| DataDirError::GenesisParse { path, message })
 }
 
@@ -390,7 +390,7 @@ pub fn resolve_kmd_data_dir_with(
     if is_algorand_data_private(&effective) {
         return Ok(absolutize(&effective.join(DEFAULT_KMD_DATA_DIR)));
     }
-    let genesis_id = read_genesis_id(&effective)?;
+    let genesis_id = crate::go_std::raw_path(&read_genesis_id(&effective)?);
     Ok(global_config_root
         .join(genesis_id)
         .join(DEFAULT_KMD_DATA_DIR))

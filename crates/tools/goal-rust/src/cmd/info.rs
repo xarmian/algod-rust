@@ -174,9 +174,9 @@ pub fn run_report(cli_d: Vec<PathBuf>) -> ExitCode {
                     crate::data_dir::go_os_error(&e)
                 )
             })
-            .and_then(|text| crate::go_json::decode_genesis_id(&text));
+            .and_then(|text| crate::go_codec_json::decode_genesis_id(&text));
         match id {
-            Ok(id) => println!("Genesis ID from genesis.json: {id}"),
+            Ok(id) => crate::println_raw!("Genesis ID from genesis.json: {id}"),
             Err(e) => {
                 println!("{e}");
                 return ExitCode::from(1);

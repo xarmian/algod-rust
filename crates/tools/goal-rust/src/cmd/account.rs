@@ -1581,18 +1581,7 @@ fn status_change_lease(lease: Option<&str>) -> Result<[u8; 32], String> {
         return Ok([0; 32]);
     };
     let malformed = |e: String| format!("Cannot base64-decode lease : {e}");
-    if let Err(at) = crate::go_json::go_base64_check(raw.as_bytes()) {
-        return Err(malformed(format!("illegal base64 data at input byte {at}")));
-    }
-    use base64::Engine as _;
-    let bytes = base64::engine::general_purpose::GeneralPurpose::new(
-        &base64::alphabet::STANDARD,
-        base64::engine::GeneralPurposeConfig::new()
-            .with_decode_allow_trailing_bits(true)
-            .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
-    )
-    .decode(raw.replace(['\r', '\n'], ""))
-    .map_err(|e| malformed(e.to_string()))?;
+    let bytes = crate::go_std::base64_decode(raw).map_err(malformed)?;
     if bytes.len() != 32 {
         return Err(malformed(format!("lease length {} != 32", bytes.len())));
     }
@@ -1816,7 +1805,7 @@ fn write_status_change_txn(
             return Err("AuthAddr cannot be the same as the transaction sender".to_string());
         }
     }
-    let msig = blank_multisig_of(rt, data_dir_path, opts.wallet, &txn.sender);
+    let msig = crate::cmd::clerk::blank_multisig_of(rt, data_dir_path, opts.wallet, &txn.sender);
     let stx = algo_types::SignedTransaction {
         txn,
         msig,
@@ -1824,36 +1813,6 @@ fn write_status_change_txn(
     };
     let encoded = algo_codec::canonical_encode_signed_transaction(&stx);
     crate::cmd::clerk::write_file_0600(Path::new(opts.txfile), &encoded)
-}
-
-/// go's `populateBlankMultisig`: the blank multisig of `sender` when the
-/// wallet (opened without a password) knows it as a multisig account.
-fn blank_multisig_of(
-    rt: &tokio::runtime::Runtime,
-    data_dir_path: &Path,
-    wallet: Option<&str>,
-    sender: &algo_types::Address,
-) -> Option<algo_types::MultisigSig> {
-    let kmd = crate::goal_client::wallet_handle_kmd_client(data_dir_path).ok()?;
-    let mut accounts = AccountsList::load(data_dir_path).ok()?;
-    let (wallet_id, wallet_name) = wallet_id_and_name(rt, &kmd, &mut accounts, wallet).ok()?;
-    let (handle, _) = crate::wallet_token::wallet_handle_and_password(
-        rt,
-        &kmd,
-        &accounts.data_dir,
-        &wallet_id,
-        &wallet_name,
-        false,
-    )
-    .ok()?;
-    let exp = rt
-        .block_on(kmd.export_multisig(&handle, &sender.to_string()))
-        .ok()?;
-    Some(algo_consensus_crypto::multisig_preimage_from_pks(
-        exp.version,
-        exp.threshold,
-        &exp.pks,
-    ))
 }
 
 /// `account marknonparticipating -a <addr> ...`. Mirrors Go's

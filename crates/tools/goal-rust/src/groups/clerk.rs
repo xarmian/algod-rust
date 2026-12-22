@@ -31,7 +31,7 @@
 //! debugger (go-algorand PR #6651, "Chore: Remove dryrun and tealdbg",
 //! v5.0.0-beta) in favor of `simulate`.
 
-use std::path::PathBuf;
+use std::ffi::OsString;
 use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
@@ -92,7 +92,7 @@ pub struct MultisigSignArgs {
     /// Partially-signed transaction file to add a signature to
     /// (Go `-t/--tx`). Required; rewritten in place.
     #[arg(short = 't', long = "tx")]
-    pub tx: PathBuf,
+    pub tx: OsString,
     /// Address of the key to sign with (Go `-a/--address`). Mutually exclusive
     /// with `--no-sig`.
     #[arg(short = 'a', long = "address")]
@@ -139,19 +139,15 @@ pub struct MultisigSignProgramArgs {
     #[arg(short = 'o', long = "lsig-out")]
     pub lsig_out: Option<String>,
     /// Use legacy multisig (`Msig`) rather than the LogicSig multisig field
-    /// (`LMsig`) (Go `--legacy-msig`).
-    ///
-    /// NOTE vs Go: Go auto-detects this from the *live node's* current
-    /// consensus params (`!LogicSigLMsig`) when the flag is omitted.
-    /// goal-rust does NOT: `algo_types::ConsensusParams` models
-    /// `logic_sig_lmsig`/`logic_sig_msig` (issue #752), but this is an
-    /// offline signing command with no node connection and no consensus
-    /// version to look the flag up under, so there's nothing to detect
-    /// client-side. goal-rust therefore defaults to the modern `LMsig`
-    /// field; pass `--legacy-msig` to force the legacy `Msig` field
-    /// (required on protocols before v41's `LogicSigLMsig` activation).
-    #[arg(long = "legacy-msig")]
-    pub legacy_msig: bool,
+    /// (`LMsig`) (Go `--legacy-msig`). Without it, whichever the node's
+    /// protocol takes.
+    #[arg(
+        long = "legacy-msig",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    pub legacy_msig: Option<bool>,
 }
 
 /// `clerk multisig merge -o <out> <file1> <file2> ...`.
@@ -163,11 +159,11 @@ pub struct MultisigSignProgramArgs {
 pub struct MultisigMergeArgs {
     /// Output file for the merged transactions (Go `-o/--out`). Required.
     #[arg(short = 'o', long = "out")]
-    pub out: PathBuf,
+    pub out: OsString,
     /// Input transaction files to merge (Go's positional args). At least one
     /// required.
     #[arg(value_name = "FILE")]
-    pub files: Vec<PathBuf>,
+    pub files: Vec<OsString>,
 }
 
 /// `clerk send` — send money from one account to another.
@@ -260,7 +256,7 @@ pub struct SendArgs {
     /// Write the transaction to this file instead of broadcasting
     /// (Go `-o/--out`).
     #[arg(short = 'o', long = "out")]
-    pub out: Option<PathBuf>,
+    pub out: Option<OsString>,
     /// With `-o`, sign the written transaction (Go `-s/--sign`). Invalid
     /// without `-o`.
     #[arg(short = 's', long = "sign")]
@@ -286,7 +282,7 @@ pub struct InspectArgs {
     /// Transaction files to decode and print. With none, nothing is printed
     /// (matches Go iterating over zero positional args).
     #[arg(value_name = "FILE")]
-    pub files: Vec<PathBuf>,
+    pub files: Vec<OsString>,
     /// Display the TxID for each transaction (Go `-t/--txid`).
     #[arg(short = 't', long = "txid")]
     pub txid: bool,
@@ -299,7 +295,7 @@ pub struct InspectArgs {
 pub struct SplitArgs {
     /// File storing transactions to be split (Go `-i/--infile`). Required.
     #[arg(short = 'i', long = "infile")]
-    pub infile: PathBuf,
+    pub infile: OsString,
     /// Base filename for the individual transactions; each is written to
     /// `<base>-<N><ext>` (Go `-o/--outfile`). Required.
     #[arg(short = 'o', long = "outfile")]
@@ -312,11 +308,11 @@ pub struct SplitArgs {
 pub struct GroupArgs {
     /// File storing transactions to be grouped (Go `-i/--infile`). Required.
     #[arg(short = 'i', long = "infile")]
-    pub infile: PathBuf,
+    pub infile: OsString,
     /// Filename for writing the grouped transactions (Go `-o/--outfile`).
     /// Required.
     #[arg(short = 'o', long = "outfile")]
-    pub outfile: PathBuf,
+    pub outfile: OsString,
 }
 
 /// `clerk rawsend -f <file> [-r rejects] [-N]` — submit a signed-txn file to
@@ -327,11 +323,11 @@ pub struct RawsendArgs {
     /// Filename of file containing raw (msgpack `SignedTxn`) transactions
     /// (Go `-f/--filename`). Required.
     #[arg(short = 'f', long = "filename")]
-    pub filename: PathBuf,
+    pub filename: OsString,
     /// Filename for writing rejected transactions to (Go `-r/--rejects`;
     /// default is `<filename>.rej`).
     #[arg(short = 'r', long = "rejects")]
-    pub rejects: Option<PathBuf>,
+    pub rejects: Option<OsString>,
     /// Don't wait for transactions to commit (Go `-N/--no-wait`).
     #[arg(short = 'N', long = "no-wait")]
     pub no_wait: bool,
@@ -358,20 +354,20 @@ pub struct SimulateArgs {
     /// Transaction or transaction-group file to simulate (Go `-t/--txfile`).
     /// Mutually exclusive with `--request`; exactly one is required.
     #[arg(short = 't', long = "txfile")]
-    pub txfile: Option<PathBuf>,
+    pub txfile: Option<OsString>,
     /// Pre-built simulate request object (JSON) to run (Go `--request`).
     /// Mutually exclusive with `--txfile`; exactly one is required.
     #[arg(long = "request")]
-    pub request: Option<PathBuf>,
+    pub request: Option<OsString>,
     /// Write the constructed simulate request to this file and exit without
     /// simulating (Go `--request-only-out`). Mutually exclusive with
     /// `--request` and `-o/--result-out`.
     #[arg(long = "request-only-out")]
-    pub request_only_out: Option<PathBuf>,
+    pub request_only_out: Option<OsString>,
     /// Filename for writing the simulation result; defaults to stdout
     /// (Go `-o/--result-out`). Mutually exclusive with `--request-only-out`.
     #[arg(short = 'o', long = "result-out")]
-    pub result_out: Option<PathBuf>,
+    pub result_out: Option<OsString>,
     /// Round after which the simulation takes place; latest round if unset
     /// (Go `--round`).
     #[arg(long = "round")]
@@ -433,11 +429,11 @@ pub struct SignArgs {
     /// Partially-signed transaction file to add a signature to
     /// (Go `-i/--infile`). Required.
     #[arg(short = 'i', long = "infile")]
-    pub infile: PathBuf,
+    pub infile: OsString,
     /// Filename for writing the signed transaction (Go `-o/--outfile`).
     /// Required. May equal `--infile` to overwrite in place.
     #[arg(short = 'o', long = "outfile")]
-    pub outfile: PathBuf,
+    pub outfile: OsString,
     /// Address of the key to sign with, if different from the transaction
     /// "from" address due to rekeying (Go `-S/--signer`).
     #[arg(short = 'S', long = "signer")]
@@ -476,7 +472,7 @@ pub struct TealsignArgs {
     /// algokey private-key (32-byte ed25519 seed) file to sign with
     /// (Go `--keyfile`).
     #[arg(long = "keyfile")]
-    pub keyfile: Option<PathBuf>,
+    pub keyfile: Option<OsString>,
     /// Address of account to sign with (Go `--account`). Not yet supported
     /// (needs kmd logicsig-data signing), matching Go.
     #[arg(long = "account")]
@@ -484,7 +480,7 @@ pub struct TealsignArgs {
     /// Transaction (with a LogicSig) to sign data for; supplies the program
     /// hash (Go `--lsig-txn`).
     #[arg(long = "lsig-txn")]
-    pub lsig_txn: Option<PathBuf>,
+    pub lsig_txn: Option<OsString>,
     /// Contract address to sign data for; supplies the program hash directly.
     /// Not needed if `--lsig-txn` is provided (Go `--contract-addr`).
     #[arg(long = "contract-addr")]
@@ -494,7 +490,7 @@ pub struct TealsignArgs {
     pub sign_txid: bool,
     /// Data file to sign (Go `--data-file`).
     #[arg(long = "data-file")]
-    pub data_file: Option<PathBuf>,
+    pub data_file: Option<OsString>,
     /// Base64 data to sign (Go `--data-b64`).
     #[arg(long = "data-b64")]
     pub data_b64: Option<String>,
@@ -518,7 +514,7 @@ pub struct TealsignArgs {
 pub struct CompileArgs {
     /// TEAL source files to compile (Go's positional `[input file ...]`).
     #[arg(value_name = "FILE")]
-    pub files: Vec<PathBuf>,
+    pub files: Vec<OsString>,
     /// Filename to write the compiled program bytes (or, with `-s`, the signed
     /// LogicSig) to; `-` writes to stdout and suppresses the address line (Go
     /// `-o/--outfile`). With more than one input file this single path is
@@ -549,32 +545,30 @@ pub struct CompileArgs {
 /// `wallet` is the group-level `-w` (Go's persistent clerk flag); leaves that
 /// take a wallet thread it in here.
 pub fn run(cmd: ClerkCmd, wallet: Option<String>) -> ExitCode {
-    use crate::cli_state::{datadirs, kmddir};
+    use crate::cli_state::datadirs;
 
     match cmd {
-        ClerkCmd::Send(args) => crate::cmd::clerk::run_send(args, wallet, datadirs(), kmddir()),
+        ClerkCmd::Send(args) => crate::cmd::clerk::run_send(args, wallet, datadirs()),
         ClerkCmd::Inspect(args) => crate::cmd::clerk::run_inspect(args),
         ClerkCmd::Split(args) => crate::cmd::clerk::run_split(args),
         ClerkCmd::Group(args) => crate::cmd::clerk::run_group(args),
         ClerkCmd::Rawsend(args) => crate::cmd::clerk::run_rawsend(args, datadirs()),
-        ClerkCmd::Compile(args) => {
-            crate::cmd::clerk::run_compile(args, wallet, datadirs(), kmddir())
-        }
+        ClerkCmd::Compile(args) => crate::cmd::clerk::run_compile(args, wallet, datadirs()),
         ClerkCmd::Multisig { cmd } => {
             let Some(cmd) = cmd else {
                 return crate::print_group_help(&["clerk", "multisig"]);
             };
             match cmd {
                 MultisigCmd::Sign(args) => {
-                    crate::cmd::clerk::run_multisig_sign(args, wallet, datadirs(), kmddir())
+                    crate::cmd::clerk::run_multisig_sign(args, wallet, datadirs())
                 }
                 MultisigCmd::Signprogram(args) => {
-                    crate::cmd::clerk::run_multisig_signprogram(args, wallet, datadirs(), kmddir())
+                    crate::cmd::clerk::run_multisig_signprogram(args, wallet, datadirs())
                 }
                 MultisigCmd::Merge(args) => crate::cmd::clerk::run_multisig_merge(args),
             }
         }
-        ClerkCmd::Sign(args) => crate::cmd::clerk::run_sign(args, wallet, datadirs(), kmddir()),
+        ClerkCmd::Sign(args) => crate::cmd::clerk::run_sign(args, wallet, datadirs()),
         ClerkCmd::Tealsign(args) => crate::cmd::clerk::run_tealsign(args),
         ClerkCmd::Simulate(args) => crate::cmd::clerk::run_simulate(args, datadirs()),
     }

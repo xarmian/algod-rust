@@ -187,7 +187,20 @@ pub fn decode_reading(body: &[u8], ty: &'static Ty) -> (Result<Value, Error>, bo
 /// `ty` (a struct): the decoded value, or go-codec's error. A top-level
 /// `null` leaves `v` zero; bytes after the first value are not read.
 pub fn decode_slice(body: &[u8], ty: &'static Ty) -> Result<Value, Error> {
+    decode_dec(Dec::new(body, Mode::Bytes), ty)
+}
+
+/// [`decode_slice`] of a file go read with `os.ReadFile`: every byte of a
+/// string is kept ([`algo_types::raw_text`]), and the body's slice has room
+/// after its end, which go's `\u` escapes slice into.
+pub fn decode_file(body: &[u8], ty: &'static Ty) -> Result<Value, Error> {
     let mut d = Dec::new(body, Mode::Bytes);
+    d.raw_strings = true;
+    d.spare = 1;
+    decode_dec(d, ty)
+}
+
+fn decode_dec(mut d: Dec<'_>, ty: &'static Ty) -> Result<Value, Error> {
     let mut v = zero(ty);
     if d.try_decode_as_nil()? {
         return Ok(v);
@@ -291,9 +304,11 @@ struct Dec<'a> {
     guard: Option<u64>,
     /// Keep a decoded string's bytes as they are (the lossless
     /// [`algo_types::raw_text`] form), as go's `string` does and `fmt` prints
-    /// unfiltered: only the REST client's decode ([`Mode::Io`]); the
-    /// request decoding of the node keeps its lossy strings.
+    /// unfiltered: the REST client's decode ([`Mode::Io`]) and
+    /// [`decode_file`]; the request decoding of the node keeps its lossy strings.
     raw_strings: bool,
+    /// Capacity of a [`Mode::Bytes`] body past its end.
+    spare: usize,
     /// `Decoder.depth`: containers entered and not yet left.
     depth: u32,
 }
@@ -332,6 +347,7 @@ impl<'a> Dec<'a> {
             hit_end: false,
             raw_strings: mode == Mode::Io,
             guard: None,
+            spare: 0,
             depth: 0,
         }
     }
@@ -482,7 +498,7 @@ impl<'a> Dec<'a> {
     /// `append` grew it to).
     fn read_until_quote(&mut self) -> Result<(Vec<u8>, usize), Error> {
         if self.mode == Mode::Bytes {
-            // a subslice of the body: its capacity runs to the body's end
+            // a subslice of the body: its capacity runs to that of the body
             let start = self.off;
             let q = self.src[start..]
                 .iter()
@@ -490,7 +506,10 @@ impl<'a> Dec<'a> {
                 .ok_or(Error::Eof)?;
             self.off = start + q + 1;
             self.n = self.off;
-            return Ok((self.src[start..self.off].to_vec(), self.src.len() - start));
+            return Ok((
+                self.src[start..self.off].to_vec(),
+                self.src.len() + self.spare - start,
+            ));
         }
         let mut out = Vec::new();
         let mut cap = SCRATCH;
