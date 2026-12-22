@@ -23,10 +23,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use algo_ledger::catchpoint::{get_catchpoint_stream, CatchpointError};
-use algo_ledger::{
-    apply::apply_block_executing_app_calls, parse_genesis_json, populate_store,
-    seed_account_totals_from_genesis, LedgerStore, SqliteLedger,
-};
+use algo_ledger::catchup_service::CatchupLedger;
+use algo_ledger::{apply::apply_block_executing_app_calls_for, LedgerStore, SqliteLedger};
 use algo_network::{
     BlockRequestHandler, BlockService, BlockServiceError, CatchpointService,
     CatchpointServiceError, ForwardingPolicy, GossipNode, IncomingMessage, LedgerForBlockService,
@@ -63,6 +61,10 @@ const CATCHPOINT_EXPORT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Also provides write methods for block ingestion from peer gossip.
 struct LedgerBlockService {
     ledger: Arc<Mutex<SqliteLedger>>,
+    /// Checks the certificates of fetched blocks. `None` for a relay that
+    /// cannot: one without a genesis file has no stake to weigh votes with
+    /// (archive-only mode), and a DevMode chain has no certificates.
+    verifier: Option<algo_ledger::AgreementLedgerBridge>,
 }
 
 impl LedgerBlockService {
@@ -85,7 +87,7 @@ impl LedgerBlockService {
     /// 2. Call `put_block` with the real `proto` (from
     ///    `Block::current_protocol`) and canonical `hdrdata` so
     ///    `LedgerReader::{consensus_version, seed, lookup_digest}` work.
-    /// 3. For every round > 0, call `apply_block_executing_app_calls` to mutate `accountbase`.
+    /// 3. For every round > 0, call `apply_block_executing_app_calls_for` to mutate `accountbase`.
     ///    Round 0 (genesis) is stored without apply since the opening
     ///    state should come from `populate_store`. If apply fails we
     ///    log + continue — still better than silently dropping the
@@ -129,7 +131,10 @@ impl LedgerBlockService {
                     // go re-evaluates every app call on every path; blocks with
                     // an `appl` run the AVM (Execute) like the follow path
                     // (issue #1709), the rest keep the cheap Replay path.
-                    if let Err(e) = apply_block_executing_app_calls(&mut *ledger, &block) {
+                    let check_payouts = !ledger.is_devmode_chain();
+                    if let Err(e) =
+                        apply_block_executing_app_calls_for(&mut *ledger, &block, check_payouts)
+                    {
                         // Apply failure is fatal: the apply only rolls
                         // back rewards on error, not earlier per-txn
                         // accountbase mutations within the same block.
@@ -140,12 +145,10 @@ impl LedgerBlockService {
                         warn!(
                             round = round,
                             error = %e,
-                            "apply_block failed (apply_block_executing_app_calls); rolling back this round"
+                            "apply_block failed; rolling back this round"
                         );
                         let _ = ledger.rollback_block();
-                        return Err(format!(
-                            "apply_block failed (apply_block_executing_app_calls): {e}"
-                        ));
+                        return Err(format!("apply_block failed: {e}"));
                     }
                 }
                 ledger.set_current_round(Round(round));
@@ -191,6 +194,28 @@ impl LedgerBlockService {
                 ))
             }
         }
+    }
+
+    /// What go checks before it writes a fetched block
+    /// (`catchup/service.go` `fetchAndWrite`): the block is the round asked
+    /// for, its certificate has a quorum for exactly this block, and the
+    /// payset is the one the header commits to.
+    fn authenticate(&self, round: u64, block_data: &[u8], cert_data: &[u8]) -> Result<(), String> {
+        let Some(verifier) = &self.verifier else {
+            return Ok(());
+        };
+        let block = algo_codec::decode_block(block_data).map_err(|e| format!("block: {e}"))?;
+        if block.round.0 != round {
+            return Err(format!("asked for round {round}, got {}", block.round));
+        }
+        let bundle = algo_agreement::codec::decode_bundle(cert_data)
+            .map_err(|e| format!("certificate: {e}"))?;
+        verifier.authenticate_block(&block, &algo_agreement::Certificate::from_bundle(&bundle))?;
+        let payset = algo_codec::extract_raw_payset_blobs_from_block(block_data).ok();
+        if !algo_validate::contents_match_header(&block, payset.as_deref())? {
+            return Err("the block contents do not match its header".to_string());
+        }
+        Ok(())
     }
 
     fn latest_round_inner(&self) -> u64 {
@@ -420,7 +445,12 @@ async fn block_catchup_loop(
                 Ok(resp) if resp.status().is_success() => match resp.bytes().await {
                     Ok(body) => match parse_block_cert_response(&body) {
                         Ok((block_data, cert_data)) => {
-                            match ledger.store_block_and_cert(next_round, &block_data, &cert_data) {
+                            let stored = ledger
+                                .authenticate(next_round, &block_data, &cert_data)
+                                .and_then(|()| {
+                                    ledger.store_block_and_cert(next_round, &block_data, &cert_data)
+                                });
+                            match stored {
                                 Ok(()) => {
                                     info!(
                                         round = next_round,
@@ -759,56 +789,13 @@ pub async fn run(
     // TASK-95 upgrade of an existing volume; `--purge` is already
     // the documented upgrade procedure.
     if let Some(genesis_path) = genesis_json_path {
-        let already_seeded = sqlite_ledger.has_account_totals().unwrap_or(false);
-        if !already_seeded && latest > 0 {
-            anyhow::bail!(
-                "ledger at {} has {} imported block(s) but no accounttotals row — \
-                 likely a pre-TASK-95 archive volume. Refusing to re-seed genesis \
-                 over accumulated block history (would leave accountbase at genesis \
-                 while blocks table is at round {}). Run `scripts/stop.sh --purge` \
-                 and restart to rebuild the ledger cleanly.",
-                ledger_path.display(),
-                latest,
-                latest,
-            );
-        }
-        if !already_seeded {
-            let genesis_str = std::fs::read_to_string(genesis_path).map_err(|e| {
-                anyhow::anyhow!(
-                    "failed to read genesis.json at {}: {}",
-                    genesis_path.display(),
-                    e
-                )
-            })?;
-            let genesis = parse_genesis_json(&genesis_str)
-                .map_err(|e| anyhow::anyhow!("failed to parse genesis.json: {}", e))?;
-            sqlite_ledger
-                .begin_block()
-                .map_err(|e| anyhow::anyhow!("begin_block during genesis seed: {}", e))?;
-            populate_store(&mut sqlite_ledger, &genesis)
-                .map_err(|e| anyhow::anyhow!("populate_store from genesis: {}", e))?;
-            seed_account_totals_from_genesis(&mut sqlite_ledger, &genesis)
-                .map_err(|e| anyhow::anyhow!("seed_account_totals_from_genesis: {}", e))?;
-            sqlite_ledger
-                .commit_block()
-                .map_err(|e| anyhow::anyhow!("commit_block during genesis seed: {}", e))?;
-            let online = sqlite_ledger.online_stake().unwrap_or(0);
-            info!(
-                genesis_path = %genesis_path.display(),
-                allocations = genesis.alloc.len(),
-                online_stake = online,
-                "seeded ledger from genesis (accountbase + accounttotals)"
-            );
-        } else {
-            info!(
-                latest_round = latest,
-                "ledger already seeded (accounttotals row present); skipping genesis bootstrap"
-            );
-        }
+        super::participate::seed_ledger_from_genesis(&mut sqlite_ledger, genesis_path, latest)?;
+        super::sync::set_devmode_from_genesis(&mut sqlite_ledger, genesis_json_path)?;
     } else {
         debug!("no --genesis-json provided; accountbase will remain empty (archive-only mode)");
     }
 
+    let devmode = sqlite_ledger.is_devmode_chain();
     let sqlite_ledger = Arc::new(Mutex::new(sqlite_ledger));
     if genesis_json_path.is_some() {
         // Issue #2838: a ledger with account state can weigh the peers by their
@@ -819,8 +806,11 @@ pub async fn run(
             ),
         ));
     }
+    let verifier = (genesis_json_path.is_some() && !devmode)
+        .then(|| algo_ledger::AgreementLedgerBridge::new(sqlite_ledger.clone()));
     let ledger = Arc::new(LedgerBlockService {
         ledger: sqlite_ledger,
+        verifier,
     });
     let block_service = Arc::new(
         BlockService::new(
@@ -1082,6 +1072,7 @@ mod tests {
     fn relay_service(ledger: SqliteLedger) -> LedgerBlockService {
         LedgerBlockService {
             ledger: Arc::new(Mutex::new(ledger)),
+            verifier: None,
         }
     }
 

@@ -25,9 +25,10 @@ use std::time::Instant;
 use algo_ledger::LedgerStore;
 use algo_rest_client::{AlgodClient, BlockSource};
 use algo_types::{Address, Round};
-use rusqlite::Connection;
 use serde::Serialize;
 use tracing::{error, info, warn};
+
+use super::sync::{load_genesis_into_store, set_devmode_from_genesis};
 
 /// Summary report for a replay run.
 #[derive(Debug, Serialize)]
@@ -407,7 +408,6 @@ pub async fn run_stateful(
     sample_rate: u64,
     db_path: &Path,
     trie: bool,
-    compare_trie_db: Option<&Path>,
     avm_execute: bool,
 ) -> anyhow::Result<()> {
     if start > end {
@@ -488,6 +488,8 @@ pub async fn run_stateful(
         start
     };
 
+    set_devmode_from_genesis(&mut store, genesis_path)?;
+
     // Enable Merkle trie tracking before any blocks are applied.
     if trie {
         store.enable_trie();
@@ -501,19 +503,6 @@ pub async fn run_stateful(
         );
         return Ok(());
     }
-
-    // Open Go's tracker.db for trie root conformance comparison (read-only).
-    let go_trie_db = if let Some(go_db_path) = compare_trie_db {
-        if !trie {
-            anyhow::bail!("--compare-trie-db requires --trie to be enabled");
-        }
-        let conn =
-            Connection::open_with_flags(go_db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        info!(path = %go_db_path.display(), "opened Go tracker.db for trie conformance");
-        Some(conn)
-    } else {
-        None
-    };
 
     info!(
         network,
@@ -543,11 +532,9 @@ pub async fn run_stateful(
     let mut failures: Vec<ReplayFailure> = Vec::new();
     let mut total_mismatches: u64 = 0;
     let mut total_skipped: u64 = 0;
-    let mut trie_mismatches: u64 = 0;
-    let mut last_trie_root: Option<[u8; 32]> = None;
-    let mut last_trie_round: u64 = 0;
     let mut eval_delta_stats = algo_ledger::EvalDeltaStats::default();
 
+    let check_payouts = !store.is_devmode_chain();
     let mut round = effective_start;
     while round <= end {
         // Fetch and decode
@@ -611,7 +598,11 @@ pub async fn run_stateful(
             // go re-evaluates every app call on every path, so blocks with an
             // `appl` run the AVM (Execute) like the follow path; blocks without
             // one keep the cheap recorded-delta Replay path (issue #1709).
-            algo_ledger::apply::apply_block_executing_app_calls(&mut store, block)
+            algo_ledger::apply::apply_block_executing_app_calls_for(
+                &mut store,
+                block,
+                check_payouts,
+            )
         };
         match apply_result {
             Ok(()) => {
@@ -627,12 +618,10 @@ pub async fn run_stateful(
                 store.commit_block()?;
                 blocks_passed += 1;
 
-                // Log trie root and remember last value for final comparison.
+                // Log trie root.
                 if let Some(root) = trie_root {
                     let hex_root = root.iter().map(|b| format!("{b:02x}")).collect::<String>();
                     info!(round = block.round.0, root = %hex_root, "trie root");
-                    last_trie_root = Some(root);
-                    last_trie_round = block.round.0;
                 }
             }
             Err(e) => {
@@ -692,45 +681,6 @@ pub async fn run_stateful(
         round += 1;
     }
 
-    // Conformance: compare final trie root against Go's tracker.db.
-    // Go's catchpointstate stores a single trie root (not per-round), so we
-    // can only meaningfully compare at the final round of the replay.
-    if let (Some(root), Some(ref go_db)) = (last_trie_root, &go_trie_db) {
-        let hex_root = root.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        match read_go_trie_root(go_db, last_trie_round) {
-            Ok(Some(go_root)) => {
-                if root == go_root {
-                    info!(round = last_trie_round, "final trie root matches Go");
-                } else {
-                    let go_hex = go_root
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<String>();
-                    warn!(
-                        round = last_trie_round,
-                        rust_root = %hex_root,
-                        go_root = %go_hex,
-                        "final trie root MISMATCH with Go"
-                    );
-                    trie_mismatches += 1;
-                }
-            }
-            Ok(None) => {
-                warn!(
-                    round = last_trie_round,
-                    "no trie root found in Go tracker.db"
-                );
-            }
-            Err(e) => {
-                warn!(
-                    round = last_trie_round,
-                    error = %e,
-                    "failed to read Go trie root"
-                );
-            }
-        }
-    }
-
     let elapsed = timer.elapsed().as_secs_f64();
     let blocks_validated = blocks_passed + blocks_failed;
     let blocks_per_sec = if elapsed > 0.0 {
@@ -755,9 +705,6 @@ pub async fn run_stateful(
     }
     if trie {
         println!("Trie enabled:     yes");
-        if compare_trie_db.is_some() {
-            println!("Trie mismatches:  {trie_mismatches}");
-        }
     }
     println!("Elapsed:          {elapsed:.1}s ({blocks_per_sec:.1} blocks/sec)");
 
@@ -827,112 +774,7 @@ pub async fn run_stateful(
         );
     }
 
-    if compare_trie_db.is_some() && trie_mismatches > 0 {
-        anyhow::bail!("{trie_mismatches} trie root mismatches found during conformance comparison");
-    }
-
     Ok(())
-}
-
-/// Load genesis JSON and populate the store. Requires `--genesis` to be set.
-fn load_genesis_into_store(
-    store: &mut algo_ledger::SqliteLedger,
-    genesis_path: Option<&Path>,
-) -> anyhow::Result<()> {
-    let path = genesis_path.ok_or_else(|| {
-        anyhow::anyhow!("--genesis is required for stateful replay without an existing DB")
-    })?;
-    let genesis_json = std::fs::read_to_string(path)?;
-    let genesis = algo_ledger::parse_genesis_json(&genesis_json)?;
-    algo_ledger::populate_store(store, &genesis)?;
-    info!(genesis_path = %path.display(), "genesis loaded into ledger");
-    Ok(())
-}
-
-/// Read the Merkle trie root hash from Go's tracker.db for a given round.
-///
-/// Go's tracker.db stores trie-related state in several possible locations:
-/// - `catchpointstate` table (key-value pairs including "trieRootHash")
-/// - `merkletrienode` table (serialized trie nodes — would need full rebuild)
-/// - `acctrounds` table (round tracking metadata)
-///
-/// We attempt to read from `catchpointstate` first, which stores the trie root
-/// as a hex-encoded string under the key "accountsTrieRootHash" (or similar).
-/// If that table/key is not found, we return None.
-fn read_go_trie_root(conn: &Connection, _round: u64) -> anyhow::Result<Option<[u8; 32]>> {
-    // Try catchpointstate table — Go stores various state hashes here.
-    // The key for the accounts trie root is "balancesHash" in older versions
-    // or may vary by Go version.
-    let tables: Vec<String> = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type='table'")?
-        .query_map([], |row| row.get(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    if tables.iter().any(|t| t == "catchpointstate") {
-        // Try known key names for the trie root hash.
-        let keys = [
-            "balancesHash",
-            "trieRootHash",
-            "accountsTrieRootHash",
-            "catchpointAccountHash",
-        ];
-        for key in &keys {
-            let result: Option<Vec<u8>> = conn
-                .prepare("SELECT val FROM catchpointstate WHERE id = ?1")
-                .and_then(|mut stmt| {
-                    stmt.query_row([key], |row| row.get::<_, Vec<u8>>(0))
-                        .map(Some)
-                })
-                .unwrap_or(None);
-
-            if let Some(val) = result {
-                // The value may be raw 32 bytes or hex-encoded.
-                if val.len() == 32 {
-                    let mut hash = [0u8; 32];
-                    hash.copy_from_slice(&val);
-                    return Ok(Some(hash));
-                }
-                // Try hex decoding.
-                if let Ok(decoded) = hex_decode(&val) {
-                    if decoded.len() == 32 {
-                        let mut hash = [0u8; 32];
-                        hash.copy_from_slice(&decoded);
-                        return Ok(Some(hash));
-                    }
-                }
-            }
-        }
-
-        // Log available keys for debugging.
-        let available: Vec<String> = conn
-            .prepare("SELECT id FROM catchpointstate")?
-            .query_map([], |row| row.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        warn!(
-            keys = ?available,
-            "catchpointstate table found but no recognized trie root key"
-        );
-    } else {
-        warn!(
-            available_tables = ?tables,
-            "Go tracker.db does not contain catchpointstate table"
-        );
-    }
-
-    Ok(None)
-}
-
-/// Simple hex decoder for ASCII hex strings stored as bytes.
-fn hex_decode(input: &[u8]) -> Result<Vec<u8>, ()> {
-    let s = std::str::from_utf8(input).map_err(|_| ())?;
-    let s = s.trim();
-    if s.len() % 2 != 0 {
-        return Err(());
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| ()))
-        .collect()
 }
 
 /// Convert EvalDeltaStats into a serializable AvmReportStats for JSON output.

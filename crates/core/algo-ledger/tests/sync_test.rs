@@ -53,6 +53,7 @@ fn test_config() -> SyncConfig {
         catchup_block_download_retry_attempts:
             algo_ledger::catchpoint::DEFAULT_CATCHUP_BLOCK_DOWNLOAD_RETRY_ATTEMPTS,
         handoff_min_lag_rounds: algo_ledger::sync::DEFAULT_HANDOFF_MIN_LAG_ROUNDS,
+        devmode_chain: false,
     }
 }
 
@@ -602,6 +603,7 @@ fn test_sync_config_various_constructions() {
         accounts_rebuild_synchronous_mode: 1,
         catchup_block_download_retry_attempts: 500,
         handoff_min_lag_rounds: algo_ledger::sync::DEFAULT_HANDOFF_MIN_LAG_ROUNDS,
+        devmode_chain: false,
     };
 
     assert!(config.catchpoint_label.is_none());

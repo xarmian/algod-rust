@@ -201,7 +201,6 @@ async fn async_main() -> anyhow::Result<std::process::ExitCode> {
             sample_rate,
             db,
             trie,
-            compare_trie_db,
             avm_execute,
         } => {
             let (resolved_url, resolved_token, net_name) =
@@ -230,7 +229,6 @@ async fn async_main() -> anyhow::Result<std::process::ExitCode> {
                     sample_rate,
                     &db,
                     trie,
-                    compare_trie_db.as_deref(),
                     avm_execute,
                 )
                 .await?;
@@ -326,6 +324,7 @@ async fn async_main() -> anyhow::Result<std::process::ExitCode> {
                     node_config.catchup_http_block_fetch_timeout_sec,
                     node_config.catchup_gossip_block_fetch_timeout_sec,
                     stopped_short_exit_status,
+                    genesis.as_deref(),
                 )
                 .await?;
                 // Issue #1725: a catchpoint sync whose replay stopped short of

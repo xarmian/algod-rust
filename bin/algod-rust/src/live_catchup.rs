@@ -1676,6 +1676,7 @@ impl CatchupRunner for OrchestratorCatchupRunner {
                 algo_ledger::catchpoint::DEFAULT_CATCHUP_BLOCK_DOWNLOAD_RETRY_ATTEMPTS,
             handoff_min_lag_rounds: crate::commands::catchpoint_sync::sync_tuning()
                 .handoff_min_lag_rounds,
+            devmode_chain: false,
         };
 
         self.cut_over

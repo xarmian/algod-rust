@@ -7284,7 +7284,7 @@ fn resolve_effective_genesis_expectations(
 ///
 /// "Already seeded" is `accounttotals` row presence, not `online_stake > 0`,
 /// so a restart against a populated volume is a no-op.
-fn seed_ledger_from_genesis(
+pub(crate) fn seed_ledger_from_genesis(
     ledger: &mut SqliteLedger,
     genesis_path: &Path,
     latest: u64,
