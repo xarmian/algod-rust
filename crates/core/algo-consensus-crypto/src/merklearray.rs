@@ -310,9 +310,12 @@ impl std::fmt::Display for MerkleError {
                 )
             }
             Self::LeafOutOfTree { pos, bound } => {
+                // go prints the `1 << depth` it compared with as an `int`
+                let bound = *bound as i64;
                 write!(f, "pos {pos} >= 1^treeDepth {bound}: pos out of bound")
             }
             Self::MsbIndexOutOfBound { msb_index, bound } => {
+                let bound = *bound as i64;
                 write!(
                     f,
                     "msbIndex {msb_index} >= 1^pathLen {bound}: pos out of bound"
@@ -755,9 +758,10 @@ pub fn merkle_tree_to_vector_commitment_index(
         .unwrap_or(0))
 }
 
-/// The leaves of a tree of `depth` levels.
+/// go's `1 << depth`: 0, which no position is below, from depth 64 on (a
+/// proof's `td` is any byte).
 fn tree_width(depth: u8) -> u64 {
-    1u64 << depth
+    1u64.checked_shl(depth.into()).unwrap_or(0)
 }
 
 // ── Verification ─────────────────────────────────────────────────────
@@ -2160,8 +2164,24 @@ mod tests {
                 check(4, &|_| ()),
                 "pos 4 >= 1^treeDepth 4: pos out of bound",
             ),
+            // go's `1 << 64` is 0.
+            (
+                check(1, &|p| p.tree_depth = 66),
+                "pos 1 >= 1^treeDepth 0: pos out of bound",
+            ),
+            (
+                check(1 << 63, &|p| p.tree_depth = 63),
+                "pos 9223372036854775808 >= 1^treeDepth -9223372036854775808: pos out of bound",
+            ),
             (vc_check(1, 0), "msbIndex 1 >= 1^pathLen 1: pos out of bound"),
             (vc_check(4, 2), "msbIndex 4 >= 1^pathLen 4: pos out of bound"),
+            (
+                vc_check(1 << 63, 63),
+                "msbIndex 9223372036854775808 >= 1^pathLen -9223372036854775808: pos out of bound",
+            ),
+            (vc_check(0, 64), "msbIndex 0 >= 1^pathLen 0: pos out of bound"),
+            (vc_check(1, 66), "msbIndex 1 >= 1^pathLen 0: pos out of bound"),
+            (vc_check(0, 255), "msbIndex 0 >= 1^pathLen 0: pos out of bound"),
             (
                 verify(&root, &[], &tree.prove(&[1]).unwrap()).map_err(|e| e.to_string()),
                 "non-empty proof for empty set of elements",
