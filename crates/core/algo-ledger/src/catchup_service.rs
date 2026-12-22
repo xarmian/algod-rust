@@ -30,7 +30,7 @@
 //! driven single-block fetches.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -40,6 +40,8 @@ use tracing::{debug, error, info, trace, warn};
 
 use algo_agreement::{Certificate, PendingUnmatchedCertificate};
 use algo_types::{Block, Round};
+
+use crate::sync_timer::SyncTimer;
 
 // ---------------------------------------------------------------------------
 // FetchedBlockCert
@@ -346,20 +348,6 @@ pub struct CatchupService {
     /// Callers can query this via [`CatchupService::fork_count`] for
     /// monitoring / alerting purposes.
     fork_count: Arc<AtomicU64>,
-    /// Nanosecond `UNIX_EPOCH` timestamp at which the current periodic
-    /// sync pass ([`Self::sync_pass`]) started, or `0` when no pass is
-    /// currently running.
-    ///
-    /// Mirrors Go's `Service.syncStartNS` (`catchup/service.go`), read by
-    /// [`Self::synchronizing_time`] (go's `SynchronizingTime()`). Unlike
-    /// Go's `sync()`, which covers both the certificate-driven and
-    /// periodic-timer entry points into the same function, this only wraps
-    /// [`Self::sync_pass`] — the periodic (certificate-less) pass that
-    /// mirrors go's `sync()`/`pipelinedFetch`. `sync_cert`'s single-round
-    /// certificate-driven fetch has no `sync()`-equivalent wrapper in Go
-    /// either (`syncCert` never touches `syncStartNS`), so it is
-    /// intentionally excluded here too.
-    syncing_since_ns: Arc<AtomicI64>,
     /// Sender for [`Self::sync_now`]'s trigger-and-wait requests. The
     /// worker thread selects on the matching receiver alongside the
     /// certificate channel and shutdown signal (mirrors go's `syncNow`
@@ -758,7 +746,7 @@ impl CatchupService {
         fetcher: &Arc<dyn BlockFetcher>,
         shutdown_rx: &Receiver<()>,
         trigger_rx: &Receiver<SyncWaiter>,
-        syncing_since_ns: &Arc<AtomicI64>,
+        sync_timer: &SyncTimer,
         parallel_blocks: u64,
         follow_latest: bool,
         prev_block_fetch_time: &std::sync::Mutex<Option<std::time::Instant>>,
@@ -768,7 +756,7 @@ impl CatchupService {
             ledger,
             fetcher,
             shutdown_rx,
-            syncing_since_ns,
+            sync_timer,
             parallel_blocks,
             follow_latest,
             prev_block_fetch_time,
@@ -993,18 +981,21 @@ impl CatchupService {
             config,
             Self::ROUND_TIME_ESTIMATE,
             None,
+            SyncTimer::default(),
         )
     }
 
     /// [`Self::start_with_config`], calling `initial_sync_done` once the first
     /// periodic sync has returned, or when the service stops before one did
     /// (go's `InitialSyncDone`, issue #2732).
+    /// `sync_timer` runs while a sync does (issue #2905).
     pub fn start_with_initial_sync_hook(
         cert_rx: Receiver<PendingUnmatchedCertificate>,
         ledger: Arc<dyn CatchupLedger>,
         fetcher: Arc<dyn BlockFetcher>,
         config: CatchupConfig,
         initial_sync_done: InitialSyncHook,
+        sync_timer: SyncTimer,
     ) -> Self {
         Self::start_inner(
             cert_rx,
@@ -1013,6 +1004,7 @@ impl CatchupService {
             config,
             Self::ROUND_TIME_ESTIMATE,
             Some(initial_sync_done),
+            sync_timer,
         )
     }
 
@@ -1039,6 +1031,7 @@ impl CatchupService {
             },
             round_time_estimate,
             None,
+            SyncTimer::default(),
         )
     }
 
@@ -1049,6 +1042,7 @@ impl CatchupService {
         config: CatchupConfig,
         round_time_estimate: Duration,
         initial_sync_done: Option<InitialSyncHook>,
+        sync_timer: SyncTimer,
     ) -> Self {
         let CatchupConfig {
             parallel_blocks,
@@ -1064,8 +1058,6 @@ impl CatchupService {
             crossbeam_channel::unbounded::<crossbeam_channel::Sender<SyncExitReason>>();
         let fork_count = Arc::new(AtomicU64::new(0));
         let fork_count_cert = Arc::clone(&fork_count);
-        let syncing_since_ns = Arc::new(AtomicI64::new(0));
-        let syncing_since_ns_inner = Arc::clone(&syncing_since_ns);
         let parallel_blocks = parallel_blocks.clamp(1, Self::MAX_PARALLEL_BLOCKS);
 
         // Issue #1576: the certificate-driven fetch path gets its own
@@ -1097,7 +1089,7 @@ impl CatchupService {
                     trigger_rx,
                     ledger,
                     fetcher,
-                    syncing_since_ns_inner,
+                    sync_timer,
                     parallel_blocks,
                     round_time_estimate,
                     failure_peer_refresh_rate,
@@ -1115,28 +1107,8 @@ impl CatchupService {
             cert_shutdown_tx: Some(cert_shutdown_tx),
             cert_join_handle: Some(cert_join_handle),
             fork_count,
-            syncing_since_ns,
             trigger_tx: Some(trigger_tx),
         }
-    }
-
-    /// Returns how long the periodic (certificate-less) sync path has been
-    /// actively running its current pass, or [`Duration::ZERO`] if it is
-    /// not currently mid-pass.
-    ///
-    /// Mirrors Go's `Service.SynchronizingTime()` (`catchup/service.go`):
-    /// `time.Duration(0)` when `syncStartNS` is unset, else the elapsed
-    /// time since it was set.
-    pub fn synchronizing_time(&self) -> Duration {
-        let start_ns = self.syncing_since_ns.load(Ordering::SeqCst);
-        if start_ns == 0 {
-            return Duration::ZERO;
-        }
-        let now_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as i64)
-            .unwrap_or(start_ns);
-        Duration::from_nanos(now_ns.saturating_sub(start_ns).max(0) as u64)
     }
 
     /// Returns the number of fork detections observed so far.
@@ -1199,7 +1171,7 @@ impl CatchupService {
         trigger_rx: Receiver<SyncWaiter>,
         ledger: Arc<dyn CatchupLedger>,
         fetcher: Arc<dyn BlockFetcher>,
-        syncing_since_ns: Arc<AtomicI64>,
+        sync_timer: SyncTimer,
         parallel_blocks: u64,
         round_time_estimate: Duration,
         failure_peer_refresh_rate: i64,
@@ -1229,7 +1201,7 @@ impl CatchupService {
                 &fetcher,
                 &shutdown_rx,
                 &trigger_rx,
-                &syncing_since_ns,
+                &sync_timer,
                 parallel_blocks,
                 follow_latest,
                 &prev_block_fetch_time,
@@ -1589,24 +1561,15 @@ impl CatchupService {
         ledger: &Arc<dyn CatchupLedger>,
         fetcher: &Arc<dyn BlockFetcher>,
         shutdown_rx: &Receiver<()>,
-        syncing_since_ns: &Arc<AtomicI64>,
+        sync_timer: &SyncTimer,
         parallel_blocks: u64,
         follow_latest: bool,
         prev_block_fetch_time: &std::sync::Mutex<Option<std::time::Instant>>,
         triggers: Option<&Receiver<SyncWaiter>>,
         waiters: &mut Vec<SyncWaiter>,
     ) -> SyncExitReason {
-        // Mirrors Go's `sync()`: `syncStartNS.CompareAndSwap(0, timeInNS)`.
-        // A CAS (not an unconditional store) so a pass that starts while
-        // `synchronizing_time()` observers are mid-read never resets the
-        // start instant they're measuring against — matching Go's comment
-        // that a nonzero `syncStartNS` means "resuming previous sync".
-        let now_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as i64)
-            .unwrap_or(1);
-        let _ =
-            syncing_since_ns.compare_exchange(0, now_ns.max(1), Ordering::SeqCst, Ordering::SeqCst);
+        // go `sync()`: `syncStartNS.CompareAndSwap(0, timeInNS)`.
+        sync_timer.start();
 
         let exit_reason = Self::sync_pass_core(
             ledger,
@@ -1623,11 +1586,11 @@ impl CatchupService {
             prev_block_fetch_time,
         );
 
-        // Mirrors Go's `s.syncStartNS.Store(0)` at the end of `sync()`
-        // (algod-rust has no `suspendForLedgerOps`-equivalent state that
-        // would keep the timer running across a pass, so this always
-        // clears it).
-        syncing_since_ns.store(0, Ordering::SeqCst);
+        // go: "in that case, don't change the timer so that the 'timer' would
+        // keep running" (`suspendForLedgerOps`, `catchup/service.go:757-760`).
+        if exit_reason != SyncExitReason::BehindDeltas {
+            sync_timer.clear();
+        }
 
         exit_reason
     }
@@ -1706,7 +1669,7 @@ impl CatchupService {
     }
 
     /// The actual periodic-sync fetch/apply work, wrapped by
-    /// [`Self::sync_pass`]'s `syncing_since_ns` bookkeeping.
+    /// [`Self::sync_pass`]'s timer.
     fn sync_pass_inner(
         ledger: &Arc<dyn CatchupLedger>,
         fetcher: &Arc<dyn BlockFetcher>,
@@ -3615,6 +3578,7 @@ mod tests {
                 hook_fired.lock().unwrap().push_str(&seen);
                 hook_fired.lock().unwrap().push('!');
             })),
+            SyncTimer::default(),
         );
         thread::sleep(Duration::from_millis(600));
         assert_eq!(
@@ -3647,6 +3611,7 @@ mod tests {
             Some(Box::new(move || {
                 hook_fired.fetch_add(1, Ordering::SeqCst);
             })),
+            SyncTimer::default(),
         );
         thread::sleep(Duration::from_millis(200));
         assert_eq!(fired.load(Ordering::SeqCst), 0, "no sync has run");
@@ -3692,6 +3657,7 @@ mod tests {
             config,
             Duration::from_millis(100),
             None,
+            SyncTimer::default(),
         );
         if offer_cert {
             cert_tx.send(make_pending_cert(1)).unwrap();
@@ -5430,10 +5396,21 @@ mod tests {
         ));
         let fetcher_dyn: Arc<dyn BlockFetcher> = fetcher.clone();
 
-        let mut svc = CatchupService::start_with_parallelism(rx, ledger_dyn, fetcher_dyn, 1);
+        let timer = SyncTimer::default();
+        let mut svc = CatchupService::start_with_initial_sync_hook(
+            rx,
+            ledger_dyn,
+            fetcher_dyn,
+            CatchupConfig {
+                parallel_blocks: 1,
+                ..CatchupConfig::default()
+            },
+            Box::new(|| {}),
+            timer.clone(),
+        );
 
         poll_until(
-            || svc.synchronizing_time() > Duration::ZERO,
+            || timer.synchronizing_time() > Duration::ZERO,
             Duration::from_millis(5),
             Duration::from_secs(5),
             "synchronizing_time() should become nonzero once the startup sync pass begins",
@@ -5448,13 +5425,51 @@ mod tests {
 
         // Mirrors go's `SynchronizingTime()` doc: 0 once no sync is active.
         poll_until(
-            || svc.synchronizing_time() == Duration::ZERO,
+            || timer.synchronizing_time() == Duration::ZERO,
             Duration::from_millis(5),
             Duration::from_secs(5),
             "synchronizing_time() should reset to zero once the sync pass completes",
         );
 
         svc.stop();
+    }
+
+    /// go `sync()`: a pass that stopped for ledger operations leaves the timer
+    /// running, the next one that ends otherwise clears it
+    /// (`suspendForLedgerOps`, `catchup/service.go:757-760`, issue #2905).
+    #[test]
+    fn the_sync_timer_keeps_running_while_the_ledger_commits_its_deltas() {
+        let (_shutdown_tx, shutdown_rx) = crossbeam_channel::bounded::<()>(1);
+        let fetcher: Arc<dyn BlockFetcher> =
+            Arc::new(ConcurrencyTrackingFetcher::new(5, Duration::from_millis(1)));
+        let timer = SyncTimer::default();
+        let pass = |ledger: Arc<dyn CatchupLedger>| {
+            CatchupService::sync_pass(
+                &ledger,
+                &fetcher,
+                &shutdown_rx,
+                &timer,
+                1,
+                false,
+                &std::sync::Mutex::new(None),
+                None,
+                &mut Vec::new(),
+            )
+        };
+
+        let behind = pass(Arc::new(BehindDeltasAfterCatchupLedger {
+            inner: MockCatchupLedger::new(Round(0)),
+            behind_after_round: 2,
+        }));
+        assert_eq!(behind, SyncExitReason::BehindDeltas);
+        let kept = timer.synchronizing_time();
+        assert!(kept > Duration::ZERO);
+
+        let end = pass(Arc::new(PermissiveCatchupLedger {
+            inner: MockCatchupLedger::new(Round(0)),
+        }));
+        assert_eq!(end, SyncExitReason::NoBlock);
+        assert_eq!(timer.synchronizing_time(), Duration::ZERO);
     }
 
     /// A freshly constructed service that never gets a chance to run its
@@ -5467,10 +5482,21 @@ mod tests {
         let ledger: Arc<dyn CatchupLedger> = Arc::new(MockCatchupLedger::new(Round(0)));
         let fetcher: Arc<dyn BlockFetcher> = Arc::new(MockBlockFetcher::new(None));
 
-        let mut svc = CatchupService::start(rx, ledger, fetcher);
+        let timer = SyncTimer::default();
+        let mut svc = CatchupService::start_with_initial_sync_hook(
+            rx,
+            ledger,
+            fetcher,
+            CatchupConfig {
+                parallel_blocks: 1,
+                ..CatchupConfig::default()
+            },
+            Box::new(|| {}),
+            timer.clone(),
+        );
         svc.stop();
 
-        assert_eq!(svc.synchronizing_time(), Duration::ZERO);
+        assert_eq!(timer.synchronizing_time(), Duration::ZERO);
     }
 
     // -- Issue #1504 batch 3: closing the remaining catchup parity rows --
@@ -6319,7 +6345,7 @@ mod tests {
         });
         let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded::<()>(1);
         let (trigger_tx, trigger_rx) = crossbeam_channel::unbounded::<SyncWaiter>();
-        let syncing = Arc::new(AtomicI64::new(0));
+        let syncing = SyncTimer::default();
         let handle = thread::spawn(move || {
             CatchupService::run_loop(
                 shutdown_rx,
@@ -6601,7 +6627,7 @@ mod tests {
         });
         let (_shutdown_tx, shutdown_rx) = crossbeam_channel::bounded::<()>(1);
         let (trigger_tx, trigger_rx) = crossbeam_channel::unbounded::<SyncWaiter>();
-        let syncing = Arc::new(AtomicI64::new(0));
+        let syncing = SyncTimer::default();
         let pass = thread::spawn(move || {
             CatchupService::run_pass(
                 &ledger_dyn,
@@ -6683,7 +6709,7 @@ mod tests {
         let fetcher_dyn: Arc<dyn BlockFetcher> = fetcher.clone();
         let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded::<()>(1);
         let (trigger_tx, trigger_rx) = crossbeam_channel::unbounded::<SyncWaiter>();
-        let syncing = Arc::new(AtomicI64::new(0));
+        let syncing = SyncTimer::default();
         // One fetch slot: the only tip prober is the worker for round 11.
         let handle = thread::spawn(move || {
             CatchupService::run_loop(

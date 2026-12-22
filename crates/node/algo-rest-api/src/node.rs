@@ -109,7 +109,7 @@ pub enum NodeError {
 /// Status of the node, consumed by REST API handlers.
 ///
 /// Modeled after go-algorand's `node.StatusReport`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NodeStatus {
     /// The last committed round number.
     pub last_round: u64,

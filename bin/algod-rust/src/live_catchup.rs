@@ -572,12 +572,34 @@ enum Phase {
     HandingBack(Option<tokio::task::JoinHandle<()>>),
 }
 
+/// The block the node was at when a catchup started, which its status goes on
+/// reporting until the catchup ends (go's
+/// `CatchpointCatchupService.lastBlockHeader`: "We use it to serve the node
+/// status requests instead of going to the ledger").
+#[derive(Debug, Clone, Default)]
+pub struct LastBlock {
+    pub header: algo_types::BlockHeader,
+    /// When this node committed it, if it did since it started.
+    pub committed_at: Option<std::time::Instant>,
+}
+
+/// What the node's status reports about the catchup in flight.
+#[derive(Debug, Clone)]
+pub struct CatchupStatus {
+    pub catchpoint: String,
+    pub last_block: LastBlock,
+    /// go's `CatchpointCatchupStats.StartTime`.
+    pub started: std::time::Instant,
+}
+
 /// The registered catchup, if any.
 struct RunningCatchup {
     /// Identifies this run: cleanup only ever removes the entry of the run
     /// doing it.
     generation: u64,
     catchpoint: String,
+    last_block: LastBlock,
+    started: std::time::Instant,
     cancel: CancellationToken,
     /// Fired (before `cancel`) by [`LiveCatchupManager::abort_catchup`] only,
     /// so the run discards its state instead of keeping it for a resume
@@ -821,7 +843,13 @@ impl LiveCatchupManager {
     /// *different* label is running, and otherwise pauses the normal sync
     /// loop and spawns the fetch/replay task before returning
     /// [`CatchupStartResult::Created`].
-    pub async fn start_catchup(self: &Arc<Self>, catchpoint: &str) -> CatchupStartResult {
+    ///
+    /// `last_block` is the ledger's latest block, for [`Self::status`].
+    pub async fn start_catchup(
+        self: &Arc<Self>,
+        catchpoint: &str,
+        last_block: LastBlock,
+    ) -> CatchupStartResult {
         if catchpoint.is_empty() {
             // Mirrors `MakeNewCatchpointCatchupService`'s
             // "catchpoint is invalid" guard.
@@ -870,6 +898,8 @@ impl LiveCatchupManager {
         *guard = Some(RunningCatchup {
             generation,
             catchpoint: catchpoint.to_string(),
+            last_block,
+            started: std::time::Instant::now(),
             cancel,
             abort,
             phase: Phase::Starting(Some(starter)),
@@ -972,8 +1002,17 @@ impl LiveCatchupManager {
         }
     }
 
-    /// The catchpoint label currently being caught up to, if any. Backs
-    /// `GET /v2/status`'s `catchpoint` field.
+    /// The catchup in flight, if any, for `GET /v2/status`.
+    pub async fn status(&self) -> Option<CatchupStatus> {
+        self.running.lock().await.as_ref().map(|r| CatchupStatus {
+            catchpoint: r.catchpoint.clone(),
+            last_block: r.last_block.clone(),
+            started: r.started,
+        })
+    }
+
+    /// The catchpoint label currently being caught up to, if any.
+    #[cfg(test)]
     pub async fn current_catchpoint(&self) -> Option<String> {
         self.running
             .lock()
@@ -984,7 +1023,7 @@ impl LiveCatchupManager {
 
     /// The current live progress counters for the in-flight (or most
     /// recently finished) catchup (issue #941). Callers gate on
-    /// [`Self::current_catchpoint`] being non-empty the way go gates on
+    /// [`Self::status`] having a catchup the way go gates on
     /// `catchpointCatchupService != nil` — go-algorand does not report
     /// these fields at all once catchup is no longer running.
     pub fn catchpoint_counters(&self) -> CatchpointCounters {
@@ -1961,7 +2000,9 @@ mod tests {
             control.clone(),
         );
         assert_eq!(
-            manager.start_catchup("1000#deadbeef").await,
+            manager
+                .start_catchup("1000#deadbeef", LastBlock::default())
+                .await,
             CatchupStartResult::Created
         );
 
@@ -1974,7 +2015,9 @@ mod tests {
         assert_eq!(control.reloads.load(Ordering::SeqCst), 0);
         // No catchup starts once the node is shutting down.
         assert!(matches!(
-            manager.start_catchup("1000#deadbeef").await,
+            manager
+                .start_catchup("1000#deadbeef", LastBlock::default())
+                .await,
             CatchupStartResult::StartError(_)
         ));
         assert_eq!(control.pauses.load(Ordering::SeqCst), 1);
@@ -2057,7 +2100,9 @@ mod tests {
         let control = GatedControl::new(false);
         let manager = LiveCatchupManager::new(ImmediateRunner::ok(), control.clone());
         assert_eq!(
-            manager.start_catchup("1000#deadbeef").await,
+            manager
+                .start_catchup("1000#deadbeef", LastBlock::default())
+                .await,
             CatchupStartResult::Created
         );
         control.entered.notified().await;
@@ -2086,7 +2131,9 @@ mod tests {
         let control = GatedControl::new(true);
         let manager = LiveCatchupManager::new(ImmediateRunner::ok(), control.clone());
         assert_eq!(
-            manager.start_catchup("1000#deadbeef").await,
+            manager
+                .start_catchup("1000#deadbeef", LastBlock::default())
+                .await,
             CatchupStartResult::Created
         );
         control.entered.notified().await;
@@ -2119,7 +2166,9 @@ mod tests {
         let control = GatedControl::new(false);
         let manager = LiveCatchupManager::new(ImmediateRunner::ok(), control.clone());
         assert_eq!(
-            manager.start_catchup("1000#deadbeef").await,
+            manager
+                .start_catchup("1000#deadbeef", LastBlock::default())
+                .await,
             CatchupStartResult::Created
         );
         control.entered.notified().await;
@@ -2130,15 +2179,17 @@ mod tests {
         assert_eq!(status.as_deref(), Some("1000#deadbeef"));
         let same = tokio::time::timeout(
             Duration::from_secs(1),
-            manager.start_catchup("1000#deadbeef"),
+            manager.start_catchup("1000#deadbeef", LastBlock::default()),
         )
         .await
         .expect("start_catchup() blocked behind the hand-back");
         assert_eq!(same, CatchupStartResult::AlreadyInProgress);
-        let other =
-            tokio::time::timeout(Duration::from_secs(1), manager.start_catchup("2000#other"))
-                .await
-                .expect("start_catchup() blocked behind the hand-back");
+        let other = tokio::time::timeout(
+            Duration::from_secs(1),
+            manager.start_catchup("2000#other", LastBlock::default()),
+        )
+        .await
+        .expect("start_catchup() blocked behind the hand-back");
         assert!(matches!(other, CatchupStartResult::Unable(_)), "{other:?}");
         tokio::time::timeout(
             Duration::from_secs(1),
@@ -2162,7 +2213,9 @@ mod tests {
         assert_eq!(control.resumes.load(Ordering::SeqCst), 1);
         // Once handed back, the catchup can start again.
         assert_eq!(
-            manager.start_catchup("1000#deadbeef").await,
+            manager
+                .start_catchup("1000#deadbeef", LastBlock::default())
+                .await,
             CatchupStartResult::Created
         );
     }
@@ -2175,7 +2228,9 @@ mod tests {
         let control = GatedControl::new(false);
         let manager = LiveCatchupManager::new(ImmediateRunner::ok(), control.clone());
         assert_eq!(
-            manager.start_catchup("1000#deadbeef").await,
+            manager
+                .start_catchup("1000#deadbeef", LastBlock::default())
+                .await,
             CatchupStartResult::Created
         );
         control.entered.notified().await;
@@ -2216,7 +2271,9 @@ mod tests {
                 Arc::new(CountingControl::default()),
             );
             assert_eq!(
-                manager.start_catchup("1000#deadbeef").await,
+                manager
+                    .start_catchup("1000#deadbeef", LastBlock::default())
+                    .await,
                 CatchupStartResult::Created
             );
             if abort {
@@ -2255,7 +2312,9 @@ mod tests {
         let manager =
             LiveCatchupManager::new(Arc::new(StuckRunner), Arc::new(CountingControl::default()));
         assert_eq!(
-            manager.start_catchup("1000#deadbeef").await,
+            manager
+                .start_catchup("1000#deadbeef", LastBlock::default())
+                .await,
             CatchupStartResult::Created
         );
         assert!(!manager.shutdown(Duration::from_millis(100)).await);
@@ -2289,7 +2348,9 @@ mod tests {
         let control = Arc::new(CountingControl::default());
         let manager = LiveCatchupManager::new(Arc::new(PanickingRunner), control.clone());
         assert_eq!(
-            manager.start_catchup("1000#deadbeef").await,
+            manager
+                .start_catchup("1000#deadbeef", LastBlock::default())
+                .await,
             CatchupStartResult::Created
         );
         wait_idle(&manager).await;
@@ -2297,7 +2358,9 @@ mod tests {
         assert_eq!(control.resumes.load(Ordering::SeqCst), 1);
         assert_eq!(manager.current_catchpoint().await, None);
         assert_eq!(
-            manager.start_catchup("2000#next").await,
+            manager
+                .start_catchup("2000#next", LastBlock::default())
+                .await,
             CatchupStartResult::Created
         );
     }
@@ -2334,7 +2397,9 @@ mod tests {
         });
         let manager = LiveCatchupManager::new(ImmediateRunner::ok(), control.clone());
         assert_eq!(
-            manager.start_catchup("1000#deadbeef").await,
+            manager
+                .start_catchup("1000#deadbeef", LastBlock::default())
+                .await,
             CatchupStartResult::Created
         );
         control.entered.notified().await;
@@ -2361,6 +2426,8 @@ mod tests {
         RunningCatchup {
             generation,
             catchpoint: catchpoint.to_string(),
+            last_block: LastBlock::default(),
+            started: std::time::Instant::now(),
             cancel: CancellationToken::new(),
             abort: CancellationToken::new(),
             phase: Phase::Running(None),
@@ -2449,7 +2516,11 @@ mod tests {
         );
         let start = {
             let manager = Arc::clone(&manager);
-            tokio::spawn(async move { manager.start_catchup("1000#deadbeef").await })
+            tokio::spawn(async move {
+                manager
+                    .start_catchup("1000#deadbeef", LastBlock::default())
+                    .await
+            })
         };
         control.entered.notified().await;
 
@@ -2457,10 +2528,12 @@ mod tests {
             .await
             .expect("current_catchpoint() blocked behind the pause");
         assert_eq!(status.as_deref(), Some("1000#deadbeef"));
-        let second =
-            tokio::time::timeout(Duration::from_secs(1), manager.start_catchup("2000#other"))
-                .await
-                .expect("start_catchup() blocked behind the pause");
+        let second = tokio::time::timeout(
+            Duration::from_secs(1),
+            manager.start_catchup("2000#other", LastBlock::default()),
+        )
+        .await
+        .expect("start_catchup() blocked behind the pause");
         assert!(
             matches!(second, CatchupStartResult::Unable(_)),
             "{second:?}"
@@ -2503,7 +2576,11 @@ mod tests {
         let manager = LiveCatchupManager::new(ImmediateRunner::ok(), control.clone());
         let _start = {
             let manager = Arc::clone(&manager);
-            tokio::spawn(async move { manager.start_catchup("1000#deadbeef").await })
+            tokio::spawn(async move {
+                manager
+                    .start_catchup("1000#deadbeef", LastBlock::default())
+                    .await
+            })
         };
         control.entered.notified().await;
         let started = std::time::Instant::now();
@@ -2530,7 +2607,11 @@ mod tests {
         let manager = LiveCatchupManager::new(ImmediateRunner::ok(), control.clone());
         let start = {
             let manager = Arc::clone(&manager);
-            tokio::spawn(async move { manager.start_catchup("1000#deadbeef").await })
+            tokio::spawn(async move {
+                manager
+                    .start_catchup("1000#deadbeef", LastBlock::default())
+                    .await
+            })
         };
         control.entered.notified().await;
         start.abort();
@@ -2548,7 +2629,9 @@ mod tests {
         );
         control.release.notify_one();
         assert_eq!(
-            manager.start_catchup("2000#next").await,
+            manager
+                .start_catchup("2000#next", LastBlock::default())
+                .await,
             CatchupStartResult::Created
         );
     }
@@ -2587,7 +2670,11 @@ mod tests {
         let manager = LiveCatchupManager::new(ImmediateRunner::ok(), control.clone());
         let _start = {
             let manager = Arc::clone(&manager);
-            tokio::spawn(async move { manager.start_catchup("1000#deadbeef").await })
+            tokio::spawn(async move {
+                manager
+                    .start_catchup("1000#deadbeef", LastBlock::default())
+                    .await
+            })
         };
         control.entered.notified().await;
         // Take the starter task's handle (as `shutdown()` does) and abort it.
@@ -2643,7 +2730,9 @@ mod tests {
         });
         let manager = LiveCatchupManager::new(ImmediateRunner::ok(), control.clone());
         assert_eq!(
-            manager.start_catchup("1000#deadbeef").await,
+            manager
+                .start_catchup("1000#deadbeef", LastBlock::default())
+                .await,
             CatchupStartResult::Created
         );
         tokio::time::timeout(Duration::from_secs(5), control.resumed.notified())
@@ -2680,7 +2769,9 @@ mod tests {
         let manager = LiveCatchupManager::new(ImmediateRunner::ok(), control.clone());
         assert_eq!(manager.resume_panics(), 0);
         assert_eq!(
-            manager.start_catchup("1000#deadbeef").await,
+            manager
+                .start_catchup("1000#deadbeef", LastBlock::default())
+                .await,
             CatchupStartResult::Created
         );
         wait_idle(&manager).await;
@@ -2699,7 +2790,9 @@ mod tests {
         );
         // The slot is free: a new catchup can start.
         assert_eq!(
-            manager.start_catchup("2000#cafebabe").await,
+            manager
+                .start_catchup("2000#cafebabe", LastBlock::default())
+                .await,
             CatchupStartResult::Created
         );
         wait_idle(&manager).await;
@@ -2801,7 +2894,9 @@ mod tests {
         let control = Arc::new(CountingControl::default());
         let manager = LiveCatchupManager::new(ImmediateRunner::ok(), control.clone());
         assert_eq!(
-            manager.start_catchup("1000#deadbeef").await,
+            manager
+                .start_catchup("1000#deadbeef", LastBlock::default())
+                .await,
             CatchupStartResult::Created
         );
         wait_idle(&manager).await;
@@ -2892,7 +2987,9 @@ mod tests {
         assert!(manager.stats.lock().is_err(), "the lock is poisoned");
         // The writer: a catchup that completes still records its outcome.
         assert_eq!(
-            manager.start_catchup("1000#aaaa").await,
+            manager
+                .start_catchup("1000#aaaa", LastBlock::default())
+                .await,
             CatchupStartResult::Created
         );
         wait_idle(&manager).await;
@@ -2925,7 +3022,9 @@ mod tests {
             .next_generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(
-            manager.start_catchup("2000#bbbb").await,
+            manager
+                .start_catchup("2000#bbbb", LastBlock::default())
+                .await,
             CatchupStartResult::Created
         );
         drop_guards(&manager, 1);
@@ -2989,7 +3088,11 @@ mod tests {
                                           // A newer catchup starts meanwhile: it must wait for the slot.
         let start = {
             let manager = Arc::clone(&manager);
-            tokio::spawn(async move { manager.start_catchup("2000#bbbb").await })
+            tokio::spawn(async move {
+                manager
+                    .start_catchup("2000#bbbb", LastBlock::default())
+                    .await
+            })
         };
         for _ in 0..50 {
             tokio::task::yield_now().await;
@@ -3051,7 +3154,11 @@ mod tests {
         control.entered.notified().await; // inside the stale resume, holding the slot
         let start = {
             let manager = Arc::clone(&manager);
-            tokio::spawn(async move { manager.start_catchup("2000#bbbb").await })
+            tokio::spawn(async move {
+                manager
+                    .start_catchup("2000#bbbb", LastBlock::default())
+                    .await
+            })
         };
         for _ in 0..50 {
             tokio::task::yield_now().await;
@@ -3114,7 +3221,9 @@ mod tests {
             control.clone(),
         );
         assert_eq!(
-            manager.start_catchup("1000#aaaa").await,
+            manager
+                .start_catchup("1000#aaaa", LastBlock::default())
+                .await,
             CatchupStartResult::Created
         );
         tokio::time::timeout(Duration::from_secs(5), control.resumed.notified())
@@ -3125,7 +3234,9 @@ mod tests {
 
         // N+1 now runs (and stays registered).
         assert_eq!(
-            manager.start_catchup("2000#bbbb").await,
+            manager
+                .start_catchup("2000#bbbb", LastBlock::default())
+                .await,
             CatchupStartResult::Created
         );
         assert!(manager.running.lock().await.is_some());
@@ -3178,7 +3289,9 @@ mod tests {
         let control = Arc::new(CountingControl::default());
         let manager = LiveCatchupManager::new(Arc::new(CompletesOnCancelRunner), control.clone());
         assert_eq!(
-            manager.start_catchup("1000#deadbeef").await,
+            manager
+                .start_catchup("1000#deadbeef", LastBlock::default())
+                .await,
             CatchupStartResult::Created
         );
         assert!(
@@ -3242,7 +3355,11 @@ mod tests {
         );
         let start = {
             let manager = Arc::clone(&manager);
-            tokio::spawn(async move { manager.start_catchup("1000#deadbeef").await })
+            tokio::spawn(async move {
+                manager
+                    .start_catchup("1000#deadbeef", LastBlock::default())
+                    .await
+            })
         };
         control.entered.notified().await;
         // The slot is cleared behind the starter's back.
@@ -3270,7 +3387,11 @@ mod tests {
         let manager = LiveCatchupManager::new(ImmediateRunner::ok(), control.clone());
         let start = {
             let manager = Arc::clone(&manager);
-            tokio::spawn(async move { manager.start_catchup("1000#deadbeef").await })
+            tokio::spawn(async move {
+                manager
+                    .start_catchup("1000#deadbeef", LastBlock::default())
+                    .await
+            })
         };
         control.entered.notified().await;
         let shutdown = {
@@ -3324,7 +3445,9 @@ mod tests {
                 control.clone(),
             );
             assert_eq!(
-                manager.start_catchup("1000#deadbeef").await,
+                manager
+                    .start_catchup("1000#deadbeef", LastBlock::default())
+                    .await,
                 CatchupStartResult::Created
             );
             assert_eq!(
@@ -3370,7 +3493,9 @@ mod tests {
             Arc::new(CountingControl::default()),
         );
         assert_eq!(
-            manager.start_catchup("1000#deadbeef").await,
+            manager
+                .start_catchup("1000#deadbeef", LastBlock::default())
+                .await,
             CatchupStartResult::Created
         );
         let mut first = {
@@ -3408,7 +3533,9 @@ mod tests {
             Arc::new(CountingControl::default()),
         );
         assert_eq!(
-            manager.start_catchup("1000#deadbeef").await,
+            manager
+                .start_catchup("1000#deadbeef", LastBlock::default())
+                .await,
             CatchupStartResult::Created
         );
         let first = {
@@ -3433,7 +3560,10 @@ mod tests {
         let manager = LiveCatchupManager::new(ImmediateRunner::ok(), control.clone());
 
         let result = manager
-            .start_catchup("1000#abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnop")
+            .start_catchup(
+                "1000#abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnop",
+                LastBlock::default(),
+            )
             .await;
         assert_eq!(result, CatchupStartResult::Created);
 
@@ -3460,7 +3590,10 @@ mod tests {
         let manager = LiveCatchupManager::new(ImmediateRunner::ok(), control.clone());
 
         let result = manager
-            .start_catchup("1000#abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnop")
+            .start_catchup(
+                "1000#abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnop",
+                LastBlock::default(),
+            )
             .await;
         assert_eq!(result, CatchupStartResult::Created);
 
@@ -3482,7 +3615,9 @@ mod tests {
         let control = Arc::new(CountingControl::default());
         let manager = LiveCatchupManager::new(ImmediateRunner::err("boom"), control.clone());
 
-        let result = manager.start_catchup("1000#deadbeef").await;
+        let result = manager
+            .start_catchup("1000#deadbeef", LastBlock::default())
+            .await;
         assert_eq!(result, CatchupStartResult::Created);
 
         wait_idle(&manager).await;
@@ -3509,7 +3644,9 @@ mod tests {
         let control = Arc::new(CountingControl::default());
         let manager = LiveCatchupManager::new(ImmediateRunner::err("boom"), control.clone());
 
-        let result = manager.start_catchup("1000#deadbeef").await;
+        let result = manager
+            .start_catchup("1000#deadbeef", LastBlock::default())
+            .await;
         assert_eq!(result, CatchupStartResult::Created);
 
         wait_idle(&manager).await;
@@ -3525,7 +3662,7 @@ mod tests {
     #[tokio::test]
     async fn start_catchup_rejects_empty_catchpoint() {
         let manager = LiveCatchupManager::new(ImmediateRunner::ok(), Arc::new(NoopSyncControl));
-        let result = manager.start_catchup("").await;
+        let result = manager.start_catchup("", LastBlock::default()).await;
         assert!(matches!(result, CatchupStartResult::StartError(_)));
     }
 
@@ -3542,10 +3679,14 @@ mod tests {
             control.clone(),
         );
 
-        let first = manager.start_catchup("1000#deadbeef").await;
+        let first = manager
+            .start_catchup("1000#deadbeef", LastBlock::default())
+            .await;
         assert_eq!(first, CatchupStartResult::Created);
 
-        let second = manager.start_catchup("1000#deadbeef").await;
+        let second = manager
+            .start_catchup("1000#deadbeef", LastBlock::default())
+            .await;
         assert_eq!(second, CatchupStartResult::AlreadyInProgress);
         // Must not have paused a second time for the duplicate request.
         assert_eq!(control.pauses.load(Ordering::SeqCst), 1);
@@ -3565,10 +3706,14 @@ mod tests {
             Arc::new(NoopSyncControl),
         );
 
-        let first = manager.start_catchup("1000#aaaa").await;
+        let first = manager
+            .start_catchup("1000#aaaa", LastBlock::default())
+            .await;
         assert_eq!(first, CatchupStartResult::Created);
 
-        let second = manager.start_catchup("2000#bbbb").await;
+        let second = manager
+            .start_catchup("2000#bbbb", LastBlock::default())
+            .await;
         match second {
             CatchupStartResult::Unable(msg) => {
                 assert!(msg.contains("2000#bbbb"));
@@ -3600,7 +3745,9 @@ mod tests {
             Arc::new(NoopSyncControl),
         );
 
-        manager.start_catchup("1000#aaaa").await;
+        manager
+            .start_catchup("1000#aaaa", LastBlock::default())
+            .await;
         let result = manager.abort_catchup("2000#bbbb").await;
         assert!(result.is_err());
         assert!(!cancel_observed.load(std::sync::atomic::Ordering::SeqCst));
@@ -3620,7 +3767,9 @@ mod tests {
             control.clone(),
         );
 
-        manager.start_catchup("1000#deadbeef").await;
+        manager
+            .start_catchup("1000#deadbeef", LastBlock::default())
+            .await;
         assert_eq!(control.pauses.load(Ordering::SeqCst), 1);
         assert_eq!(control.resumes.load(Ordering::SeqCst), 0);
 
@@ -3651,7 +3800,9 @@ mod tests {
         let control = Arc::new(CountingControl::default());
         let manager =
             LiveCatchupManager::new(ImmediateRunner::outcome(stopped_short()), control.clone());
-        manager.start_catchup("1000#aaaa").await;
+        manager
+            .start_catchup("1000#aaaa", LastBlock::default())
+            .await;
         wait_idle(&manager).await;
 
         // The catchpoint itself was applied; only the replay stopped short.
@@ -3682,7 +3833,9 @@ mod tests {
             ImmediateRunner::outcome(stopped_short()),
             Arc::new(CountingControl::default()),
         );
-        manager.start_catchup("1000#aaaa").await;
+        manager
+            .start_catchup("1000#aaaa", LastBlock::default())
+            .await;
         wait_idle(&manager).await;
         let text = manager.metrics_text();
         assert!(text.ends_with('\n'));
@@ -3721,7 +3874,9 @@ mod tests {
     async fn complete_catchup_is_recorded_as_complete() {
         let manager =
             LiveCatchupManager::new(ImmediateRunner::ok(), Arc::new(CountingControl::default()));
-        manager.start_catchup("1000#aaaa").await;
+        manager
+            .start_catchup("1000#aaaa", LastBlock::default())
+            .await;
         wait_idle(&manager).await;
 
         assert_eq!(manager.last_catchpoint(), "1000#aaaa");
@@ -3749,7 +3904,9 @@ mod tests {
             Arc::new(CountingControl::default()),
         );
         assert_eq!(manager.metrics_text(), "");
-        manager.start_catchup("1000#aaaa").await;
+        manager
+            .start_catchup("1000#aaaa", LastBlock::default())
+            .await;
         wait_idle(&manager).await;
         assert_eq!(manager.last_outcome(), None);
         assert_eq!(manager.last_catchpoint(), "");
@@ -3790,7 +3947,9 @@ mod tests {
         );
 
         assert_eq!(manager.current_catchpoint().await, None);
-        manager.start_catchup("1000#deadbeef").await;
+        manager
+            .start_catchup("1000#deadbeef", LastBlock::default())
+            .await;
         assert_eq!(
             manager.current_catchpoint().await,
             Some("1000#deadbeef".to_string())
@@ -3809,11 +3968,15 @@ mod tests {
         let control = Arc::new(CountingControl::default());
         let manager = LiveCatchupManager::new(ImmediateRunner::ok(), control.clone());
 
-        manager.start_catchup("1000#aaaa").await;
+        manager
+            .start_catchup("1000#aaaa", LastBlock::default())
+            .await;
         wait_idle(&manager).await;
 
         let manager2 = LiveCatchupManager::new(ImmediateRunner::ok(), control.clone());
-        let result = manager2.start_catchup("2000#bbbb").await;
+        let result = manager2
+            .start_catchup("2000#bbbb", LastBlock::default())
+            .await;
         assert_eq!(result, CatchupStartResult::Created);
         wait_idle(&manager2).await;
 
@@ -3848,7 +4011,9 @@ mod tests {
         let hook = Arc::new(CountingResetHook::default());
         manager.set_sync_round_reset_hook(hook.clone());
 
-        manager.start_catchup("1000#aaaa").await;
+        manager
+            .start_catchup("1000#aaaa", LastBlock::default())
+            .await;
         wait_idle(&manager).await;
 
         assert_eq!(hook.resets.load(Ordering::SeqCst), 1);
@@ -3867,7 +4032,9 @@ mod tests {
         let hook = Arc::new(CountingResetHook::default());
         manager.set_sync_round_reset_hook(hook.clone());
 
-        manager.start_catchup("1000#aaaa").await;
+        manager
+            .start_catchup("1000#aaaa", LastBlock::default())
+            .await;
         wait_idle(&manager).await;
 
         assert_eq!(hook.resets.load(Ordering::SeqCst), 1);
@@ -3879,7 +4046,9 @@ mod tests {
     #[tokio::test]
     async fn no_reset_hook_is_a_no_op() {
         let manager = LiveCatchupManager::new(ImmediateRunner::ok(), Arc::new(NoopSyncControl));
-        manager.start_catchup("1000#aaaa").await;
+        manager
+            .start_catchup("1000#aaaa", LastBlock::default())
+            .await;
         wait_idle(&manager).await;
         // No assertion beyond "did not panic" — absence of a hook must be
         // silently fine.
