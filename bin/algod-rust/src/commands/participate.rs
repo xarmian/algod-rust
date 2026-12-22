@@ -7910,6 +7910,7 @@ pub async fn run(
         // Issue #1239: wires go's `EnableVoteCompression` through to
         // `advertise_vote_compression`'s call sites in `ws_network.rs`.
         enable_vote_compression: node_config.enable_vote_compression,
+        vote_compression_table_size: node_config.normalized_vote_compression_table_size(),
         // Issue #1316: wires go's `DisableOutgoingConnectionThrottling`
         // through to `throttled_outgoing_connections`'s post-seed override.
         disable_outgoing_connection_throttling: node_config.disable_outgoing_connection_throttling,
@@ -8379,6 +8380,8 @@ pub async fn run(
                     // same `node_config` field `net_config.enable_vote_compression`
                     // below wires for the WS transport.
                     enable_vote_compression: node_config.enable_vote_compression,
+                    vote_compression_table_size: node_config
+                        .normalized_vote_compression_table_size(),
                     // Issue #1442: mirrors go's `node.Capabilities()`
                     // (`node/node.go:449`), which only advertises `p2p.Gossip`
                     // when `EnableGossipService` is true — gates this
@@ -11110,6 +11113,7 @@ mod tests {
             relay_messages: false,
             force_fetch_transactions: false,
             enable_vote_compression: true,
+            vote_compression_table_size: 2048,
             enable_gossip_service: true,
             disable_v22_protocol: false,
             dns_bootstrap: None,

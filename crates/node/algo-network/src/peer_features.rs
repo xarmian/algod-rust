@@ -140,6 +140,22 @@ impl PeerFeatureFlags {
         Self(self.0 | other.0)
     }
 
+    /// The features a connection uses, from what we advertise (`self`) and what
+    /// the peer does. Go: `makeWsPeerMsgCodec` (`network/msgCompressor.go`) and
+    /// `wsPeer.getBestVpackTableSize` (`network/wsPeer.go`): each side names only
+    /// its largest table, and the smaller of the two is used.
+    pub const fn negotiate(self, peer: Self) -> Self {
+        let ours = stateful_table_size(self);
+        let theirs = stateful_table_size(peer);
+        let both = self
+            .intersection(peer)
+            .intersection(Self::COMPRESSED_PROPOSAL.union(Self::COMPRESSED_VOTE_VPACK));
+        if !both.contains(Self::COMPRESSED_VOTE_VPACK) {
+            return both;
+        }
+        both.union(stateful_tier(if ours < theirs { ours } else { theirs }))
+    }
+
     /// Returns the intersection of two flag sets.
     #[must_use]
     pub const fn intersection(self, other: Self) -> Self {
@@ -165,26 +181,8 @@ impl PeerFeatureFlags {
     }
 }
 
-/// Given a (already-negotiated, i.e. intersected with our own advertised
-/// bits) feature set, returns the stateful vpack table size both sides
-/// agree on, or `0` if neither a matching stateful tier survived the
-/// intersection.
-///
-/// # Deviation from go-algorand
-///
-/// Go's `wsPeer.getBestVpackTableSize()` (`network/wsPeer.go`) computes
-/// `min(ourConfiguredSize, peerAdvertisedMaxSize)` from two independent
-/// integers, so two peers configured with *different* nonzero table sizes
-/// still converge on the smaller one. This function instead reads the
-/// table size off a single already-intersected [`PeerFeatureFlags`] value
-/// (see `connect.rs`'s `peer_features = remote_features.intersection(config.our_features)`),
-/// so it only recovers a nonzero size when both sides advertised the
-/// *same* tier bit. In the common case — every node using the matching
-/// (typically default 2048) table size — this is exactly equivalent to
-/// Go's min(); when two real nodes are configured with different nonzero
-/// sizes, this conservatively disables stateful compression instead of
-/// negotiating the smaller common size (falling back to the always-safe
-/// stateless-only path, never to a wrong result).
+/// The largest stateful vpack table size named by `features`, or `0`. On a set
+/// made by [`PeerFeatureFlags::negotiate`] it is the size both sides use.
 pub const fn stateful_table_size(features: PeerFeatureFlags) -> u32 {
     if features.contains(PeerFeatureFlags::COMPRESSED_VOTE_VPACK_STATEFUL_2048) {
         2048
@@ -210,8 +208,8 @@ pub const fn stateful_table_size(features: PeerFeatureFlags) -> u32 {
 /// Builds the [`PeerFeatureFlags`] this node should advertise during the
 /// handshake, given whether stateless vote compression is enabled and
 /// (if so) the normalized stateful table size (`0` disables the stateful
-/// tier; must otherwise be one of `16, 32, 64, 128, 256, 512, 1024, 2048`
-/// — matching go-algorand's `config.Local.NormalizedVoteCompressionTableSize`).
+/// tier; any other value is rounded down to a supported size, as go's
+/// `config.Local.NormalizedVoteCompressionTableSize` does).
 ///
 /// Always includes [`PeerFeatureFlags::COMPRESSED_PROPOSAL`], matching this
 /// crate's existing default of always supporting zstd proposal compression.
@@ -223,7 +221,13 @@ pub const fn advertise_vote_compression(enabled: bool, table_size: u32) -> PeerF
         return flags;
     }
     flags = flags.union(PeerFeatureFlags::COMPRESSED_VOTE_VPACK);
-    let stateful = if table_size >= 2048 {
+    flags.union(stateful_tier(table_size))
+}
+
+/// The feature for the largest supported table size that is not above
+/// `table_size`.
+const fn stateful_tier(table_size: u32) -> PeerFeatureFlags {
+    if table_size >= 2048 {
         PeerFeatureFlags::COMPRESSED_VOTE_VPACK_STATEFUL_2048
     } else if table_size >= 1024 {
         PeerFeatureFlags::COMPRESSED_VOTE_VPACK_STATEFUL_1024
@@ -241,8 +245,7 @@ pub const fn advertise_vote_compression(enabled: bool, table_size: u32) -> PeerF
         PeerFeatureFlags::COMPRESSED_VOTE_VPACK_STATEFUL_16
     } else {
         PeerFeatureFlags::empty()
-    };
-    flags.union(stateful)
+    }
 }
 
 impl std::ops::BitOr for PeerFeatureFlags {
@@ -713,6 +716,64 @@ mod tests {
                 "configured={configured}"
             );
         }
+    }
+
+    /// The size cases of go's `TestVoteStatefulVoteCompression`
+    /// (`network/msgCompressor_test.go`), and the rules of `makeWsPeerMsgCodec`.
+    #[test]
+    fn negotiate_uses_the_smaller_table_as_go_does() {
+        for (a, b, expected) in [
+            (0, 0, 0),
+            (0, 16, 0),
+            (16, 0, 0),
+            (0, 1024, 0),
+            (1024, 0, 0),
+            (0, 2048, 0),
+            (2048, 0, 0),
+            (16, 16, 16),
+            (32, 32, 32),
+            (64, 64, 64),
+            (128, 128, 128),
+            (256, 256, 256),
+            (512, 512, 512),
+            (1024, 1024, 1024),
+            (2048, 2048, 2048),
+            (16, 32, 16),
+            (32, 16, 16),
+            (16, 1024, 16),
+            (1024, 16, 16),
+            (16, 2048, 16),
+            (2048, 16, 16),
+            (64, 256, 64),
+            (256, 64, 64),
+            (128, 512, 128),
+            (512, 128, 128),
+            (256, 1024, 256),
+            (1024, 256, 256),
+            (256, 2048, 256),
+            (2048, 256, 256),
+            (4096, 2048, 2048),
+            (100, 1024, 64),
+            (15, 2048, 0),
+        ] {
+            let (a, b) = (
+                advertise_vote_compression(true, a),
+                advertise_vote_compression(true, b),
+            );
+            for used in [a.negotiate(b), b.negotiate(a)] {
+                assert_eq!(stateful_table_size(used), expected, "{a:?} {b:?}");
+                assert!(used.contains(PeerFeatureFlags::COMPRESSED_VOTE_VPACK));
+                assert!(used.contains(PeerFeatureFlags::COMPRESSED_PROPOSAL));
+            }
+        }
+
+        let all = advertise_vote_compression(true, 2048);
+        let off = advertise_vote_compression(false, 2048);
+        assert_eq!(all.negotiate(off), PeerFeatureFlags::COMPRESSED_PROPOSAL);
+        assert_eq!(off.negotiate(all), PeerFeatureFlags::COMPRESSED_PROPOSAL);
+        // Stateful compression needs the stateless one.
+        let stateful_only = PeerFeatureFlags::COMPRESSED_VOTE_VPACK_STATEFUL_256;
+        assert!(all.negotiate(stateful_only).is_empty());
     }
 
     #[test]

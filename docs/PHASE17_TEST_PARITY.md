@@ -82,9 +82,9 @@ so the tables below never drift from what `main` actually covers.
 
 | status | count | share |
 |---|---|---|
-| `matched-1:1` | 1,395 | 40% |
+| `matched-1:1` | 1,397 | 40% |
 | `matched-1:many` | 1,018 | 29% |
-| `out-of-scope` | 741 | 21% |
+| `out-of-scope` | 739 | 21% |
 | `matched-many:1` | 310 | 9% |
 | `partial` | 3 | 0% |
 | `not-implemented` | 0 | 0% |
@@ -112,10 +112,10 @@ were triaged into tracked issues.
 | Crypto (`crypto`, `crypto/stateproof`, ...) | [parity_crypto.md](phase17/parity_crypto.md) | 303 | 162 | 46 | 30 | 0 | 0 | 0 | 65 |
 | Daemon/node/rpcs (`daemon/algod`, `node`, `rpcs`) | [parity_daemon_node.md](phase17/parity_daemon_node.md) | 200 | 82 | 107 | 1 | 0 | 0 | 0 | 10 |
 | Data structures (`data/basics`, `data/bookkeeping`, ...) | [parity_data_misc.md](phase17/parity_data_misc.md) | 305 | 165 | 53 | 45 | 0 | 0 | 0 | 42 |
-| Config/stateproof/protocol | [parity_config_proto_sp.md](phase17/parity_config_proto_sp.md) | 121 | 47 | 40 | 6 | 0 | 0 | 0 | 28 |
+| Config/stateproof/protocol | [parity_config_proto_sp.md](phase17/parity_config_proto_sp.md) | 121 | 49 | 40 | 6 | 0 | 0 | 0 | 26 |
 | Util (`util/*`) | [parity_util.md](phase17/parity_util.md) | 135 | 51 | 14 | 0 | 0 | 0 | 0 | 70 |
 | Tools/CLI (`tools/*`, `cmd/*`, ...) | [parity_tools_cmd.md](phase17/parity_tools_cmd.md) | 194 | 75 | 22 | 7 | 0 | 0 | 0 | 90 |
 | Logging (`logging/*`) | [parity_logging.md](phase17/parity_logging.md) | 41 | 0 | 0 | 0 | 0 | 0 | 0 | 41 |
 | Catchup (`catchup`) | [parity_catchup.md](phase17/parity_catchup.md) | 57 | 31 | 22 | 0 | 0 | 0 | 0 | 4 |
-| **Total** | | **3,467** | **1395** | **1018** | **310** | **3** | **0** | **0** | **741** |
+| **Total** | | **3,467** | **1397** | **1018** | **310** | **3** | **0** | **0** | **739** |
 

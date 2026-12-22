@@ -110,32 +110,6 @@ use crate::config::P2pConfig;
 /// `algo_p2p::wsproto`'s doc comment).
 const ALGORAND_WS_SUPPORTED_VERSIONS: &[&str] = &["2.2"];
 
-/// Default stateful vpack vote-compression table size this P2P transport
-/// advertises during the `/algorand-ws/2.2.0` handshake, alongside stateless
-/// compression.
-///
-/// Matches go-algorand's `config.Local` `StatefulVoteCompressionTableSize:
-/// 2048` default — the *same* hardcoded value `algo_network::ws_network`'s
-/// `DEFAULT_VOTE_COMPRESSION_TABLE_SIZE` already uses for the classic
-/// WS-gossip transport (issue #817); the table *size* stays hardcoded on
-/// both transports. `EnableVoteCompression` (the enable/disable bit) is a
-/// real per-node knob as of issue #1239 — see
-/// [`P2pTransportConfig::enable_vote_compression`].
-///
-/// Go: `network/p2pNetwork.go` threads `cfg.EnableVoteCompression` into the
-/// P2P transport's per-peer `wsPeer` construction exactly as it does for
-/// the classic transport (`network/p2pNetwork.go:1014`'s
-/// `enableVoteCompression`/`voteCompressionTableSize` fields on the `wsPeer`
-/// literal at `baseWsStreamHandler`) — go's P2P transport reuses the
-/// *identical* `wsPeer`/`wsPeerMsgCodec` compression machinery as the
-/// classic transport, not a separate implementation (verified by reading
-/// `network/p2pNetwork.go`'s `baseWsStreamHandler`, which wraps every
-/// libp2p stream in a real `wsPeer{conn: &wsPeerConnP2P{stream: stream},
-/// ...}`), which is why this module reuses `algo_network::ws_peer`'s
-/// `compress_outgoing_vote`/`decompress_incoming_vote_core` verbatim below
-/// rather than reimplementing the vpack state machine.
-const DEFAULT_VOTE_COMPRESSION_TABLE_SIZE: u32 = 2048;
-
 /// Mesh passes (issue #2742): go dials its phonebook relays, refreshes the
 /// phonebook from the DHT and closes connections that never set up a gossip
 /// stream only in `P2PNetwork.meshThreadInner`, run by `baseMesher.meshThread`
@@ -357,7 +331,7 @@ struct StreamPeerHandle {
     /// the intersection of both peers' advertised `PeerFeatureFlags`,
     /// computed once from the `/algorand-ws/2.2.0` handshake's peer-meta
     /// headers — mirrors `algo_network::connect`'s
-    /// `remote_features.intersection(config.our_features)`. Read-only after
+    /// `PeerFeatureFlags::negotiate`. Read-only after
     /// construction; exposed for tests via
     /// [`P2pTransport::stream_peer_vote_compression`]. `cfg(test)`-only:
     /// production code already gets the equivalent visibility from
@@ -522,11 +496,9 @@ fn spawn_ws_peer(
 
         // Vote-compression negotiation (issue #925): reuses
         // `algo_network::ws_peer`'s exact stateless/stateful vpack state
-        // machine (see `DEFAULT_VOTE_COMPRESSION_TABLE_SIZE`'s doc comment
-        // for why this stream reuses rather than reimplements it) — a
-        // stateful tier is enabled only when both sides' advertised
-        // feature bits intersected to a shared table-size tier, mirroring
-        // go's `wsPeerMsgCodec.statefulVoteEnabled`. Shared between the
+        // machine, as go's P2P transport wraps every libp2p stream in the
+        // `wsPeer` of the classic one (`baseWsStreamHandler`): go's
+        // `wsPeerMsgCodec.statefulVoteEnabled`. Shared between the
         // reader and writer tasks below so either side's decode/encode
         // failure (or a received abort) disables both directions for the
         // rest of this stream's lifetime.
@@ -986,7 +958,9 @@ impl GossipSetup {
         } else {
             handshake_inbound(stream, &self.headers, ALGORAND_WS_SUPPORTED_VERSIONS).await?
         };
-        Ok(decode_peer_features(&meta.version, &meta.features).intersection(self.features))
+        Ok(self
+            .features
+            .negotiate(decode_peer_features(&meta.version, &meta.features)))
     }
 
     /// Serve the gossip streams that peers open with `protocol`.
@@ -1552,6 +1526,9 @@ pub struct P2pTransportConfig {
     /// `algo_config::Local::enable_vote_compression`, same caveat as
     /// `gossip_fanout` above.
     pub enable_vote_compression: bool,
+    /// go's `StatefulVoteCompressionTableSize`, as
+    /// `WebsocketNetworkConfig::vote_compression_table_size`.
+    pub vote_compression_table_size: u32,
     /// Matches go's `cfg.EnableGossipService` (`config/localTemplate.go:407`,
     /// go default `true`). Go's `AlgorandFullNode.Capabilities()`
     /// (`node/node.go:449`) only appends `p2p.Gossip` when
@@ -1981,17 +1958,12 @@ impl P2pTransport {
         let http_stream_control = stream_control.clone();
         // Vote-compression advertisement (issue #925, config-gated by issue
         // #1239 via `cfg.enable_vote_compression`): offer stateless +
-        // stateful (table size 2048) vpack compression, exactly as
-        // `algo_network::ws_network`'s classic WS-gossip transport does
-        // (see `DEFAULT_VOTE_COMPRESSION_TABLE_SIZE`'s doc comment — the
-        // table *size* stays hardcoded, only the enable/disable bit is a
-        // real per-node knob). `our_features` is threaded into both the
-        // accept and dial loops below so each side's handshake can compute
-        // the intersection with whatever the peer actually advertised
-        // back.
+        // stateful vpack compression, exactly as `algo_network::ws_network`'s
+        // classic WS-gossip transport does. Each handshake settles with what
+        // the peer advertised.
         let our_features = advertise_vote_compression(
             cfg.enable_vote_compression,
-            DEFAULT_VOTE_COMPRESSION_TABLE_SIZE,
+            cfg.vote_compression_table_size,
         );
         let our_ws_headers = build_headers(
             &cfg.network_id,
@@ -3642,6 +3614,7 @@ mod tests {
             relay_messages: false,
             force_fetch_transactions: false,
             enable_vote_compression: true,
+            vote_compression_table_size: 2048,
             enable_gossip_service: true,
             disable_v22_protocol: false,
             dns_bootstrap: None,
@@ -3679,6 +3652,7 @@ mod tests {
             relay_messages: false,
             force_fetch_transactions: false,
             enable_vote_compression: true,
+            vote_compression_table_size: 2048,
             enable_gossip_service: true,
             disable_v22_protocol: false,
             dns_bootstrap: None,
@@ -3714,6 +3688,7 @@ mod tests {
             relay_messages: false,
             force_fetch_transactions: false,
             enable_vote_compression: true,
+            vote_compression_table_size: 2048,
             enable_gossip_service: true,
             disable_v22_protocol: false,
             dns_bootstrap: None,
@@ -3756,6 +3731,7 @@ mod tests {
             relay_messages: true,
             force_fetch_transactions: false,
             enable_vote_compression: true,
+            vote_compression_table_size: 2048,
             enable_gossip_service: true,
             disable_v22_protocol: false,
             dns_bootstrap: None,
@@ -3789,6 +3765,7 @@ mod tests {
             relay_messages: true,
             force_fetch_transactions: false,
             enable_vote_compression: true,
+            vote_compression_table_size: 2048,
             enable_gossip_service: true,
             disable_v22_protocol: false,
             dns_bootstrap: None,
@@ -3841,6 +3818,7 @@ mod tests {
             relay_messages: false,
             force_fetch_transactions: false,
             enable_vote_compression: true,
+            vote_compression_table_size: 2048,
             enable_gossip_service: true,
             disable_v22_protocol: false,
             dns_bootstrap: None,
@@ -4120,6 +4098,7 @@ mod tests {
             relay_messages: false,
             force_fetch_transactions: true,
             enable_vote_compression: true,
+            vote_compression_table_size: 2048,
             enable_gossip_service: true,
             disable_v22_protocol: false,
             dns_bootstrap: None,
@@ -4157,6 +4136,7 @@ mod tests {
             relay_messages: false,
             force_fetch_transactions: true,
             enable_vote_compression: true,
+            vote_compression_table_size: 2048,
             enable_gossip_service: true,
             disable_v22_protocol: false,
             dns_bootstrap: None,
@@ -4184,6 +4164,7 @@ mod tests {
             relay_messages: false,
             force_fetch_transactions: false,
             enable_vote_compression: true,
+            vote_compression_table_size: 2048,
             enable_gossip_service: true,
             disable_v22_protocol: false,
             dns_bootstrap: None,
@@ -4584,6 +4565,7 @@ mod tests {
             relay_messages: false,
             force_fetch_transactions: false,
             enable_vote_compression: true,
+            vote_compression_table_size: 2048,
             enable_gossip_service: true,
             disable_v22_protocol: false,
             dns_bootstrap: None,
@@ -4614,6 +4596,7 @@ mod tests {
             relay_messages: false,
             force_fetch_transactions: false,
             enable_vote_compression: true,
+            vote_compression_table_size: 2048,
             enable_gossip_service: true,
             disable_v22_protocol: false,
             dns_bootstrap: None,
@@ -5200,11 +5183,10 @@ mod tests {
     // Rust side's equivalent wiring: (1) real `/algorand-ws/2.2.0` peers
     // negotiate vpack vote compression during the handshake, exactly as
     // `algo_network::connect`'s classic-transport negotiation does
-    // (`remote_features.intersection(config.our_features)`), and (2) the
+    // (`PeerFeatureFlags::negotiate`), and (2) the
     // production write/read-loop code paths (`compress_outgoing_vote`/
     // `decompress_incoming_vote_core`, reused verbatim from
-    // `algo_network::ws_peer` — see `DEFAULT_VOTE_COMPRESSION_TABLE_SIZE`'s
-    // doc comment) actually apply that negotiated compression to the raw
+    // `algo_network::ws_peer`) actually apply that negotiated compression to the raw
     // bytes placed on the wire, not just that data eventually arrives
     // correctly (which could also happen if compression silently never
     // engaged, since `AgreementVote`-tag decompression tolerates a plain
@@ -5254,7 +5236,7 @@ mod tests {
     /// libp2p connection and complete the real `/algorand-ws/2.2.0`
     /// handshake. Both sides advertise stateless + stateful (table size
     /// 2048) vpack vote compression unconditionally
-    /// (`DEFAULT_VOTE_COMPRESSION_TABLE_SIZE`), so both directions of the
+    /// (2048), so both directions of the
     /// resulting stream must negotiate the full stateful tier — proven
     /// directly via [`P2pTransport::stream_peer_vote_compression`], not
     /// inferred from data eventually decoding correctly.
@@ -5325,6 +5307,7 @@ mod tests {
             relay_messages: false,
             force_fetch_transactions: false,
             enable_vote_compression: true,
+            vote_compression_table_size: 2048,
             enable_gossip_service: true,
             disable_v22_protocol: false,
             dns_bootstrap: None,
@@ -5358,6 +5341,7 @@ mod tests {
             relay_messages: false,
             force_fetch_transactions: false,
             enable_vote_compression: true,
+            vote_compression_table_size: 2048,
             enable_gossip_service: true,
             disable_v22_protocol: true,
             dns_bootstrap: None,
@@ -5519,7 +5503,7 @@ mod tests {
         // Both sides negotiated stateful (table size 2048), matching what
         // `real_p2p_peers_negotiate_stateful_vote_compression_over_loopback`
         // proves happens for a real handshake.
-        let negotiated = advertise_vote_compression(true, DEFAULT_VOTE_COMPRESSION_TABLE_SIZE);
+        let negotiated = advertise_vote_compression(true, 2048);
         let vote_table_size = stateful_table_size(negotiated);
         assert_eq!(vote_table_size, 2048);
         let stateful_vote_enabled = Arc::new(AtomicBool::new(true));
@@ -5611,7 +5595,7 @@ mod tests {
     /// transport already does.
     #[test]
     fn p2p_outgoing_proposal_is_zstd_compressed() {
-        let negotiated = advertise_vote_compression(true, DEFAULT_VOTE_COMPRESSION_TABLE_SIZE);
+        let negotiated = advertise_vote_compression(true, 2048);
         assert!(
             negotiated.contains(PeerFeatureFlags::COMPRESSED_PROPOSAL),
             "COMPRESSED_PROPOSAL is always advertised regardless of vote-compression config"
@@ -5651,7 +5635,7 @@ mod tests {
     /// its own vpack path) must never be zstd-compressed by this function.
     #[test]
     fn p2p_outgoing_proposal_compression_only_applies_to_pp_tag() {
-        let negotiated = advertise_vote_compression(true, DEFAULT_VOTE_COMPRESSION_TABLE_SIZE);
+        let negotiated = advertise_vote_compression(true, 2048);
         let payload = b"not a proposal".to_vec();
         assert_eq!(
             compress_outgoing_proposal(Tag::AgreementVote, &payload, negotiated).unwrap(),
@@ -5671,7 +5655,7 @@ mod tests {
         let payload = b"a proposal payload".to_vec();
 
         // Empty payload: never compressed regardless of negotiation.
-        let negotiated = advertise_vote_compression(true, DEFAULT_VOTE_COMPRESSION_TABLE_SIZE);
+        let negotiated = advertise_vote_compression(true, 2048);
         assert_eq!(
             compress_outgoing_proposal(Tag::ProposalPayload, &[], negotiated).unwrap(),
             None
@@ -6051,6 +6035,7 @@ mod tests {
             relay_messages: false,
             force_fetch_transactions: false,
             enable_vote_compression: true,
+            vote_compression_table_size: 2048,
             enable_gossip_service: true,
             disable_v22_protocol: false,
             dns_bootstrap: None,
@@ -6442,6 +6427,7 @@ mod tests {
             relay_messages: true,
             force_fetch_transactions: false,
             enable_vote_compression: true,
+            vote_compression_table_size: 2048,
             enable_gossip_service: true,
             disable_v22_protocol: false,
             dns_bootstrap: None,

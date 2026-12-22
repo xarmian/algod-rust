@@ -65,29 +65,6 @@
 //!
 //! # Explicitly out of scope for this issue
 //!
-//! - The remaining `config.Local` fields with no underlying algod-rust
-//!   feature to gate yet (message-hash-bucket dedup filtering, DHT peer
-//!   discovery, vote compression, ed25519 batch verification, per-IP
-//!   priority peers, reserved-FD accounting, X-Forwarded-For handling,
-//!   request logging, DNS security flags) — tracked by epic #745's
-//!   networking follow-up rather than added here as no-op knobs (see
-//!   PR description for #748 for the full enumerated list with go
-//!   defaults and disposition).
-//! - `enrichNetworkingConfig`'s field-level post-load normalization.
-//!   Issue #788 (the "#748 follow-up" this note used to point at) resolved
-//!   this: algod-rust deliberately keeps `NetAddress` as a
-//!   CLI-flag-per-subcommand concept (`relay --bind-address`, required;
-//!   `participate --listen-address`, optional) rather than promoting it to
-//!   a `Local` field, because neither of go's other two side effects has a
-//!   real behavior to gate here (`EnableLedgerService`/`EnableBlockService`
-//!   are already documented no-ops; `PublicAddress` is still round-trip
-//!   only) — unifying onto a shared field would just relocate, not close,
-//!   those gaps. The one side effect that *does* have a real algod-rust
-//!   equivalent — the `GossipFanout` bump for a listen-server node — is
-//!   implemented as [`Local::gossip_fanout_for_listen_server`], called
-//!   explicitly by `relay`/`participate` once each knows it is (or isn't)
-//!   acting as a listen server, rather than firing automatically off a
-//!   `Local` field that doesn't exist.
 //! - Wiring every field into actual runtime behavior — left to the owning
 //!   per-area issue, since each one needs to decide the exact
 //!   CLI-flag/TOML/`config.json` precedence for its own fields. #748 wires
@@ -101,11 +78,13 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 pub mod algocfg;
+mod go_local;
 
 /// Filename go-algorand (and algod-rust) reads relative to the node's data
 /// directory. Go: `config.ConfigFilename` (`config/config.go:61`).
@@ -138,11 +117,11 @@ pub enum ConfigError {
     },
 
     /// The file's JSON could not be parsed into [`Local`].
-    #[error("failed to parse {path} as {CONFIG_FILENAME}: {source}")]
+    #[error("failed to parse {path} as {CONFIG_FILENAME}: {message}")]
     Parse {
         path: PathBuf,
-        #[source]
-        source: serde_json::Error,
+        /// go's text for it.
+        message: String,
     },
 
     /// The loaded config's `version` is newer than this binary knows about.
@@ -150,9 +129,7 @@ pub enum ConfigError {
     /// `if cfg.Version > latestConfigVersion { err = ... }`) — an untrusted
     /// or hand-edited `config.json` claiming a future version must be
     /// rejected with an error rather than silently misbehaving or panicking.
-    #[error(
-        "config.json version {found} is newer than this binary supports (latest known version is {latest})"
-    )]
+    #[error("unexpected config version: {found}")]
     VersionTooNew { found: u32, latest: u32 },
 
     /// Serializing a [`Local`] back to JSON failed (should not happen for
@@ -160,6 +137,10 @@ pub enum ConfigError {
     /// are added).
     #[error("failed to encode config as JSON: {0}")]
     Encode(#[source] serde_json::Error),
+
+    /// go's `WriteNonDefaultValues` cannot write a map that has entries.
+    #[error("{0}")]
+    NestedType(String),
 
     /// [`algocfg::get_property`]/[`algocfg::set_property`]/
     /// [`algocfg::reset_property`] were asked about a name that isn't a
@@ -172,7 +153,7 @@ pub enum ConfigError {
     /// [`algocfg::set_property`] was given a value that doesn't parse as
     /// the field's type. Go: the per-`reflect.Kind` parse errors in
     /// `setFieldValue` (`cmd/algocfg/setCommand.go:94`).
-    #[error("error setting property '{name}' -> '{value}': {reason}")]
+    #[error("{reason}")]
     InvalidPropertyValue {
         name: String,
         value: String,
@@ -185,6 +166,21 @@ pub enum ConfigError {
     /// (`cmd/algocfg/profileCommand.go:269`).
     #[error("unknown profile provided: '{name}' is not in list of valid profiles: {valid}")]
     UnknownProfile { name: String, valid: String },
+}
+
+impl ConfigError {
+    /// go's text for the error, without the file and the program that hit it.
+    pub fn go_text(&self) -> String {
+        match self {
+            Self::Parse { message, .. } => message.clone(),
+            Self::Io { path, source } => {
+                let reason = source.to_string();
+                let reason = reason.split(" (os error").next().unwrap_or_default();
+                format!("open {}: {}", path.display(), reason.to_lowercase())
+            }
+            e => e.to_string(),
+        }
+    }
 }
 
 /// One field's version-tagged default-value history, mirroring go's
@@ -1078,35 +1074,6 @@ static DEADLOCK_DETECTION: VersionedDefault<i64> = VersionedDefault::new(&[(1, |
 /// companion threshold-in-seconds field.
 static DEADLOCK_DETECTION_THRESHOLD: VersionedDefault<i64> = VersionedDefault::new(&[(20, || 30)]);
 
-/// Go: `EnableBlockServiceFallbackToArchiver bool` (present through at
-/// least go-algorand's v27 config snapshot; **no longer exists in
-/// `config/localTemplate.go` at the current `v5.0.1-stable` pin** —
-/// go-algorand itself removed this field from `config.Local`, so an old
-/// `config.json` with this key round-trips through Go's lenient
-/// unknown-field JSON decoding the same way it does here). **Formally
-/// retired as a no-op** (issue #1149): dead upstream, not just in
-/// algod-rust — no live go-algorand behavior remains for it to mirror.
-static ENABLE_BLOCK_SERVICE_FALLBACK_TO_ARCHIVER: VersionedDefault<bool> =
-    VersionedDefault::new(&[(0, || true)]);
-
-/// Go: `EnableCatchupFromArchiveServers bool` (present through at least
-/// go-algorand's v27 config snapshot; **no longer exists in
-/// `config/localTemplate.go` at the current `v5.0.1-stable` pin**).
-/// **Formally retired as a no-op** — see
-/// [`ENABLE_BLOCK_SERVICE_FALLBACK_TO_ARCHIVER`]'s doc comment; dead
-/// upstream too.
-static ENABLE_CATCHUP_FROM_ARCHIVE_SERVERS: VersionedDefault<bool> =
-    VersionedDefault::new(&[(0, || false)]);
-
-/// Go: `IsIndexerActive bool` (present through at least go-algorand's v27
-/// config snapshot; **no longer exists in `config/localTemplate.go` at the
-/// current `v5.0.1-stable` pin**). **Formally retired as a no-op** — see
-/// [`ENABLE_BLOCK_SERVICE_FALLBACK_TO_ARCHIVER`]'s doc comment; dead
-/// upstream too. (algod-rust has no built-in indexer to gate in any case —
-/// indexing is an external service in this project's architecture, same
-/// as go-algorand's.)
-static IS_INDEXER_ACTIVE: VersionedDefault<bool> = VersionedDefault::new(&[(0, || false)]);
-
 /// Go: `NetworkMessageTraceServer string` `version[13]:""`
 /// (`localTemplate.go:472-473`, "a host:port address to report graph
 /// propagation trace info to"). **Formally retired as a no-op** (issue
@@ -1633,14 +1600,27 @@ static ENABLE_METRIC_REPORTING: VersionedDefault<bool> = VersionedDefault::new(&
 //   `ws_network.rs`'s stateful/stateless vpack negotiation are now fully
 //   implemented, so a no-op-knob objection no longer applies. See
 //   [`ENABLE_VOTE_COMPRESSION`]'s doc comment.
-// - `StatefulVoteCompressionTableSize`/`EnableBatchVerification` remain
-//   **deliberately NOT added** here, per issue #768's original reasoning
-//   (re-confirmed by issue #1239): `StatefulVoteCompressionTableSize`
-//   stays hardcoded (`DEFAULT_VOTE_COMPRESSION_TABLE_SIZE`) rather than a
-//   real per-node knob, and `algo_validate::signature` still documents "no
-//   ed25519 batch verifier" — a no-op knob for a nonexistent feature is
-//   worse than no knob (same precedent #748 set). Add them only once a
-//   future issue actually builds the underlying feature.
+
+/// Go: `NetAddress` (`localTemplate.go`): the address and/or port on which a node
+/// listens for incoming connections, or blank.
+static NET_ADDRESS: VersionedDefault<String> = VersionedDefault::new(&[(0, String::new)]);
+
+/// Go: `GoMemLimit` (`localTemplate.go`): a soft memory limit of the go runtime. Kept so that
+/// a config.json shared with go survives a rewrite; Rust has no garbage
+/// collector to limit.
+static GO_MEM_LIMIT: VersionedDefault<u64> = VersionedDefault::new(&[(34, || 0)]);
+
+/// Go: `StatefulVoteCompressionTableSize` (`localTemplate.go`): the size of
+/// the per-peer tables used for stateful vote compression; 0 disables it. Wired
+/// into both transports' feature negotiation.
+static STATEFUL_VOTE_COMPRESSION_TABLE_SIZE: VersionedDefault<u64> =
+    VersionedDefault::new(&[(37, || 2048)]);
+
+/// Go: `EnableBatchVerification` (`localTemplate.go`): whether ed25519
+/// signatures are verified in batches. Kept so that a config.json shared with go
+/// survives a rewrite; signatures are verified one by one here, with the same
+/// verdicts.
+static ENABLE_BATCH_VERIFICATION: VersionedDefault<bool> = VersionedDefault::new(&[(37, || true)]);
 
 /// Go: `PublicAddress string` `version[0]:""` (`localTemplate.go:65`).
 /// Round-trip only — see the module note above.
@@ -1779,10 +1759,7 @@ static DHT_MODE: VersionedDefault<String> = VersionedDefault::new(&[(38, String:
 /// `commands::p2p_transport`. Previously deliberately omitted (issue
 /// #768) because no vote-compression code existed anywhere in this crate
 /// at the time; that has since changed and this flag now has a real
-/// effect (`StatefulVoteCompressionTableSize` remains hardcoded — see
-/// `DEFAULT_VOTE_COMPRESSION_TABLE_SIZE`'s doc comment — and
-/// `EnableBatchVerification` remains genuinely unimplemented, so neither
-/// is added here).
+/// effect.
 static ENABLE_VOTE_COMPRESSION: VersionedDefault<bool> = VersionedDefault::new(&[(36, || true)]);
 
 /// Go: `EnableAccountUpdatesStats bool` `version[16]:"false"`
@@ -2068,15 +2045,6 @@ fn default_deadlock_detection() -> i64 {
 fn default_deadlock_detection_threshold() -> i64 {
     DEADLOCK_DETECTION_THRESHOLD.at(LATEST_VERSION)
 }
-fn default_enable_block_service_fallback_to_archiver() -> bool {
-    ENABLE_BLOCK_SERVICE_FALLBACK_TO_ARCHIVER.at(LATEST_VERSION)
-}
-fn default_enable_catchup_from_archive_servers() -> bool {
-    ENABLE_CATCHUP_FROM_ARCHIVE_SERVERS.at(LATEST_VERSION)
-}
-fn default_is_indexer_active() -> bool {
-    IS_INDEXER_ACTIVE.at(LATEST_VERSION)
-}
 fn default_network_message_trace_server() -> String {
     NETWORK_MESSAGE_TRACE_SERVER.at(LATEST_VERSION)
 }
@@ -2173,6 +2141,22 @@ fn default_participation_keys_refresh_interval() -> i64 {
 fn default_enable_ping_handler() -> bool {
     ENABLE_PING_HANDLER.at(LATEST_VERSION)
 }
+fn default_net_address() -> String {
+    NET_ADDRESS.at(LATEST_VERSION)
+}
+
+fn default_go_mem_limit() -> u64 {
+    GO_MEM_LIMIT.at(LATEST_VERSION)
+}
+
+fn default_stateful_vote_compression_table_size() -> u64 {
+    STATEFUL_VOTE_COMPRESSION_TABLE_SIZE.at(LATEST_VERSION)
+}
+
+fn default_enable_batch_verification() -> bool {
+    ENABLE_BATCH_VERIFICATION.at(LATEST_VERSION)
+}
+
 fn default_public_address() -> String {
     PUBLIC_ADDRESS.at(LATEST_VERSION)
 }
@@ -2399,11 +2383,8 @@ pub struct Local {
     #[serde(rename = "DisableNetworking", default = "default_disable_networking")]
     pub disable_networking: bool,
 
-    /// Go: `EnableLedgerService`. **Documented no-op**: algod-rust has no
-    /// ledger-serving HTTP service to gate yet (see this field's
-    /// `VersionedDefault` doc comment). Round-trips through `config.json`
-    /// for forward compatibility; wiring is deferred to whichever follow-up
-    /// issue implements the underlying service.
+    /// Go: `EnableLedgerService`: `relay` and `participate` serve the catchpoint
+    /// files of `CatchpointDir` on `/v1/{genesisID}/ledger/{round}`.
     #[serde(
         rename = "EnableLedgerService",
         default = "default_enable_ledger_service"
@@ -2989,24 +2970,6 @@ pub struct Local {
     )]
     pub deadlock_detection_threshold: i64,
 
-    /// Go: `EnableBlockServiceFallbackToArchiver`. **Formally retired as a
-    /// no-op** (issue #1149), and dead upstream too — see
-    /// [`ENABLE_BLOCK_SERVICE_FALLBACK_TO_ARCHIVER`]'s doc comment.
-    #[serde(
-        rename = "EnableBlockServiceFallbackToArchiver",
-        default = "default_enable_block_service_fallback_to_archiver"
-    )]
-    pub enable_block_service_fallback_to_archiver: bool,
-
-    /// Go: `EnableCatchupFromArchiveServers`. **Formally retired as a
-    /// no-op** (issue #1149), and dead upstream too — see
-    /// [`ENABLE_CATCHUP_FROM_ARCHIVE_SERVERS`]'s doc comment.
-    #[serde(
-        rename = "EnableCatchupFromArchiveServers",
-        default = "default_enable_catchup_from_archive_servers"
-    )]
-    pub enable_catchup_from_archive_servers: bool,
-
     /// Go: `EnableMetricReporting`. **Formally retired as a no-op** (issue
     /// #1188, split from #1149) — see [`ENABLE_METRIC_REPORTING`]'s doc
     /// comment: it gates go-algorand's external node_exporter reporting
@@ -3018,12 +2981,6 @@ pub struct Local {
         default = "default_enable_metric_reporting"
     )]
     pub enable_metric_reporting: bool,
-
-    /// Go: `IsIndexerActive`. **Formally retired as a no-op** (issue
-    /// #1149), and dead upstream too — see [`IS_INDEXER_ACTIVE`]'s doc
-    /// comment.
-    #[serde(rename = "IsIndexerActive", default = "default_is_indexer_active")]
-    pub is_indexer_active: bool,
 
     /// Go: `NetworkMessageTraceServer`. **Formally retired as a no-op**
     /// (issue #1149) — see [`NETWORK_MESSAGE_TRACE_SERVER`]'s doc comment.
@@ -3259,6 +3216,28 @@ pub struct Local {
     /// unconditionally), so there is no real behavior to match by wiring it.
     #[serde(rename = "EnablePingHandler", default = "default_enable_ping_handler")]
     pub enable_ping_handler: bool,
+
+    /// Go: `NetAddress`. See [`NET_ADDRESS`].
+    #[serde(rename = "NetAddress", default = "default_net_address")]
+    pub net_address: String,
+
+    /// Go: `GoMemLimit`. See [`GO_MEM_LIMIT`].
+    #[serde(rename = "GoMemLimit", default = "default_go_mem_limit")]
+    pub go_mem_limit: u64,
+
+    /// Go: `StatefulVoteCompressionTableSize`. See [`STATEFUL_VOTE_COMPRESSION_TABLE_SIZE`].
+    #[serde(
+        rename = "StatefulVoteCompressionTableSize",
+        default = "default_stateful_vote_compression_table_size"
+    )]
+    pub stateful_vote_compression_table_size: u64,
+
+    /// Go: `EnableBatchVerification`. See [`ENABLE_BATCH_VERIFICATION`].
+    #[serde(
+        rename = "EnableBatchVerification",
+        default = "default_enable_batch_verification"
+    )]
+    pub enable_batch_verification: bool,
 
     // --- Remaining networking fields (issue #768) ------------------------
     /// Go: `PublicAddress`. Round-trip only — see the module note above
@@ -3590,11 +3569,7 @@ impl Local {
             catchup_block_validate_mode: CATCHUP_BLOCK_VALIDATE_MODE.at(version),
             deadlock_detection: DEADLOCK_DETECTION.at(version),
             deadlock_detection_threshold: DEADLOCK_DETECTION_THRESHOLD.at(version),
-            enable_block_service_fallback_to_archiver: ENABLE_BLOCK_SERVICE_FALLBACK_TO_ARCHIVER
-                .at(version),
-            enable_catchup_from_archive_servers: ENABLE_CATCHUP_FROM_ARCHIVE_SERVERS.at(version),
             enable_metric_reporting: ENABLE_METRIC_REPORTING.at(version),
-            is_indexer_active: IS_INDEXER_ACTIVE.at(version),
             network_message_trace_server: NETWORK_MESSAGE_TRACE_SERVER.at(version),
             node_exporter_path: NODE_EXPORTER_PATH.at(version),
             node_exporter_listen_address: NODE_EXPORTER_LISTEN_ADDRESS.at(version),
@@ -3630,6 +3605,10 @@ impl Local {
             heartbeat_update_interval: HEARTBEAT_UPDATE_INTERVAL.at(version),
             participation_keys_refresh_interval: PARTICIPATION_KEYS_REFRESH_INTERVAL.at(version),
             enable_ping_handler: ENABLE_PING_HANDLER.at(version),
+            net_address: NET_ADDRESS.at(version),
+            go_mem_limit: GO_MEM_LIMIT.at(version),
+            stateful_vote_compression_table_size: STATEFUL_VOTE_COMPRESSION_TABLE_SIZE.at(version),
+            enable_batch_verification: ENABLE_BATCH_VERIFICATION.at(version),
             public_address: PUBLIC_ADDRESS.at(version),
             p2p_hybrid_net_address: P2P_HYBRID_NET_ADDRESS.at(version),
             announce_participation_key: ANNOUNCE_PARTICIPATION_KEY.at(version),
@@ -4083,19 +4062,6 @@ impl Local {
                 next,
             );
             migrate_field(
-                &mut self.enable_block_service_fallback_to_archiver,
-                &ENABLE_BLOCK_SERVICE_FALLBACK_TO_ARCHIVER,
-                cur,
-                next,
-            );
-            migrate_field(
-                &mut self.enable_catchup_from_archive_servers,
-                &ENABLE_CATCHUP_FROM_ARCHIVE_SERVERS,
-                cur,
-                next,
-            );
-            migrate_field(&mut self.is_indexer_active, &IS_INDEXER_ACTIVE, cur, next);
-            migrate_field(
                 &mut self.network_message_trace_server,
                 &NETWORK_MESSAGE_TRACE_SERVER,
                 cur,
@@ -4229,6 +4195,20 @@ impl Local {
             migrate_field(
                 &mut self.enable_ping_handler,
                 &ENABLE_PING_HANDLER,
+                cur,
+                next,
+            );
+            migrate_field(&mut self.net_address, &NET_ADDRESS, cur, next);
+            migrate_field(&mut self.go_mem_limit, &GO_MEM_LIMIT, cur, next);
+            migrate_field(
+                &mut self.stateful_vote_compression_table_size,
+                &STATEFUL_VOTE_COMPRESSION_TABLE_SIZE,
+                cur,
+                next,
+            );
+            migrate_field(
+                &mut self.enable_batch_verification,
+                &ENABLE_BATCH_VERIFICATION,
                 cur,
                 next,
             );
@@ -4374,19 +4354,37 @@ impl Local {
         Ok(())
     }
 
-    /// Parse `config.json` content as a partial overlay onto
-    /// version-tagged defaults, then [`migrate`](Self::migrate) it
-    /// forward. This is the JSON-decode-onto-prepopulated-defaults +
-    /// migrate sequence from go's `loadConfigFromFile`
-    /// (`config/config.go:122`), minus `enrichNetworkingConfig` (out of
-    /// scope for this issue — see the module docs).
+    /// Decode `config.json` content over the defaults, apply go's
+    /// `enrichNetworkingConfig` and [`migrate`](Self::migrate): go's
+    /// `loadConfigFromFile` (`config/config.go`).
     pub fn load_from_str(text: &str) -> Result<Self, ConfigError> {
-        let mut cfg: Self = serde_json::from_str(text).map_err(|source| ConfigError::Parse {
-            path: PathBuf::from("<string>"),
-            source,
-        })?;
+        Self::load(text, Path::new("<string>"))
+    }
+
+    fn load(text: &str, path: &Path) -> Result<Self, ConfigError> {
+        let parse = |message| ConfigError::Parse {
+            path: path.to_path_buf(),
+            message,
+        };
+        let fields = go_local::decode(text).map_err(parse)?;
+        let mut cfg: Self = serde_json::from_value(serde_json::Value::Object(fields))
+            .map_err(|e| parse(e.to_string()))?;
+        cfg.enrich_networking();
         cfg.migrate()?;
         Ok(cfg)
+    }
+
+    /// go's `enrichNetworkingConfig` (`config/config.go`).
+    fn enrich_networking(&mut self) {
+        if self.public_address == algocfg::PLACEHOLDER_PUBLIC_ADDRESS {
+            self.public_address.clear();
+        }
+        if !self.net_address.is_empty() {
+            self.enable_ledger_service = true;
+            self.enable_block_service = true;
+            self.gossip_fanout = self.gossip_fanout_for_listen_server();
+        }
+        self.public_address = self.public_address.to_lowercase();
     }
 
     /// Load and migrate a `config.json` file at an exact path.
@@ -4395,38 +4393,20 @@ impl Local {
             path: path.to_path_buf(),
             source,
         })?;
-        let mut cfg: Self = serde_json::from_str(&text).map_err(|source| ConfigError::Parse {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        cfg.migrate()?;
-        Ok(cfg)
+        Self::load(&text, path)
     }
 
-    /// Load `<data_dir>/config.json`, matching go's
-    /// `LoadConfigFromDisk(custom)` (`config/config.go:112`, which joins
-    /// `custom` with [`CONFIG_FILENAME`]). A missing file is not an error —
-    /// it returns [`Local::default`] (fully materialized at
-    /// [`LATEST_VERSION`], nothing to migrate), matching "no config.json
-    /// yet" being the common case for a brand new data directory. Any
-    /// other I/O error (permissions, etc.) or a malformed/future-versioned
-    /// file is returned as an error rather than silently falling back, so
-    /// a genuinely broken config.json is never masked as "just use
-    /// defaults".
+    /// Load `<data_dir>/config.json` (go's `LoadConfigFromDisk`). A missing
+    /// file gives [`Local::default`]; any other failure is an error, as every
+    /// caller in go treats it.
     pub fn load_from_data_dir(data_dir: &Path) -> Result<Self, ConfigError> {
-        let path = data_dir.join(CONFIG_FILENAME);
-        match fs::read_to_string(&path) {
-            Ok(text) => {
-                let mut cfg: Self =
-                    serde_json::from_str(&text).map_err(|source| ConfigError::Parse {
-                        path: path.clone(),
-                        source,
-                    })?;
-                cfg.migrate()?;
-                Ok(cfg)
+        match Self::load_from_path(&data_dir.join(CONFIG_FILENAME)) {
+            Err(ConfigError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Ok(Self::default())
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(source) => Err(ConfigError::Io { path, source }),
+            loaded => loaded,
         }
     }
 
@@ -4436,27 +4416,16 @@ impl Local {
         serde_json::to_string_pretty(self).map_err(ConfigError::Encode)
     }
 
-    /// Serialize only the fields that differ from [`Local::default`], plus
-    /// `Version` unconditionally — go's `SaveNonDefaultValuesToFile`
-    /// (`localTemplate.go:722`, called with `alwaysInclude = ["Version"]`).
-    /// Achieved generically (works automatically as fields are added, with
-    /// no per-field hand-maintenance) by comparing this config's
-    /// `serde_json::Value` against the default's, key by key.
+    /// The fields that differ from [`Local::default`], in the format of go's
+    /// `codecs.WriteNonDefaultValues`.
     pub fn to_json_minimized(&self) -> Result<String, ConfigError> {
-        let full = serde_json::to_value(self).map_err(ConfigError::Encode)?;
-        let default = serde_json::to_value(Self::default()).map_err(ConfigError::Encode)?;
-        let (serde_json::Value::Object(full_map), serde_json::Value::Object(default_map)) =
-            (full, default)
-        else {
-            unreachable!("Local always serializes to a JSON object")
+        let map = |cfg: &Self| match serde_json::to_value(cfg) {
+            Ok(serde_json::Value::Object(map)) => Ok(map),
+            Ok(_) => unreachable!("Local always serializes to a JSON object"),
+            Err(e) => Err(ConfigError::Encode(e)),
         };
-        let mut out = serde_json::Map::new();
-        for (key, value) in full_map {
-            if key == "Version" || default_map.get(&key) != Some(&value) {
-                out.insert(key, value);
-            }
-        }
-        serde_json::to_string_pretty(&serde_json::Value::Object(out)).map_err(ConfigError::Encode)
+        go_local::non_default_json(&map(self)?, &map(&Self::default())?)
+            .map_err(ConfigError::NestedType)
     }
 
     /// Returns `true` if SRV-record DNS bootstrap resolution must validate
@@ -4484,13 +4453,25 @@ impl Local {
         self.dns_security_flags & 0x08 != 0
     }
 
-    /// Write [`Local::to_json_minimized`]'s output to `path`.
+    /// go's `codecs.SaveNonDefaultValuesToFile`: like go, it has truncated the
+    /// file by the time a map it cannot write fails.
     pub fn save_non_default_to_path(&self, path: &Path) -> Result<(), ConfigError> {
-        let json = self.to_json_minimized()?;
-        fs::write(path, json).map_err(|source| ConfigError::Io {
+        let io = |source| ConfigError::Io {
             path: path.to_path_buf(),
             source,
-        })
+        };
+        let mut file = fs::File::create(path).map_err(io)?;
+        file.write_all(self.to_json_minimized()?.as_bytes())
+            .map_err(io)
+    }
+
+    /// go's `NormalizedVoteCompressionTableSize`: the largest power of two in
+    /// 16..=2048 that is not above `StatefulVoteCompressionTableSize`; 0 below 16.
+    pub fn normalized_vote_compression_table_size(&self) -> u32 {
+        match self.stateful_vote_compression_table_size {
+            0..16 => 0,
+            size => 1 << size.min(2048).ilog2(),
+        }
     }
 
     /// Returns `true` if the node is configured to *write catchpoint files
@@ -4550,25 +4531,9 @@ impl Local {
     /// defaultLocal.GossipFanout`, an equality check against the default
     /// rather than an "was this field present in the JSON" flag.
     ///
-    /// algod-rust has no `NetAddress` field on [`Local`] itself to key this
-    /// off automatically (its equivalent is the CLI-flag-per-subcommand
-    /// `relay --bind-address` / `participate --listen-address` design —
-    /// see the module docs' "Explicitly out of scope" note and issue
-    /// #788's PR description for why full field unification onto a shared
-    /// `Local::net_address` wasn't warranted). Callers that already know
-    /// they are acting as a listen server (`relay`: unconditionally;
-    /// `participate`: only once `--listen-address` resolves to `Some`)
-    /// call this explicitly instead.
-    ///
-    /// `EnableLedgerService`/`EnableBlockService` auto-enable and
-    /// `PublicAddress` lowercasing — the other two `enrichNetworkingConfig`
-    /// side effects — are deliberately NOT implemented anywhere:
-    /// `enable_ledger_service`/`enable_block_service` are already
-    /// documented, deliberate no-ops in this crate (see their own doc
-    /// comments) with no runtime behavior to gate, so auto-flipping them
-    /// would only change which no-op flag reads `true`; `public_address`
-    /// remains round-trip-only (no behavioral use anywhere in algod-rust
-    /// yet), so lowercasing it would be normalizing a value nothing reads.
+    /// Loading a config with a `NetAddress` applies it. A command that listens
+    /// because of its command line (`relay --bind-address`, `participate
+    /// --listen-address`) calls it itself.
     pub fn gossip_fanout_for_listen_server(&self) -> i64 {
         if self.gossip_fanout == GOSSIP_FANOUT.at(LATEST_VERSION) {
             DEFAULT_RELAY_GOSSIP_FANOUT
@@ -5144,10 +5109,90 @@ mod tests {
         assert_eq!(cfg.priority_peers.get("10.0.0.1:4160"), Some(&true));
         assert_eq!(cfg.priority_peers.get("10.0.0.2:4160"), Some(&false));
 
-        // Round-trip through save/load.
-        let json = cfg.to_json_minimized().expect("serializes");
-        let reloaded = Local::load_from_str(&json).expect("reparses");
-        assert_eq!(reloaded.priority_peers, cfg.priority_peers);
+        // go's `WriteNonDefaultValues` refuses a map with entries.
+        assert!(matches!(
+            cfg.to_json_minimized(),
+            Err(ConfigError::NestedType(_))
+        ));
+    }
+
+    /// What go's function gives at both sides of each boundary.
+    #[test]
+    fn vote_compression_table_size_is_normalized_as_in_go() {
+        for (configured, expected) in [
+            (0, 0),
+            (15, 0),
+            (16, 16),
+            (31, 16),
+            (32, 32),
+            (63, 32),
+            (64, 64),
+            (127, 64),
+            (128, 128),
+            (255, 128),
+            (256, 256),
+            (511, 256),
+            (512, 512),
+            (1023, 512),
+            (1024, 1024),
+            (2047, 1024),
+            (2048, 2048),
+            (8589934592, 2048),
+            (9223372036854775808, 2048),
+        ] {
+            let cfg = Local {
+                stateful_vote_compression_table_size: configured,
+                ..Local::default()
+            };
+            assert_eq!(
+                cfg.normalized_vote_compression_table_size(),
+                expected,
+                "{configured}"
+            );
+        }
+    }
+
+    /// go's `TestLocal_EnrichNetworkingConfig` (`config/config_test.go`).
+    #[test]
+    fn enrich_networking_config_matches_go() {
+        let zero = Local::default_at_version(0);
+        let enrich = |before: &Local| {
+            let mut after = before.clone();
+            after.enrich_networking();
+            after
+        };
+
+        let c1 = Local {
+            net_address: "test1".into(),
+            gossip_fanout: Local::default().gossip_fanout,
+            enable_ledger_service: false,
+            enable_block_service: false,
+            ..zero.clone()
+        };
+        let c2 = enrich(&c1);
+        assert!(c2.enable_ledger_service);
+        assert!(c2.enable_block_service);
+        assert_eq!(c2.gossip_fanout, DEFAULT_RELAY_GOSSIP_FANOUT);
+
+        let c1 = Local {
+            enable_p2p_hybrid_mode: true,
+            public_address: "test2".into(),
+            ..zero.clone()
+        };
+        assert_eq!(enrich(&c1), c1);
+
+        let c1 = Local {
+            public_address: "R1.test3.my-domain.tld".into(),
+            ..zero.clone()
+        };
+        assert_eq!(enrich(&c1).public_address, "r1.test3.my-domain.tld");
+
+        // The placeholder of the hybrid profiles is not an address.
+        let c1 = Local {
+            public_address: algocfg::PLACEHOLDER_PUBLIC_ADDRESS.into(),
+            ..zero
+        };
+        assert_eq!(enrich(&c1).public_address, "");
     }
 
     #[test]
@@ -5420,26 +5465,6 @@ mod tests {
             cfg.enable_netdev_metrics,
             "explicit override must not be clobbered by the version-34 tag's default"
         );
-    }
-
-    #[test]
-    fn stateful_vote_compression_table_size_and_batch_verification_fields_are_not_present() {
-        // Issue #1239 flipped `EnableVoteCompression`'s half of issue
-        // #768's original "not present" disposition (see
-        // `enable_vote_compression_present_and_defaults_true` below) but
-        // deliberately left these two alone: `StatefulVoteCompressionTableSize`
-        // stays hardcoded rather than a real per-node knob, and
-        // `EnableBatchVerification` still has no backing ed25519
-        // batch-verifier implementation (a no-op knob for a nonexistent
-        // feature is worse than no knob — same precedent #748 set).
-        // Encoded as a negative JSON-shape check so a future accidental
-        // re-add is caught: `serde` would otherwise silently accept and
-        // drop an unknown field, so this only guards the "someone adds it
-        // as a real field" case together with the source-level absence,
-        // which is the actual contract here.
-        let default_json = Local::default().to_json_full().expect("serializes");
-        assert!(!default_json.contains("StatefulVoteCompressionTableSize"));
-        assert!(!default_json.contains("EnableBatchVerification"));
     }
 
     /// Issue #1239: `EnableVoteCompression` is now a real field on `Local`,
@@ -5843,9 +5868,6 @@ mod tests {
                 "CatchupBlockValidateMode": 7,
                 "DeadlockDetection": 1,
                 "DeadlockDetectionThreshold": 99,
-                "EnableBlockServiceFallbackToArchiver": false,
-                "EnableCatchupFromArchiveServers": true,
-                "IsIndexerActive": true,
                 "NetworkMessageTraceServer": "trace.example.com:1234",
                 "NodeExporterPath": "/usr/local/bin/node_exporter",
                 "NodeExporterListenAddress": ":9999",
@@ -5861,9 +5883,6 @@ mod tests {
         assert_eq!(cfg.catchup_block_validate_mode, 7);
         assert_eq!(cfg.deadlock_detection, 1);
         assert_eq!(cfg.deadlock_detection_threshold, 99);
-        assert!(!cfg.enable_block_service_fallback_to_archiver);
-        assert!(cfg.enable_catchup_from_archive_servers);
-        assert!(cfg.is_indexer_active);
         assert_eq!(cfg.network_message_trace_server, "trace.example.com:1234");
         assert_eq!(cfg.node_exporter_path, "/usr/local/bin/node_exporter");
         assert_eq!(cfg.node_exporter_listen_address, ":9999");
@@ -5877,17 +5896,13 @@ mod tests {
 
     /// TDD anchor for issue #1149's retired-field defaults matching go's
     /// `v27` fixture snapshot exactly (the same values
-    /// `config_v27_fixture_matches_versioned_default` no longer needs to
-    /// skip via `NOT_YET_PORTED`).
+    /// `config_v27_fixture_matches_versioned_default` checks them too).
     #[test]
     fn issue_1149_retired_fields_default_at_version_27_matches_go_v27_fixture() {
         let cfg = Local::default_at_version(27);
         assert_eq!(cfg.catchup_block_validate_mode, 0);
         assert_eq!(cfg.deadlock_detection, 0);
         assert_eq!(cfg.deadlock_detection_threshold, 30);
-        assert!(cfg.enable_block_service_fallback_to_archiver);
-        assert!(!cfg.enable_catchup_from_archive_servers);
-        assert!(!cfg.is_indexer_active);
         assert_eq!(cfg.network_message_trace_server, "");
         assert_eq!(cfg.node_exporter_listen_address, ":9100");
         assert_eq!(cfg.node_exporter_path, "./node_exporter");
@@ -6117,73 +6132,14 @@ mod tests {
     /// form (phase17 `parity_config_proto_sp.md`, `TestLocal_ConfigInvariant`).
     #[test]
     fn config_v27_fixture_matches_versioned_default() {
-        // go's `Local` has fields `algo-config`'s `Local` doesn't port yet
-        // (telemetry/debug knobs like `DeadlockDetection`;
-        // alternate-pool-implementation knobs like
-        // `TxPoolSize`/`TxPoolExponentialIncreaseFactor`; a
-        // `NodeExporterPath`/`NodeExporterListenAddress` Prometheus
-        // exporter; etc. -- discovered while porting this test, tracked
-        // for follow-up rather than fixed here). Comparing the *whole*
-        // struct would make this test permanently red on every one of
-        // those, so it checks equality only for the fixture keys `Local`
-        // actually has a field for -- still a real regression guard for
-        // every field that *is* ported, matching this crate's field-by-field
-        // audit approach elsewhere (`docs/PHASE16_VALIDATION.md`).
-        //
-        // Issue #1149 triaged the 34 fields that were here: 4 ported as real
-        // fields (`ProposalAssemblyTime`, `TxPoolSize`,
-        // `TxPoolExponentialIncreaseFactor`, `VerifiedTranscationsCacheSize`
-        // — removed from this list, wired into `algo_pool::PoolConfig`/
-        // `PoolLedgerAdapter` at node startup), 15 formally retired as
-        // documented no-op `Local` fields following issue #1137's
-        // `LogFileDir`/`LogArchiveDir` precedent (see each field's
-        // `VersionedDefault` doc comment for the retirement rationale —
-        // also removed from this list, since they now round-trip through
-        // `config.json` like every other field), and the remaining 15
-        // deferred to category-3 follow-up issues (a real `Local` field
-        // doesn't exist for them yet, so they stay listed below). Issue
-        // #1189 (split from #1149) closed 5 more of those 15:
-        // `DisableNetworking` wired into `relay`/`participate`'s network
-        // startup (see [`DISABLE_NETWORKING`]); `EnablePingHandler`,
-        // `HeartbeatUpdateInterval`, `ParticipationKeysRefreshInterval`, and
-        // `PeerConnectionsUpdateInterval` formally retired as documented
-        // no-ops (each has no real-behavior consumer even in go-algorand
-        // itself, or only feeds the remote-telemetry pipeline #756 already
-        // declined to build — see each field's `VersionedDefault` doc
-        // comment) — all 5 removed from this list.
-        // `NetAddress` is a special case: issue #788 already decided it
-        // deliberately has no `Local` field at all (kept as a
-        // per-subcommand CLI flag instead — see the module-level doc
-        // comment's "Explicitly out of scope" section), so it stays listed
-        // here permanently, not as an open gap.
-        // Issue #1188 (split from #1149) closed one more: `EnableMetricReporting`
-        // formally retired as a documented no-op — it gates go-algorand's
-        // external node_exporter reporting loop (already-retired #1149
-        // territory), not `/metrics` route mounting or counter population
-        // (`EnableRuntimeMetrics`/`EnableNetDevMetrics`, #776) — removed
-        // from this list, since it now round-trips through `config.json`
-        // like every other field.
-        // Issue #1190 (split from #1149) closed three more:
-        // `TxBacklogSize`/`TxBacklogReservedCapacityPerPeer`/
-        // `EnableTxBacklogRateLimiting` are now wired into
-        // `tx_backlog_queue_capacity_from_local`
-        // (`bin/algod-rust/src/commands/participate.rs`), reconciled with
-        // `RestConfig::async_backlog_size` as documented on
-        // [`TX_BACKLOG_SIZE`] — removed from this list.
-        // Issue #1191 (split from #1149) closed the last 4: `ForceFetchTransactions`
-        // is now wired into `algo_network::WebsocketNetworkConfig::force_fetch_transactions`
-        // (see [`FORCE_FETCH_TRANSACTIONS`]); `EnableVerbosedTransactionSyncLogging`/
-        // `TransactionSyncDataExchangeRate`/`TransactionSyncSignificantMessageThreshold`
-        // formally retired as documented no-ops (investigated and confirmed
-        // dead in go-algorand v5.0.1-stable itself — see each field's
-        // `VersionedDefault` doc comment) — all 4 removed from this list.
-        // Issue #1187 closed the last 2: `EnableAccountUpdatesStats`/
-        // `AccountUpdatesStatsInterval` are now wired into
-        // `SqliteLedger::configure_account_updates_stats` (see
-        // [`ENABLE_ACCOUNT_UPDATES_STATS`]/[`ACCOUNT_UPDATES_STATS_INTERVAL`])
-        // — removed from this list, leaving only the permanent `NetAddress`
-        // special case below.
-        const NOT_YET_PORTED: &[&str] = &["NetAddress"];
+        // Fields of go's v27 config that go has since removed; go ignores them.
+        use serde_json::json;
+        const OWN_FIELDS: &[&str] = &["EnableStateProofWorker", "FalconBackend"];
+        const REMOVED_IN_GO: &[&str] = &[
+            "EnableBlockServiceFallbackToArchiver",
+            "EnableCatchupFromArchiveServers",
+            "IsIndexerActive",
+        ];
 
         let fixture_text = include_str!("../fixtures/config-v27.json");
         let fixture_value: serde_json::Value =
@@ -6202,7 +6158,7 @@ mod tests {
 
         let mut fields_checked = 0usize;
         for (key, fixture_field_value) in fixture_map {
-            if NOT_YET_PORTED.contains(&key.as_str()) {
+            if REMOVED_IN_GO.contains(&key.as_str()) {
                 continue;
             }
             let expected_field_value = expected_map
@@ -6217,10 +6173,19 @@ mod tests {
         }
         assert_eq!(
             fields_checked,
-            fixture_map.len() - NOT_YET_PORTED.len(),
-            "every not-yet-ported field must actually appear in the fixture, \
-             so this exclusion list can't silently grow stale"
+            fixture_map.len() - REMOVED_IN_GO.len(),
+            "every removed field must be in the fixture"
         );
+
+        // A field that go added after v27 has its zero value at v27.
+        for (key, value) in expected_map {
+            if !fixture_map.contains_key(key) && !OWN_FIELDS.contains(&key.as_str()) {
+                assert!(
+                    [json!(0), json!(false), json!(""), json!({})].contains(value),
+                    "{key} is {value} at version 27"
+                );
+            }
+        }
     }
 
     // --- Partial JSON overlay ------------------------------------------
@@ -6397,7 +6362,7 @@ mod tests {
     // --- Minimized save ----------------------------------------------------
 
     #[test]
-    fn save_non_default_only_includes_version_and_overridden_fields() {
+    fn save_non_default_only_includes_overridden_fields() {
         let cfg = Local {
             enable_p2p: true,
             ..Local::default()
@@ -6405,10 +6370,6 @@ mod tests {
         let json = cfg.to_json_minimized().expect("serializes");
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = value.as_object().unwrap();
-        assert_eq!(
-            obj.get("Version").and_then(|v| v.as_u64()),
-            Some(LATEST_VERSION as u64)
-        );
         assert_eq!(obj.get("EnableP2P").and_then(|v| v.as_bool()), Some(true));
         // Every other field is at its default, so must be omitted.
         assert!(!obj.contains_key("MaxConnectionsPerIP"));
@@ -6429,15 +6390,6 @@ mod tests {
         let json = cfg.to_json_minimized().expect("serializes");
         let reloaded = Local::load_from_str(&json).expect("parses back");
         assert_eq!(reloaded, cfg);
-    }
-
-    #[test]
-    fn default_config_minimizes_to_just_version() {
-        let json = Local::default().to_json_minimized().expect("serializes");
-        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let obj = value.as_object().unwrap();
-        assert_eq!(obj.len(), 1);
-        assert!(obj.contains_key("Version"));
     }
 
     // --- Logging / telemetry / profiling fields (issue #756) ---------------

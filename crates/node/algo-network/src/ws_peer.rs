@@ -981,7 +981,7 @@ impl PeerHandle {
     /// `gossip_upgrade_handler`) decodes the client's
     /// `X-Algorand-Peer-Features` request header and intersects it with
     /// this node's own advertised features, mirroring the outbound path's
-    /// `connect.rs::try_connect` (`remote_features.intersection(config.our_features)`).
+    /// `connect.rs::try_connect` ([`PeerFeatureFlags::negotiate`]).
     /// The read and write loops below negotiate/apply stateless (`AV`-tag)
     /// and stateful (`VP`-tag) vote compression exactly like the outbound
     /// tokio-tungstenite path's `read_loop`/`write_loop`, sharing the

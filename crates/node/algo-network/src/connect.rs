@@ -416,11 +416,7 @@ async fn try_connect_inner(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     let remote_features = decode_peer_features(&server_info.protocol_version, peer_features_header);
-    // The effective feature set is the intersection of the server's advertised
-    // capabilities and our local configuration.  Without this, the write_loop
-    // would zstd-compress outbound PP payloads even when the caller has
-    // deliberately disabled COMPRESSED_PROPOSAL in `ConnectConfig::our_features`.
-    let peer_features = remote_features.intersection(config.our_features);
+    let peer_features = config.our_features.negotiate(remote_features);
     tracing::debug!(
         addr = %addr,
         features_raw = %peer_features_header,
