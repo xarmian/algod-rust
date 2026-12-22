@@ -86,7 +86,7 @@ a shorter array left alone); go v5.1.1's generated decoders (msgp 1.1.66, go
 simulate request, still reads the array form and has its own rows). A case
 carries its whole mutant in `hex` (`map` -2): some structs of a seed turned into
 arrays, type-directed by the field layout in
-crates/core/algo-types/src/go_struct_order.json (dumped from go's types by the
+scripts/strict-decode/go_struct_order.json (dumped from go's types by the
 oracles' `STRICT_SCHEMA_OUT`), for the structs `array_form_allowed` names
 (`converted_types`, plus every struct of the ledger set's roots).
 `--fuzz` writes more of them.
@@ -875,7 +875,7 @@ def dump(cases):
 # go_struct_order.json: `STRICT_SCHEMA_OUT`, checked against the generated
 # decoders), so the verdicts and decoded values come from go.
 
-SCHEMA_PATH = os.path.join(ROOT, "crates", "core", "algo-types", "src", "go_struct_order.json")
+SCHEMA_PATH = os.path.join(ROOT, "scripts", "strict-decode", "go_struct_order.json")
 
 _CONVERTED = None
 
@@ -1671,7 +1671,7 @@ def main():
     ap.add_argument(
         "--regen-schema",
         action="store_true",
-        help="rewrite crates/core/algo-types/src/go_struct_order.json from go's types (--check: fail when stale)",
+        help="rewrite scripts/strict-decode/go_struct_order.json from go's types (--check: fail when stale)",
     )
     ap.add_argument("--set", action="append", choices=sorted(SETS), help="fixture set(s); default: all")
     ap.add_argument("--per-map", type=int, default=2)

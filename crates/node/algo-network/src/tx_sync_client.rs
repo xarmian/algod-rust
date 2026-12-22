@@ -248,17 +248,15 @@ const MAX_TX_SYNC_RESPONSE_TXNS: usize = 25_000;
 pub fn decode_tx_sync_response(bytes: &[u8]) -> Result<Vec<SignedTransaction>, String> {
     let _strict = algo_types::strict_unknown_fields(bytes);
     let mut rd = bytes;
-    if rd.first() == Some(&0xc0) {
-        return Ok(Vec::new());
-    }
-    let n = rmp::decode::read_array_len(&mut rd).map_err(|e| format!("txns array: {e}"))?;
+    let (n, _) = algo_types::go_msgp::read_go_array_header(&mut rd)
+        .map_err(|e| format!("txns array: {e}"))?;
     // go's `msgp:allocbound txSyncResponse maxTxSyncResponseTxns`.
-    if n as usize > MAX_TX_SYNC_RESPONSE_TXNS {
+    if n > MAX_TX_SYNC_RESPONSE_TXNS {
         return Err(format!(
             "msgp: length overflow: {n} > {MAX_TX_SYNC_RESPONSE_TXNS}"
         ));
     }
-    let mut txns = Vec::with_capacity((n as usize).min(1024));
+    let mut txns = Vec::with_capacity(n.min(1024));
     for i in 0..n {
         // the generated decoder's verdict and text first (maps only, required
         // fields, allocbounds), then the value

@@ -35,8 +35,6 @@
 
 use std::fmt;
 
-use data_encoding::BASE64;
-
 use crate::Digest;
 
 /// Algorand network identifier — exactly the four names Go's
@@ -92,18 +90,24 @@ impl std::error::Error for UnknownNetwork {}
 pub enum ResolveGenesisError {
     /// Network name didn't match any known network.
     UnknownNetwork(UnknownNetwork),
-    /// `ALGOKEY_GENESIS_HASH` was set but couldn't be decoded into a
-    /// 32-byte digest. Wording matches Go's `mustConvertB64ToDigest`
-    /// at `keyreg.go:103-113`.
-    InvalidOverride { value: String, reason: String },
+    /// `ALGOKEY_GENESIS_HASH` is not base64: `at` is the offset of go's
+    /// `CorruptInputError`.
+    NotBase64 { value: String, at: usize },
+    /// `ALGOKEY_GENESIS_HASH` is not the base64 of 32 bytes.
+    WrongLength { value: String },
 }
 
 impl fmt::Display for ResolveGenesisError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownNetwork(e) => write!(f, "{e}"),
-            Self::InvalidOverride { value, reason } => {
-                write!(f, "Unable to decode digest '{value}': {reason}")
+            // go's `mustConvertB64ToDigest` (`keyreg.go:102-113`)
+            Self::NotBase64 { value, at } => write!(
+                f,
+                "Unable to decode digest '{value}': illegal base64 data at input byte {at}"
+            ),
+            Self::WrongLength { value } => {
+                write!(f, "Unexpected decoded digest length decoding '{value}'.")
             }
         }
     }
@@ -173,10 +177,8 @@ impl Network {
             Self::Voimain => VOIMAIN_B64,
             Self::Aramidmain => ARAMIDMAIN_B64,
         };
-        Digest(
-            decode_b64_digest(b64)
-                .expect("compile-time genesis-hash constants must be valid 32-byte base64"),
-        )
+        decode_b64_digest(b64)
+            .expect("compile-time genesis-hash constants must be valid 32-byte base64")
     }
 
     /// All networks (Go's four, then algod-rust's `voimain`), in Go's `validNetworkList` order. (Go derives
@@ -206,13 +208,7 @@ impl Network {
 pub fn resolve_genesis_hash(network: &str) -> Result<Digest, ResolveGenesisError> {
     if let Ok(override_b64) = std::env::var(GENESIS_HASH_OVERRIDE_ENV) {
         if !override_b64.is_empty() {
-            let bytes = decode_b64_digest(&override_b64).map_err(|reason| {
-                ResolveGenesisError::InvalidOverride {
-                    value: override_b64.clone(),
-                    reason,
-                }
-            })?;
-            return Ok(Digest(bytes));
+            return decode_b64_digest(&override_b64);
         }
     }
     Network::from_str_ci(network)
@@ -223,24 +219,20 @@ pub fn resolve_genesis_hash(network: &str) -> Result<Digest, ResolveGenesisError
 /// Helper: decode a base64 string into a 32-byte digest. Mirrors the
 /// length + decode-error checks Go does in `mustConvertB64ToDigest`
 /// (`keyreg.go:102-113`).
-fn decode_b64_digest(b64: &str) -> Result<[u8; 32], String> {
-    let decoded = BASE64
-        .decode(b64.as_bytes())
-        .map_err(|e| format!("base64 decode failed: {e}"))?;
-    if decoded.len() != 32 {
-        return Err(format!(
-            "Unexpected decoded digest length: expected 32 bytes, got {}",
-            decoded.len()
-        ));
-    }
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&decoded);
-    Ok(out)
+fn decode_b64_digest(b64: &str) -> Result<Digest, ResolveGenesisError> {
+    let value = || b64.to_string();
+    let decoded = crate::go_base64::decode(b64.as_bytes())
+        .map_err(|at| ResolveGenesisError::NotBase64 { value: value(), at })?;
+    decoded
+        .try_into()
+        .map(Digest)
+        .map_err(|_| ResolveGenesisError::WrongLength { value: value() })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use data_encoding::BASE64;
 
     /// The four canonical hashes must decode cleanly and yield exactly
     /// 32 bytes each. A failure here means a typo in the b64 string.
@@ -353,6 +345,16 @@ mod tests {
         assert_eq!(resolve_genesis_hash("nonsense").unwrap().0, custom);
     }
 
+    /// go's `getGenesisInformation` without an override.
+    #[test]
+    fn unknown_network_through_resolve() {
+        let _guard = EnvGuard::clear(GENESIS_HASH_OVERRIDE_ENV);
+        assert_eq!(
+            resolve_genesis_hash("nonet").unwrap_err().to_string(),
+            "unknown network 'nonet' provided. Supported networks: mainnet, testnet, betanet, devnet"
+        );
+    }
+
     /// Empty env value is treated as unset (matches Go's `if hashOverride != ""`).
     #[test]
     fn empty_env_override_is_ignored() {
@@ -368,24 +370,20 @@ mod tests {
     #[test]
     fn invalid_env_override_surfaces_typed_error() {
         let _guard = EnvGuard::set(GENESIS_HASH_OVERRIDE_ENV, "not-base64-!!!");
-        match resolve_genesis_hash("mainnet") {
-            Err(ResolveGenesisError::InvalidOverride { value, .. }) => {
-                assert_eq!(value, "not-base64-!!!");
-            }
-            other => panic!("expected InvalidOverride, got {other:?}"),
-        }
+        assert_eq!(
+            resolve_genesis_hash("mainnet").unwrap_err().to_string(),
+            "Unable to decode digest 'not-base64-!!!': illegal base64 data at input byte 3"
+        );
     }
 
     /// Wrong-length override (valid b64 but not 32 bytes) is rejected.
     #[test]
     fn wrong_length_env_override_rejected() {
         let _guard = EnvGuard::set(GENESIS_HASH_OVERRIDE_ENV, &BASE64.encode(&[0u8; 16]));
-        match resolve_genesis_hash("mainnet") {
-            Err(ResolveGenesisError::InvalidOverride { reason, .. }) => {
-                assert!(reason.contains("expected 32 bytes"), "got: {reason}");
-            }
-            other => panic!("expected InvalidOverride, got {other:?}"),
-        }
+        assert_eq!(
+            resolve_genesis_hash("mainnet").unwrap_err().to_string(),
+            "Unexpected decoded digest length decoding 'AAAAAAAAAAAAAAAAAAAAAA=='."
+        );
     }
 
     /// Scoped env-var guard: sets / clears a variable for the test
