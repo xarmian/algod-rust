@@ -612,6 +612,10 @@ fn run_row(goal: &Path, r: &Row) -> serde_json::Value {
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("TZ", "UTC");
+    // Where `cargo llvm-cov` collects the coverage of the program.
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile);
+    }
     if let Some(cert) = r.trust {
         let file = dd.join("trusted.pem");
         std::fs::write(&file, pem(cert)).unwrap();
