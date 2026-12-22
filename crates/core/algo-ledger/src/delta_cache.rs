@@ -143,8 +143,8 @@ impl DeltaCache {
     /// issue #755). Takes effect on the next [`insert`](Self::insert) /
     /// [`advance`](Self::advance) call -- existing cached entries older
     /// than the new, possibly smaller window are evicted then, not
-    /// immediately, matching how `set_lru_cache_disabled` /
-    /// `set_trie_cache_target` apply lazily elsewhere in `SqliteLedger`.
+    /// immediately, matching how `set_lru_cache_disabled`
+    /// applies lazily elsewhere in `SqliteLedger`.
     pub fn set_window_size(&mut self, window_size: usize) {
         self.window_size = window_size;
     }

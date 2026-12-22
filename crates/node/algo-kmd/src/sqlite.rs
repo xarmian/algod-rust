@@ -381,12 +381,6 @@ impl WalletDb {
         })
     }
 
-    /// Return the underlying SQLite version string. Useful for tests
-    /// and version probes; not part of Go's surface.
-    pub fn sqlite_version(&self) -> String {
-        rusqlite::version().to_string()
-    }
-
     /// Fetch the `mep_encrypted` blob from the metadata row. Mirrors
     /// `decryptAndGetMasterKey`'s SELECT (sqlite.go:613).
     pub fn read_mep_encrypted(&self) -> Result<Vec<u8>> {

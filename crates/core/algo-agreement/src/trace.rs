@@ -394,15 +394,6 @@ impl Cadaver {
         self.write_tagged(CadaverEntryType::Action, &actions)
     }
 
-    /// Explicitly write an `EndOfSequence` marker. Normally unnecessary
-    /// — `open()` writes one automatically when it finds an existing
-    /// populated file — but exposed for callers that want to segment a
-    /// single session.
-    pub fn write_end_of_sequence(&mut self) -> Result<(), CadaverError> {
-        self.try_setup()?;
-        self.write_tagged(CadaverEntryType::EndOfSequence, &())
-    }
-
     fn emit_player_if_scope_changed(&mut self, scope: PlayerSnapshot) -> Result<(), CadaverError> {
         let scope_changed =
             self.prev_round != Some(scope.round) || self.prev_period != Some(scope.period);

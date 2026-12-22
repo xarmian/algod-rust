@@ -869,32 +869,6 @@ pub mod db {
         })?;
         rows.collect()
     }
-
-    /// Whether a signature already exists for `(round, account)` — a thin,
-    /// `Option`-returning convenience some callers prefer over
-    /// [`sig_exists_in_db`]'s bool. Not present in go (go always uses the
-    /// bool form) — provided for ergonomics only.
-    #[allow(dead_code)]
-    fn signer_of(
-        conn: &Connection,
-        round: u64,
-        account: Address,
-    ) -> rusqlite::Result<Option<Address>> {
-        conn.query_row(
-            "SELECT signer FROM sigs WHERE sprnd = ?1 AND signer = ?2",
-            params![round as i64, account.0.as_slice()],
-            |row| row.get::<_, Vec<u8>>(0),
-        )
-        .optional()
-        .map(|opt| {
-            opt.map(|bytes| {
-                let mut addr = [0u8; 32];
-                let n = bytes.len().min(32);
-                addr[..n].copy_from_slice(&bytes[..n]);
-                Address(addr)
-            })
-        })
-    }
 }
 
 // ── Autonomous daemon runtime (issue #814's live-daemon-wiring scope) ──

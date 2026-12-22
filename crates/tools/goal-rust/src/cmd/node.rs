@@ -1481,13 +1481,6 @@ mod tests {
         assert!(!s.contains("Catchpoint:"));
     }
 
-    // Reference shape — keeps the AlgodVersions import live for
-    // doctests/clippy.
-    #[allow(dead_code)]
-    fn _ensure_versions_compiles() -> AlgodVersions {
-        AlgodVersions::default()
-    }
-
     #[test]
     fn generate_api_token_hex_is_64_lowercase_hex_chars() {
         // Mirrors Go's util/tokens/tokens.go:GenerateAPIToken: 32

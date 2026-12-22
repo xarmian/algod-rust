@@ -1779,12 +1779,6 @@ impl Tracer {
         tracing::trace!(seq = self.seq, %src, %dest, event = %e, "event in");
     }
 
-    /// Log an event exiting a state machine.
-    pub fn log_event_out(&mut self, src: StateMachineTag, dest: StateMachineTag, e: &Event) {
-        self.seq += 1;
-        tracing::trace!(seq = self.seq, %src, %dest, event = %e, "event out");
-    }
-
     /// Log actions emitted at the top level.
     pub fn log_actions(&mut self, actions: &[Action]) {
         if !actions.is_empty() {

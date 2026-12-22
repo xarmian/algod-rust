@@ -32,7 +32,7 @@
 //! - `network/wsPeer.go` — peer initialization after handshake
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ed25519_dalek::SigningKey;
 use http::header::HeaderName;
@@ -268,7 +268,15 @@ pub async fn try_connect_with_phonebook(
     config: &ConnectConfig,
     phonebook: &Phonebook,
 ) -> Result<PeerHandle, WsConnectError> {
-    try_connect_inner(addr, config, Some(phonebook)).await
+    let result = try_connect_inner(addr, config, Some(phonebook)).await;
+    if let Err(WsConnectError::TooManyRequests {
+        retry_after_secs: Some(secs),
+    }) = &result
+    {
+        // go's `tryConnect`: the address is not picked again before then.
+        phonebook.update_retry_after(addr, Instant::now() + Duration::from_secs(*secs));
+    }
+    result
 }
 
 async fn try_connect_inner(
@@ -936,7 +944,11 @@ fn map_tungstenite_error(err: tokio_tungstenite::tungstenite::Error) -> WsConnec
                         .headers()
                         .get(TOO_MANY_REQUESTS_RETRY_AFTER_HEADER)
                         .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.parse::<u64>().ok());
+                        // go: `strconv.ParseUint(retryAfterHeader, 10, 32)`,
+                        // which takes no sign
+                        .filter(|s| !s.starts_with('+'))
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .map(u64::from);
                     WsConnectError::TooManyRequests {
                         retry_after_secs: retry_after,
                     }

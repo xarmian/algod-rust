@@ -234,10 +234,6 @@ pub struct GossipBlockSource {
     /// The set of unicast peers available for block requests.
     peers: Vec<Arc<dyn UnicastPeer>>,
 
-    /// Live peer-address list backing `peer_selector`'s retriever, kept in
-    /// sync with `peers` (including across `set_peers`).
-    peer_addrs: Arc<GossipPeersRetriever>,
-
     /// Ranks peers by historical download performance and picks the next
     /// peer to try. Guarded by a std `Mutex` since selection/ranking are
     /// synchronous, in-memory operations never held across an `.await`.
@@ -261,27 +257,13 @@ impl GossipBlockSource {
         let peer_addrs = Arc::new(GossipPeersRetriever {
             addrs: StdMutex::new(peers.iter().map(|p| p.get_address().to_string()).collect()),
         });
-        let peer_selector = StdMutex::new(create_peer_selector(
-            peer_addrs.clone() as Arc<dyn PeersRetriever>
-        ));
+        let peer_selector = StdMutex::new(create_peer_selector(peer_addrs));
         Self {
             peers,
-            peer_addrs,
             peer_selector,
             last_fetched_round: AtomicU64::new(0),
             config,
         }
-    }
-
-    /// Replace the peer set (e.g. after a phonebook refresh).
-    pub fn set_peers(&mut self, peers: Vec<Arc<dyn UnicastPeer>>) {
-        *self
-            .peer_addrs
-            .addrs
-            .lock()
-            .expect("peer address list lock poisoned") =
-            peers.iter().map(|p| p.get_address().to_string()).collect();
-        self.peers = peers;
     }
 
     /// Returns the number of peers currently configured.

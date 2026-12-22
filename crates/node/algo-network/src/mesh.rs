@@ -225,12 +225,6 @@ impl<C: ConnectFn, P: PeerCounter> MeshThread<C, P> {
         self
     }
 
-    /// Set the phonebook role to query (default: `RELAY_ROLE`).
-    pub fn with_role(mut self, role: Role) -> Self {
-        self.role = role;
-        self
-    }
-
     /// Returns a clone of the in-progress address set for external use
     /// (e.g. counting pending connections).
     pub fn in_progress_handle(&self) -> Arc<Mutex<HashSet<String>>> {

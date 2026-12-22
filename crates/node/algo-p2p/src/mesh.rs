@@ -210,13 +210,6 @@ impl MeshSchedule {
         done
     }
 
-    /// Whether the running pass waits on a dial to `peer`.
-    pub fn awaits(&self, peer: &PeerId) -> bool {
-        self.running
-            .as_ref()
-            .is_some_and(|(_, dials)| dials.contains(peer))
-    }
-
     /// A dial to `peer` connected or failed. Returns whether that was the
     /// last dial the running pass waited on: the caller then calls
     /// [`Self::pass_ended`].

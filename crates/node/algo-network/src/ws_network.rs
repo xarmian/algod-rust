@@ -5321,6 +5321,46 @@ mod tests {
         server_net.stop().await;
     }
 
+    /// go's `tryConnect` on `429 Too Many Requests`: the `Retry-After` seconds
+    /// (an unsigned 32-bit number, anything else is ignored) keep the address
+    /// out of the phonebook's selection.
+    #[tokio::test]
+    async fn a_relay_that_answers_429_is_not_dialed_again_before_retry_after() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (header, kept_out) in [
+            ("Retry-After: 3600\r\n", true),
+            ("Retry-After: 0\r\n", false),
+            ("Retry-After: +3600\r\n", false),
+            ("Retry-After: 4294967296\r\n", false),
+            ("", false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = socket.read(&mut [0u8; 4096]).await.unwrap();
+                let reply =
+                    format!("HTTP/1.1 429 Too Many Requests\r\n{header}Content-Length: 0\r\n\r\n");
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            });
+            let phonebook = Phonebook::new(10, Duration::from_secs(60));
+            phonebook.replace_peer_list(std::slice::from_ref(&addr), "default", RELAY_ROLE);
+            let config = ConnectConfig {
+                genesis_id: "testnet-v1.0".to_string(),
+                ..ConnectConfig::default()
+            };
+            assert!(try_connect_with_phonebook(&addr, &config, &phonebook)
+                .await
+                .is_err());
+            server.await.unwrap();
+            assert_eq!(
+                phonebook.get_addresses(10, RELAY_ROLE).is_empty(),
+                kept_out,
+                "{header:?}"
+            );
+        }
+    }
+
     /// Real integration test for
     /// [`WebsocketNetwork::check_existing_connections_need_disconnecting`]:
     /// four real outbound connections (to four independent relay servers)

@@ -135,15 +135,6 @@ impl IoTrace {
         self.actions().any(f)
     }
 
-    /// Returns `true` if any output action equals `target` per the supplied
-    /// equality function.
-    ///
-    /// Convenience wrapper for cases where we want to compare against a
-    /// specific reference action via a structural matcher.
-    pub fn contains_action<F: Fn(&Action, &Action) -> bool>(&self, target: &Action, eq: F) -> bool {
-        self.actions().any(|a| eq(a, target))
-    }
-
     /// All trace entries (inputs + outputs), in order.
     pub fn entries(&self) -> &[TraceEntry] {
         &self.entries

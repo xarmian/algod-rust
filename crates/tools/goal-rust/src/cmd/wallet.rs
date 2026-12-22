@@ -43,7 +43,7 @@ use algo_consensus_crypto::{key_to_mnemonic, mnemonic_to_key};
 use algo_kmd_client::{KmdClient, KmdError};
 
 use crate::accounts_list::AccountsList;
-use crate::data_dir::{self, DataDirError};
+use crate::data_dir;
 use crate::groups::wallet::{NewArgs, RenameArgs};
 
 /// Mirrors `messages.go:170` (`infoChoosePasswordPrompt`).
@@ -726,14 +726,6 @@ fn format_message(template: &str, args: &[&str]) -> String {
     }
     out.push_str(rest);
     out
-}
-
-/// Surface `DataDirError` through the same formatter so test assertions
-/// can target a known string. Currently unused but kept for symmetry —
-/// callers can lean on the From impl below if they want it.
-#[allow(dead_code)]
-fn format_data_dir_error(e: DataDirError) -> String {
-    e.to_string()
 }
 
 #[cfg(test)]

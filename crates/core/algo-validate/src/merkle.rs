@@ -576,16 +576,6 @@ fn vc_hash_sha256(parts: &[&[u8]]) -> Vec<u8> {
     h.finalize().to_vec()
 }
 
-/// Return the zero hash for the given algorithm (all-zero bytes of the
-/// appropriate digest size).
-#[allow(dead_code)]
-fn vc_zero_hash(algo: HashAlgo) -> Vec<u8> {
-    match algo {
-        HashAlgo::Sha256 => vec![0u8; 32],
-        HashAlgo::Sha512 => vec![0u8; 64],
-    }
-}
-
 /// Compute the vector commitment root for a block's payset.
 ///
 /// This implements go-algorand's vector commitment tree used for the
@@ -624,11 +614,6 @@ pub fn compute_vector_commitment(block: &Block, algo: HashAlgo) -> Vec<u8> {
 // extracted from the block response, rather than re-encoding from typed
 // Rust structs. This preserves any fields our structs don't model,
 // producing byte-identical STIB hashes to go-algorand.
-
-/// Compute the STIB hash from raw msgpack bytes: SHA512/256("STIB" || raw_blob).
-pub fn compute_stib_hash_raw(raw_blob: &[u8]) -> Hash {
-    hash_512_256(STIB_PREFIX, raw_blob)
-}
 
 /// Compute the payset Merkle root using raw STIB blobs for STIB hashing
 /// and typed structs for txid computation.
