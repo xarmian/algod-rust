@@ -34,6 +34,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use algo_types::go_url::{go_to_lower, parse_host_or_url, AddrParseError};
 use ed25519_dalek::SigningKey;
 use http::header::HeaderName;
 use tokio::net::TcpStream;
@@ -44,8 +45,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::errors::WsConnectError;
 use crate::handshake::{
-    check_server_response_variables, effective_protocol_versions, gossip_path, set_headers,
-    OutgoingHeaderParams, TOO_MANY_REQUESTS_RETRY_AFTER_HEADER,
+    check_server_response_variables, effective_protocol_versions, set_headers,
+    OutgoingHeaderParams, GOSSIP_NETWORK_PATH, TOO_MANY_REQUESTS_RETRY_AFTER_HEADER,
 };
 use crate::identity::{
     attach_challenge_header, build_identity_verification, generate_challenge,
@@ -207,26 +208,14 @@ impl Default for ConnectConfig {
 // URL building
 // ---------------------------------------------------------------------------
 
-/// Build the full WebSocket gossip URL for a given address and genesis ID.
-///
-/// Returns a URL like `ws://relay.example.com:4161/v1/mainnet-v1.0/gossip`.
-///
-/// If the address already contains a scheme (`ws://` or `wss://`), it is used
-/// as-is. Otherwise, `ws://` is prepended.
-pub fn build_gossip_url(addr: &str, genesis_id: &str) -> String {
-    let base = if addr.contains("://") {
-        addr.to_string()
-    } else {
-        format!("ws://{}", addr)
-    };
-
-    let path = gossip_path(genesis_id);
-    // Ensure no double slashes between base and path
-    if base.ends_with('/') {
-        format!("{}{}", base, &path[1..])
-    } else {
-        format!("{}{}", base, path)
-    }
+/// The websocket URL of a peer, such as
+/// `ws://relay.example.com:4161/v1/mainnet-v1.0/gossip` (go
+/// `addrToGossipAddr`): an `https` address gives `wss`, any other `ws`.
+pub fn build_gossip_url(addr: &str, genesis_id: &str) -> Result<String, AddrParseError> {
+    let mut url = parse_host_or_url(addr)?;
+    url.scheme = if url.scheme == "https" { "wss" } else { "ws" }.to_string();
+    url.join_path(GOSSIP_NETWORK_PATH, genesis_id);
+    Ok(url.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -285,13 +274,11 @@ async fn try_connect_inner(
     phonebook: Option<&Phonebook>,
 ) -> Result<PeerHandle, WsConnectError> {
     // Step 1: Build gossip URL
-    let gossip_url = build_gossip_url(addr, &config.genesis_id);
+    let gossip_url = build_gossip_url(addr, &config.genesis_id)?;
     tracing::debug!(url = %gossip_url, "connecting to peer");
 
     // Step 2: Generate identity challenge (only if we have a signing key)
-    // Strip the URL scheme from the address before using it for the identity
-    // challenge — the peer advertises itself as "host:port" without a scheme.
-    let their_addr = strip_scheme(addr).to_lowercase();
+    let their_addr = go_to_lower(addr);
     let identity_data = config.our_identity_key.as_ref().map(|key| {
         let (challenge_signed, challenge_value) = generate_challenge(key, &their_addr);
         let challenge_header = attach_challenge_header(&challenge_signed);
@@ -931,10 +918,7 @@ fn map_tungstenite_error(err: tokio_tungstenite::tungstenite::Error) -> WsConnec
             let body = response
                 .body()
                 .as_ref()
-                .map(|b| {
-                    let s = String::from_utf8_lossy(b);
-                    filter_ascii(&s, 128)
-                })
+                .map(|b| filter_ascii(b))
                 .unwrap_or_default();
 
             match status {
@@ -961,28 +945,17 @@ fn map_tungstenite_error(err: tokio_tungstenite::tungstenite::Error) -> WsConnec
     }
 }
 
-/// Strip a URL scheme prefix (`ws://`, `wss://`, `http://`, `https://`)
-/// from an address string, returning just the `host:port` portion.
-///
-/// If no recognised scheme is present the input is returned unchanged.
-/// This is used to normalise addresses before identity challenge signing,
-/// because the peer advertises itself as `host:port` without a scheme.
-fn strip_scheme(addr: &str) -> &str {
-    for prefix in &["wss://", "ws://", "https://", "http://"] {
-        if let Some(rest) = addr.strip_prefix(prefix) {
-            return rest;
+/// The start of an answer for a log: the first 128 bytes with a glyph for
+/// each character that is not printable ASCII (go `filterASCII`).
+fn filter_ascii(body: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in body[..body.len().min(128)].utf8_chunks() {
+        for c in chunk.valid().chars() {
+            out.push(if matches!(c, ' '..='~') { c } else { '▯' });
         }
+        out.extend(chunk.invalid().iter().map(|_| '▯'));
     }
-    addr
-}
-
-/// Filter a string to contain only printable ASCII characters, truncating
-/// to `max_len`. Mirrors Go's `filterASCII` in `wsNetwork.go`.
-fn filter_ascii(s: &str, max_len: usize) -> String {
-    s.chars()
-        .filter(|c| c.is_ascii_graphic() || *c == ' ')
-        .take(max_len)
-        .collect()
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1008,46 +981,21 @@ mod tests {
     // URL building tests
     // -----------------------------------------------------------------------
 
+    /// go's answers over many addresses are in `tests/address_oracle_test.rs`.
     #[test]
-    fn build_gossip_url_basic() {
-        let url = build_gossip_url("relay.example.com:4161", "testnet-v1.0");
-        assert_eq!(url, "ws://relay.example.com:4161/v1/testnet-v1.0/gossip");
-    }
-
-    #[test]
-    fn build_gossip_url_mainnet() {
-        let url = build_gossip_url("1.2.3.4:4161", "mainnet-v1.0");
-        assert_eq!(url, "ws://1.2.3.4:4161/v1/mainnet-v1.0/gossip");
-    }
-
-    #[test]
-    fn build_gossip_url_with_scheme() {
-        let url = build_gossip_url("ws://relay.example.com:4161", "testnet-v1.0");
-        assert_eq!(url, "ws://relay.example.com:4161/v1/testnet-v1.0/gossip");
-    }
-
-    #[test]
-    fn build_gossip_url_wss_scheme() {
-        let url = build_gossip_url("wss://relay.example.com:4161", "testnet-v1.0");
-        assert_eq!(url, "wss://relay.example.com:4161/v1/testnet-v1.0/gossip");
-    }
-
-    #[test]
-    fn build_gossip_url_trailing_slash() {
-        let url = build_gossip_url("relay.example.com:4161/", "testnet-v1.0");
-        assert_eq!(url, "ws://relay.example.com:4161/v1/testnet-v1.0/gossip");
-    }
-
-    #[test]
-    fn build_gossip_url_empty_genesis() {
-        let url = build_gossip_url("relay.example.com:4161", "");
-        assert_eq!(url, "ws://relay.example.com:4161/v1//gossip");
-    }
-
-    #[test]
-    fn build_gossip_url_ipv6() {
-        let url = build_gossip_url("[::1]:4161", "betanet-v1.0");
-        assert_eq!(url, "ws://[::1]:4161/v1/betanet-v1.0/gossip");
+    fn build_gossip_url_examples() {
+        for (addr, want) in [
+            (
+                "relay.example.com:4161",
+                "ws://relay.example.com:4161/v1/t/gossip",
+            ),
+            ("http://1.2.3.4:80/", "ws://1.2.3.4:80/v1/t/gossip"),
+            ("https://a.b/base", "wss://a.b/base/v1/t/gossip"),
+            ("[::1]:4161", "ws://[::1]:4161/v1/t/gossip"),
+        ] {
+            assert_eq!(build_gossip_url(addr, "t").unwrap(), want);
+        }
+        assert!(build_gossip_url("relay.example.com", "t").is_err());
     }
 
     // -----------------------------------------------------------------------
@@ -1153,26 +1101,21 @@ mod tests {
     // filter_ascii tests
     // -----------------------------------------------------------------------
 
+    /// The table of go's `TestFilterASCII`, and what it does with bytes that are
+    /// not UTF-8 or past the 128th.
     #[test]
-    fn filter_ascii_basic() {
-        assert_eq!(filter_ascii("hello world", 128), "hello world");
-    }
-
-    #[test]
-    fn filter_ascii_strips_non_printable() {
-        assert_eq!(filter_ascii("hello\x00world\x01!", 128), "helloworld!");
-    }
-
-    #[test]
-    fn filter_ascii_truncates() {
-        let long = "a".repeat(200);
-        let filtered = filter_ascii(&long, 128);
-        assert_eq!(filtered.len(), 128);
-    }
-
-    #[test]
-    fn filter_ascii_empty() {
-        assert_eq!(filter_ascii("", 128), "");
+    fn filter_ascii_as_in_go() {
+        for (input, want) in [
+            (&b"abc"[..], "abc"),
+            ("אבג".as_bytes(), "▯▯▯"),
+            (b"\x1b[31mABC\x1b[0m", "▯[31mABC▯[0m"),
+            (b"ab\nc", "ab▯c"),
+            (b"", ""),
+            (b"a\xe2\x82 ~\x7f", "a▯▯ ~▯"),
+        ] {
+            assert_eq!(filter_ascii(input), want);
+        }
+        assert_eq!(filter_ascii(&[b'a'; 200]), "a".repeat(128));
     }
 
     // -----------------------------------------------------------------------
@@ -1207,50 +1150,6 @@ mod tests {
             .and_then(|s| s.strip_suffix(')'))
             .unwrap();
         assert!(!git_ref.is_empty(), "git ref must not be empty");
-    }
-
-    // -----------------------------------------------------------------------
-    // strip_scheme tests
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn strip_scheme_ws() {
-        assert_eq!(
-            strip_scheme("ws://relay.example.com:4161"),
-            "relay.example.com:4161"
-        );
-    }
-
-    #[test]
-    fn strip_scheme_wss() {
-        assert_eq!(
-            strip_scheme("wss://relay.example.com:4161"),
-            "relay.example.com:4161"
-        );
-    }
-
-    #[test]
-    fn strip_scheme_no_scheme() {
-        assert_eq!(
-            strip_scheme("relay.example.com:4161"),
-            "relay.example.com:4161"
-        );
-    }
-
-    #[test]
-    fn strip_scheme_http() {
-        assert_eq!(
-            strip_scheme("http://relay.example.com"),
-            "relay.example.com"
-        );
-    }
-
-    #[test]
-    fn strip_scheme_https() {
-        assert_eq!(
-            strip_scheme("https://relay.example.com"),
-            "relay.example.com"
-        );
     }
 
     // -----------------------------------------------------------------------

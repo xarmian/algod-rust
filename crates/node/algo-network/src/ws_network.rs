@@ -5131,7 +5131,7 @@ mod tests {
         // Client advertises nothing (no `X-Algorand-Peer-Features` header
         // at all) — the server's response must still advertise its own
         // full set unconditionally.
-        let url = crate::connect::build_gossip_url(&addr, "testnet-v1.0");
+        let url = crate::connect::build_gossip_url(&addr, "testnet-v1.0").unwrap();
         let mut request = url.into_client_request().expect("valid request");
         request.headers_mut().insert(
             HeaderName::from_static("x-algorand-version"),
@@ -5191,7 +5191,7 @@ mod tests {
         let (server_net, mut captured) = start_capturing_relay("testnet-v1.0").await;
         let (addr, _) = server_net.address();
 
-        let url = crate::connect::build_gossip_url(&addr, "testnet-v1.0");
+        let url = crate::connect::build_gossip_url(&addr, "testnet-v1.0").unwrap();
         let mut request = url.into_client_request().expect("valid request");
         request.headers_mut().insert(
             HeaderName::from_static("x-algorand-version"),

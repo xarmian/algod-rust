@@ -41,7 +41,7 @@ fn addr_parsing_matches_go_rows() {
         }
         if row["ok"].as_bool().unwrap() {
             match parse_host_or_url(addr) {
-                Ok(u) if u.scheme == row["scheme"] && u.host == row["host"] => {}
+                Ok(u) if u.scheme == row["scheme"] && u.host() == row["host"] => {}
                 other => bad.push(format!("{addr:?}: url {other:?} want {row}")),
             }
         } else {

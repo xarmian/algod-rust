@@ -147,7 +147,7 @@ pub use errors::{HandshakeError, IdentityError, PeerError, PhonebookError, WsCon
 // Handshake: header building, protocol version negotiation, server response
 // validation, gossip path construction
 pub use handshake::{
-    check_protocol_version_match, check_server_response_variables, gossip_path, set_headers,
+    check_protocol_version_match, check_server_response_variables, set_headers,
     OutgoingHeaderParams, ServerResponseInfo, VersionMatch, GOSSIP_NETWORK_PATH, PROTOCOL_VERSION,
     SUPPORTED_PROTOCOL_VERSIONS,
 };

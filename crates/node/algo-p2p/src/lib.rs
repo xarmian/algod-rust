@@ -50,7 +50,6 @@ pub mod dht_behaviour;
 pub mod dnsaddr;
 pub mod errors;
 pub mod filtered_identify;
-mod go_print_table;
 pub mod host;
 pub mod httpproto;
 pub mod identity;

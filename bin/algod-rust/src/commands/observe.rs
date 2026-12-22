@@ -105,7 +105,11 @@ pub async fn run(
     let phonebook = Arc::new(Phonebook::new(10, Duration::from_secs(60)));
 
     if !relay_addrs.is_empty() {
-        phonebook.replace_peer_list(relay_addrs, "cli", algo_network::RELAY_ROLE);
+        phonebook.replace_peer_list(
+            &algo_network::phonebook::websocket_addresses(relay_addrs),
+            "cli",
+            algo_network::RELAY_ROLE,
+        );
         info!(count = relay_addrs.len(), "added CLI relay addresses");
     }
 

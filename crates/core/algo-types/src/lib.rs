@@ -31,6 +31,8 @@ mod digest;
 pub mod genesis_restore;
 pub mod go_base64;
 mod go_eval_delta;
+mod go_print_table;
+pub mod go_url;
 mod header;
 pub(crate) mod msgp_schema;
 pub mod networks;

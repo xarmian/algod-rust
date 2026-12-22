@@ -40,10 +40,10 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use algo_types::go_url::parse_host_or_url;
 use http::{HeaderMap, HeaderName, StatusCode};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-use url::Url;
 
 // ---------------------------------------------------------------------------
 // ConnectionTracker
@@ -487,45 +487,9 @@ pub fn remote_address(
     }
 }
 
-/// Extracts just the hostname portion of a `"host:port"` or bare-host
-/// string, mirroring go's `addr.ParseHostOrURL(s).Hostname()`.
+/// go's `addr.ParseHostOrURL(s).Hostname()`.
 fn parse_hostname(s: &str) -> Option<String> {
-    parse_host_or_url(s).and_then(|u| u.host_str().map(|h| h.to_string()))
-}
-
-/// Parses a `"host:port"` string or bare host into a [`Url`], mirroring
-/// go's `addr.ParseHostOrURL`'s handling of a plain `"host:port"` (which
-/// `net/url`-style parsing otherwise chokes on, reading `"host:"` as a
-/// scheme) by assuming an `http://` scheme when no scheme is present.
-fn parse_host_or_url(s: &str) -> Option<Url> {
-    if is_host_colon_port(s) {
-        return Url::parse(&format!("http://{s}")).ok();
-    }
-    if let Ok(url) = Url::parse(s) {
-        if url.host().is_some() {
-            return Some(url);
-        }
-        return None;
-    }
-    let with_scheme = Url::parse(&format!("http://{s}")).ok()?;
-    if with_scheme.host().is_some() {
-        Some(with_scheme)
-    } else {
-        None
-    }
-}
-
-/// Matches go's `HostColonPortPattern` (`^[-a-zA-Z0-9.]+:\d+$`).
-fn is_host_colon_port(s: &str) -> bool {
-    let Some((host, port)) = s.rsplit_once(':') else {
-        return false;
-    };
-    !host.is_empty()
-        && host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
-        && !port.is_empty()
-        && port.chars().all(|c| c.is_ascii_digit())
+    parse_host_or_url(s).ok().map(|url| url.hostname())
 }
 
 // ---------------------------------------------------------------------------

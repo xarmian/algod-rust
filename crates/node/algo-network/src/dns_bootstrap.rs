@@ -32,9 +32,9 @@
 
 use std::sync::OnceLock;
 
+use algo_types::go_url::{go_parse_query, go_to_lower, go_url_parse};
 use regex::Regex;
 use thiserror::Error;
-use url::Url;
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -147,8 +147,7 @@ pub fn parse_dns_bootstrap(
     }
 
     // 2. Normalize: lowercase, trim, substitute <network>.
-    let id = dns_bootstrap_id
-        .to_lowercase()
+    let id = go_to_lower(dns_bootstrap_id)
         .trim()
         .to_string()
         .replace("<network>", network);
@@ -158,45 +157,36 @@ pub fn parse_dns_bootstrap(
     }
 
     // 3. Parse as URL. If the host is empty, try again with "https://" prefix.
-    let parsed = match Url::parse(&id) {
-        Ok(u) if !u.host_str().unwrap_or("").is_empty() => u,
-        Ok(_) | Err(_) => {
-            let with_scheme = format!("https://{}", id);
-            Url::parse(&with_scheme)
-                .map_err(|e| DnsBootstrapError::InvalidFormat(format!("{}, error: {}", id, e)))?
-        }
+    let parsed = match go_url_parse(&id) {
+        Ok(url) if !url.host().is_empty() => url,
+        first => go_url_parse(&format!("https://{id}")).map_err(|with_scheme| {
+            // go prints the absent first error as an unknown verb's operand
+            let first = first.err().unwrap_or_else(|| "%!s(<nil>)".to_string());
+            DnsBootstrapError::InvalidFormat(format!(
+                "{id}, orig error: {first}, with scheme error: {with_scheme}"
+            ))
+        })?,
     };
+    let host = parsed.host();
 
-    // 4. Extract host.
-    let host = parsed.host_str().unwrap_or("").to_string();
-    if host.is_empty() {
-        return Err(DnsBootstrapError::InvalidFormat(id));
-    }
+    // 4. Parse query params.
+    let query_pairs: Vec<(String, String)> = go_parse_query(&parsed.raw_query)
+        .map_err(|e| DnsBootstrapError::InvalidQueryParams(format!("{id}, error: {e}")))?
+        .into_iter()
+        .map(|(k, v)| {
+            let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+            (text(k), text(v))
+        })
+        .collect();
 
-    // 5. Parse query params.
-    // Use url::form_urlencoded instead of Url::query_pairs so we match Go's
-    // url.ParseQuery behaviour (which errors on malformed percent-encoding).
-    // Url::query_pairs() silently replaces invalid sequences, so we manually
-    // validate the raw query first.
-    let raw_query = parsed.query().unwrap_or("");
-    let query_pairs: Vec<(String, String)> = if raw_query.is_empty() {
-        Vec::new()
-    } else {
-        // Manually check for invalid percent-encoding that Go would reject.
-        validate_query_encoding(raw_query, &id)?;
-        url::form_urlencoded::parse(raw_query.as_bytes())
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect()
-    };
-
-    // 6. Extract backup param.
+    // 5. Extract backup param.
     let backup_srv_bootstrap = query_pairs
         .iter()
         .find(|(k, _)| k == "backup")
         .map(|(_, v)| v.clone())
         .unwrap_or_default();
 
-    // 7. Build optional dedup regex (only considered when backup is non-empty).
+    // 6. Build optional dedup regex (only considered when backup is non-empty).
     let dedup_exp = if !backup_srv_bootstrap.is_empty() {
         build_dedup_regex(&query_pairs, &id)?
     } else {
@@ -233,32 +223,6 @@ pub fn parse_dns_bootstrap_array(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-/// Validate that percent-encoding in the query string is well-formed.
-///
-/// Go's `url.ParseQuery` rejects strings like `%%b`, while Rust's
-/// `form_urlencoded::parse` silently replaces them.  We replicate Go's
-/// behaviour so the same inputs produce errors.
-fn validate_query_encoding(raw_query: &str, id: &str) -> Result<(), DnsBootstrapError> {
-    let bytes = raw_query.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    while i < len {
-        if bytes[i] == b'%' {
-            // Need at least two hex digits following.
-            if i + 2 >= len
-                || !bytes[i + 1].is_ascii_hexdigit()
-                || !bytes[i + 2].is_ascii_hexdigit()
-            {
-                return Err(DnsBootstrapError::InvalidQueryParams(id.to_string()));
-            }
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    Ok(())
-}
 
 /// Build an optional dedup [`Regex`] from the query parameters.
 ///

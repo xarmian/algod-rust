@@ -82,8 +82,8 @@ so the tables below never drift from what `main` actually covers.
 
 | status | count | share |
 |---|---|---|
-| `matched-1:1` | 1,400 | 40% |
-| `matched-1:many` | 1,019 | 29% |
+| `matched-1:1` | 1,402 | 40% |
+| `matched-1:many` | 1,017 | 29% |
 | `out-of-scope` | 730 | 21% |
 | `matched-many:1` | 315 | 9% |
 | `partial` | 3 | 0% |
@@ -108,7 +108,7 @@ were triaged into tracked issues.
 | Ledger simulation (`ledger/simulation`) | [parity_ledger_sim.md](phase17/parity_ledger_sim.md) | 70 | 38 | 31 | 0 | 0 | 0 | 0 | 1 |
 | Agreement protocol (`agreement`) | [parity_agreement.md](phase17/parity_agreement.md) | 358 | 179 | 72 | 94 | 3 | 0 | 0 | 10 |
 | e2e integration (`test/e2e-go`) | [parity_e2e.md](phase17/parity_e2e.md) | 195 | 79 | 46 | 3 | 0 | 0 | 0 | 67 |
-| Networking (`network`, `network/p2p`, ...) | [parity_network.md](phase17/parity_network.md) | 299 | 139 | 105 | 12 | 0 | 0 | 0 | 43 |
+| Networking (`network`, `network/p2p`, ...) | [parity_network.md](phase17/parity_network.md) | 299 | 141 | 103 | 12 | 0 | 0 | 0 | 43 |
 | Crypto (`crypto`, `crypto/stateproof`, ...) | [parity_crypto.md](phase17/parity_crypto.md) | 303 | 164 | 49 | 25 | 0 | 0 | 0 | 65 |
 | Daemon/node/rpcs (`daemon/algod`, `node`, `rpcs`) | [parity_daemon_node.md](phase17/parity_daemon_node.md) | 200 | 81 | 108 | 1 | 0 | 0 | 0 | 10 |
 | Data structures (`data/basics`, `data/bookkeeping`, ...) | [parity_data_misc.md](phase17/parity_data_misc.md) | 305 | 165 | 53 | 45 | 0 | 0 | 0 | 42 |
@@ -117,5 +117,5 @@ were triaged into tracked issues.
 | Tools/CLI (`tools/*`, `cmd/*`, ...) | [parity_tools_cmd.md](phase17/parity_tools_cmd.md) | 194 | 75 | 17 | 12 | 0 | 0 | 0 | 90 |
 | Logging (`logging/*`) | [parity_logging.md](phase17/parity_logging.md) | 41 | 0 | 0 | 0 | 0 | 0 | 0 | 41 |
 | Catchup (`catchup`) | [parity_catchup.md](phase17/parity_catchup.md) | 57 | 31 | 22 | 0 | 0 | 0 | 0 | 4 |
-| **Total** | | **3,467** | **1400** | **1019** | **315** | **3** | **0** | **0** | **730** |
+| **Total** | | **3,467** | **1402** | **1017** | **315** | **3** | **0** | **0** | **730** |
 
