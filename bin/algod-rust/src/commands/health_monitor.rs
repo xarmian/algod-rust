@@ -61,7 +61,7 @@ use tracing::info;
 use algo_codec::decode_block_response;
 use algo_rest_client::AlgodClient;
 use algo_rest_client::BlockSource;
-use algo_types::{Address, Block, Round};
+use algo_types::{Address, BlockResponse, Round};
 
 /// Downtime threshold beyond which the excess inter-block gap is reported
 /// as `network_downtime_ms` rather than folded into `agreement_duration_ms`.
@@ -85,7 +85,7 @@ pub trait HealthClient: Send + Sync {
     async fn status(&self) -> Result<u64, HealthMonitorError>;
 
     /// Fetches and decodes the block at `round`.
-    async fn block(&self, round: u64) -> Result<Block, HealthMonitorError>;
+    async fn block(&self, round: u64) -> Result<BlockResponse, HealthMonitorError>;
 }
 
 /// Opaque error used throughout this module — see [`HealthClient`]'s doc
@@ -125,14 +125,13 @@ impl HealthClient for RestHealthClient {
             .map_err(|e| HealthMonitorError(e.to_string()))
     }
 
-    async fn block(&self, round: u64) -> Result<Block, HealthMonitorError> {
+    async fn block(&self, round: u64) -> Result<BlockResponse, HealthMonitorError> {
         let raw = self
             .client
             .get_block_raw(Round(round))
             .await
             .map_err(|e| HealthMonitorError(e.to_string()))?;
-        let resp = decode_block_response(&raw).map_err(|e| HealthMonitorError(e.to_string()))?;
-        Ok(resp.block)
+        decode_block_response(&raw).map_err(|e| HealthMonitorError(e.to_string()))
     }
 }
 
@@ -203,8 +202,9 @@ impl<S: EventSender> BlockStats<S> {
     pub fn init(&mut self, _round: u64) {}
 
     /// Mirrors go's `blockstats.onBlock` (`blockstats.go:38`).
-    pub fn on_block(&mut self, block: &Block) {
+    pub fn on_block(&mut self, response: &BlockResponse) {
         let now = Instant::now();
+        let block = &response.block;
         let round = block.round.0;
 
         // Ensure we only create stats from consecutive blocks.
@@ -224,8 +224,8 @@ impl<S: EventSender> BlockStats<S> {
         let downtime = duration.saturating_sub(DOWNTIME_LIMIT);
 
         self.log.event_with_details(BlockStatsEventDetails {
-            hash: algo_codec::compute_block_digest(block).to_string(),
-            original_proposer: block.proposer.to_algorand_string(),
+            hash: format!("blk-{}", algo_codec::compute_block_digest(block)),
+            original_proposer: original_proposer(response).to_algorand_string(),
             round,
             transactions: block.payset.len() as u64,
             active_users: users.len() as u64,
@@ -238,12 +238,20 @@ impl<S: EventSender> BlockStats<S> {
     }
 }
 
+/// The account that first proposed the block: the certificate's, since a block
+/// names its proposer only from consensus v40 on. Zero without a certificate.
+fn original_proposer(response: &BlockResponse) -> Address {
+    super::participate::fetched_certificate(response.block.round, response.cert.clone())
+        .map(|cert| cert.proposal.original_proposer)
+        .unwrap_or_default()
+}
+
 /// A block-arrival listener — go's `blockListener` interface
 /// (`blockWatcher.go`). [`BlockStats`] implements it via a blanket impl
 /// below; this trait is what [`BlockWatcher::run`] fans blocks out to.
 pub trait BlockListener: Send {
     fn init(&mut self, round: u64);
-    fn on_block(&mut self, block: &Block);
+    fn on_block(&mut self, response: &BlockResponse);
 }
 
 impl<S: EventSender> BlockListener for BlockStats<S> {
@@ -251,8 +259,8 @@ impl<S: EventSender> BlockListener for BlockStats<S> {
         BlockStats::init(self, round)
     }
 
-    fn on_block(&mut self, block: &Block) {
-        BlockStats::on_block(self, block)
+    fn on_block(&mut self, response: &BlockResponse) {
+        BlockStats::on_block(self, response)
     }
 }
 
@@ -466,15 +474,17 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use algo_types::Block;
     use std::sync::{Arc, Mutex};
 
     use algo_types::{SignedTransaction, Transaction, TxnType};
 
-    fn make_test_block(round: u64) -> Block {
-        Block {
+    fn make_test_block(round: u64) -> BlockResponse {
+        let block = Block {
             round: Round(round),
             ..Block::default()
-        }
+        };
+        BlockResponse { block, cert: None }
     }
 
     fn make_stxn_with_addr(addr: Address) -> SignedTransaction {
@@ -532,7 +542,7 @@ mod tests {
         let other_addr = Address([0x07; 32]);
 
         let mut test_block = make_test_block(300);
-        test_block.payset = vec![
+        test_block.block.payset = vec![
             make_stxn_with_addr(addr),
             make_stxn_with_addr(other_addr),
             make_stxn_with_addr(addr),
@@ -604,7 +614,7 @@ mod tests {
     struct MockClient {
         statuses: Mutex<Vec<u64>>,
         status_calls: Arc<Mutex<u64>>,
-        blocks: std::collections::HashMap<u64, Block>,
+        blocks: std::collections::HashMap<u64, BlockResponse>,
         block_calls: Arc<Mutex<std::collections::HashMap<u64, u64>>>,
     }
 
@@ -641,7 +651,7 @@ mod tests {
             Ok(v)
         }
 
-        async fn block(&self, round: u64) -> Result<Block, HealthMonitorError> {
+        async fn block(&self, round: u64) -> Result<BlockResponse, HealthMonitorError> {
             *self.block_calls.lock().unwrap().entry(round).or_insert(0) += 1;
             self.blocks
                 .get(&round)
@@ -750,7 +760,7 @@ mod tests {
             fn init(&mut self, _round: u64) {
                 *self.init_count.lock().unwrap() += 1;
             }
-            fn on_block(&mut self, _block: &Block) {
+            fn on_block(&mut self, _response: &BlockResponse) {
                 *self.block_count.lock().unwrap() += 1;
             }
         }

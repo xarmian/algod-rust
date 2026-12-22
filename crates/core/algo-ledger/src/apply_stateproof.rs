@@ -440,6 +440,30 @@ fn muldiv_u64_u32(a: u64, b: u32, d: u64) -> Option<u64> {
     u64::try_from(result).ok()
 }
 
+/// go's `AcceptableStateProofWeight` (`stateproof/verify/stateproof.go:49`):
+/// the weight a proof over the interval after `voters_hdr` needs in a
+/// transaction whose first valid round is `first_valid`.
+pub fn acceptable_state_proof_weight(
+    voters_hdr: &algo_types::BlockHeader,
+    first_valid: u64,
+) -> u64 {
+    // go's `config.Consensus` gives a version it does not know the zero
+    // parameters.
+    let params = consensus_params_for_version(&voters_hdr.current_protocol).unwrap_or_else(|| {
+        ConsensusParams {
+            state_proof_interval: 0,
+            state_proof_weight_threshold: 0,
+            ..Default::default()
+        }
+    });
+    calculate_acceptable_state_proof_weight(
+        crate::block_header::state_proof_online_total_weight(&voters_hdr.state_proof_tracking),
+        &params,
+        voters_hdr.round.0 + params.state_proof_interval,
+        first_valid,
+    )
+}
+
 /// Compute the acceptable signed weight for a state proof appearing in a
 /// transaction with a particular `first_valid` round.
 ///

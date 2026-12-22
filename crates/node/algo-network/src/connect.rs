@@ -103,6 +103,11 @@ fn set_user_agent_header(headers: &mut http::HeaderMap) {
 /// Contains all the parameters needed to build the HTTP upgrade request,
 /// run the identity challenge exchange, and initialize the resulting peer.
 pub struct ConnectConfig {
+    /// The tags to ask the peer for right after the handshake. The default is
+    /// every tag, for tools that dial a node by themselves; [`crate::WebsocketNetwork`]
+    /// passes `None` and sends its own set once the peer is registered.
+    pub messages_of_interest: Option<Vec<Tag>>,
+
     /// Genesis ID of the network we are connecting to (e.g. "mainnet-v1.0").
     pub genesis_id: String,
 
@@ -179,6 +184,7 @@ pub struct ConnectConfig {
 impl Default for ConnectConfig {
     fn default() -> Self {
         Self {
+            messages_of_interest: Some(Tag::active_tags()),
             genesis_id: String::new(),
             node_random: 0,
             our_identity_key: None,
@@ -535,15 +541,15 @@ async fn try_connect_inner(
     }
 
     // Step 13: Send MsgOfInterest
-    let mi_tags = Tag::active_tags();
-    let mi_payload = marshal_msg_of_interest(&mi_tags);
-    let mi_msg = OutgoingMessage::new(Tag::MsgOfInterest, mi_payload);
-    if let Err(e) = handle.send_priority(mi_msg) {
-        tracing::warn!(
-            addr = %addr,
-            error = %e,
-            "could not send MsgOfInterest"
-        );
+    if let Some(tags) = &config.messages_of_interest {
+        let mi_msg = OutgoingMessage::new(Tag::MsgOfInterest, marshal_msg_of_interest(tags));
+        if let Err(e) = handle.send_priority(mi_msg) {
+            tracing::warn!(
+                addr = %addr,
+                error = %e,
+                "could not send MsgOfInterest"
+            );
+        }
     }
 
     // Step 14: Answer the priority challenge (go `tryConnect`). The answer

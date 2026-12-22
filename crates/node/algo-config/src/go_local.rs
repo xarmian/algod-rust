@@ -225,10 +225,7 @@ pub(crate) const GO_FIELDS: &[(&str, GoType)] = &[
 
 /// The fields only algod-rust has. They are accepted by their exact name and
 /// written after go's.
-const OWN_FIELDS: &[(&str, GoType)] = &[
-    ("EnableStateProofWorker", GoType::Bool),
-    ("FalconBackend", GoType::Str),
-];
+const OWN_FIELDS: &[(&str, GoType)] = &[("FalconBackend", GoType::Str)];
 
 pub(crate) fn fields() -> impl Iterator<Item = &'static (&'static str, GoType)> {
     GO_FIELDS.iter().chain(OWN_FIELDS)

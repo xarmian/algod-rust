@@ -180,6 +180,7 @@ async fn default_connect_config() -> ConnectConfig {
     let genesis_id = discover_genesis_id().await;
     let signing_key = random_signing_key();
     ConnectConfig {
+        messages_of_interest: Some(algo_network::Tag::active_tags()),
         genesis_id,
         node_random: rand::random(),
         our_identity_key: Some(signing_key),
@@ -517,6 +518,7 @@ async fn test_reconnect_supervisor_connects() {
             async move {
                 let signing_key = random_signing_key();
                 let config = ConnectConfig {
+                    messages_of_interest: Some(algo_network::Tag::active_tags()),
                     genesis_id,
                     node_random: rand::random(),
                     our_identity_key: Some(signing_key),
@@ -609,6 +611,7 @@ async fn test_reconnect_after_failure() {
                 // Subsequent attempts: connect for real.
                 let signing_key = random_signing_key();
                 let config = ConnectConfig {
+                    messages_of_interest: Some(algo_network::Tag::active_tags()),
                     genesis_id,
                     node_random: rand::random(),
                     our_identity_key: Some(signing_key),

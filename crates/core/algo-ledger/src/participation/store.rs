@@ -783,7 +783,12 @@ impl ParticipationStore {
             )));
         }
 
-        let tx = self.conn.unchecked_transaction()?;
+        // It reads before it writes: a deferred transaction would fail at
+        // once, without waiting, when another connection writes in between.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
 
         // Find other currently-active keys for the same account that this
         // registration will deactivate, so we can report their IDs.

@@ -180,6 +180,7 @@ async fn test_rust_relay_forwards_messages() {
     let signing_key = SigningKey::from_bytes(&key_bytes);
 
     let config = ConnectConfig {
+        messages_of_interest: Some(algo_network::Tag::active_tags()),
         genesis_id,
         node_random: rand::random(),
         our_identity_key: Some(signing_key),
