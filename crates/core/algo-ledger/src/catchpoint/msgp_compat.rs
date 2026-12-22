@@ -32,7 +32,9 @@
 //!
 //! This module provides decoders that handle the map format only, like go.
 
-use algo_types::go_msgp;
+use std::collections::BTreeMap;
+
+use algo_types::{go_msgp, TealValue};
 
 use super::types::{
     AccountTotals, AlgoCount, BalanceRecordV6, CatchpointBaseAccountData,
@@ -801,6 +803,38 @@ fn read_teal_entries<'a>(
             Ok(true)
         })?;
         out.push((key, &ks[..ks.len() - vs.len()], &vs[..vs.len() - rd.len()]));
+    }
+    Ok(out)
+}
+
+/// The entries of a `basics.TealKeyValue` kept as raw msgpack (empty: none), as
+/// in `CatchpointResourcesData::key_value`.
+pub(crate) fn decode_teal_key_value(
+    mut raw: &[u8],
+) -> Result<BTreeMap<Vec<u8>, TealValue>, CatchpointError> {
+    let mut out = BTreeMap::new();
+    if raw.is_empty() {
+        return Ok(out);
+    }
+    let rd = &mut raw;
+    for _ in 0..read_map_header(rd)? {
+        let key = read_go_str_bytes(rd)?;
+        let (mut kind, mut bytes, mut uint) = (0, Vec::new(), 0);
+        decode_struct(rd, |k, rd| {
+            match k {
+                "tt" => kind = read_u64(rd)?,
+                "tb" => bytes = read_go_str_bytes(rd)?,
+                "ui" => uint = read_u64(rd)?,
+                _ => return Ok(false),
+            }
+            Ok(true)
+        })?;
+        // go `basics.TealBytesType` is 1, `TealUintType` 2.
+        let value = match kind {
+            1 => TealValue::Bytes(bytes),
+            _ => TealValue::Uint(uint),
+        };
+        out.insert(key, value);
     }
     Ok(out)
 }

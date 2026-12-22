@@ -36,6 +36,8 @@ use algo_types::{
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::catchpoint::msgp_compat;
+use crate::catchpoint::types::CatchpointResourcesData;
 use crate::catchpoint::verify::{encode_mixed_map, encode_msgpack_uint};
 use crate::lease::LeaseTable;
 use crate::rewards::{normalized_online_balance, REWARD_UNITS};
@@ -1186,100 +1188,57 @@ pub(crate) fn encode_account_data(acct: &AccountData) -> Vec<u8> {
     algo_codec::canonical_encode_base_account_data(acct)
 }
 
-/// `Value::as_slice` for the borrowed form: only msgpack `bin` counts.
-fn vref_bytes<'a>(v: &rmpv::ValueRef<'a>) -> Option<&'a [u8]> {
-    match v {
-        rmpv::ValueRef::Binary(b) => Some(b),
-        _ => None,
+pub(crate) fn decode_account_data(data: &[u8]) -> Result<AccountData, AlgoError> {
+    let d = msgp_compat::decode_base_account_data(data).map_err(|e| row_error("accountbase", e))?;
+    Ok(AccountData {
+        status: AccountStatus::from(d.status),
+        micro_algos: d.micro_algos,
+        rewards_base: d.rewards_base,
+        rewarded_micro_algos: d.rewarded_micro_algos,
+        auth_addr: set(d.auth_addr).map(Address),
+        total_app_schema: StateSchema {
+            num_uint: d.total_app_schema_num_uint,
+            num_byte_slice: d.total_app_schema_num_byte_slice,
+        },
+        total_extra_app_pages: d.total_extra_app_pages,
+        total_created_assets: d.total_asset_params,
+        total_assets_opted_in: d.total_assets,
+        total_created_apps: d.total_app_params,
+        total_apps_opted_in: d.total_app_local_states,
+        total_boxes: d.total_boxes,
+        total_box_bytes: d.total_box_bytes,
+        incentive_eligible: d.incentive_eligible,
+        last_proposed: d.last_proposed,
+        last_heartbeat: d.last_heartbeat,
+        vote_id: set(d.vote_id),
+        selection_id: set(d.selection_id),
+        vote_first_valid: d.vote_first_valid,
+        vote_last_valid: d.vote_last_valid,
+        vote_key_dilution: d.vote_key_dilution,
+        state_proof_id: set(d.state_proof_id),
+        update_round: d.update_round,
+        ..Default::default()
+    })
+}
+
+/// A field go leaves out of the row when it is all zero.
+fn set<const N: usize>(bytes: [u8; N]) -> Option<[u8; N]> {
+    (bytes != [0; N]).then_some(bytes)
+}
+
+fn row_error(table: &str, e: crate::catchpoint::CatchpointError) -> AlgoError {
+    AlgoError::Ledger {
+        message: format!("decode {table} data error: {e}"),
     }
 }
 
-pub(crate) fn decode_account_data(data: &[u8]) -> Result<AccountData, AlgoError> {
-    // Borrowed decode (`ValueRef`): no per-key/per-value allocation, which
-    // matters for scans over every online account (issue #1817).
-    let val: rmpv::ValueRef<'_> =
-        rmpv::decode::read_value_ref(&mut &data[..]).map_err(|e| AlgoError::Ledger {
-            message: format!("msgpack decode error: {e}"),
-        })?;
+/// A row of `resources`, read as go does.
+fn decode_resource(data: &[u8]) -> Result<CatchpointResourcesData, AlgoError> {
+    msgp_compat::decode_resources_data(data).map_err(|e| row_error("resources", e))
+}
 
-    let map = match val {
-        rmpv::ValueRef::Map(m) => m,
-        _ => {
-            return Err(AlgoError::Ledger {
-                message: "expected msgpack map for AccountData".into(),
-            })
-        }
-    };
-
-    let mut acct = AccountData::default();
-
-    for (k, v) in map {
-        let key = match &k {
-            rmpv::ValueRef::String(s) => s.as_str().unwrap_or(""),
-            _ => "",
-        };
-        match key {
-            "a" => acct.status = AccountStatus::from(v.as_u64().unwrap_or(0) as u8),
-            "b" => acct.micro_algos = v.as_u64().unwrap_or(0),
-            "c" => acct.rewards_base = v.as_u64().unwrap_or(0),
-            "d" => acct.rewarded_micro_algos = v.as_u64().unwrap_or(0),
-            "e" => {
-                if let Some(bytes) = vref_bytes(&v) {
-                    if bytes.len() == 32 {
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(bytes);
-                        acct.auth_addr = Some(Address(arr));
-                    }
-                }
-            }
-            "f" => acct.total_app_schema.num_uint = v.as_u64().unwrap_or(0),
-            "g" => acct.total_app_schema.num_byte_slice = v.as_u64().unwrap_or(0),
-            "h" => acct.total_extra_app_pages = v.as_u64().unwrap_or(0) as u32,
-            "i" => acct.total_created_assets = v.as_u64().unwrap_or(0),
-            "j" => acct.total_assets_opted_in = v.as_u64().unwrap_or(0),
-            "k" => acct.total_created_apps = v.as_u64().unwrap_or(0),
-            "l" => acct.total_apps_opted_in = v.as_u64().unwrap_or(0),
-            "m" => acct.total_boxes = v.as_u64().unwrap_or(0),
-            "n" => acct.total_box_bytes = v.as_u64().unwrap_or(0),
-            "o" => acct.incentive_eligible = matches!(v, rmpv::ValueRef::Boolean(true)),
-            "p" => acct.last_proposed = v.as_u64().unwrap_or(0),
-            "q" => acct.last_heartbeat = v.as_u64().unwrap_or(0),
-            "A" => {
-                if let Some(bytes) = vref_bytes(&v) {
-                    if bytes.len() == 32 {
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(bytes);
-                        acct.vote_id = Some(arr);
-                    }
-                }
-            }
-            "B" => {
-                if let Some(bytes) = vref_bytes(&v) {
-                    if bytes.len() == 32 {
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(bytes);
-                        acct.selection_id = Some(arr);
-                    }
-                }
-            }
-            "C" => acct.vote_first_valid = v.as_u64().unwrap_or(0),
-            "D" => acct.vote_last_valid = v.as_u64().unwrap_or(0),
-            "E" => acct.vote_key_dilution = v.as_u64().unwrap_or(0),
-            "F" => {
-                if let Some(bytes) = vref_bytes(&v) {
-                    if bytes.len() == 64 {
-                        let mut arr = [0u8; 64];
-                        arr.copy_from_slice(bytes);
-                        acct.state_proof_id = Some(arr);
-                    }
-                }
-            }
-            "z" => acct.update_round = v.as_u64().unwrap_or(0),
-            _ => {} // ignore unknown fields
-        }
-    }
-
-    Ok(acct)
+fn decode_teal_key_value(raw: &[u8]) -> Result<BTreeMap<Vec<u8>, TealValue>, AlgoError> {
+    msgp_compat::decode_teal_key_value(raw).map_err(|e| row_error("resources", e))
 }
 
 /// Encode `account`'s online-relevant fields to the byte form stored in
@@ -1343,25 +1302,14 @@ fn to_base_online_account_data(acct: &AccountData) -> algo_codec::BaseOnlineAcco
 /// `onlineAccountsNewRoundImpl` both use), so this reconstructs `status`
 /// from that rather than persisting it as a field.
 pub(crate) fn decode_online_account_data(data: &[u8]) -> Result<AccountData, AlgoError> {
-    let base =
-        crate::catchpoint::msgp_compat::decode_base_online_account_data(data).map_err(|e| {
-            AlgoError::Ledger {
-                message: format!("decode onlineaccounts data error: {e}"),
-            }
-        })?;
-
-    let zero32 = [0u8; 32];
-    let zero64 = [0u8; 64];
-    let vote_id = (base.vote_id != zero32).then_some(base.vote_id);
-    let selection_id = (base.selection_id != zero32).then_some(base.selection_id);
-    let state_proof_id = (base.state_proof_id != zero64).then_some(base.state_proof_id);
-
+    let base = msgp_compat::decode_base_online_account_data(data)
+        .map_err(|e| row_error("onlineaccounts", e))?;
     let mut acct = AccountData {
         micro_algos: base.micro_algos,
         rewards_base: base.rewards_base,
-        vote_id,
-        selection_id,
-        state_proof_id,
+        vote_id: set(base.vote_id),
+        selection_id: set(base.selection_id),
+        state_proof_id: set(base.state_proof_id),
         vote_first_valid: base.vote_first_valid,
         vote_last_valid: base.vote_last_valid,
         vote_key_dilution: base.vote_key_dilution,
@@ -1403,28 +1351,11 @@ pub fn encode_asset_holding_with_round(h: &AssetHolding, update_round: u64) -> V
 }
 
 pub(crate) fn decode_asset_holding(data: &[u8]) -> Result<AssetHolding, AlgoError> {
-    let val: rmpv::Value =
-        rmpv::decode::read_value(&mut &data[..]).map_err(|e| AlgoError::Ledger {
-            message: format!("msgpack decode: {e}"),
-        })?;
-    let map = match val {
-        rmpv::Value::Map(m) => m,
-        _ => {
-            return Err(AlgoError::Ledger {
-                message: "expected map for asset holding".into(),
-            })
-        }
-    };
-
-    let mut h = AssetHolding::default();
-    for (k, v) in map {
-        match k.as_str().unwrap_or("") {
-            "l" => h.amount = v.as_u64().unwrap_or(0),
-            "m" => h.frozen = v.as_bool().unwrap_or(false),
-            _ => {}
-        }
-    }
-    Ok(h)
+    let d = decode_resource(data)?;
+    Ok(AssetHolding {
+        amount: d.amount,
+        frozen: d.frozen,
+    })
 }
 
 pub(crate) fn encode_asset_params(p: &AssetParams, creator: &Address) -> Vec<u8> {
@@ -1462,147 +1393,20 @@ pub fn encode_asset_params_with_round(
 }
 
 pub(crate) fn decode_asset_params(data: &[u8]) -> Result<AssetParams, AlgoError> {
-    let val: rmpv::Value =
-        rmpv::decode::read_value(&mut &data[..]).map_err(|e| AlgoError::Ledger {
-            message: format!("msgpack decode: {e}"),
-        })?;
-    let map = match val {
-        rmpv::Value::Map(m) => m,
-        _ => {
-            return Err(AlgoError::Ledger {
-                message: "expected map for asset params".into(),
-            })
-        }
-    };
-
-    let mut p = AssetParams::default();
-    for (k, v) in map {
-        match k.as_str().unwrap_or("") {
-            "a" => p.total = v.as_u64().unwrap_or(0),
-            "b" => {
-                let raw = v.as_u64().unwrap_or(0);
-                p.decimals = u32::try_from(raw).map_err(|_| AlgoError::Ledger {
-                    message: format!("asset decimals {raw} exceeds u32::MAX"),
-                })?;
-            }
-            "c" => p.default_frozen = v.as_bool().unwrap_or(false),
-            // Issue #1608: `Value::as_slice()`, not `as_str()` -- go's
-            // `string`-typed unit_name/asset_name/url are not
-            // UTF-8-validated on the wire, and `as_str()` returns `None`
-            // for a msgpack "str" whose payload is invalid UTF-8 (unlike
-            // `as_slice()`, which returns the raw bytes for both `String`
-            // and `Binary` values regardless of validity).
-            "d" => {
-                if let Some(bytes) = v.as_slice() {
-                    p.unit_name = bytes.to_vec();
-                }
-            }
-            "e" => {
-                if let Some(bytes) = v.as_slice() {
-                    p.asset_name = bytes.to_vec();
-                }
-            }
-            "f" => {
-                if let Some(bytes) = v.as_slice() {
-                    p.url = bytes.to_vec();
-                }
-            }
-            "g" => {
-                if let Some(bytes) = v.as_slice() {
-                    let mut arr = [0u8; 32];
-                    let len = bytes.len().min(32);
-                    arr[..len].copy_from_slice(&bytes[..len]);
-                    p.metadata_hash = Some(arr);
-                }
-            }
-            "h" => {
-                if let Some(bytes) = v.as_slice() {
-                    if bytes.len() == 32 {
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(bytes);
-                        p.manager = Some(Address(arr));
-                    }
-                }
-            }
-            "i" => {
-                if let Some(bytes) = v.as_slice() {
-                    if bytes.len() == 32 {
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(bytes);
-                        p.reserve = Some(Address(arr));
-                    }
-                }
-            }
-            "j" => {
-                if let Some(bytes) = v.as_slice() {
-                    if bytes.len() == 32 {
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(bytes);
-                        p.freeze = Some(Address(arr));
-                    }
-                }
-            }
-            "k" => {
-                if let Some(bytes) = v.as_slice() {
-                    if bytes.len() == 32 {
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(bytes);
-                        p.clawback = Some(Address(arr));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(p)
-}
-
-// Note: pre-PLAN-189 `encode_teal_key_value` (which emitted binary-keyed
-// rmpv::Value::Maps) was deleted in TASK-193 — every TEAL kv write path
-// now flows through `algo_codec::canonical_encode_teal_key_value`, which
-// produces Go's `map[string]TealValue` shape (msgpack STRING keys with
-// raw byte content). `decode_teal_key_value` remains tolerant of both
-// shapes for back-compat with legacy on-disk rows.
-
-fn decode_teal_key_value(val: &rmpv::Value) -> BTreeMap<Vec<u8>, TealValue> {
-    let mut result = BTreeMap::new();
-    if let rmpv::Value::Map(pairs) = val {
-        for (k, v) in pairs {
-            // Canonical Go `map[string]TealValue` writes keys as msgpack
-            // STRINGS holding raw bytes (`rmpv::Utf8String::as_bytes`
-            // returns them regardless of UTF-8 validity). TASK-196
-            // removed the legacy binary-key tolerance — only canonical
-            // shape is accepted.
-            let key_bytes = match k {
-                rmpv::Value::String(s) => s.as_bytes().to_vec(),
-                _ => continue,
-            };
-            if let rmpv::Value::Map(inner) = v {
-                let mut tt = 0u64;
-                let mut ui = 0u64;
-                let mut tb = Vec::new();
-                for (ik, iv) in inner {
-                    match ik.as_str().unwrap_or("") {
-                        "tt" => tt = iv.as_u64().unwrap_or(0),
-                        "ui" => ui = iv.as_u64().unwrap_or(0),
-                        "tb" => {
-                            if let Some(b) = iv.as_slice() {
-                                tb = b.to_vec();
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let tval = match tt {
-                    1 => TealValue::Bytes(tb),
-                    2 => TealValue::Uint(ui),
-                    _ => TealValue::Uint(ui), // default to uint
-                };
-                result.insert(key_bytes, tval);
-            }
-        }
-    }
-    result
+    let d = decode_resource(data)?;
+    Ok(AssetParams {
+        total: d.total,
+        decimals: d.decimals,
+        default_frozen: d.default_frozen,
+        unit_name: d.unit_name,
+        asset_name: d.asset_name,
+        url: d.url,
+        metadata_hash: set(d.metadata_hash),
+        manager: set(d.manager).map(Address),
+        reserve: set(d.reserve).map(Address),
+        freeze: set(d.freeze).map(Address),
+        clawback: set(d.clawback).map(Address),
+    })
 }
 
 pub(crate) fn encode_app_params(p: &AppParams) -> Vec<u8> {
@@ -1673,76 +1477,26 @@ pub fn build_app_resource_data(
 }
 
 pub(crate) fn decode_app_params(data: &[u8], creator: Address) -> Result<AppParams, AlgoError> {
-    let val: rmpv::Value =
-        rmpv::decode::read_value(&mut &data[..]).map_err(|e| AlgoError::Ledger {
-            message: format!("msgpack decode: {e}"),
-        })?;
-    let map = match val {
-        rmpv::Value::Map(m) => m,
-        _ => {
-            return Err(AlgoError::Ledger {
-                message: "expected map for app params".into(),
-            })
-        }
-    };
-
-    let mut p = AppParams {
+    let d = decode_resource(data)?;
+    Ok(AppParams {
         creator,
-        approval_program: Vec::new(),
-        clear_state_program: Vec::new(),
-        global_state: BTreeMap::new(),
-        local_state_schema: StateSchema::default(),
-        global_state_schema: StateSchema::default(),
-        extra_program_pages: 0,
-        ..Default::default()
-    };
-
-    // Canonical Go layout only (TASK-196 removed legacy tolerance):
-    //   q = approval, r = clear_state, s = global_state,
-    //   t = local_state_schema.num_uint, u = local_state_schema.num_byte_slice,
-    //   v = global_state_schema.num_uint, w = global_state_schema.num_byte_slice,
-    //   x = extra_program_pages, A = version, B = size_sponsor,
-    //   C = foreign_box_reads, D = family_box_access.
-    for (k, v) in &map {
-        match k.as_str().unwrap_or("") {
-            "q" => {
-                if let Some(b) = v.as_slice() {
-                    p.approval_program = b.to_vec();
-                }
-            }
-            "r" => {
-                if let Some(b) = v.as_slice() {
-                    p.clear_state_program = b.to_vec();
-                }
-            }
-            "s" => p.global_state = decode_teal_key_value(v),
-            "t" => p.local_state_schema.num_uint = v.as_u64().unwrap_or(0),
-            "u" => p.local_state_schema.num_byte_slice = v.as_u64().unwrap_or(0),
-            "v" => p.global_state_schema.num_uint = v.as_u64().unwrap_or(0),
-            "w" => p.global_state_schema.num_byte_slice = v.as_u64().unwrap_or(0),
-            "x" => {
-                let raw = v.as_u64().unwrap_or(0);
-                p.extra_program_pages = u32::try_from(raw).map_err(|_| AlgoError::Ledger {
-                    message: format!("extra_program_pages {raw} exceeds u32::MAX"),
-                })?;
-            }
-            "A" => p.version = v.as_u64().unwrap_or(0),
-            "B" => {
-                if let Some(b) = v.as_slice() {
-                    if b.len() == 32 {
-                        let mut addr = [0u8; 32];
-                        addr.copy_from_slice(b);
-                        p.size_sponsor = Address(addr);
-                    }
-                }
-            }
-            "C" => p.foreign_box_reads = v.as_bool().unwrap_or(false),
-            "D" => p.family_box_access = v.as_bool().unwrap_or(false),
-            _ => {}
-        }
-    }
-
-    Ok(p)
+        approval_program: d.approval_program,
+        clear_state_program: d.clear_state_program,
+        global_state: decode_teal_key_value(&d.global_state)?,
+        local_state_schema: StateSchema {
+            num_uint: d.local_state_schema_num_uint,
+            num_byte_slice: d.local_state_schema_num_byte_slice,
+        },
+        global_state_schema: StateSchema {
+            num_uint: d.global_state_schema_num_uint,
+            num_byte_slice: d.global_state_schema_num_byte_slice,
+        },
+        extra_program_pages: d.extra_program_pages,
+        version: d.version,
+        size_sponsor: Address(d.size_sponsor),
+        foreign_box_reads: d.foreign_box_reads,
+        family_box_access: d.family_box_access,
+    })
 }
 
 pub(crate) fn encode_app_local_state(s: &AppLocalState) -> Vec<u8> {
@@ -1772,38 +1526,14 @@ pub fn encode_app_local_state_with_round(s: &AppLocalState, update_round: u64) -
 }
 
 pub(crate) fn decode_app_local_state(data: &[u8]) -> Result<AppLocalState, AlgoError> {
-    let val: rmpv::Value =
-        rmpv::decode::read_value(&mut &data[..]).map_err(|e| AlgoError::Ledger {
-            message: format!("msgpack decode: {e}"),
-        })?;
-    let map = match val {
-        rmpv::Value::Map(m) => m,
-        _ => {
-            return Err(AlgoError::Ledger {
-                message: "expected map for app local state".into(),
-            })
-        }
-    };
-
-    let mut s = AppLocalState {
-        schema: StateSchema::default(),
-        key_value: BTreeMap::new(),
-    };
-
-    // Canonical Go layout only (TASK-196 removed legacy tolerance):
-    //   n = schema.num_uint, o = schema.num_byte_slice, p = key_value map.
-    // `s` belongs to app params (global_state) on a combined row, never
-    // to the local-state subset.
-    for (k, v) in map {
-        match k.as_str().unwrap_or("") {
-            "n" => s.schema.num_uint = v.as_u64().unwrap_or(0),
-            "o" => s.schema.num_byte_slice = v.as_u64().unwrap_or(0),
-            "p" => s.key_value = decode_teal_key_value(&v),
-            _ => {}
-        }
-    }
-
-    Ok(s)
+    let d = decode_resource(data)?;
+    Ok(AppLocalState {
+        schema: StateSchema {
+            num_uint: d.schema_num_uint,
+            num_byte_slice: d.schema_num_byte_slice,
+        },
+        key_value: decode_teal_key_value(&d.key_value)?,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -12081,17 +11811,11 @@ mod tests {
         // Go's canonical TealKeyValue encodes raw byte keys as msgpack
         // STRINGS (Go's `string` is a byte sequence, not necessarily
         // UTF-8). Round-trip a key with invalid UTF-8 bytes through the
-        // canonical encoder + the (legacy) decoder.
+        // canonical encoder and the decoder.
         let key = vec![0xff, 0xfe, 0xfd];
-        let mut kv = BTreeMap::new();
-        kv.insert(key.clone(), TealValue::Uint(7));
+        let kv = BTreeMap::from([(key, TealValue::Uint(7))]);
         let encoded = algo_codec::canonical_encode_teal_key_value(&kv);
-        // Wrap it as a Value via rmpv decode and run our decoder.
-        let val = rmpv::decode::read_value(&mut &encoded[..]).expect("decode rmpv");
-        let decoded = decode_teal_key_value(&val);
-        let got = decoded.get(&key);
-        assert!(got.is_some(), "non-UTF-8 key must survive decode");
-        assert!(matches!(got.unwrap(), TealValue::Uint(7)));
+        assert_eq!(decode_teal_key_value(&encoded).unwrap(), kv);
     }
 
     /// Build a canonical app local-state blob using only the local-state
