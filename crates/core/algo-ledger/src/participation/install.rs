@@ -52,6 +52,9 @@
 use rusqlite::Transaction;
 use thiserror::Error;
 
+use super::restore::Error as RestoreError;
+use crate::go_scan::{scan_int, scan_string};
+
 /// Name of the row in the `schema` table tracking the partkey schema version.
 ///
 /// Mirrors `account.PartTableSchemaName`.
@@ -62,19 +65,12 @@ pub const PART_TABLE_SCHEMA_NAME: &str = "parttable";
 /// Mirrors `account.PartTableSchemaVersion`.
 pub const PART_TABLE_SCHEMA_VERSION: i64 = 3;
 
-/// Errors from [`part_install_database`] / [`part_migrate`].
+/// Errors from [`part_install_database`].
 #[derive(Debug, Error)]
 pub enum InstallError {
     /// Underlying sqlite write failure.
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
-    /// The `schema` table is missing, malformed, or reports an unsupported
-    /// version. Mirrors Go's `ErrUnsupportedSchema`.
-    #[error(
-        "unsupported participation file schema version (expected {})",
-        PART_TABLE_SCHEMA_VERSION
-    )]
-    UnsupportedSchema,
 }
 
 /// Install the partkey schema on a fresh DB (idempotent at v3 only — calling
@@ -110,40 +106,37 @@ pub fn part_install_database(tx: &Transaction) -> Result<(), InstallError> {
 ///
 /// Mirrors `account.partMigrate` + `updateDB` (`partInstall.go:73-140`).
 ///
-/// Returns [`InstallError::UnsupportedSchema`] when:
+/// Returns [`RestoreError::UnsupportedSchema`] when:
 ///
 /// - the `schema` table is missing or unreadable, OR
 /// - the `parttable` row is absent, OR
 /// - the post-migration version is not exactly
 ///   [`PART_TABLE_SCHEMA_VERSION`].
-pub fn part_migrate(tx: &Transaction) -> Result<(), InstallError> {
-    let mut versions: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
-    {
-        let mut stmt = tx
-            .prepare("SELECT tablename, version FROM schema")
-            .map_err(|_| InstallError::UnsupportedSchema)?;
-        let rows = stmt
-            .query_map([], |row| {
-                let table: String = row.get(0)?;
-                let version: i64 = row.get(1)?;
-                Ok((table, version))
-            })
-            .map_err(|_| InstallError::UnsupportedSchema)?;
-        for r in rows {
-            let (t, v) = r?;
-            versions.insert(t, v);
-        }
+pub(crate) fn part_migrate(tx: &Transaction) -> Result<(), RestoreError> {
+    // go: "SELECT tablename, version FROM schema", an error of the query
+    // itself is ErrUnsupportedSchema, one while reading a row is not.
+    let mut stmt = tx
+        .prepare("SELECT tablename, version FROM schema")
+        .map_err(|_| RestoreError::UnsupportedSchema)?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|_| RestoreError::UnsupportedSchema)?;
+    let mut versions: std::collections::HashMap<Vec<u8>, i64> = std::collections::HashMap::new();
+    while let Some(row) = rows.next()? {
+        let table = scan_string(row, 0).map_err(RestoreError::Other)?;
+        let version = scan_int(row, 1, "int").map_err(RestoreError::Other)?;
+        versions.insert(table, version);
     }
 
-    let mut part_version = match versions.get(PART_TABLE_SCHEMA_NAME) {
+    let mut part_version = match versions.get(PART_TABLE_SCHEMA_NAME.as_bytes()) {
         Some(v) => *v,
-        None => return Err(InstallError::UnsupportedSchema),
+        None => return Err(RestoreError::UnsupportedSchema),
     };
 
     part_version = update_db(tx, part_version)?;
 
     if part_version != PART_TABLE_SCHEMA_VERSION {
-        return Err(InstallError::UnsupportedSchema);
+        return Err(RestoreError::UnsupportedSchema);
     }
     Ok(())
 }
@@ -153,7 +146,7 @@ pub fn part_migrate(tx: &Transaction) -> Result<(), InstallError> {
 /// Mirrors `account.updateDB` (`partInstall.go:117-140`). Each step ALTERs
 /// the `ParticipationAccount` table and bumps the recorded version. The
 /// migrations are append-only column adds — no data movement.
-fn update_db(tx: &Transaction, mut part_version: i64) -> Result<i64, InstallError> {
+fn update_db(tx: &Transaction, mut part_version: i64) -> Result<i64, RestoreError> {
     if part_version == 1 {
         tx.execute_batch(
             "ALTER TABLE ParticipationAccount ADD keyDilution INTEGER NOT NULL DEFAULT 0",
@@ -373,7 +366,7 @@ mod tests {
         let tx = conn.transaction().unwrap();
         // No `schema` table at all.
         let err = part_migrate(&tx).unwrap_err();
-        assert!(matches!(err, InstallError::UnsupportedSchema));
+        assert!(matches!(err, RestoreError::UnsupportedSchema));
     }
 
     #[test]
@@ -383,6 +376,6 @@ mod tests {
         tx.execute_batch("CREATE TABLE schema (tablename TEXT PRIMARY KEY, version INTEGER);")
             .unwrap();
         let err = part_migrate(&tx).unwrap_err();
-        assert!(matches!(err, InstallError::UnsupportedSchema));
+        assert!(matches!(err, RestoreError::UnsupportedSchema));
     }
 }

@@ -90,6 +90,9 @@ pub enum StateProofPersistError {
     /// indices to rounds. Mirrors Go's `ErrKeyLifetimeIsZero`.
     #[error("key lifetime is zero")]
     KeyLifetimeIsZero,
+    /// The table's version cannot be read.
+    #[error("unable to query version from schema table : {0}")]
+    Version(String),
 }
 
 /// Install the StateProofKeys table on the partkey DB.
@@ -107,19 +110,19 @@ pub enum StateProofPersistError {
 /// invoking this without first installing the partkey schema will get a
 /// `Sqlite` error from the version-row lookup.
 pub fn install_state_proof_table(tx: &Transaction) -> Result<(), StateProofPersistError> {
-    // Look up the existing version row, if any. We deliberately distinguish
-    // "row missing" (NULL via OUTER JOIN-style `query_row` Option) from
-    // "row present at any version" — Go does the same via `sql.ErrNoRows`.
-    let existing: Option<i64> = tx
-        .query_row(
-            "SELECT version FROM schema WHERE tablename = ?1",
-            [MERKLE_SIGNATURE_TABLE_SCHEMA_NAME],
-            |row| row.get::<_, Option<i64>>(0),
-        )
-        .or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            other => Err(other),
-        })?;
+    // No row and a NULL version both mean "install" (go: `sql.ErrNoRows`, an
+    // invalid `sql.NullInt32`); a version that is no int32 is an error.
+    let existing = {
+        let mut stmt = tx.prepare("SELECT version FROM schema where tablename = ?1")?;
+        let mut rows = stmt.query([MERKLE_SIGNATURE_TABLE_SCHEMA_NAME])?;
+        match rows.next()? {
+            Some(row) if !matches!(row.get_ref(0)?, rusqlite::types::ValueRef::Null) => Some(
+                crate::go_scan::scan_int(row, 0, "int32")
+                    .map_err(StateProofPersistError::Version)?,
+            ),
+            _ => None,
+        }
+    };
 
     if let Some(version) = existing {
         if version == MERKLE_SIGNATURE_SCHEMA_VERSION {

@@ -1184,7 +1184,7 @@ impl Tree {
     /// Decode as go's generated `UnmarshalMsg` does; returns the bytes after
     /// the value.
     pub fn from_msgpack(data: &[u8]) -> Result<(Self, &[u8]), String> {
-        crate::msgp::decode("Tree", data, Self::default(), Self::decode_into)
+        crate::msgp::decode(data, Self::default(), Self::decode_into)
     }
 }
 

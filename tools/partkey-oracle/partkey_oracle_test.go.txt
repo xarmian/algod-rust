@@ -1,0 +1,332 @@
+// Copyright (C) 2019-2026 Algorand Foundation Ltd.
+// Modifications Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// algod-rust is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// algod-rust is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with algod-rust.  If not, see <https://www.gnu.org/licenses/>.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Parity oracle of algod-rust issue #2906: which participation key files go
+// reads, what it reads from them and what it changes in them. Every case is a
+// list of SQL statements that makes the file, so that the Rust test can make
+// the same one. See run.sh.
+
+package account
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/algorand/go-algorand/crypto"
+	"github.com/algorand/go-algorand/crypto/merklesignature"
+	"github.com/algorand/go-algorand/data/basics"
+	"github.com/algorand/go-algorand/protocol"
+	"github.com/algorand/go-algorand/util/db"
+)
+
+type partOracleRow struct {
+	Name string   `json:"name"`
+	Base string   `json:"base"`
+	SQL  []string `json:"sql"`
+
+	Err         string   `json:"err,omitempty"`
+	Parent      string   `json:"parent,omitempty"`
+	First       uint64   `json:"first,omitempty"`
+	Last        uint64   `json:"last,omitempty"`
+	KeyDilution uint64   `json:"dilution,omitempty"`
+	VRF         string   `json:"vrf,omitempty"`
+	Voting      string   `json:"voting,omitempty"`
+	StateProof  string   `json:"state_proof,omitempty"`
+	HasSP       bool     `json:"has_state_proof,omitempty"`
+	SPKeys      []string `json:"state_proof_keys,omitempty"`
+
+	// The file afterwards: every schema object and version row.
+	After []string `json:"after"`
+}
+
+func lit(b []byte) string { return "x'" + hex.EncodeToString(b) + "'" }
+
+func oracleExec(t *testing.T, store db.Accessor, stmts []string) {
+	err := store.Atomic(func(ctx context.Context, tx *sql.Tx) error {
+		for _, s := range stmts {
+			if _, err := tx.Exec(s); err != nil {
+				return fmt.Errorf("%s: %w", s, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func oracleAfter(t *testing.T, store db.Accessor) (out []string) {
+	out = []string{}
+	err := store.Atomic(func(ctx context.Context, tx *sql.Tx) error {
+		out = out[:0]
+		for _, q := range []string{
+			"SELECT 'table ' || m.name || ' ' || (SELECT group_concat(name, ',') FROM (SELECT name FROM pragma_table_info(m.name) ORDER BY cid)) FROM sqlite_master m WHERE m.type='table' ORDER BY m.name",
+			"SELECT 'index ' || name FROM sqlite_master WHERE type='index' ORDER BY name",
+			"SELECT 'version ' || quote(tablename) || ' ' || quote(version) FROM schema ORDER BY tablename",
+		} {
+			rows, err := tx.Query(q)
+			if err != nil {
+				continue // no schema table
+			}
+			for rows.Next() {
+				var s string
+				if err := rows.Scan(&s); err != nil {
+					return err
+				}
+				out = append(out, s)
+			}
+			rows.Close()
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestPartkeyOracle(t *testing.T) {
+	f, err := os.Create(os.Getenv("PARTKEY_OUT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	enc := json.NewEncoder(f)
+	dir := t.TempDir()
+
+	// One participation, three state proof keys.
+	src, err := db.MakeErasableAccessor(filepath.Join(dir, "src"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	part, err := FillDBWithParticipationKeys(src, basics.Address{1, 2, 3}, 1, 800, 400)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vrf := protocol.Encode(part.VRF)
+	snap := part.Voting.Snapshot()
+	voting := protocol.Encode(&snap)
+	stateProof := protocol.Encode(part.StateProofSecrets)
+	var keys [][]byte
+	if err := src.Atomic(func(ctx context.Context, tx *sql.Tx) error {
+		rows, err := tx.Query("SELECT key FROM StateProofKeys ORDER BY id")
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var k []byte
+			if err := rows.Scan(&k); err != nil {
+				return err
+			}
+			keys = append(keys, k)
+		}
+		return rows.Err()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	src.Close()
+
+	schema := func(v int) []string {
+		return []string{
+			"CREATE TABLE schema (tablename TEXT PRIMARY KEY, version INTEGER)",
+			fmt.Sprintf("INSERT INTO schema (tablename, version) VALUES ('parttable', %d)", v),
+		}
+	}
+	v3 := append([]string{
+		"CREATE TABLE ParticipationAccount (parent BLOB, vrf BLOB, voting BLOB, firstValid INTEGER, lastValid INTEGER, keyDilution INTEGER NOT NULL DEFAULT 0, stateProof BLOB)",
+		fmt.Sprintf("INSERT INTO ParticipationAccount VALUES (%s, %s, %s, 1, 800, 400, %s)", lit(part.Parent[:]), lit(vrf), lit(voting), lit(stateProof)),
+	}, schema(3)...)
+	bases := map[string][]string{
+		"v3": append(append([]string{}, v3...),
+			"CREATE TABLE StateProofKeys (id INTEGER PRIMARY KEY, round INTEGER, key BLOB)",
+			"CREATE UNIQUE INDEX roundIdx ON StateProofKeys (round)",
+			"INSERT INTO schema (tablename, version) VALUES ('merklesignaturescheme', 1)",
+			fmt.Sprintf("INSERT INTO StateProofKeys VALUES (0, 256, %s)", lit(keys[0])),
+			fmt.Sprintf("INSERT INTO StateProofKeys VALUES (1, 512, %s)", lit(keys[1])),
+			fmt.Sprintf("INSERT INTO StateProofKeys VALUES (2, 768, %s)", lit(keys[2]))),
+		"v3-no-keys-table": v3,
+		"v2": append([]string{
+			"CREATE TABLE ParticipationAccount (parent BLOB, vrf BLOB, voting BLOB, firstValid INTEGER, lastValid INTEGER, keyDilution INTEGER NOT NULL DEFAULT 0)",
+			fmt.Sprintf("INSERT INTO ParticipationAccount VALUES (%s, %s, %s, 1, 800, 400)", lit(part.Parent[:]), lit(vrf), lit(voting)),
+		}, schema(2)...),
+		"v1": append([]string{
+			"CREATE TABLE ParticipationAccount (parent BLOB, vrf BLOB, voting BLOB, firstValid INTEGER, lastValid INTEGER)",
+			fmt.Sprintf("INSERT INTO ParticipationAccount VALUES (%s, %s, %s, 1, 800)", lit(part.Parent[:]), lit(vrf), lit(voting)),
+		}, schema(1)...),
+		"empty": {},
+	}
+	for name, stmts := range bases {
+		if err := enc.Encode(map[string]any{"define": name, "sql": stmts}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	n := 0
+	run := func(name, base string, stmts ...string) {
+		if stmts == nil {
+			stmts = []string{}
+		}
+		row := partOracleRow{Name: name, Base: base, SQL: stmts}
+		store, err := db.MakeErasableAccessor(filepath.Join(dir, fmt.Sprint("case", n)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		n++
+		oracleExec(t, store, append(append([]string{}, bases[base]...), stmts...))
+		p, err := RestoreParticipationWithSecrets(store)
+		if err != nil {
+			row.Err = err.Error()
+		} else {
+			row.Parent = hex.EncodeToString(p.Parent[:])
+			row.First, row.Last, row.KeyDilution = uint64(p.FirstValid), uint64(p.LastValid), p.KeyDilution
+			row.VRF = hex.EncodeToString(append(append([]byte{}, p.VRF.PK[:]...), p.VRF.SK[:]...))
+			s := p.Voting.Snapshot()
+			row.Voting = hex.EncodeToString(protocol.Encode(&s))
+			if p.StateProofSecrets != nil {
+				row.HasSP = true
+				row.StateProof = hex.EncodeToString(protocol.Encode(p.StateProofSecrets))
+				// go divides by the lifetime, so without one it has no list
+				var all []merklesignature.KeyRoundPair
+				if p.StateProofSecrets.KeyLifetime != 0 {
+					all = p.StateProofSecrets.GetAllKeys()
+				}
+				for _, k := range all {
+					h := crypto.Hash(protocol.Encode(k.Key))
+					row.SPKeys = append(row.SPKeys, fmt.Sprintf("%d %x", k.Round, h[:]))
+				}
+			}
+		}
+		row.After = oracleAfter(t, store)
+		if err := enc.Encode(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, b := range []string{"v3", "v3-no-keys-table", "v2", "v1", "empty"} {
+		run("as it is", b)
+	}
+	// The version rows.
+	for _, b := range []string{"v3", "v2", "v1"} {
+		for _, v := range []string{"-1", "0", "1", "2", "3", "4", "'3'", "'x'", "3.0", "2.5", "NULL", "x'33'", "4294967299"} {
+			run("part version "+v, b, "UPDATE schema SET version="+v+" WHERE tablename='parttable'")
+		}
+		run("no part version", b, "DELETE FROM schema WHERE tablename='parttable'")
+		run("no schema table", b, "DROP TABLE schema")
+		run("another table's version", b, "INSERT INTO schema VALUES ('other', 7)")
+		run("another table's version is no number", b, "INSERT INTO schema VALUES ('other', 'x')")
+		run("a version row without a name", b, "INSERT INTO schema VALUES (NULL, 3)")
+		run("a schema table without versions", b, "DROP TABLE schema", "CREATE TABLE schema (tablename TEXT)")
+	}
+	for _, v := range []string{"0", "1", "2", "NULL", "'x'", "'1'", "4294967297"} {
+		for _, b := range []string{"v3", "v3-no-keys-table", "v2"} {
+			run("key table version "+v, b, "INSERT OR REPLACE INTO schema VALUES ('merklesignaturescheme', "+v+")")
+		}
+	}
+	run("no key table version", "v3", "DELETE FROM schema WHERE tablename='merklesignaturescheme'")
+
+	// The rows.
+	run("no account table", "v3", "DROP TABLE ParticipationAccount")
+	run("no account table", "v2", "DROP TABLE ParticipationAccount")
+	run("no row", "v3", "DELETE FROM ParticipationAccount")
+	run("no row", "v1", "DELETE FROM ParticipationAccount")
+	run("two rows", "v3", "INSERT INTO ParticipationAccount SELECT x'09', vrf, voting, 5, 6, 7, NULL FROM ParticipationAccount")
+	run("two rows, the first damaged", "v3", "INSERT INTO ParticipationAccount SELECT * FROM ParticipationAccount", "UPDATE ParticipationAccount SET vrf=x'c1' WHERE rowid=1")
+
+	set := func(col, val string) {
+		run(col+" = "+val[:min(len(val), 40)], "v3", "UPDATE ParticipationAccount SET "+col+"="+val)
+	}
+	for _, v := range []string{"NULL", "x''", "x'010203'", lit(bytes.Repeat([]byte{7}, 31)), lit(bytes.Repeat([]byte{7}, 33)), "'abc'", "12", "1.5"} {
+		set("parent", v)
+	}
+	for _, col := range []string{"firstValid", "lastValid", "keyDilution"} {
+		for _, v := range []string{"NULL", "0", "-1", "'5'", "'x'", "''", "' 5'", "'0x10'", "'1_000'", "'99999999999999999999'", "1.5", "5.0", "1e30", "x'35'", "x''", "9223372036854775807"} {
+			if v == "NULL" && col == "keyDilution" {
+				continue // NOT NULL
+			}
+			set(col, v)
+		}
+	}
+	// The msgpack columns: cut, extended and changed encodings.
+	var pk crypto.VrfPubkey
+	copy(pk[:], bytes.Repeat([]byte{9}, 32))
+	other := crypto.VRFSecrets{PK: pk, SK: part.VRF.SK}
+	hdr := func(b []byte) []byte { return append([]byte{}, b...) }
+	vrfCases := [][]byte{{}, {0x80}, {0xc0}, {0x90}, {0xc1}, {0x81}, vrf[1:], protocol.Encode(&other),
+		append([]byte{0xde, 0x00, 0x02}, vrf[1:]...),
+		append([]byte{0x81}, vrf[1:38]...),
+		append([]byte{0x81}, vrf[38:]...),
+		append(append([]byte{0x82}, vrf[38:]...), vrf[1:38]...),
+		append(append(append([]byte{0x83}, vrf[1:]...), 0xa1, 'x'), 0xc0),
+		append(append([]byte{0x92}, vrf[4:38]...), vrf[41:]...),
+	}
+	short := hdr(vrf)
+	short[5] = 0x1f
+	vrfCases = append(vrfCases, append(short[:6+31], short[6+32:]...))
+	seed := hdr(vrf)
+	seed[45] ^= 0xff
+	vrfCases = append(vrfCases, seed)
+	all := map[string][]byte{"vrf": vrf, "voting": voting, "stateProof": stateProof}
+	for _, col := range []string{"vrf", "voting", "stateProof"} {
+		set(col, "NULL")
+		set(col, "5")
+		set(col, "'abc'")
+		raw := all[col]
+		cases := [][]byte{{}, {0x80}, {0xc0}, {0x90}, {0xc1}, {0x81, 0xa1, 'x', 0xc0}, append(hdr(raw), 0), append(hdr(raw), raw...),
+			append(append(hdr(raw), 0xa1, 'x'), 0xc0)}
+		if col == "vrf" {
+			cases = append(cases, vrfCases...)
+		}
+		for i := 0; i < 24; i++ {
+			cases = append(cases, raw[:len(raw)*i/24])
+		}
+		for i := 0; i < 24; i++ {
+			c := hdr(raw)
+			c[i] ^= 0x41
+			cases = append(cases, c)
+		}
+		for _, c := range cases {
+			set(col, lit(c))
+		}
+	}
+
+	// The state proof keys.
+	run("no key rows", "v3", "DELETE FROM StateProofKeys")
+	run("first key gone", "v3", "DELETE FROM StateProofKeys WHERE id=0")
+	run("last key gone", "v3", "DELETE FROM StateProofKeys WHERE id=2")
+	run("keys in another order", "v3", "UPDATE StateProofKeys SET id=10 WHERE id=0")
+	run("rounds in another order", "v3", "UPDATE StateProofKeys SET round=9999 WHERE id=0")
+	run("a key without a round", "v3", "UPDATE StateProofKeys SET round=NULL WHERE id=1")
+	run("keys but no state proof", "v3", "UPDATE ParticipationAccount SET stateProof=NULL", "UPDATE StateProofKeys SET key=NULL")
+	run("no key table", "v3", "DROP TABLE StateProofKeys")
+	run("a key table without keys column", "v3", "DROP TABLE StateProofKeys", "CREATE TABLE StateProofKeys (id INTEGER)")
+	for _, v := range []string{"NULL", "x''", "x'80'", "x'c0'", "x'c1'", "x'90'", "5", "'abc'",
+		lit(keys[1][:100]), lit(keys[1][:len(keys[1])-1]), lit(append(hdr(keys[1]), 0)), lit(keys[1][1:])} {
+		run("key = "+v[:min(len(v), 40)], "v3", "UPDATE StateProofKeys SET key="+v+" WHERE id=1")
+	}
+}

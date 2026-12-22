@@ -177,7 +177,7 @@ pub fn cred_for(v: &Voter, step: algo_agreement::Step) -> UnauthenticatedCredent
         period: Period(0),
         step,
     };
-    let (proof, _) = v.vrf.sk.prove(&hash_rep(&sel));
+    let (proof, _) = v.vrf.sk.prove(&hash_rep(&sel)).unwrap();
     UnauthenticatedCredential::new(proof.0)
 }
 

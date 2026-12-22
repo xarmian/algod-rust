@@ -45,8 +45,7 @@ pub use fill::{
     fill_db_with_participation_keys, fill_db_with_participation_keys_bounded, FillError,
 };
 pub use install::{
-    part_install_database, part_migrate, InstallError, PART_TABLE_SCHEMA_NAME,
-    PART_TABLE_SCHEMA_VERSION,
+    part_install_database, InstallError, PART_TABLE_SCHEMA_NAME, PART_TABLE_SCHEMA_VERSION,
 };
 pub use persist::{persist_new_parent, persist_participation, PersistError};
 pub use registration_txn::generate_registration_transaction;
@@ -222,19 +221,6 @@ impl ParticipationKeyIdentity {
     }
 }
 
-/// Expand a 32-byte VRF seed to Go's 64-byte `VrfPrivkey` format.
-///
-/// Go's libsodium-based VRF stores the private key as `seed || pubkey` (64 bytes).
-/// Rust stores only the 32-byte seed. This function derives the public key
-/// from the seed and concatenates them.
-pub fn expand_vrf_privkey(seed: &[u8; 32]) -> [u8; 64] {
-    let pk = algo_consensus_crypto::VrfPrivkey::from_seed(*seed).pubkey();
-    let mut expanded = [0u8; 64];
-    expanded[..32].copy_from_slice(seed);
-    expanded[32..].copy_from_slice(&pk.0);
-    expanded
-}
-
 // ── Participation ──────────────────────────────────────────────────────────
 
 /// A set of secrets allowing a root account to participate in consensus.
@@ -267,11 +253,10 @@ impl Participation {
     ///
     /// Matches Go's `Participation.ID()` method.
     pub fn id(&self) -> ParticipationID {
-        let vrf_sk_expanded = expand_vrf_privkey(self.vrf.sk.seed());
         let vote_id = self.voting.verifier();
         let identity = ParticipationKeyIdentity {
             parent: self.parent,
-            vrf_sk: vrf_sk_expanded,
+            vrf_sk: *self.vrf.sk.as_bytes(),
             vote_id,
             first_valid: self.first_valid,
             last_valid: self.last_valid,
@@ -837,17 +822,6 @@ mod tests {
     }
 
     #[test]
-    fn test_expand_vrf_privkey() {
-        let seed = [42u8; 32];
-        let expanded = expand_vrf_privkey(&seed);
-        // First 32 bytes are the seed.
-        assert_eq!(&expanded[..32], &seed);
-        // Last 32 bytes are the derived public key.
-        let pk = algo_consensus_crypto::VrfPrivkey::from_seed(seed).pubkey();
-        assert_eq!(&expanded[32..], &pk.0);
-    }
-
-    #[test]
     fn test_participation_key_identity_encode_all_zeros() {
         // With all zero fields, the canonical encoding should be an empty map.
         let identity = ParticipationKeyIdentity {
@@ -866,7 +840,7 @@ mod tests {
     #[test]
     fn test_participation_key_identity_id_deterministic() {
         let seed = [7u8; 32];
-        let expanded = expand_vrf_privkey(&seed);
+        let expanded = *algo_consensus_crypto::VrfPrivkey::from_seed(seed).as_bytes();
         let identity = ParticipationKeyIdentity {
             parent: Address([1u8; 32]),
             vrf_sk: expanded,

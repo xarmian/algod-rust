@@ -252,7 +252,7 @@ impl VrfCorruption {
             Self::FlipResponse => p[48] ^= 0x01,
             Self::ForeignKey(seed) => {
                 let other = VrfKeypair::from_seed(seed);
-                p = other.sk.prove(alpha).0 .0;
+                p = other.sk.prove(alpha).unwrap().0 .0;
             }
         }
         p
@@ -399,7 +399,7 @@ fn honest_credential(
     secrets: &ParticipationSecrets,
 ) -> UnauthenticatedCredential {
     let alpha = hash_rep(&ctx.selector());
-    let (proof, _) = secrets.vrf.sk.prove(&alpha);
+    let (proof, _) = secrets.vrf.sk.prove(&alpha).unwrap();
     UnauthenticatedCredential::new(proof.0)
 }
 
@@ -977,7 +977,7 @@ mod tests {
         let c = ctx(SOFT, value());
         let v = build_vote(&c, &s, VoteFault::None).unwrap();
         let alpha = hash_rep(&c.selector());
-        let expected = s.vrf.sk.prove(&alpha).0 .0;
+        let expected = s.vrf.sk.prove(&alpha).unwrap().0 .0;
         assert_eq!(v.cred.proof, expected);
         assert_eq!(&alpha[..2], b"AS");
     }

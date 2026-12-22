@@ -232,7 +232,7 @@ fn vrf_parity_vs_go_algorand() {
         }
 
         // 2. prove: Rust proof byte-identical to Go proof.
-        let (rust_proof, rust_output) = sk.prove(&alpha);
+        let (rust_proof, rust_output) = sk.prove(&alpha).unwrap();
         if rust_proof.0.as_slice() != go_proof.as_slice() {
             let off = first_diff(&go_proof, &rust_proof.0).expect("lens differ or all match");
             fail_divergence(&rec, "prove", &go_proof, &rust_proof.0, off);

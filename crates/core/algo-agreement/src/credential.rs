@@ -569,7 +569,7 @@ mod tests {
         selector: &Selector,
     ) -> UnauthenticatedCredential {
         let vrf_message = hash_rep(selector);
-        let (proof, _) = kp.sk.prove(&vrf_message);
+        let (proof, _) = kp.sk.prove(&vrf_message).unwrap();
         UnauthenticatedCredential::new(*proof.as_bytes())
     }
 

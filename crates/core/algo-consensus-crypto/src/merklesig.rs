@@ -146,7 +146,7 @@ impl FalconSigner {
     /// Decode as go's generated `UnmarshalMsg` does; returns the bytes after
     /// the value.
     pub fn from_msgpack(data: &[u8]) -> Result<(Self, &[u8]), String> {
-        crate::msgp::decode("FalconSigner", data, Self::default(), |rd, s| {
+        crate::msgp::decode(data, Self::default(), |rd, s| {
             let mut keys = struct_keys(rd, s, "crypto.Falcon1024Signer")?;
             while let Some(key) = keys.next(rd)? {
                 match key {
@@ -278,7 +278,7 @@ impl Verifier {
     /// Decode as go's generated `UnmarshalMsg` does; returns the bytes after
     /// the value.
     pub fn from_msgpack(data: &[u8]) -> Result<(Self, &[u8]), String> {
-        crate::msgp::decode("Verifier", data, Self::default(), |rd, s| {
+        crate::msgp::decode(data, Self::default(), |rd, s| {
             let mut keys = struct_keys(rd, s, "merklesignature.Verifier")?;
             while let Some(key) = keys.next(rd)? {
                 match key {
@@ -490,15 +490,11 @@ impl Signature {
     /// and `vkey` is required (`codec:"vkey,required"`, go v5.1.2). Returns the
     /// bytes after the value.
     pub fn from_msgpack(data: &[u8]) -> Result<(Self, &[u8]), String> {
-        let (wire, rest) = crate::msgp::decode(
-            "Signature",
-            data,
-            algo_types::MerkleSignature::default(),
-            |rd, s| {
+        let (wire, rest) =
+            crate::msgp::decode(data, algo_types::MerkleSignature::default(), |rd, s| {
                 *s = algo_types::MerkleSignature::decode_from_reader(rd)?;
                 Ok(())
-            },
-        )?;
+            })?;
         Ok((Self::from_wire(Some(&wire))?, rest))
     }
 
@@ -610,7 +606,7 @@ impl SignerContext {
     /// Decode as go's generated `UnmarshalMsg` does; returns the bytes after
     /// the value.
     pub fn from_msgpack(data: &[u8]) -> Result<(Self, &[u8]), String> {
-        crate::msgp::decode("SignerContext", data, Self::default(), |rd, s| {
+        crate::msgp::decode(data, Self::default(), |rd, s| {
             let mut keys = struct_keys(rd, s, "merklesignature.SignerContext")?;
             while let Some(key) = keys.next(rd)? {
                 match key {
@@ -1360,7 +1356,7 @@ mod tests {
         let encoded = Signature::default().to_msgpack();
         assert_eq!(encoded, vec![0x80]);
         let err = Signature::from_msgpack(&encoded).unwrap_err();
-        assert_eq!(err, "Signature: missing required field 'vkey'");
+        assert_eq!(err, "missing required field 'vkey'");
     }
 
     #[test]

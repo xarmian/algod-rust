@@ -325,7 +325,8 @@ fn make_wallet(
         // other failure to load an existing file is an error (never silently
         // replace a user's key)
         let reused = if part_path.exists() {
-            let db = ErasableDb::open(&part_path).map_err(|e| {
+            // go `loadPartKeys` opens it read-only, so an older file is an error
+            let db = ErasableDb::open_read_only(&part_path).map_err(|e| {
                 GenError::Msg(format!(
                     "couldn't load existing participation file {}: {e}",
                     part_path.display()
@@ -333,8 +334,7 @@ fn make_wallet(
             })?;
             match restore_participation(&db) {
                 Ok(p) => Some(p),
-                Err(RestoreError::Empty) => None,
-                Err(RestoreError::Sqlite(e)) if e.to_string().contains("no such table") => None,
+                Err(RestoreError::UnsupportedSchema) => None,
                 Err(e) => {
                     return err(format!(
                         "couldn't restore existing participation file {}: {e}",

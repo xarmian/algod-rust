@@ -24,17 +24,15 @@
 
 /// Decode one value from the start of `data` and return the bytes after it,
 /// which go ignores (`protocol.DecodeMsgp`).
-pub(crate) fn decode<'a, T>(
-    what: &str,
-    data: &'a [u8],
+pub(crate) fn decode<T>(
+    data: &[u8],
     zero: T,
     decode_into: impl FnOnce(&mut &[u8], &mut T) -> algo_error::Result<()>,
-) -> Result<(T, &'a [u8]), String> {
+) -> Result<(T, &[u8]), String> {
     let _session = algo_types::go_msgp::decode_session();
     let (mut rd, mut value) = (data, zero);
     decode_into(&mut rd, &mut value).map_err(|e| {
-        let why = std::error::Error::source(&e).map(|s| s.to_string());
-        format!("{what}: {}", why.unwrap_or_else(|| e.to_string()))
+        std::error::Error::source(&e).map_or_else(|| e.to_string(), |s| s.to_string())
     })?;
     Ok((value, rd))
 }

@@ -434,7 +434,7 @@ fn go_unescape(s: &[u8], mode: Enc) -> Result<Vec<u8>, String> {
 /// printable runes as they are, the usual escapes, `\xNN` for ASCII control
 /// bytes and for every byte of an invalid sequence, `\uNNNN` / `\UNNNNNNNN` for
 /// non-printable runes. Go's `IsPrint` is [`go_is_print`].
-pub(crate) fn go_quote_bytes(mut b: &[u8]) -> String {
+pub fn go_quote_bytes(mut b: &[u8]) -> String {
     let mut out = String::with_capacity(b.len() + 2);
     out.push('"');
     while !b.is_empty() {

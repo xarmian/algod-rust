@@ -36,6 +36,9 @@
 //! 9. proof = Gamma_bytes || c_bytes(16) || s_bytes(32)
 //! 10. output = SHA-512(suite || 0x03 || cofactor_Gamma)
 
+use algo_types::go_msgp::{
+    no_matching_field_error, read_fixed_bytes_into_go_compat, struct_keys_with,
+};
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::Scalar;
 use rand::Rng;
@@ -45,9 +48,10 @@ use zeroize::{Zeroize, Zeroizing};
 /// Suite byte for ECVRF-ED25519-SHA512-Elligator2 (draft-irtf-cfrg-vrf-03).
 const SUITE: u8 = 0x04;
 
-/// A 32-byte VRF seed (secret entropy).
+/// A VRF secret key as libsodium keeps it: the 32-byte seed, then the public
+/// key (go `crypto.VrfPrivkey`).
 #[derive(Clone)]
-pub struct VrfPrivkey([u8; 32]);
+pub struct VrfPrivkey([u8; 64]);
 
 impl Drop for VrfPrivkey {
     fn drop(&mut self) {
@@ -488,8 +492,7 @@ pub fn proof_to_hash(gamma: &EdwardsPoint) -> [u8; 64] {
 /// 1. h = SHA-512(seed)
 /// 2. x_scalar = h[0..32] with clamping (h[0] &= 248, h[31] &= 127, h[31] |= 64)
 /// 3. truncated_hashed_sk = h[32..64]
-/// 4. pk = compress(x_scalar * B)
-fn expand_sk(seed: &[u8; 32]) -> (Scalar, Zeroizing<[u8; 32]>, [u8; 32]) {
+fn expand_seed(seed: &[u8; 32]) -> ExpandedSeed {
     let h = Zeroizing::new(<[u8; 64]>::from(Sha512::digest(seed)));
 
     // Clamp the scalar (ed25519 style)
@@ -507,11 +510,22 @@ fn expand_sk(seed: &[u8; 32]) -> (Scalar, Zeroizing<[u8; 32]>, [u8; 32]) {
     // in the prime-order subgroup (H has cofactor cleared), so x*P = (x mod L)*P.
     let x_scalar = Scalar::from_bytes_mod_order(x_bytes);
 
-    // Derive public key: Y = x * B
-    let y_point = EdwardsPoint::mul_base(&x_scalar);
-    let pk_bytes = y_point.compress().to_bytes();
+    ExpandedSeed {
+        x_scalar,
+        truncated_hash: truncated,
+    }
+}
 
-    (x_scalar, truncated, pk_bytes)
+struct ExpandedSeed {
+    x_scalar: Scalar,
+    truncated_hash: Zeroizing<[u8; 32]>,
+}
+
+impl ExpandedSeed {
+    /// Y = x * B
+    fn public_key(&self) -> [u8; 32] {
+        EdwardsPoint::mul_base(&self.x_scalar).compress().to_bytes()
+    }
 }
 
 // ============================================================================
@@ -664,24 +678,32 @@ pub fn vrf_verify(pk_bytes: &[u8; 32], pi_bytes: &[u8; 80], alpha: &[u8]) -> Opt
 impl VrfPrivkey {
     /// Create a VRF private key from a 32-byte seed.
     pub fn from_seed(seed: [u8; 32]) -> Self {
-        VrfPrivkey(seed)
+        let mut sk = [0u8; 64];
+        sk[..32].copy_from_slice(&seed);
+        sk[32..].copy_from_slice(&expand_seed(&seed).public_key());
+        VrfPrivkey(sk)
+    }
+
+    /// The 64 bytes: seed, then public key.
+    pub fn as_bytes(&self) -> &[u8; 64] {
+        &self.0
     }
 
     /// Return the raw 32-byte seed.
     pub fn seed(&self) -> &[u8; 32] {
-        &self.0
+        self.0.first_chunk().expect("a secret key has 64 bytes")
     }
 
-    /// Derive the corresponding public key.
+    /// The public key kept in the secret key (libsodium's
+    /// `crypto_vrf_sk_to_pk`).
     pub fn pubkey(&self) -> VrfPubkey {
-        let (_, _, pk_bytes) = expand_sk(&self.0);
-        VrfPubkey(pk_bytes)
+        VrfPubkey(*self.0.last_chunk().expect("a secret key has 64 bytes"))
     }
 
     /// Produce a VRF proof and output for the given message.
     ///
     /// This follows ECVRF-IETF-draft-03 section 5.1 exactly:
-    /// 1. Expand seed to (x, truncated_hash, pk)
+    /// 1. Expand seed to (x, truncated_hash); pk is the key's own
     /// 2. H = hash_to_curve(pk, alpha)
     /// 3. Gamma = x * H
     /// 4. k = nonce_gen(truncated_hash, H_compressed)
@@ -690,9 +712,19 @@ impl VrfPrivkey {
     /// 7. s = c*x + k (mod q)
     /// 8. proof = Gamma || c || s
     /// 9. output = SHA-512(suite || 0x03 || 8*Gamma)
+    ///
+    /// `None` if the key's public half is no point (go's `ok == false`).
     #[must_use]
-    pub fn prove(&self, alpha: &[u8]) -> (VrfProof, VrfOutput) {
-        let (x_scalar, truncated_hash, pk_bytes) = expand_sk(&self.0);
+    pub fn prove(&self, alpha: &[u8]) -> Option<(VrfProof, VrfOutput)> {
+        let pk = self.pubkey().0;
+        if !is_canonical_point_encoding(&pk) {
+            return None;
+        }
+        let pk_bytes = CompressedEdwardsY(pk).decompress()?.compress().to_bytes();
+        let ExpandedSeed {
+            x_scalar,
+            truncated_hash,
+        } = expand_seed(self.seed());
 
         // Hash to curve: H = elligator2(SHA-512(suite || 0x01 || pk || alpha))
         let h_bytes = hash_to_curve(&pk_bytes, alpha);
@@ -730,7 +762,7 @@ impl VrfPrivkey {
         // Output hash
         let output = proof_to_hash(&gamma_point);
 
-        (VrfProof(pi), VrfOutput(output))
+        Some((VrfProof(pi), VrfOutput(output)))
     }
 }
 
@@ -796,6 +828,32 @@ impl VrfKeypair {
         let sk = VrfPrivkey::from_seed(seed);
         let pk = sk.pubkey();
         VrfKeypair { pk, sk }
+    }
+
+    /// go's zero `crypto.VRFSecrets`.
+    fn zero() -> Self {
+        VrfKeypair {
+            pk: VrfPubkey([0; 32]),
+            sk: VrfPrivkey([0; 64]),
+        }
+    }
+
+    /// Decode a `crypto.VRFSecrets` as go's generated `UnmarshalMsg` does:
+    /// the two keys are read as they are, whether they belong together or not.
+    /// Bytes after the value are ignored.
+    pub fn from_msgpack(data: &[u8]) -> Result<Self, String> {
+        let (keys, _) = crate::msgp::decode(data, Self::zero(), |rd, s| {
+            let mut keys = struct_keys_with(rd, s, Self::zero, "crypto.VRFSecrets")?;
+            while let Some(key) = keys.next(rd)? {
+                match key {
+                    b"PK" => read_fixed_bytes_into_go_compat(rd, &mut s.pk.0)?,
+                    b"SK" => read_fixed_bytes_into_go_compat(rd, &mut s.sk.0)?,
+                    other => return Err(no_matching_field_error(other)),
+                }
+            }
+            Ok(())
+        })?;
+        Ok(keys)
     }
 
     /// Generate a random keypair using the OS RNG.
@@ -876,7 +934,7 @@ mod tests {
         let seed: [u8; 32] = hex_to_bytes(TV1_SK_SEED).try_into().unwrap();
         let sk = VrfPrivkey::from_seed(seed);
         let alpha = hex_to_bytes(TV1_ALPHA);
-        let (proof, output) = sk.prove(&alpha);
+        let (proof, output) = sk.prove(&alpha).unwrap();
 
         assert_eq!(
             bytes_to_hex(&proof.0),
@@ -895,7 +953,7 @@ mod tests {
         let seed: [u8; 32] = hex_to_bytes(TV2_SK_SEED).try_into().unwrap();
         let sk = VrfPrivkey::from_seed(seed);
         let alpha = hex_to_bytes(TV2_ALPHA);
-        let (proof, output) = sk.prove(&alpha);
+        let (proof, output) = sk.prove(&alpha).unwrap();
 
         assert_eq!(
             bytes_to_hex(&proof.0),
@@ -914,7 +972,7 @@ mod tests {
         let seed: [u8; 32] = hex_to_bytes(TV1_SK_SEED).try_into().unwrap();
         let kp = VrfKeypair::from_seed(seed);
         let alpha = hex_to_bytes(TV1_ALPHA);
-        let (proof, output) = kp.sk.prove(&alpha);
+        let (proof, output) = kp.sk.prove(&alpha).unwrap();
 
         let verified = kp.pk.verify(&proof, &alpha);
         assert!(verified.is_some(), "Proof should verify against own pubkey");
@@ -930,7 +988,7 @@ mod tests {
         let seed: [u8; 32] = hex_to_bytes(TV2_SK_SEED).try_into().unwrap();
         let kp = VrfKeypair::from_seed(seed);
         let alpha = hex_to_bytes(TV2_ALPHA);
-        let (proof, output) = kp.sk.prove(&alpha);
+        let (proof, output) = kp.sk.prove(&alpha).unwrap();
 
         let verified = kp.pk.verify(&proof, &alpha);
         assert!(verified.is_some(), "Proof should verify against own pubkey");
@@ -956,7 +1014,7 @@ mod tests {
         for (idx, seed) in seeds.iter().enumerate() {
             let kp = VrfKeypair::from_seed(*seed);
             let msg = format!("test message {}", idx);
-            let (proof, output) = kp.sk.prove(msg.as_bytes());
+            let (proof, output) = kp.sk.prove(msg.as_bytes()).unwrap();
 
             let verified = kp.pk.verify(&proof, msg.as_bytes());
             assert!(
@@ -994,8 +1052,8 @@ mod tests {
     fn test_prove_deterministic() {
         let seed = [42u8; 32];
         let sk = VrfPrivkey::from_seed(seed);
-        let (proof1, output1) = sk.prove(b"hello");
-        let (proof2, output2) = sk.prove(b"hello");
+        let (proof1, output1) = sk.prove(b"hello").unwrap();
+        let (proof2, output2) = sk.prove(b"hello").unwrap();
         assert_eq!(proof1.0, proof2.0, "Prove should be deterministic");
         assert_eq!(output1.0, output2.0, "Output should be deterministic");
     }
@@ -1004,7 +1062,7 @@ mod tests {
     fn test_proof_to_hash_matches_output() {
         let seed = [7u8; 32];
         let sk = VrfPrivkey::from_seed(seed);
-        let (proof, output) = sk.prove(b"test");
+        let (proof, output) = sk.prove(b"test").unwrap();
         let hash = proof.to_hash();
         assert!(hash.is_some(), "to_hash should succeed");
         assert_eq!(
@@ -1018,7 +1076,7 @@ mod tests {
     fn test_hash_to_u64() {
         let seed = [1u8; 32];
         let sk = VrfPrivkey::from_seed(seed);
-        let (_, output) = sk.prove(b"sortition");
+        let (_, output) = sk.prove(b"sortition").unwrap();
         let h = output.hash_to_u64();
         // Just check it's the first 8 bytes as LE u64
         let expected = u64::from_le_bytes(output.0[0..8].try_into().unwrap());
@@ -1037,7 +1095,7 @@ mod tests {
     fn test_verify_rejects_corrupted_proof() {
         let seed = [99u8; 32];
         let kp = VrfKeypair::from_seed(seed);
-        let (mut proof, _) = kp.sk.prove(b"msg");
+        let (mut proof, _) = kp.sk.prove(b"msg").unwrap();
         proof.0[10] ^= 0xff; // corrupt
         let result = kp.pk.verify(&proof, b"msg");
         assert!(result.is_none(), "Corrupted proof should fail verification");
