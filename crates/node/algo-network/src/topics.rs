@@ -73,28 +73,24 @@ pub const ERROR_KEY: &str = "Error";
 /// Errors arising from Topics encoding / decoding.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TopicsError {
-    #[error("could not read the number of topics")]
+    #[error("UnmarshallTopics: could not read the number of topics")]
     MissingTopicCount,
 
-    #[error("number of topics {0} exceeds maximum of {MAX_TOPICS}")]
+    #[error("UnmarshallTopics: number of topics {0} is greater than 32")]
     TooManyTopics(u64),
 
-    #[error("could not read the key length")]
+    #[error("UnmarshallTopics: could not read the key length")]
     MissingKeyLength,
 
-    #[error("invalid key: length {0} (must be 1..={MAX_KEY_LENGTH} and fit in buffer)")]
-    InvalidKey(u64),
+    /// The key length is 0, above 64, or runs past the buffer.
+    #[error("UnmarshallTopics: could not read the key")]
+    InvalidKey,
 
-    #[error("could not read the data length")]
-    MissingDataLength,
+    /// The data length is missing or above the largest message.
+    #[error("UnmarshallTopics: could not read the data length")]
+    InvalidDataLength,
 
-    #[error("data length {0} exceeds maximum message length")]
-    DataTooLarge(u64),
-
-    #[error("topic key is not valid UTF-8")]
-    InvalidKeyEncoding,
-
-    #[error("data larger than remaining buffer")]
+    #[error("UnmarshallTopics: data larger than buffer size")]
     BufferUnderflow,
 }
 
@@ -104,7 +100,7 @@ pub enum TopicsError {
 
 /// Encode a `u64` as an unsigned variable-length integer (LEB128) and append
 /// to `buf`. Returns the number of bytes written.
-fn put_uvarint(buf: &mut Vec<u8>, mut value: u64) -> usize {
+pub(crate) fn put_uvarint(buf: &mut Vec<u8>, mut value: u64) -> usize {
     let start = buf.len();
     loop {
         let mut byte = (value & 0x7F) as u8;
@@ -123,7 +119,7 @@ fn put_uvarint(buf: &mut Vec<u8>, mut value: u64) -> usize {
 /// Decode an unsigned variable-length integer from `buf`.
 /// Returns `(value, bytes_consumed)` or `None` if the buffer is malformed
 /// (truncated or overflows u64).
-fn read_uvarint(buf: &[u8]) -> Option<(u64, usize)> {
+pub(crate) fn read_uvarint(buf: &[u8]) -> Option<(u64, usize)> {
     let mut value: u64 = 0;
     let mut shift: u32 = 0;
     for (i, &byte) in buf.iter().enumerate() {
@@ -145,16 +141,16 @@ fn read_uvarint(buf: &[u8]) -> Option<(u64, usize)> {
 // Topic / Topics types
 // ---------------------------------------------------------------------------
 
-/// A single key-value topic.
+/// A single key-value topic. The key is any bytes, as a go string is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Topic {
-    pub key: String,
+    pub key: Vec<u8>,
     pub data: Vec<u8>,
 }
 
 impl Topic {
     /// Create a new topic.
-    pub fn new(key: impl Into<String>, data: impl Into<Vec<u8>>) -> Self {
+    pub fn new(key: impl Into<Vec<u8>>, data: impl Into<Vec<u8>>) -> Self {
         Self {
             key: key.into(),
             data: data.into(),
@@ -200,7 +196,7 @@ impl Topics {
         put_uvarint(&mut buf, self.0.len() as u64);
         for t in &self.0 {
             put_uvarint(&mut buf, t.key.len() as u64);
-            buf.extend_from_slice(t.key.as_bytes());
+            buf.extend_from_slice(&t.key);
             put_uvarint(&mut buf, t.data.len() as u64);
             buf.extend_from_slice(&t.data);
         }
@@ -225,19 +221,18 @@ impl Topics {
 
             // Validate key length
             if key_len == 0 || key_len > MAX_KEY_LENGTH || idx + key_len as usize > buffer.len() {
-                return Err(TopicsError::InvalidKey(key_len));
+                return Err(TopicsError::InvalidKey);
             }
-            let key = String::from_utf8(buffer[idx..idx + key_len as usize].to_vec())
-                .map_err(|_| TopicsError::InvalidKeyEncoding)?;
+            let key = buffer[idx..idx + key_len as usize].to_vec();
             idx += key_len as usize;
 
             // Read data length
             let (data_len, nr) =
-                read_uvarint(&buffer[idx..]).ok_or(TopicsError::MissingDataLength)?;
+                read_uvarint(&buffer[idx..]).ok_or(TopicsError::InvalidDataLength)?;
             idx += nr;
 
             if data_len > MAX_MESSAGE_LENGTH as u64 {
-                return Err(TopicsError::DataTooLarge(data_len));
+                return Err(TopicsError::InvalidDataLength);
             }
 
             if idx + data_len as usize > buffer.len() {
@@ -257,7 +252,7 @@ impl Topics {
     pub fn get_value(&self, key: &str) -> Option<&[u8]> {
         self.0
             .iter()
-            .find(|t| t.key == key)
+            .find(|t| t.key == key.as_bytes())
             .map(|t| t.data.as_slice())
     }
 }
@@ -399,7 +394,7 @@ mod tests {
         put_uvarint(&mut buf, 0); // data length 0
 
         let err = Topics::unmarshal(&buf).unwrap_err();
-        assert!(matches!(err, TopicsError::InvalidKey(65)));
+        assert!(matches!(err, TopicsError::InvalidKey));
     }
 
     #[test]
@@ -410,7 +405,7 @@ mod tests {
         put_uvarint(&mut buf, 0); // key length 0
 
         let err = Topics::unmarshal(&buf).unwrap_err();
-        assert!(matches!(err, TopicsError::InvalidKey(0)));
+        assert!(matches!(err, TopicsError::InvalidKey));
     }
 
     #[test]
@@ -423,7 +418,7 @@ mod tests {
         put_uvarint(&mut buf, MAX_MESSAGE_LENGTH as u64 + 1); // data length too big
 
         let err = Topics::unmarshal(&buf).unwrap_err();
-        assert!(matches!(err, TopicsError::DataTooLarge(_)));
+        assert!(matches!(err, TopicsError::InvalidDataLength));
     }
 
     #[test]
@@ -478,10 +473,10 @@ mod tests {
     #[test]
     fn max_key_length_accepted() {
         let long_key = "a".repeat(MAX_KEY_LENGTH as usize);
-        let topics = Topics::from_vec(vec![Topic::new(&long_key, b"val".to_vec())]);
+        let topics = Topics::from_vec(vec![Topic::new(long_key.as_str(), b"val".to_vec())]);
         let bytes = topics.marshal();
         let decoded = Topics::unmarshal(&bytes).unwrap();
-        assert_eq!(decoded.0[0].key, long_key);
+        assert_eq!(decoded.0[0].key, long_key.as_bytes());
     }
 
     #[test]
