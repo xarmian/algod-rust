@@ -29,7 +29,7 @@
 #[path = "common/lsig_cases.rs"]
 mod lsig_cases;
 
-use algo_codec::{decode_logicsig, decode_logicsig_go, decode_multisig, decode_multisig_go};
+use algo_codec::{decode_logicsig_go, decode_multisig_go};
 use lsig_cases::mp;
 
 fn sub(pk: Option<Vec<u8>>, s: Option<Vec<u8>>) -> Vec<u8> {
@@ -147,28 +147,10 @@ fn multisig_rejection_carries_go_msgp_error_text() {
     assert_eq!(text("unknown key"), "Unknown field: zzz");
 }
 
-#[test]
-fn serde_multisig_decode_is_not_go() {
-    let unknown = records()
-        .into_iter()
-        .find(|r| r.0 == "unknown key")
-        .unwrap()
-        .1;
-    assert!(decode_multisig(&unknown).is_ok());
-    assert!(decode_multisig_go(&unknown).is_err());
-    let nopk = records()
-        .into_iter()
-        .find(|r| r.0 == "subsig without pk")
-        .unwrap()
-        .1;
-    assert!(decode_multisig(&nopk).is_err());
-    assert!(decode_multisig_go(&nopk).is_ok());
-}
-
 /// `GoLogicSig::into_logicsig` keeps what go keeps: blank members are absent,
 /// a decoded `msig`/`args` survive.
 #[test]
-fn go_logicsig_converts_to_the_serde_value() {
+fn go_logicsig_converts_to_the_wire_value() {
     let rec = mp::rec(&[
         ("arg", mp::arr(&[mp::bin(b"q"), mp::nil()])),
         ("l", mp::bin(&[8, 0x81, 1])),
@@ -183,13 +165,4 @@ fn go_logicsig_converts_to_the_serde_value() {
     assert_eq!(args[0].as_deref().map(Vec::as_slice), Some(&b"q"[..]));
     // go keeps a nil element nil (issue #2430)
     assert!(args[1].is_none());
-    // Where both decoders accept, the values agree.
-    let plain = mp::rec(&[
-        ("l", mp::bin(&[8, 0x81, 1])),
-        ("msig", msig(Some(1), Some(1), Some(good_subs()))),
-    ]);
-    assert_eq!(
-        decode_logicsig_go(&plain).unwrap().into_logicsig(),
-        decode_logicsig(&plain).unwrap()
-    );
 }

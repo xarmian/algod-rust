@@ -1240,17 +1240,14 @@ fn verdicts_match_the_old_validators_on_every_oracle_row() {
     };
     let mut groups = 0usize;
     let mut txns = 0usize;
-    let mut skipped = 0usize;
     let mut check = |name: &str, rows: &[serde_json::Value]| {
         let mut group = Vec::new();
         for r in rows {
-            match algo_codec::decode_signed_txn_stream(&b64(r.as_str().unwrap())) {
-                Ok(mut v) => group.append(&mut v),
-                Err(_) => {
-                    skipped += 1;
-                    return;
-                }
-            }
+            // go built these in memory: some break a bound or lack a field its
+            // decoder requires.
+            let bytes = b64(r.as_str().unwrap());
+            let _unchecked = algo_types::without_msgp_checks(&bytes);
+            group.push(SignedTransaction::decode_from_reader(&mut &bytes[..]).expect(name));
         }
         for stx in &group {
             for pool in [false, true] {
@@ -1282,8 +1279,6 @@ fn verdicts_match_the_old_validators_on_every_oracle_row() {
         check(r["name"].as_str().unwrap(), r["group"].as_array().unwrap());
     }
     assert!(groups > 100 && txns > 200, "{groups} groups, {txns} txns");
-    // Only the zero-sender rows the Rust decoder refuses (issue #2197).
-    assert_eq!(skipped, 3, "undecodable oracle rows");
 }
 
 /// (c) Every real block of the repo's corpora: old and new agree on every

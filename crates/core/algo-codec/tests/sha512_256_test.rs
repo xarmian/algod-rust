@@ -21,7 +21,7 @@
 //! `algo_codec::hash` (ring) against NIST vectors generated with go's
 //! `crypto/sha512.Sum512_256` and against `sha2::Sha512_256` (issue #2321).
 
-use algo_codec::hash::{sha512_256, Sha512_256Hasher};
+use algo_codec::hash::sha512_256;
 use sha2::Digest as _;
 
 fn hex(b: &[u8]) -> String {
@@ -117,19 +117,14 @@ fn equals_sha2_around_the_block_boundaries_of_long_inputs() {
     }
 }
 
-/// Splitting the input anywhere, in any number of parts, changes nothing; the
-/// incremental hasher agrees.
+/// Splitting the input anywhere, in any number of parts, changes nothing.
 #[test]
-fn parts_and_the_incremental_hasher_equal_the_concatenation() {
+fn parts_equal_the_concatenation() {
     let data: Vec<u8> = (0..700u32).map(|i| (i * 13 + 5) as u8).collect();
     let whole = reference(&data);
     for cut in 0..=data.len() {
         let (a, b) = data.split_at(cut);
         assert_eq!(sha512_256(&[a, b]), whole, "two parts, cut {cut}");
-        let mut h = Sha512_256Hasher::new();
-        h.update(a);
-        h.update(b);
-        assert_eq!(h.finalize(), whole, "incremental, cut {cut}");
     }
     // Three parts straddling the 128-byte block boundary, and empty parts.
     assert_eq!(
@@ -137,7 +132,6 @@ fn parts_and_the_incremental_hasher_equal_the_concatenation() {
         whole
     );
     assert_eq!(sha512_256(&[]), reference(b""));
-    assert_eq!(Sha512_256Hasher::default().finalize(), reference(b""));
 }
 
 /// The domain-separated shape every consensus hash uses: prefix then data.

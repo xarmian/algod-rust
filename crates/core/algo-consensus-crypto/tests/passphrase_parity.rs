@@ -102,3 +102,16 @@ fn decode_matches_go() {
         );
     }
 }
+
+/// go `MnemonicToKey` (`crypto/passphrase/passphrase.go`): the 24th word's
+/// bits past the key must be zero.
+#[test]
+fn padding_bits_must_be_zero() {
+    let (_, mnemonic) = FIXTURES[0];
+    let mut words: Vec<_> = mnemonic.split(' ').collect();
+    words[23] = "zoo";
+    assert_eq!(
+        mnemonic_to_key(&words.join(" ")).unwrap_err().to_string(),
+        "checksum failed to validate"
+    );
+}

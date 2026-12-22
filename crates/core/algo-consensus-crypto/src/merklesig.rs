@@ -34,7 +34,11 @@
 //! - `CRYPTO_PRIMITIVES_ID = 0` (subset-sum hash + falcon)
 //! - `KEY_LIFETIME_DEFAULT = 256`
 
-use algo_falcon::{FALCON_DET1024_PRIVKEY_SIZE, FALCON_DET1024_PUBKEY_SIZE};
+use crate::keys_builder::keys_builder;
+pub use algo_falcon::{FALCON_DET1024_PRIVKEY_SIZE, FALCON_DET1024_PUBKEY_SIZE};
+use algo_types::go_msgp::{
+    no_matching_field_error, read_fixed_bytes_into_go_compat, read_u64, struct_keys,
+};
 use zeroize::Zeroize;
 
 use crate::merklearray;
@@ -46,11 +50,6 @@ pub const MERKLE_SIGNATURE_SCHEME_ROOT_SIZE: usize = 64;
 
 /// Default key lifetime in rounds.
 pub const KEY_LIFETIME_DEFAULT: u64 = 256;
-
-/// Maximum number of `KeyRoundPair`s accepted when decoding a `StateProofKeys`
-/// wire body. Mirrors go's `//msgp:allocbound StateProofKeys 1000`
-/// (`../go-algorand/data/account/participationRegistry.go:89`).
-pub const STATE_PROOF_KEYS_ALLOCBOUND: usize = 1000;
 
 /// Identifies the cryptographic primitives used: subset-sum hash + falcon.
 pub const CRYPTO_PRIMITIVES_ID: u16 = 0;
@@ -144,116 +143,21 @@ impl FalconSigner {
         buf
     }
 
-    /// Decode from canonical msgpack.
+    /// Decode as go's generated `UnmarshalMsg` does; returns the bytes after
+    /// the value.
     pub fn from_msgpack(data: &[u8]) -> Result<(Self, &[u8]), String> {
-        let (map_len, mut cur) =
-            read_map_header(data).map_err(|e| format!("FalconSigner map header: {e}"))?;
-
-        let mut result = FalconSigner::default();
-
-        for _ in 0..map_len {
-            let (key, rest) = read_str(cur).map_err(|e| format!("FalconSigner field key: {e}"))?;
-            cur = rest;
-
-            match key {
-                "pk" => {
-                    let (val, rest) = read_bin(cur).map_err(|e| format!("FalconSigner pk: {e}"))?;
-                    if val.len() != FALCON_DET1024_PUBKEY_SIZE {
-                        return Err(format!(
-                            "FalconSigner pk: expected {} bytes, got {}",
-                            FALCON_DET1024_PUBKEY_SIZE,
-                            val.len()
-                        ));
-                    }
-                    result.pk.copy_from_slice(val);
-                    cur = rest;
-                }
-                "sk" => {
-                    let (val, rest) = read_bin(cur).map_err(|e| format!("FalconSigner sk: {e}"))?;
-                    if val.len() != FALCON_DET1024_PRIVKEY_SIZE {
-                        return Err(format!(
-                            "FalconSigner sk: expected {} bytes, got {}",
-                            FALCON_DET1024_PRIVKEY_SIZE,
-                            val.len()
-                        ));
-                    }
-                    result.sk.copy_from_slice(val);
-                    cur = rest;
-                }
-                _ => {
-                    cur = skip_msgpack_value(cur)
-                        .map_err(|e| format!("FalconSigner skip '{key}': {e}"))?;
+        crate::msgp::decode("FalconSigner", data, Self::default(), |rd, s| {
+            let mut keys = struct_keys(rd, s, "crypto.Falcon1024Signer")?;
+            while let Some(key) = keys.next(rd)? {
+                match key {
+                    b"pk" => read_fixed_bytes_into_go_compat(rd, &mut s.pk)?,
+                    b"sk" => read_fixed_bytes_into_go_compat(rd, &mut s.sk)?,
+                    other => return Err(no_matching_field_error(other)),
                 }
             }
-        }
-
-        Ok((result, cur))
+            Ok(())
+        })
     }
-}
-
-/// Decode a `StateProofKeys` wire body (`[]KeyRoundPair`) into a vector of
-/// `(round, FalconSigner)` pairs.
-///
-/// Matches go-algorand's `account.StateProofKeys` = `[]merklesignature.KeyRoundPair`
-/// where each pair is `{rnd: uint64, key: *crypto.FalconSigner}`
-/// (`crypto/merklesignature/merkleSignatureScheme.go:88`). This is the body
-/// POSTed to `/v2/participation/{id}` (AppendKeys); the algod handler decodes
-/// it with `protocol.NewDecoder(...).Decode(&keys)`
-/// (`daemon/algod/api/server/v2/handlers.go:378`).
-///
-/// Unknown map fields are skipped (forward-compat with go's canonical encoder,
-/// which omits empty fields). A missing `key` yields a default (all-zero)
-/// signer for that pair.
-///
-/// The element count is rejected if it exceeds [`STATE_PROOF_KEYS_ALLOCBOUND`]
-/// *before* allocating, matching go's generated msgp decoder (`//msgp:allocbound
-/// StateProofKeys 1000` at `data/account/participationRegistry.go:89`). This
-/// prevents a tiny `array32` header advertising a huge count from forcing an
-/// enormous up-front allocation on an untrusted (admin-tier) request body.
-pub fn decode_state_proof_keys(data: &[u8]) -> Result<Vec<(u64, FalconSigner)>, String> {
-    let (count, mut cur) =
-        read_array_header(data).map_err(|e| format!("StateProofKeys array header: {e}"))?;
-
-    if count as usize > STATE_PROOF_KEYS_ALLOCBOUND {
-        return Err(format!(
-            "StateProofKeys array len {count} exceeds allocbound {STATE_PROOF_KEYS_ALLOCBOUND}"
-        ));
-    }
-
-    let mut out = Vec::with_capacity(count as usize);
-    for _ in 0..count {
-        let (map_len, rest) =
-            read_map_header(cur).map_err(|e| format!("KeyRoundPair map header: {e}"))?;
-        cur = rest;
-
-        let mut round: u64 = 0;
-        let mut key = FalconSigner::default();
-        for _ in 0..map_len {
-            let (field, rest) =
-                read_str(cur).map_err(|e| format!("KeyRoundPair field key: {e}"))?;
-            cur = rest;
-            match field {
-                "rnd" => {
-                    let (r, rest) =
-                        read_uint64(cur).map_err(|e| format!("KeyRoundPair rnd: {e}"))?;
-                    round = r;
-                    cur = rest;
-                }
-                "key" => {
-                    let (signer, rest) = FalconSigner::from_msgpack(cur)
-                        .map_err(|e| format!("KeyRoundPair key: {e}"))?;
-                    key = signer;
-                    cur = rest;
-                }
-                _ => {
-                    cur = skip_msgpack_value(cur)
-                        .map_err(|e| format!("KeyRoundPair skip '{field}': {e}"))?;
-                }
-            }
-        }
-        out.push((round, key));
-    }
-    Ok(out)
 }
 
 // ── FalconVerifier ─────────────────────────────────────────────────────────
@@ -308,37 +212,6 @@ impl FalconVerifier {
 
         buf
     }
-
-    /// Decode from canonical msgpack.
-    pub fn from_msgpack(data: &[u8]) -> Result<(Self, &[u8]), String> {
-        let (map_len, mut cur) =
-            read_map_header(data).map_err(|e| format!("FalconVerifier map header: {e}"))?;
-
-        let mut result = FalconVerifier::default();
-
-        for _ in 0..map_len {
-            let (key, rest) =
-                read_str(cur).map_err(|e| format!("FalconVerifier field key: {e}"))?;
-            cur = rest;
-
-            match key {
-                "k" => {
-                    // go `FalconPublicKey [1793]byte` -> `ReadExactBytes`
-                    // (issue #2063): bin/str/nil/uint8-array, min-copy.
-                    let (val, rest) = read_exact_go::<FALCON_DET1024_PUBKEY_SIZE>(cur)
-                        .map_err(|e| format!("FalconVerifier k: {e}"))?;
-                    result.k = val;
-                    cur = rest;
-                }
-                _ => {
-                    cur = skip_msgpack_value(cur)
-                        .map_err(|e| format!("FalconVerifier skip '{key}': {e}"))?;
-                }
-            }
-        }
-
-        Ok((result, cur))
-    }
 }
 
 // ── Verifier ───────────────────────────────────────────────────────────────
@@ -368,14 +241,6 @@ impl Verifier {
     /// Returns `true` if all fields are zero.
     pub fn is_zero(&self) -> bool {
         commitment_is_empty(&self.commitment) && self.key_lifetime == 0
-    }
-
-    /// Calculate the first round in the key lifetime for a given round.
-    pub fn first_round_in_key_lifetime(&self, round: u64) -> Result<u64, &'static str> {
-        if self.key_lifetime == 0 {
-            return Err("key lifetime is zero");
-        }
-        Ok(first_round_in_key_lifetime(round, self.key_lifetime))
     }
 
     /// Encode to canonical msgpack.
@@ -410,38 +275,20 @@ impl Verifier {
         buf
     }
 
-    /// Decode from canonical msgpack.
+    /// Decode as go's generated `UnmarshalMsg` does; returns the bytes after
+    /// the value.
     pub fn from_msgpack(data: &[u8]) -> Result<(Self, &[u8]), String> {
-        let (map_len, mut cur) =
-            read_map_header(data).map_err(|e| format!("Verifier map header: {e}"))?;
-
-        let mut result = Verifier::default();
-
-        for _ in 0..map_len {
-            let (key, rest) = read_str(cur).map_err(|e| format!("Verifier field key: {e}"))?;
-            cur = rest;
-
-            match key {
-                "cmt" => {
-                    // go `Commitment [64]byte` -> `ReadExactBytes` (issue #2063).
-                    let (val, rest) = read_exact_go::<MERKLE_SIGNATURE_SCHEME_ROOT_SIZE>(cur)
-                        .map_err(|e| format!("Verifier cmt: {e}"))?;
-                    result.commitment = val;
-                    cur = rest;
-                }
-                "lf" => {
-                    let (val, rest) = read_uint64(cur).map_err(|e| format!("Verifier lf: {e}"))?;
-                    result.key_lifetime = val;
-                    cur = rest;
-                }
-                _ => {
-                    cur = skip_msgpack_value(cur)
-                        .map_err(|e| format!("Verifier skip '{key}': {e}"))?;
+        crate::msgp::decode("Verifier", data, Self::default(), |rd, s| {
+            let mut keys = struct_keys(rd, s, "merklesignature.Verifier")?;
+            while let Some(key) = keys.next(rd)? {
+                match key {
+                    b"cmt" => read_fixed_bytes_into_go_compat(rd, &mut s.commitment)?,
+                    b"lf" => s.key_lifetime = read_u64(rd)?,
+                    other => return Err(no_matching_field_error(other)),
                 }
             }
-        }
-
-        Ok((result, cur))
+            Ok(())
+        })
     }
 
     /// Verify a merkle signature for the given round and message.
@@ -558,17 +405,12 @@ impl Signature {
     ) -> Result<Vec<u8>, MerkleSignatureError> {
         let scheme_bytes = CRYPTO_PRIMITIVES_ID.to_le_bytes();
 
-        // go's `Falcon1024Signature.GetFixedLengthHashableRepresentation`
-        // checks the length itself (`errSignatureTooShort`).
-        if self.signature.len() < 2 {
-            return Err(MerkleSignatureError::SignatureTooShort);
-        }
         let sig_bytes =
             algo_falcon::falcon_convert_compressed_to_ct(&self.signature).map_err(|e| match e {
                 algo_falcon::FalconError::ConvertToCtFailed(code) => {
                     MerkleSignatureError::ConvertToCtFailed(code)
                 }
-                e => MerkleSignatureError::FalconError(e.to_string()),
+                _ => MerkleSignatureError::SignatureTooShort,
             })?;
 
         let verifier_bytes = self
@@ -648,12 +490,16 @@ impl Signature {
     /// and `vkey` is required (`codec:"vkey,required"`, go v5.1.2). Returns the
     /// bytes after the value.
     pub fn from_msgpack(data: &[u8]) -> Result<(Self, &[u8]), String> {
-        let mut rd = data;
-        let wire = algo_types::MerkleSignature::decode_from_reader(&mut rd).map_err(|e| {
-            let why = std::error::Error::source(&e).map(|s| s.to_string());
-            format!("Signature: {}", why.unwrap_or_else(|| e.to_string()))
-        })?;
-        Ok((Self::from_wire(Some(&wire))?, rd))
+        let (wire, rest) = crate::msgp::decode(
+            "Signature",
+            data,
+            algo_types::MerkleSignature::default(),
+            |rd, s| {
+                *s = algo_types::MerkleSignature::decode_from_reader(rd)?;
+                Ok(())
+            },
+        )?;
+        Ok((Self::from_wire(Some(&wire))?, rest))
     }
 
     /// From the wire form; an absent field is go's zero value.
@@ -761,44 +607,21 @@ impl SignerContext {
         buf
     }
 
-    /// Decode from canonical msgpack.
+    /// Decode as go's generated `UnmarshalMsg` does; returns the bytes after
+    /// the value.
     pub fn from_msgpack(data: &[u8]) -> Result<(Self, &[u8]), String> {
-        let (map_len, mut cur) =
-            read_map_header(data).map_err(|e| format!("SignerContext map header: {e}"))?;
-
-        let mut result = SignerContext::default();
-
-        for _ in 0..map_len {
-            let (key, rest) = read_str(cur).map_err(|e| format!("SignerContext field key: {e}"))?;
-            cur = rest;
-
-            match key {
-                "fv" => {
-                    let (val, rest) =
-                        read_uint64(cur).map_err(|e| format!("SignerContext fv: {e}"))?;
-                    result.first_valid = val;
-                    cur = rest;
-                }
-                "iv" => {
-                    let (val, rest) =
-                        read_uint64(cur).map_err(|e| format!("SignerContext iv: {e}"))?;
-                    result.key_lifetime = val;
-                    cur = rest;
-                }
-                "tree" => {
-                    let (tree, consumed) = merklearray::Tree::decode_msgpack(cur)
-                        .map_err(|e| format!("SignerContext tree: {e}"))?;
-                    result.tree = tree;
-                    cur = &cur[consumed..];
-                }
-                _ => {
-                    cur = skip_msgpack_value(cur)
-                        .map_err(|e| format!("SignerContext skip '{key}': {e}"))?;
+        crate::msgp::decode("SignerContext", data, Self::default(), |rd, s| {
+            let mut keys = struct_keys(rd, s, "merklesignature.SignerContext")?;
+            while let Some(key) = keys.next(rd)? {
+                match key {
+                    b"fv" => s.first_valid = read_u64(rd)?,
+                    b"iv" => s.key_lifetime = read_u64(rd)?,
+                    b"tree" => merklearray::Tree::decode_into(rd, &mut s.tree)?,
+                    other => return Err(no_matching_field_error(other)),
                 }
             }
-        }
-
-        Ok((result, cur))
+            Ok(())
+        })
     }
 }
 
@@ -850,8 +673,8 @@ pub enum MerkleSignatureError {
     ConvertToCtFailed(i32),
     /// Merkle tree error.
     TreeError(merklearray::MerkleError),
-    /// Invalid round.
-    InvalidRound(String),
+    /// The round is before the first valid one (go's `errRoundFirstValid`).
+    InvalidRound,
     /// Signature's embedded salt version does not match the expected value.
     SaltVersionMismatch,
 }
@@ -870,8 +693,8 @@ impl std::fmt::Display for MerkleSignatureError {
             Self::ConvertToCtFailed(code) => {
                 write!(f, "error code {code}: falcon convert to CT failed")
             }
-            Self::TreeError(e) => write!(f, "merkle tree error: {e}"),
-            Self::InvalidRound(msg) => write!(f, "invalid round: {msg}"),
+            Self::TreeError(e) => write!(f, "{e}"),
+            Self::InvalidRound => write!(f, "the round cannot be less than firstValid"),
             Self::SaltVersionMismatch => write!(f, "the signature's salt version does not match"),
         }
     }
@@ -900,20 +723,7 @@ impl Secrets {
 
         let number_of_keys = num_keys(first_valid, last_valid, key_lifetime);
 
-        // Generate Falcon key pairs.
-        let mut keys = Vec::with_capacity(number_of_keys as usize);
-        for _ in 0..number_of_keys {
-            let mut seed = [0u8; algo_falcon::FALCON_SEED_SIZE];
-            rand::Rng::fill_bytes(&mut rand::rng(), &mut seed);
-
-            let (pubkey, privkey) = algo_falcon::falcon_keygen(&seed)
-                .map_err(|e| MerkleSignatureError::FalconError(e.to_string()))?;
-
-            let mut signer = FalconSigner::default();
-            signer.pk.copy_from_slice(&pubkey);
-            signer.sk.copy_from_slice(&privkey);
-            keys.push(signer);
-        }
+        let keys = keys_builder(number_of_keys)?;
 
         // Build the vector commitment tree over KeyRoundPair leaves.
         let committable_array = CommittablePublicKeyArray {
@@ -1106,45 +916,6 @@ pub struct KeyRoundPair {
     pub key: FalconVerifier,
 }
 
-impl KeyRoundPair {
-    /// Returns `true` if both fields are zero.
-    pub fn is_zero(&self) -> bool {
-        self.round == 0 && self.key.is_zero()
-    }
-
-    /// Produce the fixed-length hashable representation for use as a merkle leaf.
-    ///
-    /// Format: domain prefix "KP" || scheme_id (u16 LE) || round (u64 LE) || falcon_pubkey (1793 bytes)
-    ///
-    /// This matches Go's `CommittablePublicKey.ToBeHashed()` which returns
-    /// `(protocol.KeysInMSS, schemeBytes || roundBytes || pubkeyBytes)`.
-    /// The caller must prepend the domain prefix "KP" when hashing.
-    /// Produce the fixed-length hashable representation for use as a merkle leaf.
-    ///
-    /// Format: domain prefix "KP" || scheme_id (u16 LE) || round (u64 LE) || falcon_pubkey (1793 bytes)
-    ///
-    /// This matches Go's `CommittablePublicKey.ToBeHashed()` which returns
-    /// `(protocol.KeysInMSS, schemeBytes || roundBytes || pubkeyBytes)`.
-    /// The "KP" prefix is included for backward compatibility.
-    pub fn get_fixed_length_hashable_representation(&self) -> Vec<u8> {
-        let verifying_raw_key = self.key.get_fixed_length_hashable_representation();
-
-        let mut scheme_bytes = [0u8; 2];
-        scheme_bytes.copy_from_slice(&CRYPTO_PRIMITIVES_ID.to_le_bytes());
-
-        let mut round_bytes = [0u8; 8];
-        round_bytes.copy_from_slice(&self.round.to_le_bytes());
-
-        let mut result = Vec::with_capacity(KEYS_IN_MSS.len() + 2 + 8 + verifying_raw_key.len());
-        result.extend_from_slice(KEYS_IN_MSS);
-        result.extend_from_slice(&scheme_bytes);
-        result.extend_from_slice(&round_bytes);
-        result.extend_from_slice(verifying_raw_key);
-
-        result
-    }
-}
-
 /// Implement `Hashable` for `KeyRoundPair` so it can be used as a merkle leaf.
 ///
 /// Matches Go's `CommittablePublicKey.ToBeHashed()`:
@@ -1182,13 +953,6 @@ impl<'a> merklearray::Array for CommittablePublicKeyArray<'a> {
         &self,
         pos: u64,
     ) -> Result<Box<dyn merklearray::Hashable>, merklearray::MerkleError> {
-        if pos >= self.keys.len() as u64 {
-            return Err(merklearray::MerkleError::PosOutOfBound {
-                pos,
-                bound: self.keys.len() as u64,
-            });
-        }
-
         let eph_pk = KeyRoundPair {
             round: index_to_round(self.first_valid, self.key_lifetime, pos),
             key: self.keys[pos as usize].get_verifying_key(),
@@ -1212,9 +976,7 @@ fn check_merkle_signature_scheme_params(
         return Err(MerkleSignatureError::KeyLifetimeIsZero);
     }
     if round < first_valid {
-        return Err(MerkleSignatureError::InvalidRound(format!(
-            "round {round} < first_valid {first_valid}"
-        )));
+        return Err(MerkleSignatureError::InvalidRound);
     }
     Ok(())
 }
@@ -1234,7 +996,8 @@ fn round_of_first_index(first_valid: u64, interval: u64) -> u64 {
 /// convert, and `interval` is the key lifetime.
 pub fn round_to_index(first_valid: u64, current_round: u64, interval: u64) -> u64 {
     let rofi = round_of_first_index(first_valid, interval);
-    (current_round - rofi) / interval
+    // a round before the first index wraps to one past any key, as in go
+    current_round.wrapping_sub(rofi) / interval
 }
 
 /// Convert an index in the key array back to a round number.
@@ -1259,406 +1022,13 @@ pub fn num_keys(first_valid: u64, last_valid: u64, key_lifetime: u64) -> u64 {
     }
 }
 
-// ── Msgpack helpers (shared with onetimesig.rs pattern) ────────────────────
+// ── Msgpack helpers ────────────────────
 
 /// Write a fixstr (string up to 31 bytes) to a buffer.
 fn write_fixstr(buf: &mut Vec<u8>, s: &str) {
     assert!(s.len() <= 31, "fixstr supports up to 31 bytes");
     buf.push(0xa0 | s.len() as u8);
     buf.extend_from_slice(s.as_bytes());
-}
-
-/// Read a msgpack map header, returning (length, remaining_bytes).
-fn read_map_header(data: &[u8]) -> Result<(u32, &[u8]), String> {
-    if data.is_empty() {
-        return Err("unexpected end of input".to_string());
-    }
-    let b = data[0];
-    if b & 0xf0 == 0x80 {
-        Ok(((b & 0x0f) as u32, &data[1..]))
-    } else if b == 0xde {
-        if data.len() < 3 {
-            return Err("map16: unexpected end".to_string());
-        }
-        let len = u16::from_be_bytes([data[1], data[2]]) as u32;
-        Ok((len, &data[3..]))
-    } else if b == 0xdf {
-        if data.len() < 5 {
-            return Err("map32: unexpected end".to_string());
-        }
-        let len = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
-        Ok((len, &data[5..]))
-    } else {
-        Err(format!("expected map header, got 0x{b:02x}"))
-    }
-}
-
-/// Read a msgpack array header, returning (element_count, remaining_bytes).
-fn read_array_header(data: &[u8]) -> Result<(u32, &[u8]), String> {
-    if data.is_empty() {
-        return Err("unexpected end of input".to_string());
-    }
-    let b = data[0];
-    if b & 0xf0 == 0x90 {
-        Ok(((b & 0x0f) as u32, &data[1..]))
-    } else if b == 0xdc {
-        if data.len() < 3 {
-            return Err("array16: unexpected end".to_string());
-        }
-        let len = u16::from_be_bytes([data[1], data[2]]) as u32;
-        Ok((len, &data[3..]))
-    } else if b == 0xdd {
-        if data.len() < 5 {
-            return Err("array32: unexpected end".to_string());
-        }
-        let len = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
-        Ok((len, &data[5..]))
-    } else {
-        Err(format!("expected array header, got 0x{b:02x}"))
-    }
-}
-
-/// Read a msgpack string, returning (&str, remaining_bytes).
-fn read_str(data: &[u8]) -> Result<(&str, &[u8]), String> {
-    if data.is_empty() {
-        return Err("unexpected end of input".to_string());
-    }
-    let b = data[0];
-    let (len, rest) = if b & 0xe0 == 0xa0 {
-        ((b & 0x1f) as usize, &data[1..])
-    } else if b == 0xd9 {
-        if data.len() < 2 {
-            return Err("str8: unexpected end".to_string());
-        }
-        (data[1] as usize, &data[2..])
-    } else if b == 0xda {
-        if data.len() < 3 {
-            return Err("str16: unexpected end".to_string());
-        }
-        (u16::from_be_bytes([data[1], data[2]]) as usize, &data[3..])
-    } else {
-        return Err(format!("expected string, got 0x{b:02x}"));
-    };
-    if rest.len() < len {
-        return Err("string: unexpected end".to_string());
-    }
-    let s = std::str::from_utf8(&rest[..len]).map_err(|e| format!("invalid utf8: {e}"))?;
-    Ok((s, &rest[len..]))
-}
-
-/// go `msgp.ReadExactBytes` for a `[N]byte` field (issue #2063).
-fn read_exact_go<const N: usize>(data: &[u8]) -> Result<([u8; N], &[u8]), String> {
-    let mut rd = data;
-    let v =
-        algo_types::go_msgp::read_fixed_bytes_go_compat::<N>(&mut rd).map_err(|e| e.to_string())?;
-    Ok((v, rd))
-}
-
-/// Read a msgpack binary blob, returning (&[u8], remaining_bytes).
-fn read_bin(data: &[u8]) -> Result<(&[u8], &[u8]), String> {
-    if data.is_empty() {
-        return Err("unexpected end of input".to_string());
-    }
-    let b = data[0];
-    let (len, rest) = if b == 0xc4 {
-        if data.len() < 2 {
-            return Err("bin8: unexpected end".to_string());
-        }
-        (data[1] as usize, &data[2..])
-    } else if b == 0xc5 {
-        if data.len() < 3 {
-            return Err("bin16: unexpected end".to_string());
-        }
-        (u16::from_be_bytes([data[1], data[2]]) as usize, &data[3..])
-    } else if b == 0xc6 {
-        if data.len() < 5 {
-            return Err("bin32: unexpected end".to_string());
-        }
-        (
-            u32::from_be_bytes([data[1], data[2], data[3], data[4]]) as usize,
-            &data[5..],
-        )
-    } else {
-        return Err(format!("expected bin, got 0x{b:02x}"));
-    };
-    if rest.len() < len {
-        return Err("bin: unexpected end".to_string());
-    }
-    Ok((&rest[..len], &rest[len..]))
-}
-
-/// Read a msgpack uint64 (compact encoding).
-fn read_uint64(data: &[u8]) -> Result<(u64, &[u8]), String> {
-    if data.is_empty() {
-        return Err("unexpected end of input".to_string());
-    }
-    let b = data[0];
-    if b <= 0x7f {
-        Ok((b as u64, &data[1..]))
-    } else if b == 0xcc {
-        if data.len() < 2 {
-            return Err("uint8: unexpected end".to_string());
-        }
-        Ok((data[1] as u64, &data[2..]))
-    } else if b == 0xcd {
-        if data.len() < 3 {
-            return Err("uint16: unexpected end".to_string());
-        }
-        Ok((u16::from_be_bytes([data[1], data[2]]) as u64, &data[3..]))
-    } else if b == 0xce {
-        if data.len() < 5 {
-            return Err("uint32: unexpected end".to_string());
-        }
-        Ok((
-            u32::from_be_bytes([data[1], data[2], data[3], data[4]]) as u64,
-            &data[5..],
-        ))
-    } else if b == 0xcf {
-        if data.len() < 9 {
-            return Err("uint64: unexpected end".to_string());
-        }
-        Ok((
-            u64::from_be_bytes([
-                data[1], data[2], data[3], data[4], data[5], data[6], data[7], data[8],
-            ]),
-            &data[9..],
-        ))
-    } else {
-        Err(format!("expected uint, got 0x{b:02x}"))
-    }
-}
-
-/// Skip a single msgpack value (any type), returning the remaining bytes.
-fn skip_msgpack_value(data: &[u8]) -> Result<&[u8], String> {
-    if data.is_empty() {
-        return Err("unexpected end of input".to_string());
-    }
-    let b = data[0];
-
-    // positive fixint
-    if b <= 0x7f {
-        return Ok(&data[1..]);
-    }
-    // fixmap
-    if b & 0xf0 == 0x80 {
-        let count = (b & 0x0f) as u32;
-        let mut cur = &data[1..];
-        for _ in 0..count * 2 {
-            cur = skip_msgpack_value(cur)?;
-        }
-        return Ok(cur);
-    }
-    // fixarray
-    if b & 0xf0 == 0x90 {
-        let count = (b & 0x0f) as u32;
-        let mut cur = &data[1..];
-        for _ in 0..count {
-            cur = skip_msgpack_value(cur)?;
-        }
-        return Ok(cur);
-    }
-    // fixstr
-    if b & 0xe0 == 0xa0 {
-        let len = (b & 0x1f) as usize;
-        if data.len() < 1 + len {
-            return Err("fixstr: unexpected end".to_string());
-        }
-        return Ok(&data[1 + len..]);
-    }
-    // negative fixint
-    if b >= 0xe0 {
-        return Ok(&data[1..]);
-    }
-
-    match b {
-        0xc0 => Ok(&data[1..]),        // nil
-        0xc2 | 0xc3 => Ok(&data[1..]), // false/true
-        // bin8
-        0xc4 => {
-            if data.len() < 2 {
-                return Err("bin8 skip: unexpected end".to_string());
-            }
-            let len = data[1] as usize;
-            if data.len() < 2 + len {
-                return Err("bin8 skip: unexpected end".to_string());
-            }
-            Ok(&data[2 + len..])
-        }
-        // bin16
-        0xc5 => {
-            if data.len() < 3 {
-                return Err("bin16 skip: unexpected end".to_string());
-            }
-            let len = u16::from_be_bytes([data[1], data[2]]) as usize;
-            if data.len() < 3 + len {
-                return Err("bin16 skip: unexpected end".to_string());
-            }
-            Ok(&data[3 + len..])
-        }
-        // bin32
-        0xc6 => {
-            if data.len() < 5 {
-                return Err("bin32 skip: unexpected end".to_string());
-            }
-            let len = u32::from_be_bytes([data[1], data[2], data[3], data[4]]) as usize;
-            if data.len() < 5 + len {
-                return Err("bin32 skip: unexpected end".to_string());
-            }
-            Ok(&data[5 + len..])
-        }
-        // float32
-        0xca => {
-            if data.len() < 5 {
-                return Err("float32 skip: unexpected end".to_string());
-            }
-            Ok(&data[5..])
-        }
-        // float64
-        0xcb => {
-            if data.len() < 9 {
-                return Err("float64 skip: unexpected end".to_string());
-            }
-            Ok(&data[9..])
-        }
-        // uint8
-        0xcc => {
-            if data.len() < 2 {
-                return Err("uint8 skip: unexpected end".to_string());
-            }
-            Ok(&data[2..])
-        }
-        // uint16
-        0xcd => {
-            if data.len() < 3 {
-                return Err("uint16 skip: unexpected end".to_string());
-            }
-            Ok(&data[3..])
-        }
-        // uint32
-        0xce => {
-            if data.len() < 5 {
-                return Err("uint32 skip: unexpected end".to_string());
-            }
-            Ok(&data[5..])
-        }
-        // uint64
-        0xcf => {
-            if data.len() < 9 {
-                return Err("uint64 skip: unexpected end".to_string());
-            }
-            Ok(&data[9..])
-        }
-        // int8
-        0xd0 => {
-            if data.len() < 2 {
-                return Err("int8 skip: unexpected end".to_string());
-            }
-            Ok(&data[2..])
-        }
-        // int16
-        0xd1 => {
-            if data.len() < 3 {
-                return Err("int16 skip: unexpected end".to_string());
-            }
-            Ok(&data[3..])
-        }
-        // int32
-        0xd2 => {
-            if data.len() < 5 {
-                return Err("int32 skip: unexpected end".to_string());
-            }
-            Ok(&data[5..])
-        }
-        // int64
-        0xd3 => {
-            if data.len() < 9 {
-                return Err("int64 skip: unexpected end".to_string());
-            }
-            Ok(&data[9..])
-        }
-        // str8
-        0xd9 => {
-            if data.len() < 2 {
-                return Err("str8 skip: unexpected end".to_string());
-            }
-            let len = data[1] as usize;
-            if data.len() < 2 + len {
-                return Err("str8 skip: unexpected end".to_string());
-            }
-            Ok(&data[2 + len..])
-        }
-        // str16
-        0xda => {
-            if data.len() < 3 {
-                return Err("str16 skip: unexpected end".to_string());
-            }
-            let len = u16::from_be_bytes([data[1], data[2]]) as usize;
-            if data.len() < 3 + len {
-                return Err("str16 skip: unexpected end".to_string());
-            }
-            Ok(&data[3 + len..])
-        }
-        // str32
-        0xdb => {
-            if data.len() < 5 {
-                return Err("str32 skip: unexpected end".to_string());
-            }
-            let len = u32::from_be_bytes([data[1], data[2], data[3], data[4]]) as usize;
-            if data.len() < 5 + len {
-                return Err("str32 skip: unexpected end".to_string());
-            }
-            Ok(&data[5 + len..])
-        }
-        // array16
-        0xdc => {
-            if data.len() < 3 {
-                return Err("array16 skip: unexpected end".to_string());
-            }
-            let count = u16::from_be_bytes([data[1], data[2]]) as u32;
-            let mut cur = &data[3..];
-            for _ in 0..count {
-                cur = skip_msgpack_value(cur)?;
-            }
-            Ok(cur)
-        }
-        // array32
-        0xdd => {
-            if data.len() < 5 {
-                return Err("array32 skip: unexpected end".to_string());
-            }
-            let count = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
-            let mut cur = &data[5..];
-            for _ in 0..count {
-                cur = skip_msgpack_value(cur)?;
-            }
-            Ok(cur)
-        }
-        // map16
-        0xde => {
-            if data.len() < 3 {
-                return Err("map16 skip: unexpected end".to_string());
-            }
-            let count = u16::from_be_bytes([data[1], data[2]]) as u32;
-            let mut cur = &data[3..];
-            for _ in 0..count * 2 {
-                cur = skip_msgpack_value(cur)?;
-            }
-            Ok(cur)
-        }
-        // map32
-        0xdf => {
-            if data.len() < 5 {
-                return Err("map32 skip: unexpected end".to_string());
-            }
-            let count = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
-            let mut cur = &data[5..];
-            for _ in 0..count * 2 {
-                cur = skip_msgpack_value(cur)?;
-            }
-            Ok(cur)
-        }
-        _ => Err(format!("skip: unknown msgpack type 0x{b:02x}")),
-    }
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
@@ -1668,52 +1038,6 @@ mod tests {
     use super::*;
 
     // ── Round arithmetic tests ─────────────────────────────────────────
-
-    #[test]
-    fn decode_state_proof_keys_roundtrip() {
-        // Build a `[]KeyRoundPair` body the way go's canonical encoder would:
-        // a 2-element array of `{rnd, key}` fixmaps. Field order matches go's
-        // alphabetical codec ("key" before "rnd").
-        let mut signer = FalconSigner::default();
-        signer.pk[0] = 0x11;
-        signer.sk[0] = 0x22;
-
-        let mut body = Vec::new();
-        body.push(0x92); // fixarray of 2
-        for (round, r_byte) in [(256u64, 0x33u8), (512u64, 0x44u8)] {
-            let mut s = FalconSigner::default();
-            s.pk[0] = r_byte;
-            s.sk[0] = r_byte;
-            body.push(0x82); // fixmap of 2
-            write_fixstr(&mut body, "key");
-            body.extend_from_slice(&s.to_msgpack());
-            write_fixstr(&mut body, "rnd");
-            // round is > 0x7f, so encode as uint16 (0xcd) for 256 / 512.
-            body.push(0xcd);
-            body.extend_from_slice(&(round as u16).to_be_bytes());
-        }
-
-        let decoded = decode_state_proof_keys(&body).expect("decode");
-        assert_eq!(decoded.len(), 2);
-        assert_eq!(decoded[0].0, 256);
-        assert_eq!(decoded[0].1.pk[0], 0x33);
-        assert_eq!(decoded[0].1.sk[0], 0x33);
-        assert_eq!(decoded[1].0, 512);
-        assert_eq!(decoded[1].1.pk[0], 0x44);
-
-        // empty array decodes to empty vec.
-        assert!(decode_state_proof_keys(&[0x90]).expect("empty").is_empty());
-
-        // garbage body is rejected, not silently accepted.
-        assert!(decode_state_proof_keys(&[0xc0]).is_err());
-
-        // An array32 header advertising a count above the allocbound is
-        // rejected before allocating (matches go's msgp allocbound 1000).
-        let mut huge = vec![0xdd]; // array32
-        huge.extend_from_slice(&u32::MAX.to_be_bytes());
-        let err = decode_state_proof_keys(&huge).unwrap_err();
-        assert!(err.contains("allocbound"), "{err}");
-    }
 
     #[test]
     fn test_round_to_index_basic() {
@@ -1806,66 +1130,11 @@ mod tests {
     // ── Serialization tests ────────────────────────────────────────────
 
     #[test]
-    fn test_falcon_verifier_roundtrip() {
-        let mut fv = FalconVerifier::default();
-        fv.k[0] = 0x42;
-        fv.k[1792] = 0xFF;
-
-        let encoded = fv.to_msgpack();
-        let (decoded, rest) = FalconVerifier::from_msgpack(&encoded).unwrap();
-        assert!(rest.is_empty());
-        assert_eq!(decoded.k, fv.k);
-    }
-
-    /// Issue #2063: wire-reachable merklesig structs decode like go's
-    /// `ReadExactBytes` / `ReadBytesBytes` (str/nil/uint8-array forms and
-    /// wrong-length `[N]byte` min-copy). The old reader accepted only
-    /// exact-length `bin`.
-    #[test]
-    fn test_go_msgp_byte_forms_for_wire_structs() {
-        // FalconVerifier.k [1793]byte: short bin zero-pads, long str truncates,
-        // nil zeroes, short uint8 array zero-pads.
-        let fv = |body: &[u8]| {
-            let mut enc = vec![0x81, 0xa1, b'k'];
-            enc.extend_from_slice(body);
-            FalconVerifier::from_msgpack(&enc).map(|(v, _)| v)
-        };
-        let v = fv(&[0xc4, 2, 7, 8]).unwrap();
-        assert_eq!(&v.k[..3], &[7, 8, 0]);
-        let mut long = vec![0xda];
-        long.extend_from_slice(&((FALCON_DET1024_PUBKEY_SIZE + 5) as u16).to_be_bytes());
-        long.extend(std::iter::repeat_n(9u8, FALCON_DET1024_PUBKEY_SIZE + 5));
-        assert!(fv(&long).unwrap().k.iter().all(|&b| b == 9));
-        assert!(fv(&[0xc0]).unwrap().is_zero());
-        let v = fv(&[0x92, 7, 8]).unwrap();
-        assert_eq!(&v.k[..3], &[7, 8, 0]);
-        assert!(fv(&[0x05]).is_err());
-
-        // Verifier.cmt [64]byte as a short str.
-        let mut enc = vec![0x81, 0xa3, b'c', b'm', b't', 0xa2, 1, 2];
-        let (ver, _) = Verifier::from_msgpack(&enc).unwrap();
-        assert_eq!(&ver.commitment[..3], &[1, 2, 0]);
-        // Signature.sig []byte as str and as nil (empty).
-        let vkey = [0xa4, b'v', b'k', b'e', b'y', 0x81, 0xa1, b'k', 0xa1, 1];
-        enc = vec![0x82, 0xa3, b's', b'i', b'g', 0xa2, 1, 2];
-        enc.extend(vkey);
-        let (sig, _) = Signature::from_msgpack(&enc).unwrap();
-        assert_eq!(sig.signature, vec![1, 2]);
-        enc = vec![0x82, 0xa3, b's', b'i', b'g', 0xc0];
-        enc.extend(vkey);
-        let (sig, _) = Signature::from_msgpack(&enc).unwrap();
-        assert!(sig.signature.is_empty());
-    }
-
-    #[test]
     fn test_falcon_verifier_empty_roundtrip() {
         let fv = FalconVerifier::default();
         let encoded = fv.to_msgpack();
         // Empty => fixmap(0) = 0x80
         assert_eq!(encoded, vec![0x80]);
-        let (decoded, rest) = FalconVerifier::from_msgpack(&encoded).unwrap();
-        assert!(rest.is_empty());
-        assert!(decoded.is_zero());
     }
 
     #[test]
@@ -1933,69 +1202,6 @@ mod tests {
         let ok = algo_falcon::falcon_verify(&pk, &sig, &hash_rep)
             .expect("verify(Hashable) should not error");
         assert!(ok, "verify(Hashable) should accept a genuine signature");
-    }
-
-    /// Standalone randomized round-trip for go's `crypto.FalconPrivateKey`
-    /// (`[FalconPrivateKeySize]byte`, `TestMarshalUnmarshalFalconPrivateKey`/
-    /// `TestRandomizedEncodingFalconPrivateKey`, `crypto/msgp_gen_test.go`).
-    ///
-    /// Rust has no standalone `FalconPrivateKey` type — `FalconSigner.sk` is
-    /// a raw `[u8; FALCON_DET1024_PRIVKEY_SIZE]` array, encoded field-by-field
-    /// in `FalconSigner::to_msgpack` via `rmp::encode::write_bin` (matching
-    /// go's `msgp.AppendBytes`, both the msgpack `bin` family). This test
-    /// exercises exactly that same array-of-bytes wire encode/decode pair in
-    /// isolation, with 1000 randomized instances (matching go's
-    /// `protocol.RunEncodingTest` iteration count), closing the gap that the
-    /// only prior coverage was indirect (as a field of `FalconSigner`).
-    #[test]
-    fn test_falcon_private_key_standalone_randomized_roundtrip() {
-        use rand::{Rng, SeedableRng};
-        use rand_chacha::ChaCha20Rng;
-
-        let mut rng = ChaCha20Rng::seed_from_u64(0x4641_4c43_0001);
-        for i in 0..1000 {
-            let mut sk = [0u8; FALCON_DET1024_PRIVKEY_SIZE];
-            rng.fill_bytes(&mut sk);
-
-            let mut buf = Vec::new();
-            rmp::encode::write_bin(&mut buf, &sk).unwrap();
-
-            let (decoded, rest) = read_bin(&buf).expect("decode falcon private key bin");
-            assert!(
-                rest.is_empty(),
-                "iteration {i}: leftover bytes after decode"
-            );
-            assert_eq!(decoded, sk.as_slice(), "iteration {i}: round-trip mismatch");
-        }
-    }
-
-    /// Standalone randomized round-trip for go's `crypto.FalconPublicKey`
-    /// (`[FalconPublicKeySize]byte`, `TestMarshalUnmarshalFalconPublicKey`/
-    /// `TestRandomizedEncodingFalconPublicKey`, `crypto/msgp_gen_test.go`).
-    ///
-    /// Same rationale as `test_falcon_private_key_standalone_randomized_roundtrip`
-    /// above, but for `FalconSigner.pk` / `FalconVerifier.k`
-    /// (`[u8; FALCON_DET1024_PUBKEY_SIZE]`).
-    #[test]
-    fn test_falcon_public_key_standalone_randomized_roundtrip() {
-        use rand::{Rng, SeedableRng};
-        use rand_chacha::ChaCha20Rng;
-
-        let mut rng = ChaCha20Rng::seed_from_u64(0x4641_4c43_0002);
-        for i in 0..1000 {
-            let mut pk = [0u8; FALCON_DET1024_PUBKEY_SIZE];
-            rng.fill_bytes(&mut pk);
-
-            let mut buf = Vec::new();
-            rmp::encode::write_bin(&mut buf, &pk).unwrap();
-
-            let (decoded, rest) = read_bin(&buf).expect("decode falcon public key bin");
-            assert!(
-                rest.is_empty(),
-                "iteration {i}: leftover bytes after decode"
-            );
-            assert_eq!(decoded, pk.as_slice(), "iteration {i}: round-trip mismatch");
-        }
     }
 
     #[test]
@@ -2188,47 +1394,109 @@ mod tests {
         let mut key = FalconVerifier::default();
         key.k[0] = 0xFF;
         key.k[1792] = 0xAA;
-
         let pair = KeyRoundPair { round: 256, key };
-
-        let repr = pair.get_fixed_length_hashable_representation();
-
-        // Expected format:
-        // "KP" (2 bytes) + scheme_id LE (2 bytes) + round LE (8 bytes) + pubkey (1793 bytes)
-        assert_eq!(repr.len(), 2 + 2 + 8 + FALCON_DET1024_PUBKEY_SIZE);
-
-        // Check domain prefix
-        assert_eq!(&repr[0..2], b"KP");
-
-        // Check scheme_id (0x0000 LE)
-        assert_eq!(&repr[2..4], &[0x00, 0x00]);
-
-        // Check round (256 = 0x0100000000000000 LE)
-        assert_eq!(&repr[4..12], &256u64.to_le_bytes());
-
-        // Check pubkey starts at offset 12
-        assert_eq!(repr[12], 0xFF);
-        assert_eq!(repr[12 + 1792], 0xAA);
+        let (prefix, repr) = merklearray::Hashable::to_be_hashed(&pair);
+        assert_eq!(prefix, b"KP");
+        // scheme id (u16 LE), round (u64 LE), public key
+        assert_eq!(repr[..2], [0, 0]);
+        assert_eq!(repr[2..10], 256u64.to_le_bytes());
+        assert_eq!(repr[10..], pair.key.k);
     }
 
+    /// The errors of `crypto/merklesignature/merkleSignatureScheme.go`,
+    /// `posdivs.go` and `crypto/falconWrapper.go`, as go prints them.
     #[test]
-    fn test_key_round_pair_hashable_repr_zero() {
-        let pair = KeyRoundPair {
-            round: 0,
-            key: FalconVerifier::default(),
+    fn errors_read_like_go() {
+        let secrets = Secrets::new(1, 2, 1).unwrap();
+        let verifier = secrets.get_verifier();
+        let good = secrets.get_signer(1).sign_bytes(b"m").unwrap();
+        verifier.verify_bytes(1, b"m", &good).unwrap();
+        let with = |signature: Vec<u8>| Signature {
+            signature,
+            ..good.clone()
         };
-
-        let repr = pair.get_fixed_length_hashable_representation();
-        assert_eq!(repr.len(), 2 + 2 + 8 + FALCON_DET1024_PUBKEY_SIZE);
-
-        // Domain prefix
-        assert_eq!(&repr[0..2], b"KP");
-        // Scheme ID
-        assert_eq!(&repr[2..4], &[0x00, 0x00]);
-        // Round = 0
-        assert_eq!(&repr[4..12], &[0; 8]);
-        // All pubkey bytes zero
-        assert!(repr[12..].iter().all(|&b| b == 0));
+        let unkeyed = Secrets::default();
+        let signer = |key_lifetime: u64, first_valid: u64, round: u64| {
+            let context = SignerContext {
+                first_valid,
+                key_lifetime,
+                ..secrets.signer_context.clone()
+            };
+            Signer {
+                signing_key: secrets.ephemeral_keys.first(),
+                round,
+                signer_context: &context,
+            }
+            .sign_bytes(b"m")
+            .map(|_| ())
+        };
+        let bad_salt = {
+            let mut s = good.signature.clone();
+            s[1] ^= 1;
+            with(s)
+        };
+        let failed = "merkle signature verification failed";
+        for (got, want) in [
+            (
+                Secrets::new(2, 1, 1).map(|_| ()),
+                "cannot create Merkle Signature Scheme because end round is smaller then start round"
+                    .to_string(),
+            ),
+            (
+                Secrets::new(1, 2, 0).map(|_| ()),
+                "received zero KeyLifetime".to_string(),
+            ),
+            (
+                Verifier::default().verify_bytes(1, b"m", &good),
+                "received zero KeyLifetime".to_string(),
+            ),
+            (signer(0, 1, 1), "received zero KeyLifetime".to_string()),
+            (
+                signer(1, 2, 1),
+                "the round cannot be less than firstValid".to_string(),
+            ),
+            // the tree has the keys of two rounds
+            (
+                signer(1, 1, 3),
+                "idxs[i] 2 >= tree.NumOfElements 2: pos out of bound".to_string(),
+            ),
+            (
+                secrets.get_signer(3).sign_bytes(b"m").map(|_| ()),
+                "no stateproof key exists for this round".to_string(),
+            ),
+            (
+                verifier.verify_bytes(2, b"m", &good),
+                format!("{failed}: root mismatch"),
+            ),
+            (
+                verifier.verify_bytes(1, b"m", &with(vec![])),
+                format!("{failed}: empty signature: falcon verify failed"),
+            ),
+            (
+                verifier.verify_bytes(1, b"n", &good),
+                format!("{failed}: error code -4: falcon verify failed"),
+            ),
+            (
+                bad_salt.validate_salt_version(0),
+                "the signature's salt version does not match".to_string(),
+            ),
+            (
+                with(vec![0xba])
+                    .get_fixed_length_hashable_representation()
+                    .map(|_| ()),
+                "signature too short".to_string(),
+            ),
+            (
+                with(vec![0; 9])
+                    .get_fixed_length_hashable_representation()
+                    .map(|_| ()),
+                "error code -4: falcon convert to CT failed".to_string(),
+            ),
+        ] {
+            assert_eq!(got.map_err(|e| e.to_string()), Err(want));
+        }
+        assert!(unkeyed.get_key(1).is_none());
+        assert_eq!(Signature::from_wire(None), Ok(Signature::default()));
     }
 
     // ── Phase 17 missing-test sweep (batch 6, docs/phase17/parity_crypto.md) ──
@@ -2352,7 +1620,7 @@ mod tests {
         let key_lifetime = round / 2;
         assert!(matches!(
             check_merkle_signature_scheme_params(first_valid, round, key_lifetime),
-            Err(MerkleSignatureError::InvalidRound(_))
+            Err(MerkleSignatureError::InvalidRound)
         ));
 
         let key_lifetime = 0;

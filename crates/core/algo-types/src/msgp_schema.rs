@@ -48,8 +48,7 @@ pub(crate) enum Sch {
     /// A fixed-size array `[N]T`: at most this many elements (go decodes
     /// fewer into the leading elements).
     ArrN(usize, &'static Sch),
-    /// A struct of this go type (its positional order for the array form,
-    /// issue #2426): exactly these keys.
+    /// A struct of this go type: exactly these keys.
     Struct(&'static str, &'static [(&'static str, Sch)]),
     /// A slice of at most this many elements (its `allocbound`, issue #2427).
     Arr(&'static AllocBound, &'static Sch),

@@ -328,7 +328,6 @@ fn boost_binomial_ccdf_ibeta(n: u64, j: u64, p: f64) -> f64 {
 /// divergences.
 fn binomial_cdf_walk(n: u64, p: f64, ratio: f64) -> u64 {
     // Edge cases mirror the Boost walker's behavior on equivalent inputs:
-    //   - `n == 0`: the for-loop's range is empty; return 0.
     //   - `p <= 0.0`: every trial is a failure, CDF(0) = 1.0, and any
     //     ratio in [0, 1] satisfies `ratio <= CDF(0)` at j = 0.
     //   - `p >= 1.0`: all mass is at j = n; CDF(j < n) = 0, so only
@@ -344,9 +343,6 @@ fn binomial_cdf_walk(n: u64, p: f64, ratio: f64) -> u64 {
     //     doing useless work before returning n. Fail fast and cheap:
     //     return 0, which is also what the prior `Binomial::new`
     //     construction did by propagating the NaN rejection.
-    if n == 0 {
-        return 0;
-    }
     if p.is_nan() || ratio.is_nan() {
         return 0;
     }
@@ -667,6 +663,12 @@ mod tests {
     #[test]
     fn test_select_zero_total_money() {
         assert_eq!(select(1000, 0, 20.0, make_vrf(0x80)), 0);
+    }
+
+    /// Boost's binomial with `p = 0` has its whole mass at 0.
+    #[test]
+    fn test_select_zero_expected_size() {
+        assert_eq!(select(1000, 10000, 0.0, make_vrf(0xF0)), 0);
     }
 
     #[test]

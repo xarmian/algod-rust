@@ -111,16 +111,14 @@ fn simulate_reports_every_verify_failure_like_go() {
             continue;
         }
         let mut group = Vec::new();
-        let mut decodes = true;
         for m in row["group"].as_array().unwrap() {
-            match algo_codec::decode_signed_txn_stream(&b64(m.as_str().unwrap())) {
-                Ok(mut one) => group.append(&mut one),
-                Err(_) => decodes = false,
-            }
-        }
-        // A zero sender cannot cross the wire in go either (issue #2197).
-        if !decodes {
-            continue;
+            // go built these in memory: some break a bound or lack a field its
+            // decoder requires.
+            let bytes = b64(m.as_str().unwrap());
+            let _unchecked = algo_types::without_msgp_checks(&bytes);
+            group.push(
+                algo_types::SignedTransaction::decode_from_reader(&mut &bytes[..]).expect("row"),
+            );
         }
         compared += 1;
 

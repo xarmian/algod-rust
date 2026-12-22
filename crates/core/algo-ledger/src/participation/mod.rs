@@ -36,6 +36,7 @@ pub mod install;
 pub mod persist;
 pub mod registration_txn;
 pub mod restore;
+mod state_proof_keys;
 pub mod stateproof_persist;
 pub mod store;
 
@@ -50,6 +51,7 @@ pub use install::{
 pub use persist::{persist_new_parent, persist_participation, PersistError};
 pub use registration_txn::generate_registration_transaction;
 pub use restore::{restore_participation, Error as RestoreError};
+pub use state_proof_keys::decode_state_proof_keys;
 pub use stateproof_persist::{
     install_state_proof_table, persist_secrets, StateProofPersistError,
     MERKLE_SIGNATURE_SCHEMA_VERSION, MERKLE_SIGNATURE_TABLE_SCHEMA_NAME,

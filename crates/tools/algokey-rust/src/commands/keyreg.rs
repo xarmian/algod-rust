@@ -31,7 +31,10 @@ use std::str::FromStr;
 use algo_codec::canonical_encode_signed_transaction;
 use algo_ledger::erasable_db::ErasableDb;
 use algo_ledger::participation::{generate_registration_transaction, restore_participation};
-use algo_types::{resolve_genesis_hash, Address, Round, SignedTransaction, Transaction, TxnType};
+use algo_types::{
+    resolve_genesis_hash, Address, ResolveGenesisError, Round, SignedTransaction, Transaction,
+    TxnType,
+};
 
 use crate::cli::KeyregArgs;
 use crate::common::write_with_mode_0600;
@@ -239,6 +242,13 @@ pub fn run_with_io<O: Write, E: Write>(
     let mut txn = txn;
     txn.genesis_hash = match resolve_genesis_hash(&args.network) {
         Ok(d) => d.0,
+        // `mustConvertB64ToDigest` leaves an empty line after its message
+        Err(
+            e @ (ResolveGenesisError::NotBase64 { .. } | ResolveGenesisError::WrongLength { .. }),
+        ) => {
+            let _ = write!(stderr, "{e}\n\n");
+            return ExitCode::from(1);
+        }
         Err(e) => {
             let _ = writeln!(stderr, "{e}");
             return ExitCode::from(1);
@@ -523,6 +533,31 @@ mod tests {
         assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::SUCCESS));
         let (signed, _) = decode_one_signed_txn(&std::fs::read(&outfile).unwrap()).unwrap();
         assert_eq!(signed.txn.genesis_hash, custom);
+    }
+
+    /// go's `mustConvertB64ToDigest` (`cmd/algokey/keyreg.go:102-113`).
+    #[test]
+    fn bad_genesis_hash_override_reads_like_go() {
+        for (value, want) in [
+            (
+                "wGHE2!",
+                "Unable to decode digest 'wGHE2!': illegal base64 data at input byte 5\n\n",
+            ),
+            (
+                "QUJD",
+                "Unexpected decoded digest length decoding 'QUJD'.\n\n",
+            ),
+        ] {
+            let _guard = EnvGuard::set("ALGOKEY_GENESIS_HASH", value);
+            let mut args = base_args();
+            args.offline = true;
+            args.account =
+                Some("HNVCPPGOW2SC2YVDVDICU3YNONSTEFLXDXREHJR2YBEKDC2Z3IUZSC6YGI".into());
+            let mut err = Vec::new();
+            let code = run_with_io(args, &mut Vec::new(), &mut err);
+            assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::from(1)));
+            assert_eq!(String::from_utf8(err).unwrap(), want);
+        }
     }
 
     /// lv < fv → explicit reject (no underflow path through validity-

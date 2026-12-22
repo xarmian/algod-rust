@@ -52,12 +52,6 @@ impl fmt::Debug for Digest {
     }
 }
 
-impl From<[u8; 32]> for Digest {
-    fn from(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-}
-
 /// Parses the base32 (RFC 4648, no padding) string produced by [`Display`]
 /// back into a `Digest`, mirroring go-algorand's `crypto.DigestFromString`
 /// (`crypto/util.go`) — the decode half of the round trip go's

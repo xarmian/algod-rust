@@ -44,8 +44,8 @@ use algo_consensus_crypto::merklearray::{
     GenericDigest, HashFactory, HashType, Proof, SingleLeafProof, Tree, MAX_HASH_DIGEST_SIZE,
 };
 use algo_consensus_crypto::merklesig::{
-    decode_state_proof_keys, FalconSigner, FalconVerifier, Secrets, Signature, SignerContext,
-    Verifier, MERKLE_SIGNATURE_SCHEME_ROOT_SIZE,
+    FalconSigner, FalconVerifier, Secrets, Signature, SignerContext, Verifier,
+    MERKLE_SIGNATURE_SCHEME_ROOT_SIZE,
 };
 use rand::{Rng, RngExt, SeedableRng};
 use rand_chacha::ChaCha20Rng;
@@ -192,23 +192,9 @@ fn gen_secrets(rng: &mut ChaCha20Rng) -> Secrets {
     }
 }
 
-/// Encode a single `(round, FalconSigner)` pair as the one-element wire
-/// array that [`decode_state_proof_keys`] expects — i.e. go's real
-/// `merklesignature.KeyRoundPair{Round, Key: *FalconSigner}`
-/// (`crypto/merklesignature/merkleSignatureScheme.go:88`), the type behind
-/// go's `TestRandomizedEncodingKeyRoundPair`. This is distinct from Rust's
-/// `merklesig::KeyRoundPair` (round + `FalconVerifier`), which models the
-/// unexported merkle-leaf helper go builds inside
-/// `committablePublicKeyArray.Marshal`, not the wire-serialized type.
-fn encode_key_round_pair_wire(round: u64, signer: &FalconSigner) -> Vec<u8> {
-    let mut buf = Vec::new();
-    rmp::encode::write_array_len(&mut buf, 1).unwrap();
-    buf.push(0x82); // fixmap, 2 entries: "rnd", "key"
-    rmp::encode::write_str(&mut buf, "rnd").unwrap();
-    rmp::encode::write_uint(&mut buf, round).unwrap();
-    rmp::encode::write_str(&mut buf, "key").unwrap();
-    buf.extend_from_slice(&signer.to_msgpack());
-    buf
+fn decode_proof(data: &[u8]) -> Proof {
+    let wire = algo_types::MerkleProof::decode_from_bytes(data).unwrap();
+    Proof::from_wire(Some(&wire)).unwrap()
 }
 
 // ── merklearray ──────────────────────────────────────────────────────────
@@ -219,14 +205,17 @@ fn hash_factory_randomized_roundtrip() {
         0x8261_0001,
         gen_hash_factory,
         HashFactory::encode_msgpack,
-        |data| HashFactory::decode_msgpack(data).unwrap().0,
+        |data| {
+            let wire = algo_types::HashFactory::decode_from_bytes(data).unwrap();
+            HashFactory::from_wire(Some(&wire)).unwrap()
+        },
     );
 }
 
 #[test]
 fn proof_randomized_roundtrip() {
     assert_randomized_roundtrip(0x8261_0002, gen_proof, Proof::encode_msgpack, |data| {
-        Proof::decode_msgpack(data).unwrap().0
+        decode_proof(data)
     });
 }
 
@@ -236,14 +225,16 @@ fn single_leaf_proof_randomized_roundtrip() {
         0x8261_0003,
         gen_single_leaf_proof,
         SingleLeafProof::encode_msgpack,
-        |data| SingleLeafProof::decode_msgpack(data).unwrap().0,
+        |data| SingleLeafProof {
+            proof: decode_proof(data),
+        },
     );
 }
 
 #[test]
 fn tree_randomized_roundtrip() {
     assert_randomized_roundtrip(0x8261_0004, gen_tree, Tree::encode_msgpack, |data| {
-        Tree::decode_msgpack(data).unwrap().0
+        Tree::from_msgpack(data).unwrap().0
     });
 }
 
@@ -265,7 +256,11 @@ fn falcon_verifier_randomized_roundtrip() {
         0x8261_0006,
         gen_falcon_verifier,
         FalconVerifier::to_msgpack,
-        |data| FalconVerifier::from_msgpack(data).unwrap().0,
+        |data| {
+            // go decodes one only inside a `Signature`
+            let sig = [&b"\x81\xa4vkey"[..], data].concat();
+            Signature::from_msgpack(&sig).unwrap().0.verifying_key
+        },
     );
 }
 
@@ -301,18 +296,4 @@ fn secrets_randomized_roundtrip() {
     assert_randomized_roundtrip(0x8261_000a, gen_secrets, Secrets::to_msgpack, |data| {
         Secrets::from_msgpack(data).unwrap().0
     });
-}
-
-#[test]
-fn key_round_pair_randomized_roundtrip() {
-    assert_randomized_roundtrip(
-        0x8261_000b,
-        |rng| (rng.random::<u64>(), gen_falcon_signer(rng)),
-        |(round, signer)| encode_key_round_pair_wire(*round, signer),
-        |data| {
-            let mut decoded = decode_state_proof_keys(data).unwrap();
-            assert_eq!(decoded.len(), 1, "expected exactly one decoded pair");
-            decoded.pop().unwrap()
-        },
-    );
 }

@@ -40,6 +40,10 @@
 //!
 //! These match go-algorand's `protocol.OneTimeSigKey1` / `OneTimeSigKey2`.
 
+use algo_types::go_msgp::{
+    no_matching_field_error, read_fixed_bytes_into_go_compat, read_slice_into, read_u64,
+    struct_keys_with,
+};
 use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
 use rand::{Rng, RngExt};
 use zeroize::Zeroize;
@@ -235,6 +239,15 @@ struct EphemeralSubkey {
 }
 
 impl EphemeralSubkey {
+    fn zero() -> Self {
+        EphemeralSubkey {
+            pk: [0u8; 32],
+            sk: [0u8; 64],
+            pk_sig_old: [0u8; 64],
+            pk_sig_new: [0u8; 64],
+        }
+    }
+
     /// Reconstruct an `ed25519_dalek::SigningKey` from the first 32 bytes (seed) of `sk`.
     fn signing_key(&self) -> SigningKey {
         let mut seed = [0u8; 32];
@@ -767,472 +780,27 @@ fn encode_ephemeral_subkey(subkey: &EphemeralSubkey) -> Vec<u8> {
     buf
 }
 
-/// Decode an `EphemeralSubkey` from canonical msgpack bytes.
-fn decode_ephemeral_subkey(data: &[u8]) -> Result<(EphemeralSubkey, &[u8]), String> {
-    let mut cur = data;
-
-    // Read map header
-    let (map_len, rest) =
-        read_map_header(cur).map_err(|e| format!("ephemeral subkey map header: {e}"))?;
-    cur = rest;
-
-    let mut pk = [0u8; 32];
-    let mut sk = [0u8; 64];
-    let mut pk_sig_old = [0u8; 64];
-    let mut pk_sig_new = [0u8; 64];
-
-    let mut seen_pk = false;
-    let mut seen_sk = false;
-    let mut seen_pk_sig = false;
-    let mut seen_sig2 = false;
-
-    for _ in 0..map_len {
-        let (key, rest) = read_str(cur).map_err(|e| format!("ephemeral subkey key: {e}"))?;
-        cur = rest;
-
+/// Decode an `EphemeralSubkey` into `s` as go's generated `UnmarshalMsg` does:
+/// a field that is not there keeps its value.
+fn decode_ephemeral_subkey(rd: &mut &[u8], s: &mut EphemeralSubkey) -> algo_error::Result<()> {
+    let mut keys = struct_keys_with(rd, s, EphemeralSubkey::zero, "crypto.ephemeralSubkey")?;
+    while let Some(key) = keys.next(rd)? {
         match key {
-            "PK" => {
-                let (val, rest) = read_bin(cur).map_err(|e| format!("ephemeral subkey PK: {e}"))?;
-                if val.len() != 32 {
-                    return Err(format!("PK: expected 32 bytes, got {}", val.len()));
-                }
-                pk.copy_from_slice(val);
-                seen_pk = true;
-                cur = rest;
-            }
-            "SK" => {
-                let (val, rest) = read_bin(cur).map_err(|e| format!("ephemeral subkey SK: {e}"))?;
-                if val.len() != 64 {
-                    return Err(format!("SK: expected 64 bytes, got {}", val.len()));
-                }
-                sk.copy_from_slice(val);
-                seen_sk = true;
-                cur = rest;
-            }
-            "PKSig" => {
-                let (val, rest) =
-                    read_bin(cur).map_err(|e| format!("ephemeral subkey PKSig: {e}"))?;
-                if val.len() != 64 {
-                    return Err(format!("PKSig: expected 64 bytes, got {}", val.len()));
-                }
-                pk_sig_old.copy_from_slice(val);
-                seen_pk_sig = true;
-                cur = rest;
-            }
-            "sig2" => {
-                let (val, rest) =
-                    read_bin(cur).map_err(|e| format!("ephemeral subkey sig2: {e}"))?;
-                if val.len() != 64 {
-                    return Err(format!("sig2: expected 64 bytes, got {}", val.len()));
-                }
-                pk_sig_new.copy_from_slice(val);
-                seen_sig2 = true;
-                cur = rest;
-            }
-            other => {
-                // Skip unknown fields
-                let rest = skip_msgpack_value(cur)
-                    .map_err(|e| format!("skip unknown field '{other}': {e}"))?;
-                cur = rest;
-            }
+            b"PK" => read_fixed_bytes_into_go_compat(rd, &mut s.pk)?,
+            b"SK" => read_fixed_bytes_into_go_compat(rd, &mut s.sk)?,
+            b"PKSig" => read_fixed_bytes_into_go_compat(rd, &mut s.pk_sig_old)?,
+            b"sig2" => read_fixed_bytes_into_go_compat(rd, &mut s.pk_sig_new)?,
+            other => return Err(no_matching_field_error(other)),
         }
     }
-
-    if !seen_pk {
-        return Err("ephemeral subkey missing required field 'PK'".to_string());
-    }
-    if !seen_sk {
-        return Err("ephemeral subkey missing required field 'SK'".to_string());
-    }
-    if !seen_pk_sig {
-        return Err("ephemeral subkey missing required field 'PKSig'".to_string());
-    }
-    if !seen_sig2 {
-        return Err("ephemeral subkey missing required field 'sig2'".to_string());
-    }
-
-    Ok((
-        EphemeralSubkey {
-            pk,
-            sk,
-            pk_sig_old,
-            pk_sig_new,
-        },
-        cur,
-    ))
+    Ok(())
 }
 
-// ── Msgpack decoding helpers ──────────────────────────────────────────────
-
-/// Read a msgpack map header, returning (length, remaining_bytes).
-fn read_map_header(data: &[u8]) -> Result<(u32, &[u8]), String> {
-    if data.is_empty() {
-        return Err("unexpected end of input".to_string());
-    }
-    let b = data[0];
-    if b & 0xf0 == 0x80 {
-        // fixmap
-        Ok(((b & 0x0f) as u32, &data[1..]))
-    } else if b == 0xde {
-        // map16
-        if data.len() < 3 {
-            return Err("map16: unexpected end".to_string());
-        }
-        let len = u16::from_be_bytes([data[1], data[2]]) as u32;
-        Ok((len, &data[3..]))
-    } else if b == 0xdf {
-        // map32
-        if data.len() < 5 {
-            return Err("map32: unexpected end".to_string());
-        }
-        let len = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
-        Ok((len, &data[5..]))
-    } else {
-        Err(format!("expected map header, got 0x{b:02x}"))
-    }
-}
-
-/// Read a msgpack array header, returning (length, remaining_bytes).
-fn read_array_header(data: &[u8]) -> Result<(u32, &[u8]), String> {
-    if data.is_empty() {
-        return Err("unexpected end of input".to_string());
-    }
-    let b = data[0];
-    if b & 0xf0 == 0x90 {
-        // fixarray
-        Ok(((b & 0x0f) as u32, &data[1..]))
-    } else if b == 0xdc {
-        // array16
-        if data.len() < 3 {
-            return Err("array16: unexpected end".to_string());
-        }
-        let len = u16::from_be_bytes([data[1], data[2]]) as u32;
-        Ok((len, &data[3..]))
-    } else if b == 0xdd {
-        // array32
-        if data.len() < 5 {
-            return Err("array32: unexpected end".to_string());
-        }
-        let len = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
-        Ok((len, &data[5..]))
-    } else {
-        Err(format!("expected array header, got 0x{b:02x}"))
-    }
-}
-
-/// Read a msgpack string, returning (&str, remaining_bytes).
-fn read_str(data: &[u8]) -> Result<(&str, &[u8]), String> {
-    if data.is_empty() {
-        return Err("unexpected end of input".to_string());
-    }
-    let b = data[0];
-    let (len, rest) = if b & 0xe0 == 0xa0 {
-        // fixstr
-        ((b & 0x1f) as usize, &data[1..])
-    } else if b == 0xd9 {
-        // str8
-        if data.len() < 2 {
-            return Err("str8: unexpected end".to_string());
-        }
-        (data[1] as usize, &data[2..])
-    } else if b == 0xda {
-        // str16
-        if data.len() < 3 {
-            return Err("str16: unexpected end".to_string());
-        }
-        (u16::from_be_bytes([data[1], data[2]]) as usize, &data[3..])
-    } else {
-        return Err(format!("expected string, got 0x{b:02x}"));
-    };
-    if rest.len() < len {
-        return Err("string: unexpected end".to_string());
-    }
-    let s = std::str::from_utf8(&rest[..len]).map_err(|e| format!("invalid utf8: {e}"))?;
-    Ok((s, &rest[len..]))
-}
-
-/// Read a msgpack binary blob, returning (&[u8], remaining_bytes).
-fn read_bin(data: &[u8]) -> Result<(&[u8], &[u8]), String> {
-    if data.is_empty() {
-        return Err("unexpected end of input".to_string());
-    }
-    let b = data[0];
-    let (len, rest) = if b == 0xc4 {
-        // bin8
-        if data.len() < 2 {
-            return Err("bin8: unexpected end".to_string());
-        }
-        (data[1] as usize, &data[2..])
-    } else if b == 0xc5 {
-        // bin16
-        if data.len() < 3 {
-            return Err("bin16: unexpected end".to_string());
-        }
-        (u16::from_be_bytes([data[1], data[2]]) as usize, &data[3..])
-    } else if b == 0xc6 {
-        // bin32
-        if data.len() < 5 {
-            return Err("bin32: unexpected end".to_string());
-        }
-        (
-            u32::from_be_bytes([data[1], data[2], data[3], data[4]]) as usize,
-            &data[5..],
-        )
-    } else {
-        return Err(format!("expected bin, got 0x{b:02x}"));
-    };
-    if rest.len() < len {
-        return Err("bin: unexpected end".to_string());
-    }
-    Ok((&rest[..len], &rest[len..]))
-}
-
-/// Read a msgpack uint64 (compact encoding).
-fn read_uint64(data: &[u8]) -> Result<(u64, &[u8]), String> {
-    if data.is_empty() {
-        return Err("unexpected end of input".to_string());
-    }
-    let b = data[0];
-    if b <= 0x7f {
-        // positive fixint
-        Ok((b as u64, &data[1..]))
-    } else if b == 0xcc {
-        // uint8
-        if data.len() < 2 {
-            return Err("uint8: unexpected end".to_string());
-        }
-        Ok((data[1] as u64, &data[2..]))
-    } else if b == 0xcd {
-        // uint16
-        if data.len() < 3 {
-            return Err("uint16: unexpected end".to_string());
-        }
-        Ok((u16::from_be_bytes([data[1], data[2]]) as u64, &data[3..]))
-    } else if b == 0xce {
-        // uint32
-        if data.len() < 5 {
-            return Err("uint32: unexpected end".to_string());
-        }
-        Ok((
-            u32::from_be_bytes([data[1], data[2], data[3], data[4]]) as u64,
-            &data[5..],
-        ))
-    } else if b == 0xcf {
-        // uint64
-        if data.len() < 9 {
-            return Err("uint64: unexpected end".to_string());
-        }
-        Ok((
-            u64::from_be_bytes([
-                data[1], data[2], data[3], data[4], data[5], data[6], data[7], data[8],
-            ]),
-            &data[9..],
-        ))
-    } else {
-        Err(format!("expected uint, got 0x{b:02x}"))
-    }
-}
-
-/// Skip a single msgpack value (any type), returning the remaining bytes.
-///
-/// Returns `Err` on truncated or malformed input — never panics.
-fn skip_msgpack_value(data: &[u8]) -> Result<&[u8], String> {
-    if data.is_empty() {
-        return Err("unexpected end of input".to_string());
-    }
-    let b = data[0];
-    match b {
-        // positive fixint / negative fixint
-        0x00..=0x7f | 0xe0..=0xff => Ok(&data[1..]),
-        // nil, false, true
-        0xc0 | 0xc2 | 0xc3 => Ok(&data[1..]),
-        // bin8
-        0xc4 => {
-            if data.len() < 2 {
-                return Err("skip bin8: unexpected end".to_string());
-            }
-            let len = data[1] as usize;
-            if data.len() < 2 + len {
-                return Err("skip bin8: payload truncated".to_string());
-            }
-            Ok(&data[2 + len..])
-        }
-        // bin16
-        0xc5 => {
-            if data.len() < 3 {
-                return Err("skip bin16: unexpected end".to_string());
-            }
-            let len = u16::from_be_bytes([data[1], data[2]]) as usize;
-            if data.len() < 3 + len {
-                return Err("skip bin16: payload truncated".to_string());
-            }
-            Ok(&data[3 + len..])
-        }
-        // bin32
-        0xc6 => {
-            if data.len() < 5 {
-                return Err("skip bin32: unexpected end".to_string());
-            }
-            let len = u32::from_be_bytes([data[1], data[2], data[3], data[4]]) as usize;
-            if data.len() < 5 + len {
-                return Err("skip bin32: payload truncated".to_string());
-            }
-            Ok(&data[5 + len..])
-        }
-        // float32
-        0xca => {
-            if data.len() < 5 {
-                return Err("skip float32: unexpected end".to_string());
-            }
-            Ok(&data[5..])
-        }
-        // float64
-        0xcb => {
-            if data.len() < 9 {
-                return Err("skip float64: unexpected end".to_string());
-            }
-            Ok(&data[9..])
-        }
-        // uint8 / int8
-        0xcc | 0xd0 => {
-            if data.len() < 2 {
-                return Err("skip uint8/int8: unexpected end".to_string());
-            }
-            Ok(&data[2..])
-        }
-        // uint16 / int16
-        0xcd | 0xd1 => {
-            if data.len() < 3 {
-                return Err("skip uint16/int16: unexpected end".to_string());
-            }
-            Ok(&data[3..])
-        }
-        // uint32 / int32
-        0xce | 0xd2 => {
-            if data.len() < 5 {
-                return Err("skip uint32/int32: unexpected end".to_string());
-            }
-            Ok(&data[5..])
-        }
-        // uint64 / int64
-        0xcf | 0xd3 => {
-            if data.len() < 9 {
-                return Err("skip uint64/int64: unexpected end".to_string());
-            }
-            Ok(&data[9..])
-        }
-        // fixstr
-        b if b & 0xe0 == 0xa0 => {
-            let len = (b & 0x1f) as usize;
-            if data.len() < 1 + len {
-                return Err("skip fixstr: payload truncated".to_string());
-            }
-            Ok(&data[1 + len..])
-        }
-        // str8
-        0xd9 => {
-            if data.len() < 2 {
-                return Err("skip str8: unexpected end".to_string());
-            }
-            let len = data[1] as usize;
-            if data.len() < 2 + len {
-                return Err("skip str8: payload truncated".to_string());
-            }
-            Ok(&data[2 + len..])
-        }
-        // str16
-        0xda => {
-            if data.len() < 3 {
-                return Err("skip str16: unexpected end".to_string());
-            }
-            let len = u16::from_be_bytes([data[1], data[2]]) as usize;
-            if data.len() < 3 + len {
-                return Err("skip str16: payload truncated".to_string());
-            }
-            Ok(&data[3 + len..])
-        }
-        // str32
-        0xdb => {
-            if data.len() < 5 {
-                return Err("skip str32: unexpected end".to_string());
-            }
-            let len = u32::from_be_bytes([data[1], data[2], data[3], data[4]]) as usize;
-            if data.len() < 5 + len {
-                return Err("skip str32: payload truncated".to_string());
-            }
-            Ok(&data[5 + len..])
-        }
-        // fixarray
-        b if b & 0xf0 == 0x90 => {
-            let count = (b & 0x0f) as usize;
-            let mut cur = &data[1..];
-            for _ in 0..count {
-                cur = skip_msgpack_value(cur)?;
-            }
-            Ok(cur)
-        }
-        // array16
-        0xdc => {
-            if data.len() < 3 {
-                return Err("skip array16: unexpected end".to_string());
-            }
-            let count = u16::from_be_bytes([data[1], data[2]]) as usize;
-            let mut cur = &data[3..];
-            for _ in 0..count {
-                cur = skip_msgpack_value(cur)?;
-            }
-            Ok(cur)
-        }
-        // array32
-        0xdd => {
-            if data.len() < 5 {
-                return Err("skip array32: unexpected end".to_string());
-            }
-            let count = u32::from_be_bytes([data[1], data[2], data[3], data[4]]) as usize;
-            let mut cur = &data[5..];
-            for _ in 0..count {
-                cur = skip_msgpack_value(cur)?;
-            }
-            Ok(cur)
-        }
-        // fixmap
-        b if b & 0xf0 == 0x80 => {
-            let count = (b & 0x0f) as usize;
-            let mut cur = &data[1..];
-            for _ in 0..count {
-                cur = skip_msgpack_value(cur)?; // key
-                cur = skip_msgpack_value(cur)?; // value
-            }
-            Ok(cur)
-        }
-        // map16
-        0xde => {
-            if data.len() < 3 {
-                return Err("skip map16: unexpected end".to_string());
-            }
-            let count = u16::from_be_bytes([data[1], data[2]]) as usize;
-            let mut cur = &data[3..];
-            for _ in 0..count {
-                cur = skip_msgpack_value(cur)?; // key
-                cur = skip_msgpack_value(cur)?; // value
-            }
-            Ok(cur)
-        }
-        // map32
-        0xdf => {
-            if data.len() < 5 {
-                return Err("skip map32: unexpected end".to_string());
-            }
-            let count = u32::from_be_bytes([data[1], data[2], data[3], data[4]]) as usize;
-            let mut cur = &data[5..];
-            for _ in 0..count {
-                cur = skip_msgpack_value(cur)?; // key
-                cur = skip_msgpack_value(cur)?; // value
-            }
-            Ok(cur)
-        }
-        _ => Err(format!("skip: unsupported msgpack type 0x{b:02x}")),
-    }
+/// Decode a `[]ephemeralSubkey` (`allocbound=-`).
+fn decode_subkeys(rd: &mut &[u8], v: &mut Vec<EphemeralSubkey>) -> algo_error::Result<()> {
+    let bound = usize::MAX;
+    read_slice_into(rd, v, bound, EphemeralSubkey::zero, decode_ephemeral_subkey)?;
+    Ok(())
 }
 
 impl OneTimeSignatureSecrets {
@@ -1317,127 +885,54 @@ impl OneTimeSignatureSecrets {
         // Use fixmap if <= 15 entries (always true here, max 7 fields)
         out.push(0x80 | fields.len() as u8);
         for (key, val) in &fields {
-            // Write the key as a msgpack string.
-            // "OneTimeSignatureVerifier" is 24 bytes, fits in fixstr (up to 31 bytes).
-            if key.len() <= 31 {
-                write_fixstr(&mut out, key);
-            } else {
-                rmp::encode::write_str(&mut out, key).unwrap();
-            }
+            write_fixstr(&mut out, key);
             out.extend_from_slice(val);
         }
         out
     }
 
-    /// Decode from canonical msgpack in Go's `OneTimeSignatureSecretsPersistent` format.
-    ///
-    /// Since the master private key is NOT in the persistent format, we create a
-    /// zeroed `SigningKey` for the `master` field. The restored secrets can still
-    /// sign using batch/offset subkeys (which contain their own `SK` fields), but
-    /// cannot generate NEW batch subkeys (which would require the master private key).
-    ///
-    /// The `verifier()` method will return the correct master public key because
-    /// we store it in a way that can be recovered. However, since `ed25519_dalek::SigningKey`
-    /// derives the public key from the seed, we store the deserialized verifier separately
-    /// and override `verifier()` behavior via a flag.
+    /// The zero `OneTimeSignatureSecretsPersistent`. The master private key is
+    /// not persisted: `master` is a dummy and `verifier()` answers from
+    /// `restored_verifier`. Such secrets sign with their batch and offset
+    /// subkeys but cannot make new batches.
+    fn restored_zero() -> Self {
+        OneTimeSignatureSecrets {
+            master: SigningKey::from_bytes(&[0u8; 32]),
+            batches: Vec::new(),
+            first_batch: 0,
+            offsets: Vec::new(),
+            first_offset: 0,
+            offsets_pk2: [0u8; 32],
+            offsets_pk2_sig: [0u8; 64],
+            restored_verifier: Some([0u8; 32]),
+            is_restored: true,
+        }
+    }
+
+    /// Decode a `OneTimeSignatureSecretsPersistent` as go's generated
+    /// `UnmarshalMsg` does. Bytes after the value are ignored.
     pub fn from_msgpack(data: &[u8]) -> Result<Self, String> {
-        let (map_len, mut cur) =
-            read_map_header(data).map_err(|e| format!("OTS map header: {e}"))?;
-
-        let mut verifier = [0u8; 32];
-        let mut first_batch = 0u64;
-        let mut batches: Vec<EphemeralSubkey> = Vec::new();
-        let mut first_offset = 0u64;
-        let mut offsets: Vec<EphemeralSubkey> = Vec::new();
-        let mut offsets_pk2 = [0u8; 32];
-        let mut offsets_pk2_sig = [0u8; 64];
-
-        for _ in 0..map_len {
-            let (key, rest) = read_str(cur).map_err(|e| format!("OTS field key: {e}"))?;
-            cur = rest;
-
-            match key {
-                "First" => {
-                    let (val, rest) = read_uint64(cur).map_err(|e| format!("OTS First: {e}"))?;
-                    first_batch = val;
-                    cur = rest;
-                }
-                "OneTimeSignatureVerifier" => {
-                    let (val, rest) = read_bin(cur).map_err(|e| format!("OTS verifier: {e}"))?;
-                    if val.len() != 32 {
-                        return Err(format!("verifier: expected 32 bytes, got {}", val.len()));
-                    }
-                    verifier.copy_from_slice(val);
-                    cur = rest;
-                }
-                "Sub" => {
-                    let (arr_len, rest) =
-                        read_array_header(cur).map_err(|e| format!("OTS Sub header: {e}"))?;
-                    cur = rest;
-                    batches = Vec::with_capacity(arr_len as usize);
-                    for i in 0..arr_len {
-                        let (subkey, rest) = decode_ephemeral_subkey(cur)
-                            .map_err(|e| format!("OTS Sub[{i}]: {e}"))?;
-                        batches.push(subkey);
-                        cur = rest;
-                    }
-                }
-                "firstoff" => {
-                    let (val, rest) = read_uint64(cur).map_err(|e| format!("OTS firstoff: {e}"))?;
-                    first_offset = val;
-                    cur = rest;
-                }
-                "offkeys" => {
-                    let (arr_len, rest) =
-                        read_array_header(cur).map_err(|e| format!("OTS offkeys header: {e}"))?;
-                    cur = rest;
-                    offsets = Vec::with_capacity(arr_len as usize);
-                    for i in 0..arr_len {
-                        let (subkey, rest) = decode_ephemeral_subkey(cur)
-                            .map_err(|e| format!("OTS offkeys[{i}]: {e}"))?;
-                        offsets.push(subkey);
-                        cur = rest;
-                    }
-                }
-                "offpk2" => {
-                    let (val, rest) = read_bin(cur).map_err(|e| format!("OTS offpk2: {e}"))?;
-                    if val.len() != 32 {
-                        return Err(format!("offpk2: expected 32 bytes, got {}", val.len()));
-                    }
-                    offsets_pk2.copy_from_slice(val);
-                    cur = rest;
-                }
-                "offpk2sig" => {
-                    let (val, rest) = read_bin(cur).map_err(|e| format!("OTS offpk2sig: {e}"))?;
-                    if val.len() != 64 {
-                        return Err(format!("offpk2sig: expected 64 bytes, got {}", val.len()));
-                    }
-                    offsets_pk2_sig.copy_from_slice(val);
-                    cur = rest;
-                }
-                other => {
-                    cur = skip_msgpack_value(cur)
-                        .map_err(|e| format!("OTS skip unknown field '{other}': {e}"))?;
+        let (secrets, _) = crate::msgp::decode("OTS", data, Self::restored_zero(), |rd, s| {
+            let go_type = "crypto.OneTimeSignatureSecretsPersistent";
+            let mut keys = struct_keys_with(rd, s, Self::restored_zero, go_type)?;
+            while let Some(key) = keys.next(rd)? {
+                match key {
+                    b"OneTimeSignatureVerifier" => read_fixed_bytes_into_go_compat(
+                        rd,
+                        s.restored_verifier.get_or_insert([0u8; 32]),
+                    )?,
+                    b"First" => s.first_batch = read_u64(rd)?,
+                    b"Sub" => decode_subkeys(rd, &mut s.batches)?,
+                    b"firstoff" => s.first_offset = read_u64(rd)?,
+                    b"offkeys" => decode_subkeys(rd, &mut s.offsets)?,
+                    b"offpk2" => read_fixed_bytes_into_go_compat(rd, &mut s.offsets_pk2)?,
+                    b"offpk2sig" => read_fixed_bytes_into_go_compat(rd, &mut s.offsets_pk2_sig)?,
+                    other => return Err(no_matching_field_error(other)),
                 }
             }
-        }
-
-        // Create a dummy master SigningKey from zeroed seed.
-        // The actual verifier (master public key) is stored in `restored_verifier`.
-        // After deserialization, sign() still works via batch/offset subkeys.
-        let master = SigningKey::from_bytes(&[0u8; 32]);
-
-        Ok(OneTimeSignatureSecrets {
-            master,
-            batches,
-            first_batch,
-            offsets,
-            first_offset,
-            offsets_pk2,
-            offsets_pk2_sig,
-            restored_verifier: Some(verifier),
-            is_restored: true,
-        })
+            Ok(())
+        })?;
+        Ok(secrets)
     }
 }
 
@@ -1781,6 +1276,45 @@ mod tests {
         secrets.sign(b"test", 0, 0);
     }
 
+    /// go's `OneTimeSignatureVerifier.Verify` (`crypto/onetimesig.go`) through
+    /// libsodium: a key that is no curve point fails at whichever level it is.
+    #[test]
+    fn a_key_off_the_curve_does_not_verify() {
+        let bad = (0u8..)
+            .map(|b| [b; 32])
+            .find(|k| VerifyingKey::from_bytes(k).is_err())
+            .unwrap();
+        let mut signing = [7; 32];
+        let master = SigningKey::from_bytes(&signing);
+        signing[0] = 8;
+        let batch_key = SigningKey::from_bytes(&signing);
+        let mut sig = OneTimeSignature {
+            pk2: bad,
+            pk2_sig: master.sign(&batch_id_message(&bad, 1)).to_bytes(),
+            ..OneTimeSignatureSecrets::generate(0, 1).sign(b"m", 0, 1)
+        };
+        let verifier = master.verifying_key().to_bytes();
+        assert!(!verify_one_time_signature(&sig, &bad, 1, 2, b"m"));
+        assert!(!verify_one_time_signature(&sig, &verifier, 1, 2, b"m"));
+
+        sig.pk2 = batch_key.verifying_key().to_bytes();
+        sig.pk2_sig = master.sign(&batch_id_message(&sig.pk2, 1)).to_bytes();
+        sig.pk = bad;
+        sig.pk1_sig = batch_key.sign(&offset_id_message(&bad, 1, 2)).to_bytes();
+        assert!(!verify_one_time_signature(&sig, &verifier, 1, 2, b"m"));
+    }
+
+    /// go's `DeleteBeforeFineGrained` (`crypto/onetimesig.go`) once every
+    /// batch is gone.
+    #[test]
+    fn delete_before_without_batches_left() {
+        let mut secrets = OneTimeSignatureSecrets::generate(0, 2);
+        secrets.delete_before(20, 10);
+        assert_eq!((secrets.first_batch(), secrets.num_batches()), (2, 0));
+        secrets.delete_before(50, 10);
+        assert_eq!((secrets.first_batch(), secrets.num_batches()), (2, 0));
+    }
+
     /// Panic on zero key_dilution in delete_before.
     #[test]
     #[should_panic(expected = "key_dilution must be > 0")]
@@ -2065,29 +1599,6 @@ mod tests {
         ));
     }
 
-    /// encode_ephemeral_subkey always writes all 4 fields, even when pk_sig_old is zero.
-    #[test]
-    fn encode_ephemeral_subkey_always_writes_all_fields() {
-        let subkey = EphemeralSubkey {
-            pk: [0u8; 32],
-            sk: [0u8; 64],
-            pk_sig_old: [0u8; 64], // zero
-            pk_sig_new: [0u8; 64], // zero
-        };
-        let encoded = encode_ephemeral_subkey(&subkey);
-
-        // Should start with fixmap(4)
-        assert_eq!(encoded[0], 0x84, "expected fixmap(4)");
-
-        // Decode it back and verify all fields round-trip
-        let (decoded, rest) = decode_ephemeral_subkey(&encoded).unwrap();
-        assert!(rest.is_empty(), "should consume all bytes");
-        assert_eq!(decoded.pk, [0u8; 32]);
-        assert_eq!(decoded.sk, [0u8; 64]);
-        assert_eq!(decoded.pk_sig_old, [0u8; 64]);
-        assert_eq!(decoded.pk_sig_new, [0u8; 64]);
-    }
-
     /// Encoded format has correct msgpack structure (map lengths, key ordering).
     #[test]
     fn encode_ephemeral_subkey_correct_structure() {
@@ -2134,53 +1645,6 @@ mod tests {
         pos += 2 + 64;
 
         assert_eq!(pos, encoded.len(), "should have consumed all bytes");
-    }
-
-    /// Ephemeral subkey roundtrip with non-zero values.
-    #[test]
-    fn ephemeral_subkey_encode_decode_roundtrip() {
-        let key = random_signing_key();
-        let subkey = EphemeralSubkey::from_signing_key(&key, [0x42; 64]);
-
-        let encoded = encode_ephemeral_subkey(&subkey);
-        let (decoded, rest) = decode_ephemeral_subkey(&encoded).unwrap();
-
-        assert!(rest.is_empty());
-        assert_eq!(decoded.pk, subkey.pk);
-        assert_eq!(decoded.sk, subkey.sk);
-        assert_eq!(decoded.pk_sig_old, subkey.pk_sig_old);
-        assert_eq!(decoded.pk_sig_new, subkey.pk_sig_new);
-    }
-
-    /// to_msgpack produces a valid map with correct field ordering.
-    #[test]
-    fn to_msgpack_field_ordering() {
-        let secrets = OneTimeSignatureSecrets::generate(5, 3);
-        let encoded = secrets.to_msgpack();
-
-        // First byte should be a fixmap
-        assert!(encoded[0] & 0xf0 == 0x80, "expected fixmap");
-
-        let map_len = (encoded[0] & 0x0f) as usize;
-        // With first_batch=5, non-zero verifier, and 3 batches, we should have
-        // at least 3 fields: "First", "OneTimeSignatureVerifier", "Sub"
-        assert!(map_len >= 3, "expected at least 3 fields, got {map_len}");
-
-        // Verify field ordering by reading keys
-        let mut cur = &encoded[1..];
-        let mut keys = Vec::new();
-        for _ in 0..map_len {
-            let (key, rest) = read_str(cur).unwrap();
-            keys.push(key.to_string());
-            cur = rest;
-            // Skip the value
-            cur = skip_msgpack_value(cur).unwrap();
-        }
-
-        // Keys should be sorted alphabetically
-        let mut sorted_keys = keys.clone();
-        sorted_keys.sort();
-        assert_eq!(keys, sorted_keys, "keys should be in alphabetical order");
     }
 
     /// Empty secrets (no batches, no offsets) encode to a minimal map.
@@ -2236,72 +1700,6 @@ mod tests {
         );
     }
 
-    // ── Negative deserialization tests ────────────────────────────────────
-
-    /// `from_msgpack` rejects empty input.
-    #[test]
-    fn from_msgpack_empty_input() {
-        let err = OneTimeSignatureSecrets::from_msgpack(&[]).err().unwrap();
-        assert!(err.contains("unexpected end"), "got: {err}");
-    }
-
-    /// `from_msgpack` rejects truncated input (map header present but fields missing).
-    #[test]
-    fn from_msgpack_truncated_input() {
-        // fixmap(2) with no key-value pairs following
-        assert!(OneTimeSignatureSecrets::from_msgpack(&[0x82]).is_err());
-    }
-
-    /// `from_msgpack` rejects non-map type at top level.
-    #[test]
-    fn from_msgpack_wrong_type() {
-        // 0x91 is fixarray(1), not a map
-        let err = OneTimeSignatureSecrets::from_msgpack(&[0x91, 0x00])
-            .err()
-            .unwrap();
-        assert!(err.contains("expected map"), "got: {err}");
-    }
-
-    // ── skip_msgpack_value robustness tests ──────────────────────────────
-
-    /// `skip_msgpack_value` returns Err on truncated bin8 payload.
-    #[test]
-    fn skip_msgpack_value_truncated_bin8() {
-        // bin8 header says 10 bytes but only 2 bytes of data follow
-        let data = [0xc4, 10, 0x00, 0x00];
-        let result = skip_msgpack_value(&data);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("truncated"));
-    }
-
-    /// `skip_msgpack_value` returns Err on truncated fixstr payload.
-    #[test]
-    fn skip_msgpack_value_truncated_fixstr() {
-        // fixstr(5) but only 2 bytes of data follow
-        let data = [0xa5, b'h', b'i'];
-        let result = skip_msgpack_value(&data);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("truncated"));
-    }
-
-    /// `skip_msgpack_value` returns Err on truncated float32.
-    #[test]
-    fn skip_msgpack_value_truncated_float32() {
-        // float32 needs 5 bytes total, only 3 given
-        let data = [0xca, 0x00, 0x00];
-        let result = skip_msgpack_value(&data);
-        assert!(result.is_err());
-    }
-
-    /// `skip_msgpack_value` returns Err on truncated uint64.
-    #[test]
-    fn skip_msgpack_value_truncated_uint64() {
-        // uint64 needs 9 bytes total, only 5 given
-        let data = [0xcf, 0x00, 0x00, 0x00, 0x00];
-        let result = skip_msgpack_value(&data);
-        assert!(result.is_err());
-    }
-
     // ── delete_before on restored secrets ────────────────────────────────
 
     /// Serialize secrets to msgpack, deserialize, run `delete_before` on the
@@ -2353,87 +1751,5 @@ mod tests {
             2,
             b"double restored"
         ));
-    }
-
-    // ── from_msgpack wrong-length blob rejection ─────────────────────────
-
-    /// `from_msgpack` rejects a verifier blob that is not exactly 32 bytes.
-    #[test]
-    fn from_msgpack_wrong_length_verifier_31() {
-        // Build a minimal msgpack map with a 31-byte verifier.
-        let mut data = Vec::new();
-        data.push(0x81); // fixmap(1)
-        write_fixstr(&mut data, "OneTimeSignatureVerifier");
-        rmp::encode::write_bin(&mut data, &[0u8; 31]).unwrap();
-        let err = OneTimeSignatureSecrets::from_msgpack(&data).err().unwrap();
-        assert!(err.contains("expected 32 bytes"), "got: {err}");
-    }
-
-    #[test]
-    fn from_msgpack_wrong_length_verifier_33() {
-        let mut data = Vec::new();
-        data.push(0x81); // fixmap(1)
-        write_fixstr(&mut data, "OneTimeSignatureVerifier");
-        rmp::encode::write_bin(&mut data, &[0u8; 33]).unwrap();
-        let err = OneTimeSignatureSecrets::from_msgpack(&data).err().unwrap();
-        assert!(err.contains("expected 32 bytes"), "got: {err}");
-    }
-
-    /// `from_msgpack` rejects a subkey with wrong-length PK (not 32 bytes).
-    #[test]
-    fn from_msgpack_wrong_length_pk_in_subkey() {
-        // Build a map with Sub array containing one subkey with 31-byte PK.
-        let mut data = Vec::new();
-        data.push(0x81); // fixmap(1)
-        write_fixstr(&mut data, "Sub");
-        rmp::encode::write_array_len(&mut data, 1).unwrap();
-        // subkey map with 1 field: PK = 31 bytes
-        data.push(0x81); // fixmap(1)
-        write_fixstr(&mut data, "PK");
-        rmp::encode::write_bin(&mut data, &[0u8; 31]).unwrap();
-        let err = OneTimeSignatureSecrets::from_msgpack(&data).err().unwrap();
-        assert!(err.contains("expected 32 bytes"), "got: {err}");
-    }
-
-    /// `from_msgpack` rejects a subkey with wrong-length SK (not 64 bytes).
-    #[test]
-    fn from_msgpack_wrong_length_sk_in_subkey() {
-        // Build a map with Sub array containing one subkey with 63-byte SK.
-        let mut data = Vec::new();
-        data.push(0x81); // fixmap(1)
-        write_fixstr(&mut data, "Sub");
-        rmp::encode::write_array_len(&mut data, 1).unwrap();
-        // subkey map with 1 field: SK = 63 bytes
-        data.push(0x81); // fixmap(1)
-        write_fixstr(&mut data, "SK");
-        rmp::encode::write_bin(&mut data, &[0u8; 63]).unwrap();
-        let err = OneTimeSignatureSecrets::from_msgpack(&data).err().unwrap();
-        assert!(err.contains("expected 64 bytes"), "got: {err}");
-    }
-
-    /// Decoding an ephemeral subkey blob missing a required field must fail.
-    #[test]
-    fn decode_ephemeral_subkey_missing_field_rejected() {
-        // Build a subkey map with 3 fields (missing "SK")
-        let mut data = Vec::new();
-        // fixmap(3)
-        data.push(0x83);
-        // "PK" -> bin(32)
-        write_fixstr(&mut data, "PK");
-        rmp::encode::write_bin(&mut data, &[0xAAu8; 32]).unwrap();
-        // "PKSig" -> bin(64)
-        write_fixstr(&mut data, "PKSig");
-        rmp::encode::write_bin(&mut data, &[0xBBu8; 64]).unwrap();
-        // "sig2" -> bin(64)
-        write_fixstr(&mut data, "sig2");
-        rmp::encode::write_bin(&mut data, &[0xCCu8; 64]).unwrap();
-
-        match decode_ephemeral_subkey(&data) {
-            Ok(_) => panic!("expected error for missing SK field, got Ok"),
-            Err(err) => assert!(
-                err.contains("missing required field 'SK'"),
-                "expected missing-SK error, got: {err}"
-            ),
-        }
     }
 }

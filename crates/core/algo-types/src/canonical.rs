@@ -54,15 +54,10 @@ use crate::{
 /// each field to one buffer as well, so encoding does not allocate per field
 /// (issue #2314: one `Vec` per field made encoding 1.6x to 2x slower than go).
 #[doc(hidden)]
+#[derive(Default)]
 pub struct CanonicalMap {
     arena: Vec<u8>,
     fields: Vec<(&'static str, usize, usize)>,
-}
-
-impl Default for CanonicalMap {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl CanonicalMap {

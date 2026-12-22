@@ -91,17 +91,14 @@ fn the_frame_of_every_wellformed_and_signature_row_is_gos() {
             continue;
         }
         let mut group = Vec::new();
-        let mut decodes = true;
         for m in row["group"].as_array().unwrap() {
-            match algo_codec::decode_signed_txn_stream(&b64(m.as_str().unwrap())) {
-                Ok(mut one) => group.append(&mut one),
-                Err(_) => decodes = false,
-            }
-        }
-        // go encodes a zero sender as an absent `snd`, which both decoders
-        // refuse (issue #2197): such a row never reaches the frame.
-        if !decodes {
-            continue;
+            // go built these in memory: some break a bound or lack a field its
+            // decoder requires.
+            let bytes = b64(m.as_str().unwrap());
+            let _unchecked = algo_types::without_msgp_checks(&bytes);
+            group.push(
+                algo_types::SignedTransaction::decode_from_reader(&mut &bytes[..]).expect("row"),
+            );
         }
         compared += 1;
         if let Err(e) = framed_by_a_member(&group, want) {

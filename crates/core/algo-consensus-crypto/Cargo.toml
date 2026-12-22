@@ -13,6 +13,7 @@ default = ["falcon-c-backend"]
 falcon-c-backend = ["algo-falcon/c-backend"]
 
 [dependencies]
+algo-error.workspace = true
 algo-falcon.workspace = true
 algo-types.workspace = true
 curve25519-dalek.workspace = true
@@ -31,6 +32,7 @@ zeroize.workspace = true
 scrypt.workspace = true
 
 [dev-dependencies]
+flate2.workspace = true
 hex.workspace = true
 serde_json.workspace = true
 rand_chacha = "0.10"

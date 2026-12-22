@@ -260,11 +260,11 @@ Production `rmp_serde` decodes and their reachability:
 | `algo-codec` `decode_block` / `decode_block_response`; used by `algo-rest-client` `gossip_block_source::decode_block_cert` and `client.rs get_block` | catchup blocks from peers (WS / REST) | yes, but cert-verified: block digest = hash of the canonical re-encode, cert covers it | **documented** (DIV-004): derived-serde `Deserialize` rejects nil-for-zero and accepts/misreads array form; a peer serving a non-canonical but go-acceptable encoding is dropped and another peer is used (per-peer liveness only, no safety) |
 | `algo-ledger` `apply.rs`, `heartbeat.rs`, `sqlite.rs`, `sync/mod.rs` `decode_block` | our own stored/canonical blobs (`blockdb`, catchpoint-written) | no (local DB; written by our canonical encoder) | none |
 | `algo-agreement` proposal / vote / bundle decode | gossip | yes | **hand-written** decoders (`codec.rs`, `Block::decode_from_bytes`), covered by #2062/#2063 and this issue's shared-reader change; not serde |
-| `algo-network` `tx_sync_client.rs` `Vec<SignedTransaction>` | peer txn-sync response | transaction gossip, not block/consensus input | hand-written reader in go-codec mode (`algo_types::go_codec_reflect`, #2424): go's `protocol.DecodeReflect` checks no `required` / `allocbound` and decodes a repeated map entry into the existing one; reads the array form too (#2426) |
+| `algo-network` `tx_sync_client.rs` `Vec<SignedTransaction>` | peer txn-sync response | transaction gossip, not block/consensus input | hand-written reader; go's response type is generated msgp since go #6729 |
 | `algo-network` `identity.rs`, `algo-p2p` `wsproto.rs` (`peerMetaHeaders`) | peer handshake | no (identity challenge / headers; go-encoded canonical; no consensus effect) | none |
 | `algo-rest-api` `handlers.rs` (txn submit), `simulate_strict.rs`, `format.rs` | local REST clients | no | none (go's REST `protocol.Decode` is the model; strict-unknown-field guard already present) |
 | `algo-ledger` `eval_delta.rs` inner-txn rebuild, `state_delta.rs`, `catchpoint/types.rs` | our own re-encoded values / go catchpoint files | no / file | none |
-| `algo-codec` `decode_logicsig` / `decode_multisig` / `decode_signed_txn_stream`, `decode_state_proof_verification_context` | `goal`/kmd CLI blobs, own DB, catchpoint file | no | none |
+| `algo-codec` `decode_state_proof_verification_context` | `goal`/kmd CLI blobs, own DB, catchpoint file | no | none |
 
 The one remaining observation in the other direction: the hand-written
 readers skip unknown map keys by default while go's generated decoders
@@ -407,7 +407,8 @@ go's `MsgIsZero`; `LogicSig.l` and `PQSig.pk`/`sig` are `[]byte` (length-only
 omitempty; an all-zero non-empty value was dropped); an equivocation-vote
 authenticator always writes its `sig` pair (go's struct is not omitempty).
 
-**tx-sync is go-codec, not msgp.** go reads a tx-sync response with
+**tx-sync was go-codec, not msgp, up to go v5.0.5** (generated msgp since go
+#6729; the mode described here was removed with its last caller, #2875). go read a tx-sync response with
 `protocol.DecodeReflect` (reflection). Read with the oracle: it checks no
 `codec:",required"` field and no msgp `allocbound`, decodes a repeated key
 into the populated field like msgp, and decodes a repeated `map[uint64]Reveal`
@@ -415,8 +416,7 @@ entry INTO the existing, unaddressable map value: integers are written, a
 `[]byte` is copied over the existing prefix (length unchanged), a nested
 slice cannot grow, and any `nil` or `[N]byte` fails the decode
 (`reflect.Value.Set using unaddressable value` / `slice of unaddressable
-array`); msgp decodes every map entry fresh. `decode_tx_sync_response` runs
-the readers in that mode (`algo_types::go_codec_reflect`).
+array`); msgp decodes every map entry fresh.
 
 **Proof.** `strict_decode_fixtures.py` now generates repeated-key cases for
 every consensus kind and `txsync`, and
@@ -476,7 +476,8 @@ Entry points (go v5.1.1 `protocol.Decode` = generated msgp, map only;
 | peer-meta headers (`p2pMetainfo.go`) | generated | `algo-p2p` `wsproto` | p2p: `peermeta` (a map of string to string list, no struct) |
 | catchpoint `content.msgpack`, `balances.N.msgpack` (and the account / resource blobs inside), `stateProofVerificationContext.msgpack` | generated | `algo-ledger` `catchpoint/msgp_compat.rs` (array branches removed in #2609) | ledger: `cpheader` `cpchunk` `cpspver` |
 | algokey PQ key file | generated | `algokey-rust` `pq/key.rs` | algokey: `pqkey` |
-| simulate request body (`server/v2/utils.go`) | go-codec | `algo-rest-api` `simulate_strict.rs` under `go_codec_reflect` | `simulate_strict` rows (#2555, #2608) |
+| simulate request body (`server/v2/utils.go`) | generated (a JSON body: go-codec) | `algo-rest-api` `simulate_strict.rs` (a JSON body: `algo_codec::go_codec_json`) | `simulate_strict` rows (#2555, #2608) |
+| state proof keys of `POST /v2/participation/{id}` | go-codec | `algo-ledger` `participation/state_proof_keys.rs` on `algo_codec::go_codec_msgpack` | `state_proof_keys_decode.jsonl.gz` |
 | `libgoal` / `goal` reads of a node's answer, agreement crash state | go-codec | goal-rust (client side), own crash-state format | not a wire entry of the node |
 
 The ledger set had no array rows before #2609 (its schema was not dumped) and

@@ -142,11 +142,8 @@ pub fn mnemonic_to_key(mnemonic: &str) -> Result<[u8; KEY_LEN_BYTES], Passphrase
 
     let byte_arr = to_byte_array(&uint11);
 
-    // Expect 33 bytes: 32 key bytes + 1 padding byte that must be zero.
-    // This mirrors passphrase.go:103-112 exactly.
-    if byte_arr.len() != KEY_LEN_BYTES + 1 {
-        return Err(PassphraseError::WrongKeyLen);
-    }
+    // 24 words of 11 bits are 33 bytes: the key and a padding byte that must be
+    // zero.
     if byte_arr[KEY_LEN_BYTES] != 0 {
         return Err(PassphraseError::WrongChecksum);
     }

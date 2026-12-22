@@ -1080,7 +1080,7 @@ fn gen_txtail_round(rng: &mut ChaCha20Rng) -> algo_types::TxTailRound {
         .collect();
 
     let hdr = BlockHeader {
-        round: rng.random::<u64>().into(),
+        round: algo_types::Round(rng.random::<u64>()),
         timestamp: rng.random(),
         txn_counter: rng.random(),
         ..BlockHeader::default()
@@ -1217,4 +1217,16 @@ fn as_array64(v: &rmpv::Value) -> Result<[u8; 64], String> {
     let mut out = [0u8; 64];
     out.copy_from_slice(bytes);
     Ok(out)
+}
+
+/// Neither a cut verification context nor txids of another payset pass.
+#[test]
+fn trackerdb_rows_that_cannot_be_right() {
+    assert!(algo_codec::decode_state_proof_verification_context(&[0x81]).is_err());
+    let err = algo_codec::build_txtail_from_block_with_txids(
+        &algo_types::Block::default(),
+        &[algo_types::Digest([1; 32])],
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("1 txids for a payset of 0"));
 }

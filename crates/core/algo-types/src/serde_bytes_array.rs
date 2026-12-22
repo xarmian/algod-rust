@@ -25,64 +25,35 @@
 //! via a custom Visitor, avoiding the intermediate `Vec<u8>` heap allocation.
 
 use serde::de::{self, Visitor};
-use serde::{Deserializer, Serializer};
+use serde::{Deserialize, Deserializer, Serializer};
 use std::fmt;
 
-// ── Visitor implementations ──────────────────────────────────────
+// ── Visitor ──────────────────────────────────────────────────────
 
-struct ByteArray32Visitor;
+struct ByteArray<const N: usize>([u8; N]);
 
-impl<'de> Visitor<'de> for ByteArray32Visitor {
-    type Value = [u8; 32];
-
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("32 bytes")
-    }
-
-    fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<[u8; 32], E> {
-        v.try_into()
-            .map_err(|_| E::custom(format!("expected 32 bytes, got {}", v.len())))
-    }
-
-    fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<[u8; 32], E> {
-        v.as_slice()
-            .try_into()
-            .map_err(|_| E::custom(format!("expected 32 bytes, got {}", v.len())))
-    }
-
-    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<[u8; 32], A::Error> {
-        let mut arr = [0u8; 32];
-        for (i, byte) in arr.iter_mut().enumerate() {
-            *byte = seq
-                .next_element()?
-                .ok_or_else(|| de::Error::invalid_length(i, &self))?;
-        }
-        Ok(arr)
+impl<'de, const N: usize> Deserialize<'de> for ByteArray<N> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_bytes(ByteArrayVisitor::<N>).map(Self)
     }
 }
 
-struct ByteArray64Visitor;
+struct ByteArrayVisitor<const N: usize>;
 
-impl<'de> Visitor<'de> for ByteArray64Visitor {
-    type Value = [u8; 64];
+impl<'de, const N: usize> Visitor<'de> for ByteArrayVisitor<N> {
+    type Value = [u8; N];
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("64 bytes")
+        write!(f, "{N} bytes")
     }
 
-    fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<[u8; 64], E> {
+    fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<[u8; N], E> {
         v.try_into()
-            .map_err(|_| E::custom(format!("expected 64 bytes, got {}", v.len())))
+            .map_err(|_| E::custom(format!("expected {N} bytes, got {}", v.len())))
     }
 
-    fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<[u8; 64], E> {
-        v.as_slice()
-            .try_into()
-            .map_err(|_| E::custom(format!("expected 64 bytes, got {}", v.len())))
-    }
-
-    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<[u8; 64], A::Error> {
-        let mut arr = [0u8; 64];
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<[u8; N], A::Error> {
+        let mut arr = [0u8; N];
         for (i, byte) in arr.iter_mut().enumerate() {
             *byte = seq
                 .next_element()?
@@ -136,7 +107,7 @@ pub mod serde_bytes_32 {
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
-        d.deserialize_bytes(ByteArray32Visitor)
+        d.deserialize_bytes(ByteArrayVisitor)
     }
 }
 
@@ -151,7 +122,7 @@ pub mod serde_bytes_64 {
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 64], D::Error> {
-        d.deserialize_bytes(ByteArray64Visitor)
+        d.deserialize_bytes(ByteArrayVisitor)
     }
 }
 
@@ -169,40 +140,7 @@ pub mod serde_bytes_32_opt {
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[u8; 32]>, D::Error> {
-        struct OptVisitor;
-
-        impl<'de> Visitor<'de> for OptVisitor {
-            type Value = Option<[u8; 32]>;
-
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("null or 32 bytes")
-            }
-
-            fn visit_none<E: de::Error>(self) -> Result<Option<[u8; 32]>, E> {
-                Ok(None)
-            }
-
-            fn visit_unit<E: de::Error>(self) -> Result<Option<[u8; 32]>, E> {
-                Ok(None)
-            }
-
-            fn visit_some<D2: Deserializer<'de>>(
-                self,
-                d: D2,
-            ) -> Result<Option<[u8; 32]>, D2::Error> {
-                d.deserialize_bytes(ByteArray32Visitor).map(Some)
-            }
-
-            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Option<[u8; 32]>, E> {
-                ByteArray32Visitor.visit_bytes(v).map(Some)
-            }
-
-            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Option<[u8; 32]>, E> {
-                ByteArray32Visitor.visit_byte_buf(v).map(Some)
-            }
-        }
-
-        d.deserialize_option(OptVisitor)
+        Ok(Option::<ByteArray<32>>::deserialize(d)?.map(|b| b.0))
     }
 }
 
@@ -220,40 +158,7 @@ pub mod serde_bytes_64_opt {
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[u8; 64]>, D::Error> {
-        struct OptVisitor;
-
-        impl<'de> Visitor<'de> for OptVisitor {
-            type Value = Option<[u8; 64]>;
-
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("null or 64 bytes")
-            }
-
-            fn visit_none<E: de::Error>(self) -> Result<Option<[u8; 64]>, E> {
-                Ok(None)
-            }
-
-            fn visit_unit<E: de::Error>(self) -> Result<Option<[u8; 64]>, E> {
-                Ok(None)
-            }
-
-            fn visit_some<D2: Deserializer<'de>>(
-                self,
-                d: D2,
-            ) -> Result<Option<[u8; 64]>, D2::Error> {
-                d.deserialize_bytes(ByteArray64Visitor).map(Some)
-            }
-
-            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Option<[u8; 64]>, E> {
-                ByteArray64Visitor.visit_bytes(v).map(Some)
-            }
-
-            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Option<[u8; 64]>, E> {
-                ByteArray64Visitor.visit_byte_buf(v).map(Some)
-            }
-        }
-
-        d.deserialize_option(OptVisitor)
+        Ok(Option::<ByteArray<64>>::deserialize(d)?.map(|b| b.0))
     }
 }
 
@@ -377,63 +282,38 @@ pub mod serde_raw_str {
     /// `str` holding the same raw bytes (what go writes).
     pub fn rewrite_ext_to_str(bytes: &[u8]) -> Result<Vec<u8>, String> {
         // `rmpv::encode::write_value` writes a non-UTF-8 string as `bin`, so
-        // write the tree with `rmp` directly.
-        fn put_str(out: &mut Vec<u8>, b: &[u8]) -> Result<(), String> {
-            let len = u32::try_from(b.len()).map_err(|_| "str too long".to_string())?;
-            rmp::encode::write_str_len(out, len).map_err(|e| e.to_string())?;
-            out.extend_from_slice(b);
-            Ok(())
-        }
-        fn put(out: &mut Vec<u8>, v: &rmpv::Value) -> Result<(), String> {
+        // strings, and what may hold one, are written here. The lengths were
+        // read from msgpack: they fit its u32.
+        fn put(
+            out: &mut Vec<u8>,
+            v: &rmpv::Value,
+        ) -> Result<(), rmp::encode::ValueWriteError<std::io::Error>> {
             use rmpv::Value;
-            let e = |e: rmp::encode::ValueWriteError| e.to_string();
+            let mut put_str = |b: &[u8]| {
+                rmp::encode::write_str_len(out, b.len() as u32)?;
+                out.extend_from_slice(b);
+                Ok(())
+            };
             match v {
-                Value::Nil => rmp::encode::write_nil(out).map_err(|e| e.to_string())?,
-                Value::Boolean(b) => rmp::encode::write_bool(out, *b).map_err(|e| e.to_string())?,
-                Value::Integer(i) => {
-                    if let Some(u) = i.as_u64() {
-                        rmp::encode::write_uint(out, u).map_err(e)?;
-                    } else if let Some(n) = i.as_i64() {
-                        rmp::encode::write_sint(out, n).map_err(e)?;
-                    } else {
-                        return Err("unsupported integer".into());
-                    }
-                }
-                Value::F32(f) => rmp::encode::write_f32(out, *f).map_err(e)?,
-                Value::F64(f) => rmp::encode::write_f64(out, *f).map_err(e)?,
-                Value::String(s) => put_str(out, s.as_bytes())?,
-                Value::Binary(b) => {
-                    let len = u32::try_from(b.len()).map_err(|_| "bin too long".to_string())?;
-                    rmp::encode::write_bin_len(out, len).map_err(e)?;
-                    out.extend_from_slice(b);
-                }
+                Value::String(s) => put_str(s.as_bytes()),
+                Value::Ext(t, data) if *t == RAW_STR_EXT_TAG => put_str(data),
                 Value::Array(a) => {
-                    let len = u32::try_from(a.len()).map_err(|_| "array too long".to_string())?;
-                    rmp::encode::write_array_len(out, len).map_err(e)?;
-                    for x in a {
-                        put(out, x)?;
-                    }
+                    rmp::encode::write_array_len(out, a.len() as u32)?;
+                    a.iter().try_for_each(|x| put(out, x))
                 }
                 Value::Map(m) => {
-                    let len = u32::try_from(m.len()).map_err(|_| "map too long".to_string())?;
-                    rmp::encode::write_map_len(out, len).map_err(e)?;
-                    for (k, x) in m {
+                    rmp::encode::write_map_len(out, m.len() as u32)?;
+                    m.iter().try_for_each(|(k, x)| {
                         put(out, k)?;
-                        put(out, x)?;
-                    }
+                        put(out, x)
+                    })
                 }
-                Value::Ext(t, data) if *t == RAW_STR_EXT_TAG => put_str(out, data)?,
-                Value::Ext(t, data) => {
-                    let len = u32::try_from(data.len()).map_err(|_| "ext too long".to_string())?;
-                    rmp::encode::write_ext_meta(out, len, *t).map_err(e)?;
-                    out.extend_from_slice(data);
-                }
+                other => rmpv::encode::write_value(out, other),
             }
-            Ok(())
         }
         let v = rmpv::decode::read_value(&mut &bytes[..]).map_err(|e| e.to_string())?;
         let mut out = Vec::with_capacity(bytes.len());
-        put(&mut out, &v)?;
+        put(&mut out, &v).map_err(|e| e.to_string())?;
         Ok(out)
     }
 
@@ -451,16 +331,8 @@ pub mod serde_raw_str {
                 Ok(v.as_bytes().to_vec())
             }
 
-            fn visit_string<E: de::Error>(self, v: String) -> Result<Vec<u8>, E> {
-                Ok(v.into_bytes())
-            }
-
             fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Vec<u8>, E> {
                 Ok(v.to_vec())
-            }
-
-            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Vec<u8>, E> {
-                Ok(v)
             }
 
             // rmp_serde surfaces a msgpack ext as a newtype struct holding
@@ -575,6 +447,72 @@ mod serde_raw_str_tests {
         expected[pos] = 0xff;
         expected[pos + 1] = 0xfe;
         assert_eq!(fixed, expected);
+    }
+
+    /// Every kind of value around a placeholder is written back as it was.
+    #[test]
+    fn rewrite_ext_to_str_keeps_the_other_values() {
+        use rmpv::Value;
+        let doc = |name: Value| {
+            let doc = Value::Array(vec![
+                Value::Nil,
+                Value::from(true),
+                Value::from(-7),
+                Value::from(u64::MAX),
+                Value::from(1.5f64),
+                Value::Binary(vec![0xff; 300]),
+                Value::from("text"),
+                Value::Ext(7, vec![1, 2]),
+                Value::Map(vec![(Value::from("un"), name)]),
+            ]);
+            let mut out = Vec::new();
+            rmpv::encode::write_value(&mut out, &doc).unwrap();
+            out
+        };
+        let raw = Value::Ext(super::serde_raw_str::RAW_STR_EXT_TAG, b"ab".to_vec());
+        assert_eq!(
+            super::serde_raw_str::rewrite_ext_to_str(&doc(raw)).unwrap(),
+            doc(Value::from("ab"))
+        );
+        assert!(super::serde_raw_str::rewrite_ext_to_str(&[0x91]).is_err());
+    }
+
+    #[test]
+    fn deserialize_reads_str_bin_and_only_its_own_ext() {
+        let read = |value: &[u8]| {
+            let body = [&[0x81, 0xa2, b'u', b'n'], value].concat();
+            super::serde_raw_str::with_ext_accepted(|| rmp_serde::from_slice::<W>(&body))
+                .map(|w| w.un)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(read(&[0xa1, b'x']).unwrap(), b"x");
+        assert_eq!(read(&[0xc4, 1, 0xff]).unwrap(), [0xff]);
+        assert_eq!(read(&[0xd4, 0x5a, 0xff]).unwrap(), [0xff]);
+        assert!(read(&[0xd4, 0x5b, 0xff]).unwrap_err().contains("ext type"));
+        assert!(read(&[0x07]).unwrap_err().contains("a string or raw bytes"));
+    }
+
+    #[test]
+    fn fixed_arrays_need_their_exact_length() {
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct A {
+            #[serde(with = "super::serde_bytes_32")]
+            a: [u8; 32],
+            #[serde(with = "super::serde_bytes_64_opt")]
+            b: Option<[u8; 64]>,
+        }
+        for b in [None, Some([2; 64])] {
+            let v = A { a: [1; 32], b };
+            let bytes = rmp_serde::to_vec_named(&v).unwrap();
+            assert_eq!(rmp_serde::from_slice::<A>(&bytes).unwrap(), v);
+            // JSON has no byte strings: an array of numbers
+            let json = serde_json::to_vec(&v).unwrap();
+            assert_eq!(serde_json::from_slice::<A>(&json).unwrap(), v);
+        }
+        let err = |json: &str| serde_json::from_str::<A>(json).unwrap_err().to_string();
+        assert!(err(r#"{"a":[1,2],"b":null}"#).contains("expected 32 bytes"));
+        assert!(err(r#"{"a":"xy","b":null}"#).contains("expected 32 bytes, got 2"));
+        assert!(err(r#"{"a":7,"b":null}"#).contains("32 bytes"));
     }
 
     #[test]
