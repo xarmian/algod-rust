@@ -21,10 +21,11 @@
 //! go-codec's msgpack decoder (`github.com/algorand/go-codec/codec` v1.1.10)
 //! with go-algorand's `protocol.CodecHandle` (`ErrorIfNoField`,
 //! `ErrorIfNoArrayExpand`, no `MaxInitLen`) decoding into a reflected Go
-//! type ([`Ty`]) from an `io.Reader`, one value after another: what go's
-//! `decodeTxGroup` does with the body of `POST /v2/transactions` and
-//! `/v2/transactions/async` (`protocol.NewDecoder(body)` and `Decode(&st)`
-//! until `io.EOF`, issue #2492).
+//! type ([`Ty`]): what go's `protocol.DecodeReflect` does with the answer of
+//! `GET /v2/transactions/pending?format=msgpack` in `goal node pendingtxns`.
+//! (Until v5.1.1 go read the body of `POST /v2/transactions` this way too,
+//! issue #2492; its generated decoder is `crate::logicsig_go`.)
+//! `tools/go-codec-msgpack-oracle` holds go's answer for 5,783 bodies.
 //!
 //! The decoded value is a [`GoVal`], the Go value go-codec leaves behind:
 //! decoding into the value already there (a repeated struct key merges, a
@@ -35,8 +36,11 @@
 //!
 //! Its errors are `msgpack decode error [pos N]: <what>`, `N` the bytes read
 //! when it failed, or `EOF` when the body ended, wherever that was: go-codec
-//! passes `io.EOF` up unwrapped, so `decodeTxGroup` takes a body that breaks
-//! off inside a transaction for the end of the group.
+//! passes `io.EOF` up unwrapped.
+//!
+//! The types are those a `SignedTxn` is made of: no signed integer, no
+//! `[]string`, no pointer or map inside a map's value, and far fewer levels than
+//! go-codec's depth limit of 1024.
 //!
 //! [`Ty::Address`] decodes as the `[32]byte` it is: `basics.Address` is a
 //! `TextUnmarshaler`, which go-codec only uses for text formats.
@@ -64,12 +68,6 @@ impl Error {
             ]
             .concat(),
         }
-    }
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&String::from_utf8_lossy(&self.to_bytes()))
     }
 }
 
@@ -102,8 +100,6 @@ impl<T> GoSlice<T> {
 pub enum GoVal {
     /// Any unsigned integer type.
     Uint(u64),
-    /// `int` / `int64`.
-    Int(i64),
     Bool(bool),
     /// `string`: bytes, as go keeps them (not checked for UTF-8).
     Str(Vec<u8>),
@@ -127,52 +123,47 @@ impl GoVal {
         match ty {
             Ty::Str => Self::Str(Vec::new()),
             Ty::U64 | Ty::U32 | Ty::U16 | Ty::U8 => Self::Uint(0),
-            Ty::I64 => Self::Int(0),
             Ty::Bool => Self::Bool(false),
-            // `Ty::Raw` is a JSON-only type (`[]byte`)
-            Ty::Bytes | Ty::Raw => Self::Bytes(GoSlice::nil()),
+            Ty::Bytes => Self::Bytes(GoSlice::nil()),
             Ty::ByteArray(n) => Self::Array(vec![0; *n]),
             Ty::Address => Self::Array(vec![0; 32]),
-            Ty::Strings | Ty::FastSlice(_) | Ty::Slice(..) => Self::Slice(GoSlice::nil()),
+            Ty::FastSlice(_) | Ty::Slice(..) => Self::Slice(GoSlice::nil()),
             Ty::Map(..) => Self::Map(None),
-            // `Ty::Any` is a JSON-only type: a nil `interface{}`.
-            Ty::Ptr(_) | Ty::Any => Self::Ptr(None),
+            Ty::Ptr(_) => Self::Ptr(None),
             Ty::Struct(fields) => Self::Struct(fields.iter().map(|f| Self::zero(&f.1)).collect()),
+            Ty::I64 | Ty::Strings | Ty::Raw | Ty::Any => unreachable!("{NOT_IN_SIGNED_TXN}"),
         }
     }
 
-    /// Whether this is its type's zero value (what go's msgp `omitempty`
-    /// leaves out: an empty slice or map counts, a non-nil pointer does not).
+    /// Whether go-codec's `omitempty` leaves this out under
+    /// `RecursiveEmptyCheck`: the type's zero value, an empty slice or map, and
+    /// a pointer to such a value.
     pub fn is_zero(&self) -> bool {
         match self {
             Self::Uint(v) => *v == 0,
-            Self::Int(v) => *v == 0,
             Self::Bool(b) => !b,
             Self::Str(s) => s.is_empty(),
             Self::Bytes(s) => s.len == 0,
             Self::Array(a) => a.iter().all(|&b| b == 0),
             Self::Slice(s) => s.len == 0,
             Self::Map(m) => m.as_ref().is_none_or(Vec::is_empty),
-            Self::Ptr(p) => p.is_none(),
+            Self::Ptr(p) => p.as_ref().is_none_or(|v| v.is_zero()),
             Self::Struct(fields) => fields.iter().all(Self::is_zero),
         }
     }
 }
 
 /// Encode `v` (of type `ty`) as a msgpack map form: each struct a map of its
-/// non-zero fields, keys sorted, integers in their shortest form; a pointer
-/// is written when it is not nil. What a plain msgpack reader needs to
-/// rebuild the value go-codec decoded.
+/// non-zero fields, keys sorted, integers in their shortest form, as go's
+/// `protocol.EncodeReflect` writes it.
 pub fn encode(v: &GoVal, ty: &'static Ty, out: &mut Vec<u8>) {
     match (ty, v) {
         (Ty::Ptr(t), GoVal::Ptr(Some(inner))) => encode(inner, t, out),
-        (_, GoVal::Ptr(None)) => out.push(0xc0),
         (Ty::Struct(fields), GoVal::Struct(vals)) => {
             let mut set: Vec<(&str, &'static Ty, &GoVal)> = fields
                 .iter()
                 .zip(vals)
-                .filter(|(f, x)| matches!(f.1, Ty::Ptr(_)) || !x.is_zero())
-                .filter(|(_, x)| !matches!(x, GoVal::Ptr(None)))
+                .filter(|(_, x)| !x.is_zero())
                 .map(|(Field(name, t), x)| (*name, t, x))
                 .collect();
             set.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
@@ -183,14 +174,6 @@ pub fn encode(v: &GoVal, ty: &'static Ty, out: &mut Vec<u8>) {
             }
         }
         (_, GoVal::Uint(u)) => write_uint(out, *u),
-        (_, GoVal::Int(i)) => {
-            if *i >= 0 {
-                write_uint(out, *i as u64);
-            } else {
-                out.push(0xd3);
-                out.extend_from_slice(&i.to_be_bytes());
-            }
-        }
         (_, GoVal::Bool(b)) => out.push(if *b { 0xc3 } else { 0xc2 }),
         (_, GoVal::Str(s)) => write_str(out, s),
         // a nil `[]byte` (a slice element: a field is left out when empty)
@@ -203,12 +186,6 @@ pub fn encode(v: &GoVal, ty: &'static Ty, out: &mut Vec<u8>) {
                 encode(x, elem, out);
             }
         }
-        (Ty::Strings, GoVal::Slice(s)) => {
-            write_array_len(out, s.len);
-            for x in s.elems() {
-                encode(x, &Ty::Str, out);
-            }
-        }
         (Ty::Map(_, vt), GoVal::Map(m)) => {
             let mut entries: Vec<&(u64, GoVal)> = m.iter().flatten().collect();
             entries.sort_by_key(|(k, _)| *k);
@@ -218,8 +195,7 @@ pub fn encode(v: &GoVal, ty: &'static Ty, out: &mut Vec<u8>) {
                 encode(x, vt, out);
             }
         }
-        // a value never decoded into a type of another shape
-        _ => out.push(0xc0),
+        _ => unreachable!("a nil pointer is left out, a GoVal has its Ty's shape"),
     }
 }
 
@@ -302,8 +278,7 @@ const CT_LIST: ContainerType = ContainerType(0x90, 0, 0xdc, 0xdd);
 const CT_MAP: ContainerType = ContainerType(0x80, 0, 0xde, 0xdf);
 
 const MSG_BAD_DESC: &str = "unrecognized descriptor byte";
-/// `decDefMaxDepth`.
-const MAX_DEPTH: usize = 1024;
+const NOT_IN_SIGNED_TXN: &str = "a type no SignedTxn has";
 
 /// `mpdesc`.
 fn mpdesc(bd: u8) -> &'static str {
@@ -328,7 +303,7 @@ fn mpdesc(bd: u8) -> &'static str {
 fn immutable(ty: &Ty) -> bool {
     matches!(
         ty,
-        Ty::Str | Ty::U64 | Ty::U32 | Ty::U16 | Ty::U8 | Ty::I64 | Ty::Bool
+        Ty::Str | Ty::U64 | Ty::U32 | Ty::U16 | Ty::U8 | Ty::Bool
     )
 }
 
@@ -339,10 +314,9 @@ fn size_align(ty: &Ty) -> (usize, usize) {
         Ty::Bool | Ty::U8 => (1, 1),
         Ty::U16 => (2, 2),
         Ty::U32 => (4, 4),
-        Ty::U64 | Ty::I64 | Ty::Map(..) | Ty::Ptr(_) => (8, 8),
-        Ty::Any => (16, 8),
+        Ty::U64 | Ty::Map(..) | Ty::Ptr(_) => (8, 8),
         Ty::Str => (16, 8),
-        Ty::Bytes | Ty::Raw | Ty::Strings | Ty::FastSlice(_) | Ty::Slice(..) => (24, 8),
+        Ty::Bytes | Ty::FastSlice(_) | Ty::Slice(..) => (24, 8),
         Ty::ByteArray(n) => (*n, 1),
         Ty::Address => (32, 1),
         Ty::Struct(fields) => {
@@ -354,17 +328,12 @@ fn size_align(ty: &Ty) -> (usize, usize) {
             }
             (size.div_ceil(align) * align, align)
         }
+        Ty::I64 | Ty::Strings | Ty::Raw | Ty::Any => unreachable!("{NOT_IN_SIGNED_TXN}"),
     }
 }
 
-/// `decInferLen(clen, 0, unit)`.
+/// `decInferLen(clen, 0, unit)` for a non-zero length and element size.
 fn infer_len(clen: usize, unit: usize) -> usize {
-    if clen == 0 {
-        return 0;
-    }
-    if unit == 0 {
-        return clen;
-    }
     let maxlen = if unit < 256 / 4 {
         256 * 1024 / unit
     } else {
@@ -413,7 +382,6 @@ pub struct Decoder<'a> {
     off: usize,
     bd: u8,
     bd_read: bool,
-    depth: usize,
 }
 
 type Res<T> = Result<T, Error>;
@@ -425,13 +393,7 @@ impl<'a> Decoder<'a> {
             off: 0,
             bd: 0,
             bd_read: false,
-            depth: 0,
         }
-    }
-
-    /// The bytes read so far.
-    pub fn position(&self) -> usize {
-        self.off
     }
 
     /// `Decoder.Decode(&v)` with `v` a zero `ty`: the value go is left with.
@@ -596,24 +558,6 @@ impl<'a> Decoder<'a> {
         Ok(v)
     }
 
-    fn decode_i64(&mut self) -> Res<i64> {
-        self.ensure_bd()?;
-        let v = match self.bd {
-            0xcc => self.be(1)? as i64,
-            0xcd => self.be(2)? as i64,
-            0xce => self.be(4)? as i64,
-            0xcf => self.be(8)? as i64,
-            0xd0 => i64::from(self.be(1)? as u8 as i8),
-            0xd1 => i64::from(self.be(2)? as u16 as i16),
-            0xd2 => i64::from(self.be(4)? as u32 as i32),
-            0xd3 => self.be(8)? as i64,
-            b @ (0x00..=0x7f | 0xe0..=0xff) => i64::from(b as i8),
-            _ => return Err(self.bad("signed integer")),
-        };
-        self.bd_read = false;
-        Ok(v)
-    }
-
     /// `chkOvf.UintV(DecodeUint64(), bits)`.
     fn decode_uint_bits(&mut self, bits: u32) -> Res<u64> {
         let v = self.decode_u64()?;
@@ -670,14 +614,6 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn depth_incr(&mut self) -> Res<()> {
-        self.depth += 1;
-        if self.depth >= MAX_DEPTH {
-            return self.err("maximum decoding depth exceeded");
-        }
-        Ok(())
-    }
-
     /// `fastpathTV.DecSliceUint8V` with `canChange`: the elements.
     fn dec_slice_u8_fast(&mut self) -> Res<Vec<u8>> {
         let n = self.slice_helper_start()?;
@@ -685,7 +621,6 @@ impl<'a> Decoder<'a> {
         if n == 0 {
             return Ok(v);
         }
-        self.depth_incr()?;
         for _ in 0..n {
             let b = if self.try_decode_as_nil()? {
                 0
@@ -694,7 +629,6 @@ impl<'a> Decoder<'a> {
             };
             v.push(b);
         }
-        self.depth -= 1;
         Ok(v)
     }
 
@@ -707,13 +641,7 @@ impl<'a> Decoder<'a> {
     fn decode_value(&mut self, ty: &'static Ty, v: &mut GoVal, settable: bool) -> Res<()> {
         match (ty, v) {
             (Ty::Ptr(t), GoVal::Ptr(p)) => {
-                if p.is_none() {
-                    if !settable {
-                        return self.err("reflect: reflect.Value.Set using unaddressable value");
-                    }
-                    *p = Some(Box::new(GoVal::zero(t)));
-                }
-                let inner = p.as_mut().expect("allocated above");
+                let inner = p.get_or_insert_with(|| Box::new(GoVal::zero(t)));
                 self.decode_value(t, inner, true)
             }
             (Ty::Struct(fields), GoVal::Struct(vals)) => self.k_struct(fields, vals, settable),
@@ -728,10 +656,6 @@ impl<'a> Decoder<'a> {
                     _ => 8,
                 };
                 *v = GoVal::Uint(self.decode_uint_bits(bits)?);
-                Ok(())
-            }
-            (Ty::I64, v) => {
-                *v = GoVal::Int(self.decode_i64()?);
                 Ok(())
             }
             (Ty::Bool, v) => {
@@ -750,9 +674,8 @@ impl<'a> Decoder<'a> {
                 self.k_byte_array(a)
             }
             (Ty::FastSlice(elem), GoVal::Slice(s)) => self.k_fast_slice(elem, s),
-            (Ty::Strings, GoVal::Slice(s)) => self.k_fast_slice(&Ty::Str, s),
             (Ty::Slice(elem, name), GoVal::Slice(s)) => self.k_slice(elem, name, s, settable),
-            (Ty::Map(kt, vt), GoVal::Map(m)) => self.k_map(kt, vt, m, settable),
+            (Ty::Map(kt, vt), GoVal::Map(m)) => self.k_map(kt, vt, m),
             _ => unreachable!("a GoVal always has its Ty's shape"),
         }
     }
@@ -778,7 +701,6 @@ impl<'a> Decoder<'a> {
                 if n == 0 {
                     return Ok(());
                 }
-                self.depth_incr()?;
                 for _ in 0..n.max(0) {
                     let key = self.decode_bytes()?;
                     match self.index_for_enc_name(fields, &key)? {
@@ -800,7 +722,6 @@ impl<'a> Decoder<'a> {
                         }
                     }
                 }
-                self.depth -= 1;
                 Ok(())
             }
             VT_ARRAY => {
@@ -808,7 +729,6 @@ impl<'a> Decoder<'a> {
                 if n == 0 {
                     return Ok(());
                 }
-                self.depth_incr()?;
                 for (j, Field(_, t)) in fields.iter().enumerate() {
                     if j == n {
                         break;
@@ -825,7 +745,6 @@ impl<'a> Decoder<'a> {
                         fields.len()
                     ));
                 }
-                self.depth -= 1;
                 Ok(())
             }
             _ => self.err("only encoded map or array can be decoded into a struct"),
@@ -835,7 +754,8 @@ impl<'a> Decoder<'a> {
     /// `typeInfo.indexForEncName` over go-codec's `sfiNamesSort`: each field,
     /// in name order, as `sep name 0xff hi lo`; the first match of
     /// `sep(key) key 0xff` anywhere in it (it can span two entries) names
-    /// the field. Go's runtime errors where it indexes out of range.
+    /// the field. With ASCII names and fewer than 256 fields every 0xff is
+    /// the end of a name, so the two bytes after a match are a valid index.
     fn index_for_enc_name(&self, fields: &'static [Field], key: &[u8]) -> Res<Option<usize>> {
         if key.is_empty() {
             return self.err("runtime error: index out of range [0] with length 0");
@@ -855,26 +775,8 @@ impl<'a> Decoder<'a> {
         let Some(j) = ss.windows(sn.len()).position(|w| w == sn.as_slice()) else {
             return Ok(None);
         };
-        let (lo_at, hi_at) = (j + sn.len() + 1, j + sn.len());
-        for at in [lo_at, hi_at] {
-            if at >= ss.len() {
-                return self.err(format!(
-                    "runtime error: index out of range [{at}] with length {}",
-                    ss.len()
-                ));
-            }
-        }
-        let k = i16::from_be_bytes([ss[hi_at], ss[lo_at]]);
-        if k < 0 {
-            return Ok(None);
-        }
-        let k = k as usize;
-        if k >= sorted.len() {
-            return self.err(format!(
-                "runtime error: index out of range [{k}] with length {}",
-                sorted.len()
-            ));
-        }
+        let at = j + sn.len();
+        let k = usize::from(u16::from_be_bytes([ss[at], ss[at + 1]]));
         Ok(fields.iter().position(|f| f.0 == sorted[k]))
     }
 
@@ -930,7 +832,6 @@ impl<'a> Decoder<'a> {
         if n == 0 {
             return Ok(());
         }
-        self.depth_incr()?;
         for j in 0..n {
             let as_nil = self.try_decode_as_nil()?;
             if j >= a.len() {
@@ -946,7 +847,6 @@ impl<'a> Decoder<'a> {
                 self.decode_uint_bits(8)? as u8
             };
         }
-        self.depth -= 1;
         Ok(())
     }
 
@@ -956,7 +856,6 @@ impl<'a> Decoder<'a> {
         let n = self.slice_helper_start()?;
         let mut out = Vec::new();
         if n > 0 {
-            self.depth_incr()?;
             for _ in 0..n {
                 let x = if self.try_decode_as_nil()? {
                     GoVal::zero(elem)
@@ -967,7 +866,6 @@ impl<'a> Decoder<'a> {
                 };
                 out.push(x);
             }
-            self.depth -= 1;
         }
         *s = GoSlice {
             nil: false,
@@ -1030,7 +928,6 @@ impl<'a> Decoder<'a> {
             }
             return Ok(());
         }
-        self.depth_incr()?;
         let mut rvlen = s.len;
         let mut rvcap = s.backing.len();
         if n > rvcap {
@@ -1087,7 +984,6 @@ impl<'a> Decoder<'a> {
         if n < rvlen && settable {
             s.len = n;
         }
-        self.depth -= 1;
         Ok(())
     }
 
@@ -1097,20 +993,12 @@ impl<'a> Decoder<'a> {
         kt: &'static Ty,
         vt: &'static Ty,
         m: &mut Option<Vec<(u64, GoVal)>>,
-        settable: bool,
     ) -> Res<()> {
         let n = self.read_map_start()?;
-        if m.is_none() {
-            if !settable {
-                return self.err("reflect: reflect.Value.Set using unaddressable value");
-            }
-            *m = Some(Vec::new());
-        }
+        let entries = m.get_or_insert_default();
         if n == 0 {
             return Ok(());
         }
-        self.depth_incr()?;
-        let entries = m.as_mut().expect("made above");
         for _ in 0..n.max(0) {
             let mut key = GoVal::zero(kt);
             self.decode_value(kt, &mut key, true)?;
@@ -1141,7 +1029,6 @@ impl<'a> Decoder<'a> {
                 None => entries.push((k, val)),
             }
         }
-        self.depth -= 1;
         Ok(())
     }
 }
