@@ -114,19 +114,6 @@ const DEFAULT_MESH_INTERVAL: Duration = Duration::from_secs(60);
 /// Matches Go's `prioWeightRefreshTime`.
 const PRIO_WEIGHT_REFRESH_TIME: Duration = Duration::from_secs(60);
 
-/// Default stateful vpack vote-compression table size, advertised on every
-/// outbound connection alongside stateless vote compression.
-///
-/// Matches go-algorand's `config.Local` `StatefulVoteCompressionTableSize:
-/// 2048` default (`config/local_defaults.go`). Issue #1239 gave the
-/// *enabled/disabled* half of this (`EnableVoteCompression`) a real config
-/// knob (see [`WebsocketNetworkConfig::enable_vote_compression`]), but the
-/// table *size* itself remains hardcoded to Go's own default — same
-/// treatment given to
-/// [`crate::peer_features::PeerFeatureFlags::COMPRESSED_PROPOSAL`] (also
-/// unconditionally advertised, not config-gated).
-const DEFAULT_VOTE_COMPRESSION_TABLE_SIZE: u32 = 2048;
-
 /// Default maximum peer inactivity before disconnection.
 ///
 /// Matches Go's `maxPeerInactivityDuration` of 5 minutes.
@@ -456,9 +443,13 @@ pub struct WebsocketNetworkConfig {
     /// `network/wsNetwork.go` `setHeaders` gating on
     /// `cfg.EnableVoteCompression`. Issue #1239: previously always `true`
     /// with no config knob (`algo_config::Local::enable_vote_compression`
-    /// did not exist). Does not affect
-    /// [`DEFAULT_VOTE_COMPRESSION_TABLE_SIZE`], which stays hardcoded.
+    /// did not exist).
     pub enable_vote_compression: bool,
+
+    /// go's `StatefulVoteCompressionTableSize` (default: 2048): the largest table
+    /// this node offers for stateful vote compression; 0 turns it off. The size
+    /// used with a peer is the smaller of the two sides'.
+    pub vote_compression_table_size: u32,
 
     /// `config.Local.NetworkProtocolVersion` override (default: `""`, no
     /// override). When non-empty, pins both outgoing dial headers and
@@ -522,6 +513,7 @@ impl Default for WebsocketNetworkConfig {
             force_fetch_transactions: false,
             use_x_forwarded_for_address_field: String::new(),
             enable_vote_compression: true,
+            vote_compression_table_size: 2048,
             network_protocol_version: String::new(),
             enable_gossip_service: true,
         }
@@ -1740,7 +1732,7 @@ impl WebsocketNetwork {
                 genesis_id: self.config.genesis_id.clone(),
                 our_features: crate::peer_features::advertise_vote_compression(
                     self.config.enable_vote_compression,
-                    DEFAULT_VOTE_COMPRESSION_TABLE_SIZE,
+                    self.config.vote_compression_table_size,
                 ),
                 peer_config: Some(crate::ws_peer::WsPeerConfig {
                     incoming_filter: self.incoming_message_filter.clone(),
@@ -2743,6 +2735,7 @@ struct NetworkConnectFn {
     /// compression at all — see
     /// [`WebsocketNetworkConfig::enable_vote_compression`]'s doc comment.
     enable_vote_compression: bool,
+    vote_compression_table_size: u32,
     /// Issue #1320: `config.Local.NetworkProtocolVersion` override, threaded
     /// into this dial path's `ConnectConfig` the same way
     /// `enable_vote_compression` is above.
@@ -2794,6 +2787,7 @@ impl ConnectFn for NetworkConnectFn {
         let recv_identity_hook_slot = Arc::clone(&self.identity_dedup_hook);
         let prio_tracker = Arc::clone(&self.prio_tracker);
         let enable_vote_compression = self.enable_vote_compression;
+        let vote_compression_table_size = self.vote_compression_table_size;
         let network_protocol_version = self.network_protocol_version.clone();
         let network_metrics = Arc::clone(&self.network_metrics);
         let our_identity_key = self
@@ -2823,7 +2817,7 @@ impl ConnectFn for NetworkConnectFn {
                 genesis_id,
                 our_features: crate::peer_features::advertise_vote_compression(
                     enable_vote_compression,
-                    DEFAULT_VOTE_COMPRESSION_TABLE_SIZE,
+                    vote_compression_table_size,
                 ),
                 peer_config: Some(WsPeerConfig {
                     request_timeout: Some(Duration::from_secs(5)),
@@ -3110,6 +3104,7 @@ impl WebsocketNetwork {
             outgoing_message_filter_bucket_count: self.config.outgoing_message_filter_bucket_count,
             outgoing_message_filter_bucket_size: self.config.outgoing_message_filter_bucket_size,
             enable_vote_compression: self.config.enable_vote_compression,
+            vote_compression_table_size: self.config.vote_compression_table_size,
             network_protocol_version: self.config.network_protocol_version.clone(),
             phonebook: Arc::clone(&self.phonebook),
             conn_perf_monitor: Arc::clone(&self.conn_perf_monitor),
@@ -3490,21 +3485,9 @@ async fn gossip_upgrade_handler(
     // (`setHeaders(responseHeader, matchingVersion, wn)`), regardless of
     // what the client sent.
     //
-    // The feature set actually applied to this connection's read/write
-    // loops is the intersection of the client's declaration and our own
-    // advertised set — following the same established deviation as the
-    // outbound path's `connect.rs::try_connect`
-    // (`remote_features.intersection(config.our_features)`) and its
-    // `peer_features::stateful_table_size` doc comment: go-algorand instead
-    // trusts the client's raw declaration for the stateless bit and takes
-    // `min(ourConfiguredSize, peerAdvertisedSize)` for the stateful table
-    // size independently. Using a single intersected value here keeps the
-    // inbound and outbound paths in this crate consistent with each other,
-    // and is behaviourally identical to go's approach whenever both sides
-    // use the same (default 2048) table size.
     let our_features = crate::peer_features::advertise_vote_compression(
         network.config.enable_vote_compression,
-        DEFAULT_VOTE_COMPRESSION_TABLE_SIZE,
+        network.config.vote_compression_table_size,
     );
     let client_features_header = headers
         .get(HeaderName::from_static("x-algorand-peer-features"))
@@ -3512,7 +3495,7 @@ async fn gossip_upgrade_handler(
         .unwrap_or("");
     let client_features =
         crate::peer_features::decode_peer_features(&matched_version, client_features_header);
-    let negotiated_features = client_features.intersection(our_features);
+    let negotiated_features = our_features.negotiate(client_features);
     tracing::debug!(
         addr = %remote_addr,
         features_raw = %client_features_header,
@@ -5131,10 +5114,8 @@ mod tests {
             .get(HeaderName::from_static("x-algorand-peer-features"))
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        let expected = crate::peer_features::encode_peer_features(&advertise_vote_compression(
-            true,
-            DEFAULT_VOTE_COMPRESSION_TABLE_SIZE,
-        ));
+        let expected =
+            crate::peer_features::encode_peer_features(&advertise_vote_compression(true, 2048));
         assert_eq!(
             features_header, expected,
             "server response must advertise its own full feature set unconditionally"
