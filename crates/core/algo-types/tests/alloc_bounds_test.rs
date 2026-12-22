@@ -21,10 +21,12 @@
 //! go's `config.checkSetAllocBounds` (issue #2439). The values are go
 //! v5.0.5-stable's `bounds.*`, printed by a go program after `config.init`
 //! (built-in table) and after `config.LoadConfigurableConsensusProtocols`
-//! with the vendored aramidmain `consensus.json` as it is: it leaves the v5
+//! with aramidmain's go v4.7.3 `consensus.json`: it leaves the v5
 //! `MaxAbsolute*` fields out, go reads them as 0 and `MaxTxnNoteBytes` stays
 //! at 4096 (issue #2441; go: `bounds MaxTxnNoteBytes 4096 MaxAppTotalArgLen
-//! 16384 MaxExtraAppProgramLen 7 MaxLogicSigMaxSize 16000`). The bounds are
+//! 16384 MaxExtraAppProgramLen 7 MaxLogicSigMaxSize 16000`). The current file
+//! sets them (issue #2599); its bounds are go v5.1.2-stable's
+//! (`tools/custom-consensus-oracle`). The bounds are
 //! process-global and only grow, so this binary holds one test that runs the
 //! steps in order.
 
@@ -35,6 +37,9 @@ use algo_types::consensus::{
 use algo_types::go_msgp::bounds;
 
 const BUNDLE: &str = include_str!("../../../../bin/algod-rust/consensus/aramidmain-consensus.json");
+/// aramidmain's file for go v4.7.3, without the `MaxAbsolute*` fields.
+const BUNDLE_V4: &str = include_str!("fixtures/aramidmain/consensus_v4.7.3.json");
+const GO: &str = include_str!("fixtures/aramidmain/go_v5.1.2.json");
 
 /// go: `builtin MaxVoteThreshold=7750 MaxStateDeltaKeys=2048 ...`.
 const GO_BUILT_IN: &[(&str, usize)] = &[
@@ -70,6 +75,15 @@ fn expect(over: &[(&str, usize)]) -> Vec<(&'static str, usize)> {
         .collect()
 }
 
+fn load(bundle: &str) {
+    let merged =
+        preload_consensus_protocols_with_bundle(None, built_in_consensus_protocols(), Some(bundle))
+            .unwrap();
+    for p in merged.values() {
+        check_set_alloc_bounds(p);
+    }
+}
+
 #[test]
 fn alloc_bounds_follow_every_loaded_protocol_like_go() {
     // The initial values are go's built-in maxima, and re-running the port of
@@ -80,15 +94,19 @@ fn alloc_bounds_follow_every_loaded_protocol_like_go() {
     }
     assert_eq!(bounds::snapshot(), expect(&[]));
 
-    // The aramidmain protocols raise nothing: their `MaxAbsoluteTxnNoteBytes`
-    // is 0 and go does not fall back to `MaxTxnNoteBytes` (131072).
-    let merged =
-        preload_consensus_protocols_with_bundle(None, built_in_consensus_protocols(), Some(BUNDLE))
-            .unwrap();
-    for p in merged.values() {
-        check_set_alloc_bounds(p);
-    }
+    // The v4.7.3 aramidmain protocols raise nothing: their
+    // `MaxAbsoluteTxnNoteBytes` is 0 and go does not fall back to
+    // `MaxTxnNoteBytes` (131072).
+    load(BUNDLE_V4);
     assert_eq!(bounds::snapshot(), expect(&[]));
+
+    // The current file sets it, and raises that one bound, as go does.
+    load(BUNDLE);
+    assert_eq!(bounds::snapshot(), expect(&[("MaxTxnNoteBytes", 131_072)]));
+    let go: serde_json::Value = serde_json::from_str(GO).unwrap();
+    for (name, v) in bounds::snapshot() {
+        assert_eq!(go["Bounds"][name].as_u64(), Some(v as u64), "{name}");
+    }
 
     // A protocol above every bound raises each one; the available program
     // length is recomputed from the two maxima it is made of.

@@ -110,7 +110,7 @@ names) and is pinned against the fixture by
   `PgeQVJJgx/LYKJfIEz7dbfNPuXmDyJ+O7FwQ4XL9tE8=`. Vendored genesis:
   `bin/algod-rust/genesis/aramidmain-genesis.json` (provenance in
   `aramidmain-genesis.README.md`).
-- Custom consensus protocols `aramidmain-v1.0/1..3` exist only in the vendored
+- Custom consensus protocols `aramidmain-v1.0/1..4` exist only in the vendored
   `bin/algod-rust/consensus/aramidmain-consensus.json` (provenance README next
   to it). `load_consensus_table` / `install_consensus_for_network` merge them
   at startup for `node`, `participate`, `sync`, `replay` and `relay`; a

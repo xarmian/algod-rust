@@ -141,7 +141,7 @@ pub const PRESETS: &[NetworkPreset] = &[
     // DIVERGENCE DIV-005: aramidmain preset (Aramid mainnet) is algod-rust-only.
     // DIVERGENCE DIV-006: the bundled consensus.json supplies only protocols
     // the binary does not already define.
-    // Aramid mainnet: custom consensus protocols `aramidmain-v1.0/1..3`
+    // Aramid mainnet: custom consensus protocols `aramidmain-v1.0/1..4`
     // exist only in the vendored consensus.json (source: scholtz/AlgorandNodes
     // `docker/algod-relay/aramidmain/context-aramid`). `DNSBootstrapID` is
     // that image's own `config.json` value. No static catchpoint index; the
