@@ -16,27 +16,19 @@ use std::io::Read;
 
 use algo_network::connect::build_gossip_url;
 use algo_network::dns_bootstrap::parse_dns_bootstrap;
+use algo_network::go_regexp::GoRegexp;
 use algo_types::go_url::{http_peer_url, parse_host_or_url};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use serde_json::{json, Value};
 
-/// Rows that differ only because `regex` is not go's `regexp` (#2897).
-const REGEXP_DIALECT_ROWS: usize = 238;
-
-fn is_regexp_dialect(go: &Value, rust: &Value) -> bool {
-    [go, rust].iter().any(|row| {
-        let err = row["err"].as_str().unwrap_or("");
-        err.starts_with("dedup regex does not compile")
-    })
-}
-
 /// Runs `ours` on every row and compares; empty texts are left out, as go does.
-fn replay(gz: &[u8], at_least: usize, dialect: usize, ours: impl Fn(&Value) -> Value) {
+fn replay(gz: &[u8], at_least: usize, ours: impl Fn(&Value) -> Value) {
     let mut text = String::new();
     flate2::read::GzDecoder::new(gz)
         .read_to_string(&mut text)
         .expect("fixture is gzip");
     let mut n = 0;
-    let mut tolerated = 0;
     let mut wrong = Vec::new();
     for line in text.lines() {
         n += 1;
@@ -45,12 +37,7 @@ fn replay(gz: &[u8], at_least: usize, dialect: usize, ours: impl Fn(&Value) -> V
         rust.as_object_mut()
             .unwrap()
             .retain(|k, v| v != "" || go.get(k).is_some());
-        if rust == go {
-            continue;
-        }
-        if is_regexp_dialect(&go, &rust) {
-            tolerated += 1;
-        } else {
+        if rust != go {
             wrong.push(format!("go   {go}\nrust {rust}"));
         }
     }
@@ -61,7 +48,6 @@ fn replay(gz: &[u8], at_least: usize, dialect: usize, ours: impl Fn(&Value) -> V
         wrong.len(),
         wrong[..wrong.len().min(25)].join("\n")
     );
-    assert_eq!(tolerated, dialect);
 }
 
 #[test]
@@ -69,7 +55,6 @@ fn addresses_are_used_as_in_go() {
     replay(
         include_bytes!("fixtures/address_go.jsonl.gz"),
         3_000,
-        0,
         |go| {
             let addr = go["addr"].as_str().unwrap();
             match parse_host_or_url(addr) {
@@ -91,7 +76,6 @@ fn dns_bootstrap_is_read_as_in_go() {
     replay(
         include_bytes!("fixtures/dns_bootstrap_go.jsonl.gz"),
         2_000,
-        REGEXP_DIALECT_ROWS,
         |go| {
             let mut rust = json!({
                 "id": go["id"], "network": go["network"], "overridden": go["overridden"]
@@ -112,5 +96,53 @@ fn dns_bootstrap_is_read_as_in_go() {
             }
             rust
         },
+    );
+}
+
+#[test]
+fn expressions_are_compiled_and_matched_as_in_go() {
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(&include_bytes!("fixtures/regexp_go.jsonl.gz")[..])
+        .read_to_string(&mut text)
+        .expect("fixture is gzip");
+    let mut lines = text.lines();
+    let texts: Vec<String> = serde_json::from_str(lines.next().unwrap()).unwrap();
+    let mut n = 0;
+    let mut refused = 0;
+    let mut wrong = Vec::new();
+    for line in lines {
+        n += 1;
+        let go: Value = serde_json::from_str(line).expect("fixture row");
+        let expr = STANDARD.decode(go["expr"].as_str().unwrap()).unwrap();
+        let mut rust = json!({ "expr": go["expr"] });
+        match GoRegexp::compile(&expr) {
+            Err(e) => {
+                refused += 1;
+                rust["err"] = json!(e);
+            }
+            Ok(re) => {
+                if !expr.is_empty() {
+                    rust["str"] = json!(re.as_str());
+                }
+                let left: Vec<_> = texts.iter().map(|t| re.remove_all(t)).collect();
+                rust["left"] = json!(left);
+            }
+        }
+        if rust != go {
+            let show = |v: &Value| v.to_string().chars().take(900).collect::<String>();
+            let expr: String = String::from_utf8_lossy(&expr).chars().take(200).collect();
+            wrong.push(format!(
+                "{expr:?}\n  go   {}\n  rust {}",
+                show(&go),
+                show(&rust)
+            ));
+        }
+    }
+    assert!(n > 17_000 && refused > 4_000, "{n} rows, {refused} refused");
+    assert!(
+        wrong.is_empty(),
+        "{} of {n} rows differ:\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(15)].join("\n")
     );
 }

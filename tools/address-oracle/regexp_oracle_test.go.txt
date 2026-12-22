@@ -1,0 +1,233 @@
+// Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// algod-rust is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Issue #2897: what go's regexp makes of the `dedup` expression of a
+// DNSBootstrapID, and the Unicode classes it knows. See run.sh.
+
+package config
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"math/rand"
+	"os"
+	"regexp"
+	"sort"
+	"strings"
+	"testing"
+	"unicode"
+)
+
+type regexpRow struct {
+	Expr []byte   `json:"expr"`
+	Err  string   `json:"err,omitempty"`
+	Str  string   `json:"str,omitempty"`
+	Left []string `json:"left,omitempty"`
+}
+
+func asciiText() string {
+	var b strings.Builder
+	for c := 0; c < 128; c++ {
+		b.WriteByte(byte(c))
+	}
+	return b.String()
+}
+
+func canonical(name string) string {
+	name = strings.NewReplacer("_", "", "-", "", " ", "").Replace(name)
+	return strings.ToUpper(name[:1]) + strings.ToLower(name[1:])
+}
+
+func unicodeNames() []string {
+	names := map[string]bool{"Any": true, "Assigned": true, "Ascii": true}
+	for n := range unicode.Categories {
+		names[canonical(n)] = true
+	}
+	for n := range unicode.Scripts {
+		names[canonical(n)] = true
+	}
+	for n := range unicode.CategoryAliases {
+		names[canonical(n)] = true
+	}
+	var out []string
+	for n := range names {
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func mask(re *regexp.Regexp) string {
+	var hi, lo uint64
+	for c := 0; c < 128; c++ {
+		if re.MatchString(string(rune(c))) {
+			if c < 64 {
+				lo |= 1 << c
+			} else {
+				hi |= 1 << (c - 64)
+			}
+		}
+	}
+	return strings.TrimLeft(fmt.Sprintf("%016x%016x", hi, lo), "0")
+}
+
+func TestRegexpOracle(t *testing.T) {
+	names := unicodeNames()
+	var tables strings.Builder
+	for _, n := range names {
+		plain, fold := mask(regexp.MustCompile(`\p{`+n+`}`)), mask(regexp.MustCompile(`(?i)\p{`+n+`}`))
+		if plain == "" {
+			plain = "0"
+		}
+		switch {
+		case fold != "":
+			fmt.Fprintf(&tables, "%s %s %s\n", n, plain, fold)
+		case plain != "0":
+			t.Fatal(n)
+		default:
+			fmt.Fprintf(&tables, "%s\n", n)
+		}
+	}
+	if err := os.WriteFile(os.Getenv("REGEXP_TABLES_OUT"), []byte(tables.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	f, err := os.Create(os.Getenv("REGEXP_OUT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	w := bufio.NewWriter(f)
+	defer w.Flush()
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	texts := []string{asciiText(), "", "a", "aab", "abcabcabc", "aaaaaaaa", "ba-cab.x", "r-ab.algorand-mainnet.network:4160", "relay\n.example\n", "\\255a{,3}", "x1_y2 z", "KkSs", "a.b.c--"}
+	if err := enc.Encode(texts); err != nil {
+		t.Fatal(err)
+	}
+	one := func(expr string) {
+		row := regexpRow{Expr: []byte(expr)}
+		re, err := regexp.Compile(expr)
+		if err != nil {
+			row.Err = err.Error()
+		} else {
+			row.Str = re.String()
+			for _, text := range texts {
+				row.Left = append(row.Left, re.ReplaceAllString(text, ""))
+			}
+		}
+		if err := enc.Encode(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, n := range names {
+		one(`\p{` + n + `}`)
+		one(`(?i)[^\P{` + strings.ToLower(n) + `}x]`)
+	}
+	for _, n := range []string{"", "^", "^L", "l", "-l_u", "lC", "old italic", "Old_Italic", "Nope", "\u00e9", "\xff", "L", "^any", "digit"} {
+		one(`\p{` + n + `}`)
+		one(`[\P{` + n + `}]`)
+	}
+	for c := 0; c < 256; c++ {
+		b := string([]byte{byte(c)})
+		for _, s := range []string{"%s", `\%s`, `\%s0`, `[\%s]`, `[%s]`, `[%s-z]`, `(?%s)`, `(?%s:a)b`, `(?-%s)`, `\p%s`, `\x%s`, `\x4%s`, `\x{4%s}`, `a{1%s}`, `(?<%s>a)`, `[[:%s:]]`, `(?i)%s`, `(?i)[^%s]`} {
+			one(strings.Replace(s, "%s", b, 1))
+		}
+	}
+	for _, n := range []string{"alnum", "alpha", "ascii", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper", "word", "xdigit", "Alpha", "perl space", ""} {
+		one("[[:" + n + ":]]")
+		one("[[:^" + n + ":]-]")
+		one("(?i)[^[:" + n + ":]]")
+		one("(?i)[[:^" + n + ":]]")
+	}
+	for _, s := range []string{`\`, `[`, `[^`, `[]`, `[^]`, `[]a]`, `[a-`, `[a-]`, `[-a]`, `[a--]`, `[z-a]`, `[a-\d]`, `[\d-a]`, `ab[c]`, `ab[c]+d`, `ab(?i)[c]`, `(?i)ab[cC]d`, `(?i)[a-\x{1f000}]`, `[\x{d800}-\x{ffff}]`, `[a-\x{d900}]`, `\p{a`, "\\p{a\xff", `a{1,9999999999}`, `a{9999999999}`, `[a&&b]`, `[a~~b]`, `[a--b]`, `[[a]`, `[[:alpha:`, `[[:alpha]]`, `[\Q]\E]`,
+		`(`, `)`, `(()`, `())`, `a|`, `|a`, `||`, `(|a)*`, `(a|)+`, `(a*)*`, `(a*)+`, `(a|b*)*?`, `(?:)`, `(?:)*`, `(?)`, `(?`, `(?i`, `(?i-`, `(?i-)`, `(?--i)`, `(?i-s:`, `(?=a)`, `(?!a)`, `(?<=a)`, `(?P<n>a)(?P<n>b)`, `(?P<n`, `(?P<>a)`, `(?P=n)`, `(?P>n)`, `(?<n>a)`, "(?<\xff>a)", "(?<n\xff",
+		`*`, `+a`, `^*`, `$+`, `\b*`, `(*)`, `a|*`, `a**`, `a*+`, `a*?`, `a*??`, `a{2}{3}`, `a{2}*`, `(a{2}){3}`, `a{,3}`, `a{`, `a{}`, `a{1`, `a{1,`, `a{1,2`, `a{01}`, `a{0}`, `a{0,0}`, `a{0,}`, `a{2,}?`, `a{2,1}`, `a{1000}`, `a{1001}`, `a{1,1001}`, `a{999999999}`, `a{99999999999999999999}`, `a{1,999999999}`, `(a{100}){10}`, `(a{100}){11}`, `((a{10}){10}){10}`, `(a{0}){1000}`, `(a{31,32}){32}`,
+		`\Qa.b\Ec`, `\Q(`, "\\Qa\xff", `\Q\E`, `\E`, `(?s).`, `(?s).|\n`, `.|\n`, `.|a`, `[^\n]|\n`, `(?m)^r|k$`, `(?m)^`, `\Ar|\n\z`, `a$|b$|\z`, `(?i)k`, `(?i)[k]`, `(?i)\x{212a}`, `\x{17f}|(?i:s)`, `[Kk]`, `[Aa]b`, `(?U)a+`, `(?U)a+?`, `(?U:a*?)b`,
+		`\x{110000}`, `\x{10ffff}`, `\x{d800}`, `[\x{d7ff}-\x{e000}]`, `[\x{d800}-\x{dfff}]`, `\x{}`, `\x{`, `\x`, `\x4`, `\777`, `\08`, `\18`, `é`, `[é-ü]`, "\u2028", "a\x00b",
+		`abc|abd|aef|bcx|bcy`, `a|ab|abc|abcd`, `[ab]c|[ab]d|[ab]`, `[ab]{2}c|[ab]{2}d`, `a.b|a.c|a.`, `(?i)ab|(?i:a)c|ac`, `a|b|c|.`, `|a||b|`, `ab|ab|ab`, `x*y|x*z`, `(a)b|(a)c`, `a\z|a$`, `\d+|\d+`, `a|(?:b|c)|(?:d|ef)`, `(?:ab)(?:c(?:de))`, `\bab|\bac`, `(network|net)`, `.*?-`, `[^.]*\.`} {
+		one(s)
+		one("(" + s + ")")
+	}
+
+	// the limits on nesting and size
+	nest := func(n int, open, close string) { one(strings.Repeat(open, n) + "a" + strings.Repeat(close, n)) }
+	for _, n := range []int{100, 500, 997, 998, 999, 1000, 1001, 1500} {
+		nest(n, "(", ")")
+		nest(n, "(?:", ")")
+		nest(n, "(?:", ")?")
+		nest(n, "(?:b", ")*")
+		nest(n, "(?:b|c", ")")
+		nest(n/2, "(b", "|cd)")
+		nest(n/3, "(b(?:", ")*|cd)")
+	}
+	for _, n := range []int{300, 700, 1100} {
+		var b strings.Builder
+		for i := 1; i <= n; i++ {
+			b.WriteString(strings.Repeat("ab", i/2+1)[:i] + "|")
+		}
+		one(b.String())
+	}
+	for _, n := range []int{10, 1200} {
+		one(strings.Repeat("(a|b)", n))
+		one(strings.Repeat("ab|", n) + "c")
+		one(strings.Repeat("a?", n))
+	}
+	for _, s := range []string{"a{1000}", "[ab]{1000}", "(?:ab*){500}", "(a|bc){1000}"} {
+		one(strings.Repeat(s, 5))
+		one(strings.Repeat(s, 3400))
+	}
+	one(strings.Repeat("a{1000}", 4) + strings.Repeat("(?:a{0,}|b{3,})", 4))
+	for _, n := range []int{40, 5000} {
+		one("(" + strings.Repeat("a*b", n) + "){1000}")
+		one("(" + strings.Repeat("(a)", n) + "){1000}")
+	}
+
+	r := rand.New(rand.NewSource(2897))
+	pieces := []string{"a", "b", "c", "ab", ".", "-", "x", "k", "S", "1", "(", ")", "(?:", "|", "|", "*", "+", "?", "{2}", "{1,3}", "{0,2}", "{2,}", "{", "}", ",", "[", "]", "[ab]", "[^a-c]", "[a-", "^", "$", `\b`, `\B`, `\d`, `\W`, `\s`, `\.`, `\`, "(?i)", "(?i:", "(?s)", "(?m)", "(?U)", "(?-i)", `\pL`, `\p{Lu}`, `\PN`, "[[:alpha:]]", "&&", "é", "\xff", `\A`, `\z`, `\Q`, `\E`, `\x41`, "\n", "(?P<n>"}
+	good := []string{"a", "b", "c", "ab", "abc", ".", "-", "k", "S", "[ab]", "[^a-c]", `\b`, `\B`, `\d`, `\W`, "^", "$", `\pL`, "", "[a-c]{2}"}
+	var tree func(depth int) string
+	tree = func(depth int) string {
+		if depth == 0 {
+			return good[r.Intn(len(good))]
+		}
+		sub := func() string { return tree(r.Intn(depth)) }
+		switch r.Intn(6) {
+		case 0:
+			return "(" + sub() + ")" + []string{"*", "+", "?", "*?", "+?", "??", "{2}", "{0,3}", "{1,}", "{2,3}?"}[r.Intn(10)]
+		case 1:
+			return "(?" + []string{"", "i", "s", "m", "U", "-i", "is-U"}[r.Intn(7)] + ":" + sub() + ")"
+		case 2:
+			return "(" + sub() + ")"
+		case 3:
+			n := 2 + r.Intn(5)
+			alts := make([]string, n)
+			for i := range alts {
+				alts[i] = sub()
+			}
+			return "(?:" + strings.Join(alts, "|") + ")"
+		default:
+			return sub() + sub()
+		}
+	}
+	for i := 0; i < 6000; i++ {
+		one(tree(1 + r.Intn(5)))
+	}
+	for i := 0; i < 6000; i++ {
+		var b strings.Builder
+		for n := 1 + r.Intn(9); n > 0; n-- {
+			b.WriteString(pieces[r.Intn(len(pieces))])
+		}
+		one(b.String())
+	}
+}

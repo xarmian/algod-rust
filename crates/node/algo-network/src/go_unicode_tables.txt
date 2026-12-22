@@ -1,0 +1,257 @@
+Adlam
+Ahom
+Anatolianhieroglyphs
+Any ffffffffffffffffffffffffffffffff ffffffffffffffffffffffffffffffff
+Arabic
+Armenian
+Ascii ffffffffffffffffffffffffffffffff ffffffffffffffffffffffffffffffff
+Assigned ffffffffffffffffffffffffffffffff ffffffffffffffffffffffffffffffff
+Avestan
+Balinese
+Bamum
+Bassavah
+Batak
+Bengali
+Beriaerfe
+Bhaiksuki
+Bopomofo
+Brahmi
+Braille
+Buginese
+Buhid
+C 800000000000000000000000ffffffff 800000000000000000000000ffffffff
+Canadianaboriginal
+Carian
+Casedletter 7fffffe07fffffe0000000000000000 7fffffe07fffffe0000000000000000
+Caucasianalbanian
+Cc 800000000000000000000000ffffffff 800000000000000000000000ffffffff
+Cf
+Chakma
+Cham
+Cherokee
+Chorasmian
+Closepunctuation 20000000200000000000020000000000 20000000200000000000020000000000
+Cn
+Cntrl 800000000000000000000000ffffffff 800000000000000000000000ffffffff
+Co
+Combiningmark
+Common f8000001f8000001ffffffffffffffff f8000001f8000001ffffffffffffffff
+Connectorpunctuation 800000000000000000000000 800000000000000000000000
+Control 800000000000000000000000ffffffff 800000000000000000000000ffffffff
+Coptic
+Cs
+Cuneiform
+Currencysymbol 1000000000 1000000000
+Cypriot
+Cyprominoan
+Cyrillic
+Dashpunctuation 200000000000 200000000000
+Decimalnumber 3ff000000000000 3ff000000000000
+Deseret
+Devanagari
+Digit 3ff000000000000 3ff000000000000
+Divesakuru
+Dogra
+Duployan
+Egyptianhieroglyphs
+Elbasan
+Elymaic
+Enclosingmark
+Ethiopic
+Finalpunctuation
+Format
+Garay
+Georgian
+Glagolitic
+Gothic
+Grantha
+Greek
+Gujarati
+Gunjalagondi
+Gurmukhi
+Gurungkhema
+Han
+Hangul
+Hanifirohingya
+Hanunoo
+Hatran
+Hebrew
+Hiragana
+Imperialaramaic
+Inherited
+Initialpunctuation
+Inscriptionalpahlavi
+Inscriptionalparthian
+Javanese
+Kaithi
+Kannada
+Katakana
+Kawi
+Kayahli
+Kharoshthi
+Khitansmallscript
+Khmer
+Khojki
+Khudawadi
+Kiratrai
+L 7fffffe07fffffe0000000000000000 7fffffe07fffffe0000000000000000
+Lao
+Latin 7fffffe07fffffe0000000000000000 7fffffe07fffffe0000000000000000
+Lc 7fffffe07fffffe0000000000000000 7fffffe07fffffe0000000000000000
+Lepcha
+Letter 7fffffe07fffffe0000000000000000 7fffffe07fffffe0000000000000000
+Letternumber
+Limbu
+Lineara
+Linearb
+Lineseparator
+Lisu
+Ll 7fffffe000000000000000000000000 7fffffe07fffffe0000000000000000
+Lm
+Lo
+Lowercaseletter 7fffffe000000000000000000000000 7fffffe07fffffe0000000000000000
+Lt
+Lu 7fffffe0000000000000000 7fffffe07fffffe0000000000000000
+Lycian
+Lydian
+M
+Mahajani
+Makasar
+Malayalam
+Mandaic
+Manichaean
+Marchen
+Mark
+Masaramgondi
+Mathsymbol 50000000000000007000080000000000 50000000000000007000080000000000
+Mc
+Me
+Medefaidrin
+Meeteimayek
+Mendekikakui
+Meroiticcursive
+Meroitichieroglyphs
+Miao
+Mn
+Modi
+Modifierletter
+Modifiersymbol 1400000000000000000000000 1400000000000000000000000
+Mongolian
+Mro
+Multani
+Myanmar
+N 3ff000000000000 3ff000000000000
+Nabataean
+Nagmundari
+Nandinagari
+Nd 3ff000000000000 3ff000000000000
+Newa
+Newtailue
+Nko
+Nl
+No
+Nonspacingmark
+Number 3ff000000000000 3ff000000000000
+Nushu
+Nyiakengpuachuehmong
+Ogham
+Olchiki
+Oldhungarian
+Olditalic
+Oldnortharabian
+Oldpermic
+Oldpersian
+Oldsogdian
+Oldsoutharabian
+Oldturkic
+Olduyghur
+Olonal
+Openpunctuation 8000000080000000000010000000000 8000000080000000000010000000000
+Oriya
+Osage
+Osmanya
+Other 800000000000000000000000ffffffff 800000000000000000000000ffffffff
+Otherletter
+Othernumber
+Otherpunctuation 100000018c00d4ee00000000 100000018c00d4ee00000000
+Othersymbol
+P 28000000b80000018c00f7ee00000000 28000000b80000018c00f7ee00000000
+Pahawhhmong
+Palmyrene
+Paragraphseparator
+Paucinhau
+Pc 800000000000000000000000 800000000000000000000000
+Pd 200000000000 200000000000
+Pe 20000000200000000000020000000000 20000000200000000000020000000000
+Pf
+Phagspa
+Phoenician
+Pi
+Po 100000018c00d4ee00000000 100000018c00d4ee00000000
+Privateuse
+Ps 8000000080000000000010000000000 8000000080000000000010000000000
+Psalterpahlavi
+Punct 28000000b80000018c00f7ee00000000 28000000b80000018c00f7ee00000000
+Punctuation 28000000b80000018c00f7ee00000000 28000000b80000018c00f7ee00000000
+Rejang
+Runic
+S 50000001400000007000081000000000 50000001400000007000081000000000
+Samaritan
+Saurashtra
+Sc 1000000000 1000000000
+Separator 100000000 100000000
+Sharada
+Shavian
+Siddham
+Sidetic
+Signwriting
+Sinhala
+Sk 1400000000000000000000000 1400000000000000000000000
+Sm 50000000000000007000080000000000 50000000000000007000080000000000
+So
+Sogdian
+Sorasompeng
+Soyombo
+Spaceseparator 100000000 100000000
+Spacingmark
+Sundanese
+Sunuwar
+Surrogate
+Sylotinagri
+Symbol 50000001400000007000081000000000 50000001400000007000081000000000
+Syriac
+Tagalog
+Tagbanwa
+Taile
+Taitham
+Taiviet
+Taiyo
+Takri
+Tamil
+Tangsa
+Tangut
+Telugu
+Thaana
+Thai
+Tibetan
+Tifinagh
+Tirhuta
+Titlecaseletter
+Todhri
+Tolongsiki
+Toto
+Tulutigalari
+Ugaritic
+Unassigned
+Uppercaseletter 7fffffe0000000000000000 7fffffe07fffffe0000000000000000
+Vai
+Vithkuqi
+Wancho
+Warangciti
+Yezidi
+Yi
+Z 100000000 100000000
+Zanabazarsquare
+Zl
+Zp
+Zs 100000000 100000000

@@ -28,10 +28,10 @@
 use std::sync::Arc;
 
 use futures_util::stream::{FuturesOrdered, StreamExt};
-use regex::Regex;
 use tracing::{debug, info, warn};
 
 use crate::dns_bootstrap::{parse_dns_bootstrap_array, DnsBootstrap, DnsBootstrapError};
+use crate::go_regexp::GoRegexp;
 use crate::peer_role::{Role, ARCHIVAL_ROLE, RELAY_ROLE};
 use crate::phonebook::Phonebook;
 use crate::srv_resolver::{resolve_addresses, SrvResolveError, SrvResolver};
@@ -220,7 +220,7 @@ impl Discovery {
     pub fn merge_primary_secondary(
         primary: &[String],
         secondary: &[String],
-        dedup_exp: Option<&Regex>,
+        dedup_exp: Option<&GoRegexp>,
     ) -> Vec<String> {
         let dedup_re = match dedup_exp {
             Some(re) => re,
@@ -240,7 +240,7 @@ impl Discovery {
 
         for addr in primary {
             let normalized = addr.to_lowercase();
-            let pfx_key = dedup_re.replace_all(&normalized, "").to_string();
+            let pfx_key = dedup_re.remove_all(&normalized);
             if !prefix_to_value.contains_key(&pfx_key) {
                 prefix_to_value.insert(pfx_key.clone(), normalized);
                 order.push(pfx_key);
@@ -249,7 +249,7 @@ impl Discovery {
 
         for addr in secondary {
             let normalized = addr.to_lowercase();
-            let pfx_key = dedup_re.replace_all(&normalized, "").to_string();
+            let pfx_key = dedup_re.remove_all(&normalized);
             if !prefix_to_value.contains_key(&pfx_key) {
                 prefix_to_value.insert(pfx_key.clone(), normalized);
                 order.push(pfx_key);
@@ -414,7 +414,7 @@ mod tests {
     fn merge_with_dedup_primary_wins() {
         // Simulate mainnet dedup: primary is *.algorand.network, backup is
         // *.algorand.net.  The dedup regex strips the domain suffix.
-        let dedup = Regex::new(r"(algorand-mainnet\.(network|net))").unwrap();
+        let dedup = GoRegexp::compile(br"(algorand-mainnet\.(network|net))").unwrap();
 
         let primary = vec![
             "r1.algorand-mainnet.network:4160".to_string(),
@@ -440,7 +440,7 @@ mod tests {
     fn merge_with_dedup_normalizes_case() {
         // Use (network|net) order so the longer alternative matches first,
         // matching the real mainnet dedup pattern.
-        let dedup = Regex::new(r"(algorand\.(network|net))").unwrap();
+        let dedup = GoRegexp::compile(br"(algorand\.(network|net))").unwrap();
 
         let primary = vec!["R1.ALGORAND.NETWORK:4160".to_string()];
         let secondary = vec!["r1.algorand.net:4160".to_string()];
@@ -457,7 +457,7 @@ mod tests {
         let result = Discovery::merge_primary_secondary(&[], &[], None);
         assert!(result.is_empty());
 
-        let dedup = Regex::new(r"\.example\.com").unwrap();
+        let dedup = GoRegexp::compile(br"\.example\.com").unwrap();
         let result = Discovery::merge_primary_secondary(&[], &[], Some(&dedup));
         assert!(result.is_empty());
     }
@@ -478,7 +478,7 @@ mod tests {
 
     #[test]
     fn merge_dedup_preserves_order() {
-        let dedup = Regex::new(r"(\.suffix)").unwrap();
+        let dedup = GoRegexp::compile(br"(\.suffix)").unwrap();
 
         let primary = vec!["a.suffix:1".to_string(), "b.suffix:2".to_string()];
         let secondary = vec!["c.suffix:3".to_string(), "d.suffix:4".to_string()];

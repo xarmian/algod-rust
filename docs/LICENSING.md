@@ -238,6 +238,13 @@ module doc attributing the Falcon Project / Algorand, Inc. MIT sources it
 ports and pointing at `falcon-c/LICENSE` — the same localized-attribution
 pattern as `sumhash.rs` and the poseidon2 opcode.
 
+### Go standard library `regexp/syntax` (BSD 3-Clause)
+
+`crates/node/algo-network/src/go_regexp.rs` ports the parser of Go's
+`regexp/syntax` package, Copyright 2009, 2011 The Go Authors, licensed
+under the BSD 3-Clause License (https://go.dev/LICENSE). The file's
+header carries the attribution.
+
 ### go-multiaddr and the decoders it calls (MIT, Apache-2.0/MIT, BSD-3-Clause)
 
 `crates/core/algo-types/src/go_multiaddr.rs` reimplements the text parser of
