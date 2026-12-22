@@ -428,9 +428,13 @@ fn verify_transaction_signature_dispatches_to_logicsig() {
 /// enough.
 #[test]
 fn logicsig_size_pooling_allows_large_lsig_in_group() {
-    use algo_validate::signature::verify_group_logicsig_size;
+    use algo_validate::signature::logic_sig_group_size_check;
 
-    let consensus = ConsensusParams::default();
+    // Without a surcharge per byte the program counts against the group's pool.
+    let consensus = ConsensusParams {
+        per_byte_txn_surcharge: 0,
+        ..ConsensusParams::default()
+    };
 
     // Build a program that is larger than LogicSigMaxSize (1000 bytes).
     // We'll use pushbytes with a large payload. The program needs to be valid
@@ -489,7 +493,7 @@ fn logicsig_size_pooling_allows_large_lsig_in_group() {
             result.err()
         );
     }
-    let single = verify_group_logicsig_size(&group, &consensus).unwrap_err();
+    let single = logic_sig_group_size_check(&group, &consensus).unwrap_err();
     assert!(
         single.to_string().contains(
             "txgroup had 3387 bytes of LogicSigs, more than the available pool of 1000 bytes"
@@ -519,7 +523,7 @@ fn logicsig_size_pooling_allows_large_lsig_in_group() {
         };
         group_of_8.push(plain);
     }
-    let pooled_result = verify_group_logicsig_size(&group_of_8, &consensus);
+    let pooled_result = logic_sig_group_size_check(&group_of_8, &consensus);
     assert!(
         pooled_result.is_ok(),
         "group of 8 should have enough pool for one 3387-byte LogicSig: {:?}",
@@ -529,7 +533,7 @@ fn logicsig_size_pooling_allows_large_lsig_in_group() {
     // Group-level check with 1 member: pool = 1 * 1000 = 1000.
     // Our program is ~3387 bytes > 1000, so it should fail.
     let small_group = vec![stx.clone()];
-    let pooled_fail = verify_group_logicsig_size(&small_group, &consensus);
+    let pooled_fail = logic_sig_group_size_check(&small_group, &consensus);
     assert!(
         pooled_fail.is_err(),
         "group of 1 should reject a 3387-byte LogicSig"

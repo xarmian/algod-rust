@@ -67,33 +67,6 @@ pub fn consensus_params_for_version(version: &str) -> Option<ConsensusParams> {
     algo_types::consensus::consensus_params_for_version(version)
 }
 
-/// Validate individual transaction rules (fee, round window, note size,
-/// lease size, group size). Does NOT validate group membership or signatures.
-///
-/// When `allow_fee_pooling` is true, the per-transaction minimum fee check is
-/// skipped. This is used when transactions are part of an atomic group where
-/// fee pooling allows one transaction to overpay for others. In that case,
-/// the caller should use `validate_group_fees()` to check group-level fees.
-///
-/// This is the backward-compatible entry point using default consensus
-/// params and no special-address checks. Fee pooling is NOT enabled in the
-/// default params here (unlike V41 defaults) to preserve the original
-/// per-txn fee check behavior. For version-aware validation, use
-/// `validate_transaction_wellformed()`.
-pub fn validate_transaction_rules(
-    txn: &Transaction,
-    allow_fee_pooling: bool,
-) -> Result<(), AlgoError> {
-    // Use params with enable_fee_pooling=false so per-txn fee checks work
-    // as the old callers expect. The `allow_fee_pooling` parameter from the
-    // caller controls whether THIS specific call skips the fee check.
-    let params = ConsensusParams {
-        enable_fee_pooling: false,
-        ..ConsensusParams::default()
-    };
-    validate_transaction_wellformed(txn, allow_fee_pooling, &params, None)
-}
-
 /// Version-aware transaction well-formedness check.
 ///
 /// Mirrors go-algorand's `Transaction.WellFormed()`
@@ -1503,12 +1476,6 @@ pub fn validate_protocol_version(version: &str) -> Result<(), AlgoError> {
     Ok(())
 }
 
-/// Return the index of a protocol version in `KNOWN_PROTOCOL_VERSIONS`,
-/// or `None` if not found.
-pub fn protocol_version_index(version: &str) -> Option<usize> {
-    KNOWN_PROTOCOL_VERSIONS.iter().position(|&v| v == version)
-}
-
 /// Return the maximum transaction bytes per block for the given protocol
 /// version string. Versions v33+ use the larger 5 MiB limit; earlier
 /// versions use the 1 MiB limit. Returns an error for unknown versions.
@@ -1568,41 +1535,6 @@ pub fn compute_expected_load(block_size: usize, max_size: usize) -> u64 {
     }
     let load = (MICROS_UNIT * block_size as u128) / max_size as u128;
     load.min(MICROS_UNIT) as u64
-}
-
-/// Returns `true` if the given protocol version supports heartbeat
-/// transactions (`hb` type, v40+). Returns `false` for unknown versions.
-pub fn has_heartbeat(version: &str) -> bool {
-    consensus_params_for_version(version)
-        .map(|p| p.enable_heartbeat)
-        .unwrap_or(false)
-}
-
-/// Returns `true` if the given transaction is a free/cheap/discounted
-/// heartbeat that is exempt from fee checks (v40+). Always `false` for a
-/// protocol without heartbeats: go rejects an `hb` there outright
-/// (`validate_transaction_wellformed`: `heartbeat transaction not supported`).
-///
-/// Mirrors the same version-gated discount rule as `txn_fee_factor`'s
-/// heartbeat branch and `validate_transaction_wellformed`'s `kind`
-/// derivation: post-v42 (`txn_size_pricing_enabled`) the discount is claimed
-/// explicitly via `hb_challenge_discount` (grouping no longer matters);
-/// pre-v42 it is inferred from an underpaying ungrouped (singleton)
-/// heartbeat, whose fee is below the minimum fee (before size pricing the
-/// fee factor of a heartbeat is exactly the base fee, so this is the same
-/// comparison `validate_transaction_wellformed` makes with the usage-based
-/// required fee).
-pub fn is_free_heartbeat(txn: &Transaction, params: &ConsensusParams) -> bool {
-    if txn.txn_type != "hb" || !params.enable_heartbeat {
-        return false;
-    }
-    if params.txn_size_pricing_enabled() {
-        txn.heartbeat
-            .as_ref()
-            .is_some_and(|hb| hb.hb_challenge_discount)
-    } else {
-        txn.group == [0u8; 32] && txn.fee < params.min_txn_fee
-    }
 }
 
 /// Compute the group ID for a set of transactions.
@@ -1839,30 +1771,12 @@ fn validate_transaction_group_inner(
     })
 }
 
-/// Validate that each transaction group's pooled fees meet the minimum.
-///
-/// Collects transactions by group ID across the entire payset (using a HashMap).
-/// For each group, the sum of all transaction fees must be at least
-/// `min_fee_count * min_txn_fee`, where `min_fee_count` excludes:
-///   - State proof transactions (`stpf`) — always fee-exempt
-///   - Ungrouped heartbeat transactions (`hb` with empty group) — fee-exempt
-///     when `enable_heartbeat` is true (v40+)
-///
-/// Standalone (ungrouped) transactions are skipped — their fees are checked
-/// individually by `validate_transaction_rules`.
-///
-/// Returns `BlockValidationError::GroupFeePoolingFailed` for the first group
-/// that fails the check.
-pub fn validate_group_fees(
-    txns: &[&SignedTransaction],
-) -> Result<(), crate::block::BlockValidationError> {
-    validate_group_fees_with_params(txns, &ConsensusParams::default())
-}
-
 /// Version-aware group fee validation.
 ///
-/// Like `validate_group_fees` but uses the provided `ConsensusParams` for
-/// the minimum fee value and heartbeat exemption gating.
+/// Collects transactions by group ID across the entire payset. For each group,
+/// the sum of all transaction fees must be at least what the group requires
+/// under `params`. Returns `BlockValidationError::GroupFeePoolingFailed` for
+/// the first group that fails the check.
 pub fn validate_group_fees_with_params(
     txns: &[&SignedTransaction],
     params: &ConsensusParams,
@@ -2085,6 +1999,18 @@ mod tests {
             ids.check_member(i, &s.txn).unwrap();
         }
         ids.finish().unwrap();
+    }
+
+    /// The rules without fee pooling, on their own.
+    fn validate_transaction_rules(
+        txn: &Transaction,
+        allow_fee_pooling: bool,
+    ) -> Result<(), AlgoError> {
+        let params = ConsensusParams {
+            enable_fee_pooling: false,
+            ..ConsensusParams::default()
+        };
+        validate_transaction_wellformed(txn, allow_fee_pooling, &params, None)
     }
 
     #[test]
@@ -2730,52 +2656,6 @@ mod tests {
         assert!(err.to_string().contains("HbKeyDilution is zero"));
     }
 
-    #[test]
-    fn test_is_free_heartbeat_helper_pre_v42() {
-        let params = v41_params();
-        let txn = make_heartbeat_txn(0);
-        assert!(is_free_heartbeat(&txn, &params));
-
-        let txn_with_fee = make_heartbeat_txn(MIN_TXN_FEE);
-        assert!(!is_free_heartbeat(&txn_with_fee, &params));
-
-        let mut grouped_hb = make_heartbeat_txn(0);
-        grouped_hb.group = [0xFF; 32];
-        assert!(!is_free_heartbeat(&grouped_hb, &params));
-
-        let mut params_no_hb = params.clone();
-        params_no_hb.enable_heartbeat = false;
-        let txn2 = make_heartbeat_txn(0);
-        assert!(!is_free_heartbeat(&txn2, &params_no_hb));
-    }
-
-    #[test]
-    fn test_is_free_heartbeat_helper_post_v42() {
-        // Post-v42: the explicit flag (not fee/grouping) decides.
-        let params = ConsensusParams::default();
-        assert!(params.txn_size_pricing_enabled());
-
-        // Underpaying but no flag: NOT free (the bug this issue fixes).
-        let txn_underpaying_no_flag = make_heartbeat_txn(0);
-        assert!(!is_free_heartbeat(&txn_underpaying_no_flag, &params));
-
-        // Flag set, full fee paid, ungrouped: still free (a request, not tied
-        // to underpayment).
-        let mut txn_flag = make_heartbeat_txn(MIN_TXN_FEE);
-        txn_flag.heartbeat.as_mut().unwrap().hb_challenge_discount = true;
-        assert!(is_free_heartbeat(&txn_flag, &params));
-
-        // Flag set even while grouped: still free post-v42 (unlike pre-v42).
-        let mut txn_flag_grouped = make_heartbeat_txn(MIN_TXN_FEE);
-        txn_flag_grouped.group = [0xFF; 32];
-        txn_flag_grouped
-            .heartbeat
-            .as_mut()
-            .unwrap()
-            .hb_challenge_discount = true;
-        assert!(is_free_heartbeat(&txn_flag_grouped, &params));
-    }
-
     // ── Version-aware consensus params tests ─────────────────────
 
     #[test]
@@ -2881,27 +2761,6 @@ mod tests {
             "a rekey transaction must be well-formed once SupportRekeying is true (v24+): {:?}",
             result.err()
         );
-    }
-
-    // ── has_heartbeat feature detection ──────────────────────────
-
-    #[test]
-    fn test_has_heartbeat_v39_false() {
-        assert!(!has_heartbeat(
-            "https://github.com/algorandfoundation/specs/tree/925a46433742afb0b51bb939354bd907fa88bf95"
-        ));
-    }
-
-    #[test]
-    fn test_has_heartbeat_v40_true() {
-        assert!(has_heartbeat(
-            "https://github.com/algorandfoundation/specs/tree/236dcc18c9c507d794813ab768e467ea42d1b4d9"
-        ));
-    }
-
-    #[test]
-    fn test_has_heartbeat_future_true() {
-        assert!(has_heartbeat("future"));
     }
 
     // ── Group validation tests ──────────────────────────────────
@@ -3442,44 +3301,6 @@ mod tests {
     #[test]
     fn test_max_txn_bytes_unknown_version_fails() {
         assert!(max_txn_bytes_per_block("v99").is_err());
-    }
-
-    // ── protocol_version_index tests ──────────────────────────────
-
-    #[test]
-    fn test_protocol_version_index_v7() {
-        assert_eq!(protocol_version_index("v7"), Some(0));
-    }
-
-    #[test]
-    fn test_protocol_version_index_v41() {
-        assert_eq!(protocol_version_index(
-            "https://github.com/algorandfoundation/specs/tree/953304de35264fc3ef91bcd05c123242015eeaed"
-        ), Some(34));
-    }
-
-    #[test]
-    fn test_protocol_version_index_v42() {
-        assert_eq!(protocol_version_index(
-            "https://github.com/algorandfoundation/specs/tree/268b63433a907455d439995bf916f6b296018f4f"
-        ), Some(35));
-    }
-
-    #[test]
-    fn test_protocol_version_index_future() {
-        assert_eq!(protocol_version_index("future"), Some(37));
-    }
-
-    #[test]
-    fn test_protocol_version_index_v43() {
-        assert_eq!(protocol_version_index(
-            "https://github.com/algorandfoundation/specs/tree/73c43b4a9699390884c51e2a9598d49e28373d10"
-        ), Some(36));
-    }
-
-    #[test]
-    fn test_protocol_version_index_unknown() {
-        assert_eq!(protocol_version_index("v99"), None);
     }
 
     // ── Feature detection tests ───────────────────────────────────

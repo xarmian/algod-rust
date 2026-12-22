@@ -20,13 +20,10 @@
 
 //! Fee escalation logic for the transaction pool.
 //!
-//! Mirrors go-algorand's `computeFeePerByte` and `checkSufficientFee`
-//! from `data/pools/transactionPool.go`.
+//! Mirrors go-algorand's `checkSufficientFee` from
+//! `data/pools/transactionPool.go`.
 //!
-//! When the pool is under load (multiple "whole blocks" worth of pending
-//! transactions), the required fee-per-byte grows exponentially:
-//!
-//!   fee_per_byte = exponential_increase_factor ^ (num_pending_whole_blocks - 1)
+//! The fee per byte comes from `TransactionPool` (go's `computeFeePerByte`).
 //!
 //! A special exception is made for state proof transactions issued by the
 //! canonical `STATE_PROOF_SENDER` address with zero fee.
@@ -40,41 +37,6 @@ use crate::error::PoolError;
 ///
 /// See [`Address::STATE_PROOF_SENDER`] for the full doc comment.
 pub const STATE_PROOF_SENDER: Address = Address::STATE_PROOF_SENDER;
-
-/// Compute the fee-per-byte threshold given the current pool load.
-///
-/// Mirrors go-algorand's `TransactionPool.computeFeePerByte()`.
-///
-/// When `num_pending_whole_blocks <= 1`, no fee escalation is applied and the
-/// returned value is `0` (meaning only the flat `MinTxnFee` from consensus
-/// governs admission).
-///
-/// When `num_pending_whole_blocks > 1`, the fee ramps exponentially:
-///
-///   `fee_per_byte = exponential_increase_factor ^ (num_pending_whole_blocks - 1)`
-///
-/// In go-algorand the baseline is `1 * feeThresholdMultiplier`, but the
-/// simplified formula here captures the steady-state exponent that the pool
-/// converges to after the multiplier adapts. The caller is responsible for
-/// incorporating the `feeThresholdMultiplier` if needed.
-pub fn compute_fee_per_byte(
-    num_pending_whole_blocks: u64,
-    exponential_increase_factor: u64,
-) -> u64 {
-    if num_pending_whole_blocks <= 1 {
-        return 0;
-    }
-
-    // fee_per_byte = exponential_increase_factor ^ (num_pending_whole_blocks - 1)
-    //
-    // Go computes this with a simple loop; we do the same to avoid
-    // any floating-point or overflow subtleties.
-    let mut fee_per_byte: u64 = 1;
-    for _ in 0..(num_pending_whole_blocks - 1) {
-        fee_per_byte = fee_per_byte.saturating_mul(exponential_increase_factor);
-    }
-    fee_per_byte
-}
 
 /// Verify that a signed transaction pays a sufficient fee to enter the pool.
 ///
@@ -138,61 +100,6 @@ pub fn check_sufficient_fee(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // ── compute_fee_per_byte tests ──────────────────────────────
-
-    #[test]
-    fn fee_per_byte_zero_blocks() {
-        assert_eq!(compute_fee_per_byte(0, 2), 0);
-    }
-
-    #[test]
-    fn fee_per_byte_one_block() {
-        assert_eq!(compute_fee_per_byte(1, 2), 0);
-    }
-
-    #[test]
-    fn fee_per_byte_two_blocks_factor_2() {
-        // 2^(2-1) = 2
-        assert_eq!(compute_fee_per_byte(2, 2), 2);
-    }
-
-    #[test]
-    fn fee_per_byte_three_blocks_factor_2() {
-        // 2^(3-1) = 4
-        assert_eq!(compute_fee_per_byte(3, 2), 4);
-    }
-
-    #[test]
-    fn fee_per_byte_four_blocks_factor_2() {
-        // 2^(4-1) = 8
-        assert_eq!(compute_fee_per_byte(4, 2), 8);
-    }
-
-    #[test]
-    fn fee_per_byte_two_blocks_factor_5() {
-        // 5^(2-1) = 5
-        assert_eq!(compute_fee_per_byte(2, 5), 5);
-    }
-
-    #[test]
-    fn fee_per_byte_three_blocks_factor_5() {
-        // 5^(3-1) = 25
-        assert_eq!(compute_fee_per_byte(3, 5), 25);
-    }
-
-    #[test]
-    fn fee_per_byte_factor_1_never_escalates() {
-        // 1^anything = 1
-        assert_eq!(compute_fee_per_byte(5, 1), 1);
-    }
-
-    #[test]
-    fn fee_per_byte_saturates_on_overflow() {
-        // Very large exponent should saturate instead of panicking
-        let result = compute_fee_per_byte(100, u64::MAX);
-        assert_eq!(result, u64::MAX);
-    }
 
     // ── check_sufficient_fee tests ──────────────────────────────
 

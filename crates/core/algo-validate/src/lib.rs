@@ -48,10 +48,9 @@ pub use go_dump::{
     verify_member_reason,
 };
 pub use rules::{
-    compute_group_id, consensus_params_for_version, has_heartbeat, is_free_heartbeat,
-    max_txn_bytes_per_block, validate_genesis_consistency, validate_group_fees,
-    validate_group_fees_with_params, validate_protocol_version, validate_transaction_group,
-    validate_transaction_group_strict, validate_transaction_rules, validate_transaction_wellformed,
+    compute_group_id, consensus_params_for_version, max_txn_bytes_per_block,
+    validate_genesis_consistency, validate_group_fees_with_params, validate_protocol_version,
+    validate_transaction_group, validate_transaction_group_strict, validate_transaction_wellformed,
     ConsensusParams, GroupIdChecker, SpecialAddresses, KNOWN_PROTOCOL_VERSIONS, MAX_GROUP_SIZE,
     MAX_LEASE_SIZE, MAX_NOTE_SIZE, MAX_TIMESTAMP_INCREMENT, MAX_TXN_BYTES_PER_BLOCK_V32,
     MAX_TXN_BYTES_PER_BLOCK_V33, MAX_TXN_LIFE, MIN_TXN_FEE,
@@ -60,9 +59,9 @@ pub use signature::{
     check_heartbeat_proofs, hash_program, logic_sig_group_size_check,
     logic_sig_group_size_check_indexed, logicsig_sanity_check, sksig_logicsig_sanity_check,
     validate_pqsig_envelope, validate_pqsig_scheme, verify_auth_addr_sender_diff,
-    verify_group_logicsig_size, verify_heartbeat_proof, verify_member_heartbeat_proof,
-    verify_rekeying_supported, verify_single_sig, verify_transaction_signature,
-    verify_transaction_signature_with_tracer, LogicSigGroupSizeError,
+    verify_heartbeat_proof, verify_member_heartbeat_proof, verify_rekeying_supported,
+    verify_single_sig, verify_transaction_signature, verify_transaction_signature_with_tracer,
+    LogicSigGroupSizeError,
 };
 pub use verified_txn_cache::{
     verify_transaction_group_cached, GroupContext, VerificationContext, VerifiedTransactionCache,

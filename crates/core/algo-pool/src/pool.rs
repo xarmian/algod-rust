@@ -589,26 +589,6 @@ impl TransactionPool {
         pending.tx_groups.clone()
     }
 
-    /// Return all pending transactions sent by (or authorized by) `addr`.
-    ///
-    /// Matches transactions where `txn.sender == addr` or where
-    /// `auth_addr == Some(addr)` (rekeyed accounts).
-    ///
-    /// Mirrors the address filter in Go's REST handler
-    /// `getPendingTransactions` which calls `txn.Txn.MatchAddress`.
-    pub fn pending_by_address(&self, addr: &Address) -> Vec<SignedTransaction> {
-        let pending = self.pending_mu.read();
-        let mut result = Vec::new();
-        for group in &pending.tx_groups {
-            for txn in group {
-                if txn.txn.sender == *addr || txn.auth_addr.as_ref() == Some(addr) {
-                    result.push(txn.clone());
-                }
-            }
-        }
-        result
-    }
-
     // ── Capacity check ──────────────────────────────────────────
 
     /// Check whether the pool has room for `tx_group`.
@@ -3166,119 +3146,6 @@ mod tests {
         );
     }
 
-    // ── pending_by_address tests ─────────────────────────────────
-
-    /// Helper: create a test txn with a specific sender address.
-    fn make_test_txn_from(note_byte: u8, sender: Address) -> SignedTransaction {
-        let mut txn = make_test_txn(note_byte);
-        txn.txn.sender = sender;
-        txn
-    }
-
-    #[test]
-    fn test_pending_by_address_single_match_by_sender() {
-        let pool = make_pool_with_evaluator(1000);
-        let addr = Address([1u8; 32]);
-        let other = Address([2u8; 32]);
-
-        let txn_match = make_test_txn_from(1, addr);
-        let txn_other = make_test_txn_from(2, other);
-
-        pool.remember_one(txn_match.clone()).unwrap();
-        pool.remember_one(txn_other).unwrap();
-
-        let result = pool.pending_by_address(&addr);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].txn.sender, addr);
-        assert_eq!(result[0].txn.note, txn_match.txn.note);
-    }
-
-    #[test]
-    fn test_pending_by_address_match_by_auth_addr() {
-        let pool = make_pool_with_evaluator(1000);
-        let addr = Address([3u8; 32]);
-        let actual_sender = Address([4u8; 32]);
-
-        // Rekeyed account: sender is different but auth_addr matches.
-        let mut txn = make_test_txn_from(10, actual_sender);
-        txn.auth_addr = Some(addr);
-
-        pool.remember_one(txn.clone()).unwrap();
-
-        let result = pool.pending_by_address(&addr);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].auth_addr, Some(addr));
-        assert_eq!(result[0].txn.note, txn.txn.note);
-    }
-
-    #[test]
-    fn test_pending_by_address_no_matches() {
-        let pool = make_pool_with_evaluator(1000);
-        let addr_a = Address([5u8; 32]);
-        let addr_b = Address([6u8; 32]);
-        let query_addr = Address([99u8; 32]);
-
-        pool.remember_one(make_test_txn_from(1, addr_a)).unwrap();
-        pool.remember_one(make_test_txn_from(2, addr_b)).unwrap();
-
-        let result = pool.pending_by_address(&query_addr);
-        assert!(
-            result.is_empty(),
-            "expected no matches for unrelated address"
-        );
-    }
-
-    #[test]
-    fn test_pending_by_address_multiple_matches_across_groups() {
-        let pool = make_pool_with_evaluator(1000);
-        let addr = Address([7u8; 32]);
-        let other = Address([8u8; 32]);
-
-        // Group 1: two txns from addr.
-        let txn1 = make_test_txn_from(20, addr);
-        let txn2 = make_test_txn_from(21, addr);
-        pool.remember(vec![txn1, txn2]).unwrap();
-
-        // Group 2: singleton from another address.
-        pool.remember_one(make_test_txn_from(22, other)).unwrap();
-
-        // Group 3: one from addr, one from other.
-        let txn3 = make_test_txn_from(23, addr);
-        let txn4 = make_test_txn_from(24, other);
-        pool.remember(vec![txn3, txn4]).unwrap();
-
-        let result = pool.pending_by_address(&addr);
-        assert_eq!(
-            result.len(),
-            3,
-            "should find 3 txns from addr across groups"
-        );
-
-        // Verify they are the right txns.
-        for txn in &result {
-            assert_eq!(txn.txn.sender, addr);
-        }
-    }
-
-    #[test]
-    fn test_pending_by_address_matches_sender_and_auth_addr() {
-        let pool = make_pool_with_evaluator(1000);
-        let addr = Address([9u8; 32]);
-        let other_sender = Address([10u8; 32]);
-
-        // Direct sender match.
-        let txn_sender = make_test_txn_from(30, addr);
-        pool.remember_one(txn_sender).unwrap();
-
-        // Auth addr match (rekeyed).
-        let mut txn_rekeyed = make_test_txn_from(31, other_sender);
-        txn_rekeyed.auth_addr = Some(addr);
-        pool.remember_one(txn_rekeyed).unwrap();
-
-        let result = pool.pending_by_address(&addr);
-        assert_eq!(result.len(), 2, "should match both sender and auth_addr");
-    }
-
     // ── Query method correctness tests ───────────────────────────
 
     #[test]
@@ -3330,6 +3197,36 @@ mod tests {
         }
 
         assert_eq!(pool.fee_per_byte(), 5);
+    }
+
+    /// go's `computeFeePerByte`: the multiplier, or 1 without one once two
+    /// blocks are pending, times the factor for each pending block after the
+    /// first, saturating.
+    #[test]
+    fn fee_per_byte_grows_with_the_pending_blocks() {
+        let mut pool = make_pool_with_evaluator(1000);
+        for (factor, multiplier, blocks, want) in [
+            (2, 0, 0, 0),
+            (2, 0, 1, 0),
+            (2, 0, 2, 2),
+            (2, 0, 3, 4),
+            (2, 0, 5, 16),
+            (2, 1, 0, 1),
+            (2, 1, 1, 1),
+            (2, 3, 4, 24),
+            (10, 0, 4, 1000),
+            (1, 0, 5, 1),
+            (u64::MAX, 0, 100, u64::MAX),
+            (2, u64::MAX, 2, u64::MAX),
+        ] {
+            pool.config.exponential_increase_factor = factor;
+            let mut inner = pool.mu.lock();
+            inner.fee_threshold_multiplier = multiplier;
+            inner.num_pending_whole_blocks = blocks;
+            let got = pool.recompute_fee_per_byte(&inner);
+            assert_eq!(got, want, "{factor} {multiplier} {blocks}");
+            assert_eq!(pool.fee_per_byte(), want);
+        }
     }
 
     /// #2158: go stores `feePerByte` only inside `computeFeePerByte`, whose
