@@ -711,15 +711,32 @@ fn check_go_goal(area: &str) {
     );
 }
 
-macro_rules! areas {
-    ($($area:ident),*) => {
-        mod goal_rust {
-            $(#[test] fn $area() { super::check_goal_rust(stringify!($area)); })*
-        }
-        mod go_goal {
-            $(#[test] fn $area() { super::check_go_goal(stringify!($area)); })*
-        }
-    };
+#[test]
+fn app_commands_match_go() {
+    check_goal_rust("app");
 }
 
-areas!(app, asset, clerk);
+#[test]
+fn go_goal_app_fixture_is_current() {
+    check_go_goal("app");
+}
+
+#[test]
+fn asset_commands_match_go() {
+    check_goal_rust("asset");
+}
+
+#[test]
+fn go_goal_asset_fixture_is_current() {
+    check_go_goal("asset");
+}
+
+#[test]
+fn clerk_commands_match_go() {
+    check_goal_rust("clerk");
+}
+
+#[test]
+fn go_goal_clerk_fixture_is_current() {
+    check_go_goal("clerk");
+}

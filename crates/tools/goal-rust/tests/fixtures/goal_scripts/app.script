@@ -151,6 +151,7 @@ app call --app-id 5 -f <A1> -o x.tx --holding 8 --note n
 app call --app-id 5 -f <A1> -o x.tx --access --holding 8 --note n
 app call --app-id 5 -f <A1> -o x.tx --holding 8+<A2> --note n
 app call --app-id 5 -f <A1> -o x.tx --access --holding 8+<A2> --note n
+app call --app-id 5 -f <A1> -o x.tx --holding 8+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY5HFKQ --note n
 app call --app-id 5 -f <A1> -o x.tx --holding 8+nobody
 app call --app-id 5 -f <A1> -o x.tx --access --holding 8+nobody
 app call --app-id 5 -f <A1> -o x.tx --holding x
