@@ -47,17 +47,17 @@ fn ledger_err(message: impl Into<String>) -> AlgoError {
     }
 }
 
-/// Build the [`LightBlockHeader`] go's `BlockHeader.ToLightBlockHeader`
-/// would produce for `hdr`, given the resolved consensus `params` governing
-/// it (`StateProofBlockHashInLightHeader`).
-fn to_light_block_header(hdr: &BlockHeader, params: &ConsensusParams) -> LightBlockHeader {
+/// go's `BlockHeader.ToLightBlockHeader`. As in go, a protocol that is not in
+/// the consensus table has every parameter unset, so the seed is used.
+pub fn to_light_block_header(hdr: &BlockHeader) -> LightBlockHeader {
     let mut light = LightBlockHeader {
         round: hdr.round.0,
         genesis_hash: hdr.genesis_hash,
         sha256_txn_commitment: hdr.txn256,
         ..Default::default()
     };
-    if params.state_proof_block_hash_in_light_header {
+    let params = algo_types::consensus::consensus_params_for_version(&hdr.current_protocol);
+    if params.is_some_and(|p| p.state_proof_block_hash_in_light_header) {
         light.block_hash = algo_codec::compute_block_header_digest(hdr).0;
     } else {
         light.seed = hdr.seed;
@@ -86,14 +86,7 @@ pub fn fetch_light_headers<L: LedgerStore>(
                  {latest_round}, interval {state_proof_interval})"
             ))
         })?;
-        let params = algo_types::consensus::consensus_params_for_version(&hdr.current_protocol)
-            .ok_or_else(|| {
-                ledger_err(format!(
-                    "fetch_light_headers: unknown consensus protocol '{}' at round {round}",
-                    hdr.current_protocol
-                ))
-            })?;
-        out.push(to_light_block_header(&hdr, &params));
+        out.push(to_light_block_header(&hdr));
     }
     Ok(out)
 }
@@ -217,12 +210,9 @@ mod tests {
     /// tests below.
     #[test]
     fn to_light_block_header_maps_fields_directly() {
-        use algo_types::consensus::consensus_params_for_version;
-
-        let params = consensus_params_for_version(CONSENSUS_V41).unwrap();
         let hdr = header_at(200, None);
 
-        let light = to_light_block_header(&hdr, &params);
+        let light = to_light_block_header(&hdr);
 
         assert_eq!(light.round, 200);
         assert_eq!(light.genesis_hash, [0xAB; 32]);

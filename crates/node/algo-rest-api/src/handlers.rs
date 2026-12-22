@@ -1593,23 +1593,23 @@ fn in_block_flag_bad_request(
 // Shared genesis field restoration helper
 // ---------------------------------------------------------------------------
 
-/// The block's genesis-restoration rule (go `DecodeSignedTxn`), resolved once
-/// per block. A block whose protocol is not in the consensus table is go's
-/// `consensus protocol %s not found` decode failure: a 500, never a silent
-/// guess at the restore rule (issue #1728).
+/// The IDs of the block's transactions, with the genesis fields restored (go
+/// `DecodePaysetFlat`). Only a block that has transactions needs its protocol:
+/// one that is not in the consensus table is go's "decoding transactions" 500
+/// (issue #1728).
 // `Response` is large, but this is the REST error currency everywhere here.
 #[allow(clippy::result_large_err)]
-fn genesis_rule(
-    block: &algo_types::Block,
-) -> Result<algo_types::genesis_restore::GenesisRestoreRule<'_>, Response> {
-    algo_types::genesis_restore::GenesisRestoreRule::try_for_block(block)
-        .map_err(|e| unknown_protocol_response(&e))
-}
-
-/// The 500 every block endpoint answers for a block whose protocol is not in
-/// the consensus table: go's `consensus protocol %s not found` text.
-fn unknown_protocol_response(e: &algo_types::genesis_restore::UnknownProtocolError) -> Response {
-    error::internal_error(e.to_string())
+fn payset_txids(block: &algo_types::Block) -> Result<Vec<String>, Response> {
+    if block.payset.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rule = algo_types::genesis_restore::GenesisRestoreRule::try_for_block(block)
+        .map_err(|_| error::internal_error("decoding transactions"))?;
+    Ok(block
+        .payset
+        .iter()
+        .map(|stxn| algo_codec::compute_txn_id(&rule.restored_txn(stxn)).to_string())
+        .collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -1637,20 +1637,10 @@ pub async fn get_block_txids<N: NodeInterface>(
         Err(e) => return error::ledger_error_response(e),
     };
 
-    // Compute transaction IDs, restoring genesis fields as go-algorand's
-    // DecodeSignedTxn does before computing the ID.
-    let rule = match genesis_rule(&block) {
-        Ok(r) => r,
+    let txids = match payset_txids(&block) {
+        Ok(ids) => ids,
         Err(resp) => return resp,
     };
-    let txids: Vec<String> = block
-        .payset
-        .iter()
-        .map(|stxn| {
-            let txn = rule.restored_txn(stxn);
-            algo_codec::compute_txn_id(&txn).to_string()
-        })
-        .collect();
 
     let response = models::BlockTxidsResponse { block_txids: txids };
 
@@ -1686,19 +1676,19 @@ pub async fn get_block_logs<N: NodeInterface>(
 
     let mut block_logs: Vec<models::AppCallLogs> = Vec::new();
 
-    let rule = match genesis_rule(&block) {
-        Ok(r) => r,
+    let txids = match payset_txids(&block) {
+        Ok(ids) => ids,
         Err(resp) => return resp,
     };
-    for stxn in &block.payset {
-        // Compute the outer txn ID (restoring genesis fields as in get_block_txids).
-        let txn = rule.restored_txn(stxn);
-        let outer_txid = algo_codec::compute_txn_id(&txn).to_string();
-
+    // Before `SupportSignedTxnInBlock`, go's `DecodeSignedTxn` returns no
+    // `ApplyData`, so such a block has no logs.
+    let has_apply_data = algo_types::consensus_params_for_version(&block.current_protocol)
+        .is_some_and(|p| p.support_signed_txn_in_block);
+    for (stxn, outer_txid) in block.payset.iter().zip(&txids).filter(|_| has_apply_data) {
         // Walk the eval_delta rmpv tree to collect logs.
         if let Some(ref eval_delta) = stxn.eval_delta {
             let app_index = get_app_index_from_stxn(stxn);
-            collect_logs_from_eval_delta(eval_delta, &outer_txid, app_index, &mut block_logs);
+            collect_logs_from_eval_delta(eval_delta, outer_txid, app_index, &mut block_logs);
         }
     }
 
@@ -1748,15 +1738,8 @@ pub async fn get_transaction_proof<N: NodeInterface>(
     Query(params): Query<TransactionProofParams>,
 ) -> Response {
     // Parse the transaction ID from the path first (matching go-algorand's validation order).
-    let txid_bytes = match data_encoding::BASE32_NOPAD.decode(path.txid.as_bytes()) {
-        Ok(b) if b.len() == 32 => {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&b);
-            arr
-        }
-        _ => {
-            return error::bad_request("no valid transaction ID was specified");
-        }
+    let Ok(txid) = path.txid.parse::<algo_types::Digest>() else {
+        return error::bad_request("no valid transaction ID was specified");
     };
 
     // Validate hashtype query parameter (after txid, matching go-algorand's order).
@@ -1774,22 +1757,14 @@ pub async fn get_transaction_proof<N: NodeInterface>(
         }
     };
 
-    // Look up consensus params for this block's protocol version to check
-    // whether Merkle proofs are supported and whether SHA-256 VC is enabled.
-    let proto = match algo_types::consensus_params_for_version(&block.current_protocol) {
-        Some(p) => p,
-        None => {
-            return unknown_protocol_response(&algo_types::genesis_restore::UnknownProtocolError {
-                protocol: block.current_protocol.clone(),
-            });
-        }
-    };
-
-    // PAYSET_COMMIT_MERKLE = 2 (from algo_types::consensus)
+    // PAYSET_COMMIT_MERKLE = 2 (from algo_types::consensus). A protocol that is
+    // not in the consensus table has every parameter unset in go.
     const PAYSET_COMMIT_MERKLE: u8 = 2;
-    if proto.payset_commit != PAYSET_COMMIT_MERKLE {
+    let Some(proto) = algo_types::consensus_params_for_version(&block.current_protocol)
+        .filter(|p| p.payset_commit == PAYSET_COMMIT_MERKLE)
+    else {
         return error::not_found("protocol does not support Merkle proofs");
-    }
+    };
 
     if hashtype == "sha256" && !proto.enable_sha256_txn_commitment_header {
         return error::bad_request("protocol does not support sha256 vector commitment proofs");
@@ -1799,13 +1774,11 @@ pub async fn get_transaction_proof<N: NodeInterface>(
     // We must restore genesis fields before computing the ID (matching
     // go-algorand's DecodePaysetFlat → DecodeSignedTxn).
     let mut found_idx = None;
-    // `proto` is this block's already-resolved protocol (unknown ones were
-    // rejected above), so the rule needs no second lookup.
     let rule = algo_types::genesis_restore::GenesisRestoreRule::for_params(&proto, &block);
     for (i, stxn) in block.payset.iter().enumerate() {
         let txn = rule.restored_txn(stxn);
         let computed_id = algo_codec::compute_txn_id(&txn);
-        if computed_id.0 == txid_bytes {
+        if computed_id == txid {
             found_idx = Some(i);
             break;
         }
@@ -1931,227 +1904,6 @@ fn compute_txn_id_sha256(txn: &algo_types::Transaction) -> [u8; 32] {
 // GET /v2/blocks/:round/lightheader/proof
 // ---------------------------------------------------------------------------
 
-/// Write an unsigned integer in the most compact msgpack representation.
-///
-/// Matches go-algorand's codec encoding with `PositiveIntUnsigned=true`:
-/// - 0-127: single byte (positive fixint)
-/// - 128-255: 0xcc + 1 byte
-/// - 256-65535: 0xcd + 2 bytes
-/// - 65536-4294967295: 0xce + 4 bytes
-/// - larger: 0xcf + 8 bytes
-fn write_compact_uint(buf: &mut Vec<u8>, val: u64) {
-    if val <= 127 {
-        buf.push(val as u8);
-    } else if val <= 0xFF {
-        buf.push(0xcc);
-        buf.push(val as u8);
-    } else if val <= 0xFFFF {
-        buf.push(0xcd);
-        buf.extend_from_slice(&(val as u16).to_be_bytes());
-    } else if val <= 0xFFFF_FFFF {
-        buf.push(0xce);
-        buf.extend_from_slice(&(val as u32).to_be_bytes());
-    } else {
-        buf.push(0xcf);
-        buf.extend_from_slice(&val.to_be_bytes());
-    }
-}
-
-/// Domain separation prefix for LightBlockHeader hashing (SHA-256).
-///
-/// Matches go-algorand's `protocol.BlockHeader256` hash ID = "B256".
-const LIGHT_BLOCK_HEADER_HASH_PREFIX: &[u8] = b"B256";
-
-/// A lightweight representation of a block header used in state proofs.
-///
-/// Matches go-algorand's `bookkeeping.LightBlockHeader`.
-/// Fields are ordered by their codec tags: "0", "1", "gh", "r", "tc".
-struct LightBlockHeader {
-    /// Sortition seed (codec "0"). Used when `StateProofBlockHashInLightHeader` is false.
-    seed: [u8; 32],
-    /// Block hash (codec "1"). Used when `StateProofBlockHashInLightHeader` is true.
-    block_hash: [u8; 32],
-    /// Round number (codec "r").
-    round: u64,
-    /// Genesis hash (codec "gh").
-    genesis_hash: [u8; 32],
-    /// SHA-256 transaction commitment (codec "tc").
-    sha256_txn_commitment: Vec<u8>,
-}
-
-impl algo_consensus_crypto::merklearray::Hashable for LightBlockHeader {
-    fn to_be_hashed(&self) -> (&[u8], Vec<u8>) {
-        // Canonical msgpack encoding matching go-algorand's `protocol.Encode(&lbh)`.
-        // The LightBlockHeader struct uses codec tags: "0", "1", "gh", "r", "tc"
-        // with `omitempty`. We encode it manually in sorted key order.
-        let mut data = Vec::with_capacity(128);
-
-        // Count non-empty fields for the map header.
-        let mut field_count: u32 = 0;
-        let has_seed = self.seed != [0u8; 32];
-        let has_block_hash = self.block_hash != [0u8; 32];
-        let has_genesis_hash = self.genesis_hash != [0u8; 32];
-        let has_round = self.round != 0;
-        let has_tc = !self.sha256_txn_commitment.is_empty();
-
-        if has_seed {
-            field_count += 1;
-        }
-        if has_block_hash {
-            field_count += 1;
-        }
-        if has_genesis_hash {
-            field_count += 1;
-        }
-        if has_round {
-            field_count += 1;
-        }
-        if has_tc {
-            field_count += 1;
-        }
-
-        // Write map header (fixmap for <= 15 fields).
-        if field_count <= 15 {
-            data.push(0x80 | field_count as u8);
-        } else {
-            data.push(0xde);
-            data.extend_from_slice(&(field_count as u16).to_be_bytes());
-        }
-
-        // Fields in sorted codec key order: "0", "1", "gh", "r", "tc"
-        if has_seed {
-            // Key "0" (fixstr 1)
-            data.push(0xa1);
-            data.push(b'0');
-            // Value: bin 32
-            data.push(0xc4);
-            data.push(32);
-            data.extend_from_slice(&self.seed);
-        }
-
-        if has_block_hash {
-            // Key "1" (fixstr 1)
-            data.push(0xa1);
-            data.push(b'1');
-            // Value: bin 32
-            data.push(0xc4);
-            data.push(32);
-            data.extend_from_slice(&self.block_hash);
-        }
-
-        if has_genesis_hash {
-            // Key "gh" (fixstr 2)
-            data.push(0xa2);
-            data.extend_from_slice(b"gh");
-            // Value: bin 32
-            data.push(0xc4);
-            data.push(32);
-            data.extend_from_slice(&self.genesis_hash);
-        }
-
-        if has_round {
-            // Key "r" (fixstr 1)
-            data.push(0xa1);
-            data.push(b'r');
-            // Value: compact unsigned integer (matching go-algorand's codec
-            // which uses PositiveIntUnsigned=true compact encoding).
-            write_compact_uint(&mut data, self.round);
-        }
-
-        if has_tc {
-            // Key "tc" (fixstr 2)
-            data.push(0xa2);
-            data.extend_from_slice(b"tc");
-            // Value: bin N
-            let tc_len = self.sha256_txn_commitment.len();
-            if tc_len <= 255 {
-                data.push(0xc4);
-                data.push(tc_len as u8);
-            } else {
-                data.push(0xc5);
-                data.extend_from_slice(&(tc_len as u16).to_be_bytes());
-            }
-            data.extend_from_slice(&self.sha256_txn_commitment);
-        }
-
-        (LIGHT_BLOCK_HEADER_HASH_PREFIX, data)
-    }
-}
-
-/// Array adapter for building a vector commitment tree over light block headers.
-///
-/// Matches go-algorand's `lightBlockHeaders` type in
-/// `stateproof/stateproofMessageGenerator.go`.
-struct LightBlockHeaderArray {
-    headers: Vec<LightBlockHeader>,
-}
-
-impl algo_consensus_crypto::merklearray::Array for LightBlockHeaderArray {
-    fn length(&self) -> u64 {
-        self.headers.len() as u64
-    }
-
-    fn marshal(
-        &self,
-        pos: u64,
-    ) -> Result<
-        Box<dyn algo_consensus_crypto::merklearray::Hashable>,
-        algo_consensus_crypto::merklearray::MerkleError,
-    > {
-        let pos = pos as usize;
-        if pos >= self.headers.len() {
-            return Err(
-                algo_consensus_crypto::merklearray::MerkleError::PosOutOfBound {
-                    pos: pos as u64,
-                    bound: self.headers.len() as u64,
-                },
-            );
-        }
-
-        // We need to return an owned Hashable. Clone the header data into a
-        // new LightBlockHeader.
-        let hdr = &self.headers[pos];
-        Ok(Box::new(LightBlockHeader {
-            seed: hdr.seed,
-            block_hash: hdr.block_hash,
-            round: hdr.round,
-            genesis_hash: hdr.genesis_hash,
-            sha256_txn_commitment: hdr.sha256_txn_commitment.clone(),
-        }))
-    }
-}
-
-/// Convert a `BlockHeader` into a `LightBlockHeader`.
-///
-/// Matches go-algorand's `BlockHeader.ToLightBlockHeader()`.
-fn to_light_block_header(
-    bh: &algo_types::BlockHeader,
-    state_proof_block_hash_in_light_header: bool,
-) -> LightBlockHeader {
-    let mut lbh = LightBlockHeader {
-        seed: [0u8; 32],
-        block_hash: [0u8; 32],
-        round: bh.round.0,
-        genesis_hash: bh.genesis_hash,
-        sha256_txn_commitment: bh.txn256.to_vec(),
-    };
-
-    if state_proof_block_hash_in_light_header {
-        // Use block hash: SHA-512/256("BH" || canonical_encode(block_header)).
-        // This matches go-algorand's `bh.Hash()` which uses `crypto.HashObj(bh)`.
-        use sha2::{Digest as _, Sha512_256};
-        let canonical = algo_codec::canonical_encode_block_header(bh);
-        let mut hasher = Sha512_256::new();
-        hasher.update(b"BH");
-        hasher.update(&canonical);
-        lbh.block_hash = hasher.finalize().into();
-    } else {
-        lbh.seed = bh.seed;
-    }
-
-    lbh
-}
-
 /// Handler for `GET /v2/blocks/{round}/lightheader/proof`.
 ///
 /// Returns a Merkle proof of the light block header for the given round
@@ -2220,39 +1972,25 @@ pub async fn get_light_block_header_proof<N: NodeInterface>(
     // Fetch all block headers in the attested range and convert to light headers.
     let mut light_headers = Vec::with_capacity(state_proof_interval as usize);
     for r in first_attested_round..=last_attested_round {
-        let hdr = match node.get_block_header(r).await {
-            Ok(h) => h,
-            Err(e) => {
+        match node.get_block_header(r).await {
+            Ok(hdr) => {
+                light_headers.push(algo_ledger::stateproof_message::to_light_block_header(&hdr))
+            }
+            // go: `ledgercore.ErrNoEntry`
+            Err(NodeError::NotFound(_)) => {
+                let latest = status.last_round;
                 return error::not_found(format!(
-                    "could not retrieve block header for round {r}: {e}"
+                    "ledger does not have entry {r} (latest {latest}, committed {latest})"
                 ));
             }
-        };
-
-        // Look up consensus params to determine if block hash should be
-        // used in the light header (vs seed).
-        let proto = match algo_types::consensus_params_for_version(&hdr.current_protocol) {
-            Some(p) => p,
-            None => {
-                return error::internal_error(format!(
-                    "could not find consensus params for protocol version: {}",
-                    hdr.current_protocol
-                ));
-            }
-        };
-
-        light_headers.push(to_light_block_header(
-            &hdr,
-            proto.state_proof_block_hash_in_light_header,
-        ));
+            Err(e) => return error::not_found(e.to_string()),
+        }
     }
 
     let block_index = round - first_attested_round;
 
     // Build the vector commitment tree and generate a proof.
-    let array = LightBlockHeaderArray {
-        headers: light_headers,
-    };
+    let array = algo_consensus_crypto::light_block_header::LightBlockHeaderArray(light_headers);
 
     use algo_consensus_crypto::merklearray::{build_vector_commitment_tree, HashFactory, HashType};
     let factory = HashFactory::new(HashType::Sha256);
@@ -3149,17 +2887,12 @@ pub async fn pending_transaction_information<N: NodeInterface>(
 
     // Parse txid — go-algorand expects base32 (no padding) encoded 32 bytes.
     // Parsed before format negotiation to match go-algorand's error precedence.
-    let txid_bytes = match data_encoding::BASE32_NOPAD.decode(txid.as_bytes()) {
-        Ok(b) if b.len() == 32 => {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&b);
-            algo_types::Digest(arr)
-        }
-        _ => return error::bad_request("no valid transaction ID was specified"),
+    let Ok(txid) = txid.parse::<algo_types::Digest>() else {
+        return error::bad_request("no valid transaction ID was specified");
     };
 
     // Lookup
-    let txn_status = match node.get_pending_transaction(&txid_bytes).await {
+    let txn_status = match node.get_pending_transaction(&txid).await {
         Ok(Some(ts)) => ts,
         Ok(None) => {
             return error::not_found(
@@ -3556,9 +3289,9 @@ pub async fn get_txn_group_delta<N: NodeInterface>(
     };
 
     // Parse the txn/group ID (base32, like go's `crypto.DigestFromString`).
-    let digest = match parse_digest_base32(&id) {
-        Some(d) => d,
-        None => return error::bad_request("the transaction ID could not be parsed"),
+    let digest = match id.parse::<algo_types::Digest>() {
+        Ok(d) => d,
+        Err(_) => return error::bad_request("no valid transaction ID was specified"),
     };
 
     match node.get_txn_group_delta(&digest).await {
@@ -3577,14 +3310,6 @@ pub async fn get_txn_group_delta<N: NodeInterface>(
         }
         Err(e) => error::internal_error(format!("failed retrieving State Delta: {e}")),
     }
-}
-
-/// Parse a base32 (RFC 4648, no padding) 32-byte digest, matching go's
-/// `crypto.DigestFromString`.
-fn parse_digest_base32(s: &str) -> Option<algo_types::Digest> {
-    let bytes = data_encoding::BASE32_NOPAD.decode(s.as_bytes()).ok()?;
-    let arr: [u8; 32] = bytes.try_into().ok()?;
-    Some(algo_types::Digest(arr))
 }
 
 /// Handler for `GET /v2/deltas/{round}/txn/group`.
@@ -4257,26 +3982,6 @@ pub struct StartCatchupParams {
     pub min: u64,
 }
 
-/// Parse and validate a catchpoint label string.
-///
-/// Matches go-algorand's `ParseCatchpointLabel`: the format is
-/// `{round}#{base32hash}` where round is a non-negative integer and hash
-/// is a base32 (no-pad) encoded 32-byte digest.
-///
-/// Returns the round number on success, or `None` if the label is invalid.
-fn parse_catchpoint(catchpoint: &str) -> Option<u64> {
-    let (round_str, hash_str) = catchpoint.split_once('#')?;
-    let round = round_str.parse::<u64>().ok()?;
-    let bytes = data_encoding::BASE32_NOPAD
-        .decode(hash_str.as_bytes())
-        .ok()?;
-    if bytes.len() == 32 {
-        Some(round)
-    } else {
-        None
-    }
-}
-
 /// Start a catchpoint catchup.
 ///
 /// Matches go-algorand's `Handlers.StartCatchup`.
@@ -4287,14 +3992,14 @@ pub async fn start_catchup<N: NodeInterface>(
 ) -> Response {
     use crate::node::CatchupStartResult;
 
-    let Some(cp_round) = parse_catchpoint(&catchpoint) else {
+    let Ok(label) = algo_ledger::catchpoint::parse_catchpoint_label(&catchpoint) else {
         return error::bad_request("failed to parse catchpoint");
     };
 
     // min-rounds check
     if params.min > 0 {
         let ledger_round = node.latest_round_for_catchup();
-        if cp_round < ledger_round.saturating_add(params.min) {
+        if label.round < ledger_round.saturating_add(params.min) {
             let response = models::CatchpointStartResponse {
                 catchup_message: "the node has already been initialized".to_string(),
             };
@@ -4350,7 +4055,7 @@ pub async fn abort_catchup<N: NodeInterface>(
     State(node): State<AppState<N>>,
     Path(catchpoint): Path<String>,
 ) -> Response {
-    if parse_catchpoint(&catchpoint).is_none() {
+    if algo_ledger::catchpoint::parse_catchpoint_label(&catchpoint).is_err() {
         return error::bad_request("failed to parse catchpoint");
     }
 

@@ -61,13 +61,22 @@ pub fn parse_catchpoint_label(label: &str) -> Result<CatchpointLabel, Catchpoint
         )));
     }
 
-    let round: u64 = parts[0].parse().map_err(|e| {
-        CatchpointError::LabelParsingFailed(format!("invalid round number '{}': {}", parts[0], e))
-    })?;
+    let invalid_round = |why: &dyn std::fmt::Display| {
+        CatchpointError::LabelParsingFailed(format!("invalid round number '{}': {why}", parts[0]))
+    };
+    if parts[0].starts_with('+') {
+        // go's `strconv.ParseUint` takes no sign, Rust's parser does.
+        return Err(invalid_round(&"invalid digit found in string"));
+    }
+    let round: u64 = parts[0].parse().map_err(|e| invalid_round(&e))?;
 
-    let hash_bytes = BASE32_NOPAD.decode(parts[1].as_bytes()).map_err(|e| {
-        CatchpointError::LabelParsingFailed(format!("invalid base32 hash '{}': {}", parts[1], e))
-    })?;
+    let hash_bytes =
+        algo_avm::assembler::go_base32_decode_string(parts[1], false).map_err(|e| {
+            CatchpointError::LabelParsingFailed(format!(
+                "invalid base32 hash '{}': {}",
+                parts[1], e
+            ))
+        })?;
 
     if hash_bytes.len() > 32 {
         return Err(CatchpointError::LabelParsingFailed(format!(
