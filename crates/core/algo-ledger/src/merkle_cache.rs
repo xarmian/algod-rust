@@ -415,9 +415,7 @@ impl MerkleTrieCache {
     }
 
     /// Set the in-memory node-count target used by [`MerkleTrieCache::evict`].
-    /// Production calls this on every load to apply
-    /// `SqliteLedger::trie_cache_target` (default
-    /// [`DEFAULT_CACHED_NODES_TARGET`]). Tests use a small value
+    /// Production applies [`DEFAULT_CACHED_NODES_TARGET`] on every load. Tests use a small value
     /// (e.g. 200) to make the eviction path testable.
     pub fn set_cache_target(&mut self, target: usize) {
         self.cached_node_count_target = target;

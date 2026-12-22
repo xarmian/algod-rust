@@ -2724,16 +2724,9 @@ pub struct SqliteLedger {
     trie: Option<crate::merkle_trie::MerkleTrie>,
     /// Pre-mutation records for trie updates.
     pre_mutations: Vec<SqlitePreMutation>,
-    /// Eviction target for the trie's in-memory page cache. `None` →
-    /// [`crate::merkle_cache::DEFAULT_CACHED_NODES_TARGET`] (9000,
-    /// matching go-algorand's `TrieCachedNodesCount`). Applied at
-    /// `load_trie` time and to any trie set via `enable_trie` /
-    /// `rebuild_trie_from_db`. PLAN-144 TASK-147.
-    trie_cache_target: Option<usize>,
     /// Whether the trie's LRU page cache eviction is disabled — go's
     /// `DisableLedgerLRUCache` (`config.Local`, issue #749). Applied
-    /// alongside `trie_cache_target` at `load_trie` time and to any trie
-    /// set via `enable_trie` / `rebuild_trie_from_db`.
+    /// at `load_trie` time and to any trie set via `enable_trie` / `rebuild_trie_from_db`.
     lru_cache_disabled: bool,
     /// go's `config.Local.MaxAcctLookback` (default 4): how far go's tracker
     /// `dbRound` trails the latest round (`produceCommittingTask`:
@@ -3648,7 +3641,6 @@ impl SqliteLedger {
             read_cache: Default::default(),
             trie: None,
             pre_mutations: Vec::new(),
-            trie_cache_target: None,
             lru_cache_disabled: false,
             max_acct_lookback: DEFAULT_MAX_ACCT_LOOKBACK,
             delta_cache: crate::delta_cache::DeltaCache::with_default_window(),
@@ -4394,15 +4386,12 @@ impl SqliteLedger {
         )
     }
 
-    /// Apply the configured `trie_cache_target` (or
-    /// [`crate::merkle_cache::DEFAULT_CACHED_NODES_TARGET`] when unset)
-    /// and `lru_cache_disabled` to the currently loaded trie, if any.
+    /// Apply [`crate::merkle_cache::DEFAULT_CACHED_NODES_TARGET`] (go's
+    /// `TrieCachedNodesCount`) and `lru_cache_disabled` to the currently
+    /// loaded trie, if any.
     fn apply_trie_cache_target(&mut self) {
-        let target = self
-            .trie_cache_target
-            .unwrap_or(crate::merkle_cache::DEFAULT_CACHED_NODES_TARGET);
         if let Some(t) = self.trie.as_mut() {
-            t.set_cache_target(target);
+            t.set_cache_target(crate::merkle_cache::DEFAULT_CACHED_NODES_TARGET);
             t.set_lru_disabled(self.lru_cache_disabled);
         }
     }
