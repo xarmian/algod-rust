@@ -35,9 +35,11 @@ use serde::{Deserialize, Serialize};
 use crate::types::duration_serde;
 
 use crate::certificate::Certificate;
-use crate::events::{CompoundMessage, InternalMessage, MessageEvent, Proposal, SerializableError};
+use crate::events::{
+    error_text, CompoundMessage, InternalMessage, MessageEvent, Proposal, SerializableError,
+};
 use crate::step::{Period, Step};
-use crate::traits::MessageHandle;
+use crate::traits::{MessageHandle, PROPOSAL_PAYLOAD_TAG};
 use crate::vote::{ProposalValue, UnauthenticatedVote, BOTTOM};
 
 // ---------------------------------------------------------------------------
@@ -204,10 +206,19 @@ impl Default for NetworkAction {
 impl fmt::Display for NetworkAction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.t == ActionType::Ignore || self.t == ActionType::Disconnect {
-            write!(f, "{}: {:?}", self.t, self.err)
-        } else {
-            write!(f, "{}: {}", self.t, self.tag)
+            return write!(f, "{}: {:>5}", self.t, error_text(&self.err));
         }
+        write!(f, "{}: {:>2}", self.t, self.tag)?;
+        if self.tag == PROPOSAL_PAYLOAD_TAG {
+            // go prints the struct, an empty `_struct` field first.
+            let v = self.compound_message.proposal.value();
+            write!(
+                f,
+                ": {{{{}} {:>5} {} {} {}}}",
+                v.original_period.0, v.original_proposer, v.block_digest, v.encoding_digest
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -251,30 +262,7 @@ impl Default for CryptoAction {
 
 impl fmt::Display for CryptoAction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.t {
-            ActionType::VerifyVote => {
-                write!(
-                    f,
-                    "{}: {}-{} TaskIndex {}",
-                    self.t, self.round, self.period, self.task_index
-                )
-            }
-            ActionType::VerifyPayload => {
-                write!(
-                    f,
-                    "{}: {}-{} Pinned {}",
-                    self.t, self.round, self.period, self.pinned
-                )
-            }
-            ActionType::VerifyBundle => {
-                write!(
-                    f,
-                    "{}: {}-{}-{}",
-                    self.t, self.round, self.period, self.step
-                )
-            }
-            _ => write!(f, "{}", self.t),
-        }
+        write!(f, "{}", self.t)
     }
 }
 
@@ -300,12 +288,15 @@ impl fmt::Display for EnsureAction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}: {:?}: {}, {}, {:?}",
+            "{}: {:.5}: {}, {}, {:.5}",
             ActionType::Ensure,
-            self.payload.unauthenticated_proposal.block_digest(),
-            self.certificate.round,
-            self.certificate.period,
-            self.certificate.proposal.block_digest,
+            self.payload
+                .unauthenticated_proposal
+                .block_digest()
+                .to_string(),
+            self.certificate.round.0,
+            self.certificate.period.0,
+            self.certificate.proposal.block_digest.to_string(),
         )
     }
 }
@@ -323,11 +314,11 @@ impl fmt::Display for StageDigestAction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}: {:?}. {}. {}",
+            "{}: {:.5}. {}. {}",
             ActionType::StageDigest,
-            self.certificate.proposal.block_digest,
-            self.certificate.round,
-            self.certificate.period,
+            self.certificate.proposal.block_digest.to_string(),
+            self.certificate.round.0,
+            self.certificate.period.0,
         )
     }
 }
@@ -389,8 +380,12 @@ impl fmt::Display for PseudonodeAction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} {}-{}-{}: {:?}",
-            self.t, self.round, self.period, self.step, self.proposal.block_digest,
+            "{} {:>3}-{:>2}-{:>2}: {:.5}",
+            self.t,
+            self.round.0,
+            self.period.0,
+            self.step.0,
+            self.proposal.block_digest.to_string(),
         )
     }
 }
@@ -598,37 +593,6 @@ pub fn verify_bundle_action(e: &MessageEvent, r: Round, p: Period, s: Step) -> A
     }))
 }
 
-/// Creates a zeroed action of a given type.
-///
-/// Mirrors Go's `zeroAction`.
-pub fn zero_action(t: ActionType) -> Action {
-    match t {
-        ActionType::Noop => Action::Noop(NoopAction),
-        ActionType::Ignore
-        | ActionType::Broadcast
-        | ActionType::Relay
-        | ActionType::Disconnect
-        | ActionType::BroadcastVotes => Action::Network(Box::default()),
-        ActionType::VerifyVote | ActionType::VerifyPayload | ActionType::VerifyBundle => {
-            Action::Crypto(Box::default())
-        }
-        ActionType::Ensure => Action::Ensure(Box::new(EnsureAction {
-            payload: Proposal::default(),
-            certificate: Certificate::default(),
-            vote_validated_at: Duration::ZERO,
-            dynamic_filter_timeout: Duration::ZERO,
-        })),
-        ActionType::StageDigest => Action::StageDigest(Box::new(StageDigestAction {
-            certificate: Certificate::default(),
-        })),
-        ActionType::Rezero => Action::Rezero(RezeroAction::default()),
-        ActionType::Attest | ActionType::Assemble | ActionType::Repropose => {
-            Action::Pseudonode(PseudonodeAction::default())
-        }
-        ActionType::Checkpoint => Action::Checkpoint(CheckpointAction::default()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -669,36 +633,6 @@ mod tests {
             ..PseudonodeAction::default()
         });
         assert!(!a.persistent());
-    }
-
-    #[test]
-    fn zero_action_noop() {
-        let a = zero_action(ActionType::Noop);
-        assert_eq!(a.action_type(), ActionType::Noop);
-    }
-
-    #[test]
-    fn zero_action_network() {
-        let a = zero_action(ActionType::Broadcast);
-        assert!(matches!(a, Action::Network(_)));
-    }
-
-    #[test]
-    fn zero_action_crypto() {
-        let a = zero_action(ActionType::VerifyVote);
-        assert!(matches!(a, Action::Crypto(_)));
-    }
-
-    #[test]
-    fn zero_action_ensure() {
-        let a = zero_action(ActionType::Ensure);
-        assert_eq!(a.action_type(), ActionType::Ensure);
-    }
-
-    #[test]
-    fn zero_action_pseudonode() {
-        let a = zero_action(ActionType::Attest);
-        assert!(matches!(a, Action::Pseudonode(_)));
     }
 
     #[test]

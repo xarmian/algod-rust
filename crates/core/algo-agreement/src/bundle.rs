@@ -26,7 +26,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use algo_consensus_crypto::OneTimeSignature;
@@ -123,6 +123,23 @@ pub struct Bundle {
     pub total_weight: u64,
 }
 
+impl Bundle {
+    /// The votes to replay into the vote tracker: every plain vote, then both
+    /// votes of each equivocation pair (go: `v0()` and `v1()`).
+    pub(crate) fn into_replayed_votes(self) -> Vec<Vote> {
+        let mut votes = self.votes;
+        let firsts = votes.split_off(self.u.votes.len());
+        for (pair, first) in self.u.equivocation_votes.into_iter().zip(firsts) {
+            let mut second = first.clone();
+            second.raw_vote.proposal = pair.proposals[1];
+            let [_, sig] = pair.sigs;
+            second.sig = sig;
+            votes.extend([first, second]);
+        }
+        votes
+    }
+}
+
 // ── Errors ──────────────────────────────────────────────────────────────────
 
 /// Errors from bundle verification.
@@ -151,6 +168,8 @@ pub enum BundleError {
     LedgerError(LedgerError),
     /// Consensus params lookup failed.
     ConsensusParamsError(String),
+    /// The caller no longer wants the result (go: `ctx.Err()`).
+    Cancelled,
 }
 
 impl std::fmt::Display for BundleError {
@@ -159,14 +178,14 @@ impl std::fmt::Display for BundleError {
             Self::StepExceedsMax { step } => {
                 write!(f, "unauthenticatedBundle.wellFormed: step {step} exceeds max step")
             }
-            Self::ProposeStep => write!(f, "bundle step cannot be propose"),
+            Self::ProposeStep => write!(f, "unauthenticatedBundle.verify: b.Step = {}", PROPOSE.0),
             Self::TooLarge {
                 num_votes,
                 num_equivocation_votes,
                 threshold,
             } => write!(
                 f,
-                "bundle too large: {num_votes} votes + {num_equivocation_votes} equivocation votes > threshold {threshold}"
+                "unauthenticatedBundle.verify: bundle too large: len(b.Votes) = {num_votes}, len(b.EquivocationVotes) = {num_equivocation_votes}; step threshold = {threshold}"
             ),
             Self::DuplicateVoter(addr) => {
                 write!(f, "duplicate voter in bundle: {addr:?}")
@@ -182,6 +201,7 @@ impl std::fmt::Display for BundleError {
             }
             Self::LedgerError(e) => write!(f, "ledger error: {e}"),
             Self::ConsensusParamsError(msg) => write!(f, "consensus params error: {msg}"),
+            Self::Cancelled => write!(f, "context canceled"),
         }
     }
 }
@@ -231,20 +251,31 @@ impl UnauthenticatedBundle {
     /// equivocation votes once a plain vote has failed, are never looked up
     /// or verified.
     ///
-    /// This blocks the calling thread until the votes are verified. Its only
-    /// caller is the catchup service (`CatchupLedger::authenticate_block`),
-    /// which runs on dedicated threads, never on an async worker; an async
-    /// caller would have to use `spawn_blocking`.
+    /// This blocks the calling thread until the votes are verified. Its callers
+    /// are the catchup service (`CatchupLedger::authenticate_block`) and the
+    /// bundle workers of the crypto verifier. Both run on dedicated threads,
+    /// never on an async worker; an async caller would have to use
+    /// `spawn_blocking`.
     pub fn verify(&self, l: &dyn LedgerReader) -> Result<Bundle, BundleError> {
+        self.verify_unless_cancelled(l, &AtomicBool::new(false))
+    }
+
+    /// [`Self::verify`], given up with [`BundleError::Cancelled`] before the
+    /// next lookup once `cancel` is set.
+    pub(crate) fn verify_unless_cancelled(
+        &self,
+        l: &dyn LedgerReader,
+        cancel: &AtomicBool,
+    ) -> Result<Bundle, BundleError> {
         let proto = self.verify_preconditions(l)?;
 
         let mut cache = MembershipCache::new(l, self.round, self.period, self.step);
         let n_votes = self.votes.len();
         let mut verified = Vec::with_capacity(n_votes + self.equivocation_votes.len());
-        verify_in_waves(self.votes.len(), &mut verified, |i| {
+        verify_in_waves(self.votes.len(), cancel, &mut verified, |i| {
             self.prepare_single_vote(&mut cache, &self.votes[i], i)
         })?;
-        verify_in_waves(self.equivocation_votes.len(), &mut verified, |i| {
+        verify_in_waves(self.equivocation_votes.len(), cancel, &mut verified, |i| {
             self.prepare_equivocation_vote(&mut cache, &self.equivocation_votes[i], n_votes + i)
         })?;
 
@@ -527,8 +558,11 @@ fn wave_size() -> usize {
 /// vote whose position is above an already failed one is skipped, since it
 /// can no longer change the answer (every vote below the lowest failure
 /// still runs to completion, so the answer never depends on timing).
+///
+/// Nothing more is looked up or verified once `cancel` is set.
 fn verify_in_waves(
     n: usize,
+    cancel: &AtomicBool,
     out: &mut Vec<Vote>,
     mut prepare: impl FnMut(usize) -> Result<VoteWork, BundleError>,
 ) -> Result<(), BundleError> {
@@ -541,6 +575,9 @@ fn verify_in_waves(
         let mut work = Vec::with_capacity(end - next);
         let mut lookup_error = None;
         for i in next..end {
+            if cancel.load(Ordering::Acquire) {
+                return Err(BundleError::Cancelled);
+            }
             match prepare(i) {
                 Ok(w) => work.push(w),
                 Err(e) => {

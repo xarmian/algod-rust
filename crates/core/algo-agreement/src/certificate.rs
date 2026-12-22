@@ -97,7 +97,7 @@ impl Default for Certificate {
 #[derive(Debug, Clone)]
 pub enum CertificateError {
     /// The certificate step is not CERT.
-    WrongStep,
+    WrongStep(Step),
     /// The certificate round doesn't match the block.
     RoundMismatch {
         cert_round: Round,
@@ -115,22 +115,23 @@ pub enum CertificateError {
 impl std::fmt::Display for CertificateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::WrongStep => write!(f, "certificate step is not cert"),
+            Self::WrongStep(step) => write!(f, "certificate step is {} != Cert", step.0),
             Self::RoundMismatch {
                 cert_round,
                 block_round,
             } => write!(
                 f,
-                "certificate round {cert_round} != block round {block_round}"
+                "certificate claims to validate the wrong round: {} != {}",
+                cert_round.0, block_round.0
             ),
             Self::DigestMismatch {
                 cert_digest,
                 block_digest,
             } => write!(
                 f,
-                "certificate digest {cert_digest:?} != block digest {block_digest:?}"
+                "certificate claims to validate the wrong hash: {cert_digest} != {block_digest}"
             ),
-            Self::BundleError(e) => write!(f, "bundle verification failed: {e}"),
+            Self::BundleError(e) => write!(f, "{e}"),
         }
     }
 }
@@ -217,7 +218,7 @@ impl Certificate {
     ) -> Result<(), CertificateError> {
         // go: `if c.Step != cert { return error }`.
         if self.step != CERT {
-            return Err(CertificateError::WrongStep);
+            return Err(CertificateError::WrongStep(self.step));
         }
         // Step 1: verify claims
         self.claims_to_authenticate(block_round, block_digest)?;
@@ -553,18 +554,31 @@ mod tests {
 
     #[test]
     fn certificate_error_display() {
-        let err = CertificateError::WrongStep;
-        assert_eq!(format!("{err}"), "certificate step is not cert");
+        let err = CertificateError::WrongStep(crate::step::SOFT);
+        assert_eq!(err.to_string(), "certificate step is 1 != Cert");
 
         let err = CertificateError::RoundMismatch {
             cert_round: Round(100),
             block_round: Round(200),
         };
-        assert!(format!("{err}").contains("100"));
-        assert!(format!("{err}").contains("200"));
+        assert_eq!(
+            err.to_string(),
+            "certificate claims to validate the wrong round: 100 != 200"
+        );
+
+        let err = CertificateError::DigestMismatch {
+            cert_digest: Digest([0; 32]),
+            block_digest: Digest([0x11; 32]),
+        };
+        assert_eq!(
+            err.to_string(),
+            "certificate claims to validate the wrong hash: \
+             AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA != \
+             CEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIQ"
+        );
 
         let err = CertificateError::BundleError(BundleError::ProposeStep);
-        assert!(format!("{err}").contains("propose"));
+        assert_eq!(err.to_string(), "unauthenticatedBundle.verify: b.Step = 0");
     }
 
     // ── PLAN-36 G14 (TASK-126): canonical_encode_certificate ────────────
@@ -595,7 +609,7 @@ mod tests {
             };
             let result = cert.authenticate(Round(100), Digest([0xaa; 32]), &ledger);
             assert!(
-                matches!(result, Err(CertificateError::WrongStep)),
+                matches!(result, Err(CertificateError::WrongStep(_))),
                 "step {step:?}: {result:?}"
             );
         }
