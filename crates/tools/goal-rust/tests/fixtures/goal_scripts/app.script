@@ -35,102 +35,102 @@ app create --creator nobody --approval-prog a.teal --clear-prog c.teal -o x.tx
 app create --creator "" --approval-prog a.teal --clear-prog c.teal -o x.tx
 
 == app: application arguments
-app call --app-id 5 -f <A1> -o x.tx --app-arg 'str:hello' --app-arg 'str:a:b' --app-arg '' --app-arg 'int:5' --app-arg 'addr:<A1>' --app-arg 'b64:AQID' --app-arg 'abi:uint64:5'
-app call --app-id 5 -f <A1> -o x.tx --app-arg 'str:hello'
-app call --app-id 5 -f <A1> -o x.tx --app-arg 'string:hello'
-app call --app-id 5 -f <A1> -o x.tx --app-arg 'str:'
-app call --app-id 5 -f <A1> -o x.tx --app-arg 'str:a:b'
-app call --app-id 5 -f <A1> -o x.tx --app-arg ''
+app call --app-id 5 -f <A1> -o x.tx --app-arg 'str:hello' --app-arg 'str:a:b' --app-arg '' --app-arg 'int:5' --app-arg 'addr:<A1>' --app-arg 'b64:AQID' --app-arg 'abi:uint64:5' --note n
+app call --app-id 5 -f <A1> -o x.tx --app-arg 'str:hello' --note n
+app call --app-id 5 -f <A1> -o x.tx --app-arg 'string:hello' --note n
+app call --app-id 5 -f <A1> -o x.tx --app-arg 'str:' --note n
+app call --app-id 5 -f <A1> -o x.tx --app-arg 'str:a:b' --note n
+app call --app-id 5 -f <A1> -o x.tx --app-arg '' --note n
 app call --app-id 5 -f <A1> -o x.tx --app-arg 'bogus'
-app call --app-id 5 -f <A1> -o x.tx --app-arg 'int:5'
-app call --app-id 5 -f <A1> -o x.tx --app-arg 'integer:18446744073709551615'
+app call --app-id 5 -f <A1> -o x.tx --app-arg 'int:5' --note n
+app call --app-id 5 -f <A1> -o x.tx --app-arg 'integer:18446744073709551615' --note n
 app call --app-id 5 -f <A1> -o x.tx --app-arg 'int:18446744073709551616'
 app call --app-id 5 -f <A1> -o x.tx --app-arg 'int:-1'
 app call --app-id 5 -f <A1> -o x.tx --app-arg 'int:x'
 app call --app-id 5 -f <A1> -o x.tx --app-arg 'int:'
 app call --app-id 5 -f <A1> -o x.tx --app-arg 'int:0x10'
 app call --app-id 5 -f <A1> -o x.tx --app-arg 'int:+5'
-app call --app-id 5 -f <A1> -o x.tx --app-arg 'int:05'
-app call --app-id 5 -f <A1> -o x.tx --app-arg 'addr:<A1>'
-app call --app-id 5 -f <A1> -o x.tx --app-arg 'address:<A1>'
+app call --app-id 5 -f <A1> -o x.tx --app-arg 'int:05' --note n
+app call --app-id 5 -f <A1> -o x.tx --app-arg 'addr:<A1>' --note n
+app call --app-id 5 -f <A1> -o x.tx --app-arg 'address:<A1>' --note n
 app call --app-id 5 -f <A1> -o x.tx --app-arg 'addr:<X1>'
 app call --app-id 5 -f <A1> -o x.tx --app-arg 'addr:nobody'
 app call --app-id 5 -f <A1> -o x.tx --app-arg 'addr:'
-app call --app-id 5 -f <A1> -o x.tx --app-arg 'b32:AEBA===='
-app call --app-id 5 -f <A1> -o x.tx --app-arg 'base32:AEBAG==='
-app call --app-id 5 -f <A1> -o x.tx --app-arg 'byte base32:AEBAG==='
+app call --app-id 5 -f <A1> -o x.tx --app-arg 'b32:AEBA====' --note n
+app call --app-id 5 -f <A1> -o x.tx --app-arg 'base32:AEBAG===' --note n
+app call --app-id 5 -f <A1> -o x.tx --app-arg 'byte base32:AEBAG===' --note n
 app call --app-id 5 -f <A1> -o x.tx --app-arg 'b32:AEBAG'
 app call --app-id 5 -f <A1> -o x.tx --app-arg 'b32:!!'
-app call --app-id 5 -f <A1> -o x.tx --app-arg 'b32:'
-app call --app-id 5 -f <A1> -o x.tx --app-arg 'b64:AQID'
-app call --app-id 5 -f <A1> -o x.tx --app-arg 'base64:AQI='
-app call --app-id 5 -f <A1> -o x.tx --app-arg 'byte base64:AQ=='
+app call --app-id 5 -f <A1> -o x.tx --app-arg 'b32:' --note n
+app call --app-id 5 -f <A1> -o x.tx --app-arg 'b64:AQID' --note n
+app call --app-id 5 -f <A1> -o x.tx --app-arg 'base64:AQI=' --note n
+app call --app-id 5 -f <A1> -o x.tx --app-arg 'byte base64:AQ==' --note n
 app call --app-id 5 -f <A1> -o x.tx --app-arg 'b64:AQ'
 app call --app-id 5 -f <A1> -o x.tx --app-arg 'b64:!!'
-app call --app-id 5 -f <A1> -o x.tx --app-arg 'b64:'
-app call --app-id 5 -f <A1> -o x.tx --app-arg 'abi:uint64:5'
+app call --app-id 5 -f <A1> -o x.tx --app-arg 'b64:' --note n
+app call --app-id 5 -f <A1> -o x.tx --app-arg 'abi:uint64:5' --note n
 app call --app-id 5 -f <A1> -o x.tx --app-arg 'abi:uint8:256'
 app call --app-id 5 -f <A1> -o x.tx --app-arg 'abi:uint8'
-app call --app-id 5 -f <A1> -o x.tx --app-arg 'abi:string:"a:b"'
-app call --app-id 5 -f <A1> -o x.tx --app-arg 'abi:(uint8,bool):[1,true]'
+app call --app-id 5 -f <A1> -o x.tx --app-arg 'abi:string:"a:b"' --note n
+app call --app-id 5 -f <A1> -o x.tx --app-arg 'abi:(uint8,bool):[1,true]' --note n
 app call --app-id 5 -f <A1> -o x.tx --app-arg 'abi:bogus:1'
 app call --app-id 5 -f <A1> -o x.tx --app-arg 'abi::'
 app call --app-id 5 -f <A1> -o x.tx --app-arg 'abi:uint8:"1"'
-app call --app-id 5 -f <A1> -o x.tx --app-arg 'abi:address:"<A1>"'
+app call --app-id 5 -f <A1> -o x.tx --app-arg 'abi:address:"<A1>"' --note n
 app call --app-id 5 -f <A1> -o x.tx --app-arg 'abi:address:"<X1>"'
-app call --app-id 5 -f <A1> -o x.tx --app-arg 'abi:byte[]:"AQID"'
+app call --app-id 5 -f <A1> -o x.tx --app-arg 'abi:byte[]:"AQID"' --note n
 app call --app-id 5 -f <A1> -o x.tx --app-arg 'foo:bar'
 app call --app-id 5 -f <A1> -o x.tx --app-arg ':x'
 app call --app-id 5 -f <A1> -o x.tx --app-arg 'STR:x'
-app call --app-id 5 -f <A1> -o x.tx --app-arg 'str:é'
+app call --app-id 5 -f <A1> -o x.tx --app-arg 'str:é' --note n
 app call --app-id 5 -f <A1> -o x.tx --app-arg "str:a" --app-arg bogus --foreign-app x
 app call --app-id 5 -f <A1> -o x.tx --app-arg foo:bar --foreign-app x
 
 == app: references
-app call --app-id 5 -f <A1> -o x.tx --foreign-app 6
-app call --app-id 5 -f <A1> -o x.tx --access --foreign-app 6
-app call --app-id 5 -f <A1> -o x.tx --foreign-app 6,7
-app call --app-id 5 -f <A1> -o x.tx --access --foreign-app 6,7
+app call --app-id 5 -f <A1> -o x.tx --foreign-app 6 --note n
+app call --app-id 5 -f <A1> -o x.tx --access --foreign-app 6 --note n
+app call --app-id 5 -f <A1> -o x.tx --foreign-app 6,7 --note n
+app call --app-id 5 -f <A1> -o x.tx --access --foreign-app 6,7 --note n
 app call --app-id 5 -f <A1> -o x.tx --foreign-app x
 app call --app-id 5 -f <A1> -o x.tx --access --foreign-app x
 app call --app-id 5 -f <A1> -o x.tx --foreign-app -1
 app call --app-id 5 -f <A1> -o x.tx --access --foreign-app -1
 app call --app-id 5 -f <A1> -o x.tx --foreign-app 18446744073709551616
 app call --app-id 5 -f <A1> -o x.tx --access --foreign-app 18446744073709551616
-app call --app-id 5 -f <A1> -o x.tx --foreign-app ""
-app call --app-id 5 -f <A1> -o x.tx --access --foreign-app ""
-app call --app-id 5 -f <A1> -o x.tx --foreign-asset 8
-app call --app-id 5 -f <A1> -o x.tx --access --foreign-asset 8
-app call --app-id 5 -f <A1> -o x.tx --foreign-asset 8,9 --foreign-asset 10
-app call --app-id 5 -f <A1> -o x.tx --access --foreign-asset 8,9 --foreign-asset 10
+app call --app-id 5 -f <A1> -o x.tx --foreign-app "" --note n
+app call --app-id 5 -f <A1> -o x.tx --access --foreign-app "" --note n
+app call --app-id 5 -f <A1> -o x.tx --foreign-asset 8 --note n
+app call --app-id 5 -f <A1> -o x.tx --access --foreign-asset 8 --note n
+app call --app-id 5 -f <A1> -o x.tx --foreign-asset 8,9 --foreign-asset 10 --note n
+app call --app-id 5 -f <A1> -o x.tx --access --foreign-asset 8,9 --foreign-asset 10 --note n
 app call --app-id 5 -f <A1> -o x.tx --foreign-asset x
 app call --app-id 5 -f <A1> -o x.tx --access --foreign-asset x
-app call --app-id 5 -f <A1> -o x.tx --app-account <A2>
-app call --app-id 5 -f <A1> -o x.tx --access --app-account <A2>
-app call --app-id 5 -f <A1> -o x.tx --app-account <A2>,<A3>
-app call --app-id 5 -f <A1> -o x.tx --access --app-account <A2>,<A3>
+app call --app-id 5 -f <A1> -o x.tx --app-account <A2> --note n
+app call --app-id 5 -f <A1> -o x.tx --access --app-account <A2> --note n
+app call --app-id 5 -f <A1> -o x.tx --app-account <A2>,<A3> --note n
+app call --app-id 5 -f <A1> -o x.tx --access --app-account <A2>,<A3> --note n
 app call --app-id 5 -f <A1> -o x.tx --app-account nobody
 app call --app-id 5 -f <A1> -o x.tx --access --app-account nobody
 app call --app-id 5 -f <A1> -o x.tx --app-account <X2>
 app call --app-id 5 -f <A1> -o x.tx --access --app-account <X2>
-app call --app-id 5 -f <A1> -o x.tx --app-account ""
-app call --app-id 5 -f <A1> -o x.tx --access --app-account ""
-app call --app-id 5 -f <A1> -o x.tx --app-account app(7)
-app call --app-id 5 -f <A1> -o x.tx --access --app-account app(7)
+app call --app-id 5 -f <A1> -o x.tx --app-account "" --note n
+app call --app-id 5 -f <A1> -o x.tx --access --app-account "" --note n
+app call --app-id 5 -f <A1> -o x.tx --app-account app(7) --note n
+app call --app-id 5 -f <A1> -o x.tx --access --app-account app(7) --note n
 app call --app-id 5 -f <A1> -o x.tx --app-account app(x)
 app call --app-id 5 -f <A1> -o x.tx --access --app-account app(x)
-app call --app-id 5 -f <A1> -o x.tx --app-account <A1>
-app call --app-id 5 -f <A1> -o x.tx --access --app-account <A1>
-app call --app-id 5 -f <A1> -o x.tx --box str:b
-app call --app-id 5 -f <A1> -o x.tx --access --box str:b
-app call --app-id 5 -f <A1> -o x.tx --box 6,str:b
-app call --app-id 5 -f <A1> -o x.tx --access --box 6,str:b
-app call --app-id 5 -f <A1> -o x.tx --box 0,str:b
-app call --app-id 5 -f <A1> -o x.tx --access --box 0,str:b
-app call --app-id 5 -f <A1> -o x.tx --box 5,str:b
-app call --app-id 5 -f <A1> -o x.tx --access --box 5,str:b
-app call --app-id 5 -f <A1> -o x.tx --box 6,str:a,b
-app call --app-id 5 -f <A1> -o x.tx --access --box 6,str:a,b
+app call --app-id 5 -f <A1> -o x.tx --app-account <A1> --note n
+app call --app-id 5 -f <A1> -o x.tx --access --app-account <A1> --note n
+app call --app-id 5 -f <A1> -o x.tx --box str:b --note n
+app call --app-id 5 -f <A1> -o x.tx --access --box str:b --note n
+app call --app-id 5 -f <A1> -o x.tx --box 6,str:b --note n
+app call --app-id 5 -f <A1> -o x.tx --access --box 6,str:b --note n
+app call --app-id 5 -f <A1> -o x.tx --box 0,str:b --note n
+app call --app-id 5 -f <A1> -o x.tx --access --box 0,str:b --note n
+app call --app-id 5 -f <A1> -o x.tx --box 5,str:b --note n
+app call --app-id 5 -f <A1> -o x.tx --access --box 5,str:b --note n
+app call --app-id 5 -f <A1> -o x.tx --box 6,str:a,b --note n
+app call --app-id 5 -f <A1> -o x.tx --access --box 6,str:a,b --note n
 app call --app-id 5 -f <A1> -o x.tx --box ""
 app call --app-id 5 -f <A1> -o x.tx --access --box ""
 app call --app-id 5 -f <A1> -o x.tx --box 6,
@@ -143,14 +143,14 @@ app call --app-id 5 -f <A1> -o x.tx --box bogus:x
 app call --app-id 5 -f <A1> -o x.tx --access --box bogus:x
 app call --app-id 5 -f <A1> -o x.tx --box str:b --box str:b --box ""
 app call --app-id 5 -f <A1> -o x.tx --access --box str:b --box str:b --box ""
-app call --app-id 5 -f <A1> -o x.tx --box int:7 --foreign-app 6
-app call --app-id 5 -f <A1> -o x.tx --access --box int:7 --foreign-app 6
+app call --app-id 5 -f <A1> -o x.tx --box int:7 --foreign-app 6 --note n
+app call --app-id 5 -f <A1> -o x.tx --access --box int:7 --foreign-app 6 --note n
 app call --app-id 5 -f <A1> -o x.tx --box -1,str:b
 app call --app-id 5 -f <A1> -o x.tx --access --box -1,str:b
-app call --app-id 5 -f <A1> -o x.tx --holding 8
-app call --app-id 5 -f <A1> -o x.tx --access --holding 8
-app call --app-id 5 -f <A1> -o x.tx --holding 8+<A2>
-app call --app-id 5 -f <A1> -o x.tx --access --holding 8+<A2>
+app call --app-id 5 -f <A1> -o x.tx --holding 8 --note n
+app call --app-id 5 -f <A1> -o x.tx --access --holding 8 --note n
+app call --app-id 5 -f <A1> -o x.tx --holding 8+<A2> --note n
+app call --app-id 5 -f <A1> -o x.tx --access --holding 8+<A2> --note n
 app call --app-id 5 -f <A1> -o x.tx --holding 8+nobody
 app call --app-id 5 -f <A1> -o x.tx --access --holding 8+nobody
 app call --app-id 5 -f <A1> -o x.tx --holding x
@@ -159,145 +159,145 @@ app call --app-id 5 -f <A1> -o x.tx --holding x+<A2>
 app call --app-id 5 -f <A1> -o x.tx --access --holding x+<A2>
 app call --app-id 5 -f <A1> -o x.tx --holding +<A2>
 app call --app-id 5 -f <A1> -o x.tx --access --holding +<A2>
-app call --app-id 5 -f <A1> -o x.tx --holding ""
-app call --app-id 5 -f <A1> -o x.tx --access --holding ""
-app call --app-id 5 -f <A1> -o x.tx --holding 8+
-app call --app-id 5 -f <A1> -o x.tx --access --holding 8+
+app call --app-id 5 -f <A1> -o x.tx --holding "" --note n
+app call --app-id 5 -f <A1> -o x.tx --access --holding "" --note n
+app call --app-id 5 -f <A1> -o x.tx --holding 8+ --note n
+app call --app-id 5 -f <A1> -o x.tx --access --holding 8+ --note n
 app call --app-id 5 -f <A1> -o x.tx --holding 8+<A2>+<A3>
 app call --app-id 5 -f <A1> -o x.tx --access --holding 8+<A2>+<A3>
-app call --app-id 5 -f <A1> -o x.tx --holding 8+<A2>,9+<A3>
-app call --app-id 5 -f <A1> -o x.tx --access --holding 8+<A2>,9+<A3>
-app call --app-id 5 -f <A1> -o x.tx --holding 8+app(7)
-app call --app-id 5 -f <A1> -o x.tx --access --holding 8+app(7)
-app call --app-id 5 -f <A1> -o x.tx --local 6
-app call --app-id 5 -f <A1> -o x.tx --access --local 6
-app call --app-id 5 -f <A1> -o x.tx --local 6+<A2>
-app call --app-id 5 -f <A1> -o x.tx --access --local 6+<A2>
+app call --app-id 5 -f <A1> -o x.tx --holding 8+<A2>,9+<A3> --note n
+app call --app-id 5 -f <A1> -o x.tx --access --holding 8+<A2>,9+<A3> --note n
+app call --app-id 5 -f <A1> -o x.tx --holding 8+app(7) --note n
+app call --app-id 5 -f <A1> -o x.tx --access --holding 8+app(7) --note n
+app call --app-id 5 -f <A1> -o x.tx --local 6 --note n
+app call --app-id 5 -f <A1> -o x.tx --access --local 6 --note n
+app call --app-id 5 -f <A1> -o x.tx --local 6+<A2> --note n
+app call --app-id 5 -f <A1> -o x.tx --access --local 6+<A2> --note n
 app call --app-id 5 -f <A1> -o x.tx --local +<A2>
 app call --app-id 5 -f <A1> -o x.tx --access --local +<A2>
-app call --app-id 5 -f <A1> -o x.tx --local <A2>
-app call --app-id 5 -f <A1> -o x.tx --access --local <A2>
+app call --app-id 5 -f <A1> -o x.tx --local <A2> --note n
+app call --app-id 5 -f <A1> -o x.tx --access --local <A2> --note n
 app call --app-id 5 -f <A1> -o x.tx --local x
 app call --app-id 5 -f <A1> -o x.tx --access --local x
 app call --app-id 5 -f <A1> -o x.tx --local x+<A2>
 app call --app-id 5 -f <A1> -o x.tx --access --local x+<A2>
-app call --app-id 5 -f <A1> -o x.tx --local ""
-app call --app-id 5 -f <A1> -o x.tx --access --local ""
-app call --app-id 5 -f <A1> -o x.tx --local 6+
-app call --app-id 5 -f <A1> -o x.tx --access --local 6+
+app call --app-id 5 -f <A1> -o x.tx --local "" --note n
+app call --app-id 5 -f <A1> -o x.tx --access --local "" --note n
+app call --app-id 5 -f <A1> -o x.tx --local 6+ --note n
+app call --app-id 5 -f <A1> -o x.tx --access --local 6+ --note n
 app call --app-id 5 -f <A1> -o x.tx --local +
 app call --app-id 5 -f <A1> -o x.tx --access --local +
 app call --app-id 5 -f <A1> -o x.tx --local 6+nobody
 app call --app-id 5 -f <A1> -o x.tx --access --local 6+nobody
-app call --app-id 5 -f <A1> -o x.tx --local 5+<A1>
-app call --app-id 5 -f <A1> -o x.tx --access --local 5+<A1>
-app call --app-id 5 -f <A1> -o x.tx --local 0+<A2>
-app call --app-id 5 -f <A1> -o x.tx --access --local 0+<A2>
-app call --app-id 5 -f <A1> -o x.tx --local app(7)
-app call --app-id 5 -f <A1> -o x.tx --access --local app(7)
-app call --app-id 5 -f <A1> -o x.tx --local 6+app(7)
-app call --app-id 5 -f <A1> -o x.tx --access --local 6+app(7)
-app call --app-id 5 -f <A1> -o x.tx --empty-refs 2
-app call --app-id 5 -f <A1> -o x.tx --access --empty-refs 2
-app call --app-id 5 -f <A1> -o x.tx --foreign-app 6 --foreign-app 6
-app call --app-id 5 -f <A1> -o x.tx --access --foreign-app 6 --foreign-app 6
-app call --app-id 5 -f <A1> -o x.tx --foreign-asset 8 --holding 8+<A2> --app-account <A2>
-app call --app-id 5 -f <A1> -o x.tx --access --foreign-asset 8 --holding 8+<A2> --app-account <A2>
-app call --app-id 5 -f <A1> -o x.tx --access --foreign-app 6,7 --foreign-asset 8 --app-account <A2>,<A3> --holding 8+<A2>,9 --local 6+<A3>,7 --box 6,str:b --box str:c --empty-refs 1
-app call --app-id 5 -f <A1> -o x.tx --foreign-app 6,7 --foreign-asset 8 --app-account <A2>,<A3> --holding 8+<A2>,9 --local 6+<A3>,7 --box 6,str:b --box str:c --empty-refs 1
+app call --app-id 5 -f <A1> -o x.tx --local 5+<A1> --note n
+app call --app-id 5 -f <A1> -o x.tx --access --local 5+<A1> --note n
+app call --app-id 5 -f <A1> -o x.tx --local 0+<A2> --note n
+app call --app-id 5 -f <A1> -o x.tx --access --local 0+<A2> --note n
+app call --app-id 5 -f <A1> -o x.tx --local app(7) --note n
+app call --app-id 5 -f <A1> -o x.tx --access --local app(7) --note n
+app call --app-id 5 -f <A1> -o x.tx --local 6+app(7) --note n
+app call --app-id 5 -f <A1> -o x.tx --access --local 6+app(7) --note n
+app call --app-id 5 -f <A1> -o x.tx --empty-refs 2 --note n
+app call --app-id 5 -f <A1> -o x.tx --access --empty-refs 2 --note n
+app call --app-id 5 -f <A1> -o x.tx --foreign-app 6 --foreign-app 6 --note n
+app call --app-id 5 -f <A1> -o x.tx --access --foreign-app 6 --foreign-app 6 --note n
+app call --app-id 5 -f <A1> -o x.tx --foreign-asset 8 --holding 8+<A2> --app-account <A2> --note n
+app call --app-id 5 -f <A1> -o x.tx --access --foreign-asset 8 --holding 8+<A2> --app-account <A2> --note n
+app call --app-id 5 -f <A1> -o x.tx --access --foreign-app 6,7 --foreign-asset 8 --app-account <A2>,<A3> --holding 8+<A2>,9 --local 6+<A3>,7 --box 6,str:b --box str:c --empty-refs 1 --note n
+app call --app-id 5 -f <A1> -o x.tx --foreign-app 6,7 --foreign-asset 8 --app-account <A2>,<A3> --holding 8+<A2>,9 --local 6+<A3>,7 --box 6,str:b --box str:c --empty-refs 1 --note n
 
 == app: files of unsigned transactions
 !file a.teal "#pragma version 6\nint 1\n"
 !hex c.tok 068102
 !hex empty.tok ""
-app create --creator <A1> --approval-prog a.teal --clear-prog-raw c.tok -o x.tx
-app create --creator <A1> --approval-prog a.teal --clear-prog-raw empty.tok -o x.tx
+app create --creator <A1> --approval-prog a.teal --clear-prog-raw c.tok -o x.tx --note n
+app create --creator <A1> --approval-prog a.teal --clear-prog-raw empty.tok -o x.tx --note n
 app create --creator <A1> --approval-prog a.teal --clear-prog-raw c.tok -o x.tx --global-ints 1 --global-byteslices 2 --local-ints 3 --local-byteslices 4 --extra-pages 1 --app-arg str:a --foreign-app 6 --note n --fee 5000 --rekey-to <A2> --firstvalid 3 --lastvalid 9
-app create --creator <A1> --approval-prog a.teal --clear-prog-raw c.tok -o x.tx --on-completion OptIn
-app create --creator <A1> --approval-prog a.teal --clear-prog-raw c.tok -o x.tx --on-completion optin
-app create --creator <A1> --approval-prog a.teal --clear-prog-raw c.tok -o x.tx --on-completion CloseOut
-app create --creator <A1> --approval-prog a.teal --clear-prog-raw c.tok -o x.tx --on-completion clearstate
-app create --creator <A1> --approval-prog a.teal --clear-prog-raw c.tok -o x.tx --on-completion UpdateApplication
-app create --creator <A1> --approval-prog a.teal --clear-prog-raw c.tok -o x.tx --on-completion DeleteApplication
+app create --creator <A1> --approval-prog a.teal --clear-prog-raw c.tok -o x.tx --on-completion OptIn --note n
+app create --creator <A1> --approval-prog a.teal --clear-prog-raw c.tok -o x.tx --on-completion optin --note n
+app create --creator <A1> --approval-prog a.teal --clear-prog-raw c.tok -o x.tx --on-completion CloseOut --note n
+app create --creator <A1> --approval-prog a.teal --clear-prog-raw c.tok -o x.tx --on-completion clearstate --note n
+app create --creator <A1> --approval-prog a.teal --clear-prog-raw c.tok -o x.tx --on-completion UpdateApplication --note n
+app create --creator <A1> --approval-prog a.teal --clear-prog-raw c.tok -o x.tx --on-completion DeleteApplication --note n
 app create --creator <A1> --approval-prog a.teal --clear-prog-raw c.tok -o x.tx --app-id 7 --reject-version 2
-app update --app-id 5 -f <A1> --approval-prog a.teal --clear-prog-raw c.tok -o x.tx
-app update --app-id 5 -f <A1> --approval-prog a.teal --clear-prog-raw c.tok -o x.tx --global-ints 1 --global-byteslices 2 --extra-pages 1 --reject-version 2 --app-arg str:a
-app update --app-id 0 -f <A1> --approval-prog a.teal --clear-prog-raw c.tok -o x.tx
-app optin --app-id 5 -f <A1> -o x.tx
-app closeout --app-id 5 -f <A1> -o x.tx --reject-version 2
-app clear --app-id 5 -f <A1> -o x.tx
-app delete --app-id 5 -f <A1> -o x.tx --app-arg int:1
+app update --app-id 5 -f <A1> --approval-prog a.teal --clear-prog-raw c.tok -o x.tx --note n
+app update --app-id 5 -f <A1> --approval-prog a.teal --clear-prog-raw c.tok -o x.tx --global-ints 1 --global-byteslices 2 --extra-pages 1 --reject-version 2 --app-arg str:a --note n
+app update --app-id 0 -f <A1> --approval-prog a.teal --clear-prog-raw c.tok -o x.tx --note n
+app optin --app-id 5 -f <A1> -o x.tx --note n
+app closeout --app-id 5 -f <A1> -o x.tx --reject-version 2 --note n
+app clear --app-id 5 -f <A1> -o x.tx --note n
+app delete --app-id 5 -f <A1> -o x.tx --app-arg int:1 --note n
 app delete --app-id 5 -f <A1> -o x.tx --app-arg bogus
 app call --app-id 5 -f <A1> -o x.tx --lease BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc= --noteb64 AQID --reject-version 3
-app call --app-id 0 -f <A1> -o x.tx
+app call --app-id 0 -f <A1> -o x.tx --note n
 app call --app-id 5 -f <A1> -o x.tx --firstvalid 9 --lastvalid 3
 app call --app-id 5 -f <A1> -o x.tx --lastvalid 2000 --firstvalid 1
 app call --app-id 5 -f <A1> -o x.tx -S nobody
 app call --app-id 5 -f <A1> -o x.tx -S <A1>
-app call --app-id 5 -f <A1> -o x.tx -S <A3>
+app call --app-id 5 -f <A1> -o x.tx -S <A3> --note n
 app call --app-id 5 -f <A1> -o nodir/x.tx
-app call --app-id 5 -f <A1> -o -
+app call --app-id 5 -f <A1> -o - --note n
 
 == app: suggested parameters
 !once GET /v2/transactions/params$ 500 '{"message":"down"}'
-app call --app-id 5 -f <A1> -o x.tx
+app call --app-id 5 -f <A1> -o x.tx --note n
 !answer GET /v2/transactions/params$ 200 '{"consensus-version":"bogus","fee":0,"genesis-hash":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","genesis-id":"v1","last-round":5,"min-fee":1000}'
-app call --app-id 5 -f <A1> -o x.tx
+app call --app-id 5 -f <A1> -o x.tx --note n
 !answer GET /v2/transactions/params$ 500 '{"message":"down"}'
 !once GET /v2/transactions/params$ 200 '{"consensus-version":"future","fee":10,"genesis-hash":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","genesis-id":"v1","last-round":5,"min-fee":1000}'
-app call --app-id 5 -f <A1> -o x.tx
+app call --app-id 5 -f <A1> -o x.tx --note n
 !answer GET /v2/transactions/params$ 200 '{"consensus-version":"future","fee":100,"genesis-hash":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","genesis-id":"v1","last-round":5,"min-fee":1000}'
-app call --app-id 5 -f <A1> -o x.tx
+app call --app-id 5 -f <A1> -o x.tx --note n
 
 == app: wallet
 !wallets
 !file a.teal "#pragma version 6\nint 1\n"
-app call --app-id 5 -f <A1> -s -o x.stx
-app call --app-id 5 -f <A1> -s -o x.stx -S <A2>
+app call --app-id 5 -f <A1> -s -o x.stx --note n
+app call --app-id 5 -f <A1> -s -o x.stx -S <A2> --note n
 app call --app-id 5 -f <A3> -s -o x.stx
-app call --app-id 5 -f <A3> -s -o x.stx -w b
+app call --app-id 5 -f <A3> -s -o x.stx -w b --note n
 app call --app-id 5 -f <A3> -s -o x.stx -w nosuch
-app call --app-id 5 -f <MSIG> -o x.tx
+app call --app-id 5 -f <MSIG> -o x.tx --note n
 app call --app-id 5 -f Unnamed-0 -o x.tx
-app call --app-id 5 -f <A1>
-app call --app-id 5 -f <A1> -N
+app call --app-id 5 -f <A1> --note n
+app call --app-id 5 -f <A1> -N --note n
 app call --app-id 5 -f <A3>
-app call --app-id 5 -f <A1> -S <A2> -N
+app call --app-id 5 -f <A1> -S <A2> -N --note n
 app call --app-id 5 -f <A1> -S nobody -N
 app call --app-id 5 -f <MSIG> -N
-app optin --app-id 5 -f <A1>
-app closeout --app-id 5 -f <A1> -N
-app clear --app-id 5 -f <A1> -N
-app delete --app-id 5 -f <A1>
-app update --app-id 5 -f <A1> --approval-prog a.teal --clear-prog a.teal
-app create --creator <A1> --approval-prog a.teal --clear-prog a.teal -N
-app create --creator <A1> --approval-prog a.teal --clear-prog a.teal
+app optin --app-id 5 -f <A1> --note n
+app closeout --app-id 5 -f <A1> -N --note n
+app clear --app-id 5 -f <A1> -N --note n
+app delete --app-id 5 -f <A1> --note n
+app update --app-id 5 -f <A1> --approval-prog a.teal --clear-prog a.teal --note n
+app create --creator <A1> --approval-prog a.teal --clear-prog a.teal -N --note n
+app create --creator <A1> --approval-prog a.teal --clear-prog a.teal --note n
 !answer GET /v2/transactions/pending/ 200 '{"confirmed-round":6,"application-index":77,"pool-error":"","txn":{"sig":"AA==","txn":{"type":"appl"}}}'
-app create --creator <A1> --approval-prog a.teal --clear-prog a.teal
+app create --creator <A1> --approval-prog a.teal --clear-prog a.teal --note n
 app create --creator <A3> --approval-prog a.teal --clear-prog a.teal
 !answer GET /v2/transactions/pending/ 200 '{"pool-error":"no good","txn":{"sig":"AA==","txn":{"type":"appl"}}}'
-app create --creator <A1> --approval-prog a.teal --clear-prog a.teal
-app call --app-id 5 -f <A1>
+app create --creator <A1> --approval-prog a.teal --clear-prog a.teal --note n
+app call --app-id 5 -f <A1> --note n
 !answer GET /v2/transactions/pending/ 500 '{"message":"down"}'
-app create --creator <A1> --approval-prog a.teal --clear-prog a.teal
+app create --creator <A1> --approval-prog a.teal --clear-prog a.teal --note n
 !answer POST /v2/transactions$ 400 '{"message":"overspend"}'
-app call --app-id 5 -f <A1>
-app create --creator <A1> --approval-prog a.teal --clear-prog a.teal
+app call --app-id 5 -f <A1> --note n
+app create --creator <A1> --approval-prog a.teal --clear-prog a.teal --note n
 
 == app info
-app info --app-id 5
+app info --app-id 5 --note n
 !answer GET /v2/applications/5$ 500 '{"message":"down"}'
-app info --app-id 5
+app info --app-id 5 --note n
 !answer GET /v2/applications/5$ 200 '{"id":5,"params":{"creator":"<A1>","approval-program":"BoEB","clear-state-program":"BoEC"}}'
-app info --app-id 5
+app info --app-id 5 --note n
 !answer GET /v2/applications/5$ 200 '{"id":5,"params":{"creator":"<A1>","approval-program":"BoEB","clear-state-program":"BoEC","version":3,"size-sponsor":"<A2>","extra-program-pages":2,"foreign-box-reads":true,"family-box-access":true,"global-state-schema":{"num-byte-slice":1,"num-uint":2},"local-state-schema":{"num-byte-slice":3,"num-uint":4}}}'
-app info --app-id 5
+app info --app-id 5 --note n
 !answer GET /v2/applications/5$ 200 '{"id":5,"params":{"creator":"x","version":0,"extra-program-pages":0,"foreign-box-reads":false,"family-box-access":false,"global-state-schema":{},"local-state-schema":null}}'
-app info --app-id 5
+app info --app-id 5 --note n
 !answer GET /v2/applications/5$ 200 '{}'
-app info --app-id 5
+app info --app-id 5 --note n
 !answer GET /v2/applications/5$ 200 'xyz'
-app info --app-id 5
+app info --app-id 5 --note n
 app info
 
 == app read
@@ -368,16 +368,16 @@ app box info --app-id 5 -n str:b
 app box info --app-id 5 -n str:b
 
 == app box list
-app box list --app-id 5
+app box list --app-id 5 --note n
 app box list --app-id 5 -p bogus
 app box list --app-id 5 -p foo:bar
 !answer GET /v2/applications/5/boxes 200 '{"boxes":[],"round":9}'
-app box list --app-id 5
+app box list --app-id 5 --note n
 app box list --app-id 5 -v
 !answer GET /v2/applications/5/boxes 200 '{"boxes":null}'
-app box list --app-id 5
+app box list --app-id 5 --note n
 !answer GET /v2/applications/5/boxes 200 '{"boxes":[{"name":"Yg=="},{"name":"AP8="},{"name":"/w=="},{"name":""}],"round":9}'
-app box list --app-id 5
+app box list --app-id 5 --note n
 app box list --app-id 5 -p str:b
 app box list --app-id 5 -l 2
 app box list --app-id 5 -n b64:Yg==
@@ -388,12 +388,12 @@ app box list --app-id 5 -v -l 7 -p b64:AA==
 !answer GET /v2/applications/5/boxes?max=1000 200 '{"boxes":[{"name":"Yg=="}],"round":9,"next-token":"b64:Yg=="}'
 !answer GET /v2/applications/5/boxes?max=1000&next 200 '{"boxes":[{"name":"Yw=="}],"round":9,"next-token":"b64:Yw=="}'
 !answer GET /v2/applications/5/boxes?max=1000&next=b64%3AYw%3D%3D 200 '{"boxes":[{"name":"ZA=="}],"round":9}'
-app box list --app-id 5
+app box list --app-id 5 --note n
 app box list --app-id 5 -l 1000
 !answer GET /v2/applications/5/boxes 200 'xyz'
-app box list --app-id 5
+app box list --app-id 5 --note n
 !answer GET /v2/applications/5/boxes 500 '{"message":"down"}'
-app box list --app-id 5
+app box list --app-id 5 --note n
 
 == app method: checks
 !file a.teal "#pragma version 6\nint 1\n"
@@ -404,17 +404,17 @@ app method --app-id 0 -f <A1> --method "a()void" -o x.tx
 app method --app-id 5 -f <A1> --method "a()void" --app-arg str:a
 app method --app-id 5 -f <A1> --method "a()void" --app-arg bogus
 app method --app-id 5 -f <A1> --method "a()void" --app-arg foo:bar
-app method --app-id 5 -f <A1> --method "a()void" --app-arg "" -o x.tx
+app method --app-id 5 -f <A1> --method "a()void" --app-arg "" -o x.tx --note n
 app method --app-id 5 -f <A1> --method "a()void" --on-completion Bogus
 app method --app-id 5 -f <A1> --method "a()void" --create --approval-prog a.teal --clear-prog a.teal
-app method --app-id 0 -f <A1> --method "a()void" --create --approval-prog a.teal --clear-prog a.teal -o x.tx
+app method --app-id 0 -f <A1> --method "a()void" --create --approval-prog a.teal --clear-prog a.teal -o x.tx --note n
 app method -f <A1> --method "a()void" --create -o x.tx
 app method -f <A1> --method "a()void" --create --approval-prog a.teal -o x.tx
 app method -f <A1> --method "a()void" --create --approval-prog bad.teal --clear-prog a.teal -o x.tx
-app method -f <A1> --method "a()void" --create --approval-prog a.teal --clear-prog a.teal -o x.tx --global-ints 1 --global-byteslices 2 --local-ints 3 --local-byteslices 4 --extra-pages 1
-app method -f <A1> --method "a()void" --create --approval-prog a.teal --clear-prog a.teal -o x.tx --on-completion CloseOut
-app method -f <A1> --method "a()void" --create --approval-prog a.teal --clear-prog a.teal -o x.tx --on-completion ClearState
-app method -f <A1> --method "a()void" --create --approval-prog a.teal --clear-prog a.teal -o x.tx --on-completion OptIn
+app method -f <A1> --method "a()void" --create --approval-prog a.teal --clear-prog a.teal -o x.tx --global-ints 1 --global-byteslices 2 --local-ints 3 --local-byteslices 4 --extra-pages 1 --note n
+app method -f <A1> --method "a()void" --create --approval-prog a.teal --clear-prog a.teal -o x.tx --on-completion CloseOut --note n
+app method -f <A1> --method "a()void" --create --approval-prog a.teal --clear-prog a.teal -o x.tx --on-completion ClearState --note n
+app method -f <A1> --method "a()void" --create --approval-prog a.teal --clear-prog a.teal -o x.tx --on-completion OptIn --note n
 app method --app-id 5 -f <A1> --method "a()void" --approval-prog a.teal
 app method --app-id 5 -f <A1> --method "a()void" --clear-prog a.teal
 app method --app-id 5 -f <A1> --method "a()void" --approval-prog-raw a.teal
@@ -425,11 +425,11 @@ app method --app-id 5 -f <A1> --method "a()void" --local-ints 1
 app method --app-id 5 -f <A1> --method "a()void" --local-byteslices 1
 app method --app-id 5 -f <A1> --method "a()void" --extra-pages 1
 app method --app-id 5 -f <A1> --method "a()void" --on-completion UpdateApplication
-app method --app-id 5 -f <A1> --method "a()void" --on-completion UpdateApplication --approval-prog a.teal --clear-prog a.teal -o x.tx
-app method --app-id 5 -f <A1> --method "a()void" --on-completion UpdateApplication --approval-prog a.teal --clear-prog a.teal -o x.tx --global-ints 1 --global-byteslices 1 --extra-pages 1
+app method --app-id 5 -f <A1> --method "a()void" --on-completion UpdateApplication --approval-prog a.teal --clear-prog a.teal -o x.tx --note n
+app method --app-id 5 -f <A1> --method "a()void" --on-completion UpdateApplication --approval-prog a.teal --clear-prog a.teal -o x.tx --global-ints 1 --global-byteslices 1 --extra-pages 1 --note n
 app method --app-id 5 -f <A1> --method "a()void" --on-completion UpdateApplication --approval-prog a.teal --clear-prog a.teal -o x.tx --local-ints 1
-app method --app-id 5 -f <A1> --method "a()void" --on-completion CloseOut -o x.tx
-app method --app-id 5 -f <A1> --method "a()void" --on-completion DeleteApplication -o x.tx --reject-version 2
+app method --app-id 5 -f <A1> --method "a()void" --on-completion CloseOut -o x.tx --note n
+app method --app-id 5 -f <A1> --method "a()void" --on-completion DeleteApplication -o x.tx --reject-version 2 --note n
 app method --app-id 5 -f <A1> --method "a()void" --noteb64 "%%"
 app method --app-id 5 -f <A1> --method "a()void" --lease AQID
 app method --app-id 5 -f <A1> --method "a()void" --rekey-to nobody
@@ -437,7 +437,7 @@ app method --app-id 5 -f nobody --method "a()void" -o x.tx
 app method --app-id 5 -f <A1> --method "a()void" -o x.tx --firstvalid 9 --lastvalid 3
 app method --app-id 5 -f <A1> --method "a()void" -o x.tx --fee 5000 --note n --rekey-to <A2> --foreign-app 6 --app-account <A2>
 app method --app-id 5 -f <A1> --method "a()void" -o nodir/x.tx
-app method --app-id 5 -f <A1> --method "a()void" -o x.tx -S nobody
+app method --app-id 5 -f <A1> --method "a()void" -o x.tx -S nobody --note n
 
 == app method: signatures and arguments
 app method --app-id 5 -f <A1> -o x.tx --method 'a'
@@ -456,7 +456,7 @@ app method --app-id 5 -f <A1> -o x.tx --method 'a()'
 app method --app-id 5 -f <A1> -o x.tx --method 'a()' --arg '1'
 app method --app-id 5 -f <A1> -o x.tx --method 'a()bogus'
 app method --app-id 5 -f <A1> -o x.tx --method 'a()bogus' --arg '1'
-app method --app-id 5 -f <A1> -o x.tx --method 'a()uint64'
+app method --app-id 5 -f <A1> -o x.tx --method 'a()uint64' --note n
 app method --app-id 5 -f <A1> -o x.tx --method 'a()uint64' --arg '1'
 app method --app-id 5 -f <A1> -o x.tx --method 'a(bogus)void'
 app method --app-id 5 -f <A1> -o x.tx --method 'a(bogus)void' --arg '1'
@@ -471,40 +471,40 @@ app method --app-id 5 -f <A1> -o x.tx --method 'a(uint8)void' --arg '256'
 app method --app-id 5 -f <A1> -o x.tx --method 'a(uint8)void' --arg 'x'
 app method --app-id 5 -f <A1> -o x.tx --method 'a(uint8)void' --arg '"1"'
 app method --app-id 5 -f <A1> -o x.tx --method 'a(uint8)void' --arg ''
-app method --app-id 5 -f <A1> -o x.tx --method 'a(string,bool,(uint8,string)[],byte[2],ufixed8x1)uint8' --arg '"hé"' --arg 'true' --arg '[[1,"a"]]' --arg '"AQI="' --arg '1.5'
+app method --app-id 5 -f <A1> -o x.tx --method 'a(string,bool,(uint8,string)[],byte[2],ufixed8x1)uint8' --arg '"hé"' --arg 'true' --arg '[[1,"a"]]' --arg '"AQI="' --arg '1.5' --note n
 app method --app-id 5 -f <A1> -o x.tx --method 'a(uint8,uint16)void' --arg '1' --arg '70000'
 app method --app-id 5 -f <A1> -o x.tx --method 'a(uint8,bogus)void' --arg '1' --arg '2'
-app method --app-id 5 -f <A1> -o x.tx --method 'a(uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8)void' --arg '0' --arg '1' --arg '2' --arg '3' --arg '4' --arg '5' --arg '6' --arg '7' --arg '8' --arg '9' --arg '10' --arg '11' --arg '12' --arg '13'
-app method --app-id 5 -f <A1> -o x.tx --method 'a(uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8)void' --arg '0' --arg '1' --arg '2' --arg '3' --arg '4' --arg '5' --arg '6' --arg '7' --arg '8' --arg '9' --arg '10' --arg '11' --arg '12' --arg '13' --arg '14'
-app method --app-id 5 -f <A1> -o x.tx --method 'a(uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8)void' --arg '0' --arg '1' --arg '2' --arg '3' --arg '4' --arg '5' --arg '6' --arg '7' --arg '8' --arg '9' --arg '10' --arg '11' --arg '12' --arg '13' --arg '14' --arg '15'
-app method --app-id 5 -f <A1> -o x.tx --method 'a(uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8)void' --arg '0' --arg '1' --arg '2' --arg '3' --arg '4' --arg '5' --arg '6' --arg '7' --arg '8' --arg '9' --arg '10' --arg '11' --arg '12' --arg '13' --arg '14' --arg '15' --arg '16'
-app method --app-id 5 -f <A1> -o x.tx --method 'a(uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8)void' --arg '0' --arg '1' --arg '2' --arg '3' --arg '4' --arg '5' --arg '6' --arg '7' --arg '8' --arg '9' --arg '10' --arg '11' --arg '12' --arg '13' --arg '14' --arg '15' --arg '16' --arg '17' --arg '18' --arg '19'
-app method --app-id 5 -f <A1> -o x.tx --method 'a(uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,string)void' --arg '0' --arg '1' --arg '2' --arg '3' --arg '4' --arg '5' --arg '6' --arg '7' --arg '8' --arg '9' --arg '10' --arg '11' --arg '12' --arg '13' --arg '14' --arg '"<a>"'
-app method --app-id 5 -f <A1> -o x.tx --method 'a(uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8)void' --arg '0' --arg '1' --arg '2' --arg '3' --arg '4' --arg '5' --arg '6' --arg '7' --arg '8' --arg '9' --arg '10' --arg '11' --arg '12' --arg '13' --arg '14' --arg 'x'
-app method --app-id 5 -f <A1> -o x.tx --method 'a(uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,account,asset)void' --arg '0' --arg '1' --arg '2' --arg '3' --arg '4' --arg '5' --arg '6' --arg '7' --arg '8' --arg '9' --arg '10' --arg '11' --arg '12' --arg '13' --arg '14' --arg '<A2>' --arg '7'
-app method --app-id 5 -f <A1> -o x.tx --method 'a(account)void' --arg '<A1>'
-app method --app-id 5 -f <A1> -o x.tx --method 'a(account)void' --arg '<A2>'
+app method --app-id 5 -f <A1> -o x.tx --method 'a(uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8)void' --arg '0' --arg '1' --arg '2' --arg '3' --arg '4' --arg '5' --arg '6' --arg '7' --arg '8' --arg '9' --arg '10' --arg '11' --arg '12' --arg '13' --note n
+app method --app-id 5 -f <A1> -o x.tx --method 'a(uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8)void' --arg '0' --arg '1' --arg '2' --arg '3' --arg '4' --arg '5' --arg '6' --arg '7' --arg '8' --arg '9' --arg '10' --arg '11' --arg '12' --arg '13' --arg '14' --note n
+app method --app-id 5 -f <A1> -o x.tx --method 'a(uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8)void' --arg '0' --arg '1' --arg '2' --arg '3' --arg '4' --arg '5' --arg '6' --arg '7' --arg '8' --arg '9' --arg '10' --arg '11' --arg '12' --arg '13' --arg '14' --arg '15' --note n
+app method --app-id 5 -f <A1> -o x.tx --method 'a(uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8)void' --arg '0' --arg '1' --arg '2' --arg '3' --arg '4' --arg '5' --arg '6' --arg '7' --arg '8' --arg '9' --arg '10' --arg '11' --arg '12' --arg '13' --arg '14' --arg '15' --arg '16' --note n
+app method --app-id 5 -f <A1> -o x.tx --method 'a(uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8)void' --arg '0' --arg '1' --arg '2' --arg '3' --arg '4' --arg '5' --arg '6' --arg '7' --arg '8' --arg '9' --arg '10' --arg '11' --arg '12' --arg '13' --arg '14' --arg '15' --arg '16' --arg '17' --arg '18' --arg '19' --note n
+app method --app-id 5 -f <A1> -o x.tx --method 'a(uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,string)void' --arg '0' --arg '1' --arg '2' --arg '3' --arg '4' --arg '5' --arg '6' --arg '7' --arg '8' --arg '9' --arg '10' --arg '11' --arg '12' --arg '13' --arg '14' --arg '"<a>"' --note n
+app method --app-id 5 -f <A1> -o x.tx --method 'a(uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8)void' --arg '0' --arg '1' --arg '2' --arg '3' --arg '4' --arg '5' --arg '6' --arg '7' --arg '8' --arg '9' --arg '10' --arg '11' --arg '12' --arg '13' --arg '14' --arg 'x' --note n
+app method --app-id 5 -f <A1> -o x.tx --method 'a(uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,uint8,account,asset)void' --arg '0' --arg '1' --arg '2' --arg '3' --arg '4' --arg '5' --arg '6' --arg '7' --arg '8' --arg '9' --arg '10' --arg '11' --arg '12' --arg '13' --arg '14' --arg '<A2>' --arg '7' --note n
+app method --app-id 5 -f <A1> -o x.tx --method 'a(account)void' --arg '<A1>' --note n
+app method --app-id 5 -f <A1> -o x.tx --method 'a(account)void' --arg '<A2>' --note n
 app method --app-id 5 -f <A1> -o x.tx --method 'a(account)void' --arg 'nobody'
-app method --app-id 5 -f <A1> -o x.tx --method 'a(account)void' --arg 'app(7)'
-app method --app-id 5 -f <A1> -o x.tx --method 'a(account)void' --arg ''
+app method --app-id 5 -f <A1> -o x.tx --method 'a(account)void' --arg 'app(7)' --note n
+app method --app-id 5 -f <A1> -o x.tx --method 'a(account)void' --arg '' --note n
 app method --app-id 5 -f <A1> -o x.tx --method 'a(account)void' --arg '<X1>'
-app method --app-id 5 -f <A1> -o x.tx --method 'a(application)void' --arg '7'
-app method --app-id 5 -f <A1> -o x.tx --method 'a(asset)void' --arg '7'
-app method --app-id 5 -f <A1> -o x.tx --method 'a(application)void' --arg '5'
-app method --app-id 5 -f <A1> -o x.tx --method 'a(asset)void' --arg '5'
-app method --app-id 5 -f <A1> -o x.tx --method 'a(application)void' --arg '0'
-app method --app-id 5 -f <A1> -o x.tx --method 'a(asset)void' --arg '0'
+app method --app-id 5 -f <A1> -o x.tx --method 'a(application)void' --arg '7' --note n
+app method --app-id 5 -f <A1> -o x.tx --method 'a(asset)void' --arg '7' --note n
+app method --app-id 5 -f <A1> -o x.tx --method 'a(application)void' --arg '5' --note n
+app method --app-id 5 -f <A1> -o x.tx --method 'a(asset)void' --arg '5' --note n
+app method --app-id 5 -f <A1> -o x.tx --method 'a(application)void' --arg '0' --note n
+app method --app-id 5 -f <A1> -o x.tx --method 'a(asset)void' --arg '0' --note n
 app method --app-id 5 -f <A1> -o x.tx --method 'a(application)void' --arg 'x'
 app method --app-id 5 -f <A1> -o x.tx --method 'a(asset)void' --arg 'x'
 app method --app-id 5 -f <A1> -o x.tx --method 'a(application)void' --arg ''
 app method --app-id 5 -f <A1> -o x.tx --method 'a(asset)void' --arg ''
 app method --app-id 5 -f <A1> -o x.tx --method 'a(application)void' --arg '18446744073709551616'
 app method --app-id 5 -f <A1> -o x.tx --method 'a(asset)void' --arg '18446744073709551616'
-app method --app-id 5 -f <A1> -o x.tx --method 'a(account,asset,application,account,asset,application)void' --arg '<A2>' --arg '7' --arg '8' --arg '<A2>' --arg '9' --arg '5'
-app method --app-id 5 -f <A1> -o x.tx --method 'a(account,asset,application)void' --arg '<A2>' --arg '7' --arg '8' --foreign-app 8,9 --foreign-asset 6,7 --app-account <A3>,<A2>
-app method --app-id 5 -f <A1> -o x.tx --method 'a(account,asset,application)void' --arg '<A2>' --arg '7' --arg '8' --access
-app method --app-id 5 -f <A1> -o x.tx --method 'a(account,asset,application,uint8)void' --arg '<A2>' --arg '7' --arg '8' --arg '3' --access --foreign-app 8,9 --box str:b
-app method -f <A1> -o x.tx --create --approval-prog-raw x.tx --clear-prog-raw x.tx --method "a(application)void" --arg 0
+app method --app-id 5 -f <A1> -o x.tx --method 'a(account,asset,application,account,asset,application)void' --arg '<A2>' --arg '7' --arg '8' --arg '<A2>' --arg '9' --arg '5' --note n
+app method --app-id 5 -f <A1> -o x.tx --method 'a(account,asset,application)void' --arg '<A2>' --arg '7' --arg '8' --foreign-app 8,9 --foreign-asset 6,7 --app-account <A3>,<A2> --note n
+app method --app-id 5 -f <A1> -o x.tx --method 'a(account,asset,application)void' --arg '<A2>' --arg '7' --arg '8' --access --note n
+app method --app-id 5 -f <A1> -o x.tx --method 'a(account,asset,application,uint8)void' --arg '<A2>' --arg '7' --arg '8' --arg '3' --access --foreign-app 8,9 --box str:b --note n
+app method -f <A1> -o x.tx --create --approval-prog-raw x.tx --clear-prog-raw x.tx --method "a(application)void" --arg 0 --note n
 
 == app method: transaction arguments
 !wallets
@@ -516,100 +516,100 @@ clerk send -a 2 -f <A3> -t <A2> --note 2 -o other.tx
 clerk send -a 1 -f <A1> -t <A2> --note 1 -s -o signed.tx
 clerk send -a 1 -t <A2> --note 1 -F ok.teal -o prog.tx
 clerk send -a 1 -t <A2> --note 1 -F ok.teal --salted -o salted.tx
-app call --app-id 6 -f <A1> -o appl.tx
+app call --app-id 6 -f <A1> -o appl.tx --note n
 !cat two.tx pay.tx appl.tx
-clerk group -i two.tx -o grouped.tx
+clerk group -i two.tx -o grouped.tx --note n
 !cat pj.tx pay.tx junk
-app method --app-id 5 -f <A1> --method 'a(pay)void' --arg 'pay.tx' -o x.tx
-app method --app-id 5 -f <A1> --method 'a(txn)void' --arg 'pay.tx' -o x.tx
+app method --app-id 5 -f <A1> --method 'a(pay)void' --arg 'pay.tx' -o x.tx --note n
+app method --app-id 5 -f <A1> --method 'a(txn)void' --arg 'pay.tx' -o x.tx --note n
 app method --app-id 5 -f <A1> --method 'a(appl)void' --arg 'pay.tx' -o x.tx
 app method --app-id 5 -f <A1> --method 'a(axfer)void' --arg 'pay.tx' -o x.tx
 app method --app-id 5 -f <A1> --method 'a(txn)void' --arg 'nosuch' -o x.tx
 app method --app-id 5 -f <A1> --method 'a(txn)void' --arg 'junk' -o x.tx
 app method --app-id 5 -f <A1> --method 'a(txn)void' --arg 'empty' -o x.tx
-app method --app-id 5 -f <A1> --method 'a(txn)void' --arg 'two.tx' -o x.tx
-app method --app-id 5 -f <A1> --method 'a(txn)void' --arg 'pj.tx' -o x.tx
+app method --app-id 5 -f <A1> --method 'a(txn)void' --arg 'two.tx' -o x.tx --note n
+app method --app-id 5 -f <A1> --method 'a(txn)void' --arg 'pj.tx' -o x.tx --note n
 app method --app-id 5 -f <A1> --method 'a(txn)void' --arg 'signed.tx' -o x.tx
-app method --app-id 5 -f <A1> --method 'a(txn)void' --arg 'prog.tx' -o x.tx
-app method --app-id 5 -f <A1> --method 'a(txn)void' --arg 'salted.tx' -o x.tx
-app method --app-id 5 -f <A1> --method 'a(txn)void' --arg 'grouped.tx' -o x.tx
-app method --app-id 5 -f <A1> --method 'a(txn)void' --arg 'other.tx' -o x.tx
-app method --app-id 5 -f <A1> --method 'a(txn)void' --arg 'appl.tx' -o x.tx
+app method --app-id 5 -f <A1> --method 'a(txn)void' --arg 'prog.tx' -o x.tx --note n
+app method --app-id 5 -f <A1> --method 'a(txn)void' --arg 'salted.tx' -o x.tx --note n
+app method --app-id 5 -f <A1> --method 'a(txn)void' --arg 'grouped.tx' -o x.tx --note n
+app method --app-id 5 -f <A1> --method 'a(txn)void' --arg 'other.tx' -o x.tx --note n
+app method --app-id 5 -f <A1> --method 'a(txn)void' --arg 'appl.tx' -o x.tx --note n
 app method --app-id 5 -f <A1> --method 'a(txn)void' --arg '' -o x.tx
-app method --app-id 5 -f <A1> --method 'a(pay,uint8,appl)void' --arg 'pay.tx' --arg '3' --arg 'appl.tx' -o x.tx
-app method --app-id 5 -f <A1> --method 'a(pay,uint8,appl)void' --arg 'pay.tx' --arg '3' --arg 'appl.tx' -s -o x.stx
+app method --app-id 5 -f <A1> --method 'a(pay,uint8,appl)void' --arg 'pay.tx' --arg '3' --arg 'appl.tx' -o x.tx --note n
+app method --app-id 5 -f <A1> --method 'a(pay,uint8,appl)void' --arg 'pay.tx' --arg '3' --arg 'appl.tx' -s -o x.stx --note n
 app method --app-id 5 -f <A1> --method 'a(pay)void' --arg 'other.tx' -s -o x.stx
-app method --app-id 5 -f <A1> --method 'a(pay)void' --arg 'prog.tx' -s -o x.stx
-app method --app-id 5 -f <A1> --method 'a(pay)void' --arg 'salted.tx' -s -o x.stx
+app method --app-id 5 -f <A1> --method 'a(pay)void' --arg 'prog.tx' -s -o x.stx --note n
+app method --app-id 5 -f <A1> --method 'a(pay)void' --arg 'salted.tx' -s -o x.stx --note n
 app method --app-id 5 -f <A1> --method 'a(pay)void' --arg 'signed.tx' -s -o x.stx
-app method --app-id 5 -f <A1> --method 'a(txn,txn,txn,txn,txn,txn,txn,txn,txn,txn,txn,txn,txn,txn,txn,txn)void' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' -o x.tx
-app method --app-id 5 -f <A1> --method 'a(txn,txn,txn,txn,txn,txn,txn,txn,txn,txn,txn,txn,txn,txn,txn)void' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' -o x.tx
-app method --app-id 5 -f <A1> --method 'a(pay)void' --arg 'pay.tx' -N
+app method --app-id 5 -f <A1> --method 'a(txn,txn,txn,txn,txn,txn,txn,txn,txn,txn,txn,txn,txn,txn,txn,txn)void' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' -o x.tx --note n
+app method --app-id 5 -f <A1> --method 'a(txn,txn,txn,txn,txn,txn,txn,txn,txn,txn,txn,txn,txn,txn,txn)void' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' --arg 'pay.tx' -o x.tx --note n
+app method --app-id 5 -f <A1> --method 'a(pay)void' --arg 'pay.tx' -N --note n
 app method --app-id 5 -f <A1> --method 'a(pay)void' --arg 'other.tx' -N
-app method --app-id 5 -f <A1> --method 'a(pay)void' --arg 'prog.tx' -N
+app method --app-id 5 -f <A1> --method 'a(pay)void' --arg 'prog.tx' -N --note n
 
 == app method: sent
 !wallets
 !file a.teal "#pragma version 6\nint 1\n"
-app method --app-id 5 -f <A1> --method 'a()void' -N
-app method --app-id 5 -f <A1> --method 'a()void'
-app method --app-id 5 -f <A1> --method 'a()uint64'
-app method --app-id 5 -f <A1> --method 'a()void' -S <A2> -N
-app method --app-id 5 -f <A1> --method 'a()void' -S nobody -N
+app method --app-id 5 -f <A1> --method 'a()void' -N --note n
+app method --app-id 5 -f <A1> --method 'a()void' --note n
+app method --app-id 5 -f <A1> --method 'a()uint64' --note n
+app method --app-id 5 -f <A1> --method 'a()void' -S <A2> -N --note n
+app method --app-id 5 -f <A1> --method 'a()void' -S nobody -N --note n
 app method --app-id 5 -f <A1> --method 'a()void' -w nosuch
 app method --app-id 5 -f <A3> --method "a()void"
 app method --app-id 5 -f <MSIG> --method "a()void" -N
-app method -f <A1> --method "a()void" --create --approval-prog a.teal --clear-prog a.teal -N
-app method -f <A1> --method "a()void" --create --approval-prog a.teal --clear-prog a.teal
-app method --app-id 5 -f <A1> --method "a()void" --on-completion UpdateApplication --approval-prog a.teal --clear-prog a.teal
-app method --app-id 5 -f <A1> --method "a()void" --on-completion DeleteApplication
+app method -f <A1> --method "a()void" --create --approval-prog a.teal --clear-prog a.teal -N --note n
+app method -f <A1> --method "a()void" --create --approval-prog a.teal --clear-prog a.teal --note n
+app method --app-id 5 -f <A1> --method "a()void" --on-completion UpdateApplication --approval-prog a.teal --clear-prog a.teal --note n
+app method --app-id 5 -f <A1> --method "a()void" --on-completion DeleteApplication --note n
 !answer GET /v2/transactions/pending/ 200 '{"confirmed-round":6,"pool-error":"","txn":{"sig":"AA==","txn":{"type":"appl"}},"application-index":77}'
-app method -f <A1> --method "a()void" --create --approval-prog a.teal --clear-prog a.teal
+app method -f <A1> --method "a()void" --create --approval-prog a.teal --clear-prog a.teal --note n
 !answer GET /v2/transactions/pending/ 200 '{"confirmed-round":6,"pool-error":"","txn":{"sig":"AA==","txn":{"type":"appl"}},"logs":[]}'
-app method --app-id 5 -f <A1> --method 'a()uint64'
-app method --app-id 5 -f <A1> --method 'a()void'
+app method --app-id 5 -f <A1> --method 'a()uint64' --note n
+app method --app-id 5 -f <A1> --method 'a()void' --note n
 !answer GET /v2/transactions/pending/ 200 '{"confirmed-round":6,"pool-error":"","txn":{"sig":"AA==","txn":{"type":"appl"}},"logs":["eA=="]}'
-app method --app-id 5 -f <A1> --method 'a()uint64'
-app method --app-id 5 -f <A1> --method 'a()void'
+app method --app-id 5 -f <A1> --method 'a()uint64' --note n
+app method --app-id 5 -f <A1> --method 'a()void' --note n
 !answer GET /v2/transactions/pending/ 200 '{"confirmed-round":6,"pool-error":"","txn":{"sig":"AA==","txn":{"type":"appl"}},"logs":[""]}'
-app method --app-id 5 -f <A1> --method 'a()uint64'
-app method --app-id 5 -f <A1> --method 'a()void'
+app method --app-id 5 -f <A1> --method 'a()uint64' --note n
+app method --app-id 5 -f <A1> --method 'a()void' --note n
 !answer GET /v2/transactions/pending/ 200 '{"confirmed-round":6,"pool-error":"","txn":{"sig":"AA==","txn":{"type":"appl"}},"logs":["FR98dQ=="]}'
-app method --app-id 5 -f <A1> --method 'a()uint64'
-app method --app-id 5 -f <A1> --method 'a()void'
+app method --app-id 5 -f <A1> --method 'a()uint64' --note n
+app method --app-id 5 -f <A1> --method 'a()void' --note n
 !answer GET /v2/transactions/pending/ 200 '{"confirmed-round":6,"pool-error":"","txn":{"sig":"AA==","txn":{"type":"appl"}},"logs":["FR98dQAAAAAAAAAF"]}'
-app method --app-id 5 -f <A1> --method 'a()uint64'
-app method --app-id 5 -f <A1> --method 'a()void'
+app method --app-id 5 -f <A1> --method 'a()uint64' --note n
+app method --app-id 5 -f <A1> --method 'a()void' --note n
 !answer GET /v2/transactions/pending/ 200 '{"confirmed-round":6,"pool-error":"","txn":{"sig":"AA==","txn":{"type":"appl"}},"logs":["eA==","FR98dQAAAAAAAAAA"]}'
-app method --app-id 5 -f <A1> --method 'a()uint64'
-app method --app-id 5 -f <A1> --method 'a()void'
+app method --app-id 5 -f <A1> --method 'a()uint64' --note n
+app method --app-id 5 -f <A1> --method 'a()void' --note n
 !answer GET /v2/transactions/pending/ 200 '{"confirmed-round":6,"pool-error":"","txn":{"sig":"AA==","txn":{"type":"appl"}},"logs":["FR98dQAAAAAAAAAA","eA=="]}'
-app method --app-id 5 -f <A1> --method 'a()uint64'
-app method --app-id 5 -f <A1> --method 'a()void'
+app method --app-id 5 -f <A1> --method 'a()uint64' --note n
+app method --app-id 5 -f <A1> --method 'a()void' --note n
 !answer GET /v2/transactions/pending/ 200 '{"confirmed-round":6,"pool-error":"","txn":{"sig":"AA==","txn":{"type":"appl"}},"logs":["FR98dQAAAAAAAAAAAA=="]}'
-app method --app-id 5 -f <A1> --method 'a()uint64'
-app method --app-id 5 -f <A1> --method 'a()void'
+app method --app-id 5 -f <A1> --method 'a()uint64' --note n
+app method --app-id 5 -f <A1> --method 'a()void' --note n
 !answer GET /v2/transactions/pending/ 200 '{"confirmed-round":6,"pool-error":"","txn":{"sig":"AA==","txn":{"type":"appl"}},"logs":["FR98dQADYTz/"]}'
-app method --app-id 5 -f <A1> --method 'a()string'
-app method --app-id 5 -f <A1> --method 'a()byte[]'
-app method --app-id 5 -f <A1> --method 'a()(byte,bool)'
+app method --app-id 5 -f <A1> --method 'a()string' --note n
+app method --app-id 5 -f <A1> --method 'a()byte[]' --note n
+app method --app-id 5 -f <A1> --method 'a()(byte,bool)' --note n
 app method --app-id 5 -f <A1> --method 'a()account'
 app method --app-id 5 -f <A1> --method 'a()bogus'
 app method --app-id 5 -f <A1> --method 'a()'
 !answer GET /v2/transactions/pending/ 200 '{"confirmed-round":6,"pool-error":"","txn":{"sig":"AA==","txn":{"type":"appl"}},"logs":null}'
-app method --app-id 5 -f <A1> --method 'a()uint64'
+app method --app-id 5 -f <A1> --method 'a()uint64' --note n
 !answer GET /v2/transactions/pending/ 200 '{"confirmed-round":6,"pool-error":"","txn":{"sig":"AA==","txn":{"type":"appl"}},"logs":7}'
-app method --app-id 5 -f <A1> --method 'a()uint64'
+app method --app-id 5 -f <A1> --method 'a()uint64' --note n
 !answer GET /v2/transactions/pending/ 200 '{"pool-error":"no good","txn":{"sig":"AA==","txn":{"type":"appl"}}}'
-app method --app-id 5 -f <A1> --method 'a()uint64'
+app method --app-id 5 -f <A1> --method 'a()uint64' --note n
 !answer GET /v2/transactions/pending/ 500 '{"message":"down"}'
 !once GET /v2/transactions/pending/ 200 '{"confirmed-round":6,"pool-error":"","txn":{"sig":"AA==","txn":{"type":"appl"}}}'
-app method --app-id 5 -f <A1> --method 'a()uint64'
-app method --app-id 5 -f <A1> --method 'a()uint64'
+app method --app-id 5 -f <A1> --method 'a()uint64' --note n
+app method --app-id 5 -f <A1> --method 'a()uint64' --note n
 !answer POST /v2/transactions$ 400 '{"message":"overspend"}'
-app method --app-id 5 -f <A1> --method 'a()uint64'
+app method --app-id 5 -f <A1> --method 'a()uint64' --note n
 !answer GET /v2/transactions/params$ 500 '{"message":"down"}'
-app method --app-id 5 -f <A1> --method 'a()uint64'
+app method --app-id 5 -f <A1> --method 'a()uint64' --note n
 
 == app: without a data dir
 !raw app call --app-id 5 -f <A1>
@@ -620,5 +620,5 @@ app method --app-id 5 -f <A1> --method 'a()uint64'
 !raw app box info --app-id 5 -n str:a
 !raw -d <DD> -d <HOME> app info --app-id 5
 !rm algod.net
-app info --app-id 5
-app call --app-id 5 -f <A1>
+app info --app-id 5 --note n
+app call --app-id 5 -f <A1> --note n

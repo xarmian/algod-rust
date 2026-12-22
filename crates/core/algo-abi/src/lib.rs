@@ -1115,7 +1115,7 @@ pub fn encode_method_args(args: &[(String, String)]) -> Result<Vec<Vec<u8>>, Str
 /// with the characters escaped that mean something to HTML.
 fn compact_json(json: &[u8]) -> Result<Vec<u8>, String> {
     let (_, value) = json_value(json)
-        .map_err(|e| format!("json: error calling MarshalJSON for type json.RawMessage: {e}"))?;
+        .map_err(|e| format!("json: error calling MarshalJSON for type *jsontext.Value: {e}"))?;
     let mut out = Vec::with_capacity(value.len());
     let mut in_string = false;
     let mut escaped = false;
