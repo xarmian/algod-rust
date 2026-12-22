@@ -434,7 +434,7 @@ fn go_unescape(s: &[u8], mode: Enc) -> Result<Vec<u8>, String> {
 /// printable runes as they are, the usual escapes, `\xNN` for ASCII control
 /// bytes and for every byte of an invalid sequence, `\uNNNN` / `\UNNNNNNNN` for
 /// non-printable runes. Go's `IsPrint` is [`go_is_print`].
-fn go_quote_bytes(mut b: &[u8]) -> String {
+pub(crate) fn go_quote_bytes(mut b: &[u8]) -> String {
     let mut out = String::with_capacity(b.len() + 2);
     out.push('"');
     while !b.is_empty() {
@@ -449,22 +449,7 @@ fn go_quote_bytes(mut b: &[u8]) -> String {
             }
         };
         for c in valid.chars() {
-            match c {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                '\u{7}' => out.push_str("\\a"),
-                '\u{8}' => out.push_str("\\b"),
-                '\u{c}' => out.push_str("\\f"),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                '\u{b}' => out.push_str("\\v"),
-                ' '..='~' => out.push(c),
-                c if (c as u32) < 0x80 => out.push_str(&format!("\\x{:02x}", c as u32)),
-                c if go_is_print(c) => out.push(c),
-                c if (c as u32) < 0x10000 => out.push_str(&format!("\\u{:04x}", c as u32)),
-                c => out.push_str(&format!("\\U{:08x}", c as u32)),
-            }
+            push_escaped(&mut out, c, '"');
         }
         let n = valid.len();
         for byte in &b[n..n + bad] {
@@ -476,13 +461,43 @@ fn go_quote_bytes(mut b: &[u8]) -> String {
     out
 }
 
-fn go_quote(s: &str) -> String {
+pub(crate) fn go_quote(s: &str) -> String {
     go_quote_bytes(s.as_bytes())
+}
+
+/// go's `strconv.QuoteRune` (`%q` of a rune).
+pub(crate) fn go_quote_char(c: char) -> String {
+    let mut out = String::from('\'');
+    push_escaped(&mut out, c, '\'');
+    out.push('\'');
+    out
+}
+
+/// One rune of a text between `quote`s.
+fn push_escaped(out: &mut String, c: char, quote: char) {
+    match c {
+        c if c == quote || c == '\\' => {
+            out.push('\\');
+            out.push(c);
+        }
+        '\u{7}' => out.push_str("\\a"),
+        '\u{8}' => out.push_str("\\b"),
+        '\u{c}' => out.push_str("\\f"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        '\u{b}' => out.push_str("\\v"),
+        ' '..='~' => out.push(c),
+        c if (c as u32) < 0x80 => out.push_str(&format!("\\x{:02x}", c as u32)),
+        c if go_is_print(c) => out.push(c),
+        c if (c as u32) < 0x10000 => out.push_str(&format!("\\u{:04x}", c as u32)),
+        c => out.push_str(&format!("\\U{:08x}", c as u32)),
+    }
 }
 
 /// go 1.27 `unicode.IsPrint` for a rune >= 0x80, from the table the go oracle
 /// wrote (`go_print_table.rs`, `tools/network-oracle`).
-fn go_is_print(c: char) -> bool {
+pub(crate) fn go_is_print(c: char) -> bool {
     let c = c as u32;
     crate::go_print_table::NON_PRINT
         .binary_search_by(|&(lo, hi)| {
@@ -781,6 +796,38 @@ fn go_unescape_keep(s: &str, mode: Enc) -> Result<(Vec<u8>, String), String> {
         s.to_string()
     };
     Ok((value, raw))
+}
+
+/// go's `addr.IsMultiaddr`: a libp2p multiaddr. It starts with `/`, but not
+/// with `//`, which is a scheme-relative URL.
+#[must_use]
+pub fn is_multiaddr(addr: &str) -> bool {
+    starts_as_multiaddr(addr) && crate::go_multiaddr::parse(addr).is_ok()
+}
+
+fn starts_as_multiaddr(addr: &str) -> bool {
+    addr.starts_with('/') && !addr.starts_with("//")
+}
+
+/// go's `ParseHostOrURLOrMultiaddr`: the host of a `host:port` or URL, or the
+/// multiaddr as it is.
+///
+/// # Errors
+///
+/// go refuses the address.
+pub fn parse_host_or_url_or_multiaddr(addr: &str) -> Result<String, AddrParseError> {
+    if starts_as_multiaddr(addr) {
+        return match crate::go_multiaddr::parse(addr) {
+            Ok(_) => Ok(addr.to_string()),
+            Err(why) => Err(AddrParseError::MultiaddrParse(why)),
+        };
+    }
+    Ok(parse_host_or_url(addr)?.host())
+}
+
+/// go's `url.QueryUnescape`.
+pub(crate) fn go_query_unescape(s: &str) -> Result<Vec<u8>, String> {
+    go_unescape(s.as_bytes(), Enc::QueryComponent)
 }
 
 /// go 1.27 `net/url.Parse`, with go's error text (`parse "<url>": <reason>`).

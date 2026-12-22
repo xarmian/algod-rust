@@ -31,40 +31,37 @@
 //! crate's libp2p transport) from the same binary, so a mixed peer-override
 //! list needs the same disambiguation.
 //!
-//! This module lives in `algo-p2p` (not `algo-network`) because multiaddr
-//! validation needs the `multiaddr`/libp2p types already depended on here;
-//! `algo-network` has no multiaddr dependency and doesn't need one — its own
-//! bootstrap entries are always `host:port`.
+//! The parsing itself is in `algo_types::go_url` and `algo_types::go_multiaddr`.
 
-use std::str::FromStr;
+use libp2p::multiaddr::Protocol;
+use libp2p::{Multiaddr, PeerId};
 
-use libp2p::Multiaddr;
+pub use algo_types::go_url::{
+    is_multiaddr, parse_host_or_url, parse_host_or_url_or_multiaddr, AddrParseError,
+};
 
-pub use algo_types::go_url::{parse_host_or_url, AddrParseError};
-
-/// Returns `true` if `addr` looks like (and validates as) a libp2p multiaddr.
+/// go's `multiaddr.NewMultiaddr`, as the type libp2p dials.
 ///
-/// Mirrors go's `IsMultiaddr`: a multiaddr always starts with `/` but not
-/// `//` (which is reserved for scheme-relative URLs, e.g. `//host/path`).
-pub fn is_multiaddr(addr: &str) -> bool {
-    if addr.starts_with('/') && !addr.starts_with("//") {
-        Multiaddr::from_str(addr).is_ok()
-    } else {
-        false
-    }
+/// # Errors
+///
+/// go refuses the address, or it accepts one that this libp2p has no type for
+/// and so could never dial (`/onion3/...` or an unusual peer ID, say).
+pub fn parse_multiaddr(addr: &str) -> Result<Multiaddr, String> {
+    let bytes = algo_types::go_multiaddr::parse(addr)?;
+    Multiaddr::try_from(bytes).map_err(|e| format!("{addr} cannot be dialled: {e}"))
 }
 
-/// Parses `addr` as a `host:port`, full URL, or libp2p multiaddr, returning
-/// the normalized `host:port`/URL host, or the multiaddr string unchanged.
-///
-/// Mirrors go's `ParseHostOrURLOrMultiaddr`.
-pub fn parse_host_or_url_or_multiaddr(addr: &str) -> Result<String, AddrParseError> {
-    if addr.starts_with('/') && !addr.starts_with("//") {
-        return Multiaddr::from_str(addr)
-            .map(|_| addr.to_string())
-            .map_err(|e| AddrParseError::MultiaddrParse(e.to_string()));
+/// go `peer.AddrInfoFromP2pAddr`: the address to dial and the peer ID, which
+/// is the last component. An address that does not end with one names no peer
+/// (`/ip4/.../p2p/<id>/ws`); one before the last belongs to the way there
+/// (`.../p2p/<relay>/p2p-circuit/p2p/<id>`).
+#[must_use]
+pub fn split_peer_id(addr: &Multiaddr) -> (Multiaddr, Option<PeerId>) {
+    let mut base = addr.clone();
+    match base.pop() {
+        Some(Protocol::P2p(peer)) => (base, Some(peer)),
+        _ => (addr.clone(), None),
     }
-    Ok(parse_host_or_url(addr)?.host())
 }
 
 #[cfg(test)]
@@ -254,7 +251,7 @@ mod tests {
     // parse validity/error-shape for the same table of multiaddr strings,
     // and that a valid multiaddr with a `/p2p/<id>` suffix round-trips
     // through parsing unchanged — both of which map directly onto
-    // `Multiaddr::from_str` (the primitive `is_multiaddr` above already
+    // `parse_multiaddr` (the primitive `is_multiaddr` above already
     // wraps), so this ports that behavior instead of a function that
     // doesn't exist here.
     // -------------------------------------------------------------------
@@ -263,7 +260,7 @@ mod tests {
     /// strings; asserts parse success/failure exactly like go's
     /// `PeerInfoFromAddr` (which itself starts with `ma.NewMultiaddr`).
     #[test]
-    fn multiaddr_from_str_matches_peer_info_from_addr_table() {
+    fn parse_multiaddr_matches_peer_info_from_addr_table() {
         let cases: &[(&str, bool)] = &[
             ("/ip4/", false),
             ("/ip4/1.2.3.4/tcp/AAAAAAA", false),
@@ -288,7 +285,7 @@ mod tests {
         ];
 
         for (addr, should_parse) in cases {
-            let result = Multiaddr::from_str(addr);
+            let result = parse_multiaddr(addr);
             assert_eq!(
                 result.is_ok(),
                 *should_parse,
@@ -301,7 +298,7 @@ mod tests {
     /// malformed multiaddr strings, exactly the valid ones parse and the
     /// malformed ones are individually reported.
     #[test]
-    fn multiaddr_from_str_partitions_a_batch_like_peer_info_from_addrs() {
+    fn parse_multiaddr_partitions_a_batch_like_peer_info_from_addrs() {
         let addrs = [
             "/ip4/1.2.3.4/tcp/4041/p2p/AAAAAAA",
             "/ip4/1.2.3.4/tcp/AAAAAAA",
@@ -310,7 +307,7 @@ mod tests {
         ];
 
         let (parsed, malformed): (Vec<_>, Vec<_>) =
-            addrs.iter().partition(|a| Multiaddr::from_str(a).is_ok());
+            addrs.iter().partition(|a| parse_multiaddr(a).is_ok());
 
         assert_eq!(parsed.len(), 2, "expected exactly 2 valid multiaddrs");
         assert_eq!(
@@ -333,7 +330,7 @@ mod tests {
     #[test]
     fn multiaddr_with_peer_id_round_trips_and_extracts_peer_id() {
         let a = "/ip4/192.168.1.1/tcp/8180/p2p/Qmewz5ZHN1AAGTarRbMupNPbZRfg3p5jUGoJ3JYEatJVVk";
-        let ma = Multiaddr::from_str(a).expect("valid multiaddr");
+        let ma = parse_multiaddr(a).expect("valid multiaddr");
         assert_eq!(
             ma.to_string(),
             a,

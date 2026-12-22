@@ -8317,13 +8317,13 @@ pub async fn run(
             .listen_address
             .as_deref()
             .map(|s| {
-                s.parse()
+                algo_p2p::parse_multiaddr(s)
                     .map_err(|e| anyhow::anyhow!("invalid --p2p-listen-address {s:?}: {e}"))
             })
             .transpose()?;
         let mut bootstrap_peers = Vec::with_capacity(resolved_p2p.bootstrap_peers.len());
         for addr in &resolved_p2p.bootstrap_peers {
-            bootstrap_peers.push(addr.parse().map_err(|e| {
+            bootstrap_peers.push(algo_p2p::parse_multiaddr(addr).map_err(|e| {
                 anyhow::anyhow!("invalid --p2p-bootstrap-peers entry {addr:?}: {e}")
             })?);
         }

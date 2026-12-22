@@ -25,7 +25,7 @@
 //! three branches the format strings expose (steady-state,
 //! catchpoint-catchup, consensus-upgrade voting).
 
-use algo_types::go_url::{parse_host_or_url, AddrParseError};
+use algo_types::go_url::parse_host_or_url_or_multiaddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -194,17 +194,6 @@ pub fn verify_peer_dial_arg(peers: &str) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn parse_host_or_url_or_multiaddr(addr: &str) -> Result<(), AddrParseError> {
-    // a multiaddr starts with '/' but not '//' (scheme-relative URL)
-    if addr.starts_with('/') && !addr.starts_with("//") {
-        return match addr.parse::<multiaddr::Multiaddr>() {
-            Ok(_) => Ok(()),
-            Err(e) => Err(AddrParseError::MultiaddrParse(e.to_string())),
-        };
-    }
-    parse_host_or_url(addr).map(|_| ())
 }
 
 fn start_args(flags: &crate::groups::node::StartFlags) -> crate::nodecontrol::StartArgs {
@@ -1639,6 +1628,19 @@ mod tests {
                 "{bad}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn a_refused_multiaddr_is_explained_in_gos_words() {
+        assert_eq!(
+            verify_peer_dial_arg("/ip4/1.2.3.4/tcp/x").unwrap_err(),
+            "Provided peer '/ip4/1.2.3.4/tcp/x' is not a valid peer address : failed to parse \
+             multiaddr: failed to parse multiaddr \"/ip4/1.2.3.4/tcp/x\": invalid value \"x\" for \
+             protocol tcp: failed to parse port addr: strconv.ParseUint: parsing \"x\": invalid syntax"
+        );
+        // go takes these, the Rust `multiaddr` crate does not
+        assert_eq!(verify_peer_dial_arg("/ip4/1.2.3.4/tcp/1/"), Ok(()));
+        assert_eq!(verify_peer_dial_arg("/unix/a/b"), Ok(()));
     }
 
     #[test]

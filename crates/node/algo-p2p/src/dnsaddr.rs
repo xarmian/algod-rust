@@ -26,7 +26,8 @@
 //! value has the form `dnsaddr=<multiaddr>`. A resolved multiaddr whose
 //! first protocol is itself `/dnsaddr/<domain>` is followed recursively
 //! (bounded by [`MAX_HOPS`], matching go's `maxHops = 25`) so a nested
-//! dnsaddr tree is fully expanded into concrete multiaddrs.
+//! dnsaddr tree is fully expanded into concrete multiaddrs. Pinned to go by
+//! `tests/dnsaddr_oracle.rs` (`tools/address-oracle`).
 //!
 //! This is distinct from the existing WS-gossip SRV/phonebook bootstrap in
 //! `algo-network` (`_algobootstrap._tcp.<domain>` SRV records resolved by
@@ -34,19 +35,20 @@
 //! pairs): Algorand's libp2p bootstrap DNS records resolve to full libp2p
 //! multiaddrs (`/ip4/.../tcp/.../p2p/<peer-id>`) via TXT, not SRV.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
 
+use algo_types::go_multiaddr::{self, Component};
 use hickory_resolver::config::{ResolverConfig, ServerGroup, CLOUDFLARE, GOOGLE};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::NetError as ResolveError;
-use hickory_resolver::proto::rr::RData;
+use hickory_resolver::proto::op::Query;
+use hickory_resolver::proto::rr::{RData, Record};
 use hickory_resolver::TokioResolver;
-use libp2p::multiaddr::Protocol;
 use libp2p::Multiaddr;
-use thiserror::Error;
-use tracing::{debug, warn};
+use tracing::debug;
 
 /// Matches go's `Iterate`'s `maxHops = 25` — an upper bound on recursive
 /// `dnsaddr` chasing, to guard against a circular DNS configuration.
@@ -54,39 +56,25 @@ const MAX_HOPS: usize = 25;
 
 const DNSADDR_TXT_PREFIX: &str = "dnsaddr=";
 
-/// Errors produced while resolving a `dnsaddr` bootstrap entry.
-#[derive(Debug, Error)]
-pub enum DnsaddrError {
-    /// Recursive `dnsaddr` resolution exceeded [`MAX_HOPS`] — likely a
-    /// circular reference (go: `Iterate`'s "max hops reached" error).
-    #[error("dnsaddr resolution for {0} exceeded {MAX_HOPS} hops (possible circular reference)")]
-    TooManyHops(String),
+/// The code of the `dnsaddr` protocol.
+const P_DNSADDR: u64 = 56;
 
-    /// All resolver attempts (system, fallback, default) failed.
-    #[error("DNS TXT lookup for _dnsaddr.{domain} failed: system({system}), fallback({fallback}), default({default})")]
-    AllResolversFailed {
-        /// Domain that failed to resolve.
-        domain: String,
-        /// Error from the system resolver.
-        system: String,
-        /// Error from the fallback resolver (or "not configured").
-        fallback: String,
-        /// Error from the default resolver.
-        default: String,
-    },
+/// go-multiaddr-dns `maxResolvedAddrs`: the most addresses one lookup gives.
+const MAX_RESOLVED_ADDRS: usize = 100;
+
+/// One DNS resolver: a TXT lookup that answers, or fails with a message.
+pub trait TxtResolver: Send + Sync {
+    /// The TXT records of `name`.
+    fn lookup<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>>;
 }
 
-/// Trait abstracting `_dnsaddr.<domain>` TXT lookups, for testability.
-///
-/// Returns the raw TXT record values (still `dnsaddr=`-prefixed) rather
-/// than parsed [`Multiaddr`]s — parsing/prefix-stripping happens once in
-/// [`resolve_multiaddrs`] regardless of resolver implementation.
+/// The resolvers to ask, in order of preference (go `ResolveController`).
 pub trait DnsaddrResolver: Send + Sync {
-    /// Look up TXT records for `_dnsaddr.<domain>`.
-    fn resolve_txt(
-        &self,
-        domain: &str,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + '_>>;
+    /// go's `Resolver` and `NextResolver`: every call starts a new pass.
+    fn resolvers(&self) -> Vec<&dyn TxtResolver>;
 }
 
 /// Production [`DnsaddrResolver`] backed by hickory-resolver, following the
@@ -162,53 +150,55 @@ impl HickoryDnsaddrResolver {
         Self::build_resolver(config, validate)
     }
 
-    async fn do_lookup(resolver: &TokioResolver, name: &str) -> Result<Vec<String>, ResolveError> {
-        let lookup = resolver.txt_lookup(name).await?;
-        let values = answers_for_query(lookup.query(), lookup.answers())
-            .filter_map(|record| match &record.data {
-                RData::TXT(txt) => Some(txt),
-                _ => None,
-            })
-            .filter_map(|txt| {
-                let bytes: Vec<u8> = txt
-                    .txt_data
-                    .iter()
-                    .flat_map(|c| c.iter().copied())
-                    .collect();
-                String::from_utf8(bytes).ok()
-            })
-            .collect();
-        Ok(values)
+    async fn do_lookup(resolver: &TokioResolver, name: &str) -> Result<Vec<String>, String> {
+        let lookup = resolver.txt_lookup(name).await.map_err(|e| e.to_string())?;
+        txt_values(
+            lookup.query(),
+            lookup.answers(),
+            resolver.options().validate,
+        )
     }
 }
 
-/// One resolver of the chain: a TXT lookup that either answers or fails with a
-/// message. go's `MultiaddrDNSResolveController` hands out one resolver per
-/// stage (`Resolver` / `NextResolver`).
-pub(crate) trait TxtStage: Send + Sync {
-    fn lookup<'a>(
-        &'a self,
-        name: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>>;
+/// The text of a TXT answer, as go's two resolvers give it.
+///
+/// Validating (`dnssec.Resolver.LookupTXT`): only the queried name's records
+/// count ([`answers_for_query`]), an answer without any is a failed lookup, and
+/// every character-string is a value of its own, with the escapes that
+/// `miekg/dns` reads it with. Not validating (`net.Resolver.LookupTXT`): every
+/// TXT record of the answer counts, so a CNAME is followed, and the
+/// character-strings of a record are joined.
+fn txt_values(query: &Query, answers: &[Record], validated: bool) -> Result<Vec<String>, String> {
+    let txt = |record: &Record| match &record.data {
+        RData::TXT(txt) => Some(txt.txt_data.clone()),
+        _ => None,
+    };
+    if !validated {
+        let joined = answers.iter().filter_map(txt).map(|strings| {
+            let bytes: Vec<u8> = strings.iter().flat_map(|s| s.iter().copied()).collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        });
+        return Ok(joined.collect());
+    }
+    let own: Vec<_> = answers_for_query(query, answers).filter_map(txt).collect();
+    if own.is_empty() {
+        let name = query.name().to_lowercase();
+        return Err(format!("no signature for {name} type TXT in DNS response"));
+    }
+    Ok(own.iter().flatten().map(|s| escape_txt(s)).collect())
 }
 
-/// Try each stage once, in order of preference, starting with the first one:
-/// go v5.1.1 `MultiaddrDNSResolveController` starts a new pass through its
-/// resolvers for every lookup (`Resolver()` resets the position), so a resolver
-/// that failed in an earlier lookup is tried again. Returns the first answer, or
-/// every stage's error in order.
-pub(crate) async fn lookup_txt_chain(
-    name: &str,
-    stages: &[&dyn TxtStage],
-) -> Result<Vec<String>, Vec<String>> {
-    let mut errors = Vec::with_capacity(stages.len());
-    for stage in stages {
-        match stage.lookup(name).await {
-            Ok(values) => return Ok(values),
-            Err(e) => errors.push(e),
+/// `miekg/dns` `unpackString`.
+fn escape_txt(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len());
+    for &b in bytes {
+        match b {
+            b'"' | b'\\' => text.extend(['\\', char::from(b)]),
+            b' '..=b'~' => text.push(char::from(b)),
+            _ => text.push_str(&format!("\\{b:03}")),
         }
     }
-    Err(errors)
+    text
 }
 
 /// A hickory resolver that is built on first use and then kept, so its cache
@@ -238,143 +228,126 @@ impl HickoryStage {
     }
 }
 
-impl TxtStage for HickoryStage {
+impl TxtResolver for HickoryStage {
     fn lookup<'a>(
         &'a self,
         name: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>> {
         Box::pin(async move {
             let resolver = self.get()?;
-            HickoryDnsaddrResolver::do_lookup(&resolver, name)
-                .await
-                .map_err(|e| e.to_string())
+            HickoryDnsaddrResolver::do_lookup(&resolver, name).await
         })
     }
 }
 
 impl DnsaddrResolver for HickoryDnsaddrResolver {
-    fn resolve_txt(
-        &self,
-        domain: &str,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + '_>> {
-        let domain = domain.to_string();
-        Box::pin(async move {
-            let name = format!("_dnsaddr.{domain}");
-            let mut stages: Vec<&dyn TxtStage> = vec![&self.system];
-            if let Some(fallback) = &self.fallback {
-                stages.push(fallback);
-            }
-            stages.push(&self.default);
-            match lookup_txt_chain(&name, &stages).await {
-                Ok(values) => Ok(values),
-                Err(errors) => {
-                    let system = errors.first().cloned().unwrap_or_default();
-                    let default = errors.last().cloned().unwrap_or_default();
-                    let fallback = if self.fallback.is_some() {
-                        errors.get(1).cloned().unwrap_or_default()
-                    } else {
-                        "not configured".to_string()
-                    };
-                    warn!(
-                        domain,
-                        sys_err = system,
-                        fb_err = fallback,
-                        default_err = default,
-                        "dnsaddr TXT lookup failed"
-                    );
-                    Err(DnsaddrError::AllResolversFailed {
-                        domain,
-                        system,
-                        fallback,
-                        default,
-                    }
-                    .to_string())
-                }
-            }
+    fn resolvers(&self) -> Vec<&dyn TxtResolver> {
+        let mut all: Vec<&dyn TxtResolver> = vec![&self.system];
+        if let Some(fallback) = &self.fallback {
+            all.push(fallback);
+        }
+        all.push(&self.default);
+        all
+    }
+}
+
+/// go `isDnsaddr`.
+fn is_dnsaddr(addr: &[Component]) -> bool {
+    addr.first().is_some_and(|c| c.code == P_DNSADDR)
+}
+
+/// go-multiaddr-dns `Resolver.Resolve` of an address that starts with
+/// `/dnsaddr/<domain>`: the addresses in the domain's records. What follows the
+/// domain (`/p2p/<peer-id>`) selects the records that end with it.
+async fn resolve(
+    resolver: &dyn TxtResolver,
+    dnsaddr: &[Component],
+) -> Result<Vec<Vec<Component>>, String> {
+    let (domain, suffix) = (&dnsaddr[0].value, &dnsaddr[1..]);
+    let name = format!("_dnsaddr.{}", String::from_utf8_lossy(domain));
+    let records = resolver.lookup(&name).await?;
+    Ok(records
+        .iter()
+        .filter_map(|txt| {
+            let text = txt.strip_prefix(DNSADDR_TXT_PREFIX)?;
+            go_multiaddr::components(text)
+                .inspect_err(|e| debug!(value = text, error = %e, "ignoring dnsaddr record"))
+                .ok()
         })
-    }
+        .filter(|addr| addr.len() > suffix.len() && addr.ends_with(suffix))
+        .take(MAX_RESOLVED_ADDRS)
+        .collect())
 }
 
-fn is_dnsaddr(maddr: &Multiaddr) -> bool {
-    matches!(maddr.iter().next(), Some(Protocol::Dnsaddr(_)))
-}
-
-fn dnsaddr_domain(maddr: &Multiaddr) -> Option<String> {
-    match maddr.iter().next() {
-        Some(Protocol::Dnsaddr(domain)) => Some(domain.into_owned()),
-        _ => None,
-    }
-}
-
-/// Resolve all concrete (non-`dnsaddr`) multiaddrs reachable from
-/// `/dnsaddr/<domain>`, recursively following any nested `dnsaddr` entries
-/// found along the way.
+/// go `MultiaddrsFromResolver` with `Iterate`: the addresses found by following
+/// `/dnsaddr/<domain>`, and why the search ended early, if it did.
 ///
-/// Go: `dnsaddr.MultiaddrsFromResolver` + `Iterate`. Unlike go's `Iterate`,
-/// a single domain's lookup failure does not abort the whole resolution —
-/// it is logged and skipped, so one broken hop in a bootstrap list does not
-/// take down bootstrap for every other configured domain (the caller,
-/// e.g. an `algo-p2p` bootstrap orchestrator with several configured
-/// domains, calls this once per top-level domain and merges results).
-pub async fn resolve_multiaddrs(domain: &str, resolver: &dyn DnsaddrResolver) -> Vec<Multiaddr> {
-    let mut to_resolve = vec![domain.to_string()];
-    let mut resolved = Vec::new();
-    let mut hops = 0usize;
-
-    while let Some(current) = to_resolve.pop() {
+/// A resolver that fails is not asked again; when the last one has failed, the
+/// domains still to look up are given up.
+pub async fn resolve_multiaddrs(
+    domain: &str,
+    controller: &dyn DnsaddrResolver,
+) -> (Vec<Multiaddr>, Result<(), String>) {
+    let initial = format!("/dnsaddr/{domain}");
+    let mut found = Vec::new();
+    let mut to_resolve = match go_multiaddr::components(&initial) {
+        Ok(addr) => VecDeque::from([addr]),
+        Err(e) => {
+            let why = format!("unable to construct multiaddr for {domain} : {e}");
+            return (found, Err(why));
+        }
+    };
+    let mut resolvers = controller.resolvers().into_iter();
+    let Some(mut resolver) = resolvers.next() else {
+        let why = "passed controller has no resolvers Iterate";
+        return (found, Err(why.into()));
+    };
+    let mut hops = 0;
+    while let Some(current) = to_resolve.front() {
         hops += 1;
         if hops > MAX_HOPS {
-            warn!(
-                domain,
-                hops, "dnsaddr resolution exceeded max hops, stopping"
-            );
-            break;
+            let why = format!("max hops reached while resolving dnsaddr {initial}");
+            return (found, Err(why));
         }
-
-        let txts = match resolver.resolve_txt(&current).await {
-            Ok(txts) => txts,
-            Err(e) => {
-                debug!(domain = %current, error = %e, "dnsaddr TXT lookup failed, skipping");
-                continue;
-            }
-        };
-
-        for txt in txts {
-            let Some(rest) = txt.strip_prefix(DNSADDR_TXT_PREFIX) else {
-                continue;
-            };
-            let maddr: Multiaddr = match rest.parse() {
-                Ok(m) => m,
-                Err(e) => {
-                    debug!(value = rest, error = %e, "malformed dnsaddr TXT value, skipping");
+        let addrs = match resolve(resolver, current).await {
+            Ok(addrs) => addrs,
+            Err(e) => match resolvers.next() {
+                Some(next) => {
+                    resolver = next;
                     continue;
                 }
-            };
-            if is_dnsaddr(&maddr) {
-                if let Some(next_domain) = dnsaddr_domain(&maddr) {
-                    to_resolve.push(next_domain);
-                }
-            } else {
-                resolved.push(maddr);
+                None => return (found, Err(e)),
+            },
+        };
+        to_resolve.pop_front();
+        for addr in addrs {
+            if is_dnsaddr(&addr) {
+                to_resolve.push_back(addr);
+                continue;
+            }
+            // one that this libp2p has no type for could not be dialled
+            let bytes = addr.into_iter().flat_map(|c| c.bytes).collect::<Vec<_>>();
+            match Multiaddr::try_from(bytes) {
+                Ok(addr) => found.push(addr),
+                Err(e) => debug!(error = %e, "ignoring dnsaddr record"),
             }
         }
     }
-
-    resolved
+    (found, Ok(()))
 }
 
-/// The answer records that belong to `query`: those owned by the queried name
+/// The answer records that a validated `query` may use: those owned by the queried name
 /// and of its class. go v5.1.1 binds every DNSSEC answer to its query
 /// (`selectRRSet`, #6783): a response may also carry RRsets of other names
 /// (genuinely signed, e.g. replayed from another bootstrap domain), and
 /// hickory returns the whole answer section unfiltered when the queried name is
 /// present. A CNAME is not followed (go: "rejects a CNAME for a TXT query").
-/// A bootstrap SRV/TXT name served through a CNAME therefore yields nothing, as in
+/// A bootstrap SRV/TXT name served through a CNAME therefore fails, as in
 /// go. Keep in sync with the copy in `algo-network/src/srv_resolver.rs` (algo-p2p cannot depend on algo-network).
 fn answers_for_query<'a>(
-    query: &'a hickory_resolver::proto::op::Query,
-    answers: &'a [hickory_resolver::proto::rr::Record],
-) -> impl Iterator<Item = &'a hickory_resolver::proto::rr::Record> {
+    query: &'a Query,
+    answers: &'a [Record],
+) -> impl Iterator<Item = &'a Record> {
     answers
         .iter()
         .filter(move |r| r.dns_class == query.query_class() && r.name == *query.name())
@@ -403,9 +376,8 @@ mod tests {
     /// of the queried domain.
     #[test]
     fn answers_for_query_keeps_only_the_queried_name() {
-        use hickory_resolver::proto::op::Query;
         use hickory_resolver::proto::rr::rdata::TXT;
-        use hickory_resolver::proto::rr::{Name, Record, RecordType};
+        use hickory_resolver::proto::rr::{Name, RecordType};
         #[allow(deprecated)]
         let txt = |owner: &str, text: &str| {
             Record::from_rdata(
@@ -428,38 +400,43 @@ mod tests {
         );
         assert_eq!(answers_for_query(&query, &[foreign]).count(), 0);
     }
+
+    /// go `dnssec.Resolver.LookupTXT` and `net.Resolver.LookupTXT` read the same
+    /// answer differently.
+    #[test]
+    fn txt_values_are_read_as_the_resolver_in_use_reads_them() {
+        use hickory_resolver::proto::rr::rdata::TXT;
+        use hickory_resolver::proto::rr::{Name, RecordType};
+        let name = |n: &str| Name::from_ascii(n).unwrap();
+        let txt = |owner: &str, strings: Vec<&[u8]>| {
+            Record::from_rdata(
+                name(owner),
+                60,
+                RData::TXT(TXT::try_new(strings.into_iter()).unwrap()),
+            )
+        };
+        let query = Query::query(name("_dnsaddr.Wanted.test."), RecordType::TXT);
+        let own = txt(
+            "_dnsaddr.wanted.test.",
+            vec![b"dnsaddr=/ip4/1.2.3.4", b"/tcp/1", b"a\"\\~ \x1f\x7f\xff"],
+        );
+        let foreign = txt("_dnsaddr.foreign.test.", vec![b"x"]);
+        let answers = [foreign.clone(), own];
+        assert_eq!(
+            txt_values(&query, &answers, true).unwrap(),
+            ["dnsaddr=/ip4/1.2.3.4", "/tcp/1", r#"a\"\\~ \031\127\255"#]
+        );
+        assert_eq!(
+            txt_values(&query, &answers, false).unwrap(),
+            ["x", "dnsaddr=/ip4/1.2.3.4/tcp/1a\"\\~ \u{1f}\u{7f}\u{fffd}"]
+        );
+        // the next resolver is asked, instead of the domain having no records
+        assert_eq!(
+            txt_values(&query, &[foreign], true).unwrap_err(),
+            "no signature for _dnsaddr.wanted.test. type TXT in DNS response"
+        );
+    }
     use super::*;
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-
-    struct MockResolver {
-        // domain -> TXT values
-        records: Mutex<HashMap<String, Vec<String>>>,
-    }
-
-    impl MockResolver {
-        fn new(records: HashMap<String, Vec<String>>) -> Self {
-            Self {
-                records: Mutex::new(records),
-            }
-        }
-    }
-
-    impl DnsaddrResolver for MockResolver {
-        fn resolve_txt(
-            &self,
-            domain: &str,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + '_>> {
-            let result = self
-                .records
-                .lock()
-                .unwrap()
-                .get(domain)
-                .cloned()
-                .ok_or_else(|| "NXDOMAIN".to_string());
-            Box::pin(async move { result })
-        }
-    }
 
     // Go: `TestIsDnsaddr` (`network/p2p/dnsaddr/resolve_test.go`) — direct
     // port of the same table (`is_dnsaddr` is a private fn in this module,
@@ -485,99 +462,13 @@ mod tests {
             ),
         ];
         for (addr, expected) in cases {
-            let maddr: Multiaddr = addr.parse().expect("valid multiaddr");
+            let maddr = go_multiaddr::components(addr).expect("valid multiaddr");
             assert_eq!(
                 is_dnsaddr(&maddr),
                 *expected,
                 "is_dnsaddr({addr}) expected {expected}"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn resolves_concrete_multiaddrs() {
-        let peer_id = libp2p::PeerId::random();
-        let addr = format!("/ip4/1.2.3.4/tcp/4160/p2p/{peer_id}");
-        let mut records = HashMap::new();
-        records.insert(
-            "example.algorand.network".to_string(),
-            vec![format!("dnsaddr={addr}")],
-        );
-        let resolver = MockResolver::new(records);
-
-        let resolved = resolve_multiaddrs("example.algorand.network", &resolver).await;
-        assert_eq!(resolved, vec![addr.parse::<Multiaddr>().unwrap()]);
-    }
-
-    #[tokio::test]
-    async fn ignores_non_dnsaddr_prefixed_txt_records() {
-        let mut records = HashMap::new();
-        records.insert(
-            "example.algorand.network".to_string(),
-            vec!["v=spf1 -all".to_string()],
-        );
-        let resolver = MockResolver::new(records);
-
-        let resolved = resolve_multiaddrs("example.algorand.network", &resolver).await;
-        assert!(resolved.is_empty());
-    }
-
-    #[tokio::test]
-    async fn follows_nested_dnsaddr_entries_recursively() {
-        let peer_id = libp2p::PeerId::random();
-        let leaf_addr = format!("/ip4/5.6.7.8/tcp/4160/p2p/{peer_id}");
-
-        let mut records = HashMap::new();
-        records.insert(
-            "root.algorand.network".to_string(),
-            vec!["dnsaddr=/dnsaddr/leaf.algorand.network".to_string()],
-        );
-        records.insert(
-            "leaf.algorand.network".to_string(),
-            vec![format!("dnsaddr={leaf_addr}")],
-        );
-        let resolver = MockResolver::new(records);
-
-        let resolved = resolve_multiaddrs("root.algorand.network", &resolver).await;
-        assert_eq!(resolved, vec![leaf_addr.parse::<Multiaddr>().unwrap()]);
-    }
-
-    #[tokio::test]
-    async fn missing_domain_resolves_to_empty_not_panic() {
-        let resolver = MockResolver::new(HashMap::new());
-        let resolved = resolve_multiaddrs("nonexistent.invalid", &resolver).await;
-        assert!(resolved.is_empty());
-    }
-
-    #[tokio::test]
-    async fn circular_dnsaddr_chain_terminates_via_max_hops() {
-        let mut records = HashMap::new();
-        records.insert(
-            "a.algorand.network".to_string(),
-            vec!["dnsaddr=/dnsaddr/b.algorand.network".to_string()],
-        );
-        records.insert(
-            "b.algorand.network".to_string(),
-            vec!["dnsaddr=/dnsaddr/a.algorand.network".to_string()],
-        );
-        let resolver = MockResolver::new(records);
-
-        // Must terminate (not hang/loop forever) and not panic.
-        let resolved = resolve_multiaddrs("a.algorand.network", &resolver).await;
-        assert!(resolved.is_empty());
-    }
-
-    #[tokio::test]
-    async fn malformed_multiaddr_is_skipped_not_fatal() {
-        let mut records = HashMap::new();
-        records.insert(
-            "example.algorand.network".to_string(),
-            vec!["dnsaddr=not-a-valid-multiaddr".to_string()],
-        );
-        let resolver = MockResolver::new(records);
-
-        let resolved = resolve_multiaddrs("example.algorand.network", &resolver).await;
-        assert!(resolved.is_empty());
     }
 
     // -------------------------------------------------------------------
@@ -606,7 +497,7 @@ mod tests {
         }
     }
 
-    impl TxtStage for FakeStage {
+    impl TxtResolver for FakeStage {
         fn lookup<'a>(
             &'a self,
             name: &'a str,
@@ -624,9 +515,22 @@ mod tests {
         }
     }
 
-    async fn chain(stages: &[&FakeStage], domain: &str) -> Result<Vec<String>, Vec<String>> {
-        let stages: Vec<&dyn TxtStage> = stages.iter().map(|s| *s as &dyn TxtStage).collect();
-        lookup_txt_chain(&format!("_dnsaddr.{domain}"), &stages).await
+    struct Fakes([FakeStage; 2]);
+
+    impl DnsaddrResolver for Fakes {
+        fn resolvers(&self) -> Vec<&dyn TxtResolver> {
+            self.0.iter().map(|s| s as &dyn TxtResolver).collect()
+        }
+    }
+
+    impl Fakes {
+        async fn resolve(&self, domain: &str) -> Result<usize, String> {
+            let (addrs, ended) = resolve_multiaddrs(domain, self).await;
+            ended.map(|()| addrs.len())
+        }
+        fn lookups(&self) -> [usize; 2] {
+            [self.0[0].lookups(), self.0[1].lookups()]
+        }
     }
 
     /// A lookup after an outage tries the resolvers again instead of failing
@@ -635,26 +539,26 @@ mod tests {
     /// `TestControllerTriesEachResolverPerLookup`).
     #[tokio::test]
     async fn every_lookup_starts_a_new_pass_through_the_resolvers() {
-        let (a, b) = (FakeStage::default(), FakeStage::default());
-        assert!(chain(&[&a, &b], "example.com").await.is_ok());
-        assert_eq!((a.lookups(), b.lookups()), (1, 0));
+        let dns = Fakes(Default::default());
+        let [a, b] = &dns.0;
+        assert_eq!(dns.resolve("example.com").await, Ok(1));
+        assert_eq!(dns.lookups(), [1, 0]);
 
         a.set_down(true);
         b.set_down(true);
-        let err = chain(&[&a, &b], "example.com").await.unwrap_err();
-        assert_eq!(err, vec!["i/o timeout".to_string(); 2]);
-        assert_eq!((a.lookups(), b.lookups()), (2, 1));
+        let down = Err("i/o timeout".to_string());
+        assert_eq!(dns.resolve("example.com").await, down);
+        assert_eq!(dns.lookups(), [2, 1]);
 
         // the outage is over for b only: a is tried first and fails, b answers
-        a.set_down(true);
         b.set_down(false);
-        assert!(chain(&[&a, &b], "example.com").await.is_ok());
-        assert_eq!((a.lookups(), b.lookups()), (3, 2));
+        assert_eq!(dns.resolve("example.com").await, Ok(1));
+        assert_eq!(dns.lookups(), [3, 2]);
 
         // both recovered: the next lookup starts again with a
         a.set_down(false);
-        assert!(chain(&[&a, &b], "example.com").await.is_ok());
-        assert_eq!((a.lookups(), b.lookups()), (4, 2));
+        assert_eq!(dns.resolve("example.com").await, Ok(1));
+        assert_eq!(dns.lookups(), [4, 2]);
     }
 
     /// A failed lookup of the primary bootstrap domain does not prevent the
@@ -662,10 +566,23 @@ mod tests {
     /// (`TestControllerBackupAfterPrimaryFailure`).
     #[tokio::test]
     async fn backup_domain_is_resolved_after_the_primary_failed() {
-        let dns = FakeStage::default();
-        assert!(chain(&[&dns, &dns], "down.example.com").await.is_err());
-        let txts = chain(&[&dns, &dns], "example.com").await.unwrap();
-        assert_eq!(txts.len(), 1);
+        let dns = Fakes(Default::default());
+        assert!(dns.resolve("down.example.com").await.is_err());
+        assert_eq!(dns.resolve("example.com").await, Ok(1));
+    }
+
+    #[tokio::test]
+    async fn a_controller_without_resolvers_is_an_error() {
+        struct None;
+        impl DnsaddrResolver for None {
+            fn resolvers(&self) -> Vec<&dyn TxtResolver> {
+                Vec::new()
+            }
+        }
+        let (found, ended) = resolve_multiaddrs("a.b", &None).await;
+        assert!(found.is_empty());
+        let why = "passed controller has no resolvers Iterate";
+        assert_eq!(ended.unwrap_err(), why);
     }
 
     /// go: "each resolver is created on first use and then reused" (a DNSSEC
@@ -689,9 +606,8 @@ mod tests {
     /// (`TestDnsAddrResolveController`).
     #[test]
     fn fallback_stage_exists_only_when_configured() {
-        assert!(HickoryDnsaddrResolver::new(None).fallback.is_none());
-        assert!(HickoryDnsaddrResolver::new(Some("1.2.3.4".into()))
-            .fallback
-            .is_some());
+        let count = |fallback| HickoryDnsaddrResolver::new(fallback).resolvers().len();
+        assert_eq!(count(None), 2);
+        assert_eq!(count(Some("1.2.3.4".into())), 3);
     }
 }

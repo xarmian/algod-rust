@@ -31,6 +31,7 @@ mod digest;
 pub mod genesis_restore;
 pub mod go_base64;
 mod go_eval_delta;
+pub mod go_multiaddr;
 mod go_print_table;
 pub mod go_url;
 mod header;

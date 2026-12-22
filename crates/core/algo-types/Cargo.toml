@@ -22,4 +22,5 @@ curve25519-dalek.workspace = true
 arbitrary = { version = "1", features = ["derive"], optional = true }
 
 [dev-dependencies]
+flate2.workspace = true
 rmp-serde.workspace = true

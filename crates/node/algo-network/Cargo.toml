@@ -34,7 +34,6 @@ rand.workspace = true
 http.workspace = true
 url.workspace = true
 # the crate libp2p uses, for go's `IsMultiaddr`
-multiaddr = "0.19"
 base64.workspace = true
 ed25519-dalek.workspace = true
 sha2.workspace = true

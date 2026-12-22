@@ -1,0 +1,205 @@
+// Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// algod-rust is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Issue #2898: what go-multiaddr makes of a text: the bytes, or the error.
+// Run by run.sh in go-algorand's network/addr package.
+
+package addr
+
+import (
+	"bufio"
+	"encoding/base32"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"log"
+	"math/rand"
+	"os"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/ipfs/go-cid"
+	"github.com/multiformats/go-multiaddr"
+	mbase "github.com/multiformats/go-multibase"
+	mh "github.com/multiformats/go-multihash"
+	"github.com/multiformats/go-varint"
+)
+
+type multiaddrRow struct {
+	Addr  string `json:"a"`
+	Bytes string `json:"b,omitempty"`
+	Err   string `json:"e,omitempty"`
+}
+
+func TestMultiaddrOracle(t *testing.T) {
+	f, err := os.Create(os.Getenv("MULTIADDR_OUT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	w := bufio.NewWriter(f)
+	defer w.Flush()
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	log.SetOutput(io.Discard)
+	seen := map[string]bool{}
+	one := func(a string) {
+		a = strings.ToValidUTF8(a, "?")
+		if seen[a] {
+			return
+		}
+		seen[a] = true
+		row := multiaddrRow{Addr: a}
+		if m, err := multiaddr.NewMultiaddr(a); err != nil {
+			row.Err = err.Error()
+		} else {
+			row.Bytes = hex.EncodeToString(m.Bytes())
+		}
+		if err := enc.Encode(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := rand.New(rand.NewSource(2898))
+	raw := func(n int) []byte {
+		b := make([]byte, n)
+		r.Read(b)
+		return b
+	}
+
+	// go-multiaddr's own test addresses
+	src, err := os.ReadFile(os.Getenv("MULTIADDR_TESTS"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var all []string
+	for _, m := range regexp.MustCompile("\"[^\"\\n]*\"|`[^`]*`").FindAllString(string(src), -1) {
+		if s, err := strconv.Unquote(m); err == nil {
+			all = append(all, s)
+		}
+	}
+
+	// hashes, in every base, alone and as a CID
+	sum := func(code uint64, n int) []byte {
+		h, _ := mh.Encode(raw(n), code)
+		return h
+	}
+	hashes := [][]byte{sum(mh.SHA2_256, 32), sum(mh.IDENTITY, 36), sum(mh.IDENTITY, 0), sum(mh.SHA2_256, 31), sum(mh.SHA2_256, 5), sum(mh.SHA1, 20), sum(300, 7),
+		append(sum(mh.IDENTITY, 3), 9), sum(mh.IDENTITY, 9)[:7], {}, {0}, {0x80, 0}, {0x80, 0x80}, {0, 0x80}, {0, 0x80, 0},
+		{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1}, {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f, 0}, {0, 0xff, 0xff, 0xff, 0xff, 0x0f},
+		{0, 0xff, 0xff, 0xff, 0xff, 0x07}, {0, 0, 0, 1}, {0x12, 0x20, 1}, {0x12, 0x20}, append([]byte{0x12, 0x20}, raw(33)...)}
+	var datas [][]byte
+	for _, h := range hashes {
+		datas = append(datas, h)
+		for _, codec := range []uint64{cid.Libp2pKey, cid.Raw, 1 << 40} {
+			datas = append(datas, append(append([]byte{1}, varint.ToUvarint(codec)...), h...))
+		}
+		datas = append(datas, append([]byte{2, 0x72}, h...), append([]byte{1, 0x80}, h...), append([]byte{0x81, 0}, h...))
+	}
+	var hashTexts []string
+	bases := []mbase.Encoding{mbase.Identity, mbase.Base2, mbase.Base16, mbase.Base16Upper, mbase.Base32, mbase.Base32Upper, mbase.Base32pad, mbase.Base32padUpper,
+		mbase.Base32hex, mbase.Base32hexUpper, mbase.Base32hexPad, mbase.Base32hexPadUpper, mbase.Base36, mbase.Base36Upper, mbase.Base58BTC, mbase.Base58Flickr,
+		mbase.Base64, mbase.Base64url, mbase.Base64pad, mbase.Base64urlPad, mbase.Base256Emoji}
+	for _, d := range datas {
+		for _, b := range bases {
+			if s, err := mbase.Encode(b, d); err == nil {
+				hashTexts = append(hashTexts, s)
+			}
+		}
+		b58, _ := mbase.Encode(mbase.Base58BTC, d)
+		hashTexts = append(hashTexts, b58[1:], "Qm"+b58[1:], "1"+b58[1:])
+	}
+	hashTexts = append(hashTexts, "7123", "9123", "Rabc", "z", "Z", "k", "k0", "k000", "K", "f", "fa", "fg", "fag", "f0g", "f'0", "f\"0", "fé0", "f\u00a00", "f\x010", "f0'", "0", "01", "0+1010101", "0-0000001", "0-1111111", "02",
+		"0é00000", "0_1", "k'", "ké", "k\"", "k\n", "k\\", "k\u00a0", "k\U000e0001", "k!", "kZz", "z0", "z'", "z\n", "zé", "z\x7f", "Zl", "🚀", "🚀🚀🚀", "🚀🚀x", "🚀🚀🚀é", "x", "xy", "é", "éa", "bé", "b1", "ba", "bab", "baaaaaa", "ca", "ca=", "ca======a",
+		"caa======", "caaa=====", "caaaa====", "caaaaa===", "caaaaaa==", "caaaaaaa=", "caa=====a", "caa======a", "caaaa===", "caa=a====", "caaaaaaaaaa======", "m", "mA", "mAA", "mAA==", "mAAA", "mAAA=", "M", "MA", "MAA", "MAA=", "MAA==", "MAA=A", "MAA==A", "MAAA=", "MAAA=\n",
+		"MAA=\n=\n", "MAA=\n", "M=", "MA=", "m-_", "u-_", "u+/", "U-_==", "Mé", "mA\nA\n", "\x00", "\x00\x00\x00", "mAAA\n", "mAAAA\n")
+
+	dns := []string{"a.b", "", "é.b", "a b", "%41", "x\x01\"\\\u200b\ufeff"}
+	num := []string{"0", "80", "65535", "65536", "-1", "+80", "0x50", "8_0", "", " 1", "0080", "99999999999999999999", "18446744073709551615", "18446744073709551616", "é", "1a", "255", "256"}
+	onion := func(n int, port string) string {
+		return strings.ToLower(base32.StdEncoding.EncodeToString(raw(n))) + ":" + port
+	}
+	o3 := onion(35, "80")
+	garlic64 := base64.NewEncoding("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-~")
+	garlic32 := func(n int) string {
+		return strings.TrimRight(strings.ToLower(base32.StdEncoding.EncodeToString(raw(n))), "=")
+	}
+	g64, g32 := garlic64.EncodeToString(raw(386)), garlic32(32)
+	values := map[string][]string{
+		"ip4": {"1.2.3.4", "0.0.0.0", "256.1.1.1", "1.2.3", "1.2.3.4.5", "01.2.3.4", "1.2.3.004", "::ffff:1.2.3.4", "::1", "", " 1.2.3.4", "1.2.3.4%x", "::ffff:102:304", "1..2.3", "1.2.3.4.", "é"},
+		"ip6": {"::1", "::", "1.2.3.4", "fe80::1%eth0", "fe80::1%", "::ffff:1.2.3.4", "1:2:3:4:5:6:7:8", "1:2:3:4:5:6:7::", "::2:3:4:5:6:7:8", "1:2:3:4:5:6:7:8::", "1::2:3:4:5:6:7:8", "1::2::3", ":1", "1:", "12345::", "00001::", "ABcd::0", "::1.2.3",
+			"::1.2.3.04", "1:2:3:4:5:6:1.2.3.4", "1:2:3:4:5:6:7:1.2.3.4", "1:2:3:4:5:1.2.3.4", "1:2:3:4:5::1.2.3.4", "::1.2.3.4:5", "[::1]", "g::", ":::", "", "::%", "1::%zz"},
+		"ip6zone": {"x", "", "é", "%"}, "ipcidr": num, "tcp": num, "udp": num, "dccp": num, "sctp": num, "memory": num,
+		"dns": dns, "dns4": dns, "dns6": dns, "dnsaddr": dns, "sni": dns,
+		"unix": {"a/b/c", "", "a", "/a", "a//b", "ip4/1.2.3.4", "é b"}, "http-path": {"a%2fb", "%", "%zz", "%2", "a+b", "", "é", "%ff", "tmp%2Fbar?x"},
+		"onion": {onion(10, "80"), onion(10, "0"), onion(10, "x"), onion(10, "65536"), onion(9, "80"), onion(15, "80"), "aaaa", "aaaa:1:2", ":", "a:1", "aaimaq4ygg2iegcı:80", "aaimaq4ygg2iegcſ:80", "aaimaq4ygg2iegcß:80", strings.ToUpper(onion(10, "1")), "aaimaq4\nygg2iegci:80", "aaimaq41ygg2iegc:80"},
+		"onion3": {o3, strings.Replace(o3, ":80", ":0", 1), strings.Replace(o3, ":80", ":", 1), strings.Replace(o3, ":80", "", 1), o3 + ":1", o3[1:], "1" + o3[1:], strings.Replace(o3, ":80", ":65536", 1), strings.ToUpper(o3),
+			strings.Repeat("\n", 8) + o3[8:], strings.Repeat("\r", 16) + o3[16:], o3[:48] + "\n\n\n\n\n\n\n\n:80", o3[:50] + "======:80", o3[:55] + "=:7", o3[:48] + "========:7", strings.Repeat("\n", 24) + o3[24:], strings.Repeat("\n", 48) + o3[48:], strings.Repeat("\n", 56) + ":9",
+			strings.Repeat("ı", 24) + "aaaaaaaa:80", strings.Repeat("ı", 16) + strings.Repeat("a", 24) + ":80", strings.Repeat("ſ", 28) + ":80", strings.Repeat("ı", 24) + strings.Repeat("\n", 8) + ":80", strings.Repeat("ı", 23) + "aaaaaa====:80", strings.Repeat("ı", 22) + "aaaaaaaa====:80", strings.Repeat("ı", 8) + strings.Repeat("a", 40) + ":80"},
+		"garlic64": {g64, g64[:514], g64[:512], g64[:513], g64 + "=", strings.Replace(g64, "=", "", -1), "+" + g64[1:], garlic64.EncodeToString(raw(388)), garlic64.EncodeToString([]byte("abc\xc3\xe2\x82x\xffé")), "AAAA", ""},
+		"garlic32": {g32, garlic32(35), garlic32(34), garlic32(31), garlic32(40), g32[:50], g32[:49], strings.ToUpper(g32), g32[:51] + "1", "a", "aaa", "", "aa======", g32 + "\n", "aaaaaaa\n", "566niximlxdzpanmn4qouucvua3k7neniwss47li5r6ugoertzu"},
+		"p2p":      hashTexts, "ipfs": {"QmYyQSo1c1Ym7orWxLYvCrM2EmxFTANf8wXmmE7DWjhx5N", "QmYy", "x"}, "certhash": hashTexts,
+	}
+	flags := []string{"p2p-circuit", "utp", "udt", "quic", "quic-v1", "webtransport", "http", "https", "p2p-webrtc-direct", "tls", "noise", "ws", "wss", "plaintextv2", "webrtc-direct", "webrtc"}
+	all = append(all, "", "/", "//", "///", "//ip4", "ip4/1.2.3.4", "/x", "/IP4/1.2.3.4", "/é\"\\", "/ip4/1.2.3.4/", "/ip4/1.2.3.4///", "/ip4//1.2.3.4", "/dns//tcp/1", "/unix//", "/unix/a/", "/ip4", "/tcp/", " /ip4/1.2.3.4", "/ip4/1.2.3.4/tcp/1/unix/x/tcp/2")
+	for _, name := range flags {
+		all = append(all, "/"+name, "/"+name+"/"+name, "/"+name+"/x")
+	}
+	names := make([]string, 0, len(values))
+	for name := range values {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		all = append(all, "/"+name)
+		for _, v := range values[name] {
+			all = append(all, "/"+name+"/"+v)
+			if v != "" && name != "p2p" && name != "certhash" {
+				all = append(all, "/"+name+"/"+v+"/ws")
+			}
+		}
+	}
+	for _, a := range all {
+		one(a)
+	}
+
+	// chains, and texts with a few bytes changed
+	component := func() string {
+		if r.Intn(4) == 0 {
+			return "/" + flags[r.Intn(len(flags))]
+		}
+		name := names[r.Intn(len(names))]
+		return "/" + name + "/" + values[name][r.Intn(len(values[name]))]
+	}
+	const odd = "abcz01289=:/.-+%_\n\r\"'~AZQ é"
+	for i := 0; i < 6000; i++ {
+		a := all[r.Intn(len(all))]
+		if r.Intn(2) == 0 {
+			a = component() + component()
+		}
+		b := []byte(a)
+		for k := r.Intn(4); k > 0 && len(b) > 0; k-- {
+			at := r.Intn(len(b))
+			switch r.Intn(4) {
+			case 0:
+				b = append(b[:at], b[at+1:]...)
+			case 1:
+				b = append(b[:at], append([]byte{odd[r.Intn(len(odd))]}, b[at:]...)...)
+			default:
+				b[at] = odd[r.Intn(len(odd))]
+			}
+		}
+		one(string(b))
+	}
+}

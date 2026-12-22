@@ -1,0 +1,188 @@
+// Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// algod-rust is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Issue #2875: which addresses go finds by following dnsaddr records, which
+// peers they name, and which lookups it makes on the way.
+// Run by run.sh in go-algorand's network/p2p/dnsaddr package.
+
+package dnsaddr
+
+import (
+	"bufio"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand"
+	"net"
+	"os"
+	"testing"
+
+	"github.com/libp2p/go-libp2p/core/peer"
+	madns "github.com/multiformats/go-multiaddr-dns"
+)
+
+type dnsaddrRow struct {
+	// the TXT records of each resolver; a name without records fails
+	Resolvers []map[string][]string `json:"resolvers"`
+	Domain    string                `json:"domain"`
+	Lookups   []string              `json:"lookups"`
+	Addrs     []string              `json:"addrs"`
+	// the peer ID and the address to dial of each of Addrs, if go finds one
+	Peers []string `json:"peers"`
+	Err   string   `json:"err"`
+}
+
+type fixedResolver struct {
+	n   int
+	row *dnsaddrRow
+}
+
+func (f fixedResolver) LookupIPAddr(context.Context, string) ([]net.IPAddr, error) {
+	panic("not used")
+}
+
+func (f fixedResolver) LookupTXT(_ context.Context, name string) ([]string, error) {
+	f.row.Lookups = append(f.row.Lookups, fmt.Sprintf("%d %s", f.n, name))
+	records, ok := f.row.Resolvers[f.n][name]
+	if !ok {
+		return nil, fmt.Errorf("resolver %d has no %s", f.n, name)
+	}
+	return records, nil
+}
+
+type fixedController struct {
+	row  *dnsaddrRow
+	next int
+}
+
+func (c *fixedController) NextResolver() Resolver {
+	if c.next == len(c.row.Resolvers) {
+		return nil
+	}
+	r, err := madns.NewResolver(madns.WithDefaultResolver(fixedResolver{c.next, c.row}))
+	if err != nil {
+		panic(err)
+	}
+	c.next++
+	return r
+}
+
+func (c *fixedController) Resolver() Resolver {
+	c.next = 0
+	return c.NextResolver()
+}
+
+func TestDnsaddrOracle(t *testing.T) {
+	f, err := os.Create(os.Getenv("DNSADDR_OUT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	w := bufio.NewWriter(f)
+	defer w.Flush()
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	one := func(domain string, resolvers ...map[string][]string) {
+		row := dnsaddrRow{Resolvers: resolvers, Domain: domain, Lookups: []string{}, Addrs: []string{}, Peers: []string{}}
+		addrs, err := MultiaddrsFromResolver(domain, &fixedController{row: &row})
+		if err != nil {
+			row.Err = err.Error()
+		}
+		for _, a := range addrs {
+			row.Addrs = append(row.Addrs, hex.EncodeToString(a.Bytes()))
+			info, err := peer.AddrInfoFromP2pAddr(a)
+			switch {
+			case errors.Is(err, peer.ErrInvalidAddr):
+				row.Peers = append(row.Peers, "")
+			case err != nil:
+				t.Fatal(err)
+			case len(info.Addrs) == 0:
+				row.Peers = append(row.Peers, info.ID.String()+" ")
+			default:
+				row.Peers = append(row.Peers, info.ID.String()+" "+info.Addrs[0].String())
+			}
+		}
+		if err := enc.Encode(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := rand.New(rand.NewSource(2875))
+	ids := []string{"12D3KooWSH9L2dT6GYUg2HKXDzNiY3tjH75ibU4yJsWVWGaQRZ2x", "QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN", "Qmewz5ZHN1AAGTarRbMupNPbZRfg3p5jUGoJ3JYEatJVVk"}
+	id := func() string { return ids[r.Intn(len(ids))] }
+	host := func() string { return fmt.Sprintf("h%d.net", r.Intn(6)) }
+	ip := func() string { return fmt.Sprintf("/ip4/1.2.3.%d/tcp/%d", r.Intn(4), 1+r.Intn(2)) }
+	record := func() string {
+		switch r.Intn(16) {
+		case 0:
+			return "v=spf1 -all"
+		case 1:
+			return "dnsaddr=not an address"
+		case 2:
+			return "dnsaddr=" + ip()
+		case 3:
+			return "dnsaddr=/p2p/" + id()
+		case 4:
+			return "dnsaddr=/dns4/" + host() + "/tcp/4160/p2p/" + id()
+		case 5:
+			return "dnsaddr=" + ip() + "/p2p/" + id() + "/p2p-circuit/p2p/" + id()
+		case 6:
+			return "dnsaddr=" + ip() + "/p2p/" + id() + "/ws"
+		case 7:
+			return "dnsaddr=/memory/7/p2p/" + id()
+		case 8:
+			return "dnsaddr=/dns4/x.y/dnsaddr/" + host()
+		case 9, 10:
+			return "dnsaddr=/dnsaddr/" + host() + "/p2p/" + id()
+		case 11:
+			return "dnsaddr=/dnsaddr/" + host() + "/tcp/1/p2p/" + id()
+		case 12:
+			return "dnsaddr=/dnsaddr/" + host() + "/"
+		default:
+			return "dnsaddr=" + ip() + "/p2p/" + id()
+		}
+	}
+	for i := 0; i < 1500; i++ {
+		resolvers := make([]map[string][]string, 1+r.Intn(3))
+		for n := range resolvers {
+			resolvers[n] = map[string][]string{}
+			for h := 0; h < 6; h++ {
+				if r.Intn(4) == 0 {
+					continue
+				}
+				records := []string{}
+				for k := r.Intn(5); k > 0; k-- {
+					records = append(records, record())
+				}
+				resolvers[n][fmt.Sprintf("_dnsaddr.h%d.net", h)] = records
+			}
+		}
+		one(host(), resolvers...)
+	}
+	// more records than one lookup may give
+	many := []string{"v=spf1 -all", "dnsaddr=/dnsaddr/h1.net", "dnsaddr=/memory/1"}
+	for i := 0; i < 120; i++ {
+		many = append(many, fmt.Sprintf("dnsaddr=/ip4/9.9.9.%d/tcp/1/p2p/%s", i, id()))
+	}
+	one("h0.net", map[string][]string{"_dnsaddr.h0.net": append(many, "dnsaddr=/dnsaddr/h2.net"), "_dnsaddr.h1.net": {"dnsaddr=" + ip()}, "_dnsaddr.h2.net": {"dnsaddr=" + ip()}})
+	// a chain longer than go follows
+	chain := map[string][]string{}
+	for i := 0; i < 30; i++ {
+		chain[fmt.Sprintf("_dnsaddr.c%d", i)] = []string{fmt.Sprintf("dnsaddr=/ip4/1.1.1.%d/tcp/1", i), fmt.Sprintf("dnsaddr=/dnsaddr/c%d", i+1)}
+	}
+	one("c0", chain)
+	one("c5", chain)
+	one("c8", map[string][]string{}, chain)
+	one("", chain)
+	one("a/tcp/1", map[string][]string{"_dnsaddr.a": {"dnsaddr=/ip4/1.1.1.1/tcp/1", "dnsaddr=/ip4/1.1.1.1/tcp/2", "dnsaddr=/tcp/1"}})
+	one("a/x", chain)
+}

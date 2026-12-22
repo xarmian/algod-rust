@@ -22,7 +22,7 @@
 //!
 //! Matches the behaviour of go-algorand's `tools/network/bootstrap.go`:
 //! resolves `_<service>._<protocol>.<name>` SRV records, stripping trailing
-//! dots from targets and skipping empty targets.
+//! dots from targets.
 //!
 //! The [`SrvResolver`] trait abstracts DNS lookups for testability.
 //! [`HickorySrvResolver`] is the production implementation backed by
@@ -36,8 +36,8 @@ use std::time::Duration;
 use hickory_resolver::config::{ResolverConfig, ResolverOpts, ServerGroup, CLOUDFLARE, GOOGLE};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::{DnsError, NetError as ResolveError};
-use hickory_resolver::proto::op::ResponseCode;
-use hickory_resolver::proto::rr::{RData, RecordType};
+use hickory_resolver::proto::op::{Query, ResponseCode};
+use hickory_resolver::proto::rr::{RData, Record, RecordType};
 use hickory_resolver::TokioResolver;
 use thiserror::Error;
 use tracing::{debug, info, warn};
@@ -206,6 +206,11 @@ pub enum SrvResolveError {
     /// A single resolver attempt failed.
     #[error("DNS SRV lookup failed: {0}")]
     ResolveFailed(#[from] ResolveError),
+
+    /// A validated answer without records of the queried name, which go's
+    /// `selectRRSet` refuses.
+    #[error("no signature for {0} type SRV in DNS response")]
+    NoSignature(String),
 
     /// [`HickorySrvResolver::lookup_srv_via_stage`] was called with
     /// [`ResolverStage::Fallback`] but no fallback address is configured (or
@@ -500,33 +505,10 @@ impl HickorySrvResolver {
     async fn do_lookup(
         resolver: &TokioResolver,
         srv_name: &str,
-    ) -> Result<Vec<SrvRecord>, ResolveError> {
+    ) -> Result<Vec<SrvRecord>, SrvResolveError> {
         let lookup = resolver.srv_lookup(srv_name).await?;
-        let mut records: Vec<SrvRecord> = answers_for_query(lookup.query(), lookup.answers())
-            .filter_map(|record| match &record.data {
-                RData::SRV(srv) => Some(srv),
-                _ => None,
-            })
-            .filter_map(|srv| {
-                let mut target = srv.target.to_string();
-                if target.is_empty() || target == "." {
-                    return None;
-                }
-                // Strip trailing dot (FQDN convention).
-                if target.ends_with('.') {
-                    target.pop();
-                }
-                if target.is_empty() {
-                    return None;
-                }
-                Some(SrvRecord {
-                    target,
-                    port: srv.port,
-                    priority: srv.priority,
-                    weight: srv.weight,
-                })
-            })
-            .collect();
+        let validated = resolver.options().validate;
+        let mut records = srv_records(lookup.query(), lookup.answers(), validated)?;
         sort_and_randomize_srv_records(&mut records);
         Ok(records)
     }
@@ -550,7 +532,7 @@ impl HickorySrvResolver {
             if resolver.options().validate {
                 Self::probe_root_dnskey(resolver, timeouts.probe_attempt).await?;
             }
-            Ok::<_, SrvResolveError>(Self::do_lookup(resolver, srv_name).await?)
+            Self::do_lookup(resolver, srv_name).await
         };
         Self::bound(stage, timeouts.stage).await
     }
@@ -903,8 +885,8 @@ impl HickorySrvResolver {
 /// Resolve SRV records and return `"host:port"` address strings.
 ///
 /// This is the Rust equivalent of go-algorand's `ReadFromSRV` function:
-/// it queries for SRV records, strips trailing dots from targets, skips
-/// empty targets, and formats each record as `"host:port"`.
+/// it queries for SRV records, strips trailing dots from targets, and
+/// formats each record as `"host:port"`.
 pub async fn resolve_addresses(
     resolver: &dyn SrvResolver,
     service: &str,
@@ -923,18 +905,51 @@ pub async fn resolve_addresses(
 // Tests
 // ---------------------------------------------------------------------------
 
-/// The answer records that belong to `query`: those owned by the queried name
+/// The relays of an SRV answer. Validating (go `dnssec.Resolver.LookupSRV`):
+/// only the queried name's records count ([`answers_for_query`]) and an answer
+/// without any is a failed lookup. Not validating (`net.Resolver.LookupSRV`):
+/// every SRV record of the answer counts, so a CNAME is followed.
+fn srv_records(
+    query: &Query,
+    answers: &[Record],
+    validated: bool,
+) -> Result<Vec<SrvRecord>, SrvResolveError> {
+    let srv = |record: &Record| match &record.data {
+        // go `ReadFromSRV` drops one trailing dot; the root target `.` is kept
+        RData::SRV(srv) => {
+            let target = srv.target.to_string();
+            Some(SrvRecord {
+                target: target.strip_suffix('.').unwrap_or(&target).to_string(),
+                port: srv.port,
+                priority: srv.priority,
+                weight: srv.weight,
+            })
+        }
+        _ => None,
+    };
+    if !validated {
+        return Ok(answers.iter().filter_map(srv).collect());
+    }
+    let own: Vec<_> = answers_for_query(query, answers).filter_map(srv).collect();
+    if own.is_empty() {
+        let name = query.name().to_lowercase().to_string();
+        return Err(SrvResolveError::NoSignature(name));
+    }
+    Ok(own)
+}
+
+/// The answer records that a validated `query` may use: those owned by the queried name
 /// and of its class. go v5.1.1 binds every DNSSEC answer to its query
 /// (`selectRRSet`, #6783): a response may also carry RRsets of other names
 /// (genuinely signed, e.g. replayed from another bootstrap domain), and
 /// hickory returns the whole answer section unfiltered when the queried name is
 /// present. A CNAME is not followed (go: "rejects a CNAME for a TXT query").
-/// A bootstrap SRV/TXT name served through a CNAME therefore yields nothing, as in
+/// A bootstrap SRV/TXT name served through a CNAME therefore fails, as in
 /// go. Keep in sync with the copy in `algo-p2p/src/dnsaddr.rs` (algo-p2p cannot depend on algo-network).
 fn answers_for_query<'a>(
-    query: &'a hickory_resolver::proto::op::Query,
-    answers: &'a [hickory_resolver::proto::rr::Record],
-) -> impl Iterator<Item = &'a hickory_resolver::proto::rr::Record> {
+    query: &'a Query,
+    answers: &'a [Record],
+) -> impl Iterator<Item = &'a Record> {
     answers
         .iter()
         .filter(move |r| r.dns_class == query.query_class() && r.name == *query.name())
@@ -962,9 +977,8 @@ mod tests {
     /// used; a signed RRset of another name in the same answer is not.
     #[test]
     fn answers_for_query_keeps_only_the_queried_name() {
-        use hickory_resolver::proto::op::Query;
         use hickory_resolver::proto::rr::rdata::SRV;
-        use hickory_resolver::proto::rr::{Name, Record};
+        use hickory_resolver::proto::rr::Name;
         let srv = |owner: &str, target: &str| {
             Record::from_rdata(
                 Name::from_ascii(owner).unwrap(),
@@ -990,6 +1004,43 @@ mod tests {
             RecordType::SRV,
         );
         assert_eq!(answers_for_query(&query, &[foreign]).count(), 0);
+    }
+
+    /// go `dnssec.Resolver.LookupSRV` and `net.Resolver.LookupSRV` read the same
+    /// answer differently.
+    #[test]
+    fn srv_records_are_read_as_the_resolver_in_use_reads_them() {
+        use hickory_resolver::proto::rr::rdata::SRV;
+        use hickory_resolver::proto::rr::Name;
+        let name = |n: &str| Name::from_ascii(n).unwrap();
+        let srv = |owner: &str, target: &str| {
+            Record::from_rdata(
+                name(owner),
+                60,
+                RData::SRV(SRV::new(1, 2, 4160, name(target))),
+            )
+        };
+        let query = Query::query(name("_algobootstrap._tcp.Wanted.test."), RecordType::SRV);
+        let own = srv("_algobootstrap._tcp.wanted.test.", "relay.wanted.test.");
+        let root = srv("_algobootstrap._tcp.wanted.test.", ".");
+        let foreign = srv("_algobootstrap._tcp.foreign.test.", "relay.foreign.test.");
+        let answers = [foreign.clone(), own, root];
+        let targets = |validated| -> Vec<String> {
+            let records = srv_records(&query, &answers, validated).unwrap();
+            records.into_iter().map(|r| r.target).collect()
+        };
+        assert_eq!(targets(true), ["relay.wanted.test", ""]);
+        assert_eq!(
+            targets(false),
+            ["relay.foreign.test", "relay.wanted.test", ""]
+        );
+        // the next resolver is asked, instead of the domain having no relays
+        assert_eq!(
+            srv_records(&query, &[foreign], true)
+                .unwrap_err()
+                .to_string(),
+            "no signature for _algobootstrap._tcp.wanted.test. type SRV in DNS response"
+        );
     }
     use super::*;
 
@@ -2354,7 +2405,6 @@ mod tests {
     #[test]
     fn probe_error_classification() {
         use hickory_resolver::net::NoRecords;
-        use hickory_resolver::proto::op::Query;
         fn no_records(code: ResponseCode) -> ResolveError {
             ResolveError::from(NoRecords::new(Query::new(), code))
         }

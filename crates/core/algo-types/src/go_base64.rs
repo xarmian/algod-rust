@@ -18,21 +18,47 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! go's `encoding/base64` (`StdEncoding`).
+//! go's `encoding/base64`.
+
+/// An `Encoding`: the last two digits, and whether the text is padded.
+pub(crate) struct Base64 {
+    last: [u8; 2],
+    padded: bool,
+}
+
+impl Base64 {
+    const fn new(last: &[u8; 2], padded: bool) -> Self {
+        Self {
+            last: *last,
+            padded,
+        }
+    }
+    pub(crate) const STD: Self = Self::new(b"+/", true);
+    pub(crate) const URL: Self = Self::new(b"-_", true);
+    pub(crate) const RAW_STD: Self = Self::new(b"+/", false);
+    pub(crate) const RAW_URL: Self = Self::new(b"-_", false);
+    /// The alphabet of i2p addresses.
+    pub(crate) const I2P: Self = Self::new(b"-~", true);
+}
 
 /// go's `base64.StdEncoding.Decode`: the bytes, or the offset of its
 /// `illegal base64 data at input byte N` (`\r` and `\n` are skipped).
 pub fn decode(src: &[u8]) -> Result<Vec<u8>, usize> {
-    fn val(c: u8) -> Option<u8> {
+    decode_with(src, &Base64::STD)
+}
+
+/// [`decode`] with another `Encoding`.
+pub(crate) fn decode_with(src: &[u8], how: &Base64) -> Result<Vec<u8>, usize> {
+    let val = |c: u8| -> Option<u8> {
         match c {
             b'A'..=b'Z' => Some(c - b'A'),
             b'a'..=b'z' => Some(c - b'a' + 26),
             b'0'..=b'9' => Some(c - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
+            _ if c == how.last[0] => Some(62),
+            _ if c == how.last[1] => Some(63),
             _ => None,
         }
-    }
+    };
     let mut out = Vec::new();
     let mut si = 0;
     while si < src.len() {
@@ -45,7 +71,11 @@ pub fn decode(src: &[u8]) -> Result<Vec<u8>, usize> {
                 if j == 0 {
                     return Ok(out); // only newlines were left
                 }
-                return Err(si - j);
+                if j == 1 || how.padded {
+                    return Err(si - j);
+                }
+                dlen = j;
+                break;
             }
             let c = src[si];
             si += 1;
@@ -57,7 +87,7 @@ pub fn decode(src: &[u8]) -> Result<Vec<u8>, usize> {
             if c == b'\n' || c == b'\r' {
                 continue;
             }
-            if c != b'=' {
+            if !how.padded || c != b'=' {
                 return Err(si - 1);
             }
             match j {

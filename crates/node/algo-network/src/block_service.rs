@@ -49,7 +49,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use algo_types::go_url::parse_host_or_url;
+use algo_types::go_url::{is_multiaddr, parse_host_or_url};
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, State};
@@ -196,11 +196,6 @@ impl FallbackEndpoints {
             }
         }
     }
-}
-
-/// go's `addr.IsMultiaddr`: a libp2p multiaddr, which starts with one `/`.
-pub(crate) fn is_multiaddr(s: &str) -> bool {
-    s.starts_with('/') && !s.starts_with("//") && s.parse::<multiaddr::Multiaddr>().is_ok()
 }
 
 // ---------------------------------------------------------------------------

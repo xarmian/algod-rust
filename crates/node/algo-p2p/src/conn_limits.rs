@@ -227,7 +227,7 @@ pub fn is_ip_unspecified(addr: &Multiaddr) -> bool {
 /// triggers the filter, it doesn't abort host construction.
 pub fn needs_address_filter(net_address: &str) -> bool {
     match net_address_to_listen_address(net_address) {
-        Ok(listen_addr) => match listen_addr.parse::<Multiaddr>() {
+        Ok(listen_addr) => match crate::addr::parse_multiaddr(&listen_addr) {
             Ok(ma) => is_ip_unspecified(&ma),
             Err(_) => false,
         },
