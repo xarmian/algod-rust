@@ -38,7 +38,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use algo_agreement::codec::{encode_one_time_signature, one_time_signature_into, ots_is_zero};
+use algo_agreement::codec::{encode_one_time_signature, one_time_signature_into};
 use algo_consensus_crypto::OneTimeSignature;
 use algo_error::AlgoError;
 use algo_types::{go_msgp, Address, Round};
@@ -146,7 +146,7 @@ impl NetPrioResponseSigned {
         let has_response = !self.response.nonce.is_empty();
         let has_round = self.round.0 != 0;
         let has_sender = !self.sender.is_zero();
-        let has_sig = !ots_is_zero(&self.sig);
+        let has_sig = !self.sig.is_empty();
         let fields = [has_response, has_round, has_sender, has_sig];
 
         let mut out = Vec::with_capacity(512);

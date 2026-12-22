@@ -207,6 +207,23 @@ pub struct OneTimeSignature {
     pub pk2_sig: [u8; 64],
 }
 
+impl OneTimeSignature {
+    /// go's `OneTimeSignature{}`.
+    pub const EMPTY: Self = Self {
+        sig: [0; 64],
+        pk: [0; 32],
+        pk_sig_old: [0; 64],
+        pk2: [0; 32],
+        pk1_sig: [0; 64],
+        pk2_sig: [0; 64],
+    };
+
+    /// Whether this is go's `OneTimeSignature{}`.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::EMPTY
+    }
+}
+
 // ── Internal ephemeral subkey ──────────────────────────────────────────────
 
 /// An ephemeral subkey with its signing key and the signatures authenticating it.
@@ -448,30 +465,14 @@ impl OneTimeSignatureSecrets {
     /// Sign a message for a given round.
     ///
     /// The round is decomposed into `batch = round / key_dilution` and
-    /// `offset = round % key_dilution`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `key_dilution` is zero, or if the requested round's batch
-    /// is not available (already deleted or never generated).
-    pub fn sign(&self, msg: &[u8], round: u64, key_dilution: u64) -> OneTimeSignature {
-        self.try_sign(msg, round, key_dilution).unwrap_or_else(|| {
-            panic!(
-                "batch {} out of range [first_batch={}, len={}]",
-                round / key_dilution,
-                self.first_batch,
-                self.batches.len()
-            )
-        })
-    }
-
-    /// [`Self::sign`], or `None` if the round's key was deleted or never
-    /// generated, where go's `Sign` logs and returns an empty signature.
+    /// `offset = round % key_dilution`. When the round's key was deleted or
+    /// never generated the signature is empty, as go's; that is normal for a
+    /// round just agreed on, so a caller checks [`OneTimeSignature::is_empty`].
     ///
     /// # Panics
     ///
     /// Panics if `key_dilution` is zero.
-    pub fn try_sign(&self, msg: &[u8], round: u64, key_dilution: u64) -> Option<OneTimeSignature> {
+    pub fn sign(&self, msg: &[u8], round: u64, key_dilution: u64) -> OneTimeSignature {
         assert!(key_dilution > 0, "key_dilution must be > 0");
 
         let batch = round / key_dilution;
@@ -491,20 +492,20 @@ impl OneTimeSignatureSecrets {
             let signing_key = offset_subkey.signing_key();
             let sig = signing_key.sign(msg);
 
-            return Some(OneTimeSignature {
+            return OneTimeSignature {
                 sig: sig.to_bytes(),
                 pk: offset_subkey.pk,
                 pk_sig_old: [0u8; 64],
                 pk2: self.offsets_pk2,
                 pk1_sig: offset_subkey.pk_sig_new,
                 pk2_sig: self.offsets_pk2_sig,
-            });
+            };
         }
 
         // Case 2: Use a batch subkey directly.
         // Generate a fresh offset subkey on the fly (matching Go's behavior).
         if batch < self.first_batch || batch - self.first_batch >= self.batches.len() as u64 {
-            return None;
+            return OneTimeSignature::EMPTY;
         }
 
         let batch_idx = (batch - self.first_batch) as usize;
@@ -522,14 +523,14 @@ impl OneTimeSignatureSecrets {
         let offset_msg = offset_id_message(&offset_pk, batch, offset);
         let pk1_sig = batch_signing_key.sign(&offset_msg);
 
-        Some(OneTimeSignature {
+        OneTimeSignature {
             sig: sig.to_bytes(),
             pk: offset_pk,
             pk_sig_old: [0u8; 64],
             pk2: batch_subkey.pk,
             pk1_sig: pk1_sig.to_bytes(),
             pk2_sig: batch_subkey.pk_sig_new,
-        })
+        }
     }
 
     /// Delete all ephemeral keys for rounds before `round`, providing forward security.
@@ -1323,28 +1324,16 @@ mod tests {
         secrets.delete_before(0, 0);
     }
 
-    /// Panic when signing for a batch that was never generated.
+    /// go's `Sign` of a round without a key: an empty signature, no panic.
     #[test]
-    #[should_panic(expected = "out of range")]
-    fn sign_panics_out_of_range() {
-        let secrets = OneTimeSignatureSecrets::generate(0, 3);
-        // batch 5 was never generated
-        secrets.sign(b"test", 50, 10);
-    }
-
-    /// After deleting, signing old rounds panics.
-    #[test]
-    #[should_panic(expected = "out of range")]
-    fn sign_after_delete_panics() {
+    fn signing_a_round_without_a_key_is_empty() {
         let mut secrets = OneTimeSignatureSecrets::generate(0, 5);
-        let key_dilution = 10;
-
-        secrets.delete_before(30, key_dilution); // delete batches 0, 1, 2
-
-        // Try to sign in batch 0 (deleted) - but batch 3 is the first now,
-        // and batch 0 would be out of range on the low end.
-        // Round 5 -> batch 0, offset 5 -> out of range
-        secrets.sign(b"test", 5, key_dilution);
+        assert!(secrets.sign(b"test", 50, 10).is_empty()); // never generated
+        assert!(!secrets.sign(b"test", 5, 10).is_empty());
+        secrets.delete_before(33, 10);
+        assert!(secrets.sign(b"test", 5, 10).is_empty()); // deleted batch
+        assert!(secrets.sign(b"test", 32, 10).is_empty()); // deleted offset
+        assert!(!secrets.sign(b"test", 33, 10).is_empty());
     }
 
     /// Large key_dilution (single offset per batch effectively).

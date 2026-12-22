@@ -230,16 +230,6 @@ fn encode_unauthenticated_credential(cred: &UnauthenticatedCredential) -> Vec<u8
     buf
 }
 
-/// Check if a OneTimeSignature is all-zero.
-pub fn ots_is_zero(sig: &OneTimeSignature) -> bool {
-    sig.sig == [0u8; 64]
-        && sig.pk == [0u8; 32]
-        && sig.pk_sig_old == [0u8; 64]
-        && sig.pk2 == [0u8; 32]
-        && sig.pk1_sig == [0u8; 64]
-        && sig.pk2_sig == [0u8; 64]
-}
-
 /// Encode a OneTimeSignature in canonical msgpack format.
 ///
 /// IMPORTANT: Go's OneTimeSignature uses `codec:""` (NOT omitempty),
@@ -287,7 +277,7 @@ pub fn encode_vote(vote: &UnauthenticatedVote) -> Vec<u8> {
 
     let r_encoded = encode_raw_vote(&vote.raw_vote);
     let cred_encoded = encode_unauthenticated_credential(&vote.cred);
-    let sig_zero = ots_is_zero(&vote.sig);
+    let sig_zero = vote.sig.is_empty();
 
     // raw vote is "empty" if it encodes to fixmap(0)
     let r_empty = r_encoded == [0x80];
@@ -341,7 +331,7 @@ fn encode_vote_authenticator(auth: &VoteAuthenticator) -> Vec<u8> {
 
     // Non-omitempty struct: always 3 fields
     // But sig has omitemptycheckstruct at the field level
-    let sig_zero = ots_is_zero(&auth.sig);
+    let sig_zero = auth.sig.is_empty();
 
     let mut count: u8 = 2; // cred and snd always present
     if !sig_zero {
@@ -575,10 +565,8 @@ pub fn encode_compound_message(cm: &CompoundMessage) -> Vec<u8> {
 ///    (`oper`, `oprop`, `sdpf`) and the optional prior vote (`pv`).
 pub fn decode_compound_message(bytes: &[u8]) -> Result<CompoundMessage, CodecError> {
     let _session = go_msgp::decode_session();
-    // Step 1: Decode block fields (skips unknown keys). Use the
-    // rnd-tolerant wrapper so transmittedPayload fixtures with
-    // round=0 (which omit the `rnd` key via omitempty) still parse.
-    let block = decode_block_allowing_missing_rnd(
+    // Step 1: Decode block fields.
+    let block = decode_block_part(
         bytes,
         "agreement.transmittedPayload",
         &[b"oper", b"oprop", b"sdpf", b"pv"],
@@ -816,17 +804,6 @@ fn fixed_into(rd: &mut &[u8], into: &mut [u8]) -> GoResult<()> {
     go_msgp::read_fixed_bytes_into_go_compat(rd, into)
 }
 
-fn zero_ots() -> OneTimeSignature {
-    OneTimeSignature {
-        sig: [0u8; 64],
-        pk: [0u8; 32],
-        pk_sig_old: [0u8; 64],
-        pk2: [0u8; 32],
-        pk1_sig: [0u8; 64],
-        pk2_sig: [0u8; 64],
-    }
-}
-
 fn zero_raw_vote() -> RawVote {
     RawVote {
         sender: Address([0u8; 32]),
@@ -841,7 +818,7 @@ fn zero_vote_authenticator() -> VoteAuthenticator {
     VoteAuthenticator {
         sender: Address([0u8; 32]),
         cred: UnauthenticatedCredential::new([0u8; VRF_PROOF_SIZE]),
-        sig: zero_ots(),
+        sig: OneTimeSignature::EMPTY,
     }
 }
 
@@ -849,7 +826,7 @@ fn zero_equivocation_vote_authenticator() -> EquivocationVoteAuthenticator {
     EquivocationVoteAuthenticator {
         sender: Address([0u8; 32]),
         cred: UnauthenticatedCredential::new([0u8; VRF_PROOF_SIZE]),
-        sigs: [zero_ots(), zero_ots()],
+        sigs: [OneTimeSignature::EMPTY, OneTimeSignature::EMPTY],
         proposals: [BOTTOM, BOTTOM],
     }
 }
@@ -904,7 +881,12 @@ fn credential_into(rd: &mut &[u8], c: &mut UnauthenticatedCredential) -> GoResul
 
 /// `crypto.OneTimeSignature` decoded into `sig`.
 pub fn one_time_signature_into(rd: &mut &[u8], sig: &mut OneTimeSignature) -> GoResult<()> {
-    let mut keys = go_msgp::struct_keys_with(rd, sig, zero_ots, "crypto.OneTimeSignature")?;
+    let mut keys = go_msgp::struct_keys_with(
+        rd,
+        sig,
+        || OneTimeSignature::EMPTY,
+        "crypto.OneTimeSignature",
+    )?;
     while let Some(key) = keys.next(rd)? {
         match key {
             b"p" => fixed_into(rd, &mut sig.pk)?,
@@ -1162,13 +1144,8 @@ pub fn decode_unauthenticated_proposal(
     bytes: &[u8],
 ) -> Result<UnauthenticatedProposal, CodecError> {
     let _session = go_msgp::decode_session();
-    // Step 1: decode block fields (skips unknown keys).
-    //
-    // `Block::decode_from_bytes` requires `rnd` to be present, but
-    // uproposal fixtures where round=0 omit that key via Go's
-    // `omitempty`. Synthesize `rnd: 0` when the key is absent so the
-    // block decoder can complete — round stays Round(0) either way.
-    let block = decode_block_allowing_missing_rnd(
+    // Step 1: decode block fields.
+    let block = decode_block_part(
         bytes,
         "agreement.unauthenticatedProposal",
         &[b"oper", b"oprop", b"sdpf"],
@@ -1183,48 +1160,14 @@ pub fn decode_unauthenticated_proposal(
     Ok(proposal)
 }
 
-/// Run `Block::decode_from_bytes`, with a fallback that synthesizes
-/// `rnd: 0` into the top-level map if the block decoder rejects the
-/// input for the specific reason that `rnd` is missing. Needed because
-/// that decoder hard-requires `rnd`, whereas Go msgp omits zero rounds
-/// via `omitempty` — a legitimate shape for uproposal / transmitted
-/// payload fixtures where round=0.
-///
-/// The fast path (round ≠ 0) is a single call to
-/// `Block::decode_from_bytes` with no extra map traversal — this
-/// matters because `decode_compound_message` is on the network ingest
-/// path (`demux::handle_raw_proposal`) and pre-scanning every proposal
-/// map would add per-packet CPU and amplify proposal-spam.
-fn decode_block_allowing_missing_rnd(
+/// The block fields of a message whose own keys are `extra_keys`.
+fn decode_block_part(
     bytes: &[u8],
     go_type: &'static str,
     extra_keys: &[&[u8]],
 ) -> Result<Block, CodecError> {
-    let decode = |b: &[u8]| Block::decode_as(&mut &b[..], go_type, extra_keys);
-    match decode(bytes) {
-        Ok(block) => Ok(block),
-        Err(first_err) => {
-            // Only attempt the synthesized-`rnd` fallback if the
-            // decoder rejected the input specifically for a missing
-            // `rnd` key. Other failures (malformed bytes, other
-            // missing required fields) propagate unchanged.
-            if !is_missing_rnd_error(&first_err) {
-                return Err(CodecError::Decode(format!(
-                    "block decode: {}",
-                    format_error_chain(&first_err)
-                )));
-            }
-            let patched = inject_rnd_zero(bytes).map_err(|_| {
-                CodecError::Decode(format!("block decode: {}", format_error_chain(&first_err)))
-            })?;
-            decode(&patched).map_err(|retry_err| {
-                CodecError::Decode(format!(
-                    "block decode (rnd synthesized): {}",
-                    format_error_chain(&retry_err)
-                ))
-            })
-        }
-    }
+    Block::decode_as(&mut &bytes[..], go_type, extra_keys)
+        .map_err(|e| CodecError::Decode(format!("block decode: {}", format_error_chain(&e))))
 }
 
 /// Render an error together with its full `source()` chain.
@@ -1243,68 +1186,6 @@ fn format_error_chain<E: std::error::Error + 'static>(err: &E) -> String {
         cur = next;
     }
     out
-}
-
-/// Returns `true` if `err` is the specific error emitted by
-/// `Block::decode_from_bytes` when the top-level msgpack map omits
-/// the required `rnd` key (i.e., Go's `omitempty` dropped it because
-/// round=0). `algo-agreement` doesn't depend on `algo-error` directly
-/// — inspect via the `std::error::Error` trait so we don't need to
-/// add a dep just for pattern-matching.
-fn is_missing_rnd_error<E: std::error::Error + 'static>(err: &E) -> bool {
-    // `Block::decode_from_reader` wraps the diagnostic as
-    // `AlgoError::Codec { source: "Block: missing required 'rnd' field", .. }`.
-    // The Display impl for `AlgoError::Codec` shows only the context
-    // ("rmp_decode"), so walk the chained `source` to detect the
-    // specific case.
-    let mut cur: &(dyn std::error::Error + 'static) = err;
-    loop {
-        if cur.to_string().contains("missing required 'rnd'") {
-            return true;
-        }
-        match cur.source() {
-            Some(next) => cur = next,
-            None => return false,
-        }
-    }
-}
-
-/// Insert a `"rnd" -> 0` entry at the sorted position in a top-level
-/// msgpack map and return the patched bytes.
-fn inject_rnd_zero(bytes: &[u8]) -> Result<Vec<u8>, CodecError> {
-    let mut cursor = Cursor::new(bytes);
-    let map_len = rmp::decode::read_map_len(&mut cursor)
-        .map_err(|e| CodecError::Decode(format!("map header: {e}")))?;
-    let header_end = cursor.position() as usize;
-    let kv_bytes = &bytes[header_end..];
-
-    let mut scan = Cursor::new(kv_bytes);
-    let mut insert_offset = kv_bytes.len();
-    for _ in 0..map_len {
-        let key_start = scan.position() as usize;
-        let key_val = rmpv::decode::read_value(&mut scan)
-            .map_err(|e| CodecError::Decode(format!("key: {e}")))?;
-        if let rmpv::Value::String(ref s) = key_val {
-            if let Some(k) = s.as_str() {
-                if k > "rnd" {
-                    insert_offset = key_start;
-                    break;
-                }
-            }
-        }
-        rmpv::decode::read_value(&mut scan)
-            .map_err(|e| CodecError::Decode(format!("value: {e}")))?;
-    }
-
-    let new_map_len = map_len + 1;
-    let mut buf = Vec::with_capacity(bytes.len() + 8);
-    rmp::encode::write_map_len(&mut buf, new_map_len).unwrap();
-    buf.extend_from_slice(&kv_bytes[..insert_offset]);
-    write_str_key(&mut buf, "rnd");
-    rmp::encode::write_uint(&mut buf, 0).unwrap();
-    buf.extend_from_slice(&kv_bytes[insert_offset..]);
-
-    Ok(buf)
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────
@@ -1362,7 +1243,7 @@ mod tests {
         assert_eq!(decoded.raw_vote.step.0, 0);
         assert!(decoded.raw_vote.proposal.is_bottom());
         assert_eq!(decoded.cred.proof, [0u8; VRF_PROOF_SIZE]);
-        assert!(ots_is_zero(&decoded.sig));
+        assert!(decoded.sig.is_empty());
     }
 
     #[test]
@@ -1434,7 +1315,7 @@ mod tests {
 
         assert_eq!(decoded.raw_vote.sender, Address([0x01; 32]));
         assert_eq!(decoded.raw_vote.round, Round(42));
-        assert!(ots_is_zero(&decoded.sig));
+        assert!(decoded.sig.is_empty());
     }
 
     // ── Bundle round-trip tests ──────────────────────────────────────────

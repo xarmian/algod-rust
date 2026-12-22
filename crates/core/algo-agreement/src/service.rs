@@ -156,15 +156,8 @@ where
     /// pseudonode uses to produce real, cryptographically valid
     /// proposals and votes for each address.
     ///
-    /// An empty map preserves the prior no-local-signing behavior:
-    /// the pseudonode falls back to zero placeholder signatures and
-    /// credentials, which the verifier rejects before they ever reach
-    /// the state machine — so peers / the rest of the protocol never
-    /// see invalid traffic from a local source. All current production
-    /// call sites pass an empty map; the `agreementtest::simulate`
-    /// harness (TASK-90) is the first caller to inject real secrets
-    /// here so the pseudonode can drive multi-round consensus against
-    /// a sortition-aware test ledger.
+    /// For key managers that supply no secrets of their own, as in tests; the
+    /// node passes an empty map. An account without secrets does not vote.
     ///
     /// `Service::start()` forwards each entry into the constructed
     /// `AsyncPseudonode` via the existing
