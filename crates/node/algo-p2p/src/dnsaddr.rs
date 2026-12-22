@@ -44,7 +44,8 @@ use algo_types::go_multiaddr::{self, Component};
 use hickory_resolver::config::{ResolverConfig, ServerGroup, CLOUDFLARE, GOOGLE};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::NetError as ResolveError;
-use hickory_resolver::proto::rr::RData;
+use hickory_resolver::proto::op::Query;
+use hickory_resolver::proto::rr::{RData, Record};
 use hickory_resolver::TokioResolver;
 use libp2p::Multiaddr;
 use tracing::debug;
@@ -149,24 +150,55 @@ impl HickoryDnsaddrResolver {
         Self::build_resolver(config, validate)
     }
 
-    async fn do_lookup(resolver: &TokioResolver, name: &str) -> Result<Vec<String>, ResolveError> {
-        let lookup = resolver.txt_lookup(name).await?;
-        let values = answers_for_query(lookup.query(), lookup.answers())
-            .filter_map(|record| match &record.data {
-                RData::TXT(txt) => Some(txt),
-                _ => None,
-            })
-            .filter_map(|txt| {
-                let bytes: Vec<u8> = txt
-                    .txt_data
-                    .iter()
-                    .flat_map(|c| c.iter().copied())
-                    .collect();
-                String::from_utf8(bytes).ok()
-            })
-            .collect();
-        Ok(values)
+    async fn do_lookup(resolver: &TokioResolver, name: &str) -> Result<Vec<String>, String> {
+        let lookup = resolver.txt_lookup(name).await.map_err(|e| e.to_string())?;
+        txt_values(
+            lookup.query(),
+            lookup.answers(),
+            resolver.options().validate,
+        )
     }
+}
+
+/// The text of a TXT answer, as go's two resolvers give it.
+///
+/// Validating (`dnssec.Resolver.LookupTXT`): only the queried name's records
+/// count ([`answers_for_query`]), an answer without any is a failed lookup, and
+/// every character-string is a value of its own, with the escapes that
+/// `miekg/dns` reads it with. Not validating (`net.Resolver.LookupTXT`): every
+/// TXT record of the answer counts, so a CNAME is followed, and the
+/// character-strings of a record are joined.
+fn txt_values(query: &Query, answers: &[Record], validated: bool) -> Result<Vec<String>, String> {
+    let txt = |record: &Record| match &record.data {
+        RData::TXT(txt) => Some(txt.txt_data.clone()),
+        _ => None,
+    };
+    if !validated {
+        let joined = answers.iter().filter_map(txt).map(|strings| {
+            let bytes: Vec<u8> = strings.iter().flat_map(|s| s.iter().copied()).collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        });
+        return Ok(joined.collect());
+    }
+    let own: Vec<_> = answers_for_query(query, answers).filter_map(txt).collect();
+    if own.is_empty() {
+        let name = query.name().to_lowercase();
+        return Err(format!("no signature for {name} type TXT in DNS response"));
+    }
+    Ok(own.iter().flatten().map(|s| escape_txt(s)).collect())
+}
+
+/// `miekg/dns` `unpackString`.
+fn escape_txt(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len());
+    for &b in bytes {
+        match b {
+            b'"' | b'\\' => text.extend(['\\', char::from(b)]),
+            b' '..=b'~' => text.push(char::from(b)),
+            _ => text.push_str(&format!("\\{b:03}")),
+        }
+    }
+    text
 }
 
 /// A hickory resolver that is built on first use and then kept, so its cache
@@ -203,9 +235,7 @@ impl TxtResolver for HickoryStage {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>> {
         Box::pin(async move {
             let resolver = self.get()?;
-            HickoryDnsaddrResolver::do_lookup(&resolver, name)
-                .await
-                .map_err(|e| e.to_string())
+            HickoryDnsaddrResolver::do_lookup(&resolver, name).await
         })
     }
 }
@@ -306,18 +336,18 @@ pub async fn resolve_multiaddrs(
     (found, Ok(()))
 }
 
-/// The answer records that belong to `query`: those owned by the queried name
+/// The answer records that a validated `query` may use: those owned by the queried name
 /// and of its class. go v5.1.1 binds every DNSSEC answer to its query
 /// (`selectRRSet`, #6783): a response may also carry RRsets of other names
 /// (genuinely signed, e.g. replayed from another bootstrap domain), and
 /// hickory returns the whole answer section unfiltered when the queried name is
 /// present. A CNAME is not followed (go: "rejects a CNAME for a TXT query").
-/// A bootstrap SRV/TXT name served through a CNAME therefore yields nothing, as in
+/// A bootstrap SRV/TXT name served through a CNAME therefore fails, as in
 /// go. Keep in sync with the copy in `algo-network/src/srv_resolver.rs` (algo-p2p cannot depend on algo-network).
 fn answers_for_query<'a>(
-    query: &'a hickory_resolver::proto::op::Query,
-    answers: &'a [hickory_resolver::proto::rr::Record],
-) -> impl Iterator<Item = &'a hickory_resolver::proto::rr::Record> {
+    query: &'a Query,
+    answers: &'a [Record],
+) -> impl Iterator<Item = &'a Record> {
     answers
         .iter()
         .filter(move |r| r.dns_class == query.query_class() && r.name == *query.name())
@@ -346,9 +376,8 @@ mod tests {
     /// of the queried domain.
     #[test]
     fn answers_for_query_keeps_only_the_queried_name() {
-        use hickory_resolver::proto::op::Query;
         use hickory_resolver::proto::rr::rdata::TXT;
-        use hickory_resolver::proto::rr::{Name, Record, RecordType};
+        use hickory_resolver::proto::rr::{Name, RecordType};
         #[allow(deprecated)]
         let txt = |owner: &str, text: &str| {
             Record::from_rdata(
@@ -370,6 +399,42 @@ mod tests {
             RecordType::TXT,
         );
         assert_eq!(answers_for_query(&query, &[foreign]).count(), 0);
+    }
+
+    /// go `dnssec.Resolver.LookupTXT` and `net.Resolver.LookupTXT` read the same
+    /// answer differently.
+    #[test]
+    fn txt_values_are_read_as_the_resolver_in_use_reads_them() {
+        use hickory_resolver::proto::rr::rdata::TXT;
+        use hickory_resolver::proto::rr::{Name, RecordType};
+        let name = |n: &str| Name::from_ascii(n).unwrap();
+        let txt = |owner: &str, strings: Vec<&[u8]>| {
+            Record::from_rdata(
+                name(owner),
+                60,
+                RData::TXT(TXT::try_new(strings.into_iter()).unwrap()),
+            )
+        };
+        let query = Query::query(name("_dnsaddr.Wanted.test."), RecordType::TXT);
+        let own = txt(
+            "_dnsaddr.wanted.test.",
+            vec![b"dnsaddr=/ip4/1.2.3.4", b"/tcp/1", b"a\"\\~ \x1f\x7f\xff"],
+        );
+        let foreign = txt("_dnsaddr.foreign.test.", vec![b"x"]);
+        let answers = [foreign.clone(), own];
+        assert_eq!(
+            txt_values(&query, &answers, true).unwrap(),
+            ["dnsaddr=/ip4/1.2.3.4", "/tcp/1", r#"a\"\\~ \031\127\255"#]
+        );
+        assert_eq!(
+            txt_values(&query, &answers, false).unwrap(),
+            ["x", "dnsaddr=/ip4/1.2.3.4/tcp/1a\"\\~ \u{1f}\u{7f}\u{fffd}"]
+        );
+        // the next resolver is asked, instead of the domain having no records
+        assert_eq!(
+            txt_values(&query, &[foreign], true).unwrap_err(),
+            "no signature for _dnsaddr.wanted.test. type TXT in DNS response"
+        );
     }
     use super::*;
 
