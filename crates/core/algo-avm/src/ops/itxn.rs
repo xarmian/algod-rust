@@ -273,12 +273,6 @@ mod tests {
             ))
         }
 
-        fn num_inner_txns(&self) -> usize {
-            1
-        }
-        fn is_app_mode(&self) -> bool {
-            true
-        }
         fn current_app_id(&self) -> u64 {
             42
         }
@@ -388,14 +382,8 @@ mod tests {
         fn supports_budget_pooling(&self) -> bool {
             true
         }
-        fn is_app_mode(&self) -> bool {
-            true
-        }
         fn current_app_id(&self) -> u64 {
             42
-        }
-        fn num_inner_txns(&self) -> usize {
-            1
         }
     }
 

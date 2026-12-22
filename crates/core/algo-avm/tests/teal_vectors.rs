@@ -59,7 +59,11 @@ fn run_lsig(version: u8, code: &[u8]) -> Result<AvmMachine, algo_error::AlgoErro
         // a sensible value -- this helper intentionally doesn't apply the
         // strict implicit-end shape/type check.
         m.finished = true;
-        m.pass = m.stack.last().is_some_and(|v| v.is_truthy());
+        m.pass = match m.stack.last() {
+            Some(AvmValue::Uint64(v)) => *v != 0,
+            Some(AvmValue::Bytes(b)) => !b.is_empty(),
+            None => false,
+        };
     }
     Ok(m)
 }

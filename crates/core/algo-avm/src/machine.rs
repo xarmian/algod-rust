@@ -96,14 +96,6 @@ impl AvmValue {
             AvmValue::Bytes(_) => crate::arg_gate::BYTES_NAME,
         }
     }
-
-    /// Returns `true` if the value is "truthy" (nonzero uint64 or non-empty bytes).
-    pub fn is_truthy(&self) -> bool {
-        match self {
-            AvmValue::Uint64(v) => *v != 0,
-            AvmValue::Bytes(b) => !b.is_empty(),
-        }
-    }
 }
 
 /// Execution mode for the AVM.
@@ -1009,14 +1001,6 @@ mod tests {
             1,
             "no leaked clone"
         );
-    }
-
-    #[test]
-    fn test_avm_value_truthiness() {
-        assert!(AvmValue::Uint64(1).is_truthy());
-        assert!(!AvmValue::Uint64(0).is_truthy());
-        assert!(AvmValue::Bytes(vec![0]).is_truthy());
-        assert!(!AvmValue::Bytes(vec![]).is_truthy());
     }
 
     #[test]
