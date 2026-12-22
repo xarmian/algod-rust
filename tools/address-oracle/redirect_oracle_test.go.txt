@@ -1,0 +1,80 @@
+// Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// algod-rust is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Issue #2875: where go redirects a block request it cannot answer.
+// Run by run.sh in go-algorand's rpcs package.
+
+package rpcs
+
+import (
+	"bufio"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"testing"
+
+	"github.com/algorand/go-algorand/components/mocks"
+	"github.com/algorand/go-algorand/logging"
+)
+
+type redirectRow struct {
+	Endpoints string     `json:"endpoints"`
+	Method    string     `json:"method"`
+	Replies   []redirect `json:"replies"`
+}
+
+type redirect struct {
+	Redirected  bool   `json:"redirected"`
+	Status      int    `json:"status,omitempty"`
+	Location    string `json:"location,omitempty"`
+	ContentType string `json:"content_type,omitempty"`
+	Body        string `json:"body,omitempty"`
+}
+
+func TestRedirectOracle(t *testing.T) {
+	f, err := os.Create(os.Getenv("REDIRECT_OUT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	w := bufio.NewWriter(f)
+	defer w.Flush()
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	log := logging.NewLogger()
+	log.SetOutput(io.Discard)
+	const ma = "/ip4/127.0.0.1/tcp/2345/p2p/12D3KooWQpNvG9YgKXCVYYBgHAZBpKhnYEEc4JWmTxBMPKpkJjYF"
+	for _, eps := range []string{"", ",", "a.b:1", "a.b:1,c.d:2", "a.b", "http://a.b", "https://a.b:1/", "http://a.b/base", "http://a.b/base/", "http://a.b/x/../y", "http://a.b?q=1", "http://a.b/p?q=é&r=\"<'", "http://a.b/#f",
+		"http://u:p@a.b", " a.b:1", "a.b:1 ", "://badaddress,a.b:1", "://bad", "/foo", "/foo,a.b:1", "//a.b:1", "//a.b/x", ma, ma + ",a.b:1", "/ip4/1.2.3.4", "/ip4/1.2.3", "/dns4/a.b/tcp/1", "/ip4/1.2.3.4/tcp/99999", "ftp://a.b/x", "[::1]:1",
+		"http://a.b/{genesisID}", "http://a.b/é", "http://a.b/a%2fb", "http://A.B:80", "x:y", "http:/x", "ws://a.b:1", "http://é.b", "http://a.b/a b", "a.b:1,,c.d:2", ":80", "http://a.b//x"} {
+		for _, method := range []string{"GET", "HEAD", "POST"} {
+			bs := &BlockService{genesisID: "test-v1", net: &mocks.MockNetwork{GenesisID: "test-v1"}, log: log, fallbackEndpoints: makeFallbackEndpoints(log, eps)}
+			row := redirectRow{Endpoints: eps, Method: method}
+			for i := 0; i < 3; i++ {
+				rec := httptest.NewRecorder()
+				var one redirect
+				one.Redirected = bs.redirectRequest(uint64(100+i), rec, httptest.NewRequest(method, "/v1/test-v1/block/2s", nil))
+				if one.Redirected {
+					one.Status, one.Location, one.ContentType, one.Body = rec.Code, rec.Header().Get("Location"), rec.Header().Get("Content-Type"), rec.Body.String()
+				}
+				if rec.Code != http.StatusTemporaryRedirect && one.Redirected {
+					t.Fatal(rec.Code)
+				}
+				row.Replies = append(row.Replies, one)
+			}
+			if err := enc.Encode(row); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}

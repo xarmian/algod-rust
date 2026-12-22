@@ -33,6 +33,10 @@ use thiserror::Error;
 /// or the HTTP upgrade handshake).
 #[derive(Debug, Error)]
 pub enum WsConnectError {
+    /// The address of the peer does not parse (go `errBadAddr`).
+    #[error("bad address: {0}")]
+    BadAddress(#[from] algo_types::go_url::AddrParseError),
+
     /// DNS resolution failed for the relay address.
     #[error("DNS resolution failed: {0}")]
     DnsFailure(String),

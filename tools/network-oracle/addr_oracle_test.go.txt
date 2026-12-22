@@ -107,7 +107,7 @@ func TestAddrOracle(t *testing.T) {
 
 // TestPrintTableOracle writes the runes >= 0x80 that go's strconv.IsPrint (used by
 // %q) reports as not printable, as ranges, to $NETORACLE_PRINT_OUT (Rust source
-// lines for crates/node/algo-p2p/src/go_print_table.rs).
+// lines for crates/core/algo-types/src/go_print_table.rs).
 func TestPrintTableOracle(t *testing.T) {
 	out := os.Getenv("NETORACLE_PRINT_OUT")
 	if out == "" {

@@ -754,7 +754,7 @@ mod tests {
         let app = make_test_service(ledger);
 
         let req = Request::builder()
-            .uri("/v1/testnet-v1.0/ledger/INVALID")
+            .uri("/v1/testnet-v1.0/ledger/IN-VALID")
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();

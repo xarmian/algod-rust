@@ -602,7 +602,11 @@ pub async fn run(
     ));
 
     if relay_networking_active && !peers.is_empty() {
-        phonebook.replace_peer_list(peers, "cli", RELAY_ROLE);
+        phonebook.replace_peer_list(
+            &algo_network::phonebook::websocket_addresses(peers),
+            "cli",
+            RELAY_ROLE,
+        );
         info!(count = peers.len(), "added initial peer addresses");
     }
 
@@ -614,7 +618,11 @@ pub async fn run(
             match algo_network::phonebook_file::load_phonebook(dir) {
                 Ok(entries) if !entries.is_empty() => {
                     info!(count = entries.len(), "loaded phonebook.json include list");
-                    phonebook.add_persistent_peers(&entries, "phonebook.json", RELAY_ROLE);
+                    phonebook.add_persistent_peers(
+                        &algo_network::phonebook::websocket_addresses(&entries),
+                        "phonebook.json",
+                        RELAY_ROLE,
+                    );
                 }
                 Ok(_) => {}
                 Err(e) => {

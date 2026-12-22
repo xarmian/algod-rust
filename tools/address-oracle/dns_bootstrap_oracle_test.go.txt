@@ -1,0 +1,98 @@
+// Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// algod-rust is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Issue #2875: how go reads a DNSBootstrapID.
+// Run by run.sh in go-algorand's config package.
+
+package config
+
+import (
+	"bufio"
+	"encoding/json"
+	"math/rand"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/algorand/go-algorand/protocol"
+)
+
+type dnsRow struct {
+	ID         string  `json:"id"`
+	Network    string  `json:"network"`
+	Overridden bool    `json:"overridden"`
+	Err        string  `json:"err,omitempty"`
+	Primary    string  `json:"primary,omitempty"`
+	Backup     string  `json:"backup,omitempty"`
+	Dedup      *string `json:"dedup,omitempty"`
+}
+
+func TestDNSBootstrapOracle(t *testing.T) {
+	f, err := os.Create(os.Getenv("DNS_BOOTSTRAP_OUT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	w := bufio.NewWriter(f)
+	defer w.Flush()
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	one := func(id, network string, over bool) {
+		row := dnsRow{ID: id, Network: network, Overridden: over}
+		b, err := parseDNSBootstrap(id, protocol.NetworkID(network), over)
+		if err != nil {
+			row.Err = err.Error()
+		} else {
+			row.Primary, row.Backup = b.PrimarySRVBootstrap, b.BackupSRVBootstrap
+			if b.DedupExp != nil {
+				s := b.DedupExp.String()
+				row.Dedup = &s
+			}
+		}
+		if err := enc.Encode(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, n := range []string{"mainnet", "testnet", "devnet", "betanet", "alphanet", "", "Net X", "a/b", "a?backup=x"} {
+		for _, over := range []bool{false, true} {
+			one(GetDefaultLocal().DNSBootstrapID, n, over)
+			one("<network>.example.org", n, over)
+			one("<NETWORK>.Example.org?backup=<Network>.b.org", n, over)
+		}
+	}
+	hosts := []string{"<network>.algorand.network", "Example.COM", "a.b:4160", "a.b:x", "a.b:", "https://a.b", "http://a.b:80", "HTTPS://A.B/", "//a.b", "/a.b", "",
+		" a.b ", "\u00a0a.b\u0085", "user@a.b", "u:p@a.b", "a.b/path", "a.b//x", "é.example", "a_b.c", "a b.c", "a%41.b", "a%zz.b", "%61.b", "[::1]", "[::1]:80", "[::1", "::1",
+		"1.2.3", "0x7f.1", "a..b", "ftp://a.b", "x:y", "mailto:a.b", "a.b#frag", "a\\b", "a<b>c", "\"q\"", "a.b\n", "a\tb", "xn--e1afmkfd.com", "a.b:99999", "*", "https://", "https:///x", "file:///x", "İ.b"}
+	backups := []string{"", "?", "?backup=", "?backup=b.org", "?backup=<network>.b.org", "?backup=B.org&backup=c.org", "?BACKUP=b.org", "?backup=b%2eorg", "?backup=b%zzorg", "?backup=b+org",
+		"?backup=b;org", "?x=1&backup=b.org", "?backup", "?&&backup=b.org&", "?backup=%ff", "?a%=1&backup=b", "?=x&backup=b.org#f", "?backup=b.org?x", "?backup=é.org"}
+	dedups := []string{"", "&dedup=", "&dedup=<name>", "&dedup=<name>.", "&dedup=<name>.algorand-<network>.(net|network)", "&dedup=x<name>", "&dedup=<name>.<name>.x", "&dedup=<name><name>", "&dedup=(", "&dedup=)",
+		"&dedup=a)(b", "&dedup=[a-", "&dedup=%5cd%7b1,2%7d", "&dedup=a**", "&dedup=a%2b", "&dedup=a+b", "&dedup=(?i)x", "&dedup=(?P<n>x)", "&dedup=(?<n>x)", "&dedup=(?=x)", "&dedup=%5c1", "&dedup=a{1001}",
+		"&dedup=a{,3}", "&dedup=a{2,1}", "&dedup=%5cpz", "&dedup=%5cpl", "&dedup=%5cq.%5ce", "&dedup=[[:alpha:]]", "&dedup=[[:foo:]]", "&dedup=x&dedup=(", "&dedup=[a&&b]", "&dedup=[a--b]", "&dedup=[]a]", "&dedup=a{", "&dedup=%ff",
+		"&dedup=[z-a]", "&dedup=%5cz", "&dedup=%5cc", "&dedup=[[a]", "&dedup=<name>x.<name>y"}
+	for _, h := range hosts {
+		for _, b := range backups {
+			one(h+b, "mainnet", true)
+		}
+	}
+	for _, d := range dedups {
+		one("a.org?backup=b.org"+d, "mainnet", true)
+		one("a.org?"+strings.TrimPrefix(d, "&"), "mainnet", true)
+	}
+	r := rand.New(rand.NewSource(2875))
+	const odd = "abc<>%&?#/:;=@[]() .-_~!$'*+,\"\\^`{|}"
+	for i := 0; i < 1500; i++ {
+		b := []byte(hosts[r.Intn(len(hosts))] + backups[r.Intn(len(backups))] + dedups[r.Intn(len(dedups))])
+		if len(b) > 0 && r.Intn(2) == 0 {
+			b[r.Intn(len(b))] = odd[r.Intn(len(odd))]
+		}
+		one(strings.ToValidUTF8(string(b), "?"), "testnet", true)
+	}
+}

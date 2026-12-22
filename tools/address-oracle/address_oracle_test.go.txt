@@ -1,0 +1,104 @@
+// Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// algod-rust is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Issue #2875: what go makes of the address of a peer.
+// Run by run.sh in go-algorand's network package.
+
+package network
+
+import (
+	"bufio"
+	"encoding/json"
+	"io"
+	"math/rand"
+	"net/http"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/algorand/go-algorand/logging"
+	"github.com/algorand/go-algorand/network/addr"
+)
+
+type addressRow struct {
+	Addr     string `json:"addr"`
+	Err      string `json:"err,omitempty"`
+	URL      string `json:"url,omitempty"`
+	Hostname string `json:"hostname,omitempty"`
+	Gossip   string `json:"gossip,omitempty"`
+	HTTP     string `json:"http,omitempty"`
+}
+
+type captureTransport struct{ url string }
+
+func (c *captureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	c.url = r.URL.String()
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(""))}, nil
+}
+
+func TestAddressOracle(t *testing.T) {
+	f, err := os.Create(os.Getenv("ADDRESS_OUT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	w := bufio.NewWriter(f)
+	defer w.Flush()
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	log := logging.NewLogger()
+	log.SetOutput(io.Discard)
+	wn := &WebsocketNetwork{log: log, genesisInfo: GenesisInfo{GenesisID: "test-v1"}}
+	one := func(a string) {
+		row := addressRow{Addr: a}
+		u, err := addr.ParseHostOrURL(a)
+		if err != nil {
+			row.Err = err.Error()
+		} else {
+			row.URL, row.Hostname = u.String(), u.Hostname()
+			row.Gossip, _ = wn.addrToGossipAddr(a)
+			c := &captureTransport{}
+			req, _ := http.NewRequest("GET", "/v1/test-v1/block/1a", nil)
+			if _, err := (&HTTPPAddressBoundTransport{a, c}).RoundTrip(req); err != nil {
+				t.Fatal(err)
+			}
+			row.HTTP = c.url
+		}
+		if err := enc.Encode(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	schemes := []string{"", "http://", "https://", "ws://", "wss://", "HTTP://", "ftp://", "//", "://", "http:", "http:/", "x:"}
+	hosts := []string{"a.b:4160", "a.b", "A.B:80", "1.2.3.4:4160", "[::1]:4160", "[::1]", "::1", "[fe80::1%25en0]:1", "", ":80", "a.b:", "a.b:x", "u@a.b:1", "u:p%40@a.b", "u:@a.b", "@a.b",
+		"é.b:1", "a%41.b", "a%c3%a9.b", "a%ff.b:1", "a b:1", "a_b:1", "a<b>\"c:1", "a!$&'()*+,;=b:1", " a.b:1", "a.b:1 "}
+	paths := []string{"", "/", "/x", "/x/", "//x", "/x/../y", "/../..", "/./x", "/a%2fb", "/a%41", "/é", "/a b", "/a%zz", "/a:b", "/a[b]", "/a;b=c,d", "/{genesisID}", "/a!'()*", "/\"<>^`{|}\\", "*", "/*",
+		"?", "?q=1", "/x?q=é&b;c", "/x?", "/x??", "#f", "#", "/x#a%41", "/x#a b\"<é!", "/x?q#f?g", "/x#%zz", "/a%20b", "/a+b", "/%2e%2e/x", "/~x@y$z&"}
+	for _, s := range schemes {
+		for _, h := range hosts {
+			one(s + h)
+		}
+	}
+	for _, s := range []string{"", "http://", "https://", "x:", "x:/"} {
+		for _, p := range paths {
+			one(s + "a.b:1" + p)
+			one(s + p)
+		}
+	}
+	const odd = "abc<>%&?#/:;=@[]() .-_~!$'*+,\"\\^`{|}0123\t"
+	r := rand.New(rand.NewSource(2875))
+	for i := 0; i < 3000; i++ {
+		b := []byte(schemes[r.Intn(len(schemes))] + hosts[r.Intn(len(hosts))] + paths[r.Intn(len(paths))])
+		for k := r.Intn(3); k > 0 && len(b) > 0; k-- {
+			b[r.Intn(len(b))] = odd[r.Intn(len(odd))]
+		}
+		one(strings.ToValidUTF8(string(b), "?"))
+	}
+}

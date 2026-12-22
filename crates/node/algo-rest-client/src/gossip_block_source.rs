@@ -812,15 +812,10 @@ impl CatchupFetchPass {
     }
 }
 
-/// The root URL of a phonebook address: go's `rpcs.FormatBlockQuery` joins
-/// the block path to the peer's address, an `http://` URL unless the
-/// address names its scheme.
+/// The root URL of a phonebook address (go `HTTPPAddressBoundTransport`). One
+/// that does not parse is left for the client to refuse.
 fn http_root_url(addr: &str) -> String {
-    if addr.starts_with("http://") || addr.starts_with("https://") {
-        addr.to_string()
-    } else {
-        format!("http://{addr}")
-    }
+    algo_types::go_url::http_peer_url(addr, "").unwrap_or_else(|_| addr.to_string())
 }
 
 /// go's `HTTPFetcher.getBlockBytes` (`catchup/universalFetcher.go:225-288`)

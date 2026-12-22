@@ -49,15 +49,15 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
+use algo_types::go_url::parse_host_or_url;
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::any;
 use axum::Router;
-use http::{Extensions, StatusCode};
+use http::{Extensions, Method, StatusCode};
 use http_body::Body as HttpBody;
-use url::Url;
 
 use crate::agreement_network::message_source;
 use crate::block_fetcher::decode_round_from_uvarint;
@@ -126,25 +126,13 @@ const MEMORY_AT_CAPACITY_ERR_MSG: &str = "block service memory over capacity";
 // configured fallback endpoint in round-robin order rather than answering
 // 404/503 directly — issue #955.
 //
-// Deliberate simplification vs. go: go's `addr.ParseHostOrURL` accepts a
-// handful of Go-`net/url`-specific quirky inputs (bare "host:port",
-// scheme-relative "//host", multiaddr strings for the libp2p transport) and
-// re-validates each configured endpoint lazily *at redirect time*, silently
-// falling back to "no redirect" for that one request if parsing fails. This
-// port instead validates once at construction time and drops any entry
-// that can't be turned into a usable HTTP(S) redirect target, which is
-// behaviorally equivalent for well-formed configuration (the common case)
-// while being simpler to reason about; a misconfigured entry is surfaced
-// immediately via a `tracing::warn!` at startup rather than silently
-// degrading a single request. Multiaddr-style entries (`/ip4/.../p2p/...`)
-// are recognized but always dropped here: `algo-p2p` doesn't yet expose the
-// registration point this classic-transport service would need to build a
-// meaningful redirect target for one (tracked as a follow-up to issue
-// #955).
+// Each endpoint is an address as go's `ParseHostOrURL` reads it, kept as the
+// URL it stands for, or a multiaddr. go redirects a request that comes to a
+// multiaddr entry to the same path without a host; so does this.
 
 /// Round-robin list of configured fallback (redirect target) endpoints.
 struct FallbackEndpoints {
-    endpoints: Vec<Url>,
+    endpoints: Vec<String>,
     next: AtomicUsize,
 }
 
@@ -156,44 +144,31 @@ impl FallbackEndpoints {
         }
     }
 
-    /// Parse go's `BlockServiceCustomFallbackEndpoints` config string (a
-    /// comma-delimited list) into validated redirect targets, mirroring
-    /// go's `makeFallbackEndpoints` (see the module-level note above for
-    /// where this simplifies vs. go).
+    /// Reads go's `BlockServiceCustomFallbackEndpoints` config string, a comma
+    /// separated list (go `makeFallbackEndpoints`).
     fn parse(custom_fallback_endpoints: &str) -> Self {
-        let mut endpoints = Vec::new();
-        for raw in custom_fallback_endpoints.split(',') {
-            let raw = raw.trim();
-            if raw.is_empty() {
+        let mut fallback = Self::empty();
+        if custom_fallback_endpoints.is_empty() {
+            return fallback;
+        }
+        for endpoint in custom_fallback_endpoints.split(',') {
+            if is_multiaddr(endpoint) {
+                fallback.endpoints.push(endpoint.to_string());
                 continue;
             }
-            if is_multiaddr_like(raw) {
-                tracing::warn!(
-                    endpoint = raw,
-                    "block service: multiaddr-style fallback endpoints are not yet \
-                     supported (no algo-p2p HTTP-redirect target); skipping"
-                );
-                continue;
-            }
-            match parse_host_or_url(raw) {
-                Some(url) => endpoints.push(url),
-                None => {
-                    tracing::warn!(
-                        endpoint = raw,
-                        "block service: could not parse fallback endpoint; skipping"
-                    );
+            match parse_host_or_url(endpoint) {
+                Ok(url) => fallback.endpoints.push(url.to_string()),
+                Err(error) => {
+                    tracing::warn!(endpoint, %error, "makeFallbackEndpoints: error parsing");
                 }
             }
         }
-        Self {
-            endpoints,
-            next: AtomicUsize::new(0),
-        }
+        fallback
     }
 
     /// Returns the next endpoint in round-robin order, or `None` if no
     /// (valid) fallback endpoints are configured.
-    fn next_endpoint(&self) -> Option<&Url> {
+    fn next_endpoint(&self) -> Option<&str> {
         if self.endpoints.is_empty() {
             return None;
         }
@@ -201,60 +176,31 @@ impl FallbackEndpoints {
         Some(&self.endpoints[idx])
     }
 
-    /// Builds the 307-redirect `Location` for `round` at the next
-    /// round-robin fallback endpoint, or `None` if none are configured.
+    /// Where a request for `round` is redirected, at the next endpoint (go
+    /// `redirectRequest`), or `None` without a usable one.
     fn redirect_location(&self, genesis_id: &str, round: u64) -> Option<String> {
         let endpoint = self.next_endpoint()?;
-        let mut url = endpoint.clone();
-        url.set_path(&format!(
-            "/v1/{genesis_id}/block/{}",
-            crate::block_fetcher::format_round_base36(round)
-        ));
-        Some(url.to_string())
-    }
-}
-
-/// A crude structural check for a libp2p multiaddr (`/ip4/.../tcp/.../p2p/...`),
-/// matching go's `addr.IsMultiaddr`'s prefix test (a leading `/` that isn't
-/// the start of a scheme-relative URL's `//`) without pulling in a
-/// multiaddr-parsing dependency this crate doesn't otherwise need.
-pub(crate) fn is_multiaddr_like(s: &str) -> bool {
-    s.starts_with('/') && !s.starts_with("//")
-}
-
-/// Parse a fallback endpoint into a usable redirect-target [`Url`],
-/// mirroring go's `addr.ParseHostOrURL`'s two fallbacks: a bare
-/// `host:port` (which plain URL parsing chokes on because it reads `host:`
-/// as a scheme), or a full URL/host that's missing its scheme entirely.
-fn parse_host_or_url(addr: &str) -> Option<Url> {
-    if is_host_colon_port(addr) {
-        return Url::parse(&format!("http://{addr}")).ok();
-    }
-    if let Ok(url) = Url::parse(addr) {
-        if url.host().is_some() {
-            return Some(url);
+        let path = crate::block_fetcher::format_round_base36(round);
+        let path = format!("/v1/{{genesisID}}/block/{path}");
+        if is_multiaddr(endpoint) {
+            return Some(path.replace("{genesisID}", genesis_id));
         }
-        return None;
-    }
-    let with_scheme = Url::parse(&format!("http://{addr}")).ok()?;
-    if with_scheme.host().is_some() {
-        Some(with_scheme)
-    } else {
-        None
+        match parse_host_or_url(endpoint) {
+            Ok(mut url) => {
+                url.join_path(&path, genesis_id);
+                Some(url.to_string())
+            }
+            Err(error) => {
+                tracing::debug!(%error, "redirectRequest");
+                None
+            }
+        }
     }
 }
 
-/// Matches go's `HostColonPortPattern` (`^[-a-zA-Z0-9.]+:\d+$`).
-fn is_host_colon_port(s: &str) -> bool {
-    let Some((host, port)) = s.rsplit_once(':') else {
-        return false;
-    };
-    !host.is_empty()
-        && host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
-        && !port.is_empty()
-        && port.chars().all(|c| c.is_ascii_digit())
+/// go's `addr.IsMultiaddr`: a libp2p multiaddr, which starts with one `/`.
+pub(crate) fn is_multiaddr(s: &str) -> bool {
+    s.starts_with('/') && !s.starts_with("//") && s.parse::<multiaddr::Multiaddr>().is_ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -405,7 +351,7 @@ impl BlockService {
         };
 
         Router::new()
-            .route("/v1/{genesis_id}/block/{round}", get(serve_block))
+            .route("/v1/{genesis_id}/block/{round}", any(serve_block))
             .with_state(state)
     }
 
@@ -771,27 +717,20 @@ impl HttpBody for MemoryTrackingBody {
 /// the same base-36 round encoding as `BlockService`) can reuse it rather
 /// than duplicating the parser.
 pub(crate) fn parse_round_base36(s: &str) -> Option<u64> {
-    if s.is_empty() {
+    // from_str_radix allows a sign, go does not
+    if s.starts_with('+') {
         return None;
     }
-    let mut result: u64 = 0;
-    for ch in s.chars() {
-        let digit = match ch {
-            '0'..='9' => (ch as u64) - ('0' as u64),
-            'a'..='z' => (ch as u64) - ('a' as u64) + 10,
-            _ => return None,
-        };
-        result = result.checked_mul(36)?.checked_add(digit)?;
-    }
-    Some(result)
+    u64::from_str_radix(s, 36).ok()
 }
 
 // ---------------------------------------------------------------------------
 // HTTP handler
 // ---------------------------------------------------------------------------
 
-/// Axum handler for `GET /v1/{genesis_id}/block/{round}`.
+/// Axum handler for `/v1/{genesis_id}/block/{round}`, any method as in go.
 async fn serve_block(
+    method: Method,
     State(state): State<BlockServiceState>,
     Path((genesis_id, round_str)): Path<(String, String)>,
     extensions: Extensions,
@@ -827,7 +766,7 @@ async fn serve_block(
         // 404 and not 503: go's catchup then tries another peer at once.
         Err(BlockServiceError::BlockNotAvailable { latest_round, .. }) => {
             if let Some(location) = redirect() {
-                return redirect_response(&location);
+                return redirect_response(&method, &location);
             }
             let mut builder = Response::builder()
                 .status(StatusCode::NOT_FOUND)
@@ -843,7 +782,7 @@ async fn serve_block(
                 .http_requests_dropped
                 .fetch_add(1, Ordering::Relaxed);
             if let Some(location) = redirect() {
-                return redirect_response(&location);
+                return redirect_response(&method, &location);
             }
             tracing::debug!(%error, "block request refused");
             Response::builder()
@@ -857,16 +796,37 @@ async fn serve_block(
     }
 }
 
-/// Builds a `307 Temporary Redirect` response with the given `Location`,
-/// matching go's `http.Redirect(response, request, redirectURL,
-/// http.StatusTemporaryRedirect)`.
-fn redirect_response(location: &str) -> Response {
-    Response::builder()
+/// go's `http.Redirect` with `StatusTemporaryRedirect`.
+fn redirect_response(method: &Method, location: &str) -> Response {
+    // the header is ASCII: go escapes the other bytes, in lower case
+    let mut header = String::with_capacity(location.len());
+    for b in location.bytes() {
+        if b.is_ascii() {
+            header.push(char::from(b));
+        } else {
+            header.push_str(&format!("%{b:x}"));
+        }
+    }
+    let mut response = Response::builder()
         .status(StatusCode::TEMPORARY_REDIRECT)
-        .header("Location", location)
-        .body(Body::empty())
-        .unwrap()
-        .into_response()
+        .header("Location", header);
+    if method == Method::GET || method == Method::HEAD {
+        response = response.header("Content-Type", "text/html; charset=utf-8");
+    }
+    let body = if method == Method::GET {
+        let href = location
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&#34;")
+            .replace('\'', "&#39;");
+        Body::from(format!("<a href=\"{href}\">Temporary Redirect</a>.\n\n"))
+    } else {
+        Body::empty()
+    };
+    response
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 /// go's encoding of `agreement.Certificate{}`: every field is `omitempty`, so
@@ -1020,8 +980,14 @@ mod tests {
     }
 
     #[test]
+    fn parse_base36_accepts_both_cases() {
+        assert_eq!(parse_round_base36("2S"), Some(100));
+        assert_eq!(parse_round_base36("2s"), Some(100));
+    }
+
+    #[test]
     fn parse_base36_invalid_char_returns_none() {
-        assert_eq!(parse_round_base36("ABC"), None); // uppercase
+        assert_eq!(parse_round_base36("+a"), None);
         assert_eq!(parse_round_base36("!"), None);
         assert_eq!(parse_round_base36("1-2"), None);
     }
@@ -1172,9 +1138,8 @@ mod tests {
         let ledger = Arc::new(MockLedger::new());
         let app = make_test_service(ledger);
 
-        // Uppercase letters are invalid in base-36 as Go uses lowercase
         let req = Request::builder()
-            .uri("/v1/testnet-v1.0/block/INVALID")
+            .uri("/v1/testnet-v1.0/block/IN-VALID")
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
@@ -1785,37 +1750,53 @@ mod tests {
     // -----------------------------------------------------------------------
     // Redirect-to-archival-peer fallback (issue #955)
     //
-    // Ports the intent of go's `TestRedirectFallbackEndpoints`,
-    // `TestRedirectOnFullCapacity`, `TestRedirectExceptions`, and
-    // `TestBlockServiceRedirect` (`rpcs/blockService_test.go`), adapted to
-    // this crate's construction-time endpoint validation (see the
-    // module-level note above `FallbackEndpoints` for why) rather than
-    // go's exact `net/url`-quirk-dependent runtime parsing.
+    // Ports of go's `TestRedirectFallbackEndpoints`, `TestRedirectOnFullCapacity`,
+    // `TestRedirectExceptions` and `TestBlockServiceRedirect`
+    // (`rpcs/blockService_test.go`), and a replay of go's answers.
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn fallback_endpoints_parses_comma_delimited_list() {
-        let fb = FallbackEndpoints::parse("10.0.0.1:1234,http://example.com:5678/foo");
-        assert_eq!(fb.endpoints.len(), 2);
-    }
-
-    #[test]
-    fn fallback_endpoints_skips_unparseable_entries() {
-        // "://badaddress" cannot be parsed as a URL (no valid scheme) by
-        // go's `net/url` or this crate's `url` crate alike -- go's
-        // `redirectRequest` discovers this lazily per-request and returns
-        // `ok=false` for that one attempt; this port instead drops it once
-        // at construction, so round-robin never lands on it at all.
-        let fb = FallbackEndpoints::parse("://badaddress,10.0.0.1:1234");
-        assert_eq!(fb.endpoints.len(), 1);
-    }
-
-    #[test]
-    fn fallback_endpoints_skips_multiaddr_entries() {
-        let fb = FallbackEndpoints::parse(
-            "/ip4/127.0.0.1/tcp/2345/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN,10.0.0.1:1234",
-        );
-        assert_eq!(fb.endpoints.len(), 1);
+    /// What go's `makeFallbackEndpoints` and `redirectRequest` answer, written
+    /// by `tools/address-oracle/run.sh`.
+    #[tokio::test]
+    async fn block_requests_are_redirected_as_in_go() {
+        use std::io::Read;
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(&include_bytes!("../tests/fixtures/redirect_go.jsonl.gz")[..])
+            .read_to_string(&mut text)
+            .unwrap();
+        let mut replies = 0;
+        for line in text.lines() {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            let method: Method = row["method"].as_str().unwrap().parse().unwrap();
+            let fallback = FallbackEndpoints::parse(row["endpoints"].as_str().unwrap());
+            for (i, go) in row["replies"].as_array().unwrap().iter().enumerate() {
+                let mut ours = serde_json::json!({ "redirected": false });
+                if let Some(location) = fallback.redirect_location("test-v1", 100 + i as u64) {
+                    let response = redirect_response(&method, &location);
+                    let header = |name| {
+                        let value = response.headers().get(name)?;
+                        Some(value.to_str().unwrap().to_string())
+                    };
+                    ours = serde_json::json!({
+                        "redirected": true,
+                        "status": response.status().as_u16(),
+                        "location": header("location").unwrap(),
+                    });
+                    if let Some(content_type) = header("content-type") {
+                        ours["content_type"] = content_type.into();
+                    }
+                    let body = axum::body::to_bytes(response.into_body(), 10_000)
+                        .await
+                        .unwrap();
+                    if !body.is_empty() {
+                        ours["body"] = String::from_utf8(body.to_vec()).unwrap().into();
+                    }
+                }
+                assert_eq!(&ours, go, "{line}");
+                replies += 1;
+            }
+        }
+        assert!(replies > 300, "only {replies} replies");
     }
 
     #[test]
@@ -1828,11 +1809,18 @@ mod tests {
     fn fallback_endpoints_round_robin_cycles_through_all_entries() {
         let fb = FallbackEndpoints::parse("host-a:1111,host-b:2222,host-c:3333");
         let picked: Vec<String> = (0..6)
-            .map(|_| fb.next_endpoint().unwrap().host_str().unwrap().to_string())
+            .map(|_| fb.next_endpoint().unwrap().to_string())
             .collect();
         assert_eq!(
             picked,
-            vec!["host-a", "host-b", "host-c", "host-a", "host-b", "host-c"]
+            vec![
+                "http://host-a:1111",
+                "http://host-b:2222",
+                "http://host-c:3333",
+                "http://host-a:1111",
+                "http://host-b:2222",
+                "http://host-c:3333"
+            ]
         );
     }
 

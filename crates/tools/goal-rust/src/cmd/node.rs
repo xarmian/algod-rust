@@ -25,6 +25,7 @@
 //! three branches the format strings expose (steady-state,
 //! catchpoint-catchup, consensus-upgrade voting).
 
+use algo_types::go_url::{parse_host_or_url, AddrParseError};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -182,9 +183,8 @@ const ERROR_NODE_FAILED_TO_START: &str = "Algorand node failed to start: ";
 const ERROR_KILL: &str = "Cannot kill node: ";
 
 /// go: `verifyPeerDialArg` -- every `;`-separated entry must parse as
-/// `network/addr.ParseHostOrURLOrMultiaddr`: a multiaddr, `host:port`
-/// (`^[-a-zA-Z0-9.]+:\d+$`), a URL with a host, or a bracketed IPv6
-/// `[addr]:port`. Returns go's error text for the offending entry.
+/// `network/addr.ParseHostOrURLOrMultiaddr`. Returns go's error text for the
+/// offending entry.
 pub fn verify_peer_dial_arg(peers: &str) -> Result<(), String> {
     for peer in peers.split(';') {
         if let Err(why) = parse_host_or_url_or_multiaddr(peer) {
@@ -196,55 +196,15 @@ pub fn verify_peer_dial_arg(peers: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_host_or_url_or_multiaddr(addr: &str) -> Result<(), &'static str> {
+fn parse_host_or_url_or_multiaddr(addr: &str) -> Result<(), AddrParseError> {
     // a multiaddr starts with '/' but not '//' (scheme-relative URL)
     if addr.starts_with('/') && !addr.starts_with("//") {
-        const PROTOS: [&str; 8] = ["ip4", "ip6", "dns", "dns4", "dns6", "dnsaddr", "tcp", "udp"];
-        let mut parts = addr.split('/').skip(1);
-        let first_ok = parts.next().is_some_and(|p| PROTOS.contains(&p));
-        let value_ok = parts.next().is_some_and(|v| !v.is_empty());
-        return if first_ok && value_ok {
-            Ok(())
-        } else {
-            Err("failed to parse multiaddr")
+        return match addr.parse::<multiaddr::Multiaddr>() {
+            Ok(_) => Ok(()),
+            Err(e) => Err(AddrParseError::MultiaddrParse(e.to_string())),
         };
     }
-    let is_host_port = |s: &str| {
-        s.rsplit_once(':').is_some_and(|(host, port)| {
-            !host.is_empty()
-                && host
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
-                && !port.is_empty()
-                && port.chars().all(|c| c.is_ascii_digit())
-        })
-    };
-    if is_host_port(addr) {
-        return Ok(());
-    }
-    if let Some((_, rest)) = addr.split_once("://") {
-        return if rest.is_empty() || rest.starts_with('/') {
-            Err("could not parse a host from url")
-        } else {
-            Ok(())
-        };
-    }
-    // "[::]:4601" -> go retries as "http://[::]:4601"
-    if addr.starts_with('[') {
-        return match addr.split_once("]:") {
-            Some((v6, rest)) => {
-                // go retries as "http://[::1]:4160/x", where a path is fine
-                let port = rest.split('/').next().unwrap_or("");
-                if v6.len() > 1 && !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
-                    Ok(())
-                } else {
-                    Err("invalid port")
-                }
-            }
-            None => Err("invalid port"),
-        };
-    }
-    Err("could not parse a host from url")
+    parse_host_or_url(addr).map(|_| ())
 }
 
 fn start_args(flags: &crate::groups::node::StartFlags) -> crate::nodecontrol::StartArgs {
@@ -1650,7 +1610,7 @@ mod tests {
             "http://relay.example.com",
             "/ip4/1.2.3.4",
             "http://relay.example.com:4160",
-            "/ip4/1.2.3.4/tcp/4190/p2p/12D3KooWabc",
+            "/ip4/1.2.3.4/tcp/4190/p2p/12D3KooWQpNvG9YgKXCVYYBgHAZBpKhnYEEc4JWmTxBMPKpkJjYF",
             "/dnsaddr/example.com",
             "1.2.3.4:4160;relay.example.com:4160",
         ] {
@@ -1667,6 +1627,7 @@ mod tests {
             "host:port",
             "/x",
             "/bogus/1.2.3.4",
+            "/ip4/1.2.3.4/tcp/4190/p2p/12D3KooWabc",
             "http://",
             "1.2.3.4:4160;bogus",
             "",

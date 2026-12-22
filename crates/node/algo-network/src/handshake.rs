@@ -163,13 +163,6 @@ pub fn effective_protocol_versions(network_protocol_version: &str) -> Vec<&str> 
 /// Go: `GossipNetworkPath = "/v1/{genesisID}/gossip"`.
 pub const GOSSIP_NETWORK_PATH: &str = "/v1/{genesisID}/gossip";
 
-/// Build the concrete gossip URL path for a given genesis ID.
-///
-/// Replaces the `{genesisID}` placeholder in [`GOSSIP_NETWORK_PATH`].
-pub fn gossip_path(genesis_id: &str) -> String {
-    GOSSIP_NETWORK_PATH.replace("{genesisID}", genesis_id)
-}
-
 // ---------------------------------------------------------------------------
 // Outgoing request header builder
 // ---------------------------------------------------------------------------
@@ -1056,16 +1049,6 @@ mod tests {
         assert!(info.telemetry_id.is_empty());
         assert!(info.instance_name.is_empty());
         assert!(info.public_address.is_empty());
-    }
-
-    // =====================================================================
-    // gossip_path tests
-    // =====================================================================
-
-    #[test]
-    fn gossip_path_substitution() {
-        assert_eq!(gossip_path("testnet-v1.0"), "/v1/testnet-v1.0/gossip");
-        assert_eq!(gossip_path("mainnet-v1.0"), "/v1/mainnet-v1.0/gossip");
     }
 
     // =====================================================================

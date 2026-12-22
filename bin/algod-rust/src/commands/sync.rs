@@ -159,7 +159,11 @@ pub(crate) async fn setup_gossip_network(
 
     if !relay_addrs_cli.is_empty() {
         // Explicit --relay-addr flags take priority; skip DNS discovery.
-        phonebook.replace_peer_list(relay_addrs_cli, "cli", RELAY_ROLE);
+        phonebook.replace_peer_list(
+            &algo_network::phonebook::websocket_addresses(relay_addrs_cli),
+            "cli",
+            RELAY_ROLE,
+        );
         info!(count = relay_addrs_cli.len(), "added CLI relay addresses");
     } else if genesis_id_for(network).is_some() {
         // Known networks: discover relay peers via DNS SRV. `--dns-bootstrap`

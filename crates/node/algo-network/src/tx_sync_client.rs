@@ -63,6 +63,7 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use rand::RngExt;
 
+use algo_types::go_url::http_peer_url;
 use algo_types::{Digest, SignedTransaction};
 
 use crate::bloom::Filter;
@@ -167,7 +168,11 @@ impl TxSyncPeerClient for HttpTxSyncClient {
             .into_bytes();
 
         // go's real path: `/v1/{genesisID}/txsync` (`TxServiceHTTPPath`).
-        let url = format!("http://{}/v1/{}/txsync", self.peer_addr, self.genesis_id);
+        let path = format!("/v1/{}/txsync", self.genesis_id);
+        let url = http_peer_url(&self.peer_addr, &path).map_err(|e| TxSyncError::Peer {
+            peer: self.peer_addr.clone(),
+            message: e.to_string(),
+        })?;
 
         let send_result = tokio::time::timeout(
             deadline.saturating_duration_since(tokio::time::Instant::now()),
