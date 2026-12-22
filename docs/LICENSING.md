@@ -238,10 +238,23 @@ module doc attributing the Falcon Project / Algorand, Inc. MIT sources it
 ports and pointing at `falcon-c/LICENSE` — the same localized-attribution
 pattern as `sumhash.rs` and the poseidon2 opcode.
 
+### go-multiaddr and the decoders it calls (MIT, Apache-2.0/MIT, BSD-3-Clause)
+
+`crates/core/algo-types/src/go_multiaddr.rs` reimplements the text parser of
+`github.com/multiformats/go-multiaddr` v0.16.1 (Copyright (c) 2014 Juan
+Batiz-Benet) with the parts it uses of `go-multihash` v0.2.3 (Copyright (c)
+2014 Juan Batiz-Benet), `go-multibase` v0.3.0 (Copyright (c) 2016 Protocol
+Labs Inc.), `go-varint` v0.1.0 (Copyright (c) 2019 Protocol Labs),
+`github.com/ipfs/go-cid` v0.6.2 (Copyright (c) 2016 Protocol Labs, Inc.) and
+`github.com/mr-tron/base58` v1.3.0 (Copyright (c) 2017 Denis Subbotin, Nika
+Jones), all under the MIT License; `go-base36` v0.2.0 (Copyright (c) Protocol
+Labs, Apache-2.0 or MIT); and `go-base32` v0.1.0 (Copyright (c) 2009 The Go
+Authors, BSD 3-Clause). The file names them in its module doc.
+
 ### Nothing else identified
 
 The audit in `docs/LICENSING_AUDIT.md` did not surface any other
-third-party-derived source beyond the three above (no `libsodium-fork`,
+third-party-derived source beyond those above (no `libsodium-fork`,
 `secp256k1`, or `util/bloom` derivation was found in algod-rust's own
 code — those are go-algorand's *own* vendored dependencies, not
 anything algod-rust vendors or ports).

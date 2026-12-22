@@ -343,7 +343,7 @@ pub async fn resolve_multiaddrs(domain: &str, resolver: &dyn DnsaddrResolver) ->
             let Some(rest) = txt.strip_prefix(DNSADDR_TXT_PREFIX) else {
                 continue;
             };
-            let maddr: Multiaddr = match rest.parse() {
+            let maddr = match crate::addr::parse_multiaddr(rest) {
                 Ok(m) => m,
                 Err(e) => {
                     debug!(value = rest, error = %e, "malformed dnsaddr TXT value, skipping");

@@ -4,8 +4,8 @@
 # (https://github.com/algorand/go-algorand). Licensed AGPL-3.0-or-later.
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
-# Issue #2875: stage the *_test.go.txt files into a go-algorand v5.1.2-stable
-# checkout (network, rpcs and config packages), run them, write the fixtures.
+# Issues #2875, #2898: stage the *_test.go.txt files into a go-algorand v5.1.2-stable
+# checkout (network, network/addr, rpcs and config packages), run them, write the fixtures.
 #
 #   GOALGORAND=$HOME/go-algorand tools/address-oracle/run.sh
 #
@@ -15,13 +15,17 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
 G=${GOALGORAND:-$HOME/go-algorand}
 FIX=$REPO/crates/node/algo-network/tests/fixtures
-trap 'rm -f "$G"/{network/zz_address,rpcs/zz_redirect,config/zz_dns_bootstrap}_oracle_test.go' EXIT
+TYPES=$REPO/crates/core/algo-types/tests/fixtures
+trap 'rm -f "$G"/{network/zz_address,network/addr/zz_multiaddr,rpcs/zz_redirect,config/zz_dns_bootstrap}_oracle_test.go' EXIT
 stage() { sed 's/\r$//' "$HERE/$1_oracle_test.go.txt" > "$G/$2/zz_$1_oracle_test.go"; }
 stage address network
 stage redirect rpcs
 stage dns_bootstrap config
+stage multiaddr network/addr
+MA=$(cd "$G" && go list -m -f '{{.Dir}}' github.com/multiformats/go-multiaddr)
 (cd "$G" && ADDRESS_OUT=$FIX/address_go.jsonl REDIRECT_OUT=$FIX/redirect_go.jsonl \
   DNS_BOOTSTRAP_OUT=$FIX/dns_bootstrap_go.jsonl \
-  go test -count=1 -run '^Test(Address|Redirect|DNSBootstrap)Oracle$' ./network/ ./rpcs/ ./config/ | tail -15)
-gzip -9nf "$FIX"/{address,redirect,dns_bootstrap}_go.jsonl
-ls -l "$FIX"/{address,redirect,dns_bootstrap}_go.jsonl.gz
+  MULTIADDR_TESTS=$MA/multiaddr_test.go MULTIADDR_OUT=$TYPES/multiaddr_go.jsonl \
+  go test -count=1 -run '^Test(Address|Redirect|DNSBootstrap|Multiaddr)Oracle$' ./network/ ./network/addr/ ./rpcs/ ./config/ | tail -15)
+gzip -9nf "$FIX"/{address,redirect,dns_bootstrap}_go.jsonl "$TYPES/multiaddr_go.jsonl"
+ls -l "$FIX"/{address,redirect,dns_bootstrap}_go.jsonl.gz "$TYPES/multiaddr_go.jsonl.gz"

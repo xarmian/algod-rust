@@ -48,6 +48,7 @@ rmp.workspace = true
 
 [dev-dependencies]
 void = "1"
+flate2.workspace = true
 tempfile = "3"
 hex.workspace = true
 tokio-util = { workspace = true, features = ["compat"] }

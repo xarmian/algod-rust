@@ -63,7 +63,10 @@ pub mod reuse_port;
 pub mod streams;
 pub mod wsproto;
 
-pub use addr::{is_multiaddr, parse_host_or_url, parse_host_or_url_or_multiaddr, AddrParseError};
+pub use addr::{
+    is_multiaddr, parse_host_or_url, parse_host_or_url_or_multiaddr, parse_multiaddr,
+    AddrParseError,
+};
 pub use capabilities::Capability;
 pub use conn_limits::{
     address_filter, derive_conn_limits, is_ip_unspecified, needs_address_filter,

@@ -25,6 +25,8 @@
 //! multi-colon host, which v5.1.1's `TestParseHostOrURL` now pins
 //! (`::11.22.33.44:123` is a "missing protocol scheme" error).
 
+use std::io::{BufRead, BufReader};
+
 use algo_p2p::addr::{is_multiaddr, parse_host_or_url, parse_host_or_url_or_multiaddr};
 
 #[test]
@@ -61,17 +63,9 @@ fn addr_parsing_matches_go_rows() {
                 }
             }
             (Err(e), false) => {
-                // the error text go's TestParseHostOrURL asserts on
                 let want = row["multi_err"].as_str().unwrap();
-                for needle in [
-                    "invalid port",
-                    "missing protocol scheme",
-                    "could not parse a host from url",
-                    "host name starts with a colon",
-                ] {
-                    if want.contains(needle) && !e.to_string().contains(needle) {
-                        bad.push(format!("{addr:?}: err {e:?} lacks {needle:?} (go: {want})"));
-                    }
+                if e.to_string() != want {
+                    bad.push(format!("{addr:?}: err {e} want {want}"));
                 }
             }
             _ => bad.push(format!("{addr:?}: go ok={go_ok}, rust {got:?}")),
@@ -88,4 +82,32 @@ fn addr_parsing_matches_go_rows() {
 "
         )
     );
+}
+
+/// Every address go accepts becomes the libp2p address with the same bytes,
+/// except with these protocols, which this libp2p has no type for (or, for
+/// `http-path`, another idea of the value). No transport dials them.
+#[test]
+fn addresses_become_the_libp2p_address_with_gos_bytes() {
+    const UNKNOWN: [&str; 4] = ["ipcidr", "memory", "plaintextv2", "http-path"];
+    let gz = include_bytes!("../../../core/algo-types/tests/fixtures/multiaddr_go.jsonl.gz");
+    let lines = BufReader::new(flate2::read::GzDecoder::new(&gz[..])).lines();
+    let mut held = 0;
+    for line in lines {
+        let row: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let addr = row["a"].as_str().unwrap();
+        match (algo_p2p::parse_multiaddr(addr), row["b"].as_str()) {
+            (Ok(got), Some(bytes)) => {
+                assert_eq!(hex::encode(got.to_vec()), bytes, "{addr}");
+                held += 1;
+            }
+            (Err(e), Some(_)) => {
+                assert!(e.contains("cannot be dialled"), "{addr}: {e}");
+                assert!(addr.split('/').any(|p| UNKNOWN.contains(&p)), "{addr}: {e}");
+            }
+            (Err(e), None) => assert_eq!(e, row["e"], "{addr}"),
+            (Ok(_), None) => panic!("{addr}: go refuses"),
+        }
+    }
+    assert!(held > 1000, "{held}");
 }
