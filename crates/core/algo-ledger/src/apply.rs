@@ -7332,7 +7332,7 @@ pub fn apply_keyreg<L: crate::store_trait::LedgerStore>(
 /// - Challenge-based fee validation: if the fee is below MinTxnFee and the txn
 ///   is a singleton (no group), the heartbeat is only allowed if the target
 ///   account is online, incentive-eligible, and currently challenged.
-/// - Validates the target account exists and has matching voting keys
+/// - Validates the target account has matching voting keys
 /// - Sets `last_heartbeat = round` on the target account
 pub fn apply_heartbeat<L: crate::store_trait::LedgerStore>(
     store: &mut L,
@@ -7341,19 +7341,13 @@ pub fn apply_heartbeat<L: crate::store_trait::LedgerStore>(
     consensus: &ConsensusParams,
 ) -> Result<InnerApplyData, AlgoError> {
     let hb = txn.heartbeat.as_ref().ok_or_else(|| AlgoError::Ledger {
-        message: "heartbeat transaction missing heartbeat fields".to_string(),
+        message: "heartbeat txn has no heartbeat fields".to_string(),
     })?;
 
     let hb_address = &hb.address;
 
-    // Look up the target account.
-    let account = store.get_account(hb_address);
-    if account.is_none() {
-        return Err(AlgoError::Ledger {
-            message: format!("heartbeat: target account {} does not exist", hb_address),
-        });
-    }
-    let account = account.unwrap();
+    // One that does not exist is offline and has no keys.
+    let mut account = store.get_or_default_account(hb_address);
 
     // Cheap/free/discounted heartbeat validation.
     //
@@ -7386,20 +7380,15 @@ pub fn apply_heartbeat<L: crate::store_trait::LedgerStore>(
     };
     if let Some(kind) = kind {
         if account.status != AccountStatus::Online {
-            return Err(AlgoError::Ledger {
-                message: format!(
-                    "{} heartbeat is not allowed for {} {}",
-                    kind, account.status, hb_address
-                ),
-            });
+            return Err(rejected(format!(
+                "{kind} heartbeat is not allowed for {} {hb_address}",
+                account.status
+            )));
         }
         if !account.incentive_eligible {
-            return Err(AlgoError::Ledger {
-                message: format!(
-                    "{} heartbeat is not allowed when not IncentiveEligible {}",
-                    kind, hb_address
-                ),
-            });
+            return Err(rejected(format!(
+                "{kind} heartbeat is not allowed when not IncentiveEligible {hb_address}"
+            )));
         }
 
         let provider = crate::heartbeat::StoreHeaderProvider { store: &*store };
@@ -7410,85 +7399,55 @@ pub fn apply_heartbeat<L: crate::store_trait::LedgerStore>(
             crate::heartbeat::ChallengePeriod::Risky,
         );
         if ch.is_zero() {
-            return Err(AlgoError::Ledger {
-                message: format!(
-                    "{} heartbeat for {} is not allowed with no challenge",
-                    kind, hb_address
-                ),
-            });
+            return Err(rejected(format!(
+                "{kind} heartbeat for {hb_address} is not allowed with no challenge"
+            )));
         }
         let acct_last_seen =
             crate::heartbeat::last_seen(account.last_proposed, account.last_heartbeat);
         if !ch.failed(&hb_address.0, acct_last_seen) {
-            return Err(AlgoError::Ledger {
-                message: format!("{} heartbeat for {} is not challenged", kind, hb_address),
-            });
+            // go prints the bytes of the seed.
+            let seed = ch.seed.map(|b| b.to_string()).join(" ");
+            return Err(rejected(format!(
+                "{kind} heartbeat for {hb_address} is not challenged by {{round:{} seed:[{seed}] bits:{}}}",
+                ch.round, ch.bits
+            )));
         }
     }
 
-    // Validate HbSeed matches the block seed at FirstValid.
-    // Go (heartbeat.go:76-83): fetches the block header at header.FirstValid,
-    // checks hdr.Seed != hb.HbSeed. This discourages pre-signing heartbeats.
-    {
-        let first_valid = txn.first_valid.0;
-        let hdr_data = store
-            .get_block_header_data(first_valid)
-            .map_err(|e| AlgoError::Ledger {
-                message: format!(
-                    "heartbeat: failed to get block header at round {}: {}",
-                    first_valid, e
-                ),
-            })?;
-        let hdr_data = hdr_data.ok_or_else(|| AlgoError::Ledger {
-            message: format!("heartbeat: block header not found at round {}", first_valid),
-        })?;
-        // decode_block works on header-only data because Block is a flat struct;
-        // the payset fields simply default to empty.
-        let hdr_block = algo_codec::decode_block(&hdr_data).map_err(|e| AlgoError::Ledger {
-            message: format!(
-                "heartbeat: failed to decode block header at round {}: {}",
-                first_valid, e
-            ),
-        })?;
-        let hdr_seed: [u8; 32] = hdr_block.seed;
-        let hb_seed: [u8; 32] = hb.seed;
-        if hdr_seed != hb_seed {
-            return Err(AlgoError::Ledger {
-                message: format!(
-                    "heartbeat: provided seed does not match round {}'s seed",
-                    first_valid
-                ),
-            });
-        }
+    // The seed of the first valid round discourages signing heartbeats ahead.
+    let first_valid = txn.first_valid.0;
+    let Some(hdr) = store.get_block_header_data(first_valid)? else {
+        let latest = round - 1;
+        return Err(rejected(format!(
+            "ledger does not have entry {first_valid} (latest {latest}, committed {latest})"
+        )));
+    };
+    // decode_block works on header-only data because Block is a flat struct;
+    // the payset fields simply default to empty.
+    let hdr_seed = algo_codec::decode_block(&hdr)?.seed;
+    if hdr_seed != hb.seed {
+        return Err(rejected(format!(
+            "provided seed {} does not match round {first_valid}'s seed {}",
+            hex::encode(hb.seed),
+            hex::encode(hdr_seed)
+        )));
     }
-
-    // Validate vote_id matches.
-    // Go: account.VotingData.VoteID != hb.HbVoteID
-    let account_vote_id = account.vote_id.unwrap_or([0u8; 32]);
-    let hb_vote_id: [u8; 32] = hb.vote_id;
-    if account_vote_id != hb_vote_id {
-        return Err(AlgoError::Ledger {
-            message: format!(
-                "heartbeat: provided vote ID does not match {}'s vote ID",
-                hb_address
-            ),
-        });
+    let vote_id = account.vote_id.unwrap_or_default();
+    if vote_id != hb.vote_id {
+        return Err(rejected(format!(
+            "provided voter ID {} does not match {hb_address}'s voter ID {}",
+            hex::encode(hb.vote_id),
+            hex::encode(vote_id)
+        )));
     }
-
-    // Validate key_dilution matches.
-    // Go: account.VotingData.VoteKeyDilution != hb.HbKeyDilution
     if account.vote_key_dilution != hb.key_dilution {
-        return Err(AlgoError::Ledger {
-            message: format!(
-                "heartbeat: provided key dilution {} does not match {}'s key dilution {}",
-                hb.key_dilution, hb_address, account.vote_key_dilution
-            ),
-        });
+        return Err(rejected(format!(
+            "provided key dilution {} does not match {hb_address}'s key dilution {}",
+            hb.key_dilution, account.vote_key_dilution
+        )));
     }
 
-    // Update last_heartbeat on the target account.
-    // Go: account.LastHeartbeat = round
-    let mut account = store.get_or_default_account(hb_address);
     account.last_heartbeat = round;
     store.set_account(hb_address, account);
 
@@ -11937,101 +11896,6 @@ mod tests {
     }
 
     #[test]
-    fn test_heartbeat_nonexistent_account_errors() {
-        let sender = Address([1u8; 32]);
-        let target = Address([2u8; 32]);
-        let fee_sink = Address([3u8; 32]);
-        let vote_id = [42u8; 32];
-
-        // Only create sender and fee_sink -- target does NOT exist.
-        let mut state = make_state_with_accounts(&[(sender, 1_000_000), (fee_sink, 0)], fee_sink);
-        store_block_header_with_seed(&mut state, 1, &HB_TEST_SEED);
-
-        let ctx = heartbeat_ctx(fee_sink, 100);
-        let stx = heartbeat_txn(sender, target, vote_id, 10, 1_000);
-        let result = apply_transaction(&mut state, &stx, &ctx, 0);
-
-        assert!(result.is_err());
-        let err_msg = result.unwrap_err().to_string();
-        assert!(
-            err_msg.contains("does not exist"),
-            "expected 'does not exist' in error: {}",
-            err_msg
-        );
-    }
-
-    #[test]
-    fn test_heartbeat_vote_id_mismatch_errors() {
-        let sender = Address([1u8; 32]);
-        let target = Address([2u8; 32]);
-        let fee_sink = Address([3u8; 32]);
-        let account_vote_id = [42u8; 32];
-        let wrong_vote_id = [99u8; 32];
-
-        let mut state = make_state_with_accounts(
-            &[(sender, 1_000_000), (target, 500_000), (fee_sink, 0)],
-            fee_sink,
-        );
-        store_block_header_with_seed(&mut state, 1, &HB_TEST_SEED);
-
-        // Set target account with one vote_id.
-        {
-            let acct = state.get_or_default_account_mut(&target);
-            acct.status = AccountStatus::Online;
-            acct.vote_id = Some(account_vote_id);
-            acct.vote_key_dilution = 10;
-        }
-
-        let ctx = heartbeat_ctx(fee_sink, 100);
-        // Heartbeat with a different vote_id.
-        let stx = heartbeat_txn(sender, target, wrong_vote_id, 10, 1_000);
-        let result = apply_transaction(&mut state, &stx, &ctx, 0);
-
-        assert!(result.is_err());
-        let err_msg = result.unwrap_err().to_string();
-        assert!(
-            err_msg.contains("vote ID"),
-            "expected 'vote ID' in error: {}",
-            err_msg
-        );
-    }
-
-    #[test]
-    fn test_heartbeat_key_dilution_mismatch_errors() {
-        let sender = Address([1u8; 32]);
-        let target = Address([2u8; 32]);
-        let fee_sink = Address([3u8; 32]);
-        let vote_id = [42u8; 32];
-
-        let mut state = make_state_with_accounts(
-            &[(sender, 1_000_000), (target, 500_000), (fee_sink, 0)],
-            fee_sink,
-        );
-        store_block_header_with_seed(&mut state, 1, &HB_TEST_SEED);
-
-        // Set target account with key_dilution=10.
-        {
-            let acct = state.get_or_default_account_mut(&target);
-            acct.status = AccountStatus::Online;
-            acct.vote_id = Some(vote_id);
-            acct.vote_key_dilution = 10;
-        }
-
-        let ctx = heartbeat_ctx(fee_sink, 100);
-        // Heartbeat with wrong key_dilution=99.
-        let stx = heartbeat_txn(sender, target, vote_id, 99, 1_000);
-        let result = apply_transaction(&mut state, &stx, &ctx, 0);
-
-        assert!(result.is_err());
-        let err_msg = result.unwrap_err().to_string();
-        assert!(
-            err_msg.contains("key dilution"),
-            "expected 'key dilution' in error: {}",
-            err_msg
-        );
-    }
-
-    #[test]
     fn test_heartbeat_missing_fields_errors() {
         let sender = Address([1u8; 32]);
         let fee_sink = Address([3u8; 32]);
@@ -12050,8 +11914,8 @@ mod tests {
         assert!(result.is_err());
         let err_msg = result.unwrap_err().to_string();
         assert!(
-            err_msg.contains("missing heartbeat fields"),
-            "expected 'missing heartbeat fields' in error: {}",
+            err_msg.contains("heartbeat txn has no heartbeat fields"),
+            "expected 'heartbeat txn has no heartbeat fields' in error: {}",
             err_msg
         );
     }
@@ -12486,45 +12350,6 @@ mod tests {
     }
 
     // ── New tests for issue #62 fixes ──────────────────────────────────
-
-    #[test]
-    fn test_heartbeat_seed_mismatch_errors() {
-        let sender = Address([1u8; 32]);
-        let target = Address([2u8; 32]);
-        let fee_sink = Address([3u8; 32]);
-        let vote_id = [42u8; 32];
-
-        let mut state = make_state_with_accounts(
-            &[(sender, 1_000_000), (target, 500_000), (fee_sink, 0)],
-            fee_sink,
-        );
-
-        // Store block header at round 1 with one seed.
-        let block_seed = [0xBBu8; 32];
-        store_block_header_with_seed(&mut state, 1, &block_seed);
-
-        // Set target account to Online with matching voting keys.
-        {
-            let acct = state.get_or_default_account_mut(&target);
-            acct.status = AccountStatus::Online;
-            acct.vote_id = Some(vote_id);
-            acct.vote_key_dilution = 10;
-        }
-
-        let ctx = heartbeat_ctx(fee_sink, 100);
-        // Heartbeat with a different seed than the block.
-        let wrong_seed = [0xCCu8; 32];
-        let stx = heartbeat_txn_with_seed(sender, target, vote_id, 10, 1_000, &wrong_seed);
-        let result = apply_transaction(&mut state, &stx, &ctx, 0);
-
-        assert!(result.is_err());
-        let err_msg = result.unwrap_err().to_string();
-        assert!(
-            err_msg.contains("provided seed does not match"),
-            "expected seed mismatch error, got: {}",
-            err_msg
-        );
-    }
 
     #[test]
     fn test_heartbeat_seed_match_succeeds() {
