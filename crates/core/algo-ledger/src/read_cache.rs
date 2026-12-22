@@ -101,7 +101,8 @@ impl BlockReadCache {
         )
     }
 
-    /// [`Self::get_or_load`] for a fallible load: a successful read (including
+    /// The memoised value for `key`, or what `load` reads; nothing is read or
+    /// stored when not `active` (outside a block). A successful read (including
     /// an absent row) is memoised, an `Err` is returned and NOT memoised, so a
     /// transient or corrupt-row failure is never remembered as "absent".
     pub fn get_or_try_load<K: Hash + Eq, V: Clone, E>(
