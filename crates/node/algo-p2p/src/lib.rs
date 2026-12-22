@@ -65,7 +65,7 @@ pub mod wsproto;
 
 pub use addr::{
     is_multiaddr, parse_host_or_url, parse_host_or_url_or_multiaddr, parse_multiaddr,
-    AddrParseError,
+    split_peer_id, AddrParseError,
 };
 pub use capabilities::Capability;
 pub use conn_limits::{
@@ -73,7 +73,7 @@ pub use conn_limits::{
     net_address_to_listen_address, ConnLimitConfig,
 };
 pub use dht::{dht_protocol_name, resolve_dht_mode};
-pub use dnsaddr::{resolve_multiaddrs, DnsaddrError, DnsaddrResolver, HickoryDnsaddrResolver};
+pub use dnsaddr::{resolve_multiaddrs, DnsaddrResolver, HickoryDnsaddrResolver, TxtResolver};
 pub use errors::P2pError;
 pub use host::{
     MessageValidationResult, P2pBehaviour, P2pBehaviourEvent, P2pHost, P2pHostConfig,

@@ -83,16 +83,15 @@ use algo_network::{
 };
 use algo_p2p::{
     build_headers, handshake_inbound, handshake_outbound, handshake_v1_inbound,
-    handshake_v1_outbound, libp2p_stream, read_frame, resolve_dht_mode, write_frame, DispatchError,
-    IdentityConfig, LogLevel, MessageValidationResult, P2pBehaviourEvent, P2pError, P2pHost,
-    P2pHostConfig, PeerMetaHeaders, StreamManager, StreamSetup, WsProtoError,
+    handshake_v1_outbound, libp2p_stream, read_frame, resolve_dht_mode, split_peer_id, write_frame,
+    DispatchError, IdentityConfig, LogLevel, MessageValidationResult, P2pBehaviourEvent, P2pError,
+    P2pHost, P2pHostConfig, PeerMetaHeaders, StreamManager, StreamSetup, WsProtoError,
     ALGORAND_WS_PROTOCOL_V1, ALGORAND_WS_PROTOCOL_V22, LIBP2P_HTTP_PROTOCOL,
 };
 use async_trait::async_trait;
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use libp2p::futures::{AsyncReadExt, StreamExt as _};
-use libp2p::multiaddr::Protocol;
 use libp2p::swarm::{ConnectionId, DialError, Stream as P2pRawStream, SwarmEvent};
 use libp2p::{gossipsub, Multiaddr, PeerId, StreamProtocol};
 use libp2p_stream::Connection;
@@ -1390,7 +1389,11 @@ impl P2pDnsBootstrap {
     async fn lookup(&self) -> Vec<(PeerId, Multiaddr)> {
         let mut relays = std::collections::BTreeMap::new();
         for domain in &self.domains {
-            for addr in algo_p2p::resolve_multiaddrs(domain, &*self.resolver).await {
+            let (addrs, ended) = algo_p2p::resolve_multiaddrs(domain, &*self.resolver).await;
+            if let Err(e) = ended {
+                tracing::info!("Failed to resolve bootstrap peers from {domain}: {e}");
+            }
+            for addr in addrs {
                 if let (addr, Some(peer)) = split_peer_id(&addr) {
                     relays.insert(peer, addr);
                 }
@@ -1559,21 +1562,6 @@ pub struct P2pTransportConfig {
     pub disable_v22_protocol: bool,
     /// The DNS records of the network's relays, looked up in every mesh pass.
     pub dns_bootstrap: Option<P2pDnsBootstrap>,
-}
-
-/// Split a multiaddr into its dialable transport address and an optional
-/// trailing `/p2p/<peer-id>` component.
-fn split_peer_id(addr: &Multiaddr) -> (Multiaddr, Option<PeerId>) {
-    let mut base = Multiaddr::empty();
-    let mut peer = None;
-    for proto in addr.iter() {
-        if let Protocol::P2p(p) = proto {
-            peer = Some(p);
-        } else {
-            base.push(proto);
-        }
-    }
-    (base, peer)
 }
 
 /// Recover the Ed25519 public key a `PeerId` was derived from (issue
@@ -3421,6 +3409,7 @@ mod tests {
     }
 
     use super::*;
+    use libp2p::multiaddr::Protocol;
 
     // -----------------------------------------------------------------------
     // NetworkMode resolution — parity with go's EnableP2P/EnableP2PHybridMode
@@ -3561,29 +3550,6 @@ mod tests {
         assert_eq!(hybrid.mode, NetworkMode::Hybrid);
         assert!(hybrid.enable_p2p);
         assert!(hybrid.enable_p2p_hybrid_mode);
-    }
-
-    // -----------------------------------------------------------------------
-    // split_peer_id
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn split_peer_id_extracts_trailing_p2p_component() {
-        let peer_id = PeerId::random();
-        let addr: Multiaddr = format!("/ip4/1.2.3.4/tcp/4190/p2p/{peer_id}")
-            .parse()
-            .unwrap();
-        let (base, extracted) = split_peer_id(&addr);
-        assert_eq!(extracted, Some(peer_id));
-        assert_eq!(base, "/ip4/1.2.3.4/tcp/4190".parse::<Multiaddr>().unwrap());
-    }
-
-    #[test]
-    fn split_peer_id_handles_addr_without_peer_id() {
-        let addr: Multiaddr = "/ip4/1.2.3.4/tcp/4190".parse().unwrap();
-        let (base, extracted) = split_peer_id(&addr);
-        assert_eq!(extracted, None);
-        assert_eq!(base, addr);
     }
 
     // -----------------------------------------------------------------------
@@ -6543,16 +6509,23 @@ Connection: close
     struct FixedDns(Vec<(&'static str, String)>);
 
     impl algo_p2p::DnsaddrResolver for FixedDns {
-        fn resolve_txt(
-            &self,
-            domain: &str,
+        fn resolvers(&self) -> Vec<&dyn algo_p2p::TxtResolver> {
+            vec![self]
+        }
+    }
+
+    impl algo_p2p::TxtResolver for FixedDns {
+        fn lookup<'a>(
+            &'a self,
+            name: &'a str,
         ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<Vec<String>, String>> + Send + '_>,
+            Box<dyn std::future::Future<Output = Result<Vec<String>, String>> + Send + 'a>,
         > {
+            let of_domain = |(domain, _): &&(&str, String)| name == format!("_dnsaddr.{domain}");
             let found: Vec<String> = self
                 .0
                 .iter()
-                .filter(|(name, _)| *name == domain)
+                .filter(of_domain)
                 .map(|(_, addr)| format!("dnsaddr={addr}"))
                 .collect();
             Box::pin(async move {

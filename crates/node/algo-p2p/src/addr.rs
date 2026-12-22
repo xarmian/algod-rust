@@ -33,7 +33,8 @@
 //!
 //! The parsing itself is in `algo_types::go_url` and `algo_types::go_multiaddr`.
 
-use libp2p::Multiaddr;
+use libp2p::multiaddr::Protocol;
+use libp2p::{Multiaddr, PeerId};
 
 pub use algo_types::go_url::{
     is_multiaddr, parse_host_or_url, parse_host_or_url_or_multiaddr, AddrParseError,
@@ -48,6 +49,19 @@ pub use algo_types::go_url::{
 pub fn parse_multiaddr(addr: &str) -> Result<Multiaddr, String> {
     let bytes = algo_types::go_multiaddr::parse(addr)?;
     Multiaddr::try_from(bytes).map_err(|e| format!("{addr} cannot be dialled: {e}"))
+}
+
+/// go `peer.AddrInfoFromP2pAddr`: the address to dial and the peer ID, which
+/// is the last component. An address that does not end with one names no peer
+/// (`/ip4/.../p2p/<id>/ws`); one before the last belongs to the way there
+/// (`.../p2p/<relay>/p2p-circuit/p2p/<id>`).
+#[must_use]
+pub fn split_peer_id(addr: &Multiaddr) -> (Multiaddr, Option<PeerId>) {
+    let mut base = addr.clone();
+    match base.pop() {
+        Some(Protocol::P2p(peer)) => (base, Some(peer)),
+        _ => (addr.clone(), None),
+    }
 }
 
 #[cfg(test)]

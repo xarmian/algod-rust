@@ -131,6 +131,29 @@ impl From<String> for Fail {
 ///
 /// go refuses the address.
 pub fn parse(text: &str) -> Result<Vec<u8>, String> {
+    Ok(components(text)?
+        .into_iter()
+        .flat_map(|c| c.bytes)
+        .collect())
+}
+
+/// One protocol of an address and its value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Component {
+    /// The code of the protocol.
+    pub code: u64,
+    /// Empty for a protocol without one.
+    pub value: Vec<u8>,
+    /// The code, the length if the protocol has one, and the value.
+    pub bytes: Vec<u8>,
+}
+
+/// [`parse`], keeping the components apart.
+///
+/// # Errors
+///
+/// go refuses the address.
+pub fn components(text: &str) -> Result<Vec<Component>, String> {
     let s = text.trim_end_matches('/');
     let fail = |why: String| format!("failed to parse multiaddr {}: {why}", go_quote(s));
     let mut out = Vec::new();
@@ -146,8 +169,11 @@ pub fn parse(text: &str) -> Result<Vec<u8>, String> {
         let Some(&(name, code, value)) = PROTOCOLS.iter().find(|p| p.0 == known) else {
             return Err(fail(format!("unknown protocol {name}")));
         };
-        put_uvarint(&mut out, code);
+        let mut bytes = Vec::new();
+        put_uvarint(&mut bytes, code);
         let Some(value) = value else {
+            let value = Vec::new();
+            out.push(Component { code, value, bytes });
             continue;
         };
         let Some(part) = parts.next() else {
@@ -162,7 +188,7 @@ pub fn parse(text: &str) -> Result<Vec<u8>, String> {
                 text.push_str(part);
             }
         }
-        let bytes = read_value(value, &text).map_err(|e| match e {
+        let read = read_value(value, &text).map_err(|e| match e {
             Fail::Value(why) => fail(format!(
                 "invalid value {} for protocol {name}: {why}",
                 go_quote(&text)
@@ -170,9 +196,11 @@ pub fn parse(text: &str) -> Result<Vec<u8>, String> {
             Fail::Panic(why) => why,
         })?;
         if !value.is_sized() {
-            put_uvarint(&mut out, bytes.len() as u64);
+            put_uvarint(&mut bytes, read.len() as u64);
         }
-        out.extend_from_slice(&bytes);
+        bytes.extend_from_slice(&read);
+        let value = read;
+        out.push(Component { code, value, bytes });
     }
     Ok(out)
 }
