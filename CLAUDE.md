@@ -346,9 +346,8 @@ Full Rust reimplementation of go-algorand — a production-grade Algorand node. 
   (e.g. `REGEN_GOAL_ALGOD_READS_FIXTURE`, `REGEN_COBRA_CLI_FIXTURE`) on a Linux/WSL
   clone with go, never on a Windows checkout (CRLF).
 - **MaxAbsolute\* in a `consensus.json`**: a key left out is `0` and is enforced
-  as `0`, as go v5.0.5 does (checked with a go program). aramidmain's v4.7.3
-  `consensus.json` is rejected by go v5.0.5 too, so aramidmain cannot be
-  followed and gets no fallback (allocbound stays 4096).
+  as `0`, as go v5 does (checked with a go program); there is no fallback.
+  aramidmain's file sets them since #2599 (`tools/custom-consensus-oracle`).
 - **go-codec never finishes a JSON array cut after a comma (`[1,`)**; goal-rust
   reproduces that (`go_codec_json::decode` loops). Tests use
   `decode_guarded(body, ty, max_loop_iterations)` -> `Error::Endless`; never call

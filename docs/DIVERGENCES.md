@@ -57,7 +57,7 @@ consensus-compatible. It exists for three readers:
 | DIV-003 | `algo-abi` rejects ABI types whose encoded head size overflows `usize` at parse time, and caps zero-size array element expansion in `decode` | ABI type parsing / decoding (REST `abi:` box names, goal CLI) | landed | 2026-10-24 | none (no such type can be encoded; valid ARC-4 vectors byte-identical) | `crates/core/algo-abi/src/lib.rs` (`check_static_size`, `MAX_ZERO_SIZE_ELEMS`) | `github.com/algorand/avm-abi` `abi/abi_type.go` (`TypeOf`, `GetEncodedSize`), `abi/abi_encode.go` | `algo-abi` unit tests (overflow/huge-array/zero-size cases) plus the unchanged ARC-4 vector suite (#2057) |
 | DIV-004 | (retired) Map-form-only decoders of non-wire forms: the agreement codec's authenticated-form decoders and algokey's PQ key-file reader read only the map form, go also reads a struct sent as an array | none: every reader follows go v5.1.1 (map only; the array form only under go-codec's reflection decode) | retired | 2026-10-24 (narrowed 2026-11-18 by #2424, 2026-11-21 by #2426; retired 2026-11-21 by #2521) | none | none (the authenticated-form decoders were deleted; `crates/tools/algokey-rust/src/commands/pq/key.rs` reads the key file through `rmp_decode::struct_keys`) | `data/transactions/msgp_gen.go` (`SignedTxn.UnmarshalMsgWithState` struct-from-array branch), `cmd/algokey/msgp_gen.go` (`pqSigningMaterial`), algorand/msgp `msgp/read_bytes.go` | `docs/BYTES_DECODE_PARITY.md` "Issue #2065: final disposition", "Issue #2424", "Issue #2426", "Issue #2521"; `strict_unknown_fields_go_parity` (go v5.1.1 array-form rows of every wire entry point, all rejections, 100000-case fuzz); the `algokey` strict-decode fixture set (`the_key_file_decoder_matches_go_on_every_mutated_file`) |
 | DIV-005 | `algokey keyreg` and the `--network` presets accept `voimain` (Voi mainnet) and `aramidmain` (Aramid mainnet), networks absent from go-algorand's `validNetworks` map | network presets / algokey genesis-hash table | landed | 2026-10-25 | none (additive preset; the four go networks resolve exactly as before) | `crates/core/algo-types/src/networks.rs`, `bin/algod-rust/src/commands/network_common.rs` | `cmd/algokey/keyreg.go` (`validNetworks`) | genesis-hash pin tests (`networks_parity`, `genesis_test::test_voimain_genesis_hash_matches_fixture`) against the live Voi `/genesis` and `/versions` (epic #2068, #2069, #2070) |
-| DIV-006 | A network preset's bundled `consensus.json` (aramidmain) contributes only protocol versions the binary does not already define; go loads every entry of a `consensus.json` wholesale | `--network aramidmain` consensus table | landed | 2026-10-25 | none (the aramidmain chain only ever uses `aramidmain-v1.0/1..3`, which are loaded exactly as go loads them; the file's stale copies of `future`/`v7`..`v12`/spec-URL protocols are never used by that chain) | `crates/core/algo-types/src/consensus.rs` (`preload_consensus_protocols_with_bundle`), `bin/algod-rust/src/commands/network_common.rs` | `config/config.go` (`PreloadConfigurableConsensusProtocols`), `config/consensus.go` (`ConsensusProtocols.Merge`) | `aramidmain_consensus_test.rs` (`custom_protocols_merge_like_go`, `bundle_adds_only_unknown_protocols`, `data_dir_file_overrides_bundle`) and the live aramidmain catchup + follow (#2070) |
+| DIV-006 | A network preset's bundled `consensus.json` (aramidmain) contributes only protocol versions the binary does not already define; go loads every entry of a `consensus.json` wholesale | `--network aramidmain` consensus table | landed | 2026-10-25 | none (the aramidmain chain only ever uses `aramidmain-v1.0/1..4`, which are loaded exactly as go loads them; the file's stale copies of `future`/`v7`..`v12`/spec-URL protocols are never used by that chain) | `crates/core/algo-types/src/consensus.rs` (`preload_consensus_protocols_with_bundle`), `bin/algod-rust/src/commands/network_common.rs` | `config/config.go` (`PreloadConfigurableConsensusProtocols`), `config/consensus.go` (`ConsensusProtocols.Merge`) | `aramidmain_consensus_test.rs` (`custom_protocols_merge_like_go`, `custom_protocols_equal_what_go_loads`, `bundle_adds_only_unknown_protocols`, `data_dir_file_overrides_bundle`) and the live aramidmain catchup + follow (#2070) |
 | DIV-007 | `simulate` serves a past `Request.Round` only from undo data held in memory for at most the last 320 rounds and at most a 16 MiB budget (whichever is fewer rounds), which starts empty at every node start; go serves back to its tracker `dbRound` (about `MaxAcctLookback` behind the latest round) at once after a restart | simulate (`POST /v2/transactions/simulate` with `round`) | landed | 2026-10-31 | none (affects only whether a simulate request with a past round is served; no block, state or consensus path) | `crates/core/algo-ledger/src/undo_journal.rs` (`UndoJournal`), `crates/core/algo-ledger/src/simulation/mod.rs` (`Simulator::rewind`), `crates/core/algo-ledger/src/sqlite.rs` (`undo_note_*`) | `ledger/simulation/simulator.go` (`Simulate`, `simulatorLedger.start`), `ledger/acctupdates.go` (`RoundOffsetError`) | `simulate_past_round_oracle_test.rs` (go oracle: rounds 1, 2 and the latest on a rewards-accruing chain), `simulate_past_round_test.rs` (state, window edge, header rewards state incl. a recalculation round), `undo_journal` unit tests, `simulation_gaps_test.rs` (store without undo data); the latest-round path stays proven by the #2118 go oracle (`simulation_rewards_oracle_test.rs`) |
 | DIV-008 | The ledger checkpoints the tracker WAL (PASSIVE, `main` only) every time it opens a `ReadSnapshot`, under the ledger lock, and sets `journal_size_limit` (64 MiB on the tracker, 32 MiB on the block archive file) on the connections that write those WALs so a long read pin leaves no peak-size WAL file behind; go has no long-lived read snapshot and sets no limit | ledger SQLite WAL maintenance (pool evaluator snapshot) | landed | 2026-11-02 | none (a checkpoint only copies committed pages from the WAL into the database file, `journal_size_limit` only truncates the WAL file after a restart; durability settings unchanged) | `crates/core/algo-ledger/src/sqlite.rs` (`SqliteLedger::open_read_snapshot`, `checkpoint_tracker_wal_for_snapshot`, `DEFAULT_TRACKER_WAL_SIZE_LIMIT`, `SqliteLedger::set_tracker_wal_size_limit`, `open_ledger_connection_with_sync_mode`), `crates/core/algo-ledger/src/follow_timing.rs` (metrics) | `util/db/dbutil.go` (`_journal_mode=wal`, default `wal_autocheckpoint`) | `wal_overlapping_reader_test.rs` (WAL bound, foreign-reader limit, 40 randomized kills, cost benchmark), live betanet follow, replay-corpus final-state equality (#2166); `sqlite::tests::the_tracker_wal_file_returns_to_its_limit_after_a_pinning_export_snapshot_ends`, `opening_a_file_backed_ledger_sets_the_default_tracker_wal_size_limit`, `a_negative_tracker_wal_size_limit_is_rejected` (#2206) |
 | DIV-009 | A block's archive rows (`put_block` / `put_block_cert`) are buffered during the block span and committed to the block file on a second connection BEFORE the tracker transaction commits (go: blockdb commit, then trackers lag); a ledger crash leaves the archive at most one block ahead of the tracker | ledger SQLite commit order (`commit_block`) | landed | 2026-11-02 | none (same files, schema and rows; the archive rows become durable one commit earlier, durability settings unchanged) | `crates/core/algo-ledger/src/sqlite.rs` (`PendingArchive`, `SqliteLedger::flush_pending_archive`, `reconcile_orphans`, `begin_block`, `put_block`, `put_block_cert`, `forget_before`, `open_split`), `crates/core/algo-ledger/src/read_pool.rs` (`ArchiveInflight`, `in_flight`) | `ledger/ledger.go` (`AddValidatedBlock`: `blockQ.putBlock` before `trackers.newBlock`), `ledger/tracker.go` (`loadFromDisk`) | `wal_overlapping_reader_test.rs` (failpoint crash at every commit step in both write orders, randomized hard kills, abort/sync-ahead/savepoint tests, cost benchmark) (#2209) |
@@ -388,43 +388,39 @@ unknown-network error text deliberately does not (kept Go-identical).
 **What go-algorand does.** `PreloadConfigurableConsensusProtocols` reads
 `<data_dir>/consensus.json` and `ConsensusProtocols.Merge` replaces (or deletes)
 every version named in the file wholesale. The aramidmain operators ship a
-`consensus.json` that, besides the custom `aramidmain-v1.0/1..3`, carries stale
+`consensus.json` that, besides the custom `aramidmain-v1.0/1..4`, carries stale
 copies of `future`, `v7`..`v12` and the spec-URL protocols from an older
 go-algorand.
 
 **What algod-rust does instead.** `--network aramidmain` embeds that file
 (`bin/algod-rust/consensus/aramidmain-consensus.json`) and merges only the
-protocol versions the binary does not already define (the three custom ones).
+protocol versions the binary does not already define (the custom ones).
 A `<data_dir>/consensus.json` is then merged on top exactly like go (wholesale,
 wins per version). The bundle applies only when the genesis network name
 AND (where known) genesis id and hash equal the preset's, so a private net
 reusing the name `aramidmain` gets none; skipped versions are logged at
 startup (warn).
 
-**What is identical.** The three custom protocols are loaded field-for-field
+**What is identical.** The custom protocols are loaded field-for-field
 like go; every field they set is modelled or is permanently on in algod-rust
 (`ApplyData`, `TxnCounter`, and fields go itself no longer has). The standard
 protocols the file also lists are never used by the aramidmain chain.
 
-**The file is a go v4.7.3 file, and go v5.0.5 rejects it too.** It leaves the
-v5.0.0 `MaxAbsoluteTxnNoteBytes`, `MaxAbsoluteLogicSigProgramSize`,
-`MaxAbsoluteExtraProgramPages` and `MaxAbsoluteTotalArgLen` out. go v5.0.5
-decodes an entry into a zero struct, so they are 0 and are enforced as 0
-(`WellFormed`: any note, any extra page, any application argument and any
-LogicSig program is refused; `checkSetAllocBounds` raises no bound, so the
-8535-byte note of aramidmain block 23132701 fails to decode at
-`MaxTxnNoteBytes` 4096). algod-rust does exactly the same, with no fallback to
-the soft caps (issue #2441; a go v5.0.5 program loading this file printed the
-verdicts pinned in `algo-validate`'s `rules.rs` tests). Neither implementation
-can follow the aramidmain chain past its first such transaction; this is parity
-with go v5.0.5, not a divergence.
+**The `MaxAbsolute*` caps come from the file.** go v5 decodes an entry into a
+zero struct, so a cap the file leaves out is 0 and is enforced as 0, with no
+fallback to the soft caps; algod-rust does the same (issue #2441). The
+operators' file for go v4.7.3 left them out, so neither go v5 nor algod-rust
+could follow the chain past a transaction with a note. The bundled file sets
+them (issue #2599), and go v5.1.2 and algod-rust both accept the chain's large
+notes with it.
 
 **Why.** Replacing `future` with a years-old definition would silently
 downgrade this node's own `future` protocol for no benefit.
 
 **How parity is proven.** `aramidmain_consensus_test.rs` (the file loads
-field for field) and the unset-cap tests above. A live follow of the public
-aramidmain network is limited by the file as described.
+field for field, equal to what go v5.1.2 loads) and the go verdicts of
+`tools/custom-consensus-oracle` for both files, in
+`crates/core/algo-types/tests/fixtures/aramidmain/`.
 
 **How to switch back.** Drop the `!base.contains_key` filter in
 `preload_consensus_protocols_with_bundle`.

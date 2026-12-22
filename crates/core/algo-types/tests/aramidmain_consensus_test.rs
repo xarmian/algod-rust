@@ -19,9 +19,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! The vendored aramidmain `consensus.json` (issue #2070): custom protocol
-//! names (`aramidmain-v1.0/1..3`, not URL-shaped) must load through the same
+//! names (`aramidmain-v1.0/1..4`, not URL-shaped) must load through the same
 //! `ConsensusProtocols.Merge` path go-algorand uses, and every field the file
 //! sets must be a field algod-rust models (none silently dropped).
+//!
+//! `fixtures/aramidmain/go_v5.1.2.json` is what go-algorand v5.1.2-stable makes
+//! of the same file (`tools/custom-consensus-oracle`, issue #2599).
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -31,6 +34,7 @@ use algo_types::consensus::{
 };
 
 const BUNDLE: &str = include_str!("../../../../bin/algod-rust/consensus/aramidmain-consensus.json");
+const GO: &str = include_str!("fixtures/aramidmain/go_v5.1.2.json");
 
 /// Fields go-algorand's own struct no longer has (removed once permanently
 /// on, so go ignores them while decoding this file) or that algod-rust treats
@@ -86,7 +90,7 @@ fn custom_protocols_merge_like_go() {
         built_in_consensus_protocols(),
         parse_consensus_overrides(BUNDLE).unwrap(),
     );
-    for n in 1..=3 {
+    for n in 1..=4 {
         assert!(merged.contains_key(&format!("aramidmain-v1.0/{n}")), "/{n}");
     }
     let p1 = &merged["aramidmain-v1.0/1"];
@@ -97,7 +101,7 @@ fn custom_protocols_merge_like_go() {
     assert_eq!(p2.logic_sig_version, 10);
     assert_eq!(p2.state_proof_interval, 256);
     let p3 = &merged["aramidmain-v1.0/3"];
-    assert_eq!(p3.approved_upgrade, None);
+    assert_eq!(p3.approved_upgrade, Some(("aramidmain-v1.0/4", 1000)));
     assert_eq!(p3.logic_sig_version, 12);
     assert_eq!(p3.max_app_txn_accounts, 8);
     assert_eq!(p3.max_app_access, 16);
@@ -105,6 +109,32 @@ fn custom_protocols_merge_like_go() {
     assert_eq!(p3.payouts_max_balance, 70_000_000_000_000);
     // fee pooling is absent from /3 but must stay on (DefaultTrue).
     assert!(p3.enable_fee_pooling);
+    let p4 = &merged["aramidmain-v1.0/4"];
+    assert_eq!(p4.approved_upgrade, None);
+    assert_eq!(p4.logic_sig_version, 13);
+    for n in 1..=4 {
+        let p = &merged[&format!("aramidmain-v1.0/{n}")];
+        assert_eq!(p.max_absolute_txn_note_bytes, 131_072, "/{n}");
+    }
+}
+
+/// Every aramidmain protocol loaded from the file equals the one go loads
+/// from it, field for field.
+#[test]
+fn custom_protocols_equal_what_go_loads() {
+    let go: serde_json::Value = serde_json::from_str(GO).unwrap();
+    let from_go = merge_consensus_protocols(
+        HashMap::new(),
+        parse_consensus_overrides(&go["Protocols"].to_string()).unwrap(),
+    );
+    let mut ours =
+        merge_consensus_protocols(HashMap::new(), parse_consensus_overrides(BUNDLE).unwrap());
+    ours.retain(|v, _| v.starts_with("aramidmain-"));
+    assert_eq!(ours.len(), 4);
+    assert_eq!(from_go.len(), 4);
+    for (v, p) in &ours {
+        assert_eq!(Some(p), from_go.get(v), "{v}");
+    }
 }
 
 /// The file also redefines the standard versions with stale (older-go)
@@ -124,7 +154,8 @@ fn bundle_adds_only_unknown_protocols() {
         [
             "aramidmain-v1.0/1",
             "aramidmain-v1.0/2",
-            "aramidmain-v1.0/3"
+            "aramidmain-v1.0/3",
+            "aramidmain-v1.0/4"
         ]
     );
 }

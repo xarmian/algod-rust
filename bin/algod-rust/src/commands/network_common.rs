@@ -141,7 +141,7 @@ pub const PRESETS: &[NetworkPreset] = &[
     // DIVERGENCE DIV-005: aramidmain preset (Aramid mainnet) is algod-rust-only.
     // DIVERGENCE DIV-006: the bundled consensus.json supplies only protocols
     // the binary does not already define.
-    // Aramid mainnet: custom consensus protocols `aramidmain-v1.0/1..3`
+    // Aramid mainnet: custom consensus protocols `aramidmain-v1.0/1..4`
     // exist only in the vendored consensus.json (source: scholtz/AlgorandNodes
     // `docker/algod-relay/aramidmain/context-aramid`). `DNSBootstrapID` is
     // that image's own `config.json` value. No static catchpoint index; the
@@ -539,7 +539,7 @@ mod tests {
     #[test]
     fn bundled_consensus_loads_only_for_aramidmain() {
         let t = load_consensus_table(&ChainId::named("aramidmain"), None).unwrap();
-        for n in 1..=3 {
+        for n in 1..=4 {
             assert!(t.contains_key(&format!("aramidmain-v1.0/{n}")));
         }
         let base = algo_types::consensus::built_in_consensus_protocols();
@@ -551,7 +551,7 @@ mod tests {
                 base.len()
             );
         }
-        assert_eq!(t.len(), base.len() + 3);
+        assert_eq!(t.len(), base.len() + 4);
     }
 
     #[test]

@@ -2573,8 +2573,8 @@ pub fn install_consensus_overrides(merged: &HashMap<String, ConsensusParams>) {
 /// v5.0.5-stable does (`checkSetMax(p.MaxAbsoluteTxnNoteBytes,
 /// &bounds.MaxTxnNoteBytes)`): a protocol of a `consensus.json` that leaves
 /// it out has 0 there and raises nothing (issue #2441; go v4.7.3 raised it with
-/// `MaxTxnNoteBytes`, which is why aramidmain's 131072-byte notes do not
-/// decode in v5.0.5, issue #2439). For every built-in protocol the cap is the
+/// `MaxTxnNoteBytes`, which is why aramidmain's large notes did not decode in
+/// v5 until its file set the field, issues #2439 and #2599). For every built-in protocol the cap is the
 /// soft cap or above.
 pub fn check_set_alloc_bounds(p: &ConsensusParams) {
     use crate::rmp_decode::bounds as b;

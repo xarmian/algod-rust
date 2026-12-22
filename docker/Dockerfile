@@ -130,7 +130,7 @@ ENV NETWORK=voimain
 ENV FAST_CATCHUP=1
 
 # Issue #2075 (epic #2068): the same for Aramid mainnet (`aramidmain-v1.0`).
-# The bundled custom consensus.json (aramidmain-v1.0/1..3, DIV-006) is compiled
+# The bundled custom consensus.json (aramidmain-v1.0/1..4, DIV-006) is compiled
 # into the binary (`include_str!`, bin/algod-rust/src/commands/network_common.rs),
 # so the genesis is the only file the image has to carry. Relays/DNS bootstrap
 # (`aramidmain.a-wallet.net`) come from the preset; fast catchup uses the

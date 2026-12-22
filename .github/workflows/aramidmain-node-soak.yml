@@ -24,7 +24,7 @@ name: Nightly Aramidmain Node Soak
 #
 # ## Custom consensus
 #
-# Aramid runs custom consensus protocols `aramidmain-v1.0/1..3` that only
+# Aramid runs custom consensus protocols `aramidmain-v1.0/1..4` that only
 # exist in `bin/algod-rust/consensus/aramidmain-consensus.json`; the node
 # merges the bundled copy itself, and the reusable workflow additionally
 # copies the same file into the data dir (`consensus_json`) so the soak

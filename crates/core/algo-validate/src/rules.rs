@@ -4199,8 +4199,8 @@ mod tests {
     // unset `MaxAbsoluteTxnNoteBytes` / `MaxAbsoluteLogicSigProgramSize` /
     // `MaxAbsoluteExtraProgramPages` / `MaxAbsoluteTotalArgLen` is 0 and
     // `WellFormed` enforces 0 (no fallback to the soft caps). The verdicts
-    // below are what a go program printed for the vendored aramidmain
-    // `consensus.json` (go v4.7.3's file) loaded with
+    // below are what a go program printed for aramidmain's `consensus.json`
+    // of go v4.7.3 (the bundled one sets the caps, issue #2599) loaded with
     // `config.PreloadConfigurableConsensusProtocols`:
     //
     //   proto note 131072 0 lsig 1000 0 epp 3 0 arg 2048 0
@@ -4210,24 +4210,67 @@ mod tests {
     //   epp 1 tx.ExtraProgramPages exceeds MaxAbsoluteExtraProgramPages = 0
     //   args 1 tx.ApplicationArgs total length is too long. 1 > 0
 
-    fn aramidmain_params() -> ConsensusParams {
+    fn aramidmain_params(file: &str, version: &str) -> ConsensusParams {
         let merged = algo_types::consensus::preload_consensus_protocols_with_bundle(
             None,
             algo_types::consensus::built_in_consensus_protocols(),
-            Some(include_str!(
-                "../../../../bin/algod-rust/consensus/aramidmain-consensus.json"
-            )),
+            Some(file),
         )
-        .expect("the bundled aramidmain consensus.json loads");
-        merged
-            .get("aramidmain-v1.0/3")
-            .expect("aramidmain-v1.0/3 is bundled")
-            .clone()
+        .expect("the aramidmain consensus.json loads");
+        merged.get(version).expect(version).clone()
+    }
+
+    fn aramidmain_params_without_absolute_caps() -> ConsensusParams {
+        aramidmain_params(
+            include_str!("../../algo-types/tests/fixtures/aramidmain/consensus_v4.7.3.json"),
+            "aramidmain-v1.0/3",
+        )
+    }
+
+    /// The note verdicts go v5.1.2-stable gives for both files
+    /// (`tools/custom-consensus-oracle`): with the caps set, every
+    /// aramidmain protocol takes a note of up to 131072 bytes.
+    #[test]
+    fn test_aramidmain_note_verdicts_equal_go() {
+        let files = [
+            (
+                include_str!("../../../../bin/algod-rust/consensus/aramidmain-consensus.json"),
+                include_str!("../../algo-types/tests/fixtures/aramidmain/go_v5.1.2.json"),
+                4,
+            ),
+            (
+                include_str!("../../algo-types/tests/fixtures/aramidmain/consensus_v4.7.3.json"),
+                include_str!(
+                    "../../algo-types/tests/fixtures/aramidmain/go_v5.1.2_consensus_v4.7.3.json"
+                ),
+                3,
+            ),
+        ];
+        for (file, go, versions) in files {
+            let go: serde_json::Value = serde_json::from_str(go).unwrap();
+            let notes = go["Note"].as_object().unwrap();
+            assert_eq!(notes.len(), versions);
+            for (version, verdicts) in notes {
+                let params = aramidmain_params(file, version);
+                for (len, want) in verdicts.as_object().unwrap() {
+                    let mut txn = make_valid_txn();
+                    txn.fee = u64::MAX / 2;
+                    txn.note = ByteBuf::from(vec![0u8; len.parse().unwrap()]);
+                    let got = validate_transaction_wellformed(&txn, false, &params, None)
+                        .map_or_else(|e| e.to_string(), |_| String::new());
+                    let want = want.as_str().unwrap();
+                    assert!(
+                        got.contains(want) && got.is_empty() == want.is_empty(),
+                        "{version} note {len}: go {want:?}, rust {got:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
     fn test_unset_max_absolute_caps_are_zero_like_go() {
-        let p = aramidmain_params();
+        let p = aramidmain_params_without_absolute_caps();
         assert_eq!(
             (
                 p.max_txn_note_bytes,
@@ -4245,7 +4288,7 @@ mod tests {
 
     #[test]
     fn test_unset_max_absolute_note_cap_rejects_any_note_like_go() {
-        let params = aramidmain_params();
+        let params = aramidmain_params_without_absolute_caps();
         let mut txn = make_valid_txn();
         txn.fee = u64::MAX / 2;
         txn.note = ByteBuf::from(Vec::new());
@@ -4263,7 +4306,7 @@ mod tests {
 
     #[test]
     fn test_unset_max_absolute_extra_pages_and_arg_caps_reject_like_go() {
-        let params = aramidmain_params();
+        let params = aramidmain_params_without_absolute_caps();
         let mut txn = make_appl_txn();
         txn.application_id = 0;
         set_min_programs(&mut txn);

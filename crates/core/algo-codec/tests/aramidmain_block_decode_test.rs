@@ -26,12 +26,14 @@
 //! go's msgp `allocbound` of `note` is `bounds.MaxTxnNoteBytes`, the maximum
 //! of `MaxAbsoluteTxnNoteBytes` over every LOADED consensus protocol
 //! (`config.checkSetAllocBounds`, run again by
-//! `SetConfigurableConsensusProtocols` for a `consensus.json`). The vendored
-//! `consensus.json` was written for go v4.7.3 and leaves that field out (0), so
-//! the bound stays 4096 and go v5.0.5-stable rejects this block, loaded or not
-//! (`msgp: length overflow: 8535 > 4096 at Txn at 0 at Payset at Block`);
-//! algod-rust matches go (issue #2441; before it, the bound followed
-//! `MaxTxnNoteBytes`, as go v4.7.3 does, and the block decoded).
+//! `SetConfigurableConsensusProtocols` for a `consensus.json`). aramidmain's
+//! file for go v4.7.3 left that field out (0), so the bound stayed 4096 and
+//! go v5 rejects this block, loaded or not (`msgp: length overflow: 8535 >
+//! 4096 at Txn at 0 at Payset`, issue #2441). The current file sets it to
+//! 131072 and go v5.1.2-stable decodes the block (issue #2599); algod-rust
+//! matches go in both cases. The go verdicts are the `Block` entries of
+//! `fixtures/aramidmain/go_v5.1.2*.json` in `algo-types`
+//! (`tools/custom-consensus-oracle`).
 //!
 //! `install_consensus_overrides` is a process-global write-once: this test
 //! binary holds this one test only.
@@ -45,6 +47,11 @@ use algo_types::consensus::{
 };
 
 const BUNDLE: &str = include_str!("../../../../bin/algod-rust/consensus/aramidmain-consensus.json");
+const BUNDLE_V4: &str =
+    include_str!("../../algo-types/tests/fixtures/aramidmain/consensus_v4.7.3.json");
+const GO: &str = include_str!("../../algo-types/tests/fixtures/aramidmain/go_v5.1.2.json");
+const GO_V4: &str =
+    include_str!("../../algo-types/tests/fixtures/aramidmain/go_v5.1.2_consensus_v4.7.3.json");
 const BLOCK_23132701: &[u8] = include_bytes!("fixtures/aramidmain/block_23132701.msgpack");
 const BLOCK_23132702: &[u8] = include_bytes!("fixtures/aramidmain/block_23132702.msgpack");
 
@@ -65,7 +72,7 @@ fn block_bytes(body: &[u8]) -> &[u8] {
 }
 
 #[test]
-fn aramidmain_block_with_a_large_note_is_refused_even_with_the_network_protocols_loaded() {
+fn aramidmain_block_with_a_large_note_decodes_once_the_file_sets_the_absolute_note_cap() {
     // Built-in table only: go's verdict (bounds.MaxTxnNoteBytes = 4096).
     let err = decode_block_response(BLOCK_23132701).expect_err("4096-byte note bound");
     assert!(
@@ -73,24 +80,37 @@ fn aramidmain_block_with_a_large_note_is_refused_even_with_the_network_protocols
         "the note's length header is what is refused: {err:?}"
     );
 
-    let merged =
-        preload_consensus_protocols_with_bundle(None, built_in_consensus_protocols(), Some(BUNDLE))
-            .unwrap();
-    install_consensus_overrides(&merged);
-    // `MaxAbsoluteTxnNoteBytes` is unset (0) in the file: no bound is raised.
+    // The v4.7.3 file: `MaxAbsoluteTxnNoteBytes` is unset (0), no bound is
+    // raised.
+    let v4 = preload_consensus_protocols_with_bundle(
+        None,
+        built_in_consensus_protocols(),
+        Some(BUNDLE_V4),
+    )
+    .unwrap();
+    for p in v4.values() {
+        algo_types::consensus::check_set_alloc_bounds(p);
+    }
     assert_eq!(algo_types::go_msgp::bounds::MAX_TXN_NOTE_BYTES.get(), 4096);
+    let go_v4: serde_json::Value = serde_json::from_str(GO_V4).unwrap();
+    assert_eq!(
+        go_v4["Block"]["Err"],
+        "msgp: length overflow: 8535 > 4096 at Txn at 0 at Payset"
+    );
     let err = decode_block_response(BLOCK_23132701).expect_err("still the 4096-byte bound");
     assert!(
         format!("{err:?}").contains("8535"),
         "the note's length header is what is refused: {err:?}"
     );
 
-    // go wrote it canonically, and its hash is the next block's `prev`: the
-    // block is fine under the bound go v4.7.3 used, which a protocol that sets
-    // `MaxAbsoluteTxnNoteBytes` brings back.
-    let mut p = algo_types::consensus::consensus_params_for_version("future").unwrap();
-    p.max_absolute_txn_note_bytes = 131_072;
-    algo_types::consensus::check_set_alloc_bounds(&p);
+    // The current file, installed as `--network aramidmain` does.
+    let merged =
+        preload_consensus_protocols_with_bundle(None, built_in_consensus_protocols(), Some(BUNDLE))
+            .unwrap();
+    install_consensus_overrides(&merged);
+    let go: serde_json::Value = serde_json::from_str(GO).unwrap();
+    assert_eq!(go["Block"]["Err"], "");
+    assert_eq!(go["Block"]["NoteLen"], 8535);
     let resp = decode_block_response(BLOCK_23132701).expect("aramidmain block decodes");
     assert_eq!(resp.block.round.0, 23_132_701);
     assert_eq!(resp.block.payset.len(), 1);

@@ -528,7 +528,7 @@ shared; the monitor has no block-cadence gate, only the no-progress halt gate.
 
 The aramidmain soak (`aramidmain-node-soak.yml`, 07:20 UTC, issue #2073)
 likewise differs only in parameters: Aramid genesis, the bundled custom
-`consensus_json` (`aramidmain-v1.0/1..3`), SRV
+`consensus_json` (`aramidmain-v1.0/1..4`), SRV
 `_algobootstrap._tcp.aramidmain.a-wallet.net`, label from
 `https://algod.aramidmain.a-wallet.net/v2/status` and
 `probe_catchpoint_file: "true"` (both SRV relays served the file on
