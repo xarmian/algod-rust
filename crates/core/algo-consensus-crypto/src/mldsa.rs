@@ -324,6 +324,22 @@ mod tests {
         }
     }
 
+    /// go's `hintDecode`: a cumulative limit above ω, or below the one before.
+    #[test]
+    fn hint_limits() {
+        let set = MlDsaParameterSet::MlDsa44;
+        for limits in [[0, 0, 0, 81], [0, 1, 0, 1]] {
+            let mut sig = vec![0u8; set.signature_size()];
+            let at = sig.len() - 4;
+            sig[at..].copy_from_slice(&limits);
+            let e = verify_mldsa(set, b"m", &vec![0; set.public_key_size()], &sig).unwrap_err();
+            assert_eq!(
+                e.to_string(),
+                "ML-DSA-44 invalid signature: mldsa: invalid signature encoding"
+            );
+        }
+    }
+
     /// go checks the signature's length before the key's.
     #[test]
     fn the_signature_length_is_checked_first() {

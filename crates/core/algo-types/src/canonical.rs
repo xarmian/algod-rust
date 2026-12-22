@@ -54,15 +54,10 @@ use crate::{
 /// each field to one buffer as well, so encoding does not allocate per field
 /// (issue #2314: one `Vec` per field made encoding 1.6x to 2x slower than go).
 #[doc(hidden)]
+#[derive(Default)]
 pub struct CanonicalMap {
     arena: Vec<u8>,
     fields: Vec<(&'static str, usize, usize)>,
-}
-
-impl Default for CanonicalMap {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl CanonicalMap {
@@ -181,18 +176,6 @@ impl CanonicalMap {
         );
         if !is_empty {
             self.push_encoded(key, &val);
-        }
-    }
-
-    #[allow(dead_code)] // Will be used for payset encoding in Epic 5b
-    pub fn add_array_of_maps(&mut self, key: &'static str, maps: &[Vec<u8>]) {
-        if !maps.is_empty() {
-            let start = self.arena.len();
-            rmp::encode::write_array_len(&mut self.arena, maps.len() as u32).unwrap();
-            for m in maps {
-                self.arena.extend_from_slice(m);
-            }
-            self.fields.push((key, start, self.arena.len()));
         }
     }
 

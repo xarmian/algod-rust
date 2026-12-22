@@ -559,8 +559,8 @@ pub fn falcon_salt_version_with(backend: FalconBackend, sig: &[u8]) -> Result<u8
 // ---------------------------------------------------------------------------
 
 /// Errors from the Falcon layer. The numeric codes are the C library's
-/// (`FALCON_ERR_*`, `falcon-c/falcon.h`): `-1` size, `-2` format, `-3`
-/// bad signature, `-4` bad argument, `-5` internal; the Rust backend reports
+/// (`FALCON_ERR_*`, `falcon-c/falcon.h`): `-2` size, `-3` format, `-4`
+/// bad signature, `-5` bad argument, `-6` internal; the Rust backend reports
 /// the same codes for the same conditions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

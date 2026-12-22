@@ -39,7 +39,7 @@
 //! handled here (see #1971). They are decoded here only in go's JSON form
 //! (see [`parse_json_request`], issue #1972).
 
-use algo_types::{go_codec_reflect, SignedTransaction};
+use algo_types::{without_msgp_checks, SignedTransaction};
 use rmpv::Value;
 
 use crate::json_scan::{parse_ordered, Member, Node};
@@ -77,14 +77,14 @@ fn map_keys_within<'a>(
         .collect()
 }
 
-/// Decode one `SignedTxn` as go's simulate handler does: go-codec reflection
-/// (`decode(protocol.CodecHandle, ...)`), which fails on an unknown key but,
-/// unlike the generated msgp decoders, checks no `codec:",required"` field
-/// and no `allocbound` (issue #2477: `{}` is a transaction go decodes).
+/// Read one `SignedTxn` that go already decoded: written from what go-codec
+/// left of a JSON request, or cut from a msgpack one its generated decoder
+/// took. go-codec checks no `codec:",required"` field and no `allocbound`
+/// (issue #2477: `{}` is a transaction go decodes), so neither is checked here.
 ///
 /// Synchronous: the decode mode is thread-local and never held across an await.
 pub fn decode_signed_txn(bytes: &[u8]) -> Result<SignedTransaction, String> {
-    let _reflect = go_codec_reflect(bytes);
+    let _unchecked = without_msgp_checks(bytes);
     let mut cursor = bytes;
     let stxn = SignedTransaction::decode_from_reader(&mut cursor).map_err(|e| e.to_string())?;
     if !cursor.is_empty() {
@@ -1070,6 +1070,25 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    /// A repeated position in a state proof's `Reveals`: go's generated decoder
+    /// (`crypto/stateproof/msgp_gen.go`, `StateProof.UnmarshalMsg`) decodes each
+    /// entry into a new `Reveal` and the last one stays.
+    #[test]
+    fn a_repeated_reveal_position_keeps_the_last() {
+        let reveal = |l: u64| map(vec![("s", map(vec![("l", Value::from(l))]))]);
+        let reveals = Value::Map(vec![(5.into(), reveal(7)), (5.into(), reveal(9))]);
+        let body = request(
+            vec![stxn(vec![], vec![("sp", map(vec![("r", reveals)]))])],
+            vec![],
+            vec![],
+        );
+        let raw = decode(&body).unwrap().raw_txns;
+        let txn = decode_signed_txn(&raw[0][0]).unwrap().txn;
+        let reveals = txn.state_proof.unwrap().reveals.unwrap();
+        assert_eq!(reveals.len(), 1);
+        assert_eq!(reveals[&5].sig_slot.as_ref().unwrap().l, 9);
     }
 
     /// go-codec decodes the reserved 0xc1 into no type; after the first value

@@ -376,6 +376,9 @@ pub struct SyncConfig {
     /// binaries resolve it once at startup from
     /// [`HANDOFF_MIN_LAG_ROUNDS_ENV`] via [`parse_handoff_min_lag_rounds`].
     pub handoff_min_lag_rounds: u64,
+    /// Whether the chain is a go `devmode` one, whose blocks name no proposer
+    /// (see [`crate::SqliteLedger::set_devmode_chain`]).
+    pub devmode_chain: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -3008,7 +3011,11 @@ impl SyncOrchestrator {
                 self.eval_delta_stats += block_stats;
                 result
             } else {
-                crate::apply::apply_block_executing_app_calls(&mut store, &block)
+                crate::apply::apply_block_executing_app_calls_for(
+                    &mut store,
+                    &block,
+                    !self.config.devmode_chain,
+                )
             };
             match apply_result {
                 Ok(()) => {
@@ -3266,7 +3273,11 @@ impl SyncOrchestrator {
                     self.eval_delta_stats += block_stats;
                     result
                 } else {
-                    crate::apply::apply_block_executing_app_calls(&mut store, block)
+                    crate::apply::apply_block_executing_app_calls_for(
+                        &mut store,
+                        block,
+                        !self.config.devmode_chain,
+                    )
                 };
 
                 match apply_result {
@@ -3888,7 +3899,11 @@ impl SyncOrchestrator {
                     self.eval_delta_stats += block_stats;
                     result
                 } else {
-                    crate::apply::apply_block_executing_app_calls(&mut store, &block)
+                    crate::apply::apply_block_executing_app_calls_for(
+                        &mut store,
+                        &block,
+                        !self.config.devmode_chain,
+                    )
                 };
 
                 match apply_result {
@@ -4981,6 +4996,7 @@ mod tests {
             catchup_block_download_retry_attempts:
                 crate::catchpoint::DEFAULT_CATCHUP_BLOCK_DOWNLOAD_RETRY_ATTEMPTS,
             handoff_min_lag_rounds: DEFAULT_HANDOFF_MIN_LAG_ROUNDS,
+            devmode_chain: false,
         }
     }
 

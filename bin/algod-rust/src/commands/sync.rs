@@ -354,6 +354,8 @@ pub async fn run(
         );
     };
 
+    set_devmode_from_genesis(&mut store, genesis_path)?;
+
     // Enable Merkle trie tracking if requested.
     if trie {
         store.enable_trie();
@@ -579,7 +581,8 @@ fn extract_host_port(url: &str) -> Option<String> {
 
 /// Fetch the genesis ID from an algod REST endpoint by querying `GET /genesis`.
 ///
-/// The response is the full genesis JSON; we parse just the `"id"` field.
+/// The ID is `network` and `id` of the genesis JSON joined with a dash (go
+/// `Genesis.ID()`, `data/bookkeeping/genesis.go`).
 async fn fetch_genesis_id(algod_url: &str, algod_token: &str) -> anyhow::Result<String> {
     let url = format!("{}/genesis", algod_url.trim_end_matches('/'));
     let mut request = reqwest::Client::new().get(&url);
@@ -601,25 +604,40 @@ async fn fetch_genesis_id(algod_url: &str, algod_token: &str) -> anyhow::Result<
         .json()
         .await
         .map_err(|e| anyhow::anyhow!("failed to parse /genesis JSON from {algod_url}: {e}"))?;
-    let id = body["id"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("genesis JSON from {algod_url} has no 'id' field"))?;
+    let field = |name: &str| {
+        body[name]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("genesis JSON from {algod_url} has no '{name}' field"))
+    };
+    let id = format!("{}-{}", field("network")?, field("id")?);
     info!(genesis_id = id, "fetched genesis ID from REST endpoint");
-    Ok(id.to_string())
+    Ok(id)
 }
 
-/// Load genesis JSON and populate the store. Requires `--genesis` to be set.
-fn load_genesis_into_store(
+/// Seed an empty ledger from the `--genesis` file as `participate` does: the
+/// accounts, their totals and the round-0 block, whose header holds the seed
+/// and the transaction counter the first asset and app ids follow from.
+pub(crate) fn load_genesis_into_store(
     store: &mut SqliteLedger,
     genesis_path: Option<&Path>,
 ) -> anyhow::Result<()> {
-    let path = genesis_path.ok_or_else(|| {
-        anyhow::anyhow!("--genesis is required when starting from round 0 without an existing DB")
-    })?;
+    let path = genesis_path
+        .ok_or_else(|| anyhow::anyhow!("--genesis is required when there is no existing DB"))?;
     let genesis_json = std::fs::read_to_string(path)?;
-    let genesis = algo_ledger::parse_genesis_json(&genesis_json)?;
-    algo_ledger::populate_store(store, &genesis)?;
-    info!(genesis_path = %path.display(), "genesis loaded into ledger");
+    let source = path.display().to_string();
+    super::participate::seed_ledger_from_genesis_str(store, &genesis_json, &source, 0)
+}
+
+/// Mark the ledger as following a go devmode chain if the genesis says so, as
+/// `algod-rust node` does: the blocks of such a chain name no proposer.
+pub(crate) fn set_devmode_from_genesis(
+    store: &mut SqliteLedger,
+    genesis_path: Option<&Path>,
+) -> anyhow::Result<()> {
+    if let Some(path) = genesis_path {
+        let genesis = algo_ledger::parse_genesis_json(&std::fs::read_to_string(path)?)?;
+        store.set_devmode_chain(genesis.devmode);
+    }
     Ok(())
 }
 

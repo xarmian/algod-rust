@@ -64,6 +64,7 @@ fn terminate(child: &mut Child) {
 /// DNS bootstrap, as go does for its local networks (`cfg.DNSBootstrapID = ""`
 /// in `netdeploy/networkTemplate.go`): with the default a test node looks for
 /// public relays and dials them.
+#[allow(dead_code)] // not every test binary starts a node with a config
 pub fn write_local_config(data_dir: &Path, settings: &str) {
     let mut config: serde_json::Value = serde_json::from_str(settings).expect("config settings");
     config["DNSBootstrapID"] = serde_json::json!("");

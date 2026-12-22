@@ -38,7 +38,6 @@
 use std::collections::BTreeMap;
 
 use num_bigint::BigUint;
-use num_traits::ToPrimitive;
 use shake::digest::{ExtendableOutput, Update, XofReader};
 use shake::Shake256;
 
@@ -124,11 +123,12 @@ pub enum StateProofError {
     NoRevealInPos(u64),
     /// A sampled coin fell outside the revealed participant's weight range.
     CoinNotInRange { pos: u64, coin: u64 },
-    /// The Falcon signature of a reveal has no fixed-length form, found while
-    /// building its committable signature slot.
-    CommittableSignature(merklesig::MerkleSignatureError),
-    /// An overflow in the weight arithmetic.
-    Internal(String),
+    /// An error of a Merkle signature that go returns as it is: no
+    /// fixed-length form (the committable signature slot of a reveal), or a
+    /// signature `Prover::is_valid` does not verify.
+    Signature(merklesig::MerkleSignatureError),
+    /// Building or proving a prover's commitment tree failed.
+    Tree(MerkleError),
     /// The Merkle signature proof of the reveal at `pos` declared a hash
     /// algorithm other than the protocol-fixed one (go's `ErrInvalidHashType`).
     RevealInvalidHashType {
@@ -153,7 +153,11 @@ pub enum StateProofError {
     // ── Prover-side errors (crypto/stateproof/prover.go) ────────────────
     /// `Present`/`IsValid`/`Add`: `pos` is out of bounds for the prover's
     /// `sigs`/`Participants` array. Matches go's `ErrPositionOutOfBound`.
-    PositionOutOfBound { pos: u64, bound: u64 },
+    PositionOutOfBound {
+        pos: u64,
+        array: &'static str,
+        len: usize,
+    },
     /// `Add`: a signature is already present at this position. Matches
     /// go's `ErrPositionAlreadyPresent`.
     PositionAlreadyPresent,
@@ -236,7 +240,9 @@ impl std::fmt::Display for StateProofError {
                 "signature in reveal pos {pos} does not verify. error is {reason}"
             ),
             // go returns the vector-commitment errors as they are.
-            Self::SigVectorCommitmentFailed(e) | Self::PartVectorCommitmentFailed(e) => {
+            Self::SigVectorCommitmentFailed(e)
+            | Self::PartVectorCommitmentFailed(e)
+            | Self::Tree(e) => {
                 write!(f, "{e}")
             }
             Self::NoRevealInPos(pos) => write!(f, "no reveal for position: {pos}"),
@@ -244,8 +250,7 @@ impl std::fmt::Display for StateProofError {
                 f,
                 "coin is not within slot weight range: for reveal pos {pos} and coin {coin}, "
             ),
-            Self::CommittableSignature(e) => write!(f, "{e}"),
-            Self::Internal(msg) => write!(f, "internal state-proof error: {msg}"),
+            Self::Signature(e) => write!(f, "{e}"),
             Self::InvalidHashType {
                 field,
                 actual,
@@ -268,13 +273,16 @@ impl std::fmt::Display for StateProofError {
                 f,
                 "state proof SigCommit has an unexpected size: SigCommit is {actual} bytes, expected {expected}"
             ),
-            Self::PositionOutOfBound { pos, bound } => write!(
+            Self::PositionOutOfBound { pos, array, len } => write!(
                 f,
-                "requested position is out of bounds: pos {pos} >= bound {bound}"
+                "requested position is out of bounds pos {pos} >= len({array}) {len}"
             ),
             Self::PositionAlreadyPresent => write!(f, "requested position is already present"),
             Self::PositionWithZeroWeight { pos } => {
-                write!(f, "position has zero weight: position = {pos}")
+                write!(
+                    f,
+                    "prover.IsValid: position has zero weight: position = {pos}"
+                )
             }
             Self::CoinIndexError { lo, hi, coin } => write!(
                 f,
@@ -476,7 +484,7 @@ fn build_committable_signature(
     let sig_bytes = sig_commit
         .sig
         .get_fixed_length_hashable_representation()
-        .map_err(StateProofError::CommittableSignature)?;
+        .map_err(StateProofError::Signature)?;
     Ok(CommittableSignatureSlot {
         l: sig_commit.l,
         serialized_signature: sig_bytes,
@@ -572,23 +580,14 @@ pub fn ln_int_approximation(x: u64) -> Result<u64, StateProofError> {
 /// Matches go's `stateproof.calculateLnProvenWeight`
 /// (`stateproof/stateproofMessageGenerator.go:82`). `weight_threshold` is
 /// `ConsensusParams.StateProofWeightThreshold` (a `u32` fixed-point
-/// fraction of `2^32`); returns [`StateProofError::Internal`] on the same
-/// overflow go reports as `errProvenWeightOverflow` (a `total_weight` this
-/// large is unreachable from real online stake, but the check is kept to
-/// avoid a silent wraparound on a corrupted/malicious tracking value).
+/// fraction of `2^32`), so the proven weight is below `total_weight` and go's
+/// `errProvenWeightOverflow` cannot happen.
 pub fn calculate_ln_proven_weight(
     total_weight: u64,
     weight_threshold: u32,
 ) -> Result<u64, StateProofError> {
     let product = (total_weight as u128) * (weight_threshold as u128);
-    let proven_weight = product / (1u128 << 32);
-    let proven_weight = u64::try_from(proven_weight).map_err(|_| {
-        StateProofError::Internal(format!(
-            "calculateLnProvenWeight: overflow computing provenWeight - {total_weight} * \
-             {weight_threshold} / (1<<32)"
-        ))
-    })?;
-    ln_int_approximation(proven_weight)
+    ln_int_approximation((product >> 32) as u64)
 }
 
 fn big(x: u64) -> BigUint {
@@ -684,13 +683,14 @@ fn num_reveals(
         }
         &x - &sub
     };
-    if denom == BigUint::from(0u32) {
+    if denom == BigUint::ZERO {
         return Err(StateProofError::NegativeNumOfRevealsEquation);
     }
 
     // numReveals = (numerator / denom) + 1
-    let res = &numerator / &denom + BigUint::from(1u32);
-    let res_u64 = res.to_u64().ok_or(StateProofError::TooManyReveals)?;
+    // (go: `Uint64()`, the quotient's low word, and `+ 1` wraps)
+    let res = &numerator / &denom;
+    let res_u64 = res.iter_u64_digits().next().unwrap_or(0).wrapping_add(1);
     if res_u64 > MAX_REVEALS {
         return Err(StateProofError::TooManyReveals);
     }
@@ -1005,9 +1005,13 @@ impl Prover {
     ///
     /// Matches go's `Prover.Present` (`prover.go:90`).
     pub fn present(&self, pos: u64) -> Result<bool, StateProofError> {
-        let bound = self.sigs.len() as u64;
-        if pos >= bound {
-            return Err(StateProofError::PositionOutOfBound { pos, bound });
+        let len = self.sigs.len();
+        if pos >= len as u64 {
+            return Err(StateProofError::PositionOutOfBound {
+                pos,
+                array: "b.sigs",
+                len,
+            });
         }
         Ok(self.sigs[pos as usize].weight != 0)
     }
@@ -1024,9 +1028,13 @@ impl Prover {
         sig: &merklesig::Signature,
         verify_sig: bool,
     ) -> Result<(), StateProofError> {
-        let bound = self.participants.len() as u64;
-        if pos >= bound {
-            return Err(StateProofError::PositionOutOfBound { pos, bound });
+        let len = self.participants.len();
+        if pos >= len as u64 {
+            return Err(StateProofError::PositionOutOfBound {
+                pos,
+                array: "participants",
+                len,
+            });
         }
 
         let p = &self.participants[pos as usize];
@@ -1055,12 +1063,8 @@ impl Prover {
         if verify_sig {
             sig.validate_salt_version(MERKLE_SIGNATURE_SCHEME_SALT_VERSION)
                 .map_err(|_| StateProofError::SaltVersionMismatch)?;
-            sigcache::verify_signature(&p.pk, self.round, &self.data, sig).map_err(|e| {
-                StateProofError::SignatureVerificationFailed {
-                    pos,
-                    reason: e.to_string(),
-                }
-            })?;
+            sigcache::verify_signature(&p.pk, self.round, &self.data, sig)
+                .map_err(StateProofError::Signature)?;
         }
 
         // go v5.1.1 `Prover.IsValid`: the proof must use the Merkle
@@ -1173,7 +1177,7 @@ impl Prover {
         let hfactory = merklearray::HashFactory::new(merklearray::HashType::Sumhash);
         let sig_tree =
             merklearray::build_vector_commitment_tree(&ProverSigArray(&self.sigs), hfactory)
-                .map_err(|e| StateProofError::Internal(e.to_string()))?;
+                .map_err(StateProofError::Tree)?;
 
         let mut s = StateProof {
             sig_commit: sig_tree.root(),
@@ -1202,12 +1206,8 @@ impl Prover {
         let mut reveals_sequence: Vec<u64> = Vec::with_capacity(nr as usize);
         for _ in 0..nr {
             let coin = coin_gen.get_next_coin();
+            // (a position in `sigs`, which is as long as `participants`)
             let pos = self.coin_index(coin)?;
-
-            let bound = self.participants.len() as u64;
-            if pos >= bound {
-                return Err(StateProofError::PositionOutOfBound { pos, bound });
-            }
 
             reveals_sequence.push(pos);
 
@@ -1228,11 +1228,11 @@ impl Prover {
 
         let sig_proofs = sig_tree
             .prove(&proof_positions)
-            .map_err(|e| StateProofError::Internal(e.to_string()))?;
+            .map_err(StateProofError::Tree)?;
         let part_proofs = self
             .part_tree
             .prove(&proof_positions)
-            .map_err(|e| StateProofError::Internal(e.to_string()))?;
+            .map_err(StateProofError::Tree)?;
 
         s.sig_proofs = sig_proofs;
         s.part_proofs = part_proofs;
@@ -1286,6 +1286,7 @@ impl Prover {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use num_traits::ToPrimitive;
 
     // ── Coin-hash known-answer test (KAT) ───────────────────────────────
     //
@@ -1871,7 +1872,7 @@ mod tests {
                 matches!(
                     err,
                     StateProofError::SignatureVerificationFailed { .. }
-                        | StateProofError::CommittableSignature(_)
+                        | StateProofError::Signature(_)
                 ),
                 "unexpected rejection variant for a forged signature: {err:?}"
             );
@@ -2330,6 +2331,43 @@ mod tests {
         ));
     }
 
+    /// go `Prover.CreateProof` returns the error of
+    /// `buildCommittableSignature` as it is; `Verifier.Verify` checks the salt
+    /// version of each reveal, `Prover.IsValid` the position.
+    #[test]
+    fn prover_and_verifier_errors_read_like_go() {
+        let msg = [3u8; 32];
+        let (secrets, participants, tree) = build_prover_participants(1, 0, 100);
+        let commitment = tree.root();
+        let mut prover = Prover::make_prover(msg, 0, 50, participants, tree, 0).unwrap();
+        let sig = secrets[0].get_signer(0).sign_bytes(&msg).unwrap();
+        assert_eq!(
+            prover.is_valid(1, &sig, true).unwrap_err().to_string(),
+            "requested position is out of bounds pos 1 >= len(participants) 1"
+        );
+
+        let mut unsigned = prover.clone();
+        let empty = merklesig::Signature {
+            signature: vec![],
+            ..sig.clone()
+        };
+        unsigned.add(0, empty).unwrap();
+        assert_eq!(
+            unsigned.create_proof().unwrap_err().to_string(),
+            "buildCommittableSignature: empty Falcon signature"
+        );
+
+        prover.add(0, sig).unwrap();
+        let mut proof = prover.create_proof().unwrap();
+        let verifier = Verifier::new(commitment, 50, 0).unwrap();
+        verifier.verify(0, msg, &proof).unwrap();
+        proof.merkle_signature_salt_version = 1;
+        assert_eq!(
+            verifier.verify(0, msg, &proof),
+            Err(StateProofError::SaltVersionMismatch)
+        );
+    }
+
     #[test]
     fn prover_present_rejects_out_of_bound_position() {
         let round = 0u64;
@@ -2342,7 +2380,11 @@ mod tests {
             .expect_err("pos 5 is out of bounds for 2 participants");
         assert_eq!(
             err,
-            StateProofError::PositionOutOfBound { pos: 5, bound: 2 }
+            StateProofError::PositionOutOfBound {
+                pos: 5,
+                array: "b.sigs",
+                len: 2
+            }
         );
     }
 
@@ -2381,7 +2423,7 @@ mod tests {
             .expect_err("signature over a different message must be rejected");
         assert!(matches!(
             err,
-            StateProofError::SignatureVerificationFailed { pos: 0, .. }
+            StateProofError::Signature(merklesig::MerkleSignatureError::VerificationFailed(_))
         ));
     }
 
@@ -2615,7 +2657,9 @@ mod tests {
             if verify {
                 assert!(matches!(
                     res,
-                    Err(StateProofError::SignatureVerificationFailed { pos: 0, .. })
+                    Err(StateProofError::Signature(
+                        merklesig::MerkleSignatureError::VerificationFailed(_)
+                    ))
                 ));
             } else {
                 res.expect("path check passes at MaxEncodedTreeDepth");
@@ -2665,6 +2709,130 @@ mod tests {
         assert!(!err.is_sig_proof_rejection(), "{err:?}");
     }
 
+    /// The texts of `crypto/stateproof/{verifier,prover,weights}.go` that the
+    /// tests of the failing calls do not already spell out.
+    #[test]
+    fn error_texts_match_go() {
+        use StateProofError as E;
+        let sumhash = merklearray::HashType::Sumhash;
+        let sha = merklearray::HashType::Sha512_256;
+        for (err, text) in [
+            (E::IllegalLnInput, "cannot calculate a ln integer value for 0"),
+            (
+                E::TreeDepthTooLarge {
+                    tree: "sigTree",
+                    depth: 21,
+                },
+                "tree depth is too large. sigTree depth is 21",
+            ),
+            (
+                E::SaltVersionMismatch,
+                "the signature's salt version does not match",
+            ),
+            (E::TooManyReveals, "too many reveals in state proof"),
+            (E::ZeroSignedWeight, "signed weight cannot be zero"),
+            (
+                E::InsufficientSignedWeight,
+                "the number of reveals is not large enough to prove that the desired weight signed, \
+                 with the desired security level",
+            ),
+            (
+                E::SignatureVerificationFailed {
+                    pos: 3,
+                    reason: "root mismatch".into(),
+                },
+                "signature in reveal pos 3 does not verify. error is root mismatch",
+            ),
+            (
+                E::PartVectorCommitmentFailed(MerkleError::RootMismatch),
+                "root mismatch",
+            ),
+            (
+                E::Tree(MerkleError::ProvingZeroCommitment),
+                "proving in zero-length commitment",
+            ),
+            (E::NoRevealInPos(7), "no reveal for position: 7"),
+            (
+                E::CoinNotInRange { pos: 7, coin: 9 },
+                "coin is not within slot weight range: for reveal pos 7 and coin 9, ",
+            ),
+            (
+                E::InvalidHashType {
+                    field: "SigProofs",
+                    actual: sha,
+                    expected: sumhash,
+                },
+                "state proof uses an unexpected hash algorithm: SigProofs uses 0, expected 1",
+            ),
+            (
+                E::RevealInvalidHashType {
+                    pos: 4,
+                    actual: sha,
+                    expected: sumhash,
+                },
+                "state proof uses an unexpected hash algorithm: reveal 4 Merkle signature proof \
+                 uses 0, expected 1",
+            ),
+            (
+                E::InvalidSigCommitSize {
+                    actual: 32,
+                    expected: 64,
+                },
+                "state proof SigCommit has an unexpected size: SigCommit is 32 bytes, expected 64",
+            ),
+            (
+                E::PositionOutOfBound {
+                    pos: 5,
+                    array: "participants",
+                    len: 2,
+                },
+                "requested position is out of bounds pos 5 >= len(participants) 2",
+            ),
+            (
+                E::PositionAlreadyPresent,
+                "requested position is already present",
+            ),
+            (
+                E::PositionWithZeroWeight { pos: 1 },
+                "prover.IsValid: position has zero weight: position = 1",
+            ),
+            (
+                E::CoinIndexError {
+                    lo: 2,
+                    hi: 2,
+                    coin: 50,
+                },
+                "could not find corresponding index for a given coin: lo 2 >= hi 2 and coin 50",
+            ),
+            (
+                E::SignedWeightLessThanProvenWeight {
+                    signed: 5,
+                    proven: 50,
+                },
+                "signed weight is less than or equal to proven weight: 5 <= 50",
+            ),
+            (
+                E::EmptyFalconSignature,
+                "buildCommittableSignature: empty Falcon signature",
+            ),
+            (
+                E::ProofTreeDepthTooLarge(17),
+                "buildCommittableSignature: proof tree depth 17 exceeds maximum 16",
+            ),
+            (
+                E::Signature(merklesig::MerkleSignatureError::SignatureTooShort),
+                "signature too short",
+            ),
+            (
+                E::NegativeNumOfRevealsEquation,
+                "state proof creation failed: weights will not be able to satisfy the \
+                 verification equation",
+            ),
+        ] {
+            assert_eq!(err.to_string(), text);
+        }
+    }
+
     /// Matches go's `TestStateProofString` (`crypto/stateproof/prover_test.go`,
     /// `v5.1.1-stable`).
     #[test]
@@ -2707,6 +2875,18 @@ mod tests {
         let ln_pw = ln_int_approximation(1).unwrap();
         let err = num_reveals(2, ln_pw, u64::MAX / 2).unwrap_err();
         assert_eq!(err, StateProofError::TooManyReveals);
+    }
+
+    /// go's `numReveals` rejects a denominator of zero too: a signed weight that
+    /// is a power of two has `x = 0`, and here `w` equals the proven weight's ln.
+    #[test]
+    fn num_reveals_rejects_a_zero_denominator() {
+        let (_, x, w) = get_sub_expressions(1 << 20);
+        assert_eq!(x, BigUint::ZERO);
+        assert_eq!(
+            num_reveals(1 << 20, w.to_u64().unwrap(), 256),
+            Err(StateProofError::NegativeNumOfRevealsEquation)
+        );
     }
 
     #[test]

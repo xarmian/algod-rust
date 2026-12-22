@@ -29,6 +29,10 @@
 //	check <file>   re-validate the inputs of a file written by `write` and
 //	               fail unless go still gives the recorded answer (go's state
 //	               proof keys are random, so `write` is not reproducible)
+//	weights        print verify.AcceptableStateProofWeight as rows of
+//	               [version, total online weight, first valid round, weight]
+//	               for voters of block 256 (committed as
+//	               stateproof_weights_go.jsonl next to the other fixture)
 //
 // The output is committed as
 // crates/core/algo-ledger/tests/fixtures/stateproof_verify_go.jsonl and compared
@@ -48,6 +52,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 
 	"github.com/algorand/go-algorand/crypto"
@@ -55,9 +60,11 @@ import (
 	"github.com/algorand/go-algorand/crypto/merklesignature"
 	"github.com/algorand/go-algorand/crypto/stateproof"
 	"github.com/algorand/go-algorand/data/basics"
+	"github.com/algorand/go-algorand/data/bookkeeping"
 	"github.com/algorand/go-algorand/data/stateproofmsg"
 	"github.com/algorand/go-algorand/data/transactions"
 	"github.com/algorand/go-algorand/ledger/ledgercore"
+	"github.com/algorand/go-algorand/logging"
 	"github.com/algorand/go-algorand/protocol"
 	"github.com/algorand/go-algorand/stateproof/verify"
 )
@@ -325,9 +332,45 @@ func main() {
 	switch {
 	case len(os.Args) == 2 && os.Args[1] == "write":
 		write()
+	case len(os.Args) == 2 && os.Args[1] == "weights":
+		weights()
 	case len(os.Args) == 3 && os.Args[1] == "check":
 		check(os.Args[2])
 	default:
-		must(fmt.Errorf("usage: stateproof-verify-oracle write | check <file>"))
+		must(fmt.Errorf("usage: stateproof-verify-oracle write | weights | check <file>"))
+	}
+}
+
+// weights covers every first valid round around the attested one for a few
+// totals, and the largest totals at the turning points of the schedule.
+func weights() {
+	row := func(version protocol.ConsensusVersion, total uint64, firstValid basics.Round) {
+		hdr := bookkeeping.BlockHeader{Round: interval}
+		hdr.CurrentProtocol = version
+		hdr.StateProofTracking = map[protocol.StateProofType]bookkeeping.StateProofTrackingData{
+			protocol.StateProofBasic: {StateProofOnlineTotalWeight: basics.MicroAlgos{Raw: total}},
+		}
+		out, err := json.Marshal([]any{version, total, firstValid,
+			verify.AcceptableStateProofWeight(&hdr, firstValid, logging.Base())})
+		if err != nil {
+			panic(err)
+		}
+		fmt.Println(string(out))
+	}
+	for _, total := range []uint64{1, 10, totalWeight} {
+		for r := basics.Round(lastAttested - 2); r <= lastAttested+interval+2; r++ {
+			row(protocol.ConsensusV41, total, r)
+		}
+	}
+	for _, total := range []uint64{0, 2, 3, 7, 1 << 32, 1<<53 + 1, 10_000_000_000_000_000, 1 << 63, math.MaxUint64} {
+		for _, r := range []basics.Round{0, 256, 512, 513, 640, 641, 700, 767, 768, 769, 5000} {
+			row(protocol.ConsensusV41, total, r)
+		}
+	}
+	// without state proofs, and unknown
+	for _, version := range []protocol.ConsensusVersion{protocol.ConsensusV33, "none"} {
+		for _, r := range []basics.Round{0, 255, 256, 257, 512} {
+			row(version, 10, r)
+		}
 	}
 }

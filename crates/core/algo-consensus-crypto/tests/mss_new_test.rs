@@ -18,30 +18,13 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! End-to-end tests for `merklesignature::Secrets::new` + `KeysBuilder`.
-//!
-//! Mirrors `../go-algorand/crypto/merklesignature/merkleSignatureScheme_test.go`
-//! for the writer-side path. Byte-for-byte KAT parity with Go is deferred to
-//! the Phase C fixture-capture task ([[TASK-182]]); the tests here cover:
-//!
-//! - input-validation parity with Go (`ErrStartBiggerThanEndRound`,
-//!   `ErrKeyLifetimeIsZero`),
-//! - `numberOfKeys` arithmetic across the standard boundary cases (including
-//!   the `first_valid == 0` special case and the `NoKeysCommitment` window),
-//! - vector-commitment root determinism (same seed table ⇒ same commitment,
-//!   regardless of worker thread count),
-//! - leaf preimage layout (matches the documented `KP || scheme || round || pk`
-//!   wire format), and
-//! - `get_verifier` / `get_key` / `get_all_keys` consistency.
-//!
-//! All `Secrets::new` calls use small key counts to keep runtime under a few
-//! seconds — Falcon keygen dominates the wall clock.
+//! `merklesig::Secrets::new` and the key lookups of what it returns, after go's
+//! `crypto/merklesignature/merkleSignatureScheme_test.go`.
 
 use algo_consensus_crypto::merklearray::{HashFactory, HashType};
-use algo_consensus_crypto::merklesignature::{
-    consts::{CRYPTO_PRIMITIVES_ID, KEYS_IN_MSS_PREFIX, KEY_LIFETIME_DEFAULT},
-    Secrets,
-};
+use algo_consensus_crypto::merklesig::{MerkleSignatureError, Secrets};
+
+const KEY_LIFETIME_DEFAULT: u64 = 256;
 
 // ── Input validation ─────────────────────────────────────────────────────
 
@@ -49,10 +32,7 @@ use algo_consensus_crypto::merklesignature::{
 fn new_rejects_start_bigger_than_end_round() {
     let err = Secrets::new(100, 50, KEY_LIFETIME_DEFAULT).unwrap_err();
     assert!(
-        matches!(
-            err,
-            algo_consensus_crypto::merklesignature::MssError::StartBiggerThanEndRound
-        ),
+        matches!(err, MerkleSignatureError::StartBiggerThanEndRound),
         "expected ErrStartBiggerThanEndRound, got {err:?}"
     );
 }
@@ -61,10 +41,7 @@ fn new_rejects_start_bigger_than_end_round() {
 fn new_rejects_zero_key_lifetime() {
     let err = Secrets::new(1, 100, 0).unwrap_err();
     assert!(
-        matches!(
-            err,
-            algo_consensus_crypto::merklesignature::MssError::KeyLifetimeIsZero
-        ),
+        matches!(err, MerkleSignatureError::KeyLifetimeIsZero),
         "expected ErrKeyLifetimeIsZero, got {err:?}"
     );
 }
@@ -132,16 +109,16 @@ fn leaf_preimage_matches_documented_layout() {
         Secrets::new(1, KEY_LIFETIME_DEFAULT, KEY_LIFETIME_DEFAULT).expect("must succeed");
     let key = &secrets.ephemeral_keys[0];
     let round = KEY_LIFETIME_DEFAULT; // round_of_first_index(1, 256)
-    let pk = key.public_key();
+    let pk = key.pk;
 
     // Reconstruct the leaf preimage exactly as committable_public_keys does.
     let mut expected_body = Vec::with_capacity(2 + 8 + pk.len());
-    expected_body.extend_from_slice(&CRYPTO_PRIMITIVES_ID.to_le_bytes());
+    expected_body.extend_from_slice(&0u16.to_le_bytes());
     expected_body.extend_from_slice(&round.to_le_bytes());
-    expected_body.extend_from_slice(pk);
+    expected_body.extend_from_slice(&pk);
 
     let factory = HashFactory::new(HashType::Sumhash);
-    let expected_leaf = factory.hash_bytes(&[KEYS_IN_MSS_PREFIX, &expected_body]);
+    let expected_leaf = factory.hash_bytes(&[b"KP", &expected_body]);
 
     // For a 1-element vector commitment tree the root equals the (only) leaf hash.
     let root = secrets.signer_context.tree.root();
@@ -149,37 +126,6 @@ fn leaf_preimage_matches_documented_layout() {
         root, expected_leaf,
         "tree root for a 1-key MSS must equal the documented leaf hash"
     );
-}
-
-// ── Determinism across worker thread counts ──────────────────────────────
-
-#[test]
-fn key_set_is_deterministic_for_a_fixed_seed_table() {
-    use algo_consensus_crypto::merklesignature::keys_builder::{
-        keys_builder_with_seed_provider, DeterministicSeedProvider,
-    };
-
-    let provider_a = DeterministicSeedProvider {
-        domain_seed: 0xDEAD_BEEF,
-    };
-    let provider_b = DeterministicSeedProvider {
-        domain_seed: 0xDEAD_BEEF,
-    };
-
-    // Small key count keeps runtime predictable while still exercising
-    // the multi-worker partition path (`calculate_ranges` produces
-    // `keys_per_worker = 1` for any num_keys ≤ 2 * cpus).
-    let keys_a = keys_builder_with_seed_provider(3, &provider_a).expect("a must succeed");
-    let keys_b = keys_builder_with_seed_provider(3, &provider_b).expect("b must succeed");
-
-    assert_eq!(keys_a.len(), 3);
-    assert_eq!(keys_b.len(), 3);
-    for i in 0..3 {
-        assert_eq!(
-            keys_a[i], keys_b[i],
-            "deterministic seed must produce identical Falcon keypairs at index {i}"
-        );
-    }
 }
 
 /// Mirrors go's `TestNonEmptyDisposableKeys`
@@ -196,18 +142,11 @@ fn generated_ephemeral_keys_are_never_zero_valued() {
     );
     for (i, key) in secrets.ephemeral_keys.iter().enumerate() {
         assert!(
-            !key.public_key().is_empty() && !key.private_key().is_empty(),
+            key.pk.iter().any(|&b| b != 0) && key.sk.iter().any(|&b| b != 0),
             "ephemeral key at index {i} must not be the zero-value FalconSigner \
              (empty public/private key bytes)"
         );
     }
-}
-
-#[test]
-fn empty_keys_builder_returns_empty_vec() {
-    use algo_consensus_crypto::merklesignature::keys_builder;
-    let keys = keys_builder(0).expect("zero keys must succeed");
-    assert!(keys.is_empty());
 }
 
 // ── get_verifier / get_key / get_all_keys consistency ────────────────────
@@ -247,7 +186,7 @@ fn get_key_finds_each_round_and_floors_within_lifetime() {
         let key = secrets
             .get_key(pair.round)
             .expect("must find key for owned round");
-        assert_eq!(key.public_key(), pair.key.public_key());
+        assert_eq!(key.pk, pair.key.k);
     }
 
     // Any round inside a key's lifetime window floors to that key —
@@ -257,17 +196,13 @@ fn get_key_finds_each_round_and_floors_within_lifetime() {
         .get_key(mid_round)
         .expect("rounds inside a key lifetime must resolve to the floor key");
     assert_eq!(
-        mid_key.public_key(),
-        pairs[0].key.public_key(),
+        mid_key.pk, pairs[0].key.k,
         "round {mid_round} should map to the round-{} key",
         KEY_LIFETIME_DEFAULT
     );
 
-    // Round before first owned round returns None.
-    assert!(
-        secrets.get_key(0).is_none(),
-        "round 0 is not owned when first_valid=1"
-    );
+    // Round 0 is before the first valid one.
+    assert!(secrets.get_key(0).is_none());
 
     // Round past the end of the participation window returns None.
     assert!(

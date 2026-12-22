@@ -30,11 +30,12 @@
 
 mod f128;
 pub mod kdf;
+mod keys_builder;
 pub mod light_block_header;
 pub mod merklearray;
 pub mod merklesig;
-pub mod merklesignature;
 pub mod mldsa;
+mod msgp;
 pub mod multisig;
 pub mod onetimesig;
 pub mod passphrase;

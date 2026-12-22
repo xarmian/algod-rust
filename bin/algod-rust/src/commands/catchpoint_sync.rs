@@ -2071,6 +2071,7 @@ pub async fn run(
     catchup_http_block_fetch_timeout_sec: i64,
     catchup_gossip_block_fetch_timeout_sec: i64,
     stopped_short_exit_status: bool,
+    genesis_path: Option<&std::path::Path>,
 ) -> anyhow::Result<u8> {
     // Determine the catchpoint label to use.
     let label = match (catchpoint_label, catchpoint_auto) {
@@ -2094,6 +2095,12 @@ pub async fn run(
     let client = AlgodClient::new(algod_url, algod_token);
     let (genesis_id, genesis_hash) = resolve_genesis_info(&client, network).await?;
 
+    // The catchpoint holds the state, but not whether the chain is a devmode one.
+    let genesis_devmode = match genesis_path {
+        Some(path) => algo_ledger::parse_genesis_json(&std::fs::read_to_string(path)?)?.devmode,
+        None => false,
+    };
+
     let config = SyncConfig {
         catchpoint_label: label,
         algod_url: algod_url.to_string(),
@@ -2116,6 +2123,7 @@ pub async fn run(
         // panicking on the `as u64` cast.
         catchup_block_download_retry_attempts: catchup_block_download_retry_attempts.max(0) as u64,
         handoff_min_lag_rounds: sync_tuning().handoff_min_lag_rounds,
+        devmode_chain: genesis_devmode,
     };
 
     info!(
@@ -3554,6 +3562,7 @@ pub(crate) mod tests {
             relay_messages: false,
             force_fetch_transactions: false,
             enable_vote_compression: true,
+            vote_compression_table_size: 2048,
             enable_gossip_service: listener_gossip,
             disable_v22_protocol: false,
             dns_bootstrap: None,
@@ -3587,6 +3596,7 @@ pub(crate) mod tests {
             relay_messages: false,
             force_fetch_transactions: false,
             enable_vote_compression: true,
+            vote_compression_table_size: 2048,
             enable_gossip_service: true,
             disable_v22_protocol: false,
             dns_bootstrap: None,

@@ -7,8 +7,7 @@
 # stateproof-soak.sh — Phase 21 / DIV-001, issue #1948.
 #
 # Brings up the 4-node mixed cluster (3 go-algorand relays + 1 algod-rust
-# participation node) from a fresh genesis with the Rust node's state-proof
-# worker enabled, waits until the FIRST state proof is committed (round 512
+# participation node) from a fresh genesis, waits until the FIRST state proof is committed (round 512
 # on a fresh chain: StateProofInterval = 256), and asserts with
 # stateproof_check.py that every node -- Go and Rust -- serves the identical
 # proof and agrees on every block hash around the block that carries it.
@@ -60,8 +59,6 @@ RUN_ID="$(date +%Y%m%d-%H%M%S)"
 OUT_DIR="${OUT_DIR:-$ROOT/stateproof-$RUN_ID-$BACKEND_LABEL}"
 mkdir -p "$OUT_DIR"
 
-export PHASE6_ENABLE_STATE_PROOF_WORKER=1
-
 teardown() {
     local rc=$?
     if [ "$KEEP_CLUSTER" = "1" ]; then
@@ -79,7 +76,7 @@ if [ "$SKIP_START" != "1" ]; then
         echo "==> purging netroot/ for a fresh genesis"
         "$HERE/stop.sh" --purge > "$OUT_DIR/purge.log" 2>&1 || true
     fi
-    echo "==> starting the cluster (state-proof worker on, FalconBackend=$BACKEND_LABEL)"
+    echo "==> starting the cluster (FalconBackend=$BACKEND_LABEL)"
     "$HERE/start.sh" > "$OUT_DIR/start.log" 2>&1 || {
         echo "start.sh failed — see $OUT_DIR/start.log" >&2
         exit 1

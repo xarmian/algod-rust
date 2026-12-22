@@ -272,7 +272,7 @@ fn v7_to_v8_transition_shifts_balance_round_by_160() {
     assert_eq!(balance_round(r, &v7), Round(400));
     assert_eq!(balance_round(r, &v8), Round(480));
     assert_eq!(
-        u64::from(balance_round(r, &v8)) - u64::from(balance_round(r, &v7)),
+        balance_round(r, &v8).0 - balance_round(r, &v7).0,
         80,
         "v7\u{2192}v8 balance-round shift must be exactly \
          2 * (100 - 80) * seed_lookback = 80"

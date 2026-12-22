@@ -4229,15 +4229,15 @@ pub async fn append_keys<N: NodeInterface>(
 
     let data = body.to_vec();
     if data.is_empty() {
-        return error::bad_request("empty request, please attach keys to request body");
+        return error::bad_request("unable to parse keys from body: EOF");
     }
 
     match node.append_participation_keys(&decoded_id, data).await {
         Ok(()) => StatusCode::OK.into_response(),
-        Err(NodeError::NotFound(msg)) => error::not_found(msg),
         // Malformed / empty request bodies are client errors → 400, matching
         // go-algorand's AppendKeys handler which `badRequest`s on a decode
-        // failure or an empty key list (handlers.go:378).
+        // failure or an empty key list (handlers.go:405); an error of the node
+        // is a 500 there, an unknown id too.
         Err(NodeError::BadRequest(msg)) => error::bad_request(msg),
         Err(e) => error::internal_error(e.to_string()),
     }

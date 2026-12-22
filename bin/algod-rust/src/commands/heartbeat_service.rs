@@ -65,7 +65,7 @@ use algo_ledger::heartbeat::{find_challenge, needs_heartbeat, ChallengePeriod};
 use algo_ledger::heartbeat_builder::{build_heartbeat_transaction, HeartbeatParams};
 use algo_ledger::participation::ParticipationStore;
 use algo_ledger::store_trait::LedgerStore;
-use algo_ledger::SqliteLedger;
+use algo_ledger::{AccountManager, SqliteLedger};
 use algo_network::local_tx_broadcast::LocalTxBroadcaster;
 use algo_types::consensus::consensus_params_for_version;
 use algo_types::{Address, Round, SignedTransaction};
@@ -218,6 +218,7 @@ fn run_loop(
     // guard any shared state, it just gives the condvar a mutex to park on.
     let wait_gate = Mutex::new(());
     let mut suppress: HashMap<Address, Round> = HashMap::new();
+    let mut keys_deleted_at: Option<Round> = None;
 
     while !stop.load(Ordering::Relaxed) {
         let (current, candidates) = {
@@ -256,11 +257,40 @@ fn run_loop(
             }
         }
 
+        if keys_deleted_at != Some(current) {
+            delete_old_keys(ledger, part_store, current);
+            keys_deleted_at = Some(current);
+        }
+
         if stop.load(Ordering::Relaxed) {
             break;
         }
         let guard = wait_gate.lock().expect("wait_gate mutex poisoned");
         let _ = round_advanced.wait_timeout(guard, poll_interval);
+    }
+}
+
+/// go's `oldKeyDeletionThread` (`node/node.go:1162`): on every new block the
+/// expired participation keys and the one-time keys of past rounds are
+/// deleted. Their dilution comes from the protocol agreement used for the
+/// round, that of `ParamsRound(round)`, two rounds earlier.
+fn delete_old_keys(ledger: &Mutex<SqliteLedger>, part_store: &ParticipationStore, round: Round) {
+    let params_round = round.0.saturating_sub(2);
+    let header = match ledger.lock() {
+        Ok(l) => l.get_block_header(params_round),
+        Err(_) => return,
+    };
+    match header {
+        Ok(Some(header)) => {
+            let dilution = consensus_params_for_version(&header.current_protocol)
+                .map_or(0, |params| params.default_key_dilution);
+            AccountManager::new(part_store).delete_old_keys(round, dilution);
+        }
+        // expected during catchup
+        Ok(None) => {}
+        Err(e) => {
+            warn!(params_round, error = %e, "Cannot look up params block for deleting ephemeral keys");
+        }
     }
 }
 
@@ -341,6 +371,27 @@ mod tests {
             .expect("generate participation key");
         let vote_id = key.voting.verifier();
         (key, vote_id)
+    }
+
+    /// go's `oldKeyDeletionThread`: an expired key goes as soon as the block
+    /// two rounds back, whose protocol gives the key dilution, is there.
+    #[test]
+    fn expired_keys_are_deleted_on_a_new_block() {
+        let ledger = Mutex::new(ledger_at_round(100, 0x11));
+        let store = ParticipationStore::open_in_memory().unwrap();
+        for last in [100, 3000] {
+            let account = Address([last as u8; 32]);
+            let key = Participation::generate(account, Round(0), Round(last), 10, 0).unwrap();
+            store.insert(&key).unwrap();
+        }
+        delete_old_keys(&ledger, &store, Round(103)); // no block 101
+        assert_eq!(store.get_all().unwrap().len(), 2);
+        delete_old_keys(&ledger, &store, Round(100)); // still valid
+        assert_eq!(store.get_all().unwrap().len(), 2);
+        delete_old_keys(&ledger, &store, Round(101));
+        let left = store.get_all().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].last_valid, Round(3000));
     }
 
     #[test]

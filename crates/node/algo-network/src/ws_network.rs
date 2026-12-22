@@ -114,19 +114,6 @@ const DEFAULT_MESH_INTERVAL: Duration = Duration::from_secs(60);
 /// Matches Go's `prioWeightRefreshTime`.
 const PRIO_WEIGHT_REFRESH_TIME: Duration = Duration::from_secs(60);
 
-/// Default stateful vpack vote-compression table size, advertised on every
-/// outbound connection alongside stateless vote compression.
-///
-/// Matches go-algorand's `config.Local` `StatefulVoteCompressionTableSize:
-/// 2048` default (`config/local_defaults.go`). Issue #1239 gave the
-/// *enabled/disabled* half of this (`EnableVoteCompression`) a real config
-/// knob (see [`WebsocketNetworkConfig::enable_vote_compression`]), but the
-/// table *size* itself remains hardcoded to Go's own default — same
-/// treatment given to
-/// [`crate::peer_features::PeerFeatureFlags::COMPRESSED_PROPOSAL`] (also
-/// unconditionally advertised, not config-gated).
-const DEFAULT_VOTE_COMPRESSION_TABLE_SIZE: u32 = 2048;
-
 /// Default maximum peer inactivity before disconnection.
 ///
 /// Matches Go's `maxPeerInactivityDuration` of 5 minutes.
@@ -456,9 +443,13 @@ pub struct WebsocketNetworkConfig {
     /// `network/wsNetwork.go` `setHeaders` gating on
     /// `cfg.EnableVoteCompression`. Issue #1239: previously always `true`
     /// with no config knob (`algo_config::Local::enable_vote_compression`
-    /// did not exist). Does not affect
-    /// [`DEFAULT_VOTE_COMPRESSION_TABLE_SIZE`], which stays hardcoded.
+    /// did not exist).
     pub enable_vote_compression: bool,
+
+    /// go's `StatefulVoteCompressionTableSize` (default: 2048): the largest table
+    /// this node offers for stateful vote compression; 0 turns it off. The size
+    /// used with a peer is the smaller of the two sides'.
+    pub vote_compression_table_size: u32,
 
     /// `config.Local.NetworkProtocolVersion` override (default: `""`, no
     /// override). When non-empty, pins both outgoing dial headers and
@@ -522,6 +513,7 @@ impl Default for WebsocketNetworkConfig {
             force_fetch_transactions: false,
             use_x_forwarded_for_address_field: String::new(),
             enable_vote_compression: true,
+            vote_compression_table_size: 2048,
             network_protocol_version: String::new(),
             enable_gossip_service: true,
         }
@@ -615,6 +607,27 @@ enum IncomingLimit {
     Total,
     /// `MaxConnectionsPerIP`
     PerIp,
+}
+
+/// go's `maybeSendMessagesOfInterest`: tell a peer which tags to send, over the
+/// high-priority queue. A peer without stateful vote compression is not told
+/// about `VP`: go v4.3 and older disconnect on a tag they do not know.
+fn send_messages_of_interest(handle: &PeerHandle, tags: &HashSet<Tag>) {
+    let tags = tags_for_peer(handle.features(), tags);
+    let msg = OutgoingMessage::new(Tag::MsgOfInterest, marshal_msg_of_interest(&tags));
+    if let Err(e) = handle.send_priority(msg) {
+        tracing::debug!(error = %e, "failed to send messages-of-interest to peer");
+    }
+}
+
+fn tags_for_peer(
+    features: crate::peer_features::PeerFeatureFlags,
+    tags: &HashSet<Tag>,
+) -> Vec<Tag> {
+    tags.iter()
+        .copied()
+        .filter(|tag| features.has_stateful_vpack() || *tag != Tag::VotePacked)
+        .collect()
 }
 
 /// Metadata we track for each active peer alongside the handle.
@@ -866,6 +879,13 @@ impl WebsocketNetwork {
         } else {
             WANT_TX_GOSSIP_UNK
         };
+        // go's `setup()`: a relay asks its peers for state proof signatures,
+        // which no peer sends by default.
+        let messages_of_interest_seed = effective_relay_messages.then(|| {
+            let mut tags = default_send_message_tags();
+            tags.insert(Tag::StateProofSig);
+            tags
+        });
         let connection_tracker = Arc::new(ConnectionTracker::new(ConnectionTrackerConfig {
             connections_rate_limiting_count: config.connections_rate_limiting_count,
             connections_rate_limiting_window: config.connections_rate_limiting_window,
@@ -903,7 +923,7 @@ impl WebsocketNetwork {
             )),
             node_info: Arc::new(std::sync::Mutex::new(None)),
             want_tx_gossip: Arc::new(AtomicU8::new(want_tx_gossip_seed)),
-            messages_of_interest: Arc::new(RwLock::new(None)),
+            messages_of_interest: Arc::new(RwLock::new(messages_of_interest_seed)),
             messages_of_interest_refresh_tx: Mutex::new(None),
             prio_tracker: Arc::new(PrioTracker::new(Arc::clone(&network_metrics))),
             network_metrics,
@@ -1112,39 +1132,34 @@ impl WebsocketNetwork {
     /// set seeds it from [`default_send_message_tags`] first (go's
     /// `maps.Copy(wn.messagesOfInterest, defaultSendMessageTags)`).
     async fn register_message_interest(&self, tag: Tag) {
-        let encoded = {
+        let tags = {
             let mut moi = self.messages_of_interest.write().await;
             let set = moi.get_or_insert_with(default_send_message_tags);
             set.insert(tag);
-            marshal_msg_of_interest(&set.iter().copied().collect::<Vec<_>>())
+            set.clone()
         };
-        self.push_message_of_interest_update(encoded).await;
+        self.push_message_of_interest_update(&tags).await;
     }
 
     /// Removes `tag` from this node's advertised message-of-interest set
     /// and pushes the updated set to every currently-connected peer.
     /// Mirrors go's `DeregisterMessageInterest`.
     async fn deregister_message_interest(&self, tag: Tag) {
-        let encoded = {
+        let tags = {
             let mut moi = self.messages_of_interest.write().await;
             let set = moi.get_or_insert_with(default_send_message_tags);
             set.remove(&tag);
-            marshal_msg_of_interest(&set.iter().copied().collect::<Vec<_>>())
+            set.clone()
         };
-        self.push_message_of_interest_update(encoded).await;
+        self.push_message_of_interest_update(&tags).await;
     }
 
-    /// Sends an already-encoded `MI` payload to every currently-connected
-    /// peer, high-priority (mirrors go's `updateMessagesOfInterestEnc`
-    /// iterating `wn.peerSnapshot` and go's `wsPeer.sendMessagesOfInterest`,
-    /// which queues on the peer's high-priority send path).
-    async fn push_message_of_interest_update(&self, encoded: Vec<u8>) {
+    /// Sends `tags` as an `MI` message to every currently-connected peer
+    /// (go's `updateMessagesOfInterestEnc`).
+    async fn push_message_of_interest_update(&self, tags: &HashSet<Tag>) {
         let peers = self.peers.read().await;
         for entry in peers.values() {
-            let msg = OutgoingMessage::new(Tag::MsgOfInterest, encoded.clone());
-            if let Err(e) = entry.handle.send_priority(msg) {
-                tracing::debug!(error = %e, "failed to push messages-of-interest update to peer");
-            }
+            send_messages_of_interest(&entry.handle, tags);
         }
     }
 
@@ -1353,6 +1368,12 @@ impl WebsocketNetwork {
                     prio: self.prio_tracker.register(Arc::clone(&prio)),
                 },
             );
+            if let (Some(tags), Some(entry)) = (
+                self.messages_of_interest.read().await.as_ref(),
+                peers.get(&addr),
+            ) {
+                send_messages_of_interest(&entry.handle, tags);
+            }
         }
 
         tracing::info!(addr = %addr, direction = ?direction, "peer added to network");
@@ -1740,7 +1761,7 @@ impl WebsocketNetwork {
                 genesis_id: self.config.genesis_id.clone(),
                 our_features: crate::peer_features::advertise_vote_compression(
                     self.config.enable_vote_compression,
-                    DEFAULT_VOTE_COMPRESSION_TABLE_SIZE,
+                    self.config.vote_compression_table_size,
                 ),
                 peer_config: Some(crate::ws_peer::WsPeerConfig {
                     incoming_filter: self.incoming_message_filter.clone(),
@@ -1755,6 +1776,7 @@ impl WebsocketNetwork {
                 our_identity_key,
                 identity_dedup_hook,
                 prio_scheme: self.prio_tracker.scheme(),
+                messages_of_interest: None,
                 ..ConnectConfig::default()
             };
 
@@ -2717,6 +2739,8 @@ impl GossipNode for WebsocketNetwork {
 /// [`WebsocketNetwork`]'s connection and peer-registration logic.
 struct NetworkConnectFn {
     peers: Arc<RwLock<HashMap<String, PeerEntry>>>,
+    /// Shared with [`WebsocketNetwork::messages_of_interest`].
+    messages_of_interest: Arc<RwLock<Option<HashSet<Tag>>>>,
     multiplexer: Arc<Multiplexer>,
     cancel: CancellationToken,
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -2743,6 +2767,7 @@ struct NetworkConnectFn {
     /// compression at all — see
     /// [`WebsocketNetworkConfig::enable_vote_compression`]'s doc comment.
     enable_vote_compression: bool,
+    vote_compression_table_size: u32,
     /// Issue #1320: `config.Local.NetworkProtocolVersion` override, threaded
     /// into this dial path's `ConnectConfig` the same way
     /// `enable_vote_compression` is above.
@@ -2781,6 +2806,7 @@ struct NetworkConnectFn {
 impl ConnectFn for NetworkConnectFn {
     fn try_dial(&self, addr: String) -> Pin<Box<dyn Future<Output = bool> + Send + 'static>> {
         let peers = Arc::clone(&self.peers);
+        let messages_of_interest = Arc::clone(&self.messages_of_interest);
         let multiplexer = Arc::clone(&self.multiplexer);
         let cancel = self.cancel.clone();
         let tasks = Arc::clone(&self.tasks);
@@ -2794,6 +2820,7 @@ impl ConnectFn for NetworkConnectFn {
         let recv_identity_hook_slot = Arc::clone(&self.identity_dedup_hook);
         let prio_tracker = Arc::clone(&self.prio_tracker);
         let enable_vote_compression = self.enable_vote_compression;
+        let vote_compression_table_size = self.vote_compression_table_size;
         let network_protocol_version = self.network_protocol_version.clone();
         let network_metrics = Arc::clone(&self.network_metrics);
         let our_identity_key = self
@@ -2823,7 +2850,7 @@ impl ConnectFn for NetworkConnectFn {
                 genesis_id,
                 our_features: crate::peer_features::advertise_vote_compression(
                     enable_vote_compression,
-                    DEFAULT_VOTE_COMPRESSION_TABLE_SIZE,
+                    vote_compression_table_size,
                 ),
                 peer_config: Some(WsPeerConfig {
                     request_timeout: Some(Duration::from_secs(5)),
@@ -2836,6 +2863,7 @@ impl ConnectFn for NetworkConnectFn {
                 our_identity_key,
                 identity_dedup_hook,
                 prio_scheme: prio_tracker.scheme(),
+                messages_of_interest: None,
                 ..ConnectConfig::default()
             };
 
@@ -2875,6 +2903,12 @@ impl ConnectFn for NetworkConnectFn {
                                 prio: prio_tracker.register(Arc::new(PeerPrio::new(String::new()))),
                             },
                         );
+                        if let (Some(tags), Some(entry)) = (
+                            messages_of_interest.read().await.as_ref(),
+                            guard.get(&peer_addr),
+                        ) {
+                            send_messages_of_interest(&entry.handle, tags);
+                        }
                     }
 
                     tracing::info!(addr = %peer_addr, "outbound connection established (mesh)");
@@ -3100,6 +3134,7 @@ impl WebsocketNetwork {
         // Build ConnectFn and PeerCounter adapters.
         let connect_fn = NetworkConnectFn {
             peers: Arc::clone(&self.peers),
+            messages_of_interest: Arc::clone(&self.messages_of_interest),
             multiplexer: Arc::clone(&self.multiplexer),
             cancel: self.cancel.clone(),
             tasks: Arc::new(Mutex::new(Vec::new())),
@@ -3110,6 +3145,7 @@ impl WebsocketNetwork {
             outgoing_message_filter_bucket_count: self.config.outgoing_message_filter_bucket_count,
             outgoing_message_filter_bucket_size: self.config.outgoing_message_filter_bucket_size,
             enable_vote_compression: self.config.enable_vote_compression,
+            vote_compression_table_size: self.config.vote_compression_table_size,
             network_protocol_version: self.config.network_protocol_version.clone(),
             phonebook: Arc::clone(&self.phonebook),
             conn_perf_monitor: Arc::clone(&self.conn_perf_monitor),
@@ -3490,21 +3526,9 @@ async fn gossip_upgrade_handler(
     // (`setHeaders(responseHeader, matchingVersion, wn)`), regardless of
     // what the client sent.
     //
-    // The feature set actually applied to this connection's read/write
-    // loops is the intersection of the client's declaration and our own
-    // advertised set — following the same established deviation as the
-    // outbound path's `connect.rs::try_connect`
-    // (`remote_features.intersection(config.our_features)`) and its
-    // `peer_features::stateful_table_size` doc comment: go-algorand instead
-    // trusts the client's raw declaration for the stateless bit and takes
-    // `min(ourConfiguredSize, peerAdvertisedSize)` for the stateful table
-    // size independently. Using a single intersected value here keeps the
-    // inbound and outbound paths in this crate consistent with each other,
-    // and is behaviourally identical to go's approach whenever both sides
-    // use the same (default 2048) table size.
     let our_features = crate::peer_features::advertise_vote_compression(
         network.config.enable_vote_compression,
-        DEFAULT_VOTE_COMPRESSION_TABLE_SIZE,
+        network.config.vote_compression_table_size,
     );
     let client_features_header = headers
         .get(HeaderName::from_static("x-algorand-peer-features"))
@@ -3512,7 +3536,7 @@ async fn gossip_upgrade_handler(
         .unwrap_or("");
     let client_features =
         crate::peer_features::decode_peer_features(&matched_version, client_features_header);
-    let negotiated_features = client_features.intersection(our_features);
+    let negotiated_features = our_features.negotiate(client_features);
     tracing::debug!(
         addr = %remote_addr,
         features_raw = %client_features_header,
@@ -5131,10 +5155,8 @@ mod tests {
             .get(HeaderName::from_static("x-algorand-peer-features"))
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        let expected = crate::peer_features::encode_peer_features(&advertise_vote_compression(
-            true,
-            DEFAULT_VOTE_COMPRESSION_TABLE_SIZE,
-        ));
+        let expected =
+            crate::peer_features::encode_peer_features(&advertise_vote_compression(true, 2048));
         assert_eq!(
             features_header, expected,
             "server response must advertise its own full feature set unconditionally"
@@ -6420,6 +6442,7 @@ mod tests {
         async fn connect_b_to_a(net_b: &Arc<WebsocketNetwork>, addr_a: &str) {
             let connect_config = ConnectConfig {
                 genesis_id: net_b.config.genesis_id.clone(),
+                messages_of_interest: None,
                 ..ConnectConfig::default()
             };
             let handle = try_connect_with_phonebook(addr_a, &connect_config, net_b.phonebook())
@@ -6443,7 +6466,7 @@ mod tests {
             let counts = Arc::new(StdMutex::new(StdHashMap::new()));
             let done = Arc::new(tokio::sync::Notify::new());
             let remaining = Arc::new(AtomicU32::new(expected_total));
-            let dispatch: Vec<TaggedMessageHandler> = default_send_message_tags()
+            let dispatch: Vec<TaggedMessageHandler> = Tag::active_tags()
                 .into_iter()
                 .map(|tag| TaggedMessageHandler {
                     tag,
@@ -6752,6 +6775,75 @@ mod tests {
 
             net_a.stop().await;
             net_b.stop().await;
+        }
+
+        /// go: `TestMaybeSendMessagesOfInterestLegacyPeer`
+        /// (`network/wsNetwork_test.go:5037`): `VP` only goes to a peer with
+        /// stateful vote compression.
+        #[test]
+        fn a_peer_without_stateful_compression_is_not_asked_for_vp() {
+            use crate::peer_features::PeerFeatureFlags as Flags;
+            let legacy = Flags::COMPRESSED_PROPOSAL.union(Flags::COMPRESSED_VOTE_VPACK);
+            let stateful = legacy.union(Flags::COMPRESSED_VOTE_VPACK_STATEFUL_256);
+            let both = HashSet::from([Tag::AgreementVote, Tag::VotePacked]);
+            assert_eq!(tags_for_peer(legacy, &both), [Tag::AgreementVote]);
+            assert_eq!(
+                tags_for_peer(stateful, &both)
+                    .into_iter()
+                    .collect::<HashSet<_>>(),
+                both
+            );
+            assert_eq!(
+                tags_for_peer(legacy, &HashSet::from([Tag::AgreementVote])),
+                [Tag::AgreementVote]
+            );
+        }
+
+        /// go's `setup()`: a relay registers interest in state proof
+        /// signatures, and tells every peer, whichever side dialed
+        /// (`network/wsNetwork.go:710`, `:1239`, `:2304`). A node that does
+        /// not relay says nothing, and its peers send it none.
+        #[tokio::test]
+        async fn only_a_relay_is_sent_state_proof_signatures() {
+            let relay = start_net_a("testnet-v1.0").await;
+            let (relay_addr, listening) = relay.address();
+            assert!(listening && relay.effective_relay_messages());
+
+            let plain = Arc::new(WebsocketNetwork::new(
+                WebsocketNetworkConfig {
+                    genesis_id: "testnet-v1.0".to_string(),
+                    network_id: "testnet".to_string(),
+                    ..Default::default()
+                },
+                Arc::new(Phonebook::new(10, Duration::from_secs(60))),
+            ));
+            plain.start_arc().await.expect("the plain node starts");
+            let (at_relay, relay_done) = register_counting_handlers(&relay, 1);
+            let (at_plain, fence) = register_counting_handlers(&plain, 1);
+            connect_b_to_a(&plain, &relay_addr).await;
+            wait_for_peer_count(&relay, 1).await;
+
+            // The relay's interest message arrives before its vote.
+            broadcast_paced(&relay, Tag::AgreementVote).await;
+            tokio::time::timeout(Duration::from_secs(5), fence.notified())
+                .await
+                .expect("the plain node gets the vote");
+            broadcast_paced(&relay, Tag::StateProofSig).await;
+            broadcast_paced(&plain, Tag::StateProofSig).await;
+            tokio::time::timeout(Duration::from_secs(5), relay_done.notified())
+                .await
+                .expect("the relay gets the signature");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(
+                *at_relay.lock().unwrap(),
+                HashMap::from([(Tag::StateProofSig, 1)])
+            );
+            assert_eq!(
+                *at_plain.lock().unwrap(),
+                HashMap::from([(Tag::AgreementVote, 1)])
+            );
+            plain.stop().await;
+            relay.stop().await;
         }
 
         /// go: `TestWebsocketNetworkTXMessageOfInterestNPN`

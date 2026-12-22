@@ -32,6 +32,7 @@ on:
       - "tools/stateproof-db-oracle/**"
       - "tools/stateproof-verify-oracle/**"
       - "crates/core/algo-ledger/tests/fixtures/stateproof_verify_go.jsonl"
+      - "crates/core/algo-ledger/tests/fixtures/stateproof_weights_go.jsonl"
       - "crates/core/algo-ledger/tests/fixtures/stateproof_db/**"
       - "crates/core/algo-ledger/tests/stateproof_db_go_parity.rs"
       - "crates/core/algo-ledger/src/stateproof_worker.rs"
@@ -44,6 +45,7 @@ on:
       - "tools/stateproof-db-oracle/**"
       - "tools/stateproof-verify-oracle/**"
       - "crates/core/algo-ledger/tests/fixtures/stateproof_verify_go.jsonl"
+      - "crates/core/algo-ledger/tests/fixtures/stateproof_weights_go.jsonl"
       - "crates/core/algo-ledger/tests/fixtures/stateproof_db/**"
       - "crates/core/algo-ledger/tests/stateproof_db_go_parity.rs"
       - "crates/core/algo-ledger/src/stateproof_worker.rs"
@@ -105,6 +107,8 @@ jobs:
           set -euo pipefail
           "$RUNNER_TEMP/stateproof-verify-oracle" check \
             crates/core/algo-ledger/tests/fixtures/stateproof_verify_go.jsonl
+          "$RUNNER_TEMP/stateproof-verify-oracle" weights | diff -u \
+            crates/core/algo-ledger/tests/fixtures/stateproof_weights_go.jsonl -
 
       - name: go writes and reads stateproof.sqlite
         run: |

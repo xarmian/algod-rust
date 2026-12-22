@@ -3086,8 +3086,7 @@ fn app_error_data_matches_go() {
 /// `verify.TxnGroup` (REST path).
 struct WellFormedRow {
     name: String,
-    /// `Err` when the Rust decoder refuses go's encoding of the group.
-    group: Result<Vec<SignedTransaction>, String>,
+    group: Vec<SignedTransaction>,
     test_error: String,
     /// go's `verify.TxnGroup` error in full, its `transaction <%+v of the
     /// SignedTxn> invalid : ` frame included (a heartbeat's pointer masked).
@@ -3113,10 +3112,11 @@ fn wellformed_rows() -> Vec<WellFormedRow> {
                 .expect("group")
                 .iter()
                 .map(|t| {
-                    let mut one = algo_codec::decode_signed_txn_stream(&oracle_b64(&text(t)))
-                        .map_err(|e| e.to_string())?;
-                    assert_eq!(one.len(), 1);
-                    Ok(one.remove(0))
+                    // go built these in memory: some break a bound or lack a
+                    // field its decoder requires.
+                    let bytes = oracle_b64(&text(t));
+                    let _unchecked = algo_types::without_msgp_checks(&bytes);
+                    SignedTransaction::decode_from_reader(&mut &bytes[..]).expect("row")
                 })
                 .collect(),
             test_error: text(&r["test_error"]),
@@ -3184,12 +3184,8 @@ fn wellformed_and_group_error_texts_match_go() {
     let rows = wellformed_rows();
     assert!(rows.len() > 100, "the oracle has the WellFormed table");
     let mut mismatches = Vec::new();
-    let mut undecodable = Vec::new();
     for row in &rows {
-        let Ok(group) = &row.group else {
-            undecodable.push(row.name.as_str());
-            continue;
-        };
+        let group = &row.group;
         let eval = order_evaluator(&ledger);
         let test = eval
             .test_transaction_group(group)
@@ -3291,24 +3287,6 @@ fn wellformed_and_group_error_texts_match_go() {
         mismatches.len(),
         mismatches.join("\n")
     );
-    // Rows the Rust decoder refuses are not judged by the evaluator at all;
-    // none may be skipped silently. go encodes a zero sender as an absent
-    // `snd` key, and since v4.7.2 `snd` is `codec:",required"`: go's own
-    // decoder refuses these rows too (`missing required field: snd`), so they
-    // cannot reach `WellFormed` over the wire in go either. Both decoders
-    // reject, which `go_and_rust_both_refuse_a_zero_sender_at_decode` proves
-    // against the oracle's `decode_required` rows (issue #2197); the rule
-    // itself is pinned by `rules::tests::test_zero_sender_rejected` and the
-    // order rows that do not need an absent sender.
-    assert_eq!(
-        undecodable,
-        [
-            "wf_zero_sender_payment",
-            "wf_zero_sender_axfer",
-            "wf_order_note_before_zero_sender"
-        ],
-        "rows go encodes and the Rust decoder refuses"
-    );
 }
 
 /// Issue #2197: a transaction whose sender is the zero address is encoded by
@@ -3335,7 +3313,7 @@ fn go_and_rust_both_refuse_a_zero_sender_at_decode() {
             "wf_zero_sender_axfer",
             "wf_order_note_before_zero_sender"
         ],
-        "the same rows `wellformed_and_group_error_texts_match_go` cannot decode"
+        "the oracle's zero-sender rows"
     );
     for r in rows {
         let name = r["name"].as_str().expect("name");
@@ -3344,11 +3322,10 @@ fn go_and_rust_both_refuse_a_zero_sender_at_decode() {
         let bytes = oracle_b64(r["txn"].as_str().expect("txn"));
         let rust_error = algo_codec::decode_signed_txn_stream(&bytes)
             .expect_err(&format!("{name}: the Rust decoder accepts it"));
-        // The stream decoder wraps the field error; its source names the field.
-        let rust_error = format!("{rust_error:?}");
-        if go_error.contains("missing required field: snd") {
-            assert!(rust_error.contains("snd"), "{name}: {rust_error}");
-        }
+        assert!(
+            rust_error.to_string().contains(go_error),
+            "{name}: {rust_error} / {go_error}"
+        );
     }
 }
 

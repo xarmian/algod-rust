@@ -28,7 +28,7 @@
 
 use algo_codec::StateProofVerificationContext;
 use algo_error::AlgoError;
-use algo_ledger::apply_stateproof::validate_state_proof;
+use algo_ledger::apply_stateproof::{acceptable_state_proof_weight, validate_state_proof};
 
 const FIXTURE: &str = include_str!("fixtures/stateproof_verify_go.jsonl");
 
@@ -107,4 +107,31 @@ fn c_backend_matches_go() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{stdout}");
     assert!(stdout.contains("1 passed"), "{stdout}");
+}
+
+/// go's `verify.AcceptableStateProofWeight`: the weight a state proof needs to
+/// enter a block falls from the full online weight to the proven weight over
+/// the interval after the attested round (`stateproof-verify-oracle weights`).
+#[test]
+fn acceptable_state_proof_weight_matches_go() {
+    let mut differ = Vec::new();
+    let mut rows = 0;
+    for line in include_str!("fixtures/stateproof_weights_go.jsonl").lines() {
+        let (version, total, first_valid, want): (String, u64, u64, u64) =
+            serde_json::from_str(line).unwrap();
+        let tracking = rmpv::Value::Map(vec![("t".into(), total.into())]);
+        let header = algo_types::BlockHeader {
+            round: algo_types::Round(256),
+            current_protocol: version,
+            state_proof_tracking: Some(rmpv::Value::Map(vec![(0.into(), tracking)])),
+            ..Default::default()
+        };
+        let got = acceptable_state_proof_weight(&header, first_valid);
+        if got != want {
+            differ.push(format!("{line}: rust {got}"));
+        }
+        rows += 1;
+    }
+    assert_eq!(rows, 892);
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
 }

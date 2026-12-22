@@ -31,7 +31,7 @@ mod timefmt;
 
 use clap::Parser;
 
-use cli::{AlgocfgAction, AlgocfgProfileAction, BenchAction, CatchpointAction, Cli, Commands};
+use cli::{BenchAction, CatchpointAction, Cli, Commands};
 
 /// Upper bound on how long dropping the runtime waits for blocking work that
 /// is still running once a command returns (issues #2121, #2138): see
@@ -201,7 +201,6 @@ async fn async_main() -> anyhow::Result<std::process::ExitCode> {
             sample_rate,
             db,
             trie,
-            compare_trie_db,
             avm_execute,
         } => {
             let (resolved_url, resolved_token, net_name) =
@@ -230,7 +229,6 @@ async fn async_main() -> anyhow::Result<std::process::ExitCode> {
                     sample_rate,
                     &db,
                     trie,
-                    compare_trie_db.as_deref(),
                     avm_execute,
                 )
                 .await?;
@@ -326,6 +324,7 @@ async fn async_main() -> anyhow::Result<std::process::ExitCode> {
                     node_config.catchup_http_block_fetch_timeout_sec,
                     node_config.catchup_gossip_block_fetch_timeout_sec,
                     stopped_short_exit_status,
+                    genesis.as_deref(),
                 )
                 .await?;
                 // Issue #1725: a catchpoint sync whose replay stopped short of
@@ -833,35 +832,21 @@ async fn async_main() -> anyhow::Result<std::process::ExitCode> {
                 .await?;
             }
         },
-        Commands::Algocfg { action } => match action {
-            AlgocfgAction::Get { parameter, datadir } => {
-                commands::algocfg::run_get(&parameter, &datadir)?;
+        Commands::Algocfg { action, datadir } => {
+            let code = commands::algocfg::run(
+                &action,
+                &datadir,
+                &std::env::var("ALGORAND_DATA").unwrap_or_default(),
+                &mut commands::algocfg::Io {
+                    stdin: &mut std::io::stdin().lock(),
+                    stdout: &mut std::io::stdout().lock(),
+                    stderr: &mut std::io::stderr().lock(),
+                },
+            )?;
+            if code != 0 {
+                std::process::exit(code);
             }
-            AlgocfgAction::String { parameter, datadir } => {
-                commands::algocfg::run_string(&parameter, &datadir)?;
-            }
-            AlgocfgAction::Set {
-                parameter,
-                value,
-                datadir,
-            } => {
-                commands::algocfg::run_set(&parameter, &value, &datadir)?;
-            }
-            AlgocfgAction::Delete { parameter, datadir } => {
-                commands::algocfg::run_delete(&parameter, &datadir)?;
-            }
-            AlgocfgAction::Profile { action } => match action {
-                AlgocfgProfileAction::List => {
-                    commands::algocfg::run_profile_list();
-                }
-                AlgocfgProfileAction::Print { name } => {
-                    commands::algocfg::run_profile_print(&name)?;
-                }
-                AlgocfgProfileAction::Set { name, datadir, yes } => {
-                    commands::algocfg::run_profile_set(&name, &datadir, yes)?;
-                }
-            },
-        },
+        }
         Commands::HealthMonitor {
             algod_url,
             algod_token,

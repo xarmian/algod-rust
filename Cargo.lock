@@ -300,10 +300,12 @@ dependencies = [
 name = "algo-consensus-crypto"
 version = "0.1.0"
 dependencies = [
+ "algo-error",
  "algo-falcon",
  "algo-types",
  "curve25519-dalek",
  "ed25519-dalek",
+ "flate2",
  "hex",
  "ml-dsa",
  "num-bigint 0.5.1",

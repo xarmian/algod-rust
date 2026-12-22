@@ -245,18 +245,21 @@ still reads a struct from an array (`kStruct`): positionally in the source
 order of the struct's encodable fields, a `nil` element zeroing the field, an
 element more than the fields an error. Since go #6729 the tx-sync response is
 generated msgp (`protocol.Decode`, `rpcs/httpTxSync.go`), so go-codec is left
-with `DecodeReflect` callers (libgoal / goal reading a node's answer, the
-simulate request body, the agreement crash-state file).
+with `DecodeReflect` callers (libgoal / goal reading a node's answer, a JSON
+simulate request body, the state proof keys of
+`POST /v2/participation/{id}`, the agreement crash-state file).
 
 **What algod-rust does.** Matches v5.1.1 (#2609; #2426's array reading was
-correct for v5.0.5 and is superseded). `rmp_decode::struct_keys` takes the
-array branch only under `go_codec_reflect` (the simulate request,
-`simulate_strict.rs`); every other reader (the transaction, block, header and
-block-response readers of `algo-types`, the agreement codec, the tx-sync
-response, the identity-handshake messages, algokey's PQ key-file reader and
-the catchpoint file readers of `algo-ledger`) rejects an array. The positions
-for the go-codec branch come from
-`crates/core/algo-types/src/go_struct_order.json`, dumped from go's types by
+correct for v5.0.5 and is superseded). `rmp_decode::struct_keys` reads only a
+map, so every reader on it (the transaction, block, header and block-response
+readers of `algo-types`, the agreement codec, the tx-sync response, the
+identity-handshake messages, the key-store types of `algo-consensus-crypto`,
+algokey's PQ key-file reader and the catchpoint file readers of
+`algo-ledger`) rejects an array. What go decodes with go-codec goes through
+the ports of go-codec itself (`algo_codec::go_codec_json`,
+`algo_codec::go_codec_msgpack`), which read the array form (#2875 removed the
+go-codec mode these readers had). The field layout the fixtures are made from,
+`scripts/strict-decode/go_struct_order.json`, is dumped from go's types by
 `tools/strict-decode-oracle`. Proof: the go-generated rows of every
 `strict_decode` fixture set (`map` -2 rows: array forms of every struct, an
 array under a struct-valued key, headers cut short, arrays nested up to 300
@@ -273,10 +276,9 @@ does: the field is decoded again INTO its current value (a nested struct
 merges and `nil` resets it; a slice is re-sliced within go's capacity, hidden
 elements coming back; a `[N]byte` keeps the bytes past a shorter value; a map
 gains entries), and the `required` checks run on the merged result. `dt` and
-`spt` are kept as go's canonical re-encode of what go decodes. The simulate
-request body is decoded the way go's go-codec (`protocol.DecodeReflect`)
-decodes it: no `required` or `allocbound` checks, and a repeated `Reveals`
-entry is decoded into the existing, unaddressable map value. The tx-sync
+`spt` are kept as go's canonical re-encode of what go decodes. The
+transactions of a simulate request are decoded by the same readers without the
+`required` and `allocbound` checks. The tx-sync
 response, the non-consensus catchpoint, identity-handshake and peer-meta
 readers decode a repeated key like go's generated code too (#2421).
 

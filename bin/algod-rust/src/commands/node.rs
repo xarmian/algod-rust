@@ -777,32 +777,38 @@ async fn run_follow_loop(
         // point -- a `MutexGuard` is `!Send`, which would otherwise make
         // this whole loop's future not `Send` and reject it from
         // `tokio::spawn`.
-        apply_one_block(&ledger, next_round, &block_resp.block);
+        if !apply_one_block(&ledger, next_round, &block_resp.block) {
+            tokio::time::sleep(FOLLOW_POLL_INTERVAL).await;
+        }
     }
 }
 
 /// Synchronously locks `ledger`, applies `block` via the real sync-path
 /// call (`apply_block_caching_delta`), and commits (or rolls back on
 /// failure), logging either outcome. See [`run_follow_loop`] for why this
-/// is split out as a plain (non-`async`) function.
-fn apply_one_block(ledger: &Mutex<SqliteLedger>, round: u64, block: &algo_types::Block) {
+/// is split out as a plain (non-`async`) function. Returns whether the block is
+/// in the ledger.
+fn apply_one_block(ledger: &Mutex<SqliteLedger>, round: u64, block: &algo_types::Block) -> bool {
     let mut l = ledger.lock().expect("ledger mutex poisoned");
     if let Err(e) = l.begin_block() {
         warn!(round, error = %e, "follow: begin_block failed");
-        return;
+        return false;
     }
     match l.apply_block_caching_delta(block) {
         Ok(()) => match l.commit_block() {
             Ok(()) => {
                 info!(round, "follow: applied block");
+                true
             }
             Err(e) => {
                 warn!(round, error = %e, "follow: commit_block failed");
+                false
             }
         },
         Err(e) => {
             warn!(round, error = %e, "follow: apply_block failed");
             let _ = l.rollback_block();
+            false
         }
     }
 }

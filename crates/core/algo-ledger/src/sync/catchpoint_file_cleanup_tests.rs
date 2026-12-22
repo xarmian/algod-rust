@@ -94,6 +94,7 @@ fn config(db_path: PathBuf, label: Option<&str>) -> SyncConfig {
         catchup_block_download_retry_attempts:
             crate::catchpoint::DEFAULT_CATCHUP_BLOCK_DOWNLOAD_RETRY_ATTEMPTS,
         handoff_min_lag_rounds: DEFAULT_HANDOFF_MIN_LAG_ROUNDS,
+        devmode_chain: false,
     }
 }
 

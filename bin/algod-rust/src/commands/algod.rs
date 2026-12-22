@@ -143,7 +143,7 @@ pub fn plan(args: &AlgodArgs, algorand_data_env: Option<&str>) -> Result<Outcome
     let genesis_dir = abs.join(&genesis_id);
     // go: `log.Fatalf("Cannot load config: %v", err)` for anything but a
     // missing file. `participate` itself would only warn and use defaults.
-    validate_config(&abs)?;
+    let config = load_config(&abs)?;
     let genesis_abs = match args.genesis.as_deref() {
         None => abs.join("genesis.json"),
         Some(g) => genesis_path_abs(g),
@@ -212,10 +212,8 @@ pub fn plan(args: &AlgodArgs, algorand_data_env: Option<&str>) -> Result<Outcome
         argv.push("--rest-listen".into());
         argv.push(listen.to_string());
     }
-    // go's `NetAddress` is deliberately not a `config.Local` field in
-    // algod-rust (see `algo_config`'s #788 note); the launcher is the one
-    // place that reads it, and a listening node relays, as in go.
-    if let Some(net_address) = config_net_address(&abs) {
+    // A node with a `NetAddress` relays, as in go.
+    if let Some(net_address) = listen_address(&config) {
         argv.push("--listen-address".into());
         argv.push(net_address);
         argv.push("--relay-messages".into());
@@ -261,33 +259,19 @@ fn strip_verbatim(p: PathBuf) -> PathBuf {
 }
 
 /// go refuses to start on a `config.json` it cannot load (`cmd/algod/main.go`);
-/// a missing file is fine. `NetAddress` must be a string when present.
-fn validate_config(data_dir: &Path) -> Result<(), String> {
-    if let Err(e) = algo_config::Local::load_from_data_dir(data_dir) {
-        return Err(format!("Cannot load config: {e}"));
-    }
-    if let Ok(text) = std::fs::read_to_string(data_dir.join("config.json")) {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-            if value.get("NetAddress").is_some_and(|v| !v.is_string()) {
-                return Err("Cannot load config: NetAddress must be a string".to_string());
-            }
-        }
-    }
-    Ok(())
+/// a missing file is fine.
+fn load_config(data_dir: &Path) -> Result<algo_config::Local, String> {
+    algo_config::Local::load_from_data_dir(data_dir)
+        .map_err(|e| format!("Cannot load config: {}", e.go_text()))
 }
 
-/// `NetAddress` from `<data-dir>/config.json`, normalised to `host:port`
-/// (go accepts `:4161` for "all interfaces"). `None` when absent or empty.
-fn config_net_address(data_dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(data_dir.join("config.json")).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let addr = value.get("NetAddress")?.as_str()?.trim().to_string();
-    if addr.is_empty() {
-        None
-    } else if addr.starts_with(':') {
-        Some(format!("0.0.0.0{addr}"))
-    } else {
-        Some(addr)
+/// The configured `NetAddress` as `host:port` (go accepts `:4161` for "all
+/// interfaces"). `None` when it is empty.
+fn listen_address(cfg: &algo_config::Local) -> Option<String> {
+    match cfg.net_address.as_str() {
+        "" => None,
+        addr if addr.starts_with(':') => Some(format!("0.0.0.0{addr}")),
+        addr => Some(addr.to_string()),
     }
 }
 
@@ -605,7 +589,11 @@ mod tests {
         // a NetAddress that is not a string is a config error too
         let dir = data_dir(Some(r#"{"NetAddress": 4161}"#));
         let err = plan(&args_for(dir.path()), None).unwrap_err();
-        assert!(err.starts_with("Cannot load config: "), "{err}");
+        assert_eq!(
+            err,
+            "Cannot load config: json: cannot unmarshal number into Go struct field \
+             Local.NetAddress of type string"
+        );
 
         // a missing config.json is fine (defaults)
         let dir = data_dir(None);

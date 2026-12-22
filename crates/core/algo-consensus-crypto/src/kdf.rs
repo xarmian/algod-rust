@@ -97,4 +97,12 @@ mod tests {
         let got = scrypt_key(b"password", b"NaCl", 1024, 8, 16, 64).unwrap();
         assert_eq!(got, expected);
     }
+
+    /// `golang.org/x/crypto/scrypt.Key` (`scrypt.go`) refuses these too: N not
+    /// a power of two, and `r*p >= 1<<30`.
+    #[test]
+    fn bad_parameters() {
+        assert!(scrypt_key(b"p", b"s", 3, 8, 1, 32).is_err());
+        assert!(scrypt_key(b"p", b"s", 1024, 1 << 15, 1 << 15, 32).is_err());
+    }
 }

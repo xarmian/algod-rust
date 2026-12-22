@@ -18,46 +18,19 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Autonomous state-proof signing/proving daemon (issue #814's live-daemon-
-//! wiring scope, following on from PR #898's algorithmic core and issue
-//! #912's voters-participant-array persistence precursor).
+//! The state proof worker, go's `stateproof.Worker` (`stateproof/worker.go`,
+//! `signer.go`, `builder.go`): every node signs each state proof round with
+//! the state proof keys it holds, gathers the signatures of its peers
+//! ([`StateProofSigHandler`], `Tag::StateProofSig`), sends them on while the
+//! round has no state proof, and submits the `StateProofTx` once enough
+//! weight has signed. As in go every participating node runs it; there is no
+//! option to turn it off.
 //!
-//! Mirrors go-algorand's `stateproof.Worker`: watches every locally-held
-//! state-proof participation key, signs eligible rounds
-//! (`algo_ledger::stateproof_worker::sign_state_proof_message`), gathers its
-//! own and peers' signatures into a per-round
-//! [`algo_ledger::stateproof_worker::StateProofRuntime`] (via a new gossip
-//! `Tag::StateProofSig` handler this module registers), and once a round has
-//! gathered enough signed weight, builds the `StateProof` and submits a
-//! `StateProofTx` through the same local-submission path any other
-//! locally-originated transaction uses
-//! ([`algo_network::local_tx_broadcast::LocalTxBroadcaster`]).
-//!
-//! **Deliberately opt-in, unlike go's always-on `Worker`** -- gated behind
-//! `config.json`'s `EnableStateProofWorker` (default `false`), because this
-//! introduces a new gossip wire message type peers need to understand and
-//! autonomous transaction construction/broadcast that has not yet
-//! accumulated the same production mileage as the rest of this node's
-//! participation path. See `crate::commands::heartbeat_service` (issue
-//! #820) for the established pattern this module follows: a dedicated
-//! background thread woken by the same `round_advanced` condvar the pool
-//! follower and heartbeat service already share.
-//!
-//! # Scope (see issue #814's Progress section for the full writeup)
-//!
-//! - Only the primary WS-gossip node (`algo_network::WebsocketNetwork`) is
-//!   wired for `Tag::StateProofSig` -- not the libp2p P2P transport. This
-//!   matches `ops/mixed-cluster/`'s topology (go-algorand relays speak the
-//!   WS gossip protocol) and keeps this pass's live-cluster verification
-//!   scope tractable.
-//! - Signatures and serialized provers persist in go's `stateproof.sqlite`
-//!   (issues #2681 / #2687: schema, migrations, location and the `provers`
-//!   rows as go writes them), so a restarted node reads its provers back
-//!   instead of rebuilding them from the ledger.
-//! - `StateProofRuntime::try_build` always targets the full proven-weight
-//!   threshold rather than go's `AcceptableStateProofWeight` incremental
-//!   schedule -- strictly safe, just potentially slower to produce the very
-//!   first proof of a round (see that function's doc comment).
+//! Signatures and provers live in go's `stateproof.sqlite`
+//! ([`algo_ledger::stateproof_worker::db`]), so a restarted node goes on where
+//! it stopped. go runs a signer and a builder goroutine; here one thread
+//! ([`spawn`]) does both per round, the signer first, which is the order go's
+//! `waitForSignature` enforces.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -74,7 +47,6 @@ use algo_ledger::stateproof_worker::{
     StateProofRuntime, StateProofSigningKey,
 };
 use algo_ledger::store_trait::LedgerStore;
-use algo_ledger::AccountManager;
 use algo_ledger::SqliteLedger;
 use algo_network::handler::{MessageHandler, TaggedMessageHandler};
 use algo_network::local_tx_broadcast::LocalTxBroadcaster;
@@ -337,7 +309,7 @@ impl MessageHandler for StateProofSigHandler {
             }
         };
 
-        // Lock order ledger -> sig_conn -> runtime, the same as `run_loop`.
+        // Lock order ledger -> sig_conn -> runtime, the same as `Worker`.
         // `handle_sig` stores an accepted signature (`from_this_node =
         // false`) itself, as go's `handleSig` does.
         let outcome = {
@@ -429,321 +401,233 @@ fn delete_stale_db_rows(conn: &rusqlite::Connection, retain_round: u64) {
     }
 }
 
-/// The background loop body. Mirrors [`crate::commands::heartbeat_service`]'s
-/// `run_loop` structure: runs until `stop` is set, woken by
-/// `round_advanced` (falling back to `poll_interval`). Each iteration signs
-/// any newly-eligible rounds, broadcasts the resulting signatures over
-/// gossip, and tries to build+submit any round that has gathered enough
-/// weight.
-#[allow(clippy::too_many_arguments)]
-fn run_loop(
-    ledger: &Arc<Mutex<SqliteLedger>>,
-    part_store: &ParticipationStore,
-    sig_conn: &Arc<Mutex<rusqlite::Connection>>,
-    runtime: &Arc<Mutex<StateProofRuntime>>,
-    gossip_node: &Arc<dyn GossipNode>,
-    broadcaster: &LocalTxBroadcaster,
-    genesis_hash: [u8; 32],
-    round_advanced: &Condvar,
-    stop: &AtomicBool,
-    poll_interval: Duration,
-    rt_handle: &tokio::runtime::Handle,
-) {
-    let wait_gate = Mutex::new(());
+/// go's `TransactionSender` (`stateproof/abstractions.go`).
+#[async_trait]
+pub trait StateProofTxSender: Send + Sync {
+    async fn send(&self, txn: algo_types::SignedTransaction) -> Result<(), String>;
+}
 
-    // Start signing from the round the ledger's own tracker says it still
-    // needs a proof for -- mirrors go's `Worker.signer`'s
-    // `nextStateProofRound(latest)` at startup.
-    let mut next_round: u64 = {
-        let l = match ledger.lock() {
-            Ok(l) => l,
-            Err(_) => return,
-        };
-        let latest = l.current_round();
-        let state_proof_next_round = l
-            .get_block_header(latest.0)
-            .ok()
-            .flatten()
-            .map(|h| algo_ledger::block_header::state_proof_next_round(&h.state_proof_tracking))
-            .unwrap_or(0);
-        next_state_proof_round(state_proof_next_round, latest.0)
-    };
-
-    // Periodic pending-signature rebroadcast (issue #1231) starts scanning
-    // from the round observed at startup -- mirrors go's `Worker.builder`'s
-    // `nextBroadcastRnd := latest` (`stateproof/builder.go:440`).
-    let mut next_broadcast_round: u64 = {
-        let l = match ledger.lock() {
-            Ok(l) => l,
-            Err(_) => return,
-        };
-        l.current_round().0
-    };
-
-    // go's voters tracker calls `OnPrepareVoterCommit(oldBase, newBase)` for
-    // every committed range; this loop passes the rounds the ledger gained
-    // since its last pass, starting one state-proof interval back so that
-    // the latest state-proof round at startup is covered (issue #2687).
-    let mut voters_commit_base: u64 = {
-        let l = match ledger.lock() {
-            Ok(l) => l,
-            Err(_) => return,
-        };
-        let latest = l.current_round().0;
-        let interval = l
-            .get_block_header(latest)
-            .ok()
-            .flatten()
-            .and_then(|h| consensus_params_for_version(&h.current_protocol))
-            .map(|p| p.state_proof_interval)
-            .unwrap_or(0);
-        latest.saturating_sub(interval)
-    };
-
-    // go `Worker.lastCleanupRound`.
-    let mut last_cleanup_round: u64 = 0;
-
-    while !stop.load(Ordering::Relaxed) {
-        let current = {
-            let l = match ledger.lock() {
-                Ok(l) => l,
-                Err(_) => break,
-            };
-            l.current_round()
-        };
-
-        // 0. Persist the provers of the state-proof rounds the ledger gained
-        // (go `OnPrepareVoterCommit`).
-        if current.0 > voters_commit_base {
-            let l = match ledger.lock() {
-                Ok(l) => l,
-                Err(_) => break,
-            };
-            let conn = match sig_conn.lock() {
-                Ok(c) => c,
-                Err(_) => break,
-            };
-            StateProofRuntime::on_prepare_voter_commit(&*l, &conn, voters_commit_base, current.0);
-            voters_commit_base = current.0;
-        }
-
-        // 1. Sign any newly-eligible rounds and broadcast the results.
-        let sigs = {
-            let l = match ledger.lock() {
-                Ok(l) => l,
-                Err(_) => break,
-            };
-            let conn = match sig_conn.lock() {
-                Ok(c) => c,
-                Err(_) => break,
-            };
-            let mut rt = match runtime.lock() {
-                Ok(r) => r,
-                Err(_) => break,
-            };
-            find_and_sign_eligible_rounds(&*l, part_store, &conn, &mut rt, current, &mut next_round)
-        };
-        for sfa in sigs {
-            let payload = sfa.to_msgpack();
-            if let Err(e) =
-                rt_handle.block_on(gossip_node.broadcast(Tag::StateProofSig, payload, false, None))
-            {
-                warn!(round = sfa.round, error = %e, "stateproof: failed to broadcast own signature");
-            }
-        }
-
-        // 1a. Periodically re-broadcast pending signatures for rounds that
-        // haven't yet formed a state proof (issue #1231) -- recovers a
-        // signature lost to a one-shot gossip-propagation failure. Mirrors
-        // go's `Worker.builder`'s per-round `broadcastSigs` call
-        // (`stateproof/builder.go:470-474`); reuses the same
-        // header/consensus-params lookup the pruning step below needs.
-        let (needed_round, interval, default_key_dilution) = {
-            let l = match ledger.lock() {
-                Ok(l) => l,
-                Err(_) => break,
-            };
-            l.get_block_header(current.0)
-                .ok()
-                .flatten()
-                .map(|h| {
-                    let needed =
-                        algo_ledger::block_header::state_proof_next_round(&h.state_proof_tracking);
-                    let params = consensus_params_for_version(&h.current_protocol);
-                    let interval = params.as_ref().map(|p| p.state_proof_interval).unwrap_or(0);
-                    let default_key_dilution = params.map(|p| p.default_key_dilution).unwrap_or(0);
-                    (needed, interval, default_key_dilution)
-                })
-                .unwrap_or((0, 0, 0))
-        };
-        let rebroadcast_sigs = {
-            let conn = match sig_conn.lock() {
-                Ok(c) => c,
-                Err(_) => break,
-            };
-            find_and_broadcast_pending_sigs(
-                &conn,
-                interval,
-                needed_round,
-                current.0,
-                &mut next_broadcast_round,
-            )
-        };
-        for sfa in rebroadcast_sigs {
-            let payload = sfa.to_msgpack();
-            if let Err(e) =
-                rt_handle.block_on(gossip_node.broadcast(Tag::StateProofSig, payload, false, None))
-            {
-                warn!(round = sfa.round, error = %e, "stateproof: failed to rebroadcast pending signature");
-            }
-        }
-
-        // 1b. Prune stale in-progress provers before attempting to build.
-        // `StateProofRuntime::try_build` scans `self.provers` in ascending
-        // round order and stops at the first round that isn't ready yet
-        // (state proofs are chained -- round N+interval's proof can't be
-        // submitted before round N's), mirroring go's `tryBroadcast`. But
-        // unlike a single-node testbed, a real multi-node network races: any
-        // OTHER online signer can independently gather enough weight and
-        // commit round N's `StateProofTx` first, advancing the ledger's
-        // `StateProofNextRound` past N without this node's own local prover
-        // for N ever reaching its own weight threshold. Go's worker handles
-        // this via `OnPrepareVoterCommit`/`trimProversCache`, invoked on
-        // every new block; this is the equivalent, invoked once per loop
-        // iteration from the ledger's own committed state. Without it, a
-        // single lost race permanently wedges `try_build`'s ascending scan
-        // on a round that will now never gather more signatures (peers stop
-        // broadcasting for an already-superseded round), silently blocking
-        // every later round's build forever. Found live during issue #814's
-        // shortened-`StateProofInterval` mixed-cluster verification: the
-        // three go-algorand relays (90% combined stake) routinely built and
-        // committed real `StateProofTx`s among themselves before the Rust
-        // node (10% stake, plus real signature-gossip propagation delay)
-        // ever finished gathering its own.
-        {
-            // `needed_round` was already computed above for the rebroadcast
-            // step (1a) -- reuse it rather than re-reading the same header.
-            // go `deleteProverData` (`stateproof/builder.go:552-573`): nothing
-            // while state proofs are off; otherwise `trimProversCache` on every
-            // pass and, once per new `StateProofNextRound`, the `sigs` and
-            // `provers` rows below it leave the database file.
-            if interval != 0 && needed_round != 0 {
-                if let Ok(mut rt) = runtime.lock() {
-                    rt.trim_provers_cache(interval, needed_round);
-                }
-                if last_cleanup_round != needed_round {
-                    if let Ok(conn) = sig_conn.lock() {
-                        delete_stale_db_rows(&conn, needed_round);
-                    }
-                    last_cleanup_round = needed_round;
-                }
-            }
-            if needed_round > 0 {
-                // 1c. Now that we know a state proof covering rounds before
-                // `needed_round` has been CONFIRMED ACCEPTED on-chain (this
-                // is the ledger's own committed `StateProofNextRound`
-                // tracking value, read a few lines up from an
-                // already-applied block header -- never a round this node
-                // merely built/broadcast itself), it's safe to permanently
-                // discard the state-proof keys that signed it. Matches go's
-                // `Worker.deleteProverData` -> `deleteStaleKeys`
-                // (`stateproof/builder.go:462-464,578-591`), which is
-                // likewise only ever invoked from the just-committed
-                // block's tracked `StateProofNextRound`. See
-                // `algo_ledger::stateproof_worker::state_proof_keys_prune_round`'s
-                // doc comment for why this must never fire on a
-                // merely-broadcast round (issue #1139).
-                match algo_ledger::stateproof_worker::prune_confirmed_state_proof_keys(
-                    part_store,
-                    needed_round,
-                ) {
-                    Ok(0) => {}
-                    Ok(n) => {
-                        info!(
-                            needed_round,
-                            deleted = n,
-                            "stateproof: pruned confirmed-accepted state-proof keys"
-                        );
-                    }
-                    Err(e) => {
-                        warn!(needed_round, error = %e, "stateproof: failed to prune confirmed-accepted state-proof keys");
-                    }
-                }
-            }
-        }
-
-        // 1d. Forward-secure key pruning: delete fully-expired participations
-        // and trim ephemeral one-time-signature key material for rounds
-        // already passed. Matches go's `node.go` calling
-        // `AccountManager.DeleteOldKeys(latestHdr, agreementProto)` on every
-        // new block -- this loop's own per-round header/consensus-params
-        // read (just above, for the rebroadcast/pruning steps) is the
-        // natural equivalent "on new block" hook, and this was previously
-        // dead code with no production call site at all (issue #1493).
-        if default_key_dilution > 0 {
-            let deleted =
-                AccountManager::new(part_store).delete_old_keys(current, default_key_dilution);
-            if deleted > 0 {
-                info!(
-                    current_round = current.0,
-                    deleted, "stateproof: pruned old participation key material"
-                );
-            }
-        }
-
-        // 2. Try to build+submit any round that's now ready.
-        let built = {
-            let mut rt = match runtime.lock() {
-                Ok(r) => r,
-                Err(_) => break,
-            };
-            rt.try_build()
-        };
-        for (round, proof, message) in built {
-            let stx = build_state_proof_transaction(
-                current.0,
-                algo_types::consensus::consensus_params_for_version(
-                    // max_txn_life for the *current* protocol governs a
-                    // freshly-submitted transaction's validity window --
-                    // matches go's `config.Consensus[latestHeader.CurrentProtocol].MaxTxnLife`.
-                    &{
-                        let l = ledger.lock().ok();
-                        l.and_then(|l| l.get_block_header(current.0).ok().flatten())
-                            .map(|h| h.current_protocol)
-                            .unwrap_or_default()
-                    },
-                )
-                .map(|p| p.max_txn_life)
-                .unwrap_or(1000),
-                genesis_hash,
-                &proof,
-                &message,
-            );
-            match rt_handle.block_on(broadcaster.submit_group(vec![stx])) {
-                Ok(txid) => {
-                    info!(round, txid = %txid, "stateproof: submitted StateProofTx");
-                    if let Ok(mut rt) = runtime.lock() {
-                        rt.mark_submitted(round);
-                    }
-                }
-                Err(e) => {
-                    warn!(round, error = %e, "stateproof: failed to submit StateProofTx");
-                }
-            }
-        }
-
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        let guard = wait_gate.lock().expect("wait_gate mutex poisoned");
-        let _ = round_advanced.wait_timeout(guard, poll_interval);
+#[async_trait]
+impl StateProofTxSender for LocalTxBroadcaster {
+    async fn send(&self, txn: algo_types::SignedTransaction) -> Result<(), String> {
+        let txid = self
+            .submit_group(vec![txn])
+            .await
+            .map_err(|e| e.to_string())?;
+        info!(txid = %txid, "stateproof: submitted StateProofTx");
+        Ok(())
     }
 }
 
-/// Spawn the autonomous state-proof service as a dedicated background
-/// thread. Returns a stop flag and join handle; call
-/// `stop.store(true, Ordering::Relaxed)` then `join_handle.join()` to shut
-/// it down (mirroring `heartbeat_service::spawn`'s shutdown sequence).
+/// What the worker works with, and how far it is.
+struct Worker {
+    ledger: Arc<Mutex<SqliteLedger>>,
+    part_store: ParticipationStore,
+    sig_conn: Arc<Mutex<rusqlite::Connection>>,
+    runtime: Arc<Mutex<StateProofRuntime>>,
+    gossip_node: Arc<dyn GossipNode>,
+    tx_sender: Arc<dyn StateProofTxSender>,
+    genesis_hash: [u8; 32],
+    rt_handle: tokio::runtime::Handle,
+    /// The next round to sign (go's signer).
+    next_round: u64,
+    /// The next round whose pending signatures are sent (go's builder).
+    next_broadcast_round: u64,
+    /// The last round whose prover was stored.
+    voters_commit_base: u64,
+    /// go `Worker.lastCleanupRound`.
+    last_cleanup_round: u64,
+    /// The round `try_broadcast` last ran at.
+    built_at: Option<Round>,
+}
+
+/// What [`Worker::step`] needs of the latest header.
+struct LatestHeader {
+    round: Round,
+    state_proof_next_round: u64,
+    params: algo_types::consensus::ConsensusParams,
+}
+
+fn latest_header(ledger: &SqliteLedger) -> Option<LatestHeader> {
+    let round = ledger.current_round();
+    let header = match ledger.get_block_header(round.0) {
+        Ok(header) => header?,
+        Err(e) => {
+            warn!(round = round.0, error = %e, "stateproof: BlockHdr");
+            return None;
+        }
+    };
+    Some(LatestHeader {
+        round,
+        state_proof_next_round: algo_ledger::block_header::state_proof_next_round(
+            &header.state_proof_tracking,
+        ),
+        params: consensus_params_for_version(&header.current_protocol)?,
+    })
+}
+
+impl Worker {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        ledger: Arc<Mutex<SqliteLedger>>,
+        part_store: ParticipationStore,
+        sig_conn: Arc<Mutex<rusqlite::Connection>>,
+        runtime: Arc<Mutex<StateProofRuntime>>,
+        gossip_node: Arc<dyn GossipNode>,
+        tx_sender: Arc<dyn StateProofTxSender>,
+        genesis_hash: [u8; 32],
+        rt_handle: tokio::runtime::Handle,
+    ) -> Option<Self> {
+        let (latest, next, interval) = {
+            let ledger = ledger.lock().ok()?;
+            let latest = ledger.current_round().0;
+            latest_header(&ledger).map_or((latest, 0, 0), |h| {
+                (
+                    latest,
+                    h.state_proof_next_round,
+                    h.params.state_proof_interval,
+                )
+            })
+        };
+        Some(Self {
+            ledger,
+            part_store,
+            sig_conn,
+            runtime,
+            gossip_node,
+            tx_sender,
+            genesis_hash,
+            rt_handle,
+            next_round: next_state_proof_round(next, latest),
+            next_broadcast_round: latest,
+            // go's voters tracker calls `OnPrepareVoterCommit` for every
+            // committed range. One interval back covers the latest state
+            // proof round at startup (issue #2687).
+            voters_commit_base: latest.saturating_sub(interval),
+            last_cleanup_round: 0,
+            built_at: None,
+        })
+    }
+
+    /// Do what the rounds the ledger gained since the last call ask for.
+    /// `None` when a lock is poisoned: the worker ends.
+    fn step(&mut self) -> Option<()> {
+        let current = self.ledger.lock().ok()?.current_round();
+        if self.built_at == Some(current) {
+            return Some(());
+        }
+        let own_sigs = {
+            let ledger = self.ledger.lock().ok()?;
+            let conn = self.sig_conn.lock().ok()?;
+            // Provers are stored first, before the voters they need leave the
+            // ledger (go `OnPrepareVoterCommit`).
+            if current.0 > self.voters_commit_base {
+                StateProofRuntime::on_prepare_voter_commit(
+                    &*ledger,
+                    &conn,
+                    self.voters_commit_base,
+                    current.0,
+                );
+                self.voters_commit_base = current.0;
+            }
+            let mut runtime = self.runtime.lock().ok()?;
+            find_and_sign_eligible_rounds(
+                &*ledger,
+                &self.part_store,
+                &conn,
+                &mut runtime,
+                current,
+                &mut self.next_round,
+            )
+        };
+        self.broadcast(own_sigs);
+
+        let header = latest_header(&*self.ledger.lock().ok()?);
+        if let Some(header) = header {
+            self.delete_prover_data(&header)?;
+            let pending = find_and_broadcast_pending_sigs(
+                &*self.sig_conn.lock().ok()?,
+                header.params.state_proof_interval,
+                header.state_proof_next_round,
+                current.0,
+                &mut self.next_broadcast_round,
+            );
+            self.broadcast(pending);
+        }
+        self.try_broadcast()?;
+        self.built_at = Some(current);
+        Some(())
+    }
+
+    fn broadcast(&self, sigs: Vec<SigFromAddr>) {
+        for sfa in sigs {
+            if let Err(e) = self.rt_handle.block_on(self.gossip_node.broadcast(
+                Tag::StateProofSig,
+                sfa.to_msgpack(),
+                false,
+                None,
+            )) {
+                warn!(round = sfa.round, error = %e, "stateproof: broadcasting a signature failed");
+            }
+        }
+    }
+
+    /// go `deleteProverData` (`stateproof/builder.go:552-573`). The state
+    /// proof keys go only now that a committed header says the proof they
+    /// signed is on chain (issue #1139).
+    fn delete_prover_data(&mut self, header: &LatestHeader) -> Option<()> {
+        let interval = header.params.state_proof_interval;
+        let next = header.state_proof_next_round;
+        if interval == 0 || next == 0 {
+            return Some(());
+        }
+        self.runtime.lock().ok()?.trim_provers_cache(interval, next);
+        if self.last_cleanup_round == next {
+            return Some(());
+        }
+        delete_stale_db_rows(&*self.sig_conn.lock().ok()?, next);
+        if let Err(e) =
+            algo_ledger::stateproof_worker::prune_confirmed_state_proof_keys(&self.part_store, next)
+        {
+            warn!(next, error = %e, "stateproof: deleteStaleKeys");
+        }
+        self.last_cleanup_round = next;
+        Some(())
+    }
+
+    /// go `tryBroadcast` (`stateproof/builder.go:647-703`).
+    fn try_broadcast(&self) -> Option<()> {
+        let mut from = 0;
+        loop {
+            let header = latest_header(&*self.ledger.lock().ok()?);
+            let Some(header) = header else {
+                return Some(());
+            };
+            let first_valid = header.round.0;
+            let proof = self.runtime.lock().ok()?.next_proof(from, first_valid);
+            let Some((round, proof, message)) = proof else {
+                return Some(());
+            };
+            info!(round, "stateproof: building state proof transaction");
+            let txn = build_state_proof_transaction(
+                first_valid,
+                header.params.max_txn_life,
+                self.genesis_hash,
+                &proof,
+                &message,
+            );
+            if let Err(e) = self.rt_handle.block_on(self.tx_sender.send(txn)) {
+                // No later state proof is accepted before this one.
+                warn!(round, error = %e, "stateproof: broadcasting state proof txn");
+                return Some(());
+            }
+            from = round + 1;
+        }
+    }
+}
+
+/// Start the worker on its own thread, woken by `round_advanced` and at the
+/// latest after `poll_interval`. Returns a stop flag and the join handle.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn(
     ledger: Arc<Mutex<SqliteLedger>>,
@@ -751,7 +635,7 @@ pub fn spawn(
     sig_conn: Arc<Mutex<rusqlite::Connection>>,
     runtime: Arc<Mutex<StateProofRuntime>>,
     gossip_node: Arc<dyn GossipNode>,
-    broadcaster: Arc<LocalTxBroadcaster>,
+    tx_sender: Arc<dyn StateProofTxSender>,
     genesis_hash: [u8; 32],
     round_advanced: Arc<Condvar>,
     rt_handle: tokio::runtime::Handle,
@@ -762,19 +646,23 @@ pub fn spawn(
     let join = std::thread::Builder::new()
         .name("stateproof-service".to_string())
         .spawn(move || {
-            run_loop(
-                &ledger,
-                &part_store,
-                &sig_conn,
-                &runtime,
-                &gossip_node,
-                &broadcaster,
+            let Some(mut worker) = Worker::new(
+                ledger,
+                part_store,
+                sig_conn,
+                runtime,
+                gossip_node,
+                tx_sender,
                 genesis_hash,
-                &round_advanced,
-                &stop_for_thread,
-                poll_interval,
-                &rt_handle,
-            );
+                rt_handle,
+            ) else {
+                return;
+            };
+            let wait_gate = Mutex::new(());
+            while !stop_for_thread.load(Ordering::Relaxed) && worker.step().is_some() {
+                let guard = wait_gate.lock().expect("wait_gate mutex poisoned");
+                let _ = round_advanced.wait_timeout(guard, poll_interval);
+            }
         })
         .expect("failed to spawn stateproof-service thread");
     (stop, join)
@@ -865,20 +753,6 @@ mod tests {
         store
             .put_block(hdr.round.0, &hdr.current_protocol, &bytes, &[])
             .unwrap();
-    }
-
-    /// Like [`tracking`] but also sets `StateProofNextRound` (the `"n"`
-    /// field) -- the value the live daemon's `run_loop` reads back out with
-    /// `algo_ledger::block_header::state_proof_next_round` to decide what's
-    /// safe to prune (issue #1139).
-    fn tracking_with_next_round(next_round: u64) -> Option<rmpv::Value> {
-        Some(rmpv::Value::Map(vec![(
-            rmpv::Value::from(0u64),
-            rmpv::Value::Map(vec![(
-                rmpv::Value::from("n"),
-                rmpv::Value::from(next_round),
-            )]),
-        )]))
     }
 
     #[test]
@@ -1125,127 +999,14 @@ mod tests {
         );
     }
 
-    /// Issue #1139: end-to-end wiring check of the daemon's commit-reaction
-    /// pruning step -- read a committed block header's confirmed
-    /// `StateProofNextRound` (exactly like `run_loop`'s step 1b/1c does),
-    /// then feed it into `prune_confirmed_state_proof_keys` the same way
-    /// `run_loop` does. Confirms a participant's state-proof keys are kept
-    /// while no state proof has been confirmed accepted (`StateProofNextRound
-    /// == 0`, the ledger's default before any proof lands), and are pruned
-    /// only once a later block header shows a state proof was actually
-    /// confirmed accepted on-chain -- never merely built/broadcast.
-    #[test]
-    fn run_loop_prunes_state_proof_keys_only_after_ledger_confirms_acceptance() {
-        let mut store = LedgerState::new();
-        let part_store = ParticipationStore::open_in_memory().expect("part store");
-
-        // key_lifetime = 256 (default): keys at rounds 0, 256, 512, ...
-        let secrets =
-            merklesig::Secrets::new(0, 2048, merklesig::KEY_LIFETIME_DEFAULT).expect("mss keygen");
-        let addr = Address([9u8; 32]);
-        let part = Participation {
-            parent: addr,
-            vrf: algo_consensus_crypto::VrfKeypair::generate(),
-            voting: algo_consensus_crypto::OneTimeSignatureSecrets::generate(0, 10),
-            first_valid: Round(0),
-            last_valid: Round(2048),
-            key_dilution: 10,
-            state_proof_secrets: Some(secrets),
-        };
-        let id = part_store.insert(&part).expect("insert participation");
-
-        // Block header committed before any state proof has landed:
-        // StateProofNextRound == 0 -- the ledger's default, matching go's
-        // never-fires-on-a-fresh-chain case.
-        put_header(
-            &mut store,
-            &BlockHeader {
-                round: Round(500),
-                current_protocol: CONSENSUS_V41.to_string(),
-                state_proof_tracking: tracking_with_next_round(0),
-                ..BlockHeader::default()
-            },
-        );
-        let needed_round_before = store
-            .get_block_header(500)
-            .unwrap()
-            .map(|h| algo_ledger::block_header::state_proof_next_round(&h.state_proof_tracking))
-            .unwrap_or(0);
-        assert_eq!(needed_round_before, 0);
-        let deleted_before = algo_ledger::stateproof_worker::prune_confirmed_state_proof_keys(
-            &part_store,
-            needed_round_before,
-        )
-        .unwrap();
-        assert_eq!(
-            deleted_before, 0,
-            "must not prune before any state proof is confirmed accepted"
-        );
-        assert!(
-            part_store
-                .get_for_round(&id, Round(0))
-                .unwrap()
-                .and_then(|r| r.state_proof_secrets)
-                .is_some(),
-            "round-0 key must still exist"
-        );
-
-        // A later block header commits a StateProofNextRound of 520,
-        // meaning a state proof covering earlier rounds is now CONFIRMED
-        // ACCEPTED in the ledger (this is a committed, applied block header
-        // -- not a broadcast-but-unconfirmed proof).
-        put_header(
-            &mut store,
-            &BlockHeader {
-                round: Round(600),
-                current_protocol: CONSENSUS_V41.to_string(),
-                state_proof_tracking: tracking_with_next_round(520),
-                ..BlockHeader::default()
-            },
-        );
-        let needed_round_after = store
-            .get_block_header(600)
-            .unwrap()
-            .map(|h| algo_ledger::block_header::state_proof_next_round(&h.state_proof_tracking))
-            .unwrap_or(0);
-        assert_eq!(needed_round_after, 520);
-        let deleted_after = algo_ledger::stateproof_worker::prune_confirmed_state_proof_keys(
-            &part_store,
-            needed_round_after,
-        )
-        .unwrap();
-        assert_eq!(
-            deleted_after, 2,
-            "keys for rounds 0 and 256 are now safe to discard"
-        );
-        assert!(
-            part_store
-                .get_for_round(&id, Round(0))
-                .unwrap()
-                .and_then(|r| r.state_proof_secrets)
-                .map(|s| s.get_key(0).is_none())
-                .unwrap_or(true),
-            "round-0 key must now be pruned"
-        );
-        assert!(
-            part_store
-                .get_for_round(&id, Round(600))
-                .unwrap()
-                .and_then(|r| r.state_proof_secrets)
-                .is_some(),
-            "key covering the confirmed round must remain"
-        );
-    }
-
     /// Issue #1231: wiring-level test for `find_and_broadcast_pending_sigs`
-    /// -- the function `run_loop`'s step 1a actually calls on every
-    /// iteration. Unlike `algo_ledger::stateproof_worker`'s own
+    /// -- the function `Worker::step` calls. Unlike `algo_ledger::stateproof_worker`'s own
     /// `pending_sigs_to_broadcast_*` tests (which pin the pure, single-round
     /// selection logic), this drives the daemon-loop call site itself
     /// across several simulated ticks -- each call passing `current`
-    /// exactly as `run_loop` would (the ledger's `current_round().0`) and
-    /// threading `next_broadcast_round` through exactly as `run_loop`'s
-    /// mutable loop state does -- and proves two things end to end: (a) the
+    /// exactly as `Worker::step` would (the ledger's `current_round().0`) and
+    /// threading `next_broadcast_round` through exactly as the worker's
+    /// state does -- and proves two things end to end: (a) the
     /// DB query bounds it derives (`threshold`/`max_round` via
     /// `pending_sigs_to_broadcast`) are correct across a multi-round batch,
     /// not just a single hand-picked round; and (b) a signature lost to a
@@ -1320,5 +1081,540 @@ mod tests {
             tick3.is_empty(),
             "a tick with no new rounds must not re-scan already-covered rounds"
         );
+    }
+
+    /// The stubs of go's `stateproof/worker_test.go`: they record what the
+    /// worker sends.
+    #[derive(Default)]
+    struct Sent {
+        sigs: Mutex<Vec<SigFromAddr>>,
+        txns: Mutex<Vec<algo_types::Transaction>>,
+        refuse_txns: AtomicBool,
+    }
+
+    #[async_trait]
+    impl StateProofTxSender for Sent {
+        async fn send(&self, txn: algo_types::SignedTransaction) -> Result<(), String> {
+            self.txns.lock().unwrap().push(txn.txn);
+            if self.refuse_txns.load(Ordering::Relaxed) {
+                return Err("refused".to_string());
+            }
+            Ok(())
+        }
+    }
+
+    type NetResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+    use algo_network::gossip_node::{Peer, PeerOption};
+
+    #[async_trait]
+    impl GossipNode for Sent {
+        fn address(&self) -> (String, bool) {
+            (String::new(), false)
+        }
+        async fn broadcast(
+            &self,
+            tag: Tag,
+            data: Vec<u8>,
+            _wait: bool,
+            _except: Option<Arc<dyn Peer>>,
+        ) -> NetResult {
+            assert_eq!(tag, Tag::StateProofSig);
+            self.sigs
+                .lock()
+                .unwrap()
+                .push(SigFromAddr::from_msgpack(&data)?);
+            Ok(())
+        }
+        async fn relay(
+            &self,
+            _tag: Tag,
+            _data: Vec<u8>,
+            _wait: bool,
+            _except: Option<Arc<dyn Peer>>,
+        ) -> NetResult {
+            Ok(())
+        }
+        fn disconnect(&self, _peer: Arc<dyn Peer>) {}
+        fn disconnect_peers(&self) {}
+        async fn request_connect_outgoing(&self, _replace: bool) {}
+        fn get_peers(&self, _options: &[PeerOption]) -> Vec<Arc<dyn Peer>> {
+            Vec::new()
+        }
+        async fn start(&self) -> NetResult {
+            Ok(())
+        }
+        async fn stop(&self) {}
+        fn register_handlers(&self, _dispatch: Vec<TaggedMessageHandler>) {}
+        fn clear_handlers(&self) {}
+        fn register_validator_handlers(
+            &self,
+            _dispatch: Vec<algo_network::handler::TaggedMessageValidatorHandler>,
+        ) {
+        }
+        fn clear_validator_handlers(&self) {}
+        fn on_network_advance(&self) {}
+        fn get_genesis_id(&self) -> &str {
+            ""
+        }
+        fn register_http_handler(&self, _path: &str, _handler: axum::Router) {}
+    }
+
+    const INTERVAL: u64 = 256;
+    const VOTERS: u8 = 10;
+
+    /// A ledger with equal voters, and a worker that holds the keys of the
+    /// first `keys` of them (go `newWorkerStubsWithChannel`). As there, the
+    /// ledger stands at the last round before the first one to sign.
+    struct Fixture {
+        worker: Worker,
+        sent: Arc<Sent>,
+        voters: (Vec<u8>, u64),
+        next: u64,
+        _rt: tokio::runtime::Runtime,
+    }
+
+    impl Fixture {
+        fn new(keys: u8) -> Self {
+            Self::with(VOTERS, keys, 4)
+        }
+
+        /// The voters and their keys last for `intervals` intervals.
+        fn with(voters: u8, keys: u8, intervals: u64) -> Self {
+            let params = consensus_params_for_version(CONSENSUS_V41).unwrap();
+            let mut ledger = SqliteLedger::open_in_memory().unwrap();
+            let part_store = ParticipationStore::open_in_memory().unwrap();
+            for i in 1..=voters {
+                let secrets = merklesig::Secrets::new(0, intervals * INTERVAL, INTERVAL).unwrap();
+                let account = Address([i; 32]);
+                ledger.set_account(
+                    &account,
+                    AccountData {
+                        micro_algos: 5_000_000,
+                        status: AccountStatus::Online,
+                        vote_last_valid: 1 << 20,
+                        state_proof_id: Some(secrets.get_verifier().commitment),
+                        ..Default::default()
+                    },
+                );
+                if i <= keys {
+                    part_store
+                        .insert(&Participation {
+                            parent: account,
+                            vrf: algo_consensus_crypto::VrfKeypair::generate(),
+                            voting: algo_consensus_crypto::OneTimeSignatureSecrets::generate(0, 1),
+                            first_valid: Round(0),
+                            last_valid: Round(intervals * INTERVAL),
+                            key_dilution: 10,
+                            state_proof_secrets: Some(secrets),
+                        })
+                        .unwrap();
+                }
+            }
+            let mut voters = Default::default();
+            for interval in 1..intervals {
+                let snapshot = interval * INTERVAL - 16;
+                record_voters_snapshot(&mut ledger, snapshot, 0, &params).unwrap();
+                voters = ledger.get_voters_snapshot(snapshot).unwrap().unwrap();
+            }
+            let ledger = Arc::new(Mutex::new(ledger));
+            let sig_conn = Arc::new(Mutex::new(open_sig_db(None).unwrap()));
+            let sent = Arc::new(Sent::default());
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            for round in 1..2 * INTERVAL {
+                add_block(&ledger, round, 2 * INTERVAL, &voters);
+            }
+            let (_, runtime) = build_handler(Arc::clone(&ledger), Arc::clone(&sig_conn));
+            let worker = Worker::new(
+                ledger,
+                part_store,
+                sig_conn,
+                runtime,
+                sent.clone(),
+                sent.clone(),
+                [1; 32],
+                rt.handle().clone(),
+            )
+            .unwrap();
+            Self {
+                worker,
+                sent,
+                voters,
+                next: 2 * INTERVAL,
+                _rt: rt,
+            }
+        }
+
+        /// go's `Stop` and `Start` on the same database, with the keys of
+        /// `part_store` if it is given.
+        fn restart(&mut self, part_store: Option<ParticipationStore>) {
+            let ledger = Arc::clone(&self.worker.ledger);
+            let sig_conn = Arc::clone(&self.worker.sig_conn);
+            let (_, runtime) = build_handler(Arc::clone(&ledger), Arc::clone(&sig_conn));
+            let keys = part_store.unwrap_or_else(|| {
+                std::mem::replace(
+                    &mut self.worker.part_store,
+                    ParticipationStore::open_in_memory().unwrap(),
+                )
+            });
+            self.worker = Worker::new(
+                ledger,
+                keys,
+                sig_conn,
+                runtime,
+                self.sent.clone(),
+                self.sent.clone(),
+                [1; 32],
+                self._rt.handle().clone(),
+            )
+            .unwrap();
+        }
+
+        fn cached_provers(&self) -> Vec<u64> {
+            self.worker.runtime.lock().unwrap().prover_rounds()
+        }
+
+        fn stored_provers(&self) -> u64 {
+            let conn = self.worker.sig_conn.lock().unwrap();
+            conn.query_row("SELECT COUNT(*) FROM provers", [], |r| r.get::<_, i64>(0))
+                .unwrap() as u64
+        }
+
+        /// go `advanceRoundsWithoutStateProof`.
+        fn advance(&mut self, rounds: u64) {
+            for _ in 0..rounds {
+                let latest = self.worker.ledger.lock().unwrap().current_round().0;
+                add_block(&self.worker.ledger, latest + 1, self.next, &self.voters);
+                self.worker.step().unwrap();
+            }
+        }
+
+        fn signers(&self, round: u64) -> std::collections::BTreeSet<Address> {
+            let sigs = self.sent.sigs.lock().unwrap();
+            sigs.iter()
+                .filter(|sig| sig.round == round)
+                .map(|sig| sig.signer_address)
+                .collect()
+        }
+
+        /// The state proof transactions sent since the last call. Each must
+        /// be one the ledger accepts at its first valid round.
+        fn take_txns(&self) -> Vec<algo_types::Transaction> {
+            let txns = std::mem::take(&mut *self.sent.txns.lock().unwrap());
+            for txn in &txns {
+                assert_eq!(txn.txn_type, algo_types::TxnType::Stpf);
+                assert_eq!(txn.sender, Address::STATE_PROOF_SENDER);
+                assert_eq!(txn.genesis_hash, [1; 32]);
+                assert_eq!(txn.last_valid.0, txn.first_valid.0 + 1000);
+                let message = txn.state_proof_message.as_ref().unwrap();
+                assert_eq!(
+                    *message,
+                    generate_state_proof_message(
+                        &*self.worker.ledger.lock().unwrap(),
+                        message.last_attested_round
+                    )
+                    .unwrap()
+                );
+                algo_ledger::apply_stateproof::validate_state_proof(
+                    &algo_codec::StateProofVerificationContext {
+                        last_attested_round: message.last_attested_round,
+                        voters_commitment: self.voters.0.clone(),
+                        online_total_weight: self.voters.1,
+                        version: CONSENSUS_V41.to_string(),
+                    },
+                    txn.state_proof.as_ref().unwrap(),
+                    txn.first_valid.0,
+                    message,
+                )
+                .unwrap();
+            }
+            txns
+        }
+    }
+
+    /// go `testWorkerStubs.addBlock`.
+    fn add_block(ledger: &Mutex<SqliteLedger>, round: u64, next: u64, voters: &(Vec<u8>, u64)) {
+        let mut fields = vec![(rmpv::Value::from("n"), rmpv::Value::from(next))];
+        if round.is_multiple_of(INTERVAL) {
+            fields.push((
+                rmpv::Value::from("v"),
+                rmpv::Value::Binary(voters.0.clone()),
+            ));
+            fields.push((rmpv::Value::from("t"), rmpv::Value::from(voters.1)));
+        }
+        let header = BlockHeader {
+            round: Round(round),
+            current_protocol: CONSENSUS_V41.to_string(),
+            state_proof_tracking: Some(rmpv::Value::Map(vec![(
+                rmpv::Value::from(0u64),
+                rmpv::Value::Map(fields),
+            )])),
+            ..BlockHeader::default()
+        };
+        let mut ledger = ledger.lock().unwrap();
+        let bytes = algo_codec::canonical_encode_block_header(&header);
+        ledger.put_block(round, CONSENSUS_V41, &bytes, &[]).unwrap();
+        ledger.set_current_round(Round(round));
+    }
+
+    /// go's `TestWorkerAllSigs` and `TestProverGeneratesValidStateProofTXN`
+    /// (`stateproof/worker_test.go:564`, `:1312`): with every voter's key the
+    /// proof goes out at the attested round. It is sent again on every block
+    /// until a header says it is on chain, also when it was refused.
+    #[test]
+    fn with_every_signature_the_proof_goes_out_at_once() {
+        let mut f = Fixture::new(VOTERS);
+        f.worker.step().unwrap();
+        assert!(f.signers(512).is_empty() && f.take_txns().is_empty());
+
+        f.sent.refuse_txns.store(true, Ordering::Relaxed);
+        f.advance(1);
+        assert_eq!(f.signers(512).len(), usize::from(VOTERS));
+        let txns = f.take_txns();
+        assert_eq!(txns.len(), 1);
+        assert_eq!(txns[0].first_valid.0, 512);
+        // Nothing new for the same block.
+        f.worker.step().unwrap();
+        assert!(f.take_txns().is_empty());
+
+        f.sent.refuse_txns.store(false, Ordering::Relaxed);
+        f.advance(1);
+        assert_eq!(f.take_txns()[0].first_valid.0, 513);
+
+        // go's `TestKeysRemoveOnlyAfterStateProofAccepted` (`:882`): the key
+        // of round 512 stays until its proof is on chain.
+        let keys_of_512 = |f: &Fixture| {
+            f.worker
+                .part_store
+                .get_for_voting_round(Round(512))
+                .unwrap()
+                .iter()
+                .filter(|record| {
+                    f.worker
+                        .part_store
+                        .get_for_round(&record.participation_id, Round(512))
+                        .unwrap()
+                        .and_then(|p| p.state_proof_secrets)
+                        .is_some_and(|secrets| secrets.get_key(512).is_some())
+                })
+                .count()
+        };
+        assert_eq!(keys_of_512(&f), usize::from(VOTERS));
+        f.next = 768;
+        f.advance(1);
+        assert_eq!(keys_of_512(&f), 0);
+        assert!(f.take_txns().is_empty(), "round 512 is attested");
+        let conn = f.worker.sig_conn.lock().unwrap();
+        assert!(db::get_pending_sigs_for_round(&conn, 512)
+            .unwrap()
+            .is_empty());
+    }
+
+    /// While the first proof is refused the next one is not sent: the ledger
+    /// takes them in order. Once it is taken both are.
+    #[test]
+    fn a_refused_proof_holds_back_the_next_one() {
+        let mut f = Fixture::new(VOTERS);
+        f.sent.refuse_txns.store(true, Ordering::Relaxed);
+        f.advance(INTERVAL);
+        f.take_txns();
+        f.advance(1);
+        let attested = |txns: Vec<algo_types::Transaction>| -> Vec<u64> {
+            txns.iter()
+                .map(|t| t.state_proof_message.as_ref().unwrap().last_attested_round)
+                .collect()
+        };
+        assert_eq!(f.signers(768).len(), usize::from(VOTERS));
+        assert_eq!(attested(f.take_txns()), [512]);
+        f.sent.refuse_txns.store(false, Ordering::Relaxed);
+        f.advance(1);
+        assert_eq!(attested(f.take_txns()), [512, 768]);
+    }
+
+    /// go's `TestWorkerPartialSigs` (`stateproof/worker_test.go:628`): seven
+    /// votes of ten are not enough in the first half of the interval and are
+    /// by its end.
+    #[test]
+    fn with_part_of_the_signatures_the_proof_waits_for_the_schedule() {
+        let mut f = Fixture::new(7);
+        f.advance(1);
+        f.advance(INTERVAL / 2 + 1);
+        assert_eq!(f.signers(512).len(), 7);
+        assert!(f.take_txns().is_empty(), "too early");
+        f.advance(INTERVAL / 2 - 1);
+        let txns = f.take_txns();
+        // 100% falls to 30% over the second half: 70% is enough once the
+        // elapsed share of it reaches 3/7.
+        assert_eq!(txns[0].first_valid.0, 512 + 128 + 55);
+    }
+
+    /// go's `TestWorkerInsufficientSigs` (`stateproof/worker_test.go:690`).
+    #[test]
+    fn with_too_few_signatures_there_is_no_proof() {
+        let mut f = Fixture::new(2);
+        f.advance(INTERVAL + INTERVAL / 2);
+        assert_eq!(f.signers(512).len(), 2);
+        assert_eq!(f.signers(768).len(), 2);
+        assert!(f.take_txns().is_empty());
+    }
+
+    /// go's `TestWorkerRestart` (`stateproof/worker_test.go:724`): five state
+    /// proofs, each with a restart in the middle of its interval.
+    #[test]
+    fn a_restarted_worker_goes_on_with_the_next_proof() {
+        let mut f = Fixture::with(2, 2, 9);
+        f.advance(1);
+        let mut attested = 0;
+        for _ in 0..5 {
+            f.advance(INTERVAL / 2 - 1);
+            f.restart(None);
+            f.advance(INTERVAL / 2);
+            attested = f
+                .take_txns()
+                .iter()
+                .map(|t| t.state_proof_message.as_ref().unwrap().last_attested_round)
+                .find(|round| *round > attested)
+                .expect("a new state proof");
+            f.next = attested + INTERVAL;
+            f.advance(1);
+        }
+        assert_eq!(attested / INTERVAL, 6);
+    }
+
+    /// go's `TestWorkersProversCacheAndSignatures` (`:989`): while no state
+    /// proof is confirmed, five provers stay in memory and all in the
+    /// database; a confirmed one removes those before it.
+    #[test]
+    fn stalled_provers_leave_memory_and_stay_in_the_database() {
+        const PROOFS: u64 = 7;
+        let mut f = Fixture::with(2, 1, PROOFS + 3);
+        f.advance((PROOFS - 1) * INTERVAL + INTERVAL / 2);
+        assert_eq!(f.cached_provers(), [512, 768, 1024, 1280, 2048]);
+        assert_eq!(f.stored_provers(), PROOFS);
+        let rounds_to_send = |f: &Fixture| {
+            let latest = f.worker.ledger.lock().unwrap().current_round().0;
+            let threshold =
+                algo_ledger::stateproof_worker::online_provers_threshold(f.next, INTERVAL);
+            let conn = f.worker.sig_conn.lock().unwrap();
+            db::get_signature_rounds(&conn, threshold, latest - latest % INTERVAL)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(rounds_to_send(&f), 5);
+
+        f.next = PROOFS * INTERVAL;
+        f.advance(1);
+        // 1792 and 2048
+        assert_eq!(f.stored_provers(), 2);
+        assert_eq!(rounds_to_send(&f), 2);
+    }
+
+    /// go's `TestWorkerDoesNotLimitProversAndSignaturesOnDisk` (`:1125`): the
+    /// worker does not give up on a round, however late its proof.
+    #[test]
+    fn no_round_is_given_up_after_the_recovery_intervals() {
+        let rounds = consensus_params_for_version(CONSENSUS_V41)
+            .unwrap()
+            .state_proof_max_recovery_intervals
+            + 1;
+        let mut f = Fixture::with(2, 1, rounds + 3);
+        f.advance(rounds * INTERVAL);
+        assert_eq!(f.cached_provers().len(), 5);
+        assert_eq!(f.stored_provers(), rounds);
+        let conn = f.worker.sig_conn.lock().unwrap();
+        let signed = db::get_signature_rounds(&conn, u32::MAX.into(), 0).unwrap();
+        assert_eq!(signed.len() as u64, rounds);
+    }
+
+    /// go's `TestWorkerIgnoresSignatureForNonCacheProvers` (`:808`): of six
+    /// waiting rounds, the signature of a peer is taken for the four oldest
+    /// and the newest.
+    #[test]
+    fn a_peers_signature_outside_the_prover_cache_is_ignored() {
+        let mut f = Fixture::with(2, 1, 9);
+        f.advance(6 * INTERVAL);
+        let sigs = std::mem::take(&mut *f.sent.sigs.lock().unwrap());
+        let ledger = f.worker.ledger.lock().unwrap();
+        let conn = f.worker.sig_conn.lock().unwrap();
+        conn.execute("DELETE FROM sigs", []).unwrap();
+        let mut runtime = StateProofRuntime::new();
+        for (round, want) in [
+            (512, SigOutcome::Broadcast),
+            (768, SigOutcome::Broadcast),
+            (1024, SigOutcome::Broadcast),
+            (1280, SigOutcome::Broadcast),
+            (1536, SigOutcome::Ignore),
+            (1792, SigOutcome::Broadcast),
+        ] {
+            let sig = sigs.iter().find(|sig| sig.round == round).unwrap();
+            let latest = ledger.current_round().0;
+            let got = runtime
+                .handle_sig(&*ledger, &conn, sig, latest, false)
+                .unwrap();
+            assert_eq!(got, want, "round {round}");
+        }
+    }
+
+    /// go's `TestSignerUsesPersistedProverLatestProto` (`:1952`): the blocks
+    /// the message is made of are gone, and a key that comes later signs the
+    /// message of the stored prover.
+    #[test]
+    fn a_late_key_signs_the_message_of_the_stored_prover() {
+        let mut f = Fixture::with(2, 1, 4);
+        let keys = std::mem::replace(
+            &mut f.worker.part_store,
+            ParticipationStore::open_in_memory().unwrap(),
+        );
+        f.advance(2);
+        assert_eq!(f.stored_provers(), 1);
+        assert!(f.signers(512).is_empty());
+        {
+            let mut ledger = f.worker.ledger.lock().unwrap();
+            ledger.forget_before(513).unwrap();
+            assert!(generate_state_proof_message(&*ledger, 512).is_err());
+        }
+        f.restart(Some(keys));
+        f.advance(1);
+        assert_eq!(f.signers(512).len(), 1);
+    }
+
+    /// go's `TestSigBroacastTwoPerSig`, `TestForwardNotFromThisNodeSecondHalf`
+    /// and `TestForwardNotFromThisNodeFirstHalf` (`:1259`, `:1348`, `:1370`):
+    /// per interval a node sends its own signatures once in each half, and
+    /// those of others once, in the second.
+    #[test]
+    fn own_signatures_are_sent_twice_per_interval_and_others_once() {
+        let conn = open_sig_db(None).unwrap();
+        let secrets = merklesig::Secrets::new(255, 255, 1).unwrap();
+        let sig = secrets.get_signer(255).sign_bytes(&[1; 32]).unwrap();
+        let signer = |i: u64| {
+            let mut address = [0; 32];
+            address[..8].copy_from_slice(&i.to_le_bytes());
+            Address(address)
+        };
+        for i in 0..10 {
+            db::add_pending_sig(
+                &conn,
+                255,
+                &db::PendingSig {
+                    signer: signer(i),
+                    sig: sig.clone(),
+                    from_this_node: i % 2 == 0,
+                },
+            )
+            .unwrap();
+        }
+        for periods in [1, 4, 7] {
+            let mut sent: std::collections::BTreeMap<Address, [u64; 2]> = Default::default();
+            for round in 257..257 + INTERVAL * periods {
+                for sig in pending_sigs_to_broadcast(&conn, round, 512, INTERVAL).unwrap() {
+                    let half = usize::from(round % INTERVAL >= INTERVAL / 2);
+                    sent.entry(sig.signer_address).or_default()[half] += 1;
+                }
+            }
+            for i in 0..10 {
+                let own = u64::from(i % 2 == 0);
+                assert_eq!(sent[&signer(i)], [periods * own, periods], "signer {i}");
+            }
+        }
     }
 }

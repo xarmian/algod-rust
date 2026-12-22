@@ -70,31 +70,8 @@ pub use digest::{
 
 use algo_error::{AlgoError, Result};
 use algo_types::{
-    check_block_msgpack_depth, check_msgpack_depth, msgpack_value_len, Block, BlockResponse,
-    LogicSig, MultisigSig, SignedTransaction,
+    check_block_msgpack_depth, check_msgpack_depth, Block, BlockResponse, SignedTransaction,
 };
-
-/// Decode a single msgpack-encoded `LogicSig`, as produced by `goal clerk
-/// compile -s` (a `protocol.Encode(&LogicSig)` blob). Mirrors `lsigFromArgs`'s
-/// `protocol.Decode(lsigBytes, lsig)` (`cmd/goal/clerk.go:753`).
-pub fn decode_logicsig(bytes: &[u8]) -> Result<LogicSig> {
-    check_msgpack_depth(bytes)?;
-    rmp_serde::from_slice(bytes).map_err(|e| AlgoError::Codec {
-        source: Box::new(e),
-        context: "failed to decode LogicSig from msgpack".into(),
-    })
-}
-
-/// Decode a single msgpack-encoded `MultisigSig`, as returned by kmd's
-/// `multisig/sign` and `multisig/signprogram` endpoints (a `protocol.Encode`d
-/// `transactions.MultisigSig` blob). Mirrors `protocol.Decode(blob, &msig)`.
-pub fn decode_multisig(bytes: &[u8]) -> Result<MultisigSig> {
-    check_msgpack_depth(bytes)?;
-    rmp_serde::from_slice(bytes).map_err(|e| AlgoError::Codec {
-        source: Box::new(e),
-        context: "failed to decode MultisigSig from msgpack".into(),
-    })
-}
 
 /// Decode a stream of one or more concatenated msgpack `SignedTransaction`s,
 /// as produced by `goal`'s txn-file writers (`protocol.Encode(&stx)` appended
@@ -103,36 +80,18 @@ pub fn decode_multisig(bytes: &[u8]) -> Result<MultisigSig> {
 /// Mirrors go-algorand's `protocol.NewMsgpDecoderBytes(data)` loop used by
 /// `clerk inspect` / `group` / `rawsend` / `split` (`cmd/goal/clerk.go`):
 /// decode values until the input is fully consumed. An empty input yields an
-/// empty vector. A trailing partial value (or any decode failure) is an error.
+/// empty vector. A trailing partial value (or any decode failure) is an error,
+/// whose text is go's.
 pub fn decode_signed_txn_stream(mut bytes: &[u8]) -> Result<Vec<SignedTransaction>> {
     let mut out = Vec::new();
     while !bytes.is_empty() {
-        // One scan: depth-check and find this element's exact extent, then
-        // decode from that slice and advance by its length (issue #2043).
-        let len = msgpack_value_len(bytes)?;
-        debug_assert!(len > 0, "a msgpack value is at least one byte");
+        let len = decode_signed_txn_go(bytes).map_err(|e| AlgoError::Codec {
+            context: e.to_string(),
+            source: Box::new(e),
+        })?;
         let (elem, rest) = bytes.split_at(len);
-        let mut cursor = std::io::Cursor::new(elem);
-        let mut de = rmp_serde::Deserializer::new(&mut cursor);
-        let stxn: SignedTransaction =
-            serde::Deserialize::deserialize(&mut de).map_err(|e| AlgoError::Codec {
-                source: Box::new(e),
-                context: "failed to decode SignedTransaction from msgpack stream".into(),
-            })?;
-        // The scan and the serde decoder must agree on the element's extent;
-        // never silently drop bytes the decoder did not consume.
-        if cursor.position() as usize != len {
-            return Err(AlgoError::Codec {
-                source: format!(
-                    "decoder consumed {} of {len} bytes of the stream element",
-                    cursor.position()
-                )
-                .into(),
-                context: "failed to decode SignedTransaction from msgpack stream".into(),
-            });
-        }
+        out.push(SignedTransaction::decode_from_bytes(elem)?);
         bytes = rest;
-        out.push(stxn);
     }
     Ok(out)
 }
@@ -259,55 +218,12 @@ pub fn decode_raw(bytes: &[u8]) -> Result<rmpv::Value> {
 ///
 /// Returns an empty Vec if the block has no `txns` field.
 pub fn extract_raw_payset_blobs(response_bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
-    use std::io::Cursor;
-
     check_block_msgpack_depth(response_bytes)?;
-
-    let mut cursor = Cursor::new(response_bytes);
-
-    // Read the top-level map (BlockResponse: {"block": ..., "cert": ...})
-    let top_map_len = rmp::decode::read_map_len(&mut cursor).map_err(|e| AlgoError::Codec {
-        source: Box::new(e),
-        context: "failed to read top-level map length".into(),
-    })?;
-
-    // Find the "block" key in the top-level map
-    let mut block_start = None;
-    for _ in 0..top_map_len {
-        let pos_before_key = cursor.position() as usize;
-        let key = rmpv::decode::read_value(&mut cursor).map_err(|e| AlgoError::Codec {
-            source: Box::new(e),
-            context: "failed to read top-level map key".into(),
-        })?;
-
-        let is_block = matches!(&key, rmpv::Value::String(s) if s.as_str() == Some("block"));
-
-        if is_block {
-            block_start = Some(cursor.position() as usize);
-            // Skip the block value to continue (we'll re-parse it below)
-            rmpv::decode::read_value(&mut cursor).map_err(|e| AlgoError::Codec {
-                source: Box::new(e),
-                context: "failed to skip block value".into(),
-            })?;
-            break;
-        } else {
-            // Skip this value
-            let _ = pos_before_key; // suppress unused warning
-            rmpv::decode::read_value(&mut cursor).map_err(|e| AlgoError::Codec {
-                source: Box::new(e),
-                context: "failed to skip top-level map value".into(),
-            })?;
-        }
-    }
-
-    let block_start = block_start.ok_or_else(|| AlgoError::Codec {
+    let block = map_value(response_bytes, "block")?.ok_or_else(|| AlgoError::Codec {
         source: "block key not found in response".into(),
         context: "extract_raw_payset_blobs".into(),
     })?;
-
-    // Delegate to the shared block-map scanner, using a sub-slice starting
-    // at the block map but capturing byte spans from the original buffer.
-    extract_txns_from_block_map(&response_bytes[block_start..], response_bytes)
+    payset_blobs(block)
 }
 
 /// Extract the raw msgpack bytes for each SignedTxnInBlock entry from raw
@@ -320,72 +236,45 @@ pub fn extract_raw_payset_blobs(response_bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
 /// Returns an empty Vec if the block has no `txns` field.
 pub fn extract_raw_payset_blobs_from_block(block_bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
     check_block_msgpack_depth(block_bytes)?;
-    extract_txns_from_block_map(block_bytes, block_bytes)
+    payset_blobs(block_bytes)
 }
 
-/// Shared helper: scan a block-level msgpack map starting at position 0 of `cursor_bytes`
-/// for a `txns` array and extract each element's raw byte span from `source_bytes`.
-///
-/// `source_bytes` is the buffer from which byte slices are captured; `cursor_bytes`
-/// provides the read cursor (they may be the same buffer or cursor_bytes may be a
-/// sub-slice positioned at the block map within a larger buffer).
-fn extract_txns_from_block_map(cursor_bytes: &[u8], source_bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
-    use std::io::Cursor;
+/// The raw bytes of each element of a block map's `txns` array.
+fn payset_blobs(block: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let Some(mut txns) = map_value(block, "txns")? else {
+        return Ok(Vec::new());
+    };
+    let n = rmp::decode::read_array_len(&mut txns).map_err(walk_error)?;
+    (0..n)
+        .map(|_| Ok(next_value(&mut txns)?.to_vec()))
+        .collect()
+}
 
-    // Compute the offset of cursor_bytes within source_bytes so we can
-    // translate cursor positions back to source positions.
-    debug_assert!(
-        cursor_bytes.as_ptr() >= source_bytes.as_ptr()
-            && cursor_bytes.as_ptr() as usize + cursor_bytes.len()
-                <= source_bytes.as_ptr() as usize + source_bytes.len(),
-        "cursor_bytes must be a sub-slice of source_bytes"
-    );
-    let base_offset = cursor_bytes.as_ptr() as usize - source_bytes.as_ptr() as usize;
-
-    let mut cursor = Cursor::new(cursor_bytes);
-
-    let block_map_len = rmp::decode::read_map_len(&mut cursor).map_err(|e| AlgoError::Codec {
-        source: Box::new(e),
-        context: "failed to read block map length".into(),
-    })?;
-
-    for _ in 0..block_map_len {
-        let key = rmpv::decode::read_value(&mut cursor).map_err(|e| AlgoError::Codec {
-            source: Box::new(e),
-            context: "failed to read block map key".into(),
-        })?;
-
-        let is_txns = matches!(&key, rmpv::Value::String(s) if s.as_str() == Some("txns"));
-
-        if is_txns {
-            let array_len =
-                rmp::decode::read_array_len(&mut cursor).map_err(|e| AlgoError::Codec {
-                    source: Box::new(e),
-                    context: "failed to read txns array length".into(),
-                })?;
-
-            let mut blobs = Vec::with_capacity(array_len as usize);
-            for _ in 0..array_len {
-                let elem_start = cursor.position() as usize + base_offset;
-                rmpv::decode::read_value(&mut cursor).map_err(|e| AlgoError::Codec {
-                    source: Box::new(e),
-                    context: "failed to read txns array element".into(),
-                })?;
-                let elem_end = cursor.position() as usize + base_offset;
-                blobs.push(source_bytes[elem_start..elem_end].to_vec());
-            }
-
-            return Ok(blobs);
-        } else {
-            rmpv::decode::read_value(&mut cursor).map_err(|e| AlgoError::Codec {
-                source: Box::new(e),
-                context: "failed to skip block map value".into(),
-            })?;
+/// The raw bytes of the value `key` has in the msgpack map `map` starts with.
+fn map_value<'a>(mut map: &'a [u8], key: &str) -> Result<Option<&'a [u8]>> {
+    let n = rmp::decode::read_map_len(&mut map).map_err(walk_error)?;
+    for _ in 0..n {
+        let k = next_value(&mut map)?;
+        let v = next_value(&mut map)?;
+        if rmp::decode::read_str_from_slice(k).is_ok_and(|(k, _)| k == key) {
+            return Ok(Some(v));
         }
     }
+    Ok(None)
+}
 
-    // No "txns" key found — empty payset
-    Ok(Vec::new())
+/// Splits the first msgpack value off `rd`.
+fn next_value<'a>(rd: &mut &'a [u8]) -> Result<&'a [u8]> {
+    let start = *rd;
+    rmpv::decode::read_value_ref(rd).map_err(walk_error)?;
+    Ok(&start[..start.len() - rd.len()])
+}
+
+fn walk_error(e: impl std::error::Error + Send + Sync + 'static) -> AlgoError {
+    AlgoError::Codec {
+        source: Box::new(e),
+        context: "failed to walk the block msgpack".into(),
+    }
 }
 
 #[cfg(test)]
@@ -503,6 +392,36 @@ mod tests {
     }
 
     #[test]
+    fn extraction_errors() {
+        for (response, text) in [
+            (&b"\x81\xa5block"[..], "truncated"),
+            (b"\x01", "not a map"),
+            (b"\x81\xa4cert\x80", "no block"),
+            (b"\x82\x05\x00\xa5block\x90", "a block that is no map"),
+            (b"\x81\xa5block\x81\xa4txns\x01", "txns that are no array"),
+        ] {
+            assert!(extract_raw_payset_blobs(response).is_err(), "{text}");
+        }
+    }
+
+    /// go's `NewMsgpDecoderBytes(..).Decode(&stxn)` fails with the text of the
+    /// generated decoder (rows `basic_001`, `basic_003` of
+    /// `raw_submit_texts.jsonl`).
+    #[test]
+    fn signed_txn_stream_errors_read_like_go() {
+        for (bytes, text) in [
+            (&b"\xc0"[..], "missing required field: txn"),
+            (
+                b"\x90",
+                "msgp: attempted to decode type \"array\" with method for \"map\"",
+            ),
+        ] {
+            let err = decode_signed_txn_stream(bytes).unwrap_err();
+            assert!(err.to_string().ends_with(text), "{err}");
+        }
+    }
+
+    #[test]
     fn extract_from_block_invalid_bytes() {
         let result = extract_raw_payset_blobs_from_block(b"not-valid-msgpack");
         assert!(result.is_err());
@@ -522,16 +441,6 @@ mod tests {
         let mut buf = vec![0x91u8; 300];
         buf.push(0x00);
         buf
-    }
-
-    #[test]
-    fn decode_logicsig_rejects_too_deep_payload() {
-        assert!(decode_logicsig(&too_deep_payload()).is_err());
-    }
-
-    #[test]
-    fn decode_multisig_rejects_too_deep_payload() {
-        assert!(decode_multisig(&too_deep_payload()).is_err());
     }
 
     #[test]

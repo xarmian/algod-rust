@@ -15,7 +15,7 @@ Phase 2 of algod-rust is **complete**. Six epics (13--17b) plus one closeout epi
 | 15 | Asset State Transitions | `apply_acfg()` (create/reconfig/destroy), `apply_axfer()` (opt-in/transfer/clawback/close-to), `apply_afrz()`, `apply_appl()` (create/opt-in/close-out/clear-state/delete/update), `parse_eval_delta()` + `apply_eval_delta()` with recursive inner txns (depth limit 256), min-balance tracking with three-tier schema costing, rollback via `StateSnapshot`. |
 | 16 | Keyreg & Lease Enforcement | `apply_keyreg()` (online/offline/nonpart), `LeaseTable` with check/record/purge_expired, `NotParticipating` irreversibility guard, vote key dilution validation. |
 | 17a | Persistent Storage & Conformance | `LedgerStore` trait, `SqliteLedger` with Go-compatible trackerdb schema, SAVEPOINT-based rollback, `--stateful`/`--compare`/`--db`/`--genesis` CLI flags, Docker archival node, `populate_store()` generic genesis loading, `replay-stateful` and `replay-mainnet-stateful` Makefile targets. |
-| 17b | Merkle Trie State Root | Compressed Patricia trie, V6 element format (affinity + HashKind + truncated hash), account/asset/app hash builders, SQLite persistence via `catchpointstate`, affinity cascade on mutation, pre-mutation journal, `--trie`/`--compare-trie-db` CLI flags. |
+| 17b | Merkle Trie State Root | Compressed Patricia trie, V6 element format (affinity + HashKind + truncated hash), account/asset/app hash builders, SQLite persistence via `catchpointstate`, affinity cascade on mutation, pre-mutation journal, `--trie` CLI flag. |
 | 18 | Phase 2 Closeout | 6 edge case tests, `collect_touched_addresses` inner txn walking, 2 cargo-fuzz targets, `replay-mainnet-1k` Makefile target, this document. |
 
 ---
@@ -72,7 +72,7 @@ All prior conformance layers remain intact:
 - Compressed Patricia trie produces 32-byte state root matching go-algorand.
 - V6 element format: 4-byte affinity (big-endian) + 1-byte HashKind + 31-byte truncated SHA512/256.
 - Account, asset, and application elements hashed and merged per (addr, aidx).
-- Conformance verified against Go's `tracker.db` via `--compare-trie-db`.
+- Conformance verified by the catchpoint label, which covers the root: a replay of a corpus made by go exports a catchpoint with go's label (`bin/algod-rust/tests/offline_commands_test.rs`).
 
 ### Edge Case Tests (Epic 18)
 

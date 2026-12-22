@@ -917,19 +917,8 @@ pub mod db {
 // asked ([`StateProofRuntime::init_provers`], `handle_sig`), and at most go's
 // `proversCacheLength` provers stay in memory
 // ([`StateProofRuntime::trim_provers_cache`]).
-//
-// Deliberately simplified relative to go's `Worker`:
-// - [`StateProofRuntime::try_build`] always targets the *final*,
-//   full-`ProvenWeight` proof rather than go's `AcceptableStateProofWeight`
-//   incremental schedule (`stateproof/verify/stateproof.go`), which lets a
-//   real node accept smaller (cheaper-to-verify) proofs early in a round's
-//   signing window and only fall back to the full threshold once enough
-//   time has passed. Skipping that schedule is strictly safe (a proof this
-//   runtime submits always meets the *full* proven-weight bar, a strict
-//   superset of what any smaller acceptable-weight proof would need) --
-//   just potentially slower to produce the very first proof of a round.
 
-use crate::apply_stateproof::state_proof_message_hash;
+use crate::apply_stateproof::{acceptable_state_proof_weight, state_proof_message_hash};
 use crate::stateproof_message::generate_state_proof_message;
 use crate::voters_tracker::{voters_addr_to_pos, voters_participants_and_tree};
 
@@ -1298,15 +1287,11 @@ fn load_or_create_prover_with_signatures<L: LedgerStore>(
     Ok(entry)
 }
 
-/// Lazily-populated per-round prover cache plus submitted-round bookkeeping
-/// for the autonomous signing/proving daemon. Pure/synchronous and
-/// independent of any network/thread machinery, so it is unit-testable
-/// directly -- mirrors go's `Worker.provers` map plus the "already built
-/// and submitted" half of `tryBroadcast`'s loop-break behavior.
+/// The per-round prover cache of the state proof worker, go's
+/// `Worker.provers`: no network and no threads.
 #[derive(Default)]
 pub struct StateProofRuntime {
     provers: BTreeMap<u64, ProverEntry>,
-    submitted: std::collections::BTreeSet<u64>,
 }
 
 impl StateProofRuntime {
@@ -1382,14 +1367,6 @@ impl StateProofRuntime {
         self.provers
             .get(&round)
             .map(|e| e.collector.prover.signed_weight())
-    }
-
-    pub fn is_submitted(&self, round: u64) -> bool {
-        self.submitted.contains(&round)
-    }
-
-    pub fn mark_submitted(&mut self, round: u64) {
-        self.submitted.insert(round);
     }
 
     /// Insert one signature into `sfa.round`'s prover, lazily creating the
@@ -1509,49 +1486,34 @@ impl StateProofRuntime {
         Ok(SigOutcome::Broadcast)
     }
 
-    /// For every not-yet-submitted round (in ascending order) whose prover
-    /// has gathered enough signed weight, build the `StateProof` and
-    /// return it alongside the message it attests to -- the caller
-    /// constructs and broadcasts the `StateProofTx`, then calls
-    /// [`Self::mark_submitted`]. Mirrors go's `tryBroadcast`
-    /// (`builder.go:641`): stops at the first round that isn't ready yet,
-    /// since `StateProofNext` only ever advances sequentially -- a later
-    /// round's proof can't be submitted before an earlier one is.
-    pub fn try_build(&mut self) -> Vec<(u64, crypto_sp::StateProof, StateProofMessage)> {
-        let mut out = Vec::new();
-        let rounds: Vec<u64> = self.provers.keys().copied().collect();
-        for round in rounds {
-            if self.submitted.contains(&round) {
-                continue;
-            }
-            let entry = self
-                .provers
-                .get_mut(&round)
-                .expect("round from provers keys");
-            if !entry.collector.prover.ready() {
-                tracing::debug!(
-                    round,
-                    signed_weight = entry.collector.prover.signed_weight(),
-                    proven_weight = entry.collector.prover.proven_weight,
-                    "stateproof: try_build: round not ready yet, stopping ascending scan"
-                );
-                break;
-            }
-            match entry.collector.prover.create_proof() {
-                Ok(proof) => out.push((round, proof, entry.message.clone())),
-                Err(e) => {
-                    tracing::warn!(
-                        round,
-                        error = %e,
-                        signed_weight = entry.collector.prover.signed_weight(),
-                        proven_weight = entry.collector.prover.proven_weight,
-                        "stateproof: try_build: create_proof failed, stopping ascending scan"
-                    );
-                    break;
-                }
+    /// One step of go's `tryBroadcast` (`stateproof/builder.go:647`): the
+    /// proof of the first prover at or after round `from`, to submit in a
+    /// transaction whose first valid round is `first_valid`. `None` ends the
+    /// pass: there is no such prover, or it is not ready, and no later proof
+    /// is accepted before it. The caller ends the pass too when the
+    /// submission fails, and passes `round + 1` to go on.
+    ///
+    /// The weight needed starts at every vote and falls to the proven weight
+    /// over the interval after the attested round, as the ledger demands.
+    pub fn next_proof(
+        &mut self,
+        from: u64,
+        first_valid: u64,
+    ) -> Option<(u64, crypto_sp::StateProof, StateProofMessage)> {
+        let (&round, entry) = self.provers.range_mut(from..).next()?;
+        let prover = &mut entry.collector.prover;
+        if prover.signed_weight() < acceptable_state_proof_weight(&entry.voters_hdr, first_valid)
+            || !prover.ready()
+        {
+            return None;
+        }
+        match prover.create_proof() {
+            Ok(proof) => Some((round, proof, entry.message.clone())),
+            Err(e) => {
+                tracing::warn!(round, error = %e, "stateproof: building the state proof failed");
+                None
             }
         }
-        out
     }
 
     /// The rounds of the provers held in memory, ascending.
@@ -1567,15 +1529,13 @@ impl StateProofRuntime {
     /// go's `trimProversCache` (`stateproof/builder.go:622-645`): keep in
     /// memory only the provers from `state_proof_next_round` up to the
     /// online-provers threshold, plus the latest one; the others stay on disk
-    /// and are read back when needed. The submitted-round markers below
-    /// `state_proof_next_round` go too.
+    /// and are read back when needed.
     pub fn trim_provers_cache(&mut self, interval: u64, state_proof_next_round: u64) {
         let max_prover_round = self.provers.keys().next_back().copied().unwrap_or(0);
         let threshold = online_provers_threshold(state_proof_next_round, interval);
         self.provers.retain(|&r, _| {
             !(r < state_proof_next_round || (threshold < r && r < max_prover_round))
         });
-        self.submitted.retain(|&r| r >= state_proof_next_round);
     }
 
     /// go's `Worker.OnPrepareVoterCommit` (`stateproof/builder.go:55-112`):
@@ -2428,9 +2388,11 @@ mod tests {
                 .unwrap(),
             SigOutcome::Ignore
         );
-        let built = restarted.try_build();
-        assert_eq!(built.len(), 1, "the reloaded prover builds the proof");
-        assert_eq!(built[0].0, round);
+        let built = restarted.next_proof(0, round);
+        assert_eq!(
+            built.expect("the reloaded prover builds the proof").0,
+            round
+        );
     }
 
     fn user_version(conn: &Connection) -> i32 {
@@ -2913,23 +2875,23 @@ PRAGMA user_version = 2;",
         (SigCollector::new(prover, addr_to_pos), secrets_list)
     }
 
-    // ── StateProofRuntime: try_build's ascending-scan + prune interaction
+    // ── StateProofRuntime: next_proof's ascending-scan + prune interaction
     //    (issue #814 live mixed-cluster verification) ──────────────────
 
-    /// `try_build` scans `provers` in ascending round order and stops at the
+    /// `next_proof` scans `provers` in ascending round order and stops at the
     /// first not-ready round, mirroring go's `tryBroadcast` -- correct when
     /// state proofs genuinely can't skip an interval. But it doesn't handle
     /// a real multi-node race: some OTHER online signer can independently
     /// gather enough weight and commit the earlier round's `StateProofTx`
     /// first, and this node's own local prover for that round then never
     /// gathers more signatures (peers stop broadcasting for an
-    /// already-superseded round) -- so without pruning, `try_build` stays
+    /// already-superseded round) -- so without pruning, `next_proof` stays
     /// wedged on the stale round forever, even once a LATER round's prover
     /// has gathered full weight. `trim_provers_cache` (fed by the ledger's
     /// own `StateProofNextRound`, like go's `trimProversCache`) is what
     /// breaks the wedge.
     #[test]
-    fn try_build_is_wedged_by_a_stale_round_until_pruned() {
+    fn next_proof_waits_for_a_stale_round_until_it_is_pruned() {
         let mut rt = StateProofRuntime::new();
 
         // Round 16: only 1 of 3 participants signed (not ready) -- stands in
@@ -2982,7 +2944,7 @@ PRAGMA user_version = 2;",
         // not ready, and stops -- round 32 is never even attempted, despite
         // being fully ready.
         assert!(
-            rt.try_build().is_empty(),
+            rt.next_proof(0, 32).is_none(),
             "must not build anything while the stale round-16 entry blocks the scan"
         );
 
@@ -2998,9 +2960,9 @@ PRAGMA user_version = 2;",
         );
 
         // Now the ascending scan reaches round 32 immediately and builds it.
-        let built = rt.try_build();
-        assert_eq!(built.len(), 1, "round 32 must now build");
-        assert_eq!(built[0].0, 32);
+        let built = rt.next_proof(0, 32);
+        assert_eq!(built.expect("round 32 must now build").0, 32);
+        assert!(rt.next_proof(33, 32).is_none(), "and it is the last one");
     }
 
     #[test]
@@ -4112,9 +4074,8 @@ PRAGMA user_version = 2;",
                 .unwrap(),
             SigOutcome::Ignore
         );
-        let built = restarted.try_build();
-        assert_eq!(built.len(), 1, "the loaded prover builds the proof");
-        assert_eq!(built[0].0, round);
+        let built = restarted.next_proof(0, round);
+        assert_eq!(built.expect("the loaded prover builds the proof").0, round);
     }
 
     /// go's `loadOrCreateProver`: a row that does not decode, or has no
@@ -4371,13 +4332,9 @@ PRAGMA user_version = 2;",
                 },
             );
         }
-        rt.mark_submitted(256);
-        rt.mark_submitted(512);
         rt.trim_provers_cache(256, 512);
         // threshold = 512 + 3*256 = 1280
         assert_eq!(rt.prover_rounds(), vec![512, 768, 1024, 1280, 2048]);
-        assert!(!rt.is_submitted(256));
-        assert!(rt.is_submitted(512));
     }
 
     #[test]

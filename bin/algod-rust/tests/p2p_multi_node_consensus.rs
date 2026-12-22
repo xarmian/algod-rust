@@ -873,8 +873,8 @@ async fn p2p_two_independently_staked_voters_reach_quorum() {
 /// finally be reproduced: node A negotiates every handshake with vote
 /// compression advertised off (`advertise_vote_compression(false, ..)`
 /// only sets `COMPRESSED_PROPOSAL`, no `COMPRESSED_VOTE_VPACK*` bits), node
-/// B still advertises the full default set, and the intersection each side
-/// computes (`remote_features.intersection(config.our_features)`) collapses
+/// B still advertises the full default set, and what each side
+/// computes (`PeerFeatureFlags::negotiate`) collapses
 /// to "no vote compression" on both -- proving the transport falls back to
 /// the uncompressed `AgreementVote` wire format cleanly rather than
 /// stalling or misdecoding votes, exactly as go's differing-version-

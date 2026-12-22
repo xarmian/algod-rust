@@ -55,6 +55,11 @@ jobs:
           python3 scripts/check_debug_assertions_test.py
           python3 scripts/check_debug_assertions.py
 
+      # Deletes builds and worktrees unattended on developer machines, so what
+      # it must keep is tested (seconds, no compile).
+      - name: Test the disk cleanup script
+        run: python3 scripts/clean_rust_builds_test.py
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
