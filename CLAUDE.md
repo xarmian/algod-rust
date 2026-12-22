@@ -382,6 +382,19 @@ Full Rust reimplementation of go-algorand — a production-grade Algorand node. 
 - **Waiting on CI**: `scripts/wait_for_pr_checks.sh <pr>` in the foreground
   with `timeout`, then no polling (see the section above).
 
+## Disk hygiene (builds, worktrees, images)
+
+- Cargo never deletes old build output; five parallel worktrees filled 470 GB
+  in a day. `scripts/cleanup_disk.ps1` (scheduled task `AlgodRust-DiskCleanup`,
+  every 4 hours, `-Register` installs it) deletes builds idle for 24 h, caps
+  them at 100 GB in total, and removes finished worktrees and old images.
+- It only finds builds in `<worktree>/target`, or in `target` / `target-*` next
+  to the clone: never point `CARGO_TARGET_DIR` anywhere else.
+- When a worktree's PR is merged, remove the worktree and its target directory
+  in the same session; the task is the safety net. Never use
+  `git worktree remove --force`: it discards uncommitted work.
+- Volumes and other projects' images are not ours to delete.
+
 ## Common Commands
 
 ```bash
