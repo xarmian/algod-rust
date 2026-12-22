@@ -34,7 +34,7 @@ use algo_codec::{
     canonical_encode_signed_txn_in_block, canonical_encode_transaction,
 };
 use algo_ledger::catchpoint::{get_catchpoint_stream, CatchpointError};
-use algo_ledger::participation::{restore_participation, ParticipationStore};
+use algo_ledger::participation::{restore_participation, ParticipationStore, RestoreError};
 use algo_ledger::store_trait::LedgerStore;
 use algo_ledger::PayoutCheckingValidator;
 use algo_ledger::{
@@ -6853,14 +6853,16 @@ fn synthesize_genesis_json(genesis_id: &str, network: &str, proto: &str) -> Stri
 /// `AlgodNodeInterface::install_participation_key` handles the REST upload
 /// path, which has the same constraint for a different reason (it starts from
 /// bytes, not a path).
-fn restore_partkey_file(path: &Path) -> anyhow::Result<algo_ledger::participation::Participation> {
+///
+/// `None` is a file go's `loadParticipationKeys` (`node/node.go`) passes over:
+/// one with an unsupported schema, an empty file included.
+fn restore_partkey_file(
+    path: &Path,
+) -> anyhow::Result<Option<algo_ledger::participation::Participation>> {
     use std::io::Write as _;
 
     let bytes = std::fs::read(path)
         .map_err(|e| anyhow::anyhow!("reading partkey file {}: {}", path.display(), e))?;
-    if bytes.is_empty() {
-        anyhow::bail!("partkey file {} is empty", path.display());
-    }
 
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -6893,8 +6895,15 @@ fn restore_partkey_file(path: &Path) -> anyhow::Result<algo_ledger::participatio
     let result = (|| {
         let db = algo_ledger::erasable_db::ErasableDb::open(&tmp)
             .map_err(|e| anyhow::anyhow!("opening partkey copy of {}: {}", path.display(), e))?;
-        restore_participation(&db)
-            .map_err(|e| anyhow::anyhow!("restoring partkey {}: {}", path.display(), e))
+        match restore_participation(&db) {
+            Ok(part) => Ok(Some(part)),
+            Err(RestoreError::UnsupportedSchema) => Ok(None),
+            Err(e) => Err(anyhow::anyhow!(
+                "restoring partkey {}: {}",
+                path.display(),
+                e
+            )),
+        }
     })();
 
     let _ = std::fs::remove_file(&tmp);
@@ -7063,13 +7072,13 @@ async fn start_hybrid_ws_leg(
 fn import_go_partkeys(store: &ParticipationStore, paths: &[PathBuf]) -> anyhow::Result<usize> {
     let mut inserted = 0usize;
     for path in paths {
-        let participation = restore_partkey_file(path)?;
-        if participation.parent == Address([0u8; 32]) {
-            anyhow::bail!(
-                "partkey {} has a missing (zero) parent address",
-                path.display()
+        let Some(participation) = restore_partkey_file(path)? else {
+            warn!(
+                path = %path.display(),
+                "skipping a participation key file with an unsupported schema"
             );
-        }
+            continue;
+        };
         match store.insert(&participation) {
             Ok(id) => {
                 inserted += 1;
@@ -12147,22 +12156,47 @@ mod tests {
         );
     }
 
-    /// An empty file is a distinct failure mode (an interrupted copy);
-    /// SQLite would happily open it as a blank database, so
-    /// `restore_partkey_file` short-circuits on zero length.
+    /// go's `loadParticipationKeys` passes over a file with an unsupported
+    /// schema (an empty one has none), loads the others, and takes a key
+    /// whatever its parent is (issue #2906).
     #[test]
-    fn restore_partkey_file_rejects_an_empty_file() {
+    fn import_go_partkeys_skips_an_unsupported_schema() {
         let dir = tempfile::tempdir().unwrap();
-        let empty = dir.path().join("Wallet1.0.1500.partkey");
-        std::fs::write(&empty, b"").unwrap();
-        let err = match restore_partkey_file(&empty) {
-            Ok(_) => panic!("an empty partkey file must not restore"),
-            Err(e) => e,
+        let file = |name: &str, parent: u8, sql: &str| {
+            let path = dir.path().join(name);
+            let mut db = algo_ledger::erasable_db::ErasableDb::open(&path).unwrap();
+            algo_ledger::participation::fill_db_with_participation_keys(
+                &mut db,
+                Address([parent; 32]),
+                Round(1),
+                Round(100),
+                10,
+            )
+            .unwrap();
+            db.conn().execute_batch(sql).unwrap();
+            db.close().unwrap();
+            path
         };
-        assert!(
-            err.to_string().contains("is empty"),
-            "error should say the file is empty, got: {err}"
-        );
+        let empty = dir.path().join("a.1.100.partkey");
+        std::fs::write(&empty, b"").unwrap();
+        let paths = [
+            empty,
+            file("b.1.100.partkey", 1, "UPDATE schema SET version = 4"),
+            file("c.1.100.partkey", 2, "DROP TABLE schema"),
+            file("d.1.100.partkey", 0, ""),
+            file("e.1.100.partkey", 3, ""),
+        ];
+
+        let store = ParticipationStore::open_in_memory().expect("registry");
+        assert_eq!(import_go_partkeys(&store, &paths).expect("import"), 2);
+        let mut parents: Vec<_> = store
+            .get_all()
+            .unwrap()
+            .iter()
+            .map(|r| r.account.0[0])
+            .collect();
+        parents.sort_unstable();
+        assert_eq!(parents, [0, 3]);
     }
 
     // ── Helper: V41 consensus params ────────────────────────────────

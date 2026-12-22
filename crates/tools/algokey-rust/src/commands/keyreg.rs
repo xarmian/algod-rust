@@ -174,7 +174,7 @@ pub fn run_with_io<O: Write, E: Write>(
         // Online form: load partkey, validate first_valid >= part's,
         // then use the registration_txn builder.
         let keyfile = args.keyfile.as_ref().expect("checked above");
-        let db = match ErasableDb::open_read_only(keyfile) {
+        let db = match ErasableDb::open(keyfile) {
             Ok(db) => db,
             Err(e) => {
                 let _ = writeln!(stderr, "cannot open keyfile {}: {e}", keyfile.display());

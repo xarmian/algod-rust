@@ -24,8 +24,7 @@
 //! The state-proof key-table writer is owned by TASK-176; here we exercise
 //! the metadata path only (`ParticipationAccount.stateProof` BLOB on the
 //! single row; `StateProofKeys` rows attached on read return an empty
-//! ephemeral key vector when the table doesn't yet exist, which matches
-//! the reader's `load_state_proof_keys` no-table case).
+//! ephemeral key vector: the reader installs the table when it is missing).
 
 use std::path::PathBuf;
 
@@ -73,10 +72,10 @@ fn persist_then_restore_roundtrips_all_fields() {
     let part = make_participation(parent);
     persist_participation(&mut db, &part).expect("persist");
 
-    // Reopen RO to mimic Go's `algokey part info` flow: close write
-    // handle, reopen for read.
+    // Reopen to mimic Go's `algokey part info` flow: close write
+    // handle, reopen.
     drop(db);
-    let db = ErasableDb::open_read_only(&path).expect("reopen ro");
+    let db = ErasableDb::open(&path).expect("reopen");
     let restored = restore_participation(&db).expect("restore");
 
     assert_eq!(restored.parent, part.parent);
@@ -104,7 +103,7 @@ fn persist_new_parent_updates_only_the_parent_column() {
     persist_new_parent(&mut db, new_parent).expect("reparent");
 
     drop(db);
-    let db = ErasableDb::open_read_only(&path).expect("reopen ro");
+    let db = ErasableDb::open(&path).expect("reopen");
     let restored = restore_participation(&db).expect("restore");
 
     // Parent must be the new address; everything else must be unchanged.

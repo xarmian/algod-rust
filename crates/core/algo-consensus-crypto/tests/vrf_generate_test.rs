@@ -80,7 +80,7 @@ fn generate_then_prove_then_verify_roundtrip() {
     for _ in 0..16 {
         let kp = VrfKeypair::generate();
         let msg = b"sortition input alpha";
-        let (proof, output) = kp.sk.prove(msg);
+        let (proof, output) = kp.sk.prove(msg).unwrap();
 
         let verified = kp.pk.verify(&proof, msg);
         assert!(

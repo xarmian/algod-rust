@@ -38,6 +38,7 @@ pub mod eval_compare;
 pub mod eval_delta;
 pub mod follow_timing;
 pub mod genesis;
+mod go_scan;
 pub mod heartbeat;
 pub mod heartbeat_builder;
 pub mod knock_index;

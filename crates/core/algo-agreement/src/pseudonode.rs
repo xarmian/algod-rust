@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 use algo_consensus_crypto::vrf::VrfKeypair;
 use algo_consensus_crypto::OneTimeSignatureSecrets;
@@ -722,7 +722,10 @@ fn proposal_for_block(
         // exactly what the 3-Go + 1-Rust cluster observed before
         // issue #469.
         let vrf_message = hash_rep(&prev_seed);
-        let (proof, output) = keys.vrf.sk.prove(&vrf_message);
+        let (proof, output) =
+            keys.vrf.sk.prove(&vrf_message).ok_or_else(|| {
+                PseudonodeError::ProposalFailed("could not make seed proof".into())
+            })?;
 
         let seed = crate::seed::derive_seed_period_zero(address, output.as_bytes(), history);
         (seed, *proof.as_bytes())
@@ -823,8 +826,14 @@ fn make_vote(
             "makeVote: got back empty signature for vote".into(),
         ));
     }
-    let (proof, _output) = keys.vrf.sk.prove(&hash_rep(&membership.selector));
-    let cred = UnauthenticatedCredential::new(*proof.as_bytes());
+    // go `committee.MakeCredential`
+    let cred = match keys.vrf.sk.prove(&hash_rep(&membership.selector)) {
+        Some((proof, _output)) => UnauthenticatedCredential::new(*proof.as_bytes()),
+        None => {
+            error!("Failed to construct a VRF proof -- participation key may be corrupt");
+            UnauthenticatedCredential::new([0; 80])
+        }
+    };
 
     Ok(UnauthenticatedVote {
         raw_vote: rv.clone(),
@@ -1512,7 +1521,7 @@ mod tests {
             period: Period(0),
             step: PROPOSE,
         };
-        let (proof, _) = keys.vrf.sk.prove(&hash_rep(&selector));
+        let (proof, _) = keys.vrf.sk.prove(&hash_rep(&selector)).unwrap();
         assert!(
             keys.vrf.pk.verify(&proof, &hash_rep(&prev_seed)).is_none(),
             "a selector-derived proof must not satisfy Go's prevSeed check"

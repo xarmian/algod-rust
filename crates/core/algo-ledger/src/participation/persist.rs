@@ -30,7 +30,7 @@
 //! `merklesig::Secrets` metadata blob; ephemeral Falcon keys live in the
 //! sibling table).
 
-use algo_consensus_crypto::VrfPubkey;
+use algo_consensus_crypto::VrfKeypair;
 use algo_types::Address;
 use rusqlite::params;
 use thiserror::Error;
@@ -77,7 +77,7 @@ pub fn persist_participation(
     db: &mut ErasableDb,
     part: &Participation,
 ) -> Result<(), PersistError> {
-    let raw_vrf = encode_vrf_blob(&part.vrf.pk, part.vrf.sk.seed());
+    let raw_vrf = encode_vrf_blob(&part.vrf);
     let raw_voting = part.voting.to_msgpack();
     let raw_state_proof = part
         .state_proof_secrets
@@ -131,38 +131,27 @@ pub fn persist_new_parent(db: &mut ErasableDb, new_parent: Address) -> Result<()
     Ok(())
 }
 
-/// Encode a `VrfKeypair` into Go's `crypto.VRFSecrets` msgpack format:
-/// a 2-entry fixmap `{PK: bin32(public), SK: bin64(seed || public)}`.
-///
-/// Sort order: `"PK"` before `"SK"` (Go's `codec` emits map entries in
-/// alphabetical key order); both keys are 2 bytes so `fixstr` is fine.
-/// The 64-byte SK encoding mirrors libsodium's secret key layout
-/// (`seed || derived_public_key`), matching what the reader expects in
-/// [`super::restore::decode_vrf_blob`].
-fn encode_vrf_blob(pk: &VrfPubkey, seed: &[u8; 32]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(1 + 1 + 2 + 2 + 32 + 1 + 2 + 2 + 64);
-    // fixmap(2)
+/// The canonical encoding of a `crypto.VRFSecrets`: `{PK: bin32, SK: bin64}`.
+fn encode_vrf_blob(vrf: &VrfKeypair) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(107);
     buf.push(0x82);
-    // "PK" → bin32
     buf.extend_from_slice(&[0xa2, b'P', b'K', 0xc4, 0x20]);
-    buf.extend_from_slice(&pk.0);
-    // "SK" → bin64 (seed || public)
+    buf.extend_from_slice(&vrf.pk.0);
     buf.extend_from_slice(&[0xa2, b'S', b'K', 0xc4, 0x40]);
-    buf.extend_from_slice(seed);
-    buf.extend_from_slice(&pk.0);
+    buf.extend_from_slice(vrf.sk.as_bytes());
     buf
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use algo_consensus_crypto::VrfPrivkey;
 
     #[test]
     fn encode_vrf_blob_layout_matches_reader_expectation() {
         let seed = [0xab_u8; 32];
-        let pk = VrfPrivkey::from_seed(seed).pubkey();
-        let blob = encode_vrf_blob(&pk, &seed);
+        let keys = VrfKeypair::from_seed(seed);
+        let pk = keys.pk;
+        let blob = encode_vrf_blob(&keys);
 
         // 1 fixmap header + 2 ("PK" key) + 2 (bin8 hdr) + 32 + 2 ("SK") + 2 + 64
         assert_eq!(blob.len(), 1 + 5 + 32 + 5 + 64);
@@ -178,5 +167,15 @@ mod tests {
         assert_eq!(blob[42], 0x40, "len 64");
         assert_eq!(&blob[43..75], &seed);
         assert_eq!(&blob[75..107], &pk.0);
+    }
+
+    #[test]
+    fn vrf_blob_randomized_roundtrip() {
+        for _ in 0..200 {
+            let keys = VrfKeypair::generate();
+            let read = VrfKeypair::from_msgpack(&encode_vrf_blob(&keys)).unwrap();
+            assert_eq!(read.pk.0, keys.pk.0);
+            assert_eq!(read.sk.as_bytes(), keys.sk.as_bytes());
+        }
     }
 }

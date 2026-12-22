@@ -3151,8 +3151,7 @@ impl AlgodNodeInterface {
         let result = (|| {
             let db = ErasableDb::open(&path)
                 .map_err(|e| NodeError::Internal(format!("opening temp partkey db: {e}")))?;
-            restore_participation(&db)
-                .map_err(|e| NodeError::Internal(format!("restoring partkey: {e}")))
+            restore_participation(&db).map_err(|e| NodeError::Internal(e.to_string()))
         })();
 
         // Always remove the temp file, mirroring go's `defer os.Remove`.

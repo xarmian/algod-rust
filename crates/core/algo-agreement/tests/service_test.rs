@@ -592,7 +592,7 @@ fn account_signing_keys_vrf_produces_nonzero_proof() {
     let vrf = VrfKeypair::from_seed([0x42; 32]);
     let message = b"test-vrf-message";
 
-    let (proof, output) = vrf.sk.prove(message);
+    let (proof, output) = vrf.sk.prove(message).unwrap();
 
     // The proof should be 80 bytes, not all zeros.
     assert_ne!(*proof.as_bytes(), [0u8; 80], "VRF proof should be non-zero");
@@ -611,8 +611,8 @@ fn account_signing_keys_vrf_deterministic() {
     let vrf2 = VrfKeypair::from_seed([0x42; 32]);
     let message = b"deterministic-test";
 
-    let (proof1, output1) = vrf1.sk.prove(message);
-    let (proof2, output2) = vrf2.sk.prove(message);
+    let (proof1, output1) = vrf1.sk.prove(message).unwrap();
+    let (proof2, output2) = vrf2.sk.prove(message).unwrap();
 
     assert_eq!(proof1, proof2, "same seed should produce same proof");
     assert_eq!(output1, output2, "same seed should produce same output");
@@ -624,8 +624,8 @@ fn account_signing_keys_different_seeds_different_proofs() {
     let vrf2 = VrfKeypair::from_seed([0x02; 32]);
     let message = b"test-message";
 
-    let (proof1, _) = vrf1.sk.prove(message);
-    let (proof2, _) = vrf2.sk.prove(message);
+    let (proof1, _) = vrf1.sk.prove(message).unwrap();
+    let (proof2, _) = vrf2.sk.prove(message).unwrap();
 
     assert_ne!(
         proof1, proof2,

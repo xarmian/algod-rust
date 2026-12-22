@@ -1602,20 +1602,6 @@ fn partkey_file_parent(path: &str) -> Result<algo_types::Address, String> {
         format!("Cannot open partkey {path}: {e}\n")
     })?;
     let load = |e: String| format!("Cannot load partkey {path}: {e}\n");
-    // go's `Migrate` → `partMigrate` (`data/account/partInstall.go`): the
-    // `schema` table must name the `parttable` at version 3.
-    const UNSUPPORTED: &str = "unsupported participation file schema version (expected 3)";
-    let version: Option<i64> = db
-        .conn()
-        .query_row(
-            "SELECT version FROM schema WHERE tablename = 'parttable'",
-            [],
-            |r| r.get(0),
-        )
-        .ok();
-    if version != Some(3) {
-        return Err(load(UNSUPPORTED.to_string()));
-    }
     algo_ledger::participation::restore::restore_participation(&db)
         .map(|p| p.parent)
         .map_err(|e| load(e.to_string()))

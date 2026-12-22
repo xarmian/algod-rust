@@ -130,8 +130,8 @@ fn restore_errors_on_empty_db() {
     }
     let db = ErasableDb::open_read_only(&path).unwrap();
     match restore_participation(&db) {
-        Err(algo_ledger::participation::RestoreError::Empty) => {}
-        Err(other) => panic!("expected Empty, got {other:?}"),
-        Ok(_) => panic!("expected Empty error on row-less DB"),
+        Err(algo_ledger::participation::RestoreError::UnsupportedSchema) => {}
+        Err(other) => panic!("expected UnsupportedSchema, got {other:?}"),
+        Ok(_) => panic!("expected an error for a file without a schema version"),
     }
 }

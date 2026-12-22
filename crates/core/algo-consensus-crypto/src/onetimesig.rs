@@ -913,7 +913,7 @@ impl OneTimeSignatureSecrets {
     /// Decode a `OneTimeSignatureSecretsPersistent` as go's generated
     /// `UnmarshalMsg` does. Bytes after the value are ignored.
     pub fn from_msgpack(data: &[u8]) -> Result<Self, String> {
-        let (secrets, _) = crate::msgp::decode("OTS", data, Self::restored_zero(), |rd, s| {
+        let (secrets, _) = crate::msgp::decode(data, Self::restored_zero(), |rd, s| {
             let go_type = "crypto.OneTimeSignatureSecretsPersistent";
             let mut keys = struct_keys_with(rd, s, Self::restored_zero, go_type)?;
             while let Some(key) = keys.next(rd)? {
