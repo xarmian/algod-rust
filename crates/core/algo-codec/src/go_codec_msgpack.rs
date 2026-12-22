@@ -25,6 +25,8 @@
 //! `GET /v2/transactions/pending?format=msgpack` in `goal node pendingtxns`.
 //! (Until v5.1.1 go read the body of `POST /v2/transactions` this way too,
 //! issue #2492; its generated decoder is `crate::logicsig_go`.)
+//! `goal clerk simulate` reads its answer (`v2.PreEncodedSimulateResponse`)
+//! this way too.
 //! `tools/go-codec-msgpack-oracle` holds go's answer for 5,783 bodies.
 //!
 //! The decoded value is a [`GoVal`], the Go value go-codec leaves behind:
@@ -46,6 +48,9 @@
 //! `TextUnmarshaler`, which go-codec only uses for text formats.
 
 use crate::go_codec_json::{Field, Ty};
+
+mod any;
+pub use any::Any;
 
 /// Why go-codec's decode failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +105,8 @@ impl<T> GoSlice<T> {
 pub enum GoVal {
     /// Any unsigned integer type.
     Uint(u64),
+    /// `int`.
+    Int(i64),
     Bool(bool),
     /// `string`: bytes, as go keeps them (not checked for UTF-8).
     Str(Vec<u8>),
@@ -123,15 +130,16 @@ impl GoVal {
         match ty {
             Ty::Str => Self::Str(Vec::new()),
             Ty::U64 | Ty::U32 | Ty::U16 | Ty::U8 => Self::Uint(0),
+            Ty::I64 => Self::Int(0),
             Ty::Bool => Self::Bool(false),
             Ty::Bytes => Self::Bytes(GoSlice::nil()),
             Ty::ByteArray(n) => Self::Array(vec![0; *n]),
             Ty::Address => Self::Array(vec![0; 32]),
-            Ty::FastSlice(_) | Ty::Slice(..) => Self::Slice(GoSlice::nil()),
+            Ty::Strings | Ty::FastSlice(_) | Ty::Slice(..) => Self::Slice(GoSlice::nil()),
             Ty::Map(..) => Self::Map(None),
             Ty::Ptr(_) => Self::Ptr(None),
             Ty::Struct(fields) => Self::Struct(fields.iter().map(|f| Self::zero(&f.1)).collect()),
-            Ty::I64 | Ty::Strings | Ty::Raw | Ty::Any => unreachable!("{NOT_IN_SIGNED_TXN}"),
+            Ty::Raw | Ty::Any => unreachable!("{JSON_ONLY}"),
         }
     }
 
@@ -141,6 +149,7 @@ impl GoVal {
     pub fn is_zero(&self) -> bool {
         match self {
             Self::Uint(v) => *v == 0,
+            Self::Int(v) => *v == 0,
             Self::Bool(b) => !b,
             Self::Str(s) => s.is_empty(),
             Self::Bytes(s) => s.len == 0,
@@ -263,6 +272,7 @@ fn write_bin(out: &mut Vec<u8>, b: &[u8]) {
 /// `valueType` numbers (`helper.go`).
 const VT_UNSET: u8 = 0;
 const VT_NIL: u8 = 1;
+const VT_STRING: u8 = 6;
 const VT_BYTES: u8 = 8;
 const VT_MAP: u8 = 9;
 const VT_ARRAY: u8 = 10;
@@ -278,7 +288,10 @@ const CT_LIST: ContainerType = ContainerType(0x90, 0, 0xdc, 0xdd);
 const CT_MAP: ContainerType = ContainerType(0x80, 0, 0xde, 0xdf);
 
 const MSG_BAD_DESC: &str = "unrecognized descriptor byte";
-const NOT_IN_SIGNED_TXN: &str = "a type no SignedTxn has";
+const JSON_ONLY: &str = "a type only the JSON decoder reads";
+
+/// `decDefMaxDepth`.
+const MAX_DEPTH: usize = 1024;
 
 /// `mpdesc`.
 fn mpdesc(bd: u8) -> &'static str {
@@ -303,7 +316,7 @@ fn mpdesc(bd: u8) -> &'static str {
 fn immutable(ty: &Ty) -> bool {
     matches!(
         ty,
-        Ty::Str | Ty::U64 | Ty::U32 | Ty::U16 | Ty::U8 | Ty::Bool
+        Ty::Str | Ty::U64 | Ty::U32 | Ty::U16 | Ty::U8 | Ty::I64 | Ty::Bool
     )
 }
 
@@ -314,9 +327,9 @@ fn size_align(ty: &Ty) -> (usize, usize) {
         Ty::Bool | Ty::U8 => (1, 1),
         Ty::U16 => (2, 2),
         Ty::U32 => (4, 4),
-        Ty::U64 | Ty::Map(..) | Ty::Ptr(_) => (8, 8),
+        Ty::U64 | Ty::I64 | Ty::Map(..) | Ty::Ptr(_) => (8, 8),
         Ty::Str => (16, 8),
-        Ty::Bytes | Ty::FastSlice(_) | Ty::Slice(..) => (24, 8),
+        Ty::Bytes | Ty::Strings | Ty::FastSlice(_) | Ty::Slice(..) => (24, 8),
         Ty::ByteArray(n) => (*n, 1),
         Ty::Address => (32, 1),
         Ty::Struct(fields) => {
@@ -328,7 +341,7 @@ fn size_align(ty: &Ty) -> (usize, usize) {
             }
             (size.div_ceil(align) * align, align)
         }
-        Ty::I64 | Ty::Strings | Ty::Raw | Ty::Any => unreachable!("{NOT_IN_SIGNED_TXN}"),
+        Ty::Raw | Ty::Any => unreachable!("{JSON_ONLY}"),
     }
 }
 
@@ -382,6 +395,9 @@ pub struct Decoder<'a> {
     off: usize,
     bd: u8,
     bd_read: bool,
+    depth: usize,
+    /// The handle's `RawToString`.
+    raw_to_string: bool,
 }
 
 type Res<T> = Result<T, Error>;
@@ -393,6 +409,8 @@ impl<'a> Decoder<'a> {
             off: 0,
             bd: 0,
             bd_read: false,
+            depth: 0,
+            raw_to_string: false,
         }
     }
 
@@ -463,6 +481,7 @@ impl<'a> Decoder<'a> {
         self.ensure_bd()?;
         Ok(match self.bd {
             MP_NIL => VT_NIL,
+            0xd9..=0xdb | 0xa0..=0xbf if self.raw_to_string => VT_STRING,
             0xc4..=0xc6 | 0xd9..=0xdb | 0xa0..=0xbf => VT_BYTES,
             0xdc | 0xdd | 0x90..=0x9f => VT_ARRAY,
             0xde | 0xdf | 0x80..=0x8f => VT_MAP,
@@ -558,6 +577,35 @@ impl<'a> Decoder<'a> {
         Ok(v)
     }
 
+    fn decode_i64(&mut self) -> Res<i64> {
+        self.ensure_bd()?;
+        let v = match self.bd {
+            0xcc => self.be(1)? as i64,
+            0xcd => self.be(2)? as i64,
+            0xce => self.be(4)? as i64,
+            0xcf => self.be(8)? as i64,
+            0xd0 => i64::from(self.be(1)? as u8 as i8),
+            0xd1 => i64::from(self.be(2)? as u16 as i16),
+            0xd2 => i64::from(self.be(4)? as u32 as i32),
+            0xd3 => self.be(8)? as i64,
+            b @ (0x00..=0x7f | 0xe0..=0xff) => i64::from(b as i8),
+            _ => return Err(self.bad("signed integer")),
+        };
+        self.bd_read = false;
+        Ok(v)
+    }
+
+    /// `f` one container deeper (`depthIncr`, `depthDecr`).
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Res<T>) -> Res<T> {
+        self.depth += 1;
+        if self.depth >= MAX_DEPTH {
+            return self.err("maximum decoding depth exceeded");
+        }
+        let v = f(self)?;
+        self.depth -= 1;
+        Ok(v)
+    }
+
     /// `chkOvf.UintV(DecodeUint64(), bits)`.
     fn decode_uint_bits(&mut self, bits: u32) -> Res<u64> {
         let v = self.decode_u64()?;
@@ -583,7 +631,7 @@ impl<'a> Decoder<'a> {
         self.ensure_bd()?;
         let bd = self.bd;
         let clen = match self.container_type()? {
-            VT_BYTES => {
+            VT_BYTES | VT_STRING => {
                 let ct = if matches!(bd, 0xc4..=0xc6) {
                     CT_BIN
                 } else {
@@ -617,19 +665,21 @@ impl<'a> Decoder<'a> {
     /// `fastpathTV.DecSliceUint8V` with `canChange`: the elements.
     fn dec_slice_u8_fast(&mut self) -> Res<Vec<u8>> {
         let n = self.slice_helper_start()?;
-        let mut v = Vec::new();
         if n == 0 {
-            return Ok(v);
+            return Ok(Vec::new());
         }
-        for _ in 0..n {
-            let b = if self.try_decode_as_nil()? {
-                0
-            } else {
-                self.decode_uint_bits(8)? as u8
-            };
-            v.push(b);
-        }
-        Ok(v)
+        self.nested(|d| {
+            let mut v = Vec::new();
+            for _ in 0..n {
+                let b = if d.try_decode_as_nil()? {
+                    0
+                } else {
+                    d.decode_uint_bits(8)? as u8
+                };
+                v.push(b);
+            }
+            Ok(v)
+        })
     }
 
     // ---- Decoder: by type ------------------------------------------------
@@ -658,6 +708,10 @@ impl<'a> Decoder<'a> {
                 *v = GoVal::Uint(self.decode_uint_bits(bits)?);
                 Ok(())
             }
+            (Ty::I64, v) => {
+                *v = GoVal::Int(self.decode_i64()?);
+                Ok(())
+            }
             (Ty::Bool, v) => {
                 *v = GoVal::Bool(self.decode_bool()?);
                 Ok(())
@@ -673,6 +727,7 @@ impl<'a> Decoder<'a> {
                 }
                 self.k_byte_array(a)
             }
+            (Ty::Strings, GoVal::Slice(s)) => self.k_fast_slice(&Ty::Str, s),
             (Ty::FastSlice(elem), GoVal::Slice(s)) => self.k_fast_slice(elem, s),
             (Ty::Slice(elem, name), GoVal::Slice(s)) => self.k_slice(elem, name, s, settable),
             (Ty::Map(kt, vt), GoVal::Map(m)) => self.k_map(kt, vt, m),
@@ -701,51 +756,55 @@ impl<'a> Decoder<'a> {
                 if n == 0 {
                     return Ok(());
                 }
-                for _ in 0..n.max(0) {
-                    let key = self.decode_bytes()?;
-                    match self.index_for_enc_name(fields, &key)? {
-                        Some(k) => {
-                            let t = &fields[k].1;
-                            if self.try_decode_as_nil()? {
-                                self.set_zero(t, &mut vals[k], settable)?;
-                            } else {
-                                self.decode_value(t, &mut vals[k], settable)?;
+                self.nested(|d| {
+                    for _ in 0..n.max(0) {
+                        let key = d.decode_bytes()?;
+                        match d.index_for_enc_name(fields, &key)? {
+                            Some(k) => {
+                                let t = &fields[k].1;
+                                if d.try_decode_as_nil()? {
+                                    d.set_zero(t, &mut vals[k], settable)?;
+                                } else {
+                                    d.decode_value(t, &mut vals[k], settable)?;
+                                }
                             }
-                        }
-                        None => {
-                            // an empty key fails in indexForEncName first
-                            let mut msg =
+                            None => {
+                                // an empty key fails in indexForEncName first
+                                let mut msg =
                                 b"no matching struct field found when decoding stream map with key "
                                     .to_vec();
-                            msg.extend_from_slice(&key);
-                            return self.err(msg);
+                                msg.extend_from_slice(&key);
+                                return d.err(msg);
+                            }
                         }
                     }
-                }
-                Ok(())
+                    Ok(())
+                })
             }
             VT_ARRAY => {
                 let n = self.read_array_start()?.max(0) as usize;
                 if n == 0 {
                     return Ok(());
                 }
-                for (j, Field(_, t)) in fields.iter().enumerate() {
-                    if j == n {
-                        break;
+                self.nested(|d| {
+                    for (j, Field(_, t)) in fields.iter().enumerate() {
+                        if j == n {
+                            break;
+                        }
+                        if d.try_decode_as_nil()? {
+                            d.set_zero(t, &mut vals[j], settable)?;
+                        } else {
+                            d.decode_value(t, &mut vals[j], settable)?;
+                        }
                     }
-                    if self.try_decode_as_nil()? {
-                        self.set_zero(t, &mut vals[j], settable)?;
-                    } else {
-                        self.decode_value(t, &mut vals[j], settable)?;
+                    if n > fields.len() {
+                        return d.err(format!(
+                            "no matching struct field found when decoding stream array at index {}",
+                            fields.len()
+                        ));
                     }
-                }
-                if n > fields.len() {
-                    return self.err(format!(
-                        "no matching struct field found when decoding stream array at index {}",
-                        fields.len()
-                    ));
-                }
-                Ok(())
+                    Ok(())
+                })
             }
             _ => self.err("only encoded map or array can be decoded into a struct"),
         }
@@ -782,8 +841,7 @@ impl<'a> Decoder<'a> {
 
     /// `kSlice` for a `[]byte`.
     fn k_bytes(&mut self, b: &mut GoSlice<u8>, settable: bool) -> Res<()> {
-        let ct = self.container_type()?;
-        if ct == VT_BYTES {
+        if matches!(self.container_type()?, VT_BYTES | VT_STRING) {
             let bs2 = self.decode_bytes()?;
             if settable {
                 // decByteSlice reuses the slice when it is long enough
@@ -832,22 +890,24 @@ impl<'a> Decoder<'a> {
         if n == 0 {
             return Ok(());
         }
-        for j in 0..n {
-            let as_nil = self.try_decode_as_nil()?;
-            if j >= a.len() {
-                return self.err(format!(
-                    "cannot expand array len during decode from {} to {}",
-                    a.len(),
-                    j + 1
-                ));
+        self.nested(|d| {
+            for j in 0..n {
+                let as_nil = d.try_decode_as_nil()?;
+                if j >= a.len() {
+                    return d.err(format!(
+                        "cannot expand array len during decode from {} to {}",
+                        a.len(),
+                        j + 1
+                    ));
+                }
+                a[j] = if as_nil {
+                    0
+                } else {
+                    d.decode_uint_bits(8)? as u8
+                };
             }
-            a[j] = if as_nil {
-                0
-            } else {
-                self.decode_uint_bits(8)? as u8
-            };
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// The fast paths (`DecSliceUint64V`, `DecSliceStringV`): a fresh slice
@@ -856,16 +916,16 @@ impl<'a> Decoder<'a> {
         let n = self.slice_helper_start()?;
         let mut out = Vec::new();
         if n > 0 {
-            for _ in 0..n {
-                let x = if self.try_decode_as_nil()? {
-                    GoVal::zero(elem)
-                } else {
+            self.nested(|d| {
+                for _ in 0..n {
                     let mut x = GoVal::zero(elem);
-                    self.decode_value(elem, &mut x, true)?;
-                    x
-                };
-                out.push(x);
-            }
+                    if !d.try_decode_as_nil()? {
+                        d.decode_value(elem, &mut x, true)?;
+                    }
+                    out.push(x);
+                }
+                Ok(())
+            })?;
         }
         *s = GoSlice {
             nil: false,
@@ -883,8 +943,7 @@ impl<'a> Decoder<'a> {
         s: &mut GoSlice<GoVal>,
         settable: bool,
     ) -> Res<()> {
-        let ct = self.container_type()?;
-        if ct == VT_BYTES {
+        if self.container_type()? == VT_BYTES {
             return self.err(format!(
                 "bytes/string in stream must decode into slice/array of bytes, not {name}"
             ));
@@ -928,63 +987,65 @@ impl<'a> Decoder<'a> {
             }
             return Ok(());
         }
-        let mut rvlen = s.len;
-        let mut rvcap = s.backing.len();
-        if n > rvcap {
-            let old_len = s.len;
-            rvlen = infer_len(n, unit);
-            if rvlen <= rvcap {
-                if settable {
+        self.nested(|d| {
+            let mut rvlen = s.len;
+            let mut rvcap = s.backing.len();
+            if n > rvcap {
+                let old_len = s.len;
+                rvlen = infer_len(n, unit);
+                if rvlen <= rvcap {
+                    if settable {
+                        s.len = rvlen;
+                    }
+                } else if settable {
+                    // reflect.MakeSlice, then reflect.Copy of the old elements
+                    // (an immutable element is overwritten below either way)
+                    let mut backing = vec![zero.clone(); rvlen];
+                    backing[..old_len].clone_from_slice(&s.backing[..old_len]);
+                    s.backing = backing;
+                    s.nil = false;
                     s.len = rvlen;
+                    rvcap = rvlen;
+                } else {
+                    return d.err("cannot decode into non-settable slice");
                 }
-            } else if settable {
-                // reflect.MakeSlice, then reflect.Copy of the old elements
-                // (an immutable element is overwritten below either way)
-                let mut backing = vec![zero.clone(); rvlen];
-                backing[..old_len].clone_from_slice(&s.backing[..old_len]);
-                s.backing = backing;
-                s.nil = false;
-                s.len = rvlen;
-                rvcap = rvlen;
-            } else {
-                return self.err("cannot decode into non-settable slice");
+            } else if n != rvlen {
+                rvlen = n;
+                if settable {
+                    s.len = n;
+                }
             }
-        } else if n != rvlen {
-            rvlen = n;
-            if settable {
+            for j in 0..n {
+                if j >= rvlen {
+                    // expandSliceRV by one
+                    if !settable {
+                        return d.err("expand slice: cannot change");
+                    }
+                    if rvlen < rvcap {
+                        s.len = rvlen + 1;
+                    } else {
+                        let new_cap = grow_cap(rvcap, unit, 1);
+                        let mut backing = vec![zero.clone(); new_cap];
+                        backing[..rvlen].clone_from_slice(&s.backing[..rvlen]);
+                        s.backing = backing;
+                        s.len = rvlen + 1;
+                        rvcap = new_cap;
+                    }
+                    rvlen += 1;
+                }
+                if j >= s.len {
+                    // rv.Index past the length of an unaddressable slice
+                    return d.err("reflect: slice index out of range");
+                }
+                if let Some(x) = elem_fn(d, &mut s.backing[j])? {
+                    s.backing[j] = x;
+                }
+            }
+            if n < rvlen && settable {
                 s.len = n;
             }
-        }
-        for j in 0..n {
-            if j >= rvlen {
-                // expandSliceRV by one
-                if !settable {
-                    return self.err("expand slice: cannot change");
-                }
-                if rvlen < rvcap {
-                    s.len = rvlen + 1;
-                } else {
-                    let new_cap = grow_cap(rvcap, unit, 1);
-                    let mut backing = vec![zero.clone(); new_cap];
-                    backing[..rvlen].clone_from_slice(&s.backing[..rvlen]);
-                    s.backing = backing;
-                    s.len = rvlen + 1;
-                    rvcap = new_cap;
-                }
-                rvlen += 1;
-            }
-            if j >= s.len {
-                // rv.Index past the length of an unaddressable slice
-                return self.err("reflect: slice index out of range");
-            }
-            if let Some(x) = elem_fn(self, &mut s.backing[j])? {
-                s.backing[j] = x;
-            }
-        }
-        if n < rvlen && settable {
-            s.len = n;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// `kMap` for a `map[uint64]T`.
@@ -999,36 +1060,38 @@ impl<'a> Decoder<'a> {
         if n == 0 {
             return Ok(());
         }
-        for _ in 0..n.max(0) {
-            let mut key = GoVal::zero(kt);
-            self.decode_value(kt, &mut key, true)?;
-            let GoVal::Uint(k) = key else {
-                unreachable!("map keys are uint64")
-            };
-            let at = entries.iter().position(|(x, _)| *x == k);
-            let val = if self.try_decode_as_nil()? {
-                GoVal::zero(vt)
-            } else {
+        self.nested(|d| {
+            for _ in 0..n.max(0) {
+                let mut key = GoVal::zero(kt);
+                d.decode_value(kt, &mut key, true)?;
+                let GoVal::Uint(k) = key else {
+                    unreachable!("map keys are uint64")
+                };
+                let at = entries.iter().position(|(x, _)| *x == k);
+                let val = if d.try_decode_as_nil()? {
+                    GoVal::zero(vt)
+                } else {
+                    match at {
+                        // mapGet: a mutable value is decoded into a copy of the
+                        // entry, which reflect cannot address
+                        Some(i) if !immutable(vt) => {
+                            let mut copy = entries[i].1.clone();
+                            d.decode_value(vt, &mut copy, false)?;
+                            copy
+                        }
+                        _ => {
+                            let mut fresh = GoVal::zero(vt);
+                            d.decode_value(vt, &mut fresh, true)?;
+                            fresh
+                        }
+                    }
+                };
                 match at {
-                    // mapGet: a mutable value is decoded into a copy of the
-                    // entry, which reflect cannot address
-                    Some(i) if !immutable(vt) => {
-                        let mut copy = entries[i].1.clone();
-                        self.decode_value(vt, &mut copy, false)?;
-                        copy
-                    }
-                    _ => {
-                        let mut fresh = GoVal::zero(vt);
-                        self.decode_value(vt, &mut fresh, true)?;
-                        fresh
-                    }
+                    Some(i) => entries[i].1 = val,
+                    None => entries.push((k, val)),
                 }
-            };
-            match at {
-                Some(i) => entries[i].1 = val,
-                None => entries.push((k, val)),
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }

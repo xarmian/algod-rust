@@ -32,30 +32,34 @@ use thiserror::Error;
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum Error {
     /// `version != 1`. Matches Go's `errUnknownVersion`.
-    #[error("unknown multisig version")]
+    #[error("unknown version")]
     UnknownVersion,
     /// `threshold == 0`, `pks.len() == 0`, or `threshold > pks.len()`.
     /// Matches Go's `errInvalidThreshold`.
-    #[error("invalid multisig threshold")]
+    #[error("Invalid threshold")]
     InvalidThreshold,
     /// Caller-supplied signer doesn't appear in the public-key list.
     /// Matches Go's `errKeyNotExist`.
-    #[error("signing key not found in multisig public-key list")]
+    #[error("Key does not exist")]
     KeyNotExist,
     /// `multisig_assemble` was called with fewer than 2 partials.
     /// Matches Go's `errors.New("invalid number of signatures to assemble")`.
     #[error("invalid number of signatures to assemble")]
     InvalidNumberOfSignatures,
     /// Two preimages being assembled disagree on the threshold.
-    #[error("multisig thresholds do not match")]
+    #[error("Invalid threshold")]
     ThresholdsDoNotMatch,
     /// Two preimages being assembled disagree on the version.
-    #[error("multisig versions do not match")]
+    #[error("Invalid version")]
     VersionsDoNotMatch,
     /// Two preimages being assembled disagree on subsig count.
-    #[error("multisig subsig count differs across partials")]
+    #[error("Invalid number of signatures")]
     SubsigCountDiffers,
     /// Two preimages being assembled disagree on a public key.
-    #[error("multisig public keys do not match across partials")]
+    #[error("Public key lists do not match")]
     KeysDoNotMatch,
+    /// Two multisigs being merged carry different signatures of one key.
+    /// Matches Go's `errInvalidDuplicates`.
+    #[error("Invalid duplicates")]
+    InvalidDuplicates,
 }

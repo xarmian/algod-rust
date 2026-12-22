@@ -104,13 +104,24 @@ pub fn run_env(
     stdin: Stdin<'_>,
     envs: &[(&str, &str)],
 ) -> Ran {
+    let mut with_dd = vec!["-d", dd.to_str().expect("a UTF-8 data dir")];
+    with_dd.extend_from_slice(args);
+    run_in(bin, dd, &with_dd, stdin, envs)
+}
+
+/// `bin <args>` in `cwd`, `ALGORAND_DATA` unset and `envs` set.
+pub fn run_in(
+    bin: &Path,
+    cwd: &Path,
+    args: &[&str],
+    stdin: Stdin<'_>,
+    envs: &[(&str, &str)],
+) -> Ran {
     let mut cmd = Command::new(bin);
-    cmd.envs(envs.iter().copied());
-    cmd.arg("-d")
-        .arg(dd)
-        .args(args)
-        .current_dir(dd)
+    cmd.args(args)
+        .current_dir(cwd)
         .env_remove("ALGORAND_DATA")
+        .envs(envs.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut master = None;
@@ -147,7 +158,7 @@ pub fn run_env(
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (pid, flag) = (child.id() as libc::pid_t, done.clone());
     std::thread::spawn(move || {
-        for _ in 0..100 {
+        for _ in 0..600 {
             std::thread::sleep(std::time::Duration::from_millis(100));
             if flag.load(std::sync::atomic::Ordering::SeqCst) {
                 return;

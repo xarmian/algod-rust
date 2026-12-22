@@ -24,454 +24,424 @@
 //! webpki refuses a CA certificate as the end entity
 //! (`CaUsedAsEndEntity`); go's `x509.Certificate.Verify` accepts it when it
 //! chains to a trusted root. This module is that part of `Verify`
-//! (`buildChains`, `CheckSignatureFrom`, `isValid`, `checkChainForKeyUsage`)
-//! for the request `goal` makes (`ServerAuth`, the system roots): the leaf
-//! itself being a root, or a path through the presented intermediates to a
-//! root, every signature checked with the crypto provider's algorithms.
+//! (`findPotentialParents`, `buildChains`, `CheckSignatureFrom`, `isValid`,
+//! `checkChainForKeyUsage`) for the request `goal` makes (`ServerAuth`, the
+//! system roots): the leaf itself being a root, or a path through the
+//! presented intermediates to a root.
 //!
-//! It never relaxes a check: a certificate it cannot judge (name
-//! constraints, an unknown critical extension, an unsupported signature
-//! algorithm, a malformed field) is refused, with go's text where it has
-//! one and the unknown-authority error otherwise.
+//! It never relaxes a check. What it cannot judge is refused, where go may
+//! accept it: name constraints, a critical policy extension, a signature of a
+//! P-224 or ML-DSA key.
+//!
+//! `tools/goal-parsers-oracle` has go's verdict on 3,000 chains.
 
-use crate::x509_leaf::{parse_time, tlv, validity_error};
+use aws_lc_rs::signature::{self as sig, UnparsedPublicKey, VerificationAlgorithm};
+use sha2::Digest as _;
 
-/// What `Verify` reads of one certificate.
-#[derive(Debug)]
-struct Cert<'a> {
-    der: &'a [u8],
-    /// The `tbsCertificate` element, header included (the signed bytes).
-    tbs: &'a [u8],
-    issuer: &'a [u8],
-    subject: &'a [u8],
-    /// The `AlgorithmIdentifier` of the public key, header included.
-    spki_alg: &'a [u8],
-    /// The public key bits.
-    public_key: &'a [u8],
-    /// The `AlgorithmIdentifier` of the signature, header included.
-    sig_alg: &'a [u8],
-    signature: &'a [u8],
-    not_before: i64,
-    not_after: i64,
-    version3: bool,
-    /// `basicConstraints`: whether present, `cA`, and `pathLenConstraint`.
-    bc_valid: bool,
-    is_ca: bool,
-    max_path_len: Option<u64>,
-    /// `keyUsage` bits (first byte), 0 when absent.
-    key_usage: u8,
-    /// `extKeyUsage` OIDs, `None` when absent.
-    eku: Option<Vec<&'a [u8]>>,
-    has_name_constraints: bool,
-    unhandled_critical: bool,
-}
+use crate::cmd::ledger::go_quote;
+use crate::x509_leaf::{tlv, Cert};
 
-const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
-const OID_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
-const OID_EKU: &[u8] = &[0x55, 0x1d, 0x25];
-const OID_NAME_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x1e];
-/// Extensions go handles or ignores when critical: subject key id, subject
-/// alternative name, authority key id, CRL distribution points, certificate
-/// policies, authority information access.
-const HANDLED: &[&[u8]] = &[
-    &[0x55, 0x1d, 0x0e],
-    &[0x55, 0x1d, 0x11],
-    &[0x55, 0x1d, 0x23],
-    &[0x55, 0x1d, 0x1f],
-    &[0x55, 0x1d, 0x20],
-    &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01],
-];
+/// go's `err.Error()` of what `Verify` fails with after the period and the
+/// name of the leaf were checked.
+type Refusal = String;
+
 const EKU_SERVER_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
 const EKU_ANY: &[u8] = &[0x55, 0x1d, 0x25, 0x00];
 const KEY_CERT_SIGN: u8 = 0x04;
 
-/// The element `b` starts with, header included, and what follows it.
-fn whole(b: &[u8]) -> Option<(&[u8], &[u8])> {
-    let (_, _, rest) = tlv(b)?;
-    Some((&b[..b.len() - rest.len()], rest))
+const UNIMPLEMENTED: &str = "x509: cannot verify signature: algorithm unimplemented";
+const LIMIT: &str =
+    "x509: signature check attempts limit reached while verifying certificate chain";
+/// `maxChainSignatureChecks`.
+const MAX_SIGNATURE_CHECKS: usize = 100;
+
+/// The SHA-256 of the public keys go trusts in no chain
+/// (`distrustedSPKIHashes`).
+const DISTRUSTED: &[&str] = &[
+    "ebed6475c2c2d80fcb199f3fe8dd6e6b3ce60b77eb15d4e42c3dec0c6f5b5105",
+    "49dd353dc2b919a3770645117d0e60c16115e7d1bc259eefe734b00ea434fe5f",
+    "e0254c7fcdc265e2f0f8a428dabb75ab4ae039b4872d62f5ee57f0877d5a8a41",
+    "5c0660a2b164910d8ff589c18e14552e9e0ec237dcefe2cb736d41a4811f81a0",
+    "43bffa19d6ef651451f6841e019931e96f6f2eaeff28ab4b6f1ce4576de2717b",
+    "63ecefee431d49523bc1136c4e72d0206a477086caf606cd5cf025686c109cf8",
+    "ec4ffa1ad0ac88081314b7aaffef6a91f97cd57291bb5ba686c5415f5eb4f6b6",
+    "92c063d67e8f14db71d288e11266ffdaf69cbf115f7bab14f3bc2f68d25e0e30",
+];
+
+/// What signs, and what a signature says it is made with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyKind {
+    Rsa,
+    Ecdsa,
+    Ed25519,
 }
 
-fn parse(der: &[u8]) -> Option<Cert<'_>> {
-    let (_, cert, _) = tlv(der)?;
-    let (tbs_tlv, after_tbs) = whole(cert)?;
-    let (_, tbs, _) = tlv(tbs_tlv)?;
-    let (sig_alg, rest) = whole(after_tbs)?;
-    let (tag, bits, _) = tlv(rest)?;
-    if tag != 0x03 || *bits.first()? != 0 {
-        return None;
-    }
-    let signature = &bits[1..];
+/// The hash of a signature.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hash {
+    Sha256,
+    Sha384,
+    Sha512,
+}
 
-    let mut rest = tbs;
-    let mut version3 = false;
-    let (tag, v, after) = tlv(rest)?;
-    if tag == 0xa0 {
-        let (_, n, _) = tlv(v)?;
-        version3 = n == [2];
-        rest = after;
-    }
-    // serial, signature
-    for _ in 0..2 {
-        rest = tlv(rest)?.2;
-    }
-    let (issuer, rest) = whole(rest)?;
-    let (_, validity, rest) = tlv(rest)?;
-    let (t1, nb, v) = tlv(validity)?;
-    let (t2, na, _) = tlv(v)?;
-    let (subject, rest) = whole(rest)?;
-    let (_, spki, rest) = tlv(rest)?;
-    let (spki_alg, after_alg) = whole(spki)?;
-    let (tag, key_bits, _) = tlv(after_alg)?;
-    if tag != 0x03 || *key_bits.first()? != 0 {
-        return None;
-    }
-    let mut c = Cert {
-        der,
-        tbs: tbs_tlv,
-        issuer,
-        subject,
-        spki_alg,
-        public_key: &key_bits[1..],
-        sig_alg,
-        signature,
-        not_before: parse_time(t1, nb)?,
-        not_after: parse_time(t2, na)?,
-        version3,
-        bc_valid: false,
-        is_ca: false,
-        max_path_len: None,
-        key_usage: 0,
-        eku: None,
-        has_name_constraints: false,
-        unhandled_critical: false,
+/// go's `SignatureAlgorithm`.
+enum SigAlg {
+    Pkcs1(Hash),
+    Pss(Hash),
+    Ecdsa(Hash),
+    Ed25519,
+    /// `InsecureAlgorithmError`, by its name.
+    Insecure(&'static str),
+}
+
+const OID_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+const OID_EC: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
+const OID_P256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+const OID_P384: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
+const OID_P521: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x23];
+
+/// The OID of an `AlgorithmIdentifier` and its parameters.
+fn algorithm(ai: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (_, body, _) = tlv(ai)?;
+    let (_, oid, params) = tlv(body)?;
+    Some((oid, params))
+}
+
+/// `getSignatureAlgorithmFromAI`.
+fn signature_algorithm(ai: &[u8]) -> Option<SigAlg> {
+    use Hash::*;
+    let (oid, params) = algorithm(ai)?;
+    Some(match oid {
+        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, n] => match n {
+            4 => SigAlg::Insecure("MD5-RSA"),
+            5 => SigAlg::Insecure("SHA1-RSA"),
+            10 => SigAlg::Pss(pss_hash(params)?),
+            11 => SigAlg::Pkcs1(Sha256),
+            12 => SigAlg::Pkcs1(Sha384),
+            13 => SigAlg::Pkcs1(Sha512),
+            _ => return None,
+        },
+        [0x2b, 0x0e, 0x03, 0x02, 0x1d] => SigAlg::Insecure("SHA1-RSA"),
+        [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x01] => SigAlg::Insecure("ECDSA-SHA1"),
+        [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, n] => SigAlg::Ecdsa(match n {
+            2 => Sha256,
+            3 => Sha384,
+            4 => Sha512,
+            _ => return None,
+        }),
+        o if o == OID_ED25519 && params.is_empty() => SigAlg::Ed25519,
+        _ => return None,
+    })
+}
+
+/// The hash of `RSASSA-PSS-params`: go takes SHA-256, SHA-384 and SHA-512, the
+/// same for MGF1, with a salt as long as the hash.
+fn pss_hash(params: &[u8]) -> Option<Hash> {
+    let hash_of = |ai: &[u8]| -> Option<u8> {
+        let (oid, params) = algorithm(ai)?;
+        match oid {
+            [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, n]
+                if params.is_empty() || params == [5, 0] =>
+            {
+                Some(*n)
+            }
+            _ => None,
+        }
     };
-    let mut rest = rest;
-    while !rest.is_empty() {
-        let (tag, body, after) = tlv(rest)?;
-        rest = after;
-        if tag != 0xa3 {
-            continue;
-        }
-        let (_, mut exts, _) = tlv(body)?;
-        while !exts.is_empty() {
-            let (_, ext, after) = tlv(exts)?;
-            exts = after;
-            let (_, oid, e) = tlv(ext)?;
-            let (mut t, mut value, mut rest_e) = tlv(e)?;
-            let mut critical = false;
-            if t == 0x01 {
-                critical = value == [0xff];
-                (t, value, rest_e) = tlv(rest_e)?;
-            }
-            let _ = rest_e;
-            if t != 0x04 {
-                return None;
-            }
-            match oid {
-                OID_BASIC_CONSTRAINTS => {
-                    c.bc_valid = true;
-                    let (_, mut seq, _) = tlv(value)?;
-                    if let Some((0x01, b, after)) = tlv(seq) {
-                        c.is_ca = b == [0xff];
-                        seq = after;
-                    }
-                    if let Some((0x02, n, _)) = tlv(seq) {
-                        if n.len() > 4 || n.first().is_some_and(|b| b & 0x80 != 0) {
-                            return None;
-                        }
-                        c.max_path_len = Some(n.iter().fold(0u64, |a, b| (a << 8) | u64::from(*b)));
-                    }
-                }
-                OID_KEY_USAGE => {
-                    let (tag, bits, _) = tlv(value)?;
-                    if tag != 0x03 {
-                        return None;
-                    }
-                    c.key_usage = bits.get(1).copied().unwrap_or(0);
-                }
-                OID_EKU => {
-                    let (_, mut oids, _) = tlv(value)?;
-                    let mut list = Vec::new();
-                    while !oids.is_empty() {
-                        let (tag, o, after) = tlv(oids)?;
-                        if tag != 0x06 {
-                            return None;
-                        }
-                        list.push(o);
-                        oids = after;
-                    }
-                    c.eku = Some(list);
-                }
-                OID_NAME_CONSTRAINTS => c.has_name_constraints = true,
-                other if critical && !HANDLED.contains(&other) => c.unhandled_critical = true,
-                _ => {}
-            }
-        }
+    let (_, seq, _) = tlv(params)?;
+    let (0xa0, hash, rest) = tlv(seq)? else {
+        return None;
+    };
+    let (0xa1, mgf, rest) = tlv(rest)? else {
+        return None;
+    };
+    let (0xa2, salt, rest) = tlv(rest)? else {
+        return None;
+    };
+    let hash = hash_of(hash)?;
+    let (mgf1, mgf_hash) = algorithm(mgf)?;
+    if mgf1 != [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08] || hash_of(mgf_hash)? != hash
+    {
+        return None;
     }
-    Some(c)
+    if !rest.is_empty() && rest != [0xa3, 3, 2, 1, 1] {
+        return None;
+    }
+    let (_, salt, _) = tlv(salt)?;
+    match (hash, salt) {
+        (1, [32]) => Some(Hash::Sha256),
+        (2, [48]) => Some(Hash::Sha384),
+        (3, [64]) => Some(Hash::Sha512),
+        _ => None,
+    }
 }
 
-/// The kind of failure, for the error text.
-#[derive(Debug, PartialEq, Eq)]
-pub enum ChainError {
-    /// `x509: certificate signed by unknown authority`, with go's hint: the
-    /// first candidate authority that failed and why.
-    Unknown(Option<(String, String)>),
-    /// `x509: certificate specifies an incompatible key usage`.
-    IncompatibleUsage,
+fn key_kind(cert: &Cert<'_>) -> Option<KeyKind> {
+    match algorithm(cert.spki_alg)?.0 {
+        OID_RSA => Some(KeyKind::Rsa),
+        OID_EC => Some(KeyKind::Ecdsa),
+        OID_ED25519 => Some(KeyKind::Ed25519),
+        _ => None,
+    }
 }
 
-impl ChainError {
-    /// go's `err.Error()`.
-    pub fn text(&self) -> String {
-        match self {
-            Self::Unknown(None) => "x509: certificate signed by unknown authority".to_string(),
-            Self::Unknown(Some((why, who))) => format!(
-                "x509: certificate signed by unknown authority (possibly because of {why:?} while trying to verify candidate authority certificate {who:?})"
+/// go's `CheckSignatureFrom`.
+fn check_signature_from(c: &Cert<'_>, parent: &Cert<'_>) -> Result<(), Refusal> {
+    let refuse = |e: &str| Err(e.to_string());
+    if (parent.version3 && !parent.bc_valid)
+        || (parent.bc_valid && !parent.is_ca)
+        || (parent.key_usage != 0 && parent.key_usage & KEY_CERT_SIGN == 0)
+    {
+        return refuse(
+            "x509: invalid signature: parent certificate cannot sign this kind of certificate",
+        );
+    }
+    let (Some(kind), Some(alg)) = (key_kind(parent), signature_algorithm(c.sig_alg)) else {
+        return refuse(UNIMPLEMENTED);
+    };
+    let curve = algorithm(parent.spki_alg)
+        .and_then(|(_, params)| tlv(params))
+        .map_or(&[][..], |(_, oid, _)| oid);
+    use Hash::*;
+    let (wants, name, verifier): (KeyKind, &str, Option<&'static dyn VerificationAlgorithm>) =
+        match alg {
+            SigAlg::Insecure(name) => {
+                return Err(format!(
+                    "x509: cannot verify signature: insecure algorithm {name}"
+                ))
+            }
+            SigAlg::Ed25519 => (KeyKind::Ed25519, "Ed25519", Some(&sig::ED25519)),
+            SigAlg::Pkcs1(h) => (
+                KeyKind::Rsa,
+                "RSA",
+                Some(match h {
+                    Sha256 => &sig::RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY,
+                    Sha384 => &sig::RSA_PKCS1_2048_8192_SHA384,
+                    Sha512 => &sig::RSA_PKCS1_1024_8192_SHA512_FOR_LEGACY_USE_ONLY,
+                }),
             ),
-            Self::IncompatibleUsage => {
-                "x509: certificate specifies an incompatible key usage".to_string()
-            }
-        }
-    }
-}
-
-/// The common name of `subject` (go's `Subject.CommonName`), else go's
-/// `Subject.String()` is not reproduced: an empty name.
-fn common_name(subject: &[u8]) -> String {
-    // Name ::= SEQUENCE OF RDN (SET OF AttributeTypeAndValue)
-    let Some((_, mut rdns, _)) = tlv(subject) else {
-        return String::new();
-    };
-    while !rdns.is_empty() {
-        let Some((_, set, after)) = tlv(rdns) else {
-            break;
+            SigAlg::Pss(h) => (
+                KeyKind::Rsa,
+                "RSA",
+                Some(match h {
+                    Sha256 => &sig::RSA_PSS_2048_8192_SHA256,
+                    Sha384 => &sig::RSA_PSS_2048_8192_SHA384,
+                    Sha512 => &sig::RSA_PSS_2048_8192_SHA512,
+                }),
+            ),
+            SigAlg::Ecdsa(h) => (
+                KeyKind::Ecdsa,
+                "ECDSA",
+                match (curve, h) {
+                    (OID_P256, Sha256) => Some(&sig::ECDSA_P256_SHA256_ASN1),
+                    (OID_P256, Sha384) => Some(&sig::ECDSA_P256_SHA384_ASN1),
+                    (OID_P256, Sha512) => Some(&sig::ECDSA_P256_SHA512_ASN1),
+                    (OID_P384, Sha256) => Some(&sig::ECDSA_P384_SHA256_ASN1),
+                    (OID_P384, Sha384) => Some(&sig::ECDSA_P384_SHA384_ASN1),
+                    (OID_P384, Sha512) => Some(&sig::ECDSA_P384_SHA512_ASN1),
+                    (OID_P521, Sha256) => Some(&sig::ECDSA_P521_SHA256_ASN1),
+                    (OID_P521, Sha384) => Some(&sig::ECDSA_P521_SHA384_ASN1),
+                    (OID_P521, Sha512) => Some(&sig::ECDSA_P521_SHA512_ASN1),
+                    _ => None,
+                },
+            ),
         };
-        rdns = after;
-        let mut attrs = set;
-        while !attrs.is_empty() {
-            let Some((_, attr, after)) = tlv(attrs) else {
-                break;
-            };
-            attrs = after;
-            if let Some((0x06, oid, rest)) = tlv(attr) {
-                if oid == [0x55, 0x04, 0x03] {
-                    if let Some((_, v, _)) = tlv(rest) {
-                        return String::from_utf8_lossy(v).into_owned();
-                    }
-                }
-            }
-        }
+    if wants != kind {
+        let has = match kind {
+            KeyKind::Rsa => "*rsa.PublicKey",
+            KeyKind::Ecdsa => "*ecdsa.PublicKey",
+            KeyKind::Ed25519 => "ed25519.PublicKey",
+        };
+        return Err(format!(
+            "x509: signature algorithm specifies an {name} public key, but have public key of type {has}"
+        ));
     }
-    String::new()
-}
-
-/// go's `CheckSignatureFrom`: the failure's text, or `Ok`.
-fn check_signature_from(
-    c: &Cert<'_>,
-    parent: &Cert<'_>,
-    algs: &rustls::crypto::WebPkiSupportedAlgorithms,
-) -> Result<(), String> {
-    let violation =
-        "x509: invalid signature: parent certificate cannot sign this kind of certificate";
-    if (parent.version3 && !parent.bc_valid) || (parent.bc_valid && !parent.is_ca) {
-        return Err(violation.to_string());
-    }
-    if parent.key_usage != 0 && parent.key_usage & KEY_CERT_SIGN == 0 {
-        return Err(violation.to_string());
-    }
-    // the provider's identifiers are the `AlgorithmIdentifier` contents or
-    // the whole element, depending on the version
-    let same =
-        |id: &[u8], der: &[u8]| id == der || tlv(der).is_some_and(|(_, content, _)| id == content);
-    let alg = algs.all.iter().find(|a| {
-        same(a.signature_alg_id().as_ref(), c.sig_alg)
-            && same(a.public_key_alg_id().as_ref(), parent.spki_alg)
-    });
-    let Some(alg) = alg else {
-        return Err("x509: cannot verify signature: algorithm unimplemented".to_string());
+    let Some(verifier) = verifier else {
+        return refuse(UNIMPLEMENTED);
     };
-    alg.verify_signature(parent.public_key, c.tbs, c.signature)
-        .map_err(|_| {
-            // go's texts by public key algorithm
-            const ECDSA: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
-            const RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
-            let alg_oid = tlv(parent.spki_alg)
-                .and_then(|(_, b, _)| tlv(b))
-                .map(|(_, o, _)| o);
-            match alg_oid {
-                Some(o) if o == ECDSA => "x509: ECDSA verification failure".to_string(),
-                Some(o) if o == RSA => "crypto/rsa: verification error".to_string(),
-                _ => "x509: signature verification failure".to_string(),
-            }
+    UnparsedPublicKey::new(verifier, parent.public_key)
+        .verify(c.tbs, c.signature)
+        .or_else(|_| {
+            refuse(match kind {
+                KeyKind::Rsa => "crypto/rsa: verification error",
+                KeyKind::Ecdsa => "x509: ECDSA verification failure",
+                KeyKind::Ed25519 => "x509: Ed25519 verification failure",
+            })
         })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Leaf,
-    Intermediate,
-    Root,
-}
-
-/// go's `isValid`: the period, the CA flag, the path length, and what this
-/// module cannot judge (refused).
-fn is_valid(c: &Cert<'_>, kind: Kind, below: usize, now: i64) -> Result<(), String> {
+/// go's `isValid` of a certificate above `chain`, and what this module cannot
+/// judge.
+fn is_valid(c: &Cert<'_>, root: bool, chain: usize, now: i64) -> Result<(), Refusal> {
     if c.unhandled_critical {
         return Err("x509: unhandled critical extension".to_string());
     }
-    if let Some(e) = validity_error(
-        &crate::x509_leaf::Leaf {
-            not_before: c.not_before,
-            not_after: c.not_after,
-            ..Default::default()
-        },
-        now,
-    ) {
+    if let Some(e) = c.validity_error(now) {
         return Err(e);
     }
-    if kind != Kind::Leaf && c.has_name_constraints {
+    if c.has_name_constraints {
         return Err("x509: name constraints are not supported".to_string());
     }
-    if kind == Kind::Intermediate && !(c.bc_valid && c.is_ca) {
+    if !root && !(c.bc_valid && c.is_ca) {
         return Err("x509: certificate is not authorized to sign other certificates".to_string());
     }
-    if let Some(max) = c.max_path_len {
-        // `len(currentChain) - 1`: the chain below this certificate, less its
-        // leaf
-        if (below.saturating_sub(1)) as u64 > max && below > 0 {
-            return Err("x509: too many intermediates for path length constraint".to_string());
-        }
+    if c.max_path_len.is_some_and(|max| (chain - 1) as u64 > max) {
+        return Err("x509: too many intermediates for path length constraint".to_string());
     }
     Ok(())
 }
 
-/// Every chain from `chain`'s last certificate to a root.
-#[allow(clippy::too_many_arguments)]
-fn build<'a>(
-    chain: &mut Vec<&'a Cert<'a>>,
+/// go's `alreadyInChain`: the same subject, key and alternative names.
+fn already_in_chain(candidate: &Cert<'_>, chain: &[&Cert<'_>]) -> bool {
+    for c in chain {
+        if candidate.subject != c.subject || candidate.spki != c.spki {
+            continue;
+        }
+        match (candidate.san, c.san) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if a == b => return true,
+            (Some(_), Some(_)) => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// go's `findPotentialParents`: those named as the issuer, the likeliest by
+/// their key id first.
+fn potential_parents<'a>(pool: &'a [Cert<'a>], cert: &Cert<'_>) -> Vec<&'a Cert<'a>> {
+    let mut found: Vec<&Cert<'_>> = pool.iter().filter(|c| c.subject == cert.issuer).collect();
+    found.sort_by_key(|c| {
+        if c.subject_key_id == cert.authority_key_id {
+            0
+        } else if c.subject_key_id.is_empty() || cert.authority_key_id.is_empty() {
+            1
+        } else {
+            2
+        }
+    });
+    found
+}
+
+struct Search<'a> {
     roots: &'a [Cert<'a>],
     inters: &'a [Cert<'a>],
     now: i64,
-    algs: &rustls::crypto::WebPkiSupportedAlgorithms,
-    hint: &mut Option<(String, String)>,
-    out: &mut Vec<Vec<&'a Cert<'a>>>,
-) {
-    let cur = *chain.last().expect("a chain has its leaf");
-    if chain.len() > 100 {
-        return;
-    }
-    for (kind, pool) in [(Kind::Root, roots), (Kind::Intermediate, inters)] {
-        for cand in pool.iter().filter(|p| p.subject == cur.issuer) {
-            if chain.iter().any(|c| c.der == cand.der) {
-                continue;
-            }
-            let fail = |e: String, hint: &mut Option<(String, String)>| {
-                if hint.is_none() {
-                    *hint = Some((e, common_name(cand.subject)));
+    signature_checks: usize,
+    found: Vec<Vec<&'a Cert<'a>>>,
+}
+
+impl<'a> Search<'a> {
+    /// go's `buildChains` from the end of `chain`: the chains go into `found`.
+    fn build(&mut self, chain: &mut Vec<&'a Cert<'a>>) -> Result<(), Refusal> {
+        let cur = chain[chain.len() - 1];
+        let before = self.found.len();
+        // the first candidate that failed, and what the last one did
+        let mut hint = None;
+        let mut last = Ok(());
+        'candidates: for (root, pool) in [(true, self.roots), (false, self.inters)] {
+            for candidate in potential_parents(pool, cur) {
+                self.signature_checks += 1;
+                if self.signature_checks > MAX_SIGNATURE_CHECKS {
+                    last = Err(LIMIT.to_string());
+                    break 'candidates;
                 }
-            };
-            if let Err(e) = check_signature_from(cur, cand, algs) {
-                fail(e, hint);
-                continue;
+                if key_kind(candidate).is_none() || already_in_chain(candidate, chain) {
+                    continue;
+                }
+                if let Err(e) = check_signature_from(cur, candidate) {
+                    hint.get_or_insert((e, candidate));
+                    continue;
+                }
+                last = is_valid(candidate, root, chain.len(), self.now);
+                if let Err(e) = &last {
+                    hint.get_or_insert((e.clone(), candidate));
+                    continue;
+                }
+                chain.push(candidate);
+                if root {
+                    self.found.push(chain.clone());
+                } else {
+                    last = self.build(chain);
+                }
+                chain.pop();
+                if last.as_ref().is_err_and(|e| e == LIMIT) {
+                    break 'candidates;
+                }
             }
-            if let Err(e) = is_valid(cand, kind, chain.len(), now) {
-                fail(e, hint);
-                continue;
-            }
-            chain.push(cand);
-            if kind == Kind::Root {
-                out.push(chain.clone());
-            } else {
-                build(chain, roots, inters, now, algs, hint, out);
-            }
-            chain.pop();
         }
+        if self.found.len() > before {
+            return Ok(());
+        }
+        last?;
+        let mut text = "x509: certificate signed by unknown authority".to_string();
+        if let Some((why, who)) = hint {
+            text += &format!(
+                " (possibly because of {} while trying to verify candidate authority certificate {})",
+                go_quote(&why),
+                go_quote(&who.display_name())
+            );
+        }
+        Err(text)
     }
 }
 
 /// go's `checkChainForKeyUsage` for a `ServerAuth` request.
-fn chain_allows_server_auth(chain: &[&Cert<'_>]) -> bool {
-    chain.iter().all(|c| match &c.eku {
-        None => true,
-        Some(list) if list.is_empty() => true,
-        Some(list) => list.iter().any(|o| *o == EKU_SERVER_AUTH || *o == EKU_ANY),
-    })
+fn allows_server_auth(chain: &[&Cert<'_>]) -> bool {
+    chain
+        .iter()
+        .all(|c| c.eku.is_empty() || (c.eku.iter()).any(|o| *o == EKU_SERVER_AUTH || *o == EKU_ANY))
 }
 
-/// go's `Verify` of a leaf that is a certificate authority, after the
-/// period and the name were checked: `Ok` when a chain to one of `roots`
-/// exists whose certificates all allow server authentication.
+fn distrusted(c: &Cert<'_>) -> bool {
+    DISTRUSTED.contains(&hex::encode(sha2::Sha256::digest(c.spki)).as_str())
+}
+
+/// go's `Verify` of a leaf that is a certificate authority, after
+/// [`Cert::leaf_error`]: `Ok` when a chain to one of `roots` exists whose
+/// certificates all allow server authentication.
 pub fn verify_ca_leaf(
     leaf: &[u8],
     intermediates: &[&[u8]],
     roots: &[&[u8]],
     now: i64,
-    algs: &rustls::crypto::WebPkiSupportedAlgorithms,
-) -> Result<(), ChainError> {
-    let unknown = || ChainError::Unknown(None);
-    let leaf_cert = parse(leaf).ok_or_else(unknown)?;
-    if is_valid(&leaf_cert, Kind::Leaf, 0, now).is_err() {
-        return Err(unknown());
+) -> Result<(), Refusal> {
+    let leaf_cert = Cert::parse(leaf).ok_or("x509: malformed certificate")?;
+    // certificates that do not parse are not candidates; a pool has each once
+    fn pool<'a>(ders: &[&'a [u8]]) -> Vec<Cert<'a>> {
+        let mut seen = std::collections::HashSet::new();
+        ders.iter()
+            .filter(|d| seen.insert(**d))
+            .filter_map(|d| Cert::parse(d))
+            .collect()
     }
-    // certificates that do not parse are not candidates
-    let roots: Vec<Cert<'_>> = roots.iter().filter_map(|d| parse(d)).collect();
-    let inters: Vec<Cert<'_>> = intermediates.iter().filter_map(|d| parse(d)).collect();
-    let mut chains: Vec<Vec<&Cert<'_>>> = Vec::new();
-    let mut hint = None;
+    let (roots, inters) = (pool(roots), pool(intermediates));
+    let mut search = Search {
+        roots: &roots,
+        inters: &inters,
+        now,
+        signature_checks: 0,
+        found: Vec::new(),
+    };
     if roots.iter().any(|r| r.der == leaf) {
         // go: a leaf that is a root is a chain of its own
-        chains.push(vec![&leaf_cert]);
+        search.found.push(vec![&leaf_cert]);
     } else {
-        let mut chain = vec![&leaf_cert];
-        build(
-            &mut chain,
-            &roots,
-            &inters,
-            now,
-            algs,
-            &mut hint,
-            &mut chains,
-        );
+        search.build(&mut vec![&leaf_cert])?;
     }
-    if chains.is_empty() {
-        return Err(ChainError::Unknown(hint));
+    let mut incompatible = false;
+    for chain in &search.found {
+        if !allows_server_auth(chain) {
+            incompatible = true;
+        } else if !chain.iter().any(|c| distrusted(c)) {
+            return Ok(());
+        }
     }
-    if chains.iter().any(|c| chain_allows_server_auth(c)) {
-        Ok(())
+    Err(if incompatible {
+        "x509: certificate specifies an incompatible key usage"
     } else {
-        Err(ChainError::IncompatibleUsage)
+        "x509: no valid chains built"
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn error_texts_like_go() {
-        assert_eq!(
-            ChainError::Unknown(None).text(),
-            "x509: certificate signed by unknown authority"
-        );
-        assert_eq!(
-            ChainError::Unknown(Some(("x509: ECDSA verification failure".into(), "ca".into())))
-                .text(),
-            "x509: certificate signed by unknown authority (possibly because of \"x509: ECDSA verification failure\" while trying to verify candidate authority certificate \"ca\")"
-        );
-        assert_eq!(
-            ChainError::IncompatibleUsage.text(),
-            "x509: certificate specifies an incompatible key usage"
-        );
-    }
-
-    #[test]
-    fn garbage_is_refused() {
-        let provider = rustls::crypto::aws_lc_rs::default_provider();
-        let algs = provider.signature_verification_algorithms;
-        assert_eq!(
-            verify_ca_leaf(b"nope", &[], &[], 0, &algs),
-            Err(ChainError::Unknown(None))
-        );
-    }
+    .to_string())
 }

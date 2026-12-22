@@ -90,13 +90,13 @@ impl WalletDriver {
     pub fn new(cfg: WalletDriverConfig) -> Result<Self> {
         if !cfg.allow_unsafe_scrypt {
             if (cfg.scrypt_params.scrypt_n as u32) < MIN_SCRYPT_N {
-                return Err(Error::ScryptTooWeak("N"));
+                return Err(Error::ScryptTooWeak("N", MIN_SCRYPT_N));
             }
             if (cfg.scrypt_params.scrypt_r as u32) < MIN_SCRYPT_R {
-                return Err(Error::ScryptTooWeak("R"));
+                return Err(Error::ScryptTooWeak("R", MIN_SCRYPT_R));
             }
             if (cfg.scrypt_params.scrypt_p as u32) < MIN_SCRYPT_P {
-                return Err(Error::ScryptTooWeak("P"));
+                return Err(Error::ScryptTooWeak("P", MIN_SCRYPT_P));
             }
         }
         maybe_make_wallets_dir(&cfg.wallets_dir)?;
@@ -524,7 +524,7 @@ mod tests {
         let mut cfg = weak_driver_cfg(dir.path());
         cfg.allow_unsafe_scrypt = false;
         let err = WalletDriver::new(cfg).unwrap_err();
-        assert!(matches!(err, Error::ScryptTooWeak(_)), "got {err:?}");
+        assert!(matches!(err, Error::ScryptTooWeak(..)), "got {err:?}");
     }
 
     #[test]

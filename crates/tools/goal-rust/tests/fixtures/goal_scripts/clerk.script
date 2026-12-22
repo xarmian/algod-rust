@@ -1,0 +1,580 @@
+== send: flag checks before any request
+clerk send -a 5 -f <A1> -t <A2> --note n -s
+clerk send -a 5 -f <A1> -t <A2> --note n --msig-params "1 <A1> <A2>"
+clerk send -a 5 -f <A1> -t <A2> --note n --validrounds 5 --lastvalid 9
+clerk send -a 5 -f <A1> -t <A2> --note n --validrounds 0
+clerk send -a 5 -t <A2> --note n -F a -P b
+clerk send -a 5 -t <A2> --note n -F a -L b
+clerk send -a 5 -t <A2> --note n -L a -P b
+clerk send -a 5 -t <A2> --note n -F nosuch.teal
+clerk send -a 5 -t <A2> --note n -P nosuch.tok
+clerk send -a 5 -t <A2> --note n -L nosuch.lsig
+!file bad.lsig garbage
+clerk send -a 5 -t <A2> --note n -L bad.lsig
+!file bad.teal "int 1\nfrob\nint x\n"
+clerk send -a 5 -t <A2> --note n -F bad.teal
+!file empty.teal ""
+clerk send -a 5 -t <A2> --note n -F empty.teal
+!file ok.teal "#pragma version 6\nint 1\n"
+clerk send -a 5 -t <A2> --note n -F ok.teal --argb64 "!!"
+clerk send -a 5 -t <A2> --note n -F ok.teal --argb64 AQ==,x
+clerk send -a 5 -f <A1> -t <A2> --noteb64 "%%"
+clerk send -a 5 -f <A1> -t <A2> --note n --lease "%%"
+clerk send -a 5 -f <A1> -t <A2> --note n --lease AQID
+clerk send -a 5 -f <A1> -t <A2> --note n --lease ""
+
+== send: files of unsigned transactions
+clerk send -a 5 -t <A2> --note n -o a.tx
+clerk send -a 5 -f <A1> -t <A2> --note n -o a.tx
+clerk send -a 5 -f <A1> -t <A2> --note n -o a.tx -c <A3>
+clerk send -a 0 -f <A1> -t <A2> --note n -o a.tx -c <A3> --rekey-to <A4> --lease BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc= --fee 0
+clerk send -a 5 -f <A1> -t <A2> --noteb64 AQID -o a.tx --firstvalid 3 --lastvalid 9
+clerk send -a 5 -f <A1> -t <A2> --noteb64 "" -o a.tx --firstvalid 3 --validrounds 9
+clerk send -a 5 -f <A1> -t <A2> --note "" -o a.tx --fee 12345
+clerk send -a 5 -f <A1> -t <A2> --note n -o a.tx --firstvalid 9 --lastvalid 3
+clerk send -a 5 -f <A1> -t <A2> --note n -o a.tx --validrounds 2000
+clerk send -a 5 -f <A1> -t <A2> --note n -o a.tx --firstvalid 1 --lastvalid 2000
+clerk send -a 5 -f nobody -t <A2> --note n -o a.tx
+clerk send -a 5 -f <A1> -t nobody --note n -o a.tx
+clerk send -a 5 -f <X1> -t <A2> --note n -o a.tx
+clerk send -a 5 -f <A1> -t <X2> --note n -o a.tx
+clerk send -a 5 -f <A1> -t "" --note n -o a.tx
+clerk send -a 5 -f <A1> -t <A2> --note n -o a.tx --firstvalid 18446744073709551615
+clerk send -a 5 -f <A1> -t <A2> --note n -o a.tx --firstvalid 18446744073709551615 --validrounds 1
+clerk send -a 5 -f <A1> -t <A2> --note n -o a.tx -c nobody
+clerk send -a 5 -f <A1> -t <A2> --note n -o a.tx --rekey-to nobody
+clerk send -a 5 -f <A1> -t <A2> --note n -o a.tx --rekey-to <A1>
+clerk send -a 5 -f <A1> -t <A2> --note n -o a.tx -c <A1>
+clerk send -a 5 -f <A1> -t <A2> --note n -o a.tx -S nobody
+clerk send -a 5 -f <A1> -t <A2> --note n -o a.tx -S <A1>
+clerk send -a 5 -f <A1> -t <A2> --note n -o a.tx -S <A3>
+clerk send -a 5 -f <A1> -t <A2> --note n -o nodir/a.tx
+clerk send -a 5 -f <A1> -t <A2> --note n -o -
+clerk send -a 5 -f <A1> -t <A2> --note n -o a.tx --salted
+!mkdir dir
+clerk send -a 5 -f <A1> -t <A2> --note n -o dir
+
+== send: multisig preimage
+clerk send -a 5 -f <A1> -t <A2> --note n -o m.tx --msig-params "1 <A1>"
+clerk send -a 5 -f <A1> -t <A2> --note n -o m.tx --msig-params "0 <A1> <A2>"
+clerk send -a 5 -f <A1> -t <A2> --note n -o m.tx --msig-params "256 <A1> <A2>"
+clerk send -a 5 -f <A1> -t <A2> --note n -o m.tx --msig-params "x <A1> <A2>"
+clerk send -a 5 -f <A1> -t <A2> --note n -o m.tx --msig-params "1 <A1> nobody"
+clerk send -a 5 -f <A1> -t <A2> --note n -o m.tx --msig-params "3 <A1> <A2>"
+clerk send -a 5 -f <A1> -t <A2> --note n -o m.tx --msig-params "2 <A1> <A2>"
+clerk inspect m.tx
+clerk send -a 5 -f <A1> -t <A2> --note n -o m.tx --msig-params " 2 <A1> <A2>"
+clerk send -a 5 -f <A1> -t <A2> --note n -o m.tx --msig-params ""
+
+== send: wallet
+!wallets
+clerk send -a 5 -t <A2> --note n -o a.tx
+clerk send -a 5 -f Unnamed-0 -t Unnamed-1 --note n -o a.tx -c Unnamed-2
+clerk send -a 5 -f Unnamed-2 -t <A2> --note n -o m.tx
+clerk inspect m.tx
+clerk send -a 5 -f <A1> -t <A2> --note n -s -o a.stx
+clerk send -a 5 -f <A1> -t <A2> --note n -s -o a.stx -S <A2>
+clerk inspect a.stx -t
+clerk send -a 5 -f <A1> -t <A2> --note n -s -o a.stx -S <A3>
+clerk send -a 5 -f <A3> -t <A2> --note n -s -o a.stx
+clerk send -a 5 -f <A3> -t <A2> --note n -s -o a.stx -w b
+clerk send -a 5 -f <A3> -t <A2> --note n -s -o a.stx -w nosuch
+clerk send -a 5 -f <A1> -t <A2> --note n -s -o a.stx --msig-params "2 <A2> <A1>"
+clerk inspect a.stx
+clerk send -a 5 -f <A1> -t <A2> --note n -s -o nodir/a.stx
+clerk send -a 5 -f <A1> -t <A2> --note n -S <A2> -N
+clerk send -a 5 -f <A1> -t <A2> --note n --fee 7 -N
+clerk send -a 5 -f Unnamed-2 -t <A2> --note n -N
+clerk send -a 5 -f <A1> -t <A2> --note n
+!answer POST /v2/transactions$ 400 '{"message":"overspend"}'
+clerk send -a 5 -f <A1> -t <A2> --note n
+
+== send: waiting for the round
+!wallets
+!once GET /v2/transactions/pending/ 200 '{"pool-error":"","txn":{"sig":"AA==","txn":{"type":"pay"}}}'
+!once GET /v2/status 200 '{"last-round":5}'
+!answer GET /v2/status 200 '{"last-round":6}'
+clerk send -a 5 -f <A1> -t <A2> --note n
+!answer GET /v2/transactions/pending/ 200 '{"pool-error":"","txn":{"sig":"AA==","txn":{"type":"pay"}}}'
+clerk send -a 5 -f <A1> -t <A2> --note n --firstvalid 1 --lastvalid 6
+!answer GET /v2/transactions/pending/ 200 '{"pool-error":"no \u0007 good","txn":{"sig":"AA==","txn":{"type":"pay"}}}'
+clerk send -a 5 -f <A1> -t <A2> --note n
+!answer GET /v2/transactions/pending/ 500 '{"message":"down"}'
+clerk send -a 5 -f <A1> -t <A2> --note n
+!answer GET /v2/status 500 '{"message":"down"}'
+clerk send -a 5 -f <A1> -t <A2> --note n
+
+== send: programs
+!file ok.teal "#pragma version 6\nint 1\n"
+!hex ok.tok 068101
+clerk send -a 5 -t <A2> --note n -F ok.teal -N
+clerk send -a 5 -t <A2> --note n -F ok.teal -N --salted
+clerk send -a 5 -t <A2> --note n -F ok.teal -N --argb64 AQ== --argb64 "" --argb64 AgM=
+clerk send -a 5 -f <A1> -t <A2> --note n -F ok.teal -o p.stx
+clerk send -a 5 -f <A1> -t <A2> --note n -F ok.teal -o p.stx --salted
+clerk send -a 5 -f <A1> -t <A2> --note n -F ok.teal -o p.stx -S <A3>
+clerk send -a 5 -f <A1> -t <A2> --note n -F ok.teal -o p.stx -S <A1>
+clerk send -a 5 -t <A2> --note n -P ok.tok -o p.stx
+clerk inspect p.stx
+clerk send -a 5 -t <A2> --note n -P ok.tok
+clerk send -a 5 -t <A2> --note n -P ok.tok -o p.stx --msig-params "2 <A2> <A1>"
+clerk inspect p.stx
+!hex empty.tok ""
+clerk send -a 5 -t <A2> --note n -P empty.tok -o p.stx
+clerk send -a 5 -f <A1> -t <A2> --note n -P empty.tok -o p.stx
+!stdin "#pragma version 6\nint 1\n"
+clerk send -a 5 -t <A2> --note n -F - -o p.stx
+!hex empty.lsig 80
+clerk send -a 5 -f <A1> -t <A2> --note n -L empty.lsig -o p.stx
+!hex plain.lsig 81a16cc403068101
+clerk send -a 5 -f <A1> -t <A2> --note n -L plain.lsig -o p.stx
+clerk send -a 5 -f <A1> -t <A2> --note n -L plain.lsig
+!hex new.lsig 81a16cc403638101
+clerk send -a 5 -f <A1> -t <A2> --note n -L new.lsig -o p.stx
+clerk send -a 5 -f <A1> -t <A2> --note n -L plain.lsig -o p.stx --argb64 AQ== -S <A3>
+!answer GET /v2/transactions/params$ 200 '{"consensus-version":"bogus","fee":0,"genesis-hash":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","genesis-id":"v1","last-round":5,"min-fee":1000}'
+clerk send -a 5 -f <A1> -t <A2> --note n -L plain.lsig -o p.stx
+
+== send: a delegated program
+!wallets
+!file ok.teal "#pragma version 6\narg 0\nbtoi\n"
+clerk compile -s -a <A1> ok.teal -o d.lsig
+clerk send -a 5 -f <A1> -t <A2> --note n -L d.lsig -o p.stx --argb64 AQ==
+clerk inspect p.stx
+clerk send -a 5 -f <A1> -t <A2> --note n -L d.lsig -N
+clerk send -a 5 -f <A2> -t <A1> --note n -L d.lsig -o p.stx
+clerk send -a 5 -f <A2> -t <A1> --note n -L d.lsig -o p.stx -S <A1>
+clerk send -a 5 -f <A1> -t <A2> --note n -L d.lsig -o p.stx --salted
+
+== send: suggested parameters
+!answer GET /v2/transactions/params$ 200 '{"consensus-version":"bogus","fee":0,"genesis-hash":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","genesis-id":"v1","last-round":5,"min-fee":1000}'
+clerk send -a 5 -f <A1> -t <A2> --note n -o a.tx
+!answer GET /v2/transactions/params$ 200 '{"consensus-version":"future","fee":10,"genesis-hash":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","genesis-id":"v1","last-round":0,"min-fee":1000}'
+clerk send -a 5 -f <A1> -t <A2> --note n -o a.tx
+!answer GET /v2/transactions/params$ 200 '{"consensus-version":"future","fee":10,"genesis-hash":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","genesis-id":"","last-round":70000,"min-fee":0}'
+clerk send -a 5 -f <A1> -t <A2> --note n -o a.tx
+!answer GET /v2/transactions/params$ 200 '{"consensus-version":"https://github.com/algorandfoundation/specs/tree/abd3d4823c6f77349fc04c3af7b1e99fe4df699f","fee":0,"genesis-hash":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","genesis-id":"v1","last-round":70000,"min-fee":1000}'
+clerk send -a 5 -f <A1> -t <A2> --note n -o a.tx
+!file consensus.json '{"bogus":'
+clerk send -a 5 -f <A1> -t <A2> --note n -o a.tx
+!file consensus.json '{"bogus":{"MaxTxnLife":77}}'
+!answer GET /v2/transactions/params$ 200 '{"consensus-version":"bogus","fee":0,"genesis-hash":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","genesis-id":"v1","last-round":5,"min-fee":1000}'
+clerk send -a 5 -f <A1> -t <A2> --note n -o a.tx
+
+== group and split
+clerk send -a 1 -f <A1> -t <A2> --note 1 -o 1.tx
+clerk send -a 2 -f <A2> -t <A1> --note 2 -o 2.tx
+!cat 12.tx 1.tx 2.tx
+clerk group -i 12.tx -o g.tx
+clerk group -i g.tx -o g2.tx
+clerk inspect g.tx -t
+clerk split -i g.tx -o s.tx
+clerk split -i g.tx -o s
+clerk split -i g.tx -o nodir/s.x.tx
+clerk split -i nosuch -o s.tx
+clerk group -i nosuch -o g.tx
+clerk group -i 12.tx -o nodir/g.tx
+!file junk xyz
+clerk group -i junk -o g.tx
+clerk split -i junk -o j.tx
+clerk inspect junk
+clerk inspect nosuch
+clerk inspect 1.tx 2.tx nosuch
+clerk inspect 1.tx junk
+clerk inspect
+!cat cut.tx 1.tx 2.tx
+!cut cut.tx 300
+clerk inspect cut.tx
+clerk split -i cut.tx -o c.tx
+!file empty ""
+clerk group -i empty -o e.tx
+clerk split -i empty -o e.tx
+clerk inspect empty
+clerk send -a 1 -f <A1> -t <A2> --note 1 -o m.tx --msig-params "1 <A2> <A1>"
+clerk group -i m.tx -o g.tx
+!file ok.teal "#pragma version 6\nint 1\n"
+clerk send -a 1 -t <A2> --note 1 -o p.tx -F ok.teal
+clerk group -i p.tx -o g.tx
+clerk send -a 1 -t <A2> --note 1 -o p.tx -F ok.teal --salted
+clerk group -i p.tx -o -
+
+== sign
+!wallets
+clerk send -a 1 -f <A1> -t <A2> --note 1 -o 1.tx
+clerk send -a 2 -f <A2> -t <A1> --note 2 -o 2.tx
+clerk send -a 3 -f <A3> -t <A1> --note 3 -o 3.tx
+!cat 12.tx 1.tx 2.tx
+clerk group -i 12.tx -o g.tx
+clerk sign -i g.tx -o g.stx
+clerk inspect g.stx
+clerk sign -i 1.tx -o 1.tx
+clerk group -i 1.tx -o x.tx
+clerk sign -i 2.tx -o 2.stx -S <A1>
+clerk inspect 2.stx
+clerk sign -i 2.tx -o 2.stx -S <A2>
+clerk sign -i 2.tx -o 2.stx -S <A3>
+clerk sign -i 2.tx -o 2.stx -S nobody
+clerk sign -i 3.tx -o 3.stx
+clerk sign -i 3.tx -o 3.stx -w b
+clerk sign -i 3.tx -o 3.stx -w nosuch
+clerk sign -i nosuch -o x.stx
+!file junk xyz
+clerk sign -i junk -o x.stx
+clerk sign -i 2.tx -o nodir/x.stx
+clerk sign -i 2.tx -o -
+!file empty ""
+clerk sign -i empty -o e.stx
+!file ok.teal "#pragma version 6\nint 1\n"
+!hex plain.lsig 81a16cc403068101
+clerk sign -i 2.tx -o p.stx -p ok.teal -L plain.lsig
+clerk sign -i 2.tx -o p.stx -p nosuch
+clerk sign -i 2.tx -o p.stx -L nosuch
+clerk sign -i 2.tx -o p.stx -L junk
+clerk sign -i 2.tx -o p.stx -p ok.teal
+clerk sign -i 2.tx -o p.stx -p ok.teal -S nobody
+clerk sign -i 2.tx -o p.stx -p ok.teal -S <A2>
+clerk sign -i 2.tx -o p.stx -p ok.teal -S <A3>
+clerk sign -i 2.tx -o p.stx -L plain.lsig --salted
+clerk sign -i 2.tx -o p.stx -L plain.lsig -P bogus
+clerk send -a 1 -t <A2> --note 1 -o p.tx -F ok.teal
+clerk sign -i p.tx -o p.stx -p ok.teal
+clerk sign -i p.tx -o p.stx -p ok.teal --argb64 AQ== -P https://github.com/algorandfoundation/specs/tree/abd3d4823c6f77349fc04c3af7b1e99fe4df699f
+clerk sign -i p.tx -o p.stx -p ok.teal --argb64 "?"
+clerk send -a 1 -t <A2> --note 1 -o p.tx -F ok.teal --salted
+clerk sign -i p.tx -o p.stx -p ok.teal --salted
+clerk sign -i p.tx -o p.stx -p ok.teal
+!cat pj.tx p.tx junk
+clerk sign -i pj.tx -o p.stx -p ok.teal
+clerk sign -i junk -o p.stx -p ok.teal
+!cat p2.tx p.tx 2.tx
+clerk sign -i p2.tx -o p.stx -p ok.teal
+!hex empty.lsig 80
+clerk sign -i 2.tx -o p.stx -L empty.lsig
+!answer GET /v2/transactions/params$ 500 '{"message":"down"}'
+clerk send -a 1 -f <A1> -t <A2> --note 1 -o 1.tx
+clerk sign -i p.tx -o p.stx -p ok.teal
+
+== sign without a data dir
+!file ok.teal "#pragma version 6\nint 1\n"
+clerk send -a 1 -t <A2> --note 1 -o p.tx -F ok.teal
+!raw clerk sign -i p.tx -o p.stx -p ok.teal
+!raw -d <DD> -d <HOME> clerk sign -i p.tx -o p.stx -p ok.teal
+!raw clerk sign -i p.tx -o p.stx
+!raw clerk send -a 1 -f <A1> -t <A2> --note 1 -o p.tx
+!raw -d <DD> -d <HOME> clerk send -a 1 -f <A1> -t <A2> --note 1 -o p.tx
+!raw clerk rawsend -f p.tx
+!raw clerk compile -s ok.teal
+!raw clerk multisig sign -a <A1> -t p.tx
+!raw clerk multisig signprogram -a <A1> -p ok.teal
+!rm algod.net
+clerk sign -i p.tx -o p.stx -p ok.teal
+
+== rawsend
+clerk rawsend -f nosuch
+!file junk xyz
+clerk rawsend -f junk
+!file empty ""
+clerk rawsend -f empty
+clerk send -a 1 -f <A1> -t <A2> --note 1 -o 1.tx
+clerk send -a 2 -f <A2> -t <A1> --note 2 -o 2.tx
+!cat 11.tx 1.tx 1.tx
+clerk rawsend -f 11.tx
+!cat 12.tx 1.tx 2.tx
+clerk group -i 12.tx -o g.tx
+clerk rawsend -f g.tx -N
+!cat g1.tx g.tx 1.tx
+clerk rawsend -f g1.tx -N
+clerk rawsend -f 1.tx
+!answer POST /v2/transactions$ 400 '{"message":"overspend \u0007"}'
+clerk rawsend -f g1.tx
+clerk rawsend -f g1.tx
+clerk rawsend -f g1.tx -r other.rej
+clerk rawsend -f g1.tx -r nodir/other.rej
+clerk rawsend -f g1.tx -N -r no.rej
+
+== rawsend: waiting for the round
+clerk send -a 1 -f <A1> -t <A2> --note 1 -o 1.tx
+!once GET /v2/transactions/pending/ 200 '{"pool-error":"","txn":{"sig":"AA==","txn":{"type":"pay"}}}'
+!once GET /v2/status 200 '{"last-round":5}'
+!answer GET /v2/status 200 '{"last-round":6}'
+clerk rawsend -f 1.tx
+!once GET /v2/transactions/pending/ 200 '{"pool-error":"no good","txn":{"sig":"AA==","txn":{"type":"pay"}}}'
+clerk rawsend -f 1.tx
+!once GET /v2/transactions/pending/ 500 '{"message":"down"}'
+clerk rawsend -f 1.tx -r 2.rej
+!answer GET /v2/status 500 '{"message":"down"}'
+clerk rawsend -f 1.tx
+
+== multisig
+!wallets
+clerk send -a 1 -f Unnamed-2 -t <A2> --note 1 -o m.tx
+clerk send -a 1 -f <A1> -t <A2> --note 1 -o 1.tx
+clerk multisig sign -t m.tx
+clerk multisig sign -t m.tx -a <A1> -n
+clerk multisig sign -t nosuch -a <A1>
+!file junk xyz
+clerk multisig sign -t junk -a <A1>
+clerk multisig sign -t m.tx -n
+!cat m1.tx m.tx
+!cat m2.tx m.tx
+clerk multisig sign -t m1.tx -a <A1>
+clerk multisig sign -t m2.tx -a <A2>
+clerk inspect m1.tx
+clerk multisig merge -o m.stx m1.tx m2.tx
+clerk inspect m.stx
+clerk multisig sign -t m.stx -a <A1>
+clerk multisig sign -t m.tx -a <A3>
+clerk multisig sign -t m.tx -a nobody
+clerk multisig sign -t 1.tx -a <A1>
+clerk multisig sign -t 1.tx -n
+clerk multisig sign -t m.tx -a <A1> -w nosuch
+clerk multisig merge -o x.stx
+clerk multisig merge -o x.stx nosuch
+clerk multisig merge -o x.stx junk
+clerk multisig merge -o x.stx m1.tx
+clerk multisig merge -o nodir/x.stx m1.tx
+clerk multisig merge -o x.stx m1.tx 1.tx
+clerk multisig merge -o x.stx 1.tx 1.tx
+!cat m11.tx m1.tx m1.tx
+clerk multisig merge -o x.stx m1.tx m11.tx
+clerk send -a 5 -f <A1> -t <A2> --note n -o r.tx --msig-params "1 <A1> <A2>"
+clerk multisig sign -t r.tx -a <A2>
+clerk inspect r.tx
+clerk send -a 5 -f <A1> -t <A2> --note n -o r2.tx --msig-params "2 <A1> <A2>"
+clerk multisig sign -t r2.tx -a <A2>
+!cat r1.tx r.tx
+clerk multisig merge -o x.stx r1.tx r2.tx
+!file empty ""
+clerk multisig sign -t empty -a <A1>
+clerk multisig merge -o x.stx empty
+
+== multisig signprogram
+!wallets
+!file ok.teal "#pragma version 6\nint 1\n"
+!file bad.teal "frob\n"
+!hex ok.tok 068101
+!hex plain.lsig 81a16cc403068101
+!file junk xyz
+clerk multisig signprogram -a <A1> -p ok.teal -L plain.lsig
+clerk multisig signprogram -a <A1> -p ok.teal -P ok.tok
+clerk multisig signprogram -a <A1> -L plain.lsig -P ok.tok
+clerk multisig signprogram -a <A1> -p nosuch
+clerk multisig signprogram -a <A1> -L nosuch
+clerk multisig signprogram -a <A1> -P nosuch
+clerk multisig signprogram -a <A1> -p bad.teal
+clerk multisig signprogram -a <A1> -L junk
+clerk multisig signprogram -a <A1> -p ok.teal
+clerk multisig signprogram -a <A1> -p ok.teal -A nobody
+clerk multisig signprogram -a <A1> -p ok.teal -A <A1>
+clerk multisig signprogram -a <A1> -p ok.teal -A <MSIG>
+clerk multisig signprogram -a nobody -p ok.teal -A <MSIG>
+clerk multisig signprogram -a <A3> -p ok.teal -A <MSIG>
+clerk multisig signprogram -a <A2> -L ok.teal.lsig
+clerk multisig signprogram -a <A2> -L ok.teal.lsig --legacy-msig
+clerk multisig signprogram -a <A2> -L ok.teal.lsig -o nodir/x
+clerk multisig signprogram -a <A1> -P ok.tok -A <MSIG> --legacy-msig -o leg.lsig
+clerk multisig signprogram -a <A2> -L leg.lsig
+clerk multisig signprogram -a <A2> -L leg.lsig --legacy-msig=false
+clerk multisig signprogram -a <A2> -L leg.lsig --legacy-msig=true -o leg2.lsig
+clerk compile -D ok.teal.lsig
+clerk compile -D leg2.lsig
+clerk sign -i nosuch -o x -L leg2.lsig
+!hex pq.lsig 82a16cc403068101a5707173696782a2706bc40101a3736368c4026631
+clerk multisig signprogram -a <A2> -L pq.lsig
+clerk compile -D pq.lsig
+clerk multisig signprogram -a <A1> -A <MSIG> -o none.lsig
+clerk multisig signprogram -a <A1> -P ok.tok -A <MSIG> -w nosuch
+!answer GET /v2/transactions/params$ 200 '{"consensus-version":"https://github.com/algorandfoundation/specs/tree/abd3d4823c6f77349fc04c3af7b1e99fe4df699f","fee":0,"genesis-hash":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","genesis-id":"v1","last-round":5,"min-fee":1000}'
+clerk multisig signprogram -a <A1> -P ok.tok -A <MSIG> -o old.lsig
+!answer GET /v2/transactions/params$ 500 '{"message":"down"}'
+clerk multisig signprogram -a <A1> -P ok.tok -A <MSIG> -o down.lsig
+clerk multisig signprogram -a <A1>
+clerk multisig signprogram -a <A1> -A <A1>
+
+== compile
+!file ok.teal "#pragma version 6\nint 1\n"
+!file warn.teal "#pragma version 6\nint 1\npushint 5\npop\nb next\nnext:\ntxna ApplicationArgs 0\npop\n"
+!file bad.teal "frob\nint x\n"
+!file one.teal "frob\n"
+!file empty.teal ""
+clerk compile
+clerk compile ok.teal
+clerk compile ok.teal -m
+clerk compile ok.teal -m -o -
+clerk compile ok.teal -o -
+clerk compile ok.teal -n
+clerk compile ok.teal -n -m -o x/../y
+clerk compile ok.teal -m -o ./out.tok
+!mkdir sub
+clerk compile ok.teal -m -o sub/out.tok
+clerk compile <DD>/ok.teal -m -o out.tok
+clerk compile sub/../ok.teal -m -o ../data/out.tok
+clerk compile ok.teal -o nodir/x
+clerk compile ok.teal -n -m -o nodir/x
+clerk compile warn.teal
+clerk compile bad.teal
+clerk compile one.teal
+clerk compile empty.teal
+clerk compile nosuch
+clerk compile sub
+!stdin "#pragma version 6\nint 1\n"
+clerk compile -
+!stdin "#pragma version 6\nint 1\n"
+clerk compile - -o std.tok -m
+!stdin "frob"
+clerk compile -
+clerk compile -D ok.teal.tok
+clerk compile -D ok.teal.tok -o dis.teal
+clerk compile -D ok.teal.tok -o nodir/dis.teal
+clerk compile -D nosuch
+!hex bad.tok ff01
+clerk compile -D bad.tok
+!hex cut.tok 0621
+clerk compile -D cut.tok
+!hex dup.teal 23707261676d612076657273696f6e20360a627974652030780a706f700a696e7420310a
+clerk compile dup.teal
+clerk compile ok.teal one.teal
+clerk compile -s ok.teal
+
+== compile warnings
+!file w1.teal "#pragma version 5\nint 1\nreturn\nlabel:\n"
+clerk compile w1.teal
+!file w2.teal "#pragma version 3\nint 1\nint 2\nstore 0\ngtxn 0 Accounts 1\n"
+clerk compile w2.teal
+!file w3.teal "#pragma version 8\n#pragma typetrack false\nint 1\ntxn ApplicationArgs\n"
+clerk compile w3.teal
+!file w4.teal "#pragma version 8\nmethod \"foo(uint65)void\"\npop\nmethod \"bar\"\npop\nint 1\n"
+clerk compile w4.teal
+!file w5.teal "#pragma version 8\nmethod \"foo(uint65)void\"\npop\nint 1\n"
+clerk compile w5.teal
+
+== tealsign
+!hex key.seed 0101010101010101010101010101010101010101010101010101010101010101
+!hex short.seed 0101
+!file ok.teal "#pragma version 6\nint 1\n"
+clerk send -a 1 -t <A2> --note 1 -o p.tx -F ok.teal
+clerk send -a 1 -t <A2> --note 1 -o ps.tx -F ok.teal --salted
+clerk send -a 1 -f <A1> -t <A2> --note 1 -o 1.tx
+!file junk xyz
+!file empty ""
+!file data "some data"
+clerk tealsign --keyfile key.seed --account <A1> --contract-addr <A2> --data-b64 AQID
+clerk tealsign --contract-addr <A2> --data-b64 AQID
+clerk tealsign --account <A1> --contract-addr <A2> --data-b64 AQID
+clerk tealsign --keyfile nosuch --contract-addr <A2> --data-b64 AQID
+clerk tealsign --keyfile key.seed --data-b64 AQID
+clerk tealsign --keyfile key.seed --contract-addr <A2> --lsig-txn p.tx --data-b64 AQID
+clerk tealsign --keyfile key.seed --contract-addr nobody --data-b64 AQID
+clerk tealsign --keyfile key.seed --contract-addr <A2>
+clerk tealsign --keyfile key.seed --contract-addr <A2> --data-b64 AQID --data-b32 AEBAG
+clerk tealsign --keyfile key.seed --contract-addr <A2> --data-b64 "%"
+clerk tealsign --keyfile key.seed --contract-addr <A2> --data-b32 "%"
+clerk tealsign --keyfile key.seed --contract-addr <A2> --data-b32 AEBAG
+clerk tealsign --keyfile key.seed --contract-addr <A2> --data-b32 AEBAG===
+clerk tealsign --keyfile key.seed --contract-addr <A2> --data-b64 AQID
+clerk tealsign --keyfile key.seed --contract-addr <A2> --data-file data
+clerk tealsign --keyfile key.seed --contract-addr <A2> --data-file nosuch
+clerk tealsign --keyfile key.seed --contract-addr <A2> --data-file empty
+clerk tealsign --keyfile key.seed --contract-addr <A2> --sign-txid
+clerk tealsign --keyfile key.seed --contract-addr <A2> --data-b64 AQID --set-lsig-arg-idx 1
+clerk tealsign --keyfile short.seed --contract-addr <A2> --data-b64 AQID
+clerk tealsign --keyfile key.seed --lsig-txn nosuch --sign-txid
+clerk tealsign --keyfile key.seed --lsig-txn junk --sign-txid
+clerk tealsign --keyfile key.seed --lsig-txn empty --sign-txid
+clerk tealsign --keyfile key.seed --lsig-txn 1.tx --sign-txid
+clerk tealsign --keyfile key.seed --lsig-txn p.tx --sign-txid
+clerk tealsign --keyfile key.seed --lsig-txn p.tx --sign-txid --set-lsig-arg-idx 1
+clerk tealsign --keyfile key.seed --lsig-txn ps.tx --sign-txid --set-lsig-arg-idx 0
+clerk tealsign --keyfile key.seed --lsig-txn p.tx --sign-txid --set-lsig-arg-idx 255
+clerk tealsign --keyfile key.seed --lsig-txn p.tx --sign-txid --set-lsig-arg-idx 256
+clerk tealsign --keyfile key.seed --lsig-txn p.tx --sign-txid --set-lsig-arg-idx -2
+!cat pp.tx p.tx 1.tx
+clerk tealsign --keyfile key.seed --lsig-txn pp.tx --sign-txid --set-lsig-arg-idx 0
+
+== simulate: flags
+clerk send -a 1 -f <A1> -t <A2> --note 1 -o 1.tx
+!file junk xyz
+clerk simulate
+clerk simulate -t 1.tx --request r.json
+clerk simulate -t 1.tx --allow-more-opcode-budget --extra-opcode-budget 5
+clerk simulate -t 1.tx --request-only-out r.json -o s.json
+clerk simulate --request r.json --request-only-out r2.json
+clerk simulate -t nosuch --request-only-out r.json
+clerk simulate -t junk --request-only-out r.json
+clerk simulate -t 1.tx --request-only-out r.json
+clerk simulate -t 1.tx --request-only-out nodir/r.json
+clerk simulate -t 1.tx --request-only-out r.json --round 7 --allow-empty-signatures --allow-more-logging --allow-more-opcode-budget --allow-unnamed-resources --full-trace
+clerk simulate -t 1.tx --request-only-out r.json --extra-opcode-budget 12 --trace --stack
+clerk simulate -t 1.tx --request-only-out r.json --extra-opcode-budget -12 --scratch --state
+clerk simulate -t 1.tx --request-only-out r.json --extra-opcode-budget 320001
+clerk simulate -t 1.tx --request-only-out -
+
+== simulate: answers
+clerk send -a 1 -f <A1> -t <A2> --note 1 -o 1.tx
+!file junk xyz
+clerk simulate -t 1.tx
+!answer POST /v2/transactions/simulate 400 '{"message":"bad \u0007 group"}'
+clerk simulate -t 1.tx
+!answer POST /v2/transactions/simulate 200 'junk'
+clerk simulate -t 1.tx
+!answer POST /v2/transactions/simulate 200 ''
+clerk simulate -t 1.tx
+!hex resp.mp 83aa6c6173742d726f756e6405aa74786e2d67726f75707390a776657273696f6e02
+!answer-file POST /v2/transactions/simulate 200 resp.mp
+clerk simulate -t 1.tx
+clerk simulate -t 1.tx --round 3 --allow-empty-signatures
+clerk simulate -t 1.tx -o s.json
+clerk simulate -t 1.tx -o nodir/s.json
+clerk simulate -t nosuch
+clerk simulate -t junk
+clerk simulate --request nosuch
+!file r.json '{"txn-groups":[]}'
+clerk simulate --request r.json
+clerk simulate --request junk -o s.json
+!answer POST /v2/transactions/simulate 401 '{"message":"no"}'
+clerk simulate --request r.json
+
+== simulate: a whole answer
+clerk send -a 1 -f <A1> -t <A2> --note 1 -o 1.tx
+!cat 11.tx 1.tx 1.tx
+clerk simulate -t 11.tx
+clerk simulate -t 11.tx --round 3 --allow-empty-signatures --allow-more-logging --allow-unnamed-resources --full-trace --extra-opcode-budget -7
+clerk simulate -t 11.tx --extra-opcode-budget 0 --state --scratch
+clerk simulate -t 11.tx --allow-more-opcode-budget --stack --trace
+!file empty ""
+clerk simulate -t empty
+clerk simulate -t empty --request-only-out -
+clerk simulate --request empty
+clerk simulate -t ""
+clerk simulate -t 1.tx -o ""
+
+== compile and sign
+!wallets
+!file ok.teal "#pragma version 6\nint 1\n"
+clerk compile -s ok.teal
+clerk compile -s ok.teal
+clerk compile -s ok.teal -o - -a Unnamed-0
+clerk compile -s ok.teal ok.teal -m
+clerk compile -s ok.teal -a <A3>
+clerk compile -s ok.teal -a nobody
+clerk compile -s ok.teal -w nosuch
+clerk compile -D ok.teal.tok
+clerk compile -D ok.teal.tok -o s.teal
+!hex args.lsig 82a361726793c401aac0c400a16cc403068101
+clerk compile -D args.lsig
+
+== inspect: multisigs
+!hex empty.tx 81a46d73696783a673756273696790a374687201a17601
+clerk inspect empty.tx
+!hex nil.tx 81a46d73696783a6737562736967c0a374687201a17601
+clerk inspect nil.tx
+!hex lsig.tx 81a46c7369678183a16cc403068101
+clerk inspect lsig.tx
+!hex lsig2.tx 81a46c73696782a16cc403068101a46d73696783a673756273696790a374687201a17601
+clerk inspect lsig2.tx
+!hex zero.tx 80
+clerk inspect zero.tx -t
+!hex prog.tx 81a46c73696781a16cc402ff01
+clerk inspect prog.tx
+!stdin ""
+clerk inspect -

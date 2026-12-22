@@ -89,7 +89,7 @@ pub fn run_salted_sign_with_options(opts: &SaltedSignOptions) -> Result<(), Stri
     let mut pos: usize = 0;
     let mut decoded_txns: usize = 0;
     while pos < txdata.len() {
-        let (mut stxn, advance) = decode_signed_txn_like_go(&txdata[pos..])
+        let (mut stxn, advance) = algo_codec::read_signed_txn_go(&txdata[pos..])
             .map_err(|e| format!("cannot decode transaction: {e}"))?;
         decoded_txns += 1;
 
@@ -127,69 +127,4 @@ pub fn run_salted_sign_with_options(opts: &SaltedSignOptions) -> Result<(), Stri
             opts.outfile.display()
         )
     })
-}
-
-/// One `SignedTxn` from the front of `bytes` as go's `Decode` reads it: the
-/// msgp-generated decoder's verdict and text (`algo_codec::decode_signed_txn_go`,
-/// issue #2555), then the value read by algod-rust's strict reader, which
-/// takes exactly the bytes go's decoder takes. Returns the value and the
-/// number of bytes it took.
-pub(super) fn decode_signed_txn_like_go(
-    bytes: &[u8],
-) -> Result<(SignedTransaction, usize), String> {
-    let used = algo_codec::decode_signed_txn_go(bytes)
-        .map_err(|e| String::from_utf8_lossy(&e.text()).into_owned())?;
-    let stxn = read_accepted_signed_txn(&bytes[..used])?;
-    Ok((stxn, used))
-}
-
-/// Read one `SignedTxn` that go's generated decoder accepted. go's
-/// `ReadMapKeyZC` also takes a key spelled as an array of uint8; the strict
-/// reader takes the string spellings (`str`, `bin`, `nil`) only, so a value it
-/// refuses is read again with its keys rewritten as strings.
-fn read_accepted_signed_txn(bytes: &[u8]) -> Result<SignedTransaction, String> {
-    let read = |bytes: &[u8]| {
-        let _strict = algo_types::strict_unknown_fields(bytes);
-        let mut cursor = bytes;
-        SignedTransaction::decode_from_reader(&mut cursor).map_err(|e| e.to_string())
-    };
-    read(bytes).or_else(|first| {
-        let mut cursor = bytes;
-        let value = rmpv::decode::read_value(&mut cursor).map_err(|_| first.clone())?;
-        let mut rewritten = Vec::with_capacity(bytes.len());
-        rmpv::encode::write_value(&mut rewritten, &string_keys(value)).map_err(|_| first)?;
-        read(&rewritten)
-    })
-}
-
-/// `value` with every map key that is an array of uint8 spelled as a string.
-fn string_keys(value: rmpv::Value) -> rmpv::Value {
-    use rmpv::Value;
-    match value {
-        Value::Map(pairs) => Value::Map(
-            pairs
-                .into_iter()
-                .map(|(k, v)| {
-                    let key = match k {
-                        Value::Array(items) => {
-                            let bytes: Option<Vec<u8>> = items
-                                .iter()
-                                .map(|i| i.as_u64().and_then(|n| u8::try_from(n).ok()))
-                                .collect();
-                            match bytes {
-                                Some(b) => {
-                                    Value::String(String::from_utf8_lossy(&b).into_owned().into())
-                                }
-                                None => Value::Array(items),
-                            }
-                        }
-                        other => other,
-                    };
-                    (key, string_keys(v))
-                })
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(items.into_iter().map(string_keys).collect()),
-        other => other,
-    }
 }

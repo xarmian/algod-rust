@@ -233,10 +233,13 @@ impl Inner {
     /// secret. Returns `(handle_id, secret)` on success.
     fn lookup_and_authorize(&self, token: &str) -> Result<(String, String)> {
         let (id, secret) = split_handle(token)?;
-        let handle = self.handles.get(&id).ok_or(Error::WalletHandleInvalid)?;
+        let handle = self
+            .handles
+            .get(&id)
+            .ok_or(Error::WalletHandleInvalid("handle does not exist"))?;
         let eq: bool = secret.as_bytes().ct_eq(handle.secret_hex.as_bytes()).into();
         if !eq {
-            return Err(Error::WalletHandleInvalid);
+            return Err(Error::WalletHandleInvalid("invalid token"));
         }
         Ok((id, secret))
     }
@@ -248,12 +251,12 @@ impl Inner {
 fn split_handle(token: &str) -> Result<(String, String)> {
     let (id, secret) = token
         .split_once(TOKEN_SEPARATOR)
-        .ok_or(Error::WalletHandleInvalid)?;
+        .ok_or(Error::WalletHandleInvalid("wrong number of token parts"))?;
     if id.len() != HANDLE_ID_HEX_LEN || !is_lower_hex(id) {
-        return Err(Error::WalletHandleInvalid);
+        return Err(Error::WalletHandleInvalid("invalid wallet handle id"));
     }
     if secret.len() != HANDLE_SECRET_HEX_LEN || !is_lower_hex(secret) {
-        return Err(Error::WalletHandleInvalid);
+        return Err(Error::WalletHandleInvalid("invalid wallet handle secret"));
     }
     Ok((id.to_string(), secret.to_string()))
 }
@@ -343,7 +346,7 @@ mod tests {
         assert_eq!(mgr.handle_count(), 0);
         assert!(matches!(
             mgr.auth_with_token(&token),
-            Err(Error::WalletHandleInvalid)
+            Err(Error::WalletHandleInvalid(_))
         ));
     }
 
@@ -358,7 +361,7 @@ mod tests {
             "0123456789abcdef.GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG", // non-hex secret
         ] {
             assert!(
-                matches!(mgr.auth_with_token(bad), Err(Error::WalletHandleInvalid)),
+                matches!(mgr.auth_with_token(bad), Err(Error::WalletHandleInvalid(_))),
                 "token {bad:?} must be rejected"
             );
         }
@@ -375,7 +378,7 @@ mod tests {
         let fake = format!("{id}.{}", "0".repeat(HANDLE_SECRET_HEX_LEN));
         assert!(matches!(
             mgr.auth_with_token(&fake),
-            Err(Error::WalletHandleInvalid)
+            Err(Error::WalletHandleInvalid(_))
         ));
     }
 

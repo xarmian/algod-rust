@@ -242,6 +242,32 @@ pub fn multisig_assemble(parts: &[MultisigSig]) -> Result<MultisigSig, Error> {
     Ok(combined)
 }
 
+/// Merge two multisigs of the same preimage. Mirrors `MultisigMerge` at
+/// `data/transactions/multisig.go:373`: parameters that differ are
+/// `errInvalidThreshold`, whichever of them it is, and two different signatures
+/// of one key are `errInvalidDuplicates`.
+pub fn multisig_merge(a: &MultisigSig, b: &MultisigSig) -> Result<MultisigSig, Error> {
+    if a.threshold != b.threshold || a.version != b.version || a.subsigs.len() != b.subsigs.len() {
+        return Err(Error::ThresholdsDoNotMatch);
+    }
+    if a.subsigs
+        .iter()
+        .zip(&b.subsigs)
+        .any(|(x, y)| x.public_key != y.public_key)
+    {
+        return Err(Error::KeysDoNotMatch);
+    }
+    let mut merged = a.clone();
+    for (x, y) in merged.subsigs.iter_mut().zip(&b.subsigs) {
+        if x.signature == [0u8; 64] {
+            x.signature = y.signature;
+        } else if y.signature != [0u8; 64] && y.signature != x.signature {
+            return Err(Error::InvalidDuplicates);
+        }
+    }
+    Ok(merged)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

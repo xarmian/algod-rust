@@ -1,0 +1,223 @@
+== asset create: files
+asset create --creator <A1> --total 100 -o x.tx --note n
+asset create --creator <A1> --total 100 --decimals 3 --defaultfrozen --unitname U --name N --asseturl http://a --assetmetadatab64 BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc= -o x.tx --note n --fee 5000 --rekey-to <A2> --firstvalid 3 --lastvalid 9
+asset create --creator <A1> --total 100 --assetmetadatab64 "%%" -o x.tx
+asset create --creator <A1> --total 100 --assetmetadatab64 AQID -o x.tx --note n
+asset create --creator <A1> --total 100 --assetmetadatab64 BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH -o x.tx
+asset create --creator <A1> --total 100 --manager <A2> --reserve <A3> --freezer <A4> --clawback <A5> -o x.tx --note n
+asset create --creator <A1> --total 100 --no-manager --no-reserve --no-freezer --no-clawback -o x.tx --note n
+asset create --creator <A1> --total 100 --manager <A2> --no-manager -o x.tx
+asset create --creator <A1> --total 100 --reserve <A2> --no-reserve -o x.tx
+asset create --creator <A1> --total 100 --freezer <A2> --no-freezer -o x.tx
+asset create --creator <A1> --total 100 --clawback <A2> --no-clawback -o x.tx
+asset create --creator <A1> --total 100 --manager "" --reserve "" --freezer "" --clawback "" -o x.tx --note n
+asset create --creator <A1> --total 100 --manager nobody -o x.tx
+asset create --creator <A1> --total 100 --reserve <X2> -o x.tx
+asset create --creator <A1> --total 100 --freezer nobody -o x.tx
+asset create --creator <A1> --total 100 --clawback nobody -o x.tx
+asset create --creator nobody --total 100 -o x.tx
+asset create --creator <A1> --total 100 --decimals 19 -o x.tx --note n
+asset create --creator <A1> --total 100 --decimals 20 -o x.tx
+asset create --creator <A1> --total 100 --unitname 123456789 -o x.tx
+asset create --creator <A1> --total 100 --name 123456789012345678901234567890123 -o x.tx
+asset create --creator <A1> --total 100 --asseturl 1234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567 -o x.tx
+asset create --creator <A1> --total 0 -o x.tx --note n
+asset create --creator <A1> --total 100 --validrounds 5 --lastvalid 9 -o x.tx
+asset create --creator <A1> --total 100 --validrounds 0 -o x.tx
+asset create --creator <A1> --total 100 --firstvalid 9 --lastvalid 3 -o x.tx
+asset create --creator <A1> --total 100 --noteb64 "%%" -o x.tx
+asset create --creator <A1> --total 100 --lease "%%" -o x.tx
+asset create --creator <A1> --total 100 --rekey-to nobody -o x.tx
+asset create --creator <A1> --total 100 -o nodir/x.tx
+asset create --creator <A1> --total 100 -o x.tx -S nobody
+!answer GET /v2/transactions/params$ 200 '{"consensus-version":"bogus","fee":0,"genesis-hash":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","genesis-id":"v1","last-round":5,"min-fee":1000}'
+asset create --creator <A1> --total 100 -o x.tx --note n
+!answer GET /v2/transactions/params$ 200 '{"consensus-version":"https://github.com/algorandfoundation/specs/tree/3a83c4c743f8b17adfd73944b4319c25722a6782","fee":0,"genesis-hash":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","genesis-id":"v1","last-round":5,"min-fee":1000}'
+asset create --creator <A1> --total 100 --asseturl 123456789012345678901234567890123 -o x.tx
+asset create --creator <A1> --total 100 --decimals 1 -o x.tx --note n
+!answer GET /v2/transactions/params$ 500 '{"message":"down"}'
+asset create --creator <A1> --total 100 -o x.tx --note n
+!once GET /v2/transactions/params$ 200 '{"consensus-version":"future","fee":0,"genesis-hash":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","genesis-id":"v1","last-round":5,"min-fee":1000}'
+asset create --creator <A1> --total 100 -o x.tx --note n
+!once GET /v2/transactions/params$ 200 '{"consensus-version":"future","fee":0,"genesis-hash":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","genesis-id":"v1","last-round":5,"min-fee":1000}'
+!once GET /v2/transactions/params$ 200 '{"consensus-version":"future","fee":0,"genesis-hash":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","genesis-id":"v1","last-round":5,"min-fee":1000}'
+asset create --creator <A1> --total 100 -o x.tx --note n
+
+== asset: finding the asset
+asset destroy --manager <A1> -o x.tx
+asset destroy --manager <A1> --assetid 7 --unitname U -o x.tx
+asset destroy --manager <A1> --unitname U -o x.tx
+asset destroy --manager <A1> --unitname U --creator <A1> -o x.tx
+asset destroy --manager <A1> --unitname U --creator "" -o x.tx
+!answer GET /v2/accounts/<A1> 200 '{"address":"<A1>","amount":0,"created-assets":[{"index":7,"params":{"creator":"<A1>","unit-name":"U"}},{"index":8,"params":{"creator":"<A1>"}},{"index":9,"params":{"creator":"<A1>","unit-name":"V"}},{"index":10,"params":{"creator":"<A1>","unit-name":"V"}}]}'
+!answer GET /v2/assets/7$ 200 '{"index":7,"params":{"creator":"<A1>","decimals":0,"total":5,"manager":"<A2>"}}'
+!answer GET /v2/assets/8$ 200 '{"index":8,"params":{"creator":"<A1>","decimals":0,"total":5}}'
+asset destroy --unitname U --creator <A1> -o x.tx --note n
+asset destroy --manager <A2> --unitname U --creator <A1> -o x.tx --note n
+asset destroy --unitname "" --creator <A1> -o x.tx --note n
+asset destroy --manager <A2> --unitname V --creator <A1> -o x.tx
+asset config --manager <A2> --unitname U --creator <A1> -o x.tx --note n
+asset config --manager <A2> --unitname V --creator <A1> -o x.tx
+asset config --manager <A2> --unitname U -o x.tx
+asset send --unitname U --creator <A1> -f <A2> -t <A3> -a 5 -o x.tx --note n
+asset send --unitname V --creator <A1> -f <A2> -t <A3> -a 5 -o x.tx
+asset freeze --unitname U --creator <A1> --freezer <A2> --account <A3> --freeze=true -o x.tx --note n
+asset freeze --unitname U --freezer <A2> --account <A3> --freeze=true -o x.tx
+asset optin --unitname U --creator <A1> -a <A3> -o x.tx --note n
+asset optin --unitname U -a <A3> -o x.tx
+asset info --unitname U --creator <A1>
+asset info --unitname U
+asset info
+!answer GET /v2/accounts/<A1> 500 '{"message":"down"}'
+asset destroy --unitname U --creator <A1> -o x.tx --note n
+
+== asset destroy
+!answer GET /v2/assets/7$ 200 '{"index":7,"params":{"creator":"<A1>","decimals":0,"total":5,"manager":"<A2>"}}'
+asset destroy --assetid 7 -o x.tx
+asset destroy --assetid 7 --creator <A1> -o x.tx --note n
+asset destroy --assetid 7 --manager <A2> -o x.tx --note n
+asset destroy --assetid 7 --manager <A3> --creator <A1> -o x.tx --note n
+asset destroy --assetid 7 --manager <A2> --creator <A3> -o x.tx --note n
+asset destroy --assetid 0 --manager <A2> --creator <A1> -o x.tx --note n
+asset destroy --assetid 9 --manager <A2> --creator <A1> -o x.tx --note n
+asset destroy --assetid 7 --manager <A2> --creator nobody -o x.tx --note n
+asset destroy --assetid 7 --manager nobody --creator <A1> -o x.tx
+asset destroy --assetid 7 --manager <A2> --creator <A1> -o x.tx --validrounds 5 --lastvalid 9
+asset destroy --assetid 7 --manager <A2> --creator <A1> -o x.tx --rekey-to nobody
+asset destroy --assetid 7 --manager <A2> --creator <A1> -o x.tx --firstvalid 9 --lastvalid 3
+asset destroy --assetid 7 --manager <A2> --creator <A1> -o x.tx --noteb64 "%%"
+
+== asset config
+!answer GET /v2/assets/7$ 200 '{"index":7,"params":{"creator":"<A1>","decimals":0,"total":5,"manager":"<A2>","reserve":"<A3>","freeze":"<A4>","clawback":"<A5>"}}'
+asset config --assetid 7 --manager <A2> -o x.tx
+asset config --assetid 7 --manager <A2> --creator <A1> -o x.tx --note n
+asset config --assetid 7 --manager <A2> --creator <A1> -o x.tx --new-manager <A6> --new-reserve <A6> --new-freezer <A6> --new-clawback <A6> --note n
+asset config --assetid 7 --manager <A2> --creator <A1> -o x.tx --new-manager "" --new-reserve "" --new-freezer "" --new-clawback "" --note n
+asset config --assetid 7 --manager <A2> --creator <A1> -o x.tx --new-manager nobody
+asset config --assetid 7 --manager <A2> --creator <A1> -o x.tx --new-reserve nobody
+asset config --assetid 7 --manager <A2> --creator <A1> -o x.tx --new-freezer nobody
+asset config --assetid 7 --manager <A2> --creator <A1> -o x.tx --new-clawback nobody
+asset config --assetid 7 --manager <A2> --creator <A3> -o x.tx --new-manager <A6>
+asset config --assetid 7 --manager nobody --creator <A1> -o x.tx --new-manager <A6>
+asset config --assetid 9 --manager <A2> --creator <A1> -o x.tx --new-manager <A6>
+asset config --assetid 7 --manager <A2> --creator <A1> -o x.tx --validrounds 5 --lastvalid 9
+asset config --assetid 7 --manager <A2> --creator <A1> -o x.tx --lease AQID
+asset config --assetid 7 --manager <A2> --creator <A1> -o x.tx --firstvalid 9 --lastvalid 3
+asset config -o x.tx
+!answer GET /v2/assets/7$ 200 '{"index":7,"params":{"creator":"<A1>","decimals":0,"total":5}}'
+asset config --assetid 7 --manager <A2> --creator <A1> -o x.tx --note n
+asset config --assetid 7 --manager <A2> --creator <A1> -o x.tx --new-reserve <A3> --note n
+!answer GET /v2/assets/7$ 200 '{"index":7,"params":{"creator":"<A1>","decimals":0,"total":5,"manager":"nobody"}}'
+asset config --assetid 7 --manager <A2> --creator <A1> -o x.tx --new-reserve <A3> --note n
+
+== asset send
+asset send --assetid 7 -f <A1> -t <A2> -a 5 -o x.tx --note n
+asset send --assetid 7 -f <A1> -t <A2> -a 0 -c <A3> -o x.tx --note n
+asset send --assetid 7 -f <A1> -t <A2> -a 5 --clawback <A3> -o x.tx --note n
+asset send --assetid 7 -t <A2> -a 5 -o x.tx
+asset send --assetid 7 -t <A2> -a 5 --clawback <A3> -o x.tx --note n
+asset send --assetid 7 -f nobody -t <A2> -a 5 -o x.tx
+asset send --assetid 7 -f <A1> -t nobody -a 5 -o x.tx
+asset send --assetid 7 -f <A1> -t "" -a 5 -o x.tx --note n
+asset send --assetid 7 -f <A1> -t <A2> -a 5 -c nobody -o x.tx
+asset send --assetid 7 -f <A1> -t <A2> -a 5 --clawback nobody -o x.tx
+asset send --assetid 7 -f nobody -t <A2> -a 5 --clawback <A3> -o x.tx
+asset send --assetid 7 -f <A1> -t <A2> -a 5 --creator nobody -o x.tx --note n
+asset send --assetid 0 -f <A1> -t <A2> -a 5 -o x.tx --note n
+asset send --assetid 7 -f <A1> -t <A2> -a 5 -o x.tx --validrounds 5 --lastvalid 9
+asset send --assetid 7 -f <A1> -t <A2> -a 5 -o x.tx --firstvalid 9 --lastvalid 3
+asset send --assetid 7 -f <A1> -t <A2> -a 5 -o x.tx --noteb64 "%%"
+asset send --assetid 7 -f <A1> -t <A2> -a 5 -o - --note n
+asset send -f <A1> -t <A2> -a 5
+
+== asset freeze and optin
+asset freeze --assetid 7 --freezer <A1> --account <A2> --freeze=true -o x.tx --note n
+asset freeze --assetid 7 --freezer <A1> --account <A2> --freeze -o x.tx --note n
+asset freeze --assetid 7 --freezer <A1> --account <A2> --freeze=false -o x.tx --note n
+asset freeze --assetid 7 --freezer <A1> --account nobody --freeze=true -o x.tx
+asset freeze --assetid 7 --freezer nobody --account <A2> --freeze=true -o x.tx
+asset freeze --assetid 7 --freezer <A1> --account <A2> --freeze=true -o x.tx --creator nobody --note n
+asset freeze --assetid 7 --freezer <A1> --account <A2> --freeze=true -o x.tx --firstvalid 9 --lastvalid 3
+asset freeze --assetid 7 --freezer <A1> --account <A2> --freeze=true -o x.tx --validrounds 5 --lastvalid 9
+asset freeze --assetid 7 --freezer <A1> --account <A2> --freeze=true -o x.tx --lease AQID
+asset optin --assetid 7 -a <A1> -o x.tx --note n
+asset optin --assetid 7 -o x.tx
+asset optin --assetid 7 -a nobody -o x.tx
+asset optin --assetid 7 -a "" -o x.tx
+asset optin --assetid 7 -a <A1> --creator nobody -o x.tx --note n
+asset optin --assetid 7 -a <A1> -o x.tx --firstvalid 9 --lastvalid 3
+asset optin --assetid 7 -a <A1> -o x.tx --validrounds 5 --lastvalid 9
+asset optin --assetid 7 -a <A1> -o x.tx --rekey-to nobody
+
+== asset: wallet
+!wallets
+!answer GET /v2/assets/7$ 200 '{"index":7,"params":{"creator":"<A1>","decimals":0,"total":5,"manager":"<A1>"}}'
+asset create --creator <A1> --total 100 --note n
+asset create --creator Unnamed-0 --total 100 --manager Unnamed-1 --reserve Unnamed-2 -N --note n
+asset create --creator <A3> --total 100
+asset create --creator <A1> --total 100 -s -o x.stx --note n
+asset destroy --creator <A1> --assetid 7 --note n
+asset destroy --creator Unnamed-0 --assetid 7 -N --note n
+asset destroy --creator <A1> --assetid 7 -s -o x.stx -S <A2> --note n
+asset config --creator <A1> --manager <A1> --assetid 7 --new-manager Unnamed-1 --note n
+asset config --creator <A1> --manager <A1> --assetid 7 --new-manager Unnamed-1 -N -S <A2> --note n
+asset send --assetid 7 -t Unnamed-0 -a 5 --note n
+asset send --assetid 7 -t Unnamed-0 -a 5 -N --note n
+asset send --assetid 7 -f Unnamed-2 -t Unnamed-0 -a 5 -N -c Unnamed-1
+asset freeze --assetid 7 --freezer Unnamed-0 --account Unnamed-1 --freeze=true --note n
+asset freeze --assetid 7 --freezer Unnamed-0 --account Unnamed-1 --freeze=true -N -S nobody
+asset optin --assetid 7 --note n
+asset optin --assetid 7 -a Unnamed-0
+asset optin --assetid 7 -N -w nosuch
+asset send --assetid 7 -f <A3> -t <A1> -a 5 -w b --note n
+!answer GET /v2/transactions/pending/ 200 '{"confirmed-round":6,"asset-index":77,"pool-error":"","txn":{"sig":"AA==","txn":{"type":"acfg"}}}'
+asset create --creator <A1> --total 100 --note n
+!answer GET /v2/transactions/pending/ 200 '{"pool-error":"no good","txn":{"sig":"AA==","txn":{"type":"acfg"}}}'
+asset create --creator <A1> --total 100 --note n
+asset send --assetid 7 -t <A1> -a 5 --note n
+!answer POST /v2/transactions$ 400 '{"message":"overspend"}'
+asset create --creator <A1> --total 100 --note n
+asset destroy --creator <A1> --assetid 7 --note n
+asset config --creator <A1> --manager <A1> --assetid 7 --new-manager Unnamed-1 --note n
+asset send --assetid 7 -t <A1> -a 5 --note n
+asset freeze --assetid 7 --freezer Unnamed-0 --account Unnamed-1 --freeze=true --note n
+asset optin --assetid 7 --note n
+
+== asset info
+asset info --assetid 7
+!answer GET /v2/assets/7$ 200 '{"index":7,"params":{"creator":"<A1>","decimals":0,"total":5}}'
+asset info --assetid 7
+asset info --assetid 7 --creator nobody
+!answer GET /v2/accounts/<A1>/assets/7 200 '{"round":6,"asset-holding":{"amount":3,"asset-id":7,"is-frozen":false}}'
+asset info --assetid 7
+!answer GET /v2/accounts/<A1>/assets/7 200 '{"round":6}'
+asset info --assetid 7
+!answer GET /v2/accounts/<A1>/assets/7 200 '{"round":6,"asset-holding":{"amount":9,"asset-id":7,"is-frozen":false}}'
+asset info --assetid 7
+!answer GET /v2/accounts/<A1>/assets/7 500 '{"message":"down"}'
+asset info --assetid 7
+!answer GET /v2/assets/7$ 200 '{"index":7,"params":{"creator":"<A1>","decimals":3,"total":12345,"name":"Na\u0007me","unit-name":"U\nN","url":"http://a\u001b","default-frozen":true,"manager":"<A2>","reserve":"<A3>","freeze":"<A4>","clawback":"<A5>"}}'
+asset info --assetid 7
+!answer GET /v2/accounts/<A3>/assets/7 200 '{"round":6,"asset-holding":{"amount":45,"asset-id":7,"is-frozen":true}}'
+asset info --assetid 7
+!answer GET /v2/assets/7$ 200 '{"index":7,"params":{"creator":"<A1>","decimals":20,"total":18446744073709551615,"name":"","unit-name":"","url":"","reserve":""}}'
+asset info --assetid 7
+!answer GET /v2/accounts/<A1>/assets/7 404 '{"message":"none"}'
+asset info --assetid 7
+!answer GET /v2/assets/7$ 200 'xyz'
+asset info --assetid 7
+!answer GET /v2/assets/7$ 500 '{"message":"down"}'
+asset info --assetid 7
+
+== asset: without a data dir
+!raw asset create --creator <A1> --total 5
+!raw asset destroy --creator <A1> --assetid 5
+!raw asset config --manager <A1> --assetid 5
+!raw asset send -t <A1> --assetid 5 -a 5
+!raw asset freeze --freezer <A1> --account <A2> --assetid 5 --freeze=true
+!raw asset optin --assetid 5
+!raw asset info --assetid 5
+!raw -d <DD> -d <HOME> asset info --assetid 5
+!rm algod.net
+asset info --assetid 5
+asset send -f <A1> -t <A1> --assetid 5 -a 5 -o x.tx

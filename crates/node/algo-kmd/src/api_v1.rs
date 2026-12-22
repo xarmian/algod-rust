@@ -153,7 +153,7 @@ pub fn router(state: AppState) -> Router {
 pub fn status_for_error(err: &Error) -> StatusCode {
     match err {
         // 401 — wallet-handle auth failures.
-        Error::WalletHandleInvalid | Error::WalletHandleExpired => StatusCode::UNAUTHORIZED,
+        Error::WalletHandleInvalid(_) | Error::WalletHandleExpired => StatusCode::UNAUTHORIZED,
         // 400 — request-shape or driver/lookup failures.
         Error::WalletNotFound
         | Error::IdConflict
@@ -164,10 +164,10 @@ pub fn status_for_error(err: &Error) -> StatusCode {
         | Error::IdTooLong
         | Error::WrongDriver
         | Error::WrongDriverVersion
-        | Error::MultisigInvalid
+        | Error::Multisig(_)
+        | Error::MsigWrongAddr
+        | Error::MsigWrongKey
         | Error::MultisigNotFound
-        | Error::MultisigUnknownVersion
-        | Error::MultisigInvalidThreshold
         | Error::KeyExists
         | Error::KeyNotFound
         | Error::ApiTokenTooShort
@@ -922,27 +922,6 @@ async fn post_multisig_import(
     let threshold = req.threshold;
     let pks = req.pks;
 
-    // Surface MultisigAddrGen's two distinct error texts before
-    // the blocking call (which collapses both into one variant on
-    // the Rust side).  Go's order:
-    //   - version != 1            → "unknown version"
-    //   - threshold == 0 OR len(pks) == 0 OR threshold > len(pks)
-    //                             → "Invalid threshold"
-    // (`data/transactions/multisig.go:142-150`).  Returning these distinct
-    // strings preserves wire-message parity for clients that match
-    // on the exact text.
-    if version != 1 {
-        return err_response(
-            StatusCode::BAD_REQUEST,
-            error_message(&Error::MultisigUnknownVersion),
-        );
-    }
-    if threshold == 0 || pks.is_empty() || (threshold as usize) > pks.len() {
-        return err_response(
-            StatusCode::BAD_REQUEST,
-            error_message(&Error::MultisigInvalidThreshold),
-        );
-    }
     // TASK-219 (issue #1207) resolved: `algo_consensus_crypto::multisig_addr_gen`
     // no longer caps `pks.len()` at 255 — matching Go's `MultisigAddrGen`
     // (`data/transactions/multisig.go:141-157`), which places no such cap either. The

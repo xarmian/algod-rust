@@ -33,7 +33,7 @@ pub mod global;
 mod go_isprint;
 pub mod helpers;
 pub mod itxn;
-mod json_ref;
+pub(crate) mod json_ref;
 pub mod logic;
 pub mod stack;
 pub mod state;

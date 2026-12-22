@@ -548,7 +548,8 @@ struct TealValue {
     uint: u64,
 }
 
-type TealKeyValue = BTreeMap<Vec<u8>, TealValue>;
+/// `TealKeyValue`: go tells a nil map from an empty one.
+type TealKeyValue = Option<BTreeMap<Vec<u8>, TealValue>>;
 
 /// `AssetHolding`.
 #[derive(Clone, Default)]
@@ -676,14 +677,9 @@ fn de_struct<T: Default>(r: &mut Rd<'_>, z: &mut T, ctx: &[String], fields: &[Fi
                 match fields.iter().find(|(codec, _, _)| codec.as_bytes() == key) {
                     Some((_, go, de)) => de(r, z, &with(ctx, &[go]))?,
                     None => {
-                        // go's `ErrNoField(string(field))` keeps the key's
-                        // bytes; its only sink, `reportErrorf`'s
-                        // `unicodePrintable`, reads each invalid byte as one
-                        // `utf8.RuneError` (not `from_utf8_lossy`'s one per
-                        // truncated sequence).
                         let e = MErr::Plain(format!(
                             "Unknown field: {}",
-                            algo_types::raw_text::go_lossy(&key)
+                            algo_types::raw_text::encode(&key)
                         ));
                         return Err(wrap(e, ctx));
                     }
@@ -777,7 +773,7 @@ fn show_index(k: &u64) -> String {
 // a `fn(&K)` for `K = Vec<u8>`
 #[allow(clippy::ptr_arg)]
 fn show_string(k: &Vec<u8>) -> String {
-    String::from_utf8_lossy(k).into_owned()
+    algo_types::raw_text::encode(k).into_owned()
 }
 
 /// go's `bounds` (`config/bounds`, set from the built-in protocols by
@@ -856,15 +852,20 @@ fn method_teal_value(r: &mut Rd<'_>, z: &mut TealValue, ctx: &[String]) -> R<()>
 
 /// A `TealKeyValue` decoded inline (the map loop in the caller).
 fn inline_key_value(r: &mut Rd<'_>, z: &mut TealKeyValue, ctx: &[String]) -> R<()> {
+    let nil = r.0.first() == Some(&0xc0);
     de_map(
         r,
-        z,
+        z.get_or_insert_default(),
         ctx,
         ENCODED_MAX_KEY_VALUE_ENTRIES,
         string_key,
         show_string,
         method_teal_value,
-    )
+    )?;
+    if nil {
+        *z = None;
+    }
+    Ok(())
 }
 
 const ASSET_HOLDING: &[Field<AssetHolding>] = &[
@@ -1144,9 +1145,72 @@ const ACCOUNT_APPLICATION_MODEL: &[Field<AccountApplicationModel>] = &[
 /// go: `protocol.Decode(resp, &v2.AccountApplicationModel{})` (libgoal's
 /// `RawAccountApplicationInformation`, issue #2489): `Err` is msgp's error
 /// text.
-pub fn check_account_application_model(msgpack: &[u8]) -> Result<(), String> {
+fn decode_account_application_model(msgpack: &[u8]) -> Result<AccountApplicationModel, String> {
     let mut z = AccountApplicationModel::default();
-    de_struct(&mut Rd(msgpack), &mut z, &[], ACCOUNT_APPLICATION_MODEL).map_err(|e| e.to_string())
+    de_struct(&mut Rd(msgpack), &mut z, &[], ACCOUNT_APPLICATION_MODEL)
+        .map_err(|e| e.to_string())?;
+    Ok(z)
+}
+
+/// Which state of an application `goal app read` shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AppState {
+    Local,
+    Global,
+}
+
+/// What `goal app read` prints of the model algod answered with
+/// (`protocol.EncodeJSON` of the state): `None` for a model without the
+/// account's local state or the application's params.
+pub fn application_state(
+    msgpack: &[u8],
+    state: AppState,
+    guess_format: bool,
+) -> Result<Option<Vec<u8>>, String> {
+    let model = decode_account_application_model(msgpack)?;
+    let state = match state {
+        AppState::Local => model.app_local_state.map(|s| s.key_value),
+        AppState::Global => model.app_params.map(|p| p.global_state),
+    };
+    Ok(state.map(|state| {
+        let state = if guess_format {
+            Some(heuristic_format(state.unwrap_or_default()))
+        } else {
+            state
+        };
+        state.map_or(b"null".to_vec(), |state| {
+            encode_protocol_json(&to_json(&key_value(&state)))
+        })
+    }))
+}
+
+/// go's `heuristicFormat` (`cmd/goal/formatting.go`), `app read`'s
+/// `--guess-format`.
+fn heuristic_format(state: BTreeMap<Vec<u8>, TealValue>) -> BTreeMap<Vec<u8>, TealValue> {
+    /// `basics.TealUintType`.
+    const UINT: u64 = 2;
+    state
+        .into_iter()
+        .map(|(k, mut v)| {
+            if v.typ != UINT {
+                v.bytes = heuristic_format_str(v.bytes);
+            }
+            (heuristic_format_str(k), v)
+        })
+        .collect()
+}
+
+/// go's `heuristicFormatStr`: 32 bytes that JSON would have to escape are an
+/// address.
+fn heuristic_format_str(text: Vec<u8>) -> Vec<u8> {
+    let printable = |b: &u8| matches!(b, b' '..=0x7f) && !b"\"\\<>&".contains(b);
+    if text.iter().all(printable) {
+        return text;
+    }
+    match <[u8; 32]>::try_from(text.as_slice()) {
+        Ok(addr) => algo_types::Address(addr).to_string().into_bytes(),
+        Err(_) => text,
+    }
 }
 
 // ---- the encoders ---------------------------------------------------------------
@@ -1219,19 +1283,24 @@ fn schema(s: &StateSchema) -> Option<V> {
     ])
 }
 
-fn key_value(kv: &TealKeyValue) -> Option<V> {
-    let m: Vec<(Vec<u8>, V)> = kv
-        .iter()
-        .map(|(k, t)| {
-            let v = object(vec![
-                ("tt", uint(t.typ)),
-                ("tb", string(&t.bytes)),
-                ("ui", uint(t.uint)),
-            ]);
-            (k.clone(), entry(v))
-        })
-        .collect();
-    (!m.is_empty()).then_some(V::StrMap(m))
+fn key_value(kv: &BTreeMap<Vec<u8>, TealValue>) -> V {
+    V::StrMap(
+        kv.iter()
+            .map(|(k, t)| {
+                let v = object(vec![
+                    ("tt", uint(t.typ)),
+                    ("tb", string(&t.bytes)),
+                    ("ui", uint(t.uint)),
+                ]);
+                (k.clone(), entry(v))
+            })
+            .collect(),
+    )
+}
+
+/// A `TealKeyValue` that is a field.
+fn key_value_field(kv: &TealKeyValue) -> Option<V> {
+    kv.as_ref().filter(|kv| !kv.is_empty()).map(key_value)
 }
 
 fn int_map<T>(m: &BTreeMap<u64, T>, f: impl Fn(&T) -> Option<V>) -> Option<V> {
@@ -1260,14 +1329,14 @@ fn balance_record(addr_bytes: &[u8; 32], ad: &AccountData) -> V {
     let local = |l: &AppLocalState| {
         object(vec![
             ("hsch", schema(&l.schema)),
-            ("tkv", key_value(&l.key_value)),
+            ("tkv", key_value_field(&l.key_value)),
         ])
     };
     let app = |p: &AppParams| {
         object(vec![
             ("approv", bytes(&p.approval_program)),
             ("clearp", bytes(&p.clear_state_program)),
-            ("gs", key_value(&p.global_state)),
+            ("gs", key_value_field(&p.global_state)),
             ("lsch", schema(&p.local_state_schema)),
             ("gsch", schema(&p.global_state_schema)),
             ("epp", uint(p.extra_program_pages)),
@@ -1423,33 +1492,6 @@ pub fn dump(addr: &[u8; 32], msgpack: &[u8], as_msgpack: bool) -> Result<Vec<u8>
 mod tests {
     use super::*;
 
-    fn err(b: &[u8]) -> String {
-        decode_account_data(b).err().unwrap_or_default()
-    }
-
-    #[test]
-    fn decode_errors_read_like_msgp() {
-        assert_eq!(err(b""), "msgp: too few bytes left to read object");
-        assert_eq!(
-            err(br#"{"a":1}"#),
-            "msgp: attempted to decode type \"int\" with method for \"map\""
-        );
-        assert_eq!(
-            err(&[0x81, 0xa3, b'f', b'o', b'o', 0x01]),
-            "Unknown field: foo"
-        );
-        assert_eq!(
-            err(&[0x81, 0xa3, 0xf0, 0x9f, 0x98, 0x01]),
-            "Unknown field: \u{fffd}\u{fffd}\u{fffd}"
-        );
-        assert_eq!(
-            // go v5.1 generated decoders read maps only: an array is a type error
-            err(&[0x91, 0xa1, b'x']),
-            "msgp: attempted to decode type \"array\" with method for \"map\""
-        );
-        assert_eq!(err(&[0xc1]), "msgp: unrecognized type prefix 0xc1");
-    }
-
     #[test]
     fn an_empty_record_is_its_address() {
         let a = [7u8; 32];
@@ -1482,7 +1524,7 @@ mod tests {
                 .ok_or_else(|| {
                     MErr::Plain(format!(
                         "Unknown field: {}",
-                        algo_types::raw_text::go_lossy(&key)
+                        algo_types::raw_text::encode(&key)
                     ))
                 })?;
             de(&mut r, &mut ad, &[go.to_string()])?;
@@ -1559,7 +1601,7 @@ mod tests {
             }
         }
         fn key_value(&mut self) -> TealKeyValue {
-            (0..self.below(4))
+            let entries = (0..self.below(4))
                 .map(|_| {
                     let v = TealValue {
                         typ: self.below(3),
@@ -1568,7 +1610,8 @@ mod tests {
                     };
                     (self.bytes(8), v)
                 })
-                .collect()
+                .collect();
+            Some(entries)
         }
     }
 

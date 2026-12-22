@@ -550,7 +550,6 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 struct GoVerifier {
     inner: std::sync::Arc<dyn rustls::client::danger::ServerCertVerifier>,
     host: String,
-    algs: rustls::crypto::WebPkiSupportedAlgorithms,
 }
 
 impl rustls::client::danger::ServerCertVerifier for GoVerifier {
@@ -562,14 +561,10 @@ impl rustls::client::danger::ServerCertVerifier for GoVerifier {
         ocsp_response: &[u8],
         now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        if let Some(leaf) = crate::x509_leaf::parse_leaf(end_entity.as_ref()) {
-            let unix = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
-            if let Some(e) = crate::x509_leaf::validity_error(&leaf, unix) {
-                return Err(rustls::Error::General(e));
-            }
-            if let Some(e) = crate::x509_leaf::name_error(&leaf, &self.host) {
-                return Err(rustls::Error::General(e));
-            }
+        let unix = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
+        let leaf = crate::x509_leaf::Cert::parse(end_entity.as_ref());
+        if let Some(e) = leaf.and_then(|leaf| leaf.leaf_error(&self.host, unix)) {
+            return Err(rustls::Error::General(e));
         }
         match self.inner.verify_server_cert(
             end_entity,
@@ -583,19 +578,13 @@ impl rustls::client::danger::ServerCertVerifier for GoVerifier {
             Err(rustls::Error::InvalidCertificate(rustls::CertificateError::Other(o)))
                 if format!("{o:?}").contains("CaUsedAsEndEntity") =>
             {
-                let unix = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
                 let roots = rustls_native_certs::load_native_certs().certs;
                 let roots: Vec<&[u8]> = roots.iter().map(AsRef::as_ref).collect();
                 let inters: Vec<&[u8]> = intermediates.iter().map(AsRef::as_ref).collect();
-                match crate::x509_chain::verify_ca_leaf(
-                    end_entity.as_ref(),
-                    &inters,
-                    &roots,
-                    unix,
-                    &self.algs,
-                ) {
+                match crate::x509_chain::verify_ca_leaf(end_entity.as_ref(), &inters, &roots, unix)
+                {
                     Ok(()) => Ok(rustls::client::danger::ServerCertVerified::assertion()),
-                    Err(e) => Err(rustls::Error::General(e.text())),
+                    Err(e) => Err(rustls::Error::General(e)),
                 }
             }
             other => other,
@@ -641,7 +630,6 @@ fn tls_connect(
     let verifier = GoVerifier {
         inner: std::sync::Arc::new(platform),
         host: name.clone(),
-        algs: provider.signature_verification_algorithms,
     };
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

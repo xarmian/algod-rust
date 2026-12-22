@@ -107,6 +107,21 @@ pub fn broadcast_with_params(
     Ok(v["txId"].as_str().unwrap_or("").to_string())
 }
 
+/// go's `RawSimulateRawTransaction(data)`: algod's msgpack answer.
+pub fn simulate_raw_transaction(
+    rt: &tokio::runtime::Runtime,
+    algod: &AlgodClient,
+    request: &[u8],
+) -> Result<Vec<u8>, String> {
+    algod_rest::post(
+        rt,
+        &endpoint(algod),
+        "/v2/transactions/simulate",
+        &[("format", "msgpack")],
+        request,
+    )
+}
+
 /// go's `client.Status()`: the last round.
 pub fn status_last_round(rt: &tokio::runtime::Runtime, algod: &AlgodClient) -> Result<u64, String> {
     let v = algod_rest::get_json(

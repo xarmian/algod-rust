@@ -115,6 +115,18 @@ pub fn get(
     raw(submit(rt, endpoint, "GET", path, query, None)?)
 }
 
+/// go: `client.submitForm(&blob, path, params, body, "POST", ..)`: the body of
+/// a `rawRequestPaths` POST's answer.
+pub fn post(
+    rt: &tokio::runtime::Runtime,
+    endpoint: &Endpoint,
+    path: &str,
+    query: &[(&str, &str)],
+    body: &[u8],
+) -> Result<Vec<u8>, String> {
+    raw(submit(rt, endpoint, "POST", path, query, Some(body))?)
+}
+
 /// go: `client.get`: a GET decoded into `ty`.
 pub fn get_json(
     rt: &tokio::runtime::Runtime,

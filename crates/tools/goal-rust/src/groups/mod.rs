@@ -32,3 +32,52 @@ pub mod ledger;
 pub mod network;
 pub mod node;
 pub mod wallet;
+
+use std::ffi::OsString;
+
+use clap::Args;
+
+/// The flags of go's `addTxnFlags` (`cmd/goal/commands.go`), with `--signer`:
+/// every `app` and `asset` command that makes a transaction has them.
+#[derive(Args, Debug, Default)]
+pub struct TxnArgs {
+    /// Transaction fee in microAlgos (Go `--fee`; suggested when unset).
+    #[arg(long = "fee")]
+    pub fee: Option<u64>,
+    /// First round at which the transaction is valid (Go `--firstvalid`).
+    #[arg(long = "firstvalid")]
+    pub first_valid: Option<u64>,
+    /// Last round at which the transaction is valid (Go `--lastvalid`).
+    #[arg(long = "lastvalid")]
+    pub last_valid: Option<u64>,
+    /// Number of rounds for which the transaction is valid
+    /// (Go `--validrounds`; mutually exclusive with `--lastvalid`).
+    #[arg(long = "validrounds")]
+    pub valid_rounds: Option<u64>,
+    /// Note text (Go `-n/--note`; ignored if `--noteb64` is also given).
+    #[arg(short = 'n', long = "note")]
+    pub note: Option<String>,
+    /// Note bytes, base64-encoded (Go `--noteb64`).
+    #[arg(long = "noteb64")]
+    pub note_b64: Option<String>,
+    /// Lease value, base64-encoded, must decode to 32 bytes (Go `-x/--lease`).
+    #[arg(short = 'x', long = "lease")]
+    pub lease: Option<String>,
+    /// Rekey the sender to this spending key/address (Go `--rekey-to`).
+    #[arg(long = "rekey-to")]
+    pub rekey_to: Option<String>,
+    /// Write the transaction(s) to this file instead of broadcasting
+    /// (Go `-o/--outfile`).
+    #[arg(short = 'o', long = "out")]
+    pub out: Option<OsString>,
+    /// With `-o`, sign the written transaction(s) (Go `-s/--sign`).
+    #[arg(short = 's', long = "sign")]
+    pub sign: bool,
+    /// Don't wait for the transaction to commit (Go `-N/--no-wait`).
+    #[arg(short = 'N', long = "no-wait")]
+    pub no_wait: bool,
+    /// Address of the key to sign with, if different from the sender due to
+    /// rekeying (Go `-S/--signer`).
+    #[arg(short = 'S', long = "signer")]
+    pub signer: Option<String>,
+}

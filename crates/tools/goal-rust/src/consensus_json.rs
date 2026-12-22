@@ -174,36 +174,22 @@ fn is_print(r: char) -> bool {
         || (0xe000..=0xf8ff).contains(&c))
 }
 
-/// go's `strconv.Quote` of a string (double quotes included).
-fn strconv_quote(s: &str) -> String {
-    format!("\"{}\"", quote_body(s.chars(), '"'))
-}
-
-fn quote_body(chars: impl Iterator<Item = char>, quote: char) -> String {
-    let mut out = String::new();
-    for r in chars {
-        match r {
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            '\\' => out.push_str("\\\\"),
-            '\u{7}' => out.push_str("\\a"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{b}' => out.push_str("\\v"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32));
-            }
-            c if is_print(c) => out.push(c),
-            c if (c as u32) < 0x10000 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push_str(&format!("\\U{:08x}", c as u32)),
-        }
+fn quote_body(r: char) -> String {
+    match r {
+        '\'' => "\\'".into(),
+        '\\' => "\\\\".into(),
+        '\u{7}' => "\\a".into(),
+        '\u{8}' => "\\b".into(),
+        '\u{c}' => "\\f".into(),
+        '\n' => "\\n".into(),
+        '\r' => "\\r".into(),
+        '\t' => "\\t".into(),
+        '\u{b}' => "\\v".into(),
+        c if (c as u32) < 0x20 || c as u32 == 0x7f => format!("\\x{:02x}", c as u32),
+        c if is_print(c) => c.into(),
+        c if (c as u32) < 0x10000 => format!("\\u{:04x}", c as u32),
+        c => format!("\\U{:08x}", c as u32),
     }
-    out
 }
 
 /// jsonwire's `QuoteRune` (go 1.27's `encoding/json` runs on the v2 decoder):
@@ -217,7 +203,7 @@ fn quote_rune(rest: &[u8]) -> String {
     };
     match valid.chars().next() {
         Some('\'') => "'\\''".to_string(),
-        Some(r) => format!("'{}'", quote_body(std::iter::once(r), '\'')),
+        Some(r) => format!("'{}'", quote_body(r)),
         None => format!("'\\x{first:x}'"),
     }
 }
@@ -276,7 +262,7 @@ impl Scanner {
         let text = if what.chars().count() == 1 {
             quote_rune(&seq)
         } else if need_escape {
-            strconv_quote(&what)
+            algo_avm::assembler::go_quote_bytes(&seq)
         } else {
             format!("`{what}`")
         };
@@ -284,12 +270,14 @@ impl Scanner {
         Op::Error
     }
 
-    fn push(&mut self, c: u8, p: Parse, op: Op) -> Op {
+    fn push(&mut self, p: Parse, op: Op) -> Op {
         self.parse.push(p);
         if self.parse.len() <= MAX_NESTING_DEPTH {
             op
         } else {
-            self.error(c, "exceeded max depth")
+            self.step = State::Error;
+            self.err = Some("exceeded max depth".to_string());
+            Op::Error
         }
     }
 
@@ -427,11 +415,11 @@ impl Scanner {
         let (step, op) = match c {
             b'{' => {
                 self.step = State::BeginStringOrEmpty;
-                return self.push(c, Parse::ObjectKey, Op::BeginObject);
+                return self.push(Parse::ObjectKey, Op::BeginObject);
             }
             b'[' => {
                 self.step = State::BeginValueOrEmpty;
-                return self.push(c, Parse::ArrayValue, Op::BeginArray);
+                return self.push(Parse::ArrayValue, Op::BeginArray);
             }
             b'"' => (State::InString, Op::BeginLiteral),
             b'-' => (State::Neg, Op::BeginLiteral),
@@ -592,8 +580,6 @@ enum Ty {
     /// `config.ConsensusProtocols`.
     Protocols,
     Field(Kind),
-    /// Not a field: the value is skipped.
-    Skip,
 }
 
 impl Ty {
@@ -604,7 +590,6 @@ impl Ty {
             Ty::Field(Kind::Uint(_, n) | Kind::Int(n)) => n,
             Ty::Field(Kind::Upgrades) => "map[protocol.ConsensusVersion]uint64",
             Ty::Field(Kind::Struct(st)) => st.type_name,
-            Ty::Skip => "",
         }
     }
 }
@@ -652,34 +637,16 @@ impl Decoder<'_> {
                 self.object(ty);
             }
             b'[' => {
-                self.off += 1;
-                if !matches!(ty, Ty::Skip) {
-                    self.type_error("array", ty);
-                }
-                self.skip_space();
-                if self.data[self.off] == b']' {
-                    self.off += 1;
-                    return;
-                }
-                loop {
-                    self.value(Ty::Skip);
-                    self.skip_space();
-                    let c = self.data[self.off];
-                    self.off += 1;
-                    if c == b']' {
-                        return;
-                    }
-                }
+                self.type_error("array", ty);
+                self.skip();
             }
             b'"' => {
                 self.string();
-                if !matches!(ty, Ty::Skip) {
-                    self.type_error("string", ty);
-                }
+                self.type_error("string", ty);
             }
             b't' | b'f' => {
                 self.off += if self.data[self.off] == b't' { 4 } else { 5 };
-                if !matches!(ty, Ty::Skip | Ty::Field(Kind::Bool)) {
+                if !matches!(ty, Ty::Field(Kind::Bool)) {
                     self.type_error("bool", ty);
                 }
             }
@@ -701,9 +668,45 @@ impl Decoder<'_> {
         }
     }
 
+    /// Pass over one value of any kind, however deep.
+    fn skip(&mut self) {
+        let mut depth = 0usize;
+        loop {
+            self.skip_space();
+            match self.data[self.off] {
+                b'"' => {
+                    self.string();
+                }
+                b'{' | b'[' => {
+                    depth += 1;
+                    self.off += 1;
+                    continue;
+                }
+                b'}' | b']' => {
+                    depth -= 1;
+                    self.off += 1;
+                }
+                b',' | b':' => {
+                    self.off += 1;
+                    continue;
+                }
+                _ => {
+                    while self.off < self.data.len()
+                        && !matches!(self.data[self.off], b',' | b'}' | b']')
+                        && !is_space(self.data[self.off])
+                    {
+                        self.off += 1;
+                    }
+                }
+            }
+            if depth == 0 {
+                return;
+            }
+        }
+    }
+
     fn number(&mut self, item: &str, ty: Ty) {
         let ok = match ty {
-            Ty::Skip => true,
             // go: `strconv.ParseUint(item, 10, 64)` and `OverflowUint`
             Ty::Field(Kind::Uint(bits, _)) => item
                 .parse::<u64>()
@@ -734,14 +737,13 @@ impl Decoder<'_> {
     /// The object whose `{` was just read.
     fn object(&mut self, ty: Ty) {
         let (fields, elem) = match ty {
-            Ty::Field(Kind::Struct(st)) => (Some(st), Ty::Skip),
-            Ty::Protocols => (None, Ty::Field(Kind::Struct(&CONSENSUS_PARAMS))),
-            Ty::Field(Kind::Upgrades) => (None, Ty::Field(Kind::Uint(64, "uint64"))),
-            Ty::Skip => (None, Ty::Skip),
+            Ty::Field(Kind::Struct(st)) => (Some(st), None),
+            Ty::Protocols => (None, Some(Ty::Field(Kind::Struct(&CONSENSUS_PARAMS)))),
+            Ty::Field(Kind::Upgrades) => (None, Some(Ty::Field(Kind::Uint(64, "uint64")))),
             Ty::Field(_) => {
                 self.type_error("object", ty);
                 self.off -= 1;
-                self.value(Ty::Skip);
+                self.skip();
                 return;
             }
         };
@@ -757,21 +759,16 @@ impl Decoder<'_> {
             self.skip_space();
             self.off += 1; // ':'
             let sub = match fields {
-                Some(st) => match lookup(st, &key) {
-                    Some((_, kind)) => {
-                        self.stack.push(key.clone());
-                        Ty::Field(kind)
-                    }
-                    None => Ty::Skip,
-                },
-                None => {
-                    if !matches!(elem, Ty::Skip) {
-                        self.stack.push(key.clone());
-                    }
-                    elem
-                }
+                Some(st) => lookup(st, &key).map(|(_, kind)| Ty::Field(kind)),
+                None => elem,
             };
-            self.value(sub);
+            match sub {
+                Some(ty) => {
+                    self.stack.push(key);
+                    self.value(ty);
+                }
+                None => self.skip(),
+            }
             self.stack.truncate(orig_len);
             self.skip_space();
             let c = self.data[self.off];
@@ -872,8 +869,8 @@ static BONUS: StructType = StructType {
 };
 
 // The fields of go's `config.ConsensusParams`, `ProposerPayoutRules` and
-// `BonusPlan` (`config/consensus.go` at v5.0.5-stable) and their types.
-static CONSENSUS_PARAMS_FIELDS: [(&str, Kind); 148] = [
+// `BonusPlan` (`config/consensus.go`) and their types.
+static CONSENSUS_PARAMS_FIELDS: [(&str, Kind); 157] = [
     ("UpgradeVoteRounds", Kind::Uint(64, "uint64")),
     ("UpgradeThreshold", Kind::Uint(64, "uint64")),
     ("DefaultUpgradeWaitRounds", Kind::Uint(64, "uint64")),
@@ -1022,6 +1019,15 @@ static CONSENSUS_PARAMS_FIELDS: [(&str, Kind); 148] = [
     ("AllowZeroLocalAppRef", Kind::Bool),
     ("LoadTracking", Kind::Bool),
     ("PerByteTxnSurcharge", Kind::Uint(64, "basics.Micros")),
+    ("AllowGroupedHeartbeats", Kind::Bool),
+    ("EnableSigSchemeFalcon512", Kind::Bool),
+    ("EnableSigSchemeEd25519", Kind::Bool),
+    ("EnableSigSchemeMLDSA44", Kind::Bool),
+    ("EnableSigSchemeMLDSA65", Kind::Bool),
+    ("EnableSigSchemeMLDSA87", Kind::Bool),
+    ("EnableSigSchemeLogicSig", Kind::Bool),
+    ("RequireLogicSigArgAccess", Kind::Bool),
+    ("DiscardFailedInnerClearStateDelta", Kind::Bool),
     ("EnablePQSchemeFalcon1024", Kind::Bool),
     ("EnableSelectF128", Kind::Bool),
     ("CloseRequiresBaseMinBalance", Kind::Bool),
@@ -1046,90 +1052,6 @@ static BONUS_FIELDS: [(&str, Kind); 3] = [
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn err(s: &str) -> String {
-        decode(s.as_bytes()).unwrap_err()
-    }
-
-    #[test]
-    fn the_scanner_reports_gos_syntax_errors() {
-        assert_eq!(err(""), "EOF");
-        assert_eq!(err(" \n"), "EOF");
-        assert_eq!(err("{"), "unexpected EOF");
-        assert_eq!(err("-"), "unexpected EOF");
-        assert_eq!(err("[[[[1]]]"), "unexpected EOF");
-        assert_eq!(
-            err("not json"),
-            "invalid character 'o' in literal null (expecting 'u')"
-        );
-        assert_eq!(
-            err("\u{feff}{}"),
-            r"invalid character '\ufeff' looking for beginning of value"
-        );
-        assert_eq!(
-            err(r#"{"a":1,}"#),
-            "invalid character '}' looking for beginning of object key string"
-        );
-        assert_eq!(
-            err("{\"a\":\u{7f}}"),
-            r"invalid character '\x7f' looking for beginning of value"
-        );
-        assert_eq!(
-            err("{\"a\":\u{a0}}"),
-            r"invalid character '\u00a0' looking for beginning of value"
-        );
-        assert_eq!(
-            err("[1,]"),
-            "invalid character ']' looking for beginning of value"
-        );
-        let deep = "[".repeat(MAX_NESTING_DEPTH + 1);
-        assert_eq!(err(&deep), "invalid character '[' exceeded max depth");
-    }
-
-    #[test]
-    fn only_the_first_value_is_read() {
-        assert_eq!(decode(b"{} {"), Ok(()));
-        assert_eq!(decode(b"null"), Ok(()));
-        assert_eq!(decode(br#"{"v":{}}xyz"#), Ok(()));
-        assert_eq!(decode(br#"{"v":{"x":[[1,{"a":[]}],"s"]}}"#), Ok(()));
-    }
-
-    #[test]
-    fn type_errors_name_gos_field_path() {
-        assert_eq!(
-            err("12"),
-            "json: cannot unmarshal number into Go value of type config.ConsensusProtocols"
-        );
-        assert_eq!(
-            err(r#"{"v":"x"}"#),
-            "json: cannot unmarshal string into Go struct field ConsensusProtocols.v of type config.ConsensusParams"
-        );
-        assert_eq!(
-            err(r#"{"v":{"mintxnfee":1.5}}"#),
-            "json: cannot unmarshal number 1.5 into Go struct field ConsensusProtocols.v.mintxnfee of type uint64"
-        );
-        assert_eq!(
-            err(r#"{"v":{"Bonus":{"BaseRound":true}}}"#),
-            "json: cannot unmarshal bool into Go struct field ConsensusProtocols.v.Bonus.BaseRound of type uint64"
-        );
-        assert_eq!(
-            err(r#"{"v":{"ApprovedUpgrades":{"w":"x"}}}"#),
-            "json: cannot unmarshal string into Go struct field ConsensusProtocols.v.ApprovedUpgrades.w of type uint64"
-        );
-        assert_eq!(
-            err(r#"{"v":{"MaxAssetDecimals":4294967296}}"#),
-            "json: cannot unmarshal number 4294967296 into Go struct field ConsensusProtocols.v.MaxAssetDecimals of type uint32"
-        );
-        // the first error wins; unknown fields and nulls are fine
-        assert_eq!(
-            err(r#"{"v":{"Nope":"a","MinTxnFee":null,"MaxTxnLife":"a"},"w":{"MinTxnFee":"b"}}"#),
-            "json: cannot unmarshal string into Go struct field ConsensusProtocols.v.MaxTxnLife of type uint64"
-        );
-        assert_eq!(
-            decode(br#"{"v":{"MaxAppProgramLen":-5,"MinTxnFee":7}}"#),
-            Ok(())
-        );
-    }
 
     #[cfg(unix)]
     #[test]

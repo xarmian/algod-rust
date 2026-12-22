@@ -604,7 +604,7 @@ fn v2_value(b: &[u8], p: usize) -> V2Result {
 /// jsonwire `AppendUnquote` of a string the scanner accepted; invalid UTF-8
 /// and unpaired surrogates become U+FFFD (v1 `AllowInvalidUTF8` ignores the
 /// error it reports).
-fn append_unquote(src: &[u8]) -> Vec<u8> {
+pub fn json_unquote(src: &[u8]) -> Vec<u8> {
     let mut dst = Vec::with_capacity(src.len());
     let mut n = 1;
     let mut i = 1;
@@ -672,7 +672,7 @@ fn append_unquote(src: &[u8]) -> Vec<u8> {
 }
 
 /// jsonwire `ParseUint`.
-fn parse_uint(b: &[u8]) -> Option<u64> {
+pub fn json_uint(b: &[u8]) -> Option<u64> {
     if b.is_empty() || !b.iter().all(u8::is_ascii_digit) || (b[0] == b'0' && b != b"0") {
         return None;
     }
@@ -694,10 +694,10 @@ pub(crate) enum Decoded {
     Uint(u64),
 }
 
-/// `json.Unmarshal(raw, &v)` for `v` a `string`, `uint64` or
-/// `map[string]json.RawMessage`, as `opJSONRef` does it, with go's error
-/// texts. `raw` is go-codec's captured value (empty for `null`).
-pub(crate) fn decode_value(raw: &[u8], ty: ValueType) -> Result<Decoded, String> {
+/// What `json.Unmarshal(raw, ...)` finds in `raw`, whatever it is to be read
+/// into: the kind of the value, as go's errors name it, and its bytes, or the
+/// syntax error.
+pub fn json_value(raw: &[u8]) -> Result<(&'static str, &[u8]), String> {
     // unmarshalDecode under ReportErrorsWithLegacySemantics: the whole
     // value is validated first (CheckNextValue), then trailing bytes.
     let p = skip_ws(raw, 0);
@@ -709,7 +709,6 @@ pub(crate) fn decode_value(raw: &[u8], ty: ValueType) -> Result<Decoded, String>
     if q < raw.len() {
         return Err(legacy_text(&invalid_char(raw, q, "after top-level value")));
     }
-    let token = &raw[p..end];
     let kind = match raw[p] {
         b'"' => "string",
         b't' | b'f' => "bool",
@@ -718,17 +717,42 @@ pub(crate) fn decode_value(raw: &[u8], ty: ValueType) -> Result<Decoded, String>
         b'n' => "null",
         _ => "number",
     };
+    Ok((kind, &raw[p..end]))
+}
+
+/// The items of a JSON array [`json_value`] found.
+pub fn json_array_items(array: &[u8]) -> Vec<&[u8]> {
+    let mut items = Vec::new();
+    let mut p = skip_ws(array, 1);
+    while p < array.len() && array[p] != b']' {
+        let Ok(end) = v2_value(array, p) else {
+            break;
+        };
+        items.push(&array[p..end]);
+        p = skip_ws(array, end);
+        if array.get(p) == Some(&b',') {
+            p = skip_ws(array, p + 1);
+        }
+    }
+    items
+}
+
+/// `json.Unmarshal(raw, &v)` for `v` a `string`, `uint64` or
+/// `map[string]json.RawMessage`, as `opJSONRef` does it, with go's error
+/// texts. `raw` is go-codec's captured value (empty for `null`).
+pub(crate) fn decode_value(raw: &[u8], ty: ValueType) -> Result<Decoded, String> {
+    let (kind, token) = json_value(raw)?;
     match ty {
         ValueType::String => match kind {
             "null" => Ok(Decoded::Bytes(Vec::new())),
-            "string" => Ok(Decoded::Bytes(append_unquote(token))),
+            "string" => Ok(Decoded::Bytes(json_unquote(token))),
             _ => Err(format!(
                 "json: cannot unmarshal {kind} into Go value of type string"
             )),
         },
         ValueType::Uint64 => match kind {
             "null" => Ok(Decoded::Uint(0)),
-            "number" => parse_uint(token).map(Decoded::Uint).ok_or_else(|| {
+            "number" => json_uint(token).map(Decoded::Uint).ok_or_else(|| {
                 format!(
                     "json: cannot unmarshal number {} into Go value of type uint64",
                     String::from_utf8_lossy(token)
