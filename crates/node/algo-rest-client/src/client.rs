@@ -27,9 +27,8 @@ use async_trait::async_trait;
 use tracing::{debug, warn};
 
 use crate::{
-    AccountInfo, AssetInfo, BlockSource, BoxResponse, BoxesResponse, NodeStatus, ParticipationKey,
-    ParticipationKeyAdded, PendingTxnInfo, PostTransactionResponse, SuggestedParams,
-    TealCompileResult, TxId,
+    AccountInfo, BlockSource, NodeStatus, ParticipationKey, PendingTxnInfo,
+    PostTransactionResponse, SuggestedParams, TxId,
 };
 
 /// Configuration for the REST client.
@@ -391,10 +390,6 @@ impl AlgodClient {
 // ---- Participation key surface (TASK-241 / B9) ----
 //
 // Mirrors `../go-algorand/daemon/algod/api/server/v2/handlers.go:243-330`.
-// Five endpoints: list, get-by-id, add, delete-by-id,
-// generate-for-address. Used by goal-rust's `account addpartkey`,
-// `installpartkey`, `listpartkeys`, `partkeyinfo`, `deletepartkey`
-// (B10) and `renewpartkey` / `renewallpartkeys` (B11).
 
 impl AlgodClient {
     /// `GET /v2/participation` — list every participation key the node
@@ -413,172 +408,9 @@ impl AlgodClient {
             })?;
         Ok(parsed.unwrap_or_default())
     }
-
-    /// `GET /v2/participation/{id}` — fetch one participation key by
-    /// its ParticipationID. 404 ⇒ `AlgoError::NotFound`.
-    pub async fn get_participation_key(&self, id: &str) -> Result<ParticipationKey> {
-        let path = format!("/v2/participation/{id}");
-        let resp = self.get_with_retry(&path, &self.http).await?;
-        resp.json::<ParticipationKey>()
-            .await
-            .map_err(|e| AlgoError::RestClient {
-                source: Box::new(e),
-                context: format!("parsing GET /v2/participation/{id} response"),
-            })
-    }
-
-    /// `POST /v2/participation` — install a partkey from on-disk
-    /// bytes. The body is the raw partkey-file payload that algod
-    /// passes through to `Node.InstallParticipationKey`. Content-Type
-    /// is `application/msgpack` to match Go's handler at
-    /// handlers.go:303 (the handler is content-agnostic — it just
-    /// reads the body — but msgpack is what the partkey file format
-    /// uses on disk).
-    pub async fn add_participation_key(
-        &self,
-        partkey_bytes: &[u8],
-    ) -> Result<ParticipationKeyAdded> {
-        let resp = self
-            .post_no_retry(
-                "/v2/participation",
-                "application/msgpack",
-                partkey_bytes.to_vec(),
-            )
-            .await?;
-        resp.json::<ParticipationKeyAdded>()
-            .await
-            .map_err(|e| AlgoError::RestClient {
-                source: Box::new(e),
-                context: "parsing POST /v2/participation response".into(),
-            })
-    }
-
-    /// `DELETE /v2/participation/{id}` — remove a partkey by id.
-    pub async fn delete_participation_key(&self, id: &str) -> Result<()> {
-        let url = format!("{}/v2/participation/{id}", self.base_url);
-        let mut req = self.http.delete(&url);
-        if !self.token.is_empty() {
-            req = req.header("X-Algo-API-Token", &self.token);
-        }
-        match req.send().await {
-            Ok(resp) => {
-                let status = resp.status();
-                if status.is_success() {
-                    return Ok(());
-                }
-                let body_text = resp.text().await.unwrap_or_default();
-                if status == reqwest::StatusCode::NOT_FOUND {
-                    return Err(AlgoError::NotFound(format!(
-                        "DELETE /v2/participation/{id}: {body_text}"
-                    )));
-                }
-                Err(AlgoError::Conformance {
-                    message: format!(
-                        "DELETE /v2/participation/{id} returned {status}: {body_text}"
-                    ),
-                })
-            }
-            Err(e) => Err(AlgoError::RestClient {
-                source: Box::new(e),
-                context: format!("DELETE /v2/participation/{id}"),
-            }),
-        }
-    }
-
-    /// `POST /v2/participation/generate/{address}?first=<n>&last=<n>[&dilution=<n>]`
-    /// — ask the node to generate a partkey for `address` in the
-    /// background, install it, and return immediately. Mirrors
-    /// handlers.go:262-300 (`GenerateParticipationKeys`).
-    ///
-    /// Algod's response is intentionally just `"{}"` today (the
-    /// handler comment notes a future field for the partkey id);
-    /// we return the raw body string so callers can match Go's
-    /// surface even after a server-side enrichment.
-    pub async fn generate_participation_keys(
-        &self,
-        address: &str,
-        first_valid: u64,
-        last_valid: u64,
-        key_dilution: Option<u64>,
-    ) -> Result<String> {
-        let mut path =
-            format!("/v2/participation/generate/{address}?first={first_valid}&last={last_valid}");
-        if let Some(d) = key_dilution {
-            path.push_str(&format!("&dilution={d}"));
-        }
-        // Empty body — the handler does not read the request body.
-        let resp = self
-            .post_no_retry(&path, "application/x-binary", Vec::new())
-            .await?;
-        resp.text().await.map_err(|e| AlgoError::RestClient {
-            source: Box::new(e),
-            context: format!("reading POST {path} response body"),
-        })
-    }
 }
 
-// ---- TEAL tooling surface (TASK-291 / CLERK T3) ----
-//
-// Mirrors `../go-algorand/daemon/algod/api/server/v2/handlers.go` TealCompile
-// (`/v2/teal/compile`). Used by goal-rust's `clerk compile` leaf.
-//
-// `TealDryrun` (`/v2/teal/dryrun`) and the raw account/application/round/block
-// reads `libgoal.MakeDryrunStateGenerated` (libgoal.go:1163) performed while
-// assembling a dryrun dump were removed with goal-rust's `dryrun` /
-// `dryrun-remote` leaves (issue #674), matching go-algorand's removal of the
-// endpoint (PR #6651, v5.0.0-beta).
-
 impl AlgodClient {
-    /// `POST /v2/teal/compile` — assemble TEAL source text to bytecode.
-    ///
-    /// Returns `(program_hash_address, compiled_program_bytes)`. The body is the
-    /// raw source text (Content-Type `text/plain`, matching go-algorand's
-    /// handler which reads the body as source). A 404 means the node has
-    /// `EnableDeveloperAPI=false`; a 400 carries the assembler error text.
-    ///
-    /// Ported reference:
-    /// `../go-algorand/daemon/algod/api/server/v2/handlers.go` (`TealCompile`).
-    pub async fn teal_compile(&self, source: &[u8]) -> Result<TealCompileResult> {
-        let resp = self
-            .post_no_retry("/v2/teal/compile", "text/plain", source.to_vec())
-            .await?;
-        resp.json::<TealCompileResult>()
-            .await
-            .map_err(|e| AlgoError::RestClient {
-                source: Box::new(e),
-                context: "parsing POST /v2/teal/compile response".into(),
-            })
-    }
-
-    /// `POST /v2/transactions/simulate` — simulate a transaction group and
-    /// return the raw response JSON value. The body is the JSON-encoded
-    /// `model.SimulateRequest` (`txn-groups[].txns` are JSON `SignedTransaction`
-    /// values, which the Rust node decodes via `serde_json::from_value`); we
-    /// always request the JSON response so the CLI can pretty-print it directly.
-    /// A 404 means the node has `EnableDeveloperAPI=false`.
-    ///
-    /// Ported reference:
-    /// `../go-algorand/daemon/algod/api/server/v2/handlers.go`
-    /// (`SimulateTransaction`) and `libgoal.(*Client).SimulateTransactions`
-    /// (libgoal.go:1281). Go encodes the request as msgpack; the Rust node
-    /// accepts either, and JSON keeps the client free of msgpack-roundtrip
-    /// quirks for embedded txn bytes.
-    pub async fn simulate_transactions(&self, request_json: &[u8]) -> Result<serde_json::Value> {
-        let resp = self
-            .post_no_retry(
-                "/v2/transactions/simulate?format=json",
-                "application/json",
-                request_json.to_vec(),
-            )
-            .await?;
-        resp.json::<serde_json::Value>()
-            .await
-            .map_err(|e| AlgoError::RestClient {
-                source: Box::new(e),
-                context: "parsing POST /v2/transactions/simulate response".into(),
-            })
-    }
-
     /// `GET /v2/deltas/{round}?format=json` — the ledger state delta for a
     /// round, as a raw JSON value (`ledgercore.StateDelta`'s wire shape).
     ///
@@ -614,123 +446,6 @@ impl AlgodClient {
                 context: format!("reading GET /v2/deltas/{round}?format=msgpack response body"),
             })
     }
-}
-
-// ---- Asset info surface (issue #1466) ----
-//
-// Mirrors go's `client.AssetInformation`/`client.AccountAssetInformation`
-// (`libgoal/libgoal.go`). Used by `goal-rust asset ...`.
-
-impl AlgodClient {
-    /// `GET /v2/assets/{asset_id}` — asset info (JSON). Used by
-    /// `goal asset info` (Go's `client.AssetInformation`,
-    /// `daemon/algod/api/client/restClient.go:451`). A nonexistent asset
-    /// returns [`AlgoError::NotFound`].
-    pub async fn get_asset(&self, asset_id: u64) -> Result<AssetInfo> {
-        let path = format!("/v2/assets/{asset_id}");
-        let resp = self.get_with_retry(&path, &self.http).await?;
-        resp.json::<AssetInfo>()
-            .await
-            .map_err(|e| AlgoError::RestClient {
-                source: Box::new(e),
-                context: format!("parsing GET {path} response"),
-            })
-    }
-}
-
-// ---- Application box surface (issue #962) ----
-//
-// Mirrors `../go-algorand/daemon/algod/api/server/v2/handlers.go`'s
-// `GetApplicationBoxByName`/`GetApplicationBoxes`, reached via libgoal's
-// `GetApplicationBoxByName`/`ApplicationBoxesPage` (`libgoal/libgoal.go:781-806`).
-// Used by goal-rust's `app box info`/`app box list`.
-
-impl AlgodClient {
-    /// `GET /v2/applications/{app_id}/box?name={name}` — fetch a single
-    /// box's value by name. `name` is the goal app-call-arg form
-    /// (`encoding:value`, e.g. `str:mybox`) exactly as `--name` accepts it;
-    /// the node decodes it server-side (mirrors `box_name::parse_box_name`
-    /// on the Rust server, `apps.AppCallBytes.Raw` on go's). A box that
-    /// doesn't exist returns [`AlgoError::NotFound`].
-    pub async fn get_application_box_by_name(
-        &self,
-        app_id: u64,
-        name: &str,
-    ) -> Result<BoxResponse> {
-        let path = format!(
-            "/v2/applications/{app_id}/box?name={}",
-            percent_encode_query_value(name)
-        );
-        let resp = self.get_with_retry(&path, &self.http).await?;
-        resp.json::<BoxResponse>()
-            .await
-            .map_err(|e| AlgoError::RestClient {
-                source: Box::new(e),
-                context: format!("parsing GET /v2/applications/{app_id}/box response"),
-            })
-    }
-
-    /// `GET /v2/applications/{app_id}/boxes` — list box descriptors for an
-    /// application, in the go-algorand v4.7.0-beta cursor-pagination mode
-    /// (mirrors libgoal's `ApplicationBoxesPage`).
-    ///
-    /// `next`/`prefix` are the goal app-call-arg form, same as `name` above;
-    /// pass an empty string for either to omit it from the query. `round`
-    /// pins the query to a specific round once known (`0` before the first
-    /// page, matching Go's `boxRound` default; the server auto-pins the
-    /// first page's round otherwise).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn get_application_boxes_page(
-        &self,
-        app_id: u64,
-        limit: u64,
-        next: &str,
-        prefix: &str,
-        include_values: bool,
-        round: u64,
-    ) -> Result<BoxesResponse> {
-        let mut path = format!("/v2/applications/{app_id}/boxes?limit={limit}");
-        if !next.is_empty() {
-            path.push_str(&format!("&next={}", percent_encode_query_value(next)));
-        }
-        if !prefix.is_empty() {
-            path.push_str(&format!("&prefix={}", percent_encode_query_value(prefix)));
-        }
-        if include_values {
-            path.push_str("&include=values");
-        }
-        if round != 0 {
-            path.push_str(&format!("&round={round}"));
-        }
-        let resp = self.get_with_retry(&path, &self.http).await?;
-        resp.json::<BoxesResponse>()
-            .await
-            .map_err(|e| AlgoError::RestClient {
-                source: Box::new(e),
-                context: format!("parsing GET /v2/applications/{app_id}/boxes response"),
-            })
-    }
-}
-
-/// Percent-encode a query-string value per RFC 3986's `unreserved` set
-/// (`A-Za-z0-9-_.~` pass through unescaped, everything else becomes
-/// `%XX`). Hand-rolled rather than pulling in the `url`/`percent-encoding`
-/// crates for this one call site (this crate has no URL-building
-/// dependency today): box names/prefixes/pagination cursors are
-/// `encoding:value` strings that can contain base64's `+`, `/`, `=`, plus
-/// arbitrary raw bytes for `b64:`-encoded values, all of which need
-/// escaping to survive as a single query parameter.
-fn percent_encode_query_value(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for byte in s.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char);
-            }
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
 }
 
 /// Check if a reqwest error is transient and worth retrying.

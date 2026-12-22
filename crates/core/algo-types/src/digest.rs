@@ -22,6 +22,7 @@ use algo_error::AlgoError;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
+use std::sync::LazyLock;
 
 /// A 32-byte cryptographic digest (SHA512/256 output).
 ///
@@ -62,7 +63,15 @@ impl FromStr for Digest {
     type Err = AlgoError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let decoded = data_encoding::BASE32_NOPAD
+        // go's decoder skips `\r` and `\n` and ignores the unused bits of the
+        // last character.
+        static GO_BASE32: LazyLock<data_encoding::Encoding> = LazyLock::new(|| {
+            let mut spec = data_encoding::BASE32_NOPAD.specification();
+            spec.check_trailing_bits = false;
+            spec.ignore = "\r\n".to_string();
+            spec.encoding().expect("a valid base32 specification")
+        });
+        let decoded = GO_BASE32
             .decode(s.as_bytes())
             .map_err(|e| AlgoError::Config(format!("invalid digest base32: {e}")))?;
         if decoded.len() != 32 {

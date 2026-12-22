@@ -1065,24 +1065,11 @@ pub fn parse_catchpoint_label(label: &str) -> Result<(), CatchpointLabelError> {
             "strconv.ParseUint: parsing \"{round}\": {why}"
         )));
     }
-    match go_base32().decode(hash.as_bytes()) {
+    match algo_avm::assembler::go_base32_decode_string(hash, false) {
         Ok(bytes) if bytes.len() > 32 => Err(CatchpointLabelError::ParsingFailed),
         Ok(_) => Ok(()),
-        Err(e) => Err(CatchpointLabelError::Other(format!(
-            "illegal base32 data at input byte {}",
-            e.position
-        ))),
+        Err(e) => Err(CatchpointLabelError::Other(e)),
     }
-}
-
-/// Go's `base32.StdEncoding.WithPadding(NoPadding)` decoder: like
-/// `BASE32_NOPAD`, but it skips `\r` / `\n` and does not insist that the
-/// unused trailing bits are zero.
-fn go_base32() -> data_encoding::Encoding {
-    let mut spec = data_encoding::BASE32_NOPAD.specification();
-    spec.check_trailing_bits = false;
-    spec.ignore = "\r\n".to_string();
-    spec.encoding().expect("a valid base32 specification")
 }
 
 /// How a catchpoint label failed to parse.
@@ -1555,6 +1542,24 @@ mod tests {
         assert!(!is_valid_catchpoint_label("6500000#abc#def"));
         assert!(!is_valid_catchpoint_label("not-a-round#JZOMXYAW"));
         assert!(!is_valid_catchpoint_label("6500000#not!valid!base32"));
+    }
+
+    /// The labels go's own `AbortCatchup` handler was given
+    /// (`tools/block-api-oracle`): 400 is a label `ParseCatchpointLabel` refuses.
+    #[test]
+    fn catchpoint_labels_are_accepted_as_in_go() {
+        let rows = include_str!("../../../../node/algo-rest-api/tests/fixtures/block_api.jsonl");
+        let mut count = 0;
+        for line in rows.lines() {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            if row["path"] == "/v2/catchup/{}" {
+                let label = row["params"][0].as_str().unwrap();
+                let accepted = parse_catchpoint_label(label).is_ok();
+                assert_eq!(accepted, row["status"] == 200, "{label:?}");
+                count += 1;
+            }
+        }
+        assert_eq!(count, 29);
     }
 
     // ---- get_missing_catchpoint_label -----------------------------------

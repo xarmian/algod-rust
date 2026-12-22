@@ -5678,43 +5678,6 @@ async fn get_transaction_proof_on_v15_block_is_not_found_not_an_error() {
     assert!(body["message"].as_str().unwrap().contains("Merkle proofs"));
 }
 
-/// Issue #1728: a block whose protocol is not in the consensus table is go's
-/// `consensus protocol %s not found` decode failure -- a 500, not a silent
-/// hash-requiring guess.
-#[tokio::test]
-async fn block_txids_logs_and_proof_on_unknown_protocol_are_errors() {
-    let (stripped, full) = legacy_stripped_txn(TxnType::Pay);
-    let proof_path = format!(
-        "/v2/blocks/1/transactions/{}/proof",
-        algo_codec::compute_txn_id(&full)
-    );
-    let mut block = make_test_block(1, vec![stripped]);
-    block.current_protocol = "no-such-protocol".to_string();
-    let mut node = MockNode::synced();
-    node.blocks.insert(1, block);
-    let server = TestServer::start(node).await;
-    for path in [
-        "/v2/blocks/1/txids",
-        "/v2/blocks/1/logs",
-        proof_path.as_str(),
-    ] {
-        let resp = server
-            .client
-            .get(server.url(path))
-            .header("X-Algo-API-Token", &server.api_token)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 500, "{path}");
-        let body: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(
-            body["message"].as_str().unwrap(),
-            "consensus protocol no-such-protocol not found",
-            "{path}"
-        );
-    }
-}
-
 #[tokio::test]
 async fn get_block_txids_empty_block() {
     let mut node = MockNode::synced();
@@ -12275,7 +12238,7 @@ async fn pending_transaction_json_is_go_shaped_and_parses_with_the_rust_client()
 }
 
 #[tokio::test]
-async fn simulate_json_is_go_shaped_and_round_trips_with_the_rust_client() {
+async fn simulate_json_is_go_shaped_and_reads_back() {
     use algo_rest_api::models::{
         PreEncodedTxInfo, SimulateResponse, SimulateTransactionGroupResult,
         SimulateTransactionResult,
@@ -12329,11 +12292,17 @@ async fn simulate_json_is_go_shaped_and_round_trips_with_the_rust_client() {
 
     let request =
         serde_json::json!({"txn-groups": [{"txns": [serde_json::to_value(&stxn).unwrap()]}]});
-    let client = algo_rest_client::AlgodClient::new(server.url(""), server.api_token.clone());
-    let json = client
-        .simulate_transactions(&serde_json::to_vec(&request).unwrap())
+    let json: serde_json::Value = server
+        .client
+        .post(server.url("/v2/transactions/simulate?format=json"))
+        .header("X-Algo-API-Token", &server.api_token)
+        .json(&request)
+        .send()
         .await
-        .expect("simulate through the Rust client");
+        .unwrap()
+        .json()
+        .await
+        .expect("a JSON body");
     let result = &json["txn-groups"][0]["txn-results"][0]["txn-result"];
     assert_eq!(result["txn"]["txn"]["gh"], STANDARD.encode([0xAB; 32]));
     assert_eq!(result["txn"]["txn"]["selkey"], STANDARD.encode([0x22; 32]));
@@ -12432,5 +12401,92 @@ async fn raw_submit_responses_match_go() {
         "{} of {cases} cases differ from go:\n{}",
         mismatches.len(),
         mismatches.join("\n")
+    );
+}
+
+// ===========================================================================
+// go's own handlers as the oracle (issue #2875, tools/block-api-oracle)
+// ===========================================================================
+
+/// Percent-encode every byte of a path parameter that is not alphanumeric.
+fn path_param(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b if b.is_ascii_alphanumeric() => (b as char).to_string(),
+            b => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Replays the recorded requests of `GetBlockTxids`, `GetBlockLogs`,
+/// `GetTransactionProof`, `GetLightBlockHeaderProof`,
+/// `PendingTransactionInformation` and `AbortCatchup` against the same blocks
+/// and expects go's status and body.
+#[tokio::test]
+async fn block_handlers_answer_as_go_does() {
+    let mut server = None;
+    let mut wrong = Vec::new();
+    let mut count = 0;
+    for line in include_str!("fixtures/block_api.jsonl").lines() {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        if let Some(changed) = row["blocks"].as_object() {
+            let blocks: BTreeMap<u64, Block> = changed
+                .iter()
+                .map(|(round, bytes)| {
+                    let bytes = hex::decode(bytes.as_str().unwrap()).unwrap();
+                    let block = algo_codec::decode_block(&bytes).unwrap();
+                    (round.parse().unwrap(), block)
+                })
+                .collect();
+            let mut node = MockNode::synced();
+            if let MockStatus::Ok(status) = &mut node.status {
+                status.last_round = row["latest"].as_u64().unwrap();
+            }
+            for (round, block) in &blocks {
+                let header = algo_codec::canonical_encode_block_header_from_block(block);
+                let header = BlockHeader::decode_from_reader(&mut header.as_slice()).unwrap();
+                node.block_headers.insert(*round, header);
+                node.blocks.insert(*round, block.clone());
+            }
+            if let Some(attested) = row["attested"].as_array() {
+                let (first, last) = (attested[0].as_u64().unwrap(), attested[1].as_u64().unwrap());
+                for round in first..=last {
+                    node.state_proof_txns.insert(round, (first, last));
+                }
+            }
+            server = Some(TestServer::start(node).await);
+        }
+        let server = server.as_ref().unwrap();
+        let mut path = row["path"].as_str().unwrap().to_string();
+        for param in row["params"].as_array().into_iter().flatten() {
+            path = path.replacen("{}", &path_param(param.as_str().unwrap()), 1);
+        }
+        let method = row["method"].as_str().unwrap().parse().unwrap();
+        let resp = server
+            .client
+            .request(method, server.url(&path))
+            .header("X-Algo-API-Token", &server.admin_token)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap();
+        count += 1;
+        if u64::from(status) != row["status"]
+            || body.trim_end() != row["body"].as_str().unwrap().trim_end()
+        {
+            wrong.push(format!(
+                "{path}\n  go:   {} {}  rust: {status} {body}",
+                row["status"],
+                row["body"].as_str().unwrap()
+            ));
+        }
+    }
+    assert_eq!(count, 311);
+    assert!(
+        wrong.is_empty(),
+        "{} of {count} differ:\n{}",
+        wrong.len(),
+        wrong.join("\n")
     );
 }

@@ -87,20 +87,12 @@ impl ParticipationID {
         data_encoding::BASE32_NOPAD.encode(&self.0)
     }
 
-    /// Parse a base32 (no padding) string into a `ParticipationID`.
+    /// Parse a base32 (no padding) string into a `ParticipationID`
+    /// (go: `account.ParseParticipationID`).
     pub fn from_base32(s: &str) -> Result<Self, String> {
-        let decoded = data_encoding::BASE32_NOPAD
-            .decode(s.as_bytes())
-            .map_err(|e| format!("invalid base32: {e}"))?;
-        if decoded.len() != 32 {
-            return Err(format!(
-                "decoded length {} != 32 for participation ID: \"{s}\"",
-                decoded.len()
-            ));
-        }
-        let mut id = [0u8; 32];
-        id.copy_from_slice(&decoded);
-        Ok(ParticipationID(id))
+        s.parse::<Digest>()
+            .map(Self::from)
+            .map_err(|e| e.to_string())
     }
 }
 

@@ -264,15 +264,6 @@ pub struct ParticipationKey {
     pub key: AccountParticipation,
 }
 
-/// Response shape from `POST /v2/participation` (algod returns the
-/// just-installed key's ParticipationID).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ParticipationKeyAdded {
-    /// The newly-installed key's ParticipationID.
-    #[serde(rename = "partId")]
-    pub part_id: String,
-}
-
 /// A transaction identifier — the base32-encoded SHA-512/256 of the canonical
 /// msgpack encoding of the `Transaction` struct. Algod returns this from
 /// `POST /v2/transactions` and accepts it in `GET /v2/transactions/pending/{txid}`.
@@ -468,39 +459,6 @@ mod digest_base64 {
     }
 }
 
-/// Response from `POST /v2/teal/compile`.
-///
-/// Matches go-algorand's `model.CompileResponse` (the `sourcemap` field is
-/// only present when `sourcemap=true` is requested, which goal's `clerk
-/// compile` never sets). Used by goal-rust's `clerk compile`.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct TealCompileResult {
-    /// Hash of the compiled program, rendered as an Algorand address string.
-    pub hash: String,
-
-    /// Base64-encoded compiled program bytes.
-    pub result: String,
-}
-
-/// Serde adapter for a JSON string that is standard-base64 encoded bytes.
-/// Mirrors the `base64_bytes` helper in `algo-rest-api::models` (the server
-/// side of the same wire contract) — kept as a separate copy here since this
-/// crate doesn't depend on `algo-rest-api`.
-mod base64_bytes {
-    use base64::engine::general_purpose::STANDARD;
-    use base64::Engine;
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(bytes: &Vec<u8>, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&STANDARD.encode(bytes))
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-        let s = String::deserialize(d)?;
-        STANDARD.decode(&s).map_err(serde::de::Error::custom)
-    }
-}
-
 /// [`base64_bytes`], but for an `Option<Vec<u8>>` field that may be entirely
 /// absent (rather than present-and-empty).
 mod optional_base64_bytes {
@@ -526,147 +484,6 @@ mod optional_base64_bytes {
         }
     }
 }
-
-/// Response from `GET /v2/applications/{id}/box?name=...`.
-///
-/// Matches go-algorand's `model.Box` (aliased as `BoxResponse`). Used by
-/// goal-rust's `app box info`.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct BoxResponse {
-    /// The box name, base64 encoded over the wire.
-    #[serde(with = "base64_bytes")]
-    pub name: Vec<u8>,
-
-    /// The round for which this information is relevant.
-    pub round: u64,
-
-    /// The box value, base64 encoded over the wire.
-    #[serde(with = "base64_bytes")]
-    pub value: Vec<u8>,
-}
-
-/// One entry of `GET /v2/applications/{id}/boxes`'s `boxes` array.
-///
-/// Matches go-algorand's `model.BoxDescriptor`.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct BoxDescriptor {
-    /// The box name, base64 encoded over the wire.
-    #[serde(with = "base64_bytes")]
-    pub name: Vec<u8>,
-
-    /// The box value, base64 encoded over the wire. Present only when the
-    /// request asked for `include=values` (pagination mode).
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "optional_base64_bytes"
-    )]
-    pub value: Option<Vec<u8>>,
-}
-
-/// Response from `GET /v2/applications/{id}/boxes`.
-///
-/// Matches go-algorand's `model.BoxesResponse`. Used by goal-rust's
-/// `app box list`.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-pub struct BoxesResponse {
-    /// The box descriptors for this page.
-    #[serde(default)]
-    pub boxes: Vec<BoxDescriptor>,
-
-    /// Pagination cursor for the next page, present only in pagination mode
-    /// when more results exist.
-    #[serde(
-        rename = "next-token",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub next_token: Option<String>,
-
-    /// The round this listing is relevant for. Present only in pagination
-    /// mode.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub round: Option<u64>,
-}
-
-// ---------------------------------------------------------------------------
-// Application info (issue #1033: `goal app info`/`goal app read`)
-// ---------------------------------------------------------------------------
-
-/// Specifies maximums on the number of each type that may be stored in an
-/// application's global/local key-value store.
-///
-/// Matches go-algorand's `model.ApplicationStateSchema`.
-#[derive(Debug, Clone, Deserialize)]
-pub struct ApplicationStateSchema {
-    /// Maximum number of byte-slice values that may be stored.
-    #[serde(rename = "num-byte-slice")]
-    pub num_byte_slice: u64,
-    /// Maximum number of integer values that may be stored.
-    #[serde(rename = "num-uint")]
-    pub num_uint: u64,
-}
-
-/// Response from `GET /v2/applications/{id}`'s `params` field.
-///
-/// Matches go-algorand's `model.ApplicationParams`
-/// (`daemon/algod/api/server/v2/generated/model/types.go:403-436`). Used by
-/// `goal app info` (Go's `client.ApplicationInformation`,
-/// `daemon/algod/api/client/restClient.go:494`).
-#[derive(Debug, Clone, Deserialize)]
-pub struct ApplicationParams {
-    /// \[approv\] approval program, base64 encoded over the wire.
-    #[serde(rename = "approval-program", with = "base64_bytes")]
-    pub approval_program: Vec<u8>,
-    /// \[clearp\] clear state program, base64 encoded over the wire.
-    #[serde(rename = "clear-state-program", with = "base64_bytes")]
-    pub clear_state_program: Vec<u8>,
-    /// The address that created this application.
-    pub creator: String,
-    /// \[epp\] the amount of extra program pages available to this app.
-    #[serde(rename = "extra-program-pages", default)]
-    pub extra_program_pages: Option<u64>,
-    /// \[fba\] if true, apps with the same creator may read and write this
-    /// app's boxes.
-    #[serde(rename = "family-box-access", default)]
-    pub family_box_access: Option<bool>,
-    /// \[fbr\] if true, any app may read this app's boxes.
-    #[serde(rename = "foreign-box-reads", default)]
-    pub foreign_box_reads: Option<bool>,
-    /// Specifies maximums on the number of each type that may be stored in
-    /// the global key/value store.
-    #[serde(rename = "global-state-schema", default)]
-    pub global_state_schema: Option<ApplicationStateSchema>,
-    /// Specifies maximums on the number of each type that may be stored in
-    /// local (per-account) key/value stores.
-    #[serde(rename = "local-state-schema", default)]
-    pub local_state_schema: Option<ApplicationStateSchema>,
-    /// \[ss\] the account responsible for extra pages and global state MBR.
-    #[serde(rename = "size-sponsor", default)]
-    pub size_sponsor: Option<String>,
-    /// \[v\] the number of updates to the application programs.
-    #[serde(default)]
-    pub version: Option<u64>,
-}
-
-/// Response from `GET /v2/applications/{id}`.
-///
-/// Matches go-algorand's `model.Application`. Used by `goal app info`.
-#[derive(Debug, Clone, Deserialize)]
-pub struct Application {
-    /// \[appidx\] application index.
-    pub id: u64,
-    /// Stores the global information associated with an application.
-    pub params: ApplicationParams,
-}
-
-// ---------------------------------------------------------------------------
-// Asset info surface (issue #1466) — mirrors go's `client.AssetInformation`/
-// `client.AccountAssetInformation` (`libgoal/libgoal.go`), used by
-// `goal asset create/destroy/config/send/freeze/optin/info`'s `lookupAssetID`
-// (unit-name → asset-id resolution) and `goal asset info`'s reserve-amount
-// lookup.
-// ---------------------------------------------------------------------------
 
 /// Asset parameters, matching go-algorand's `model.AssetParams` JSON shape
 /// (`daemon/algod/api/server/v2/generated/model/types.go`).
@@ -708,17 +525,6 @@ pub struct AssetParamsInfo {
     pub clawback: Option<String>,
 }
 
-/// Response from `GET /v2/assets/{asset-id}`.
-///
-/// Matches go-algorand's `model.Asset`. Used by `goal asset info`.
-#[derive(Debug, Clone, Deserialize)]
-pub struct AssetInfo {
-    /// Unique asset identifier.
-    pub index: u64,
-    /// AssetParams specifies the parameters for an asset.
-    pub params: AssetParamsInfo,
-}
-
 /// An entry in `AccountInfo.created_assets` (`GET /v2/accounts/{addr}`'s
 /// `created-assets` field): asset index plus its params. Used to resolve
 /// `--unitname`/`--creator` into an asset id, mirroring go's
@@ -731,34 +537,6 @@ pub struct CreatedAssetEntry {
     /// present for the plain `GET /v2/accounts/{addr}` this client issues.
     #[serde(default)]
     pub params: Option<AssetParamsInfo>,
-}
-
-/// Describes an asset held by an account, matching go-algorand's
-/// `model.AssetHolding`.
-#[derive(Debug, Clone, Deserialize)]
-pub struct AssetHoldingInfo {
-    /// \[a\] number of units held.
-    pub amount: u64,
-    /// Asset ID of the holding.
-    #[serde(rename = "asset-id")]
-    pub asset_id: u64,
-    /// \[f\] whether or not the holding is frozen.
-    #[serde(rename = "is-frozen")]
-    pub is_frozen: bool,
-}
-
-/// Response from `GET /v2/accounts/{address}/assets/{asset-id}`. Used by
-/// `goal asset info` to look up the reserve address's holding amount.
-#[derive(Debug, Clone, Deserialize)]
-pub struct AccountAssetInfo {
-    /// Describes an asset held by this account, if any.
-    #[serde(rename = "asset-holding", default)]
-    pub asset_holding: Option<AssetHoldingInfo>,
-    /// This account's asset params, if it created this asset.
-    #[serde(rename = "created-asset", default)]
-    pub created_asset: Option<AssetParamsInfo>,
-    /// The round for which this information is relevant.
-    pub round: u64,
 }
 
 #[cfg(test)]

@@ -65,56 +65,35 @@ impl Hashable for LightBlockHeader {
 impl LightBlockHeader {
     /// Canonical msgpack encoding, matching go's codec tags exactly:
     /// `"0"` (seed), `"1"` (block_hash), `"gh"` (genesis_hash), `"r"`
-    /// (round), `"tc"` (sha256_txn_commitment) — `omitempty`, sorted
-    /// lexicographically by key ("0" < "1" < "gh" < "r" < "tc").
+    /// (round), `"tc"` (sha256_txn_commitment), sorted by key. Zero values
+    /// are left out, except `tc`: it is a slice in go (`GenericDigest`), which
+    /// `ToLightBlockHeader` always fills with 32 bytes, and only an empty slice
+    /// counts as zero.
     fn canonical_encode(&self) -> Vec<u8> {
-        let seed_zero = self.seed == [0u8; 32];
-        let hash_zero = self.block_hash == [0u8; 32];
-        let commit_zero = self.sha256_txn_commitment == [0u8; 32];
-        let gh_zero = self.genesis_hash == [0u8; 32];
-
-        let mut field_count: u8 = 0;
-        if !seed_zero {
-            field_count += 1;
-        }
-        if !hash_zero {
-            field_count += 1;
-        }
-        if !gh_zero {
-            field_count += 1;
+        let mut fields = 1u8; // tc
+        let mut body = Vec::with_capacity(140);
+        for (key, value) in [
+            ("0", &self.seed),
+            ("1", &self.block_hash),
+            ("gh", &self.genesis_hash),
+        ] {
+            if *value != [0u8; 32] {
+                fields += 1;
+                write_fixstr(&mut body, key);
+                rmp::encode::write_bin(&mut body, value).unwrap();
+            }
         }
         if self.round != 0 {
-            field_count += 1;
+            fields += 1;
+            write_fixstr(&mut body, "r");
+            rmp::encode::write_uint(&mut body, self.round).unwrap();
         }
-        if !commit_zero {
-            field_count += 1;
-        }
+        write_fixstr(&mut body, "tc");
+        rmp::encode::write_bin(&mut body, &self.sha256_txn_commitment).unwrap();
 
-        let mut buf = Vec::with_capacity(140);
-        // fixmap can encode up to 15 entries; we have at most 5.
-        buf.push(0x80 | field_count);
-
-        if !seed_zero {
-            write_fixstr(&mut buf, "0");
-            rmp::encode::write_bin(&mut buf, &self.seed).unwrap();
-        }
-        if !hash_zero {
-            write_fixstr(&mut buf, "1");
-            rmp::encode::write_bin(&mut buf, &self.block_hash).unwrap();
-        }
-        if !gh_zero {
-            write_fixstr(&mut buf, "gh");
-            rmp::encode::write_bin(&mut buf, &self.genesis_hash).unwrap();
-        }
-        if self.round != 0 {
-            write_fixstr(&mut buf, "r");
-            rmp::encode::write_uint(&mut buf, self.round).unwrap();
-        }
-        if !commit_zero {
-            write_fixstr(&mut buf, "tc");
-            rmp::encode::write_bin(&mut buf, &self.sha256_txn_commitment).unwrap();
-        }
-
+        let mut buf = Vec::with_capacity(body.len() + 1);
+        buf.push(0x80 | fields); // fixmap: at most 5 entries
+        buf.extend_from_slice(&body);
         buf
     }
 
@@ -201,10 +180,11 @@ mod tests {
     }
 
     #[test]
-    fn canonical_encode_omits_zero_fields() {
+    fn canonical_encode_omits_zero_fields_except_the_commitment() {
         let h = LightBlockHeader::default();
-        // Every field zero -> empty map (0x80).
-        assert_eq!(h.canonical_encode(), vec![0x80]);
+        let mut expected = vec![0x81, 0xa2, b't', b'c', 0xc4, 0x20];
+        expected.extend_from_slice(&[0u8; 32]);
+        assert_eq!(h.canonical_encode(), expected);
     }
 
     #[test]
@@ -244,7 +224,7 @@ mod tests {
         // bin8 header for a 32-byte payload (2 bytes: 0xc4 0x20) = 5 bytes
         // of framing before the seed's raw content, matching go's
         // `strings.HasPrefix(string(o[5:]), "123456789a")` offset exactly.
-        assert_eq!(&encoded[..5], &[0x83, 0xa1, 0x30, 0xc4, 0x20]);
+        assert_eq!(&encoded[..5], &[0x84, 0xa1, 0x30, 0xc4, 0x20]);
         assert_eq!(&encoded[5..5 + seed.len()], &seed);
     }
 

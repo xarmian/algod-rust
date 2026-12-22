@@ -49,9 +49,6 @@ pub use parallel_fetch::{
 pub use ranked_catchpoint_source::RankedCatchpointSource;
 pub use traits::BlockSource;
 pub use types::{
-    AccountAssetInfo, AccountInfo, AccountParticipation, AlgodVersions, Application,
-    ApplicationParams, ApplicationStateSchema, AssetHoldingInfo, AssetInfo, AssetParamsInfo,
-    BoxDescriptor, BoxResponse, BoxesResponse, CreatedAssetEntry, NodeStatus, ParticipationKey,
-    ParticipationKeyAdded, PendingTxnInfo, PostTransactionResponse, SuggestedParams,
-    TealCompileResult, TxId,
+    AccountInfo, AccountParticipation, AlgodVersions, AssetParamsInfo, CreatedAssetEntry,
+    NodeStatus, ParticipationKey, PendingTxnInfo, PostTransactionResponse, SuggestedParams, TxId,
 };

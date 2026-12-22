@@ -1,0 +1,294 @@
+// Copyright (C) 2019-2026 Algorand Foundation Ltd.
+// Modifications Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// algod-rust is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// algod-rust is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with algod-rust.  If not, see <https://www.gnu.org/licenses/>.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Parity oracle of algod-rust issue #2875 for the REST handlers that read a
+// block or parse an identifier: GetBlockTxids, GetBlockLogs,
+// GetTransactionProof, GetLightBlockHeaderProof, PendingTransactionInformation
+// and AbortCatchup. It runs go's own handlers over a stub ledger and records
+// the request, the stub's content and the answer. See run.sh.
+
+package v2
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/labstack/echo/v4"
+
+	"github.com/algorand/go-algorand/crypto"
+	"github.com/algorand/go-algorand/daemon/algod/api/server/v2/generated/model"
+	"github.com/algorand/go-algorand/data/basics"
+	"github.com/algorand/go-algorand/data/bookkeeping"
+	"github.com/algorand/go-algorand/data/transactions"
+	"github.com/algorand/go-algorand/ledger/ledgercore"
+	"github.com/algorand/go-algorand/logging"
+	"github.com/algorand/go-algorand/node"
+	"github.com/algorand/go-algorand/protocol"
+)
+
+type oracleLedger struct {
+	LedgerForAPI
+	blocks      map[basics.Round]bookkeeping.Block
+	latest      basics.Round
+	first, last basics.Round // the interval the state proof attests to
+}
+
+func (l *oracleLedger) Latest() basics.Round { return l.latest }
+
+func (l *oracleLedger) Block(r basics.Round) (bookkeeping.Block, error) {
+	b, ok := l.blocks[r]
+	if !ok {
+		return b, ledgercore.ErrNoEntry{Round: r, Latest: l.latest, Committed: l.latest}
+	}
+	return b, nil
+}
+
+func (l *oracleLedger) BlockHdr(r basics.Round) (bookkeeping.BlockHeader, error) {
+	b, err := l.Block(r)
+	return b.BlockHeader, err
+}
+
+func (l *oracleLedger) TxnsFrom(id basics.Address, r basics.Round) ([]transactions.Transaction, error) {
+	if l.last == 0 || r != l.last+1 {
+		return nil, nil
+	}
+	var txn transactions.Transaction
+	txn.Type = protocol.StateProofTx
+	txn.Message.FirstAttestedRound = l.first
+	txn.Message.LastAttestedRound = l.last
+	return []transactions.Transaction{txn}, nil
+}
+
+type oracleNode struct {
+	NodeInterface
+	ledger *oracleLedger
+}
+
+func (n *oracleNode) LedgerForAPI() LedgerForAPI         { return n.ledger }
+func (n *oracleNode) Status() (node.StatusReport, error) { return node.StatusReport{}, nil }
+func (n *oracleNode) AbortCatchup(string) error          { return nil }
+func (n *oracleNode) GetPendingTransaction(transactions.Txid) (node.TxnWithStatus, bool) {
+	return node.TxnWithStatus{}, false
+}
+
+func oracleFill(b byte) (d crypto.Digest) {
+	for i := range d {
+		d[i] = b
+	}
+	return d
+}
+
+func oraclePay(fee uint64, note string) transactions.SignedTxnWithAD {
+	var s transactions.SignedTxnWithAD
+	s.Txn.Type = protocol.PaymentTx
+	s.Txn.Sender = basics.Address(oracleFill(9))
+	s.Txn.Receiver = basics.Address(oracleFill(8))
+	s.Txn.Fee = basics.MicroAlgos{Raw: fee}
+	s.Txn.FirstValid, s.Txn.LastValid = 1, 1000
+	if note != "" {
+		s.Txn.Note = []byte(note)
+	}
+	s.Sig[0] = 1
+	return s
+}
+
+// oracleApp is a call of application id (0 creates application created).
+func oracleApp(id, created uint64, logs []string, inner ...transactions.SignedTxnWithAD) transactions.SignedTxnWithAD {
+	s := oraclePay(1000, "")
+	s.Txn.Type = protocol.ApplicationCallTx
+	s.Txn.Receiver = basics.Address{}
+	s.Txn.ApplicationID = basics.AppIndex(id)
+	s.ApplyData.ApplicationID = basics.AppIndex(created)
+	s.ApplyData.EvalDelta.Logs = logs
+	s.ApplyData.EvalDelta.InnerTxns = inner
+	return s
+}
+
+func oracleBlock(t *testing.T, proto protocol.ConsensusVersion, round basics.Round, txns ...transactions.SignedTxnWithAD) bookkeeping.Block {
+	var b bookkeeping.Block
+	b.BlockHeader.Round = round
+	b.CurrentProtocol = protocol.ConsensusCurrentVersion
+	b.BlockHeader.GenesisID = "oracle-v1"
+	b.BlockHeader.GenesisHash = oracleFill(7)
+	b.BlockHeader.Seed[0] = byte(round)
+	for _, txn := range txns {
+		txn.Txn.GenesisHash = b.BlockHeader.GenesisHash
+		stib, err := b.EncodeSignedTxn(txn.SignedTxn, txn.ApplyData)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Payset = append(b.Payset, stib)
+	}
+	if round%2 == 1 {
+		// without transactions the commitment is a hash too, not zero
+		c, err := b.PaysetCommit()
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.TxnCommitments = c
+	}
+	b.CurrentProtocol = proto
+	return b
+}
+
+func TestBlockAPIOracle(t *testing.T) {
+	out, err := os.Create(os.Getenv("BLOCK_API_OUT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	enc := json.NewEncoder(out)
+	var previous map[string]string
+
+	run := func(l *oracleLedger, method, path string, params []string, call func(*Handlers, echo.Context) error) {
+		h := &Handlers{Node: &oracleNode{ledger: l}, Log: logging.NewLogger(), Shutdown: make(chan struct{})}
+		rec := httptest.NewRecorder()
+		ctx := echo.New().NewContext(httptest.NewRequest(http.MethodGet, "/", nil), rec)
+		if err := call(h, ctx); err != nil {
+			t.Fatal(err)
+		}
+		blocks := map[string]string{}
+		for r, b := range l.blocks {
+			blocks[fmt.Sprint(uint64(r))] = hex.EncodeToString(protocol.Encode(&b))
+		}
+		row := map[string]any{
+			"method": method, "path": path, "params": params,
+			"latest": l.latest, "status": rec.Code, "body": rec.Body.String(),
+		}
+		// left out when the ledger is that of the row before
+		if !reflect.DeepEqual(blocks, previous) {
+			row["blocks"] = blocks
+			previous = blocks
+		}
+		if l.last != 0 {
+			row["attested"] = []basics.Round{l.first, l.last}
+		}
+		if err := enc.Encode(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	long := strings.Repeat("x", 40)
+	raw := string([]byte{0, 0xff, 0x80, '\n'})
+	payset := []transactions.SignedTxnWithAD{
+		oraclePay(1000, "a"),
+		oracleApp(42, 0, []string{"hello", "", raw}),
+		// logs at three depths, an inner create, an inner call without logs
+		oracleApp(0, 77, []string{"outer"},
+			oracleApp(5, 0, []string{"first"}, oracleApp(6, 0, []string{long, "b"})),
+			oraclePay(0, ""),
+			oracleApp(7, 0, nil, oracleApp(0, 88, []string{"created"})),
+			oracleApp(8, 0, []string{"last"})),
+		oracleApp(43, 0, nil),
+		oraclePay(1001, "b"),
+	}
+	const unknown = protocol.ConsensusVersion("no-such-protocol")
+	for _, proto := range []protocol.ConsensusVersion{
+		protocol.ConsensusV10, protocol.ConsensusV32, protocol.ConsensusV34, protocol.ConsensusCurrentVersion, unknown,
+	} {
+		for _, txns := range [][]transactions.SignedTxnWithAD{nil, payset[:1], payset[:3], payset} {
+			l := &oracleLedger{latest: 3, blocks: map[basics.Round]bookkeeping.Block{3: oracleBlock(t, proto, 3, txns...)}}
+			run(l, "GET", "/v2/blocks/3/txids", nil, func(h *Handlers, c echo.Context) error { return h.GetBlockTxids(c, 3) })
+			run(l, "GET", "/v2/blocks/3/logs", nil, func(h *Handlers, c echo.Context) error { return h.GetBlockLogs(c, 3) })
+			ids := []string{crypto.Digest(oracleFill(1)).String()}
+			for _, txn := range txns {
+				txn.Txn.GenesisHash = oracleFill(7)
+				ids = append(ids, txn.ID().String())
+			}
+			for _, id := range ids {
+				for _, hash := range []string{"", "sha256", "sha512_256"} {
+					path := "/v2/blocks/3/transactions/{}/proof"
+					var p model.GetTransactionProofParams
+					if hash != "" {
+						path += "?hashtype=" + hash
+						v := model.GetTransactionProofParamsHashtype(hash)
+						p.Hashtype = &v
+					}
+					run(l, "GET", path, []string{id}, func(h *Handlers, c echo.Context) error {
+						return h.GetTransactionProof(c, 3, id, p)
+					})
+				}
+			}
+		}
+	}
+
+	// Identifiers, as the handlers take them after the URL is decoded.
+	one := oraclePay(1000, "a")
+	one.Txn.GenesisHash = oracleFill(7)
+	id := one.ID().String()
+	l := &oracleLedger{latest: 3, blocks: map[basics.Round]bookkeeping.Block{
+		3: oracleBlock(t, protocol.ConsensusCurrentVersion, 3, one),
+	}}
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+	last := strings.IndexByte(alphabet, id[51])
+	for _, text := range []string{
+		id, id[:51] + string(alphabet[last|1]), id[:51] + string(alphabet[last|15]),
+		id[:20] + "\n" + id[20:], id + "\r\n", id + " ", id + "====", strings.ToLower(id),
+		id[:51], id[:50], id + "A", id + "AA", id[:51] + "1", id[:51] + "=", "A", "é",
+	} {
+		run(l, "GET", "/v2/blocks/3/transactions/{}/proof", []string{text}, func(h *Handlers, c echo.Context) error {
+			return h.GetTransactionProof(c, 3, text, model.GetTransactionProofParams{})
+		})
+		run(l, "GET", "/v2/transactions/pending/{}", []string{text}, func(h *Handlers, c echo.Context) error {
+			return h.PendingTransactionInformation(c, text, model.PendingTransactionInformationParams{})
+		})
+	}
+	hash := crypto.Digest(oracleFill(0xa5)).String()
+	for _, label := range []string{
+		"1000#" + hash, "0#" + hash, "007#" + hash, "+7#" + hash, "-7#" + hash, "1_000#" + hash, " 7#" + hash, "#" + hash,
+		"18446744073709551615#" + hash, "18446744073709551616#" + hash,
+		"7", "7#", "7##", "7#" + hash + "#", "7#A", "7#AB", "7#ABC", "7#ABCD", "7#ABCDEF", "7#ABCDEFGH",
+		"7#" + hash[:51], "7#" + hash[:51] + "7", "7#" + hash + "A", "7#" + hash + "AA", "7#" + hash[:9] + "\n" + hash[9:],
+		"7#" + strings.ToLower(hash), "7#" + hash + "=", "7#a", "#",
+	} {
+		run(l, "DELETE", "/v2/catchup/{}", []string{label}, func(h *Handlers, c echo.Context) error {
+			return h.AbortCatchup(c, label)
+		})
+	}
+
+	// Light block header proofs: every second block has no commitment at all.
+	for _, proto := range []protocol.ConsensusVersion{protocol.ConsensusV34, protocol.ConsensusCurrentVersion, unknown} {
+		l := &oracleLedger{latest: 12, first: 3, last: 9, blocks: map[basics.Round]bookkeeping.Block{}}
+		for r := basics.Round(1); r <= 12; r++ {
+			l.blocks[r] = oracleBlock(t, protocol.ConsensusCurrentVersion, r)
+		}
+		for r := basics.Round(6); r <= 8; r++ {
+			l.blocks[r] = oracleBlock(t, proto, r)
+		}
+		light := func(rounds ...basics.Round) {
+			for _, r := range rounds {
+				run(l, "GET", fmt.Sprintf("/v2/blocks/%d/lightheader/proof", r), nil, func(h *Handlers, c echo.Context) error {
+					return h.GetLightBlockHeaderProof(c, r)
+				})
+			}
+		}
+		light(3, 5, 9, 13)
+		delete(l.blocks, 4)
+		delete(l.blocks, 7)
+		light(3)
+	}
+}
