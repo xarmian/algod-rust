@@ -34,37 +34,56 @@ make coverage                          # HTML report, opens in browser
 make coverage-lcov                     # lcov.info for editor integrations (e.g. Coverage Gutters)
 ```
 
-Both targets instrument the default `cargo test --workspace` targets — the
+Both targets instrument the default `cargo test --workspace` targets. The
 Docker-backed e2e suites (localnet, mixed-cluster, relay) are feature/env-gated
 and excluded, so no go-algorand binaries or libsodium are needed.
+
+To see which lines of the shipped code no test reaches, take the `lcov`
+artifact of a CI run (or `make coverage-lcov`) and, on the same revision:
+
+```bash
+python3 scripts/coverage_production.py lcov.info                                 # totals and per crate
+python3 scripts/coverage_production.py lcov.info --missed crates/core/algo-codec # missed lines per file
+```
 
 **Windows note:** run from a shell where `cargo` is on PATH (the MSVC
 developer environment via `vcvarsall.bat` if your setup requires it). Golden
 fixture tests require LF checkouts — see `.gitattributes`; a CRLF-mangled
 checkout fails `block_json_test` regardless of coverage tooling.
 
+## Two figures: Codecov's and production code
+
+Codecov counts every line of a `src` file, the `#[cfg(test)]` modules included.
+Half of the lines it sees are test code, which is nearly always covered, so its
+figure is several points higher than the coverage of the code the node ships.
+Read the **production code** figure in the summary of the Coverage job (from
+`scripts/coverage_production.py`) when judging how well the node is tested;
+Codecov's figure is what the thresholds below are checked against.
+
 ## CI pipeline
 
-`.github/workflows/coverage.yml` runs on every PR and push to `main`:
+`.github/workflows/coverage.yml` runs once a day and on manual dispatch, not on
+pull requests:
 
-1. `cargo llvm-cov nextest --workspace --release --no-fail-fast --retries 2`
-   produces `lcov.info` (test/bench source files are excluded from the
-   report — they are scaffolding, not shipped code). Tests run under
-   cargo-nextest so a timing-sensitive test (the real-thread multi-node
-   agreement suites on a CPU-contended runner) is retried before it fails
-   the job; retried-then-passing tests are reported as FLAKY in the log.
-   Doctests are not part of this run.
-2. The LCOV file and a browsable HTML report are attached as workflow
-   artifacts (14-day retention), so coverage is inspectable even without
-   Codecov.
-3. The LCOV file is uploaded to [Codecov](https://codecov.io), which posts a
-   PR comment with the coverage diff (patch coverage, per-component breakdown,
-   changed files) and drives the status checks below.
+1. The workspace tests run under cargo-nextest in an instrumented release build,
+   without retries: a race fails the job. Doctests are not part of this run.
+2. The multi-process tests in `bin/algod-rust/tests/` run next, two at a time.
+   They start real nodes on loopback and are `#[ignore]`d elsewhere, so this is
+   the only job that runs them. A node must be stopped with
+   `common::stop_node` (SIGTERM): a process that is killed writes no profile,
+   and nothing it ran is counted.
+3. The LCOV file and a browsable HTML report are attached as workflow
+   artifacts (14-day retention), and the production code figure is written to
+   the job summary. Files under `tests/` and `benches/` are left out.
+4. The LCOV file is uploaded to [Codecov](https://codecov.io), which drives the
+   status checks below.
+
+The tests against a live go-algorand node (`live_*`, mixed cluster) run in their
+own workflows and are not counted here.
 
 > **Setup:** the repository needs a `CODECOV_TOKEN` Actions secret (Codecov
 > requires a token for non-fork uploads). Until it is configured, the workflow
-> still runs and publishes artifacts; only the Codecov comment/checks are
-> skipped.
+> still runs and publishes artifacts; only the Codecov upload is skipped.
 
 ## Thresholds and gating (`codecov.yml`)
 
@@ -77,19 +96,22 @@ checkout fails `block_json_test` regardless of coverage tooling.
 Components (`core`, `node`, `bin`, `tools`) give a per-area breakdown in the
 PR comment and the Codecov UI.
 
-### Why not 100%?
+### What the tests must prove
 
-100% line coverage is not the goal and chasing it produces low-value tests
-that ossify implementation details. The goals, in order:
+The aim is that every production line is reached by a test **that compares with
+go-algorand**. A number reached any other way is worth nothing here:
 
-1. **Consensus-critical crates high** — `algo-avm`, `algo-ledger`,
-   `algo-validate`, `algo-codec`, `algo-agreement`, `algo-consensus-crypto`
-   should trend toward **≥ 85–90%** line coverage, with both success *and*
-   rejection paths of every rule exercised.
-2. **Patch coverage protected** — every PR's new code is at least 80% covered,
-   so debt never grows silently.
-3. **Glue can be lower** — CLI argument plumbing, error `Display` impls, and
-   tooling do not warrant the same rigor.
+- **Expected values come from go**: a ported go test, or a fixture written by a
+  go program (`tools/*-oracle`, `algo-fixtures`). Never copy what the Rust code
+  returns today into an assertion.
+- **A new test that disagrees with go has found a bug.** File an issue and fix
+  the Rust code.
+- **Delete code nothing calls** instead of testing it
+  (`scripts/find_unused_code.py` lists candidates). If go has the same function,
+  first check that the Rust side is not missing the call.
+- Lines that stay uncovered (I/O errors that cannot be provoked, code for
+  another platform) are listed with the reason in issue #2875 or its
+  sub-issues, not hidden with an exclusion.
 
 ## Best practices for contributors
 

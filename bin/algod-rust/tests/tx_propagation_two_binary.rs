@@ -59,21 +59,19 @@
 //!   The point here is tx-propagation via the pool + gossip layer,
 //!   not end-to-end consensus (covered by other tests / the
 //!   mixed-cluster harness).
-//! - Signature verification. `LocalTxBroadcaster::submit_group` and
-//!   `TxTagHandler::handle` do not verify signatures today; this is
-//!   consistent with the in-process test and mirrors go-algorand's
-//!   trusted local-submission ingestion path.
+
+mod common;
 
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use algo_codec::{canonical_encode_block_header, canonical_encode_transaction, compute_txn_id};
-use algo_ledger::store_trait::LedgerStore;
-use algo_ledger::SqliteLedger;
+use algo_codec::{canonical_encode_transaction, compute_txn_id};
 use algo_types::consensus::CONSENSUS_V41;
-use algo_types::{AccountData, BlockHeader, Digest, Round, SignedTransaction, TxnType};
+use algo_types::{Digest, Round, SignedTransaction, TxnType};
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use tempfile::TempDir;
 
 // ---------------------------------------------------------------------------
@@ -81,14 +79,13 @@ use tempfile::TempDir;
 // ---------------------------------------------------------------------------
 
 const GENESIS_ID: &str = "twobin-test-v1.0";
-const GENESIS_HASH_HEX: &str = "0000000000000000000000000000000000000000000000000000000000000001";
 /// Deterministic note byte fed to [`signing_key_for`] — the bootstrap
 /// pre-funds the corresponding sender account, and the test signs a
 /// payment txn from that same account.
 const TEST_NOTE: u8 = 0x42;
 
-/// Minimal genesis.json body for the `/genesis` endpoint + ledger
-/// metadata table. `proto` matches `CONSENSUS_V41` so the pool's
+/// Genesis with the funded test sender, the fee sink and the rewards pool; the
+/// nodes build their ledger from it. `proto` matches `CONSENSUS_V41` so the pool's
 /// consensus-params lookup succeeds during evaluator bootstrap.
 fn genesis_json_body() -> String {
     format!(
@@ -96,32 +93,29 @@ fn genesis_json_body() -> String {
   "network": "twobin-test",
   "id": "v1.0",
   "proto": "{proto}",
-  "fees": "4C3M7EIFNOS3F5WZUAFQM3WRNWV6UYGGVP7HSAGIAIBBXBNZYEMLXVW4ZE",
-  "rwd": "737777777777777777777777777777777777777777777777777UFEJ2CI",
+  "fees": "AOVDCP4FEMVDRM6XDX6ERJDHLY6TDW42MRKCVLX2PAZZQZICS7M2EZWWAU",
+  "rwd": "TJD47PJE4JPJV6W2RNS47KXA2IID52Y2S5OPUSXKJZLWSEWMNJ4R2GIOFM",
   "alloc": [
     {{
-      "addr": "4C3M7EIFNOS3F5WZUAFQM3WRNWV6UYGGVP7HSAGIAIBBXBNZYEMLXVW4ZE",
+      "addr": "AOVDCP4FEMVDRM6XDX6ERJDHLY6TDW42MRKCVLX2PAZZQZICS7M2EZWWAU",
       "comment": "fee sink",
       "state": {{ "algo": 0, "onl": 0 }}
     }},
     {{
-      "addr": "737777777777777777777777777777777777777777777777777UFEJ2CI",
+      "addr": "TJD47PJE4JPJV6W2RNS47KXA2IID52Y2S5OPUSXKJZLWSEWMNJ4R2GIOFM",
       "comment": "rewards pool",
-      "state": {{ "algo": 0, "onl": 0 }}
+      "state": {{ "algo": 100000000000, "onl": 0 }}
+    }},
+    {{
+      "addr": "{sender}",
+      "comment": "test sender",
+      "state": {{ "algo": 1000000000, "onl": 0 }}
     }}
   ]
 }}"#,
-        proto = CONSENSUS_V41
+        proto = CONSENSUS_V41,
+        sender = sender_address_for(TEST_NOTE),
     )
-}
-
-fn parse_hex_32(hex: &str) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    for (i, chunk) in hex.as_bytes().chunks(2).enumerate() {
-        let s = std::str::from_utf8(chunk).expect("genesis hash hex must be ASCII");
-        out[i] = u8::from_str_radix(s, 16).expect("genesis hash hex must parse");
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -159,15 +153,10 @@ impl NodeLayout {
     }
 }
 
-/// Create a fresh data directory with:
-/// - `genesis.json` (for the `/genesis` endpoint),
-/// - `ledger.sqlite` containing a synthesized round-0 block whose
-///   header uses `CONSENSUS_V41`, so the pool's startup evaluator
-///   bootstrap (see `bin/algod-rust/src/commands/participate.rs`)
-///   can succeed,
-/// - `partkey.sqlite` as an empty file — `ParticipationStore::open`
-///   creates the tables on first use, and an empty store keeps
-///   `participate` from producing consensus messages.
+/// Create a fresh data directory with `genesis.json`, a `config.json` and
+/// `partkey.sqlite` as an empty file: `ParticipationStore::open` creates the
+/// tables on first use, and an empty store keeps `participate` from producing
+/// consensus messages. The ledger is created by the node itself.
 fn bootstrap_node_layout() -> NodeLayout {
     let dir = tempfile::Builder::new()
         .prefix("algod-rust-twobin-")
@@ -177,59 +166,7 @@ fn bootstrap_node_layout() -> NodeLayout {
 
     std::fs::write(layout.genesis_path(), genesis_json_body()).expect("write genesis.json");
 
-    let mut ledger = SqliteLedger::open(&layout.ledger_path()).expect("open ledger");
-    let genesis_hash = parse_hex_32(GENESIS_HASH_HEX);
-
-    // Bootstrap at round 1 rather than round 0 because
-    // `canonical_encode_block_header` omits `rnd` when it's 0 (Go's
-    // omitempty semantics), and `BlockHeader::decode_from_reader`
-    // requires the field — so a round-0 header round-trips into a
-    // decode failure inside `AlgodNodeInterface::status`.
-    // Using round 1 sidesteps that wrinkle without needing a
-    // hand-rolled msgpack writer, and the pool's evaluator bootstrap
-    // simply creates an evaluator for round 2 against this header.
-    let bootstrap_round = Round(1);
-    let hdr = BlockHeader {
-        round: bootstrap_round,
-        current_protocol: CONSENSUS_V41.to_string(),
-        genesis_id: GENESIS_ID.to_string(),
-        genesis_hash,
-        timestamp: 1,
-        ..Default::default()
-    };
-    let hdr_bytes = canonical_encode_block_header(&hdr);
-    // `put_block` writes the `blocks` row directly; the committed
-    // tracker round is only flushed to `acctrounds.acctbase` (Go's
-    // `accountsRound`, the post-G6-part-3 home for what
-    // `algod_rust_meta.current_round` used to hold) when
-    // `commit_block` runs. Without the begin/commit pair the child
-    // process would open the ledger with `current_round = None`,
-    // which makes `AlgodNodeInterface::status` return "failed
-    // retrieving node status" to the REST handler.
-    ledger
-        .put_block(bootstrap_round.0, CONSENSUS_V41, &hdr_bytes, &hdr_bytes)
-        .expect("put_block");
-    ledger.set_protocol(CONSENSUS_V41.to_string());
-    ledger.set_genesis_hash(genesis_hash);
-    ledger.set_genesis_id(GENESIS_ID.to_string());
-    ledger.set_current_round(bootstrap_round);
-
-    // Pre-fund the test sender so the pool's fee + min-balance
-    // checks pass on both nodes. `set_account` writes to the
-    // `accountbase` table directly; persistence rolls up into the
-    // chain-state flush performed by `commit_block` below.
-    let sender = sender_address_for(TEST_NOTE);
-    ledger.set_account(
-        &sender,
-        AccountData {
-            micro_algos: 1_000_000_000,
-            ..Default::default()
-        },
-    );
-
-    ledger.begin_block().expect("begin bootstrap block");
-    ledger.commit_block().expect("commit bootstrap block");
-    drop(ledger);
+    common::write_local_config(layout.data_dir.path(), "{}");
 
     // Partkey SQLite file — empty (no keys). Touch so the path exists;
     // `ParticipationStore::open` in the child creates the schema.
@@ -255,8 +192,7 @@ impl NodeProcess {
     /// Kill the child process and reap it. Idempotent; also called
     /// from `Drop`.
     fn shutdown(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        common::stop_node(&mut self.child);
     }
 }
 
@@ -286,8 +222,10 @@ fn spawn_node(
         .arg(layout.partkey_path())
         .arg("--genesis-id")
         .arg(GENESIS_ID)
-        .arg("--genesis-hash")
-        .arg(GENESIS_HASH_HEX)
+        .arg("--network")
+        .arg("custom")
+        .arg("--genesis-json")
+        .arg(layout.genesis_path())
         .arg("--listen-address")
         .arg(&gossip_addr)
         .arg("--rest-listen")
@@ -356,6 +294,25 @@ async fn wait_for_rest_ready(client: &reqwest::Client, rest_addr: &str, deadline
         "REST API at {rest_addr} did not become ready before deadline; last error: {:?}",
         last_err
     );
+}
+
+/// The genesis hash from `GET /v2/transactions/params`.
+async fn genesis_hash_of(client: &reqwest::Client, rest_addr: &str, token: &str) -> [u8; 32] {
+    let params: serde_json::Value = client
+        .get(format!("http://{rest_addr}/v2/transactions/params"))
+        .header("X-Algo-API-Token", token)
+        .send()
+        .await
+        .expect("GET /v2/transactions/params")
+        .json()
+        .await
+        .expect("transaction parameters");
+    let hash = params["genesis-hash"].as_str().expect("genesis-hash");
+    BASE64_STANDARD
+        .decode(hash)
+        .expect("genesis hash in base64")
+        .try_into()
+        .expect("32 bytes")
 }
 
 /// Read `algod.token` from a node's data directory, retrying briefly
@@ -460,9 +417,8 @@ async fn txn_propagates_from_a_to_b_via_rest() {
     let token_a = read_api_token(&node_a.data_dir, overall_deadline).await;
     let token_b = read_api_token(&node_b.data_dir, overall_deadline).await;
 
-    // 4. Build a valid-shape txn (unsigned — local submission skips
-    //    signature verification, matching the in-process test).
-    let genesis_hash = parse_hex_32(GENESIS_HASH_HEX);
+    // 4. Build a signed txn for the genesis hash the node reports.
+    let genesis_hash = genesis_hash_of(&client, &node_a.rest_addr, &token_a).await;
     let tx = make_signed_tx(TEST_NOTE, genesis_hash);
     let txid: Digest = compute_txn_id(&tx.txn);
     let txid_str = txid.to_string();

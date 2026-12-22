@@ -123,6 +123,8 @@
 //! `#[ignore]` for the same reason `multi_node_consensus_sync.rs` is: real
 //! child processes, real BFT agreement, tens of seconds of wall clock.
 
+mod common;
+
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -369,8 +371,7 @@ struct NodeProcess {
 
 impl NodeProcess {
     fn shutdown(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        common::stop_node(&mut self.child);
     }
 }
 
@@ -434,9 +435,7 @@ fn spawn_p2p_participate_node_with_config(
     let genesis_path = data_dir_path.join("genesis.json");
     std::fs::write(&genesis_path, genesis_json).expect("write genesis.json");
 
-    if let Some(config) = config_json {
-        std::fs::write(data_dir_path.join("config.json"), config).expect("write config.json");
-    }
+    common::write_local_config(&data_dir_path, config_json.unwrap_or("{}"));
 
     let ledger_path = data_dir_path.join("ledger.sqlite");
     let partkey_path = data_dir_path.join("partkey.sqlite");
