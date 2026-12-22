@@ -19776,7 +19776,6 @@ mod tests {
             read_cache: _,    // dropped at every block boundary and rollback
             trie: _,          // reloaded by rollback
             pre_mutations: _, // cleared by rollback
-            trie_cache_target: _,
             lru_cache_disabled: _,
             max_acct_lookback: _, // node config, not block-scoped
             delta_cache: _,
