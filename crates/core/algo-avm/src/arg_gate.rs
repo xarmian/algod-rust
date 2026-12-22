@@ -24,15 +24,16 @@
 //! upward (`<op> arg <i> wanted <T> but got <U>`), from the opcode's `proto`
 //! argument types (`opcodes.go`).
 //!
-//! algod-rust's opcode handlers pop lazily from the top, which reports the
-//! wrong argument (the top one) and charges the cost first. The table
+//! algod-rust's opcode handlers pop from the top, which would report the
+//! wrong argument (the top one) and charge the cost first. The table
 //! (`arg_gate_table.rs`, GENERATED from go's own `proto` tables by
 //! `scripts/gen_arg_gate_table.py`; the `go_op_protos.jsonl` fixture is dumped
 //! by `tools/avm-op-protos`) lets `AvmMachine::step` run go's gate before
-//! dispatch. It lists every opcode go gates the same way in every run mode.
-//! Mode-restricted opcodes keep their own handling (go checks the mode before
-//! the gate). A row is go's own type list, so it can only make an error exact:
-//! any error the gate raises, go raises too. Issue #2200, #2225.
+//! dispatch, for every opcode that takes arguments. Issue #2200, #2225.
+
+use crate::bytecode::Instruction;
+use crate::machine::ExecMode;
+use crate::opcode::{Mode, OpSpec};
 
 /// go's name of a uint64 value / argument type (`StackType.String()`).
 pub(crate) const UINT64_NAME: &str = "uint64";
@@ -108,46 +109,59 @@ pub(crate) fn accepts(want: ArgType, value: &crate::machine::AvmValue) -> bool {
     }
 }
 
-/// Whether go lets the opcode run in `mode` for a program of `version`: go
-/// checks the mode set of the PROGRAM's version before the argument gate
-/// (`ed25519verify` is LogicSig-only before v5). Opcodes whose mode set never
-/// changes are not in the table (their own mode handling applies).
+/// Whether go lets `spec` run in `mode` for a program of `version`: go checks the
+/// mode before the argument gate. `ed25519verify` is LogicSig-only before v5, so
+/// the mode set can depend on the version (version 0 runs the opcodes of 1).
 #[inline(always)]
-pub(crate) fn mode_allows(opcode: u8, version: u8, mode: crate::machine::ExecMode) -> bool {
-    let Some(steps) = crate::arg_gate_table::MODE_VARIANTS[opcode as usize] else {
-        return true;
-    };
+pub(crate) fn mode_allows(spec: &OpSpec, version: u8, mode: ExecMode) -> bool {
     let bit = match mode {
-        crate::machine::ExecMode::LogicSig => 1,
-        crate::machine::ExecMode::Application => 2,
+        ExecMode::LogicSig => 1,
+        ExecMode::Application => 2,
     };
-    let modes = steps
-        .iter()
-        .rev()
-        .find(|(from, _)| *from <= version)
-        .map_or(0, |(_, modes)| *modes);
+    let modes = match crate::arg_gate_table::MODE_VARIANTS[spec.opcode as usize] {
+        Some(steps) => steps
+            .iter()
+            .rev()
+            .find(|(from, _)| *from <= version.max(1))
+            .map_or(0, |(_, modes)| *modes),
+        None => match spec.mode {
+            Mode::LogicSig => 1,
+            Mode::Application => 2,
+            Mode::Any => 3,
+        },
+    };
     modes & bit != 0
 }
 
-/// Whether go runs `opcode` in application mode only: in a LogicSig the mode
-/// error comes before the argument gate (and before the cost).
-#[inline(always)]
-pub(crate) fn app_only(opcode: u8) -> bool {
-    crate::arg_gate_table::APP_ONLY[opcode as usize]
-}
+/// go's argument types of the `app_box_*` opcodes, by sub-opcode.
+static APP_BOX_ARGS: [&[ArgType]; 10] = [
+    &[],
+    &[UINT, BOXNAME, UINT],              // app_box_create
+    &[UINT, BOXNAME, UINT, UINT],        // app_box_extract
+    &[UINT, BOXNAME, UINT, BYTES],       // app_box_replace
+    &[UINT, BOXNAME],                    // app_box_del
+    &[UINT, BOXNAME],                    // app_box_len
+    &[UINT, BOXNAME],                    // app_box_get
+    &[UINT, BOXNAME, BYTES],             // app_box_put
+    &[UINT, BOXNAME, UINT, UINT, BYTES], // app_box_splice
+    &[UINT, BOXNAME, UINT],              // app_box_resize
+];
 
-/// go's argument types for the single-byte opcode `opcode`, if this table
-/// lists it (for the newest spec: see [`gate_for`] for a program's version).
+/// go's argument types for the single-byte opcode `opcode`, if it has any
+/// (for the newest spec: see [`gate_for`] for a program's version).
 #[inline]
 pub(crate) fn arg_types(opcode: u8) -> Option<&'static [ArgType]> {
     crate::arg_gate_table::TABLE[opcode as usize]
 }
 
-/// The argument types go gates `opcode` with in a program of `version`: the
-/// table row, unless go's spec for the opcode changed after that version (then
-/// the older spec is not in the table and the opcode keeps its lazy pops).
+/// The argument types go gates `instr` with in a program of `version`, `None` for
+/// an opcode without arguments.
 #[inline(always)]
-pub(crate) fn gate_for(opcode: u8, version: u8) -> Option<&'static [ArgType]> {
+pub(crate) fn gate_for(instr: &Instruction, version: u8) -> Option<&'static [ArgType]> {
+    if let Some(sub) = instr.sub_opcode {
+        return Some(APP_BOX_ARGS[sub as usize]);
+    }
+    let opcode = instr.opcode;
     // An opcode whose argument types changed between versions is gated with
     // the spec of the program's own version (none before its first step).
     if let Some(steps) = crate::arg_gate_table::ARG_VARIANTS[opcode as usize] {
@@ -156,9 +170,6 @@ pub(crate) fn gate_for(opcode: u8, version: u8) -> Option<&'static [ArgType]> {
             .rev()
             .find(|(from, _)| *from <= version)
             .map(|(_, types)| *types);
-    }
-    if version < crate::arg_gate_table::MIN_VERSION[opcode as usize] {
-        return None;
     }
     arg_types(opcode)
 }
@@ -228,28 +239,25 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for op in &ops {
             let shared = ops.iter().filter(|o| o.opcode == op.opcode).count() > 1;
-            let gated = (op.modes == 3 || op.modes == 2)
-                && !op.args.is_empty()
-                && !shared
-                && !gate_excluded.contains(&op.opcode);
+            let gated = !op.args.is_empty() && !shared && !gate_excluded.contains(&op.opcode);
             let row = arg_types(op.opcode);
             if !gated {
                 assert!(
                     row.is_none(),
-                    "0x{:02x} {} is LogicSig-only, argument-less or shared by a prefix family: no row",
+                    "0x{:02x} {} is argument-less or shared by a prefix family: no row",
                     op.opcode,
                     op.name
                 );
                 continue;
             }
             seen.insert(op.opcode);
-            assert_eq!(
-                app_only(op.opcode),
-                op.modes == 2,
-                "0x{:02x} {}: APP_ONLY",
-                op.opcode,
-                op.name
-            );
+            let spec = crate::opcode::lookup(op.opcode).expect("a known opcode");
+            let modes = match spec.mode {
+                Mode::LogicSig => 1,
+                Mode::Application => 2,
+                Mode::Any => 3,
+            };
+            assert_eq!(modes, op.modes, "0x{:02x} {}: modes", op.opcode, op.name);
             let row = row.unwrap_or_else(|| panic!("0x{:02x} {} has no row", op.opcode, op.name));
             let want: Vec<(&str, &str)> = op
                 .args
@@ -261,19 +269,6 @@ mod tests {
                 .map(|t| (t.kind().type_name(), t.name()))
                 .collect();
             assert_eq!(have, want, "0x{:02x} {}", op.opcode, op.name);
-            // Gated from the version go's FINAL spec starts at (0 = always).
-            let want_min = op
-                .variants
-                .last()
-                .filter(|_| !op.stable)
-                .map_or(0, |v| v.from);
-            assert_eq!(
-                crate::arg_gate_table::MIN_VERSION[op.opcode as usize],
-                want_min,
-                "0x{:02x} {}: first gated version",
-                op.opcode,
-                op.name
-            );
         }
         for byte in 0..=255u8 {
             if arg_types(byte).is_some() {
@@ -284,6 +279,20 @@ mod tests {
             }
         }
         assert!(seen.len() >= 100, "the gate covers {} opcodes", seen.len());
+    }
+
+    /// The hand-written rows of the prefix family equal go's.
+    #[test]
+    fn the_app_box_rows_equal_gos_proto_arguments() {
+        let ops = go_ops();
+        for (sub, args) in APP_BOX_ARGS.iter().enumerate().skip(1) {
+            let spec = crate::opcode::resolve_spec(0xd4, Some(sub as u8)).unwrap();
+            let op = ops.iter().find(|o| o.name == spec.name).unwrap();
+            assert_eq!((op.opcode, op.modes), (0xd4, 2), "{}", op.name);
+            let have: Vec<&str> = args.iter().map(|t| t.name()).collect();
+            let want: Vec<&str> = op.args.iter().map(|a| a.name.as_str()).collect();
+            assert_eq!(have, want, "{}", op.name);
+        }
     }
 
     /// Every gate row belongs to an opcode algod-rust defines: a row for an
@@ -430,23 +439,5 @@ mod tests {
             seen.contains(&0x04),
             "ed25519verify is LogicSig-only before v5"
         );
-    }
-
-    /// An opcode whose go spec changed between versions is gated from the
-    /// version its final spec starts at: `ed25519verify` from v5.
-    #[test]
-    fn a_late_stable_opcode_is_gated_from_its_final_specs_version() {
-        for version in 1..=4u8 {
-            assert!(gate_for(0x04, version).is_none(), "v{version}");
-        }
-        for version in 5..=13u8 {
-            assert_eq!(
-                gate_for(0x04, version).map(<[ArgType]>::len),
-                Some(3),
-                "v{version}"
-            );
-        }
-        // An always-stable opcode is gated in every version.
-        assert!(gate_for(0x08, 1).is_some());
     }
 }

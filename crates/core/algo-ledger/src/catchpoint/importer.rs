@@ -25,9 +25,8 @@
 //! `catchpointassetcreators`, `catchpointkvstore`, `catchpointonlineaccounts`,
 //! `catchpointonlineroundparamstail`).
 //!
-//! Import is single-pass within a process: progress is tracked in memory on
-//! the [`CatchpointImporter`] via [`ImportCheckpoint`]. If the process dies
-//! mid-import, the next run starts over from chunk 0 — matching go-algorand,
+//! Import is single-pass: if the process dies mid-import, the next run starts
+//! over from the first chunk — matching go-algorand,
 //! which has no cross-process resume table for catchpoint streaming.
 //!
 //! After all chunks are imported, [`CatchpointImporter::atomic_cutover`]
@@ -43,7 +42,6 @@ use algo_types::AccountStatus;
 use rusqlite::{Connection, OptionalExtension};
 use tokio_util::sync::CancellationToken;
 
-use super::checkpoint::ImportCheckpoint;
 use super::msgp_compat::{decode_base_account_data, decode_resources_data};
 use super::parser::{self, CatchpointEntry};
 use super::types::{
@@ -62,7 +60,7 @@ use crate::rewards::normalized_online_balance;
 /// the SQLite insert thread (each is a whole decoded chunk, ~1-2 MiB).
 const IMPORT_PIPELINE_DEPTH: usize = 4;
 
-/// Default number of chunks per batch before committing and checkpointing.
+/// Default number of chunks per transaction.
 const DEFAULT_BATCH_SIZE: usize = 1000;
 
 /// Asset creatable type (matches Go `basics.AssetCreatable = 0`).
@@ -192,17 +190,11 @@ pub struct ImportProgressUpdate {
 /// Usage:
 /// 1. Create with [`CatchpointImporter::new`].
 /// 2. Call [`prepare_staging`](Self::prepare_staging) to create tables.
-/// 3. Feed chunks via [`import_chunks`](Self::import_chunks) or one at a time
-///    via [`import_chunk`](Self::import_chunk).
+/// 3. Feed the entries of the file to [`import_entries`](Self::import_entries).
 pub struct CatchpointImporter<'a> {
     conn: &'a Connection,
     batch_size: usize,
-    chunk_ordinal: u64,
     catchpoint_label: String,
-    total_accounts: u64,
-    total_kvs: u64,
-    total_online_accounts: u64,
-    total_online_round_params: u64,
     reward_unit: u64,
     /// Running per-account resource counters, accumulated across a run of
     /// `BalanceRecordV6` entries that share an address while
@@ -219,9 +211,6 @@ pub struct CatchpointImporter<'a> {
     /// index is only built after the last chunk, see
     /// [`Self::build_deferred_indexes`]).
     pending_overflow: Option<([u8; 32], i64)>,
-    /// In-memory progress checkpoint. Updated after every batch commit;
-    /// reset to default on every new importer instance. Not persisted.
-    checkpoint: ImportCheckpoint,
 }
 
 /// Running counters of resources seen so far for the account currently being
@@ -238,29 +227,17 @@ struct AcctResourceCounter {
 impl<'a> CatchpointImporter<'a> {
     /// Create a new importer targeting the given connection.
     ///
-    /// `catchpoint_label` is the file's label string; it is stored on
-    /// [`Self::checkpoint`] for diagnostic / test inspection.
+    /// `catchpoint_label` is the file's label string.
     /// `reward_unit` is the protocol consensus reward unit used for computing
     /// normalized online balances (typically 1_000_000).
     pub fn new(conn: &'a Connection, catchpoint_label: String, reward_unit: u64) -> Self {
-        let checkpoint = ImportCheckpoint {
-            last_chunk_ordinal: 0,
-            total_chunks: 0,
-            catchpoint_label: catchpoint_label.clone(),
-        };
         Self {
             conn,
             batch_size: DEFAULT_BATCH_SIZE,
-            chunk_ordinal: 0,
             catchpoint_label,
-            total_accounts: 0,
-            total_kvs: 0,
-            total_online_accounts: 0,
-            total_online_round_params: 0,
             reward_unit,
             acct_res_cnt: AcctResourceCounter::default(),
             pending_overflow: None,
-            checkpoint,
         }
     }
 
@@ -270,21 +247,13 @@ impl<'a> CatchpointImporter<'a> {
         self
     }
 
-    /// In-memory import progress for this importer instance.
-    ///
-    /// Reset on every new instance; not persisted across process restarts.
-    pub fn checkpoint(&self) -> &ImportCheckpoint {
-        &self.checkpoint
-    }
-
     // -----------------------------------------------------------------------
     // Staging preparation
     // -----------------------------------------------------------------------
 
     /// Drop any leftover staging tables and recreate them empty.
     ///
-    /// Always starts fresh: progress is in-memory only (see
-    /// [`ImportCheckpoint`]), so there is nothing to resume from. Any
+    /// Always starts fresh, there is nothing to resume from. Any
     /// staging tables present in the DB are from a prior failed run and
     /// are unconditionally dropped before being recreated. This also
     /// renders the pre-G5 stale-`catchpointresources.ctype` concern moot —
@@ -302,16 +271,8 @@ impl<'a> CatchpointImporter<'a> {
              DROP INDEX IF EXISTS catchpointbalances_nob_idx;",
         )?;
 
-        // Reset in-memory progress in case this importer is being reused.
-        self.chunk_ordinal = 0;
         self.acct_res_cnt = AcctResourceCounter::default();
         self.pending_overflow = None;
-        self.checkpoint = ImportCheckpoint {
-            last_chunk_ordinal: 0,
-            total_chunks: 0,
-            catchpoint_label: self.catchpoint_label.clone(),
-        };
-
         Ok(())
     }
 
@@ -323,10 +284,7 @@ impl<'a> CatchpointImporter<'a> {
     pub fn build_deferred_indexes(&self) -> Result<(), CatchpointError> {
         let start = Instant::now();
         self.conn
-            .execute_batch(crate::sqlite::CATCHPOINT_BALANCES_INDEXES_SQL)
-            .map_err(|e| {
-                CatchpointError::ImportError(format!("build catchpointbalances indexes: {e}"))
-            })?;
+            .execute_batch(crate::sqlite::CATCHPOINT_BALANCES_INDEXES_SQL)?;
         tracing::info!(
             elapsed_s = start.elapsed().as_secs_f64(),
             "catchpoint import: catchpointbalances indexes built"
@@ -338,62 +296,47 @@ impl<'a> CatchpointImporter<'a> {
     // Chunk import — main loop
     // -----------------------------------------------------------------------
 
-    /// Import all chunks from an iterator, batching commits.
-    ///
-    /// Chunks are expected to arrive in ordinal order (0, 1, 2, ...). Import
-    /// is single-pass: there is no resume across importer instances. The
-    /// in-memory [`Self::checkpoint`] is updated after every batch commit
-    /// (and again after the trailing partial batch) so callers can inspect
-    /// per-batch progress within the same process.
-    pub fn import_chunks(
+    /// Import the entries of a catchpoint file in file order, committing every
+    /// `batch_size` chunks, then build the deferred indexes. `after_chunk`
+    /// hears of the totals so far. On an error the open batch is rolled back.
+    pub fn import_entries(
         &mut self,
-        chunks: impl Iterator<Item = Result<(u64, CatchpointSnapshotChunkV6), CatchpointError>>,
-        total_chunks: u64,
+        entries: impl Iterator<Item = Result<CatchpointEntry, CatchpointError>>,
+        mut after_chunk: impl FnMut(&ImportStats),
     ) -> Result<ImportStats, CatchpointError> {
+        let conn = self.conn;
         let mut stats = ImportStats::default();
-        let mut batch_count: usize = 0;
-        let mut in_txn = false;
-
-        let result: Result<ImportStats, CatchpointError> = (|| {
-            for chunk_result in chunks {
-                let (ordinal, chunk) = chunk_result?;
-
-                if !in_txn {
-                    self.conn.execute_batch("BEGIN IMMEDIATE")?;
-                    in_txn = true;
+        let import = || {
+            for entry in entries {
+                let entry = entry?;
+                if conn.is_autocommit() {
+                    conn.execute_batch("BEGIN IMMEDIATE")?;
                 }
-
-                self.import_chunk(ordinal, &chunk, &mut stats)?;
-                batch_count += 1;
-
-                if batch_count >= self.batch_size {
-                    self.conn.execute_batch("COMMIT")?;
-                    self.checkpoint.last_chunk_ordinal = ordinal;
-                    self.checkpoint.total_chunks = total_chunks;
-                    in_txn = false;
-                    batch_count = 0;
+                match entry {
+                    // read before the staging tables were prepared
+                    CatchpointEntry::Header(_) => {}
+                    CatchpointEntry::Chunk(chunk) => {
+                        self.import_chunk(&chunk, &mut stats)?;
+                        after_chunk(&stats);
+                        if stats.chunks_processed % self.batch_size as u64 == 0 {
+                            conn.execute_batch("COMMIT")?;
+                        }
+                    }
+                    CatchpointEntry::StateProofVerification(data) => {
+                        self.import_state_proof_verification(&data)?;
+                    }
                 }
             }
-
-            // Commit any remaining partial batch.
-            if in_txn {
-                self.conn.execute_batch("COMMIT")?;
-                self.checkpoint.last_chunk_ordinal = self.chunk_ordinal;
-                self.checkpoint.total_chunks = total_chunks;
-                in_txn = false;
+            if !conn.is_autocommit() {
+                conn.execute_batch("COMMIT")?;
             }
-            self.build_deferred_indexes()?;
-
-            Ok(stats)
-        })();
-
-        // Roll back any open transaction on error so the connection is left
-        // in a clean state.
-        if in_txn {
-            let _ = self.conn.execute_batch("ROLLBACK");
+            self.build_deferred_indexes()
+        };
+        let result = import();
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
         }
-
-        result
+        result.map(|()| stats)
     }
 
     // -----------------------------------------------------------------------
@@ -832,33 +775,26 @@ impl<'a> CatchpointImporter<'a> {
     /// handler.
     fn import_chunk(
         &mut self,
-        ordinal: u64,
         chunk: &CatchpointSnapshotChunkV6,
         stats: &mut ImportStats,
     ) -> Result<(), CatchpointError> {
-        self.chunk_ordinal = ordinal;
-
         for record in &chunk.balances {
             self.import_balance_record(record)?;
-            self.total_accounts += 1;
             stats.accounts += 1;
         }
 
         for record in &chunk.kvs {
             self.import_kv_record(record)?;
-            self.total_kvs += 1;
             stats.kvs += 1;
         }
 
         for record in &chunk.online_accounts {
             self.import_online_account(record)?;
-            self.total_online_accounts += 1;
             stats.online_accounts += 1;
         }
 
         for record in &chunk.online_round_params {
             self.import_online_round_params(record)?;
-            self.total_online_round_params += 1;
             stats.online_round_params += 1;
         }
 
@@ -922,20 +858,14 @@ impl<'a> CatchpointImporter<'a> {
             let aidx = *aidx;
             let resource_data = &record.resources[&aidx];
 
-            // Determine ctype: asset=0, app=1 (matches Go's basics.CreatableType).
-            // `decode_balance_record_blobs` already rejected a resource that
-            // is neither (as go does); -1 stays the defensive "unknown", the same
-            // sentinel Go uses (see G5 / DOC-24, and
-            // `../go-algorand/ledger/store/trackerdb/sqlitedriver/schema.go:970`
-            // where the post-migration column is `NOT NULL DEFAULT -1`).
+            // `decode_balance_record_blobs` rejected a resource that is neither
+            // an app nor an asset (as go does).
             let resource_is_asset = is_asset(rd.resource_flags, rd);
             let resource_is_app = is_app(rd.resource_flags, rd);
             let ctype: i64 = if resource_is_app {
                 CTYPE_APP
-            } else if resource_is_asset {
-                CTYPE_ASSET
             } else {
-                -1
+                CTYPE_ASSET
             };
 
             self.conn
@@ -1227,110 +1157,42 @@ pub fn import_catchpoint_file_with_cutover_hook(
     // tables' hot pages resident during the bulk insert; it is a per-
     // connection setting and is restored afterwards.
     let _ = conn.execute_batch("PRAGMA cache_size = -262144");
-    let stats = {
-        let mut chunk_ordinal: u64 = 0;
-        let mut stats = ImportStats::default();
-
-        let batch_size = importer.batch_size;
-        let mut batch_count: usize = 0;
-        let mut in_txn = false;
-
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<CatchpointEntry, CatchpointError>>(
-            IMPORT_PIPELINE_DEPTH,
-        );
-
-        let stream_result: Result<(), CatchpointError> = std::thread::scope(|scope| {
-            scope.spawn(move || {
-                let outcome = parser::open(path).and_then(|reader| {
-                    reader.for_each(|entry| {
-                        tx.send(Ok(entry)).map_err(|_| {
-                            CatchpointError::IntegrityError(
-                                "catchpoint import consumer stopped".to_string(),
-                            )
-                        })
-                    })
-                });
-                if let Err(e) = outcome {
-                    let _ = tx.send(Err(e));
-                }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<CatchpointEntry, CatchpointError>>(
+        IMPORT_PIPELINE_DEPTH,
+    );
+    let imported = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let outcome = parser::open(path).and_then(|reader| {
+                reader.for_each(|entry| {
+                    let stopped = "catchpoint import consumer stopped";
+                    tx.send(Ok(entry))
+                        .map_err(|_| CatchpointError::IntegrityError(stopped.to_string()))
+                })
             });
-
-            let mut consume = || -> Result<(), CatchpointError> {
-                for item in rx.iter() {
-                    match item? {
-                        CatchpointEntry::Header(_) => { /* already extracted */ }
-                        CatchpointEntry::Chunk(chunk) => {
-                            // Between chunks, not inside one: a chunk is a short,
-                            // bounded unit of work (issue #2142).
-                            if cancel.is_some_and(CancellationToken::is_cancelled) {
-                                return Err(CatchpointError::Cancelled);
-                            }
-                            chunk_ordinal += 1;
-
-                            if !in_txn {
-                                conn.execute_batch("BEGIN IMMEDIATE")?;
-                                in_txn = true;
-                            }
-
-                            importer.import_chunk(chunk_ordinal, &chunk, &mut stats)?;
-                            batch_count += 1;
-
-                            if let Some(cb) = on_progress.as_deref_mut() {
-                                cb(&ImportProgressUpdate {
-                                    total_accounts: header.total_accounts,
-                                    processed_accounts: stats.accounts,
-                                    total_kvs: header.total_kvs,
-                                    processed_kvs: stats.kvs,
-                                });
-                            }
-
-                            if batch_count >= batch_size {
-                                conn.execute_batch("COMMIT")?;
-                                importer.checkpoint.last_chunk_ordinal = chunk_ordinal;
-                                importer.checkpoint.total_chunks = total_chunks;
-                                in_txn = false;
-                                batch_count = 0;
-                            }
-                        }
-                        CatchpointEntry::StateProofVerification(ref sp_data) => {
-                            // Import state proof verification contexts into the
-                            // staging table so they survive the atomic cutover.
-                            if !in_txn {
-                                conn.execute_batch("BEGIN IMMEDIATE")?;
-                                in_txn = true;
-                            }
-                            importer.import_state_proof_verification(sp_data)?;
-                        }
-                    }
-                }
-                Ok(())
-            };
-            let result = consume();
-            // Unblock a producer parked on a full channel before the scope
-            // joins it (only matters on the error path).
-            drop(rx);
-            result
-        });
-
-        // Roll back any open transaction on error so the connection is left
-        // in a clean state.
-        if let Err(e) = stream_result {
-            if in_txn {
-                let _ = conn.execute_batch("ROLLBACK");
+            if let Err(e) = outcome {
+                let _ = tx.send(Err(e));
             }
-            let _ = conn.execute_batch("PRAGMA cache_size = -2000");
-            return Err(e);
-        }
-
-        // Commit any remaining partial batch.
-        if in_txn {
-            conn.execute_batch("COMMIT")?;
-            importer.checkpoint.last_chunk_ordinal = chunk_ordinal;
-            importer.checkpoint.total_chunks = total_chunks;
-        }
-
-        stats
-    };
+        });
+        // Between chunks, not inside one: a chunk is a short, bounded unit of
+        // work (issue #2142). The receiver is consumed, so a producer parked on
+        // a full channel is released before the scope joins it.
+        let entries = rx.into_iter().map(|entry| match cancel {
+            Some(token) if token.is_cancelled() => Err(CatchpointError::Cancelled),
+            _ => entry,
+        });
+        importer.import_entries(entries, |stats| {
+            if let Some(cb) = on_progress.as_deref_mut() {
+                cb(&ImportProgressUpdate {
+                    total_accounts: header.total_accounts,
+                    processed_accounts: stats.accounts,
+                    total_kvs: header.total_kvs,
+                    processed_kvs: stats.kvs,
+                });
+            }
+        })
+    });
+    let _ = conn.execute_batch("PRAGMA cache_size = -2000");
+    let stats = imported?;
 
     // Reject truncated catchpoint files: verify all chunks were processed.
     if stats.chunks_processed != total_chunks {
@@ -1339,13 +1201,6 @@ pub fn import_catchpoint_file_with_cutover_hook(
             total_chunks, stats.chunks_processed
         )));
     }
-
-    // Build the deferred catchpointbalances indexes once, from the finished
-    // table (atomic_cutover would also do it, but timing it separately keeps
-    // it visible in the logs).
-    let indexed = importer.build_deferred_indexes();
-    let _ = conn.execute_batch("PRAGMA cache_size = -2000");
-    indexed?;
 
     // Atomic cutover: replace live tables with staging tables. The returned
     // backup is NOT yet finalized here — the caller (whose verification
@@ -1435,7 +1290,7 @@ fn migrate_online_tables_from_balances(
         let address: Vec<u8> = row.get(0)?;
         let nob: Option<i64> = row.get(1)?;
         let data: Vec<u8> = row.get(2)?;
-        // go-compatible decoder: a map (go v5.1.1 reads no array form) or an empty blob.
+        // go-compatible decoder: a map (go v5.1.1 reads no array form).
         let ba = decode_base_account_data(&data)?;
         if AccountStatus::from(ba.status) != AccountStatus::Online {
             continue;
@@ -1454,18 +1309,13 @@ fn migrate_online_tables_from_balances(
             None => 0,
         };
         let acct = algo_types::AccountData::from(&ba);
-        let inserted = insert.execute(rusqlite::params![
+        insert.execute(rusqlite::params![
             address,
             ba.update_round as i64,
             nob,
             ba.vote_last_valid as i64,
             crate::sqlite::encode_online_account_data(&acct),
         ])?;
-        if inserted != 1 {
-            return Err(CatchpointError::ImportError(
-                "number of affected rows is not 1 inserting an onlineaccounts row".to_string(),
-            ));
-        }
         count += 1;
     }
     tracing::info!(
@@ -1544,7 +1394,7 @@ fn tidy_state_proof_ids(conn: &Connection) -> Result<u64, CatchpointError> {
             let data: Vec<u8> = row.get(1)?;
             let ba = decode_base_account_data(&data)?;
             if ba.selection_id == [0u8; 32] && ba.state_proof_id != [0u8; 64] {
-                fixes.push((address, strip_state_proof_id(&data, &ba)?));
+                fixes.push((address, strip_state_proof_id(&data)?));
             }
         }
     }
@@ -1554,11 +1404,7 @@ fn tidy_state_proof_ids(conn: &Connection) -> Result<u64, CatchpointError> {
     {
         let mut update = conn.prepare("UPDATE accountbase SET data = ?1 WHERE address = ?2")?;
         for (address, data) in &fixes {
-            if update.execute(rusqlite::params![data, address])? != 1 {
-                return Err(CatchpointError::ImportError(
-                    "number of affected rows is not 1 tidying accountbase".to_string(),
-                ));
-            }
+            update.execute(rusqlite::params![data, address])?;
         }
     }
     let hashed: i64 = conn.query_row("SELECT COUNT(*) FROM accounthashes", [], |r| r.get(0))?;
@@ -1572,28 +1418,19 @@ fn tidy_state_proof_ids(conn: &Connection) -> Result<u64, CatchpointError> {
     Ok(fixes.len() as u64)
 }
 
-/// `accountbase` blob without its `StateProofID`: a map-encoded blob (what go
-/// writes) just loses its `"F"` entry, byte-for-byte otherwise; an empty blob
-/// (the one other encoding the decoder accepts) is re-encoded canonically from
-/// the decoded fields.
-fn strip_state_proof_id(
-    raw: &[u8],
-    decoded: &super::types::CatchpointBaseAccountData,
-) -> Result<Vec<u8>, CatchpointError> {
-    let mut rd = raw;
-    if let Ok(rmpv::Value::Map(entries)) = rmpv::decode::read_value(&mut rd) {
-        let kept: Vec<_> = entries
-            .into_iter()
-            .filter(|(k, _)| k.as_str() != Some("F"))
-            .collect();
-        let mut out = Vec::new();
-        rmpv::encode::write_value(&mut out, &rmpv::Value::Map(kept))
-            .map_err(|e| CatchpointError::ImportError(format!("encode accountbase blob: {e}")))?;
-        return Ok(out);
+/// `accountbase` blob without its `StateProofID`: the map just loses its `"F"`
+/// entry, byte-for-byte otherwise (go re-encodes the value, the same bytes for
+/// the canonical blobs it writes).
+fn strip_state_proof_id(blob: &[u8]) -> Result<Vec<u8>, CatchpointError> {
+    let import_err = |e: String| CatchpointError::ImportError(format!("accountbase blob: {e}"));
+    let mut value =
+        rmpv::decode::read_value(&mut &blob[..]).map_err(|e| import_err(e.to_string()))?;
+    if let rmpv::Value::Map(entries) = &mut value {
+        entries.retain(|(k, _)| k.as_str() != Some("F"));
     }
-    let mut acct = algo_types::AccountData::from(decoded);
-    acct.state_proof_id = None;
-    Ok(algo_codec::canonical_encode_base_account_data(&acct))
+    let mut out = Vec::new();
+    rmpv::encode::write_value(&mut out, &value).map_err(|e| import_err(e.to_string()))?;
+    Ok(out)
 }
 
 /// After the lookback blocks are stored, complete the
@@ -1700,12 +1537,6 @@ pub type DecodedBalanceRecordBlobs = (
 pub fn decode_balance_record_blobs(
     record: &BalanceRecordV6,
 ) -> Result<DecodedBalanceRecordBlobs, CatchpointError> {
-    const SHORT: &str = "msgp: too few bytes left to read object";
-    if record.account_data.is_empty() {
-        return Err(CatchpointError::ImportError(format!(
-            "decode account data: {SHORT}"
-        )));
-    }
     let acct_data = decode_base_account_data(&record.account_data)
         .map_err(|e| CatchpointError::ImportError(format!("decode account data: {e}")))?;
     let mut idx: Vec<u64> = record.resources.keys().copied().collect();
@@ -1713,11 +1544,6 @@ pub fn decode_balance_record_blobs(
     let mut resources = Vec::with_capacity(idx.len());
     for aidx in idx {
         let blob = &record.resources[&aidx];
-        if blob.is_empty() {
-            return Err(CatchpointError::ImportError(format!(
-                "decode resource data: {SHORT}"
-            )));
-        }
         let rd = decode_resources_data(blob)
             .map_err(|e| CatchpointError::ImportError(format!("decode resource data: {e}")))?;
         if !is_asset(rd.resource_flags, &rd) && !is_app(rd.resource_flags, &rd) {
@@ -1898,7 +1724,7 @@ mod tests {
 
         let chunk = CatchpointSnapshotChunkV6::default();
         let mut stats = ImportStats::default();
-        importer.import_chunk(1, &chunk, &mut stats).unwrap();
+        importer.import_chunk(&chunk, &mut stats).unwrap();
 
         assert_eq!(stats.accounts, 0);
         assert_eq!(stats.kvs, 0);
@@ -2006,7 +1832,7 @@ mod tests {
         let mut stats = ImportStats::default();
         conn.execute_batch("BEGIN IMMEDIATE").unwrap();
         importer
-            .import_chunk(1, &chunk, &mut stats)
+            .import_chunk(&chunk, &mut stats)
             .expect("import of a go-shaped zero-address chunk must succeed");
         conn.execute_batch("COMMIT").unwrap();
 
@@ -2254,6 +2080,31 @@ mod tests {
         assert_eq!(notnull, 1);
     }
 
+    /// A record that cannot be stored rolls the open batch back.
+    #[test]
+    fn import_entries_rolls_back_on_a_bad_record() {
+        let conn = mem_conn();
+        let mut importer = CatchpointImporter::new(&conn, "test#label".to_string(), REWARD_UNITS);
+        importer.prepare_staging().unwrap();
+        let mut chunk = CatchpointSnapshotChunkV6::default();
+        let good = make_balance_record([1; 32], empty_account_data_blob(), HashMap::new());
+        let mut bad = good.clone();
+        bad.address = ByteBuf::from(vec![2; 31]);
+        chunk.balances = vec![good, bad];
+        let err = importer
+            .import_entries([Ok(CatchpointEntry::Chunk(chunk))].into_iter(), |_| {})
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("has length 31, expected 32"),
+            "{err}"
+        );
+        assert!(conn.is_autocommit());
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM catchpointbalances", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
     #[test]
     fn import_kv_record() {
         let conn = mem_conn();
@@ -2418,18 +2269,18 @@ mod tests {
             .with_batch_size(2);
         importer.prepare_staging().unwrap();
 
-        let chunks: Vec<Result<(u64, CatchpointSnapshotChunkV6), CatchpointError>> = (1..=5)
+        let chunks: Vec<Result<CatchpointEntry, CatchpointError>> = (1..=5)
             .map(|i| {
                 let mut chunk = CatchpointSnapshotChunkV6::default();
                 chunk.kvs.push(KVRecordV6 {
                     key: ByteBuf::from(format!("key{i}").into_bytes()),
                     value: ByteBuf::from(format!("val{i}").into_bytes()),
                 });
-                Ok((i, chunk))
+                Ok(CatchpointEntry::Chunk(chunk))
             })
             .collect();
 
-        let stats = importer.import_chunks(chunks.into_iter(), 5).unwrap();
+        let stats = importer.import_entries(chunks.into_iter(), |_| {}).unwrap();
         assert_eq!(stats.chunks_processed, 5);
         assert_eq!(stats.kvs, 5);
 
@@ -2439,47 +2290,6 @@ mod tests {
             })
             .unwrap();
         assert_eq!(count, 5);
-
-        // After import the in-memory checkpoint reflects the last committed
-        // chunk + the expected total.
-        let cp = importer.checkpoint();
-        assert_eq!(cp.catchpoint_label, "test#label");
-        assert_eq!(cp.last_chunk_ordinal, 5);
-        assert_eq!(cp.total_chunks, 5);
-    }
-
-    #[test]
-    fn checkpoint_resets_on_fresh_prepare_staging() {
-        // Phase B / TASK-117: there is no cross-instance resume. Creating
-        // a new importer after a previous one finished must start from
-        // chunk 0 with an empty in-memory checkpoint.
-        let conn = mem_conn();
-
-        // First importer imports 3 chunks then drops.
-        {
-            let mut importer =
-                CatchpointImporter::new(&conn, "test#label".to_string(), REWARD_UNITS)
-                    .with_batch_size(10);
-            importer.prepare_staging().unwrap();
-
-            let chunks: Vec<Result<(u64, CatchpointSnapshotChunkV6), CatchpointError>> = (1..=3)
-                .map(|i| {
-                    let mut chunk = CatchpointSnapshotChunkV6::default();
-                    chunk.kvs.push(KVRecordV6 {
-                        key: ByteBuf::from(format!("key{i}").into_bytes()),
-                        value: ByteBuf::from(format!("val{i}").into_bytes()),
-                    });
-                    Ok((i, chunk))
-                })
-                .collect();
-            importer.import_chunks(chunks.into_iter(), 5).unwrap();
-            assert_eq!(importer.checkpoint().last_chunk_ordinal, 3);
-        }
-
-        // A brand-new importer must NOT pick up any cross-process state.
-        let importer2 = CatchpointImporter::new(&conn, "test#label".to_string(), REWARD_UNITS);
-        assert_eq!(importer2.checkpoint().last_chunk_ordinal, 0);
-        assert_eq!(importer2.checkpoint().total_chunks, 0);
     }
 
     // -------------------------------------------------------------------
@@ -2962,8 +2772,7 @@ mod tests {
         let mut importer = CatchpointImporter::new(&conn, "test#label".to_string(), REWARD_UNITS);
         importer.prepare_staging().unwrap();
         let blob = unhex(VOI_ONLINE_BLOB);
-        let decoded = decode_base_account_data(&blob).unwrap();
-        let no_sp = strip_state_proof_id(&blob, &decoded).unwrap();
+        let no_sp = strip_state_proof_id(&blob).unwrap();
         put_balance(
             &conn,
             &unhex(VOI_ONLINE_ACCOUNT),
@@ -3052,6 +2861,18 @@ mod tests {
         );
         // Idempotent.
         assert!(!fill_pre_v8_tail_protocol(&conn).unwrap());
+        // Nothing to complete it from, or no row to complete.
+        for missing in [
+            "UPDATE onlineroundparamstail SET data = x'01'",
+            "DELETE FROM onlineroundparamstail",
+            "DROP TABLE blockdb.blocks",
+            "DELETE FROM catchpointstate WHERE id = 'catchpointCatchupBalancesRound'",
+            "DELETE FROM catchpointstate",
+            "DROP TABLE catchpointstate",
+        ] {
+            conn.execute_batch(missing).unwrap();
+            assert!(!fill_pre_v8_tail_protocol(&conn).unwrap(), "{missing}");
+        }
     }
 
     /// The rehash branch: with a persisted (pre-tidy) `accounthashes` trie,
@@ -3228,9 +3049,21 @@ mod tests {
             CREATE TABLE accountbase (address BLOB PRIMARY KEY, normalizedonlinebalance INTEGER, data BLOB);
             INSERT INTO accountbase VALUES(X'0101', 0, X'00');
             CREATE TABLE accounttotals (id TEXT PRIMARY KEY, online INTEGER, onlinerewardunits INTEGER, offline INTEGER, offlinerewardunits INTEGER, notparticipating INTEGER, notparticipatingrewardunits INTEGER, rewardslevel INTEGER);
-            INSERT INTO accounttotals VALUES('', 9, 9, 9, 9, 9, 9, 9);",
+            INSERT INTO accounttotals VALUES('', 9, 9, 9, 9, 9, 9, 9);
+            CREATE TABLE catchpointstate (id TEXT PRIMARY KEY, intval INTEGER, strval TEXT);
+            INSERT INTO catchpointstate VALUES('catchpointCatchupLabel', NULL, 'earlier#label');
+            INSERT INTO catchpointstate VALUES('catchpointCatchupBalancesRound', 41, NULL);",
         )
         .unwrap();
+        let state = |conn: &Connection| -> String {
+            conn.query_row(
+                "SELECT group_concat(id || '=' || coalesce(intval, strval), ' ' ORDER BY id) FROM catchpointstate",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let state_before = state(&conn);
 
         let mut importer = CatchpointImporter::new(&conn, "test#label".to_string(), REWARD_UNITS);
         importer.prepare_staging().unwrap();
@@ -3255,7 +3088,11 @@ mod tests {
             .unwrap();
         assert_eq!(rnd, 100);
 
+        assert_ne!(state(&conn), state_before);
+
         importer.rollback_cutover(&backup).unwrap();
+
+        assert_eq!(state(&conn), state_before);
 
         // acctrounds is back at the pre-cutover round.
         let rnd: i64 = conn
@@ -3534,15 +3371,8 @@ mod tests {
         let conn_b = Connection::open(dir.path().join("b.sqlite")).unwrap();
         let mut imp = CatchpointImporter::new(&conn_b, header.catchpoint.clone(), REWARD_UNITS);
         imp.prepare_staging().unwrap();
-        imp.import_chunks(
-            chunks
-                .iter()
-                .cloned()
-                .enumerate()
-                .map(|(i, c)| Ok((i as u64 + 1, c))),
-            30,
-        )
-        .unwrap();
+        let entries = chunks.iter().cloned().map(CatchpointEntry::Chunk);
+        imp.import_entries(entries.map(Ok), |_| {}).unwrap();
         imp.atomic_cutover(&header).unwrap();
 
         let a = dump_live_tables(&conn_a);
@@ -3600,6 +3430,18 @@ mod tests {
         assert!(import_catchpoint_file(&conn, &file, REWARD_UNITS).is_err());
         assert!(conn.is_autocommit(), "no transaction left open on error");
 
+        // The header promises one more chunk than there is.
+        header.total_chunks += 1;
+        let file3 = dir.path().join("short.tar.gz");
+        write_test_catchpoint(&file3, &header, &synthetic_chunks(40, 5), None);
+        let conn3 = Connection::open_in_memory().unwrap();
+        let err = import_catchpoint_file(&conn3, &file3, REWARD_UNITS).unwrap_err();
+        assert!(
+            err.to_string().contains("expected 41 chunks, got 40"),
+            "{err}"
+        );
+        header.total_chunks -= 1;
+
         // Consumer-side failure: chunk 2 declares more resources than it has.
         let mut chunks = synthetic_chunks(40, 5);
         chunks[2].balances[1].account_data = ByteBuf::from(account_data_totals_blob(9, 9, 9, 9));
@@ -3620,6 +3462,8 @@ mod tests {
         // Chunk 1 is undecodable garbage: a full pass would fail on it.
         write_test_catchpoint(&file, &header, &chunks, Some(0));
         let got = parser::open(&file).unwrap().read_header().unwrap();
+        // an absent digest is go's zero `crypto.Digest`
+        header.block_header_digest = ByteBuf::from(vec![0; 32]);
         assert_eq!(got, header);
         assert!(parser::open(&file).unwrap().collect_entries().is_err());
 

@@ -1549,10 +1549,9 @@ pub fn read_address_into_opt(rd: &mut &[u8], slot: &mut Option<Address>) -> Resu
     read_fixed_bytes_into_go_compat(rd, &mut slot.get_or_insert(Address([0u8; 32])).0)
 }
 
-/// go `msgp.ReadArrayHeaderBytes` (algorand/msgp v1.1.64): an array header,
-/// `nil` (no elements, `isnil`) and, go-codec compat, a fixmap read as the
-/// interleaved key/value array of twice its entries. A map16/map32 is a type
-/// error.
+/// go `msgp.ReadArrayHeaderBytes` (algorand/msgp v1.1.66): an array header,
+/// `nil` (no elements, `isnil`) and, go-codec compat, a map of any width read
+/// as the interleaved key/value array of twice its entries.
 #[inline]
 pub fn read_go_array_header(rd: &mut &[u8]) -> Result<(usize, bool)> {
     match *rd {
@@ -1568,6 +1567,9 @@ pub fn read_go_array_header(rd: &mut &[u8]) -> Result<(usize, bool)> {
             *rd = rest;
             Ok((0, true))
         }
+        [0xde | 0xdf, ..] => rmp::decode::read_map_len(rd)
+            .map(|n| (2 * n as usize, false))
+            .map_err(|e| codec_err(format!("read_array_len: {e}"))),
         _ => rmp::decode::read_array_len(rd)
             .map(|n| (n as usize, false))
             .map_err(|e| codec_err(format!("read_array_len: {e}"))),
@@ -2358,8 +2360,8 @@ mod tests {
         assert_eq!(v, vec![[7, 0, 0, 0]]);
     }
 
-    /// go `msgp.ReadArrayHeaderBytes`: a fixmap is read as the interleaved
-    /// key/value array; a map16 is a type error; a count over the
+    /// go `msgp.ReadArrayHeaderBytes`: a map is read as the interleaved
+    /// key/value array; a count over the
     /// `allocbound` is `ErrOverflow`.
     #[test]
     fn slice_header_reads_like_go() {
@@ -2367,7 +2369,12 @@ mod tests {
         let mut v: Vec<u64> = Vec::new();
         read_slice_into(&mut &[0x81, 0x01, 0x02][..], &mut v, 8, || 0, u64_into).unwrap();
         assert_eq!(v, vec![1, 2]);
-        assert!(read_slice_into(&mut &[0xde, 0, 1, 1, 2][..], &mut v, 8, || 0, u64_into).is_err());
+        for map in [&[0xde, 0, 1, 3, 4][..], &[0xdf, 0, 0, 0, 1, 3, 4]] {
+            v.clear();
+            read_slice_into(&mut &map[..], &mut v, 8, || 0, u64_into).unwrap();
+            assert_eq!(v, vec![3, 4]);
+        }
+        assert!(read_slice_into(&mut &[0xde, 0, 5][..], &mut v, 8, || 0, u64_into).is_err());
         assert!(read_slice_into(&mut &[0x93, 1, 2, 3][..], &mut v, 2, || 0, u64_into).is_err());
     }
 

@@ -32,231 +32,79 @@
 //!
 //! This module provides decoders that handle the map format only, like go.
 
+use algo_types::go_msgp;
+
 use super::types::{
     AccountTotals, AlgoCount, BalanceRecordV6, CatchpointBaseAccountData,
     CatchpointBaseOnlineAccountData, CatchpointError, CatchpointFileHeader,
-    CatchpointOnlineRoundParamsData, CatchpointResourcesData, CatchpointSnapshotChunkV6,
-    CatchpointStateProofVerificationWrapper, KVRecordV6, OnlineAccountRecordV6,
-    OnlineRoundParamsRecordV6,
+    CatchpointResourcesData, CatchpointSnapshotChunkV6, CatchpointStateProofVerificationWrapper,
+    KVRecordV6, OnlineAccountRecordV6, OnlineRoundParamsRecordV6,
 };
 
 // ---------------------------------------------------------------------------
 // Low-level msgpack helpers
 // ---------------------------------------------------------------------------
 
-/// Peek at the next msgpack type marker byte without consuming it.
-fn peek_byte(rd: &[u8]) -> Result<u8, CatchpointError> {
-    rd.first()
-        .copied()
-        .ok_or_else(|| CatchpointError::DecodeError("unexpected end of input".into()))
+fn go_err(e: algo_error::AlgoError) -> CatchpointError {
+    CatchpointError::DecodeError(e.to_string())
 }
 
-/// Read a msgpack integer value as u64.
-///
-/// Handles positive fixint, uint8, uint16, uint32, uint64, and also
-/// int8/int16/int32/int64 when the value is non-negative.
+/// Peek at the next msgpack type marker byte without consuming it.
+fn peek_byte(rd: &[u8]) -> Result<u8, CatchpointError> {
+    rd.first().copied().ok_or_else(|| {
+        CatchpointError::DecodeError("msgp: too few bytes left to read object".into())
+    })
+}
+
+/// go `msgp.ReadUint64Bytes`.
 fn read_u64(rd: &mut &[u8]) -> Result<u64, CatchpointError> {
-    let marker = peek_byte(rd)?;
-    match marker {
-        // positive fixint (0x00..=0x7f)
-        0x00..=0x7f => {
-            let v = rd[0] as u64;
-            *rd = &rd[1..];
-            Ok(v)
-        }
-        // uint8
-        0xcc => {
-            if rd.len() < 2 {
-                return Err(CatchpointError::DecodeError("truncated uint8".into()));
-            }
-            let v = rd[1] as u64;
-            *rd = &rd[2..];
-            Ok(v)
-        }
-        // uint16
-        0xcd => {
-            if rd.len() < 3 {
-                return Err(CatchpointError::DecodeError("truncated uint16".into()));
-            }
-            let v = u16::from_be_bytes([rd[1], rd[2]]) as u64;
-            *rd = &rd[3..];
-            Ok(v)
-        }
-        // uint32
-        0xce => {
-            if rd.len() < 5 {
-                return Err(CatchpointError::DecodeError("truncated uint32".into()));
-            }
-            let v = u32::from_be_bytes([rd[1], rd[2], rd[3], rd[4]]) as u64;
-            *rd = &rd[5..];
-            Ok(v)
-        }
-        // uint64
-        0xcf => {
-            if rd.len() < 9 {
-                return Err(CatchpointError::DecodeError("truncated uint64".into()));
-            }
-            let v = u64::from_be_bytes([rd[1], rd[2], rd[3], rd[4], rd[5], rd[6], rd[7], rd[8]]);
-            *rd = &rd[9..];
-            Ok(v)
-        }
-        // int8 (negative fixint values will fail here, but non-negative int8 is ok)
-        0xd0 => {
-            if rd.len() < 2 {
-                return Err(CatchpointError::DecodeError("truncated int8".into()));
-            }
-            let v = rd[1] as i8;
-            *rd = &rd[2..];
-            if v < 0 {
-                return Err(CatchpointError::DecodeError(
-                    "negative int in uint context".into(),
-                ));
-            }
-            Ok(v as u64)
-        }
-        // int16
-        0xd1 => {
-            if rd.len() < 3 {
-                return Err(CatchpointError::DecodeError("truncated int16".into()));
-            }
-            let v = i16::from_be_bytes([rd[1], rd[2]]);
-            *rd = &rd[3..];
-            if v < 0 {
-                return Err(CatchpointError::DecodeError(
-                    "negative int in uint context".into(),
-                ));
-            }
-            Ok(v as u64)
-        }
-        // int32
-        0xd2 => {
-            if rd.len() < 5 {
-                return Err(CatchpointError::DecodeError("truncated int32".into()));
-            }
-            let v = i32::from_be_bytes([rd[1], rd[2], rd[3], rd[4]]);
-            *rd = &rd[5..];
-            if v < 0 {
-                return Err(CatchpointError::DecodeError(
-                    "negative int in uint context".into(),
-                ));
-            }
-            Ok(v as u64)
-        }
-        // int64
-        0xd3 => {
-            if rd.len() < 9 {
-                return Err(CatchpointError::DecodeError("truncated int64".into()));
-            }
-            let v = i64::from_be_bytes([rd[1], rd[2], rd[3], rd[4], rd[5], rd[6], rd[7], rd[8]]);
-            *rd = &rd[9..];
-            if v < 0 {
-                return Err(CatchpointError::DecodeError(
-                    "negative int in uint context".into(),
-                ));
-            }
-            Ok(v as u64)
-        }
-        // nil -> treat as 0
-        0xc0 => {
-            *rd = &rd[1..];
-            Ok(0)
-        }
-        _ => Err(CatchpointError::DecodeError(format!(
-            "expected integer, got marker 0x{marker:02x}"
-        ))),
-    }
+    go_msgp::read_u64(rd).map_err(go_err)
 }
 
 /// A go `uint32` field: `msgp.ReadUint32Bytes` fails on a larger value
 /// (`msgp.UintOverflow`) rather than truncating it (issue #2396).
 fn read_u32(rd: &mut &[u8]) -> Result<u32, CatchpointError> {
-    let v = read_u64(rd)?;
-    u32::try_from(v).map_err(|_| CatchpointError::DecodeError(format!("uint {v} overflows uint32")))
+    go_msgp::read_u32(rd).map_err(go_err)
 }
 
 /// A go `uint8` / `byte` field (`basics.Status`, `ResourceFlags`):
 /// `msgp.ReadUint8Bytes` / `ReadByteBytes` fail on a larger value.
 fn read_u8(rd: &mut &[u8]) -> Result<u8, CatchpointError> {
-    let v = read_u64(rd)?;
-    u8::try_from(v).map_err(|_| CatchpointError::DecodeError(format!("uint {v} overflows uint8")))
+    go_msgp::read_u8_val(rd).map_err(go_err)
 }
 
-/// Read a msgpack bool value.
+/// go `msgp.ReadBoolBytes`.
 fn read_bool(rd: &mut &[u8]) -> Result<bool, CatchpointError> {
-    let marker = peek_byte(rd)?;
-    match marker {
-        0xc2 => {
-            *rd = &rd[1..];
-            Ok(false)
-        }
-        0xc3 => {
-            *rd = &rd[1..];
-            Ok(true)
-        }
-        0xc0 => {
-            // nil -> false
-            *rd = &rd[1..];
-            Ok(false)
-        }
-        _ => Err(CatchpointError::DecodeError(format!(
-            "expected bool, got marker 0x{marker:02x}"
-        ))),
-    }
-}
-
-/// Read a `[N]byte` field like go's generated decoders (`msgp.ReadExactBytes`,
-/// issue #2063): `bin`/`str`/`nil` (zeroed)/uint8-array, and `min(len, N)`
-/// bytes are copied -- go does not enforce the length (the strict check is
-/// commented out in `read_bytes.go`), so a wrong-length value is not an error.
-#[cfg(test)]
-fn read_bytes_fixed<const N: usize>(rd: &mut &[u8]) -> Result<[u8; N], CatchpointError> {
-    algo_types::go_msgp::read_fixed_bytes_go_compat::<N>(rd)
-        .map_err(|e| CatchpointError::DecodeError(e.to_string()))
+    go_msgp::read_bool(rd).map_err(go_err)
 }
 
 /// Read a `[N]byte` field into its already decoded value, as go's generated
 /// decoders do (`msgp.ReadExactBytes(b, z.X[:])`, issue #2421): a repeated
 /// key with a shorter value keeps the earlier tail, `nil` zeroes it.
 fn read_fixed_into(rd: &mut &[u8], into: &mut [u8]) -> Result<(), CatchpointError> {
-    algo_types::go_msgp::read_fixed_bytes_into_go_compat(rd, into)
+    go_msgp::read_fixed_bytes_into_go_compat(rd, into)
         .map_err(|e| CatchpointError::DecodeError(e.to_string()))
 }
 
 /// Read a `[]byte` field like go's `msgp.ReadBytesBytes` (issue #2063):
 /// `bin`, `str`, `nil` (empty), uint8-array.
 fn read_bytes_vec(rd: &mut &[u8]) -> Result<Vec<u8>, CatchpointError> {
-    algo_types::go_msgp::read_bytes_go_compat(rd)
-        .map_err(|e| CatchpointError::DecodeError(e.to_string()))
+    go_msgp::read_bytes_go_compat(rd).map_err(|e| CatchpointError::DecodeError(e.to_string()))
 }
 
 /// A go `string` field's bytes (`msgp.ReadStringBytes`: `str`, `bin`, `nil`
 /// or a uint8 array, never UTF-8 checked).
 fn read_go_str_bytes(rd: &mut &[u8]) -> Result<Vec<u8>, CatchpointError> {
-    algo_types::go_msgp::read_str_bytes(rd).map_err(|e| CatchpointError::DecodeError(e.to_string()))
+    go_msgp::read_str_bytes(rd).map_err(|e| CatchpointError::DecodeError(e.to_string()))
 }
 
-/// Read a msgpack string value.
-fn read_string(rd: &mut &[u8]) -> Result<String, CatchpointError> {
-    let bytes = read_bytes_vec(rd)?;
-    String::from_utf8(bytes)
-        .map_err(|e| CatchpointError::DecodeError(format!("invalid UTF-8 string: {e}")))
-}
-
-/// Read a msgpack map key as a string.
+/// go `msgp.ReadMapKeyZC` (`str`, `bin`, `nil` or a uint8 array). A key that is
+/// not UTF-8 matches no struct field, so its lossy form is only ever reported.
 fn read_map_key(rd: &mut &[u8]) -> Result<String, CatchpointError> {
-    read_string(rd)
+    let key = read_go_str_bytes(rd)?;
+    Ok(String::from_utf8_lossy(&key).into_owned())
 }
 
-/// Read the raw bytes of a single msgpack value without interpreting it.
-/// Returns a Vec<u8> containing the complete msgpack encoding of that value.
-fn read_raw_value(rd: &mut &[u8]) -> Result<Vec<u8>, CatchpointError> {
-    let start = *rd;
-    skip_value(rd)?;
-    let consumed = start.len() - rd.len();
-    Ok(start[..consumed].to_vec())
-}
-
-/// Skip a single msgpack value, advancing the reader past it.
 /// go's `msgp.ErrNoField`: a key the struct lacks fails the decode.
 #[cold]
 fn unknown_field(key: &str) -> CatchpointError {
@@ -265,258 +113,56 @@ fn unknown_field(key: &str) -> CatchpointError {
     ))
 }
 
-fn skip_value(rd: &mut &[u8]) -> Result<(), CatchpointError> {
-    let marker = peek_byte(rd)?;
-    match marker {
-        // nil, false, true
-        0xc0 | 0xc2 | 0xc3 => {
-            *rd = &rd[1..];
-        }
-        // positive fixint
-        0x00..=0x7f => {
-            *rd = &rd[1..];
-        }
-        // negative fixint
-        0xe0..=0xff => {
-            *rd = &rd[1..];
-        }
-        // uint8, int8
-        0xcc | 0xd0 => {
-            if rd.len() < 2 {
-                return Err(CatchpointError::DecodeError("truncated".into()));
+/// The encoded length of the next value: go `msgp.Skip` and its `getSize`
+/// table. go recurses without a depth limit on its growable stack; this counts
+/// the values still to be read instead, so the nesting depth costs nothing.
+fn raw_value_len(b: &[u8]) -> Result<usize, CatchpointError> {
+    let short = || CatchpointError::DecodeError("msgp: too few bytes left to read object".into());
+    // big-endian length field of `n` bytes after the lead byte
+    let field = |at: usize, n: usize| -> Result<usize, CatchpointError> {
+        let bytes = b.get(at + 1..at + 1 + n).ok_or_else(short)?;
+        Ok(bytes.iter().fold(0, |v, &x| v << 8 | x as usize))
+    };
+    let (mut at, mut left) = (0usize, 1usize);
+    while left > 0 {
+        left -= 1;
+        // (bytes, values that follow)
+        let (size, values) = match *b.get(at).ok_or_else(short)? {
+            0x00..=0x7f | 0xe0..=0xff | 0xc0 | 0xc2 | 0xc3 => (1, 0),
+            m @ 0x80..=0x8f => (1, 2 * (m & 0x0f) as usize),
+            m @ 0x90..=0x9f => (1, (m & 0x0f) as usize),
+            m @ 0xa0..=0xbf => (1 + (m & 0x1f) as usize, 0),
+            0xc4 | 0xd9 => (2 + field(at, 1)?, 0),
+            0xc5 | 0xda => (3 + field(at, 2)?, 0),
+            0xc6 | 0xdb => (5 + field(at, 4)?, 0),
+            0xc7 => (3 + field(at, 1)?, 0),
+            0xc8 => (4 + field(at, 2)?, 0),
+            0xc9 => (6 + field(at, 4)?, 0),
+            0xcc | 0xd0 => (2, 0),
+            0xcd | 0xd1 | 0xd4 => (3, 0),
+            0xd5 => (4, 0),
+            0xca | 0xce | 0xd2 => (5, 0),
+            0xd6 => (6, 0),
+            0xcb | 0xcf | 0xd3 => (9, 0),
+            0xd7 => (10, 0),
+            0xd8 => (18, 0),
+            0xdc => (3, field(at, 2)?),
+            0xdd => (5, field(at, 4)?),
+            0xde => (3, 2 * field(at, 2)?),
+            0xdf => (5, 2 * field(at, 4)?),
+            m @ 0xc1 => {
+                return Err(CatchpointError::DecodeError(format!(
+                    "msgp: unrecognized type prefix 0x{m:02x}"
+                )))
             }
-            *rd = &rd[2..];
-        }
-        // uint16, int16
-        0xcd | 0xd1 => {
-            if rd.len() < 3 {
-                return Err(CatchpointError::DecodeError("truncated".into()));
-            }
-            *rd = &rd[3..];
-        }
-        // uint32, int32, float32
-        0xce | 0xd2 | 0xca => {
-            if rd.len() < 5 {
-                return Err(CatchpointError::DecodeError("truncated".into()));
-            }
-            *rd = &rd[5..];
-        }
-        // uint64, int64, float64
-        0xcf | 0xd3 | 0xcb => {
-            if rd.len() < 9 {
-                return Err(CatchpointError::DecodeError("truncated".into()));
-            }
-            *rd = &rd[9..];
-        }
-        // fixstr
-        m @ 0xa0..=0xbf => {
-            let len = (m & 0x1f) as usize;
-            if rd.len() < 1 + len {
-                return Err(CatchpointError::DecodeError("truncated fixstr".into()));
-            }
-            *rd = &rd[1 + len..];
-        }
-        // str8
-        0xd9 => {
-            if rd.len() < 2 {
-                return Err(CatchpointError::DecodeError("truncated".into()));
-            }
-            let len = rd[1] as usize;
-            if rd.len() < 2 + len {
-                return Err(CatchpointError::DecodeError("truncated str8".into()));
-            }
-            *rd = &rd[2 + len..];
-        }
-        // str16
-        0xda => {
-            if rd.len() < 3 {
-                return Err(CatchpointError::DecodeError("truncated".into()));
-            }
-            let len = u16::from_be_bytes([rd[1], rd[2]]) as usize;
-            if rd.len() < 3 + len {
-                return Err(CatchpointError::DecodeError("truncated str16".into()));
-            }
-            *rd = &rd[3 + len..];
-        }
-        // str32
-        0xdb => {
-            if rd.len() < 5 {
-                return Err(CatchpointError::DecodeError("truncated".into()));
-            }
-            let len = u32::from_be_bytes([rd[1], rd[2], rd[3], rd[4]]) as usize;
-            if rd.len() < 5 + len {
-                return Err(CatchpointError::DecodeError("truncated str32".into()));
-            }
-            *rd = &rd[5 + len..];
-        }
-        // bin8
-        0xc4 => {
-            if rd.len() < 2 {
-                return Err(CatchpointError::DecodeError("truncated".into()));
-            }
-            let len = rd[1] as usize;
-            if rd.len() < 2 + len {
-                return Err(CatchpointError::DecodeError("truncated bin8".into()));
-            }
-            *rd = &rd[2 + len..];
-        }
-        // bin16
-        0xc5 => {
-            if rd.len() < 3 {
-                return Err(CatchpointError::DecodeError("truncated".into()));
-            }
-            let len = u16::from_be_bytes([rd[1], rd[2]]) as usize;
-            if rd.len() < 3 + len {
-                return Err(CatchpointError::DecodeError("truncated bin16".into()));
-            }
-            *rd = &rd[3 + len..];
-        }
-        // bin32
-        0xc6 => {
-            if rd.len() < 5 {
-                return Err(CatchpointError::DecodeError("truncated".into()));
-            }
-            let len = u32::from_be_bytes([rd[1], rd[2], rd[3], rd[4]]) as usize;
-            if rd.len() < 5 + len {
-                return Err(CatchpointError::DecodeError("truncated bin32".into()));
-            }
-            *rd = &rd[5 + len..];
-        }
-        // fixarray
-        m @ 0x90..=0x9f => {
-            let count = (m & 0x0f) as usize;
-            *rd = &rd[1..];
-            for _ in 0..count {
-                skip_value(rd)?;
-            }
-        }
-        // array16
-        0xdc => {
-            if rd.len() < 3 {
-                return Err(CatchpointError::DecodeError("truncated".into()));
-            }
-            let count = u16::from_be_bytes([rd[1], rd[2]]) as usize;
-            *rd = &rd[3..];
-            for _ in 0..count {
-                skip_value(rd)?;
-            }
-        }
-        // array32
-        0xdd => {
-            if rd.len() < 5 {
-                return Err(CatchpointError::DecodeError("truncated".into()));
-            }
-            let count = u32::from_be_bytes([rd[1], rd[2], rd[3], rd[4]]) as usize;
-            *rd = &rd[5..];
-            for _ in 0..count {
-                skip_value(rd)?;
-            }
-        }
-        // fixmap
-        m @ 0x80..=0x8f => {
-            let count = (m & 0x0f) as usize;
-            *rd = &rd[1..];
-            for _ in 0..count {
-                skip_value(rd)?; // key
-                skip_value(rd)?; // value
-            }
-        }
-        // map16
-        0xde => {
-            if rd.len() < 3 {
-                return Err(CatchpointError::DecodeError("truncated".into()));
-            }
-            let count = u16::from_be_bytes([rd[1], rd[2]]) as usize;
-            *rd = &rd[3..];
-            for _ in 0..count {
-                skip_value(rd)?;
-                skip_value(rd)?;
-            }
-        }
-        // map32
-        0xdf => {
-            if rd.len() < 5 {
-                return Err(CatchpointError::DecodeError("truncated".into()));
-            }
-            let count = u32::from_be_bytes([rd[1], rd[2], rd[3], rd[4]]) as usize;
-            *rd = &rd[5..];
-            for _ in 0..count {
-                skip_value(rd)?;
-                skip_value(rd)?;
-            }
-        }
-        // fixext1, fixext2, fixext4, fixext8, fixext16
-        0xd4 => {
-            if rd.len() < 3 {
-                return Err(CatchpointError::DecodeError("truncated fixext1".into()));
-            }
-            *rd = &rd[3..];
-        }
-        0xd5 => {
-            if rd.len() < 4 {
-                return Err(CatchpointError::DecodeError("truncated fixext2".into()));
-            }
-            *rd = &rd[4..];
-        }
-        0xd6 => {
-            if rd.len() < 6 {
-                return Err(CatchpointError::DecodeError("truncated fixext4".into()));
-            }
-            *rd = &rd[6..];
-        }
-        0xd7 => {
-            if rd.len() < 10 {
-                return Err(CatchpointError::DecodeError("truncated fixext8".into()));
-            }
-            *rd = &rd[10..];
-        }
-        0xd8 => {
-            if rd.len() < 18 {
-                return Err(CatchpointError::DecodeError("truncated fixext16".into()));
-            }
-            *rd = &rd[18..];
-        }
-        // ext8
-        0xc7 => {
-            if rd.len() < 3 {
-                return Err(CatchpointError::DecodeError("truncated ext8".into()));
-            }
-            let len = rd[1] as usize;
-            if rd.len() < 3 + len {
-                return Err(CatchpointError::DecodeError("truncated ext8 data".into()));
-            }
-            *rd = &rd[3 + len..];
-        }
-        // ext16
-        0xc8 => {
-            if rd.len() < 4 {
-                return Err(CatchpointError::DecodeError("truncated ext16".into()));
-            }
-            let len = u16::from_be_bytes([rd[1], rd[2]]) as usize;
-            if rd.len() < 4 + len {
-                return Err(CatchpointError::DecodeError("truncated ext16 data".into()));
-            }
-            *rd = &rd[4 + len..];
-        }
-        // ext32
-        0xc9 => {
-            if rd.len() < 6 {
-                return Err(CatchpointError::DecodeError("truncated ext32".into()));
-            }
-            let len = u32::from_be_bytes([rd[1], rd[2], rd[3], rd[4]]) as usize;
-            if rd.len() < 6 + len {
-                return Err(CatchpointError::DecodeError("truncated ext32 data".into()));
-            }
-            *rd = &rd[6 + len..];
-        }
-        // never used (0xc1)
-        _ => {
-            return Err(CatchpointError::DecodeError(format!(
-                "unknown msgpack marker 0x{marker:02x}"
-            )));
+        };
+        at += size;
+        left += values;
+        if at > b.len() {
+            return Err(short());
         }
     }
-    Ok(())
+    Ok(at)
 }
 
 /// go `msgp.ReadMapHeaderBytes` (a generated struct decoder's first read): a
@@ -524,77 +170,12 @@ fn skip_value(rd: &mut &[u8]) -> Result<(), CatchpointError> {
 /// array included (go v5.1.1 generated decoders have no struct-from-array
 /// branch since msgp 1.1.66, go #6774; issue #2609).
 fn read_map_header(rd: &mut &[u8]) -> Result<u32, CatchpointError> {
-    let marker = peek_byte(rd)?;
-    match marker {
-        // fixmap
-        m @ 0x80..=0x8f => {
-            *rd = &rd[1..];
-            Ok((m & 0x0f) as u32)
-        }
-        // map16
-        0xde => {
-            if rd.len() < 3 {
-                return Err(CatchpointError::DecodeError("truncated map16".into()));
-            }
-            let n = u16::from_be_bytes([rd[1], rd[2]]) as u32;
-            *rd = &rd[3..];
-            Ok(n)
-        }
-        // map32
-        0xdf => {
-            if rd.len() < 5 {
-                return Err(CatchpointError::DecodeError("truncated map32".into()));
-            }
-            let n = u32::from_be_bytes([rd[1], rd[2], rd[3], rd[4]]);
-            *rd = &rd[5..];
-            Ok(n)
-        }
-        // nil -> empty
-        0xc0 => {
-            *rd = &rd[1..];
-            Ok(0)
-        }
-        // fixarray, array16, array32: msgp.TypeError
-        0x90..=0x9f | 0xdc | 0xdd => Err(CatchpointError::DecodeError(
+    if matches!(peek_byte(rd)?, 0x90..=0x9f | 0xdc | 0xdd) {
+        return Err(CatchpointError::DecodeError(
             "msgp: attempted to decode type \"array\" with method for \"map\"".into(),
-        )),
-        _ => Err(CatchpointError::DecodeError(format!(
-            "expected map header, got marker 0x{marker:02x}"
-        ))),
+        ));
     }
-}
-
-/// Read an array header, returning the element count.
-fn read_array_header(rd: &mut &[u8]) -> Result<u32, CatchpointError> {
-    let marker = peek_byte(rd)?;
-    match marker {
-        // fixarray
-        m @ 0x90..=0x9f => {
-            *rd = &rd[1..];
-            Ok((m & 0x0f) as u32)
-        }
-        // array16
-        0xdc => {
-            if rd.len() < 3 {
-                return Err(CatchpointError::DecodeError("truncated array16".into()));
-            }
-            let n = u16::from_be_bytes([rd[1], rd[2]]) as u32;
-            *rd = &rd[3..];
-            Ok(n)
-        }
-        // array32
-        0xdd => {
-            if rd.len() < 5 {
-                return Err(CatchpointError::DecodeError("truncated array32".into()));
-            }
-            let n = u32::from_be_bytes([rd[1], rd[2], rd[3], rd[4]]);
-            *rd = &rd[5..];
-            Ok(n)
-        }
-        _ => Err(CatchpointError::DecodeError(format!(
-            "expected array header, got marker 0x{marker:02x}"
-        ))),
-    }
+    go_msgp::read_map_len(rd).map_err(go_err)
 }
 
 // ---------------------------------------------------------------------------
@@ -615,10 +196,6 @@ fn read_array_header(rd: &mut &[u8]) -> Result<u32, CatchpointError> {
 ///   A=VoteID, B=SelectionID, C=VoteFirstValid, D=VoteLastValid,
 ///   E=VoteKeyDilution, F=StateProofID, z=UpdateRound
 pub fn decode_base_account_data(raw: &[u8]) -> Result<CatchpointBaseAccountData, CatchpointError> {
-    if raw.is_empty() {
-        return Ok(CatchpointBaseAccountData::default());
-    }
-
     let mut rd: &[u8] = raw;
     let mut result = CatchpointBaseAccountData::default();
 
@@ -676,10 +253,6 @@ pub fn decode_base_account_data(raw: &[u8]) -> Result<CatchpointBaseAccountData,
 ///   x=ExtraProgramPages, y=ResourceFlags, z=UpdateRound,
 ///   A=Version, B=SizeSponsor, C=ForeignBoxReads, D=FamilyBoxAccess
 pub fn decode_resources_data(raw: &[u8]) -> Result<CatchpointResourcesData, CatchpointError> {
-    if raw.is_empty() {
-        return Ok(CatchpointResourcesData::default());
-    }
-
     let mut rd: &[u8] = raw;
     let mut result = CatchpointResourcesData::default();
 
@@ -743,10 +316,6 @@ pub fn decode_resources_data(raw: &[u8]) -> Result<CatchpointResourcesData, Catc
 pub fn decode_base_online_account_data(
     raw: &[u8],
 ) -> Result<CatchpointBaseOnlineAccountData, CatchpointError> {
-    if raw.is_empty() {
-        return Ok(CatchpointBaseOnlineAccountData::default());
-    }
-
     let mut rd: &[u8] = raw;
     let mut result = CatchpointBaseOnlineAccountData::default();
 
@@ -765,39 +334,6 @@ pub fn decode_base_online_account_data(
             "X" => result.incentive_eligible = read_bool(&mut rd)?,
             "Y" => result.micro_algos = read_u64(&mut rd)?,
             "Z" => result.rewards_base = read_u64(&mut rd)?,
-            // go's msgp decoder: msgp.ErrNoField (issue #2394)
-            other => return Err(unknown_field(other)),
-        }
-    }
-
-    Ok(result)
-}
-
-// ---------------------------------------------------------------------------
-// OnlineRoundParamsData decoder
-// ---------------------------------------------------------------------------
-
-/// Decode a raw msgpack blob into `CatchpointOnlineRoundParamsData`.
-///
-/// Map keys (from Go `ledgercore.OnlineRoundParamsData` codec tags):
-///   "online"=OnlineSupply, "rwdlvl"=RewardsLevel, "proto"=CurrentProtocol
-pub fn decode_online_round_params_data(
-    raw: &[u8],
-) -> Result<CatchpointOnlineRoundParamsData, CatchpointError> {
-    if raw.is_empty() {
-        return Ok(CatchpointOnlineRoundParamsData::default());
-    }
-
-    let mut rd: &[u8] = raw;
-    let mut result = CatchpointOnlineRoundParamsData::default();
-
-    let n = read_map_header(&mut rd)?;
-    for _ in 0..n {
-        let key = read_map_key(&mut rd)?;
-        match key.as_str() {
-            "online" => result.online_supply = read_u64(&mut rd)?,
-            "rwdlvl" => result.rewards_level = read_u64(&mut rd)?,
-            "proto" => result.current_protocol = read_string(&mut rd)?,
             // go's msgp decoder: msgp.ErrNoField (issue #2394)
             other => return Err(unknown_field(other)),
         }
@@ -901,10 +437,9 @@ fn read_bounded_vec_into<T>(
             spare.clear();
             return Ok(());
         }
-        0x80..=0x8f | 0xde | 0xdf => 2 * read_map_header(rd)? as usize,
         // a slice value (go's `msgp.ReadArrayHeaderBytes`), not a struct: only
         // struct values lost their array form in go v5.1.1
-        _ => read_array_header(rd)? as usize,
+        _ => go_msgp::read_go_array_header(rd).map_err(go_err)?.0,
     };
     if n > bound {
         return Err(overflow(what, n, bound));
@@ -937,14 +472,14 @@ fn read_bounded_bytes(
     what: &str,
     bound: usize,
 ) -> Result<Vec<u8>, CatchpointError> {
-    algo_types::go_msgp::check_go_bytes_bound(rd, bound)
+    go_msgp::check_go_bytes_bound(rd, bound)
         .map_err(|e| CatchpointError::DecodeError(format!("{what}: {e}")))?;
     read_bytes_vec(rd)
 }
 
 /// A go `string` (`msgp.ReadStringBytes`: arbitrary bytes, `nil` is "").
 fn read_go_string(rd: &mut &[u8]) -> Result<String, CatchpointError> {
-    algo_types::go_msgp::read_string(rd).map_err(|e| CatchpointError::DecodeError(e.to_string()))
+    go_msgp::read_string(rd).map_err(|e| CatchpointError::DecodeError(e.to_string()))
 }
 
 /// A bounded go string type (`protocol.ConsensusVersion`).
@@ -953,24 +488,21 @@ fn read_bounded_go_string(
     what: &str,
     bound: usize,
 ) -> Result<String, CatchpointError> {
-    algo_types::go_msgp::check_go_bytes_bound(rd, bound)
+    go_msgp::check_go_bytes_bound(rd, bound)
         .map_err(|e| CatchpointError::DecodeError(format!("{what}: {e}")))?;
     read_go_string(rd)
 }
 
 /// A `msgp.Raw` field: the encoded bytes of the next value, verbatim (`nil` is
-/// empty, as go's `Raw.UnmarshalMsg`). A `bin` value is taken as the
-/// already-unwrapped blob, the shape `rmp_serde` writes for these `ByteBuf`
-/// fields (this crate's own test chunks).
+/// empty, as go's `Raw.UnmarshalMsg`).
 fn read_msgp_raw(rd: &mut &[u8]) -> Result<serde_bytes::ByteBuf, CatchpointError> {
-    match peek_byte(rd)? {
-        0xc0 => {
-            *rd = &rd[1..];
-            Ok(serde_bytes::ByteBuf::new())
-        }
-        0xc4..=0xc6 => read_bytes_vec(rd).map(serde_bytes::ByteBuf::from),
-        _ => read_raw_value(rd).map(serde_bytes::ByteBuf::from),
-    }
+    let (raw, rest) = rd.split_at(raw_value_len(rd)?);
+    *rd = rest;
+    Ok(serde_bytes::ByteBuf::from(if raw == [0xc0] {
+        Vec::new()
+    } else {
+        raw.to_vec()
+    }))
 }
 
 /// A go `basics.Address` (`[32]byte`) held in a `ByteBuf`, decoded into its
@@ -1018,7 +550,10 @@ fn decode_account_totals(rd: &mut &[u8], v: &mut AccountTotals) -> Result<(), Ca
 /// Decode `content.msgpack`: go `CatchpointFileHeader` (`ledger/catchpointfileheader.go`).
 pub fn decode_catchpoint_file_header(raw: &[u8]) -> Result<CatchpointFileHeader, CatchpointError> {
     let mut rd = raw;
-    let mut v = CatchpointFileHeader::default();
+    let mut v = CatchpointFileHeader {
+        block_header_digest: zero_address(),
+        ..Default::default()
+    };
     decode_struct(&mut rd, |k, rd| {
         match k {
             "version" => v.version = read_u64(rd)?,
@@ -1344,12 +879,6 @@ mod tests {
     }
 
     #[test]
-    fn decode_base_account_data_empty_input() {
-        let result = decode_base_account_data(&[]).unwrap();
-        assert_eq!(result, CatchpointBaseAccountData::default());
-    }
-
-    #[test]
     fn decode_base_account_data_map_with_values() {
         let auth_addr = [0xABu8; 32];
         let vote_id = [0x11u8; 32];
@@ -1451,12 +980,6 @@ mod tests {
     fn decode_resources_data_empty_map() {
         let raw = encode_map(&[]);
         let result = decode_resources_data(&raw).unwrap();
-        assert_eq!(result, CatchpointResourcesData::default());
-    }
-
-    #[test]
-    fn decode_resources_data_empty_input() {
-        let result = decode_resources_data(&[]).unwrap();
         assert_eq!(result, CatchpointResourcesData::default());
     }
 
@@ -1615,12 +1138,6 @@ mod tests {
     }
 
     #[test]
-    fn decode_base_online_account_data_empty_input() {
-        let result = decode_base_online_account_data(&[]).unwrap();
-        assert_eq!(result, CatchpointBaseOnlineAccountData::default());
-    }
-
-    #[test]
     fn decode_base_online_account_data_map_with_values() {
         let vote_id = [0xAAu8; 32];
         let selection_id = [0xBBu8; 32];
@@ -1671,110 +1188,9 @@ mod tests {
     // OnlineRoundParamsData tests
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn decode_online_round_params_data_empty_map() {
-        let raw = encode_map(&[]);
-        let result = decode_online_round_params_data(&raw).unwrap();
-        assert_eq!(result, CatchpointOnlineRoundParamsData::default());
-    }
-
-    /// TestMarshalUnmarshalOnlineRoundParamsData
-    /// (`ledger/ledgercore/msgp_gen_test.go`): go's generated
-    /// `MarshalMsg`/`UnmarshalMsg` round-trip a zero-value
-    /// `OnlineRoundParamsData` cleanly, with zero bytes left over. Go's
-    /// `_struct struct{} codec:",omitempty,omitemptyarray"` tag means every
-    /// field (`OnlineSupply`/`RewardsLevel`/`CurrentProtocol`, all
-    /// zero-valued) is omitted, so `MarshalMsg` of the zero value produces
-    /// exactly the canonical fixed-map-of-zero-entries byte (`0x80`) --
-    /// there is no other value it could encode to. algod-rust has no
-    /// `CatchpointOnlineRoundParamsData` encoder (only the hand-written
-    /// positional `decode_online_round_params_data` decoder, since this
-    /// blob is only ever read from go-produced catchpoints, never written),
-    /// so this pins the Rust-reachable half of the same round-trip
-    /// property directly against that literal byte -- decoding go's own
-    /// canonical zero-value encoding must yield the default struct, with
-    /// nothing left over (the same assertion `TestMarshalUnmarshalOnlineRoundParamsData`
-    /// makes about `UnmarshalMsg`'s leftover-byte count).
-    #[test]
-    fn online_round_params_data_zero_value_matches_gos_canonical_empty_map_byte() {
-        const GO_ZERO_VALUE_CANONICAL_BYTES: &[u8] = &[0x80]; // fixmap(0): every field omitempty-dropped
-        assert_eq!(
-            encode_map(&[]),
-            GO_ZERO_VALUE_CANONICAL_BYTES,
-            "the empty-map helper used by the sibling test must itself match go's canonical \
-             zero-value byte, not merely an arbitrary empty map"
-        );
-        let result = decode_online_round_params_data(GO_ZERO_VALUE_CANONICAL_BYTES).unwrap();
-        assert_eq!(result, CatchpointOnlineRoundParamsData::default());
-    }
-
-    #[test]
-    fn decode_online_round_params_data_empty_input() {
-        let result = decode_online_round_params_data(&[]).unwrap();
-        assert_eq!(result, CatchpointOnlineRoundParamsData::default());
-    }
-
-    #[test]
-    fn decode_online_round_params_data_map_with_values() {
-        let raw = encode_map(&[
-            ("online", rmpv::Value::from(10_000_000_000u64)),
-            ("proto", rmpv::Value::String("https://github.com/algorandfoundation/specs/tree/44fa607d6051730f5264526bf59afb8b1caeab17".into())),
-            ("rwdlvl", rmpv::Value::from(12345u64)),
-        ]);
-        let result = decode_online_round_params_data(&raw).unwrap();
-
-        assert_eq!(result.online_supply, 10_000_000_000);
-        assert_eq!(result.rewards_level, 12345);
-        assert_eq!(
-            result.current_protocol,
-            "https://github.com/algorandfoundation/specs/tree/44fa607d6051730f5264526bf59afb8b1caeab17"
-        );
-    }
-
-    #[test]
-    fn decode_online_round_params_data_partial() {
-        // Only online_supply set
-        let raw = encode_map(&[("online", rmpv::Value::from(42u64))]);
-        let result = decode_online_round_params_data(&raw).unwrap();
-        assert_eq!(result.online_supply, 42);
-        assert_eq!(result.rewards_level, 0);
-        assert!(result.current_protocol.is_empty());
-    }
-
     // -----------------------------------------------------------------------
     // Helper function tests
     // -----------------------------------------------------------------------
-
-    #[test]
-    fn skip_value_various_types() {
-        // Test skip over different msgpack types
-        let test_cases: Vec<(&str, Vec<u8>)> = vec![
-            ("nil", vec![0xc0]),
-            ("false", vec![0xc2]),
-            ("true", vec![0xc3]),
-            ("fixint_0", vec![0x00]),
-            ("fixint_127", vec![0x7f]),
-            ("uint8", vec![0xcc, 0xff]),
-            ("uint16", vec![0xcd, 0x01, 0x00]),
-            ("uint32", vec![0xce, 0x00, 0x01, 0x00, 0x00]),
-            ("uint64", vec![0xcf, 0, 0, 0, 0, 0, 0, 0, 1]),
-            ("fixstr_empty", vec![0xa0]),
-            ("fixstr_a", vec![0xa1, b'a']),
-            ("bin8_empty", vec![0xc4, 0x00]),
-            ("fixmap_empty", vec![0x80]),
-            ("fixarray_empty", vec![0x90]),
-            ("neg_fixint", vec![0xe0]),
-        ];
-
-        for (name, data) in test_cases {
-            let mut rd: &[u8] = &data;
-            skip_value(&mut rd).unwrap_or_else(|e| panic!("skip_value failed for {name}: {e}"));
-            assert!(
-                rd.is_empty(),
-                "skip_value did not consume all bytes for {name}"
-            );
-        }
-    }
 
     /// go v5.1.1 (msgp 1.1.66, go #6774) generates struct decoders that read a
     /// map only: an array, however it is shaped, is a `TypeError` (issue #2609).
@@ -1797,117 +1213,12 @@ mod tests {
                     "online account",
                     decode_base_online_account_data(raw).map(|_| ()),
                 ),
-                (
-                    "online round params",
-                    decode_online_round_params_data(raw).map(|_| ()),
-                ),
             ];
             for (what, r) in results {
                 let e = r.expect_err(what).to_string();
                 assert!(e.contains("array"), "{what} {raw:02x?}: {e}");
             }
         }
-    }
-
-    #[test]
-    fn read_u64_various_encodings() {
-        // positive fixint
-        let mut rd: &[u8] = &[42];
-        assert_eq!(read_u64(&mut rd).unwrap(), 42);
-
-        // uint8
-        let mut rd: &[u8] = &[0xcc, 200];
-        assert_eq!(read_u64(&mut rd).unwrap(), 200);
-
-        // uint16
-        let mut rd: &[u8] = &[0xcd, 0x01, 0x00];
-        assert_eq!(read_u64(&mut rd).unwrap(), 256);
-
-        // uint32
-        let mut rd: &[u8] = &[0xce, 0x00, 0x01, 0x00, 0x00];
-        assert_eq!(read_u64(&mut rd).unwrap(), 65536);
-
-        // uint64
-        let mut rd: &[u8] = &[0xcf, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00];
-        assert_eq!(read_u64(&mut rd).unwrap(), 0x1_0000_0000);
-
-        // nil -> 0
-        let mut rd: &[u8] = &[0xc0];
-        assert_eq!(read_u64(&mut rd).unwrap(), 0);
-    }
-
-    #[test]
-    fn read_bool_values() {
-        let mut rd: &[u8] = &[0xc2];
-        assert!(!read_bool(&mut rd).unwrap());
-
-        let mut rd: &[u8] = &[0xc3];
-        assert!(read_bool(&mut rd).unwrap());
-
-        let mut rd: &[u8] = &[0xc0];
-        assert!(!read_bool(&mut rd).unwrap());
-    }
-
-    #[test]
-    fn read_string_values() {
-        // fixstr "abc"
-        let mut rd: &[u8] = &[0xa3, b'a', b'b', b'c'];
-        assert_eq!(read_string(&mut rd).unwrap(), "abc");
-
-        // empty string
-        let mut rd: &[u8] = &[0xa0];
-        assert_eq!(read_string(&mut rd).unwrap(), "");
-
-        // nil -> empty
-        let mut rd: &[u8] = &[0xc0];
-        assert_eq!(read_string(&mut rd).unwrap(), "");
-    }
-
-    #[test]
-    fn read_bytes_fixed_32() {
-        let mut data = vec![0xc4, 32]; // bin8 with 32 bytes
-        data.extend_from_slice(&[0xAA; 32]);
-        let mut rd: &[u8] = &data;
-        let result = read_bytes_fixed::<32>(&mut rd).unwrap();
-        assert_eq!(result, [0xAA; 32]);
-
-        // nil -> zeroed
-        let mut rd: &[u8] = &[0xc0];
-        let result = read_bytes_fixed::<32>(&mut rd).unwrap();
-        assert_eq!(result, [0u8; 32]);
-    }
-
-    #[test]
-    fn read_bytes_fixed_wrong_size() {
-        // go ReadExactBytes copies min(len, N) and does not enforce the
-        // length (issue #2063): short input zero-pads, long input truncates.
-        let mut data = vec![0xc4, 16]; // bin8 with 16 bytes
-        data.extend_from_slice(&[0xBB; 16]);
-        let mut rd: &[u8] = &data;
-        let result = read_bytes_fixed::<32>(&mut rd).unwrap();
-        assert_eq!(&result[..16], &[0xBB; 16]);
-        assert_eq!(&result[16..], &[0u8; 16]);
-        // str form and uint8-array form (go accepts both)
-        let mut rd: &[u8] = &[0xa2, 1, 2];
-        assert_eq!(&read_bytes_fixed::<4>(&mut rd).unwrap(), &[1, 2, 0, 0]);
-        let mut rd: &[u8] = &[0x92, 1, 2];
-        assert_eq!(&read_bytes_fixed::<4>(&mut rd).unwrap(), &[1, 2, 0, 0]);
-        // a non-container is still an error
-        let mut rd: &[u8] = &[0x05];
-        assert!(read_bytes_fixed::<4>(&mut rd).is_err());
-    }
-
-    #[test]
-    fn read_raw_value_preserves_encoding() {
-        // Encode a small map and read it back as raw bytes
-        let map = encode_map(&[
-            ("x", rmpv::Value::from(1u64)),
-            ("y", rmpv::Value::from(2u64)),
-        ]);
-        let mut rd: &[u8] = &map;
-        let raw = read_raw_value(&mut rd).unwrap();
-        assert_eq!(raw, map);
-        assert!(rd.is_empty());
     }
 
     // -----------------------------------------------------------------------

@@ -22,8 +22,9 @@
 
 use algo_error::AlgoError;
 
-use crate::bytecode::{Immediates, Instruction};
+use crate::bytecode::Instruction;
 use crate::machine::AvmMachine;
+use crate::ops::helpers::get_uint8;
 
 /// `pop` (0x48): pop and discard top of stack.
 pub fn op_pop(machine: &mut AvmMachine, _instruction: &Instruction) -> Result<(), AlgoError> {
@@ -201,17 +202,6 @@ pub fn op_loads(machine: &mut AvmMachine, _instruction: &Instruction) -> Result<
     }
     let val = machine.scratch[idx].clone();
     machine.push(val)
-}
-
-/// Helper: extract Uint8 immediate from instruction.
-fn get_uint8(instruction: &Instruction) -> Result<u8, AlgoError> {
-    if let Immediates::Uint8(n) = instruction.immediates {
-        Ok(n)
-    } else {
-        Err(AlgoError::Avm {
-            message: format!("expected Uint8 immediate, got {:?}", instruction.immediates),
-        })
-    }
 }
 
 #[cfg(test)]

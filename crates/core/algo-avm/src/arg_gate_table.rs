@@ -160,6 +160,7 @@ pub(super) static TABLE: [Option<&[ArgType]>; 256] = {
     t[0xc0] = Some(&[UINT]); // txnas
     t[0xc1] = Some(&[UINT]); // gtxnas
     t[0xc2] = Some(&[UINT, UINT]); // gtxnsas
+    t[0xc3] = Some(&[UINT]); // args
     t[0xc4] = Some(&[UINT, UINT]); // gloadss
     t[0xc5] = Some(&[UINT]); // itxnas
     t[0xc6] = Some(&[UINT]); // gitxnas
@@ -179,78 +180,9 @@ pub(super) static TABLE: [Option<&[ArgType]>; 256] = {
     t
 };
 
-/// The opcodes of `TABLE` go runs in application mode only: a LogicSig meets
-/// `<op> not allowed in current mode` BEFORE the argument gate.
-pub(super) static APP_ONLY: [bool; 256] = {
-    let mut t = [false; 256];
-    t[0x3b] = true;
-    t[0x3d] = true;
-    t[0x60] = true;
-    t[0x61] = true;
-    t[0x62] = true;
-    t[0x63] = true;
-    t[0x64] = true;
-    t[0x65] = true;
-    t[0x66] = true;
-    t[0x67] = true;
-    t[0x68] = true;
-    t[0x69] = true;
-    t[0x70] = true;
-    t[0x71] = true;
-    t[0x72] = true;
-    t[0x73] = true;
-    t[0x74] = true;
-    t[0x76] = true;
-    t[0x78] = true;
-    t[0xb0] = true;
-    t[0xb2] = true;
-    t[0xb9] = true;
-    t[0xba] = true;
-    t[0xbb] = true;
-    t[0xbc] = true;
-    t[0xbd] = true;
-    t[0xbe] = true;
-    t[0xbf] = true;
-    t[0xc4] = true;
-    t[0xc5] = true;
-    t[0xc6] = true;
-    t[0xd2] = true;
-    t[0xd3] = true;
-    t
-};
-
-/// The first program version an opcode of `TABLE` is gated for (go's spec for
-/// the opcode changed at that version; `0` = every version).
-pub(super) static MIN_VERSION: [u8; 256] = {
-    let mut t = [0u8; 256];
-    t[0x04] = 5; // ed25519verify
-    t[0x60] = 4; // balance
-    t[0x61] = 4; // app_opted_in
-    t[0x62] = 4; // app_local_get
-    t[0x63] = 4; // app_local_get_ex
-    t[0x66] = 4; // app_local_put
-    t[0x68] = 4; // app_local_del
-    t[0x70] = 4; // asset_holding_get
-    t[0x78] = 4; // min_balance
-    t[0x85] = 14; // falcon_verify
-    t[0x96] = 14; // bsqrt
-    t[0xa0] = 14; // b+
-    t[0xa1] = 14; // b-
-    t[0xa2] = 14; // b/
-    t[0xa3] = 14; // b*
-    t[0xa4] = 14; // b<
-    t[0xa5] = 14; // b>
-    t[0xa6] = 14; // b<=
-    t[0xa7] = 14; // b>=
-    t[0xa8] = 14; // b==
-    t[0xa9] = 14; // b!=
-    t[0xaa] = 14; // b%
-    t
-};
-
 /// Opcodes whose ARGUMENT types change between AVM versions, as `(first
 /// version, argument types)` steps: a program is gated with the step of its
-/// own version (`arg_gate::gate_for`); older than the first step: not gated.
+/// own version (`arg_gate::gate_for`); the opcode does not exist before the first step.
 type ArgStep = (u8, &'static [ArgType]);
 pub(super) static ARG_VARIANTS: [Option<&[ArgStep]>; 256] = {
     let mut t: [Option<&[ArgStep]>; 256] = [None; 256];

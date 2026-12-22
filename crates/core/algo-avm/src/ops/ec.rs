@@ -30,43 +30,31 @@
 //! own `FromStr`. A mismatch is a compile error, not a silent bug.
 
 use algo_error::AlgoError;
-use num_bigint::BigUint;
+use num_bigint::{BigInt, BigUint, Sign};
 
+use crate::ops::crypto::known_config;
+use crate::ops::helpers::avm_err;
 use crate::ops::helpers::be_lt;
 
 use ark_bls12_381::{
-    Bls12_381, Fq as BLS12Fq, Fq2 as BLS12Fq2, G1Affine as BLS12G1Affine, G1Projective as BLS12G1,
-    G2Affine as BLS12G2Affine, G2Projective as BLS12G2,
+    Bls12_381, Fq as BLS12Fq, Fq2 as BLS12Fq2, G1Affine as BLS12G1Affine, G2Affine as BLS12G2Affine,
 };
 use ark_bn254::{
-    Bn254, Fq as BN254Fq, Fq2 as BN254Fq2, G1Affine as BN254G1Affine, G1Projective as BN254G1,
-    G2Affine as BN254G2Affine, G2Projective as BN254G2,
+    Bn254, Fq as BN254Fq, Fq2 as BN254Fq2, G1Affine as BN254G1Affine, G2Affine as BN254G2Affine,
+    G2Projective as BN254G2,
 };
 use ark_ec::{
     hashing::{curve_maps::wb::WBMap, map_to_curve_hasher::MapToCurve},
     pairing::Pairing,
+    short_weierstrass::{Affine, Projective, SWCurveConfig},
     AffineRepr, CurveGroup, PrimeGroup,
 };
-use ark_ff::{BigInteger, One, PrimeField, Zero};
+use ark_ff::{AdditiveGroup, BigInteger, Field, Fp2, Fp2Config, One, PrimeField, Zero};
 
 use crate::bytecode::Instruction;
 use crate::fields::EcGroup;
 use crate::machine::{AvmMachine, AvmValue};
 use crate::ops::helpers::get_uint8;
-
-fn avm_err(msg: impl Into<String>) -> AlgoError {
-    AlgoError::Avm {
-        message: msg.into(),
-    }
-}
-
-/// Integer ceiling division, matching Go's `basics.DivCeil`.
-fn div_ceil(a: usize, b: usize) -> usize {
-    if b == 0 {
-        return 0;
-    }
-    a.div_ceil(b)
-}
 
 // ---------------------------------------------------------------------------
 // Size constants (matching go-algorand)
@@ -381,21 +369,146 @@ fn copy_right_aligned(src: &[u8], dst: &mut [u8]) {
 
 /// Parse the EcGroup immediate from the instruction.
 fn get_ec_group(instruction: &Instruction) -> Result<EcGroup, AlgoError> {
-    let g = get_uint8(instruction)?;
-    EcGroup::from_u8(g).map_err(|_| avm_err(format!("invalid ec group {g}")))
+    Ok(known_config(EcGroup::from_u8(get_uint8(instruction)?)))
 }
 
-/// Convert a BigUint to little-endian u64 limbs for `mul_bigint`.
-fn to_le_u64_limbs(k: &BigUint) -> Vec<u64> {
-    let bytes = k.to_bytes_le();
-    let n_limbs = bytes.len().div_ceil(8);
-    let mut limbs = vec![0u64; n_limbs];
-    for (i, chunk) in bytes.chunks(8).enumerate() {
-        let mut buf = [0u8; 8];
-        buf[..chunk.len()].copy_from_slice(chunk);
-        limbs[i] = u64::from_le_bytes(buf);
+/// The endomorphism `(x, y) -> (beta x, y)` of a curve and the lattice by which
+/// gnark-crypto splits a scalar for it (`ecc.PrecomputeLattice`, `glvBasis`).
+///
+/// The split is part of the result: the endomorphism multiplies by a constant
+/// only inside the prime order subgroup, and `ec_scalar_mul` takes any point on
+/// the curve. For the others the product is what gnark's algorithm gives, not
+/// what the scalar says.
+struct Glv<Fq> {
+    beta: Fq,
+    order: BigInt,
+    v1: [BigInt; 2],
+    v2: [BigInt; 2],
+    b1: BigInt,
+    b2: BigInt,
+}
+
+/// The shift that stands for the division by the lattice determinant.
+const GLV_SHIFT: usize = 512;
+
+impl<Fq> Glv<Fq> {
+    fn new(beta: Fq, order: &str, v1: [&str; 2], v2: [&str; 2], b1: &str, b2: &str) -> Self {
+        let int = |s: &str| s.parse::<BigInt>().expect("a decimal constant");
+        Self {
+            beta,
+            order: int(order),
+            v1: v1.map(int),
+            v2: v2.map(int),
+            b1: int(b1),
+            b2: int(b2),
+        }
     }
-    limbs
+
+    /// gnark-crypto's `ecc.SplitScalar`.
+    fn split(&self, s: &BigInt) -> [BigInt; 2] {
+        let k1: BigInt = (s * &self.b1) >> GLV_SHIFT;
+        let k2: BigInt = -(s * &self.b2) >> GLV_SHIFT;
+        [
+            s - (&k1 * &self.v1[0] + &k2 * &self.v2[0]),
+            -(&k1 * &self.v1[1] + &k2 * &self.v2[1]),
+        ]
+    }
+}
+
+fn bn254_glv() -> Glv<BN254Fq> {
+    Glv::new(
+        fq_from_dec("2203960485148121921418603742825762020974279258880205651966"),
+        "21888242871839275222246405745257275088548364400416034343698204186575808495617",
+        [
+            "9931322734385697763",
+            "-147946756881789319000765030803803410728",
+        ],
+        [
+            "147946756881789319010696353538189108491",
+            "9931322734385697763",
+        ],
+        "6083506496733536685738422989532107404292901720938389454019335827065243718542476167376946964923193",
+        "-90625899563689296699257645586557235684920628232314682911258649268488438616179659792678563467538738507777160481795753",
+    )
+}
+
+fn bls12_glv() -> Glv<BLS12Fq> {
+    Glv::new(
+        "4002409555221667392624310435006688643935503118305586438271171395842971157480381377015405980053539358417135540939436"
+            .parse()
+            .expect("a field element"),
+        "52435875175126190479447740508185965837690552500527637822603658699938581184513",
+        ["228988810152649578064853576960394133503", "-1"],
+        ["1", "228988810152649578064853576960394133504"],
+        "58552240701214274452021999096850125581542494224669441691648594964201968916268199467788850628613995194398422433283175",
+        "-255699135089535202043525422716183576215815630510683217819334674386498370757523",
+    )
+}
+
+/// On the second group of a curve gnark multiplies by the square of `beta`.
+fn on_g2<P: Fp2Config>(glv: Glv<P::Fp>) -> Glv<Fp2<P>> {
+    Glv {
+        beta: Fp2::new(glv.beta.square(), P::Fp::ZERO),
+        order: glv.order,
+        v1: glv.v1,
+        v2: glv.v2,
+        b1: glv.b1,
+        b2: glv.b2,
+    }
+}
+
+/// The sum of `points[i] * scalars[i]`, for points inside and outside the prime
+/// order subgroup. Up to `glv_limit` points gnark multiplies one by one with
+/// the endomorphism (`mulGLV`), above it uses the scalars modulo the order
+/// (`MultiExp`).
+fn sum_of_products<P: SWCurveConfig>(
+    points: &[Affine<P>],
+    scalars: &[BigInt],
+    glv: &Glv<P::BaseField>,
+    glv_limit: usize,
+) -> Affine<P> {
+    let mut terms: Vec<(Projective<P>, BigInt)> = Vec::new();
+    for (point, scalar) in points.iter().zip(scalars) {
+        let point = point.into_group();
+        if points.len() <= glv_limit {
+            let mut image = point;
+            image.x *= glv.beta;
+            let [k1, k2] = glv.split(scalar);
+            terms.push((point, k1));
+            terms.push((image, k2));
+        } else {
+            terms.push((point, scalar % &glv.order));
+        }
+    }
+    for (point, k) in &mut terms {
+        if k.sign() == Sign::Minus {
+            *point = -*point;
+        }
+    }
+    let bits = terms.iter().map(|(_, k)| k.bits()).max().unwrap_or(0);
+    let mut sum = Projective::<P>::zero();
+    for bit in (0..bits).rev() {
+        sum.double_in_place();
+        for (point, k) in &terms {
+            if k.magnitude().bit(bit) {
+                sum += point;
+            }
+        }
+    }
+    sum.into_affine()
+}
+
+/// Split the scalars of `ec_multi_scalar_mul`, one for each of `count` points.
+fn split_scalars(scalars: &[u8], count: usize) -> Result<Vec<BigInt>, AlgoError> {
+    let expected = SCALAR_SIZE * count;
+    if scalars.len() != expected {
+        return Err(avm_err(format!(
+            "bad scalars length {}. Expected {expected}",
+            scalars.len()
+        )));
+    }
+    let scalar = |b| BigInt::from_bytes_be(Sign::Plus, b);
+    Ok(scalars.chunks(SCALAR_SIZE).map(scalar).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -405,15 +518,6 @@ fn to_le_u64_limbs(k: &BigUint) -> Vec<u64> {
 /// `ec_add` (0xe0): pop two points, push their sum.
 pub fn op_ec_add(machine: &mut AvmMachine, instruction: &Instruction) -> Result<(), AlgoError> {
     let group = get_ec_group(instruction)?;
-
-    // Charge cost per curve group (from go-algorand opcodes.go).
-    let cost = match group {
-        EcGroup::BN254g1 => 125,
-        EcGroup::BN254g2 => 170,
-        EcGroup::BLS12_381g1 => 205,
-        EcGroup::BLS12_381g2 => 290,
-    };
-    machine.charge_cost(cost)?;
 
     let b_bytes = machine.pop_bytes()?;
     let a_bytes = machine.pop_bytes()?;
@@ -458,15 +562,6 @@ pub fn op_ec_scalar_mul(
 ) -> Result<(), AlgoError> {
     let group = get_ec_group(instruction)?;
 
-    // Charge cost per curve group (from go-algorand opcodes.go).
-    let cost = match group {
-        EcGroup::BN254g1 => 1810,
-        EcGroup::BN254g2 => 3430,
-        EcGroup::BLS12_381g1 => 2950,
-        EcGroup::BLS12_381g2 => 6530,
-    };
-    machine.charge_cost(cost)?;
-
     let k_bytes = machine.pop_bytes()?;
     let a_bytes = machine.pop_bytes()?;
 
@@ -478,29 +573,23 @@ pub fn op_ec_scalar_mul(
         )));
     }
 
-    let k = BigUint::from_bytes_be(&k_bytes);
-    let k_limbs = to_le_u64_limbs(&k);
-
+    let k = [BigInt::from_bytes_be(Sign::Plus, &k_bytes)];
     let res = match group {
         EcGroup::BN254g1 => {
-            let a = bytes_to_bn254_g1(&a_bytes)?;
-            let proj: BN254G1 = a.into();
-            bn254_g1_to_bytes(&proj.mul_bigint(&k_limbs).into_affine())
+            let a = [bytes_to_bn254_g1(&a_bytes)?];
+            bn254_g1_to_bytes(&sum_of_products(&a, &k, &bn254_glv(), 1))
         }
         EcGroup::BN254g2 => {
-            let a = bytes_to_bn254_g2(&a_bytes)?;
-            let proj: BN254G2 = a.into();
-            bn254_g2_to_bytes(&proj.mul_bigint(&k_limbs).into_affine())
+            let a = [bytes_to_bn254_g2(&a_bytes)?];
+            bn254_g2_to_bytes(&sum_of_products(&a, &k, &on_g2(bn254_glv()), 1))
         }
         EcGroup::BLS12_381g1 => {
-            let a = bytes_to_bls12_g1(&a_bytes)?;
-            let proj: BLS12G1 = a.into();
-            bls12_g1_to_bytes(&proj.mul_bigint(&k_limbs).into_affine())
+            let a = [bytes_to_bls12_g1(&a_bytes)?];
+            bls12_g1_to_bytes(&sum_of_products(&a, &k, &bls12_glv(), 1))
         }
         EcGroup::BLS12_381g2 => {
-            let a = bytes_to_bls12_g2(&a_bytes)?;
-            let proj: BLS12G2 = a.into();
-            bls12_g2_to_bytes(&proj.mul_bigint(&k_limbs).into_affine())
+            let a = [bytes_to_bls12_g2(&a_bytes)?];
+            bls12_g2_to_bytes(&sum_of_products(&a, &k, &on_g2(bls12_glv()), 1))
         }
     };
     machine.push(AvmValue::Bytes(res))
@@ -519,25 +608,6 @@ pub fn op_ec_pairing_check(
 ) -> Result<(), AlgoError> {
     let group = get_ec_group(instruction)?;
 
-    // Charge linear cost based on top-of-stack length before popping.
-    // Go uses linearCost.compute() with depth=0, i.e. len(stack[last].Bytes).
-    // The chunk sizes per group come from the Go opcode table directly.
-    // For g1 groups: TOS = "associated" G2 bytes, chunkSize = g1 point size.
-    // For g2 groups: TOS = "associated" G1 bytes, chunkSize = g2 point size.
-    // This matches go-algorand exactly (see opcodes.go costByFieldAndLength).
-    let top_len = match machine.stack.last() {
-        Some(AvmValue::Bytes(b)) => b.len(),
-        _ => 0,
-    };
-    let (base, chunk_cost, chunk_size) = match group {
-        EcGroup::BN254g1 => (8000u64, 7400u64, BN254_G1_SIZE),
-        EcGroup::BN254g2 => (8000, 7400, BN254_G2_SIZE),
-        EcGroup::BLS12_381g1 => (13000, 10000, BLS12_G1_SIZE),
-        EcGroup::BLS12_381g2 => (13000, 10000, BLS12_G2_SIZE),
-    };
-    let cost = base + chunk_cost * div_ceil(top_len, chunk_size) as u64;
-    machine.charge_cost(cost)?;
-
     let last_bytes = machine.pop_bytes()?;
     let prev_bytes = machine.pop_bytes()?;
 
@@ -555,11 +625,7 @@ fn bn254_pairing_check(g1_bytes: &[u8], g2_bytes: &[u8]) -> Result<bool, AlgoErr
     let g1 = bytes_to_bn254_g1s(g1_bytes, true)?;
     let g2 = bytes_to_bn254_g2s(g2_bytes, true)?;
     if g1.len() != g2.len() {
-        return Err(avm_err(format!(
-            "pairing: mismatched point counts: {} g1 vs {} g2",
-            g1.len(),
-            g2.len()
-        )));
+        return Err(avm_err("invalid inputs sizes"));
     }
 
     let result = Bn254::multi_pairing(&g1, &g2);
@@ -570,11 +636,7 @@ fn bls12_pairing_check(g1_bytes: &[u8], g2_bytes: &[u8]) -> Result<bool, AlgoErr
     let g1 = bytes_to_bls12_g1s(g1_bytes, true)?;
     let g2 = bytes_to_bls12_g2s(g2_bytes, true)?;
     if g1.len() != g2.len() {
-        return Err(avm_err(format!(
-            "pairing: mismatched point counts: {} g1 vs {} g2",
-            g1.len(),
-            g2.len()
-        )));
+        return Err(avm_err("invalid inputs sizes"));
     }
 
     let result = Bls12_381::multi_pairing(&g1, &g2);
@@ -592,107 +654,33 @@ pub fn op_ec_multi_scalar_mul(
 ) -> Result<(), AlgoError> {
     let group = get_ec_group(instruction)?;
 
-    // Charge linear cost based on top-of-stack (scalars) length before popping.
-    // Go: baseCost + chunkCost * DivCeil(len(top), scalarSize)
-    let top_len = match machine.stack.last() {
-        Some(AvmValue::Bytes(b)) => b.len(),
-        _ => 0,
-    };
-    let (base, chunk_cost) = match group {
-        EcGroup::BN254g1 => (3600u64, 90u64),
-        EcGroup::BN254g2 => (7200, 270),
-        EcGroup::BLS12_381g1 => (6500, 95),
-        EcGroup::BLS12_381g2 => (14850, 485),
-    };
-    let cost = base + chunk_cost * div_ceil(top_len, SCALAR_SIZE) as u64;
-    machine.charge_cost(cost)?;
-
     let scalar_bytes = machine.pop_bytes()?;
     let point_bytes = machine.pop_bytes()?;
 
     let res = match group {
-        EcGroup::BN254g1 => bn254_g1_multi_mul(&point_bytes, &scalar_bytes)?,
-        EcGroup::BN254g2 => bn254_g2_multi_mul(&point_bytes, &scalar_bytes)?,
-        EcGroup::BLS12_381g1 => bls12_g1_multi_mul(&point_bytes, &scalar_bytes)?,
-        EcGroup::BLS12_381g2 => bls12_g2_multi_mul(&point_bytes, &scalar_bytes)?,
+        // The limits are go's `bn254G1MultiMulThreshold` and its siblings.
+        EcGroup::BN254g1 => {
+            let points = bytes_to_bn254_g1s(&point_bytes, false)?;
+            let scalars = split_scalars(&scalar_bytes, points.len())?;
+            bn254_g1_to_bytes(&sum_of_products(&points, &scalars, &bn254_glv(), 3))
+        }
+        EcGroup::BN254g2 => {
+            let points = bytes_to_bn254_g2s(&point_bytes, false)?;
+            let scalars = split_scalars(&scalar_bytes, points.len())?;
+            bn254_g2_to_bytes(&sum_of_products(&points, &scalars, &on_g2(bn254_glv()), 2))
+        }
+        EcGroup::BLS12_381g1 => {
+            let points = bytes_to_bls12_g1s(&point_bytes, false)?;
+            let scalars = split_scalars(&scalar_bytes, points.len())?;
+            bls12_g1_to_bytes(&sum_of_products(&points, &scalars, &bls12_glv(), 2))
+        }
+        EcGroup::BLS12_381g2 => {
+            let points = bytes_to_bls12_g2s(&point_bytes, false)?;
+            let scalars = split_scalars(&scalar_bytes, points.len())?;
+            bls12_g2_to_bytes(&sum_of_products(&points, &scalars, &on_g2(bls12_glv()), 2))
+        }
     };
     machine.push(AvmValue::Bytes(res))
-}
-
-fn bn254_g1_multi_mul(point_bytes: &[u8], scalar_bytes: &[u8]) -> Result<Vec<u8>, AlgoError> {
-    let points = bytes_to_bn254_g1s(point_bytes, false)?;
-    if scalar_bytes.len() != SCALAR_SIZE * points.len() {
-        return Err(avm_err(format!(
-            "bad scalars length {}. Expected {}",
-            scalar_bytes.len(),
-            SCALAR_SIZE * points.len()
-        )));
-    }
-    let mut sum = BN254G1::zero();
-    for (i, pt) in points.iter().enumerate() {
-        let k = BigUint::from_bytes_be(&scalar_bytes[i * SCALAR_SIZE..(i + 1) * SCALAR_SIZE]);
-        let k_limbs = to_le_u64_limbs(&k);
-        let proj: BN254G1 = (*pt).into();
-        sum += proj.mul_bigint(&k_limbs);
-    }
-    Ok(bn254_g1_to_bytes(&sum.into_affine()))
-}
-
-fn bn254_g2_multi_mul(point_bytes: &[u8], scalar_bytes: &[u8]) -> Result<Vec<u8>, AlgoError> {
-    let points = bytes_to_bn254_g2s(point_bytes, false)?;
-    if scalar_bytes.len() != SCALAR_SIZE * points.len() {
-        return Err(avm_err(format!(
-            "bad scalars length {}. Expected {}",
-            scalar_bytes.len(),
-            SCALAR_SIZE * points.len()
-        )));
-    }
-    let mut sum = BN254G2::zero();
-    for (i, pt) in points.iter().enumerate() {
-        let k = BigUint::from_bytes_be(&scalar_bytes[i * SCALAR_SIZE..(i + 1) * SCALAR_SIZE]);
-        let k_limbs = to_le_u64_limbs(&k);
-        let proj: BN254G2 = (*pt).into();
-        sum += proj.mul_bigint(&k_limbs);
-    }
-    Ok(bn254_g2_to_bytes(&sum.into_affine()))
-}
-
-fn bls12_g1_multi_mul(point_bytes: &[u8], scalar_bytes: &[u8]) -> Result<Vec<u8>, AlgoError> {
-    let points = bytes_to_bls12_g1s(point_bytes, false)?;
-    if scalar_bytes.len() != SCALAR_SIZE * points.len() {
-        return Err(avm_err(format!(
-            "bad scalars length {}. Expected {}",
-            scalar_bytes.len(),
-            SCALAR_SIZE * points.len()
-        )));
-    }
-    let mut sum = BLS12G1::zero();
-    for (i, pt) in points.iter().enumerate() {
-        let k = BigUint::from_bytes_be(&scalar_bytes[i * SCALAR_SIZE..(i + 1) * SCALAR_SIZE]);
-        let k_limbs = to_le_u64_limbs(&k);
-        let proj: BLS12G1 = (*pt).into();
-        sum += proj.mul_bigint(&k_limbs);
-    }
-    Ok(bls12_g1_to_bytes(&sum.into_affine()))
-}
-
-fn bls12_g2_multi_mul(point_bytes: &[u8], scalar_bytes: &[u8]) -> Result<Vec<u8>, AlgoError> {
-    let points = bytes_to_bls12_g2s(point_bytes, false)?;
-    if scalar_bytes.len() != SCALAR_SIZE * points.len() {
-        return Err(avm_err(format!(
-            "bad scalars length {}. Expected {}",
-            scalar_bytes.len(),
-            SCALAR_SIZE * points.len()
-        )));
-    }
-    let mut sum = BLS12G2::zero();
-    for (i, pt) in points.iter().enumerate() {
-        let k = BigUint::from_bytes_be(&scalar_bytes[i * SCALAR_SIZE..(i + 1) * SCALAR_SIZE]);
-        let k_limbs = to_le_u64_limbs(&k);
-        let proj: BLS12G2 = (*pt).into();
-        sum += proj.mul_bigint(&k_limbs);
-    }
-    Ok(bls12_g2_to_bytes(&sum.into_affine()))
 }
 
 // ---------------------------------------------------------------------------
@@ -705,15 +693,6 @@ pub fn op_ec_subgroup_check(
     instruction: &Instruction,
 ) -> Result<(), AlgoError> {
     let group = get_ec_group(instruction)?;
-
-    // Charge cost per curve group (from go-algorand opcodes.go).
-    let cost = match group {
-        EcGroup::BN254g1 => 20,
-        EcGroup::BN254g2 => 3100,
-        EcGroup::BLS12_381g1 => 1850,
-        EcGroup::BLS12_381g2 => 2340,
-    };
-    machine.charge_cost(cost)?;
 
     let point_bytes = machine.pop_bytes()?;
 
@@ -751,15 +730,6 @@ pub fn op_ec_subgroup_check(
 /// For G2: input is two field elements (representing Fp2).
 pub fn op_ec_map_to(machine: &mut AvmMachine, instruction: &Instruction) -> Result<(), AlgoError> {
     let group = get_ec_group(instruction)?;
-
-    // Charge cost per curve group (from go-algorand opcodes.go).
-    let cost = match group {
-        EcGroup::BN254g1 => 630,
-        EcGroup::BN254g2 => 3300,
-        EcGroup::BLS12_381g1 => 1950,
-        EcGroup::BLS12_381g2 => 8150,
-    };
-    machine.charge_cost(cost)?;
 
     let fp_bytes = machine.pop_bytes()?;
 
@@ -1178,23 +1148,6 @@ mod tests {
     use crate::machine::{AvmMachine, AvmValue, ExecMode};
     use crate::ops::helpers::prog;
     use crate::ops::hex_decode;
-
-    /// `to_le_u64_limbs` (scalar -> `mul_bigint` limbs) across the num-bigint
-    /// 0.4 -> 0.5 bump: zero must yield no non-zero limb, and limb boundaries
-    /// must stay little-endian (issue #1876 review).
-    #[test]
-    fn scalar_limbs_zero_and_limb_boundaries() {
-        assert!(to_le_u64_limbs(&BigUint::from(0u32))
-            .iter()
-            .all(|&l| l == 0));
-        assert_eq!(to_le_u64_limbs(&BigUint::from(1u32)), vec![1]);
-        assert_eq!(to_le_u64_limbs(&BigUint::from(u64::MAX)), vec![u64::MAX]);
-        assert_eq!(to_le_u64_limbs(&(BigUint::from(1u8) << 64)), vec![0, 1]);
-        assert_eq!(
-            to_le_u64_limbs(&((BigUint::from(1u8) << 128) - 1u8)),
-            vec![u64::MAX, u64::MAX]
-        );
-    }
 
     /// The G2 endomorphism constants are parsed with `fq_from_dec` (panics on a
     /// malformed or non-canonical constant): exercise the whole path and check

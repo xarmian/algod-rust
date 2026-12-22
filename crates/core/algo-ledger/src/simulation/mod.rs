@@ -442,10 +442,13 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
                         message: format!("unknown protocol '{protocol}'"),
                     })?;
                 // `global LatestTimestamp` is `prevHeader.TimeStamp`.
+                let consensus = consensus.for_block(&protocol, &hdr.next_protocol);
                 (consensus, hdr.timestamp.max(0) as u64)
             }
             None => (
-                consensus_params_for_version(store.protocol()).unwrap_or_default(),
+                consensus_params_for_version(store.protocol())
+                    .unwrap_or_default()
+                    .for_block(store.protocol(), ""),
                 0,
             ),
         };
@@ -1051,7 +1054,7 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
                     .then(|| Arc::new(NamedGroupResources::from_group(&eval_group))),
                 unnamed_capacity,
             },
-            failed_eval_delta: Cell::new(None),
+            failed_apply_data: Cell::new(None),
             kv_mods_recorder: None,
             avm_timing: Default::default(),
         };
@@ -1143,7 +1146,10 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
         // across every top-level app-call transaction in this simulated
         // group via one shared `EvalParams` pointer, matching the real
         // apply path (`apply::apply_block_impl`)'s own `group_box_budget`.
-        let mut group_box_budget = BoxBudgetState::default();
+        let mut group_box_budget = BoxBudgetState {
+            pooled_inners: crate::apply::pooled_inners(&apply_ctx.consensus),
+            ..BoxBudgetState::default()
+        };
 
         // Shared across the whole simulated group so `gload`/`gloads`/
         // `gloadss` can tell whether an earlier sibling actually ran a
@@ -1210,6 +1216,9 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
                 &eval_group[i],
                 i,
             );
+            // go frames whatever the apply returns `transaction <txid>: `
+            // (`BlockEvaluator.transaction`), and none of the checks before.
+            let prologue_failed = checked.is_err();
             let apply_result = match checked {
                 Err(e) => Err(e),
                 Ok(()) => {
@@ -1239,26 +1248,7 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
                         Some(&mut tracer),
                     );
                     cross_type_touches = watched.into_touches();
-                    // go's `BlockEvaluator.transaction` frames a min-balance
-                    // failure `transaction <txid>: ` and simulate reports it
-                    // as is (`EvalFailureError`).
-                    applied.map_err(|e| match e {
-                        // go's generate-only `noteMiss` failure, framed the
-                        // same way by `BlockEvaluator.transaction`.
-                        AlgoError::Eval { message }
-                            if message.starts_with(crate::apply::CROSS_TYPE_LOOKUP_PREFIX) =>
-                        {
-                            AlgoError::Eval {
-                                message: format!(
-                                    "transaction {}: {message}",
-                                    algo_codec::compute_txn_id(&eval_group[i].txn)
-                                ),
-                            }
-                        }
-                        e => algo_error::frame_min_balance(e, || {
-                            algo_codec::compute_txn_id(&eval_group[i].txn).to_string()
-                        }),
-                    })
+                    applied
                 }
             };
             // Per-transaction app budget consumed = the sum of every approval /
@@ -1273,13 +1263,9 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
             inner_txn_groups += tracer.inner_txn_group_count();
 
             match apply_result {
-                Ok(apply_data) => {
+                Ok(mut apply_data) => {
                     group_effects.record(i, &apply_data);
-                    // Defensively drain `failed_eval_delta` even on success:
-                    // nothing sets it on this path today, but a future change
-                    // must not let a stale value from an earlier iteration
-                    // silently attach to this (unrelated, successful) txn.
-                    apply_ctx.failed_eval_delta.take();
+                    drop_unrecorded_ids(&mut apply_data, &apply_ctx.consensus);
                     group_result.txn_results[i].apply_data = Some(apply_data);
                     initial_states.merge(tracer.take_initial_states());
                     group_unnamed.merge(tracer.take_unnamed_resources());
@@ -1305,7 +1291,14 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
                         algo_error::go_app_failure_message(&e, || {
                             algo_codec::compute_txn_id(&eval_group[i].txn).to_string()
                         })
-                        .unwrap_or_else(|| go_error_text(&e)),
+                        .unwrap_or_else(|| {
+                            let text = go_error_text(&e);
+                            if prologue_failed || is_framed(&e) {
+                                return text;
+                            }
+                            let txid = algo_codec::compute_txn_id(&eval_group[i].txn);
+                            format!("transaction {txid}: {text}")
+                        }),
                     );
                     // The tracer descended into this top-level transaction's
                     // own inner-txn tree (if any) and, on the first failure
@@ -1330,18 +1323,9 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
                     group_unnamed.merge(tracer.take_unnamed_resources());
                     group_result.txn_results[i].trace =
                         merge_logicsig_trace(tracer.into_transaction_trace(), &logicsig_traces, i);
-                    // A rejected/erroring `appl` call leaves its partial
-                    // EvalDelta on `apply_ctx` (set by `apply_appl` right
-                    // before returning this error — see the field's doc
-                    // comment). Surface it so callers can see what the
-                    // program computed up to the point of failure, matching
-                    // go-algorand's `evalTracer.saveEvalDelta`. `None` for
-                    // any other failure (e.g. insufficient balance).
-                    if let Some(dt) = apply_ctx.failed_eval_delta.take() {
-                        group_result.txn_results[i].apply_data = Some(crate::apply::ApplyData {
-                            eval_delta: Some(dt),
-                            ..Default::default()
-                        });
+                    group_result.txn_results[i].apply_data = apply_ctx.failed_apply_data.take();
+                    if let Some(ad) = &mut group_result.txn_results[i].apply_data {
+                        drop_unrecorded_ids(ad, &apply_ctx.consensus);
                     }
                     break;
                 }
@@ -1948,11 +1932,28 @@ fn validate_fixed_placeholder_pq_envelopes(
     Ok(())
 }
 
-/// go's text of a validation error: `AlgoError`'s `Display` prepends a
-/// `validation error: ` category prefix that go's errors do not carry.
+/// The ids of what a transaction created are part of its ApplyData only since
+/// there are inner transactions (go's `applyTransaction`, `ledger/eval/eval.go`).
+fn drop_unrecorded_ids(ad: &mut crate::apply::ApplyData, consensus: &ConsensusParams) {
+    if consensus.max_inner_transactions == 0 {
+        ad.application_id = 0;
+        ad.config_asset = 0;
+    }
+}
+
+/// Whether `e` already names its transaction as go does.
+fn is_framed(e: &AlgoError) -> bool {
+    matches!(e, AlgoError::Rejected { class, .. } if class.is_framed())
+}
+
+/// go's text of an error: `AlgoError`'s `Display` prepends a category prefix
+/// (`validation error: `, ...) that go's errors do not carry.
 fn go_error_text(e: &AlgoError) -> String {
     match e {
-        AlgoError::Validation { message } => message.clone(),
+        AlgoError::Validation { message }
+        | AlgoError::Ledger { message }
+        | AlgoError::Avm { message }
+        | AlgoError::AvmInnerTxn { message, .. } => message.clone(),
         other => other.to_string(),
     }
 }

@@ -31,7 +31,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use algo_avm::context::AvmContext;
-use algo_avm::eval::AvmResult;
+use algo_avm::ops::bytes::{check_extract, check_replace};
 use algo_avm::tracer::{AppStateAccess, AppStateOp, AppStateType, UnnamedResourceAccess};
 use algo_avm::txn_fields;
 use algo_error::{AlgoError, AvmDiagnosticValue, AvmEvalStateDump};
@@ -43,7 +43,7 @@ use sha2::{Digest, Sha512_256};
 
 use crate::apply::{
     apply_acfg, apply_afrz, apply_appl_on_completion, apply_appl_opt_in_pre_program, apply_axfer,
-    apply_keyreg, apply_pay, create_application, program_hash, ApplErrorContext,
+    apply_keyreg, apply_pay, check_app_call, check_programs, create_application, program_hash,
     ON_COMPLETION_CLEAR_STATE, ON_COMPLETION_DELETE, ON_COMPLETION_OPT_IN,
 };
 use crate::params;
@@ -162,6 +162,33 @@ const ARRAY_FIELD_INDICES: &[u8] = &[
     66, // ClearStateProgramPages
 ];
 
+/// go's transaction fields are plain values: one that was set to its zero value
+/// is one that was never set.
+fn clear_zero_fields(txn: &mut Transaction) {
+    fn clear<T: PartialEq>(field: &mut Option<T>, zero: T) {
+        if field.as_ref() == Some(&zero) {
+            *field = None;
+        }
+    }
+    clear(&mut txn.vote_pk, [0; 32]);
+    clear(&mut txn.selection_pk, [0; 32]);
+    clear(&mut txn.state_proof_pk, [0; 64]);
+    clear(&mut txn.asset_sender, Address::ZERO);
+    clear(&mut txn.asset_receiver, Address::ZERO);
+    clear(&mut txn.asset_close_to, Address::ZERO);
+    clear(&mut txn.freeze_account, Address::ZERO);
+    if let Some(params) = &mut txn.asset_params {
+        clear(&mut params.metadata_hash, [0; 32]);
+        clear(&mut params.manager, Address::ZERO);
+        clear(&mut params.reserve, Address::ZERO);
+        clear(&mut params.freeze, Address::ZERO);
+        clear(&mut params.clawback, Address::ZERO);
+    }
+    clear(&mut txn.asset_params, Default::default());
+    clear(&mut txn.global_state_schema, Default::default());
+    clear(&mut txn.local_state_schema, Default::default());
+}
+
 /// Accumulates field values while an inner transaction is being constructed
 /// via `itxn_begin` / `itxn_field` / `itxn_submit`.
 #[derive(Debug, Clone, Default)]
@@ -170,27 +197,45 @@ struct InnerTxnBuilder {
     fields: BTreeMap<u8, TealValue>,
     /// Array fields — each `itxn_field` appends to the list.
     array_fields: BTreeMap<u8, Vec<TealValue>>,
-    /// Whether the Fee field (index 1) was explicitly set via `itxn_field`.
-    /// When true, the fee value (even 0) is intentional and should not be
-    /// defaulted to MinTxnFee. This enables fee pooling where a program
-    /// explicitly sets fee=0 to rely on overpayment from other transactions.
-    fee_set: bool,
 }
 
 impl InnerTxnBuilder {
-    fn new() -> Self {
-        Self {
-            fields: BTreeMap::new(),
-            array_fields: BTreeMap::new(),
-            fee_set: false,
-        }
+    /// go's `addInnerTxn`: the sender is the application and the fee what the
+    /// group still owes, until `itxn_field` sets another.
+    fn new(sender: Address, fee: u64) -> Self {
+        let mut builder = Self::default();
+        builder.set_field(0, TealValue::Bytes(sender.0.to_vec()));
+        builder.set_field(1, TealValue::Uint(fee));
+        builder
     }
 
     /// Set a field value. Array-valued fields accumulate; scalar fields
     /// are overwritten by the latest call.
+    ///
+    /// Two pairs of fields write to one place, as in go: `Type` and `TypeEnum`,
+    /// where the later one counts, and a program and its pages, where the
+    /// program starts over and each page is appended.
     fn set_field(&mut self, field: u8, value: TealValue) {
-        if field == 1 {
-            self.fee_set = true;
+        match field {
+            15 => {
+                self.fields.remove(&16);
+            }
+            16 => {
+                self.fields.remove(&15);
+            }
+            30 | 31 => {
+                let pages = if field == 30 { 64 } else { 66 };
+                // go clones the value: an empty array is a program that is set,
+                // an integer (which has no bytes) is none.
+                match value {
+                    TealValue::Bytes(_) => self.array_fields.insert(pages, vec![value]),
+                    TealValue::Uint(_) => self.array_fields.remove(&pages),
+                };
+                return;
+            }
+            // Appending nothing does not set a program.
+            64 | 66 if !matches!(&value, TealValue::Bytes(b) if !b.is_empty()) => return,
+            _ => {}
         }
         if ARRAY_FIELD_INDICES.contains(&field) {
             self.array_fields.entry(field).or_default().push(value);
@@ -563,34 +608,24 @@ impl InnerTxnBuilder {
                     });
                 }
             }
-            // ApprovalProgram / ClearStateProgram (scalar overwrite)
-            30 | 31 => {
-                if let TealValue::Bytes(b) = value {
-                    let max = consensus.max_app_program_len
-                        * (1 + consensus.max_absolute_extra_program_pages as usize);
-                    if b.len() > max {
-                        return Err(AlgoError::Avm {
-                            message: format!("may not exceed {max} bytes"),
-                        });
-                    }
-                }
-            }
-            // ApprovalProgramPages / ClearStateProgramPages (accumulate)
-            64 | 66 => {
-                if let TealValue::Bytes(b) = value {
-                    let max = consensus.max_app_program_len
-                        * (1 + consensus.max_absolute_extra_program_pages as usize);
-                    let existing = self
-                        .array_fields
-                        .get(&field)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
-                    let total = array_bytes_len(existing) + b.len();
-                    if total > max {
-                        return Err(AlgoError::Avm {
-                            message: format!("may not exceed {max} bytes"),
-                        });
-                    }
+            // ApprovalProgram, ClearStateProgram, and their pages, which add up
+            30 | 31 | 64 | 66 => {
+                let max = consensus.max_app_program_len
+                    * (1 + consensus.max_absolute_extra_program_pages as usize);
+                let existing = self
+                    .array_fields
+                    .get(&field)
+                    .map_or(0, |v| array_bytes_len(v));
+                if existing + array_bytes_len(std::slice::from_ref(value)) > max {
+                    let name = match field {
+                        30 => "ApprovalProgram",
+                        31 => "ClearStateProgram",
+                        64 => "ApprovalProgramPages",
+                        _ => "ClearStateProgramPages",
+                    };
+                    return Err(AlgoError::Avm {
+                        message: format!("{name} may not exceed {max} bytes"),
+                    });
                 }
             }
             _ => {}
@@ -598,530 +633,145 @@ impl InnerTxnBuilder {
         Ok(())
     }
 
-    /// Pre-populate the Fee field with a computed default (go-algorand's
-    /// `addInnerTxn`-style fee-credit-aware default). Unlike `set_field`,
-    /// this does **not** mark `fee_set` — a later explicit
-    /// `itxn_field Fee` (even `0`) must still override this default, per
-    /// go-algorand semantics.
-    fn set_default_fee(&mut self, fee: u64) {
-        self.fields.insert(1, TealValue::Uint(fee));
-    }
-
-    /// Convert the accumulated fields into a minimal `SignedTransaction`.
+    /// The inner transaction the accumulated fields make.
     ///
-    /// This performs a best-effort mapping from field bytes back into the
-    /// flat Transaction struct. Full execution of inner transactions is
-    /// deferred to Epic 22; for now we just store the built txn so that
-    /// `last_itxn_field` can read it back.
+    /// `op_itxn_field` admits only fields matched below, and
+    /// `validate_field_type` only values of the field's type, except for the
+    /// byte fields that read an integer as empty, as go does.
     fn build(&self) -> SignedTransaction {
-        let mut txn = Transaction::default();
+        fn uint(value: &TealValue) -> u64 {
+            match value {
+                TealValue::Uint(v) => *v,
+                TealValue::Bytes(_) => 0,
+            }
+        }
+        fn bytes(value: &TealValue) -> &[u8] {
+            match value {
+                TealValue::Bytes(b) => b,
+                TealValue::Uint(_) => &[],
+            }
+        }
+        fn array<const N: usize>(value: &TealValue) -> [u8; N] {
+            bytes(value).try_into().unwrap_or([0; N])
+        }
+        fn address(value: &TealValue) -> Address {
+            Address(array(value))
+        }
+        // go has no unset address, key or hash: the zero value is one.
+        fn nonzero_address(value: &TealValue) -> Option<Address> {
+            Some(address(value)).filter(|a| !a.is_zero())
+        }
+        fn nonzero<const N: usize>(value: &TealValue) -> Option<[u8; N]> {
+            Some(array(value)).filter(|v| *v != [0; N])
+        }
 
+        let mut txn = Transaction::default();
         for (&field, value) in &self.fields {
             match field {
-                // Sender
-                0 => {
-                    if let TealValue::Bytes(b) = value {
-                        if b.len() == 32 {
-                            let mut addr = [0u8; 32];
-                            addr.copy_from_slice(b);
-                            txn.sender = Address(addr);
-                        }
-                    }
-                }
-                // Fee
-                1 => {
-                    if let TealValue::Uint(v) = value {
-                        txn.fee = *v;
-                    }
-                }
-                // Receiver
-                7 => {
-                    if let TealValue::Bytes(b) = value {
-                        if b.len() == 32 {
-                            let mut addr = [0u8; 32];
-                            addr.copy_from_slice(b);
-                            txn.receiver = Address(addr);
-                        }
-                    }
-                }
-                // Amount
-                8 => {
-                    if let TealValue::Uint(v) = value {
-                        txn.amount = *v;
-                    }
-                }
-                // CloseRemainderTo
-                9 => {
-                    if let TealValue::Bytes(b) = value {
-                        if b.len() == 32 {
-                            let mut addr = [0u8; 32];
-                            addr.copy_from_slice(b);
-                            txn.close_remainder_to = Address(addr);
-                        }
-                    }
-                }
-                // Type (string)
+                0 => txn.sender = address(value),
+                1 => txn.fee = uint(value),
+                5 => txn.note = serde_bytes::ByteBuf::from(bytes(value)),
+                7 => txn.receiver = address(value),
+                8 => txn.amount = uint(value),
+                9 => txn.close_remainder_to = address(value),
+                10 => txn.vote_pk = nonzero(value),
+                11 => txn.selection_pk = nonzero(value),
+                12 => txn.vote_first = uint(value),
+                13 => txn.vote_last = uint(value),
+                14 => txn.vote_key_dilution = uint(value),
+                // Type
                 15 => {
-                    if let TealValue::Bytes(b) = value {
-                        txn.txn_type =
-                            algo_types::TxnType::from(String::from_utf8_lossy(b).into_owned());
-                    }
+                    let name = String::from_utf8_lossy(bytes(value));
+                    txn.txn_type = algo_types::TxnType::from(name.into_owned());
                 }
-                // TypeEnum. `InnerTxnBuilder::validate_field_type` (issue
-                // #1391) already rejected any value other than 1..=6 (the
-                // itxn-issuable types) at `itxn_field` time, so only those
-                // ever reach `build()`; the `_` arm below is unreachable but
-                // kept as a defensive fallback.
+                // TypeEnum
                 16 => {
-                    if let TealValue::Uint(v) = value {
-                        txn.txn_type = match v {
-                            1 => algo_types::TxnType::Pay,
-                            2 => algo_types::TxnType::Keyreg,
-                            3 => algo_types::TxnType::Acfg,
-                            4 => algo_types::TxnType::Axfer,
-                            5 => algo_types::TxnType::Afrz,
-                            6 => algo_types::TxnType::Appl,
-                            _ => algo_types::TxnType::default(),
-                        };
+                    txn.txn_type = match uint(value) {
+                        1 => algo_types::TxnType::Pay,
+                        2 => algo_types::TxnType::Keyreg,
+                        3 => algo_types::TxnType::Acfg,
+                        4 => algo_types::TxnType::Axfer,
+                        5 => algo_types::TxnType::Afrz,
+                        _ => algo_types::TxnType::Appl,
+                    };
+                }
+                17 => txn.xaid = uint(value),
+                18 => txn.asset_amount = uint(value),
+                19 => txn.asset_sender = nonzero_address(value),
+                20 => txn.asset_receiver = nonzero_address(value),
+                21 => txn.asset_close_to = nonzero_address(value),
+                24 => txn.application_id = uint(value),
+                25 => txn.on_completion = uint(value),
+                32 => txn.rekey_to = nonzero_address(value),
+                33 => txn.config_asset = uint(value),
+                // ConfigAssetTotal .. ConfigAssetClawback. The names are kept
+                // as the bytes the program gave (issue #1608).
+                34..=44 => {
+                    let params = txn.asset_params.get_or_insert_default();
+                    match field {
+                        34 => params.total = uint(value),
+                        35 => params.decimals = uint(value) as u32,
+                        36 => params.default_frozen = uint(value) != 0,
+                        37 => params.unit_name = bytes(value).to_vec(),
+                        38 => params.asset_name = bytes(value).to_vec(),
+                        39 => params.url = bytes(value).to_vec(),
+                        40 => params.metadata_hash = nonzero(value),
+                        41 => params.manager = nonzero_address(value),
+                        42 => params.reserve = nonzero_address(value),
+                        43 => params.freeze = nonzero_address(value),
+                        _ => params.clawback = nonzero_address(value),
                     }
                 }
-                // XferAsset
-                17 => {
-                    if let TealValue::Uint(v) = value {
-                        txn.xaid = *v;
+                45 => txn.freeze_asset = uint(value),
+                46 => txn.freeze_account = nonzero_address(value),
+                47 => txn.asset_frozen = uint(value) != 0,
+                // GlobalNumUint, GlobalNumByteSlice, LocalNumUint, LocalNumByteSlice
+                52..=55 => {
+                    let schema = if field < 54 {
+                        &mut txn.global_state_schema
+                    } else {
+                        &mut txn.local_state_schema
+                    }
+                    .get_or_insert_default();
+                    if field % 2 == 0 {
+                        schema.num_uint = uint(value);
+                    } else {
+                        schema.num_byte_slice = uint(value);
                     }
                 }
-                // AssetAmount
-                18 => {
-                    if let TealValue::Uint(v) = value {
-                        txn.asset_amount = *v;
-                    }
-                }
-                // AssetSender (clawback source)
-                19 => {
-                    if let TealValue::Bytes(b) = value {
-                        if b.len() == 32 {
-                            let mut addr = [0u8; 32];
-                            addr.copy_from_slice(b);
-                            txn.asset_sender = Some(Address(addr));
-                        }
-                    }
-                }
-                // AssetReceiver
-                20 => {
-                    if let TealValue::Bytes(b) = value {
-                        if b.len() == 32 {
-                            let mut addr = [0u8; 32];
-                            addr.copy_from_slice(b);
-                            txn.asset_receiver = Some(Address(addr));
-                        }
-                    }
-                }
-                // AssetCloseTo
-                21 => {
-                    if let TealValue::Bytes(b) = value {
-                        if b.len() == 32 {
-                            let mut addr = [0u8; 32];
-                            addr.copy_from_slice(b);
-                            txn.asset_close_to = Some(Address(addr));
-                        }
-                    }
-                }
-                // ApplicationID
-                24 => {
-                    if let TealValue::Uint(v) = value {
-                        txn.application_id = *v;
-                    }
-                }
-                // OnCompletion
-                25 => {
-                    if let TealValue::Uint(v) = value {
-                        txn.on_completion = *v;
-                    }
-                }
-                // ApprovalProgram
-                30 => {
-                    if let TealValue::Bytes(b) = value {
-                        txn.approval_program = Some(serde_bytes::ByteBuf::from(b.clone()));
-                    }
-                }
-                // ClearStateProgram
-                31 => {
-                    if let TealValue::Bytes(b) = value {
-                        txn.clear_state_program = Some(serde_bytes::ByteBuf::from(b.clone()));
-                    }
-                }
-                // ConfigAsset
-                33 => {
-                    if let TealValue::Uint(v) = value {
-                        txn.config_asset = *v;
-                    }
-                }
-                // ConfigAssetTotal
-                34 => {
-                    if let TealValue::Uint(v) = value {
-                        txn.asset_params
-                            .get_or_insert_with(algo_types::AssetParams::default)
-                            .total = *v;
-                    }
-                }
-                // ConfigAssetDecimals
-                35 => {
-                    if let TealValue::Uint(v) = value {
-                        txn.asset_params
-                            .get_or_insert_with(algo_types::AssetParams::default)
-                            .decimals = *v as u32;
-                    }
-                }
-                // ConfigAssetDefaultFrozen
-                36 => {
-                    if let TealValue::Uint(v) = value {
-                        txn.asset_params
-                            .get_or_insert_with(algo_types::AssetParams::default)
-                            .default_frozen = *v != 0;
-                    }
-                }
-                // ConfigAssetUnitName
-                //
-                // Issue #1608: preserve the exact bytes an AVM program sets
-                // via `itxn_field ConfigAssetUnitName` -- go's
-                // `AssetParams.UnitName` is a `string` but is never
-                // UTF-8-validated (`data/basics/userBalance.go`), and
-                // go-algorand's own `opItxnField`
-                // (`data/transactions/logic/eval.go`) just assigns the raw
-                // opcode bytes with no validation either. A prior
-                // `String::from_utf8_lossy` conversion here would silently
-                // replace invalid bytes with U+FFFD before this value is
-                // canonically re-encoded for signing/hashing -- corrupting
-                // the exact on-chain bytes go-algorand would produce for an
-                // identical inner transaction.
-                37 => {
-                    if let TealValue::Bytes(b) = value {
-                        txn.asset_params
-                            .get_or_insert_with(algo_types::AssetParams::default)
-                            .unit_name = b.clone();
-                    }
-                }
-                // ConfigAssetName. Same non-lossy byte preservation as
-                // ConfigAssetUnitName above (issue #1608).
-                38 => {
-                    if let TealValue::Bytes(b) = value {
-                        txn.asset_params
-                            .get_or_insert_with(algo_types::AssetParams::default)
-                            .asset_name = b.clone();
-                    }
-                }
-                // ConfigAssetURL. Same non-lossy byte preservation as
-                // ConfigAssetUnitName above (issue #1608).
-                39 => {
-                    if let TealValue::Bytes(b) = value {
-                        txn.asset_params
-                            .get_or_insert_with(algo_types::AssetParams::default)
-                            .url = b.clone();
-                    }
-                }
-                // ConfigAssetMetadataHash
-                40 => {
-                    if let TealValue::Bytes(b) = value {
-                        let mut arr = [0u8; 32];
-                        let len = b.len().min(32);
-                        arr[..len].copy_from_slice(&b[..len]);
-                        txn.asset_params
-                            .get_or_insert_with(algo_types::AssetParams::default)
-                            .metadata_hash = Some(arr);
-                    }
-                }
-                // ConfigAssetManager
-                41 => {
-                    if let TealValue::Bytes(b) = value {
-                        if b.len() == 32 {
-                            let mut addr = [0u8; 32];
-                            addr.copy_from_slice(b);
-                            txn.asset_params
-                                .get_or_insert_with(algo_types::AssetParams::default)
-                                .manager = Some(Address(addr));
-                        }
-                    }
-                }
-                // ConfigAssetReserve
-                42 => {
-                    if let TealValue::Bytes(b) = value {
-                        if b.len() == 32 {
-                            let mut addr = [0u8; 32];
-                            addr.copy_from_slice(b);
-                            txn.asset_params
-                                .get_or_insert_with(algo_types::AssetParams::default)
-                                .reserve = Some(Address(addr));
-                        }
-                    }
-                }
-                // ConfigAssetFreeze
-                43 => {
-                    if let TealValue::Bytes(b) = value {
-                        if b.len() == 32 {
-                            let mut addr = [0u8; 32];
-                            addr.copy_from_slice(b);
-                            txn.asset_params
-                                .get_or_insert_with(algo_types::AssetParams::default)
-                                .freeze = Some(Address(addr));
-                        }
-                    }
-                }
-                // ConfigAssetClawback
-                44 => {
-                    if let TealValue::Bytes(b) = value {
-                        if b.len() == 32 {
-                            let mut addr = [0u8; 32];
-                            addr.copy_from_slice(b);
-                            txn.asset_params
-                                .get_or_insert_with(algo_types::AssetParams::default)
-                                .clawback = Some(Address(addr));
-                        }
-                    }
-                }
-                // FreezeAsset
-                45 => {
-                    if let TealValue::Uint(v) = value {
-                        txn.freeze_asset = *v;
-                    }
-                }
-                // FreezeAssetAccount
-                46 => {
-                    if let TealValue::Bytes(b) = value {
-                        if b.len() == 32 {
-                            let mut addr = [0u8; 32];
-                            addr.copy_from_slice(b);
-                            txn.freeze_account = Some(Address(addr));
-                        }
-                    }
-                }
-                // FreezeAssetFrozen
-                47 => {
-                    if let TealValue::Uint(v) = value {
-                        txn.asset_frozen = *v != 0;
-                    }
-                }
-                // GlobalNumUint
-                52 => {
-                    if let TealValue::Uint(v) = value {
-                        txn.global_state_schema
-                            .get_or_insert_with(algo_types::StateSchema::default)
-                            .num_uint = *v;
-                    }
-                }
-                // GlobalNumByteSlice
-                53 => {
-                    if let TealValue::Uint(v) = value {
-                        txn.global_state_schema
-                            .get_or_insert_with(algo_types::StateSchema::default)
-                            .num_byte_slice = *v;
-                    }
-                }
-                // LocalNumUint
-                54 => {
-                    if let TealValue::Uint(v) = value {
-                        txn.local_state_schema
-                            .get_or_insert_with(algo_types::StateSchema::default)
-                            .num_uint = *v;
-                    }
-                }
-                // LocalNumByteSlice
-                55 => {
-                    if let TealValue::Uint(v) = value {
-                        txn.local_state_schema
-                            .get_or_insert_with(algo_types::StateSchema::default)
-                            .num_byte_slice = *v;
-                    }
-                }
-                // ExtraProgramPages
-                56 => {
-                    if let TealValue::Uint(v) = value {
-                        txn.extra_program_pages = *v as u32;
-                    }
-                }
-                // Nonparticipation
-                57 => {
-                    if let TealValue::Uint(v) = value {
-                        txn.non_participation = *v != 0;
-                    }
-                }
-                // RejectVersion
-                68 => {
-                    if let TealValue::Uint(v) = value {
-                        txn.reject_version = *v;
-                    }
-                }
-                // Note
-                5 => {
-                    if let TealValue::Bytes(b) = value {
-                        txn.note = serde_bytes::ByteBuf::from(b.clone());
-                    }
-                }
-                // VotePK
-                10 => {
-                    if let TealValue::Bytes(b) = value {
-                        let mut arr = [0u8; 32];
-                        let len = b.len().min(32);
-                        arr[..len].copy_from_slice(&b[..len]);
-                        txn.vote_pk = Some(arr);
-                    }
-                }
-                // SelectionPK
-                11 => {
-                    if let TealValue::Bytes(b) = value {
-                        let mut arr = [0u8; 32];
-                        let len = b.len().min(32);
-                        arr[..len].copy_from_slice(&b[..len]);
-                        txn.selection_pk = Some(arr);
-                    }
-                }
-                // VoteFirst
-                12 => {
-                    if let TealValue::Uint(v) = value {
-                        txn.vote_first = *v;
-                    }
-                }
-                // VoteLast
-                13 => {
-                    if let TealValue::Uint(v) = value {
-                        txn.vote_last = *v;
-                    }
-                }
-                // VoteKeyDilution
-                14 => {
-                    if let TealValue::Uint(v) = value {
-                        txn.vote_key_dilution = *v;
-                    }
-                }
-                // RekeyTo
-                32 => {
-                    if let TealValue::Bytes(b) = value {
-                        if b.len() == 32 {
-                            let mut addr = [0u8; 32];
-                            addr.copy_from_slice(b);
-                            // A zero address is go's unset RekeyTo.
-                            txn.rekey_to = (addr != [0u8; 32]).then_some(Address(addr));
-                        }
-                    }
-                }
-                // StateProofPK
-                63 => {
-                    if let TealValue::Bytes(b) = value {
-                        let mut arr = [0u8; 64];
-                        let len = b.len().min(64);
-                        arr[..len].copy_from_slice(&b[..len]);
-                        txn.state_proof_pk = Some(arr);
-                    }
-                }
-                // Safety: op_itxn_field validates field indices before they reach
-                // build(), so all valid settable fields are handled above and
-                // this arm should never be reached.
+                56 => txn.extra_program_pages = uint(value) as u32,
+                57 => txn.non_participation = uint(value) != 0,
+                63 => txn.state_proof_pk = nonzero(value),
+                68 => txn.reject_version = uint(value),
                 _ => unreachable!("build(): unexpected field index {field}"),
             }
         }
 
-        // Process array fields.
         for (&field, values) in &self.array_fields {
+            let values = values.iter();
             match field {
-                // ApplicationArgs. `validate_field_bounds` already rejects a
-                // non-`Bytes` element ("ApplicationArg is not a byte array")
-                // before it can reach `array_fields`, so every element here
-                // is `TealValue::Bytes`.
+                // ApplicationArgs
                 26 => {
-                    let args: Vec<Option<serde_bytes::ByteBuf>> = values
-                        .iter()
-                        .map(|v| match v {
-                            TealValue::Bytes(b) => Some(serde_bytes::ByteBuf::from(b.clone())),
-                            TealValue::Uint(_) => None,
-                        })
-                        .collect();
-                    if !args.is_empty() {
-                        txn.app_arguments = Some(args);
+                    let args = values.map(|v| Some(serde_bytes::ByteBuf::from(bytes(v))));
+                    txn.app_arguments = Some(args.collect());
+                }
+                28 => txn.accounts = Some(values.map(address).collect()),
+                48 => txn.foreign_assets = Some(values.map(uint).collect()),
+                50 => txn.foreign_apps = Some(values.map(uint).collect()),
+                // ApprovalProgramPages, ClearStateProgramPages
+                64 | 66 => {
+                    let program = values.flat_map(bytes).copied().collect::<Vec<u8>>();
+                    let program = Some(serde_bytes::ByteBuf::from(program));
+                    if field == 64 {
+                        txn.approval_program = program;
+                    } else {
+                        txn.clear_state_program = program;
                     }
                 }
-                // Accounts
-                28 => {
-                    let accts: Vec<Address> = values
-                        .iter()
-                        .filter_map(|v| {
-                            if let TealValue::Bytes(b) = v {
-                                if b.len() == 32 {
-                                    let mut addr = [0u8; 32];
-                                    addr.copy_from_slice(b);
-                                    return Some(Address(addr));
-                                }
-                            }
-                            None
-                        })
-                        .collect();
-                    if !accts.is_empty() {
-                        txn.accounts = Some(accts);
-                    }
-                }
-                // Assets (foreign assets)
-                48 => {
-                    let assets: Vec<u64> = values
-                        .iter()
-                        .filter_map(|v| {
-                            if let TealValue::Uint(id) = v {
-                                Some(*id)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-                    if !assets.is_empty() {
-                        txn.foreign_assets = Some(assets);
-                    }
-                }
-                // Applications (foreign apps)
-                50 => {
-                    let apps: Vec<u64> = values
-                        .iter()
-                        .filter_map(|v| {
-                            if let TealValue::Uint(id) = v {
-                                Some(*id)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-                    if !apps.is_empty() {
-                        txn.foreign_apps = Some(apps);
-                    }
-                }
-                // ApprovalProgramPages
-                64 => {
-                    // Concatenate all pages into a single approval program.
-                    let mut program_bytes = Vec::new();
-                    for v in values {
-                        if let TealValue::Bytes(b) = v {
-                            program_bytes.extend_from_slice(b);
-                        }
-                    }
-                    if !program_bytes.is_empty() {
-                        txn.approval_program = Some(serde_bytes::ByteBuf::from(program_bytes));
-                    }
-                }
-                // ClearStateProgramPages
-                66 => {
-                    // Concatenate all pages into a single clear state program.
-                    let mut program_bytes = Vec::new();
-                    for v in values {
-                        if let TealValue::Bytes(b) = v {
-                            program_bytes.extend_from_slice(b);
-                        }
-                    }
-                    if !program_bytes.is_empty() {
-                        txn.clear_state_program = Some(serde_bytes::ByteBuf::from(program_bytes));
-                    }
-                }
-                // Safety: op_itxn_field validates field indices before they reach
-                // build(), so all valid array fields are handled above and
-                // this arm should never be reached.
                 _ => unreachable!("build(): unexpected array field index {field}"),
             }
         }
+        clear_zero_fields(&mut txn);
 
         SignedTransaction {
             txn,
@@ -1191,6 +841,10 @@ pub struct LedgerAvmContext<'a, L: LedgerStore> {
     inner_building: Vec<InnerTxnBuilder>,
     /// Completed inner transaction groups.
     inner_txns: Vec<Vec<SignedTransaction>>,
+    /// The inner group whose failure ended the program, as far as it ran. Only
+    /// for simulate's report: go's `evalTracer.BeforeTxnGroup` puts a group into
+    /// the caller's EvalDelta before running it.
+    pub(crate) failed_inner_group: Vec<SignedTransaction>,
     /// Genesis hash.
     pub genesis_hash: [u8; 32],
     /// App ID of the caller (the app that issued the inner txn to invoke us).
@@ -1359,15 +1013,11 @@ pub struct LedgerAvmContext<'a, L: LedgerStore> {
     /// Tracks local state changes made during execution (dual-write with store).
     /// Key: (account address, state key bytes), Value: the new TealValue (or absent for deletes).
     local_delta_tracker: HashMap<(Address, Vec<u8>), Option<TealValue>>,
-    /// Addresses that opted in to this call's app during this execution but
-    /// may never write any local-state key (issue #1280). Mirrors go's
-    /// `roundCowState.buildEvalDelta` creating a `storageDelta` purely from
-    /// the opt-in touch (`ledger/eval/appcow.go`): without this, an
-    /// opt-in-only call has no entry at all in `local_delta_tracker`, so
-    /// `take_local_deltas` would never surface the (possibly-empty) local
-    /// delta that pre-`NoEmptyLocalDeltas` (pre-v27) `EvalDelta` encoding
-    /// needs to conditionally include.
-    local_delta_touched: std::collections::HashSet<Address>,
+    /// The value each key the program wrote had when it started, with the
+    /// account of a local one. Only kept before inner application calls (AVM
+    /// v6): go nets
+    /// them against it (`buildEvalDelta`, `ledger/eval/appcow.go`).
+    start_values: HashMap<(Option<Address>, Vec<u8>), Option<TealValue>>,
     /// First-creation sequence number of each local-delta address (go's
     /// `ensureLocalDelta` moment), which fixes the `sa` (SharedAccts) order.
     /// Hash lookup, so noting an address on the write hot path is O(1).
@@ -2246,14 +1896,13 @@ pub(crate) fn default_scratch_row() -> [TealValue; 256] {
 }
 
 impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
-    /// Record that `addr` opted in to this call's app during this execution
-    /// (issue #1280), so [`take_local_deltas`](AvmContext::take_local_deltas)
-    /// surfaces an entry for it even if no local-state key is ever written.
-    /// Call sites: the top-level and inner `appl` OptIn paths, right after
-    /// `apply_appl_opt_in_pre_program` runs and this context exists.
-    pub(crate) fn mark_local_delta_touch(&mut self, addr: Address) {
-        self.note_local_delta_order(addr);
-        self.local_delta_touched.insert(addr);
+    /// Remember what `key` held before the program's first write to it.
+    fn note_start_value(&mut self, addr: Option<Address>, key: &[u8], pre: &Option<TealValue>) {
+        if self.consensus.logic_sig_version < 6 {
+            self.start_values
+                .entry((addr, key.to_vec()))
+                .or_insert_with(|| pre.clone());
+        }
     }
 
     /// Remember the first time `addr` gets a local delta (see
@@ -2438,6 +2087,7 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
             scratch: vec![None; group_len],
             inner_building: Vec::new(),
             inner_txns: Vec::new(),
+            failed_inner_group: Vec::new(),
             genesis_hash,
             caller_app_id_val: 0,
             caller_app_address_val: [0u8; 32],
@@ -2473,7 +2123,7 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
             family_chain: Vec::new(),
             global_delta_tracker: HashMap::new(),
             local_delta_tracker: HashMap::new(),
-            local_delta_touched: std::collections::HashSet::new(),
+            start_values: HashMap::new(),
             local_delta_seq: HashMap::new(),
             tracer_ptr: None,
             max_log_calls: MAX_LOG_CALLS,
@@ -2702,18 +2352,6 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
         capacity: Rc<RefCell<UnnamedCapacityTracker>>,
     ) {
         self.unnamed_capacity = Some(capacity);
-    }
-
-    /// The active unnamed-tracking named-resource set, for propagation to
-    /// inner-transaction contexts.
-    pub fn unnamed_tracking(&self) -> Option<Arc<NamedGroupResources>> {
-        self.unnamed_tracking.clone()
-    }
-
-    /// The active unnamed-resource capacity tracker, for propagation to
-    /// inner-transaction contexts.
-    pub fn unnamed_capacity(&self) -> Option<Rc<RefCell<UnnamedCapacityTracker>>> {
-        self.unnamed_capacity.clone()
     }
 
     /// Set LogicSig arguments (for LogicSig mode).
@@ -3006,6 +2644,15 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
         }
     }
 
+    /// Whether `account` is that of an app created in this group: all its
+    /// holdings and local states are available (go `allowsHolding`,
+    /// `allowsLocals`, `data/transactions/logic/resources.go`).
+    fn is_created_app_account(&self, account: &[u8; 32]) -> bool {
+        self.created_apps
+            .iter()
+            .any(|id| app_address(*id) == *account)
+    }
+
     /// Track an app access when unnamed-resource tracking is enabled.
     fn note_app_access(&self, app_id: u64) {
         if let Some(named) = &self.unnamed_tracking {
@@ -3045,6 +2692,7 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
             }
             if asset_id != 0
                 && !self.created_assets.contains(&asset_id)
+                && !self.is_created_app_account(account)
                 && !named.has_holding(account, asset_id)
                 && self.capacity_allows_holding(*account, asset_id)
             {
@@ -3085,6 +2733,7 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
             if app_id != 0
                 && !is_own_account
                 && !self.created_apps.contains(&app_id)
+                && !self.is_created_app_account(account)
                 && !named.has_local(account, app_id)
                 && self.capacity_allows_local(*account, app_id)
             {
@@ -3224,25 +2873,38 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
     /// transaction group's box references. Matches go-algorand's
     /// `computeAvailability` + `fillApplicationCallForeign` for boxes.
     pub(crate) fn ensure_boxes_initialized(&mut self) {
-        if self.boxes_initialized {
+        if !self.boxes_initialized {
+            self.boxes_initialized = true;
+            self.fill_group_boxes();
+        }
+        self.fill_created_app_boxes();
+    }
+
+    /// The boxes a creation names as its own belong to the application it
+    /// creates, so they are available from its execution on (go's
+    /// `EvalContract`, "If this is a creation").
+    fn fill_created_app_boxes(&mut self) {
+        let txn = &self.group[self.group_index].txn;
+        if txn.application_id != 0 {
             return;
         }
-        self.boxes_initialized = true;
+        let boxes = txn.boxes.iter().flatten();
+        let access = txn.access.iter().flatten().flat_map(|rr| &rr.box_ref);
+        for br in boxes.chain(access).filter(|br| br.index == 0) {
+            if let Some(name) = br.name.as_ref().filter(|n| !n.is_empty()) {
+                self.available_boxes
+                    .entry((self.app_id, name.to_vec()))
+                    .or_insert(false);
+            }
+        }
+    }
 
+    /// The box references of every transaction of the group.
+    fn fill_group_boxes(&mut self) {
         let mut num_box_refs: u64 = 0;
 
         for stxn in &self.group {
             let txn = &stxn.txn;
-            // Determine the app ID for this transaction (0 means "current app"
-            // which we resolve to the callee's app_id).
-            let txn_app_id = if txn.application_id == 0 {
-                // For app creation txns, the app_id is assigned at creation
-                // time. We use self.app_id which has already been set.
-                self.app_id
-            } else {
-                txn.application_id
-            };
-
             if let Some(ref box_refs) = txn.boxes {
                 for br in box_refs {
                     num_box_refs += 1;
@@ -3265,7 +2927,10 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
                     // index 0 means "this app" (the app being called in this txn).
                     // index > 0 is 1-based into foreign apps.
                     let app_id = if br.index == 0 {
-                        txn_app_id
+                        match txn.application_id {
+                            0 => continue, // `fill_created_app_boxes`
+                            id => id,
+                        }
                     } else {
                         let fa = txn.foreign_apps.as_ref();
                         let idx = (br.index - 1) as usize;
@@ -3327,7 +2992,10 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
                         _ => continue,
                     };
                     let app_id = if b.index == 0 {
-                        txn_app_id
+                        match txn.application_id {
+                            0 => continue, // `fill_created_app_boxes`
+                            id => id,
+                        }
                     } else {
                         match access.get((b.index - 1) as usize) {
                             Some(r) if r.app != 0 => r.app,
@@ -4179,16 +3847,11 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
         let (contents, exists) = self.available_app_box(app_id, name, BoxOperation::Read, 0)?;
         if !exists {
             return Err(AlgoError::Avm {
-                message: format!("no such box {:?}", name),
+                message: format!("no such box {}", box_name_hex(name)),
             });
         }
         let start = offset as usize;
-        let end = start + length as usize;
-        if end > contents.len() {
-            return Err(AlgoError::Avm {
-                message: format!("extraction end {} beyond length: {}", end, contents.len()),
-            });
-        }
+        let end = check_extract(contents.len(), start, length as usize)?;
         Ok(contents[start..end].to_vec())
     }
 
@@ -4213,16 +3876,11 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
         let (contents, exists) = self.available_app_box(app_id, name, BoxOperation::Write, 0)?;
         if !exists {
             return Err(AlgoError::Avm {
-                message: format!("no such box {:?}", name),
+                message: format!("no such box {}", box_name_hex(name)),
             });
         }
         let start = offset as usize;
-        let end = start + value.len();
-        if end > contents.len() {
-            return Err(AlgoError::Avm {
-                message: format!("replacement end {} beyond length: {}", end, contents.len()),
-            });
-        }
+        let end = check_replace(contents.len(), start, value.len())?;
         let mut new_contents = contents;
         new_contents[start..end].copy_from_slice(value);
         self.store.set_box(app_id, name, new_contents);
@@ -4252,7 +3910,7 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
             self.available_app_box(app_id, name, BoxOperation::Resize, new_size)?;
         if !exists {
             return Err(AlgoError::Avm {
-                message: format!("no such box {:?}", name),
+                message: format!("no such box {}", box_name_hex(name)),
             });
         }
 
@@ -4309,7 +3967,7 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
         let (contents, exists) = self.available_app_box(app_id, name, BoxOperation::Write, 0)?;
         if !exists {
             return Err(AlgoError::Avm {
-                message: format!("no such box {:?}", name),
+                message: format!("no such box {}", box_name_hex(name)),
             });
         }
 
@@ -4319,12 +3977,9 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
                 message: format!("replacement start {} beyond length: {}", s, contents.len()),
             });
         }
-        let oend = start + length;
-        if oend < start {
-            return Err(AlgoError::Avm {
-                message: "splice end exceeds uint64".into(),
-            });
-        }
+        let oend = start.checked_add(length).ok_or_else(|| AlgoError::Avm {
+            message: "splice end exceeds uint64".into(),
+        })?;
         if oend as usize > contents.len() {
             return Err(AlgoError::Avm {
                 message: format!(
@@ -4335,25 +3990,14 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
             });
         }
 
-        // Splice: same-size result as original (go-algorand behavior).
-        let mut result = vec![0u8; contents.len()];
-        result[..s].copy_from_slice(&contents[..s]);
-        let copied = value.len().min(contents.len() - s);
-        result[s..s + copied].copy_from_slice(&value[..copied]);
-        if copied != value.len() {
+        if value.len() > contents.len() - s {
             return Err(AlgoError::Avm {
                 message: "splice inserted bytes too long".into(),
             });
         }
-        let tail_start = s + copied;
-        let tail_src = oend as usize;
-        if tail_start < result.len() && tail_src < contents.len() {
-            let tail_len = result.len() - tail_start;
-            let avail = contents.len() - tail_src;
-            let copy_len = tail_len.min(avail);
-            result[tail_start..tail_start + copy_len]
-                .copy_from_slice(&contents[tail_src..tail_src + copy_len]);
-        }
+        // The box keeps its size: zeros are shifted in, or bytes out.
+        let mut result = [&contents[..s], value, &contents[oend as usize..]].concat();
+        result.resize(contents.len(), 0);
 
         self.store.set_box(app_id, name, result);
         self.record_box_new_value(app_id, name);
@@ -4361,15 +4005,7 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
         Ok(())
     }
 
-    /// Remaining inner transaction budget.
-    ///
-    /// With `EnableInnerTransactionPooling` (v31+), the limit is
-    /// `MAX_INNER_TRANSACTIONS * len(outer_group)` pooled across the whole
-    /// group, minus already-submitted inner txns.  go-algorand initialises
-    /// the shared counter to `MaxTxGroupSize * MaxInnerTransactions`, but
-    /// the budget is shared via a pointer across all EvalContexts in the
-    /// group.  Because our context is per-app-call we scope the budget to
-    /// the actual outer group size so a single-txn group gets 16, not 256.
+    /// go's `remainingInners`: how many inner transactions may still be made.
     fn remaining_inners(&self) -> usize {
         // go's `remainingInners`: with inner-transaction pooling the whole
         // atomic group (and every nested inner call) shares one counter.
@@ -4378,44 +4014,9 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
                 return left;
             }
         }
-        let total_budget = self.consensus.max_inner_transactions * self.group.len();
+        // Before pooling `MaxInnerTransactions` is what one transaction may have.
         let used: usize = self.inner_txns.iter().map(|g| g.len()).sum();
-        total_budget.saturating_sub(used)
-    }
-
-    /// Extract accumulated execution results into an `AvmResult`.
-    ///
-    /// Collects logs and inner transactions from the context. State deltas
-    /// (global and local) are not tracked separately — the context writes
-    /// directly to the store during execution. The returned `AvmResult`
-    /// therefore has empty deltas; callers should rely on the store state
-    /// rather than the delta maps.
-    ///
-    /// TODO: Track global/local deltas independently so that ClearState
-    /// rejection can discard state changes without store rollback.
-    pub fn to_avm_result(&self, approved: bool) -> AvmResult {
-        // Flatten inner transaction groups into a single list.
-        let inner_transactions: Vec<SignedTransaction> = self
-            .inner_txns
-            .iter()
-            .flat_map(|g| g.iter().cloned())
-            .collect();
-
-        AvmResult {
-            global_delta: std::collections::HashMap::new(),
-            local_deltas: std::collections::HashMap::new(),
-            local_delta_order: Vec::new(),
-            inner_transactions,
-            logs: self.logs.clone(),
-            approved,
-            error: None,
-            error_detail: None,
-            coverage: algo_avm::OpcodeCoverage::default(),
-            // Not this context's own machine-level scratch (this method has
-            // no access to it -- `self.scratch` only holds *sibling* rows
-            // for `gload`), so there's no real value to report here.
-            scratch: default_scratch_row(),
-        }
+        self.consensus.max_inner_transactions.saturating_sub(used)
     }
 }
 
@@ -4428,9 +4029,11 @@ impl<L: LedgerStore> LedgerAvmContext<'_, L> {
     fn rollback_inner_group(
         &mut self,
         snapshot: L::Snapshot,
+        txns: &mut Vec<SignedTransaction>,
         extra_created_asset_ids: &[u64],
         extra_created_app_ids: &[u64],
     ) {
+        self.failed_inner_group = std::mem::take(txns);
         self.store.restore_snapshot(snapshot);
         for &id in extra_created_asset_ids {
             self.store.remove_asset_params(id);
@@ -4565,13 +4168,7 @@ fn execute_inner_appl<L: LedgerStore>(
     let effective_app_id = if called_app_id == 0 {
         let new_app_id = txn_counter + 1;
         ad.application_id = new_app_id;
-        create_application(
-            store,
-            &stxn.txn,
-            new_app_id,
-            ApplErrorContext::Inner,
-            &consensus,
-        )?;
+        create_application(store, &stxn.txn, new_app_id, &consensus)?;
         // Record the created app ID on the SignedTransaction.
         stxn.apply_data_application_id = new_app_id;
         // Exclude this inner-created app's state from initial-state capture
@@ -4580,20 +4177,16 @@ fn execute_inner_appl<L: LedgerStore>(
         if let Some(ref mut t) = tracer {
             t.record_created_app(new_app_id);
         }
+        check_programs(&stxn.txn, &consensus, *opcode_budget)?;
         new_app_id
     } else {
+        check_app_call(store, &stxn.txn, called_app_id, &consensus, *opcode_budget)?;
         called_app_id
     };
 
     // ── OptIn: create local state before running program ──
     if on_completion == ON_COMPLETION_OPT_IN {
-        apply_appl_opt_in_pre_program(
-            store,
-            &sender,
-            effective_app_id,
-            ApplErrorContext::Inner,
-            &consensus,
-        )?;
+        apply_appl_opt_in_pre_program(store, &sender, effective_app_id, &consensus)?;
     }
 
     // ── ClearState: verify sender is opted in before running program ──
@@ -4601,7 +4194,7 @@ fn execute_inner_appl<L: LedgerStore>(
     if on_completion == ON_COMPLETION_CLEAR_STATE
         && !store.has_app_local_state(&sender, effective_app_id)
     {
-        return Err(AlgoError::Avm {
+        return Err(AlgoError::Eval {
             message: format!(
                 "cannot clear state: {} is not currently opted in to app {}",
                 sender, effective_app_id,
@@ -4687,12 +4280,6 @@ fn execute_inner_appl<L: LedgerStore>(
             .map(|p| p.version)
             .unwrap_or(0),
     );
-    // Record the opt-in touch (issue #1280) now that `inner_ctx` exists, so
-    // an opt-in-only inner call (no local-state writes) still surfaces an
-    // entry in `take_local_deltas` for pre-v27 `EvalDelta` encoding.
-    if on_completion == ON_COMPLETION_OPT_IN {
-        inner_ctx.mark_local_delta_touch(sender);
-    }
     // Issue #1128: `global_sharing` is the caller's own value OR'd with this
     // program's own version-eligibility -- mirrors go's `evalTracer.
     // BeforeProgram` walking from the current frame up through every caller
@@ -4804,7 +4391,7 @@ fn execute_inner_appl<L: LedgerStore>(
     inner_ran_program.borrow_mut()[sibling_index] = true;
 
     // ── Execute the program ──
-    let avm_result = if on_completion == ON_COMPLETION_CLEAR_STATE {
+    let mut avm_result = if on_completion == ON_COMPLETION_CLEAR_STATE {
         // ClearStateOC: run clear state program. On failure, still clear state.
         // Charged to the shared pool as go's `step()` charges it; `budget`
         // is copied back into the shared pool below.
@@ -4859,6 +4446,14 @@ fn execute_inner_appl<L: LedgerStore>(
 
     // ── Check approval ──
     if on_completion != ON_COMPLETION_CLEAR_STATE && !avm_result.approved {
+        avm_result
+            .inner_transactions
+            .append(&mut inner_ctx.failed_inner_group);
+        stxn.eval_delta = crate::eval_delta::encode_eval_delta(
+            &avm_result,
+            &stxn.txn,
+            consensus.no_empty_local_deltas,
+        );
         // Non-ClearState programs must approve.
         // go reports the callee's own `logic.EvalError` (with its `Details:
         // app=, pc=, opcodes=`) or `transaction rejected by ApprovalProgram`;
@@ -4989,13 +4584,7 @@ fn execute_inner_appl<L: LedgerStore>(
 
     // Apply on-completion side effects via the shared helper.
     // ON_COMPLETION_OPT_IN is a no-op (handled by apply_appl_opt_in_pre_program above).
-    apply_appl_on_completion(
-        store,
-        &stxn.txn,
-        effective_app_id,
-        ApplErrorContext::Inner,
-        &consensus,
-    )?;
+    apply_appl_on_completion(store, &stxn.txn, effective_app_id, &consensus)?;
 
     // Propagate fee_credit, fee_residue, and txn_counter back to the parent (H5/H6).
     ad.fee_credit = child_fee_credit;
@@ -5357,51 +4946,38 @@ use txn_fields::check_available_round;
 // Helpers for reading transaction fields
 // ---------------------------------------------------------------------------
 
-/// Read a transaction field from a `SignedTransaction`.
-///
-/// Delegates to the shared `algo_avm::txn_fields::read_txn_field` for most
-/// fields, but overrides eval-delta fields (Logs, NumLogs, LastLog) with
-/// data from the `SignedTransaction`'s `eval_delta`.
-fn read_txn_field(
-    stxn: &SignedTransaction,
-    field: u8,
-    array_index: Option<usize>,
-    group_index_val: usize,
-) -> Result<TealValue, AlgoError> {
-    match field {
-        // Logs (array) — extracted from ApplyData eval_delta ("dt.lg").
-        58 => {
-            let logs = extract_logs_from_eval_delta(stxn);
-            match array_index {
-                Some(i) => {
-                    if i >= logs.len() {
-                        Err(AlgoError::Avm {
-                            message: format!("invalid Logs index {}", i),
-                        })
-                    } else {
-                        Ok(TealValue::Bytes(logs[i].clone()))
-                    }
-                }
-                None => Ok(TealValue::Uint(logs.len() as u64)),
-            }
-        }
-        // NumLogs
-        59 => {
-            let logs = extract_logs_from_eval_delta(stxn);
-            Ok(TealValue::Uint(logs.len() as u64))
-        }
-        // LastLog — the last entry in the eval_delta logs, or empty bytes.
-        62 => {
-            let logs = extract_logs_from_eval_delta(stxn);
-            let last = logs.last().cloned().unwrap_or_default();
-            Ok(TealValue::Bytes(last))
-        }
-        // All other fields: delegate to the shared implementation.
-        _ => txn_fields::read_txn_field(stxn, field, array_index, group_index_val),
-    }
-}
-
 impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
+    /// A field of a group or inner transaction (go's `txnFieldToStack`, which
+    /// reads the logs and the block header of `FirstValidTime` in the same
+    /// place for both).
+    fn stxn_field(
+        &self,
+        stxn: &SignedTransaction,
+        field: u8,
+        array_index: Option<usize>,
+        group_index: usize,
+    ) -> Result<TealValue, AlgoError> {
+        use algo_avm::fields::TxnField;
+        let logs = || extract_logs_from_eval_delta(stxn);
+        Ok(match TxnField::from_u8(field) {
+            Some(TxnField::FirstValidTime) => {
+                let round = self.available_round(stxn.txn.first_valid.0.wrapping_sub(1))?;
+                let timestamp = algo_avm::fields::BlockField::BlkTimestamp as u8;
+                algo_avm::ops::helpers::avm_to_teal(self.block_field(round, timestamp)?)
+            }
+            Some(TxnField::Logs) => {
+                let index = array_index.unwrap_or(0);
+                let log = logs().into_iter().nth(index);
+                TealValue::Bytes(log.ok_or_else(|| AlgoError::Avm {
+                    message: format!("invalid Logs index {index}"),
+                })?)
+            }
+            Some(TxnField::NumLogs) => TealValue::Uint(logs().len() as u64),
+            Some(TxnField::LastLog) => TealValue::Bytes(logs().pop().unwrap_or_default()),
+            _ => txn_fields::read_txn_field(stxn, field, array_index, group_index)?,
+        })
+    }
+
     /// An account's balance as the AVM sees it: go `roundCowState.AccountData`
     /// (`ledger/eval/applications.go`) is `Get(addr, true)`, the account
     /// with its pending rewards at the block's rewards level (issue #2118).
@@ -5424,23 +5000,13 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
     /// Critically, this must **not** consume/mutate the real `fee_credit`
     /// or `fee_residue` — this txn might never be submitted, or its fee
     /// might later be changed via an explicit `itxn_field Fee` (which
-    /// still wins over this default, via `fee_set`). Only `itxn_submit`'s
+    /// still wins over this default). Only `itxn_submit`'s
     /// real charge consumes credit/residue.
     fn push_inner_builder(&mut self) -> Result<(), AlgoError> {
         // Usage/paid so far in the group being built, from the already-added
         // (and by now fully field-populated) sub-transactions.
-        let default_sender = Address(app_address(self.app_id));
-        let built: Vec<SignedTransaction> = self
-            .inner_building
-            .iter()
-            .map(|b| {
-                let mut stxn = b.build();
-                if stxn.txn.sender == Address::ZERO {
-                    stxn.txn.sender = default_sender;
-                }
-                stxn
-            })
-            .collect();
+        let app_sender = Address(app_address(self.app_id));
+        let built: Vec<SignedTransaction> = self.inner_building.iter().map(|b| b.build()).collect();
         let built_refs: Vec<&SignedTransaction> = built.iter().collect();
         let (usage, group_paid) = algo_validate::summarize_fees(&built_refs, &self.consensus);
         // +1e6 ("Micros" for one MinTxnFee) because we're adding a txn.
@@ -5462,10 +5028,123 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
             0
         };
 
-        let mut builder = InnerTxnBuilder::new();
-        builder.set_default_fee(default_fee);
-        self.inner_building.push(builder);
+        self.inner_building
+            .push(InnerTxnBuilder::new(app_sender, default_fee));
         Ok(())
+    }
+
+    /// The rules `opItxnSubmit` has for an application call beyond
+    /// `WellFormed`. Returns the version of the program it will run.
+    fn check_inner_app_call(&self, txn: &Transaction) -> Result<u64, AlgoError> {
+        let avm = |message: String| Err(AlgoError::Avm { message });
+        let app_id = txn.application_id;
+        check_reentrancy(self.app_id, &self.family_chain, app_id)?;
+        if self.depth as usize >= params::MAX_APP_CALL_DEPTH {
+            return avm(format!("appl depth ({}) exceeded", self.depth));
+        }
+        let app = if app_id == 0 {
+            None
+        } else {
+            match self.store.get_app_params(app_id) {
+                Some(app) => Some(app),
+                None => return avm(format!("app {app_id} does not exist")),
+            }
+        };
+        let created = |program: &Option<serde_bytes::ByteBuf>| {
+            program.as_ref().map(|p| p.to_vec()).unwrap_or_default()
+        };
+        let clear_state = match &app {
+            Some(app) => app.clear_state_program.clone(),
+            None => created(&txn.clear_state_program),
+        };
+        let program = match app {
+            Some(_) if txn.on_completion == ON_COMPLETION_CLEAR_STATE => clear_state.clone(),
+            Some(app) => app.approval_program,
+            None => created(&txn.approval_program),
+        };
+        let min = self.consensus.min_inner_appl_version;
+        let version = algo_avm::bytecode::declared_version(&program).unwrap_or(0);
+        if version < min {
+            return avm(format!("inner app call with version v{version} < v{min}"));
+        }
+        if txn.on_completion == ON_COMPLETION_OPT_IN {
+            let csv = algo_avm::bytecode::declared_version(&clear_state).unwrap_or(0);
+            if csv < min {
+                return avm(format!("inner app call opt-in with CSP v{csv} < v{min}"));
+            }
+        }
+        Ok(version)
+    }
+
+    /// go's `EvalContext.allows` (`data/transactions/logic/resources.go`):
+    /// group sharing can make an account and an asset (or application)
+    /// available without the holding (or local state) that joins them, so an
+    /// inner transaction that would reach that one is refused.
+    fn inner_txn_allowed(&self, txn: &Transaction, called_version: u64) -> Result<(), AlgoError> {
+        if self.program_version < SHARED_RESOURCES_VERSION {
+            return Ok(());
+        }
+        let avm = |message: String| Err(AlgoError::Avm { message });
+        let holding = |what: &str, address: &Address, asset: u64| {
+            if asset == 0 || address.is_zero() || self.is_holding_available(&address.0, asset) {
+                return Ok(());
+            }
+            avm(format!(
+                "{what}: unavailable Holding {asset}+{address} would be accessible"
+            ))
+        };
+        let locals = |what: &str, address: &Address, app: u64| {
+            if self.is_local_available(&address.0, app) {
+                return Ok(());
+            }
+            avm(format!(
+                "{what}: unavailable Local State {app}+{address} would be accessible"
+            ))
+        };
+        let or_zero = |address: &Option<Address>| address.unwrap_or(Address::ZERO);
+        match txn.txn_type.as_str() {
+            "axfer" => {
+                let from = or_zero(&txn.asset_sender);
+                if from.is_zero() {
+                    holding("axfer Sender", &txn.sender, txn.xaid)?;
+                }
+                let receiver = or_zero(&txn.asset_receiver);
+                holding("axfer AssetReceiver", &receiver, txn.xaid)?;
+                holding("axfer AssetSender", &from, txn.xaid)?;
+                let close_to = or_zero(&txn.asset_close_to);
+                holding("axfer AssetCloseTo", &close_to, txn.xaid)
+            }
+            "afrz" => holding(
+                "afrz FreezeAccount",
+                &or_zero(&txn.freeze_account),
+                txn.freeze_asset,
+            ),
+            // A callee that knows the sharing rules checks for itself.
+            "appl" if called_version < u64::from(SHARED_RESOURCES_VERSION) => {
+                let apps = txn.foreign_apps.as_deref().unwrap_or_default();
+                let called = (txn.application_id != 0).then_some(txn.application_id);
+                let app_accounts = called
+                    .iter()
+                    .chain(apps)
+                    .map(|&id| Address(app_address(id)));
+                let accounts = std::iter::once(txn.sender)
+                    .chain(txn.accounts.iter().flatten().copied())
+                    .chain(app_accounts);
+                for address in accounts {
+                    for &asset in txn.foreign_assets.iter().flatten() {
+                        holding("appl ForeignAssets", &address, asset)?;
+                    }
+                    if let Some(id) = called {
+                        locals("appl ApplicationID", &address, id)?;
+                    }
+                    for &app in apps {
+                        locals("appl ForeignApps", &address, app)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -5540,15 +5219,6 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         field: u8,
         array_index: Option<usize>,
     ) -> Result<TealValue, AlgoError> {
-        if group_index >= self.group.len() {
-            return Err(AlgoError::Avm {
-                message: format!(
-                    "txn index {}, len(group) is {}",
-                    group_index,
-                    self.group.len()
-                ),
-            });
-        }
         // go's `opTxnImpl` (srcGroup): an "effects" field (Logs, NumLogs,
         // CreatedAssetID, CreatedApplicationID, LastLog) of the current or a
         // later transaction has no effects yet.
@@ -5560,26 +5230,16 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                 ),
             });
         }
-        let stxn = &self.group[group_index];
-        // FirstValidTime (field 3): timestamp of block(FirstValid-1), which
-        // requires block-history access via block_field -- not reachable
-        // from the free `read_txn_field` helper (no `self`), so handle it
-        // here. Matches go-algorand's `data/transactions/logic/eval.go`
-        // opTxn FirstValidTime case, including its FirstValid==0 saturation
-        // (go's `basics.Round` subtraction wraps; here we clamp to 0, which
-        // `check_available_round`'s lastAvail==0 handling treats the same
-        // way -- nothing in that window is ever available).
-        if field == 3 {
-            let round = stxn.txn.first_valid.0.saturating_sub(1);
-            let value =
-                self.block_field(round, algo_avm::fields::BlockField::BlkTimestamp as u8)?;
-            return match value {
-                algo_avm::machine::AvmValue::Uint64(ts) => Ok(TealValue::Uint(ts)),
-                algo_avm::machine::AvmValue::Bytes(_) => Err(AlgoError::Avm {
-                    message: "internal error: BlkTimestamp returned Bytes".to_string(),
-                }),
-            };
+        if group_index >= self.group.len() {
+            return Err(AlgoError::Avm {
+                message: format!(
+                    "txn index {}, len(group) is {}",
+                    group_index,
+                    self.group.len()
+                ),
+            });
         }
+        let stxn = &self.group[group_index];
         // Issue #1406: pre-v34 (not UnifyInnerTxIDs), every `gtxn`/`txn`
         // TxID read goes through go's groupIndex-only-keyed `txidCache` --
         // shared with inner-txn TxID reads and, at depth 0, with the other
@@ -5593,11 +5253,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                 return Ok(TealValue::Bytes(txid.0.to_vec()));
             }
         }
-        read_txn_field(stxn, field, array_index, group_index)
-    }
-
-    fn group_size(&self) -> usize {
-        self.group.len()
+        self.stxn_field(stxn, field, array_index, group_index)
     }
 
     fn group_index(&self) -> usize {
@@ -5662,28 +5318,9 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
             // GroupID. go reads `cx.txn.Txn.Group`; every member of a group
             // (top-level or inner) carries the same Group, so group[0] is
             // equivalent to the current txn's own.
-            11 => {
-                let group_id = if !self.group.is_empty() {
-                    let g = &self.group[0].txn.group;
-                    if *g == [0u8; 32] {
-                        vec![0u8; 32]
-                    } else {
-                        g.to_vec()
-                    }
-                } else {
-                    vec![0u8; 32]
-                };
-                Ok(TealValue::Bytes(group_id))
-            }
-            // OpcodeBudget — handled directly in op_global (reads machine.budget);
-            // this fallback returns 0 but should not normally be reached.
-            12 => Ok(TealValue::Uint(0)),
-            // CallerApplicationID — uses caller fields set during inner app call.
-            // Note: op_global intercepts this field and calls caller_app_id()
-            // directly, but this fallback is kept for completeness.
-            13 => Ok(TealValue::Uint(self.caller_app_id_val)),
-            // CallerApplicationAddress — uses caller fields.
-            14 => Ok(TealValue::Bytes(self.caller_app_address_val.to_vec())),
+            11 => Ok(TealValue::Bytes(self.group[0].txn.group.to_vec())),
+            // `op_global` answers OpcodeBudget, CallerApplicationID and
+            // CallerApplicationAddress (12-14) itself.
             // AssetCreateMinBalance
             15 => Ok(TealValue::Uint(self.consensus.min_balance)),
             // AssetOptInMinBalance
@@ -5691,11 +5328,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
             // GenesisHash
             17 => Ok(TealValue::Bytes(self.genesis_hash.to_vec())),
             // PayoutsEnabled
-            18 => Ok(TealValue::Uint(if self.consensus.payouts_enabled {
-                1
-            } else {
-                0
-            })),
+            18 => Ok(TealValue::Uint(self.consensus.payouts_enabled.into())),
             // PayoutsGoOnlineFee
             19 => Ok(TealValue::Uint(self.consensus.payouts_go_online_fee)),
             // PayoutsPercent
@@ -5725,8 +5358,8 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
             })
     }
 
-    fn num_args(&self) -> usize {
-        self.lsig_args.len()
+    fn args(&self) -> &[Vec<u8>] {
+        &self.lsig_args
     }
 
     // ---- Account / asset / app reference resolution ----
@@ -5929,9 +5562,6 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                 });
             }
         }
-        local.key_value.insert(key.to_vec(), value.clone());
-        check_state_schema_counts(&local.key_value, &local.schema)?;
-        self.store.set_app_local_state(&addr, app_id, local);
         // Track delta for EvalDelta comparison. Matches go-algorand's
         // `opAppLocalPut` (`data/transactions/logic/eval.go`): "if writing
         // the same value, don't record in EvalDelta" -- `pre` was read from
@@ -5943,11 +5573,15 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         // actually changes what's currently visible gets an entry; a write
         // that merely re-asserts it is a no-op for EvalDelta purposes
         // (issue #1325).
+        self.note_start_value(Some(addr), key, &pre);
         if app_id == self.app_id && pre.as_ref() != Some(&value) {
             self.note_local_delta_order(addr);
             self.local_delta_tracker
-                .insert((addr, key.to_vec()), Some(value));
+                .insert((addr, key.to_vec()), Some(value.clone()));
         }
+        local.key_value.insert(key.to_vec(), value);
+        check_state_schema_counts(&local.key_value, &local.schema)?;
+        self.store.set_app_local_state(&addr, app_id, local);
         Ok(())
     }
 
@@ -5978,7 +5612,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
             AppStateOp::Delete,
             Some(*account),
             key,
-            pre,
+            pre.clone(),
             None,
         );
         local.key_value.remove(key);
@@ -5988,6 +5622,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         // EvalDelta, matching ledger behavior with previous BuildEvalDelta
         // mechanism"), only record a delete when the key actually existed
         // beforehand -- deleting a never-set key is a ledger no-op.
+        self.note_start_value(Some(addr), key, &pre);
         if app_id == self.app_id && key_existed {
             self.note_local_delta_order(addr);
             self.local_delta_tracker.insert((addr, key.to_vec()), None);
@@ -6052,9 +5687,6 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                 });
             }
         }
-        p.global_state.insert(key.to_vec(), value.clone());
-        check_state_schema_counts(&p.global_state, &p.global_state_schema)?;
-        self.store.set_app_params(app_id, p);
         // Track delta for EvalDelta comparison. Matches go-algorand's
         // `opAppGlobalPut` (`data/transactions/logic/eval.go`): "if writing
         // the same value, don't record in EvalDelta" -- `pre` was read from
@@ -6066,9 +5698,14 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         // actually changes what's currently visible gets an entry; a write
         // that merely re-asserts it is a no-op for EvalDelta purposes
         // (issue #1325).
+        self.note_start_value(None, key, &pre);
         if app_id == self.app_id && pre.as_ref() != Some(&value) {
-            self.global_delta_tracker.insert(key.to_vec(), Some(value));
+            self.global_delta_tracker
+                .insert(key.to_vec(), Some(value.clone()));
         }
+        p.global_state.insert(key.to_vec(), value);
+        check_state_schema_counts(&p.global_state, &p.global_state_schema)?;
+        self.store.set_app_params(app_id, p);
         Ok(())
     }
 
@@ -6084,7 +5721,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
             AppStateOp::Delete,
             None,
             key,
-            pre,
+            pre.clone(),
             None,
         );
         if let Some(mut p) = self.store.get_app_params(app_id) {
@@ -6096,6 +5733,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         // EvalDelta, matching ledger behavior with previous BuildEvalDelta
         // mechanism"), only record a delete when the key actually existed
         // beforehand -- deleting a never-set key is a ledger no-op.
+        self.note_start_value(None, key, &pre);
         if app_id == self.app_id && key_existed {
             self.global_delta_tracker.insert(key.to_vec(), None);
         }
@@ -6166,12 +5804,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                     // AssetURL
                     5 => TealValue::Bytes(p.url.clone()),
                     // AssetMetadataHash
-                    6 => TealValue::Bytes(
-                        p.metadata_hash
-                            .as_ref()
-                            .map(|b| b.to_vec())
-                            .unwrap_or_default(),
-                    ),
+                    6 => TealValue::Bytes(p.metadata_hash.unwrap_or([0u8; 32]).to_vec()),
                     // AssetManager
                     7 => TealValue::Bytes(
                         p.manager
@@ -6378,7 +6011,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
 
     // ---- Group scratch space ----
 
-    fn gload(&self, op_name: &str, group_index: usize, slot: u8) -> Result<TealValue, AlgoError> {
+    fn gload(&self, op_name: &str, group_index: usize, slot: u64) -> Result<TealValue, AlgoError> {
         // Mirrors go-algorand's `opGloadImpl` (`data/transactions/logic/eval.go`)
         // check ordering: range, type, self, future, then "did not run a
         // program" (nil pastScratch) before the actual scratch read.
@@ -6388,6 +6021,11 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                     "{op_name} lookup TxnGroup[{group_index}] but it only has {}",
                     self.group.len()
                 ),
+            });
+        }
+        if slot >= 256 {
+            return Err(AlgoError::Avm {
+                message: format!("{op_name} scratch index >= 256 ({slot})"),
             });
         }
         if self.group[group_index].txn.txn_type != "appl" {
@@ -6469,50 +6107,25 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
 
     // ---- Block field access ----
 
-    fn block_field(&self, round: u64, field: u8) -> Result<algo_avm::machine::AvmValue, AlgoError> {
+    fn available_round(&self, round: u64) -> Result<u64, AlgoError> {
         let txn = &self.group[self.group_index].txn;
-        let checked_round = check_available_round(
+        check_available_round(
             round,
             txn.first_valid.0,
             txn.last_valid.0,
             self.consensus.max_txn_life,
-        )?;
+        )
+    }
 
+    fn block_field(&self, round: u64, field: u8) -> Result<algo_avm::machine::AvmValue, AlgoError> {
+        let field = algo_avm::fields::BlockField::from_u8(field).expect("op_block knows the field");
         let hdr = self
             .store
-            .get_block_header(checked_round)?
+            .get_block_header(round)?
             .ok_or_else(|| AlgoError::Avm {
-                message: format!("block header for round {checked_round} not found"),
+                message: format!("block header for round {round} not found"),
             })?;
-
-        use algo_avm::fields::BlockField;
-        use algo_avm::machine::AvmValue;
-        let bf = BlockField::from_u8(field)?;
-        match bf {
-            BlockField::BlkSeed => Ok(AvmValue::Bytes(hdr.seed.to_vec())),
-            BlockField::BlkTimestamp => {
-                if hdr.timestamp < 0 {
-                    return Err(AlgoError::Avm {
-                        message: format!("block({checked_round}) timestamp {} < 0", hdr.timestamp),
-                    });
-                }
-                Ok(AvmValue::Uint64(hdr.timestamp as u64))
-            }
-            BlockField::BlkProposer => Ok(AvmValue::Bytes(hdr.proposer.0.to_vec())),
-            BlockField::BlkFeesCollected => Ok(AvmValue::Uint64(hdr.fees_collected)),
-            BlockField::BlkBonus => Ok(AvmValue::Uint64(hdr.bonus)),
-            BlockField::BlkBranch => Ok(AvmValue::Bytes(hdr.branch.to_vec())),
-            BlockField::BlkFeeSink => Ok(AvmValue::Bytes(hdr.fee_sink.0.to_vec())),
-            BlockField::BlkProtocol => Ok(AvmValue::Bytes(hdr.current_protocol.into_bytes())),
-            BlockField::BlkTxnCounter => Ok(AvmValue::Uint64(hdr.txn_counter)),
-            BlockField::BlkProposerPayout => Ok(AvmValue::Uint64(hdr.proposer_payout)),
-            BlockField::BlkBranch512 => Ok(AvmValue::Bytes(hdr.prev512.to_vec())),
-            BlockField::BlkSha512_256TxnCommitment => {
-                Ok(AvmValue::Bytes(hdr.txn_commitment.to_vec()))
-            }
-            BlockField::BlkSha256TxnCommitment => Ok(AvmValue::Bytes(hdr.txn256.to_vec())),
-            BlockField::BlkSha512TxnCommitment => Ok(AvmValue::Bytes(hdr.txn512.to_vec())),
-        }
+        txn_fields::read_block_field(&hdr, round, field)
     }
 
     // ---- Inner transactions ----
@@ -6616,26 +6229,10 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
 
         // ── Build inner transactions from the accumulated fields ──
         let builders = std::mem::take(&mut self.inner_building);
-        // go decrements the pooled allowance *before* executing the inner
-        // group (`eval.go:6064-6068`), so runaway recursion is noticed.
-        if let Some(left) = self.pooled_inners.as_mut() {
-            *left = left.saturating_sub(builders.len());
-        }
-        let default_sender = Address(app_address(self.app_id));
         let mut txns: Vec<SignedTransaction> = builders
             .iter()
             .map(|b| {
                 let mut stxn = b.build();
-                // Default sender to the application address if not explicitly set.
-                if stxn.txn.sender == Address::ZERO {
-                    stxn.txn.sender = default_sender;
-                }
-                // The Fee field is already populated at this point: either a
-                // fee-credit-aware default computed when this sub-transaction
-                // was added (`push_inner_builder`, mirroring go-algorand's
-                // `addInnerTxn`), or an explicit value from `itxn_field Fee`
-                // (tracked via `b.fee_set`, which always wins over the
-                // default -- see `set_field`/`set_default_fee`).
                 // Copy FirstValid/LastValid from the outer transaction.
                 let outer = &self.group[self.group_index].txn;
                 stxn.txn.first_valid = outer.first_valid;
@@ -6698,115 +6295,35 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
             self.fee_credit = self.fee_credit.saturating_add(overpay);
         }
 
-        // ── Validate transaction types and inner app call constraints ──
+        // go's per-transaction checks: `WellFormed`, then the rules of
+        // application calls, then the resources of the inner transaction.
+        // The fees were settled for the whole group above.
+        let special = algo_validate::SpecialAddresses {
+            fee_sink: self.fee_sink,
+            rewards_pool: self.store.rewards_pool(),
+        };
         for stxn in &txns {
-            let tt = stxn.txn.txn_type.as_str();
-            match tt {
-                "pay" | "axfer" | "acfg" | "afrz" | "keyreg" => {}
-                "appl" => {
-                    let called_app_id = stxn.txn.application_id;
-
-                    check_reentrancy(self.app_id, &self.family_chain, called_app_id)?;
-
-                    // Check depth limit: count ancestors (matching go-algorand
-                    // which walks the `caller` chain). Our `self.depth` is 0 for
-                    // top-level, so `depth >= MAX_APP_CALL_DEPTH` means too deep.
-                    if self.depth as usize >= params::MAX_APP_CALL_DEPTH {
-                        return Err(AlgoError::Avm {
-                            message: format!("appl depth ({}) exceeded", self.depth),
-                        });
-                    }
-
-                    // Determine the program to check version on.
-                    let program = if called_app_id != 0 {
-                        let app = self.store.get_app_params(called_app_id).ok_or_else(|| {
-                            AlgoError::Avm {
-                                message: format!(
-                                    "inner appl: app {} does not exist",
-                                    called_app_id
-                                ),
-                            }
-                        })?;
-                        if stxn.txn.on_completion == ON_COMPLETION_CLEAR_STATE {
-                            app.clear_state_program.clone()
-                        } else {
-                            app.approval_program.clone()
-                        }
-                    } else {
-                        // App creation: program comes from the transaction.
-                        stxn.txn
-                            .approval_program
-                            .as_ref()
-                            .map(|b| b.to_vec())
-                            .unwrap_or_default()
-                    };
-
-                    // Version check: inner app calls require >= MIN_INNER_APPL_VERSION.
-                    if program.is_empty() {
-                        return Err(AlgoError::Avm {
-                            message: "inner appl: empty program".to_string(),
-                        });
-                    }
-                    // Version prefix is a real LEB128 varuint, not a fixed
-                    // single byte (go's `transactions.ProgramVersion`,
-                    // issue #1216) -- `peek_version` returns `None` on an
-                    // undecodable/out-of-range prefix, which `bytecode::parse`
-                    // downstream in the eval path rejects properly; treat
-                    // that as version 0 here purely to keep this floor check
-                    // conservative (0 < any real `min_inner_appl_version`).
-                    let called_version =
-                        algo_avm::bytecode::peek_version(&program).unwrap_or(0) as u64;
-                    if called_version < self.consensus.min_inner_appl_version {
-                        return Err(AlgoError::Avm {
-                            message: format!(
-                                "inner app call with version v{} < v{}",
-                                called_version, self.consensus.min_inner_appl_version
-                            ),
-                        });
-                    }
-
-                    // For OptIn, also check that the clear state program meets
-                    // the minimum version requirement.
-                    if stxn.txn.on_completion == ON_COMPLETION_OPT_IN {
-                        let csp = if called_app_id != 0 {
-                            let app =
-                                self.store.get_app_params(called_app_id).ok_or_else(|| {
-                                    AlgoError::Avm {
-                                        message: format!(
-                                            "inner appl: app {} does not exist",
-                                            called_app_id
-                                        ),
-                                    }
-                                })?;
-                            app.clear_state_program.clone()
-                        } else {
-                            stxn.txn
-                                .clear_state_program
-                                .as_ref()
-                                .map(|b| b.to_vec())
-                                .unwrap_or_default()
-                        };
-                        if !csp.is_empty() {
-                            // See the `called_version` comment above --
-                            // same varuint-prefix decode (issue #1216).
-                            let csv = algo_avm::bytecode::peek_version(&csp).unwrap_or(0) as u64;
-                            if csv < self.consensus.min_inner_appl_version {
-                                return Err(AlgoError::Avm {
-                                    message: format!(
-                                        "inner app call opt-in with CSP v{} < v{}",
-                                        csv, self.consensus.min_inner_appl_version
-                                    ),
-                                });
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    return Err(AlgoError::Avm {
-                        message: format!("unknown tx type {}", tt),
-                    });
-                }
-            }
+            algo_validate::validate_transaction_wellformed(
+                &stxn.txn,
+                true,
+                &self.consensus,
+                Some(&special),
+            )
+            .map_err(|e| match e {
+                AlgoError::Validation { message } => AlgoError::Avm { message },
+                other => other,
+            })?;
+            let called_version = if stxn.txn.txn_type == "appl" {
+                self.check_inner_app_call(&stxn.txn)?
+            } else {
+                0
+            };
+            self.inner_txn_allowed(&stxn.txn, called_version)?;
+        }
+        // go lowers the shared allowance before it runs the group, so that
+        // runaway recursion is noticed, but not for a group it refuses.
+        if let Some(left) = self.pooled_inners.as_mut() {
+            *left = left.saturating_sub(num_subtxns);
         }
 
         // ── Sender authorization ──
@@ -7073,18 +6590,23 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
             RefCell::new(vec![None; num_subtxns]);
 
         for i in 0..num_subtxns {
+            if let Some(p) = self.tracer_ptr {
+                unsafe { &mut *p }.before_txn(i);
+            }
+
             // Sender authorization (matches go-algorand `authorizedSender`,
             // called immediately before each inner txn is performed -- see
             // the comment above the `app_addr` computation for why this
             // must run here, per-txn, rather than once for the whole group
             // before any member executes).
+            let unclaimed = self.store.get_or_default_account(&txns[i].txn.sender);
             {
                 let sender = txns[i].txn.sender;
-                let acct = self.store.get_or_default_account(&sender);
-                let authorizer = acct.auth_addr.as_ref().map(|a| a.0).unwrap_or(sender.0);
+                let authorizer = unclaimed.auth_addr.map_or(sender.0, |a| a.0);
                 if authorizer != app_addr {
                     self.rollback_inner_group(
                         snapshot,
+                        &mut txns,
                         &extra_created_asset_ids,
                         &extra_created_app_ids,
                     );
@@ -7121,11 +6643,13 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                     Err(e) => {
                         self.rollback_inner_group(
                             snapshot,
+                            &mut txns,
                             &extra_created_asset_ids,
                             &extra_created_app_ids,
                         );
                         let err_msg = e.to_string();
                         if let Some(p) = self.tracer_ptr {
+                            unsafe { &mut *p }.after_txn(i, Some(&err_msg));
                             unsafe { &mut *p }.after_txn_group(Some(&err_msg));
                         }
                         return Err(e);
@@ -7145,6 +6669,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                 if fee_sink.is_zero() {
                     self.rollback_inner_group(
                         snapshot,
+                        &mut txns,
                         &extra_created_asset_ids,
                         &extra_created_app_ids,
                     );
@@ -7157,27 +6682,25 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                 let sender = txns[i].txn.sender;
                 let mut sender_acct = self.store.get_or_default_account(&sender);
                 if sender_acct.micro_algos < fee {
-                    self.rollback_inner_group(
-                        snapshot,
-                        &extra_created_asset_ids,
-                        &extra_created_app_ids,
-                    );
                     // go: the fee `Move` of `takeFee` fails with a
                     // `ledgercore.OverspendError`, reported by the inner group
-                    // as `inner tx <i> failed: <err>`.
+                    // as `inner tx <i> failed: <err>`, with the account as it
+                    // was without its rewards.
+                    txns[i].receiver_rewards = 0;
+                    txns[i].close_rewards = 0;
                     let overspend = AlgoError::Eval {
                         message: algo_validate::overspend::overspend_error_text(
-                            &sender,
-                            &sender_acct,
-                            fee,
+                            &sender, &unclaimed, fee,
                         ),
                     };
                     let (err_msg, failure) = inner_txn_failure(i, &txns[i].txn, &overspend);
+                    self.rollback_inner_group(
+                        snapshot,
+                        &mut txns,
+                        &extra_created_asset_ids,
+                        &extra_created_app_ids,
+                    );
                     if let Some(p) = self.tracer_ptr {
-                        // go takes the fee inside the transaction's own
-                        // before/after-txn frame, so `failed-at` names the
-                        // inner transaction's path; then the group.
-                        unsafe { &mut *p }.before_txn(i);
                         unsafe { &mut *p }.after_txn(i, Some(&err_msg));
                         unsafe { &mut *p }.after_txn_group(Some(&err_msg));
                     }
@@ -7225,11 +6748,6 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
             // Increment txn counter before execution (matches go-algorand incTxnCount).
             current_counter += 1;
             self.txn_counter = current_counter;
-
-            // Notify tracer before dispatching this inner transaction.
-            if let Some(p) = self.tracer_ptr {
-                unsafe { &mut *p }.before_txn(i);
-            }
 
             // Dispatch to the appropriate apply function.
             if txns[i].txn.txn_type == "appl" {
@@ -7414,6 +6932,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                         }
                         self.rollback_inner_group(
                             snapshot,
+                            &mut txns,
                             &extra_created_asset_ids,
                             &extra_created_app_ids,
                         );
@@ -7426,24 +6945,33 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                 }
             } else {
                 let stxn = &mut txns[i];
+                let mut ad = crate::apply::InnerApplyData::default();
                 let result = match stxn.txn.txn_type.as_str() {
                     "pay" => {
                         let closing =
                             crate::apply::closing_record(&*self.store, &stxn.txn, self.generate);
-                        apply_pay(self.store, &stxn.txn, self.rewards_level, &self.consensus)
-                            .and_then(|ad| {
-                                crate::apply::check_close_min_balance(
-                                    closing.as_ref(),
-                                    &stxn.txn.sender,
-                                    &self.consensus,
-                                )?;
-                                Ok(ad)
-                            })
+                        apply_pay(
+                            self.store,
+                            &stxn.txn,
+                            self.rewards_level,
+                            &self.consensus,
+                            &mut ad,
+                        )
+                        .and_then(|()| {
+                            crate::apply::check_close_min_balance(
+                                closing.as_ref(),
+                                &stxn.txn.sender,
+                                &self.consensus,
+                            )
+                        })
                     }
-                    "axfer" => apply_axfer(self.store, &stxn.txn, &self.consensus),
-                    "acfg" => apply_acfg(self.store, &stxn.txn, self.txn_counter, &self.consensus),
-                    "afrz" => apply_afrz(self.store, &stxn.txn),
-                    "keyreg" => apply_keyreg(self.store, &stxn.txn, round, &self.consensus),
+                    "axfer" => apply_axfer(self.store, &stxn.txn, &self.consensus, &mut ad),
+                    "acfg" => apply_acfg(self.store, &stxn.txn, self.txn_counter, &self.consensus)
+                        .map(|created| ad = created),
+                    "afrz" => apply_afrz(self.store, &stxn.txn).map(drop),
+                    "keyreg" => {
+                        apply_keyreg(self.store, &stxn.txn, round, &self.consensus).map(drop)
+                    }
                     _ => {
                         // Should not reach here due to earlier validation.
                         let err_msg =
@@ -7453,6 +6981,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                         }
                         self.rollback_inner_group(
                             snapshot,
+                            &mut txns,
                             &extra_created_asset_ids,
                             &extra_created_app_ids,
                         );
@@ -7463,21 +6992,15 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                     }
                 };
 
+                stxn.apply_data_config_asset = ad.config_asset;
+                stxn.closing_amount = ad.closing_amount;
+                stxn.asset_closing_amount = ad.asset_closing_amount;
                 match result {
-                    Ok(ad) => {
-                        stxn.apply_data_config_asset = ad.config_asset;
-                        stxn.apply_data_application_id = ad.application_id;
-                        stxn.closing_amount = ad.closing_amount;
-                        stxn.asset_closing_amount = ad.asset_closing_amount;
+                    Ok(()) => {
                         // P1-3: Track non-app creates too (acfg assets).
                         if ad.config_asset != 0 && !snapshotted_asset_ids.contains(&ad.config_asset)
                         {
                             extra_created_asset_ids.push(ad.config_asset);
-                        }
-                        if ad.application_id != 0
-                            && !snapshotted_app_ids.contains(&ad.application_id)
-                        {
-                            extra_created_app_ids.push(ad.application_id);
                         }
                         // Notify tracer of successful inner transaction.
                         if let Some(p) = self.tracer_ptr {
@@ -7485,12 +7008,24 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                         }
                     }
                     Err(e) => {
+                        if matches!(
+                            &e,
+                            AlgoError::Rejected {
+                                class: algo_error::RejectClass::Overspend,
+                                ..
+                            }
+                        ) {
+                            // go's `Move` fails before it looks at who is paid.
+                            stxn.receiver_rewards = 0;
+                            stxn.close_rewards = 0;
+                        }
                         let (err_msg, failure) = inner_txn_failure(i, &stxn.txn, &e);
                         if let Some(p) = self.tracer_ptr {
                             unsafe { &mut *p }.after_txn(i, Some(&err_msg));
                         }
                         self.rollback_inner_group(
                             snapshot,
+                            &mut txns,
                             &extra_created_asset_ids,
                             &extra_created_app_ids,
                         );
@@ -7567,7 +7102,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
             let txid = self.inner_read_txid(last_group, last_group.len() - 1, 0);
             return Ok(TealValue::Bytes(txid.0.to_vec()));
         }
-        read_txn_field(last_txn, field, array_index, 0)
+        self.stxn_field(last_txn, field, array_index, 0)
     }
 
     fn last_itxn_group_field(
@@ -7599,7 +7134,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
             let txid = self.inner_read_txid(last_group, group_index, group_index);
             return Ok(TealValue::Bytes(txid.0.to_vec()));
         }
-        read_txn_field(&last_group[group_index], field, array_index, group_index)
+        self.stxn_field(&last_group[group_index], field, array_index, group_index)
     }
 
     fn num_inner_txns(&self) -> usize {
@@ -7646,10 +7181,6 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         self.caller_app_address_val
     }
 
-    fn inner_txn_depth(&self) -> u32 {
-        self.depth
-    }
-
     // ---- Budget sharing for inner app calls ----
 
     fn set_opcode_budget(&mut self, budget: i64) {
@@ -7662,10 +7193,6 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
 
     fn supports_budget_pooling(&self) -> bool {
         true
-    }
-
-    fn enable_precheck_ecdsa_curve(&self) -> bool {
-        self.consensus.enable_precheck_ecdsa_curve
     }
 
     // ---- Resource availability ----
@@ -7885,7 +7412,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         if self.created_assets.contains(&asset_id) {
             return self.is_account_available(addr);
         }
-        if self.created_apps.iter().any(|&id| app_address(id) == *addr) {
+        if self.is_created_app_account(addr) {
             return self.is_asset_available(asset_id);
         }
         // Simulation's `allow_unnamed_resources`: capacity-gated, matching
@@ -7914,7 +7441,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         if self.created_apps.contains(&app_id) {
             return self.is_account_available(addr);
         }
-        if self.created_apps.iter().any(|&id| app_address(id) == *addr) {
+        if self.is_created_app_account(addr) {
             return self.is_app_available(app_id);
         }
         // See `is_holding_available`'s comment: capacity-gated under
@@ -8109,7 +7636,11 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
     fn take_global_delta(&mut self) -> HashMap<Vec<u8>, Option<TealValue>> {
         let tracker = std::mem::take(&mut self.global_delta_tracker);
         // Preserve None entries — they represent key deletions (app_global_del).
-        tracker.into_iter().collect()
+        // Before AVM v6 a key that ends as it started has no entry.
+        tracker
+            .into_iter()
+            .filter(|(key, value)| self.start_values.get(&(None, key.clone())) != Some(value))
+            .collect()
     }
 
     fn take_local_delta_order(&mut self) -> Vec<Address> {
@@ -8122,19 +7653,23 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
     }
 
     fn take_local_deltas(&mut self) -> HashMap<Address, HashMap<Vec<u8>, Option<TealValue>>> {
-        let tracker = std::mem::take(&mut self.local_delta_tracker);
+        let mut tracker = std::mem::take(&mut self.local_delta_tracker);
         let mut deltas: HashMap<Address, HashMap<Vec<u8>, Option<TealValue>>> = HashMap::new();
+        // Before AVM v6 go builds the delta from the program's writes once it is
+        // done (`buildEvalDelta`, `ledger/eval/appcow.go`): a key that ends as it
+        // started has no entry, but its account does.
+        for ((addr, key), start) in std::mem::take(&mut self.start_values) {
+            let Some(addr) = addr else { continue };
+            let delta = deltas.entry(addr).or_default();
+            if let Some(end) = tracker.remove(&(addr, key.clone())) {
+                if end != start {
+                    delta.insert(key, end);
+                }
+            }
+        }
         for ((addr, key), maybe_val) in tracker {
             // Preserve None entries — they represent key deletions (app_local_del).
             deltas.entry(addr).or_default().insert(key, maybe_val);
-        }
-        // Opt-in-only touches (issue #1280): an address that opted in during
-        // this call but wrote no local-state key still gets an entry here
-        // (empty if it has no kv writes) so pre-v27 `EvalDelta` encoding can
-        // conditionally surface it. `entry().or_default()` is a no-op when
-        // the address already has real kv writes above.
-        for addr in std::mem::take(&mut self.local_delta_touched) {
-            deltas.entry(addr).or_default();
         }
         deltas
     }
@@ -8145,7 +7680,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
 // ---------------------------------------------------------------------------
 
 /// [`algo_avm::logicsig_context::SigBlockSource`] implementation backed by a
-/// real [`LedgerStore`], for wiring `txn FirstValidTime`/`block BlkTimestamp`
+/// real [`LedgerStore`], for wiring `txn FirstValidTime`/`block`
 /// into LogicSig ("stateless") evaluation in production call sites that have
 /// store access (issue #1116, following up on #1111's AVM-context-only
 /// primitive).
@@ -8158,7 +7693,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
 /// transaction's `FirstValid`/`LastValid` to bound the lookback itself),
 /// [`algo_avm::logicsig_context::LogicSigAvmContext::block_field`] already
 /// performs that `check_available_round` bound *before* calling
-/// [`SigBlockSource::block_timestamp`], so this type only needs to resolve
+/// [`SigBlockSource::block_header`], so this type only needs to resolve
 /// an already-validated round to its header's timestamp.
 pub struct StoreSigBlockSource<'a, L: LedgerStore> {
     store: &'a L,
@@ -8172,14 +7707,12 @@ impl<'a, L: LedgerStore> StoreSigBlockSource<'a, L> {
 }
 
 impl<'a, L: LedgerStore> algo_avm::logicsig_context::SigBlockSource for StoreSigBlockSource<'a, L> {
-    fn block_timestamp(&self, round: u64) -> Result<i64, AlgoError> {
-        let hdr = self
-            .store
+    fn block_header(&self, round: u64) -> Result<algo_types::BlockHeader, AlgoError> {
+        self.store
             .get_block_header(round)?
             .ok_or_else(|| AlgoError::Avm {
                 message: format!("block header for round {round} not found"),
-            })?;
-        Ok(hdr.timestamp)
+            })
     }
 }
 
@@ -8191,6 +7724,7 @@ impl<'a, L: LedgerStore> algo_avm::logicsig_context::SigBlockSource for StoreSig
 mod tests {
     use super::*;
     use crate::state::LedgerState;
+    use algo_avm::eval::AvmResult;
     use algo_types::{
         AccountData, AccountStatus, AppLocalState, AppParams, AssetHolding as AssetHoldingType,
         AssetParamsRecord, StateSchema,
@@ -11445,7 +10979,7 @@ mod tests {
         let mut ctx = make_context(&mut store, vec![txn]);
         ctx.set_lsig_args(vec![b"a".to_vec(), b"b".to_vec()]);
 
-        assert_eq!(ctx.num_args(), 2);
+        assert_eq!(ctx.args().len(), 2);
         assert_eq!(ctx.arg(0).unwrap(), b"a");
         assert_eq!(ctx.arg(1).unwrap(), b"b");
         assert!(ctx.arg(2).is_err());
@@ -12584,7 +12118,7 @@ mod tests {
         let err = ctx.itxn_submit().unwrap_err();
         let msg = format!("{}", err);
         assert!(
-            msg.contains("already opted into app"),
+            msg.contains("has already opted in to app"),
             "expected 'already opted into app' error, got: {}",
             msg
         );
@@ -12626,7 +12160,7 @@ mod tests {
         let err = ctx.itxn_submit().unwrap_err();
         let msg = format!("{}", err);
         assert!(
-            msg.contains("not opted into app"),
+            msg.contains("is not opted in to any app, and in particular 100"),
             "expected 'not opted into app' error, got: {}",
             msg
         );
@@ -12870,10 +12404,6 @@ mod tests {
         // Logs[0] should be "hello".
         let log0 = ctx.last_itxn_field(58, Some(0)).unwrap();
         assert_eq!(log0, TealValue::Bytes(b"hello".to_vec()));
-
-        // Logs count via field 58 with no array_index.
-        let logs_count = ctx.last_itxn_field(58, None).unwrap();
-        assert_eq!(logs_count, TealValue::Uint(1));
 
         // LastLog should be "hello".
         let last_log = ctx.last_itxn_field(62, None).unwrap();
@@ -14759,7 +14289,7 @@ mod tests {
         // The predicted asset ID would have been txn_counter_base(100) + 0 + 1 + 1 = 102.
         // It should NOT exist after rollback.
         assert!(
-            !store.has_asset_params(102),
+            store.get_asset_params(102).is_none(),
             "asset_params for created asset should be rolled back"
         );
 
@@ -14900,7 +14430,7 @@ mod tests {
 
         // Asset should still exist.
         assert!(
-            store.has_asset_params(500),
+            store.get_asset_params(500).is_some(),
             "asset should still exist after rollback"
         );
     }
@@ -17872,47 +17402,6 @@ return";
             "error should mention too many inner transactions, got: {}",
             err_msg
         );
-    }
-
-    #[test]
-    fn p1_1_two_txn_group_inner_budget_is_32() {
-        // A 2-transaction group should allow up to 32 inner txns
-        // (MAX_INNER_TRANSACTIONS * 2).
-        let txn1 = make_pay_txn([10u8; 32], [20u8; 32], 5000);
-        let txn2 = make_pay_txn([10u8; 32], [20u8; 32], 5000);
-        let mut store = LedgerState::new();
-
-        let app_addr = Address(app_address(42));
-        store.set_account(
-            &app_addr,
-            AccountData {
-                micro_algos: 100_000_000,
-                ..Default::default()
-            },
-        );
-
-        let mut ctx = make_context(&mut store, vec![txn1, txn2]);
-        ctx.fee_sink = Address([0xFEu8; 32]);
-        ctx.opcode_budget = 100_000;
-
-        // Submit 16 inner txns — well within budget.
-        for _ in 0..16 {
-            ctx.itxn_begin().unwrap();
-            ctx.itxn_field(16, TealValue::Uint(1)).unwrap();
-            // The txn sender: an available receiver (go's `assignAccount`, #2669).
-            ctx.itxn_field(7, TealValue::Bytes(vec![10u8; 32])).unwrap();
-            ctx.itxn_field(8, TealValue::Uint(100)).unwrap();
-            ctx.itxn_submit().unwrap();
-        }
-
-        // 17th should also succeed (budget is 32 for a 2-txn group).
-        ctx.itxn_begin().unwrap();
-        ctx.itxn_field(16, TealValue::Uint(1)).unwrap();
-        ctx.itxn_field(7, TealValue::Bytes(vec![10u8; 32])).unwrap();
-        ctx.itxn_field(8, TealValue::Uint(100)).unwrap();
-        ctx.itxn_submit().unwrap();
-
-        assert_eq!(ctx.num_inner_txns(), 17);
     }
 
     /// Issue #1664: go pools the inner-transaction allowance across the

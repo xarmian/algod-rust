@@ -154,9 +154,6 @@ pub trait LedgerStore {
     fn get_asset_params(&self, asset_id: u64) -> Option<AssetParamsRecord>;
     fn set_asset_params(&mut self, asset_id: u64, record: AssetParamsRecord);
     fn remove_asset_params(&mut self, asset_id: u64);
-    fn has_asset_params(&self, asset_id: u64) -> bool {
-        self.get_asset_params(asset_id).is_some()
-    }
 
     // ---- App Params ----
 
@@ -185,11 +182,6 @@ pub trait LedgerStore {
             }
         }
     }
-
-    /// Iterate over all app params where the creator matches the given address.
-    ///
-    /// Returns a `Vec` to avoid lifetime issues with non-in-memory backends.
-    fn app_params_created_by(&self, creator: &Address) -> Vec<AppParams>;
 
     // ---- Generate-only cross-type lookups (go v5.1.1, issue #2545) ----
 
@@ -273,12 +265,6 @@ pub trait LedgerStore {
 
     /// Delete a box. Returns `true` if the box existed and was removed.
     fn delete_box(&mut self, app_id: u64, key: &[u8]) -> bool;
-
-    /// Check whether a box exists and return its length. Returns `None` if it
-    /// does not exist.
-    fn box_len(&self, app_id: u64, key: &[u8]) -> Option<usize> {
-        self.get_box(app_id, key).map(|v| v.len())
-    }
 
     /// Enumerate all box names (raw keys, not the full KV-store keys) for a
     /// given application.
@@ -397,25 +383,6 @@ pub trait LedgerStore {
         Round(0)
     }
 
-    /// How many recent rounds of undo data (pre-images, issue #2148) this
-    /// store retains for `simulate` at a past round; `0` = none.
-    fn undo_window(&self) -> u64 {
-        0
-    }
-
-    /// The estimated bytes and the number of rounds of undo data retained.
-    fn undo_retained(&self) -> (usize, usize) {
-        (0, 0)
-    }
-
-    /// Set the memory budget of the undo data (oldest rounds are evicted
-    /// beyond it). A store without a journal ignores it.
-    fn set_undo_budget_bytes(&mut self, _budget: usize) {}
-
-    /// Set how many recent rounds of undo data are retained; `0` turns the
-    /// journal off. A store without a journal ignores it.
-    fn set_undo_window(&mut self, _window: u64) {}
-
     /// The earliest `Request.Round` simulate can serve given the retained
     /// undo data (go's `dbRound`): the latest round when nothing is retained.
     fn earliest_simulate_round(&mut self) -> Round {
@@ -464,18 +431,7 @@ pub trait LedgerStore {
     /// status, current rewards level), matching go-algorand's
     /// `ledgercore.AccountTotals`. Used to populate `StateDelta::totals`
     /// (issue #586) after a block apply.
-    ///
-    /// Default implementation returns the all-zero value — correct only
-    /// for a backend that genuinely tracks no totals at all. Both real
-    /// implementors (`SqliteLedger`, which maintains an incremental
-    /// `accounttotals` row per issue #523/#530, and `LedgerState`, which
-    /// scans its full in-memory account map) override this with a real
-    /// computation; this default exists purely so the method doesn't force
-    /// a third, hypothetical implementor to plumb totals tracking just to
-    /// compile.
-    fn account_totals(&self) -> crate::state_delta::AccountTotals {
-        crate::state_delta::AccountTotals::default()
-    }
+    fn account_totals(&self) -> crate::state_delta::AccountTotals;
 
     /// go `prevTotals.RewardUnits()` as `eval.StartEvaluator` reads it
     /// (`l.LatestTotals()`), with a read failure propagated rather than
@@ -575,26 +531,6 @@ pub trait LedgerStore {
     /// schema cost -- that double-counts it (see issue #989).
     fn min_balance_with_state(&self, addr: &Address, account: &AccountData) -> u64;
 
-    // ---- Trie integration ----
-
-    /// Enable Merkle trie tracking for this store.
-    ///
-    /// When enabled, mutations to accounts and resources are tracked so that
-    /// the trie can be incrementally updated after each block.
-    fn enable_trie(&mut self) {}
-
-    /// Check whether trie tracking is enabled.
-    fn trie_enabled(&self) -> bool {
-        false
-    }
-
-    /// After a block is applied, process all recorded mutations and update the
-    /// Merkle trie. Returns the new trie root hash, or `None` if the trie is
-    /// not enabled.
-    fn finalize_trie_updates(&mut self) -> Option<[u8; 32]> {
-        None
-    }
-
     // ---- Block / Certificate Storage ----
 
     /// Store a block with header data, full block data, and protocol version.
@@ -610,16 +546,10 @@ pub trait LedgerStore {
     }
 
     /// Retrieve raw block data (full block) by round.
-    fn get_block_data(&self, round: u64) -> Result<Option<Vec<u8>>, AlgoError> {
-        let _ = round;
-        Ok(None)
-    }
+    fn get_block_data(&self, round: u64) -> Result<Option<Vec<u8>>, AlgoError>;
 
     /// Retrieve raw block header data by round.
-    fn get_block_header_data(&self, round: u64) -> Result<Option<Vec<u8>>, AlgoError> {
-        let _ = round;
-        Ok(None)
-    }
+    fn get_block_header_data(&self, round: u64) -> Result<Option<Vec<u8>>, AlgoError>;
 
     /// Retrieve and decode a block header by round.
     ///
@@ -642,10 +572,7 @@ pub trait LedgerStore {
     }
 
     /// Retrieve the protocol version string for a block round.
-    fn get_block_proto(&self, round: u64) -> Result<Option<String>, AlgoError> {
-        let _ = round;
-        Ok(None)
-    }
+    fn get_block_proto(&self, round: u64) -> Result<Option<String>, AlgoError>;
 
     /// Store a certificate for a block round.
     fn put_block_cert(&mut self, round: u64, certdata: &[u8]) -> Result<(), AlgoError> {
@@ -662,10 +589,7 @@ pub trait LedgerStore {
     }
 
     /// Retrieve a txtail entry by round.
-    fn get_txtail(&self, round: u64) -> Result<Option<Vec<u8>>, AlgoError> {
-        let _ = round;
-        Ok(None)
-    }
+    fn get_txtail(&self, round: u64) -> Result<Option<Vec<u8>>, AlgoError>;
 
     /// The members of `txids` that a block committed in the last
     /// `max_txn_life` rounds holds: go's `txTail.checkDup` txid lookup
@@ -744,10 +668,7 @@ pub trait LedgerStore {
     fn get_state_proof_verification_context(
         &self,
         last_attested_round: u64,
-    ) -> Result<Option<Vec<u8>>, AlgoError> {
-        let _ = last_attested_round;
-        Ok(None)
-    }
+    ) -> Result<Option<Vec<u8>>, AlgoError>;
 
     /// Delete verification-context entries whose `last_attested_round` is
     /// strictly less than `before_round` (matches go's
@@ -809,20 +730,10 @@ pub trait LedgerStore {
     /// whole online set; a backend with a candidate index overrides it so the
     /// per-proposal cost does not scale with the number of online accounts
     /// (issue #1885).
-    fn for_each_knock_offline_candidate_ordered(
-        &self,
-        _round: u64,
-        _challenge_round: u64,
-        visit: &mut dyn FnMut(Address, AccountData) -> bool,
-    ) {
-        self.for_each_online_account_ordered(visit)
-    }
-
-    /// A bounded, resumable slice of
-    /// [`Self::for_each_knock_offline_candidate_ordered`] (issue #1895): visit
+    ///
+    /// The visit is a bounded, resumable slice of that stream (issue #1895):
     /// the candidates with an address strictly greater than `after` (`None`:
-    /// from the start), in ascending order, scanning at most `max_rows` rows
-    /// (at least one). Returns `Some(resume)` when rows remain: pass it as
+    /// from the start), scanning at most `max_rows` rows (at least one). Returns `Some(resume)` when rows remain: pass it as
     /// `after` to continue (it is the last row SCANNED, which may precede the
     /// last row visited when the backend skips non-members, so a page always
     /// makes progress). Returns `None` when the stream is exhausted or `visit`
@@ -832,8 +743,8 @@ pub trait LedgerStore {
     /// pagination so each call costs O(`max_rows`).
     fn for_each_knock_offline_candidate_page(
         &self,
-        round: u64,
-        challenge_round: u64,
+        _round: u64,
+        _challenge_round: u64,
         after: Option<&Address>,
         max_rows: usize,
         visit: &mut dyn FnMut(Address, AccountData) -> bool,
@@ -842,7 +753,7 @@ pub trait LedgerStore {
         let mut scanned = 0usize;
         let mut last: Option<Address> = None;
         let mut more = false;
-        self.for_each_knock_offline_candidate_ordered(round, challenge_round, &mut |a, acct| {
+        self.for_each_online_account_ordered(&mut |a, acct| {
             if after.is_some_and(|x| a.0 <= x.0) {
                 return true;
             }
@@ -961,10 +872,7 @@ pub trait LedgerStore {
     }
 
     /// Retrieve a voters snapshot by its round key.
-    fn get_voters_snapshot(&self, round: u64) -> Result<Option<(Vec<u8>, u64)>, AlgoError> {
-        let _ = round;
-        Ok(None)
-    }
+    fn get_voters_snapshot(&self, round: u64) -> Result<Option<(Vec<u8>, u64)>, AlgoError>;
 
     /// Every round currently holding a cached voters snapshot -- used by the
     /// retention sweep (go's `removeOldVoters`) to decide what to delete.

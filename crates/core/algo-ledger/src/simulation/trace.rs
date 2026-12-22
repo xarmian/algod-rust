@@ -268,8 +268,7 @@ pub fn summarize_txn_fees_paid(fee: u64, eval_delta: Option<&rmpv::Value>) -> u6
 /// each member's own `eval_delta` field.
 ///
 /// Every itxn_submit call spawned anywhere within one transaction's execution
-/// is flattened into a single list on that transaction's `eval_delta` (see
-/// [`crate::avm_context`]'s `to_avm_result`), matching go-algorand's flat
+/// is flattened into a single list on that transaction's `eval_delta`, matching go-algorand's flat
 /// `ApplyData.EvalDelta.InnerTxns`; that flat list is itself treated as one
 /// pooled group here, exactly as upstream does.
 pub fn summarize_txn_group_fee_usage(

@@ -79,8 +79,8 @@ pub enum VerifiedTxnCacheError {
 impl fmt::Display for VerifiedTxnCacheError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            VerifiedTxnCacheError::TooManyPinnedEntries => write!(f, "too many pinned entries"),
-            VerifiedTxnCacheError::MissingPinnedEntry => write!(f, "missing pinned entry"),
+            VerifiedTxnCacheError::TooManyPinnedEntries => write!(f, "Too many pinned entries"),
+            VerifiedTxnCacheError::MissingPinnedEntry => write!(f, "Missing pinned entry"),
         }
     }
 }
@@ -872,9 +872,14 @@ mod tests {
 
         // An entry that was never added is missing.
         let unknown = vec![test_stxn(9999)];
+        let missing = cache.pin(&unknown).unwrap_err();
+        assert_eq!(missing, VerifiedTxnCacheError::MissingPinnedEntry);
+
+        // go: errMissingPinnedEntry / errTooManyPinnedEntries.
+        assert_eq!(missing.to_string(), "Missing pinned entry");
         assert_eq!(
-            cache.pin(&unknown),
-            Err(VerifiedTxnCacheError::MissingPinnedEntry)
+            VerifiedTxnCacheError::TooManyPinnedEntries.to_string(),
+            "Too many pinned entries"
         );
     }
 

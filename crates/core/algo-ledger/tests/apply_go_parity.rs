@@ -1,0 +1,343 @@
+// Copyright (C) 2019-2026 Algorand Foundation Ltd.
+// Modifications Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! What go's ledger makes of some thousand transaction groups under several
+//! protocol versions: the failure text, or the ApplyData and the resources a
+//! permissive simulation adds (`tools/apply-oracle`, which documents the rows).
+
+use std::io::{BufRead, BufReader};
+
+use algo_ledger::apply::{apply_block, ApplyData};
+use algo_ledger::rewards::REWARD_UNITS;
+use algo_ledger::shadow_execute::shadow_check_replay_block;
+use algo_ledger::simulation::trace::UnnamedResourcesAccessed;
+use algo_ledger::simulation::{SimulationRequest, Simulator};
+use algo_ledger::sqlite::SqliteLedger;
+use algo_ledger::LedgerStore;
+use algo_types::{AccountData, AccountStatus, Address, Block, Round, SignedTransaction};
+use flate2::read::GzDecoder;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct GoLedger {
+    ledger: String,
+    /// Whether every account has pending rewards.
+    #[serde(default)]
+    rewards: bool,
+    genesis_id: String,
+    genesis_hash: String,
+    accounts: Vec<GoAccount>,
+    blocks: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct GoAccount {
+    addr: String,
+    status: String,
+    micro_algos: u64,
+    vote_id: String,
+    selection_id: String,
+    vote_last_valid: u64,
+    vote_key_dilution: u64,
+}
+
+#[derive(Deserialize)]
+struct GoGroup {
+    group: String,
+    txns: String,
+    #[serde(default)]
+    unnamed: bool,
+    #[serde(default)]
+    failure: String,
+    #[serde(default)]
+    failed_at: Vec<usize>,
+    apply_data: Option<Vec<String>>,
+    #[serde(default)]
+    added: Vec<String>,
+}
+
+fn bytes32(hex: &str) -> [u8; 32] {
+    hex::decode(hex).unwrap().try_into().unwrap()
+}
+
+/// The genesis of `go`, then go's blocks through the real apply path.
+fn seed(go: &GoLedger) -> (SqliteLedger, Block) {
+    let mut last = Block::default();
+    let mut store = SqliteLedger::open_in_memory().unwrap();
+    store.set_protocol(go.ledger.clone());
+    store.set_genesis_id(go.genesis_id.clone());
+    store.set_genesis_hash(bytes32(&go.genesis_hash));
+    // Money and reward units, as `seed_account_totals_from_genesis` sums them.
+    let mut totals = [[0; 2]; 3];
+    for a in &go.accounts {
+        let online = a.status == "Online";
+        let account = AccountData {
+            status: match a.status.as_str() {
+                "Offline" => AccountStatus::Offline,
+                "Online" => AccountStatus::Online,
+                _ => AccountStatus::NotParticipating,
+            },
+            micro_algos: a.micro_algos,
+            vote_id: online.then(|| bytes32(&a.vote_id)),
+            selection_id: online.then(|| bytes32(&a.selection_id)),
+            vote_last_valid: a.vote_last_valid,
+            vote_key_dilution: a.vote_key_dilution,
+            ..Default::default()
+        };
+        let sum = &mut totals[match account.status {
+            AccountStatus::Online => 0,
+            AccountStatus::Offline => 1,
+            _ => 2,
+        }];
+        sum[0] += a.micro_algos;
+        sum[1] += a.micro_algos / REWARD_UNITS;
+        store.set_account(&Address(bytes32(&a.addr)), account);
+    }
+    let [on, off, not] = totals;
+    store
+        .put_account_totals_seed(on[0], on[1], off[0], off[1], not[0], not[1])
+        .unwrap();
+    store.discard_pending_account_totals_delta();
+    for block in &go.blocks {
+        let block = algo_codec::decode_block(&hex::decode(block).unwrap()).unwrap();
+        store.set_fee_sink(block.fee_sink);
+        store.set_rewards_pool(block.rewards_pool);
+        store.begin_block().unwrap();
+        apply_block(&mut store, &block).unwrap();
+        store.commit_block().unwrap();
+        last = block;
+    }
+    (store, last)
+}
+
+/// `ad` as go encodes a `SignedTxnWithAD` of no transaction.
+fn encoded(ad: Option<&ApplyData>) -> String {
+    let mut stx = SignedTransaction::default();
+    if let Some(ad) = ad {
+        stx.closing_amount = ad.closing_amount;
+        stx.asset_closing_amount = ad.asset_closing_amount;
+        stx.sender_rewards = ad.sender_rewards;
+        stx.receiver_rewards = ad.receiver_rewards;
+        stx.close_rewards = ad.close_rewards;
+        stx.apply_data_config_asset = ad.config_asset;
+        stx.apply_data_application_id = ad.application_id;
+        stx.eval_delta = ad.eval_delta.clone();
+    }
+    hex::encode(algo_codec::canonical_encode_signed_txn_with_ad(&stx))
+}
+
+fn added(r: Option<&UnnamedResourcesAccessed>) -> String {
+    let Some(r) = r else {
+        return String::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    out.extend(r.accounts.iter().map(|a| format!("account {a}")));
+    out.extend(r.assets.iter().map(|id| format!("asset {id}")));
+    out.extend(r.apps.iter().map(|id| format!("app {id}")));
+    let boxes = r.boxes.iter();
+    out.extend(boxes.map(|(app, name)| format!("box {app} {}", hex::encode(name))));
+    let holdings = r.asset_holdings.iter();
+    out.extend(holdings.map(|(a, id)| format!("holding {a} {id}")));
+    let locals = r.app_locals.iter();
+    out.extend(locals.map(|(a, id)| format!("local {a} {id}")));
+    out.sort();
+    out.push(format!("empty boxes {}", r.num_empty_box_refs));
+    out.join(", ")
+}
+
+fn differences(store: &mut SqliteLedger, go: &GoGroup) -> Vec<String> {
+    let group = match algo_codec::decode_signed_txn_stream(&hex::decode(&go.txns).unwrap()) {
+        Ok(group) => group,
+        Err(e) => {
+            let algo_error::AlgoError::Codec { context, .. } = e else {
+                panic!("{e}")
+            };
+            let rust = format!("decode: {context}");
+            return (rust != go.failure)
+                .then(|| format!("rust {rust}\n    go   {}", go.failure))
+                .into_iter()
+                .collect();
+        }
+    };
+    let request = SimulationRequest {
+        txn_groups: vec![group],
+        allow_empty_signatures: true,
+        allow_unnamed_resources: go.unnamed,
+        ..Default::default()
+    };
+    let g = match Simulator::new(store).simulate(request) {
+        Ok(mut result) => result.txn_groups.remove(0),
+        Err(e) => {
+            let e = e.to_string();
+            let e = e.trim_start_matches("invalid simulation request: ");
+            let rust = format!("request: {e}");
+            return (rust != go.failure)
+                .then(|| format!("rust {rust}\n    go   {}", go.failure))
+                .into_iter()
+                .collect();
+        }
+    };
+    let mut out = Vec::new();
+    let mut differ = |what: &str, rust: String, go: String| {
+        if rust != go {
+            out.push(format!("{what}:\n    rust {rust}\n    go   {go}"));
+        }
+    };
+    differ(
+        "failure",
+        g.failure_message.unwrap_or_default(),
+        go.failure.clone(),
+    );
+    differ(
+        "failed at",
+        format!("{:?}", g.failed_at.unwrap_or_default()),
+        format!("{:?}", go.failed_at),
+    );
+    for (i, go_ad) in go.apply_data.iter().flatten().enumerate() {
+        let rust = encoded(g.txn_results.get(i).and_then(|t| t.apply_data.as_ref()));
+        differ(&format!("apply data {i}"), rust, go_ad.clone());
+    }
+    // What one transaction alone may use is not reported apart (yet).
+    if go.unnamed && go.added[1..].iter().all(String::is_empty) {
+        let rust = added(g.unnamed_resources_accessed.as_ref());
+        differ("added", rust, go.added[0].clone());
+    }
+    out
+}
+
+/// Replays a block of the group with the ApplyData go recorded, and compares
+/// the state with the one the evaluation leaves: the same but for boxes, which
+/// an ApplyData does not have.
+fn replay_differences(store: &mut SqliteLedger, last: &Block, go: &GoGroup) -> Vec<String> {
+    let mut block = Block {
+        round: Round(last.round.0 + 1),
+        timestamp: last.timestamp + 5,
+        payset: algo_codec::decode_signed_txn_stream(&hex::decode(&go.txns).unwrap()).unwrap(),
+        ..last.clone()
+    };
+    for (stx, ad) in block.payset.iter_mut().zip(go.apply_data.iter().flatten()) {
+        // Both are small maps, the transaction's has one key, and "txn" is the
+        // last of all.
+        let mut both = hex::decode(ad).unwrap();
+        both[0] += 1;
+        both.extend_from_slice(&algo_codec::canonical_encode_signed_txn_with_ad(stx)[1..]);
+        *stx = SignedTransaction::decode_from_reader(&mut &both[..]).unwrap();
+        stx.txn.genesis_hash = [0; 32];
+    }
+    store.begin_block().unwrap();
+    let report = shadow_check_replay_block(store, &block);
+    store.rollback_block().unwrap();
+    match report {
+        Ok(report) => report
+            .diffs
+            .iter()
+            .filter(|d| d.kind != "box" && !d.field.starts_with("total_box"))
+            .map(|d| format!("replay: {d}"))
+            .collect(),
+        Err(e) => vec![format!("replay: {e}")],
+    }
+}
+
+/// Evaluates every `of`th group, from the `shard`th on, of the protocol whose
+/// name ends in `proto`, on its ledger with or without `rewards`.
+fn check(proto: &str, rewards: bool, shard: usize, of: usize) {
+    let rows: Box<dyn BufRead> = match std::env::var_os("APPLY_GO") {
+        Some(path) => Box::new(BufReader::new(std::fs::File::open(path).unwrap())),
+        None => Box::new(BufReader::new(GzDecoder::new(
+            &include_bytes!("fixtures/apply_go.jsonl.gz")[..],
+        ))),
+    };
+    let is_ledger = |row: &String| row.starts_with(r#"{"ledger""#);
+    let mut rows = rows.lines().map(Result::unwrap);
+    let (mut store, last) = rows
+        .by_ref()
+        .filter(is_ledger)
+        .map(|row| serde_json::from_str::<GoLedger>(&row).unwrap())
+        .find(|go| go.ledger.ends_with(proto) && go.rewards == rewards)
+        .map(|go| seed(&go))
+        .unwrap();
+    let (mut n, mut wrong) = (0, 0);
+    let rows = rows.take_while(|row| !is_ledger(row));
+    for row in rows.skip(shard).step_by(of) {
+        let go: GoGroup = serde_json::from_str(&row).unwrap();
+        n += 1;
+        let mut diffs = differences(&mut store, &go);
+        if go.failure.is_empty() && !go.unnamed {
+            diffs.extend(replay_differences(&mut store, &last, &go));
+        }
+        if !diffs.is_empty() {
+            wrong += 1;
+            println!("@@ {proto} {} unnamed={}", go.group, go.unnamed);
+            diffs.iter().for_each(|d| println!("  {d}"));
+        }
+    }
+    assert_eq!(wrong, 0, "of {n}");
+    assert!(n > 20, "{n}");
+}
+
+macro_rules! groups_as_in_go {
+    ($($name:ident: $proto:literal, $rewards:literal, $shard:literal of $of:literal;)*) => {$(
+        #[test]
+        fn $name() {
+            check($proto, $rewards, $shard, $of);
+        }
+    )*};
+}
+
+groups_as_in_go! {
+    v24_0: "2a6782", false, 0 of 2;
+    v24_1: "2a6782", false, 1 of 2;
+    v28_0: "faad0a", false, 0 of 2;
+    v28_1: "faad0a", false, 1 of 2;
+    v30_0: "15645c", false, 0 of 3;
+    v30_1: "15645c", false, 1 of 3;
+    v30_2: "15645c", false, 2 of 3;
+    current_0: "373d10", false, 0 of 20;
+    current_1: "373d10", false, 1 of 20;
+    current_2: "373d10", false, 2 of 20;
+    current_3: "373d10", false, 3 of 20;
+    current_4: "373d10", false, 4 of 20;
+    current_5: "373d10", false, 5 of 20;
+    current_6: "373d10", false, 6 of 20;
+    current_7: "373d10", false, 7 of 20;
+    current_8: "373d10", false, 8 of 20;
+    current_9: "373d10", false, 9 of 20;
+    current_10: "373d10", false, 10 of 20;
+    current_11: "373d10", false, 11 of 20;
+    current_12: "373d10", false, 12 of 20;
+    current_13: "373d10", false, 13 of 20;
+    current_14: "373d10", false, 14 of 20;
+    current_15: "373d10", false, 15 of 20;
+    current_16: "373d10", false, 16 of 20;
+    current_17: "373d10", false, 17 of 20;
+    current_18: "373d10", false, 18 of 20;
+    current_19: "373d10", false, 19 of 20;
+    future_0: "future", false, 0 of 20;
+    future_1: "future", false, 1 of 20;
+    future_2: "future", false, 2 of 20;
+    future_3: "future", false, 3 of 20;
+    future_4: "future", false, 4 of 20;
+    future_5: "future", false, 5 of 20;
+    future_6: "future", false, 6 of 20;
+    future_7: "future", false, 7 of 20;
+    future_8: "future", false, 8 of 20;
+    future_9: "future", false, 9 of 20;
+    future_10: "future", false, 10 of 20;
+    future_11: "future", false, 11 of 20;
+    future_12: "future", false, 12 of 20;
+    future_13: "future", false, 13 of 20;
+    future_14: "future", false, 14 of 20;
+    future_15: "future", false, 15 of 20;
+    future_16: "future", false, 16 of 20;
+    future_17: "future", false, 17 of 20;
+    future_18: "future", false, 18 of 20;
+    future_19: "future", false, 19 of 20;
+    rewards_v24: "2a6782", true, 0 of 1;
+    rewards_current_0: "373d10", true, 0 of 3;
+    rewards_current_1: "373d10", true, 1 of 3;
+    rewards_current_2: "373d10", true, 2 of 3;
+}

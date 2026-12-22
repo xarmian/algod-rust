@@ -812,8 +812,34 @@ impl OpStream {
 
     // ---------- constant optimization (v4+) ----------
 
+    /// Whether every reference still points to an opcode that loads a constant.
+    /// A literal beyond the 256th emitted none, which go reports a second time
+    /// (`intReference.length`), at what follows it.
+    fn references_are_loads(
+        &mut self,
+        positions: &[usize],
+        loads: std::ops::RangeInclusive<u8>,
+        kind: &str,
+    ) -> bool {
+        for pos in positions {
+            // go panics when nothing follows; the literal is an error already.
+            let Some(op) = self.pending.get(*pos) else {
+                return false;
+            };
+            if !loads.contains(op) {
+                let message = format!("unexpected op at {kind}: {op}");
+                let at = self.source_locs.binary_search_by_key(pos, |(p, _)| *p);
+                let loc = at.map_or(SourceLocation::default(), |i| self.source_locs[i].1);
+                self.record_error(loc.line, loc.col, message);
+                return false;
+            }
+        }
+        true
+    }
+
     fn optimize_int_constants(&mut self) {
-        if self.intc_refs.is_empty() {
+        let positions: Vec<usize> = self.intc_refs.iter().map(|r| r.position).collect();
+        if !self.references_are_loads(&positions, 0x21..=0x25, "intReference") {
             return;
         }
 
@@ -863,8 +889,7 @@ impl OpStream {
             let current_op = self.pending[r.position];
             let current_len = match current_op {
                 0x22..=0x25 => 1, // intc_0..3
-                0x21 => 2,        // intc N
-                _ => 1,           // shouldn't happen
+                _ => 2,           // intc N
             };
 
             // Build new instruction bytes
@@ -906,7 +931,8 @@ impl OpStream {
     }
 
     fn optimize_byte_constants(&mut self) {
-        if self.bytec_refs.is_empty() {
+        let positions: Vec<usize> = self.bytec_refs.iter().map(|r| r.position).collect();
+        if !self.references_are_loads(&positions, 0x27..=0x2b, "byteReference") {
             return;
         }
 
@@ -952,8 +978,7 @@ impl OpStream {
             let current_op = self.pending[r.position];
             let current_len = match current_op {
                 0x28..=0x2b => 1, // bytec_0..3
-                0x27 => 2,        // bytec N
-                _ => 1,
+                _ => 2,           // bytec N
             };
 
             let new_bytes = if singleton {
@@ -1761,9 +1786,9 @@ pub fn report_multiple_errors_bytes(
     raw_text::decode(&report_multiple_errors(fname, errors, warnings)).into_owned()
 }
 
-/// [`assemble_string_checked`] for source that need not be valid UTF-8, which also
-/// returns the warnings of a failed assembly (go keeps `OpStream.Warnings` on
-/// failure and [`report_multiple_errors`] prints them).
+/// [`assemble_string_checked`] that also returns the warnings of a failed
+/// assembly (go keeps `OpStream.Warnings` on failure and
+/// [`report_multiple_errors`] prints them), of a source that need not be UTF-8.
 pub fn assemble_bytes_reported(
     text: &[u8],
 ) -> Result<OpStream, (AssembleFailure, Vec<AssemblyWarning>)> {
@@ -2407,6 +2432,7 @@ fn asm_intc_block(ops: &mut OpStream, args: &[&str]) {
     if !ops.known.deadcode {
         if ops.has_pseudo_int {
             ops.err_mnemonic("intcblock following int".into());
+            return;
         }
         ops.intc_refs.clear();
         ops.intc = vals;
@@ -2425,6 +2451,7 @@ fn asm_bytec_block(ops: &mut OpStream, args: &[&str]) {
     if !ops.known.deadcode {
         if ops.has_pseudo_byte {
             ops.err_mnemonic("bytecblock following byte/addr/method".into());
+            return;
         }
         ops.bytec_refs.clear();
         ops.bytec = vals;
@@ -2569,13 +2596,9 @@ fn asm_default(
                     );
                     return;
                 }
-                match resolve_field_immediate_at(ops, lookup_name, arg, i) {
-                    Some(b) => ops.pending.push(b),
-                    None => {
-                        ops.err_arg(i, format!("{name} unknown field: {}", go_quote(arg)));
-                        return;
-                    }
-                }
+                let names = fields::field_group(lookup_name, i).expect("a named immediate");
+                ops.pending
+                    .push(names.index(arg).expect("a field of the group"));
             }
             None => {
                 // frame_dig/frame_bury are go's only `immInt8` opcodes.
@@ -2683,16 +2706,14 @@ fn asm_regular_named(
         if check_arg_count(ops, "itxn_field", args, 1) {
             return;
         }
-        let Some(byte) = fields::txn_field_by_name(args[0]) else {
+        let Some(byte) = fields::TxnField::GROUP.index(args[0]) else {
             ops.err_arg(
                 0,
                 format!("itxn_field unknown field: {}", go_quote(args[0])),
             );
             return;
         };
-        let itx = fields::TxnField::from_u8(byte)
-            .map(|f| f.itx_version())
-            .unwrap_or(0);
+        let itx = fields::TxnField::from_u8(byte).map_or(0, |f| f.itx_version());
         if itx == 0 {
             ops.err_arg(
                 0,
@@ -2719,16 +2740,14 @@ fn asm_regular_named(
         if check_arg_count(ops, "app_params_set", args, 1) {
             return;
         }
-        let Some(byte) = fields::app_params_field_by_name(args[0]) else {
+        let Some(byte) = fields::AppParamsField::GROUP.index(args[0]) else {
             ops.err_arg(
                 0,
                 format!("app_params_set unknown field: {}", go_quote(args[0])),
             );
             return;
         };
-        let set = fields::AppParamsField::from_u8(byte)
-            .map(|f| f.set_version())
-            .unwrap_or(0);
+        let set = fields::AppParamsField::from_u8(byte).map_or(0, |f| f.set_version());
         if set == 0 {
             ops.err_arg(
                 0,
@@ -2799,7 +2818,7 @@ fn asm_regular_named(
             };
             asm_default(ops, spec, entry, mnemonic, lookup_name, args);
         }
-        ImmKind::Int16 => {
+        ImmKind::Int16 | ImmKind::BranchVarint => {
             // Branch instruction: bnz/bz/b/callsub. At LogicSigVersion >=
             // VARINT_BRANCH_VERSION these switch to a varint-encoded offset
             // (go-algorand PR #6600); below that they keep the legacy fixed
@@ -2873,18 +2892,6 @@ fn asm_regular_named(
             ops.pending.push(spec.opcode);
             asm_int_imm_args(ops, args);
         }
-        ImmKind::BranchVarint => {
-            // Never a static table entry (see opcode::ImmKind::BranchVarint's
-            // doc comment) -- the ImmKind::Int16 arm above dispatches to
-            // asm_branch_varint directly once ops.version >=
-            // VARINT_BRANCH_VERSION, without ever assigning this kind to
-            // spec.imm. Unreachable in practice; handled defensively rather
-            // than via a wildcard so a future real table entry using this
-            // kind doesn't silently fall through unassembled.
-            ops.err_mnemonic(format!(
-                "{mnemonic}: unexpected BranchVarint immediate kind"
-            ));
-        }
         ImmKind::PushBytess => {
             // pushbytess
             ops.pending.push(spec.opcode);
@@ -2924,69 +2931,6 @@ fn asm_branch_varint(ops: &mut OpStream, opcode_byte: u8, mnemonic: &str, args: 
         offset_position: end_of_instruction,
         varint: true,
     });
-}
-
-// ---------------------------------------------------------------------------
-// Field name resolution
-// ---------------------------------------------------------------------------
-
-/// Resolve a field name to its byte index, depending on which immediate position
-/// and which opcode we're dealing with.
-fn resolve_field_immediate_at(
-    _ops: &OpStream,
-    mnemonic: &str,
-    arg: &str,
-    imm_index: usize,
-) -> Option<u8> {
-    match (mnemonic, imm_index) {
-        ("txn", 0)
-        | ("txna", 0)
-        | ("txnas", 0)
-        | ("itxn", 0)
-        | ("itxna", 0)
-        | ("itxnas", 0)
-        | ("itxn_field", 0) => fields::txn_field_by_name(arg),
-
-        ("gtxn", 1)
-        | ("gtxna", 1)
-        | ("gtxns", 0)
-        | ("gtxnsa", 0)
-        | ("gtxnas", 1)
-        | ("gtxnsas", 0)
-        | ("gitxn", 1)
-        | ("gitxna", 1)
-        | ("gitxnas", 1) => fields::txn_field_by_name(arg),
-
-        ("global", 0) => fields::global_field_by_name(arg),
-
-        ("asset_holding_get", 0) => fields::asset_holding_field_by_name(arg),
-        ("asset_params_get", 0) => fields::asset_params_field_by_name(arg),
-        ("app_params_get", 0) | ("app_params_set", 0) => fields::app_params_field_by_name(arg),
-        ("acct_params_get", 0) => fields::acct_params_field_by_name(arg),
-        ("voter_params_get", 0) => fields::voter_params_field_by_name(arg),
-
-        ("ecdsa_verify", 0) | ("ecdsa_pk_decompress", 0) | ("ecdsa_pk_recover", 0) => {
-            fields::ecdsa_curve_by_name(arg)
-        }
-
-        ("ec_add", 0)
-        | ("ec_scalar_mul", 0)
-        | ("ec_pairing_check", 0)
-        | ("ec_multi_scalar_mul", 0)
-        | ("ec_subgroup_check", 0)
-        | ("ec_map_to", 0) => fields::ec_group_by_name(arg),
-
-        ("base64_decode", 0) => fields::base64_encoding_by_name(arg),
-        ("json_ref", 0) => fields::json_ref_type_by_name(arg),
-        ("vrf_verify", 0) => fields::vrf_standard_by_name(arg),
-        ("block", 0) => fields::block_field_by_name(arg),
-        ("mimc", 0) => fields::mimc_config_by_name(arg),
-        ("poseidon2", 0) => fields::poseidon2_config_by_name(arg),
-        ("falcon_verify", 0) => fields::falcon_config_by_name(arg),
-        ("mldsa_verify", 0) => fields::mldsa_config_by_name(arg),
-
-        _ => None,
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4443,14 +4387,14 @@ mod tests {
     fn test_backward_compat_global_fields_exhaustive_sweep_ported_from_go() {
         let mut swept = 0;
         for index in 0u8..=u8::MAX {
-            let Ok(field) = fields::GlobalField::from_u8(index) else {
+            let Some(field) = fields::GlobalField::from_u8(index) else {
                 continue;
             };
             let version = field.version();
             if version <= 1 {
                 continue;
             }
-            let name = fields::global_field_name(index).expect("named field must have a name");
+            let name = field.to_string();
             swept += 1;
             for v in 1..version {
                 let source = format!("#pragma version {v}\nglobal {name}\n");
@@ -4489,7 +4433,7 @@ mod tests {
     fn test_backward_compat_txn_fields_exhaustive_sweep_ported_from_go() {
         let mut swept = 0;
         for index in 0u8..=u8::MAX {
-            let Ok(field) = fields::TxnField::from_u8(index) else {
+            let Some(field) = fields::TxnField::from_u8(index) else {
                 continue;
             };
             if field.is_array() {
@@ -7653,7 +7597,7 @@ mldsa_verify {cfg}",
         let ceiling_err =
             crate::validator::check_program_version_allowed(ops.program[0], 1).unwrap_err();
         assert!(
-            format!("{ceiling_err}").contains("exceeds consensus LogicSigVersion ceiling"),
+            format!("{ceiling_err}").contains("greater than protocol supported version"),
             "{ceiling_err}"
         );
 

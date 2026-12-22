@@ -33,6 +33,11 @@ pub struct Program {
     /// AVM version (0..=MAX_AVM_VERSION). `0` is go-algorand's ancient v1
     /// alias (see `parse`'s doc comment) rather than a distinct version.
     pub version: u8,
+    /// Bytes of the version prefix: where the instructions start.
+    pub header_len: usize,
+    /// Bytes of the instructions: where the program ends, as an offset like
+    /// [`Instruction::offset`].
+    pub code_len: usize,
     /// Parsed instruction stream.
     pub instructions: Vec<Instruction>,
 }
@@ -220,43 +225,6 @@ fn check_const_list_count(
     Ok(count as usize)
 }
 
-/// Reproduce go-algorand's pre-v13 `bytecblock`/`pushbytess` parsing bug
-/// (`EvalContext.byteImmArgs`, `data/transactions/logic/eval.go`): before
-/// the fix that shipped in v13, a byte-constant list whose *final* entry
-/// was empty **and** whose declared length ended exactly at the end of the
-/// program was rejected as `errShortByteImmArgs` ("const bytes list ran
-/// past end of program"), even though the entry fits -- an off-by-one in
-/// the original bounds check. go-algorand deliberately keeps reproducing
-/// this at versions below 13 for determinism on historical chain data
-/// (the fix only applies going forward), and stops applying it once
-/// `LogicSigVersion` reaches 13. algod-rust has no separate historical
-/// per-block "which interpreter version was live then" concept in this
-/// parser, so it gates on the program's own declared `version` byte --
-/// the same source already used by the `MAX_STRING_SIZE` check just above
-/// this call site.
-fn check_trailing_empty_byte_imm(
-    version: u8,
-    pos: usize,
-    consumed: usize,
-    code_len: usize,
-    entries: &[Vec<u8>],
-    op_name: &str,
-) -> Result<(), AlgoError> {
-    if version >= 13 {
-        return Ok(());
-    }
-    if pos + consumed == code_len {
-        if let Some(last) = entries.last() {
-            if last.is_empty() {
-                return Err(AlgoError::Avm {
-                    message: format!("{op_name}: const bytes list ran past end of program"),
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Read a big-endian int16 from `data` at `pos`.
 fn read_int16(data: &[u8], pos: usize) -> Result<i16, AlgoError> {
     if pos + 2 > data.len() {
@@ -329,6 +297,12 @@ fn parse_version_prefix(raw: &[u8]) -> Result<(u8, usize), AlgoError> {
 /// `None` rather than synthesizing a version.
 pub fn peek_version(raw: &[u8]) -> Option<u8> {
     parse_version_prefix(raw).ok().map(|(version, _)| version)
+}
+
+/// The version a program declares, whether or not this AVM knows it (go's
+/// `transactions.ProgramVersion`).
+pub fn declared_version(raw: &[u8]) -> Option<u64> {
+    read_varuint(raw, 0).ok().map(|(version, _)| version)
 }
 
 /// Parse a TEAL program from raw bytes.
@@ -408,39 +382,8 @@ pub fn parse(raw: &[u8]) -> Result<Program, AlgoError> {
             opcode::effective_imm(spec, version)
         };
 
-        let (immediates, consumed) = parse_immediates(code, pc, imm_kind, spec.name, version)?;
+        let (immediates, consumed) = parse_immediates(code, pc, imm_kind, spec.name)?;
         pc += consumed;
-
-        // go-algorand PR #6692 ("avm: improve byte constant immediate
-        // reporting"): starting at LogicSigVersion 13, bytecblock/pushbytess
-        // reject any individual byte constant exceeding maxStringSize at
-        // execution time (`EvalContext.byteImmArgs`, eval.go). algod-rust
-        // parses the whole program once up front rather than lazily
-        // per-opcode, so this is the equivalent point to enforce it: it runs
-        // before any opcode executes, on every parse (both the pre-execution
-        // check pass and eval itself). Below v13 this check does not apply;
-        // only the (already-existing, unconditional) assembler-time check
-        // constrains pre-v13 byte constants.
-        if version >= 13 {
-            let entries = match &immediates {
-                Immediates::ByteBlock(entries) | Immediates::PushBytess(entries) => Some(entries),
-                _ => None,
-            };
-            if let Some(entries) = entries {
-                for (i, b) in entries.iter().enumerate() {
-                    if b.len() > opcode::MAX_STRING_SIZE {
-                        return Err(AlgoError::Avm {
-                            message: format!(
-                                "{} arg {i} is too big ({} bytes, limit {})",
-                                spec.name,
-                                b.len(),
-                                opcode::MAX_STRING_SIZE
-                            ),
-                        });
-                    }
-                }
-            }
-        }
 
         instructions.push(Instruction {
             opcode: op_byte,
@@ -451,7 +394,9 @@ pub fn parse(raw: &[u8]) -> Result<Program, AlgoError> {
     }
 
     Ok(Program {
+        code_len: code.len(),
         version,
+        header_len: vlen,
         instructions,
     })
 }
@@ -463,7 +408,6 @@ fn parse_immediates(
     pos: usize,
     kind: ImmKind,
     op_name: &str,
-    version: u8,
 ) -> Result<(Immediates, usize), AlgoError> {
     match kind {
         ImmKind::None => Ok((Immediates::None, 0)),
@@ -500,7 +444,7 @@ fn parse_immediates(
             let (len, hdr) = read_varuint(code, pos)?;
             let len = len as usize;
             let start = pos + hdr;
-            if start + len > code.len() {
+            if len > code.len() - start {
                 return Err(AlgoError::Avm {
                     message: format!(
                         "pushbytes: need {len} bytes at offset {start}, have {}",
@@ -533,7 +477,7 @@ fn parse_immediates(
                 consumed += hdr;
                 let len = len as usize;
                 let start = pos + consumed;
-                if start + len > code.len() {
+                if len > code.len() - start {
                     return Err(AlgoError::Avm {
                         message: format!(
                             "bytecblock: need {len} bytes at offset {start}, have {}",
@@ -544,14 +488,6 @@ fn parse_immediates(
                 entries.push(code[start..start + len].to_vec());
                 consumed += len;
             }
-            check_trailing_empty_byte_imm(
-                version,
-                pos,
-                consumed,
-                code.len(),
-                &entries,
-                "bytecblock",
-            )?;
             Ok((Immediates::ByteBlock(entries), consumed))
         }
 
@@ -576,7 +512,7 @@ fn parse_immediates(
                 consumed += hdr;
                 let len = len as usize;
                 let start = pos + consumed;
-                if start + len > code.len() {
+                if len > code.len() - start {
                     return Err(AlgoError::Avm {
                         message: format!(
                             "pushbytess: need {len} bytes at offset {start}, have {}",
@@ -587,14 +523,6 @@ fn parse_immediates(
                 entries.push(code[start..start + len].to_vec());
                 consumed += len;
             }
-            check_trailing_empty_byte_imm(
-                version,
-                pos,
-                consumed,
-                code.len(),
-                &entries,
-                "pushbytess",
-            )?;
             Ok((Immediates::PushBytess(entries), consumed))
         }
 
@@ -891,81 +819,6 @@ mod tests {
         assert_eq!(
             p.instructions[0].immediates,
             Immediates::ByteBlock(vec![b"foo".to_vec(), vec![0xAB, 0xCD]])
-        );
-    }
-
-    /// At LogicSigVersion >= 13, `bytecblock` must reject an individual byte
-    /// constant exceeding `MAX_STRING_SIZE` (4096 bytes) -- go-algorand PR
-    /// #6692 / `EvalContext.byteImmArgs` (data/transactions/logic/eval.go).
-    #[test]
-    fn test_bytecblock_oversized_constant_rejected_at_v13() {
-        let oversized = vec![0u8; crate::opcode::MAX_STRING_SIZE + 1];
-        let mut code = vec![0x26]; // bytecblock
-        crate::assembler::write_varuint_to_vec(&mut code, 1); // count=1
-        crate::assembler::write_varuint_to_vec(&mut code, oversized.len() as u64);
-        code.extend_from_slice(&oversized);
-
-        let raw = prog(13, &code);
-        let err = parse(&raw).unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains("too big") && msg.contains("4096"),
-            "unexpected error message: {msg}"
-        );
-    }
-
-    /// The same oversized-constant program is accepted below v13: no size
-    /// limit is enforced at parse/execution time pre-v13 (only the
-    /// assembler-time check, which this parse-level test bypasses, applied).
-    #[test]
-    fn test_bytecblock_oversized_constant_allowed_below_v13() {
-        let oversized = vec![0u8; crate::opcode::MAX_STRING_SIZE + 1];
-        let mut code = vec![0x26]; // bytecblock
-        crate::assembler::write_varuint_to_vec(&mut code, 1); // count=1
-        crate::assembler::write_varuint_to_vec(&mut code, oversized.len() as u64);
-        code.extend_from_slice(&oversized);
-
-        let raw = prog(12, &code);
-        let p = parse(&raw).unwrap();
-        assert_eq!(
-            p.instructions[0].immediates,
-            Immediates::ByteBlock(vec![oversized])
-        );
-    }
-
-    /// Same size-limit enforcement applies to `pushbytess` at v13+.
-    #[test]
-    fn test_pushbytess_oversized_constant_rejected_at_v13() {
-        let oversized = vec![0u8; crate::opcode::MAX_STRING_SIZE + 1];
-        let mut code = vec![0x82]; // pushbytess
-        crate::assembler::write_varuint_to_vec(&mut code, 1); // count=1
-        crate::assembler::write_varuint_to_vec(&mut code, oversized.len() as u64);
-        code.extend_from_slice(&oversized);
-
-        let raw = prog(13, &code);
-        let err = parse(&raw).unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains("too big") && msg.contains("4096"),
-            "unexpected error message: {msg}"
-        );
-    }
-
-    /// A `bytecblock` at v13 whose constants are all within the size limit
-    /// still parses fine (the check must not reject valid programs).
-    #[test]
-    fn test_bytecblock_within_limit_allowed_at_v13() {
-        let ok_sized = vec![0u8; crate::opcode::MAX_STRING_SIZE];
-        let mut code = vec![0x26]; // bytecblock
-        crate::assembler::write_varuint_to_vec(&mut code, 1); // count=1
-        crate::assembler::write_varuint_to_vec(&mut code, ok_sized.len() as u64);
-        code.extend_from_slice(&ok_sized);
-
-        let raw = prog(13, &code);
-        let p = parse(&raw).unwrap();
-        assert_eq!(
-            p.instructions[0].immediates,
-            Immediates::ByteBlock(vec![ok_sized])
         );
     }
 
@@ -1411,62 +1264,5 @@ mod tests {
         crate::assembler::write_varuint_to_vec(&mut code, 4); // count=4
         code.extend_from_slice(&[0x00, 0x00, 0x00]); // only 3 entries present
         assert!(parse(&prog(1, &code)).is_err());
-    }
-
-    /// Port of go-algorand's `TestTrailingEmptyByteImm`
-    /// (`data/transactions/logic/eval_test.go`): a `bytecblock`/`pushbytess`
-    /// immediate list whose *final* constant is empty and whose declared
-    /// length ends exactly at the end of the program reproduces a
-    /// historical go-algorand parsing bug at versions before 13
-    /// (`EvalContext.byteImmArgs`, `data/transactions/logic/eval.go`) --
-    /// go-algorand deliberately treats that shape as
-    /// `errShortByteImmArgs` ("const bytes list ran past end of program")
-    /// pre-v13 for determinism on historical chain data, and stopped doing
-    /// so once the v13 fix (`checkByteImmArgs`/`parseByteImmArgs`,
-    /// `data/transactions/logic/assembler.go`) landed. algod-rust parses
-    /// the whole program in a single static pass (see the
-    /// `MAX_STRING_SIZE` comment above `parse`), so go's separate
-    /// Check()-vs-Eval() split collapses into `parse()`'s single return
-    /// value here.
-    #[test]
-    fn test_trailing_empty_byte_imm() {
-        for opcode in [0x26u8 /* bytecblock */, 0x82u8 /* pushbytess */] {
-            // "trailing": a single empty final constant, ending exactly at
-            // the end of the program -- rejected before v13, accepted at
-            // v13+.
-            let trailing_code = vec![opcode, 0x01, 0x00]; // count=1, len=0
-            let pre13 = parse(&prog(12, &trailing_code));
-            assert!(
-                pre13.is_err(),
-                "opcode {opcode:#x}: trailing empty constant must be rejected before v13"
-            );
-            let msg = pre13.unwrap_err().to_string();
-            assert!(
-                msg.contains("ran past end of program"),
-                "opcode {opcode:#x}: unexpected error message: {msg}"
-            );
-
-            let at13 = parse(&prog(13, &trailing_code));
-            assert!(
-                at13.is_ok(),
-                "opcode {opcode:#x}: trailing empty constant must be accepted at v13+: {:?}",
-                at13.err()
-            );
-
-            // "short": the declared length (5) genuinely runs past the end
-            // of the program -- a real overrun, rejected at every version.
-            let short_code = vec![opcode, 0x01, 0x05, 0x01, 0x02]; // count=1, len=5, only 2 bytes follow
-            assert!(parse(&prog(12, &short_code)).is_err());
-            assert!(parse(&prog(13, &short_code)).is_err());
-
-            // "mid": an empty constant that is *not* the final entry --
-            // must parse cleanly at every version even though it too ends
-            // exactly at the program boundary (guards against a naive
-            // "did the list reach exactly the end of the buffer" check
-            // misfiring on a non-trailing empty entry).
-            let mid_code = vec![opcode, 0x02, 0x00, 0x01, 0x61]; // count=2: [], "a"
-            assert!(parse(&prog(12, &mid_code)).is_ok());
-            assert!(parse(&prog(13, &mid_code)).is_ok());
-        }
     }
 }

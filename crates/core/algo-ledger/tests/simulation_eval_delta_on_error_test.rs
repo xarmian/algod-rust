@@ -176,10 +176,10 @@ fn failing_appl_call_preserves_partial_global_state_in_apply_data() {
 }
 
 /// A transaction failing for a reason unrelated to `appl` execution (e.g. an
-/// app call to a nonexistent app) must NOT get a synthesized ApplyData —
+/// app call to a nonexistent app) reports an empty ApplyData, as go does:
 /// there is no EvalDelta to preserve because the program never ran.
 #[test]
-fn failing_appl_call_to_nonexistent_app_has_no_apply_data() {
+fn failing_appl_call_to_nonexistent_app_has_an_empty_apply_data() {
     let sender = Address([0xAA; 32]);
     let mut state = setup_state(sender);
     // No app registered at id 999.
@@ -193,7 +193,7 @@ fn failing_appl_call_to_nonexistent_app_has_no_apply_data() {
     let result = simulate(&mut state, request).expect("simulation returns a result");
     let group = &result.txn_groups[0];
     assert!(group.failure_message.is_some());
-    assert!(group.txn_results[0].apply_data.is_none());
+    assert_eq!(group.txn_results[0].apply_data, Some(Default::default()));
 }
 
 /// A cleanly-rejecting program (returns 0, no runtime error) hits the same

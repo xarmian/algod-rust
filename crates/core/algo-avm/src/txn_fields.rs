@@ -25,7 +25,11 @@
 //! (in algo-ledger) and `LogicSigAvmContext` (in algo-avm).
 
 use algo_error::AlgoError;
-use algo_types::{SignedTransaction, TealValue};
+use algo_types::{Address, AssetParams, BlockHeader, SignedTransaction, TealValue};
+
+use crate::fields::{BlockField, TxnField};
+use crate::machine::AvmValue;
+use crate::ops::helpers::avm_err;
 
 /// Maximum byte string length in the AVM (matches go-algorand `maxStringSize`).
 /// Used for program page chunking.
@@ -42,436 +46,167 @@ pub fn type_enum(txn_type: &str) -> u64 {
         "afrz" => 5,
         "appl" => 6,
         "stpf" => 7,
+        "hb" => 8,
         _ => 0,
     }
 }
 
-/// Read a transaction field value by AVM field index.
-///
-/// This is the shared implementation used by both `LedgerAvmContext` and
-/// `LogicSigAvmContext`.  Fields that depend on ApplyData (Logs, NumLogs,
-/// LastLog, CreatedAssetID, CreatedApplicationID) return empty/zero values
-/// here.  Callers that have ApplyData available (e.g. `LedgerAvmContext`)
-/// should override those fields in their `txn_field` implementation.
+/// The value of `field` in go's `txnFieldToStack`, for the fields that are in
+/// the transaction itself. The caller answers what needs more: `FirstValidTime`
+/// (a block header), `Logs`, `NumLogs` and `LastLog` (the evaluation result),
+/// and a `TxID` that is not the plain one. Array fields take `array_index`.
 pub fn read_txn_field(
     stxn: &SignedTransaction,
     field: u8,
     array_index: Option<usize>,
-    group_index_val: usize,
+    group_index: usize,
 ) -> Result<TealValue, AlgoError> {
-    let txn = &stxn.txn;
-    match field {
-        // Sender
-        0 => Ok(TealValue::Bytes(txn.sender.0.to_vec())),
-        // Fee
-        1 => Ok(TealValue::Uint(txn.fee)),
-        // FirstValid
-        2 => Ok(TealValue::Uint(txn.first_valid.0)),
-        // FirstValidTime — timestamp of block(FirstValid-1). AVM v7+.
-        // Requires block history access, which this field-less helper has no
-        // way to provide. Both real `AvmContext` implementations
-        // (`LedgerAvmContext` in algo-ledger, `LogicSigAvmContext` here)
-        // intercept field 3 *before* delegating to `read_txn_field` and
-        // resolve it via their own block-history source (`block_field`), so
-        // this arm is only reached when no such source was wired in at all
-        // -- matching go-algorand's `NoHeaderLedger.BlockHdr`, which always
-        // errors "no block header access".
-        3 => Err(AlgoError::Avm {
-            message: "no block header access".to_string(),
-        }),
-        // LastValid
-        4 => Ok(TealValue::Uint(txn.last_valid.0)),
-        // Note
-        5 => Ok(TealValue::Bytes(txn.note.to_vec())),
-        // Lease
-        6 => Ok(TealValue::Bytes(txn.lease.to_vec())),
-        // Receiver
-        7 => Ok(TealValue::Bytes(txn.receiver.0.to_vec())),
-        // Amount
-        8 => Ok(TealValue::Uint(txn.amount)),
-        // CloseRemainderTo
-        9 => Ok(TealValue::Bytes(txn.close_remainder_to.0.to_vec())),
-        // VotePK
-        10 => Ok(TealValue::Bytes(
-            txn.vote_pk.as_ref().map(|b| b.to_vec()).unwrap_or_default(),
-        )),
-        // SelectionPK
-        11 => Ok(TealValue::Bytes(
-            txn.selection_pk
-                .as_ref()
-                .map(|b| b.to_vec())
-                .unwrap_or_default(),
-        )),
-        // VoteFirst
-        12 => Ok(TealValue::Uint(txn.vote_first)),
-        // VoteLast
-        13 => Ok(TealValue::Uint(txn.vote_last)),
-        // VoteKeyDilution
-        14 => Ok(TealValue::Uint(txn.vote_key_dilution)),
-        // Type
-        15 => Ok(TealValue::Bytes(txn.txn_type.as_str().as_bytes().to_vec())),
-        // TypeEnum
-        16 => Ok(TealValue::Uint(type_enum(txn.txn_type.as_str()))),
-        // XferAsset
-        17 => Ok(TealValue::Uint(txn.xaid)),
-        // AssetAmount
-        18 => Ok(TealValue::Uint(txn.asset_amount)),
-        // AssetSender
-        19 => Ok(TealValue::Bytes(
-            txn.asset_sender
-                .as_ref()
-                .map(|a| a.0.to_vec())
-                .unwrap_or_else(|| vec![0u8; 32]),
-        )),
-        // AssetReceiver
-        20 => Ok(TealValue::Bytes(
-            txn.asset_receiver
-                .as_ref()
-                .map(|a| a.0.to_vec())
-                .unwrap_or_else(|| vec![0u8; 32]),
-        )),
-        // AssetCloseTo
-        21 => Ok(TealValue::Bytes(
-            txn.asset_close_to
-                .as_ref()
-                .map(|a| a.0.to_vec())
-                .unwrap_or_else(|| vec![0u8; 32]),
-        )),
-        // GroupIndex
-        22 => Ok(TealValue::Uint(group_index_val as u64)),
-        // TxID
-        23 => {
-            // TxID = SHA512/256("TX" || canonical_encode(txn))
-            let digest = algo_codec::compute_txn_id(txn);
-            Ok(TealValue::Bytes(digest.0.to_vec()))
-        }
-        // ApplicationID
-        24 => Ok(TealValue::Uint(txn.application_id)),
-        // OnCompletion
-        25 => Ok(TealValue::Uint(txn.on_completion)),
-        // ApplicationArgs (array)
-        26 => {
-            let args = txn.app_arguments.as_deref().unwrap_or(&[]);
-            match array_index {
-                Some(i) => {
-                    if i >= args.len() {
-                        Err(AlgoError::Avm {
-                            message: format!("invalid ApplicationArgs index {}", i),
-                        })
-                    } else {
-                        let val = args[i].as_ref().map(|b| b.to_vec()).unwrap_or_default();
-                        Ok(TealValue::Bytes(val))
-                    }
-                }
-                None => Ok(TealValue::Uint(args.len() as u64)),
-            }
-        }
-        // NumAppArgs
-        27 => {
-            let args = txn.app_arguments.as_deref().unwrap_or(&[]);
-            Ok(TealValue::Uint(args.len() as u64))
-        }
-        // Accounts (array) — index 0 = sender, 1+ = accounts[i-1]
-        28 => {
-            let accts = txn.accounts.as_deref().unwrap_or(&[]);
-            match array_index {
-                Some(0) => Ok(TealValue::Bytes(txn.sender.0.to_vec())),
-                Some(i) => {
-                    let idx = i - 1;
-                    if idx >= accts.len() {
-                        Err(AlgoError::Avm {
-                            message: format!("invalid Accounts index {}", i),
-                        })
-                    } else {
-                        Ok(TealValue::Bytes(accts[idx].0.to_vec()))
-                    }
-                }
-                None => Ok(TealValue::Uint(accts.len() as u64)),
-            }
-        }
-        // NumAccounts
-        29 => {
-            let accts = txn.accounts.as_deref().unwrap_or(&[]);
-            Ok(TealValue::Uint(accts.len() as u64))
-        }
-        // ApprovalProgram
-        30 => Ok(TealValue::Bytes(
-            txn.approval_program
-                .as_ref()
-                .map(|b| b.to_vec())
-                .unwrap_or_default(),
-        )),
-        // ClearStateProgram
-        31 => Ok(TealValue::Bytes(
-            txn.clear_state_program
-                .as_ref()
-                .map(|b| b.to_vec())
-                .unwrap_or_default(),
-        )),
-        // RekeyTo
-        32 => Ok(TealValue::Bytes(
-            txn.rekey_to
-                .as_ref()
-                .map(|a| a.0.to_vec())
-                .unwrap_or_else(|| vec![0u8; 32]),
-        )),
-        // ConfigAsset
-        33 => Ok(TealValue::Uint(txn.config_asset)),
-        // ConfigAssetTotal
-        34 => Ok(TealValue::Uint(
-            txn.asset_params.as_ref().map(|p| p.total).unwrap_or(0),
-        )),
-        // ConfigAssetDecimals
-        35 => Ok(TealValue::Uint(
-            txn.asset_params
-                .as_ref()
-                .map(|p| p.decimals as u64)
-                .unwrap_or(0),
-        )),
-        // ConfigAssetDefaultFrozen
-        36 => Ok(TealValue::Uint(
-            txn.asset_params
-                .as_ref()
-                .map(|p| p.default_frozen as u64)
-                .unwrap_or(0),
-        )),
-        // ConfigAssetUnitName
-        37 => Ok(TealValue::Bytes(
-            txn.asset_params
-                .as_ref()
-                .map(|p| p.unit_name.clone())
-                .unwrap_or_default(),
-        )),
-        // ConfigAssetName
-        38 => Ok(TealValue::Bytes(
-            txn.asset_params
-                .as_ref()
-                .map(|p| p.asset_name.clone())
-                .unwrap_or_default(),
-        )),
-        // ConfigAssetURL
-        39 => Ok(TealValue::Bytes(
-            txn.asset_params
-                .as_ref()
-                .map(|p| p.url.clone())
-                .unwrap_or_default(),
-        )),
-        // ConfigAssetMetadataHash
-        40 => Ok(TealValue::Bytes(
-            txn.asset_params
-                .as_ref()
-                .and_then(|p| p.metadata_hash.as_ref())
-                .map(|b| b.to_vec())
-                .unwrap_or_default(),
-        )),
-        // ConfigAssetManager
-        41 => Ok(TealValue::Bytes(
-            txn.asset_params
-                .as_ref()
-                .and_then(|p| p.manager.as_ref())
-                .map(|a| a.0.to_vec())
-                .unwrap_or_else(|| vec![0u8; 32]),
-        )),
-        // ConfigAssetReserve
-        42 => Ok(TealValue::Bytes(
-            txn.asset_params
-                .as_ref()
-                .and_then(|p| p.reserve.as_ref())
-                .map(|a| a.0.to_vec())
-                .unwrap_or_else(|| vec![0u8; 32]),
-        )),
-        // ConfigAssetFreeze
-        43 => Ok(TealValue::Bytes(
-            txn.asset_params
-                .as_ref()
-                .and_then(|p| p.freeze.as_ref())
-                .map(|a| a.0.to_vec())
-                .unwrap_or_else(|| vec![0u8; 32]),
-        )),
-        // ConfigAssetClawback
-        44 => Ok(TealValue::Bytes(
-            txn.asset_params
-                .as_ref()
-                .and_then(|p| p.clawback.as_ref())
-                .map(|a| a.0.to_vec())
-                .unwrap_or_else(|| vec![0u8; 32]),
-        )),
-        // FreezeAsset
-        45 => Ok(TealValue::Uint(txn.freeze_asset)),
-        // FreezeAssetAccount
-        46 => Ok(TealValue::Bytes(
-            txn.freeze_account
-                .as_ref()
-                .map(|a| a.0.to_vec())
-                .unwrap_or_else(|| vec![0u8; 32]),
-        )),
-        // FreezeAssetFrozen
-        47 => Ok(TealValue::Uint(txn.asset_frozen as u64)),
-        // Assets (foreign assets array)
-        48 => {
-            let assets = txn.foreign_assets.as_deref().unwrap_or(&[]);
-            match array_index {
-                Some(i) => {
-                    if i >= assets.len() {
-                        Err(AlgoError::Avm {
-                            message: format!("invalid Assets index {}", i),
-                        })
-                    } else {
-                        Ok(TealValue::Uint(assets[i]))
-                    }
-                }
-                None => Ok(TealValue::Uint(assets.len() as u64)),
-            }
-        }
-        // NumAssets
-        49 => {
-            let assets = txn.foreign_assets.as_deref().unwrap_or(&[]);
-            Ok(TealValue::Uint(assets.len() as u64))
-        }
-        // Applications (foreign apps array) — index 0 = current app ID, 1+ = foreign_apps[i-1]
-        50 => {
-            let apps = txn.foreign_apps.as_deref().unwrap_or(&[]);
-            match array_index {
-                Some(0) => Ok(TealValue::Uint(txn.application_id)),
-                Some(i) => {
-                    let idx = i - 1;
-                    if idx >= apps.len() {
-                        Err(AlgoError::Avm {
-                            message: format!("invalid Applications index {}", i),
-                        })
-                    } else {
-                        Ok(TealValue::Uint(apps[idx]))
-                    }
-                }
-                None => Ok(TealValue::Uint(apps.len() as u64)),
-            }
-        }
-        // NumApplications
-        51 => {
-            let apps = txn.foreign_apps.as_deref().unwrap_or(&[]);
-            Ok(TealValue::Uint(apps.len() as u64))
-        }
-        // GlobalNumUint
-        52 => Ok(TealValue::Uint(
-            txn.global_state_schema
-                .as_ref()
-                .map(|s| s.num_uint)
-                .unwrap_or(0),
-        )),
-        // GlobalNumByteSlice
-        53 => Ok(TealValue::Uint(
-            txn.global_state_schema
-                .as_ref()
-                .map(|s| s.num_byte_slice)
-                .unwrap_or(0),
-        )),
-        // LocalNumUint
-        54 => Ok(TealValue::Uint(
-            txn.local_state_schema
-                .as_ref()
-                .map(|s| s.num_uint)
-                .unwrap_or(0),
-        )),
-        // LocalNumByteSlice
-        55 => Ok(TealValue::Uint(
-            txn.local_state_schema
-                .as_ref()
-                .map(|s| s.num_byte_slice)
-                .unwrap_or(0),
-        )),
-        // ExtraProgramPages
-        56 => Ok(TealValue::Uint(txn.extra_program_pages as u64)),
-        // Nonparticipation
-        57 => Ok(TealValue::Uint(txn.non_participation as u64)),
-        // Logs (array) — requires ApplyData; return empty in base implementation.
-        // Callers with eval delta access should override txn_field for these.
-        58 => match array_index {
-            Some(i) => Err(AlgoError::Avm {
-                message: format!("invalid Logs index {}", i),
-            }),
-            None => Ok(TealValue::Uint(0)),
-        },
-        // NumLogs
-        59 => Ok(TealValue::Uint(0)),
-        // CreatedAssetID (from ApplyData)
-        60 => Ok(TealValue::Uint(stxn.apply_data_config_asset)),
-        // CreatedApplicationID (from ApplyData)
-        61 => Ok(TealValue::Uint(stxn.apply_data_application_id)),
-        // LastLog — requires ApplyData; return empty bytes in base implementation.
-        62 => Ok(TealValue::Bytes(Vec::new())),
-        // StateProofPK
-        63 => Ok(TealValue::Bytes(
-            txn.state_proof_pk
-                .as_ref()
-                .map(|b| b.to_vec())
-                .unwrap_or_default(),
-        )),
-        // ApprovalProgramPages (array)
-        64 => {
-            let program = txn
-                .approval_program
-                .as_ref()
-                .map(|b| b.as_slice())
-                .unwrap_or(&[]);
-            let page_count = program.len().div_ceil(MAX_STRING_SIZE);
-            match array_index {
-                Some(i) => {
-                    if i >= page_count {
-                        Err(AlgoError::Avm {
-                            message: format!("invalid ApprovalProgramPages index {i}"),
-                        })
-                    } else {
-                        let first = i * MAX_STRING_SIZE;
-                        let last = (first + MAX_STRING_SIZE).min(program.len());
-                        Ok(TealValue::Bytes(program[first..last].to_vec()))
-                    }
-                }
-                None => Ok(TealValue::Uint(page_count as u64)),
-            }
-        }
-        // NumApprovalProgramPages
-        65 => {
-            let len = txn.approval_program.as_ref().map(|b| b.len()).unwrap_or(0);
-            Ok(TealValue::Uint(len.div_ceil(MAX_STRING_SIZE) as u64))
-        }
-        // ClearStateProgramPages (array)
-        66 => {
-            let program = txn
-                .clear_state_program
-                .as_ref()
-                .map(|b| b.as_slice())
-                .unwrap_or(&[]);
-            let page_count = program.len().div_ceil(MAX_STRING_SIZE);
-            match array_index {
-                Some(i) => {
-                    if i >= page_count {
-                        Err(AlgoError::Avm {
-                            message: format!("invalid ClearStateProgramPages index {i}"),
-                        })
-                    } else {
-                        let first = i * MAX_STRING_SIZE;
-                        let last = (first + MAX_STRING_SIZE).min(program.len());
-                        Ok(TealValue::Bytes(program[first..last].to_vec()))
-                    }
-                }
-                None => Ok(TealValue::Uint(page_count as u64)),
-            }
-        }
-        // NumClearStateProgramPages
-        67 => {
-            let len = txn
-                .clear_state_program
-                .as_ref()
-                .map(|b| b.len())
-                .unwrap_or(0);
-            Ok(TealValue::Uint(len.div_ceil(MAX_STRING_SIZE) as u64))
-        }
-        // RejectVersion — AVM v12+.
-        68 => Ok(TealValue::Uint(txn.reject_version)),
-        _ => Err(AlgoError::Avm {
-            message: format!("unknown TxnField index: {field}"),
-        }),
+    fn address(a: &Option<Address>) -> TealValue {
+        TealValue::Bytes(a.unwrap_or_default().0.to_vec())
     }
+    fn bytes(b: Option<&[u8]>) -> TealValue {
+        TealValue::Bytes(b.unwrap_or_default().to_vec())
+    }
+    fn count<T>(list: &Option<Vec<T>>) -> TealValue {
+        TealValue::Uint(list.as_ref().map_or(0, Vec::len) as u64)
+    }
+    let field =
+        TxnField::from_u8(field).ok_or_else(|| avm_err(format!("invalid txn field {field}")))?;
+    let index = array_index.unwrap_or(0);
+    let invalid_index = || avm_err(format!("invalid {field} index {index}"));
+
+    let txn = &stxn.txn;
+    let no_params = AssetParams::default();
+    let params = txn.asset_params.as_ref().unwrap_or(&no_params);
+    let global = txn.global_state_schema.clone().unwrap_or_default();
+    let local = txn.local_state_schema.clone().unwrap_or_default();
+    let approval = txn.approval_program.as_ref().map(|b| b.as_slice());
+    let clear = txn.clear_state_program.as_ref().map(|b| b.as_slice());
+    let pages = |program: Option<&[u8]>| {
+        TealValue::Uint(program.map_or(0, |p| p.len().div_ceil(MAX_STRING_SIZE)) as u64)
+    };
+    let page = |program: Option<&[u8]>| {
+        let page = program.and_then(|p| p.chunks(MAX_STRING_SIZE).nth(index));
+        Ok::<_, AlgoError>(bytes(Some(page.ok_or_else(invalid_index)?)))
+    };
+
+    Ok(match field {
+        TxnField::Sender => TealValue::Bytes(txn.sender.0.to_vec()),
+        TxnField::Fee => TealValue::Uint(txn.fee),
+        TxnField::FirstValid => TealValue::Uint(txn.first_valid.0),
+        TxnField::LastValid => TealValue::Uint(txn.last_valid.0),
+        TxnField::Note => TealValue::Bytes(txn.note.to_vec()),
+        TxnField::Lease => TealValue::Bytes(txn.lease.to_vec()),
+        TxnField::Receiver => TealValue::Bytes(txn.receiver.0.to_vec()),
+        TxnField::Amount => TealValue::Uint(txn.amount),
+        TxnField::CloseRemainderTo => TealValue::Bytes(txn.close_remainder_to.0.to_vec()),
+        TxnField::VotePK => bytes(Some(&txn.vote_pk.unwrap_or([0; 32]))),
+        TxnField::SelectionPK => bytes(Some(&txn.selection_pk.unwrap_or([0; 32]))),
+        TxnField::StateProofPK => bytes(Some(&txn.state_proof_pk.unwrap_or([0; 64]))),
+        TxnField::VoteFirst => TealValue::Uint(txn.vote_first),
+        TxnField::VoteLast => TealValue::Uint(txn.vote_last),
+        TxnField::VoteKeyDilution => TealValue::Uint(txn.vote_key_dilution),
+        TxnField::Nonparticipation => TealValue::Uint(txn.non_participation.into()),
+        TxnField::Type => bytes(Some(txn.txn_type.as_str().as_bytes())),
+        TxnField::TypeEnum => TealValue::Uint(type_enum(txn.txn_type.as_str())),
+        TxnField::XferAsset => TealValue::Uint(txn.xaid),
+        TxnField::AssetAmount => TealValue::Uint(txn.asset_amount),
+        TxnField::AssetSender => address(&txn.asset_sender),
+        TxnField::AssetReceiver => address(&txn.asset_receiver),
+        TxnField::AssetCloseTo => address(&txn.asset_close_to),
+        TxnField::GroupIndex => TealValue::Uint(group_index as u64),
+        TxnField::TxID => TealValue::Bytes(algo_codec::compute_txn_id(txn).0.to_vec()),
+        TxnField::ApplicationID => TealValue::Uint(txn.application_id),
+        TxnField::OnCompletion => TealValue::Uint(txn.on_completion),
+        TxnField::RejectVersion => TealValue::Uint(txn.reject_version),
+        TxnField::ApplicationArgs => {
+            let arg = txn.app_arguments.as_ref().and_then(|args| args.get(index));
+            bytes(
+                arg.ok_or_else(invalid_index)?
+                    .as_ref()
+                    .map(|b| b.as_slice()),
+            )
+        }
+        TxnField::NumAppArgs => count(&txn.app_arguments),
+        TxnField::Accounts if index == 0 => TealValue::Bytes(txn.sender.0.to_vec()),
+        TxnField::Accounts => {
+            let account = txn.accounts.as_ref().and_then(|a| a.get(index - 1));
+            TealValue::Bytes(account.ok_or_else(invalid_index)?.0.to_vec())
+        }
+        TxnField::NumAccounts => count(&txn.accounts),
+        TxnField::Assets => {
+            let asset = txn.foreign_assets.as_ref().and_then(|a| a.get(index));
+            TealValue::Uint(*asset.ok_or_else(invalid_index)?)
+        }
+        TxnField::NumAssets => count(&txn.foreign_assets),
+        TxnField::Applications if index == 0 => TealValue::Uint(txn.application_id),
+        TxnField::Applications => {
+            let app = txn.foreign_apps.as_ref().and_then(|a| a.get(index - 1));
+            TealValue::Uint(*app.ok_or_else(invalid_index)?)
+        }
+        TxnField::NumApplications => count(&txn.foreign_apps),
+        TxnField::GlobalNumUint => TealValue::Uint(global.num_uint),
+        TxnField::GlobalNumByteSlice => TealValue::Uint(global.num_byte_slice),
+        TxnField::LocalNumUint => TealValue::Uint(local.num_uint),
+        TxnField::LocalNumByteSlice => TealValue::Uint(local.num_byte_slice),
+        TxnField::ApprovalProgram => bytes(approval),
+        TxnField::ClearStateProgram => bytes(clear),
+        TxnField::ApprovalProgramPages => page(approval)?,
+        TxnField::NumApprovalProgramPages => pages(approval),
+        TxnField::ClearStateProgramPages => page(clear)?,
+        TxnField::NumClearStateProgramPages => pages(clear),
+        TxnField::ExtraProgramPages => TealValue::Uint(txn.extra_program_pages.into()),
+        TxnField::RekeyTo => address(&txn.rekey_to),
+        TxnField::ConfigAsset => TealValue::Uint(txn.config_asset),
+        TxnField::ConfigAssetTotal => TealValue::Uint(params.total),
+        TxnField::ConfigAssetDecimals => TealValue::Uint(params.decimals.into()),
+        TxnField::ConfigAssetDefaultFrozen => TealValue::Uint(params.default_frozen.into()),
+        TxnField::ConfigAssetUnitName => TealValue::Bytes(params.unit_name.clone()),
+        TxnField::ConfigAssetName => TealValue::Bytes(params.asset_name.clone()),
+        TxnField::ConfigAssetURL => TealValue::Bytes(params.url.clone()),
+        TxnField::ConfigAssetMetadataHash => bytes(Some(&params.metadata_hash.unwrap_or([0; 32]))),
+        TxnField::ConfigAssetManager => address(&params.manager),
+        TxnField::ConfigAssetReserve => address(&params.reserve),
+        TxnField::ConfigAssetFreeze => address(&params.freeze),
+        TxnField::ConfigAssetClawback => address(&params.clawback),
+        TxnField::FreezeAsset => TealValue::Uint(txn.freeze_asset),
+        TxnField::FreezeAssetAccount => address(&txn.freeze_account),
+        TxnField::FreezeAssetFrozen => TealValue::Uint(txn.asset_frozen.into()),
+        TxnField::CreatedAssetID => TealValue::Uint(stxn.apply_data_config_asset),
+        TxnField::CreatedApplicationID => TealValue::Uint(stxn.apply_data_application_id),
+        TxnField::FirstValidTime | TxnField::Logs | TxnField::NumLogs | TxnField::LastLog => {
+            return Err(avm_err(format!("{field} is not in the transaction")))
+        }
+    })
+}
+
+/// The value `block <field>` pushes from the header of `round` (go's `opBlock`,
+/// `data/transactions/logic/eval.go`), in both run modes.
+pub fn read_block_field(
+    hdr: &BlockHeader,
+    round: u64,
+    field: BlockField,
+) -> Result<AvmValue, AlgoError> {
+    Ok(match field {
+        BlockField::BlkSeed => AvmValue::Bytes(hdr.seed.to_vec()),
+        BlockField::BlkTimestamp => {
+            AvmValue::Uint64(u64::try_from(hdr.timestamp).map_err(|_| AlgoError::Avm {
+                message: format!("block({round}) timestamp {} < 0", hdr.timestamp),
+            })?)
+        }
+        BlockField::BlkProposer => AvmValue::Bytes(hdr.proposer.0.to_vec()),
+        BlockField::BlkFeesCollected => AvmValue::Uint64(hdr.fees_collected),
+        BlockField::BlkBonus => AvmValue::Uint64(hdr.bonus),
+        BlockField::BlkBranch => AvmValue::Bytes(hdr.branch.to_vec()),
+        BlockField::BlkFeeSink => AvmValue::Bytes(hdr.fee_sink.0.to_vec()),
+        BlockField::BlkProtocol => AvmValue::Bytes(hdr.current_protocol.as_bytes().to_vec()),
+        BlockField::BlkTxnCounter => AvmValue::Uint64(hdr.txn_counter),
+        BlockField::BlkProposerPayout => AvmValue::Uint64(hdr.proposer_payout),
+        BlockField::BlkBranch512 => AvmValue::Bytes(hdr.prev512.to_vec()),
+        BlockField::BlkSha512_256TxnCommitment => AvmValue::Bytes(hdr.txn_commitment.to_vec()),
+        BlockField::BlkSha256TxnCommitment => AvmValue::Bytes(hdr.txn256.to_vec()),
+        BlockField::BlkSha512TxnCommitment => AvmValue::Bytes(hdr.txn512.to_vec()),
+    })
 }
 
 /// Check that `round` falls within the window of block history the
@@ -497,14 +232,11 @@ pub fn check_available_round(
     last_valid: u64,
     max_txn_life: u64,
 ) -> Result<u64, AlgoError> {
-    let mut first_avail = last_valid.saturating_sub(max_txn_life).saturating_sub(1);
-    if first_avail > last_valid || first_avail == 0 {
-        first_avail = 1;
-    }
-    let mut last_avail = first_valid.saturating_sub(1);
-    if last_avail > first_valid {
-        last_avail = 0;
-    }
+    let first_avail = last_valid
+        .saturating_sub(max_txn_life)
+        .saturating_sub(1)
+        .max(1);
+    let last_avail = first_valid.saturating_sub(1);
     if first_avail > round || round > last_avail {
         return Err(AlgoError::Avm {
             message: format!(

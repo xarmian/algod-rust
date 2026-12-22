@@ -25,10 +25,13 @@ use algo_error::AlgoError;
 
 use crate::bytecode::Instruction;
 use crate::context::AvmContext;
-use crate::fields::{AcctParamsField, AppParamsField, AssetHoldingField, AssetParamsField};
+use crate::fields::{
+    AcctParamsField, AppParamsField, AssetHoldingField, AssetParamsField, BlockField,
+    VoterParamsField,
+};
 use crate::machine::{AvmMachine, AvmValue};
 
-use super::helpers::{avm_to_teal, get_uint8, get_uint8_pair, teal_to_avm};
+use super::helpers::{avm_err, avm_to_teal, get_uint8, get_uint8_pair, teal_to_avm};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -66,8 +69,7 @@ fn resolve_account_bytes(value: AvmValue, ctx: &dyn AvmContext) -> Result<[u8; 3
             Ok(addr)
         }
         _ => Err(AlgoError::Avm {
-            message: "invalid account reference: expected uint64 index or 32-byte address"
-                .to_string(),
+            message: "not an address".to_string(),
         }),
     }
 }
@@ -253,8 +255,7 @@ fn resolve_account(value: AvmValue, ctx: &dyn AvmContext) -> Result<[u8; 32], Al
             Ok(addr)
         }
         _ => Err(AlgoError::Avm {
-            message: "invalid account reference: expected uint64 index or 32-byte address"
-                .to_string(),
+            message: "not an address".to_string(),
         }),
     }
 }
@@ -299,8 +300,7 @@ fn resolve_mutable_account(
             })
         }
         _ => Err(AlgoError::Avm {
-            message: "invalid account reference: expected uint64 index or 32-byte address"
-                .to_string(),
+            message: "not an address".to_string(),
         }),
     }
 }
@@ -495,8 +495,11 @@ pub fn op_asset_holding_get(
     ctx: &dyn AvmContext,
 ) -> Result<(), AlgoError> {
     let field_byte = get_uint8(instruction)?;
-    // Validate field.
-    let _field = AssetHoldingField::from_u8(field_byte)?;
+    if AssetHoldingField::from_u8(field_byte).is_none() {
+        return Err(avm_err(format!(
+            "invalid asset_holding_get field {field_byte}"
+        )));
+    }
     let asset_id_raw = machine.pop_uint()?;
     let acct_val = machine.pop()?;
     let (addr, asset_id) = holding_reference(machine.version, ctx, acct_val, asset_id_raw)?;
@@ -513,12 +516,10 @@ pub fn op_asset_params_get(
     ctx: &dyn AvmContext,
 ) -> Result<(), AlgoError> {
     let field_byte = get_uint8(instruction)?;
-    let field = AssetParamsField::from_u8(field_byte)?;
-    // Matches go-algorand's opAssetParamsGet: `fs.version > cx.version`.
-    if field.version() > machine.version {
-        return Err(AlgoError::Avm {
-            message: format!("invalid asset_params_get field {field_byte}"),
-        });
+    if AssetParamsField::from_u8(field_byte).is_none_or(|f| f.version() > machine.version) {
+        return Err(avm_err(format!(
+            "invalid asset_params_get field {field_byte}"
+        )));
     }
     let asset_id_raw = machine.pop_uint()?;
     let asset_id = ctx.resolve_asset(asset_id_raw)?;
@@ -535,21 +536,11 @@ pub fn op_app_params_get(
     ctx: &dyn AvmContext,
 ) -> Result<(), AlgoError> {
     let field_byte = get_uint8(instruction)?;
-
-    // Matches go-algorand's opAppParamsGet exactly (eval.go):
-    //   fs, ok := appParamsFieldSpecByField(paramField)
-    //   if !ok || fs.version > cx.version { error }
-    // Below foreignBoxVersion this is a no-op for every currently-defined
-    // field (all have version <= 5, the opcode's own gate), but AppVersion
-    // (v12)/AppSizeSponsor/AppForeignBoxReads/AppFamilyBoxAccess (v13) now
-    // need it to reject reads from a lower-versioned program.
-    let field = AppParamsField::from_u8(field_byte)?;
-    if field.version() > machine.version {
-        return Err(AlgoError::Avm {
-            message: format!("invalid app_params_get field {field_byte}"),
-        });
+    if AppParamsField::from_u8(field_byte).is_none_or(|f| f.version() > machine.version) {
+        return Err(avm_err(format!(
+            "invalid app_params_get field {field_byte}"
+        )));
     }
-
     let app_id_raw = machine.pop_uint()?;
     let app_id = ctx.resolve_app(app_id_raw)?;
     let (value, exists) = ctx.app_params_get(app_id, field_byte)?;
@@ -570,29 +561,16 @@ pub fn op_app_params_set(
     ctx: &mut dyn AvmContext,
 ) -> Result<(), AlgoError> {
     let field_byte = get_uint8(instruction)?;
-    let field = match AppParamsField::from_u8(field_byte) {
-        Ok(f) if f.set_version() != 0 && f.set_version() <= machine.version => f,
-        _ => {
-            return Err(AlgoError::Avm {
-                message: format!("invalid app_params_set field {field_byte}"),
-            });
-        }
-    };
+    let field = AppParamsField::from_u8(field_byte)
+        .filter(|f| f.set_version() != 0 && f.set_version() <= machine.version)
+        .ok_or_else(|| avm_err(format!("invalid app_params_set field {field_byte}")))?;
 
     let arg = machine.pop_uint()?;
     let app_id = ctx.current_app_id();
     match field {
         AppParamsField::AppForeignBoxReads => ctx.set_foreign_box_reads(app_id, arg != 0),
-        AppParamsField::AppFamilyBoxAccess => ctx.set_family_box_access(app_id, arg != 0),
-        // Unreachable with the current field table: every other field has
-        // `set_version() == 0`, which is already rejected above as
-        // "invalid app_params_set field N" before reaching this match.
-        // Kept as defensive coverage (mirrors go-algorand's own switch
-        // default), matching go's text for a field whose `setVersion` is
-        // someday made nonzero without a dispatch arm added here.
-        _ => Err(AlgoError::Avm {
-            message: format!("immutable app_params_set field {field}"),
-        }),
+        // The other field with a `set_version`.
+        _ => ctx.set_family_box_access(app_id, arg != 0),
     }
 }
 
@@ -604,15 +582,13 @@ pub fn op_acct_params_get(
     ctx: &dyn AvmContext,
 ) -> Result<(), AlgoError> {
     let field_byte = get_uint8(instruction)?;
-    let field = AcctParamsField::from_u8(field_byte)?;
-    // Matches go-algorand's opAcctParamsGet: `fs.version > cx.version`.
-    if field.version() > machine.version {
-        return Err(AlgoError::Avm {
-            message: format!("invalid acct_params_get field {field_byte}"),
-        });
-    }
     let acct_val = machine.pop()?;
     let addr = resolve_account(acct_val, ctx)?;
+    if AcctParamsField::from_u8(field_byte).is_none_or(|f| f.version() > machine.version) {
+        return Err(avm_err(format!(
+            "invalid acct_params_get field {field_byte}"
+        )));
+    }
     let (value, exists) = ctx.acct_params_get(&addr, field_byte)?;
     machine.push(teal_to_avm(value))?;
     machine.push(AvmValue::Uint64(if exists { 1 } else { 0 }))
@@ -643,7 +619,7 @@ pub fn op_gload(
     ctx: &dyn AvmContext,
 ) -> Result<(), AlgoError> {
     let (group_index, slot) = get_uint8_pair(instruction)?;
-    let value = ctx.gload("gload", group_index as usize, slot)?;
+    let value = ctx.gload("gload", group_index as usize, slot.into())?;
     machine.push(teal_to_avm(value))
 }
 
@@ -655,7 +631,7 @@ pub fn op_gloads(
 ) -> Result<(), AlgoError> {
     let slot = get_uint8(instruction)?;
     let group_index = machine.pop_uint()? as usize;
-    let value = ctx.gload("gloads", group_index, slot)?;
+    let value = ctx.gload("gloads", group_index, slot.into())?;
     machine.push(teal_to_avm(value))
 }
 
@@ -668,12 +644,7 @@ pub fn op_gloadss(
 ) -> Result<(), AlgoError> {
     let slot_raw = machine.pop_uint()?;
     let group_index_raw = machine.pop_uint()?;
-    if slot_raw >= 256 {
-        return Err(AlgoError::Avm {
-            message: format!("gloadss scratch index >= 256 ({})", slot_raw),
-        });
-    }
-    let value = ctx.gload("gloadss", group_index_raw as usize, slot_raw as u8)?;
+    let value = ctx.gload("gloadss", group_index_raw as usize, slot_raw)?;
     machine.push(teal_to_avm(value))
 }
 
@@ -723,16 +694,14 @@ pub fn op_block(
     instruction: &Instruction,
     ctx: &dyn AvmContext,
 ) -> Result<(), AlgoError> {
+    let round = ctx.available_round(machine.pop_uint()?)?;
     let field_byte = get_uint8(instruction)?;
-    // Validate the field index is a known BlockField
-    let field = crate::fields::BlockField::from_u8(field_byte)?;
-    // Matches go-algorand's opBlock: `fs.version > cx.version`.
-    if field.version() > machine.version {
-        return Err(AlgoError::Avm {
-            message: format!("invalid block field {field_byte}"),
-        });
+    if BlockField::from_u8(field_byte).is_none_or(|f| f.version() > machine.version) {
+        return Err(avm_err(format!(
+            "invalid block field {}",
+            BlockField::GROUP.display(field_byte)
+        )));
     }
-    let round = machine.pop_uint()?;
     let value = ctx.block_field(round, field_byte)?;
     machine.push(value)
 }
@@ -1013,6 +982,9 @@ pub fn op_voter_params_get(
     let field = get_uint8(instruction)?;
     let acct_val = machine.pop()?;
     let account = resolve_account(acct_val, ctx)?;
+    if VoterParamsField::from_u8(field).is_none() {
+        return Err(avm_err(format!("invalid voter_params_get field {field}")));
+    }
     let (value, exists) = ctx.voter_params_get(&account, field)?;
     machine.push(teal_to_avm(value))?;
     machine.push(AvmValue::Uint64(u64::from(exists)))
@@ -1080,7 +1052,6 @@ mod tests {
         /// Block fields: (round, field) -> AvmValue
         block_fields: HashMap<(u64, u8), AvmValue>,
         /// Group size override (for gaid tests).
-        group_size_val: usize,
         /// Group index of the current transaction (for gaid tests).
         group_index_val: usize,
         /// Box storage: (name) -> contents
@@ -1140,7 +1111,6 @@ mod tests {
                 group_scratch: HashMap::new(),
                 created_ids: HashMap::new(),
                 block_fields: HashMap::new(),
-                group_size_val: 1,
                 group_index_val: 0,
                 boxes: HashMap::new(),
                 foreign_box_reads: HashMap::new(),
@@ -1157,10 +1127,6 @@ mod tests {
     }
 
     impl AvmContext for TestStateContext {
-        fn group_size(&self) -> usize {
-            self.group_size_val
-        }
-
         fn group_index(&self) -> usize {
             self.group_index_val
         }
@@ -1361,10 +1327,10 @@ mod tests {
             &self,
             op_name: &str,
             group_index: usize,
-            slot: u8,
+            slot: u64,
         ) -> Result<TealValue, AlgoError> {
             self.group_scratch
-                .get(&(group_index, slot))
+                .get(&(group_index, slot as u8))
                 .cloned()
                 .ok_or_else(|| AlgoError::Avm {
                     message: format!(
@@ -3181,7 +3147,7 @@ mod tests {
         let result = m.step(&mut ctx);
         assert!(result.is_err());
         let msg = format!("{}", result.unwrap_err());
-        assert!(msg.contains("invalid account reference"), "got: {msg}");
+        assert!(msg.contains("not an address"), "got: {msg}");
     }
 
     // -----------------------------------------------------------------------
@@ -3231,7 +3197,6 @@ mod tests {
     #[test]
     fn test_gaid() {
         let mut ctx = TestStateContext::new(100);
-        ctx.group_size_val = 3;
         ctx.group_index_val = 2;
         ctx.created_ids.insert(0, 42);
         // gaid 0 (immediate group_index=0)
@@ -3247,7 +3212,6 @@ mod tests {
     #[test]
     fn test_gaid_not_found() {
         let mut ctx = TestStateContext::new(100);
-        ctx.group_size_val = 3;
         ctx.group_index_val = 2;
         // No created IDs inserted
         let code = vec![0x3c, 0x00];
@@ -3263,7 +3227,6 @@ mod tests {
     #[test]
     fn test_gaids() {
         let mut ctx = TestStateContext::new(100);
-        ctx.group_size_val = 3;
         ctx.group_index_val = 2;
         ctx.created_ids.insert(1, 999);
         // pushint 1, gaids (pop group_index=1)
@@ -3279,7 +3242,6 @@ mod tests {
     #[test]
     fn test_gaids_not_found() {
         let mut ctx = TestStateContext::new(100);
-        ctx.group_size_val = 3;
         ctx.group_index_val = 2;
         // pushint 0, gaids
         let code = vec![0x81, 0x00, 0x3d];
@@ -3324,23 +3286,6 @@ mod tests {
         step_n(&mut m, &mut ctx, 3).unwrap();
         assert_eq!(m.stack.len(), 1);
         assert_eq!(m.stack[0], AvmValue::Bytes(b"hello".to_vec()));
-    }
-
-    #[test]
-    fn test_gloadss_slot_too_large() {
-        let mut ctx = TestStateContext::new(100);
-        // pushint 0 (group_index), pushint 256 (slot >= 256 -> error), gloadss
-        // 256 = 0x80 0x02 in varuint encoding
-        let code = vec![0x81, 0x80, 0x02, 0x81, 0x00, 0x4c, 0xc4]; // pushint 256, pushint 0, swap, gloadss
-        let raw = prog(8, &code);
-        let program = bytecode::parse(&raw).unwrap();
-        let mut m = AvmMachine::new(program, ExecMode::Application, 20000);
-        // pushint 256, pushint 0, swap (now stack = [0, 256])
-        step_n(&mut m, &mut ctx, 3).unwrap();
-        let result = m.step(&mut ctx); // gloadss
-        assert!(result.is_err());
-        let msg = format!("{}", result.unwrap_err());
-        assert!(msg.contains("scratch index >= 256"), "got: {msg}");
     }
 
     // -----------------------------------------------------------------------

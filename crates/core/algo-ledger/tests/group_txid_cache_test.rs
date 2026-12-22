@@ -43,7 +43,7 @@ fn app0_program() -> Vec<u8> {
     // itxn_begin; int pay; itxn_field TypeEnum; byte <rcv>; itxn_field
     // Receiver; itxn_submit; itxn TxID; log;
     // int 1; return
-    let mut c = vec![0x05, 0xb1, 0x81, 0x01, 0xb2, 16, 0x80, 32];
+    let mut c = vec![0x06, 0xb1, 0x81, 0x01, 0xb2, 16, 0x80, 32];
     c.extend([0xBB; 32]);
     c.extend([0xb2, 7, 0xb3, 0xb4, 23, 0xb0, 0x81, 0x01, 0x43]);
     c
@@ -51,7 +51,7 @@ fn app0_program() -> Vec<u8> {
 
 fn app1_program() -> Vec<u8> {
     // gtxn 0 TxID; log; int 1; return
-    vec![0x05, 0x33, 0, 23, 0xb0, 0x81, 0x01, 0x43]
+    vec![0x06, 0x33, 0, 23, 0xb0, 0x81, 0x01, 0x43]
 }
 
 fn seed(store: &mut LedgerState, id: u64, program: Vec<u8>) {
@@ -60,7 +60,7 @@ fn seed(store: &mut LedgerState, id: u64, program: Vec<u8>) {
         AppParams {
             creator: Address([1u8; 32]),
             approval_program: program,
-            clear_state_program: vec![0x05, 0x81, 0x01],
+            clear_state_program: vec![0x06, 0x81, 0x01],
             global_state: BTreeMap::new(),
             local_state_schema: StateSchema::default(),
             global_state_schema: StateSchema::default(),

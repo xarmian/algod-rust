@@ -284,8 +284,7 @@ fn test_branch_offset_requiring_two_or_more_varint_bytes() {
 ///                                    not an instruction start)
 ///   2: 0x42 0x01   b, varint=-1     (2 bytes: opcode_pos=2, target=2-1=1)
 ///
-/// Both the static validator (`validator::check_program`) and actual
-/// execution must reject this.
+/// Both the static check and the evaluation must reject this.
 #[test]
 fn test_back_branch_not_aligned_to_instruction_start_errors() {
     let code: &[u8] = &[
@@ -302,23 +301,22 @@ fn test_back_branch_not_aligned_to_instruction_start_errors() {
     let err = run_program(13, code).unwrap_err();
     let msg = err.to_string();
     assert!(
-        msg.contains("does not match any instruction") || msg.contains("not"),
+        msg.contains("is not an aligned instruction"),
         "expected a misaligned-branch-target error, got: {msg}"
     );
 
-    // Static validation must also reject it.
+    // The static check refuses it first, for a program from outside.
     let mut raw = vec![13u8];
     raw.extend_from_slice(code);
-    let program = parse(&raw).unwrap();
-    let validation = algo_avm::validator::check_program(
-        &program,
-        algo_avm::opcode::Mode::LogicSig,
-        raw.len(),
-        0,
-    );
-    assert!(
-        validation.is_err(),
-        "static validator should also reject a back-jump into the middle of an instruction"
+    let params = algo_avm::check::CheckParams {
+        logic_sig_version: 13,
+        min_avm_version: 0,
+        budget: 20_000,
+        tx_access: false,
+    };
+    assert_eq!(
+        algo_avm::check::logicsig_static_check(&raw, &params).as_deref(),
+        Some("pc=  3 back branch target 2 is not an aligned instruction")
     );
 }
 

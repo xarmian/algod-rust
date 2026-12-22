@@ -72,7 +72,7 @@ pub mod go_msgp {
         read_address_go_compat, read_bool, read_bounded_string, read_bytes_go_compat,
         read_fixed_array_into, read_fixed_bytes_go_compat, read_fixed_bytes_into_go_compat,
         read_go_array_header, read_key_bytes, read_map_len, read_slice_into, read_str_bytes,
-        read_string, read_u64, read_u8_val, skip_value, struct_keys, struct_keys_with,
+        read_string, read_u32, read_u64, read_u8_val, skip_value, struct_keys, struct_keys_with,
         DecodeSession, StructKeys, ED25519_PUBLIC_KEY_SIZE, ED25519_SIGNATURE_SIZE,
         ENCODED_MAX_ACCOUNTS, ENCODED_MAX_APPLICATION_ARGS, ENCODED_MAX_BOXES,
         ENCODED_MAX_FOREIGN_APPS, ENCODED_MAX_FOREIGN_ASSETS, EVAL_MAX_ARGS,

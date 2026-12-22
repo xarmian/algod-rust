@@ -313,16 +313,6 @@ pub trait OverlayBase {
     ) -> Result<Option<Vec<u8>>, AlgoError>;
     fn base_get_voters_snapshot(&self, round: u64) -> Result<Option<(Vec<u8>, u64)>, AlgoError>;
     fn base_online_accounts(&self) -> Vec<(Address, AccountData)>;
-    fn base_for_each_online_account_ordered(
-        &self,
-        visit: &mut dyn FnMut(Address, AccountData) -> bool,
-    );
-    fn base_for_each_knock_offline_candidate_ordered(
-        &self,
-        round: u64,
-        challenge_round: u64,
-        visit: &mut dyn FnMut(Address, AccountData) -> bool,
-    );
     fn base_voter_agreement_data_at_round(
         &self,
         round: u64,
@@ -393,20 +383,6 @@ impl OverlayBase for SqliteLedger {
     }
     fn base_protocol(&self) -> String {
         LedgerStore::protocol(self).to_string()
-    }
-    fn base_for_each_online_account_ordered(
-        &self,
-        visit: &mut dyn FnMut(Address, AccountData) -> bool,
-    ) {
-        LedgerStore::for_each_online_account_ordered(self, visit)
-    }
-    fn base_for_each_knock_offline_candidate_ordered(
-        &self,
-        round: u64,
-        challenge_round: u64,
-        visit: &mut dyn FnMut(Address, AccountData) -> bool,
-    ) {
-        LedgerStore::for_each_knock_offline_candidate_ordered(self, round, challenge_round, visit)
     }
 }
 
@@ -629,25 +605,6 @@ impl<B: OverlayBase + ?Sized> LedgerStore for OverlayStore<'_, B> {
 
     fn remove_app_params(&mut self, app_id: u64) {
         put!(self, app_params, AppParams, app_id, None);
-    }
-
-    fn app_params_created_by(&self, creator: &Address) -> Vec<AppParams> {
-        let mut out: Vec<AppParams> = self
-            .base
-            .base_created_apps_for_addr(creator)
-            .into_iter()
-            .filter(|(id, _)| !self.st.app_params.contains_key(id))
-            .map(|(_, p)| p)
-            .collect();
-        out.extend(
-            self.st
-                .app_params
-                .values()
-                .flatten()
-                .filter(|p| p.creator == *creator)
-                .cloned(),
-        );
-        out
     }
 
     // ---- App local states ----
@@ -971,20 +928,6 @@ impl<B: OverlayBase + ?Sized> LedgerStore for OverlayStore<'_, B> {
 
     fn online_accounts(&self) -> Vec<(Address, AccountData)> {
         self.base.base_online_accounts()
-    }
-
-    fn for_each_online_account_ordered(&self, visit: &mut dyn FnMut(Address, AccountData) -> bool) {
-        self.base.base_for_each_online_account_ordered(visit)
-    }
-
-    fn for_each_knock_offline_candidate_ordered(
-        &self,
-        round: u64,
-        challenge_round: u64,
-        visit: &mut dyn FnMut(Address, AccountData) -> bool,
-    ) {
-        self.base
-            .base_for_each_knock_offline_candidate_ordered(round, challenge_round, visit)
     }
 
     fn voter_agreement_data_at_round(

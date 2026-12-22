@@ -95,6 +95,14 @@ fn state() -> LedgerState {
         PROBE_APP,
         app("#pragma version 8\ntxn ApplicationID\nbz end\ntxn Sender\ntxn Applications 1\napp_opted_in\npop\nend:\nint 1"),
     );
+    l.set_account(
+        &A,
+        AccountData {
+            micro_algos: 100_000_000,
+            total_apps_opted_in: 1,
+            ..Default::default()
+        },
+    );
     l.set_app_local_state(
         &A,
         APP_X,

@@ -24,12 +24,7 @@ use algo_error::AlgoError;
 
 use crate::bytecode::Instruction;
 use crate::machine::{AvmMachine, AvmValue};
-
-fn avm_err(msg: impl Into<String>) -> AlgoError {
-    AlgoError::Avm {
-        message: msg.into(),
-    }
-}
+use crate::ops::helpers::avm_err;
 
 /// `+` (0x08): pop b, pop a, push a+b. Overflow → error.
 pub fn op_add(machine: &mut AvmMachine, _instruction: &Instruction) -> Result<(), AlgoError> {
@@ -369,6 +364,8 @@ mod tests {
     fn make_machine() -> AvmMachine {
         let program = Program {
             version: 6,
+            header_len: 1,
+            code_len: 0,
             instructions: vec![],
         };
         AvmMachine::new(program, ExecMode::LogicSig, 10000)

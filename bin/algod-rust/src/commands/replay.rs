@@ -18,11 +18,10 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
-use algo_ledger::LedgerStore;
 use algo_rest_client::{AlgodClient, BlockSource};
 use algo_types::{Address, Round};
 use serde::Serialize;
@@ -56,11 +55,7 @@ pub struct AvmReportStats {
     pub app_calls_matching: u64,
     pub app_calls_mismatching: u64,
     pub app_calls_errored: u64,
-    pub logicsig_total: u64,
-    pub logicsig_passed: u64,
-    pub logicsig_failed: u64,
     pub opcode_coverage: OpcodeCoverageReport,
-    pub mismatch_categories: BTreeMap<String, u64>,
 }
 
 /// Opcode coverage statistics for the JSON report.
@@ -796,22 +791,12 @@ fn build_avm_report_stats(stats: &algo_ledger::EvalDeltaStats) -> AvmReportStats
             .collect(),
     };
 
-    let mismatch_categories: BTreeMap<String, u64> = stats
-        .mismatch_categories
-        .iter()
-        .map(|(cat, count)| (cat.to_string(), *count))
-        .collect();
-
     AvmReportStats {
         app_calls_total: stats.app_calls_total,
         app_calls_matching: stats.app_calls_matching,
         app_calls_mismatching: stats.app_calls_mismatching,
         app_calls_errored: stats.app_calls_errored,
-        logicsig_total: stats.logicsig_total,
-        logicsig_passed: stats.logicsig_passed,
-        logicsig_failed: stats.logicsig_failed,
         opcode_coverage,
-        mismatch_categories,
     }
 }
 

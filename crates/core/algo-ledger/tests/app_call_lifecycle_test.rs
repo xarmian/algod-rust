@@ -2513,8 +2513,12 @@ fn test_app_empty_box_create_and_delete() {
     let creator = Address([31u8; 32]);
     let fee_sink = Address([3u8; 32]);
     let app_id = 1002u64;
+    let app = Address(algo_ledger::avm_context::app_address(app_id));
 
-    let mut state = make_state(&[(creator, 50_000_000), (fee_sink, 0)], fee_sink);
+    let mut state = make_state(
+        &[(creator, 50_000_000), (app, 1_000_000), (fee_sink, 0)],
+        fee_sink,
+    );
 
     // On the creation call (`txn ApplicationID == 0`), create a zero-length
     // box named "boxname". On any later call, delete it instead.
@@ -2723,13 +2727,14 @@ int 1
             .clone();
 
         // Top-level UpdateApplication shrinking NumByteSlice 2 -> 1, below
-        // the app's live 2-key usage, must be rejected outright -- with no
-        // approval/clear program change (`None` means "keep existing"), so
-        // only the resize itself is under test.
+        // the app's live 2-key usage, must be rejected outright. The programs
+        // stay the same, so only the resize itself is under test.
         let mut update = appl_call(
             creator, 1_000, app_id, 4, /* ON_COMPLETION_UPDATE */
             None,
         );
+        update.txn.approval_program = create.txn.approval_program.clone();
+        update.txn.clear_state_program = create.txn.clear_state_program.clone();
         update.txn.global_state_schema = Some(StateSchema {
             num_uint: 0,
             num_byte_slice: 1,
@@ -2811,6 +2816,8 @@ int 1
             creator, 1_000, app_id, 4, /* ON_COMPLETION_UPDATE */
             None,
         );
+        update.txn.approval_program = create.txn.approval_program.clone();
+        update.txn.clear_state_program = create.txn.clear_state_program.clone();
         update.txn.global_state_schema = Some(StateSchema {
             num_uint: 1,
             num_byte_slice: 0,
@@ -2889,6 +2896,10 @@ txn Applications 1
 itxn_field ApplicationID
 int UpdateApplication
 itxn_field OnCompletion
+pushbytes 0x088101
+dup
+itxn_field ApprovalProgram
+itxn_field ClearStateProgram
 int 1
 itxn_field GlobalNumByteSlice
 itxn_submit
@@ -2911,7 +2922,9 @@ itxn_submit
 
     let mut call = appl_call(creator, 1_000, updater_id, 0, None);
     call.txn.foreign_apps = Some(vec![small_id]);
-    let call_block = minimal_block(fee_sink, 2, vec![call]);
+    let mut call_block = minimal_block(fee_sink, 2, vec![call]);
+    // The first protocol whose updates may change sizes.
+    call_block.current_protocol = algo_types::consensus::CONSENSUS_V42.to_string();
     let err = apply_block_capturing_apply_data(&mut state, &call_block, ApplyMode::Execute)
         .expect_err(
             "inner UpdateApplication shrinking NumByteSlice below smallID's \
@@ -3213,7 +3226,7 @@ fn test_local_access_in_new_apps() {
         1_000,
         app_read_id,
         app_read_src,
-        APPROVE_SRC,
+        "#pragma version 10\nint 1\n",
         None,
         None,
         None,
@@ -3226,7 +3239,7 @@ fn test_local_access_in_new_apps() {
             3_000,
             app_call_first_id,
             &call_first_src,
-            APPROVE_SRC,
+            "#pragma version 10\nint 1\n",
             None,
             None,
             None,

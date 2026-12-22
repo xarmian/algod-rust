@@ -754,22 +754,27 @@ fn check_txn_type_field_isolation(txn: &Transaction) -> Result<(), AlgoError> {
         return Ok(());
     }
 
+    // go compares the fields' values with zero, so a field that is present with
+    // its zero value counts as absent. Only the slices and programs of an
+    // application call are compared with nil (`Empty()`).
+    let is_set = |a: &Option<Address>| a.as_ref().is_some_and(|a| !a.is_zero());
     let is_pay_nonzero =
         txn.amount != 0 || !txn.receiver.is_zero() || !txn.close_remainder_to.is_zero();
-    let is_keyreg_nonzero = txn.vote_pk.is_some()
-        || txn.selection_pk.is_some()
-        || txn.state_proof_pk.is_some()
+    let is_keyreg_nonzero = txn.vote_pk.is_some_and(|k| k != [0; 32])
+        || txn.selection_pk.is_some_and(|k| k != [0; 32])
+        || txn.state_proof_pk.is_some_and(|k| k != [0; 64])
         || txn.vote_first != 0
         || txn.vote_last != 0
         || txn.vote_key_dilution != 0
         || txn.non_participation;
-    let is_acfg_nonzero = txn.config_asset != 0 || txn.asset_params.is_some();
+    let is_acfg_nonzero =
+        txn.config_asset != 0 || txn.asset_params.as_ref().is_some_and(|p| !p.is_zero());
     let is_axfer_nonzero = txn.xaid != 0
         || txn.asset_amount != 0
-        || txn.asset_sender.is_some()
-        || txn.asset_receiver.is_some()
-        || txn.asset_close_to.is_some();
-    let is_afrz_nonzero = txn.freeze_asset != 0 || txn.freeze_account.is_some() || txn.asset_frozen;
+        || is_set(&txn.asset_sender)
+        || is_set(&txn.asset_receiver)
+        || is_set(&txn.asset_close_to);
+    let is_afrz_nonzero = txn.freeze_asset != 0 || is_set(&txn.freeze_account) || txn.asset_frozen;
     // `ApplicationCallTxnFields.Empty()` (application.go): every field at its
     // zero value, including `access`/`reject_version` (issue #1273's scope
     // also covers the V41+ Access-list and RejectVersion fields).
@@ -782,14 +787,28 @@ fn check_txn_type_field_isolation(txn: &Transaction) -> Result<(), AlgoError> {
         || txn.foreign_apps.is_some()
         || txn.foreign_assets.is_some()
         || txn.boxes.is_some()
-        || txn.global_state_schema.is_some()
-        || txn.local_state_schema.is_some()
+        || txn
+            .global_state_schema
+            .as_ref()
+            .is_some_and(|s| !s.is_empty())
+        || txn
+            .local_state_schema
+            .as_ref()
+            .is_some_and(|s| !s.is_empty())
         || txn.extra_program_pages != 0
-        // go tests the length (`MsgIsZero`): an empty Access list is absent
-        || txn.access.as_ref().is_some_and(|a| !a.is_empty())
+        // go tests for nil, which an empty list that was sent is not
+        || txn.access.is_some()
         || txn.reject_version != 0;
-    let is_stpf_nonzero =
-        txn.state_proof_type != 0 || txn.state_proof.is_some() || txn.state_proof_message.is_some();
+    // `StateProofTxnFields.MsgIsZero()` looks into both.
+    let is_stpf_nonzero = txn.state_proof_type != 0
+        || txn
+            .state_proof
+            .as_ref()
+            .is_some_and(|p| *p != Default::default())
+        || txn
+            .state_proof_message
+            .as_ref()
+            .is_some_and(|m| *m != Default::default());
     let is_hb_nonzero = txn.heartbeat.is_some();
 
     let mismatches: [(&str, bool); 8] = [
@@ -3386,23 +3405,6 @@ mod tests {
         assert!(validate_transaction_wellformed(&txn, false, &params, None).is_ok());
     }
 
-    /// go's `nonZeroFields` uses `MsgIsZero`, which tests `len(Access)`: a
-    /// payment carrying a present but empty Access list is not carrying
-    /// application fields (go v5.1 treats an empty list as an absent one).
-    #[test]
-    fn an_empty_access_list_is_not_a_non_zero_application_field() {
-        let mut txn = make_valid_txn();
-        txn.access = Some(vec![]);
-        let params = v42_params();
-        assert!(validate_transaction_wellformed(&txn, false, &params, None).is_ok());
-        txn.access = Some(vec![algo_types::ResourceRef::default()]);
-        let e = validate_transaction_wellformed(&txn, false, &params, None).unwrap_err();
-        assert!(
-            e.to_string().contains("non-zero fields for type appl"),
-            "{e}"
-        );
-    }
-
     #[test]
     fn test_empty_version_fails() {
         let err = validate_protocol_version("").unwrap_err();
@@ -5477,5 +5479,79 @@ mod tests {
             err.to_string().contains("state proofs not supported"),
             "unexpected error: {err}"
         );
+    }
+    /// What go's `protocol.Decode` and `Transaction.WellFormed` say of a payment
+    /// that carries an empty field of another type: `ApplicationCallTxnFields.Empty`
+    /// asks whether a list or program is nil, `StateProofTxnFields.MsgIsZero`
+    /// what is in `sp` and `spmsg`.
+    #[test]
+    fn empty_fields_of_another_type_are_judged_as_in_go() {
+        let params = algo_types::consensus_params_for_version("future").unwrap();
+        let key = |byte: &str| format!("c420{}", byte.repeat(32));
+        let zero_key = key("00");
+        let refused = [
+            ("al", "90", "appl"),
+            ("apaa", "90", "appl"),
+            ("apap", "c400", "appl"),
+            ("apas", "90", "appl"),
+            ("apat", "90", "appl"),
+            ("apbx", "90", "appl"),
+            ("apfa", "90", "appl"),
+            ("apsu", "c400", "appl"),
+            ("hb", "80", "hb"),
+        ]
+        .map(|(name, value, other)| (name, value, Some(other)));
+        let accepted = [
+            ("al", "c0"),
+            ("apan", "00"),
+            ("apap", "c0"),
+            ("apar", "80"),
+            ("apat", "c0"),
+            ("apep", "00"),
+            ("apgs", "80"),
+            ("apid", "00"),
+            ("apls", "80"),
+            ("aprv", "00"),
+            ("apsu", "c0"),
+            ("afrz", "c2"),
+            ("caid", "00"),
+            ("hb", "c0"),
+            ("nonpart", "c2"),
+            ("sp", "80"),
+            ("spmsg", "80"),
+            ("sptype", "00"),
+            ("votekey", zero_key.as_str()),
+        ]
+        .map(|(name, value)| (name, value, None));
+        for (name, value, other) in refused.into_iter().chain(accepted) {
+            let fields = std::collections::BTreeMap::from([
+                ("fee", "cd03e8".to_string()),
+                ("fv", "01".to_string()),
+                ("gh", key("07")),
+                ("lv", "64".to_string()),
+                ("rcv", key("02")),
+                ("snd", key("01")),
+                ("type", "a3706179".to_string()),
+                (name, value.to_string()),
+            ]);
+            let mut bytes = hex::decode("81a374786e").unwrap();
+            bytes.push(0x80 + fields.len() as u8);
+            for (name, value) in fields {
+                bytes.push(0xa0 + name.len() as u8);
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.extend(hex::decode(value).unwrap());
+            }
+            let stx = algo_codec::decode_signed_txn_stream(&bytes)
+                .unwrap()
+                .remove(0);
+            let result = validate_transaction_wellformed(&stx.txn, false, &params, None);
+            assert_eq!(
+                result.err().map(|e| e.to_string()),
+                other.map(|other| format!(
+                    "validation error: transaction of type pay has non-zero fields for type {other}"
+                )),
+                "{name} {value}"
+            );
+        }
     }
 }

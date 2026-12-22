@@ -246,7 +246,14 @@ fn avm_opcode_conformance_vs_go_algorand() {
         // `check/` vectors: go's static check decides. A program it rejects is
         // never evaluated by a node, so only the check text is compared.
         if rec.name.starts_with("check/") {
-            let rust_check = algo_avm::check::logicsig_static_check(&program).unwrap_or_default();
+            let consensus = consensus_params_for_version(&rec.proto).expect("known protocol");
+            let params = algo_avm::check::CheckParams::logicsig(
+                &[SignedTransaction::default()],
+                &consensus,
+                algo_avm::LOGICSIG_BUDGET,
+            );
+            let rust_check =
+                algo_avm::check::logicsig_static_check(&program, &params).unwrap_or_default();
             if rust_check != rec.check_error {
                 text_failures.push(format!(
                     "{}: {}

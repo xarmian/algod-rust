@@ -32,23 +32,12 @@
 //! LogicSig-only opcode that forgets its mode gate would slip through
 //! unnoticed by any single existing test.
 //!
-//! This port targets `algo_avm::validator::check_mode` (invoked via the
-//! public `check_program` entry point) directly rather than full end-to-end
-//! evaluation: `check_mode` is a purely static, stack-balance-independent
-//! scan over decoded instructions (it runs before the size/branch/stack
-//! checks in `check_program` and returns as soon as it sees a
-//! mode-incompatible opcode), so a synthetic single-instruction `Program`
-//! with placeholder immediates exercises exactly the same code path that a
-//! real assembled program would, without needing to hand-construct a
-//! stack-balanced program per opcode (which `check_program`'s other checks
-//! would otherwise require). This sweeps every one of the ~190 opcode/
-//! sub-opcode entries in the production table -- a broader and more
-//! future-proof check than go's OpSpecs-driven version, which only lists
-//! opcodes present in go-algorand today.
+//! The sweep asks `check::static_check`, which looks at the mode right after the
+//! opcode, so the other bytes of the program need not make sense.
 
-use algo_avm::bytecode::{Immediates, Instruction, Program};
+use algo_avm::check::{static_check, CheckParams};
+use algo_avm::machine::ExecMode;
 use algo_avm::opcode::{lookup, Mode};
-use algo_avm::validator::check_program;
 
 /// Walk every byte 0..=255 in the production opcode table and flatten
 /// multi-byte "prefix opcode" families into their real, individually-moded
@@ -73,25 +62,30 @@ fn all_opcode_entries() -> Vec<(u8, Option<u8>, Mode, u8)> {
     out
 }
 
-/// Build a minimal single-instruction program for a given opcode entry, then
-/// run it through `check_program`'s static mode gate.
+/// The mode error of a program that starts with the opcode, if it has one.
 fn check_mode_only(
     opcode: u8,
     sub_opcode: Option<u8>,
     version: u8,
     mode: Mode,
-) -> Result<(), algo_error::AlgoError> {
-    let program = Program {
-        version: version.max(1),
-        instructions: vec![Instruction {
-            opcode,
-            sub_opcode,
-            offset: 0,
-            immediates: Immediates::None,
-        }],
+) -> Result<(), String> {
+    let mut program = vec![version, opcode];
+    program.extend(sub_opcode);
+    program.extend([0; 4]);
+    let params = CheckParams {
+        logic_sig_version: 14,
+        min_avm_version: 0,
+        budget: 20_000,
+        tx_access: false,
     };
-    // program_len well under any size limit; only the mode gate matters here.
-    check_program(&program, mode, 10, 0)
+    let mode = match mode {
+        Mode::LogicSig => ExecMode::LogicSig,
+        _ => ExecMode::Application,
+    };
+    match static_check(&program, mode, &params) {
+        Some(e) if e.ends_with("not allowed in current mode") => Err(e),
+        _ => Ok(()),
+    }
 }
 
 #[test]
@@ -150,7 +144,8 @@ fn every_logicsig_only_opcode_is_rejected_in_application_mode() {
 fn every_opcode_is_accepted_by_the_mode_gate_in_its_own_mode() {
     for (opcode, sub_opcode, mode, version) in all_opcode_entries() {
         let own_mode = match mode {
-            Mode::Any => Mode::Application, // either mode is valid; pick one
+            // `ed25519verify` is LogicSig-only before version 5.
+            Mode::Any => Mode::LogicSig,
             m => m,
         };
         let result = check_mode_only(opcode, sub_opcode, version, own_mode);

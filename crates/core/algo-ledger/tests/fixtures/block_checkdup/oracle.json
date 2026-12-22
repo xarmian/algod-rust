@@ -1230,6 +1230,333 @@
       ]
     },
     {
+      "name": "wf_appl_access_holding_address_kind",
+      "group": [
+        "gqNzaWfEQDimVF0FN1YGeYdxCmcXbB6+bI2noS1ThV9vSsLzSmvkZhnTwfWASpHUltzCmEYI9a8A3Gx/+VUYz3PGM65YWQejdHhuiqJhbJSBoWiCoWQDoXMDgaFkxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC4GhcweBoXAIpGFwaWQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ikbm90ZcQdd2YtYXAtYWMtaG9sZGluZ19hZGRyZXNzX2tpbmSjc25kxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaR0eXBlpGFwcGw="
+      ],
+      "test_error": "transaction GGIMSL63F4US5OUAU2BZYVDU6Z7QZXWMIN44HZECE6XNYYRJBWCA: malformed: holding Address reference 3 is not an Address",
+      "verify_error": "transaction GGIMSL63F4US5OUAU2BZYVDU6Z7QZXWMIN44HZECE6XNYYRJBWCA appl from XR6LZNLDMN27UHMCINGUMZZE3ERXP5J3TADJLXKJ2JWQZYJCAWS5UYGWLI live 1-1000 sig invalid : holding Address reference 3 is not an Address",
+      "verify_framed": true,
+      "simulate_error": "",
+      "simulate_failure": "holding Address reference 3 is not an Address",
+      "simulate_failed_at": [
+        0
+      ]
+    },
+    {
+      "name": "wf_appl_access_holding_address_outside",
+      "group": [
+        "gqNzaWfEQFQ9BfP2e/o+kZ20jIjbXwqQlq7NoGuL3HnEvlOi26RyDC/8OXqkIeEAe9Dp/WfTokebKcTDgp83eoVPCzzDYAijdHhuiqJhbJSBoWiCoWQJoXMDgaFkxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC4GhcweBoXAIpGFwaWQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ikbm90ZcQgd2YtYXAtYWMtaG9sZGluZ19hZGRyZXNzX291dHNpZGWjc25kxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaR0eXBlpGFwcGw="
+      ],
+      "test_error": "transaction KZ2BZ5LDFONAOTQ7PXW6V2DIEQNKXPQRGS4P7UB427KBEJA3LSGA: malformed: holding Address reference 9 outside tx.Access",
+      "verify_error": "transaction KZ2BZ5LDFONAOTQ7PXW6V2DIEQNKXPQRGS4P7UB427KBEJA3LSGA appl from XR6LZNLDMN27UHMCINGUMZZE3ERXP5J3TADJLXKJ2JWQZYJCAWS5UYGWLI live 1-1000 sig invalid : holding Address reference 9 outside tx.Access",
+      "verify_framed": true,
+      "simulate_error": "",
+      "simulate_failure": "holding Address reference 9 outside tx.Access",
+      "simulate_failed_at": [
+        0
+      ]
+    },
+    {
+      "name": "wf_appl_access_holding_asset_kind",
+      "group": [
+        "gqNzaWfEQC5XoTQ3erDYFKeT5OFO1TxJO4Vs9GoFaykDcBYk3Au1urIabjYq2xAKyjG/UvN4HN6SYOE7FZD3VsJVd7jVGwmjdHhuiqJhbJSBoWiCoWQCoXMCgaFkxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC4GhcweBoXAIpGFwaWQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ikbm90ZcQbd2YtYXAtYWMtaG9sZGluZ19hc3NldF9raW5ko3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaRhcHBs"
+      ],
+      "test_error": "transaction EOHAZ7Z4IQDHSB3K6DARPWIZP53ZKS22KLZXRGQQHXCEGBR5L2QQ: malformed: holding Asset reference 2 is not an Asset",
+      "verify_error": "transaction EOHAZ7Z4IQDHSB3K6DARPWIZP53ZKS22KLZXRGQQHXCEGBR5L2QQ appl from XR6LZNLDMN27UHMCINGUMZZE3ERXP5J3TADJLXKJ2JWQZYJCAWS5UYGWLI live 1-1000 sig invalid : holding Asset reference 2 is not an Asset",
+      "verify_framed": true,
+      "simulate_error": "",
+      "simulate_failure": "holding Asset reference 2 is not an Asset",
+      "simulate_failed_at": [
+        0
+      ]
+    },
+    {
+      "name": "wf_appl_access_holding_asset_outside",
+      "group": [
+        "gqNzaWfEQGUK2eh3kyAPV6zcLR4T2mr4MiJQH7bOBd9b6mkH7uYPaU8IN/gpUrvfmEVR2I9hHlDYqD3552Q761kKmKcjKQajdHhuiqJhbJSBoWiCoWQCoXMJgaFkxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC4GhcweBoXAIpGFwaWQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ikbm90ZcQed2YtYXAtYWMtaG9sZGluZ19hc3NldF9vdXRzaWRlo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaRhcHBs"
+      ],
+      "test_error": "transaction 5XJIMEWOBNEQZTJMU5FWVMT2KAN5KTFMIQKW75EK6G5ZBH4OTPEQ: malformed: holding Asset reference 9 outside tx.Access",
+      "verify_error": "transaction 5XJIMEWOBNEQZTJMU5FWVMT2KAN5KTFMIQKW75EK6G5ZBH4OTPEQ appl from XR6LZNLDMN27UHMCINGUMZZE3ERXP5J3TADJLXKJ2JWQZYJCAWS5UYGWLI live 1-1000 sig invalid : holding Asset reference 9 outside tx.Access",
+      "verify_framed": true,
+      "simulate_error": "",
+      "simulate_failure": "holding Asset reference 9 outside tx.Access",
+      "simulate_failed_at": [
+        0
+      ]
+    },
+    {
+      "name": "wf_appl_access_holding_valid",
+      "group": [
+        "gqNzaWfEQPflj4E3n2lk8T5pz79KFjBX8CJdJYbHN4bWgqquVHSl/L59sHS7l4rG5RXyIE5ENtNLue6TDfaIpaFDJw0kJgajdHhuiqJhbJSBoWiCoWQCoXMDgaFkxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC4GhcweBoXAIpGFwaWQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ikbm90ZcQWd2YtYXAtYWMtaG9sZGluZ192YWxpZKNzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWkYXBwbA=="
+      ],
+      "test_error": "",
+      "verify_error": "",
+      "simulate_error": "",
+      "simulate_failure": "transaction FKUJ4MSAKOAV7KC2KSGGSD6X4FSRGEBSTIVNEVQVQNI5WQKBCTMA: only ClearState is supported for an application (1) that does not exist",
+      "simulate_failed_at": [
+        0
+      ]
+    },
+    {
+      "name": "wf_appl_access_locals_address_kind",
+      "group": [
+        "gqNzaWfEQOT3EDHEkSlg8B9PROZMR6cvMCwICZlZ6fipv9pohwaMLD8O/N4FueNeNVrMN+TzUG0Ubbm70AQKr45pM8IWqg+jdHhuiqJhbJSBoWyCoWQDoXAEgaFkxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC4GhcweBoXAIpGFwaWQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ikbm90ZcQcd2YtYXAtYWMtbG9jYWxzX2FkZHJlc3Nfa2luZKNzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWkYXBwbA=="
+      ],
+      "test_error": "transaction 7K3AU6ZQBK2GM2UZRHXBMC7HNETWLCIPYKD6GEZA2NCZ2ENQ4XOQ: malformed: locals Address reference 3 is not an Address",
+      "verify_error": "transaction 7K3AU6ZQBK2GM2UZRHXBMC7HNETWLCIPYKD6GEZA2NCZ2ENQ4XOQ appl from XR6LZNLDMN27UHMCINGUMZZE3ERXP5J3TADJLXKJ2JWQZYJCAWS5UYGWLI live 1-1000 sig invalid : locals Address reference 3 is not an Address",
+      "verify_framed": true,
+      "simulate_error": "",
+      "simulate_failure": "locals Address reference 3 is not an Address",
+      "simulate_failed_at": [
+        0
+      ]
+    },
+    {
+      "name": "wf_appl_access_locals_address_outside",
+      "group": [
+        "gqNzaWfEQD1kPmcBZUlr1Ubi2L5EihS18X1tJEOPrqw4VDbCfDB8jXbp2+CwEnOjtt/KL5XFWs+nkS6VuerpPOe82Z1MwwCjdHhuiqJhbJSBoWyCoWQJoXAEgaFkxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC4GhcweBoXAIpGFwaWQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ikbm90ZcQfd2YtYXAtYWMtbG9jYWxzX2FkZHJlc3Nfb3V0c2lkZaNzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWkYXBwbA=="
+      ],
+      "test_error": "transaction GCTXK6B534SBGQGILHBS5IERB2FTTUJRF3ZAUUIQJNQKSNU5TB4Q: malformed: locals Address reference 9 outside tx.Access",
+      "verify_error": "transaction GCTXK6B534SBGQGILHBS5IERB2FTTUJRF3ZAUUIQJNQKSNU5TB4Q appl from XR6LZNLDMN27UHMCINGUMZZE3ERXP5J3TADJLXKJ2JWQZYJCAWS5UYGWLI live 1-1000 sig invalid : locals Address reference 9 outside tx.Access",
+      "verify_framed": true,
+      "simulate_error": "",
+      "simulate_failure": "locals Address reference 9 outside tx.Access",
+      "simulate_failed_at": [
+        0
+      ]
+    },
+    {
+      "name": "wf_appl_access_locals_app_kind",
+      "group": [
+        "gqNzaWfEQBw4ZECFX4gjXG02muztp8KAOCmiEDJDKlMHNthmuPDO+WEFsLK74evZaopOyL8wWthkJBmcvCNq+i31FPk6egejdHhuiqJhbJSBoWyCoWQCoXACgaFkxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC4GhcweBoXAIpGFwaWQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ikbm90ZcQYd2YtYXAtYWMtbG9jYWxzX2FwcF9raW5ko3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaRhcHBs"
+      ],
+      "test_error": "transaction U3ZIPNLEP7I4S3BKCGF7ERRCCQWMCDFOKSLQNJWP4KZ3EYHN4RAA: malformed: locals App reference 2 is not an App",
+      "verify_error": "transaction U3ZIPNLEP7I4S3BKCGF7ERRCCQWMCDFOKSLQNJWP4KZ3EYHN4RAA appl from XR6LZNLDMN27UHMCINGUMZZE3ERXP5J3TADJLXKJ2JWQZYJCAWS5UYGWLI live 1-1000 sig invalid : locals App reference 2 is not an App",
+      "verify_framed": true,
+      "simulate_error": "",
+      "simulate_failure": "locals App reference 2 is not an App",
+      "simulate_failed_at": [
+        0
+      ]
+    },
+    {
+      "name": "wf_appl_access_locals_app_outside",
+      "group": [
+        "gqNzaWfEQOnKuKwlwT6POPYhxILibycyBmUJWG33Y2HtWc5k4wCzB6wyiAzicTKiDRbffIGdK21OUpMGVfVMfg7oTg7UDw6jdHhuiqJhbJSBoWyCoWQCoXAJgaFkxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC4GhcweBoXAIpGFwaWQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ikbm90ZcQbd2YtYXAtYWMtbG9jYWxzX2FwcF9vdXRzaWRlo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaRhcHBs"
+      ],
+      "test_error": "transaction THM3UPI7PT5P7SCTCTKXIDF5DSDPWNBQFZSNLL5DTZEAR6BKFVPQ: malformed: locals App reference 9 outside tx.Access",
+      "verify_error": "transaction THM3UPI7PT5P7SCTCTKXIDF5DSDPWNBQFZSNLL5DTZEAR6BKFVPQ appl from XR6LZNLDMN27UHMCINGUMZZE3ERXP5J3TADJLXKJ2JWQZYJCAWS5UYGWLI live 1-1000 sig invalid : locals App reference 9 outside tx.Access",
+      "verify_framed": true,
+      "simulate_error": "",
+      "simulate_failure": "locals App reference 9 outside tx.Access",
+      "simulate_failed_at": [
+        0
+      ]
+    },
+    {
+      "name": "wf_appl_access_locals_zero_app",
+      "group": [
+        "gqNzaWfEQB4kRw1kW+8AwSSuPvW2uwYblLF7G8wo2GkfDbO7qhf981m5YCiufMNu2gUINoMOCoU/g4blKrU+KZ/U8BxDYwqjdHhuiqJhbJSBoWyBoWQCgaFkxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC4GhcweBoXAIpGFwaWQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ikbm90ZcQYd2YtYXAtYWMtbG9jYWxzX3plcm9fYXBwo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaRhcHBs"
+      ],
+      "test_error": "",
+      "verify_error": "",
+      "simulate_error": "",
+      "simulate_failure": "transaction E5QG5M6G6J6A5HZOCWA4JWRG5W2R5NZ2NE4BYCSSOBGH63GN3NXA: only ClearState is supported for an application (1) that does not exist",
+      "simulate_failed_at": [
+        0
+      ]
+    },
+    {
+      "name": "wf_appl_access_locals_valid",
+      "group": [
+        "gqNzaWfEQOWCoGGApgIbP+PjI0N6lzUfVFKFWIkARxptQqKeEaUH6CFHx0p1umHHPHEhXPVU2XA8W+ea3T1xl5std60c3Q+jdHhuiqJhbJSBoWyCoWQCoXAEgaFkxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC4GhcweBoXAIpGFwaWQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ikbm90ZcQVd2YtYXAtYWMtbG9jYWxzX3ZhbGlko3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaRhcHBs"
+      ],
+      "test_error": "",
+      "verify_error": "",
+      "simulate_error": "",
+      "simulate_failure": "transaction QIM67EUZQDMURCLZIRUOP26K3IOYDEEZR6HB6SZQQVPUQEFWDLKQ: only ClearState is supported for an application (1) that does not exist",
+      "simulate_failed_at": [
+        0
+      ]
+    },
+    {
+      "name": "wf_appl_access_box_index_kind",
+      "group": [
+        "gqNzaWfEQHYrho3JcdIB4nZb4k0j+dsHj/IocaYxg4D1SnN+7bTT5mTCaP+4iVAFyEs9T9jdgOL1dccnOsjjEEaFh09qOAOjdHhuiqJhbJSBoWKCoWkCoW7EAW6BoWTEIAsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLgaFzB4GhcAikYXBpZAGjZmVlzQPoomZ2AaNnZW64YmxvY2stY2hlY2tkdXAtb3JhY2xlLXYxomdoxCDov/0qygiITnU5+zK6FFYhXf9WHm8JCfq3OeKkqXpAYaJsds0D6KRub3RlxBd3Zi1hcC1hYy1ib3hfaW5kZXhfa2luZKNzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWkYXBwbA=="
+      ],
+      "test_error": "transaction 5HTFUP3NNHOCLHVLRKTSLFV742V2ZXDES4XNROD72HCN6GZRPYGA: malformed: box Index reference 2 is not an App",
+      "verify_error": "transaction 5HTFUP3NNHOCLHVLRKTSLFV742V2ZXDES4XNROD72HCN6GZRPYGA appl from XR6LZNLDMN27UHMCINGUMZZE3ERXP5J3TADJLXKJ2JWQZYJCAWS5UYGWLI live 1-1000 sig invalid : box Index reference 2 is not an App",
+      "verify_framed": true,
+      "simulate_error": "",
+      "simulate_failure": "box Index reference 2 is not an App",
+      "simulate_failed_at": [
+        0
+      ]
+    },
+    {
+      "name": "wf_appl_access_box_index_outside",
+      "group": [
+        "gqNzaWfEQKV5Lbdagj1a1lKhVBM9fbdk51yHt7h+wxdoTnLL/7zwHv03qe+EB7Is0OH9tZVWpDpgOVrlNxqnUzycyKsGCg2jdHhuiqJhbJSBoWKCoWkJoW7EAW6BoWTEIAsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLgaFzB4GhcAikYXBpZAGjZmVlzQPoomZ2AaNnZW64YmxvY2stY2hlY2tkdXAtb3JhY2xlLXYxomdoxCDov/0qygiITnU5+zK6FFYhXf9WHm8JCfq3OeKkqXpAYaJsds0D6KRub3RlxBp3Zi1hcC1hYy1ib3hfaW5kZXhfb3V0c2lkZaNzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWkYXBwbA=="
+      ],
+      "test_error": "transaction 2K6B3S6NHOC6KBO6UQ7IGGY7MTJYK6Z4UH24VJEF6KQMMP2MNX2A: malformed: box Index 9 outside tx.Access",
+      "verify_error": "transaction 2K6B3S6NHOC6KBO6UQ7IGGY7MTJYK6Z4UH24VJEF6KQMMP2MNX2A appl from XR6LZNLDMN27UHMCINGUMZZE3ERXP5J3TADJLXKJ2JWQZYJCAWS5UYGWLI live 1-1000 sig invalid : box Index 9 outside tx.Access",
+      "verify_framed": true,
+      "simulate_error": "",
+      "simulate_failure": "box Index 9 outside tx.Access",
+      "simulate_failed_at": [
+        0
+      ]
+    },
+    {
+      "name": "wf_appl_access_empty_entry",
+      "group": [
+        "gqNzaWfEQNVxfqrx7JpAlmUhyKHLH9uo4vmCP0LJrqlUcHvrf4qqOS/F6D1qBLOKL61KzItu569cyGw+ngjOaeZCcfGorwWjdHhuiqJhbJSAgaFkxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC4GhcweBoXAIpGFwaWQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ikbm90ZcQUd2YtYXAtYWMtZW1wdHlfZW50cnmjc25kxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaR0eXBlpGFwcGw="
+      ],
+      "test_error": "",
+      "verify_error": "",
+      "simulate_error": "",
+      "simulate_failure": "transaction DASYXDOGXZ4WJNN4VRK5GUNP56R3SFBWIOCQ44NBEIRUZCMD73BQ: only ClearState is supported for an application (1) that does not exist",
+      "simulate_failed_at": [
+        0
+      ]
+    },
+    {
+      "name": "wf_appl_version_cut",
+      "group": [
+        "gqNzaWfEQJQ2/OMrKfo7h1F9dpRlV9gYSQ56B953VurXIqsWQGOxoJq+92c+7CM8aRU+rtKPW6EIkhNCbmYnTacUZas72wmjdHhuiqRhcGFwxAGApGFwc3XEAwiBAaNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPopG5vdGXEC3dmLWFwLXYtY3V0o3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaRhcHBs"
+      ],
+      "test_error": "transaction 5HUNMMJZM4XZMVVWEJV4KI5UHFJLUYC44OI2SLDRCMLAPRBTZBYQ: malformed: bad ApprovalProgram: invalid version",
+      "verify_error": "transaction 5HUNMMJZM4XZMVVWEJV4KI5UHFJLUYC44OI2SLDRCMLAPRBTZBYQ appl from XR6LZNLDMN27UHMCINGUMZZE3ERXP5J3TADJLXKJ2JWQZYJCAWS5UYGWLI live 1-1000 sig invalid : bad ApprovalProgram: invalid version",
+      "verify_framed": true,
+      "simulate_error": "",
+      "simulate_failure": "bad ApprovalProgram: invalid version",
+      "simulate_failed_at": [
+        0
+      ]
+    },
+    {
+      "name": "wf_appl_clear_version_cut",
+      "group": [
+        "gqNzaWfEQA2UyqqmQSrWyEB4aTdfdvZ4CwpXslVqnVbp84bLmpz+G4rjsosklfS6p/GFDKcHZgQ6lDD66fN37kHifYTQKwijdHhuiqRhcGFwxAMIgQGkYXBzdcQBgKNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPopG5vdGXEDHdmLWFwLWN2LWN1dKNzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWkYXBwbA=="
+      ],
+      "test_error": "transaction VJ4QARY2CZ43XQL6TWO7L3XMB5KGTD742HM3LC554K6CGXCI7NNQ: malformed: bad ClearStateProgram: invalid version",
+      "verify_error": "transaction VJ4QARY2CZ43XQL6TWO7L3XMB5KGTD742HM3LC554K6CGXCI7NNQ appl from XR6LZNLDMN27UHMCINGUMZZE3ERXP5J3TADJLXKJ2JWQZYJCAWS5UYGWLI live 1-1000 sig invalid : bad ClearStateProgram: invalid version",
+      "verify_framed": true,
+      "simulate_error": "",
+      "simulate_failure": "bad ClearStateProgram: invalid version",
+      "simulate_failed_at": [
+        0
+      ]
+    },
+    {
+      "name": "wf_appl_version_overlong",
+      "group": [
+        "gqNzaWfEQO4rNyprjE4C7JBmFSCTJtQpUlBQ0FhOuskR+96FcCgnm/Ao4Q1xfkxS2MmTUYBY/ExCDooV7HiLTckjBsGuIwGjdHhuiqRhcGFwxAv/////////////AaRhcHN1xAMIgQGjZmVlzQPoomZ2AaNnZW64YmxvY2stY2hlY2tkdXAtb3JhY2xlLXYxomdoxCDov/0qygiITnU5+zK6FFYhXf9WHm8JCfq3OeKkqXpAYaJsds0D6KRub3RlxBB3Zi1hcC12LW92ZXJsb25no3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaRhcHBs"
+      ],
+      "test_error": "transaction GNLAQPEQHLIA534U6KBYHAUQBZQPI7V3HPDBRWNSYSKBLT27245A: malformed: bad ApprovalProgram: invalid version",
+      "verify_error": "transaction GNLAQPEQHLIA534U6KBYHAUQBZQPI7V3HPDBRWNSYSKBLT27245A appl from XR6LZNLDMN27UHMCINGUMZZE3ERXP5J3TADJLXKJ2JWQZYJCAWS5UYGWLI live 1-1000 sig invalid : bad ApprovalProgram: invalid version",
+      "verify_framed": true,
+      "simulate_error": "",
+      "simulate_failure": "bad ApprovalProgram: invalid version",
+      "simulate_failed_at": [
+        0
+      ]
+    },
+    {
+      "name": "wf_appl_clear_version_overlong",
+      "group": [
+        "gqNzaWfEQH+b+aWem858nvf9DMW4FugyMrGEBO7fcz8YYytQMB/Fk7SnalW/P/apm0sVzssQW4fZ4blWiI7VrEd3/M2SuwajdHhuiqRhcGFwxAMIgQGkYXBzdcQL/////////////wGjZmVlzQPoomZ2AaNnZW64YmxvY2stY2hlY2tkdXAtb3JhY2xlLXYxomdoxCDov/0qygiITnU5+zK6FFYhXf9WHm8JCfq3OeKkqXpAYaJsds0D6KRub3RlxBF3Zi1hcC1jdi1vdmVybG9uZ6NzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWkYXBwbA=="
+      ],
+      "test_error": "transaction LJC75BUK3ZIPLS3ZZSJ6IFLSKCPQ62PAFKGT4WDV2X6J5MWPN2WA: malformed: bad ClearStateProgram: invalid version",
+      "verify_error": "transaction LJC75BUK3ZIPLS3ZZSJ6IFLSKCPQ62PAFKGT4WDV2X6J5MWPN2WA appl from XR6LZNLDMN27UHMCINGUMZZE3ERXP5J3TADJLXKJ2JWQZYJCAWS5UYGWLI live 1-1000 sig invalid : bad ClearStateProgram: invalid version",
+      "verify_framed": true,
+      "simulate_error": "",
+      "simulate_failure": "bad ClearStateProgram: invalid version",
+      "simulate_failed_at": [
+        0
+      ]
+    },
+    {
+      "name": "wf_appl_version_overflow",
+      "group": [
+        "gqNzaWfEQMcLe1UAFq7ZLV3mAZH2rnmiqnUlNnAliCkxWx6JZOgBZ9zZHfHIzh8yuLNIEVsMuU1j4fQmAErpf8dRgKbzAAmjdHhuiqRhcGFwxAr///////////8CpGFwc3XEAwiBAaNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPopG5vdGXEEHdmLWFwLXYtb3ZlcmZsb3ejc25kxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaR0eXBlpGFwcGw="
+      ],
+      "test_error": "transaction GNVR4XB5X722AJRAPZNRWWS2M4QH4Z6VW3KERS42DF4BYZPX6FBQ: malformed: bad ApprovalProgram: invalid version",
+      "verify_error": "transaction GNVR4XB5X722AJRAPZNRWWS2M4QH4Z6VW3KERS42DF4BYZPX6FBQ appl from XR6LZNLDMN27UHMCINGUMZZE3ERXP5J3TADJLXKJ2JWQZYJCAWS5UYGWLI live 1-1000 sig invalid : bad ApprovalProgram: invalid version",
+      "verify_framed": true,
+      "simulate_error": "",
+      "simulate_failure": "bad ApprovalProgram: invalid version",
+      "simulate_failed_at": [
+        0
+      ]
+    },
+    {
+      "name": "wf_appl_clear_version_overflow",
+      "group": [
+        "gqNzaWfEQAgXcNz1ypt20ZCWA6W5JnEeMPpmGGJ+ZvFO1Tzfr9ZOpHBfkcHKiJAT18sXAJSnPr1sDjmZhGa/bTo+0w4kvAejdHhuiqRhcGFwxAMIgQGkYXBzdcQK////////////AqNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPopG5vdGXEEXdmLWFwLWN2LW92ZXJmbG93o3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaRhcHBs"
+      ],
+      "test_error": "transaction LXVXPY67IK4XFFPPUPWNUEELSEL7ZMSAEFZ6AWAKPETM5IN234WQ: malformed: bad ClearStateProgram: invalid version",
+      "verify_error": "transaction LXVXPY67IK4XFFPPUPWNUEELSEL7ZMSAEFZ6AWAKPETM5IN234WQ appl from XR6LZNLDMN27UHMCINGUMZZE3ERXP5J3TADJLXKJ2JWQZYJCAWS5UYGWLI live 1-1000 sig invalid : bad ClearStateProgram: invalid version",
+      "verify_framed": true,
+      "simulate_error": "",
+      "simulate_failure": "bad ClearStateProgram: invalid version",
+      "simulate_failed_at": [
+        0
+      ]
+    },
+    {
+      "name": "wf_appl_version_max",
+      "group": [
+        "gqNzaWfEQMp18CW5vRDd6VEWFZ1eJP6F+6W6GXtyQl1PZduKhRk51qvLxyPtN3efY5IiykZTz/z3Weq35/8+TIBsdlJ1OgCjdHhuiqRhcGFwxAr///////////8BpGFwc3XEAwiBAaNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPopG5vdGXEC3dmLWFwLXYtbWF4o3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaRhcHBs"
+      ],
+      "test_error": "transaction JDQ5QO2EAGXGCTKSA5U37UJLJKHVY2ZKJ4JTOJHZNH6ZGHDDKSVQ: malformed: program version mismatch: 18446744073709551615 != 8",
+      "verify_error": "transaction JDQ5QO2EAGXGCTKSA5U37UJLJKHVY2ZKJ4JTOJHZNH6ZGHDDKSVQ appl from XR6LZNLDMN27UHMCINGUMZZE3ERXP5J3TADJLXKJ2JWQZYJCAWS5UYGWLI live 1-1000 sig invalid : program version mismatch: 18446744073709551615 != 8",
+      "verify_framed": true,
+      "simulate_error": "",
+      "simulate_failure": "program version mismatch: 18446744073709551615 != 8",
+      "simulate_failed_at": [
+        0
+      ]
+    },
+    {
+      "name": "wf_appl_clear_version_max",
+      "group": [
+        "gqNzaWfEQEjYA8sDRFhO2vH6Q1KCGt4vc3QME9csOBF83vZwqqyF/pdLvyKcWrx0sTbDOWWmv8m33th/dQ7hXyefpQ3HUQOjdHhuiqRhcGFwxAMIgQGkYXBzdcQK////////////AaNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPopG5vdGXEDHdmLWFwLWN2LW1heKNzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWkYXBwbA=="
+      ],
+      "test_error": "transaction ENYYJ27XVEJ7QQGL7DZOTULPHA75MTDCWAP3GLGHWX4DGQSUJ35Q: malformed: program version mismatch: 8 != 18446744073709551615",
+      "verify_error": "transaction ENYYJ27XVEJ7QQGL7DZOTULPHA75MTDCWAP3GLGHWX4DGQSUJ35Q appl from XR6LZNLDMN27UHMCINGUMZZE3ERXP5J3TADJLXKJ2JWQZYJCAWS5UYGWLI live 1-1000 sig invalid : program version mismatch: 8 != 18446744073709551615",
+      "verify_framed": true,
+      "simulate_error": "",
+      "simulate_failure": "program version mismatch: 8 != 18446744073709551615",
+      "simulate_failed_at": [
+        0
+      ]
+    },
+    {
+      "name": "wf_appl_version_padded",
+      "group": [
+        "gqNzaWfEQPyNT5Hy/qPLuD8RYiF9MBNi07DnExG+LQN0IjkTAvN/ljjnQMzN0tI7i49wqqRjwyK02mDqd9yAjdLNPyNkhw2jdHhuiqRhcGFwxAKIAKRhcHN1xAMIgQGjZmVlzQPoomZ2AaNnZW64YmxvY2stY2hlY2tkdXAtb3JhY2xlLXYxomdoxCDov/0qygiITnU5+zK6FFYhXf9WHm8JCfq3OeKkqXpAYaJsds0D6KRub3RlxA53Zi1hcC12LXBhZGRlZKNzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWkYXBwbA=="
+      ],
+      "test_error": "",
+      "verify_error": "",
+      "simulate_error": "",
+      "simulate_failure": "transaction HIZINPZOO7RQM44Y56YE6PQT5W55A5HZSJBNMXNRJZNJTT7DNRSA: logic eval error: stack len is 0 instead of 1. Details: app=1003, pc=2, opcodes=",
+      "simulate_failed_at": [
+        0
+      ]
+    },
+    {
+      "name": "wf_appl_clear_version_padded",
+      "group": [
+        "gqNzaWfEQPRl57xe3dgO8FzcCwGFjMhbXxkXupOBjOIGGjb7W62NkORs1CY/4oL58gR2VRM3zoDUKjVg1iqJZvpt2NqBYQyjdHhuiqRhcGFwxAMIgQGkYXBzdcQCiACjZmVlzQPoomZ2AaNnZW64YmxvY2stY2hlY2tkdXAtb3JhY2xlLXYxomdoxCDov/0qygiITnU5+zK6FFYhXf9WHm8JCfq3OeKkqXpAYaJsds0D6KRub3RlxA93Zi1hcC1jdi1wYWRkZWSjc25kxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaR0eXBlpGFwcGw="
+      ],
+      "test_error": "",
+      "verify_error": "",
+      "simulate_error": "",
+      "simulate_failure": ""
+    },
+    {
       "name": "wf_appl_access_box_name_too_long",
       "group": [
         "gqNzaWfEQK6rKYb5vQCBN/WRKx99f5V5Pdz1SwSDdhqm1PogVVf7QesHoyiSAdekpwAhR4g+N/5owo7TePK4sSsktzNp/AOjdHhuiqJhbJGBoWKBoW7EQQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApGFwaWQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ikbm90ZcQJd2YtYXAtYWNuo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaRhcHBs"
@@ -3450,6 +3777,24 @@
       "error": ""
     },
     {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "alpha1",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "alpha1",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "alpha1",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
       "name": "proto_hb_valid_fields",
       "protocol": "alpha2",
       "txn": "gqNzaWfEQDBCKmfbs9nJpgl09pJfVW5mOqiqdQ0ILGGJ2iU5gvT4Fa7umIkieMS+9l25SwaZC1Kr8eetg3gCqJ/hWAHjGQijdHhuiKNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomhihaFhxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6JrZAGjcHJmgaFzxEABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAonNkxCABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKN2aWTEIAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAomx2zQPoo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaJoYg==",
@@ -3466,6 +3811,24 @@
       "protocol": "alpha2",
       "txn": "gqNzaWfEQE0Kjx6ObWG/5feIbtxX7kv/G1yuGqZiHfpsWXf+oybGxrgdiDpiuQW+P/rFceytVKWvltTd3f2Y7SLdVIAWAg6jdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWjcGF5",
       "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "alpha2",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "alpha2",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "alpha2",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
     },
     {
       "name": "proto_hb_valid_fields",
@@ -3486,6 +3849,24 @@
       "error": ""
     },
     {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "alpha3",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "alpha3",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "alpha3",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
       "name": "proto_hb_valid_fields",
       "protocol": "alpha4",
       "txn": "gqNzaWfEQDBCKmfbs9nJpgl09pJfVW5mOqiqdQ0ILGGJ2iU5gvT4Fa7umIkieMS+9l25SwaZC1Kr8eetg3gCqJ/hWAHjGQijdHhuiKNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomhihaFhxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6JrZAGjcHJmgaFzxEABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAonNkxCABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKN2aWTEIAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAomx2zQPoo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaJoYg==",
@@ -3502,6 +3883,24 @@
       "protocol": "alpha4",
       "txn": "gqNzaWfEQE0Kjx6ObWG/5feIbtxX7kv/G1yuGqZiHfpsWXf+oybGxrgdiDpiuQW+P/rFceytVKWvltTd3f2Y7SLdVIAWAg6jdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWjcGF5",
       "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "alpha4",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "alpha4",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "alpha4",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
     },
     {
       "name": "proto_hb_valid_fields",
@@ -3522,6 +3921,24 @@
       "error": ""
     },
     {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "alpha5",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "alpha5",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "alpha5",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
       "name": "proto_hb_valid_fields",
       "protocol": "fnet1",
       "txn": "gqNzaWfEQDBCKmfbs9nJpgl09pJfVW5mOqiqdQ0ILGGJ2iU5gvT4Fa7umIkieMS+9l25SwaZC1Kr8eetg3gCqJ/hWAHjGQijdHhuiKNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomhihaFhxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6JrZAGjcHJmgaFzxEABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAonNkxCABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKN2aWTEIAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAomx2zQPoo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaJoYg==",
@@ -3538,6 +3955,24 @@
       "protocol": "fnet1",
       "txn": "gqNzaWfEQE0Kjx6ObWG/5feIbtxX7kv/G1yuGqZiHfpsWXf+oybGxrgdiDpiuQW+P/rFceytVKWvltTd3f2Y7SLdVIAWAg6jdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWjcGF5",
       "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "fnet1",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "fnet1",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "fnet1",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
     },
     {
       "name": "proto_hb_valid_fields",
@@ -3558,6 +3993,24 @@
       "error": ""
     },
     {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "fnet2",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "fnet2",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "fnet2",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
+    },
+    {
       "name": "proto_hb_valid_fields",
       "protocol": "fnet3",
       "txn": "gqNzaWfEQDBCKmfbs9nJpgl09pJfVW5mOqiqdQ0ILGGJ2iU5gvT4Fa7umIkieMS+9l25SwaZC1Kr8eetg3gCqJ/hWAHjGQijdHhuiKNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomhihaFhxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6JrZAGjcHJmgaFzxEABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAonNkxCABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKN2aWTEIAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAomx2zQPoo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaJoYg==",
@@ -3574,6 +4027,24 @@
       "protocol": "fnet3",
       "txn": "gqNzaWfEQE0Kjx6ObWG/5feIbtxX7kv/G1yuGqZiHfpsWXf+oybGxrgdiDpiuQW+P/rFceytVKWvltTd3f2Y7SLdVIAWAg6jdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWjcGF5",
       "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "fnet3",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "fnet3",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "fnet3",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
     },
     {
       "name": "proto_hb_valid_fields",
@@ -3594,6 +4065,24 @@
       "error": ""
     },
     {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "fnet4",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "fnet4",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "fnet4",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
+    },
+    {
       "name": "proto_hb_valid_fields",
       "protocol": "fnet5",
       "txn": "gqNzaWfEQDBCKmfbs9nJpgl09pJfVW5mOqiqdQ0ILGGJ2iU5gvT4Fa7umIkieMS+9l25SwaZC1Kr8eetg3gCqJ/hWAHjGQijdHhuiKNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomhihaFhxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6JrZAGjcHJmgaFzxEABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAonNkxCABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKN2aWTEIAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAomx2zQPoo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaJoYg==",
@@ -3610,6 +4099,24 @@
       "protocol": "fnet5",
       "txn": "gqNzaWfEQE0Kjx6ObWG/5feIbtxX7kv/G1yuGqZiHfpsWXf+oybGxrgdiDpiuQW+P/rFceytVKWvltTd3f2Y7SLdVIAWAg6jdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWjcGF5",
       "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "fnet5",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "fnet5",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "fnet5",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
     },
     {
       "name": "proto_hb_valid_fields",
@@ -3630,6 +4137,24 @@
       "error": ""
     },
     {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "future",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "future",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "future",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
+    },
+    {
       "name": "proto_hb_valid_fields",
       "protocol": "https://github.com/algorand/spec/tree/0c8a9dc44d7368cc266d5407b79fb3311f4fc795",
       "txn": "gqNzaWfEQDBCKmfbs9nJpgl09pJfVW5mOqiqdQ0ILGGJ2iU5gvT4Fa7umIkieMS+9l25SwaZC1Kr8eetg3gCqJ/hWAHjGQijdHhuiKNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomhihaFhxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6JrZAGjcHJmgaFzxEABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAonNkxCABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKN2aWTEIAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAomx2zQPoo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaJoYg==",
@@ -3646,6 +4171,24 @@
       "protocol": "https://github.com/algorand/spec/tree/0c8a9dc44d7368cc266d5407b79fb3311f4fc795",
       "txn": "gqNzaWfEQE0Kjx6ObWG/5feIbtxX7kv/G1yuGqZiHfpsWXf+oybGxrgdiDpiuQW+P/rFceytVKWvltTd3f2Y7SLdVIAWAg6jdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWjcGF5",
       "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorand/spec/tree/0c8a9dc44d7368cc266d5407b79fb3311f4fc795",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorand/spec/tree/0c8a9dc44d7368cc266d5407b79fb3311f4fc795",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorand/spec/tree/0c8a9dc44d7368cc266d5407b79fb3311f4fc795",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
     },
     {
       "name": "proto_hb_valid_fields",
@@ -3666,6 +4209,24 @@
       "error": ""
     },
     {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorand/spec/tree/22726c9dcd12d9cddce4a8bd7e8ccaa707f74101",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorand/spec/tree/22726c9dcd12d9cddce4a8bd7e8ccaa707f74101",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorand/spec/tree/22726c9dcd12d9cddce4a8bd7e8ccaa707f74101",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
       "name": "proto_hb_valid_fields",
       "protocol": "https://github.com/algorand/spec/tree/2526b6ae062b4fe5e163e06e41e1d9b9219135a9",
       "txn": "gqNzaWfEQDBCKmfbs9nJpgl09pJfVW5mOqiqdQ0ILGGJ2iU5gvT4Fa7umIkieMS+9l25SwaZC1Kr8eetg3gCqJ/hWAHjGQijdHhuiKNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomhihaFhxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6JrZAGjcHJmgaFzxEABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAonNkxCABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKN2aWTEIAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAomx2zQPoo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaJoYg==",
@@ -3682,6 +4243,24 @@
       "protocol": "https://github.com/algorand/spec/tree/2526b6ae062b4fe5e163e06e41e1d9b9219135a9",
       "txn": "gqNzaWfEQE0Kjx6ObWG/5feIbtxX7kv/G1yuGqZiHfpsWXf+oybGxrgdiDpiuQW+P/rFceytVKWvltTd3f2Y7SLdVIAWAg6jdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWjcGF5",
       "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorand/spec/tree/2526b6ae062b4fe5e163e06e41e1d9b9219135a9",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorand/spec/tree/2526b6ae062b4fe5e163e06e41e1d9b9219135a9",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorand/spec/tree/2526b6ae062b4fe5e163e06e41e1d9b9219135a9",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
     },
     {
       "name": "proto_hb_valid_fields",
@@ -3702,6 +4281,24 @@
       "error": ""
     },
     {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorand/spec/tree/a26ed78ed8f834e2b9ccb6eb7d3ee9f629a6e622",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorand/spec/tree/a26ed78ed8f834e2b9ccb6eb7d3ee9f629a6e622",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorand/spec/tree/a26ed78ed8f834e2b9ccb6eb7d3ee9f629a6e622",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
       "name": "proto_hb_valid_fields",
       "protocol": "https://github.com/algorandfoundation/specs/tree/0e196e82bfd6e327994bec373c4cc81bc878ef5c",
       "txn": "gqNzaWfEQDBCKmfbs9nJpgl09pJfVW5mOqiqdQ0ILGGJ2iU5gvT4Fa7umIkieMS+9l25SwaZC1Kr8eetg3gCqJ/hWAHjGQijdHhuiKNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomhihaFhxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6JrZAGjcHJmgaFzxEABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAonNkxCABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKN2aWTEIAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAomx2zQPoo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaJoYg==",
@@ -3718,6 +4315,24 @@
       "protocol": "https://github.com/algorandfoundation/specs/tree/0e196e82bfd6e327994bec373c4cc81bc878ef5c",
       "txn": "gqNzaWfEQE0Kjx6ObWG/5feIbtxX7kv/G1yuGqZiHfpsWXf+oybGxrgdiDpiuQW+P/rFceytVKWvltTd3f2Y7SLdVIAWAg6jdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWjcGF5",
       "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/0e196e82bfd6e327994bec373c4cc81bc878ef5c",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/0e196e82bfd6e327994bec373c4cc81bc878ef5c",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/0e196e82bfd6e327994bec373c4cc81bc878ef5c",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
     },
     {
       "name": "proto_hb_valid_fields",
@@ -3738,6 +4353,24 @@
       "error": ""
     },
     {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/1ac4dd1f85470e1fb36c8a65520e1313d7dfed5e",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/1ac4dd1f85470e1fb36c8a65520e1313d7dfed5e",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/1ac4dd1f85470e1fb36c8a65520e1313d7dfed5e",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
       "name": "proto_hb_valid_fields",
       "protocol": "https://github.com/algorandfoundation/specs/tree/236dcc18c9c507d794813ab768e467ea42d1b4d9",
       "txn": "gqNzaWfEQDBCKmfbs9nJpgl09pJfVW5mOqiqdQ0ILGGJ2iU5gvT4Fa7umIkieMS+9l25SwaZC1Kr8eetg3gCqJ/hWAHjGQijdHhuiKNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomhihaFhxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6JrZAGjcHJmgaFzxEABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAonNkxCABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKN2aWTEIAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAomx2zQPoo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaJoYg==",
@@ -3754,6 +4387,24 @@
       "protocol": "https://github.com/algorandfoundation/specs/tree/236dcc18c9c507d794813ab768e467ea42d1b4d9",
       "txn": "gqNzaWfEQE0Kjx6ObWG/5feIbtxX7kv/G1yuGqZiHfpsWXf+oybGxrgdiDpiuQW+P/rFceytVKWvltTd3f2Y7SLdVIAWAg6jdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWjcGF5",
       "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/236dcc18c9c507d794813ab768e467ea42d1b4d9",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/236dcc18c9c507d794813ab768e467ea42d1b4d9",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/236dcc18c9c507d794813ab768e467ea42d1b4d9",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
     },
     {
       "name": "proto_hb_valid_fields",
@@ -3774,6 +4425,24 @@
       "error": ""
     },
     {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/268b63433a907455d439995bf916f6b296018f4f",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/268b63433a907455d439995bf916f6b296018f4f",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/268b63433a907455d439995bf916f6b296018f4f",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
+    },
+    {
       "name": "proto_hb_valid_fields",
       "protocol": "https://github.com/algorandfoundation/specs/tree/2dd5435993f6f6d65691140f592ebca5ef19ffbd",
       "txn": "gqNzaWfEQDBCKmfbs9nJpgl09pJfVW5mOqiqdQ0ILGGJ2iU5gvT4Fa7umIkieMS+9l25SwaZC1Kr8eetg3gCqJ/hWAHjGQijdHhuiKNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomhihaFhxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6JrZAGjcHJmgaFzxEABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAonNkxCABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKN2aWTEIAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAomx2zQPoo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaJoYg==",
@@ -3790,6 +4459,24 @@
       "protocol": "https://github.com/algorandfoundation/specs/tree/2dd5435993f6f6d65691140f592ebca5ef19ffbd",
       "txn": "gqNzaWfEQE0Kjx6ObWG/5feIbtxX7kv/G1yuGqZiHfpsWXf+oybGxrgdiDpiuQW+P/rFceytVKWvltTd3f2Y7SLdVIAWAg6jdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWjcGF5",
       "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/2dd5435993f6f6d65691140f592ebca5ef19ffbd",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/2dd5435993f6f6d65691140f592ebca5ef19ffbd",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/2dd5435993f6f6d65691140f592ebca5ef19ffbd",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
     },
     {
       "name": "proto_hb_valid_fields",
@@ -3810,6 +4497,24 @@
       "error": ""
     },
     {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/3a83c4c743f8b17adfd73944b4319c25722a6782",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/3a83c4c743f8b17adfd73944b4319c25722a6782",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/3a83c4c743f8b17adfd73944b4319c25722a6782",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
       "name": "proto_hb_valid_fields",
       "protocol": "https://github.com/algorandfoundation/specs/tree/433d8e9a7274b6fca703d91213e05c7e6a589e69",
       "txn": "gqNzaWfEQDBCKmfbs9nJpgl09pJfVW5mOqiqdQ0ILGGJ2iU5gvT4Fa7umIkieMS+9l25SwaZC1Kr8eetg3gCqJ/hWAHjGQijdHhuiKNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomhihaFhxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6JrZAGjcHJmgaFzxEABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAonNkxCABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKN2aWTEIAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAomx2zQPoo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaJoYg==",
@@ -3826,6 +4531,24 @@
       "protocol": "https://github.com/algorandfoundation/specs/tree/433d8e9a7274b6fca703d91213e05c7e6a589e69",
       "txn": "gqNzaWfEQE0Kjx6ObWG/5feIbtxX7kv/G1yuGqZiHfpsWXf+oybGxrgdiDpiuQW+P/rFceytVKWvltTd3f2Y7SLdVIAWAg6jdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWjcGF5",
       "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/433d8e9a7274b6fca703d91213e05c7e6a589e69",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/433d8e9a7274b6fca703d91213e05c7e6a589e69",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/433d8e9a7274b6fca703d91213e05c7e6a589e69",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
     },
     {
       "name": "proto_hb_valid_fields",
@@ -3846,6 +4569,24 @@
       "error": ""
     },
     {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/44fa607d6051730f5264526bf3c108d51f0eadb6",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/44fa607d6051730f5264526bf3c108d51f0eadb6",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/44fa607d6051730f5264526bf3c108d51f0eadb6",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
       "name": "proto_hb_valid_fields",
       "protocol": "https://github.com/algorandfoundation/specs/tree/4a9db6a25595c6fd097cf9cc137cc83027787eaa",
       "txn": "gqNzaWfEQDBCKmfbs9nJpgl09pJfVW5mOqiqdQ0ILGGJ2iU5gvT4Fa7umIkieMS+9l25SwaZC1Kr8eetg3gCqJ/hWAHjGQijdHhuiKNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomhihaFhxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6JrZAGjcHJmgaFzxEABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAonNkxCABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKN2aWTEIAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAomx2zQPoo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaJoYg==",
@@ -3862,6 +4603,24 @@
       "protocol": "https://github.com/algorandfoundation/specs/tree/4a9db6a25595c6fd097cf9cc137cc83027787eaa",
       "txn": "gqNzaWfEQE0Kjx6ObWG/5feIbtxX7kv/G1yuGqZiHfpsWXf+oybGxrgdiDpiuQW+P/rFceytVKWvltTd3f2Y7SLdVIAWAg6jdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWjcGF5",
       "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/4a9db6a25595c6fd097cf9cc137cc83027787eaa",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/4a9db6a25595c6fd097cf9cc137cc83027787eaa",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/4a9db6a25595c6fd097cf9cc137cc83027787eaa",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
     },
     {
       "name": "proto_hb_valid_fields",
@@ -3882,6 +4641,24 @@
       "error": ""
     },
     {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/5615adc36bad610c7f165fa2967f4ecfa75125f0",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/5615adc36bad610c7f165fa2967f4ecfa75125f0",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/5615adc36bad610c7f165fa2967f4ecfa75125f0",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
       "name": "proto_hb_valid_fields",
       "protocol": "https://github.com/algorandfoundation/specs/tree/57016b942f6d97e6d4c0688b373bb0a2fc85a1a2",
       "txn": "gqNzaWfEQDBCKmfbs9nJpgl09pJfVW5mOqiqdQ0ILGGJ2iU5gvT4Fa7umIkieMS+9l25SwaZC1Kr8eetg3gCqJ/hWAHjGQijdHhuiKNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomhihaFhxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6JrZAGjcHJmgaFzxEABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAonNkxCABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKN2aWTEIAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAomx2zQPoo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaJoYg==",
@@ -3898,6 +4675,24 @@
       "protocol": "https://github.com/algorandfoundation/specs/tree/57016b942f6d97e6d4c0688b373bb0a2fc85a1a2",
       "txn": "gqNzaWfEQE0Kjx6ObWG/5feIbtxX7kv/G1yuGqZiHfpsWXf+oybGxrgdiDpiuQW+P/rFceytVKWvltTd3f2Y7SLdVIAWAg6jdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWjcGF5",
       "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/57016b942f6d97e6d4c0688b373bb0a2fc85a1a2",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/57016b942f6d97e6d4c0688b373bb0a2fc85a1a2",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/57016b942f6d97e6d4c0688b373bb0a2fc85a1a2",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
     },
     {
       "name": "proto_hb_valid_fields",
@@ -3918,6 +4713,24 @@
       "error": ""
     },
     {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/65b4ab3266c52c56a0fa7d591754887d68faad0a",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/65b4ab3266c52c56a0fa7d591754887d68faad0a",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/65b4ab3266c52c56a0fa7d591754887d68faad0a",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
       "name": "proto_hb_valid_fields",
       "protocol": "https://github.com/algorandfoundation/specs/tree/6c6bd668be0ab14098e51b37e806c509f7b7e31f",
       "txn": "gqNzaWfEQDBCKmfbs9nJpgl09pJfVW5mOqiqdQ0ILGGJ2iU5gvT4Fa7umIkieMS+9l25SwaZC1Kr8eetg3gCqJ/hWAHjGQijdHhuiKNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomhihaFhxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6JrZAGjcHJmgaFzxEABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAonNkxCABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKN2aWTEIAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAomx2zQPoo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaJoYg==",
@@ -3934,6 +4747,24 @@
       "protocol": "https://github.com/algorandfoundation/specs/tree/6c6bd668be0ab14098e51b37e806c509f7b7e31f",
       "txn": "gqNzaWfEQE0Kjx6ObWG/5feIbtxX7kv/G1yuGqZiHfpsWXf+oybGxrgdiDpiuQW+P/rFceytVKWvltTd3f2Y7SLdVIAWAg6jdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWjcGF5",
       "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/6c6bd668be0ab14098e51b37e806c509f7b7e31f",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/6c6bd668be0ab14098e51b37e806c509f7b7e31f",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/6c6bd668be0ab14098e51b37e806c509f7b7e31f",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
     },
     {
       "name": "proto_hb_valid_fields",
@@ -3954,6 +4785,24 @@
       "error": ""
     },
     {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/73c43b4a9699390884c51e2a9598d49e28373d10",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/73c43b4a9699390884c51e2a9598d49e28373d10",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/73c43b4a9699390884c51e2a9598d49e28373d10",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
+    },
+    {
       "name": "proto_hb_valid_fields",
       "protocol": "https://github.com/algorandfoundation/specs/tree/8096e2df2da75c3339986317f9abe69d4fa86b4b",
       "txn": "gqNzaWfEQDBCKmfbs9nJpgl09pJfVW5mOqiqdQ0ILGGJ2iU5gvT4Fa7umIkieMS+9l25SwaZC1Kr8eetg3gCqJ/hWAHjGQijdHhuiKNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomhihaFhxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6JrZAGjcHJmgaFzxEABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAonNkxCABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKN2aWTEIAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAomx2zQPoo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaJoYg==",
@@ -3970,6 +4819,24 @@
       "protocol": "https://github.com/algorandfoundation/specs/tree/8096e2df2da75c3339986317f9abe69d4fa86b4b",
       "txn": "gqNzaWfEQE0Kjx6ObWG/5feIbtxX7kv/G1yuGqZiHfpsWXf+oybGxrgdiDpiuQW+P/rFceytVKWvltTd3f2Y7SLdVIAWAg6jdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWjcGF5",
       "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/8096e2df2da75c3339986317f9abe69d4fa86b4b",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/8096e2df2da75c3339986317f9abe69d4fa86b4b",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/8096e2df2da75c3339986317f9abe69d4fa86b4b",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
     },
     {
       "name": "proto_hb_valid_fields",
@@ -3990,6 +4857,24 @@
       "error": ""
     },
     {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/830a4e673148498cc7230a0d1ba1ed0a5471acc6",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/830a4e673148498cc7230a0d1ba1ed0a5471acc6",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/830a4e673148498cc7230a0d1ba1ed0a5471acc6",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
       "name": "proto_hb_valid_fields",
       "protocol": "https://github.com/algorandfoundation/specs/tree/85e6db1fdbdef00aa232c75199e10dc5fe9498f6",
       "txn": "gqNzaWfEQDBCKmfbs9nJpgl09pJfVW5mOqiqdQ0ILGGJ2iU5gvT4Fa7umIkieMS+9l25SwaZC1Kr8eetg3gCqJ/hWAHjGQijdHhuiKNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomhihaFhxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6JrZAGjcHJmgaFzxEABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAonNkxCABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKN2aWTEIAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAomx2zQPoo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaJoYg==",
@@ -4006,6 +4891,24 @@
       "protocol": "https://github.com/algorandfoundation/specs/tree/85e6db1fdbdef00aa232c75199e10dc5fe9498f6",
       "txn": "gqNzaWfEQE0Kjx6ObWG/5feIbtxX7kv/G1yuGqZiHfpsWXf+oybGxrgdiDpiuQW+P/rFceytVKWvltTd3f2Y7SLdVIAWAg6jdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWjcGF5",
       "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/85e6db1fdbdef00aa232c75199e10dc5fe9498f6",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/85e6db1fdbdef00aa232c75199e10dc5fe9498f6",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/85e6db1fdbdef00aa232c75199e10dc5fe9498f6",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
     },
     {
       "name": "proto_hb_valid_fields",
@@ -4026,6 +4929,24 @@
       "error": ""
     },
     {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/925a46433742afb0b51bb939354bd907fa88bf95",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/925a46433742afb0b51bb939354bd907fa88bf95",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/925a46433742afb0b51bb939354bd907fa88bf95",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
       "name": "proto_hb_valid_fields",
       "protocol": "https://github.com/algorandfoundation/specs/tree/953304de35264fc3ef91bcd05c123242015eeaed",
       "txn": "gqNzaWfEQDBCKmfbs9nJpgl09pJfVW5mOqiqdQ0ILGGJ2iU5gvT4Fa7umIkieMS+9l25SwaZC1Kr8eetg3gCqJ/hWAHjGQijdHhuiKNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomhihaFhxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6JrZAGjcHJmgaFzxEABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAonNkxCABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKN2aWTEIAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAomx2zQPoo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaJoYg==",
@@ -4042,6 +4963,24 @@
       "protocol": "https://github.com/algorandfoundation/specs/tree/953304de35264fc3ef91bcd05c123242015eeaed",
       "txn": "gqNzaWfEQE0Kjx6ObWG/5feIbtxX7kv/G1yuGqZiHfpsWXf+oybGxrgdiDpiuQW+P/rFceytVKWvltTd3f2Y7SLdVIAWAg6jdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWjcGF5",
       "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/953304de35264fc3ef91bcd05c123242015eeaed",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/953304de35264fc3ef91bcd05c123242015eeaed",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/953304de35264fc3ef91bcd05c123242015eeaed",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot spend from fee sink address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y"
     },
     {
       "name": "proto_hb_valid_fields",
@@ -4062,6 +5001,24 @@
       "error": ""
     },
     {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/abc54f79f9ad679d2d22f0fb9909fb005c16f8a1",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/abc54f79f9ad679d2d22f0fb9909fb005c16f8a1",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/abc54f79f9ad679d2d22f0fb9909fb005c16f8a1",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
       "name": "proto_hb_valid_fields",
       "protocol": "https://github.com/algorandfoundation/specs/tree/abd3d4823c6f77349fc04c3af7b1e99fe4df699f",
       "txn": "gqNzaWfEQDBCKmfbs9nJpgl09pJfVW5mOqiqdQ0ILGGJ2iU5gvT4Fa7umIkieMS+9l25SwaZC1Kr8eetg3gCqJ/hWAHjGQijdHhuiKNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomhihaFhxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6JrZAGjcHJmgaFzxEABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAonNkxCABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKN2aWTEIAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAomx2zQPoo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaJoYg==",
@@ -4078,6 +5035,24 @@
       "protocol": "https://github.com/algorandfoundation/specs/tree/abd3d4823c6f77349fc04c3af7b1e99fe4df699f",
       "txn": "gqNzaWfEQE0Kjx6ObWG/5feIbtxX7kv/G1yuGqZiHfpsWXf+oybGxrgdiDpiuQW+P/rFceytVKWvltTd3f2Y7SLdVIAWAg6jdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWjcGF5",
       "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/abd3d4823c6f77349fc04c3af7b1e99fe4df699f",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/abd3d4823c6f77349fc04c3af7b1e99fe4df699f",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/abd3d4823c6f77349fc04c3af7b1e99fe4df699f",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
     },
     {
       "name": "proto_hb_valid_fields",
@@ -4098,6 +5073,24 @@
       "error": ""
     },
     {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/ac2255d586c4474d4ebcf3809acccb59b7ef34ff",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/ac2255d586c4474d4ebcf3809acccb59b7ef34ff",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/ac2255d586c4474d4ebcf3809acccb59b7ef34ff",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
       "name": "proto_hb_valid_fields",
       "protocol": "https://github.com/algorandfoundation/specs/tree/bc36005dbd776e6d1eaf0c560619bb183215645c",
       "txn": "gqNzaWfEQDBCKmfbs9nJpgl09pJfVW5mOqiqdQ0ILGGJ2iU5gvT4Fa7umIkieMS+9l25SwaZC1Kr8eetg3gCqJ/hWAHjGQijdHhuiKNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomhihaFhxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6JrZAGjcHJmgaFzxEABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAonNkxCABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKN2aWTEIAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAomx2zQPoo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaJoYg==",
@@ -4114,6 +5107,24 @@
       "protocol": "https://github.com/algorandfoundation/specs/tree/bc36005dbd776e6d1eaf0c560619bb183215645c",
       "txn": "gqNzaWfEQE0Kjx6ObWG/5feIbtxX7kv/G1yuGqZiHfpsWXf+oybGxrgdiDpiuQW+P/rFceytVKWvltTd3f2Y7SLdVIAWAg6jdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWjcGF5",
       "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/bc36005dbd776e6d1eaf0c560619bb183215645c",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/bc36005dbd776e6d1eaf0c560619bb183215645c",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/bc36005dbd776e6d1eaf0c560619bb183215645c",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
     },
     {
       "name": "proto_hb_valid_fields",
@@ -4134,6 +5145,24 @@
       "error": ""
     },
     {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/bea19289bf41217d2c0af30522fa222ef1366466",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/bea19289bf41217d2c0af30522fa222ef1366466",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/bea19289bf41217d2c0af30522fa222ef1366466",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
       "name": "proto_hb_valid_fields",
       "protocol": "https://github.com/algorandfoundation/specs/tree/d050b3cade6d5c664df8bd729bf219f179812595",
       "txn": "gqNzaWfEQDBCKmfbs9nJpgl09pJfVW5mOqiqdQ0ILGGJ2iU5gvT4Fa7umIkieMS+9l25SwaZC1Kr8eetg3gCqJ/hWAHjGQijdHhuiKNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomhihaFhxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6JrZAGjcHJmgaFzxEABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAonNkxCABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKN2aWTEIAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAomx2zQPoo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaJoYg==",
@@ -4150,6 +5179,24 @@
       "protocol": "https://github.com/algorandfoundation/specs/tree/d050b3cade6d5c664df8bd729bf219f179812595",
       "txn": "gqNzaWfEQE0Kjx6ObWG/5feIbtxX7kv/G1yuGqZiHfpsWXf+oybGxrgdiDpiuQW+P/rFceytVKWvltTd3f2Y7SLdVIAWAg6jdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWjcGF5",
       "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/d050b3cade6d5c664df8bd729bf219f179812595",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/d050b3cade6d5c664df8bd729bf219f179812595",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/d050b3cade6d5c664df8bd729bf219f179812595",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
     },
     {
       "name": "proto_hb_valid_fields",
@@ -4170,6 +5217,24 @@
       "error": ""
     },
     {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/d5ac876d7ede07367dbaa26e149aa42589aac1f7",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/d5ac876d7ede07367dbaa26e149aa42589aac1f7",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/d5ac876d7ede07367dbaa26e149aa42589aac1f7",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
       "name": "proto_hb_valid_fields",
       "protocol": "https://github.com/algorandfoundation/specs/tree/e5f565421d720c6f75cdd186f7098495caf9101f",
       "txn": "gqNzaWfEQDBCKmfbs9nJpgl09pJfVW5mOqiqdQ0ILGGJ2iU5gvT4Fa7umIkieMS+9l25SwaZC1Kr8eetg3gCqJ/hWAHjGQijdHhuiKNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomhihaFhxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6JrZAGjcHJmgaFzxEABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAonNkxCABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKN2aWTEIAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAomx2zQPoo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaJoYg==",
@@ -4186,6 +5251,24 @@
       "protocol": "https://github.com/algorandfoundation/specs/tree/e5f565421d720c6f75cdd186f7098495caf9101f",
       "txn": "gqNzaWfEQE0Kjx6ObWG/5feIbtxX7kv/G1yuGqZiHfpsWXf+oybGxrgdiDpiuQW+P/rFceytVKWvltTd3f2Y7SLdVIAWAg6jdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWjcGF5",
       "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/e5f565421d720c6f75cdd186f7098495caf9101f",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/e5f565421d720c6f75cdd186f7098495caf9101f",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "https://github.com/algorandfoundation/specs/tree/e5f565421d720c6f75cdd186f7098495caf9101f",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
     },
     {
       "name": "proto_hb_valid_fields",
@@ -4206,6 +5289,24 @@
       "error": ""
     },
     {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "v10",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "v10",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "v10",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
       "name": "proto_hb_valid_fields",
       "protocol": "v11",
       "txn": "gqNzaWfEQDBCKmfbs9nJpgl09pJfVW5mOqiqdQ0ILGGJ2iU5gvT4Fa7umIkieMS+9l25SwaZC1Kr8eetg3gCqJ/hWAHjGQijdHhuiKNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomhihaFhxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6JrZAGjcHJmgaFzxEABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAonNkxCABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKN2aWTEIAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAomx2zQPoo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaJoYg==",
@@ -4222,6 +5323,24 @@
       "protocol": "v11",
       "txn": "gqNzaWfEQE0Kjx6ObWG/5feIbtxX7kv/G1yuGqZiHfpsWXf+oybGxrgdiDpiuQW+P/rFceytVKWvltTd3f2Y7SLdVIAWAg6jdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWjcGF5",
       "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "v11",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "v11",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "v11",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
     },
     {
       "name": "proto_hb_valid_fields",
@@ -4242,6 +5361,24 @@
       "error": ""
     },
     {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "v12",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "v12",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "v12",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
       "name": "proto_hb_valid_fields",
       "protocol": "v7",
       "txn": "gqNzaWfEQDBCKmfbs9nJpgl09pJfVW5mOqiqdQ0ILGGJ2iU5gvT4Fa7umIkieMS+9l25SwaZC1Kr8eetg3gCqJ/hWAHjGQijdHhuiKNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomhihaFhxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6JrZAGjcHJmgaFzxEABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAonNkxCABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKN2aWTEIAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAomx2zQPoo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaJoYg==",
@@ -4258,6 +5395,24 @@
       "protocol": "v7",
       "txn": "gqNzaWfEQE0Kjx6ObWG/5feIbtxX7kv/G1yuGqZiHfpsWXf+oybGxrgdiDpiuQW+P/rFceytVKWvltTd3f2Y7SLdVIAWAg6jdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWjcGF5",
       "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "v7",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "v7",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "v7",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
     },
     {
       "name": "proto_hb_valid_fields",
@@ -4278,6 +5433,24 @@
       "error": ""
     },
     {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "v8",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "v8",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "v8",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
       "name": "proto_hb_valid_fields",
       "protocol": "v9",
       "txn": "gqNzaWfEQDBCKmfbs9nJpgl09pJfVW5mOqiqdQ0ILGGJ2iU5gvT4Fa7umIkieMS+9l25SwaZC1Kr8eetg3gCqJ/hWAHjGQijdHhuiKNmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomhihaFhxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6JrZAGjcHJmgaFzxEABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAonNkxCABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKN2aWTEIAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAomx2zQPoo3NuZMQgvHy8tWNjdfodgkNNRmck2SN39TuYBpXdSdJtDOEiBaWkdHlwZaJoYg==",
@@ -4294,6 +5467,24 @@
       "protocol": "v9",
       "txn": "gqNzaWfEQE0Kjx6ObWG/5feIbtxX7kv/G1yuGqZiHfpsWXf+oybGxrgdiDpiuQW+P/rFceytVKWvltTd3f2Y7SLdVIAWAg6jdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEILx8vLVjY3X6HYJDTUZnJNkjd/U7mAaV3UnSbQzhIgWlpHR5cGWjcGF5",
       "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_pool",
+      "protocol": "v9",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQGGjn7KrbBlOdK+4RlaM2S0NceGU5U6m/TuDuzQ4gYmjJLaF7YXfbgzeBIDXBBUReGq58qYhwY5utEyjOtmfiQKjdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCDu7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7qNzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": ""
+    },
+    {
+      "name": "proto_pay_fee_sink_to_other",
+      "protocol": "v9",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQLhkPhuoh5ko4HX/M1qlEydm1NQPpruLh3/uTElMYgHnraeQkkpxS8OIlCVfpFxP+cVfFfDmzMDXcSyoFQezegejdHhuiaNhbXQBo2ZlZc0D6KJmdgGjZ2VuuGJsb2NrLWNoZWNrZHVwLW9yYWNsZS12MaJnaMQg6L/9KsoIiE51OfsyuhRWIV3/Vh5vCQn6tznipKl6QGGibHbNA+ijcmN2xCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NzbmTEIP7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+pHR5cGWjcGF5",
+      "error": "cannot spend from fee sink's address 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to non incentive pool address BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
+    },
+    {
+      "name": "proto_pay_fee_sink_close",
+      "protocol": "v9",
+      "txn": "g6RzZ25yxCC8fLy1Y2N1+h2CQ01GZyTZI3f1O5gGld1J0m0M4SIFpaNzaWfEQNmmILZOthaQKA55r1IqVvXhezyDLRvViSdgnvFqZZ25LoxH66NVetUkgYXaMshXIuK2kIZKL3ziv6CtcD3mrgqjdHhuiqNhbXQBpWNsb3NlxCALCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC6NmZWXNA+iiZnYBo2dlbrhibG9jay1jaGVja2R1cC1vcmFjbGUtdjGiZ2jEIOi//SrKCIhOdTn7MroUViFd/1YebwkJ+rc54qSpekBhomx2zQPoo3JjdsQg7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u6jc25kxCD+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/qR0eXBlo3BheQ==",
+      "error": "cannot close fee sink 737P57X6737P57X6737P57X6737P57X6737P57X6737P57X6737JO4454Y to BMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFWAOC2ZU"
     }
   ],
   "pool_order": [

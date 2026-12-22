@@ -584,7 +584,9 @@ fn keyreg_with_expired_key_window_is_rejected() {
         .expect_err("expired key window must be rejected");
     let msg = err.to_string();
     assert!(
-        msg.contains("vote_last"),
+        msg.contains(
+            "transaction tries to mark an account as online with last voting round in the past"
+        ),
         "error should name the expired vote window, got: {msg}"
     );
     assert_eq!(

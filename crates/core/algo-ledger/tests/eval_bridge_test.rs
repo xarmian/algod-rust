@@ -32,7 +32,7 @@ use std::collections::BTreeMap;
 
 use algo_avm::context::NullContext;
 use algo_avm::eval::{run_approval_program, AvmResult};
-use algo_avm::group::{GroupBudget, GroupContext};
+use algo_avm::group::GroupBudget;
 use algo_ledger::{
     apply_block_with_delta, apply_block_with_delta_mode, apply_block_with_mode, apply_transaction,
     ApplyContext, ApplyMode, LedgerState,
@@ -138,7 +138,7 @@ fn execute_ctx(fee_sink: Address, round: u64) -> ApplyContext {
         txn_index: Cell::new(0),
         consensus: algo_types::ConsensusParams::default(),
         avm_overrides: Default::default(),
-        failed_eval_delta: Cell::new(None),
+        failed_apply_data: Cell::new(None),
         kv_mods_recorder: None,
         avm_timing: Default::default(),
     }
@@ -785,15 +785,6 @@ fn clearstate_execute_deleted_app_clears_local_state() {
 // W4.3: Pooled budget across group
 // ===========================================================================
 
-/// GroupContext with 2 app calls has budget of 1400 (2 * 700).
-#[test]
-fn group_context_two_app_calls_budget_is_1400() {
-    let ctx = GroupContext::new(2);
-    assert_eq!(ctx.budget.remaining(), 1400);
-    assert_eq!(ctx.num_app_calls, 2);
-    assert_eq!(ctx.app_call_index, 0);
-}
-
 /// GroupBudget is consumed across sequential app call executions.
 #[test]
 fn group_budget_consumed_across_calls() {
@@ -865,17 +856,6 @@ fn group_budget_ed25519verify_pooling_matches_go_test_pooled_app_calls_verify_op
     budget_three
         .consume(ED25519VERIFY_COST)
         .expect("3-call pool must cover a 1905-cost program");
-}
-
-/// GroupContext tracks app call index advancement.
-#[test]
-fn group_context_advance_tracks_index() {
-    let mut ctx = GroupContext::new(3);
-    assert_eq!(ctx.app_call_index, 0);
-    ctx.advance_app_call();
-    assert_eq!(ctx.app_call_index, 1);
-    ctx.advance_app_call();
-    assert_eq!(ctx.app_call_index, 2);
 }
 
 /// GroupBudget with 0 app calls has 0 budget.
@@ -1220,7 +1200,7 @@ fn two_app_calls_produce_distinct_inner_asset_ids() {
         txn_index: Cell::new(0),
         consensus: algo_types::ConsensusParams::default(),
         avm_overrides: Default::default(),
-        failed_eval_delta: Cell::new(None),
+        failed_apply_data: Cell::new(None),
         kv_mods_recorder: None,
         avm_timing: Default::default(),
     };
@@ -1383,7 +1363,7 @@ fn fee_credit_from_outer_overpayment_enables_inner_zero_fee() {
         txn_index: Cell::new(0),
         consensus: algo_types::ConsensusParams::default(),
         avm_overrides: Default::default(),
-        failed_eval_delta: Cell::new(None),
+        failed_apply_data: Cell::new(None),
         kv_mods_recorder: None,
         avm_timing: Default::default(),
     };
@@ -1462,7 +1442,7 @@ fn inner_zero_fee_fails_without_fee_credit() {
         txn_index: Cell::new(0),
         consensus: algo_types::ConsensusParams::default(),
         avm_overrides: Default::default(),
-        failed_eval_delta: Cell::new(None),
+        failed_apply_data: Cell::new(None),
         kv_mods_recorder: None,
         avm_timing: Default::default(),
     };
@@ -1668,6 +1648,8 @@ fn apply_block_with_delta_execute_mode_populates_kv_mods_for_box_put() {
         algo_ledger::apply::pool_fixtures::TEST_POOL_MIN_BALANCE; // #2116
 
     let app_id = 200u64;
+    let app = Address(algo_ledger::avm_context::app_address(app_id));
+    state.get_or_default_account_mut(&app).micro_algos = 1_000_000;
     create_app(
         &mut state,
         app_id,

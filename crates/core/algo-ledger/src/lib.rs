@@ -66,6 +66,8 @@ pub mod state_delta;
 pub mod stateproof_message;
 pub mod stateproof_worker;
 pub mod store_trait;
+#[cfg(test)]
+mod store_wrappers_test;
 pub mod sync;
 pub mod trie_hash;
 pub mod txn_group_delta_tracer;
@@ -79,19 +81,15 @@ pub use apply::{
     apply_block_capturing_group_deltas, apply_block_validating, apply_block_with_comparison,
     apply_block_with_delta, apply_block_with_delta_mode, apply_block_with_mode,
     apply_generated_block_capturing_apply_data_with_delta, apply_keyreg, apply_pay,
-    apply_transaction, apply_transaction_with_budget, apply_transaction_with_tracer, ApplyContext,
-    ApplyData, ApplyMode, BoxBudgetState, GroupCreatedResources, GroupEffects, GroupInfo,
-    InnerApplyData,
+    apply_transaction, apply_transaction_with_budget, ApplyContext, ApplyData, ApplyMode,
+    BoxBudgetState, GroupCreatedResources, GroupEffects, GroupInfo, InnerApplyData,
 };
 pub use archive_replay::{replay_archived_tail, ArchiveReplay};
 pub use avm_context::{type_enum, GroupTxidCache, LedgerAvmContext};
 pub use block_header::{
     compute_load, make_next_block_header, next_block_protocol, next_bonus, next_congestion_tax,
 };
-pub use eval_compare::{
-    compare_eval_delta, CompareResult, EvalDeltaMismatchDetail, EvalDeltaStats, FieldMismatch,
-    MismatchCategory,
-};
+pub use eval_compare::{EvalDeltaMismatchDetail, EvalDeltaStats, FieldMismatch};
 pub use eval_delta::{parse_eval_delta, DeltaAction, EvalDelta, ValueDelta};
 pub use genesis::{
     make_genesis_block, parse_genesis_json, populate_store, seed_account_totals_from_genesis,

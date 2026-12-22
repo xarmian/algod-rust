@@ -59,7 +59,7 @@ fn v41_consensus_rejects_v13_programs() {
     let err = check_program_version_allowed(13, ceiling(&v41)).unwrap_err();
     let msg = format!("{err}");
     assert!(
-        msg.contains("exceeds consensus LogicSigVersion ceiling"),
+        msg.contains("greater than protocol supported version"),
         "unexpected error: {msg}"
     );
 }

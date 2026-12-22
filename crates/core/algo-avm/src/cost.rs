@@ -18,9 +18,10 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The length-dependent opcode costs of AVM v14 (go-algorand v5.1,
-//! `data/transactions/logic/opcodes.go` `costDescriptor`, `eval.go`
-//! `bdivCost`/`bmulCost`/`bsqrtCost`/`bmodexpCost`; issue #2573).
+//! The opcode costs that depend on the arguments or on an immediate
+//! (go-algorand `data/transactions/logic/opcodes.go` `costDescriptor` and
+//! `costByField`, `eval.go` `bdivCost`/`bmulCost`/`bsqrtCost`/`bmodexpCost`;
+//! issue #2573).
 //!
 //! From `fullByteMathVersion` (14) the byte-math opcodes accept operands of
 //! any length and charge for them; from `lengthCostVersion` (14) the opcodes
@@ -40,18 +41,13 @@ pub const FULL_BYTE_MATH_VERSION: u8 = 14;
 /// for the array's length and `match` for each of its cases.
 pub const LENGTH_COST_VERSION: u8 = 14;
 
-/// go's `mldsaVersion`.
-pub const MLDSA_VERSION: u8 = 14;
-
-/// The opcodes whose cost [`dynamic_cost`] computes at `version`.
-pub fn has_dynamic_cost(opcode: u8, version: u8) -> bool {
+/// The opcodes whose cost becomes a function of their arguments at v14.
+pub fn has_v14_cost(opcode: u8, version: u8) -> bool {
     match opcode {
         // setbit, setbyte, replace2, replace3, match
         0x54 | 0x56 | 0x5c | 0x5d | 0x8e => version >= LENGTH_COST_VERSION,
         // bitlen, bsqrt, bmodexp, b+ .. b~
         0x93 | 0x96 | 0x99 | 0xa0..=0xae => version >= FULL_BYTE_MATH_VERSION,
-        // mldsa_verify
-        0xe8 => version >= MLDSA_VERSION,
         _ => false,
     }
 }
@@ -72,6 +68,11 @@ fn bytes_of(v: &AvmValue) -> &[u8] {
     }
 }
 
+/// The argument `depth` below the top, as bytes.
+fn arg(stack: &[AvmValue], depth: usize) -> &[u8] {
+    stack.iter().rev().nth(depth).map_or(&[], bytes_of)
+}
+
 fn div_ceil(a: usize, b: usize) -> usize {
     a.div_ceil(b)
 }
@@ -79,10 +80,7 @@ fn div_ceil(a: usize, b: usize) -> usize {
 /// go's `costByLength(initial, perChunk, chunkSize, depth)`: the length of the
 /// argument `depth` below the top.
 fn by_length(stack: &[AvmValue], initial: usize, per: usize, chunk: usize, depth: usize) -> usize {
-    let Some(top) = stack.len().checked_sub(1 + depth) else {
-        return initial;
-    };
-    initial + per * div_ceil(blen(&stack[top]), chunk)
+    initial + per * div_ceil(arg(stack, depth).len(), chunk)
 }
 
 /// go's `costByLongest(initial, perChunk, chunkSize, args)`: the longest of the
@@ -180,20 +178,50 @@ fn bmodexp_cost(base: &[u8], exp: &[u8], modulus: &[u8]) -> usize {
     }
 }
 
-/// The v14 cost of `instr` given the stack before it runs, or `None` when the
-/// opcode's cost is not a function of the stack computed here. Callers check
-/// [`has_dynamic_cost`] first.
-pub fn dynamic_cost(instr: &Instruction, stack: &[AvmValue]) -> Option<u64> {
-    let n = stack.len();
-    let top = |i: usize| n.checked_sub(1 + i).map(|k| &stack[k]);
+/// go's `costByField`: `costs` by the value of the immediate. A value without
+/// a field costs 0, which [`crate::machine`] refuses as go's `step` does.
+fn by_field(instr: &Instruction, costs: &[usize]) -> usize {
+    match instr.immediates {
+        Immediates::Uint8(field) => costs.get(usize::from(field)).copied().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// go's `costByFieldAndLength`: `(initial, per chunk, chunk size)` by field, for
+/// the length of the argument `depth` below the top.
+fn by_field_and_length(
+    instr: &Instruction,
+    stack: &[AvmValue],
+    costs: &[(usize, usize, usize)],
+    depth: usize,
+) -> usize {
+    match instr.immediates {
+        Immediates::Uint8(field) => costs
+            .get(usize::from(field))
+            .map_or(0, |&(initial, per, chunk)| {
+                by_length(stack, initial, per, chunk, depth)
+            }),
+        _ => 0,
+    }
+}
+
+/// The cost of `instr`, whose table entry has none, given the stack before it
+/// runs.
+pub fn dynamic_cost(instr: &Instruction, stack: &[AvmValue]) -> u64 {
+    let arg = |depth| arg(stack, depth);
     let cost = match instr.opcode {
-        0x54 => by_length(stack, 1, 1, 32, 2), // setbit
-        0x56 => by_length(stack, 1, 1, 32, 2), // setbyte
-        0x5c => by_length(stack, 1, 1, 32, 1), // replace2
-        0x5d => by_length(stack, 1, 1, 32, 2), // replace3
+        0x05 => by_field(instr, &[1700, 2500]),       // ecdsa_verify
+        0x06 => by_field(instr, &[650, 2400]),        // ecdsa_pk_decompress
+        0x54 | 0x56 => by_length(stack, 1, 1, 32, 2), // setbit, setbyte
+        0x5c => by_length(stack, 1, 1, 32, 1),        // replace2
+        0x5d => by_length(stack, 1, 1, 32, 2),        // replace3
+        0x5e => by_length(stack, 1, 1, 16, 0),        // base64_decode
+        0x5f => by_length(stack, 25, 2, 7, 1),        // json_ref
+        0x85 => by_field(instr, &[1700, 850]),        // falcon_verify
+        0x86 => by_length(stack, 150, 4, 7, 0),       // sumhash512
+        0x87 => by_length(stack, 15, 2, 32, 0),       // sha512
         0x8e => {
-            // match: costByCount(1, 2): 1 + 2 per label; the count is the byte
-            // after the opcode (missing, so free, if the program ends early).
+            // match: costByCount(1, 2): 1 + 2 per label
             let labels = match instr.immediates {
                 Immediates::Labels(ref l) => l.len(),
                 _ => 0,
@@ -201,27 +229,46 @@ pub fn dynamic_cost(instr: &Instruction, stack: &[AvmValue]) -> Option<u64> {
             1 + 2 * labels
         }
         0x93 => by_length(stack, 1, 1, 32, 0), // bitlen
-        0x96 => bsqrt_cost(bytes_of(top(0)?)), // bsqrt
-        0x99 => bmodexp_cost(bytes_of(top(2)?), bytes_of(top(1)?), bytes_of(top(0)?)),
+        0x96 => bsqrt_cost(arg(0)),            // bsqrt
+        0x99 => bmodexp_cost(arg(2), arg(1), arg(0)),
         0xa0 | 0xa1 => by_longest(stack, 2, 1, 32, 2), // b+, b-
-        0xa2 | 0xaa => div_cost(bytes_of(top(1)?), bytes_of(top(0)?)), // b/, b%
-        0xa3 => mul_complexity(blen(top(0)?), blen(top(1)?)), // b*
+        0xa2 | 0xaa => div_cost(arg(1), arg(0)),       // b/, b%
+        0xa3 => mul_complexity(arg(0).len(), arg(1).len()), // b*
         0xa4..=0xa9 | 0xab..=0xad => by_longest(stack, 1, 1, 32, 2), // b< .. b!=, b| b& b^
         0xae => by_length(stack, 1, 1, 32, 0),         // b~
-        0xe8 => {
-            // mldsa_verify: base by config + 5 per 64 bytes of the message
-            // (4th from the top; never the context). An unknown config has no
-            // cost entry: 0, as go's `costByField` leaves it.
-            let base = match instr.immediates {
-                Immediates::Uint8(0) => 3700,
-                Immediates::Uint8(1) => 5850,
-                _ => return Some(0),
-            };
-            base + 5 * div_ceil(blen(top(3)?), 64)
+        0xe0 => by_field(instr, &[125, 170, 205, 290]), // ec_add
+        0xe1 => by_field(instr, &[1810, 3430, 2950, 6530]), // ec_scalar_mul
+        0xe2 => {
+            // ec_pairing_check: the chunk is a point of the group named, though
+            // the argument on top holds the points of the other one.
+            let costs = [
+                (8000, 7400, 64),
+                (8000, 7400, 128),
+                (13000, 10000, 96),
+                (13000, 10000, 192),
+            ];
+            by_field_and_length(instr, stack, &costs, 0)
         }
-        _ => return None,
+        0xe3 => {
+            // ec_multi_scalar_mul: by scalar
+            let costs = [
+                (3600, 90, 32),
+                (7200, 270, 32),
+                (6500, 95, 32),
+                (14850, 485, 32),
+            ];
+            by_field_and_length(instr, stack, &costs, 0)
+        }
+        0xe4 => by_field(instr, &[20, 3100, 1850, 2340]), // ec_subgroup_check
+        0xe5 => by_field(instr, &[630, 3300, 1950, 8150]), // ec_map_to
+        // mimc, poseidon2
+        0xe6 => by_field_and_length(instr, stack, &[(10, 550, 32), (10, 550, 32)], 0),
+        0xe7 => by_field_and_length(instr, stack, &[(7, 350, 32), (7, 350, 32)], 0),
+        // mldsa_verify: by the message, the 4th argument from the top
+        0xe8 => by_field_and_length(instr, stack, &[(3700, 5, 64), (5850, 5, 64)], 3),
+        op => unreachable!("opcode 0x{op:02x} has a static cost"),
     };
-    Some(cost as u64)
+    cost as u64
 }
 
 #[cfg(test)]
@@ -622,15 +669,15 @@ pushbytes {}
     }
 
     #[test]
-    fn only_the_listed_opcodes_are_dynamic_and_only_from_v14() {
+    fn only_the_listed_opcodes_change_cost_at_v14() {
         for op in [
             0x54u8, 0x56, 0x5c, 0x5d, 0x8e, 0x93, 0x96, 0x99, 0xa0, 0xa9, 0xae,
         ] {
-            assert!(!has_dynamic_cost(op, 13), "{op:#x}");
-            assert!(has_dynamic_cost(op, 14), "{op:#x}");
+            assert!(!has_v14_cost(op, 13), "{op:#x}");
+            assert!(has_v14_cost(op, 14), "{op:#x}");
         }
         for op in [0x01u8, 0x1f, 0x95, 0xaf, 0x85] {
-            assert!(!has_dynamic_cost(op, 14), "{op:#x}");
+            assert!(!has_v14_cost(op, 14), "{op:#x}");
         }
     }
 }

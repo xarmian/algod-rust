@@ -27,31 +27,26 @@
 
 use algo_error::AlgoError;
 use algo_types::consensus::ConsensusParams;
-use algo_types::{SignedTransaction, TealValue, TxnType};
+use algo_types::{BlockHeader, SignedTransaction, TealValue, TxnType};
 use sha2::{Digest, Sha512_256};
 
 use crate::context::AvmContext;
-use crate::fields::{BlockField, GlobalField};
+use crate::fields::{BlockField, GlobalField, TxnField};
 use crate::machine::AvmValue;
-use crate::txn_fields::{check_available_round, read_txn_field};
+use crate::ops::helpers::avm_to_teal;
+use crate::txn_fields::{check_available_round, read_block_field, read_txn_field};
 
 /// Block-history lookback source for LogicSig ("stateless") evaluation.
 ///
-/// Mirrors go-algorand's `LedgerForSignature` (`data/transactions/logic/
-/// eval.go`): a deliberately narrow view of the ledger -- "it only exposes
-/// things that consensus has already agreed upon, so it is 'stateless' for
-/// signature purposes" -- that both `txn FirstValidTime` and the `block`
-/// opcode's `BlkTimestamp` field read from, regardless of whether the
-/// currently-running program is a LogicSig or an application. Only the
-/// timestamp field is exposed here because it's the only block-history data
-/// `FirstValidTime` needs; the other `block` fields (seed, branch, etc.)
-/// remain unavailable in LogicSig mode pending broader wiring (tracked
-/// separately -- see issue referenced in `LogicSigAvmContext::block_field`).
+/// go-algorand's `LedgerForSignature` (`data/transactions/logic/eval.go`): a
+/// deliberately narrow view of the ledger -- "it only exposes things that
+/// consensus has already agreed upon, so it is 'stateless' for signature
+/// purposes" -- that `txn FirstValidTime` and the `block` opcode read from in
+/// both run modes.
 pub trait SigBlockSource {
-    /// Returns the timestamp of the block at `round`, matching go's
-    /// `BlockHeader.TimeStamp`. Errors (e.g. "no block header access",
-    /// pruned/unknown round) propagate to the caller as the opcode's error.
-    fn block_timestamp(&self, round: u64) -> Result<i64, AlgoError>;
+    /// go's `BlockHdr`: the header of the block at `round`. An error (a pruned
+    /// or unknown round) becomes the opcode's error.
+    fn block_header(&self, round: u64) -> Result<BlockHeader, AlgoError>;
 }
 
 /// Domain separation prefix for program hashing.
@@ -74,7 +69,7 @@ const REKEYING_ENABLED_VERSION: u64 = 2;
 /// AVM version at which `ApplicationCall` transactions were introduced.
 /// Matches go-algorand's `appsEnabledVersion`
 /// (`data/transactions/logic/opcodes.go`).
-const APPS_ENABLED_VERSION: u64 = 2;
+pub const APPS_ENABLED_VERSION: u64 = 2;
 
 /// Compute the minimum safe AVM version that may be used by a program
 /// evaluated against this transaction group.
@@ -85,7 +80,7 @@ const APPS_ENABLED_VERSION: u64 = 2;
 /// minimum required version for every LogicSig signature in the group, so
 /// that older-version programs can't be exposed to transaction fields/types
 /// they predate.
-fn compute_min_avm_version(group: &[SignedTransaction]) -> u64 {
+pub(crate) fn compute_min_avm_version(group: &[SignedTransaction]) -> u64 {
     let mut min_version = 0u64;
     for stx in group {
         if stx.txn.rekey_to.as_ref().is_some_and(|a| !a.is_zero()) {
@@ -119,7 +114,7 @@ pub struct LogicSigAvmContext<'a> {
     /// Consensus parameters for the current protocol version.
     consensus: ConsensusParams,
     /// Optional block-history lookback source, used by `txn FirstValidTime`
-    /// and `block BlkTimestamp`. `None` matches go-algorand's
+    /// and `block`. `None` matches go-algorand's
     /// `NoHeaderLedger` default (no real ledger wired in): both opcodes
     /// error with "no block header access", exactly as go does when no
     /// `LedgerForSignature` is available.
@@ -198,7 +193,7 @@ impl<'a> LogicSigAvmContext<'a> {
     }
 
     /// Attach a block-history lookback source, enabling `txn FirstValidTime`
-    /// and `block BlkTimestamp` for this evaluation. Builder-style so
+    /// and `block` for this evaluation. Builder-style so
     /// existing callers that don't need block history (the overwhelming
     /// majority -- most LogicSigs never touch these fields) are unaffected.
     pub fn with_sig_ledger(mut self, sig_ledger: &'a dyn SigBlockSource) -> Self {
@@ -219,8 +214,7 @@ impl<'a> AvmContext for LogicSigAvmContext<'a> {
     // ---- Global fields ----
 
     fn global_field(&self, field: u8) -> Result<TealValue, AlgoError> {
-        let gf = GlobalField::from_u8(field)?;
-        match gf {
+        match GlobalField::from_u8(field).expect("op_global knows the field") {
             // modeAny fields — available in both Sig and App mode.
             GlobalField::MinTxnFee => Ok(TealValue::Uint(self.consensus.min_txn_fee)),
             GlobalField::MinBalance => Ok(TealValue::Uint(self.consensus.min_balance)),
@@ -286,6 +280,20 @@ impl<'a> AvmContext for LogicSigAvmContext<'a> {
         field: u8,
         array_index: Option<usize>,
     ) -> Result<TealValue, AlgoError> {
+        // "Effects" fields (Logs, NumLogs, CreatedAssetID,
+        // CreatedApplicationID, LastLog) only make sense for a transaction
+        // that has actually been applied by an app call, which a LogicSig
+        // never is. Go's `txnFieldToStack` (`data/transactions/logic/
+        // eval.go`) rejects them unconditionally in `ModeSig`, before any
+        // version/array-index check -- `if fs.effects { if cx.runMode ==
+        // ModeSig { return sv, fmt.Errorf("txn[%s] not allowed in current
+        // mode", fs.field) } ... }`. Mirror that exactly here.
+        if is_effects_field(field) {
+            let name = TxnField::GROUP.display(field);
+            return Err(AlgoError::Avm {
+                message: format!("txn[{name}] not allowed in current mode"),
+            });
+        }
         if group_index >= self.group.len() {
             return Err(AlgoError::Avm {
                 message: format!(
@@ -296,45 +304,12 @@ impl<'a> AvmContext for LogicSigAvmContext<'a> {
             });
         }
         let stxn = &self.group[group_index];
-        // "Effects" fields (Logs, NumLogs, CreatedAssetID,
-        // CreatedApplicationID, LastLog) only make sense for a transaction
-        // that has actually been applied by an app call, which a LogicSig
-        // never is. Go's `txnFieldToStack` (`data/transactions/logic/
-        // eval.go`) rejects them unconditionally in `ModeSig`, before any
-        // version/array-index check -- `if fs.effects { if cx.runMode ==
-        // ModeSig { return sv, fmt.Errorf("txn[%s] not allowed in current
-        // mode", fs.field) } ... }`. Mirror that exactly here.
-        if is_effects_field(field) {
-            let name = crate::fields::txn_field_name(field).unwrap_or("?");
-            return Err(AlgoError::Avm {
-                message: format!("txn[{name}] not allowed in current mode"),
-            });
-        }
-        // FirstValidTime (field 3): timestamp of block(FirstValid-1). Go's
-        // `data/transactions/logic/eval.go` opTxn case reads this via
-        // `cx.SigLedger.BlockHdr`, available in *both* App and Sig mode
-        // (it's "not really a field of a txn, but ... 'stateless'" -- see
-        // go's `TestTxnFirstValidTime`). `read_txn_field` has no ledger
-        // access, so intercept here exactly as `LedgerAvmContext` does for
-        // App mode, delegating to `block_field` (which applies the same
-        // availability-window check against the *currently executing*
-        // transaction, not `stxn`, matching go's `cx.txn`-based
-        // `availableRound`).
-        if field == 3 {
-            let round = stxn.txn.first_valid.0.saturating_sub(1);
-            let value = self.block_field(round, BlockField::BlkTimestamp as u8)?;
-            return match value {
-                AvmValue::Uint64(ts) => Ok(TealValue::Uint(ts)),
-                AvmValue::Bytes(_) => Err(AlgoError::Avm {
-                    message: "internal error: BlkTimestamp returned Bytes".to_string(),
-                }),
-            };
+        if field == TxnField::FirstValidTime as u8 {
+            let round = self.available_round(stxn.txn.first_valid.0.wrapping_sub(1))?;
+            let timestamp = self.block_field(round, BlockField::BlkTimestamp as u8)?;
+            return Ok(avm_to_teal(timestamp));
         }
         read_txn_field(stxn, field, array_index, group_index)
-    }
-
-    fn group_size(&self) -> usize {
-        self.group.len()
     }
 
     fn group_index(&self) -> usize {
@@ -343,44 +318,24 @@ impl<'a> AvmContext for LogicSigAvmContext<'a> {
 
     // ---- Block field access ----
 
-    /// Used by `block` (0xd1) and, via `txn_field`, by `txn FirstValidTime`.
-    ///
-    /// Only `BlkTimestamp` is implemented -- the one field `FirstValidTime`
-    /// needs. The other `block` fields (seed, branch, fee sink, etc.) stay
-    /// unavailable in LogicSig mode: go-algorand's `block` opcode is
-    /// `modeAny` and does support them there too, but wiring full
-    /// `BlockHeader` access (not just timestamp) into the LogicSig
-    /// evaluation path is tracked as a separate follow-up.
-    fn block_field(&self, round: u64, field: u8) -> Result<AvmValue, AlgoError> {
-        let bf = BlockField::from_u8(field)?;
-        if bf != BlockField::BlkTimestamp {
-            return Err(AlgoError::Avm {
-                message: format!(
-                    "block field {field} not available in LogicSig mode (only BlkTimestamp is)"
-                ),
-            });
-        }
-        // Availability window is bounds-checked against the *currently
-        // executing* transaction (`self.group_index`), matching go's
-        // `cx.txn`-based `availableRound` -- not the (possibly `gtxn`-
-        // referenced) transaction whose FirstValidTime is being read.
+    fn available_round(&self, round: u64) -> Result<u64, AlgoError> {
+        // go's `cx.txn`, not the transaction whose FirstValidTime is read.
         let cur_txn = &self.group[self.group_index].txn;
-        let checked_round = check_available_round(
+        check_available_round(
             round,
             cur_txn.first_valid.0,
             cur_txn.last_valid.0,
             self.consensus.max_txn_life,
-        )?;
+        )
+    }
+
+    /// Used by `block` (0xd1) and, via `txn_field`, by `txn FirstValidTime`.
+    fn block_field(&self, round: u64, field: u8) -> Result<AvmValue, AlgoError> {
+        let field = BlockField::from_u8(field).expect("op_block knows the field");
         let sig_ledger = self.sig_ledger.ok_or_else(|| AlgoError::Avm {
             message: "no block header access".to_string(),
         })?;
-        let ts = sig_ledger.block_timestamp(checked_round)?;
-        if ts < 0 {
-            return Err(AlgoError::Avm {
-                message: format!("block({checked_round}) timestamp {ts} < 0"),
-            });
-        }
-        Ok(AvmValue::Uint64(ts as u64))
+        read_block_field(&sig_ledger.block_header(round)?, round, field)
     }
 
     // ---- LogicSig arguments ----
@@ -401,8 +356,8 @@ impl<'a> AvmContext for LogicSigAvmContext<'a> {
         Ok(self.args[index].clone())
     }
 
-    fn num_args(&self) -> usize {
-        self.args.len()
+    fn args(&self) -> &[Vec<u8>] {
+        &self.args
     }
 
     // ---- Program hash ----
@@ -510,7 +465,6 @@ mod tests {
         let group = vec![stxn1, stxn2];
         let ctx = LogicSigAvmContext::new(&group, 1, &[0x01], vec![], ConsensusParams::default());
 
-        assert_eq!(ctx.group_size(), 2);
         assert_eq!(ctx.group_index(), 1);
     }
 
@@ -521,7 +475,7 @@ mod tests {
         let args = vec![b"hello".to_vec(), b"world".to_vec()];
         let ctx = LogicSigAvmContext::new(&group, 0, &[0x01], args, ConsensusParams::default());
 
-        assert_eq!(ctx.num_args(), 2);
+        assert_eq!(ctx.args().len(), 2);
         assert_eq!(ctx.arg(0).unwrap(), b"hello".to_vec());
         assert_eq!(ctx.arg(1).unwrap(), b"world".to_vec());
         assert!(ctx.arg(2).is_err());
@@ -833,10 +787,13 @@ mod tests {
     }
 
     impl SigBlockSource for MockSigLedger {
-        fn block_timestamp(&self, round: u64) -> Result<i64, AlgoError> {
+        fn block_header(&self, round: u64) -> Result<BlockHeader, AlgoError> {
             self.timestamps
                 .get(&round)
-                .copied()
+                .map(|&timestamp| BlockHeader {
+                    timestamp,
+                    ..BlockHeader::default()
+                })
                 .ok_or_else(|| AlgoError::Avm {
                     message: format!("no block header for round {round}"),
                 })
@@ -1003,29 +960,6 @@ mod tests {
         let err = ctx.txn_field(0, 3, None).unwrap_err();
         assert!(
             format!("{err}").contains("no block header access"),
-            "unexpected error: {err}"
-        );
-    }
-
-    /// `block BlkTimestamp` works the same way as `txn FirstValidTime` in
-    /// LogicSig mode (both resolve through `block_field`), but other block
-    /// fields remain unavailable.
-    #[test]
-    fn block_field_timestamp_and_other_fields() {
-        let mut stxn = make_pay_stxn([0x10; 32]);
-        stxn.txn.first_valid = algo_types::Round(100);
-        stxn.txn.last_valid = algo_types::Round(200);
-        let group = vec![stxn];
-        let ledger = MockSigLedger::with_formula_rounds([50]);
-        let ctx = LogicSigAvmContext::new(&group, 0, &[0x01], vec![], ConsensusParams::default())
-            .with_sig_ledger(&ledger);
-
-        let ts = ctx.block_field(50, BlockField::BlkTimestamp as u8).unwrap();
-        assert_eq!(ts, AvmValue::Uint64(100 + 9 * 50 / 2));
-
-        let err = ctx.block_field(50, BlockField::BlkSeed as u8).unwrap_err();
-        assert!(
-            format!("{err}").contains("not available in LogicSig mode"),
             "unexpected error: {err}"
         );
     }

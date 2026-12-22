@@ -8,16 +8,12 @@
 
 Input: `crates/core/algo-avm/tests/fixtures/go_op_protos.jsonl`, go-algorand's
 per-opcode `proto` argument types dumped by `tools/avm-op-protos` (pinned
-v5.0.5-stable) across EVERY AVM version. A row is gated here only when go gates
-it the same way for every run mode (`modes == 3`), or when it is
-application-only (`modes == 2`, listed in `APP_ONLY`: go checks the mode before
-the gate, so a LogicSig meets `<op> not allowed in current mode` first), and the
-opcode byte is not shared by a prefix family. An opcode whose mode set or argument types CHANGE
-between versions (`stable` false: `ed25519verify` is LogicSig-only before v5) is
-gated only for programs of the version its final spec starts at
-(`MIN_VERSION`); older programs keep the lazy pops, and a changed mode set gets
-a version-dependent mode check (`MODE_VARIANTS`, below), which go runs BEFORE
-the argument gate. LogicSig-only opcodes keep their own mode handling.
+v5.0.5-stable) across EVERY AVM version. An opcode is gated here when its byte is
+not shared by a prefix family. An opcode whose argument types change between
+versions is gated with the types of the program's version (`ARG_VARIANTS`), and one
+whose mode set does (`ed25519verify` is LogicSig-only before v5) gets a
+version-dependent mode check (`MODE_VARIANTS`), which go runs BEFORE the argument
+gate.
 
     python3 scripts/gen_arg_gate_table.py            # rewrite the table
     python3 scripts/gen_arg_gate_table.py --check    # exit 1 if it is stale
@@ -92,27 +88,20 @@ def fixture():
 
 
 def rows():
-    """(opcode, name, arg kinds, first gated version) of every gated opcode."""
+    """(opcode, name, arg kinds) of every gated opcode."""
     out = []
     lines = fixture()
     per_byte = Counter(r["opcode"] for r in lines)
     excluded = excluded_bytes()
     for r in lines:
-        if r["modes"] not in (2, 3) or not r["args"] or per_byte[r["opcode"]] != 1:
+        if not r["args"] or per_byte[r["opcode"]] != 1:
             continue
         if r["opcode"] in excluded:
             continue
-        first = 0 if r["stable"] else r["variants"][-1]["from"]
         out.append(
-            (r["opcode"], r["name"], [KINDS[(a["avm"], a["name"])] for a in r["args"]], first)
+            (r["opcode"], r["name"], [KINDS[(a["avm"], a["name"])] for a in r["args"]])
         )
     return sorted(out)
-
-
-def app_only_bytes(table):
-    """Opcode bytes of `table` that go runs in application mode only."""
-    app = {r["opcode"] for r in fixture() if r["modes"] == 2}
-    return sorted(op for op, _, _, _ in table if op in app)
 
 
 def mode_variants():
@@ -143,14 +132,14 @@ def arg_variants():
         steps = [
             (v["from"], [KINDS[(a["avm"], a["name"])] for a in v["args"]])
             for v in r["variants"]
-            if v["modes"] in (2, 3) and v["args"]
+            if v["args"]
         ]
         if len({tuple(k) for _, k in steps}) > 1:
             out.append((r["opcode"], r["name"], steps))
     return sorted(out)
 
 
-def render(table, variants, app_only, argv=()):
+def render(table, variants, argv=()):
     nl = "\n"
     body = [HEADER]
     body.append("use super::arg_gate::ArgType;" + nl)
@@ -169,30 +158,13 @@ def render(table, variants, app_only, argv=()):
     )
     body.append("pub(super) static TABLE: [Option<&[ArgType]>; 256] = {" + nl)
     body.append("    let mut t: [Option<&[ArgType]>; 256] = [None; 256];" + nl)
-    for op, name, args, _ in table:
+    for op, name, args in table:
         body.append(f"    t[0x{op:02x}] = Some(&[{', '.join(args)}]); // {name}" + nl)
-    body.append("    t" + nl + "};" + nl)
-    body.append(nl)
-    body.append("/// The opcodes of `TABLE` go runs in application mode only: a LogicSig meets" + nl)
-    body.append("/// `<op> not allowed in current mode` BEFORE the argument gate." + nl)
-    body.append("pub(super) static APP_ONLY: [bool; 256] = {" + nl)
-    body.append("    let mut t = [false; 256];" + nl)
-    for op in app_only:
-        body.append(f"    t[0x{op:02x}] = true;" + nl)
-    body.append("    t" + nl + "};" + nl)
-    body.append(nl)
-    body.append("/// The first program version an opcode of `TABLE` is gated for (go's spec for" + nl)
-    body.append("/// the opcode changed at that version; `0` = every version)." + nl)
-    body.append("pub(super) static MIN_VERSION: [u8; 256] = {" + nl)
-    body.append("    let mut t = [0u8; 256];" + nl)
-    for op, name, _, first in table:
-        if first:
-            body.append(f"    t[0x{op:02x}] = {first}; // {name}" + nl)
     body.append("    t" + nl + "};" + nl)
     body.append(nl)
     body.append("/// Opcodes whose ARGUMENT types change between AVM versions, as `(first" + nl)
     body.append("/// version, argument types)` steps: a program is gated with the step of its" + nl)
-    body.append("/// own version (`arg_gate::gate_for`); older than the first step: not gated." + nl)
+    body.append("/// own version (`arg_gate::gate_for`); the opcode does not exist before the first step." + nl)
     body.append("type ArgStep = (u8, &'static [ArgType]);" + nl)
     body.append("pub(super) static ARG_VARIANTS: [Option<&[ArgStep]>; 256] = {" + nl)
     body.append("    let mut t: [Option<&[ArgStep]>; 256] = [None; 256];" + nl)
@@ -216,7 +188,7 @@ def render(table, variants, app_only, argv=()):
 def main():
     table = rows()
     variants = mode_variants()
-    text = render(table, variants, app_only_bytes(table), arg_variants())
+    text = render(table, variants, arg_variants())
     if "--check" in sys.argv:
         # Compare with line endings normalised, so a CRLF checkout of the
         # generated file is not "stale".

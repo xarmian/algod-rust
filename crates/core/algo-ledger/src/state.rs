@@ -27,12 +27,8 @@ use algo_types::{
 
 use crate::block_entry::BlockEntry;
 use crate::lease::LeaseTable;
-use crate::merkle_trie::MerkleTrie;
 use crate::params::{
     SCHEMA_BYTES_MIN_BALANCE, SCHEMA_MIN_BALANCE_PER_ENTRY, SCHEMA_UINT_MIN_BALANCE,
-};
-use crate::trie_hash::{
-    account_hash_v6, extract_raw_affinity, resource_hash_v6_with_kind, HashKind, ELEMENT_SIZE,
 };
 
 /// Compute the min-balance cost for a single state schema.
@@ -47,44 +43,6 @@ pub fn schema_min_balance(schema: &StateSchema) -> u64 {
         + SCHEMA_BYTES_MIN_BALANCE * schema.num_byte_slice
 }
 
-/// Record of state before a mutation, used for trie delta computation.
-enum PreMutation {
-    Account {
-        addr: Address,
-        old_data: Option<AccountData>,
-    },
-    AssetHolding {
-        addr: Address,
-        asset_id: u64,
-        old_holding: Option<AssetHolding>,
-        old_params: Option<AssetParamsRecord>,
-        old_affinity: u32,
-        old_update_round: u64,
-    },
-    AssetParams {
-        asset_id: u64,
-        old_record: Option<AssetParamsRecord>,
-        old_holding: Option<(Address, AssetHolding)>,
-        old_affinity: u32,
-        old_update_round: u64,
-    },
-    AppParams {
-        app_id: u64,
-        old_params: Option<AppParams>,
-        old_local: Option<(Address, AppLocalState)>,
-        old_affinity: u32,
-        old_update_round: u64,
-    },
-    AppLocalState {
-        addr: Address,
-        app_id: u64,
-        old_local: Option<AppLocalState>,
-        old_params: Option<AppParams>,
-        old_affinity: u32,
-        old_update_round: u64,
-    },
-}
-
 /// In-memory ledger state holding all account data, asset/app state, and
 /// chain-level parameters (rewards tracking, genesis info).
 pub struct LedgerState {
@@ -95,10 +53,6 @@ pub struct LedgerState {
     pub asset_params: HashMap<u64, AssetParamsRecord>,
     pub app_params: HashMap<u64, AppParams>,
     pub boxes: HashMap<(u64, Vec<u8>), Vec<u8>>,
-
-    /// Tracks the UpdateRound for each resource, for trie affinity computation.
-    /// Key: (address, creatable_id), Value: round when last modified.
-    pub resource_update_rounds: HashMap<(Address, u64), u64>,
 
     // Lease tracking
     pub lease_table: LeaseTable,
@@ -125,10 +79,6 @@ pub struct LedgerState {
 
     // Transaction counter (previous block's TxnCounter — base for ID generation)
     pub txn_counter: u64,
-
-    // Merkle trie tracking
-    trie: Option<MerkleTrie>,
-    pre_mutations: Vec<PreMutation>,
 
     // Block and txtail storage (in-memory backend for LedgerStore trait)
     block_store: HashMap<u64, BlockEntry>,
@@ -161,7 +111,6 @@ impl LedgerState {
             asset_params: HashMap::new(),
             app_params: HashMap::new(),
             boxes: HashMap::new(),
-            resource_update_rounds: HashMap::new(),
             lease_table: LeaseTable::new(),
             current_round: Round(0),
             earliest_round: Round(0),
@@ -175,8 +124,6 @@ impl LedgerState {
             genesis_hash: [0u8; 32],
             protocol: String::new(),
             txn_counter: 0,
-            trie: None,
-            pre_mutations: Vec::new(),
             block_store: HashMap::new(),
             txtail_store: HashMap::new(),
             state_proof_verification_store: HashMap::new(),
@@ -260,14 +207,6 @@ impl LedgerState {
             .map(|(k, v)| (*k, Some(v.clone())))
             .collect();
 
-        // Capture resource_update_rounds for keys involving snapshotted addresses.
-        let resource_update_rounds: Vec<((Address, u64), Option<u64>)> = self
-            .resource_update_rounds
-            .iter()
-            .filter(|((addr, _), _)| addrs.contains(addr))
-            .map(|(k, v)| (*k, Some(*v)))
-            .collect();
-
         StateSnapshot {
             accounts,
             asset_holdings,
@@ -276,7 +215,6 @@ impl LedgerState {
             app_local_states,
             boxes: Vec::new(),
             snapshotted_box_app_ids: Vec::new(),
-            resource_update_rounds,
         }
     }
 
@@ -296,22 +234,10 @@ impl LedgerState {
         for &id in asset_ids {
             snap.asset_params
                 .push((id, self.asset_params.get(&id).cloned()));
-            // Also capture resource_update_rounds for the asset creator.
-            if let Some(record) = self.asset_params.get(&id) {
-                let key = (record.creator, id);
-                snap.resource_update_rounds
-                    .push((key, self.resource_update_rounds.get(&key).copied()));
-            }
         }
         for &id in app_ids {
             snap.app_params
                 .push((id, self.app_params.get(&id).cloned()));
-            // Also capture resource_update_rounds for the app creator.
-            if let Some(params) = self.app_params.get(&id) {
-                let key = (params.creator, id);
-                snap.resource_update_rounds
-                    .push((key, self.resource_update_rounds.get(&key).copied()));
-            }
         }
 
         // Capture all box entries for the given app IDs.
@@ -427,27 +353,6 @@ impl LedgerState {
             self.boxes
                 .retain(|k, _| !snapped_app_ids.contains(&k.0) || snapped_box_keys.contains(k));
         }
-
-        // Restore resource_update_rounds.
-        let snapped_ur_keys: std::collections::HashSet<(Address, u64)> = snap
-            .resource_update_rounds
-            .iter()
-            .map(|(k, _)| *k)
-            .collect();
-        for (key, data) in snap.resource_update_rounds {
-            match data {
-                Some(round) => {
-                    self.resource_update_rounds.insert(key, round);
-                }
-                None => {
-                    self.resource_update_rounds.remove(&key);
-                }
-            }
-        }
-        // Remove any newly-created resource_update_rounds for snapshotted addresses
-        // that weren't in the original snapshot.
-        self.resource_update_rounds
-            .retain(|k, _| !snapped_addrs.contains(&k.0) || snapped_ur_keys.contains(k));
     }
 }
 
@@ -464,8 +369,6 @@ pub struct StateSnapshot {
     boxes: Vec<((u64, Vec<u8>), Option<Vec<u8>>)>,
     /// App IDs whose boxes were snapshotted (used to clean up newly-created boxes on restore).
     snapshotted_box_app_ids: Vec<u64>,
-    /// Snapshotted resource update_rounds for trie affinity tracking.
-    resource_update_rounds: Vec<((Address, u64), Option<u64>)>,
 }
 
 impl Default for LedgerState {
@@ -485,25 +388,13 @@ impl crate::store_trait::LedgerStore for LedgerState {
 
     fn set_account(&mut self, addr: &Address, mut account: AccountData) {
         account.stamp_update_round(0);
-        if self.trie.is_some() {
-            let old = self.accounts.get(addr).cloned();
-            self.pre_mutations.push(PreMutation::Account {
-                addr: *addr,
-                old_data: old,
-            });
-        }
         self.accounts.insert(*addr, account);
     }
 
     fn remove_account(&mut self, addr: &Address) {
-        if self.trie.is_some() {
-            let old = self.accounts.get(addr).cloned();
-            self.pre_mutations.push(PreMutation::Account {
-                addr: *addr,
-                old_data: old,
-            });
-        }
         self.accounts.remove(addr);
+        self.asset_holdings.retain(|(a, _), _| a != addr);
+        self.app_local_states.retain(|(a, _), _| a != addr);
     }
 
     // ---- Asset Holdings ----
@@ -513,74 +404,11 @@ impl crate::store_trait::LedgerStore for LedgerState {
     }
 
     fn set_asset_holding(&mut self, addr: &Address, asset_id: u64, holding: AssetHolding) {
-        if self.trie.is_some() {
-            let old_holding = self.asset_holdings.get(&(*addr, asset_id)).cloned();
-            // Capture co-located asset params if creator matches this addr.
-            let old_params = self
-                .asset_params
-                .get(&asset_id)
-                .filter(|r| r.creator == *addr)
-                .cloned();
-            // Use the stored update_round for the old blob so the affinity
-            // matches the trie element that was inserted at creation/update time.
-            let old_update_round = self
-                .resource_update_rounds
-                .get(&(*addr, asset_id))
-                .copied()
-                .unwrap_or(0);
-            let old_blob = encode_merged_asset_resource_with_round(
-                old_holding.as_ref(),
-                old_params.as_ref().map(|r| (&r.params, &r.creator)),
-                old_update_round,
-            );
-            let old_affinity = extract_raw_affinity(&old_blob);
-            self.pre_mutations.push(PreMutation::AssetHolding {
-                addr: *addr,
-                asset_id,
-                old_holding,
-                old_params,
-                old_affinity,
-                old_update_round,
-            });
-        }
         self.asset_holdings.insert((*addr, asset_id), holding);
-        // Track the update_round for this resource.
-        self.resource_update_rounds
-            .insert((*addr, asset_id), self.current_round.0);
     }
 
     fn remove_asset_holding(&mut self, addr: &Address, asset_id: u64) {
-        if self.trie.is_some() {
-            let old_holding = self.asset_holdings.get(&(*addr, asset_id)).cloned();
-            let old_params = self
-                .asset_params
-                .get(&asset_id)
-                .filter(|r| r.creator == *addr)
-                .cloned();
-            // Use the stored update_round for the old blob so the affinity
-            // matches the trie element that was inserted at creation/update time.
-            let old_update_round = self
-                .resource_update_rounds
-                .get(&(*addr, asset_id))
-                .copied()
-                .unwrap_or(0);
-            let old_blob = encode_merged_asset_resource_with_round(
-                old_holding.as_ref(),
-                old_params.as_ref().map(|r| (&r.params, &r.creator)),
-                old_update_round,
-            );
-            let old_affinity = extract_raw_affinity(&old_blob);
-            self.pre_mutations.push(PreMutation::AssetHolding {
-                addr: *addr,
-                asset_id,
-                old_holding,
-                old_params,
-                old_affinity,
-                old_update_round,
-            });
-        }
         self.asset_holdings.remove(&(*addr, asset_id));
-        self.resource_update_rounds.remove(&(*addr, asset_id));
     }
 
     fn has_asset_holding(&self, addr: &Address, asset_id: u64) -> bool {
@@ -598,7 +426,6 @@ impl crate::store_trait::LedgerStore for LedgerState {
         // Collect affected addresses for counter updates.
         let affected_addrs: Vec<Address> = keys_to_remove.iter().map(|(addr, _)| *addr).collect();
         for key in keys_to_remove {
-            // Use the trait method so trie pre-mutations are recorded.
             self.remove_asset_holding(&key.0, key.1);
         }
         // Decrement total_assets_opted_in for each affected account.
@@ -616,87 +443,11 @@ impl crate::store_trait::LedgerStore for LedgerState {
     }
 
     fn set_asset_params(&mut self, asset_id: u64, record: AssetParamsRecord) {
-        if self.trie.is_some() {
-            let old_record = self.asset_params.get(&asset_id).cloned();
-            // Capture co-located holding if creator holds this asset.
-            let old_holding = old_record.as_ref().and_then(|r| {
-                self.asset_holdings
-                    .get(&(r.creator, asset_id))
-                    .map(|h| (r.creator, h.clone()))
-            });
-            // Use the stored update_round for the old blob so the affinity
-            // matches the trie element that was inserted at creation/update time.
-            let old_update_round = old_record
-                .as_ref()
-                .and_then(|r| {
-                    self.resource_update_rounds
-                        .get(&(r.creator, asset_id))
-                        .copied()
-                })
-                .unwrap_or(0);
-            let old_blob = encode_merged_asset_resource_with_round(
-                old_holding.as_ref().map(|(_, h)| h),
-                old_record.as_ref().map(|r| (&r.params, &r.creator)),
-                old_update_round,
-            );
-            let old_affinity = extract_raw_affinity(&old_blob);
-            self.pre_mutations.push(PreMutation::AssetParams {
-                asset_id,
-                old_record,
-                old_holding,
-                old_affinity,
-                old_update_round,
-            });
-        }
-        // Track the update_round for this resource (keyed by creator address).
-        let creator = record.creator;
         self.asset_params.insert(asset_id, record);
-        self.resource_update_rounds
-            .insert((creator, asset_id), self.current_round.0);
     }
 
     fn remove_asset_params(&mut self, asset_id: u64) {
-        if self.trie.is_some() {
-            let old_record = self.asset_params.get(&asset_id).cloned();
-            let old_holding = old_record.as_ref().and_then(|r| {
-                self.asset_holdings
-                    .get(&(r.creator, asset_id))
-                    .map(|h| (r.creator, h.clone()))
-            });
-            // Use the stored update_round for the old blob so the affinity
-            // matches the trie element that was inserted at creation/update time.
-            let old_update_round = old_record
-                .as_ref()
-                .and_then(|r| {
-                    self.resource_update_rounds
-                        .get(&(r.creator, asset_id))
-                        .copied()
-                })
-                .unwrap_or(0);
-            let old_blob = encode_merged_asset_resource_with_round(
-                old_holding.as_ref().map(|(_, h)| h),
-                old_record.as_ref().map(|r| (&r.params, &r.creator)),
-                old_update_round,
-            );
-            let old_affinity = extract_raw_affinity(&old_blob);
-            self.pre_mutations.push(PreMutation::AssetParams {
-                asset_id,
-                old_record,
-                old_holding,
-                old_affinity,
-                old_update_round,
-            });
-        }
-        // Remove the update_round tracking for the creator.
-        if let Some(record) = self.asset_params.get(&asset_id) {
-            let creator = record.creator;
-            self.resource_update_rounds.remove(&(creator, asset_id));
-        }
         self.asset_params.remove(&asset_id);
-    }
-
-    fn has_asset_params(&self, asset_id: u64) -> bool {
-        self.asset_params.contains_key(&asset_id)
     }
 
     // ---- App Params ----
@@ -706,95 +457,15 @@ impl crate::store_trait::LedgerStore for LedgerState {
     }
 
     fn set_app_params(&mut self, app_id: u64, params: AppParams) {
-        if self.trie.is_some() {
-            let old_params = self.app_params.get(&app_id).cloned();
-            // Capture co-located local state if creator has opted in.
-            let old_local = old_params.as_ref().and_then(|p| {
-                self.app_local_states
-                    .get(&(p.creator, app_id))
-                    .map(|s| (p.creator, s.clone()))
-            });
-            // Use the stored update_round for the old blob so the affinity
-            // matches the trie element that was inserted at creation/update time.
-            let old_update_round = old_params
-                .as_ref()
-                .and_then(|p| {
-                    self.resource_update_rounds
-                        .get(&(p.creator, app_id))
-                        .copied()
-                })
-                .unwrap_or(0);
-            let old_blob = encode_merged_app_resource_with_round(
-                old_local.as_ref().map(|(_, s)| s),
-                old_params.as_ref(),
-                old_update_round,
-            );
-            let old_affinity = extract_raw_affinity(&old_blob);
-            self.pre_mutations.push(PreMutation::AppParams {
-                app_id,
-                old_params,
-                old_local,
-                old_affinity,
-                old_update_round,
-            });
-        }
-        // Track the update_round for this resource (keyed by creator address).
-        let creator = params.creator;
         self.app_params.insert(app_id, params);
-        self.resource_update_rounds
-            .insert((creator, app_id), self.current_round.0);
     }
 
     fn remove_app_params(&mut self, app_id: u64) {
-        if self.trie.is_some() {
-            let old_params = self.app_params.get(&app_id).cloned();
-            let old_local = old_params.as_ref().and_then(|p| {
-                self.app_local_states
-                    .get(&(p.creator, app_id))
-                    .map(|s| (p.creator, s.clone()))
-            });
-            // Use the stored update_round for the old blob so the affinity
-            // matches the trie element that was inserted at creation/update time.
-            let old_update_round = old_params
-                .as_ref()
-                .and_then(|p| {
-                    self.resource_update_rounds
-                        .get(&(p.creator, app_id))
-                        .copied()
-                })
-                .unwrap_or(0);
-            let old_blob = encode_merged_app_resource_with_round(
-                old_local.as_ref().map(|(_, s)| s),
-                old_params.as_ref(),
-                old_update_round,
-            );
-            let old_affinity = extract_raw_affinity(&old_blob);
-            self.pre_mutations.push(PreMutation::AppParams {
-                app_id,
-                old_params,
-                old_local,
-                old_affinity,
-                old_update_round,
-            });
-        }
-        // Remove the update_round tracking for the creator.
-        if let Some(params) = self.app_params.get(&app_id) {
-            let creator = params.creator;
-            self.resource_update_rounds.remove(&(creator, app_id));
-        }
         self.app_params.remove(&app_id);
     }
 
     fn has_app_params(&self, app_id: u64) -> bool {
         self.app_params.contains_key(&app_id)
-    }
-
-    fn app_params_created_by(&self, creator: &Address) -> Vec<AppParams> {
-        self.app_params
-            .values()
-            .filter(|p| p.creator == *creator)
-            .cloned()
-            .collect()
     }
 
     // ---- App Local States ----
@@ -804,74 +475,11 @@ impl crate::store_trait::LedgerStore for LedgerState {
     }
 
     fn set_app_local_state(&mut self, addr: &Address, app_id: u64, local_state: AppLocalState) {
-        if self.trie.is_some() {
-            let old_local = self.app_local_states.get(&(*addr, app_id)).cloned();
-            // Capture co-located app params if creator matches this addr.
-            let old_params = self
-                .app_params
-                .get(&app_id)
-                .filter(|p| p.creator == *addr)
-                .cloned();
-            // Use the stored update_round for the old blob so the affinity
-            // matches the trie element that was inserted at creation/update time.
-            let old_update_round = self
-                .resource_update_rounds
-                .get(&(*addr, app_id))
-                .copied()
-                .unwrap_or(0);
-            let old_blob = encode_merged_app_resource_with_round(
-                old_local.as_ref(),
-                old_params.as_ref(),
-                old_update_round,
-            );
-            let old_affinity = extract_raw_affinity(&old_blob);
-            self.pre_mutations.push(PreMutation::AppLocalState {
-                addr: *addr,
-                app_id,
-                old_local,
-                old_params,
-                old_affinity,
-                old_update_round,
-            });
-        }
         self.app_local_states.insert((*addr, app_id), local_state);
-        // Track the update_round for this resource.
-        self.resource_update_rounds
-            .insert((*addr, app_id), self.current_round.0);
     }
 
     fn remove_app_local_state(&mut self, addr: &Address, app_id: u64) {
-        if self.trie.is_some() {
-            let old_local = self.app_local_states.get(&(*addr, app_id)).cloned();
-            let old_params = self
-                .app_params
-                .get(&app_id)
-                .filter(|p| p.creator == *addr)
-                .cloned();
-            // Use the stored update_round for the old blob so the affinity
-            // matches the trie element that was inserted at creation/update time.
-            let old_update_round = self
-                .resource_update_rounds
-                .get(&(*addr, app_id))
-                .copied()
-                .unwrap_or(0);
-            let old_blob = encode_merged_app_resource_with_round(
-                old_local.as_ref(),
-                old_params.as_ref(),
-                old_update_round,
-            );
-            let old_affinity = extract_raw_affinity(&old_blob);
-            self.pre_mutations.push(PreMutation::AppLocalState {
-                addr: *addr,
-                app_id,
-                old_local,
-                old_params,
-                old_affinity,
-                old_update_round,
-            });
-        }
         self.app_local_states.remove(&(*addr, app_id));
-        self.resource_update_rounds.remove(&(*addr, app_id));
     }
 
     fn has_app_local_state(&self, addr: &Address, app_id: u64) -> bool {
@@ -899,7 +507,6 @@ impl crate::store_trait::LedgerStore for LedgerState {
             })
             .collect();
         for key in keys_to_remove {
-            // Use the trait method so trie pre-mutations are recorded.
             self.remove_app_local_state(&key.0, key.1);
         }
         // Decrement total_apps_opted_in and subtract local schema for each affected account.
@@ -1143,403 +750,6 @@ impl crate::store_trait::LedgerStore for LedgerState {
 
     // ---- Trie integration ----
 
-    fn enable_trie(&mut self) {
-        use std::collections::HashSet;
-
-        let mut trie = MerkleTrie::new(ELEMENT_SIZE);
-
-        // 1. Add all existing accounts to the trie.
-        for (addr, acct) in self.accounts.iter().filter(|(_, a)| !a.is_empty()) {
-            let elem = account_hash_v6(addr, acct);
-            if let Err(e) = trie.add(&elem) {
-                tracing::warn!("enable_trie: add account failed: {}", e);
-            }
-        }
-
-        // 2. Add asset resources (merged holding + params where co-located).
-        // Track (addr, asset_id) pairs already added to avoid double-adding.
-        let mut added_asset_resources: HashSet<(Address, u64)> = HashSet::new();
-
-        // Iterate asset holdings; merge with co-located params if creator == addr.
-        for (&(addr, asset_id), holding) in &self.asset_holdings {
-            let params = self
-                .asset_params
-                .get(&asset_id)
-                .filter(|r| r.creator == addr);
-            // Use the stored update_round if available, otherwise 0.
-            let ur = self
-                .resource_update_rounds
-                .get(&(addr, asset_id))
-                .copied()
-                .unwrap_or(0);
-            let blob = encode_merged_asset_resource_with_round(
-                Some(holding),
-                params.map(|r| (&r.params, &r.creator)),
-                ur,
-            );
-            // Derive affinity from the resource blob, matching Go's
-            // ResourcesHashBuilderV6 which uses resData.UpdateRound.
-            let affinity = extract_raw_affinity(&blob);
-            let elem =
-                resource_hash_v6_with_kind(&addr, asset_id, &blob, affinity, HashKind::Asset);
-            if let Err(e) = trie.add(&elem) {
-                tracing::warn!("enable_trie: add asset holding failed: {}", e);
-            }
-            added_asset_resources.insert((addr, asset_id));
-        }
-
-        // Iterate asset params not already covered via holdings (params-only, no holding).
-        for (&asset_id, record) in &self.asset_params {
-            let creator = record.creator;
-            if added_asset_resources.contains(&(creator, asset_id)) {
-                continue;
-            }
-            let ur = self
-                .resource_update_rounds
-                .get(&(creator, asset_id))
-                .copied()
-                .unwrap_or(0);
-            let blob = encode_merged_asset_resource_with_round(
-                None,
-                Some((&record.params, &record.creator)),
-                ur,
-            );
-            let affinity = extract_raw_affinity(&blob);
-            let elem =
-                resource_hash_v6_with_kind(&creator, asset_id, &blob, affinity, HashKind::Asset);
-            if let Err(e) = trie.add(&elem) {
-                tracing::warn!("enable_trie: add asset params failed: {}", e);
-            }
-        }
-
-        // 3. Add app resources (merged local state + params where co-located).
-        let mut added_app_resources: HashSet<(Address, u64)> = HashSet::new();
-
-        // Iterate app local states; merge with co-located params if creator == addr.
-        for (&(addr, app_id), local) in &self.app_local_states {
-            let params = self.app_params.get(&app_id).filter(|p| p.creator == addr);
-            let ur = self
-                .resource_update_rounds
-                .get(&(addr, app_id))
-                .copied()
-                .unwrap_or(0);
-            let blob = encode_merged_app_resource_with_round(Some(local), params, ur);
-            let affinity = extract_raw_affinity(&blob);
-            let elem = resource_hash_v6_with_kind(&addr, app_id, &blob, affinity, HashKind::App);
-            if let Err(e) = trie.add(&elem) {
-                tracing::warn!("enable_trie: add app local state failed: {}", e);
-            }
-            added_app_resources.insert((addr, app_id));
-        }
-
-        // Iterate app params not already covered via local states (params-only).
-        for (&app_id, params) in &self.app_params {
-            let creator = params.creator;
-            if added_app_resources.contains(&(creator, app_id)) {
-                continue;
-            }
-            let ur = self
-                .resource_update_rounds
-                .get(&(creator, app_id))
-                .copied()
-                .unwrap_or(0);
-            let blob = encode_merged_app_resource_with_round(None, Some(params), ur);
-            let affinity = extract_raw_affinity(&blob);
-            let elem = resource_hash_v6_with_kind(&creator, app_id, &blob, affinity, HashKind::App);
-            if let Err(e) = trie.add(&elem) {
-                tracing::warn!("enable_trie: add app params failed: {}", e);
-            }
-        }
-
-        self.trie = Some(trie);
-        self.pre_mutations.clear();
-    }
-
-    fn trie_enabled(&self) -> bool {
-        self.trie.is_some()
-    }
-
-    fn finalize_trie_updates(&mut self) -> Option<[u8; 32]> {
-        let trie = self.trie.as_mut()?;
-        let update_round = self.current_round.0;
-
-        // Process all recorded pre-mutations.
-        let mutations = std::mem::take(&mut self.pre_mutations);
-
-        for mutation in mutations {
-            match mutation {
-                PreMutation::Account { addr, old_data } => {
-                    // Delete old element if it existed.
-                    if let Some(old) = old_data.as_ref().filter(|a| !a.is_empty()) {
-                        let old_elem = account_hash_v6(&addr, old);
-                        if let Err(e) = trie.delete(&old_elem) {
-                            tracing::warn!("trie delete account failed: {}", e);
-                        }
-                    }
-                    // Add new element if account still exists.
-                    if let Some(new_data) = self.accounts.get(&addr).filter(|a| !a.is_empty()) {
-                        let new_elem = account_hash_v6(&addr, new_data);
-                        if let Err(e) = trie.add(&new_elem) {
-                            tracing::warn!("trie add account failed: {}", e);
-                        }
-                    }
-                }
-                PreMutation::AssetHolding {
-                    addr,
-                    asset_id,
-                    old_holding,
-                    old_params,
-                    old_affinity,
-                    old_update_round,
-                } => {
-                    // Delete old resource element.
-                    if old_holding.is_some() || old_params.is_some() {
-                        let old_blob = encode_merged_asset_resource_with_round(
-                            old_holding.as_ref(),
-                            old_params.as_ref().map(|r| (&r.params, &r.creator)),
-                            old_update_round,
-                        );
-                        let old_elem = resource_hash_v6_with_kind(
-                            &addr,
-                            asset_id,
-                            &old_blob,
-                            old_affinity,
-                            HashKind::Asset,
-                        );
-                        if let Err(e) = trie.delete(&old_elem) {
-                            tracing::warn!("trie delete asset holding failed: {}", e);
-                        }
-                    }
-
-                    // Add new resource element.
-                    let new_holding = self.asset_holdings.get(&(addr, asset_id));
-                    let new_params = self
-                        .asset_params
-                        .get(&asset_id)
-                        .filter(|r| r.creator == addr);
-                    if new_holding.is_some() || new_params.is_some() {
-                        let new_blob = encode_merged_asset_resource_with_round(
-                            new_holding,
-                            new_params.map(|r| (&r.params, &r.creator)),
-                            update_round,
-                        );
-                        let new_affinity = extract_raw_affinity(&new_blob);
-                        let new_elem = resource_hash_v6_with_kind(
-                            &addr,
-                            asset_id,
-                            &new_blob,
-                            new_affinity,
-                            HashKind::Asset,
-                        );
-                        if let Err(e) = trie.add(&new_elem) {
-                            tracing::warn!("trie add asset holding failed: {}", e);
-                        }
-                    }
-                }
-                PreMutation::AssetParams {
-                    asset_id,
-                    old_record,
-                    old_holding,
-                    old_affinity,
-                    old_update_round,
-                } => {
-                    if let Some(ref old_rec) = old_record {
-                        let creator = old_rec.creator;
-                        let old_blob = encode_merged_asset_resource_with_round(
-                            old_holding.as_ref().map(|(_, h)| h),
-                            Some((&old_rec.params, &old_rec.creator)),
-                            old_update_round,
-                        );
-                        let old_elem = resource_hash_v6_with_kind(
-                            &creator,
-                            asset_id,
-                            &old_blob,
-                            old_affinity,
-                            HashKind::Asset,
-                        );
-                        if let Err(e) = trie.delete(&old_elem) {
-                            tracing::warn!("trie delete asset params failed: {}", e);
-                        }
-                    }
-
-                    // Add new element.
-                    let new_record = self.asset_params.get(&asset_id);
-                    if let Some(new_rec) = new_record {
-                        let creator = new_rec.creator;
-                        let new_holding = self.asset_holdings.get(&(creator, asset_id));
-                        let new_blob = encode_merged_asset_resource_with_round(
-                            new_holding,
-                            Some((&new_rec.params, &new_rec.creator)),
-                            update_round,
-                        );
-                        let new_affinity = extract_raw_affinity(&new_blob);
-                        let new_elem = resource_hash_v6_with_kind(
-                            &creator,
-                            asset_id,
-                            &new_blob,
-                            new_affinity,
-                            HashKind::Asset,
-                        );
-                        if let Err(e) = trie.add(&new_elem) {
-                            tracing::warn!("trie add asset params failed: {}", e);
-                        }
-                    } else if let Some((creator, _)) = old_holding {
-                        let new_h = self.asset_holdings.get(&(creator, asset_id));
-                        if let Some(h) = new_h {
-                            let new_blob = encode_merged_asset_resource_with_round(
-                                Some(h),
-                                None,
-                                update_round,
-                            );
-                            let new_affinity = extract_raw_affinity(&new_blob);
-                            let new_elem = resource_hash_v6_with_kind(
-                                &creator,
-                                asset_id,
-                                &new_blob,
-                                new_affinity,
-                                HashKind::Asset,
-                            );
-                            if let Err(e) = trie.add(&new_elem) {
-                                tracing::warn!(
-                                    "trie add asset holding (post-params-remove) failed: {}",
-                                    e
-                                );
-                            }
-                        }
-                    }
-                }
-                PreMutation::AppParams {
-                    app_id,
-                    old_params,
-                    old_local,
-                    old_affinity,
-                    old_update_round,
-                } => {
-                    if let Some(ref old_p) = old_params {
-                        let creator = old_p.creator;
-                        let old_blob = encode_merged_app_resource_with_round(
-                            old_local.as_ref().map(|(_, s)| s),
-                            Some(old_p),
-                            old_update_round,
-                        );
-                        let old_elem = resource_hash_v6_with_kind(
-                            &creator,
-                            app_id,
-                            &old_blob,
-                            old_affinity,
-                            HashKind::App,
-                        );
-                        if let Err(e) = trie.delete(&old_elem) {
-                            tracing::warn!("trie delete app params failed: {}", e);
-                        }
-                    }
-
-                    let new_params = self.app_params.get(&app_id);
-                    if let Some(new_p) = new_params {
-                        let creator = new_p.creator;
-                        let new_local = self.app_local_states.get(&(creator, app_id));
-                        let new_blob = encode_merged_app_resource_with_round(
-                            new_local,
-                            Some(new_p),
-                            update_round,
-                        );
-                        let new_affinity = extract_raw_affinity(&new_blob);
-                        let new_elem = resource_hash_v6_with_kind(
-                            &creator,
-                            app_id,
-                            &new_blob,
-                            new_affinity,
-                            HashKind::App,
-                        );
-                        if let Err(e) = trie.add(&new_elem) {
-                            tracing::warn!("trie add app params failed: {}", e);
-                        }
-                    } else if let Some((creator, _)) = old_local {
-                        let new_l = self.app_local_states.get(&(creator, app_id));
-                        if let Some(l) = new_l {
-                            let new_blob =
-                                encode_merged_app_resource_with_round(Some(l), None, update_round);
-                            let new_affinity = extract_raw_affinity(&new_blob);
-                            let new_elem = resource_hash_v6_with_kind(
-                                &creator,
-                                app_id,
-                                &new_blob,
-                                new_affinity,
-                                HashKind::App,
-                            );
-                            if let Err(e) = trie.add(&new_elem) {
-                                tracing::warn!(
-                                    "trie add app local (post-params-remove) failed: {}",
-                                    e
-                                );
-                            }
-                        }
-                    }
-                }
-                PreMutation::AppLocalState {
-                    addr,
-                    app_id,
-                    old_local,
-                    old_params,
-                    old_affinity,
-                    old_update_round,
-                } => {
-                    if old_local.is_some() || old_params.is_some() {
-                        let old_blob = encode_merged_app_resource_with_round(
-                            old_local.as_ref(),
-                            old_params.as_ref(),
-                            old_update_round,
-                        );
-                        let old_elem = resource_hash_v6_with_kind(
-                            &addr,
-                            app_id,
-                            &old_blob,
-                            old_affinity,
-                            HashKind::App,
-                        );
-                        if let Err(e) = trie.delete(&old_elem) {
-                            tracing::warn!("trie delete app local state failed: {}", e);
-                        }
-                    }
-
-                    let new_local = self.app_local_states.get(&(addr, app_id));
-                    let new_params = self.app_params.get(&app_id).filter(|p| p.creator == addr);
-                    if new_local.is_some() || new_params.is_some() {
-                        let new_blob = encode_merged_app_resource_with_round(
-                            new_local,
-                            new_params,
-                            update_round,
-                        );
-                        let new_affinity = extract_raw_affinity(&new_blob);
-                        let new_elem = resource_hash_v6_with_kind(
-                            &addr,
-                            app_id,
-                            &new_blob,
-                            new_affinity,
-                            HashKind::App,
-                        );
-                        if let Err(e) = trie.add(&new_elem) {
-                            tracing::warn!("trie add app local state failed: {}", e);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Note: No H2 cascade needed. Resource trie elements use the resource's
-        // own UpdateRound for affinity (extracted from the blob via extract_raw_affinity),
-        // not the account's. This matches Go's ResourcesHashBuilderV6 which passes
-        // resData.UpdateRound. Account affinity changes do not affect resource elements.
-
-        match trie.root_hash() {
-            Ok(r) => Some(r),
-            Err(e) => {
-                tracing::warn!("trie root_hash failed: {e}");
-                None
-            }
-        }
-    }
-
     // ---- Block / Certificate Storage ----
 
     fn put_block(
@@ -1772,45 +982,6 @@ impl crate::store_trait::LedgerStore for LedgerState {
         self.voters_participants_store.remove(&round);
         Ok(())
     }
-}
-
-/// Encode a merged asset resource blob (holding + params) matching Go's format.
-///
-/// Combines holding fields (l, m) with params fields (a..k) and the resource
-/// flags field (y) into a single msgpack map blob.
-///
-/// `update_round` is written as the `"z"` field in the blob when non-zero,
-/// matching Go's `ResourcesData.UpdateRound`.
-fn encode_merged_asset_resource_with_round(
-    holding: Option<&AssetHolding>,
-    params: Option<(&algo_types::AssetParams, &Address)>,
-    update_round: u64,
-) -> Vec<u8> {
-    // Delegate to the canonical builder so combined asset rows produce
-    // Go-compatible y values (OWNERSHIP for "creator with own holding",
-    // NOT_HOLDING|OWNERSHIP for params-only). PLAN-189 / TASK-191.
-    if holding.is_none() && params.is_none() {
-        return Vec::new();
-    }
-    let rd =
-        crate::sqlite::build_asset_resource_data(holding, params.map(|(p, _)| p), update_round);
-    algo_codec::canonical_encode_resources_data(&rd)
-}
-
-/// Encode a merged app resource blob (local state + params) via the
-/// canonical builder so combined app rows produce Go-compatible bytes
-/// (`y = OWNERSHIP`, distinct `p` vs `s` for local-kv vs global-state).
-/// PLAN-189 / TASK-192.
-fn encode_merged_app_resource_with_round(
-    local_state: Option<&AppLocalState>,
-    params: Option<&AppParams>,
-    update_round: u64,
-) -> Vec<u8> {
-    if local_state.is_none() && params.is_none() {
-        return Vec::new();
-    }
-    let rd = crate::sqlite::build_app_resource_data(local_state, params, update_round);
-    algo_codec::canonical_encode_resources_data(&rd)
 }
 
 #[cfg(test)]
@@ -2411,17 +1582,17 @@ mod tests {
 
         // Box does not exist yet.
         assert!(state.get_box(100, b"mybox").is_none());
-        assert!(state.box_len(100, b"mybox").is_none());
+        assert!(state.get_box(100, b"mybox").is_none());
 
         // Create.
         state.set_box(100, b"mybox", vec![0u8; 10]);
         assert_eq!(state.get_box(100, b"mybox").unwrap().len(), 10);
-        assert_eq!(state.box_len(100, b"mybox").unwrap(), 10);
+        assert_eq!(state.get_box(100, b"mybox").unwrap().len(), 10);
 
         // Update.
         state.set_box(100, b"mybox", b"hello world".to_vec());
         assert_eq!(state.get_box(100, b"mybox").unwrap(), b"hello world");
-        assert_eq!(state.box_len(100, b"mybox").unwrap(), 11);
+        assert_eq!(state.get_box(100, b"mybox").unwrap().len(), 11);
 
         // Delete.
         assert!(state.delete_box(100, b"mybox"));
