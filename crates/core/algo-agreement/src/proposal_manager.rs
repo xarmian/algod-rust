@@ -488,7 +488,7 @@ impl ProposalManager {
 
         if check_dup(self) {
             let err_msg = format!(
-                "proposalManager: filtered proposal-vote: sender {:?} had already sent a vote in round {} period {}",
+                "proposalManager: filtered proposal-vote: sender {} had already sent a vote in round {} period {}",
                 uv.raw_vote.sender, uv.raw_vote.round, uv.raw_vote.period
             );
             return (cred_history, Some(err_msg));

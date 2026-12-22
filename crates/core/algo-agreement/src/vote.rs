@@ -62,6 +62,22 @@ pub struct ProposalValue {
     pub encoding_digest: Digest,
 }
 
+/// As go prints the struct, an empty `_struct` field first. A width is that of
+/// each number, as in go.
+impl std::fmt::Display for ProposalValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{{{{}} {:>width$} {} {} {}}}",
+            self.original_period.0,
+            self.original_proposer,
+            self.block_digest,
+            self.encoding_digest,
+            width = f.width().unwrap_or(0)
+        )
+    }
+}
+
 impl Default for ProposalValue {
     fn default() -> Self {
         BOTTOM

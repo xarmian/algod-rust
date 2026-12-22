@@ -1,0 +1,545 @@
+// Copyright (C) 2019-2026 Algorand Foundation Ltd.
+// Modifications Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// algod-rust is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// algod-rust is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with algod-rust.  If not, see <https://www.gnu.org/licenses/>.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// This file is NOT part of any Go module here: tools/player-oracle/run.sh
+// copies it into the pinned go-algorand checkout's agreement package, as
+// zz_player_oracle_test.go, and runs it there. Issue #2875.
+//
+// It sends random events to go's real player and root router and writes what
+// they did after every one: the player's state and each action with its
+// content. The driver stands in for the service: what go asks to have verified
+// comes back later as verified, cancelled or invalid. In between come votes and
+// bundles of near rounds and periods, equivocations, payloads, both timeouts,
+// round interruptions and checkpoints, over a protocol switch in some runs.
+//
+// The rows (PLAYER_OUT, JSONL) are replayed by
+// crates/core/algo-agreement/tests/player_oracle_test.rs: first the proposals,
+// then one row per run.
+
+package agreement
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/rand"
+	"os"
+	"sort"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/algorand/go-algorand/config"
+	"github.com/algorand/go-algorand/crypto"
+	"github.com/algorand/go-algorand/data/basics"
+	"github.com/algorand/go-algorand/data/bookkeeping"
+	"github.com/algorand/go-algorand/data/committee"
+	"github.com/algorand/go-algorand/logging"
+	"github.com/algorand/go-algorand/protocol"
+)
+
+const (
+	plBase      = round(100)
+	plRounds    = 4
+	plPerRound  = 3
+	plRuns      = 400
+	plSteps     = 70
+	plSenders   = 6
+	plBottom    = -1
+	plMaxPeriod = 5
+)
+
+// plVote is a vote of sender S; Prop is an index into the proposals.
+type plVote struct {
+	S    int    `json:"s"`
+	R    uint64 `json:"r"`
+	P    uint64 `json:"p"`
+	St   uint64 `json:"st"`
+	Prop int    `json:"v"`
+	W    uint64 `json:"w"`
+}
+
+type plStep struct {
+	Op   string  `json:"op"`
+	Vote *plVote `json:"vote,omitempty"`
+	// Votes and Equi are those of a verified bundle; Vote its round, period,
+	// step and value. Equi holds pairs.
+	Votes []plVote `json:"votes,omitempty"`
+	Equi  []plVote `json:"equi,omitempty"`
+	Prop  int      `json:"prop,omitempty"` // of a payload
+	Tail  *int     `json:"tail,omitempty"` // the payload behind a vote
+	Task  uint64   `json:"task,omitempty"`
+	At    int64    `json:"at,omitempty"` // validatedAt, ns
+	Round uint64   `json:"round,omitempty"`
+	Rand  uint64   `json:"rand,omitempty"`
+	// Fail is "err", "cancelled" or "proto".
+	Fail string `json:"fail,omitempty"`
+	Ver  string `json:"ver"`
+
+	State   string   `json:"state"`
+	Actions []string `json:"acts,omitempty"`
+}
+
+type plRun struct {
+	Start [3]uint64 `json:"start"`
+	Ver   string    `json:"ver"`
+	Steps []plStep  `json:"steps"`
+}
+
+type plGen struct {
+	rng    *rand.Rand
+	props  []proposal
+	values []proposalValue
+	index  map[proposalValue]int
+	// the versions of the rounds up to and from the switch
+	old, new protocol.ConsensusVersion
+	from     round
+}
+
+func plAddr(s int) (a basics.Address) {
+	for i := range a {
+		a[i] = byte(17*s + 1)
+	}
+	return
+}
+
+func (g *plGen) version(r round) protocol.ConsensusVersion {
+	if r >= g.from {
+		return g.new
+	}
+	return g.old
+}
+
+func (g *plGen) value(i int) proposalValue {
+	if i == plBottom {
+		return bottom
+	}
+	return g.values[i]
+}
+
+func (g *plGen) vote(v plVote) vote {
+	// Which of two proposal-votes is the lower one follows from these.
+	var out crypto.VrfOutput
+	for i := range out {
+		out[i] = byte(int(v.S)*31 + int(v.R)*7 + int(v.P)*3 + int(v.St) + i)
+	}
+	h := crypto.Digest{byte(v.S), byte(v.R), byte(v.P), byte(v.St)}
+	cred := committee.Credential{Weight: v.W, VrfOut: h, DomainSeparationEnabled: true}
+	cred.Hashable.RawOut = out
+	cred.Hashable.Member = plAddr(v.S)
+	return vote{
+		R: rawVote{Sender: plAddr(v.S), Round: round(v.R), Period: period(v.P), Step: step(v.St),
+			Proposal: g.value(v.Prop)},
+		Cred: cred,
+	}
+}
+
+func plHash(b []byte) string {
+	d := crypto.Hash(b)
+	return hex.EncodeToString(d[:6])
+}
+
+func (g *plGen) name(v proposalValue) string {
+	if v == bottom {
+		return "-"
+	}
+	if i, ok := g.index[v]; ok {
+		return fmt.Sprint(i)
+	}
+	return "?"
+}
+
+func (g *plGen) message(m message, t actionType) string {
+	switch t {
+	case verifyVote:
+		return plHash(protocol.Encode(&m.UnauthenticatedVote))
+	case verifyPayload:
+		return g.name(m.UnauthenticatedProposal.value())
+	default:
+		return plHash(protocol.Encode(&m.UnauthenticatedBundle))
+	}
+}
+
+func (g *plGen) action(a action) string {
+	switch a := a.(type) {
+	case cryptoAction:
+		return fmt.Sprintf("%v r%d p%d s%d pin=%v task=%d %s", a.T, a.Round, a.Period, a.Step, a.Pinned,
+			a.TaskIndex, g.message(a.M, a.T))
+	case networkAction:
+		s := fmt.Sprintf("%v %s h=%v", a.T, a.Tag, a.h != nil)
+		if a.Err != nil {
+			return s + " " + a.Err.Error()
+		}
+		if a.T == broadcastVotes {
+			var votes []string // in map order
+			for _, v := range a.UnauthenticatedVotes {
+				votes = append(votes, plHash(protocol.Encode(&v)))
+			}
+			sort.Strings(votes)
+			return fmt.Sprint(s, " ", votes)
+		}
+		switch a.Tag {
+		case protocol.AgreementVoteTag:
+			return s + " " + plHash(protocol.Encode(&a.UnauthenticatedVote))
+		case protocol.VoteBundleTag:
+			b := a.UnauthenticatedBundle
+			return fmt.Sprintf("%s r%d p%d s%d %s %d+%d %s", s, b.Round, b.Period, b.Step, g.name(b.Proposal),
+				len(b.Votes), len(b.EquivocationVotes), plHash(protocol.Encode(&b)))
+		case protocol.ProposalPayloadTag:
+			c := a.CompoundMessage
+			return fmt.Sprintf("%s %s %s", s, g.name(c.Proposal.value()), plHash(protocol.Encode(&c.Vote)))
+		}
+		return s
+	case ensureAction:
+		c := unauthenticatedBundle(a.Certificate)
+		return fmt.Sprintf("%v %s %s at=%d filter=%d", a.t(), g.name(a.Payload.value()), plHash(protocol.Encode(&c)),
+			a.voteValidatedAt, a.dynamicFilterTimeout)
+	case stageDigestAction:
+		c := unauthenticatedBundle(a.Certificate)
+		return fmt.Sprintf("%v %s", a.t(), plHash(protocol.Encode(&c)))
+	case rezeroAction:
+		return fmt.Sprintf("%v r%d", a.t(), a.Round)
+	case pseudonodeAction:
+		return fmt.Sprintf("%v r%d p%d s%d %s", a.T, a.Round, a.Period, a.Step, g.name(a.Proposal))
+	case checkpointAction:
+		return fmt.Sprintf("%v r%d p%d s%d err=%v", a.t(), a.Round, a.Period, a.Step, a.Err != nil)
+	}
+	return a.t().String()
+}
+
+func plState(p player) string {
+	return fmt.Sprintf("r%d p%d s%d last=%d nap=%v deadline=%d/%d fast=%d filter=%d", p.Round, p.Period,
+		p.Step, p.LastConcluding, p.Napping, p.Deadline.Duration, p.Deadline.Type, p.FastRecoveryDeadline,
+		p.dynamicFilterTimeout)
+}
+
+func (g *plGen) near(r round, p period) (round, period) {
+	switch g.rng.Intn(20) {
+	case 0:
+		if r > plBase {
+			r--
+		}
+	case 1, 2, 3:
+		r, p = r+1, 0
+	case 4:
+		r += 2
+	}
+	switch g.rng.Intn(12) {
+	case 0, 1:
+		p++
+	case 2:
+		p += 2
+	case 3, 4:
+		if p > 0 {
+			p--
+		}
+	}
+	if r > plBase+plRounds-1 {
+		r = plBase + plRounds - 1
+	}
+	return r, p
+}
+
+func (g *plGen) weight(s int, st step, r round) uint64 {
+	if st == propose {
+		return uint64(1 + s%3)
+	}
+	proto := config.Consensus[g.version(r)]
+	return st.threshold(proto)/uint64(2+s%3) + 1
+}
+
+// favourite is the value most votes of a step are for, so that most steps
+// reach a threshold for one value.
+func (g *plGen) favourite(r round, p period, st step) int {
+	i := int(r-plBase)*plPerRound + int(uint64(p)/2)%plPerRound
+	if st >= next && (uint64(p)+uint64(st))%3 == 0 {
+		return plBottom
+	}
+	return i
+}
+
+func (g *plGen) newVote(pl player) plVote {
+	r, p := g.near(pl.Round, pl.Period)
+	st := []step{propose, propose, soft, soft, soft, cert, cert, next, next, next + 1, next + 2, late, redo, down}[g.rng.Intn(14)]
+	s := g.rng.Intn(plSenders)
+	prop := g.favourite(r, p, st)
+	if st == propose {
+		prop = int(r-plBase)*plPerRound + s%plPerRound
+	} else if g.rng.Intn(12) == 0 {
+		prop = int(r-plBase)*plPerRound + g.rng.Intn(plPerRound)
+	}
+	return plVote{S: s, R: uint64(r), P: uint64(p), St: uint64(st), Prop: prop, W: g.weight(s, st, r)}
+}
+
+func (g *plGen) newBundle(pl player) plStep {
+	r, p := g.near(pl.Round, pl.Period)
+	st := []step{soft, soft, cert, cert, next, next, next + 1, late, redo, down}[g.rng.Intn(10)]
+	v := plVote{R: uint64(r), P: uint64(p), St: uint64(st), Prop: g.favourite(r, p, st)}
+	out := plStep{Op: "bundle", Vote: &v}
+	proto := config.Consensus[g.version(r)]
+	var sum uint64
+	for _, s := range g.rng.Perm(plSenders) {
+		if st.reachesQuorum(proto, sum) {
+			break
+		}
+		x := v
+		x.S, x.W = s, g.weight(s, st, r)
+		sum += x.W
+		if g.rng.Intn(8) == 0 && len(out.Votes) > 0 {
+			y := x
+			x.Prop = int(r-plBase) * plPerRound
+			y.Prop = x.Prop + 1
+			out.Equi = append(out.Equi, x, y)
+			continue
+		}
+		out.Votes = append(out.Votes, x)
+	}
+	return out
+}
+
+func (g *plGen) fail(s *plStep) {
+	switch g.rng.Intn(24) {
+	case 0:
+		s.Fail = "err"
+	case 1:
+		s.Fail = "cancelled"
+	case 2:
+		s.Fail = "proto"
+	}
+}
+
+func (g *plGen) next(pl player, queue *[]plStep) plStep {
+	if len(*queue) > 0 && g.rng.Intn(10) < 6 {
+		i := g.rng.Intn(len(*queue))
+		s := (*queue)[i]
+		*queue = append((*queue)[:i:i], (*queue)[i+1:]...)
+		if s.Vote != nil && s.Vote.St == uint64(propose) {
+			s.At = int64(g.rng.Intn(4000)) * int64(time.Millisecond)
+		}
+		g.fail(&s)
+		return s
+	}
+	var s plStep
+	switch k := g.rng.Intn(100); {
+	case k < 34:
+		v := g.newVote(pl)
+		s = plStep{Op: "vote", Vote: &v}
+		if v.St == uint64(propose) && g.rng.Intn(3) > 0 {
+			tail := v.Prop
+			s.Tail = &tail
+		}
+	case k < 50: // a vote whose verification was not asked for just now
+		v := g.newVote(pl)
+		s = plStep{Op: "voted", Vote: &v, Task: uint64(g.rng.Intn(3))}
+		if v.St == uint64(propose) {
+			s.At = int64(g.rng.Intn(4000)) * int64(time.Millisecond)
+		}
+	case k < 62:
+		r, _ := g.near(pl.Round, 0)
+		s = plStep{Op: "payload", Prop: int(r-plBase)*plPerRound + g.rng.Intn(plPerRound)}
+	case k < 72:
+		s = g.newBundle(pl)
+	case k < 90:
+		s = plStep{Op: "timeout", Round: uint64(pl.Round), Rand: g.rng.Uint64() >> 1}
+	case k < 96:
+		s = plStep{Op: "fast", Round: uint64(pl.Round), Rand: g.rng.Uint64() >> 1}
+	case k < 97:
+		s = plStep{Op: "interrupt", Round: uint64(pl.Round) + 1 + uint64(g.rng.Intn(2))}
+	default:
+		v := plVote{R: uint64(pl.Round), P: uint64(pl.Period), St: uint64(pl.Step)}
+		s = plStep{Op: "checkpoint", Vote: &v}
+	}
+	if g.rng.Intn(60) == 0 && (s.Op != "checkpoint") {
+		s.Fail = "proto"
+	}
+	return s
+}
+
+func (g *plGen) event(s *plStep) event {
+	r := round(s.Round)
+	switch s.Op {
+	case "payload", "payloaded":
+		r = g.props[s.Prop].Round()
+	case "timeout", "fast", "interrupt":
+	default:
+		r = round(s.Vote.R)
+	}
+	view := ConsensusVersionView{Version: g.version(r)}
+	s.Ver = string(view.Version)
+	if s.Fail == "proto" {
+		view.Err = makeSerErrStr("no version")
+	}
+	e := messageEvent{Proto: view}
+	e.Input.messageHandle = "h"
+	if s.Fail == "err" || s.Fail == "cancelled" {
+		e.Err = makeSerErrStr("it failed")
+		e.Cancelled = s.Fail == "cancelled"
+	}
+	payload := func(i int) message {
+		return message{messageHandle: "h", UnauthenticatedProposal: g.props[i].u()}
+	}
+	switch s.Op {
+	case "vote":
+		e.T = votePresent
+		v := g.vote(*s.Vote)
+		e.Input.UnauthenticatedVote = v.u()
+		if s.Tail != nil {
+			e.Tail = &messageEvent{T: payloadPresent, Proto: view, Input: payload(*s.Tail)}
+		}
+	case "voted":
+		e.T = voteVerified
+		v := g.vote(*s.Vote)
+		v.validatedAt = time.Duration(s.At)
+		e.Input.Vote, e.Input.UnauthenticatedVote, e.TaskIndex = v, v.u(), s.Task
+	case "payload", "payloaded":
+		e.T = payloadPresent
+		e.Input = payload(s.Prop)
+		if s.Op == "payloaded" {
+			e.T = payloadVerified
+			if e.Err == nil {
+				e.Input.Proposal = g.props[s.Prop]
+			}
+		}
+	case "bundle", "bundled":
+		e.T = bundlePresent
+		v := g.vote(*s.Vote)
+		b := bundle{U: unauthenticatedBundle{Round: v.R.Round, Period: v.R.Period, Step: v.R.Step, Proposal: v.R.Proposal}}
+		e.Input.UnauthenticatedBundle = b.U
+		if s.Op == "bundled" {
+			e.T = bundleVerified
+			for _, v := range s.Votes {
+				b.Votes = append(b.Votes, g.vote(v))
+			}
+			for i := 0; i < len(s.Equi); i += 2 {
+				v0, v1 := g.vote(s.Equi[i]), g.vote(s.Equi[i+1])
+				b.EquivocationVotes = append(b.EquivocationVotes, equivocationVote{Sender: v0.R.Sender,
+					Round: v0.R.Round, Period: v0.R.Period, Step: v0.R.Step, Cred: v0.Cred,
+					Proposals: [2]proposalValue{v0.R.Proposal, v1.R.Proposal}})
+			}
+			e.Input.Bundle = b
+		}
+	case "timeout":
+		return timeoutEvent{T: timeout, RandomEntropy: s.Rand, Round: r, Proto: view}
+	case "fast":
+		return timeoutEvent{T: fastTimeout, RandomEntropy: s.Rand, Round: r, Proto: view}
+	case "interrupt":
+		return roundInterruptionEvent{Round: r, Proto: view}
+	case "checkpoint":
+		return checkpointEvent{Round: round(s.Vote.R), Period: period(s.Vote.P), Step: step(s.Vote.St)}
+	}
+	return e
+}
+
+func (g *plGen) run() plRun {
+	versions := []protocol.ConsensusVersion{protocol.ConsensusV37, protocol.ConsensusV39,
+		protocol.ConsensusCurrentVersion, protocol.ConsensusFuture}
+	i := g.rng.Intn(len(versions))
+	g.old, g.new, g.from = versions[i], versions[i], plBase
+	if g.rng.Intn(3) == 0 {
+		g.new = versions[g.rng.Intn(len(versions)-i)+i]
+		g.from = plBase + round(g.rng.Intn(3))
+	}
+	out := plRun{Start: [3]uint64{uint64(plBase), uint64(g.rng.Intn(2)), uint64(soft)}, Ver: string(g.version(plBase))}
+	pl := player{Round: plBase, Period: period(out.Start[1]), Step: soft,
+		Deadline: Deadline{Duration: FilterTimeout(period(out.Start[1]), g.version(plBase)), Type: TimeoutFilter},
+		lowestCredentialArrivals: makeCredentialArrivalHistory(dynamicFilterCredentialArrivalHistory)}
+	router := makeRootRouter(pl)
+	var queue []plStep
+	log := logging.NewLogger()
+	log.SetOutput(io.Discard)
+	tr := &tracer{log: serviceLogger{log}}
+	for len(out.Steps) < plSteps && pl.Round < plBase+plRounds-1 && pl.Period <= plMaxPeriod {
+		s := g.next(pl, &queue)
+		e := g.event(&s)
+		var acts []action
+		panicked := func() (p bool) {
+			defer func() { p = recover() != nil }()
+			pl, acts = router.submitTop(tr, pl, e)
+			return
+		}()
+		if panicked { // an impossible history, such as two values over a threshold
+			break
+		}
+		s.State = plState(pl)
+		for _, a := range acts {
+			s.Actions = append(s.Actions, g.action(a))
+			c, ok := a.(cryptoAction)
+			if !ok {
+				continue
+			}
+			follow := plStep{Task: c.TaskIndex}
+			switch c.T {
+			case verifyVote:
+				follow.Op, follow.Vote = "voted", s.Vote
+			case verifyPayload:
+				follow.Op = "payloaded"
+				follow.Prop = g.index[c.M.UnauthenticatedProposal.value()]
+			case verifyBundle:
+				follow = plStep{Op: "bundled", Vote: s.Vote, Votes: s.Votes, Equi: s.Equi}
+			}
+			queue = append(queue, follow)
+		}
+		out.Steps = append(out.Steps, s)
+	}
+	return out
+}
+
+func TestPlayerOracle(t *testing.T) {
+	out, err := os.Create(os.Getenv("PLAYER_OUT"))
+	require.NoError(t, err)
+	defer out.Close()
+	row := func(v any) {
+		b, err := json.Marshal(v)
+		require.NoError(t, err)
+		out.Write(append(b, '\n'))
+	}
+
+	g := plGen{rng: rand.New(rand.NewSource(2875)), index: map[proposalValue]int{}}
+	var encoded []string
+	for r := 0; r < plRounds; r++ {
+		for i := 0; i < plPerRound; i++ {
+			var up unauthenticatedProposal
+			up.Block = bookkeeping.Block{BlockHeader: bookkeeping.BlockHeader{Round: plBase + round(r), TimeStamp: int64(i + 1),
+				UpgradeState: bookkeeping.UpgradeState{CurrentProtocol: protocol.ConsensusCurrentVersion}}}
+			up.OriginalPeriod = period(i)
+			up.OriginalProposer = plAddr(i)
+			g.index[up.value()] = len(g.props)
+			g.props = append(g.props, proposal{unauthenticatedProposal: up})
+			g.values = append(g.values, up.value())
+			encoded = append(encoded, hex.EncodeToString(protocol.Encode(&transmittedPayload{unauthenticatedProposal: up})))
+		}
+	}
+	row(encoded)
+	kinds := map[string]int{}
+	for i := 0; i < plRuns; i++ {
+		r := g.run()
+		for _, s := range r.Steps {
+			for _, a := range s.Actions {
+				var k string
+				fmt.Sscan(a, &k)
+				kinds[k]++
+			}
+		}
+		row(r)
+	}
+	t.Log(kinds)
+}

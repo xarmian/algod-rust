@@ -237,8 +237,8 @@ impl VoteAggregator {
                 Event::Filtered(FilteredEvent {
                     t: EventType::BundleFiltered,
                     err: Some(SerializableError::new(format!(
-                        "bundle for ({}, {}, {}: {:?}) failed to cause a significant state change",
-                        ub.round, ub.period, ub.step, ub.proposal
+                        "bundle for ({}, {}, {}: {}) failed to cause a significant state change",
+                        ub.round, ub.period, ub.step.0, ub.proposal
                     ))),
                     ..FilteredEvent::default()
                 })
@@ -299,8 +299,8 @@ impl VoteAggregator {
         Event::Filtered(FilteredEvent {
             t: EventType::BundleFiltered,
             err: Some(SerializableError::new(format!(
-                "bundle for ({}, {}, {}: {:?}) failed to cause a significant state change",
-                ub.round, ub.period, ub.step, ub.proposal
+                "bundle for ({}, {}, {}: {}) failed to cause a significant state change",
+                ub.round, ub.period, ub.step.0, ub.proposal
             ))),
             ..FilteredEvent::default()
         })
@@ -315,7 +315,8 @@ impl VoteAggregator {
         uv: &UnauthenticatedVote,
         fresh_data: &events::FreshnessData,
     ) -> Result<(), String> {
-        types::vote_fresh(fresh_data, uv)?;
+        types::vote_fresh(fresh_data, uv)
+            .map_err(|e| format!("voteAggregator: rejected vote due to age: {e}"))?;
 
         // Check the step-level tracker for duplicates/equivocations
         let filter_req = Event::VoteFilterRequest(VoteFilterRequestEvent {
@@ -326,8 +327,8 @@ impl VoteAggregator {
 
         match filter_result.event_type() {
             EventType::VoteFilteredStep => Err(format!(
-                "voteAggregator: rejected vote: sender {:?} had already sent a vote in round {} period {} step {}",
-                uv.raw_vote.sender, uv.raw_vote.round, uv.raw_vote.period, uv.raw_vote.step
+                "voteAggregator: rejected vote: sender {} had already sent a vote in round {} period {} step {}",
+                uv.raw_vote.sender, uv.raw_vote.round, uv.raw_vote.period, uv.raw_vote.step.0
             )),
             EventType::None => Ok(()),
             other => panic!(

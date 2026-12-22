@@ -278,13 +278,13 @@ pub fn vote_step_fresh(descr: &str, mine: Step, vote: Step) -> Result<(), String
     if mine.0 != 0 && mine.0.wrapping_sub(1) > vote.0 {
         return Err(format!(
             "filtered stale vote {descr}: step {} - 1 > {}",
-            mine, vote
+            mine.0, vote.0
         ));
     }
     if mine.0 + 1 < vote.0 {
         return Err(format!(
             "filtered premature vote {descr}: step {} + 1 < {}",
-            mine, vote
+            mine.0, vote.0
         ));
     }
 
@@ -310,7 +310,7 @@ pub fn vote_fresh(fresh_data: &FreshnessData, vote: &UnauthenticatedVote) -> Res
         if vote_period.0 > 0 {
             return Err(format!(
                 "filtered future vote from bad period: player.Round={}; vote.(Round,Period,Step)=({},{},{})",
-                fresh_data.player_round, vote_round, vote_period, vote_step
+                fresh_data.player_round, vote_round, vote_period, vote_step.0
             ));
         }
         // Pipeline votes from next round period 0

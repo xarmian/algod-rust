@@ -99,6 +99,7 @@ dependencies = [
  "algo-validate",
  "criterion",
  "crossbeam-channel",
+ "flate2",
  "hex",
  "num-bigint 0.5.1",
  "proptest",
