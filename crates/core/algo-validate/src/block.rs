@@ -258,7 +258,7 @@ pub fn restore_payset_genesis_fields(
 /// with `Validate: true`), never by `AddBlock` (catchup/replay). Rejecting it
 /// here would refuse blocks go accepts (the offline `replay`/`bench`
 /// commands). `algo_ledger::check_dup` ports it; the node's agreement wiring
-/// (`algo_ledger::agreement_block_validator`, `PayoutCheckingValidator`
+/// (`algo_ledger::agreement_block_validator_with_cache`, `PayoutCheckingValidator`
 /// around `BlockValidatorBridge`; issues #2127/#2129, PR #2128) runs it before
 /// a vote. Calling this function alone does not judge lease or txid conflicts.
 ///

@@ -189,7 +189,7 @@ pub struct P2pHostConfig {
     /// Whether to apply [`crate::conn_limits::address_filter`] to this
     /// host's `identify`-advertised addresses — go's `needAddressFilter`
     /// local in `MakeHost` (`network/p2p/p2p.go`), computed by the caller
-    /// from [`crate::conn_limits::needs_address_filter`] against the
+    /// from [`crate::conn_limits::is_ip_unspecified`] against the
     /// configured `NetAddress`/listen multiaddr *before* calling
     /// [`P2pHost::new`] (this struct carries only the resulting bool, not
     /// the address itself, since [`P2pHost::listen`] is a separate call
@@ -1357,7 +1357,7 @@ mod tests {
         }
     }
 
-    /// TDD anchor for issue #1444: `address_filter`/`needs_address_filter`
+    /// TDD anchor for issue #1444: `address_filter`
     /// (`crate::conn_limits`) were computed but never wired into
     /// `P2pHost::new`'s libp2p host construction, so a host listening on
     /// an "all interfaces" address advertised every one of its listen

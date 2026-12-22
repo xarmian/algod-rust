@@ -469,8 +469,7 @@ pub trait AgreementNetwork {
 /// Mirrors Go's `agreement.KeyManager` interface.
 ///
 /// This is defined locally rather than re-exporting from `algo-ledger` because
-/// `algo-agreement` does not depend on `algo-ledger`. The ledger crate's
-/// `KeyManager` trait may be adapted to implement this trait.
+/// `algo-agreement` does not depend on `algo-ledger`.
 pub trait AgreementKeyManager {
     /// Returns voting keys valid for `voting_round` that were available at
     /// `keys_round`.

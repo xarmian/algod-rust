@@ -522,6 +522,7 @@ impl LedgerReadPool {
     /// `read_account_snapshot` guaranteed by holding the lock). The account
     /// decodes exactly like [`SqliteLedger`]'s `get_account` (a missing or
     /// undecodable row is `None`).
+    #[cfg(test)]
     pub fn account_snapshot(
         &self,
         addr: &Address,

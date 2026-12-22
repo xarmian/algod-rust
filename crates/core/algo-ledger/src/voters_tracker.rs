@@ -423,7 +423,7 @@ pub fn prune_voters_snapshots<L: LedgerStore>(
 /// `crate::voters::commit_participants` is a pure, deterministic function of
 /// the participant array's order/content (see `voters.rs`'s
 /// `tree_is_deterministic_for_the_same_input`/`commit_participants_rebuilds_
-/// the_same_root_as_build_voters_tree` tests), so rebuilding it here from the
+/// the_same_root` tests), so rebuilding it here from the
 /// persisted `Vec<Participant>` reproduces byte-for-byte the same tree --
 /// including its root -- that was computed and committed at snapshot time.
 ///
@@ -797,7 +797,7 @@ mod tests {
         // The rebuilt tree's root must byte-for-byte match the compact
         // commitment root recorded alongside it -- proving the array
         // round-trips through storage equivalent to what
-        // `voters::build_voters_tree` computed at snapshot time.
+        // `voters::build_voters_tree_and_participants` computed at snapshot time.
         let (commitment_root, _weight) = store.get_voters_snapshot(240).unwrap().unwrap();
         assert_eq!(tree.root(), commitment_root);
     }

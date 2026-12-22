@@ -180,7 +180,7 @@ impl<'a> AccountManager<'a> {
     /// registry's `DeleteExpired` step and the per-key forward-secure trim.
     ///
     /// This is the production call site
-    /// [`delete_old_key_material`]/[`KeyManager::delete_old_keys`](crate::participation::KeyManager::delete_old_keys)
+    /// [`delete_old_key_material`]
     /// previously lacked (issue #1493) -- wired into
     /// `stateproof_service::run_loop`'s per-round maintenance step, mirroring
     /// go's `node.go` calling `AccountManager.DeleteOldKeys` on every new

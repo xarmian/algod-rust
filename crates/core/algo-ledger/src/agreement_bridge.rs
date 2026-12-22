@@ -285,30 +285,14 @@ impl AgreementLedgerBridge {
         Arc::clone(&self.round_advanced)
     }
 
-    /// Create a new bridge with catchup support.
-    ///
-    /// Returns `(bridge, receiver)` where:
-    /// - `bridge` is the `AgreementLedgerBridge` configured with a bounded(1)
-    ///   channel for pending certificates and the given network advancer.
-    /// - `receiver` is the receiving end of the pending certificate channel,
-    ///   to be consumed by the catchup service.
-    ///
-    /// Mirrors Go's `makeAgreementLedger` in `node/impls.go`.
-    pub fn new_with_catchup(
-        ledger: Arc<Mutex<SqliteLedger>>,
-        network_advancer: Arc<dyn NetworkAdvancer>,
-    ) -> (
-        Self,
-        crossbeam_channel::Receiver<PendingUnmatchedCertificate>,
-    ) {
-        Self::new_with_catchup_and_condvar(ledger, network_advancer, Arc::new(Condvar::new()))
-    }
-
     /// Create a new bridge with catchup support, reusing a caller-supplied
     /// `round_advanced` condvar instead of minting a fresh one.
     ///
-    /// This is [`new_with_catchup`](Self::new_with_catchup) plus the
-    /// condvar-sharing behavior of
+    /// Returns `(bridge, receiver)`: the bridge with a bounded(1) channel for
+    /// pending certificates, and the receiving end for the catchup service
+    /// (go `makeAgreementLedger`, `node/impls.go`).
+    ///
+    /// The condvar is shared as in
     /// [`new_with_advancer_and_condvar`](Self::new_with_advancer_and_condvar):
     /// needed when the *agreement* bridge itself (not just the catchup
     /// bridge) has to be torn down and rebuilt in place: a live
@@ -341,42 +325,6 @@ impl AgreementLedgerBridge {
             apply_stall: Arc::new(crate::ApplyStallTracker::new()),
         };
         (bridge, rx)
-    }
-
-    /// Retrieve the certificate for a given round.
-    ///
-    /// Decodes the stored certificate bytes back into a `Certificate`.
-    /// Returns an error if no certificate is stored for the round or if
-    /// decoding fails.
-    pub fn get_cert_for_round(&self, round: Round) -> Result<Certificate, LedgerError> {
-        let no_cert = || LedgerError::Other(format!("no certificate stored for round {round}"));
-        // Issue #1893: a committed certificate is served without the ledger
-        // mutex. A row without a certificate, or a round beyond the commit,
-        // is the same "no certificate" the locked accessor reports; a miss at
-        // a committed round or an error takes the locked path below.
-        let pooled = self
-            .read_pool
-            .get(&self.ledger)
-            .map(|pool| pool.block_cert(round.0));
-        let cert_bytes = match pooled {
-            Some(PoolRead::Found(Some(bytes))) => bytes,
-            Some(PoolRead::Found(None)) | Some(PoolRead::NotFound) => return Err(no_cert()),
-            Some(PoolRead::Fallback) | None => {
-                let ledger = self
-                    .ledger
-                    .lock()
-                    .map_err(|e| LedgerError::Other(format!("ledger lock poisoned: {e}")))?;
-                ledger
-                    .get_block_cert(round.0)
-                    .map_err(|e| LedgerError::Other(format!("get_block_cert: {e}")))?
-                    .ok_or_else(no_cert)?
-            }
-        };
-
-        let bundle = algo_agreement::codec::decode_bundle(&cert_bytes)
-            .map_err(|e| LedgerError::Other(format!("decode_bundle: {e}")))?;
-
-        Ok(Certificate::from_bundle(&bundle))
     }
 
     /// Attempt to commit a block + certificate + state application in a single
@@ -1569,13 +1517,23 @@ mod tests {
         Certificate::for_test(Round(round))
     }
 
+    fn stored_cert(ledger: &Mutex<SqliteLedger>, round: u64) -> Certificate {
+        let bytes = ledger.lock().unwrap().get_block_cert(round).unwrap();
+        let bundle = algo_agreement::codec::decode_bundle(&bytes.expect("a certificate"));
+        Certificate::from_bundle(&bundle.unwrap())
+    }
+
     // -- Tests --
 
     #[test]
     fn ensure_digest_sends_cert_on_channel() {
         let ledger = Arc::new(Mutex::new(SqliteLedger::open_in_memory().unwrap()));
         let advancer = Arc::new(NoOpNetworkAdvancer);
-        let (bridge, rx) = AgreementLedgerBridge::new_with_catchup(ledger, advancer);
+        let (bridge, rx) = AgreementLedgerBridge::new_with_catchup_and_condvar(
+            ledger,
+            advancer,
+            Arc::new(Condvar::new()),
+        );
 
         let cert = make_cert(10);
         let verifier = AsyncVoteVerifier::new();
@@ -1594,7 +1552,11 @@ mod tests {
         // should be on the channel (the first is drained by the second call).
         let ledger = Arc::new(Mutex::new(SqliteLedger::open_in_memory().unwrap()));
         let advancer = Arc::new(NoOpNetworkAdvancer);
-        let (bridge, rx) = AgreementLedgerBridge::new_with_catchup(ledger, advancer);
+        let (bridge, rx) = AgreementLedgerBridge::new_with_catchup_and_condvar(
+            ledger,
+            advancer,
+            Arc::new(Condvar::new()),
+        );
 
         let verifier = AsyncVoteVerifier::new();
 
@@ -1632,8 +1594,11 @@ mod tests {
     fn ensure_digest_calls_on_network_advance() {
         let ledger = Arc::new(Mutex::new(SqliteLedger::open_in_memory().unwrap()));
         let advancer = Arc::new(TrackingNetworkAdvancer::new());
-        let (bridge, _rx) =
-            AgreementLedgerBridge::new_with_catchup(ledger, Arc::clone(&advancer) as _);
+        let (bridge, _rx) = AgreementLedgerBridge::new_with_catchup_and_condvar(
+            ledger,
+            Arc::clone(&advancer) as _,
+            Arc::new(Condvar::new()),
+        );
 
         let cert = make_cert(1);
         let verifier = AsyncVoteVerifier::new();
@@ -1651,7 +1616,11 @@ mod tests {
     fn new_with_catchup_returns_working_receiver() {
         let ledger = Arc::new(Mutex::new(SqliteLedger::open_in_memory().unwrap()));
         let advancer = Arc::new(NoOpNetworkAdvancer);
-        let (bridge, rx) = AgreementLedgerBridge::new_with_catchup(ledger, advancer);
+        let (bridge, rx) = AgreementLedgerBridge::new_with_catchup_and_condvar(
+            ledger,
+            advancer,
+            Arc::new(Condvar::new()),
+        );
 
         // The receiver should initially be empty.
         assert!(
@@ -2017,9 +1986,7 @@ mod tests {
         bridge.ensure_block(&block, &cert);
 
         // Round-trip: retrieve the certificate and verify it matches.
-        let recovered = bridge
-            .get_cert_for_round(Round(1))
-            .expect("should retrieve cert for round 1");
+        let recovered = stored_cert(&ledger, 1);
 
         assert_eq!(recovered.round, cert.round);
         assert_eq!(recovered.period, cert.period);
@@ -2154,9 +2121,7 @@ mod tests {
         bridge.ensure_block(&block, &cert2);
 
         // The stored certificate should still be the first one.
-        let recovered = bridge
-            .get_cert_for_round(Round(1))
-            .expect("should retrieve cert for round 1");
+        let recovered = stored_cert(&ledger, 1);
 
         assert_eq!(recovered.round, cert1.round);
         assert_eq!(
@@ -2167,26 +2132,6 @@ mod tests {
             recovered.proposal, cert1.proposal,
             "first cert's proposal should be retained"
         );
-    }
-
-    #[test]
-    fn get_cert_for_round_missing_returns_error() {
-        let ledger = Arc::new(Mutex::new(SqliteLedger::open_in_memory().unwrap()));
-        let bridge = AgreementLedgerBridge::new(ledger);
-
-        // No block committed for round 5 — should return an error.
-        let result = bridge.get_cert_for_round(Round(5));
-        match &result {
-            Err(LedgerError::Other(msg)) => {
-                assert!(
-                    msg.contains("no certificate stored"),
-                    "expected 'no certificate stored' in error message, got: {msg}"
-                );
-            }
-            other => {
-                panic!("expected LedgerError::Other with 'no certificate stored', got: {other:?}")
-            }
-        }
     }
 
     /// Issue #1664: the node's follow path (`ensure_block` ->

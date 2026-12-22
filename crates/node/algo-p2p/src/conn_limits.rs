@@ -50,7 +50,7 @@
 //! connection-manager's own soft-trim watermarks) remain unapplied — this
 //! module still computes them for parity with go's `deriveConnLimits`
 //! output shape, but no live trim-by-score behavior is wired to them.
-//! [`net_address_to_listen_address`]/[`address_filter`]/[`needs_address_filter`]
+//! [`net_address_to_listen_address`]/[`address_filter`]
 //! remain unwired too — `P2pHost::new` does not yet configure an
 //! `AddrsFactory` equivalent from these.
 //!
@@ -207,34 +207,6 @@ pub fn is_ip_unspecified(addr: &Multiaddr) -> bool {
     false
 }
 
-/// Whether the listen address a `NetAddress` string parses to needs the
-/// private/unroutable-address [`address_filter`] applied to a host's
-/// observed listen addresses.
-///
-/// Go: the `needAddressFilter` local in `MakeHost` — set when
-/// `cfg.NetAddress` parses successfully AND the resulting listen address
-/// is "all interfaces" (`manet.IsIPUnspecified`). Go's comment on this
-/// logic: the filter is deliberately *not* enabled when `NetAddress` is
-/// set to a specific address (including loopback/private ones) — an
-/// operator who explicitly configured a concrete bind address is assumed
-/// to know what they're doing; the filter exists only to avoid
-/// advertising e.g. a Docker bridge's private address when the operator
-/// asked to listen on every interface.
-///
-/// Returns `Ok(false)` (not an error) for a `net_address` that fails to
-/// parse, matching go's `if parsedListenAddr, perr := ...; perr == nil { ...
-/// } else { log a warning }` — a malformed `NetAddress` simply never
-/// triggers the filter, it doesn't abort host construction.
-pub fn needs_address_filter(net_address: &str) -> bool {
-    match net_address_to_listen_address(net_address) {
-        Ok(listen_addr) => match crate::addr::parse_multiaddr(&listen_addr) {
-            Ok(ma) => is_ip_unspecified(&ma),
-            Err(_) => false,
-        },
-        Err(_) => false,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Private/unroutable-address classification
 //
@@ -372,7 +344,8 @@ fn is_public_addr(addr: &Multiaddr) -> bool {
 
 /// Filter a set of observed/candidate listen addresses down to public,
 /// routable ones — go-algorand's private-address filter for a host
-/// listening on "all interfaces" (see [`needs_address_filter`]).
+/// listening on "all interfaces" (go's
+/// `needAddressFilter`, `MakeHost`).
 ///
 /// Go: `network/p2p/p2p.go` `addressFilter`, passed to `libp2p.New` as
 /// `libp2p.AddrsFactory(addressFilter)` when `needAddressFilter` is set.
@@ -552,6 +525,14 @@ mod tests {
         // IPv6 support, mirrored from go's separate assertion.
         let ma: Multiaddr = "/ip6/::/tcp/1234".parse().unwrap();
         assert!(is_ip_unspecified(&ma));
+    }
+
+    /// As the node decides it: the address it listens on is unspecified. An
+    /// address that does not parse stops the node before that.
+    fn needs_address_filter(net_address: &str) -> bool {
+        net_address_to_listen_address(net_address).is_ok_and(|listen| {
+            is_ip_unspecified(&crate::addr::parse_multiaddr(&listen).expect("a multiaddr"))
+        })
     }
 
     // --- needs_address_filter (go: TestP2PMakeHostAddressFilter's ----------

@@ -44,7 +44,7 @@
 //!   recomputes the expected root/weight from go's own live-observed
 //!   account and block-header state using algod-rust's *own* production
 //!   commitment code (`algo_ledger::voters::{select_top_online_accounts,
-//!   build_voters_tree}`) and asserts byte-for-byte equality against the
+//!   build_voters_tree_and_participants}`) and asserts byte-for-byte equality against the
 //!   `"v"`/`"t"` go itself embedded in its block header. This is a genuine
 //!   oracle check against real go-algorand output, not a replay of a
 //!   captured fixture.
@@ -100,7 +100,9 @@
 use std::time::Duration;
 
 use algo_codec::{canonical_encode_transaction, compute_txn_id};
-use algo_ledger::voters::{build_voters_tree, select_top_online_accounts, OnlineAccountCandidate};
+use algo_ledger::voters::{
+    build_voters_tree_and_participants, select_top_online_accounts, OnlineAccountCandidate,
+};
 use algo_types::consensus::{consensus_params_for_version, CONSENSUS_V42};
 use algo_types::{Address, Round, SignedTransaction, TxnType};
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -573,9 +575,12 @@ async fn voters_commitment_matches_independent_recomputation_from_live_state() {
             "{label}: the dev wallet's vote window (first={observed_vote_first}, \
              last={observed_vote_last}) must cover vote_rnd={vote_rnd}"
         );
-        let (expected_root, expected_weight) =
-            build_voters_tree(&selected, rewards_level_at_snapshot, params.reward_unit)
-                .unwrap_or_else(|e| panic!("{label}: build_voters_tree: {e}"));
+        let (expected_root, expected_weight, _) = build_voters_tree_and_participants(
+            &selected,
+            rewards_level_at_snapshot,
+            params.reward_unit,
+        )
+        .unwrap_or_else(|e| panic!("{label}: build_voters_tree_and_participants: {e}"));
 
         assert_eq!(
             expected_root, actual_v,

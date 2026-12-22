@@ -1924,7 +1924,7 @@ mod tests {
     /// `round`, each with `weight`, plus the real Sumhash vector-commitment
     /// tree over them (go: `HashType = crypto.Sumhash`, used for the
     /// participants tree by `ledger/voters.go`'s `LoadTree` and mirrored by
-    /// this crate's `algo-ledger::voters::build_voters_tree`).
+    /// this crate's `algo-ledger::voters::build_voters_tree_and_participants`).
     fn build_prover_participants(
         n: usize,
         round: u64,

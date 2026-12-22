@@ -61,7 +61,7 @@
 //! narrowed).
 //!
 //! The filter is enabled per go's own `needAddressFilter` condition (see
-//! [`crate::conn_limits::needs_address_filter`]'s doc comment): only when
+//! go's `MakeHost`): only when
 //! this host is listening on an "all interfaces" address (`0.0.0.0`/`::`),
 //! never for a caller-configured specific bind address.
 

@@ -397,8 +397,8 @@ pub(crate) fn apply_block_executing_app_calls_with<L: crate::store_trait::Ledger
     }
 }
 
-/// [`apply_block_with_delta_mode`] or
-/// [`apply_block_with_delta_mode_checking_payouts`], by `check_payouts` (see
+/// [`apply_block_with_delta_mode`], also running go's `validateForPayouts`
+/// (see [`apply_block_checking_payouts`]) if `check_payouts` is set (see
 /// [`apply_block_executing_app_calls_for`] for when it is `false`). The
 /// delta-producing follow path (`SqliteLedger::apply_block_caching_delta`);
 /// the shadow-execute paths produce no delta, so there is none here.
@@ -738,25 +738,6 @@ pub fn apply_block_with_delta_mode<L: crate::store_trait::LedgerStore>(
         block,
         mode,
         DeltaApplyOptions::default(),
-    )?;
-    Ok(delta)
-}
-
-/// [`apply_block_with_delta_mode`] for a certified block from the network:
-/// also runs go's `validateForPayouts` (see [`apply_block_checking_payouts`]).
-pub fn apply_block_with_delta_mode_checking_payouts<L: crate::store_trait::LedgerStore>(
-    store: &mut L,
-    block: &Block,
-    mode: ApplyMode,
-) -> Result<crate::state_delta::StateDelta, AlgoError> {
-    let (delta, _apply_data) = apply_block_with_delta_mode_and_apply_data(
-        store,
-        block,
-        mode,
-        DeltaApplyOptions {
-            validate_payouts: true,
-            ..DeltaApplyOptions::default()
-        },
     )?;
     Ok(delta)
 }
@@ -11165,9 +11146,7 @@ mod tests {
 
         let (mut state, mut block, _, _) = payout_case(5_000_000, 0, 0);
         block.fees_collected = 999;
-        let err =
-            apply_block_with_delta_mode_checking_payouts(&mut state, &block, ApplyMode::Replay)
-                .unwrap_err();
+        let err = apply_block_checking_payouts(&mut state, &block, ApplyMode::Replay).unwrap_err();
         assert!(matches!(err, AlgoError::PayoutViolation { .. }), "{err}");
 
         let (mut state, mut block, _, _) = payout_case(5_000_000, 0, 0);
@@ -11187,8 +11166,7 @@ mod tests {
         block.current_protocol = algo_types::consensus::CONSENSUS_V38.to_string();
         block.fees_collected = 0;
         block.proposer = Address::ZERO;
-        apply_block_with_delta_mode_checking_payouts(&mut state, &block, ApplyMode::Replay)
-            .unwrap();
+        apply_block_checking_payouts(&mut state, &block, ApplyMode::Replay).unwrap();
     }
 
     /// The post-payset fee sink balance is only computed when the probe asks
