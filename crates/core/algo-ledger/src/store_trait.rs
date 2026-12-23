@@ -262,6 +262,11 @@ pub trait LedgerStore {
     /// Returns `Vec<(u64, AppParams)>` — the app ID and params.
     fn created_apps_for_addr(&self, addr: &Address) -> Vec<(u64, AppParams)>;
 
+    /// A program set or deleted `key` in the state of its application: that of
+    /// the creator `addr` if `global`, else that of `addr`, which opted in. For
+    /// a store that records writes; the state itself is written as a whole.
+    fn wrote_app_key(&mut self, _addr: &Address, _app_id: u64, _global: bool, _key: &[u8]) {}
+
     // ---- Box Storage ----
 
     /// Read a box value. Returns `None` if the box does not exist.

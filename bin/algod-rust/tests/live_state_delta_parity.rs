@@ -79,62 +79,16 @@
 //! make validate-api-down
 //! ```
 
-//! # Issue #603 / #606 additions
+//! # Resources and creatables (issues #603, #606)
 //!
-//! Issue #603 split out #586's own unmet acceptance criterion (a live
-//! dual-node comparison for `AccountDeltas::app_resources`/
-//! `asset_resources`/`StateDelta::creatables`/`totals`, populated by #586
-//! but never verified against a real go-algorand node) and the
-//! `block_state_delta_is_complete` cache gate that controls whether the
-//! *sync* path (`bin/algod-rust/src/commands/sync.rs`) caches a delta for
-//! `GET /v2/deltas/{round}` to later serve. The tests below
-//! (`state_delta_asset_resources_matches_go_for_*`) cover the Acfg (asset
-//! create/reconfigure/destroy) and Axfer (opt-in/close-out) lifecycle #603
-//! widened that gate to admit, live-diffing `AssetResources`/`Creatables`
-//! field-for-field against go -- live-verification found and fixed two
-//! real gaps along the way (see `apply.rs`'s `asset_holding_force_emit`
-//! doc comment): a destroy Acfg wasn't attributing the creator's holding
-//! removal, and neither loop matched go's "was this resource `Put`
-//! during the round" emission semantics (value-diffed instead, so a
-//! value-identical reconfigure produced an empty record). `Appl` stays
-//! excluded from that *sync-path* gate (issue #604 -- inner-transaction
-//! resource attribution is still a real gap there), but this harness's
-//! algod-rust node runs in `--dev` mode, whose self-produced-block path
-//! bypasses the gate entirely (see
-//! `state_delta_app_resources_matches_go_for_create_update`'s doc comment
-//! for why), so that test still live-verifies full field-for-field parity
-//! for an app create + update (no inner transactions), including issue
-//! #606's `AppParamsRecord.v` live-verification.
+//! The tests `state_delta_asset_resources_matches_go_for_*` cover the Acfg
+//! (asset create/reconfigure/destroy) and Axfer (opt-in/close-out) lifecycle,
+//! comparing `AssetResources`/`Creatables` field for field with go. What each
+//! transaction type leaves in a delta, inner transactions included, is
+//! compared with go in `algo-ledger`'s `state_deltas_are_as_in_go`.
 //!
-//! # Issue #609 addendum
-//!
-//! Issue #604 fixed `apply_block_with_delta_mode_and_apply_data`'s
-//! inner-transaction resource-collection gap (a `RecordingStore` wrapper
-//! that records every mutation's pre-image as it happens, at any call
-//! depth, so resource keys don't need to be known before the block is
-//! applied). Issue #609 then fixed the sync path's *other* consumer gated
-//! on the same predicate -- `apply.rs`'s `Execute`-mode per-group delta
-//! capture used by `TxnGroupDeltaTracer` -- with an equivalent group-scoped
-//! `RecordingStore` wrap, and fixed `apply_block_caching_delta`'s
-//! "complete" branch to select `ApplyMode::Execute` (not the hard-coded
-//! `Replay` it used before) whenever the block contains an `appl` call.
-//! With both fixed, `sqlite::block_state_delta_is_complete` now admits
-//! `Appl` blocks.
-//!
-//! `crates/core/algo-ledger/src/sqlite.rs`'s
-//! `apply_block_caching_delta_caches_full_delta_for_appl_with_inner_acfg`
-//! and `group_delta_tracer_captures_inner_txn_only_touched_account_for_appl`
-//! pin the target end-to-end behavior (a normally-synced Appl block with an
-//! inner transaction gets a complete, correctly-attributed `StateDelta`,
-//! for both the per-round cache and the per-group tracer) as fast, always-
-//! run unit tests -- satisfying the "or a fast in-process test if that's
-//! sufficient to pin the gate behavior" alternative issue #609 itself
-//! offered, since this file's own dual-node harness cannot exercise the
-//! *sync* path at all: the algod-rust node it boots always runs `--dev`
-//! (see the paragraph above), whose self-produced-block path calls
-//! `SqliteLedger::cache_state_delta` directly and never consults
-//! `block_state_delta_is_complete`/`apply_block_caching_delta` in the first
-//! place, regardless of what the gate admits.
+//! This harness's algod-rust node runs in `--dev` mode, whose self-produced
+//! blocks reach `SqliteLedger::cache_state_delta` directly.
 //!
 //! # Issue #612: the genuine sync-path live test
 //!
@@ -947,8 +901,7 @@ async fn state_delta_accts_zero_fields_matches_go_for_box_create_round() {
 }
 
 // ---------------------------------------------------------------------------
-// Issue #603: Acfg/Axfer AssetResources/Creatables live verification + the
-// widened `block_state_delta_is_complete` cache gate.
+// Issue #603: Acfg/Axfer AssetResources/Creatables live verification.
 // ---------------------------------------------------------------------------
 
 const ASSET_TOTAL: u64 = 1_000_000;
@@ -1048,10 +1001,9 @@ fn asset_resources(body: &serde_json::Value) -> Vec<serde_json::Value> {
 }
 
 /// Live dual-node verification for issue #603's Acfg (asset create /
-/// reconfigure / destroy) coverage: proves `block_state_delta_is_complete`'s
-/// widened gate actually serves a cached delta (`200`, not `404`) for these
-/// rounds, and that the delta's `AssetResources`/`Creatables` content
-/// matches go-algorand field-for-field.
+/// reconfigure / destroy) coverage: these rounds have a delta (`200`, not
+/// `404`), whose `AssetResources`/`Creatables` content matches go-algorand
+/// field-for-field.
 #[tokio::test]
 #[ignore = "requires `make validate-api-up`; run with --test-threads=1; see module docs"]
 async fn state_delta_asset_resources_matches_go_for_create_update_destroy() {
@@ -1380,25 +1332,6 @@ async fn state_delta_asset_resources_matches_go_for_optin_closeout() {
 /// Live dual-node verification of `AppResources`/`Creatables` for an app
 /// create + update (no inner transactions), including issue #606's
 /// `AppParamsRecord.v` field (`0`, omitted, on create; `1` on update).
-///
-/// **Why this doesn't exercise `block_state_delta_is_complete`'s `Appl`
-/// exclusion (issue #604), and isn't expected to:** this harness's
-/// algod-rust node runs in `--dev` mode (see `docker/docker-compose.
-/// validate-api.yml` / `Makefile`'s `validate-api-up`), and
-/// `bin/algod-rust/src/dev_producer.rs`'s self-produced-block path calls
-/// `SqliteLedger::cache_state_delta` directly with the `StateDelta` it just
-/// computed via a real `ApplyMode::Execute` run -- it never calls
-/// `apply_block_caching_delta` (and therefore never consults
-/// `block_state_delta_is_complete`) at all. That gate only protects the
-/// *sync* path (`bin/algod-rust/src/commands/sync.rs`, replaying blocks
-/// received from peers), which this live harness doesn't exercise; the
-/// gate's `Appl`-excluding logic itself is unit-tested directly in
-/// `algo_ledger::sqlite::tests::test_block_state_delta_is_complete_gate`.
-/// Since #586 already made top-level Appl resource-key collection correct
-/// (only *inner*-transaction resources are the #604 gap, and this test's
-/// create/update have none), algod-rust's dev-mode response for these
-/// rounds is expected to be fully correct and is compared field-for-field
-/// against go's, just like the Acfg/Axfer tests above.
 #[tokio::test]
 #[ignore = "requires `make validate-api-up`; run with --test-threads=1; see module docs"]
 async fn state_delta_app_resources_matches_go_for_create_update() {
@@ -1486,8 +1419,7 @@ async fn state_delta_app_resources_matches_go_for_create_update() {
 
 // ---------------------------------------------------------------------------
 // Issue #608: app opt-in/close-out/clear-state/destroy live verification,
-// and Axfer/Afrz Put-tracking (widening #603's Acfg-only
-// `asset_holding_force_emit` fix).
+// and Axfer/Afrz Put-tracking.
 // ---------------------------------------------------------------------------
 
 /// On-completion constants, matching `algo_ledger::apply`'s
@@ -1784,8 +1716,7 @@ async fn state_delta_app_resources_matches_go_for_optin_closeout_clearstate_dest
 
 /// Live dual-node verification for issue #608's second concern: does
 /// go-algorand's `AccountDeltas` "was this resource `Put`"-tracking (see
-/// `apply.rs`'s `asset_holding_force_emit` doc comment, issue #603) also
-/// apply to Axfer/Afrz-touched holdings, not just Acfg's?
+/// `algo-ledger`'s `round_delta.rs`) also apply to Axfer/Afrz-touched holdings, not just Acfg's?
 ///
 /// Two value-identical scenarios, each producing no *net* change to the
 /// holding's value while still calling go's `PutAssetHolding` (per
@@ -1803,9 +1734,8 @@ async fn state_delta_app_resources_matches_go_for_optin_closeout_clearstate_dest
 ///
 /// If go's response still carries the holding record in both cases (the
 /// expected finding, given `PutAssetHolding`'s unconditional call sites),
-/// this proves `apply.rs`'s widened `asset_holding_force_emit` (populated
-/// from `RecordingStore`'s `touches.asset_holdings` for *every* touched key,
-/// not just Acfg-derived ones) is required and correct.
+/// this proves that the delta must hold every record that was written, and not
+/// only those whose value changed.
 #[tokio::test]
 #[ignore = "requires `make validate-api-up`; run with --test-threads=1; see module docs"]
 async fn state_delta_asset_holding_force_emit_matches_go_for_value_identical_axfer_and_afrz() {
@@ -2181,36 +2111,17 @@ async fn state_delta_appl_inner_txn_matches_go_through_real_sync_path() {
     );
 
     // 5c. Both Creatables entries (the app itself and the inner-created
-    // asset) must match on `Created`/`Ctype`/`Creator` -- the fields every
-    // other test in this file checks (see e.g.
-    // `state_delta_asset_resources_matches_go_for_create_update_destroy`).
-    // `Ndeltas` is deliberately excluded: it's go's own tracker-internal
-    // "how many in-flight rounds' deltas still reference this creatable"
-    // counter (see `ledgercore.ModifiedCreatable`), not part of the
-    // creatable's logical content -- algod-rust always emits `1` for a
-    // freshly-created creatable (`apply.rs`), while go's value here
-    // depends on unrelated tracker cache state built up by every earlier
-    // test/round in this long-lived harness process, so comparing it is
-    // comparing implementation bookkeeping, not parity.
-    let creatable_content = |v: &serde_json::Value| -> serde_json::Value {
-        serde_json::json!({
-            "Created": v["Created"],
-            "Ctype": v["Ctype"],
-            "Creator": v["Creator"],
-        })
-    };
+    // asset) must match.
     let go_app_creatable = &go_body["Creatables"][app_id.to_string()];
     let sync_app_creatable = &sync_body["Creatables"][app_id.to_string()];
     assert_eq!(
-        creatable_content(go_app_creatable),
-        creatable_content(sync_app_creatable),
+        go_app_creatable, sync_app_creatable,
         "app Creatables entry must match between go and the syncing rust node"
     );
     let go_asset_creatable = &go_body["Creatables"][created_asset_id.to_string()];
     let sync_asset_creatable = &sync_body["Creatables"][created_asset_id.to_string()];
     assert_eq!(
-        creatable_content(go_asset_creatable),
-        creatable_content(sync_asset_creatable),
+        go_asset_creatable, sync_asset_creatable,
         "inner-created asset's Creatables entry must match between go and the syncing rust node"
     );
 }

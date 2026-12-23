@@ -132,7 +132,6 @@ fn apply_direct(
         None,
         None,
         Some(&mut ad),
-        None,
         true,
         Some(&mut probe),
     )?;

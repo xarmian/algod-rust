@@ -139,7 +139,6 @@ fn execute_ctx(fee_sink: Address, round: u64) -> ApplyContext {
         consensus: algo_types::ConsensusParams::default(),
         avm_overrides: Default::default(),
         failed_apply_data: Cell::new(None),
-        kv_mods_recorder: None,
         avm_timing: Default::default(),
     }
 }
@@ -1201,7 +1200,6 @@ fn two_app_calls_produce_distinct_inner_asset_ids() {
         consensus: algo_types::ConsensusParams::default(),
         avm_overrides: Default::default(),
         failed_apply_data: Cell::new(None),
-        kv_mods_recorder: None,
         avm_timing: Default::default(),
     };
 
@@ -1364,7 +1362,6 @@ fn fee_credit_from_outer_overpayment_enables_inner_zero_fee() {
         consensus: algo_types::ConsensusParams::default(),
         avm_overrides: Default::default(),
         failed_apply_data: Cell::new(None),
-        kv_mods_recorder: None,
         avm_timing: Default::default(),
     };
 
@@ -1443,7 +1440,6 @@ fn inner_zero_fee_fails_without_fee_credit() {
         consensus: algo_types::ConsensusParams::default(),
         avm_overrides: Default::default(),
         failed_apply_data: Cell::new(None),
-        kv_mods_recorder: None,
         avm_timing: Default::default(),
     };
 

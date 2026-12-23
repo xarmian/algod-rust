@@ -108,6 +108,9 @@ func (m *movesWorld) add(proposer basics.Address, groups ...[]txntest.Txn) {
 	ub, err := ev.GenerateBlock([]basics.Address{proposer})
 	must(err)
 	blk := ub.FinishBlock(committee.Seed(proposer), proposer, true)
+	if withDeltas {
+		m.printDeltas("", blk, true)
+	}
 	must(m.l.AddBlock(blk, agreement.Certificate{}))
 	line := stateLine{Block: hex.EncodeToString(protocol.Encode(&blk)), Accounts: map[string]string{}}
 	for _, at := range m.watched {
@@ -117,7 +120,9 @@ func (m *movesWorld) add(proposer basics.Address, groups ...[]txntest.Txn) {
 			m.before[at], line.Accounts[hex.EncodeToString(at[:])] = now, now
 		}
 	}
-	print(line)
+	if !withDeltas {
+		print(line)
+	}
 	m.next = blk.TxnCounter + 1
 }
 

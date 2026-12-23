@@ -40,7 +40,9 @@
 // fixture `circulation_go.jsonl.gz`. With
 // `damaged` it prints what a block gives that needs an unreadable row
 // (damaged.go): the fixture `damaged_go.jsonl.gz`. With `rows` it prints
-// the rows of `resources` (rows.go): `resource_rows_go.jsonl.gz`.
+// the rows of `resources` (rows.go): `resource_rows_go.jsonl.gz`. With
+// `deltas` it prints the state deltas of blocks and of their groups
+// (deltas.go): `deltas_go.jsonl.gz`.
 package main
 
 import (
@@ -392,9 +394,14 @@ func (w *world) simulate(name string, txns []txntest.Txn) (failure string) {
 		// No node evaluates what does not decode.
 		if err := protocol.Decode(protocol.Encode(&tx), new(transactions.SignedTxn)); err != nil {
 			line := groupLine{Group: name, Txns: hex.EncodeToString(enc), Failure: "decode: " + err.Error()}
-			print(line)
+			if !withDeltas {
+				print(line)
+			}
 			return line.Failure
 		}
+	}
+	if withDeltas {
+		return w.deltasOf(name, group)
 	}
 	for _, unnamed := range []bool{false, true} {
 		if unnamed && (!calls || strings.HasPrefix(name, "inner ") || w.params.BytesPerBoxReference == 0) {
@@ -448,6 +455,20 @@ func main() {
 	}
 	if len(os.Args) > 1 && os.Args[1] == "damaged" {
 		damaged()
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "deltas" {
+		withDeltas = true
+		for _, proto := range []protocol.ConsensusVersion{protocol.ConsensusV24, protocol.ConsensusV30, protocol.ConsensusCurrentVersion, protocol.ConsensusFuture} {
+			w := newWorld(proto, true)
+			several = nil
+			print(w.line)
+			w.blocksOfDeltas()
+			w.transactions()
+			w.programs()
+			w.l.Close()
+			moves(proto, 1_000_000_000_000)
+		}
 		return
 	}
 	if len(os.Args) > 1 && os.Args[1] == "moves" {

@@ -18,44 +18,10 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! A `LedgerStore` wrapper that records the first-touch (pre-mutation) value
-//! of every account and resource actually written during a block apply.
-//!
-//! # Why this exists (issue #604)
-//!
-//! [`crate::apply::apply_block_with_delta_mode_and_apply_data`] builds
-//! `AccountDeltas.app_resources`/`asset_resources`/`StateDelta.creatables`
-//! by diffing a pre-apply snapshot against post-apply state, for a set of
-//! `(address, id)` resource keys collected from the block's **top-level**
-//! transaction fields (issue #586/#603) before the block is applied. An
-//! `Appl` call's approval program can, via `itxn_submit`, touch resources
-//! that top-level scan never sees -- an inner `acfg`/`axfer`/`afrz`/`appl`
-//! at any nesting depth. Those resources need the exact same pre/post
-//! diffing, but the set of keys to diff isn't known until *after* the
-//! block has been applied and the AVM has actually run the inner
-//! transactions -- by which point a plain pre-apply snapshot can no longer
-//! be taken (the state has already mutated).
-//!
-//! Walking `eval_delta::parse_eval_delta`'s `EvalDelta.inner_txns` tree
-//! after the fact hits the same problem in a different form: for a
-//! freshly-executed block (`ApplyMode::Execute` on an unexecuted payset --
-//! e.g. `bin/algod-rust/src/dev_producer.rs`'s self-produced-block path),
-//! there is no recorded `EvalDelta` before the apply to walk, so an
-//! inner-touched *pre-existing* resource's true pre-image would have to be
-//! read from the store *after* the mutation already happened -- silently
-//! wrong (it would read the post-value as if it were the pre-value,
-//! collapsing the diff to "unchanged").
-//!
-//! This module solves both problems by recording pre-mutation values as
-//! they actually happen, at the point of mutation, regardless of call
-//! depth -- mirroring the existing `kv_mods_recorder` pattern
-//! (`avm_context.rs`, issue #570) used for box deltas, generalized to
-//! every resource kind `LedgerStore` exposes a setter for. Since every
-//! mutation (top-level or inner, any nesting depth) ultimately goes
-//! through the same `&mut L: LedgerStore` reference threaded through
-//! `apply_block_impl`/`avm_context.rs`, wrapping that single reference for
-//! the duration of one block's apply captures every touch exactly once,
-//! with no need to separately re-derive or bound-walk nesting depth.
+//! A `LedgerStore` wrapper that records what is written during a block apply,
+//! at any depth of inner transactions, for the state delta
+//! ([`crate::round_delta`]) and for whoever needs the value something had
+//! before.
 //!
 //! [`RecordingStore`] otherwise delegates every trait method unchanged --
 //! it changes no ledger *semantics*, only what gets recorded alongside.
@@ -81,6 +47,65 @@ pub(crate) struct ResourceTouches {
     pub asset_params: HashMap<u64, Option<AssetParamsRecord>>,
     pub app_params: HashMap<u64, Option<AppParams>>,
     pub app_local_states: HashMap<(Address, u64), Option<AppLocalState>>,
+    pub boxes: HashMap<(u64, Vec<u8>), Option<Vec<u8>>>,
+    /// Each write, in order, without those a restored snapshot undid.
+    pub writes: Vec<Write>,
+}
+
+/// What was written.
+#[derive(Debug)]
+pub(crate) enum Write {
+    Account(Address),
+    Resource {
+        resource: Resource,
+        /// There was none before.
+        fresh: bool,
+    },
+    /// A program set or deleted a key of its application's state.
+    Key(Resource, Vec<u8>),
+    /// An asset, or an application, was created or destroyed.
+    Creatable {
+        id: u64,
+        app: bool,
+        creator: Address,
+        created: bool,
+    },
+    Box(u64, Vec<u8>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Resource {
+    pub addr: Address,
+    pub id: u64,
+    pub half: ResourceHalf,
+}
+
+/// The creator's half of an asset or application, or that of who uses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ResourceHalf {
+    AssetParams,
+    AssetHolding,
+    AppParams,
+    AppLocalState,
+}
+
+impl ResourceTouches {
+    /// The resources written.
+    pub fn resources(&self) -> impl Iterator<Item = Resource> + '_ {
+        self.writes.iter().filter_map(|write| match write {
+            Write::Resource { resource, .. } | Write::Key(resource, _) => Some(*resource),
+            _ => None,
+        })
+    }
+
+    fn wrote(&mut self, addr: &Address, id: u64, half: ResourceHalf, fresh: bool) {
+        let resource = Resource {
+            addr: *addr,
+            id,
+            half,
+        };
+        self.writes.push(Write::Resource { resource, fresh });
+    }
 }
 
 /// Wraps `&mut L`, delegating every [`LedgerStore`] method unchanged except
@@ -88,7 +113,7 @@ pub(crate) struct ResourceTouches {
 /// app params, and app local states additionally record the pre-mutation
 /// value into `touches` the first time each key is touched (subsequent
 /// touches to the same key in the same wrapped apply are no-ops for
-/// recording purposes -- first-touch wins, matching `kv_mods_recorder`).
+/// recording purposes: the first touch wins).
 pub(crate) struct RecordingStore<'a, L: LedgerStore> {
     inner: &'a mut L,
     pub touches: ResourceTouches,
@@ -179,6 +204,19 @@ impl<'a, L: LedgerStore> RecordingStore<'a, L> {
         }
     }
 
+    fn wrote_box(&mut self, app_id: u64, name: &[u8], set: bool) {
+        let key = (app_id, name.to_vec());
+        let before = match self.touches.boxes.contains_key(&key) {
+            // Only whether there is one matters any more.
+            true if set => None,
+            _ => self.inner.get_box(app_id, name),
+        };
+        if set || before.is_some() {
+            self.touches.writes.push(Write::Box(app_id, name.to_vec()));
+            self.touches.boxes.entry(key).or_insert(before);
+        }
+    }
+
     fn base_asset_holding(&self, addr: &Address, id: u64) -> Option<AssetHolding> {
         match self.touches.asset_holdings.get(&(*addr, id)) {
             Some(pre) => pre.clone(),
@@ -209,7 +247,8 @@ impl<'a, L: LedgerStore> RecordingStore<'a, L> {
 }
 
 impl<L: LedgerStore> LedgerStore for RecordingStore<'_, L> {
-    type Snapshot = L::Snapshot;
+    /// That of the wrapped store, and how many writes there were.
+    type Snapshot = (L::Snapshot, usize);
 
     // ---- Accounts ----
 
@@ -224,12 +263,14 @@ impl<L: LedgerStore> LedgerStore for RecordingStore<'_, L> {
     fn set_account(&mut self, addr: &Address, account: AccountData) {
         let pre = self.inner.get_account(addr);
         self.touches.accounts.entry(*addr).or_insert(pre);
+        self.touches.writes.push(Write::Account(*addr));
         self.inner.set_account(addr, account);
     }
 
     fn remove_account(&mut self, addr: &Address) {
         let pre = self.inner.get_account(addr);
         self.touches.accounts.entry(*addr).or_insert(pre);
+        self.touches.writes.push(Write::Account(*addr));
         self.inner.remove_account(addr);
     }
 
@@ -266,6 +307,8 @@ impl<L: LedgerStore> LedgerStore for RecordingStore<'_, L> {
     fn set_asset_holding(&mut self, addr: &Address, asset_id: u64, holding: AssetHolding) {
         let pre = self.inner.get_asset_holding(addr, asset_id);
         self.touches
+            .wrote(addr, asset_id, ResourceHalf::AssetHolding, pre.is_none());
+        self.touches
             .asset_holdings
             .entry((*addr, asset_id))
             .or_insert(pre);
@@ -274,6 +317,10 @@ impl<L: LedgerStore> LedgerStore for RecordingStore<'_, L> {
 
     fn remove_asset_holding(&mut self, addr: &Address, asset_id: u64) {
         let pre = self.inner.get_asset_holding(addr, asset_id);
+        if pre.is_some() {
+            self.touches
+                .wrote(addr, asset_id, ResourceHalf::AssetHolding, false);
+        }
         self.touches
             .asset_holdings
             .entry((*addr, asset_id))
@@ -296,12 +343,36 @@ impl<L: LedgerStore> LedgerStore for RecordingStore<'_, L> {
 
     fn set_asset_params(&mut self, asset_id: u64, record: AssetParamsRecord) {
         let pre = self.inner.get_asset_params(asset_id);
+        self.touches.wrote(
+            &record.creator,
+            asset_id,
+            ResourceHalf::AssetParams,
+            pre.is_none(),
+        );
+        if pre.is_none() {
+            self.touches.writes.push(Write::Creatable {
+                id: asset_id,
+                app: false,
+                creator: record.creator,
+                created: true,
+            });
+        }
         self.touches.asset_params.entry(asset_id).or_insert(pre);
         self.inner.set_asset_params(asset_id, record);
     }
 
     fn remove_asset_params(&mut self, asset_id: u64) {
         let pre = self.inner.get_asset_params(asset_id);
+        if let Some(record) = &pre {
+            self.touches.writes.push(Write::Creatable {
+                id: asset_id,
+                app: false,
+                creator: record.creator,
+                created: false,
+            });
+            self.touches
+                .wrote(&record.creator, asset_id, ResourceHalf::AssetParams, false);
+        }
         self.touches.asset_params.entry(asset_id).or_insert(pre);
         self.inner.remove_asset_params(asset_id);
     }
@@ -314,12 +385,36 @@ impl<L: LedgerStore> LedgerStore for RecordingStore<'_, L> {
 
     fn set_app_params(&mut self, app_id: u64, params: AppParams) {
         let pre = self.inner.get_app_params(app_id);
+        self.touches.wrote(
+            &params.creator,
+            app_id,
+            ResourceHalf::AppParams,
+            pre.is_none(),
+        );
+        if pre.is_none() {
+            self.touches.writes.push(Write::Creatable {
+                id: app_id,
+                app: true,
+                creator: params.creator,
+                created: true,
+            });
+        }
         self.touches.app_params.entry(app_id).or_insert(pre);
         self.inner.set_app_params(app_id, params);
     }
 
     fn remove_app_params(&mut self, app_id: u64) {
         let pre = self.inner.get_app_params(app_id);
+        if let Some(params) = &pre {
+            self.touches.writes.push(Write::Creatable {
+                id: app_id,
+                app: true,
+                creator: params.creator,
+                created: false,
+            });
+            self.touches
+                .wrote(&params.creator, app_id, ResourceHalf::AppParams, false);
+        }
         self.touches.app_params.entry(app_id).or_insert(pre);
         self.inner.remove_app_params(app_id);
     }
@@ -337,6 +432,8 @@ impl<L: LedgerStore> LedgerStore for RecordingStore<'_, L> {
     fn set_app_local_state(&mut self, addr: &Address, app_id: u64, local_state: AppLocalState) {
         let pre = self.inner.get_app_local_state(addr, app_id);
         self.touches
+            .wrote(addr, app_id, ResourceHalf::AppLocalState, pre.is_none());
+        self.touches
             .app_local_states
             .entry((*addr, app_id))
             .or_insert(pre);
@@ -345,6 +442,10 @@ impl<L: LedgerStore> LedgerStore for RecordingStore<'_, L> {
 
     fn remove_app_local_state(&mut self, addr: &Address, app_id: u64) {
         let pre = self.inner.get_app_local_state(addr, app_id);
+        if pre.is_some() {
+            self.touches
+                .wrote(addr, app_id, ResourceHalf::AppLocalState, false);
+        }
         self.touches
             .app_local_states
             .entry((*addr, app_id))
@@ -355,6 +456,23 @@ impl<L: LedgerStore> LedgerStore for RecordingStore<'_, L> {
     fn remove_all_app_local_states_for_app(&mut self, app_id: u64) {
         // Rollback cleanup only -- see `remove_all_asset_holdings_for_asset`.
         self.inner.remove_all_app_local_states_for_app(app_id);
+    }
+
+    fn wrote_app_key(&mut self, addr: &Address, app_id: u64, global: bool, key: &[u8]) {
+        let half = match global {
+            true => ResourceHalf::AppParams,
+            false => ResourceHalf::AppLocalState,
+        };
+        let resource = Resource {
+            addr: *addr,
+            id: app_id,
+            half,
+        };
+        // The state was written with the key: that is this write.
+        let writes = &mut self.touches.writes;
+        writes.pop_if(|w| matches!(w, Write::Resource { resource: r, .. } if *r == resource));
+        writes.push(Write::Key(resource, key.to_vec()));
+        self.inner.wrote_app_key(addr, app_id, global, key);
     }
 
     fn app_local_states_for_addr(&self, addr: &Address) -> Vec<(u64, AppLocalState)> {
@@ -380,10 +498,12 @@ impl<L: LedgerStore> LedgerStore for RecordingStore<'_, L> {
     }
 
     fn set_box(&mut self, app_id: u64, key: &[u8], value: Vec<u8>) {
+        self.wrote_box(app_id, key, true);
         self.inner.set_box(app_id, key, value);
     }
 
     fn delete_box(&mut self, app_id: u64, key: &[u8]) -> bool {
+        self.wrote_box(app_id, key, false);
         self.inner.delete_box(app_id, key)
     }
 
@@ -541,7 +661,7 @@ impl<L: LedgerStore> LedgerStore for RecordingStore<'_, L> {
     // ---- Snapshot / Restore ----
 
     fn snapshot(&self, addrs: &[Address]) -> Self::Snapshot {
-        self.inner.snapshot(addrs)
+        (self.inner.snapshot(addrs), self.touches.writes.len())
     }
 
     fn snapshot_with_ids(
@@ -550,11 +670,13 @@ impl<L: LedgerStore> LedgerStore for RecordingStore<'_, L> {
         asset_ids: &[u64],
         app_ids: &[u64],
     ) -> Self::Snapshot {
-        self.inner.snapshot_with_ids(addrs, asset_ids, app_ids)
+        let inner = self.inner.snapshot_with_ids(addrs, asset_ids, app_ids);
+        (inner, self.touches.writes.len())
     }
 
-    fn restore_snapshot(&mut self, snapshot: Self::Snapshot) {
+    fn restore_snapshot(&mut self, (snapshot, writes): Self::Snapshot) {
         self.inner.restore_snapshot(snapshot);
+        self.touches.writes.truncate(writes);
     }
 
     // ---- Trait methods with default impls ----

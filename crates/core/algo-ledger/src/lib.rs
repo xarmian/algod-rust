@@ -59,6 +59,7 @@ pub(crate) mod read_cache;
 pub mod read_pool;
 pub(crate) mod recording_store;
 pub mod rewards;
+pub(crate) mod round_delta;
 pub mod shadow_execute;
 pub mod simulation;
 pub mod sqlite;
@@ -80,8 +81,8 @@ pub mod voters_tracker;
 
 pub use apply::{
     apply_acfg, apply_afrz, apply_axfer, apply_block, apply_block_capturing_apply_data,
-    apply_block_capturing_group_deltas, apply_block_validating, apply_block_with_comparison,
-    apply_block_with_delta, apply_block_with_delta_mode, apply_block_with_mode,
+    apply_block_validating, apply_block_with_comparison, apply_block_with_delta,
+    apply_block_with_delta_mode, apply_block_with_mode,
     apply_generated_block_capturing_apply_data_with_delta, apply_keyreg, apply_pay,
     apply_transaction, apply_transaction_with_budget, ApplyContext, ApplyData, ApplyMode,
     BoxBudgetState, GroupCreatedResources, GroupEffects, GroupInfo, InnerApplyData, MoveContext,

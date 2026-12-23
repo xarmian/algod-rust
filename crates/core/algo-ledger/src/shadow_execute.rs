@@ -43,7 +43,7 @@ use std::sync::OnceLock;
 use algo_error::AlgoError;
 use algo_types::{AccountData, Address, Block, Transaction};
 
-use crate::apply::{apply_block_impl_ex, ApplyData, ApplyMode, ExecProbe, KvModsMap, ProbeRequest};
+use crate::apply::{apply_block_impl_ex, ApplyData, ApplyMode, ExecProbe, ProbeRequest};
 use crate::eval_delta::{parse_eval_delta, EvalDelta, ValueDelta};
 use crate::recording_store::{RecordingStore, ResourceTouches};
 use crate::store_trait::LedgerStore;
@@ -118,7 +118,6 @@ fn run_scratch_execute<L: LedgerStore>(
     rec: &mut RecordingStore<'_, L>,
     block: &Block,
     exec_ad: &mut Vec<ApplyData>,
-    exec_kv: &mut KvModsMap,
 ) -> Result<(), AlgoError> {
     #[cfg(test)]
     match test_hook() {
@@ -138,7 +137,6 @@ fn run_scratch_execute<L: LedgerStore>(
         None,
         None,
         Some(exec_ad),
-        Some(exec_kv),
         true,
     )
 }
@@ -640,7 +638,6 @@ fn compare<L: LedgerStore>(
     replay_touches: &ResourceTouches,
     replay_ad: &[ApplyData],
     exec_ad: &[ApplyData],
-    exec_kv: &KvModsMap,
 ) -> Vec<ShadowDiff> {
     let mut out = Vec::new();
     diff_apply_data(block, replay_ad, exec_ad, &mut out);
@@ -748,16 +745,16 @@ fn compare<L: LedgerStore>(
 
     // A block without `appl` transactions cannot change box storage in go, so
     // any box delta from the Execute evaluation is a divergence.
-    for (key, delta) in exec_kv {
+    for ((app_id, name), before) in &exec_touches.boxes {
         out.push(ShadowDiff {
             round: block.round.0,
             txn_index: None,
             kind: "box",
             account: None,
-            id: None,
-            field: format!("kv_key={}", hex_prefix(key)),
+            id: Some(*app_id),
+            field: format!("name={}", hex_prefix(name)),
             replay: "<unchanged>".into(),
-            execute: clip(format!("{delta:?}")),
+            execute: clip(format!("written, was {before:?}")),
         });
     }
     out
@@ -1108,7 +1105,6 @@ fn scratch_execute_with<L: LedgerStore>(
             None,
             None,
             Some(&mut ad),
-            None,
             true,
             Some(&mut *probe),
         )
@@ -1155,7 +1151,6 @@ pub fn shadow_check_replay_block<L: LedgerStore>(
             None,
             None,
             None,
-            None,
             false,
         )?;
         return Ok(ShadowReport::default());
@@ -1166,10 +1161,9 @@ pub fn shadow_check_replay_block<L: LedgerStore>(
     let invariant = ScratchInvariant::capture(store, &chain);
     let sp = store.snapshot(&[]);
     let mut exec_ad: Vec<ApplyData> = Vec::with_capacity(block.payset.len());
-    let mut exec_kv = KvModsMap::new();
     let scratch = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut rec = RecordingStore::new(store);
-        let res = run_scratch_execute(&mut rec, block, &mut exec_ad, &mut exec_kv);
+        let res = run_scratch_execute(&mut rec, block, &mut exec_ad);
         let view = read_exec_view(&rec, &rec.touches);
         (res, view, std::mem::take(&mut rec.touches))
     }));
@@ -1206,7 +1200,6 @@ pub fn shadow_check_replay_block<L: LedgerStore>(
             None,
             None,
             Some(&mut replay_ad),
-            None,
             false,
         )?;
         std::mem::take(&mut rec.touches)
@@ -1221,7 +1214,6 @@ pub fn shadow_check_replay_block<L: LedgerStore>(
             &replay_touches,
             &replay_ad,
             &exec_ad,
-            &exec_kv,
         ),
         Err(e) => vec![ShadowDiff {
             round: block.round.0,
@@ -1257,7 +1249,6 @@ pub fn apply_replay_block_with_shadow<L: LedgerStore>(
             block,
             ApplyMode::Replay,
             false,
-            None,
             None,
             None,
             None,
@@ -1854,7 +1845,6 @@ pub fn apply_execute_block_with_apply_data_check<L: LedgerStore>(
         None,
         None,
         Some(&mut computed),
-        None,
         false,
     )?;
     let started = std::time::Instant::now();
@@ -1967,7 +1957,6 @@ mod tests {
             &b,
             ApplyMode::Replay,
             false,
-            None,
             None,
             None,
             None,
@@ -2625,18 +2614,7 @@ return
     }
 
     fn plain_replay(l: &mut SqliteLedger, b: &Block) {
-        apply_block_impl_ex(
-            l,
-            b,
-            ApplyMode::Replay,
-            false,
-            None,
-            None,
-            None,
-            None,
-            false,
-        )
-        .unwrap();
+        apply_block_impl_ex(l, b, ApplyMode::Replay, false, None, None, None, false).unwrap();
     }
 
     #[test]

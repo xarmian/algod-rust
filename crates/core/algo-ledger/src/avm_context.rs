@@ -1057,16 +1057,6 @@ pub struct LedgerAvmContext<'a, L: LedgerStore> {
     /// when [`Self::unnamed_tracking`] is `Some`.
     unnamed_capacity: Option<Rc<RefCell<UnnamedCapacityTracker>>>,
 
-    /// Optional per-round box-modification recorder for `StateDelta.kv_mods`
-    /// (issue #570). Shared (via `Rc<RefCell<_>>`, cheaply cloned) across
-    /// every transaction and every inner app call within one block-apply
-    /// pass, so it accumulates the whole round's box deltas in one map.
-    /// `None` when the caller doesn't need deltas (e.g. most tests, and any
-    /// AVM execution not driven through the block-apply capturing path).
-    /// Keyed by the raw KV-store key bytes (`make_box_key`), first-touch's
-    /// pre-mutation value wins for `old_data` per key — see
-    /// [`record_kv_mod`](Self::record_kv_mod).
-    pub kv_mods_recorder: Option<KvModsRecorder>,
     /// The AVM version of the program currently executing in this context.
     /// Used to gate group-wide resource sharing behind
     /// `SHARED_RESOURCES_VERSION` (matches go-algorand's `cx.version >=
@@ -1100,10 +1090,6 @@ pub struct LedgerAvmContext<'a, L: LedgerStore> {
     /// with the caller's own `txn_root_index` (not the inner sibling index).
     txn_root_index: usize,
 }
-
-/// Shared accumulator type for per-round box deltas. See
-/// [`LedgerAvmContext::kv_mods_recorder`].
-pub type KvModsRecorder = Rc<RefCell<HashMap<Vec<u8>, crate::state_delta::KvValueDelta>>>;
 
 /// Base AVM limit on the number of `log` calls per program execution.
 /// Mirrors go-algorand's `logic.maxLogCalls`.
@@ -2131,7 +2117,6 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
             log_size: 0,
             unnamed_tracking: None,
             unnamed_capacity: None,
-            kv_mods_recorder: None,
             // Defaults to 0 (sharing inactive) until the caller sets the
             // real executing program version via `set_program_version`.
             // The two production call sites (`apply.rs`) do so immediately
@@ -2755,42 +2740,6 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
             // SAFETY: identical aliasing invariants to `record_app_state_access`.
             unsafe { &mut *p }.record_box_new_value(new_value);
         }
-    }
-
-    /// Record this box's before/after values into the per-round
-    /// `kv_mods_recorder`, for `StateDelta.kv_mods` (issue #570). No-op when
-    /// no recorder is attached (the default — most callers don't need
-    /// round-level box deltas). Reads the post-mutation value from the store
-    /// itself so partial writes (`box_replace`/`box_resize`/`box_splice`)
-    /// report the full resulting box, and a deleted box reports no data,
-    /// mirroring [`record_box_new_value`](Self::record_box_new_value).
-    ///
-    /// `pre` is the value read *before* the mutation, already computed by
-    /// the caller for state-access tracing — reused here rather than
-    /// re-reading. Only the first write to a given box key within the
-    /// recorder's lifetime (i.e. within one round) sets `old_data`; later
-    /// writes to the same key in the same round only update `data`, so the
-    /// final entry reflects the box's value at the start of the round vs.
-    /// its value at the end — matching go-algorand's `ledgercore.StateDelta`
-    /// accumulation semantics (a delta is a round-scoped diff, not a log of
-    /// every intermediate write).
-    fn record_kv_mod(&mut self, app_id: u64, name: &[u8], pre: Option<TealValue>) {
-        let Some(recorder) = self.kv_mods_recorder.clone() else {
-            return;
-        };
-        let key = crate::sqlite::make_box_key(app_id, name);
-        let new_data = self.store.get_box(app_id, name);
-        let old_data = match pre {
-            Some(TealValue::Bytes(b)) => Some(b),
-            _ => None,
-        };
-        let mut map = recorder.borrow_mut();
-        map.entry(key)
-            .and_modify(|d| d.data.clone_from(&new_data))
-            .or_insert(crate::state_delta::KvValueDelta {
-                data: new_data,
-                old_data,
-            });
     }
 
     /// Read the current box contents as a [`TealValue`] for initial-state
@@ -3738,7 +3687,6 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
             self.store.set_box(app_id, name, value.to_vec());
         }
         self.record_box_new_value(app_id, name);
-        self.record_kv_mod(app_id, name, pre);
         Ok(())
     }
 
@@ -3771,9 +3719,6 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
                 .saturating_sub(name.len() as u64 + content_len);
             self.store.set_account(&app_addr, acct);
             self.store.delete_box(app_id, name);
-            // Record the deletion: post-mutation `store.get_box` now returns
-            // `None`, so `record_kv_mod` naturally records empty `data`.
-            self.record_kv_mod(app_id, name, pre);
         }
         Ok(exists)
     }
@@ -3821,7 +3766,6 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
         // go-algorand records the write state-op even when the box already
         // existed (a no-op create); the new value is the box's current content.
         self.record_box_new_value(app_id, name);
-        self.record_kv_mod(app_id, name, pre);
         // Returns true if newly created.
         Ok(!exists)
     }
@@ -3885,7 +3829,6 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
         new_contents[start..end].copy_from_slice(value);
         self.store.set_box(app_id, name, new_contents);
         self.record_box_new_value(app_id, name);
-        self.record_kv_mod(app_id, name, pre);
         Ok(())
     }
 
@@ -3941,7 +3884,6 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
         // updated the account totals).
         self.store.set_box(app_id, name, resized);
         self.record_box_new_value(app_id, name);
-        self.record_kv_mod(app_id, name, pre);
         Ok(())
     }
 
@@ -4001,7 +3943,6 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
 
         self.store.set_box(app_id, name, result);
         self.record_box_new_value(app_id, name);
-        self.record_kv_mod(app_id, name, pre);
         Ok(())
     }
 
@@ -4127,7 +4068,6 @@ fn execute_inner_appl<L: LedgerStore>(
     // BeforeProgram` and `txnRootIndex` staying fixed across inner calls.
     caller_global_sharing: bool,
     caller_txn_root_index: usize,
-    kv_mods_recorder: Option<KvModsRecorder>,
     // ── Inner-group sibling context (issue #714) ──
     //
     // go-algorand's `EvalContract` treats an inner transaction group exactly
@@ -4361,11 +4301,6 @@ fn execute_inner_appl<L: LedgerStore>(
     inner_ctx.max_log_size = log_limits.1;
     inner_ctx.unnamed_tracking = unnamed_tracking;
     inner_ctx.unnamed_capacity = unnamed_capacity;
-
-    // Propagate the round-level kv_mods recorder so box mutations made by
-    // an inner app call are captured too (issue #570) — box budget/dirty
-    // tracking is already shared this way (see H1 above).
-    inner_ctx.kv_mods_recorder = kv_mods_recorder;
 
     // Propagate tracer to inner context for recursive inner tracing.
     // SAFETY: tracer_ptr derived from the mutable reference in `tracer`, which
@@ -5589,6 +5524,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         local.key_value.insert(key.to_vec(), value);
         check_state_schema_counts(&local.key_value, &local.schema)?;
         self.store.set_app_local_state(&addr, app_id, local);
+        self.store.wrote_app_key(&addr, app_id, false, key);
         Ok(())
     }
 
@@ -5624,6 +5560,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         );
         local.key_value.remove(key);
         self.store.set_app_local_state(&addr, app_id, local);
+        self.store.wrote_app_key(&addr, app_id, false, key);
         // Track delta for EvalDelta comparison. Matching go-algorand's
         // opAppLocalDel ("if deleting a non-existent value, don't record in
         // EvalDelta, matching ledger behavior with previous BuildEvalDelta
@@ -5712,7 +5649,9 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         }
         p.global_state.insert(key.to_vec(), value);
         check_state_schema_counts(&p.global_state, &p.global_state_schema)?;
+        let creator = p.creator;
         self.store.set_app_params(app_id, p);
+        self.store.wrote_app_key(&creator, app_id, true, key);
         Ok(())
     }
 
@@ -5733,7 +5672,9 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         );
         if let Some(mut p) = self.store.get_app_params(app_id) {
             p.global_state.remove(key);
+            let creator = p.creator;
             self.store.set_app_params(app_id, p);
+            self.store.wrote_app_key(&creator, app_id, true, key);
         }
         // Track delta for EvalDelta comparison. Matching go-algorand's
         // opAppGlobalDel ("if deleting a non-existent value, don't record in
@@ -6781,7 +6722,6 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                     self.unnamed_capacity.clone(),
                     self.global_sharing,
                     self.txn_root_index,
-                    self.kv_mods_recorder.clone(),
                     siblings_snapshot,
                     i,
                     &inner_ran_program,
@@ -17391,131 +17331,6 @@ return";
         ctx.read_budget_checked = true;
         ctx.io_budget = 10_000;
         ctx
-    }
-
-    #[test]
-    fn box_put_on_new_box_records_no_old_data() {
-        let mut store = LedgerState::new();
-        let recorder: KvModsRecorder = Rc::new(RefCell::new(HashMap::new()));
-        {
-            let mut ctx = make_box_context(&mut store, 42, b"mybox");
-            ctx.kv_mods_recorder = Some(recorder.clone());
-            ctx.box_put(b"mybox", b"hello").unwrap();
-        }
-
-        let map = recorder.borrow();
-        let key = crate::sqlite::make_box_key(42, b"mybox");
-        let delta = map.get(&key).expect("box_put must record a kv_mods entry");
-        assert_eq!(delta.data.as_deref(), Some(&b"hello"[..]));
-        assert_eq!(delta.old_data, None);
-    }
-
-    #[test]
-    fn box_put_on_existing_box_records_prior_value_as_old_data() {
-        let mut store = LedgerState::new();
-        store.set_box(42, b"mybox", b"V1".to_vec());
-        let recorder: KvModsRecorder = Rc::new(RefCell::new(HashMap::new()));
-        {
-            let mut ctx = make_box_context(&mut store, 42, b"mybox");
-            ctx.kv_mods_recorder = Some(recorder.clone());
-            // Replacement value must match the existing box's size (box_put
-            // requires equal-size replacement) -- "V1" and "V2" are both 2 bytes.
-            ctx.box_put(b"mybox", b"V2").unwrap();
-        }
-
-        let map = recorder.borrow();
-        let key = crate::sqlite::make_box_key(42, b"mybox");
-        let delta = map.get(&key).unwrap();
-        assert_eq!(delta.old_data.as_deref(), Some(&b"V1"[..]));
-        assert_eq!(delta.data.as_deref(), Some(&b"V2"[..]));
-    }
-
-    #[test]
-    fn box_del_records_no_new_data() {
-        let mut store = LedgerState::new();
-        store.set_box(42, b"mybox", b"hello".to_vec());
-        let recorder: KvModsRecorder = Rc::new(RefCell::new(HashMap::new()));
-        {
-            let mut ctx = make_box_context(&mut store, 42, b"mybox");
-            ctx.kv_mods_recorder = Some(recorder.clone());
-            assert!(ctx.box_del(b"mybox").unwrap());
-        }
-
-        let map = recorder.borrow();
-        let key = crate::sqlite::make_box_key(42, b"mybox");
-        let delta = map.get(&key).expect("box_del must record a kv_mods entry");
-        assert_eq!(delta.old_data.as_deref(), Some(&b"hello"[..]));
-        assert_eq!(delta.data, None);
-    }
-
-    #[test]
-    fn box_del_of_nonexistent_box_records_nothing() {
-        let mut store = LedgerState::new();
-        let recorder: KvModsRecorder = Rc::new(RefCell::new(HashMap::new()));
-        {
-            let mut ctx = make_box_context(&mut store, 42, b"mybox");
-            ctx.kv_mods_recorder = Some(recorder.clone());
-            assert!(!ctx.box_del(b"mybox").unwrap());
-        }
-        assert!(
-            recorder.borrow().is_empty(),
-            "deleting a box that never existed is a no-op and must not appear in kv_mods"
-        );
-    }
-
-    /// Multiple writes to the same box within one round must collapse to a
-    /// single entry whose `old_data` reflects the value at the *start* of
-    /// the round (not any intermediate value) and whose `data` reflects the
-    /// value at the *end* of the round — matching go-algorand's
-    /// `ledgercore.StateDelta` semantics (a round-scoped diff, not a write
-    /// log).
-    #[test]
-    fn multiple_writes_in_one_round_collapse_to_start_end_diff() {
-        let mut store = LedgerState::new();
-        store.set_box(42, b"mybox", b"V1".to_vec());
-        let recorder: KvModsRecorder = Rc::new(RefCell::new(HashMap::new()));
-        {
-            let mut ctx = make_box_context(&mut store, 42, b"mybox");
-            ctx.kv_mods_recorder = Some(recorder.clone());
-            ctx.box_put(b"mybox", b"V2").unwrap();
-            ctx.box_put(b"mybox", b"V3").unwrap();
-        }
-
-        let map = recorder.borrow();
-        let key = crate::sqlite::make_box_key(42, b"mybox");
-        let delta = map.get(&key).unwrap();
-        assert_eq!(delta.old_data.as_deref(), Some(&b"V1"[..]));
-        assert_eq!(delta.data.as_deref(), Some(&b"V3"[..]));
-    }
-
-    /// A box created and deleted within the same round nets to no visible
-    /// change; the recorder still carries the entry (both sides empty)
-    /// rather than needing special-case suppression, which is harmless for
-    /// callers reconstructing historical state.
-    #[test]
-    fn box_created_then_deleted_in_same_round_nets_to_empty_entry() {
-        let mut store = LedgerState::new();
-        let recorder: KvModsRecorder = Rc::new(RefCell::new(HashMap::new()));
-        {
-            let mut ctx = make_box_context(&mut store, 42, b"mybox");
-            ctx.kv_mods_recorder = Some(recorder.clone());
-            ctx.box_put(b"mybox", b"hello").unwrap();
-            assert!(ctx.box_del(b"mybox").unwrap());
-        }
-
-        let map = recorder.borrow();
-        let key = crate::sqlite::make_box_key(42, b"mybox");
-        let delta = map.get(&key).unwrap();
-        assert_eq!((&delta.old_data, &delta.data), (&None, &None));
-    }
-
-    #[test]
-    fn no_recorder_attached_is_a_no_op() {
-        let mut store = LedgerState::new();
-        let mut ctx = make_box_context(&mut store, 42, b"mybox");
-        // kv_mods_recorder left None (default) -- must not panic or error.
-        ctx.box_put(b"mybox", b"hello").unwrap();
-        assert!(ctx.kv_mods_recorder.is_none());
     }
 
     // -------------------------------------------------------------------

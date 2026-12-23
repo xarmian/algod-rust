@@ -178,7 +178,6 @@ fn replay_accepts_the_same_block() {
         None,
         None,
         Some(&mut apply_data),
-        None,
         true,
         None,
     )
