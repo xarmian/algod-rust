@@ -846,7 +846,7 @@ pub fn decode_identity_verification_message_signed(
 ///   distinguish "proceed without identity" from a real error.
 /// - If the signature is bad: Go returns error. We return `Err(IdentityError::BadSignature)`.
 pub fn verify_challenge_and_respond(
-    header_value: &str,
+    header_value: impl AsRef<[u8]>,
     our_key: &SigningKey,
     our_addresses: &[&str],
 ) -> Result<
@@ -884,11 +884,11 @@ pub fn verify_challenge_and_respond(
     // Check public address matches one of ours.
     // Go (netidentity.go lines 250-252): if address doesn't match, return
     // (empty, empty, nil) -- not an error, but identity exchange is skipped.
-    if !signed.msg.public_address.is_empty() {
-        let addr_str = String::from_utf8_lossy(&signed.msg.public_address);
-        if !our_addresses.iter().any(|a| *a == addr_str.as_ref()) {
-            return Err(IdentityError::AddressNotMatched);
-        }
+    if !our_addresses
+        .iter()
+        .any(|a| !a.is_empty() && a.as_bytes() == &signed.msg.public_address[..])
+    {
+        return Err(IdentityError::AddressNotMatched);
     }
 
     // Generate response challenge
@@ -933,7 +933,7 @@ pub fn attach_response_header(response_signed: &IdentityChallengeResponseSigned)
 ///
 /// Matches Go's `identityChallengePublicKeyScheme.VerifyResponse`.
 pub fn verify_challenge_response(
-    response_header: &str,
+    response_header: impl AsRef<[u8]>,
     expected_challenge: &IdentityChallengeValue,
     our_key: &SigningKey,
 ) -> Result<(PeerIdentity, IdentityVerificationMessageSigned), IdentityError> {
@@ -1340,9 +1340,8 @@ mod tests {
     }
 
     #[test]
-    fn empty_address_in_challenge_skips_address_check() {
-        // When public_address is empty in the challenge, the responder should
-        // not check against our_addresses at all (proceed with identity exchange).
+    fn an_empty_address_in_a_challenge_names_nobody() {
+        // go looks it up in its dedup names, where no name is empty
         let initiator_key = test_key(1);
         let responder_key = test_key(2);
 
@@ -1361,9 +1360,10 @@ mod tests {
 
         let header = attach_challenge_header(&signed);
 
-        // Should succeed even though addresses don't match
-        let result = verify_challenge_and_respond(&header, &responder_key, &["anything:4160"]);
-        assert!(result.is_ok());
+        for ours in [&["anything:4160"][..], &[""]] {
+            let result = verify_challenge_and_respond(&header, &responder_key, ours);
+            assert!(matches!(result, Err(IdentityError::AddressNotMatched)));
+        }
     }
 
     #[test]

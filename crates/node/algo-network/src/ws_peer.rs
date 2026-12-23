@@ -65,6 +65,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tokio_util::sync::CancellationToken;
 
 use crate::compression::{decompress_proposal, zstd_compress_msg};
+use crate::errors::IdentityError;
 use crate::errors::PeerError;
 use crate::forwarding_policy::ForwardingPolicy;
 use crate::framing::{decode_frame, encode_frame};
@@ -346,6 +347,9 @@ pub struct WsPeerConfig {
     /// `None` disables counting (e.g. for tests/callers that don't need
     /// metrics).
     pub network_metrics: Option<Arc<NetworkTagMetrics>>,
+    /// Whether this node takes part in the identity exchange, and so handles
+    /// `NI` messages (go registers `identityHandlers`). Set by the dialer.
+    pub identity_exchange: bool,
     /// The incoming peer's claimed origin address (issue #1453), mirroring
     /// go's `wsPeerCore.originAddress` — set only for *incoming* connections,
     /// to the connection's resolved remote host (go's
@@ -396,17 +400,15 @@ fn identity_already_verified(slot: &IdentitySlot) -> bool {
     slot.lock().expect("identity mutex poisoned").1
 }
 
-/// Everything [`PeerHandle::new_inbound`] needs to verify an inbound
-/// connection's message 3 (`NetIDVerification`) once it arrives on the
-/// wire, and to claim the resulting identity for cross-connection/
-/// cross-transport duplicate detection. See `new_inbound`'s doc comment.
-pub struct InboundIdentityPending {
-    /// The response challenge (`rc`) this node sent in message 2 — what
-    /// message 3's signature must cover, per go's `netidentity.go`.
-    pub expected_challenge: IdentityChallengeValue,
-    /// The peer's public key, as extracted from its (already
-    /// signature-verified) message 1.
-    pub peer_public_key: VerifyingKey,
+/// What [`PeerHandle::new_inbound`] needs to handle an inbound connection's
+/// message 3 (`NetIDVerification`), on a node that takes part in the identity
+/// exchange. See `new_inbound`'s doc comment.
+pub struct InboundIdentity {
+    /// The response challenge (`rc`) this node sent in message 2, which message
+    /// 3 must answer, and the peer's public key, as extracted from its (already
+    /// signature-verified) message 1. `None` if the peer sent no challenge, or
+    /// one for another node: then no message 3 can be right.
+    pub exchange: Option<(IdentityChallengeValue, VerifyingKey)>,
     /// Cross-connection/cross-transport duplicate-identity hook, consulted
     /// once message 3 verifies. `None` skips the dedup check (identity is
     /// still recorded on the resulting [`PeerHandle`], just never claimed
@@ -540,6 +542,8 @@ impl WsPeer {
         let origin_address = self.config.origin_address;
         let socket_ip = self.config.socket_ip;
         let read_progress = self.config.read_progress;
+        let refuse_identity_messages =
+            self.config.identity_exchange && !identity_already_verified(&identity);
         let request_timeout = self
             .config
             .request_timeout
@@ -606,6 +610,7 @@ impl WsPeer {
             stateful_vote_enabled.clone(),
             network_metrics.clone(),
             read_progress,
+            refuse_identity_messages,
         ));
 
         let write_handle = tokio::spawn(write_loop(
@@ -999,7 +1004,7 @@ impl PeerHandle {
         origin_address: Option<String>,
         // Issue #1445: see this method's doc comment's "Identity
         // verification" section.
-        identity_pending: Option<InboundIdentityPending>,
+        identity_pending: Option<InboundIdentity>,
         // Issue #2612: follows the frames read from this connection (see
         // [`crate::read_progress`]).
         read_progress: Option<ReadProgress>,
@@ -1152,79 +1157,76 @@ impl PeerHandle {
                                     }
 
                                     // --- NI (NetIDVerification) handling (issue #1445) ---
-                                    // Message 3 of go's netidentity
-                                    // challenge/response/verification
-                                    // exchange. Only meaningful when this
-                                    // connection actually ran message 1/2
-                                    // (`read_identity_pending.is_some()`) —
-                                    // otherwise a peer sending this
-                                    // unprompted has nothing to verify
-                                    // against, so it's silently dropped
-                                    // (never forwarded to the multiplexer).
+                                    // Message 3 of go's netidentity exchange
+                                    // (`identityVerificationHandler`). A node
+                                    // that takes no part in it ignores it, one
+                                    // that does drops a peer whose message
+                                    // does not prove the identity it claimed.
                                     if tag == Tag::NetIDVerification {
+                                        let Some(ours) = read_identity_pending.as_ref() else {
+                                            continue;
+                                        };
                                         if identity_already_verified(&read_identity) {
                                             continue;
                                         }
-                                        if let Some(pending) = read_identity_pending.as_ref() {
-                                            match verify_identity_verification(
-                                                &payload,
-                                                &pending.expected_challenge,
-                                                &pending.peer_public_key,
-                                            ) {
-                                                Ok(()) => {
-                                                    let claimed = match &pending.dedup_hook {
-                                                        Some(hook) => hook.claim(
-                                                            &read_addr,
-                                                            pending.peer_public_key,
-                                                        ),
-                                                        None => true,
-                                                    };
-                                                    if claimed {
-                                                        *read_identity
-                                                            .lock()
-                                                            .expect("identity mutex poisoned") =
-                                                            (Some(pending.peer_public_key), true);
-                                                        // go v5.1.1: a verification handled after the peer
-                                                        // left the registry must not keep the identity.
-                                                        // Removal closes the peer *before* it checks
-                                                        // `identity_verified`, so either it releases this
-                                                        // claim or this check sees the close.
-                                                        if read_closing.is_cancelled() {
-                                                            if let Some(hook) = &pending.dedup_hook {
-                                                                hook.release(
-                                                                    &read_addr,
-                                                                    &pending.peer_public_key,
-                                                                );
-                                                            }
-                                                        }
-                                                        tracing::debug!(
-                                                            addr = %read_addr,
-                                                            peer_key = ?pending.peer_public_key,
-                                                            "inbound identity verified"
-                                                        );
-                                                    } else {
-                                                        tracing::info!(
-                                                            addr = %read_addr,
-                                                            peer_key = ?pending.peer_public_key,
-                                                            "duplicate identity detected on inbound \
-                                                             connection; disconnecting (already \
-                                                             connected to this peer via another \
-                                                             connection)"
-                                                        );
-                                                        read_closing.cancel();
-                                                        break;
-                                                    }
+                                        let proven = match &ours.exchange {
+                                            Some((challenge, key)) => {
+                                                verify_identity_verification(&payload, challenge, key)
+                                                    .map(|()| *key)
+                                            }
+                                            None => Err(IdentityError::ChallengeMismatch),
+                                        };
+                                        let peer_key = match proven {
+                                            Ok(key) => key,
+                                            Err(e) => {
+                                                if let Some(ref m) = read_network_metrics {
+                                                    m.record_identity_error();
                                                 }
-                                                Err(e) => {
-                                                    tracing::warn!(
-                                                        addr = %read_addr,
-                                                        error = %e,
-                                                        "inbound read loop: identity verification \
-                                                         message failed, treating as unverified"
-                                                    );
-                                                }
+                                                tracing::warn!(
+                                                    addr = %read_addr,
+                                                    error = %e,
+                                                    "inbound read loop: bad identity \
+                                                     verification, disconnecting"
+                                                );
+                                                read_closing.cancel();
+                                                break;
+                                            }
+                                        };
+                                        let claimed = ours
+                                            .dedup_hook
+                                            .as_ref()
+                                            .is_none_or(|hook| hook.claim(&read_addr, peer_key));
+                                        if !claimed {
+                                            if let Some(ref m) = read_network_metrics {
+                                                m.record_identity_duplicate();
+                                            }
+                                            tracing::info!(
+                                                addr = %read_addr,
+                                                ?peer_key,
+                                                "duplicate identity detected on inbound \
+                                                 connection; disconnecting (already connected \
+                                                 to this peer via another connection)"
+                                            );
+                                            read_closing.cancel();
+                                            break;
+                                        }
+                                        *read_identity.lock().expect("identity mutex poisoned") =
+                                            (Some(peer_key), true);
+                                        // go v5.1.1: a verification handled after the peer
+                                        // left the registry must not keep the identity.
+                                        // Removal closes the peer *before* it checks
+                                        // `identity_verified`, so either it releases this
+                                        // claim or this check sees the close.
+                                        if read_closing.is_cancelled() {
+                                            if let Some(hook) = &ours.dedup_hook {
+                                                hook.release(&read_addr, &peer_key);
                                             }
                                         }
+                                        tracing::debug!(
+                                            addr = %read_addr,
+                                            ?peer_key,
+                                            "inbound identity verified"
+                                        );
                                         continue;
                                     }
 
@@ -2320,6 +2322,7 @@ async fn read_loop<St>(
         stateful_vote_enabled,
         network_metrics,
         None,
+        false,
     )
     .await
 }
@@ -2361,6 +2364,10 @@ async fn read_loop_with_progress<St>(
     // `networkReceivedUncompressedBytesByTag`.
     network_metrics: Option<Arc<NetworkTagMetrics>>,
     mut read_progress: Option<ReadProgress>,
+    // An outgoing peer proves its identity in its handshake response. Without
+    // that, no `NI` message of it can be right (go `identityVerificationHandler`
+    // compares it with a challenge that was never sent).
+    refuse_identity_messages: bool,
 ) where
     St: futures_util::Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>>
         + Unpin,
@@ -2518,6 +2525,21 @@ async fn read_loop_with_progress<St>(
                 // uint64(len(msg.Data)+2))`.
                 if let Some(ref m) = network_metrics {
                     m.record_received_uncompressed(tag, payload.len() as u64 + 2);
+                }
+
+                if tag == Tag::NetIDVerification {
+                    if refuse_identity_messages {
+                        if let Some(ref m) = network_metrics {
+                            m.record_identity_error();
+                        }
+                        tracing::warn!(
+                            peer = %remote_addr,
+                            "read_loop: unexpected identity verification, disconnecting"
+                        );
+                        closing.cancel();
+                        return;
+                    }
+                    continue;
                 }
 
                 // Handle MI (MsgOfInterest) messages: update the send filter.

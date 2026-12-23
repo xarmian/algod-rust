@@ -432,6 +432,10 @@ async fn try_connect_inner(
         .to_string();
 
     // Step 10: Verify identity response (if present and we have a key)
+    let network_metrics = config
+        .peer_config
+        .as_ref()
+        .and_then(|c| c.network_metrics.as_ref());
     let (identity_key, id_verification_bytes) = if let (Some(key), Some((_, ref challenge_value))) =
         (&config.our_identity_key, &identity_data)
     {
@@ -455,6 +459,9 @@ async fn try_connect_inner(
                 (None, None)
             }
             Err(e) => {
+                if let Some(m) = network_metrics {
+                    m.record_identity_error();
+                }
                 tracing::warn!(
                     addr = %addr,
                     error = %e,
@@ -484,6 +491,9 @@ async fn try_connect_inner(
     if identity_verified {
         if let (Some(hook), Some(peer_key)) = (&config.identity_dedup_hook, identity_key) {
             if !hook.claim(addr, peer_key) {
+                if let Some(m) = network_metrics {
+                    m.record_identity_duplicate();
+                }
                 tracing::info!(
                     addr = %addr,
                     peer_key = ?peer_key,
@@ -498,6 +508,7 @@ async fn try_connect_inner(
     // Step 11: Create and start WsPeer
     let closing = CancellationToken::new();
     let mut peer_cfg = config.peer_config.clone().unwrap_or_default();
+    peer_cfg.identity_exchange = config.our_identity_key.is_some();
     // Issue #2612: the frame follower under this connection's websocket
     peer_cfg.read_progress = ws_stream.get_ref().progress();
     // Issue #2705: the connection's IP is the peer's routing address (go
@@ -875,7 +886,6 @@ fn extract_and_verify_identity(
 ) -> Result<(ed25519_dalek::VerifyingKey, Vec<u8>), crate::errors::IdentityError> {
     let header_value = response_headers
         .get(HeaderName::from_static("x-algorand-identitychallenge"))
-        .and_then(|v| v.to_str().ok())
         .ok_or(crate::errors::IdentityError::HeaderMissing)?;
 
     if header_value.is_empty() {
