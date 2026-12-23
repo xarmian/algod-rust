@@ -57,6 +57,8 @@ use algo_error::AlgoError;
 use algo_types::SignedTransaction;
 
 use crate::rules::ConsensusParams;
+use algo_avm::logicsig_context::SigBlockSource;
+
 use crate::verified_txn_cache::{verify_transaction_group_cached, VerificationContext};
 use crate::VerifiedTransactionCache;
 
@@ -106,13 +108,6 @@ impl Default for BatchVerifierConfig {
 type VerifyJob =
     dyn Fn(&BatchVerifyRequest, &VerifiedTransactionCache) -> Result<(), AlgoError> + Send + Sync;
 
-fn default_verify(
-    request: &BatchVerifyRequest,
-    cache: &VerifiedTransactionCache,
-) -> Result<(), AlgoError> {
-    verify_transaction_group_cached(&request.group, &request.context, &request.params, cache)
-}
-
 struct QueuedJob {
     request: BatchVerifyRequest,
     respond: oneshot::Sender<Result<(), AlgoError>>,
@@ -137,9 +132,17 @@ pub struct BatchVerifier {
 impl BatchVerifier {
     /// Spawn a pool that verifies against `cache` using the real
     /// [`verify_transaction_group_cached`] (cache-hit skip + populate on
-    /// success).
-    pub fn spawn(config: BatchVerifierConfig, cache: Arc<VerifiedTransactionCache>) -> Self {
-        Self::spawn_with_verifier(config, cache, Arc::new(default_verify))
+    /// success). LogicSigs read the earlier blocks from `headers`.
+    pub fn spawn(
+        config: BatchVerifierConfig,
+        cache: Arc<VerifiedTransactionCache>,
+        headers: Option<Arc<dyn SigBlockSource + Send + Sync>>,
+    ) -> Self {
+        let verify = move |r: &BatchVerifyRequest, cache: &VerifiedTransactionCache| {
+            let headers = headers.as_deref().map(|h| h as _);
+            verify_transaction_group_cached(&r.group, &r.context, &r.params, cache, headers)
+        };
+        Self::spawn_with_verifier(config, cache, Arc::new(verify))
     }
 
     /// Like [`BatchVerifier::spawn`], but with a caller-supplied verification
@@ -404,6 +407,7 @@ mod tests {
                 ..Default::default()
             },
             cache,
+            None,
         );
 
         let result = verifier.verify(valid_request(1)).await;
@@ -419,7 +423,7 @@ mod tests {
     #[tokio::test]
     async fn cancellation_rejects_further_submissions() {
         let cache = Arc::new(VerifiedTransactionCache::new(100));
-        let verifier = BatchVerifier::spawn(BatchVerifierConfig::default(), cache);
+        let verifier = BatchVerifier::spawn(BatchVerifierConfig::default(), cache, None);
 
         // Sanity: works before cancellation.
         assert!(verifier.verify(valid_request(1)).await.is_ok());
@@ -454,7 +458,13 @@ mod tests {
                 {
                     panic!("injected test panic");
                 }
-                default_verify(request, cache)
+                verify_transaction_group_cached(
+                    &request.group,
+                    &request.context,
+                    &request.params,
+                    cache,
+                    None,
+                )
             },
         );
         let verifier = BatchVerifier::spawn_with_verifier(
@@ -494,7 +504,7 @@ mod tests {
     #[tokio::test]
     async fn pool_honors_verified_transaction_cache() {
         let cache = Arc::new(VerifiedTransactionCache::new(100));
-        let verifier = BatchVerifier::spawn(BatchVerifierConfig::default(), cache.clone());
+        let verifier = BatchVerifier::spawn(BatchVerifierConfig::default(), cache.clone(), None);
 
         let request = valid_request(3);
         assert!(verifier.verify(request.clone()).await.is_ok());
@@ -537,6 +547,7 @@ mod tests {
                 ..Default::default()
             },
             cache,
+            None,
         ));
 
         let num_txns = 400u64;
@@ -582,7 +593,7 @@ mod tests {
     #[tokio::test]
     async fn stream_to_batch_cases_valid_missing_and_tampered_signature() {
         let cache = Arc::new(VerifiedTransactionCache::new(100));
-        let verifier = BatchVerifier::spawn(BatchVerifierConfig::default(), cache);
+        let verifier = BatchVerifier::spawn(BatchVerifierConfig::default(), cache, None);
 
         // Valid signature: accepted.
         assert!(verifier.verify(valid_request(1)).await.is_ok());
@@ -614,6 +625,7 @@ mod tests {
                 ..Default::default()
             },
             cache,
+            None,
         );
 
         // Idle well past several linger intervals with no submissions.

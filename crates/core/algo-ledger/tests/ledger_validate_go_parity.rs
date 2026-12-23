@@ -25,6 +25,7 @@ use algo_ledger::proposal_validator::LedgerValidator;
 use algo_ledger::shadow_execute::ProposalCheck;
 use algo_ledger::sqlite::SqliteLedger;
 use algo_ledger::LedgerStore;
+use algo_types::consensus::consensus_params_for_version;
 use algo_types::{Address, Block, Round};
 use base64::prelude::*;
 use serde::Deserialize;
@@ -118,6 +119,7 @@ const OTHER_WORDS: [&str; 9] = [
 fn proposals_are_judged_as_in_go() {
     let mut chain = None;
     let mut wrong = Vec::new();
+    let mut read_headers = [0; 2];
     for row in rows() {
         if !row.genesis.is_empty() {
             chain = Some(start(&row.genesis));
@@ -145,6 +147,28 @@ fn proposals_are_judged_as_in_go() {
                 ProposalCheck::NoVerdict(reason) => format!("no verdict: {reason}"),
             }
         };
+        if row.name.starts_with("logic signature") {
+            // The pool and gossip verify the same transaction alike.
+            let context = algo_validate::VerificationContext {
+                spec_addrs: algo_validate::SpecialAddresses {
+                    fee_sink: block.fee_sink,
+                    rewards_pool: block.rewards_pool,
+                },
+                consensus_version: block.current_protocol.clone(),
+            };
+            let mut stx = block.payset[0].clone();
+            (stx.txn.genesis_id, stx.txn.genesis_hash) =
+                (block.genesis_id.clone(), block.genesis_hash);
+            let group = algo_validate::verify_transaction_group_cached(
+                &[stx],
+                &context,
+                &consensus_params_for_version(&block.current_protocol).unwrap(),
+                &algo_validate::VerifiedTransactionCache::new(1),
+                Some(&algo_ledger::LedgerHeaders(ledger.clone())),
+            );
+            assert_eq!(group.is_ok(), row.error.is_empty(), "{at} {}", row.name);
+            read_headers[usize::from(group.is_ok())] += 1;
+        }
         if ours.is_empty() != row.error.is_empty() {
             wrong.push(format!(
                 "{at} {:?}: ours {ours:?}, go {:.150?}",
@@ -167,6 +191,7 @@ fn proposals_are_judged_as_in_go() {
         }
     }
     assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+    assert!(read_headers.iter().all(|n| *n > 0), "{read_headers:?}");
 }
 
 /// A ledger that is busy, or behind the block, is waited for: go's

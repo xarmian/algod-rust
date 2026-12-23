@@ -37,6 +37,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use algo_avm::group::GroupBudget;
+use algo_avm::logicsig_context::SigBlockSource;
 use algo_codec::canonical_encode_signed_txn_in_block;
 use algo_types::consensus::{PAYSET_COMMIT_FLAT, PAYSET_COMMIT_MERKLE};
 use algo_types::{Block, SignedTransaction};
@@ -53,7 +54,7 @@ use crate::rules::{
 };
 use crate::signature::{
     logic_sig_group_size_check, verify_auth_addr_sender_diff, verify_member_heartbeat_proof,
-    verify_rekeying_supported, verify_transaction_signature,
+    verify_rekeying_supported, verify_transaction_signature_with_tracer,
 };
 use crate::verified_txn_cache::{GroupContext, VerificationContext, VerifiedTransactionCache};
 
@@ -277,6 +278,7 @@ pub fn validate_block(
         genesis_hash,
         raw_payset_blobs,
         None,
+        None,
     )
 }
 
@@ -293,6 +295,9 @@ pub fn validate_block(
 /// or the group appearing again in a future block before eviction) can skip
 /// it too. A group with ANY per-member signature failure is never cached,
 /// so resubmission with a corrected signature is still verified for real.
+///
+/// `headers` has the blocks before this one, for the LogicSigs that read them
+/// (go's `LedgerForSignature`).
 pub fn validate_block_with_cache(
     block: &Block,
     prev_timestamp: Option<i64>,
@@ -300,6 +305,7 @@ pub fn validate_block_with_cache(
     genesis_hash: &[u8; 32],
     raw_payset_blobs: Option<&[Vec<u8>]>,
     cache: Option<&VerifiedTransactionCache>,
+    headers: Option<&(dyn SigBlockSource + Sync)>,
 ) -> BlockValidationResult {
     let mut errors = Vec::new();
     let round = block.round.0;
@@ -431,8 +437,13 @@ pub fn validate_block_with_cache(
     // payset), then let the sequential per-group loop below read the
     // verdicts, so the error list and its order are exactly what one-by-one
     // verification produced.
-    let all_verdicts =
-        verify_group_signatures(&groups, &all_group_txns, &all_already_verified, &params);
+    let all_verdicts = verify_group_signatures(
+        &groups,
+        &all_group_txns,
+        &all_already_verified,
+        &params,
+        headers,
+    );
 
     for (gi, group) in groups.iter().enumerate() {
         let group_txns = &all_group_txns[gi];
@@ -509,21 +520,6 @@ pub fn validate_block_with_cache(
             // Skipped entirely when `already_verified` — this exact group
             // was already checked (and cached) under this exact
             // `VerificationContext` (issue #1017).
-            //
-            // No `SigBlockSource` is threaded through here (issue #1116):
-            // `validate_block`/`validate_block_with_cache` are deliberately
-            // stateless -- no `LedgerStore` reference reaches this function
-            // at all, all the way up through `BlockValidatorBridge`
-            // (`algo-agreement::block_validator_bridge`), which itself holds
-            // no ledger. Giving real block validation a ledger reference
-            // would mean restructuring that bridge (and everything that
-            // constructs it) to carry one, which is a larger architectural
-            // change than this issue's minimal-surface fix scope. A
-            // LogicSig using `txn FirstValidTime`/`block BlkTimestamp`
-            // therefore still errors with "no block header access" during
-            // real block validation, matching pool admission's disposition
-            // above (`verified_txn_cache.rs`) -- both are documented gaps,
-            // not silent ones.
             if let Some(Some(Err(error))) = verdicts.get(intra_group_idx) {
                 group_sig_ok = false;
                 errors.push(BlockValidationError::SignatureVerificationFailed {
@@ -843,6 +839,7 @@ fn verify_group_signatures(
     all_group_txns: &[Vec<SignedTransaction>],
     already_verified: &[bool],
     params: &algo_types::ConsensusParams,
+    headers: Option<&(dyn SigBlockSource + Sync)>,
 ) -> Vec<Vec<SignatureVerdict>> {
     use rayon::prelude::*;
 
@@ -878,12 +875,14 @@ fn verify_group_signatures(
                     lsig_budget = GroupBudget::for_logicsig(1);
                 }
                 Some(
-                    verify_transaction_signature(
+                    verify_transaction_signature_with_tracer(
                         stx,
                         group_txns,
                         intra_group_idx,
                         &mut lsig_budget,
                         params,
+                        None,
+                        headers.map(|h| h as _),
                     )
                     .map_err(|e| e.to_string()),
                 )
@@ -1647,6 +1646,7 @@ mod tests {
             &test_genesis_hash(),
             None,
             Some(&cache),
+            None,
         );
         assert!(
             first.is_valid,
@@ -1689,6 +1689,7 @@ mod tests {
             &test_genesis_hash(),
             None,
             Some(&cache),
+            None,
         );
         assert!(
             second.is_valid,
@@ -1709,6 +1710,7 @@ mod tests {
             &test_genesis_hash(),
             None,
             Some(&cache),
+            None,
         );
         assert!(
             !mutated.is_valid,
@@ -1844,13 +1846,14 @@ mod tests {
                 .map(|gi| (gi as u64 + round).is_multiple_of(5))
                 .collect();
 
-            let all = verify_group_signatures(&groups, &all_txns, &cached, &params);
+            let all = verify_group_signatures(&groups, &all_txns, &cached, &params, None);
             for gi in 0..groups.len() {
                 let one = verify_group_signatures(
                     &groups[gi..gi + 1],
                     &all_txns[gi..gi + 1],
                     &cached[gi..gi + 1],
                     &params,
+                    None,
                 );
                 assert_eq!(all[gi], one[0], "round {round} group {gi}");
             }
@@ -1885,6 +1888,7 @@ mod tests {
             &test_genesis_hash(),
             None,
             Some(&cache),
+            None,
         );
         assert!(!first.is_valid, "corrupted signature should fail");
 
@@ -1902,6 +1906,7 @@ mod tests {
             &test_genesis_hash(),
             None,
             Some(&cache),
+            None,
         );
         assert!(
             second.is_valid,

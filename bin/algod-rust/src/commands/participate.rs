@@ -55,7 +55,7 @@ use algo_rest_api::server::{ApiServer, ApiServerConfig};
 use algo_rest_client::GossipBlockSource;
 use algo_types::consensus::CONSENSUS_V41;
 use algo_types::{AccountData, Address, BlockHeader, Digest, Round, TxnType};
-use algo_validate::signature::verify_transaction_signature;
+use algo_validate::signature::verify_transaction_signature_with_tracer;
 use rand::RngExt;
 use sha2::{Digest as _, Sha512_256};
 use tokio_util::sync::CancellationToken;
@@ -2536,17 +2536,22 @@ impl SimpleBlockEvaluator {
         // signature is the one in the batch that fails. A delegated
         // LogicSig's signature is checked by its own batch inside the prep, so
         // its failure is framed too (`verify_failure_is_framed`, issue #2451).
+        // LogicSigs read the headers of earlier blocks from the ledger (go's
+        // `LedgerForSignature`).
+        let headers = algo_ledger::LedgerHeaders(self.ledger.clone());
         let verify_member_signatures = || -> Result<(), algo_error::AlgoError> {
             // Create a per-group LogicSig budget for logicsig evaluation.
             let mut lsig_budget = GroupBudget::for_logicsig(txgroup.len());
             let mut batch_failure = None;
             for (intra_group_idx, stx) in txgroup.iter().enumerate() {
-                if let Err(e) = verify_transaction_signature(
+                if let Err(e) = verify_transaction_signature_with_tracer(
                     stx,
                     txgroup,
                     intra_group_idx,
                     &mut lsig_budget,
                     params,
+                    None,
+                    Some(&headers),
                 ) {
                     if algo_validate::verify_failure_is_framed(stx, &e) {
                         return Err(Self::verify_rejection(
@@ -2568,9 +2573,13 @@ impl SimpleBlockEvaluator {
                 },
                 consensus_version: self.hdr.current_protocol.clone(),
             };
-            if let Err(e) =
-                algo_validate::verify_transaction_group_cached(txgroup, &context, params, cache)
-            {
+            if let Err(e) = algo_validate::verify_transaction_group_cached(
+                txgroup,
+                &context,
+                params,
+                cache,
+                Some(&headers),
+            ) {
                 // The cached verification does not say which member failed,
                 // nor whether a failed signature was a delegated LogicSig's:
                 // find it by verifying the members one by one (the error path
@@ -8031,6 +8040,7 @@ pub async fn run(
     let batch_verifier = Arc::new(algo_validate::BatchVerifier::spawn(
         algo_validate::BatchVerifierConfig::default(),
         verified_txn_cache,
+        Some(Arc::new(algo_ledger::LedgerHeaders(ledger.clone()))),
     ));
     // Issue #753: `TxSyncTimeoutSeconds`/`TxSyncIntervalSeconds`/
     // `TxSyncServeResponseSize` are threaded from `node_config` here rather
@@ -12754,6 +12764,55 @@ mod tests {
         );
     }
 
+    /// go's pool and gossip verify with the ledger at hand
+    /// (`LedgerForSignature`): a LogicSig can read the earlier blocks, and one
+    /// that reads another round is refused.
+    #[test]
+    fn a_logic_signature_reads_block_headers_in_the_pool() {
+        let ledger = test_ledger();
+        let hdr = BlockHeader {
+            round: Round(98),
+            timestamp: 1_700_000_321,
+            current_protocol: algo_types::CONSENSUS_V41.to_string(),
+            ..BlockHeader::default()
+        };
+        let program = algo_avm::assembler::assemble_string(
+            "#pragma version 7\ntxn FirstValidTime\nint 1700000321\n==\n",
+        )
+        .unwrap()
+        .program;
+        let mut stx = make_escrow_with_arg(0, 0);
+        stx.txn.sender = algo_validate::hash_program(&program);
+        stx.txn.last_valid = Round(1000);
+        stx.lsig.as_mut().unwrap().logic = serde_bytes::ByteBuf::from(program);
+        {
+            let mut l = ledger.lock().unwrap();
+            let data = algo_codec::canonical_encode_block_header(&hdr);
+            l.put_block(98, &hdr.current_protocol, &data, &[]).unwrap();
+            let funds = AccountData {
+                micro_algos: 1_000_000,
+                ..AccountData::default()
+            };
+            l.set_account(&stx.txn.sender, funds);
+        }
+        let group = |first: u64| {
+            let mut stx = stx.clone();
+            stx.txn.first_valid = Round(first);
+            [stx]
+        };
+        let params = v41_params();
+        for cached in [false, true] {
+            let mut eval = make_evaluator(&ledger, &params, 100, &[]);
+            if cached {
+                eval.verified_txn_cache =
+                    Some(Arc::new(algo_validate::VerifiedTransactionCache::new(16)));
+            }
+            eval.transaction_group(&group(99)).unwrap();
+            let err = eval.transaction_group(&group(100)).unwrap_err().to_string();
+            assert!(err.contains("block header for round 99 not found"), "{err}");
+        }
+    }
+
     /// The gossip stage's own entry point (`verify_transaction_group_cached`,
     /// what the shared `BatchVerifier` runs): a bad proof is the batch failure
     /// and the group is not cached; a valid one is cached.
@@ -12770,6 +12829,7 @@ mod tests {
             &context,
             &params,
             &cache,
+            None,
         )
         .unwrap_err();
         assert!(err.is_batch_sig_failure(), "{err}");
@@ -12781,6 +12841,7 @@ mod tests {
             &context,
             &params,
             &cache,
+            None,
         )
         .expect("a valid proof verifies");
         assert!(cache

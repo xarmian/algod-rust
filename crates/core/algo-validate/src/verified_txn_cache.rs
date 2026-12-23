@@ -48,7 +48,9 @@ use algo_error::AlgoError;
 use algo_types::{Address, Digest, LogicSig, MultisigSig, SaltedKeySig, SignedTransaction};
 
 use crate::rules::{ConsensusParams, SpecialAddresses};
-use crate::signature::verify_transaction_signature;
+use algo_avm::logicsig_context::SigBlockSource;
+
+use crate::signature::verify_transaction_signature_with_tracer;
 
 /// Number of cyclic buckets in the bottom cache tier (Go:
 /// `len(v.buckets) == 3`, `verifiedTxnCache.go`'s `MakeVerifiedTransactionCache`).
@@ -576,14 +578,18 @@ impl VerifiedTransactionCache {
 /// callers process many independent, mutually-untrusted transaction groups
 /// per call, and one group's internal bug must not take the whole batch (or
 /// the calling task) down with it.
+///
+/// `headers` is go's `LedgerForSignature`: the earlier blocks that a LogicSig
+/// can read. Without it such a program fails.
 pub fn verify_transaction_group_cached(
     txgroup: &[SignedTransaction],
     context: &VerificationContext,
     consensus: &ConsensusParams,
     cache: &VerifiedTransactionCache,
+    headers: Option<&(dyn SigBlockSource + Sync)>,
 ) -> Result<(), AlgoError> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        verify_transaction_group_cached_inner(txgroup, context, consensus, cache)
+        verify_transaction_group_cached_inner(txgroup, context, consensus, cache, headers)
     }))
     .unwrap_or_else(|payload| {
         let msg = payload
@@ -602,6 +608,7 @@ fn verify_transaction_group_cached_inner(
     context: &VerificationContext,
     consensus: &ConsensusParams,
     cache: &VerifiedTransactionCache,
+    headers: Option<&(dyn SigBlockSource + Sync)>,
 ) -> Result<(), AlgoError> {
     if txgroup.is_empty() {
         return Err(AlgoError::Validation {
@@ -629,19 +636,6 @@ fn verify_transaction_group_cached_inner(
         return Ok(());
     }
 
-    // No `SigBlockSource` is threaded through here (issue #1116): pool
-    // admission has no `LedgerStore` reference in scope at all -- this
-    // module, like `block.rs`, is deliberately stateless (Go's pool
-    // equivalent, `data/pool/transactionPool.go`, calls the same
-    // `Ledger`-backed `verify.TxnGroup` the block evaluator uses, so this is
-    // a real behavioral gap, not just an unused parameter). A LogicSig using
-    // `txn FirstValidTime`/`block BlkTimestamp` therefore still errors with
-    // "no block header access" at pool-admission time; giving the pool real
-    // ledger access would mean threading a store reference through this
-    // crate's admission API (`algo-validate` is a dependency of `algo-ledger`,
-    // not the reverse, so it can't hold a concrete `LedgerStore` itself) --
-    // out of scope for this issue's minimal-surface fix. Tracked as a
-    // follow-up rather than silently left undocumented.
     // LogicSig opcode budget is pooled across the whole atomic group only
     // when `EnableLogicSigCostPooling` is set for the active protocol
     // version (go: v39+, `config/consensus.go`). Before that, go-algorand
@@ -656,7 +650,15 @@ fn verify_transaction_group_cached_inner(
             // Non-pooled: each transaction gets a fresh, independent budget.
             lsig_budget = GroupBudget::for_logicsig(1);
         }
-        verify_transaction_signature(stx, txgroup, group_index, &mut lsig_budget, consensus)?;
+        verify_transaction_signature_with_tracer(
+            stx,
+            txgroup,
+            group_index,
+            &mut lsig_budget,
+            consensus,
+            None,
+            headers.map(|h| h as _),
+        )?;
     }
     // go's batch also holds each heartbeat's proof (issue #2218): a group with
     // a bad proof is never cached as verified.
@@ -940,7 +942,7 @@ mod tests {
         let context = test_context();
         let params = crate::rules::ConsensusParams::default();
 
-        let result = verify_transaction_group_cached(&group, &context, &params, &cache);
+        let result = verify_transaction_group_cached(&group, &context, &params, &cache, None);
         let err = result.expect_err(
             "verification against a poisoned cache must return an Err, not unwind the caller",
         );
@@ -1004,7 +1006,7 @@ mod tests {
         // Good group: valid ed25519 signature over the canonical encoding.
         let good_key = SigningKey::from_bytes(&[9u8; 32]);
         let good_group = vec![build_signed_txn(1, &good_key)];
-        let ok = verify_transaction_group_cached(&good_group, &context, &params, &cache);
+        let ok = verify_transaction_group_cached(&good_group, &context, &params, &cache, None);
         assert!(
             ok.is_ok(),
             "a validly-signed group must verify successfully: {ok:?}"
@@ -1026,7 +1028,7 @@ mod tests {
         let mut bad_stxn = build_signed_txn(2, &wrong_key);
         bad_stxn.txn.sender = Address(good_key.verifying_key().to_bytes());
         let bad_group = vec![bad_stxn];
-        let err = verify_transaction_group_cached(&bad_group, &context, &params, &cache);
+        let err = verify_transaction_group_cached(&bad_group, &context, &params, &cache, None);
         assert!(
             err.is_err(),
             "a group with an invalid signature must fail verification"
@@ -1171,7 +1173,7 @@ mod tests {
         let mut broken_lsig = build_lsig(&program, &good_arg);
         broken_lsig.msig.as_mut().unwrap().subsigs[0].signature[0] ^= 1;
         let broken_group = build_group(broken_lsig, 1);
-        let err = verify_transaction_group_cached(&broken_group, &context, &params, &cache)
+        let err = verify_transaction_group_cached(&broken_group, &context, &params, &cache, None)
             .expect_err("a broken multisig subsig byte must fail verification");
         assert!(
             err.to_string().to_lowercase().contains("sig")
@@ -1192,8 +1194,9 @@ mod tests {
         bad_arg[0] ^= 1;
         let logic_fail_lsig = build_lsig(&program, &bad_arg);
         let logic_fail_group = build_group(logic_fail_lsig, 2);
-        let err = verify_transaction_group_cached(&logic_fail_group, &context, &params, &cache)
-            .expect_err("a tampered logic argument must be rejected by the LogicSig program");
+        let err =
+            verify_transaction_group_cached(&logic_fail_group, &context, &params, &cache, None)
+                .expect_err("a tampered logic argument must be rejected by the LogicSig program");
         assert!(
             err.to_string().contains(": rejected by logic"),
             "expected a LogicSig-program-rejection error, got: {err}"
@@ -1210,7 +1213,7 @@ mod tests {
         //    group becomes cache-covered.
         let good_lsig = build_lsig(&program, &good_arg);
         let good_group = build_group(good_lsig, 3);
-        let ok = verify_transaction_group_cached(&good_group, &context, &params, &cache);
+        let ok = verify_transaction_group_cached(&good_group, &context, &params, &cache, None);
         assert!(
             ok.is_ok(),
             "a correctly signed and logic-satisfying group must verify: {ok:?}"
@@ -1292,7 +1295,7 @@ mod tests {
             enable_logicsig_cost_pooling: false,
             ..ConsensusParams::default()
         };
-        let err = verify_transaction_group_cached(&group, &context, &unpooled, &cache)
+        let err = verify_transaction_group_cached(&group, &context, &unpooled, &cache, None)
             .expect_err("expensive LogicSig must exceed its own unpooled budget");
         assert!(
             err.to_string().contains("budget"),
@@ -1316,7 +1319,7 @@ mod tests {
             enable_logicsig_cost_pooling: true,
             ..ConsensusParams::default()
         };
-        verify_transaction_group_cached(&group, &context, &pooled, &cache)
+        verify_transaction_group_cached(&group, &context, &pooled, &cache, None)
             .expect("pooled group budget must cover the expensive LogicSig");
     }
 

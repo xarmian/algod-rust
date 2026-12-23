@@ -6069,6 +6069,20 @@ impl<'a, L: LedgerStore> algo_avm::logicsig_context::SigBlockSource for StoreSig
     }
 }
 
+/// The headers of the node's committed ledger, for the LogicSigs of the pool,
+/// of gossip and of proposals. The lock is held for one read, so a caller must
+/// not hold it.
+pub struct LedgerHeaders(pub std::sync::Arc<std::sync::Mutex<crate::sqlite::SqliteLedger>>);
+
+impl algo_avm::logicsig_context::SigBlockSource for LedgerHeaders {
+    fn block_header(&self, round: u64) -> Result<algo_types::BlockHeader, AlgoError> {
+        let ledger = self.0.lock().map_err(|_| AlgoError::Ledger {
+            message: "ledger lock poisoned".into(),
+        })?;
+        StoreSigBlockSource::new(&*ledger).block_header(round)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------

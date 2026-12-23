@@ -31,6 +31,7 @@ use tracing::warn;
 
 use algo_types::Block;
 use algo_validate::block::validate_block_with_cache;
+use algo_validate::SigBlockSource;
 use algo_validate::{BlockValidationResult, VerifiedTransactionCache};
 
 use crate::traits::{AgreementError, BlockValidator, ValidatedBlock};
@@ -101,6 +102,8 @@ pub struct BlockValidatorBridge {
     /// already verified are not verified again when a proposal carrying
     /// them is validated (go: `eval.go` `GetUnverifiedTransactionGroups`).
     verified_txn_cache: Option<Arc<VerifiedTransactionCache>>,
+    /// The earlier blocks, for the LogicSigs that read them.
+    headers: Option<Arc<dyn SigBlockSource + Send + Sync>>,
 }
 
 impl BlockValidatorBridge {
@@ -111,6 +114,7 @@ impl BlockValidatorBridge {
             genesis_hash,
             prev_timestamp: Mutex::new(prev_timestamp),
             verified_txn_cache: None,
+            headers: None,
         }
     }
 
@@ -119,6 +123,13 @@ impl BlockValidatorBridge {
     /// again (issue #2344).
     pub fn with_verified_txn_cache(mut self, cache: Arc<VerifiedTransactionCache>) -> Self {
         self.verified_txn_cache = Some(cache);
+        self
+    }
+
+    /// Give LogicSigs the headers of the earlier blocks (go's
+    /// `LedgerForSignature`).
+    pub fn with_headers(mut self, headers: Arc<dyn SigBlockSource + Send + Sync>) -> Self {
+        self.headers = Some(headers);
         self
     }
 
@@ -151,6 +162,7 @@ impl BlockValidator for BlockValidatorBridge {
             &self.genesis_hash,
             None, // no raw payset blobs in the agreement path
             self.verified_txn_cache.as_deref(),
+            self.headers.as_deref().map(|h| h as _),
         );
 
         if result.is_valid {

@@ -38,6 +38,7 @@ use std::time::Duration;
 use algo_agreement::{AgreementError, BlockValidator, ValidatedBlock};
 use algo_types::{Block, Round};
 
+use crate::avm_context::LedgerHeaders;
 use crate::locked_base::LockedBase;
 use crate::proposal_eval::evaluate_proposal_check_cancellable;
 use crate::shadow_execute::ProposalCheck;
@@ -64,7 +65,8 @@ pub fn agreement_block_validator_with_cache(
 ) -> LedgerValidator<algo_agreement::BlockValidatorBridge> {
     LedgerValidator::new(
         algo_agreement::BlockValidatorBridge::new(genesis_id, genesis_hash, prev_timestamp)
-            .with_verified_txn_cache(verified_txn_cache),
+            .with_verified_txn_cache(verified_txn_cache)
+            .with_headers(Arc::new(LedgerHeaders(ledger.clone()))),
         ledger,
     )
 }
@@ -81,9 +83,9 @@ impl<V: BlockValidator> LedgerValidator<V> {
         Self { inner, ledger }
     }
 
-    /// go's verdict, or `None` while the ledger is busy or behind the block.
-    fn attempt(&self, block: &Block, cancelled: &Arc<AtomicBool>) -> Option<Result<(), String>> {
-        let round = block.round.0;
+    /// The round before `round` once the ledger is there, `None` while it is
+    /// busy or behind.
+    fn previous(&self, round: u64) -> Option<Result<Round, String>> {
         let latest = match self.ledger.try_lock() {
             Ok(ledger) => ledger.current_round().0,
             Err(TryLockError::WouldBlock) => return None,
@@ -95,10 +97,17 @@ impl<V: BlockValidator> LedgerValidator<V> {
                 "block evaluation for round {round} requires sequential evaluation while the latest round is {latest}"
             )));
         }
-        if round > latest + 1 {
-            return None;
-        }
-        let base = LockedBase::new(&self.ledger, Round(latest));
+        (round == latest + 1).then_some(Ok(Round(latest)))
+    }
+
+    /// go's verdict, or `None` while the ledger is busy or behind the block.
+    fn attempt(&self, block: &Block, cancelled: &Arc<AtomicBool>) -> Option<Result<(), String>> {
+        let round = block.round.0;
+        let previous = match self.previous(round)? {
+            Ok(previous) => previous,
+            Err(e) => return Some(Err(e)),
+        };
+        let base = LockedBase::new(&self.ledger, previous);
         let check = evaluate_proposal_check_cancellable(&base, block, cancelled);
         if base.is_poisoned() {
             return Some(Err("ledger lock poisoned".into()));
@@ -116,6 +125,22 @@ impl<V: BlockValidator> LedgerValidator<V> {
     }
 }
 
+/// Asks `poll` until it has an answer or nobody wants it any more.
+fn wait_for<T>(
+    cancelled: &AtomicBool,
+    poll: impl Fn() -> Option<Result<T, String>>,
+) -> Result<T, AgreementError> {
+    loop {
+        match poll() {
+            Some(answer) => return answer.map_err(AgreementError::ValidationFailed),
+            None if cancelled.load(Ordering::Acquire) => {
+                return Err(AgreementError::Other("context canceled".into()))
+            }
+            None => std::thread::sleep(POLL_INTERVAL),
+        }
+    }
+}
+
 impl<V: BlockValidator> BlockValidator for LedgerValidator<V> {
     fn validate(&self, block: &Block) -> Result<Box<dyn ValidatedBlock>, AgreementError> {
         self.validate_cancellable(block, &Arc::default())
@@ -126,17 +151,11 @@ impl<V: BlockValidator> BlockValidator for LedgerValidator<V> {
         block: &Block,
         cancelled: &Arc<AtomicBool>,
     ) -> Result<Box<dyn ValidatedBlock>, AgreementError> {
+        // LogicSigs may read the previous block, so it has to be there first.
+        wait_for(cancelled, || self.previous(block.round.0))?;
         let validated = self.inner.validate_cancellable(block, cancelled)?;
-        loop {
-            match self.attempt(block, cancelled) {
-                Some(Ok(())) => return Ok(validated),
-                Some(Err(violation)) => return Err(AgreementError::ValidationFailed(violation)),
-                None if cancelled.load(Ordering::Acquire) => {
-                    return Err(AgreementError::Other("context canceled".into()))
-                }
-                None => std::thread::sleep(POLL_INTERVAL),
-            }
-        }
+        wait_for(cancelled, || self.attempt(block, cancelled))?;
+        Ok(validated)
     }
 
     fn set_prev_timestamp(&self, ts: i64) {

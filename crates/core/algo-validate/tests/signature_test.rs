@@ -913,7 +913,7 @@ fn decoded_lsig_without_l_is_rejected_by_group_and_signature_checks() {
         spec_addrs: Default::default(),
         consensus_version: algo_types::consensus::CONSENSUS_V41.to_string(),
     };
-    let err = algo_validate::verify_transaction_group_cached(&group, &ctx41, &v41, &cache41)
+    let err = algo_validate::verify_transaction_group_cached(&group, &ctx41, &v41, &cache41, None)
         .expect_err("pre-pricing pool admission must reject an orphan LogicSig");
     assert!(err.to_string().contains("has no sig"), "{err}");
 
@@ -923,7 +923,7 @@ fn decoded_lsig_without_l_is_rejected_by_group_and_signature_checks() {
         spec_addrs: Default::default(),
         consensus_version: algo_types::consensus::CONSENSUS_V42.to_string(),
     };
-    let err = algo_validate::verify_transaction_group_cached(&group, &ctx, &v42(), &cache)
+    let err = algo_validate::verify_transaction_group_cached(&group, &ctx, &v42(), &cache, None)
         .expect_err("pool admission must reject an orphan LogicSig");
     // Since #2054 the group-level check runs first (go: `txnGroupBatchPrep`
     // calls `logicSigGroupSizeCheck` before any per-txn signature prep).
@@ -1055,7 +1055,7 @@ fn verify_cached(
     consensus: &ConsensusParams,
 ) -> Result<(), algo_error::AlgoError> {
     let cache = algo_validate::VerifiedTransactionCache::new(100);
-    algo_validate::verify_transaction_group_cached(group, &cache_ctx(), consensus, &cache)
+    algo_validate::verify_transaction_group_cached(group, &cache_ctx(), consensus, &cache, None)
 }
 
 fn v41() -> ConsensusParams {
