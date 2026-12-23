@@ -2612,7 +2612,7 @@ impl SyncOrchestrator {
                                 tracing::warn!(
                                     round = rnd,
                                     error = %e,
-                                    "lookback prefetch fetch failed; prefetching stops,                                      the sequential download fetches the rest"
+                                    "lookback prefetch fetch failed; prefetching stops, the sequential download fetches the rest"
                                 );
                             }
                         }
@@ -2995,7 +2995,7 @@ impl SyncOrchestrator {
             let Some(blkdata) = blkdata.filter(|b| !b.is_empty()) else {
                 return Err(AlgoError::Ledger {
                     message: format!(
-                        "lookback window incomplete: block {round} is not stored, cannot                          advance the ledger from round {tracker_round} to the catchpoint                          round {catchpoint_round}"
+                        "lookback window incomplete: block {round} is not stored, cannot advance the ledger from round {tracker_round} to the catchpoint round {catchpoint_round}"
                     ),
                 });
             };
@@ -4574,7 +4574,7 @@ fn sum_account_balances_by_status(
     ) -> rusqlite::Result<(i64, i64, i64)> {
         let cmp = if inclusive_hi { "<=" } else { "<" };
         let mut stmt = conn.prepare(&format!(
-            "SELECT data FROM accountbase WHERE data IS NOT NULL              AND rowid >= ?1 AND rowid {cmp} ?2"
+            "SELECT data FROM accountbase WHERE data IS NOT NULL AND rowid >= ?1 AND rowid {cmp} ?2"
         ))?;
         let mut rows = stmt.query(rusqlite::params![lo, hi])?;
         let (mut online_sum, mut offline_sum, mut nopart_sum) = (0i64, 0i64, 0i64);
@@ -8548,6 +8548,103 @@ mod tests {
         };
         let (plain, compared) = tokio::join!(tokio::spawn(bad(false)), tokio::spawn(bad(true)));
         plain.and(compared).unwrap();
+    }
+
+    /// What the replay says of a stored block that is gone, damaged or does
+    /// not apply, and of a block file that is behind the ledger. The ledger
+    /// stays at the last round that is good.
+    #[test]
+    fn replay_stops_at_a_damaged_block_store() {
+        let unfunded = |o: &SyncOrchestrator| {
+            let mut block = o.backend.fetch_block(1100).unwrap();
+            let mut stx = algo_types::SignedTransaction::default();
+            stx.txn.txn_type = "pay".into();
+            stx.txn.sender = algo_types::Address([9; 32]);
+            stx.txn.fee = 1_000;
+            stx.txn.first_valid = 1100.into();
+            stx.txn.last_valid = 1100.into();
+            block.payset.push(stx);
+            algo_codec::encode_block(&crate::block_header::with_valid_payout_header(block)).unwrap()
+        };
+        type Damage<'a> = &'a dyn Fn(&SyncOrchestrator) -> Option<Vec<u8>>;
+        let cases: [(&str, u64, Damage, &str, u64); 4] = [
+            (
+                "gone",
+                1100,
+                &|_| None,
+                "lookback window incomplete: block 1100 is not stored, cannot advance the \
+                 ledger from round 1000 to the catchpoint round 1320",
+                1099,
+            ),
+            (
+                "damaged",
+                1100,
+                &|_| Some(vec![0x81]),
+                "decode stored lookback block 1100: ",
+                1099,
+            ),
+            (
+                "unfunded",
+                1100,
+                &|o| Some(unfunded(o)),
+                "lookback-window replay failed at round 1100: ",
+                1099,
+            ),
+            // Without the payment of round 1001 the one of 1321 fails.
+            (
+                "unpaid",
+                1001,
+                &|o| {
+                    let mut block = o.backend.fetch_block(1001).unwrap();
+                    block.payset.clear();
+                    let block = crate::block_header::with_valid_payout_header(block);
+                    Some(algo_codec::encode_block(&block).unwrap())
+                },
+                "block replay failed at round 1321: ",
+                1320,
+            ),
+        ];
+        for (name, at, damage, want, last) in cases {
+            let tag = format!("damage-{name}");
+            let (mut o, dir) = window_orchestrator(&tag, BatchMode::Serve, 0, None, |_| {});
+            let conn = o.open_db().unwrap();
+            let changed = match damage(&o) {
+                None => conn.execute("DELETE FROM blockdb.blocks WHERE rnd = ?1", [at as i64]),
+                Some(data) => conn.execute(
+                    "UPDATE blockdb.blocks SET blkdata = ?2 WHERE rnd = ?1",
+                    rusqlite::params![at as i64, data],
+                ),
+            };
+            assert_eq!(changed.unwrap(), 1);
+            drop(conn);
+            let error = o.run_replay_blocks().unwrap_err().to_string();
+            assert!(error.contains(want), "{name}: {error}");
+            let ledger = crate::sqlite::SqliteLedger::open_with_prefix(&o.config.db_path).unwrap();
+            assert_eq!(ledger.current_round().0, last, "{name}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // The ledger was at 1321 when it was stopped, and there are only
+        // headers from some round on, as after an import.
+        for (from, want) in [
+            (1321, "tracker at round 1321 but blockdb.blocks max is 1320"),
+            (0, "tracker_round=1321 and an empty blockdb"),
+        ] {
+            let tag = format!("behind-{from}");
+            let (mut o, dir) = window_orchestrator(&tag, BatchMode::Serve, 0, None, |_| {});
+            o.run_replay_blocks().unwrap();
+            let conn = o.open_db().unwrap();
+            conn.execute(
+                "UPDATE blockdb.blocks SET blkdata = x'' WHERE rnd >= ?1",
+                [from],
+            )
+            .unwrap();
+            drop(conn);
+            o.state = SyncState::DownloadingLookback;
+            let error = o.run_replay_blocks().unwrap_err().to_string();
+            assert!(error.contains(want), "{error}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// The live-catchup path (`follow_after_sync == false`) keeps the Ok
