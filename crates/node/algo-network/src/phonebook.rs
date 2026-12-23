@@ -597,6 +597,61 @@ mod tests {
         assert_eq!(inner.data["addr1"].recent_connection_times.len(), 1);
     }
 
+    /// go's `TestWaitAndAddConnectionTimeLongtWindow`: each address has its own
+    /// times, and only those older than the window go. The test moves the times
+    /// instead of waiting.
+    #[test]
+    fn connection_times_leave_the_window_one_by_one() {
+        let unit = Duration::from_secs(20);
+        let pb = make_phonebook_with(&["a", "b"], 3, 2 * unit);
+        let times = |addr: &str| {
+            pb.inner.read().unwrap().data[addr]
+                .recent_connection_times
+                .clone()
+        };
+        let pass = |addr: &str, by: Duration| {
+            let mut inner = pb.inner.write().unwrap();
+            for t in &mut inner.data.get_mut(addr).unwrap().recent_connection_times {
+                *t -= by;
+            }
+        };
+        let connect = |addr: &str| {
+            let (known, wait, provisional) = pb.get_connection_wait_time(addr);
+            assert_eq!((known, wait), (true, Duration::ZERO));
+            assert!(pb.update_connection_time(addr, provisional));
+        };
+
+        connect("a");
+        assert_eq!(times("a").len(), 1);
+        pass("a", unit);
+        connect("a");
+        assert_eq!(times("a").len(), 2);
+        pass("a", unit);
+        let before = times("a");
+        connect("a"); // the first one is as old as the window
+        let after = times("a");
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0], before[1]);
+        assert!(after[0] < after[1]);
+
+        connect("b");
+        pass("b", unit);
+        connect("b");
+        connect("b");
+        let before = times("b");
+        assert_eq!(before.len(), 3);
+        let (known, wait, _) = pb.get_connection_wait_time("b");
+        assert!(known && wait > Duration::ZERO && wait <= unit, "{wait:?}");
+        assert_eq!(times("b"), before);
+
+        pass("b", wait); // that is enough for one more
+        let before = times("b");
+        connect("b");
+        let after = times("b");
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[..2], before[1..]);
+    }
+
     #[test]
     fn update_connection_time_expired_provisional() {
         // Test the case where the provisional time has expired and was removed.

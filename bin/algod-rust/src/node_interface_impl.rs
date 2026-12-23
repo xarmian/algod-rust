@@ -6454,23 +6454,26 @@ err
         );
     }
 
-    /// Issue #506 correctness rule 3, mirroring go-algorand's
-    /// `TestLookupAssetResourcesEmptyPageDoesNotError`
-    /// (`../go-algorand/ledger/acctdeltas_test.go`): looking up an address
-    /// with zero asset holdings on a freshly-initialized ledger (no
-    /// committed round yet) must return a valid empty page at round 0,
-    /// not an error.
+    /// go's `TestLookupAssetResourcesEmptyPageDoesNotError`: an address without
+    /// assets gives an empty page at the current round, on a new ledger and
+    /// after blocks.
     #[tokio::test]
-    async fn lookup_assets_empty_page_on_fresh_ledger_does_not_error() {
-        let (adapter, _ledger_arc) = adapter_with_seedable_ledger();
+    async fn lookup_assets_empty_page_does_not_error() {
+        let (adapter, ledger) = adapter_with_seedable_ledger();
         let addr = Address([0x5A; 32]);
-
-        let (records, round) = adapter
-            .lookup_assets(&addr, 0, 100)
-            .await
-            .expect("empty page must not error");
-        assert_eq!(round, 0);
-        assert!(records.is_empty());
+        for round in 0..=6 {
+            if round > 0 {
+                let mut ledger = ledger.lock().unwrap();
+                ledger.begin_block().unwrap();
+                ledger.set_current_round(Round(round));
+                ledger.commit_block().unwrap();
+            }
+            for after in [0, 7] {
+                let page = adapter.lookup_assets(&addr, after, 10).await;
+                let (records, at) = page.expect("an empty page is no error");
+                assert_eq!((records.len(), at), (0, round));
+            }
+        }
     }
 
     // ---- Application resource pagination (issue #505) ----

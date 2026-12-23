@@ -141,7 +141,7 @@ pub const DYNAMIC_FILTER_TIMEOUT_CREDENTIAL_ARRIVAL_HISTORY_IDX: usize = 37;
 // on the dynamic-filter-timeout constants themselves, guarding against a
 // future edit accidentally breaking the relationships the algorithm
 // (`CredentialArrivalHistory::order_statistics`, `player.rs`'s
-// `next_filter_timeout`) depends on.
+// `calculate_filter_timeout`) depends on.
 const _: () = assert!(
     DYNAMIC_FILTER_CREDENTIAL_ARRIVAL_HISTORY == 0
         || DYNAMIC_FILTER_TIMEOUT_CREDENTIAL_ARRIVAL_HISTORY_IDX
@@ -517,39 +517,6 @@ impl Default for CredentialArrivalHistory {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Dynamic filter timeout
-// ---------------------------------------------------------------------------
-
-/// Computes the dynamic filter timeout based on the credential arrival history.
-///
-/// If the history is not yet full, or the feature is not enabled, returns
-/// `None` and the caller should fall back to the static filter timeout.
-///
-/// The computation:
-/// 1. Take the 95th percentile of the credential arrival history.
-/// 2. Add the grace interval.
-/// 3. Clamp to at least the lower bound.
-///
-/// This function always computes the timeout if the history is full, regardless
-/// of whether dynamic filter timeout is enabled in consensus. The caller
-/// decides whether to use the result based on `params.dynamic_filter_timeout`.
-pub fn dynamic_filter_timeout(history: &CredentialArrivalHistory) -> Option<Duration> {
-    if DYNAMIC_FILTER_CREDENTIAL_ARRIVAL_HISTORY == 0 {
-        return None;
-    }
-
-    if !history.is_full() {
-        return None;
-    }
-
-    let target = history.order_statistics(DYNAMIC_FILTER_TIMEOUT_CREDENTIAL_ARRIVAL_HISTORY_IDX);
-    let timeout = target + DYNAMIC_FILTER_TIMEOUT_GRACE_INTERVAL;
-    let timeout = timeout.max(DYNAMIC_FILTER_TIMEOUT_LOWER_BOUND);
-
-    Some(timeout)
-}
-
 /// Serde helper for `Duration` — serializes as nanoseconds (u128).
 ///
 /// Deserializes losslessly via u128 to avoid truncation that `Duration::from_nanos(u64)` would cause.
@@ -798,38 +765,6 @@ mod tests {
         assert_eq!(h.order_statistics(4), Duration::from_millis(500));
     }
 
-    // ---- Dynamic filter timeout tests ----
-
-    #[test]
-    fn dynamic_filter_timeout_not_full() {
-        let h = CredentialArrivalHistory::new(DYNAMIC_FILTER_CREDENTIAL_ARRIVAL_HISTORY);
-        assert_eq!(dynamic_filter_timeout(&h), None);
-    }
-
-    #[test]
-    fn dynamic_filter_timeout_clamped_to_lower_bound() {
-        let mut h = CredentialArrivalHistory::new(DYNAMIC_FILTER_CREDENTIAL_ARRIVAL_HISTORY);
-        // Fill with very small values
-        for _ in 0..DYNAMIC_FILTER_CREDENTIAL_ARRIVAL_HISTORY {
-            h.store(Duration::from_millis(10));
-        }
-        let timeout = dynamic_filter_timeout(&h).unwrap();
-        assert_eq!(timeout, DYNAMIC_FILTER_TIMEOUT_LOWER_BOUND);
-    }
-
-    #[test]
-    fn dynamic_filter_timeout_uses_95th_percentile() {
-        let mut h = CredentialArrivalHistory::new(DYNAMIC_FILTER_CREDENTIAL_ARRIVAL_HISTORY);
-        // Fill with increasing values: 100ms, 200ms, ..., 4000ms
-        for i in 0..DYNAMIC_FILTER_CREDENTIAL_ARRIVAL_HISTORY {
-            h.store(Duration::from_millis((i as u64 + 1) * 100));
-        }
-        let timeout = dynamic_filter_timeout(&h).unwrap();
-        // The 95th percentile (index 37) of [100, 200, ..., 4000] is 3800ms
-        // 3800 + 50 grace = 3850ms, which is > 2500ms lower bound
-        assert_eq!(timeout, Duration::from_millis(3850));
-    }
-
     // ---- Freshness tests ----
 
     #[test]
@@ -965,27 +900,6 @@ mod tests {
     fn vote_step_fresh_always_propagates_late() {
         // Steps >= late are always propagated
         assert!(vote_step_fresh("test", Step(5), LATE).is_ok());
-    }
-
-    // ---- Dynamic filter timeout computation with full history ----
-
-    #[test]
-    fn dynamic_filter_timeout_large_values_above_lower_bound() {
-        let mut h = CredentialArrivalHistory::new(DYNAMIC_FILTER_CREDENTIAL_ARRIVAL_HISTORY);
-        for _ in 0..DYNAMIC_FILTER_CREDENTIAL_ARRIVAL_HISTORY {
-            h.store(Duration::from_millis(5000));
-        }
-        let timeout = dynamic_filter_timeout(&h).unwrap();
-        // 5000 + 50 = 5050ms, which is > 2500ms lower bound
-        assert_eq!(timeout, Duration::from_millis(5050));
-    }
-
-    #[test]
-    fn dynamic_filter_timeout_zero_capacity_returns_none() {
-        // When DYNAMIC_FILTER_CREDENTIAL_ARRIVAL_HISTORY is 0 there's no dynamic timeout
-        // We can't test this directly since it's a constant. Instead test empty history.
-        let h = CredentialArrivalHistory::new(DYNAMIC_FILTER_CREDENTIAL_ARRIVAL_HISTORY);
-        assert_eq!(dynamic_filter_timeout(&h), None);
     }
 
     // ---- History window: oldest entries are replaced when full ----

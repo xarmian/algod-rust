@@ -1168,16 +1168,8 @@ mod tests {
     //   bound) against the real `make_proposals`/`make_votes` entry points:
     //   see `make_proposals_gracefully_skips_all_failing_accounts_at_scale`
     //   and `make_votes_gracefully_skips_all_failing_accounts_at_scale`.
-    // * **Event-shape happy path** (Go lines 196-232: `make_proposals`
-    //   returning `VoteVerified`+`PayloadVerified` pairs, `make_votes`
-    //   returning only `VoteVerified`) — requires a full fixture stack
-    //   (seeded block factory, online-account ledger entries, per-round
-    //   seeds, registered VRF+OTS signing keys) so the pseudonode can
-    //   produce credentials and signatures that verify. Without that,
-    //   the tests pass vacuously on empty event lists and miss the
-    //   regressions they would otherwise catch. Deferred to follow-up
-    //   alongside the simulate / player-permutation infrastructure
-    //   (DOC-21 §3.4 / §3.6) which builds the same stack.
+    // * **Event-shape happy path** (Go lines 196-232) needs real keys and is in
+    //   `tests/pseudonode_test.rs`.
     // * **`participationKeys = nil` retention** (Go test lines 432-436):
     //   the Go test relies on `nil` vs empty-slice distinction to verify
     //   that clearing `participationKeys` is NOT re-populated on a
@@ -1419,26 +1411,6 @@ mod tests {
             "no participant had a usable seed, so no proposal should be produced"
         );
     }
-
-    // Go test scenarios at lines 196-212 (`make_proposals` returns
-    // `VoteVerified` + `PayloadVerified` pairs) and 214-232 (`make_votes`
-    // returns only `VoteVerified`) would need a full happy-path fixture
-    // to be meaningful: a seeded `StubBlockFactory::set_block`, per-round
-    // `StubLedger::set_account` entries with online stake (so
-    // `membership_from_ledger` succeeds), per-round seeds, and registered
-    // `AccountSigningKeys` (VRF + OTS) so the pseudonode can produce
-    // credentials and signatures that `verify_vote_from_ledger` accepts.
-    // Without all of that, `assemble_block` returns `RoundStale` and
-    // `create_proposals` / `create_votes` exit before emitting anything —
-    // so an "events-empty-is-acceptable" assertion would pass vacuously
-    // and miss the exact regressions the test is supposed to catch.
-    //
-    // Building that fixture stack is out of scope for this test-port task
-    // (TASK-65 is sized "s"); it is a natural follow-up under the
-    // player-permutation / simulate work in DOC-21 §3.4 / §3.6, which
-    // brings the same infrastructure in for the broader state-machine
-    // test matrix. See the top-of-block "Scenarios intentionally NOT
-    // ported" list — this entry is captured there.
 
     // -- Seed derivation / seed proof (issue #469) ----------------------
     //
