@@ -102,7 +102,7 @@ fn pq_failure_texts_match_go_on_the_pool_path() {
             consensus_version: protocol.to_string(),
         };
         let cache = VerifiedTransactionCache::new(16);
-        let cached = verify_transaction_group_cached(&group, &context, &consensus, &cache)
+        let cached = verify_transaction_group_cached(&group, &context, &consensus, &cache, None)
             .err()
             .map(text)
             .unwrap_or_default();

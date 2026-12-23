@@ -30,6 +30,7 @@ pub mod rules;
 pub mod signature;
 pub mod verified_txn_cache;
 
+pub use algo_avm::logicsig_context::SigBlockSource;
 pub use alive::{block_alive, block_alive_with_genesis, txn_dead_message};
 pub use batch_verify::{BatchVerifier, BatchVerifierConfig, BatchVerifyRequest};
 pub use block::{

@@ -88,7 +88,7 @@ pub use apply::{
     BoxBudgetState, GroupCreatedResources, GroupEffects, GroupInfo, InnerApplyData, MoveContext,
 };
 pub use archive_replay::{replay_archived_tail, ArchiveReplay};
-pub use avm_context::{type_enum, GroupTxidCache, LedgerAvmContext};
+pub use avm_context::{type_enum, GroupTxidCache, LedgerAvmContext, LedgerHeaders};
 pub use block_header::{
     compute_load, make_next_block_header, next_block_protocol, next_bonus, next_congestion_tax,
 };

@@ -4861,7 +4861,9 @@ byte \"open\"
         };
         broken.sig[0] ^= 0xFF;
         let group = vec![broken.clone()];
-        assert!(verify_transaction_group_cached(&group, &context, &consensus, &cache).is_err());
+        assert!(
+            verify_transaction_group_cached(&group, &context, &consensus, &cache, None).is_err()
+        );
         assert_eq!(
             cache
                 .get_unverified_transaction_groups(&[group], &context)
@@ -4876,7 +4878,9 @@ byte \"open\"
             ..broken
         };
         let group = vec![fixed];
-        assert!(verify_transaction_group_cached(&group, &context, &consensus, &cache).is_ok());
+        assert!(
+            verify_transaction_group_cached(&group, &context, &consensus, &cache, None).is_ok()
+        );
         assert!(
             cache
                 .get_unverified_transaction_groups(&[group], &context)
@@ -4911,7 +4915,9 @@ byte \"open\"
             ..Default::default()
         };
         let group = vec![broken_stx];
-        assert!(verify_transaction_group_cached(&group, &context, &consensus, &cache).is_err());
+        assert!(
+            verify_transaction_group_cached(&group, &context, &consensus, &cache, None).is_err()
+        );
         assert_eq!(
             cache
                 .get_unverified_transaction_groups(&[group], &context)
@@ -4932,7 +4938,9 @@ byte \"open\"
             ..Default::default()
         };
         let group = vec![good_stx];
-        assert!(verify_transaction_group_cached(&group, &context, &consensus, &cache).is_ok());
+        assert!(
+            verify_transaction_group_cached(&group, &context, &consensus, &cache, None).is_ok()
+        );
         assert!(
             cache
                 .get_unverified_transaction_groups(&[group], &context)
@@ -4975,7 +4983,7 @@ byte \"open\"
             ..Default::default()
         };
         let group = vec![stx];
-        let err = verify_transaction_group_cached(&group, &context, &consensus, &cache)
+        let err = verify_transaction_group_cached(&group, &context, &consensus, &cache, None)
             .expect_err("a rejecting LogicSig program must fail verification");
         assert!(err.to_string().contains("rejected"));
         assert_eq!(
@@ -5008,7 +5016,9 @@ byte \"open\"
             ..Default::default()
         };
         let group = vec![stx];
-        assert!(verify_transaction_group_cached(&group, &context, &consensus, &cache).is_ok());
+        assert!(
+            verify_transaction_group_cached(&group, &context, &consensus, &cache, None).is_ok()
+        );
         assert!(
             cache
                 .get_unverified_transaction_groups(&[group], &context)
@@ -5046,7 +5056,9 @@ byte \"open\"
             ..Default::default()
         };
         let group = vec![stx];
-        assert!(verify_transaction_group_cached(&group, &context, &consensus, &cache).is_err());
+        assert!(
+            verify_transaction_group_cached(&group, &context, &consensus, &cache, None).is_err()
+        );
         assert_eq!(
             cache
                 .get_unverified_transaction_groups(&[group], &context)
@@ -5069,7 +5081,9 @@ byte \"open\"
             ..Default::default()
         };
         let group = vec![stx];
-        assert!(verify_transaction_group_cached(&group, &context, &consensus, &cache).is_ok());
+        assert!(
+            verify_transaction_group_cached(&group, &context, &consensus, &cache, None).is_ok()
+        );
         assert!(
             cache
                 .get_unverified_transaction_groups(&[group], &context)

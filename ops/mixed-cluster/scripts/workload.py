@@ -102,6 +102,20 @@ WAIT_TIMEOUT_CONFIRM_POLLS = 10
 # cluster.  `goal clerk compile` appends the program's ls-scheme address.
 SALTED_PROGRAM_ADDR_RE = re.compile(r"\(salted: ([A-Z2-7]{58})\)")
 P26_TRUE_TEAL = "#pragma version 10\nint 1\n"
+# What a LogicSig can read of the ledger (issue #2929).
+P26_HEADERS_TEAL = """#pragma version 10
+txn FirstValidTime
+int 1700000000
+>
+txn FirstValid
+int 1
+-
+block BlkSeed
+len
+int 32
+==
+&&
+"""
 P26_FALSE_TEAL = "#pragma version 10\nint 0\n"
 # Looks up the sender's holding of the asset id in Assets[0]; called with the
 # app's own id there, so an opted-in sender holds that id as an APP.  go
@@ -1099,7 +1113,10 @@ class Workload:
           through the Rust node, all committed (blockcompare then checks
           every node applied them alike); a falcon-512 and an ml-dsa-87 payment
           below the scheme's extra min fees and a rejecting ls program are
-          refused with the same message by both nodes.
+          refused with the same message by both nodes;
+        * #2929: a program account whose LogicSig reads the headers of earlier
+          blocks (`txn FirstValidTime`, `block BlkSeed`) pays once through
+          each node.
 
         * #2544 (issue #2698 item 6): a VALID heartbeat (signed with go-node-1's
           participation key by algo-hb-proof) grouped with an app creation is
@@ -1159,6 +1176,16 @@ class Workload:
             go_want="... cannot look up <sender>'s app {} as an asset".format(app),
         )
 
+    def salted_program(self, name, source):
+        """Compiles a program: (source file, compiled file, address of its
+        ls-scheme account)."""
+        teal, tok = self.put_text(name + ".teal", source), "{}/{}.tok".format(WORK_DIR, name)
+        rc, out = self.env.goal("clerk compile {} -o {}".format(teal, tok))
+        m = SALTED_PROGRAM_ADDR_RE.search(out) if rc == 0 else None
+        if not m:
+            raise ScenarioAbort("goal clerk compile printed no salted address (rc={}): {}".format(rc, out[-200:]))
+        return teal, tok, m.group(1)
+
     def p26_sig_schemes(self):
         dest = self.actors["B"]
         fee = self.pq_fee()
@@ -1166,13 +1193,7 @@ class Workload:
             key, addr = self.salted_account("p26_" + tag, scheme)
             self.pay_through_each_node("p26_{}_pay_via_".format(tag), "p26_" + tag,
                                        self.salted_signer(key, addr, dest, fee))
-        true_teal = self.put_text("p26_true.teal", P26_TRUE_TEAL)
-        true_tok = "{}/p26_true.tok".format(WORK_DIR)
-        rc, out = self.env.goal("clerk compile {} -o {}".format(true_teal, true_tok))
-        m = SALTED_PROGRAM_ADDR_RE.search(out) if rc == 0 else None
-        if not m:
-            raise ScenarioAbort("goal clerk compile printed no salted address (rc={}): {}".format(rc, out[-200:]))
-        ls_addr = m.group(1)
+        true_teal, true_tok, ls_addr = self.salted_program("p26_true", P26_TRUE_TEAL)
         for tag, scheme in P26_DELEGATING_SCHEMES:
             key, addr = self.salted_account("p26_dl_" + tag, scheme)
             lsig = "{}/p26_dl_{}.lsig".format(WORK_DIR, tag)
@@ -1184,12 +1205,17 @@ class Workload:
                 return self.env.goal("clerk send -f {} -t {} -a {} --fee {} --note {} -L {} -o {}".format(
                     addr, dest, PQ_PAY_AMOUNT, fee, self.note(op), lsig, signed))
             self.pay_through_each_node("p26_dl_{}_pay_via_".format(tag), "p26_dl_" + tag, delegated)
-        self.fund(ls_addr, 2000000)
+        headers_teal, _, headers_addr = self.salted_program("p26_headers", P26_HEADERS_TEAL)
+        for tag, teal, addr in (("ls", true_teal, ls_addr), ("ls_headers", headers_teal, headers_addr)):
+            self.fund(addr, 2000000)
 
-        def salted_program(op, unsigned, signed):
-            return self.env.goal("clerk send --from-program {} --salted -t {} -a {} --fee {} --note {} -o {}".format(
-                true_teal, dest, PQ_PAY_AMOUNT, fee, self.note(op), signed))
-        self.pay_through_each_node("p26_ls_pay_via_", "p26_ls", salted_program)
+            def from_program(op, unsigned, signed, teal=teal):
+                # A few rounds back, so that every node has the block before.
+                first = max(2, self.env.current_round() - 3)
+                return self.env.goal(
+                    "clerk send --from-program {} --salted -t {} -a {} --fee {} --firstvalid {} --note {} -o {}".format(
+                        teal, dest, PQ_PAY_AMOUNT, fee, first, self.note(op), signed))
+            self.pay_through_each_node("p26_{}_pay_via_".format(tag), "p26_" + tag, from_program)
         # Rejections: the falcon-512 surcharge (one extra min fee) unpaid, the
         # ml-dsa-87 one (four extra) paid one min fee short, and an ls program that rejects.
         for tag, scheme, low_fee in (

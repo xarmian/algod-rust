@@ -107,7 +107,7 @@ fn sig_scheme_cases_match_go_on_the_pool_path() {
             consensus_version: protocol.to_string(),
         };
         let cache = VerifiedTransactionCache::new(16);
-        let cached = verify_transaction_group_cached(&group, &context, &consensus, &cache)
+        let cached = verify_transaction_group_cached(&group, &context, &consensus, &cache, None)
             .err()
             .map(|e| text(&group[0], e))
             .unwrap_or_default();

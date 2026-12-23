@@ -438,6 +438,27 @@ func (c *chain) changes(good bookkeeping.Block) {
 		return tx
 	}()))
 	more("part of a group", group(c.pay(3, 4, 1), c.pay(3, 4, 1))[:1])
+	// Logic signatures that read the headers of earlier blocks.
+	prev, err := c.l.BlockHdr(good.Round() - 1)
+	must(err)
+	reads := func(name string, first basics.Round, source string) {
+		ops, err := logic.AssembleString("#pragma version 7\n" + source)
+		must(err)
+		tx := c.pay(3, 4, 1)
+		tx.FirstValid = first
+		s := transactions.SignedTxn{Txn: tx, Lsig: transactions.LogicSig{Logic: ops.Program, Sig: keys[3].Sign(logic.Program(ops.Program))}}
+		blk := c.next([][]transactions.SignedTxn{{s}})
+		write(row{Name: "logic signature: " + name, Block: b64(protocol.Encode(&blk)), Error: c.verdict(blk)})
+	}
+	last := prev.Round
+	reads("time", last+1, fmt.Sprintf("txn FirstValidTime; int %d; ==", prev.TimeStamp))
+	reads("another time", last+1, fmt.Sprintf("txn FirstValidTime; int %d; ==", prev.TimeStamp+1))
+	reads("no round before the first", 1, "txn FirstValidTime; pop; int 1")
+	reads("seed", last+1, fmt.Sprintf("int %d; block BlkSeed; byte 0x%x; ==", last, prev.Seed[:]))
+	reads("another seed", last+1, fmt.Sprintf("int %d; block BlkSeed; byte 0x%x; ==", last-1, prev.Seed[:]))
+	reads("time of an old block", last+1, "int 1; block BlkTimestamp; int 1700000000; >")
+	reads("round of the block", last+1, fmt.Sprintf("int %d; block BlkTimestamp; pop; int 1", last+1))
+	reads("round 0", last+1, "int 0; block BlkTimestamp; pop; int 1")
 	more("state proof", []transactions.SignedTxn{func() transactions.SignedTxn {
 		tx := transactions.Transaction{Type: protocol.StateProofTx, Header: transactions.Header{
 			Sender: transactions.StateProofSender, FirstValid: 1, LastValid: 900, GenesisHash: c.gen.Hash()}}

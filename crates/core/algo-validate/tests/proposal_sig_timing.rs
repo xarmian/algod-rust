@@ -84,11 +84,13 @@ fn proposal_validation_time() {
 
         let cache = VerifiedTransactionCache::new((n as usize) * 2);
         let t = Instant::now();
-        let cold = validate_block_with_cache(&block, Some(90), "test-v1", &GH, None, Some(&cache));
+        let cold =
+            validate_block_with_cache(&block, Some(90), "test-v1", &GH, None, Some(&cache), None);
         let cold_ms = t.elapsed().as_secs_f64() * 1e3;
         assert!(cold.is_valid, "{:?}", cold.errors.first());
         let t = Instant::now();
-        let warm = validate_block_with_cache(&block, Some(90), "test-v1", &GH, None, Some(&cache));
+        let warm =
+            validate_block_with_cache(&block, Some(90), "test-v1", &GH, None, Some(&cache), None);
         let warm_ms = t.elapsed().as_secs_f64() * 1e3;
         assert!(warm.is_valid);
         println!("PROPOSAL n={n} cold={cold_ms:.1} ms warm_cache={warm_ms:.1} ms");

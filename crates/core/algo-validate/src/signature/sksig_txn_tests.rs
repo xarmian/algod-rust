@@ -698,7 +698,8 @@ fn process_batch_ed25519_salted_key_sig_attribution() {
         consensus_version: "future".into(),
     };
     let cache = VerifiedTransactionCache::new(1000);
-    let run = |g: &[SignedTransaction]| verify_transaction_group_cached(g, &ctx, &proto, &cache);
+    let run =
+        |g: &[SignedTransaction]| verify_transaction_group_cached(g, &ctx, &proto, &cache, None);
     assert!(run(&regular_group).is_ok());
     let err = run(std::slice::from_ref(&bad_ed)).unwrap_err();
     assert_eq!(validation_text(err), algo_error::BATCH_HAS_FAILED_SIGS);

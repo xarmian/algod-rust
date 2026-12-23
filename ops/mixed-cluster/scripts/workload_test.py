@@ -1165,7 +1165,7 @@ class Phase26ScenarioTest(unittest.TestCase):
             for sub in steps[op][0]["submissions"]:
                 self.assertIn("message", sub)
         for prefix in ("p26_f5", "p26_ed", "p26_m4", "p26_m6", "p26_m8", "p26_dl_f1", "p26_dl_f5", "p26_dl_ed",
-                       "p26_dl_m4", "p26_dl_m6", "p26_dl_m8", "p26_ls"):
+                       "p26_dl_m4", "p26_dl_m6", "p26_dl_m8", "p26_ls", "p26_ls_headers"):
             for node in ("go-node-1", "rust-node-4"):
                 op = "{}_pay_via_{}".format(prefix, node)
                 self.assertEqual([(s["outcome"], s["ok"]) for s in steps[op]], [("confirmed", True)], op)
