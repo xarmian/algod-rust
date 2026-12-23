@@ -1,0 +1,299 @@
+// Copyright (C) 2019-2026 Algorand Foundation Ltd.
+// Modifications Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package network
+
+// Writes what go's `wsPeer.readLoop` does with sequences of frames, on a peer of
+// each transport, for crates/node/algo-network/src/frame_reader.rs (issue #2938).
+// In a go-algorand v5.1.2-stable checkout, after `make libsodium`, copy this
+// file to network/zz_read_loop_test.go and run
+//
+//	OUT=<algod-rust>/crates/node/algo-network/tests/fixtures/read_loop_go.jsonl \
+//	  go test ./network -run TestRecordReadLoop -count=1
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/DataDog/zstd"
+	"github.com/stretchr/testify/require"
+
+	"github.com/algorand/go-algorand/config"
+	"github.com/algorand/go-algorand/crypto"
+	"github.com/algorand/go-algorand/logging"
+	"github.com/algorand/go-algorand/network/vpack"
+	"github.com/algorand/go-algorand/protocol"
+	"github.com/algorand/go-algorand/util/metrics"
+)
+
+// recFrame is Hex followed by so many zero bytes.
+type recFrame struct {
+	Hex  string `json:"hex"`
+	Zero int    `json:"zero,omitempty"`
+}
+
+type recMessage struct {
+	Tag    string `json:"tag"`
+	Len    int    `json:"len"`
+	Sha256 string `json:"sha256"`
+}
+
+type recRow struct {
+	Name     string     `json:"name"`
+	P2P      bool       `json:"p2p"`
+	Features uint64     `json:"features"`
+	Pending  bool       `json:"pending"`     // a request waits for its response
+	Sent     int64      `json:"outstanding"` // requests whose response has not come
+	Frames   []recFrame `json:"frames"`
+
+	Read      int               `json:"read"` // frames read when the loop ended
+	Closed    bool              `json:"closed"`
+	Reason    string            `json:"reason,omitempty"`
+	Delivered []recMessage      `json:"delivered"`
+	Sends     []string          `json:"sends"`    // frames for the peer
+	Interest  []string          `json:"interest"` // tags the peer wants, if it said
+	Skips     []string          `json:"skips"`    // digests of MS that the peer has
+	Metrics   map[string]uint64 `json:"metrics"`  // counters that changed
+}
+
+type recConn struct {
+	nopConn
+	frames []recFrame
+	next   int
+	ended  bool
+}
+
+func (c *recConn) NextReader() (int, io.Reader, error) {
+	if c.next == len(c.frames) {
+		c.ended = true
+		return 0, nil, io.EOF
+	}
+	f := c.frames[c.next]
+	c.next++
+	b, err := hex.DecodeString(f.Hex)
+	if err != nil {
+		panic(err)
+	}
+	return 2, io.MultiReader(bytes.NewReader(b), bytes.NewReader(make([]byte, f.Zero))), nil
+}
+
+type recNet struct {
+	GossipNode
+	reason disconnectReason
+}
+
+func (n *recNet) peerRemoteClose(_ *wsPeer, reason disconnectReason) { n.reason = reason }
+
+func recCounters() map[string]uint64 {
+	var buf strings.Builder
+	metrics.DefaultRegistry().WriteMetrics(&buf, "")
+	out := map[string]uint64{}
+	for _, line := range strings.Split(buf.String(), "\n") {
+		name, value, ok := strings.Cut(line, " ")
+		if ok && strings.Contains(name, "_received_") && !strings.Contains(name, "duplicate") &&
+			!strings.Contains(name, "vpack") && !strings.Contains(name, "gs_") {
+			name, _, _ = strings.Cut(name, "{")
+			n, err := strconv.ParseUint(value, 10, 64)
+			if err != nil {
+				panic(err)
+			}
+			out[name] = n
+		}
+	}
+	return out
+}
+
+func recRun(t *testing.T, row *recRow) {
+	conn := &recConn{frames: row.Frames}
+	net := &recNet{}
+	read := make(chan IncomingMessage, 100)
+	wp := &wsPeer{
+		wsPeerCore:               makePeerCore(context.Background(), net, logging.TestingLog(t), read, "", nil, ""),
+		conn:                     conn,
+		features:                 peerFeatureFlag(row.Features),
+		enableVoteCompression:    true,
+		voteCompressionTableSize: 2048,
+	}
+	if row.P2P {
+		wp.peerType = peerTypeP2P
+	} else {
+		wp.incomingMsgFilter = makeMessageFilter(5, 512)
+	}
+	cfg := config.GetDefaultLocal()
+	require.True(t, cfg.EnableOutgoingNetworkMessageFiltering)
+	wp.init(cfg, outgoingMessagesBufferSize)
+	wp.closing = make(chan struct{})
+	if row.Pending {
+		wp.responseChannels[1] = make(chan *Response, 1)
+	}
+	wp.outstandingTopicRequests.Store(row.Sent)
+	initial := wp.sendMessageTag.Load()
+
+	before := recCounters()
+	wp.wg.Add(1)
+	wp.readLoop()
+	row.Metrics = map[string]uint64{}
+	for name, n := range recCounters() {
+		if n != before[name] {
+			row.Metrics[name] = n - before[name]
+		}
+	}
+	row.Read = conn.next
+	row.Closed = !conn.ended
+	if row.Closed {
+		row.Reason = string(net.reason)
+	}
+	row.Delivered = []recMessage{}
+	for len(read) > 0 {
+		m := <-read
+		sum := sha256.Sum256(m.Data)
+		row.Delivered = append(row.Delivered, recMessage{string(m.Tag), len(m.Data), hex.EncodeToString(sum[:])})
+	}
+	row.Sends = []string{}
+	for len(wp.sendBufferHighPrio) > 0 {
+		m := <-wp.sendBufferHighPrio
+		row.Sends = append(row.Sends, hex.EncodeToString(m.data))
+	}
+	require.Empty(t, wp.sendBufferBulk)
+	if tags := wp.sendMessageTag.Load(); tags != initial {
+		row.Interest = []string{}
+		for tag := range *tags {
+			row.Interest = append(row.Interest, string(tag))
+		}
+		slices.Sort(row.Interest)
+	}
+	row.Skips = []string{}
+	for _, f := range row.Frames {
+		b, _ := hex.DecodeString(f.Hex)
+		if f.Zero == 0 && len(b) == 34 && string(b[:2]) == "MS" {
+			var d crypto.Digest
+			copy(d[:], b[2:])
+			if wp.outgoingMsgFilter.CheckDigest(d, false, false) {
+				row.Skips = append(row.Skips, hex.EncodeToString(d[:]))
+			}
+		}
+	}
+}
+
+func TestRecordReadLoop(t *testing.T) {
+	const av, stateful = uint64(pfCompressedVoteVpack), uint64(pfCompressedVoteVpack | pfCompressedVoteVpackStateful256)
+	text := func(tag, data string) recFrame { return recFrame{Hex: hex.EncodeToString([]byte(tag + data))} }
+	sized := func(tag string, n int) recFrame { return recFrame{Hex: hex.EncodeToString([]byte(tag)), Zero: n} }
+
+	raw := protocol.EncodeReflect(sampleVote1)
+	stateless := vpack.NewStatelessEncoder()
+	enc, err := vpack.NewStatefulEncoder(256)
+	require.NoError(t, err)
+	var votes, packed []recFrame // the same votes, compressed without and with state
+	for _, v := range []any{sampleVote1, sampleVote2, sampleVote3} {
+		c, err := stateless.CompressVote(nil, protocol.EncodeReflect(v))
+		require.NoError(t, err)
+		votes = append(votes, text("AV", string(c)))
+		s, err := enc.Compress(nil, c)
+		require.NoError(t, err)
+		packed = append(packed, text("VP", string(s)))
+	}
+	z, err := zstd.Compress(nil, bytes.Repeat([]byte("proposal"), 100))
+	require.NoError(t, err)
+	var hash [8]byte
+	hash[0] = 7 // of no request
+	noRequest := Topics{Topic{key: requestHashKey, data: hash[:]}}.MarshallTopics()
+	tx := text("TX", "t")
+	digest := string(bytes.Repeat([]byte{0xab}, 32))
+
+	var rows []recRow
+	add := func(name string, features uint64, frames ...recFrame) *recRow {
+		rows = append(rows, recRow{Name: name, Features: features, Frames: frames})
+		return &rows[len(rows)-1]
+	}
+	// A last TX shows whether the loop goes on.
+	add("no tag", 0, recFrame{}, tx)
+	add("half a tag", 0, text("T", ""), tx)
+	for _, tag := range append(slices.Clone(protocol.TagList), protocol.DeprecatedTagList...) {
+		name := string(tag)
+		add(name+" empty", stateful, text(name, ""), tx)
+		add(name+" of one byte", stateful, text(name, "x"), tx)
+		if max := int(tag.MaxMessageSize()); max < MaxMessageLength {
+			add(name+" of the largest size", 0, sized(name, max), tx)
+			add(name+" one too large", 0, sized(name, max+1), tx)
+		}
+	}
+	add("unknown tag empty", 0, text("??", ""), tx)
+	add("unknown tag", 0, text("??", "data"), tx)
+	add("unknown tag, large", 0, sized("??", 100000), tx)
+	add("unknown tag, not text", 0, text("\xff\x00", "data"), tx)
+
+	add("raw votes", 0, text("AV", string(raw)), tx)
+	add("raw vote of a peer that compresses", av, text("AV", string(raw)), tx)
+	add("compressed votes", av, append(slices.Clone(votes), tx)...)
+	add("compressed vote without the feature", 0, votes[0], tx)
+	add("cut compressed vote", av, recFrame{Hex: votes[0].Hex[:60]}, tx)
+	add("packed votes", stateful, append(slices.Clone(packed), tx)...)
+	add("packed vote without the feature", av, packed[0], votes[1], tx)
+	add("packed vote with the stateful feature alone", uint64(pfCompressedVoteVpackStateful256), packed[0], tx)
+	add("bad packed vote, then good ones", stateful, text("VP", "\x00"), packed[0], votes[1], tx)
+	add("packed vote, bad one, packed vote", stateful, packed[0], text("VP", "garbage"), packed[1], votes[2], tx)
+	add("abort", stateful, packed[0], text("VP", string([]byte{voteCompressionAbortMessage})), packed[1], votes[1], tx)
+	add("abort without the feature", 0, text("VP", string([]byte{voteCompressionAbortMessage})), tx)
+	add("abort and more", stateful, text("VP", string([]byte{voteCompressionAbortMessage, 0})), tx)
+
+	add("proposal", 0, text("PP", "plain"), tx)
+	add("compressed proposal", 0, text("PP", string(z)), tx)
+	add("cut compressed proposal", 0, text("PP", string(z[:len(z)-3])), tx)
+	add("only the magic", 0, text("PP", string(z[:4])), tx)
+
+	add("the same message twice", 0, tx, tx, text("AV", string(raw)), text("AV", string(raw)))
+	add("the same proposal twice", 0, text("PP", "plain"), text("PP", "plain"), text("VB", "b"), text("VB", "b"))
+	add("the same vote raw and compressed", av, text("AV", string(raw)), votes[0], tx)
+
+	interest := func(tags ...protocol.Tag) recFrame {
+		return text("MI", string(marshallMessageOfInterest(tags)))
+	}
+	add("interest", 0, interest(protocol.AgreementVoteTag, protocol.TxnTag), tx)
+	add("interest twice", 0, interest(protocol.AgreementVoteTag), interest(protocol.TxnTag, protocol.VoteBundleTag), tx)
+	add("interest in nothing", 0, interest(), tx)
+	add("interest in deprecated tags", 0, interest(protocol.PingTag, protocol.TxnTag), tx)
+	add("interest in an unknown tag", 0, interest("??", protocol.TxnTag), tx)
+	add("interest, cut", 0, recFrame{Hex: interest(protocol.TxnTag).Hex[:12]}, tx)
+
+	add("skip", 0, text("MS", digest), tx)
+	add("skip twice", 0, text("MS", digest), text("MS", digest), tx)
+	add("short skip", 0, text("MS", digest[1:]), tx)
+	add("long skip", 0, text("MS", digest+"a"), tx)
+
+	add("response to nothing", 0, tx, text("TS", string(noRequest)), tx)
+	add("late response", 0, text("TS", string(noRequest)), tx).Sent = 1
+	add("late response, and one more", 0, text("TS", string(noRequest)), text("TS", string(noRequest)), tx).Sent = 1
+	add("late response that is no topics", 0, text("TS", "x"), tx).Sent = 1
+	add("response to another request", 0, text("TS", string(noRequest)), tx).Sent = 1
+	rows[len(rows)-1].Pending = true
+	add("responses that were not counted", 0, text("TS", string(noRequest)), text("TS", string(noRequest)), tx).Pending = true
+	add("response that is no topics", 0, text("TS", "x"), tx).Pending = true
+	add("response without a hash", 0, text("TS", string(Topics{Topic{key: "a", data: []byte("b")}}.MarshallTopics())), tx).Pending = true
+
+	f, err := os.Create(os.Getenv("OUT"))
+	require.NoError(t, err)
+	out := json.NewEncoder(f)
+	for _, row := range rows {
+		for _, p2p := range []bool{false, true} {
+			row := row
+			row.P2P = p2p
+			recRun(t, &row)
+			require.NoError(t, out.Encode(row))
+		}
+	}
+	require.NoError(t, f.Close())
+}

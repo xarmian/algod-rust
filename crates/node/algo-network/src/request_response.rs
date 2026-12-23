@@ -152,7 +152,7 @@ pub struct RequestTracker {
     /// `wsPeer.outstandingTopicRequests` (`network/wsPeer.go:175-177`): one
     /// per peer, incremented when a request is handed off to the send queue
     /// ([`mark_request_sent`](Self::mark_request_sent)) and decremented once
-    /// per arriving `TopicMsgResp` response ([`handle_response`](Self::handle_response)),
+    /// per arriving `TopicMsgResp` response,
     /// regardless of whether that particular response's hash is found.
     /// A negative value after decrementing is a protocol violation (the peer
     /// has sent more responses than we've ever requested) ONLY when no
@@ -241,20 +241,15 @@ impl RequestTracker {
         (serialized, hash, rx)
     }
 
-    /// Handle an incoming response message.
+    /// Judges a response before it is read, as go does
+    /// (`network/wsPeer.go`, `lenResponseChannels() == 0`): `Ok(true)` if no
+    /// request waits for one, so it came too late and is discarded.
     ///
-    /// Deserializes the data as Topics, extracts the `RESPONSE_HASH_FIELD`
-    /// (a uvarint-encoded u64), and routes the response to the matching
-    /// pending request.
+    /// # Errors
     ///
-    /// The outstanding-topic-request counter is decremented first. When NO
-    /// request is pending (go: `lenResponseChannels() == 0`) the response is
-    /// not parsed: it is an [`UnrequestedResponse`](RequestResponseError::UnrequestedResponse)
-    /// violation if the counter went negative, otherwise a late reply that is
-    /// silently discarded. With a request pending the counter is not judged;
-    /// if the hash is not found (stale/late response) a warning is logged and
-    /// `Ok(())` is returned, and a missing/undecodable hash field is an error.
-    pub async fn handle_response(&self, data: &[u8]) -> Result<(), RequestResponseError> {
+    /// [`UnrequestedResponse`](RequestResponseError::UnrequestedResponse) if
+    /// there never was a request for it either: the peer has to be dropped.
+    pub async fn discard_unawaited(&self) -> Result<bool, RequestResponseError> {
         // Judge the outstanding-topic-request counter exactly as go does
         // (`network/wsPeer.go:547-556`, `lenResponseChannels() == 0`): the
         // counter is decremented once for every arriving `TopicMsgResp`
@@ -269,25 +264,38 @@ impl RequestTracker {
         // the requests ever counted is a late answer to a request whose wait
         // timed out and is discarded without being parsed.
         //
-        // The `pending` lock is held only for the emptiness check next to the
-        // decrement, never while the (untrusted, peer-supplied) payload is
-        // parsed: a large or malformed reply must not block
+        // The `pending` lock is held only for the emptiness check, never
+        // while the (untrusted, peer-supplied) payload is parsed: a large or malformed reply must not block
         // `prepare_request` / `cancel_request` / `pending_count` or another
         // reply. The check is not atomic with the later lookup (a request can
         // be registered or cancelled in between, and `mark_request_sent` is
         // lock-free), which is harmless: go's `lenResponseChannels()` read
         // (`wsPeer.go:547`) is equally a point-in-time snapshot.
-        {
-            let pending = self.pending.lock().await;
-            let remaining = self.outstanding.fetch_sub(1, Ordering::SeqCst) - 1;
-            if pending.is_empty() {
-                return if remaining < 0 {
-                    Err(RequestResponseError::UnrequestedResponse)
-                } else {
-                    Ok(())
-                };
-            }
+        let unawaited = self.pending.lock().await.is_empty();
+        if !unawaited {
+            return Ok(false);
         }
+        if self.outstanding.fetch_sub(1, Ordering::SeqCst) <= 0 {
+            return Err(RequestResponseError::UnrequestedResponse);
+        }
+        Ok(true)
+    }
+
+    /// Handles the response of a peer: [`discard_unawaited`](Self::discard_unawaited),
+    /// then [`deliver_response`](Self::deliver_response).
+    #[cfg(test)]
+    async fn handle_response(&self, data: &[u8]) -> Result<(), RequestResponseError> {
+        if self.discard_unawaited().await? {
+            return Ok(());
+        }
+        self.deliver_response(data).await
+    }
+
+    /// Counts a response, reads it as Topics, and gives it to the request that
+    /// its `RESPONSE_HASH_FIELD` (a uvarint) names. If there is none, the
+    /// response is stale, which is no error.
+    pub async fn deliver_response(&self, data: &[u8]) -> Result<(), RequestResponseError> {
+        self.outstanding.fetch_sub(1, Ordering::SeqCst);
 
         #[cfg(test)]
         {

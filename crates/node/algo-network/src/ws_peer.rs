@@ -64,11 +64,12 @@ use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tokio_util::sync::CancellationToken;
 
-use crate::compression::{decompress_proposal, zstd_compress_msg};
+use crate::compression::zstd_compress_msg;
 use crate::errors::IdentityError;
 use crate::errors::PeerError;
 use crate::forwarding_policy::ForwardingPolicy;
-use crate::framing::{decode_frame, encode_frame};
+use crate::frame_reader::{Frame, FrameReader, Transport};
+use crate::framing::encode_frame;
 use crate::gossip_node::{Peer, UnicastPeer};
 use crate::handler::Multiplexer;
 use crate::identity::{verify_identity_verification, IdentityChallengeValue, IdentityDedupHook};
@@ -78,20 +79,16 @@ use crate::message_filter::{
     MESSAGE_FILTER_SIZE,
 };
 use crate::metrics::NetworkTagMetrics;
-use crate::msg_of_interest::unmarshal_msg_of_interest;
 use crate::peer_features::{self, PeerFeatureFlags};
 use crate::read_progress::{
     read_deadline_passed, ProgressIo, ReadProgress, PEER_DISCONNECTION_ACK_DURATION,
 };
 use crate::request_response::{
-    encode_uvarint, hash_topics, RequestResponseError, RequestTracker, DEFAULT_REQUEST_TIMEOUT,
-    RESPONSE_HASH_FIELD,
+    encode_uvarint, hash_topics, RequestTracker, DEFAULT_REQUEST_TIMEOUT, RESPONSE_HASH_FIELD,
 };
 use crate::tag::Tag;
 use crate::topics::{Topic, Topics};
-use crate::vpack::{
-    self, StatefulDecoder, StatefulEncoder, VpackError, VOTE_COMPRESSION_ABORT_BYTE,
-};
+use crate::vpack::{self, StatefulEncoder, VOTE_COMPRESSION_ABORT_BYTE};
 use crate::NetworkError;
 
 // ---------------------------------------------------------------------------
@@ -979,9 +976,8 @@ impl PeerHandle {
     /// `connect.rs::try_connect` ([`PeerFeatureFlags::negotiate`]).
     /// The read and write loops below negotiate/apply stateless (`AV`-tag)
     /// and stateful (`VP`-tag) vote compression exactly like the outbound
-    /// tokio-tungstenite path's `read_loop`/`write_loop`, sharing the
-    /// sink-agnostic `decompress_incoming_vote`/`compress_outgoing_vote`
-    /// helpers so the wire behaviour is identical in both directions.
+    /// tokio-tungstenite path's `read_loop`/`write_loop`, sharing
+    /// [`FrameReader`] and `compress_outgoing_vote` so the wire behaviour is identical in both directions.
     #[allow(clippy::too_many_arguments)]
     pub fn new_inbound(
         socket: axum::extract::ws::WebSocket,
@@ -1064,8 +1060,21 @@ impl PeerHandle {
 
         // Read loop: reads from axum WebSocket and dispatches to incoming channel.
         let read_handle = tokio::spawn(async move {
-            let vote_table_size = negotiated_table_size;
-            let mut stateful_decoder: Option<StatefulDecoder> = None;
+            let mut frames = FrameReader {
+                remote_addr: read_addr.clone(),
+                transport: Transport::Ws,
+                features,
+                stateful_vote_enabled: read_stateful_vote_enabled,
+                send_message_tags: read_send_message_tags,
+                outgoing_filter: read_outgoing_filter,
+                incoming_filter,
+                request_tracker: Some(read_request_tracker),
+                metrics: read_network_metrics.clone(),
+                send_vote_abort: Box::new(move || {
+                    let _ = read_send_high_prio_tx.try_send(WriteCommand::VpAbort);
+                }),
+                decoder: None,
+            };
             let mut read_progress = read_progress;
             // whether the previous iteration handled a data message (see `resume`)
             let mut handled_data = false;
@@ -1092,66 +1101,11 @@ impl PeerHandle {
                         match msg {
                             Some(Ok(axum::extract::ws::Message::Binary(data))) => {
                                 handled_data = true;
-                                if let Ok((mut tag, payload)) = crate::framing::decode_frame(&data) {
-                                    // Issue #1425: count received bytes/
-                                    // messages by tag, mirroring the
-                                    // outbound read loop's identical
-                                    // placement right after a successful
-                                    // `decode_frame`.
-                                    if let Some(ref m) = read_network_metrics {
-                                        m.ws.record_received(tag, payload.len() as u64 + 2);
-                                    }
-
-                                    // go-algorand compresses every proposal
-                                    // broadcast unconditionally at wsnet 2.2
-                                    // (`msgBroadcaster.preparePeerData`,
-                                    // network/wsNetwork.go:1471) and decides
-                                    // decompression purely on the zstd magic
-                                    // (network/msgCompressor.go:206).  Inbound
-                                    // peers therefore *must* decompress PP here
-                                    // too, or every Go-sourced proposal reaches
-                                    // agreement as raw zstd and gets the peer
-                                    // disconnected — issue #478.
-                                    let payload = if tag == Tag::ProposalPayload {
-                                        match decompress_proposal(payload) {
-                                            Ok(d) => d,
-                                            Err(e) => {
-                                                tracing::warn!(
-                                                    addr = %read_addr,
-                                                    error = %e,
-                                                    "inbound read loop: PP decompression failed"
-                                                );
-                                                break;
-                                            }
-                                        }
-                                    } else {
-                                        payload.to_vec()
-                                    };
-
-                                    // --- vpack vote (de)compression: VP
-                                    // (stateful) and AV (stateless) tags.
-                                    // Shares the exact same logic as the
-                                    // outbound path's `read_loop` via
-                                    // `decompress_incoming_vote`.
-                                    let wire_tag = tag;
-                                    let payload = match decompress_incoming_vote(
-                                        &mut tag,
-                                        payload,
-                                        features,
-                                        vote_table_size,
-                                        &mut stateful_decoder,
-                                        &read_stateful_vote_enabled,
-                                        &read_send_high_prio_tx,
-                                        &read_addr,
-                                    ) {
-                                        Some(p) => p,
-                                        None => continue,
-                                    };
-
-                                    // go counts it before a VP becomes an AV.
-                                    if let Some(ref m) = read_network_metrics {
-                                        m.ws.record_received_uncompressed(wire_tag, payload.len() as u64 + 2);
-                                    }
+                                let (tag, payload) = match frames.handle(&data).await {
+                                    Frame::Deliver(tag, payload) => (tag, payload),
+                                    Frame::Skip => continue,
+                                    Frame::Disconnect => break,
+                                };
 
                                     // --- NI (NetIDVerification) handling (issue #1445) ---
                                     // Message 3 of go's netidentity exchange
@@ -1227,96 +1181,6 @@ impl PeerHandle {
                                         continue;
                                     }
 
-                                    // --- MI (MsgOfInterest) handling ---
-                                    if tag == Tag::MsgOfInterest {
-                                        match unmarshal_msg_of_interest(&payload) {
-                                            Ok(new_tags) => {
-                                                *read_send_message_tags.write().await = new_tags;
-                                            }
-                                            Err(e) => {
-                                                tracing::warn!(
-                                                    addr = %read_addr,
-                                                    error = %e,
-                                                    "inbound read loop: bad MI message, disconnecting"
-                                                );
-                                                read_closing.cancel();
-                                                break;
-                                            }
-                                        }
-                                        continue;
-                                    }
-
-                                    // --- MsgDigestSkip handling ---
-                                    // The peer is telling us it already has a
-                                    // message with this digest; remember that
-                                    // in our outgoing filter so a later
-                                    // broadcast doesn't re-send it. Reference:
-                                    // Go's handleFilterMessage() in wsPeer.go.
-                                    if tag == Tag::MsgDigestSkip {
-                                        if let Some(ref of) = read_outgoing_filter {
-                                            if payload.len() == 32 {
-                                                let mut digest = [0u8; 32];
-                                                digest.copy_from_slice(&payload);
-                                                of.check_digest(&digest, true, true);
-                                            } else {
-                                                tracing::warn!(
-                                                    addr = %read_addr,
-                                                    size = payload.len(),
-                                                    "inbound read loop: bad MsgDigestSkip size"
-                                                );
-                                            }
-                                        }
-                                        continue;
-                                    }
-
-                                    // --- Request/response correlation ---
-                                    // go's read loop is the same for both
-                                    // directions: a `TopicMsgResp` answers one
-                                    // of this side's requests, and one with no
-                                    // request outstanding drops the peer
-                                    // (`disconnectUnexpectedTopicResp`,
-                                    // `network/wsPeer.go:547-556`; issue #2727).
-                                    if tag == Tag::TopicMsgResp {
-                                        match read_request_tracker.handle_response(&payload).await {
-                                            Ok(()) => {}
-                                            Err(RequestResponseError::UnrequestedResponse) => {
-                                                tracing::warn!(
-                                                    addr = %read_addr,
-                                                    "inbound read loop: peer sent TopicMsgResp with no                                                      matching outstanding request, disconnecting"
-                                                );
-                                                read_closing.cancel();
-                                                break;
-                                            }
-                                            Err(e) => {
-                                                tracing::warn!(
-                                                    addr = %read_addr,
-                                                    error = %e,
-                                                    "inbound read loop: failed to handle TopicMsgResp"
-                                                );
-                                            }
-                                        }
-                                        continue;
-                                    }
-
-                                    // --- Incoming dedup ---
-                                    // For dedup-safe tags (AV, TX), drop
-                                    // messages already seen by this network's
-                                    // incoming filter rather than handing them
-                                    // to the multiplexer for reprocessing.
-                                    if dedup_safe_tag(&tag) && !payload.is_empty() {
-                                        if let Some(ref inf) = incoming_filter {
-                                            if inf.check_incoming_message(&tag, &payload, true, true)
-                                            {
-                                                tracing::trace!(
-                                                    addr = %read_addr,
-                                                    tag = %tag,
-                                                    "inbound read loop: dropping incoming duplicate"
-                                                );
-                                                continue;
-                                            }
-                                        }
-                                    }
-
                                     let now_ns = std::time::SystemTime::now()
                                         .duration_since(std::time::UNIX_EPOCH)
                                         .unwrap_or_default()
@@ -1335,15 +1199,15 @@ impl PeerHandle {
                                     if incoming_tx.send(incoming).await.is_err() {
                                         break;
                                     }
-                                }
+
                             }
                             Some(Ok(axum::extract::ws::Message::Close(_))) | None => {
                                 tracing::info!(addr = %read_addr, "inbound peer disconnected");
                                 break;
                             }
                             Some(Ok(axum::extract::ws::Message::Text(_))) => {
-                                // a data message (go drops the peer for it elsewhere)
-                                handled_data = true;
+                                tracing::error!(addr = %read_addr, "a text message, disconnecting");
+                                break;
                             }
                             Some(Ok(_)) => { /* Ping/Pong — ignore */ }
                             Some(Err(e)) => {
@@ -1354,6 +1218,8 @@ impl PeerHandle {
                     }
                 }
             }
+            // go `readLoopCleanup`: the connection ends with its read loop
+            read_closing.cancel();
         });
 
         let write_closing = closing.clone();
@@ -1507,7 +1373,7 @@ async fn write_inbound_data_message(
         }
     }
 
-    if outgoing_filter_suppresses(&sm.msg, outgoing_filter) {
+    if outgoing_filter_suppresses(&sm.msg.tag, &sm.msg.payload, outgoing_filter) {
         return Ok(());
     }
     let vote_compressed = if tag == Tag::AgreementVote
@@ -1585,28 +1451,21 @@ async fn send_vp_abort_axum(
     }
 }
 
-/// Returns `true` if `msg` should be suppressed rather than sent, because the
-/// outgoing filter shows the peer has already told us (via a prior
-/// `MsgDigestSkip`) that it has this exact dedup-safe (`AV`/`TX`) message.
-///
-/// Mirrors the outgoing-dedup check in [`process_write_command`] (used by
-/// the outbound/`tokio-tungstenite` write loop) for the inbound/axum write
-/// loop, which has its own implementation since axum's `WebSocket` sink is a
-/// different type.  Reference: Go's `writeNonBlock()` in `wsPeer.go`.
-fn outgoing_filter_suppresses(
-    msg: &OutgoingMessage,
+/// Whether the filter of a peer, which its `MS` messages fill, has a message, so
+/// that it is not sent (go `writeNonBlock`). `innerBroadcast` makes a digest for
+/// every broadcast message of at least `messageFilterSize` bytes; unicast writes
+/// carry a zero digest.
+pub fn outgoing_filter_suppresses(
+    tag: &Tag,
+    payload: &[u8],
     outgoing_filter: &Option<Arc<MessageFilter>>,
 ) -> bool {
-    let Some(of) = outgoing_filter else {
+    let Some(filter) = outgoing_filter else {
         return false;
     };
-    // go `innerBroadcast`: the digest is computed for every broadcast message of
-    // at least `messageFilterSize` bytes; unicast writes carry a zero digest.
-    if !digest_filtered_tag(&msg.tag) || msg.payload.len() < MESSAGE_FILTER_SIZE {
-        return false;
-    }
-    let digest = generate_message_digest(&msg.tag, &msg.payload);
-    of.check_digest(&digest, false, false)
+    digest_filtered_tag(tag)
+        && payload.len() >= MESSAGE_FILTER_SIZE
+        && filter.check_digest(&generate_message_digest(tag, payload), false, false)
 }
 
 /// Encode an outgoing message for an inbound (server-side) peer connection.
@@ -2099,192 +1958,6 @@ impl PeerHandle {
     }
 }
 
-// ---------------------------------------------------------------------------
-// read_loop
-// ---------------------------------------------------------------------------
-
-/// Applies vpack vote (de)compression to a just-decoded incoming frame.
-///
-/// Sink-agnostic (pure over `tag`/`payload`/decoder state) so it can be
-/// shared between the tokio-tungstenite outbound `read_loop` and the
-/// axum-based inbound read loop (`PeerHandle::new_inbound`) — the two
-/// connection types use different WebSocket sink/stream types, but the
-/// vpack wire logic itself does not touch the sink at all (a stateful
-/// decode failure or a received abort byte only needs to flip
-/// `stateful_vote_enabled` and best-effort-enqueue a
-/// [`WriteCommand::VpAbort`] for the corresponding write loop to send,
-/// which both write loops already drain from `send_high_prio_tx`).
-///
-/// `tag` is mutated in place: a decoded stateful (`VP`) vote is re-tagged
-/// to `AgreementVote` so downstream dispatch (MI/dedup/multiplexer) sees a
-/// normal decoded vote, mirroring go-algorand's
-/// `wsPeerMsgCodec.decompress()` (`network/msgCompressor.go`).
-///
-/// Returns `Some(payload)` — the (possibly decompressed) payload to
-/// continue dispatching — or `None` if the caller should drop this
-/// message and `continue` its read loop (a control frame, or decompression
-/// is currently disabled for this connection).
-#[allow(clippy::too_many_arguments)]
-fn decompress_incoming_vote(
-    tag: &mut Tag,
-    payload: Vec<u8>,
-    features: PeerFeatureFlags,
-    vote_table_size: u32,
-    stateful_decoder: &mut Option<StatefulDecoder>,
-    stateful_vote_enabled: &Arc<AtomicBool>,
-    send_high_prio_tx: &mpsc::Sender<WriteCommand>,
-    remote_addr: &str,
-) -> Option<Vec<u8>> {
-    let (result, need_abort) = decompress_incoming_vote_core(
-        tag,
-        payload,
-        features,
-        vote_table_size,
-        stateful_decoder,
-        stateful_vote_enabled,
-        remote_addr,
-    );
-    if need_abort {
-        let _ = send_high_prio_tx.try_send(WriteCommand::VpAbort);
-    }
-    result
-}
-
-/// Sink/channel-agnostic core of [`decompress_incoming_vote`]: applies vpack
-/// vote (de)compression to a just-decoded incoming frame without touching
-/// any transport-specific abort-signaling channel.
-///
-/// Factored out so a transport other than the `WriteCommand`-based
-/// WS-gossip write loop (e.g. `bin/algod-rust`'s P2P `/algorand-ws/2.2.0`
-/// stream — see `crates/node/algo-p2p`'s issue #925 — which has no
-/// `WriteCommand` type of its own) can reuse the exact same
-/// stateless/stateful vpack state machine and disable-on-abort semantics,
-/// sending the abort control frame on whatever channel/sink type it has
-/// when this returns `need_abort: true`.
-///
-/// Returns `(payload_to_dispatch, need_abort)`:
-/// * `payload_to_dispatch` mirrors [`decompress_incoming_vote`]'s return
-///   value — `Some` with the (possibly decompressed) payload to continue
-///   dispatching, `None` if the caller should drop this message.
-/// * `need_abort` is `true` exactly when a stateful decode/init failure
-///   just disabled `stateful_vote_enabled` for this connection and the
-///   caller must send a `VP` + [`VOTE_COMPRESSION_ABORT_BYTE`] control
-///   frame to the peer — mirroring [`compress_outgoing_vote`]'s identical
-///   `need_abort` contract on the encode side.
-///
-/// Mirrors go-algorand's `wsPeerMsgCodec.decompress()` (`network/msgCompressor.go`).
-pub fn decompress_incoming_vote_core(
-    tag: &mut Tag,
-    payload: Vec<u8>,
-    features: PeerFeatureFlags,
-    vote_table_size: u32,
-    stateful_decoder: &mut Option<StatefulDecoder>,
-    stateful_vote_enabled: &Arc<AtomicBool>,
-    remote_addr: &str,
-) -> (Option<Vec<u8>>, bool) {
-    if *tag == Tag::VotePacked {
-        // A VP frame is either a control message (the single-byte abort
-        // signal) or a stateful-vpack-compressed vote. Either way it never
-        // reaches the normal dispatch pipeline below with tag VP — it's
-        // either dropped here or re-tagged to AV once decoded.
-        if payload.len() == 1 && payload[0] == VOTE_COMPRESSION_ABORT_BYTE {
-            tracing::info!(
-                peer = %remote_addr,
-                "read_loop: received VP abort message, disabling stateful vote compression"
-            );
-            stateful_vote_enabled.store(false, Ordering::Release);
-            return (None, false);
-        }
-
-        if !stateful_vote_enabled.load(Ordering::Acquire) {
-            tracing::debug!(
-                peer = %remote_addr,
-                "read_loop: dropping VP message, stateful decompression disabled"
-            );
-            return (None, false);
-        }
-
-        if stateful_decoder.is_none() {
-            match StatefulDecoder::new(vote_table_size) {
-                Ok(dec) => *stateful_decoder = Some(dec),
-                Err(e) => {
-                    tracing::warn!(
-                        peer = %remote_addr,
-                        error = %e,
-                        "read_loop: failed to init stateful vote decoder, disabling"
-                    );
-                    stateful_vote_enabled.store(false, Ordering::Release);
-                    return (None, true);
-                }
-            }
-        }
-        let dec = stateful_decoder
-            .as_mut()
-            .expect("stateful_decoder just initialized above");
-
-        let stateless = match dec.decompress(&payload) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(
-                    peer = %remote_addr,
-                    error = %e,
-                    "read_loop: stateful vote decompression failed, disabling"
-                );
-                stateful_vote_enabled.store(false, Ordering::Release);
-                return (None, true);
-            }
-        };
-
-        match vpack::decompress_vote(&stateless) {
-            Ok(raw) => {
-                tracing::debug!(
-                    peer = %remote_addr,
-                    vp_len = payload.len(),
-                    stateless_len = stateless.len(),
-                    raw_len = raw.len(),
-                    "read_loop: received stateful (VP) vote compression"
-                );
-                // Re-tag as AV so downstream dispatch (MI/dedup/
-                // multiplexer) sees a normal decoded vote.
-                *tag = Tag::AgreementVote;
-                (Some(raw), false)
-            }
-            Err(e) => {
-                tracing::warn!(
-                    peer = %remote_addr,
-                    error = %e,
-                    "read_loop: stateless vote decompression failed after stateful, disabling"
-                );
-                stateful_vote_enabled.store(false, Ordering::Release);
-                (None, true)
-            }
-        }
-    } else if *tag == Tag::AgreementVote
-        && features.contains(PeerFeatureFlags::COMPRESSED_VOTE_VPACK)
-        && !payload.is_empty()
-    {
-        match vpack::decompress_vote(&payload) {
-            Ok(raw) => (Some(raw), false),
-            Err(VpackError::LikelyUncompressed(_)) => {
-                // Peer claims avvpack support but sent a plain
-                // uncompressed vote; pass it through silently
-                // (matches Go's `ErrLikelyUncompressed` handling).
-                (Some(payload), false)
-            }
-            Err(e) => {
-                tracing::warn!(
-                    peer = %remote_addr,
-                    error = %e,
-                    "read_loop: vote decompress error, passing through raw"
-                );
-                (Some(payload), false)
-            }
-        }
-    } else {
-        (Some(payload), false)
-    }
-}
-
 /// [`read_loop_with_progress`] without a read deadline (the tests that drive
 /// the loop over a bare `WebSocketStream<TcpStream>`).
 #[allow(clippy::too_many_arguments)]
@@ -2376,9 +2049,21 @@ async fn read_loop_with_progress<St>(
     St: futures_util::Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>>
         + Unpin,
 {
-    // vpack decompression state, owned exclusively by this task.
-    let vote_table_size = peer_features::stateful_table_size(features);
-    let mut stateful_decoder: Option<StatefulDecoder> = None;
+    let mut frames = FrameReader {
+        remote_addr: remote_addr.clone(),
+        transport: Transport::Ws,
+        features,
+        stateful_vote_enabled,
+        send_message_tags,
+        outgoing_filter: outgoing_filter.clone(),
+        incoming_filter,
+        request_tracker,
+        metrics: network_metrics.clone(),
+        send_vote_abort: Box::new(move || {
+            let _ = send_high_prio_tx.try_send(WriteCommand::VpAbort);
+        }),
+        decoder: None,
+    };
     // whether the previous iteration handled a data message (see `resume`)
     let mut handled_data = false;
 
@@ -2439,97 +2124,14 @@ async fn read_loop_with_progress<St>(
                     *lpt = Instant::now();
                 }
 
-                // Decode the frame: first 2 bytes = tag, rest = payload.
-                // `tag` is mutable because VP (stateful-vpack-compressed
-                // vote) frames get re-tagged to AV once decompressed below.
-                let (mut tag, payload) = match decode_frame(&data) {
-                    Ok(tp) => tp,
-                    Err(e) => {
-                        tracing::warn!(
-                            peer = %remote_addr,
-                            error = %e,
-                            "read_loop: invalid frame"
-                        );
-                        // Drop the message but keep the connection (matches Go behaviour
-                        // for unknown tags — it increments unkMessageCount and continues).
-                        continue;
+                let (tag, payload) = match frames.handle(&data).await {
+                    Frame::Deliver(tag, payload) => (tag, payload),
+                    Frame::Skip => continue,
+                    Frame::Disconnect => {
+                        closing.cancel();
+                        return;
                     }
                 };
-
-                // Issue #1425: count received bytes/messages by tag as soon
-                // as the frame is decoded, before any decompression — go
-                // does the equivalent right after reading the raw frame
-                // (`networkReceivedBytesByTag.Add(string(tag[:]),
-                // uint64(len(msg.Data)+2))`, `+2` for the tag prefix).
-                if let Some(ref m) = network_metrics {
-                    m.ws.record_received(tag, payload.len() as u64 + 2);
-                }
-
-                // Decompress PP payloads that carry the zstd frame magic.
-                //
-                // This deliberately does NOT consult the negotiated
-                // `ppzstd` peer feature.  go-algorand compresses *every*
-                // proposal broadcast unconditionally once the wsnet
-                // protocol version is 2.2 —
-                // `network/wsNetwork.go:1471` ("Compress proposals -- all
-                // proposals are compressed as of wsnet 2.2") runs in
-                // `msgBroadcaster.preparePeerData`, before any per-peer
-                // feature check, and the per-peer codec explicitly does
-                // not implement outgoing PP compression
-                // (`network/msgCompressor.go:94`).  Correspondingly Go's
-                // receive path always installs the PP decompressor
-                // (`c.ppdec = zstdProposalDecompressor{}` at
-                // `network/msgCompressor.go:281`) and decides purely on
-                // the magic bytes (`decompress`, msgCompressor.go:206).
-                //
-                // Gating this on the feature flag meant every proposal
-                // from a Go peer that dialed us (inbound connections never
-                // negotiate features) arrived as raw zstd, failed the
-                // msgpack decode in `agreement::demux`, and got the peer
-                // disconnected — issue #478.
-                let payload = if tag == Tag::ProposalPayload {
-                    match decompress_proposal(payload) {
-                        Ok(decompressed) => decompressed,
-                        Err(e) => {
-                            tracing::warn!(
-                                peer = %remote_addr,
-                                error = %e,
-                                "read_loop: decompression failed for PP"
-                            );
-                            closing.cancel();
-                            return;
-                        }
-                    }
-                } else {
-                    payload.to_vec()
-                };
-
-                // --- vpack vote (de)compression: VP (stateful) and AV
-                // (stateless) tags. Mirrors go-algorand's
-                // `wsPeerMsgCodec.decompress()` (`network/msgCompressor.go`).
-                // Shared with the axum-based inbound read loop (`new_inbound`)
-                // via `decompress_incoming_vote` — see that function's docs.
-                let wire_tag = tag;
-                let payload = match decompress_incoming_vote(
-                    &mut tag,
-                    payload,
-                    features,
-                    vote_table_size,
-                    &mut stateful_decoder,
-                    &stateful_vote_enabled,
-                    &send_high_prio_tx,
-                    &remote_addr,
-                ) {
-                    Some(p) => p,
-                    None => continue,
-                };
-
-                // Issue #1425: post-decompression byte count, before a VP becomes an AV. Go:
-                // `networkReceivedUncompressedBytesByTag.Add(string(msg.Tag),
-                // uint64(len(msg.Data)+2))`.
-                if let Some(ref m) = network_metrics {
-                    m.ws.record_received_uncompressed(wire_tag, payload.len() as u64 + 2);
-                }
 
                 if tag == Tag::NetIDVerification {
                     if refuse_identity_messages {
@@ -2546,98 +2148,7 @@ async fn read_loop_with_progress<St>(
                     continue;
                 }
 
-                // Handle MI (MsgOfInterest) messages: update the send filter.
-                if tag == Tag::MsgOfInterest {
-                    match unmarshal_msg_of_interest(&payload) {
-                        Ok(new_tags) => {
-                            // Applied here and not through the send queue, as
-                            // go's `handleMessageOfInterest` does: the queue
-                            // may be full, and the last filter wins.
-                            *send_message_tags.write().await = new_tags;
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                peer = %remote_addr,
-                                error = %e,
-                                "read_loop: bad MI message, disconnecting"
-                            );
-                            closing.cancel();
-                            return;
-                        }
-                    }
-                    continue;
-                }
-
-                // --- (a) MsgDigestSkip handling ---
-                // A peer is telling us not to send messages with this digest.
-                // Reference: Go's handleFilterMessage() in wsPeer.go.
-                if tag == Tag::MsgDigestSkip {
-                    if let Some(ref of) = outgoing_filter {
-                        if payload.len() == 32 {
-                            let mut digest = [0u8; 32];
-                            digest.copy_from_slice(&payload);
-                            of.check_digest(&digest, true, true);
-                        } else {
-                            tracing::warn!(
-                                peer = %remote_addr,
-                                size = payload.len(),
-                                "read_loop: bad MsgDigestSkip size"
-                            );
-                        }
-                    }
-                    continue;
-                }
-
-                // --- (b) Incoming dedup ---
-                // For dedup-safe tags (AV, TX), check the incoming filter.
-                if dedup_safe_tag(&tag) && !payload.is_empty() {
-                    if let Some(ref inf) = incoming_filter {
-                        if inf.check_incoming_message(&tag, &payload, true, true) {
-                            tracing::trace!(
-                                peer = %remote_addr,
-                                tag = %tag,
-                                "read_loop: dropping incoming duplicate"
-                            );
-                            continue;
-                        }
-                    }
-                }
-
-                // --- (c) Request/response correlation ---
-                // TopicMsgResp messages are routed to the RequestTracker.
-                if tag == Tag::TopicMsgResp {
-                    if let Some(ref rt) = request_tracker {
-                        match rt.handle_response(&payload).await {
-                            Ok(()) => {}
-                            Err(RequestResponseError::UnrequestedResponse) => {
-                                // Mirrors go's `disconnectUnexpectedTopicResp`
-                                // (`network/wsPeer.go:547-556`): the peer has
-                                // sent more TS/TopicMsgResp responses than we
-                                // have ever requested from it — a protocol
-                                // violation. Tear down the connection instead
-                                // of continuing to read from it (issue #1429).
-                                tracing::warn!(
-                                    peer = %remote_addr,
-                                    "read_loop: peer sent TopicMsgResp with no \
-                                     matching outstanding request, disconnecting"
-                                );
-                                closing.cancel();
-                                return;
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    peer = %remote_addr,
-                                    error = %e,
-                                    "read_loop: failed to handle TopicMsgResp"
-                                );
-                            }
-                        }
-                        continue;
-                    }
-                    // If no request_tracker, fall through to normal dispatch.
-                }
-
-                // --- (d) Multiplexer dispatch ---
+                // --- Multiplexer dispatch ---
                 if let Some(ref mux) = multiplexer {
                     let now_ns = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -2652,7 +2163,7 @@ async fn read_loop_with_progress<St>(
                         peer_sender.clone(),
                     );
 
-                    // --- (e) Filter notification ---
+                    // --- Filter notification ---
                     // For dedup-safe tags with large payloads, compute the
                     // digest and add it to our outgoing filter. In a full
                     // network implementation this would also broadcast a
@@ -3237,8 +2748,7 @@ where
 ///
 /// `pub` (not just `pub(crate)`): reused as-is by `bin/algod-rust`'s P2P
 /// `/algorand-ws/2.2.0` stream write path (issue #925), which has no
-/// `WriteCommand`/sink type of its own — see [`decompress_incoming_vote_core`]'s
-/// doc comment for the read-side counterpart of this same reuse.
+/// `WriteCommand`/sink type of its own. The read side shares [`FrameReader`].
 pub fn compress_outgoing_vote(
     payload: &[u8],
     vote_table_size: u32,
@@ -3417,9 +2927,11 @@ async fn keepalive_loop(
 mod tests {
     use super::*;
     use crate::compression::{is_zstd_compressed, zstd_decompress, MAX_DECOMPRESSED_MESSAGE_SIZE};
+    use crate::framing::decode_frame;
     use crate::framing::encode_frame;
     use crate::msg_of_interest::marshal_msg_of_interest;
     use crate::tag::Tag;
+    use crate::vpack::StatefulDecoder;
     use futures_util::{SinkExt, StreamExt};
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
@@ -6831,8 +6343,7 @@ mod tests {
             filter.check_digest(&generate_message_digest(&tag, &payload), true, false);
         }
         let of = Some(filter);
-        let suppresses =
-            |tag| outgoing_filter_suppresses(&OutgoingMessage::new(tag, payload.clone()), &of);
+        let suppresses = |tag| outgoing_filter_suppresses(&tag, &payload, &of);
         assert!(suppresses(Tag::VoteBundle));
         assert!(!suppresses(Tag::TopicMsgResp));
         assert!(!suppresses(Tag::UniEnsBlockReq));

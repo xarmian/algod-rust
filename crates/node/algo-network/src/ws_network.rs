@@ -4695,7 +4695,7 @@ mod tests {
     /// - **Read direction** (client → server, exercising the new inbound
     ///   read loop): the client's already-verified outbound `write_loop`
     ///   (PR #915) stateful-compresses the vote to a `VP` frame; only a
-    ///   correct inbound `decompress_incoming_vote` wiring can recover the
+    ///   correct inbound `FrameReader` wiring can recover the
     ///   original bytes for the `CaptureHandler` to observe.
     /// - **Write direction** (server → client, exercising the new inbound
     ///   write loop): `net.broadcast` sends the vote to the inbound peer's

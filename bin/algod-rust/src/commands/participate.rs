@@ -7990,6 +7990,13 @@ pub async fn run(
         ..Default::default()
     };
 
+    // both transports filter alike
+    let outgoing_message_filter = net_config
+        .enable_outgoing_network_message_filtering
+        .then_some((
+            net_config.outgoing_message_filter_bucket_count,
+            net_config.outgoing_message_filter_bucket_size,
+        ));
     let gossip_node = Arc::new(WebsocketNetwork::new(net_config, phonebook.clone()));
 
     // -------------------------------------------------------------------
@@ -8443,6 +8450,9 @@ pub async fn run(
                         dns_bootstrap_override,
                         &node_config,
                     ),
+                    outgoing_message_filter,
+                    max_message_read_duration:
+                        algo_network::read_progress::MAX_MESSAGE_READ_DURATION,
                 },
                 hybrid_identity.as_ref().map(|identity| {
                     Arc::new(dual_gossip_node::LegIdentityDedupHook::new(
@@ -11165,6 +11175,8 @@ mod tests {
             enable_gossip_service: true,
             disable_v22_protocol: false,
             dns_bootstrap: None,
+            outgoing_message_filter: Some((3, 128)),
+            max_message_read_duration: algo_network::read_progress::MAX_MESSAGE_READ_DURATION,
         })
         .await
         .expect("P2P transport starts");

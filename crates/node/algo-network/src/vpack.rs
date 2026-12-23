@@ -69,10 +69,9 @@
 //! The inbound (axum-based `PeerHandle::new_inbound`) path negotiates and
 //! applies the same stateless/stateful compression and abort handshake as
 //! the outbound path (issue #817), sharing the sink-agnostic
-//! `decompress_incoming_vote`/`compress_outgoing_vote` helpers in
+//! `FrameReader` and the `compress_outgoing_vote` helper in
 //! `ws_peer.rs` — see that constructor's doc comment for the negotiation
-//! flow. The separate `algo-p2p` libp2p gossip transport remains
-//! unwired.
+//! flow. So do the streams of the libp2p transport (issue #925).
 //!
 //! # Wire format
 //!

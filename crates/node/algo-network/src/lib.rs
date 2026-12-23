@@ -32,6 +32,7 @@ pub mod errors;
 pub mod fair_queue;
 pub mod fd_limits;
 pub mod forwarding_policy;
+pub mod frame_reader;
 pub mod framing;
 pub mod handler;
 pub mod handshake;

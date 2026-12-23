@@ -1204,6 +1204,8 @@ mod tests {
                 enable_gossip_service: true,
                 disable_v22_protocol: false,
                 dns_bootstrap: None,
+                outgoing_message_filter: Some((3, 128)),
+                max_message_read_duration: algo_network::read_progress::MAX_MESSAGE_READ_DURATION,
             }
         }
 
@@ -1323,6 +1325,8 @@ mod tests {
                 enable_gossip_service: true,
                 disable_v22_protocol: false,
                 dns_bootstrap: None,
+                outgoing_message_filter: Some((3, 128)),
+                max_message_read_duration: algo_network::read_progress::MAX_MESSAGE_READ_DURATION,
             }
         }
 
