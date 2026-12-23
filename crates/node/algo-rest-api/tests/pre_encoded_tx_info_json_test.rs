@@ -56,7 +56,9 @@ fn info(txn: SignedTransaction) -> PreEncodedTxInfo {
 }
 
 fn json_of(i: &PreEncodedTxInfo) -> Value {
-    serde_json::to_value(i).expect("serializes")
+    let msgpack = algo_codec::to_vec_named_str_preserving(i).expect("serializes");
+    let json = algo_rest_api::block_json::msgpack_to_go_json(&msgpack).expect("is msgpack");
+    serde_json::from_slice(&json).expect("is JSON")
 }
 
 fn base_txn(ty: TxnType) -> Transaction {
@@ -318,41 +320,6 @@ fn rendering_is_total_for_non_utf8_text_and_max_integers() {
 }
 
 #[test]
-fn json_round_trips_through_deserialize() {
-    let mut t = base_txn(TxnType::Appl);
-    t.approval_program = Some(ByteBuf::from(vec![1, 2, 3]));
-    t.app_arguments = Some(vec![Some(ByteBuf::from(vec![0xaa]))]);
-    let s = SignedTransaction {
-        txn: t,
-        sig: [7u8; 64],
-        ..SignedTransaction::default()
-    };
-    let mut i = info(s.clone());
-    i.logs = Some(vec![vec![1, 2, 3], vec![0xff]]);
-    let text = serde_json::to_string(&i).unwrap();
-    let back: PreEncodedTxInfo = serde_json::from_str(&text).unwrap();
-    assert_eq!(back.txn, s);
-    assert_eq!(back.logs, i.logs);
-    assert_eq!(serde_json::to_string(&back).unwrap(), text);
-}
-
-#[test]
-fn older_serde_form_json_still_deserializes() {
-    let s = SignedTransaction {
-        txn: base_txn(TxnType::Pay),
-        ..SignedTransaction::default()
-    };
-    let old = serde_json::json!({
-        "txn": serde_json::to_value(&s).unwrap(),
-        "pool-error": "",
-        "logs": [[1, 2, 3]],
-    });
-    let back: PreEncodedTxInfo = serde_json::from_value(old).unwrap();
-    assert_eq!(back.txn, s);
-    assert_eq!(back.logs, Some(vec![vec![1, 2, 3]]));
-}
-
-#[test]
 fn msgpack_branch_keeps_binary_logs_and_a_plain_signed_txn() {
     let plain = SignedTransaction {
         txn: base_txn(TxnType::Pay),
@@ -403,9 +370,6 @@ fn msgpack_branch_keeps_binary_logs_and_a_plain_signed_txn() {
     let plain_bytes = rmp_serde::to_vec_named(&plain).unwrap();
     let plain_tree = rmpv::decode::read_value(&mut &plain_bytes[..]).unwrap();
     assert_eq!(get("txn"), plain_tree, "remaining fields keep their bytes");
-    let back: PreEncodedTxInfo = rmp_serde::from_slice(&bytes).unwrap();
-    assert_eq!(back.txn, plain);
-    assert_eq!(back.logs, i.logs);
 }
 
 #[test]

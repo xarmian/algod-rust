@@ -28,12 +28,13 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
 use algo_ledger::participation::{ParticipationID, ParticipationRecord, StateProofKeys};
-use algo_ledger::StateDelta;
+use algo_ledger::{StateDelta, StateDeltaSubset};
 use algo_rest_api::models::{SimulateRequest, SimulateResponse};
 use algo_rest_api::node::{
     AccountLookup, AppResourceLookup, AppResourceWithIDs, ApplicationLookup, AssetLookup,
     AssetResourceLookup, AssetResourceWithIDs, BuildVersion, CatchupStartResult, NodeError,
-    NodeInterface, NodeStatus, PeerInfo, ProtocolSwitchInfo, SupplyInfo, TxnWithStatus,
+    NodeInterface, NodeStatus, PeerInfo, ProtocolSwitchInfo, SupplyInfo, TxnGroupDeltaWithIds,
+    TxnWithStatus,
 };
 use algo_rest_api::router::{build_router, TokenConfig};
 use algo_types::{
@@ -52,7 +53,7 @@ const V41: &str = algo_types::consensus::CONSENSUS_V41;
 struct FaultNode {
     mode: String,
     /// What the pool of mode `full` holds: a call, its answer's apply data too,
-    /// a config and a payment.
+    /// a config and a payment. Then the transaction of round 5's group.
     pool: Vec<SignedTransaction>,
     genesis_hash: Digest,
     build: BuildVersion,
@@ -113,6 +114,15 @@ impl FaultNode {
             page.truncate(1);
         }
         (page, more)
+    }
+
+    /// The rounds with a group, and the id of its transaction.
+    fn groups(&self) -> impl Iterator<Item = (u64, Digest)> {
+        let [_, config, payment, inner] = &self.pool[..] else {
+            panic!("the pool data holds four transactions");
+        };
+        let id = |txn: &SignedTransaction| algo_codec::compute_txn_id(&txn.txn);
+        [(3, id(payment)), (4, id(config)), (5, id(inner))].into_iter()
     }
 
     fn header(round: u64) -> BlockHeader {
@@ -388,9 +398,7 @@ impl NodeInterface for FaultNode {
         if !self.is("full") {
             return Ok(None);
         }
-        let [call, config, _] = &self.pool[..] else {
-            panic!("the pool holds three transactions");
-        };
+        let (call, config) = (&self.pool[0], &self.pool[1]);
         let mut create = call.clone();
         create.txn.application_id = 0;
         let mut configured = TxnWithStatus::new(call.clone(), 4, String::new());
@@ -410,7 +418,7 @@ impl NodeInterface for FaultNode {
     }
     async fn get_pending_txns_from_pool(&self) -> Result<Vec<SignedTransaction>, NodeError> {
         self.fail()?;
-        Ok(self.pool.clone())
+        Ok(self.pool.iter().take(3).cloned().collect())
     }
     fn enable_developer_api(&self) -> bool {
         !self.is("status")
@@ -446,15 +454,51 @@ impl NodeInterface for FaultNode {
         self.fail()?;
         Ok((Vec::new(), LATEST))
     }
-    async fn simulate(&self, _request: SimulateRequest) -> Result<SimulateResponse, NodeError> {
+    async fn simulate(&self, request: SimulateRequest) -> Result<SimulateResponse, NodeError> {
+        if self.is("full") {
+            let txns = request.txn_groups[0].txns.len();
+            return Ok(full::simulation(&self.pool, txns).into());
+        }
         if self.is("wrong") {
             let text = "expected 1 transaction group, got 0";
             return Err(NodeError::BadRequest(text.to_string()));
         }
         Err(boom())
     }
-    async fn get_state_delta_for_round(&self, _round: u64) -> Result<StateDelta, NodeError> {
-        Err(NodeError::NotFound(BOOM.to_string()))
+    async fn get_state_delta_for_round(&self, round: u64) -> Result<StateDelta, NodeError> {
+        full::delta(round)
+            .filter(|_| self.is("full"))
+            .ok_or_else(|| NodeError::NotFound(BOOM.to_string()))
+    }
+    async fn get_txn_group_delta(&self, id: &Digest) -> Result<StateDeltaSubset, NodeError> {
+        if !self.is("full") {
+            return Err(NodeError::NotImplemented("get_txn_group_delta"));
+        }
+        self.groups()
+            .find(|(_, txn)| txn == id)
+            .and_then(|(round, _)| full::delta(round))
+            .map(StateDeltaSubset::from)
+            .ok_or_else(|| {
+                let id = data_encoding::BASE32_NOPAD.encode(&id.0);
+                NodeError::NotFound(format!("unable to find delta for id: {id}"))
+            })
+    }
+    async fn get_txn_group_deltas_for_round(
+        &self,
+        round: u64,
+    ) -> Result<Vec<TxnGroupDeltaWithIds>, NodeError> {
+        if !self.is("full") {
+            return Err(NodeError::NotImplemented("get_txn_group_deltas_for_round"));
+        }
+        let delta = full::delta(round).ok_or_else(|| {
+            NodeError::NotFound(format!("round {round} not found in txnGroupDeltaTracer"))
+        })?;
+        let group = self.groups().find(|(r, _)| *r == round);
+        let delta = group.map(|(_, id)| TxnGroupDeltaWithIds {
+            ids: vec![data_encoding::BASE32_NOPAD.encode(&id.0)],
+            delta: delta.into(),
+        });
+        Ok(delta.into_iter().collect())
     }
     async fn list_participation_keys(&self) -> Result<Vec<ParticipationRecord>, NodeError> {
         self.refuse()?;
@@ -567,6 +611,13 @@ impl NodeInterface for FaultNode {
 /// The data of the oracle's mode `full`.
 mod full {
     use super::*;
+    use algo_ledger::simulation::{
+        AppInitialState, AvmValueTrace, ExecTraceConfig, OpcodeTraceUnit, ProgramTrace,
+        ResourcesInitialStates, ResultEvalOverrides, SimulationResult, StateChange,
+        StateChangeKind, StateChangeOp, TransactionTrace, TxnGroupResult, TxnResult,
+        UnnamedResourcesAccessed,
+    };
+    use algo_ledger::state_delta::*;
     use algo_types::{
         AccountStatus, AppLocalState, AppParams, AssetHolding, AssetParams, StateSchema, TealValue,
     };
@@ -682,6 +733,402 @@ mod full {
             row(4, 0, true, false),
             row(5, 0, false, false),
         ]
+    }
+
+    /// The oracle's `fullDelta`.
+    pub fn delta(round: u64) -> Option<StateDelta> {
+        let mut delta = StateDelta {
+            hdr: Some(BlockHeader {
+                round: Round(round),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let deleted = || AppResourceRecord {
+            aidx: 3,
+            ..Default::default()
+        };
+        match round {
+            9 => {}
+            5 => {
+                delta.accts.app_resources = vec![deleted()];
+                for key in [&b"b"[..], b"\xff", b"a\xff", b"a", b"ab", b""] {
+                    delta.kv_mods.insert(key.to_vec(), Default::default());
+                }
+                for i in [10, 2, 200, 1] {
+                    let included = IncludedTransactions {
+                        last_valid: Round(0),
+                        intra: i.into(),
+                    };
+                    delta.txids.insert(Digest(address(i).0), included);
+                    for (sender, lease) in [(3, i), (i, 3)] {
+                        let lease = Txlease {
+                            sender: address(sender),
+                            lease: address(lease).0,
+                        };
+                        delta.txleases.insert(lease, Round(i.into()));
+                    }
+                    let creatable = ModifiedCreatable {
+                        ndeltas: -1,
+                        ..Default::default()
+                    };
+                    delta.creatables.insert(i.into(), creatable);
+                }
+            }
+            4 => {
+                delta.accts.accts = vec![BalanceRecord {
+                    addr: address(1),
+                    account_data: Default::default(),
+                }];
+                let mut gone = deleted();
+                gone.addr = address(1);
+                (gone.params.deleted, gone.state.deleted) = (true, true);
+                let mut empty = deleted();
+                empty.aidx = 4;
+                empty.params.params = Some(Default::default());
+                empty.state.local_state = Some(Default::default());
+                delta.accts.app_resources = vec![gone, empty];
+                let mut asset = AssetResourceRecord {
+                    aidx: 5,
+                    ..Default::default()
+                };
+                asset.params.params = Some(Default::default());
+                asset.holding.holding = Some(Default::default());
+                delta.accts.asset_resources = vec![asset];
+                let empty_box = KvValueDelta {
+                    data: Some(Vec::new()),
+                    old_data: Some(vec![1]),
+                };
+                delta.kv_mods.insert(b"bx:".to_vec(), empty_box);
+                delta.creatables.insert(4, Default::default());
+            }
+            3 => everything(&mut delta),
+            _ => return None,
+        }
+        Some(delta)
+    }
+
+    fn everything(delta: &mut StateDelta) {
+        delta.hdr = Some(BlockHeader {
+            round: Round(3),
+            branch: address(1).0,
+            prev512: first(2).unwrap(),
+            seed: address(3).0,
+            txn_commitment: address(4).0,
+            txn256: address(5).0,
+            txn512: first(6).unwrap(),
+            timestamp: 7,
+            genesis_id: "fault<".to_string(),
+            genesis_hash: address(8).0,
+            proposer: address(9),
+            fees_collected: 10,
+            bonus: 11,
+            proposer_payout: 12,
+            fee_sink: address(13),
+            rewards_pool: address(14),
+            rewards_level: 15,
+            rewards_rate: 16,
+            rewards_residue: 17,
+            rewards_recalculation_round: Round(18),
+            current_protocol: V41.to_string(),
+            next_protocol: "next".to_string(),
+            next_protocol_approvals: 19,
+            next_protocol_vote_before: Round(20),
+            next_protocol_switch_on: Round(21),
+            upgrade_propose: "prop".to_string(),
+            upgrade_delay: 22,
+            upgrade_approve: true,
+            txn_counter: 23,
+            state_proof_tracking: Some(rmpv::Value::Map(vec![(
+                0.into(),
+                rmpv::Value::Map(vec![
+                    ("n".into(), 26.into()),
+                    ("t".into(), 25.into()),
+                    ("v".into(), rmpv::Value::Binary(vec![24])),
+                ]),
+            )])),
+            expired_participation_accounts: Some(vec![address(27)]),
+            absent_participation_accounts: Some(vec![address(28)]),
+            ..Default::default()
+        });
+        (delta.state_proof_next, delta.prev_timestamp) = (Round(26), 6);
+        delta.accts.accts = vec![BalanceRecord {
+            addr: address(1),
+            account_data: LedgercoreAccountData {
+                base: AccountBaseData {
+                    status: 1,
+                    micro_algos: 5000,
+                    rewards_base: 7,
+                    rewarded_micro_algos: 9,
+                    auth_addr: address(6),
+                    incentive_eligible: true,
+                    total_app_schema: schema(8, 10),
+                    total_extra_app_pages: 1,
+                    total_app_params: 2,
+                    total_app_local_states: 3,
+                    total_asset_params: 4,
+                    total_assets: 5,
+                    total_boxes: 6,
+                    total_box_bytes: 7,
+                    last_proposed: Round(8),
+                    last_heartbeat: Round(9),
+                },
+                voting: VotingData {
+                    vote_id: address(3).0,
+                    selection_id: address(4).0,
+                    state_proof_id: first(5).unwrap(),
+                    vote_first_valid: Round(11),
+                    vote_last_valid: Round(12),
+                    vote_key_dilution: 13,
+                },
+            },
+        }];
+        let teal = |value_type, bytes: &[u8], uint| TealValueRecord {
+            value_type,
+            bytes: bytes.to_vec(),
+            uint,
+        };
+        delta.accts.app_resources = vec![AppResourceRecord {
+            aidx: 3,
+            addr: address(1),
+            params: AppParamsDelta {
+                params: Some(AppParamsRecord {
+                    approval_program: vec![8, 0x81, 1],
+                    clear_state_program: vec![8, 0x81, 1],
+                    global_state: [(b"k\xff".to_vec(), teal(1, b"v\xff", 0))].into(),
+                    local_state_schema: schema(1, 2),
+                    global_state_schema: schema(3, 4),
+                    extra_program_pages: 1,
+                    version: 2,
+                    size_sponsor: address(5),
+                    foreign_box_reads: true,
+                    family_box_access: true,
+                }),
+                deleted: false,
+            },
+            state: AppLocalStateDelta {
+                local_state: Some(AppLocalStateRecord {
+                    schema: schema(5, 6),
+                    key_value: [(b"x".to_vec(), teal(2, b"", 9))].into(),
+                }),
+                deleted: false,
+            },
+        }];
+        delta.accts.asset_resources = vec![AssetResourceRecord {
+            aidx: 5,
+            addr: address(1),
+            params: AssetParamsDelta {
+                params: Some(AssetParamsRecord {
+                    total: 1000,
+                    decimals: 2,
+                    default_frozen: true,
+                    unit_name: b"UN<".to_vec(),
+                    asset_name: b"name\xff".to_vec(),
+                    url: b"u&".to_vec(),
+                    metadata_hash: first(1),
+                    manager: address(1),
+                    reserve: address(3),
+                    freeze: address(2),
+                    clawback: address(4),
+                }),
+                deleted: false,
+            },
+            holding: AssetHoldingDelta {
+                holding: Some(AssetHoldingRecord {
+                    amount: 7,
+                    frozen: true,
+                }),
+                deleted: true,
+            },
+        }];
+        let mut key = b"bx:".to_vec();
+        key.extend(200u64.to_be_bytes());
+        key.extend(b"b<\xff");
+        let new_box = KvValueDelta {
+            data: Some(b"v\xff".to_vec()),
+            old_data: None,
+        };
+        delta.kv_mods.insert(key, new_box);
+        let included = IncludedTransactions {
+            last_valid: Round(10),
+            intra: 1,
+        };
+        delta.txids.insert(Digest(address(2).0), included);
+        let lease = Txlease {
+            sender: address(17),
+            lease: address(10).0,
+        };
+        delta.txleases.insert(lease, Round(10));
+        let creatable = ModifiedCreatable {
+            ctype: 1,
+            created: true,
+            creator: address(1),
+            ndeltas: 1,
+        };
+        delta.creatables.insert(3, creatable);
+        delta.totals = AccountTotals {
+            online: AlgoCount {
+                money: 1,
+                reward_units: 2,
+            },
+            offline: AlgoCount {
+                money: 3,
+                reward_units: 0,
+            },
+            rewards_level: 4,
+            ..Default::default()
+        };
+    }
+
+    /// The oracle's `fullSimulation`.
+    pub fn simulation(pool: &[SignedTransaction], txns: usize) -> SimulationResult {
+        let mut result = SimulationResult::new(Round(LATEST));
+        result.txn_groups = vec![match txns {
+            0 => TxnGroupResult::default(),
+            1 => group(&pool[0]),
+            _ => {
+                let traced = TxnResult {
+                    txn: Some(pool[1].clone()),
+                    trace: Some(Default::default()),
+                    ..Default::default()
+                };
+                let why = algo_types::raw_text::encode(b"no <\xff>").into_owned();
+                TxnGroupResult {
+                    txn_results: vec![traced, Default::default()],
+                    failure_message: Some(why),
+                    failed_at: Some(vec![0, 1]),
+                    unnamed_resources_accessed: Some(Default::default()),
+                    ..Default::default()
+                }
+            }
+        }];
+        if txns > 1 {
+            result.eval_overrides.extra_opcode_budget = 5;
+            result.trace_config.enable = true;
+            result.initial_states = Some(Default::default());
+        } else if txns == 1 {
+            result.eval_overrides = ResultEvalOverrides {
+                allow_empty_signatures: true,
+                allow_unnamed_resources: true,
+                extra_opcode_budget: 5,
+                fix_signers: true,
+                max_log_calls: Some(2048),
+                max_log_size: Some(65536),
+            };
+            result.trace_config = ExecTraceConfig {
+                enable: true,
+                stack: true,
+                scratch: true,
+                state: true,
+            };
+            let app = AppInitialState {
+                global_state: vec![(b"g".to_vec(), AvmValueTrace::Uint64(0))],
+                local_states: vec![(address(2), vec![(b"l".to_vec(), AvmValueTrace::Uint64(9))])],
+                boxes: vec![(b"b\xff".to_vec(), b"v\xff".to_vec())],
+            };
+            result.initial_states = Some(ResourcesInitialStates {
+                app_initial_states: vec![(3, app)],
+            });
+        }
+        result
+    }
+
+    fn group(call: &SignedTransaction) -> TxnGroupResult {
+        let bytes = AvmValueTrace::Bytes(b"v\xff".to_vec());
+        let uint = AvmValueTrace::Uint64;
+        let change = |op, kind, key: &[u8], new_value, account| StateChange {
+            kind,
+            op,
+            app_id: 3,
+            key: key.to_vec(),
+            new_value,
+            account,
+        };
+        let (write, delete) = (StateChangeOp::Write, StateChangeOp::Delete);
+        let first_unit = OpcodeTraceUnit::default();
+        let unit = OpcodeTraceUnit {
+            pc: 1,
+            spawned_inners: vec![0, 1],
+            stack_additions: vec![
+                bytes.clone(),
+                uint(9),
+                AvmValueTrace::Bytes(Vec::new()),
+                uint(0),
+            ],
+            stack_pop_count: 2,
+            scratch_changes: vec![(3, uint(9)), (0, uint(0))],
+            state_changes: vec![
+                change(
+                    write,
+                    StateChangeKind::GlobalState,
+                    b"k\xff",
+                    Some(bytes),
+                    None,
+                ),
+                change(
+                    write,
+                    StateChangeKind::LocalState,
+                    b"",
+                    Some(uint(0)),
+                    Some(address(2)),
+                ),
+                change(delete, StateChangeKind::BoxState, b"b", None, None),
+            ],
+        };
+        let program = |opcodes| Some(ProgramTrace { opcodes });
+        let inner = TransactionTrace {
+            clear_state_program_trace: program(vec![first_unit.clone()]),
+            clear_state_program_hash: first(2),
+            clear_state_rollback: true,
+            clear_state_rollback_error: Some(
+                algo_types::raw_text::encode(b"err <\xff>").into_owned(),
+            ),
+            ..Default::default()
+        };
+        let trace = TransactionTrace {
+            approval_program_trace: program(vec![first_unit.clone(), unit]),
+            approval_program_hash: first(1),
+            logicsig_trace: program(vec![first_unit]),
+            logicsig_hash: first(3),
+            inner_traces: vec![inner, Default::default()],
+            ..Default::default()
+        };
+        TxnGroupResult {
+            txn_results: vec![TxnResult {
+                app_budget_consumed: 20,
+                logicsig_budget_consumed: 30,
+                trace: Some(trace),
+                fixed_signer: Some(address(21)),
+                txn: Some(call.clone()),
+                apply_data: Some(algo_ledger::apply::ApplyData {
+                    closing_amount: 21,
+                    asset_closing_amount: 22,
+                    sender_rewards: 23,
+                    receiver_rewards: 24,
+                    close_rewards: 25,
+                    config_asset: 26,
+                    application_id: 27,
+                    eval_delta: call.eval_delta.clone(),
+                    derived_application_id: 0,
+                }),
+                fees_paid: 1000,
+            }],
+            app_budget_added: 700,
+            app_budget_consumed: 20,
+            unnamed_resources_accessed: Some(UnnamedResourcesAccessed {
+                accounts: [address(1)].into(),
+                assets: [2].into(),
+                apps: [3].into(),
+                boxes: [(4, b"b\xff".to_vec())].into(),
+                asset_holdings: [(address(6), 7)].into(),
+                app_locals: [(address(8), 9)].into(),
+                num_empty_box_refs: 5,
+                ..Default::default()
+            }),
+            group_usage: 3,
+            group_fees_paid: 1000,
+            ..Default::default()
+        }
     }
 
     pub fn apps(params: bool) -> Vec<AppResourceWithIDs> {

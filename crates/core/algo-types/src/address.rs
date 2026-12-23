@@ -168,10 +168,8 @@ impl Serialize for Address {
     }
 }
 
-// Deliberately does NOT branch on `deserializer.is_human_readable()` (see
-// `state_delta.rs`'s `deserialize_bytes_array` for the full writeup, and
-// `AccountBaseData::auth_addr` -- flattened via `LedgercoreAccountData` --
-// for a live call site that hits exactly this trap). Serde's derive
+// Deliberately does NOT branch on `deserializer.is_human_readable()`: serde's
+// derive
 // implements `#[serde(flatten)]` deserialization by first buffering the
 // remaining input into a generic `serde::__private::de::Content` value,
 // whose `Deserializer::is_human_readable()` hard-codes `true` regardless of

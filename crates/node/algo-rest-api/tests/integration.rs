@@ -29,7 +29,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use algo_ledger::participation::{ParticipationID, ParticipationRecord};
-use algo_ledger::{IncludedTransactions, StateDelta, StateDeltaSubset};
+use algo_ledger::{StateDelta, StateDeltaSubset};
 use algo_rest_api::auth::generate_token;
 use algo_rest_api::node::{
     AccountLookup, AppResourceLookup, AppResourceWithIDs, ApplicationLookup, AssetLookup,
@@ -9108,84 +9108,6 @@ async fn get_txn_group_delta_endpoints_return_data_when_enabled() {
     assert_eq!(resp.status(), 404);
 }
 
-/// Pins go-algorand's `TestTxnGroupDeltasDevMode`
-/// (test/e2e-go/features/devmode/devmode_test.go): the group's `Txids` map
-/// must be identical whether fetched via the by-id endpoint
-/// (`GET /v2/deltas/txn/group/{id}`) or the by-round endpoint
-/// (`GET /v2/deltas/{round}/txn/group`), and `Txleases` must be omitted
-/// (nil) from both JSON responses. The go e2e test drives this against a
-/// live devmode network; here the same handler-level assertion is pinned
-/// directly against `NodeInterface::get_txn_group_delta` /
-/// `get_txn_group_deltas_for_round` without needing a live node.
-#[tokio::test]
-async fn get_txn_group_delta_txids_match_across_endpoints_and_txleases_omitted() {
-    let txn_id = Digest([0x22u8; 32]);
-    let id_str = txn_id.to_string();
-    let mut txids = std::collections::HashMap::new();
-    txids.insert(
-        txn_id,
-        IncludedTransactions {
-            last_valid: Round(1000),
-            intra: 0,
-        },
-    );
-    let delta = StateDeltaSubset {
-        txids,
-        ..Default::default()
-    };
-    let group = TxnGroupDeltaWithIds {
-        ids: vec![id_str.clone()],
-        delta,
-    };
-    let mut node = MockNode::synced();
-    let mut by_round = BTreeMap::new();
-    by_round.insert(1u64, vec![group]);
-    node.txn_group_deltas = Some(by_round);
-    let server = TestServer::start(node).await;
-
-    let get = |path: String| {
-        let c = server.client.clone();
-        let url = server.url(&path);
-        let tok = server.api_token.clone();
-        async move {
-            c.get(url)
-                .header("X-Algo-API-Token", &tok)
-                .send()
-                .await
-                .unwrap()
-        }
-    };
-
-    let by_id_resp = get(format!("/v2/deltas/txn/group/{id_str}")).await;
-    assert_eq!(by_id_resp.status(), 200);
-    let by_id_body: serde_json::Value = by_id_resp.json().await.unwrap();
-
-    let by_round_resp = get("/v2/deltas/1/txn/group".into()).await;
-    assert_eq!(by_round_resp.status(), 200);
-    let by_round_body: serde_json::Value = by_round_resp.json().await.unwrap();
-    let group_delta = &by_round_body["Deltas"][0]["Delta"];
-
-    // Txids must be identical across both endpoints.
-    assert_eq!(
-        by_id_body["Txids"], group_delta["Txids"],
-        "Txids must match between the by-id and by-round group-delta endpoints"
-    );
-    assert!(
-        !by_id_body["Txids"].as_object().unwrap().is_empty(),
-        "sanity: Txids should actually be populated in this fixture"
-    );
-
-    // Txleases must never appear in either JSON response.
-    assert!(
-        !by_id_body.as_object().unwrap().contains_key("Txleases"),
-        "by-id response must omit Txleases: {by_id_body:?}"
-    );
-    assert!(
-        !group_delta.as_object().unwrap().contains_key("Txleases"),
-        "by-round group delta must omit Txleases: {group_delta:?}"
-    );
-}
-
 #[tokio::test]
 async fn get_txn_group_deltas_for_round_requires_auth() {
     let server = TestServer::start(MockNode::synced()).await;
@@ -9229,116 +9151,6 @@ async fn get_txn_group_deltas_for_round_returns_501() {
     let body: serde_json::Value = resp.json().await.unwrap();
     let msg = body["message"].as_str().unwrap();
     assert_eq!(msg, "failed retrieving the expected tracer from ledger");
-}
-
-// ===========================================================================
-// State delta endpoint tests — typed StateDelta responses
-// ===========================================================================
-
-/// Helper: build a MockNode with a StateDelta pre-loaded for round 42.
-fn mock_with_delta() -> MockNode {
-    use algo_ledger::state_delta::{
-        AccountDeltas, AccountTotals, BalanceRecord, LedgercoreAccountData, Txlease,
-    };
-    use std::collections::HashMap;
-
-    let mut node = MockNode::synced();
-
-    let delta = StateDelta {
-        accts: AccountDeltas {
-            accts: vec![BalanceRecord {
-                addr: Address([1u8; 32]),
-                account_data: LedgercoreAccountData::default(),
-            }],
-            app_resources: Vec::new(),
-            asset_resources: Vec::new(),
-        },
-        kv_mods: HashMap::new(),
-        txids: HashMap::new(),
-        txleases: Some(vec![(
-            Txlease {
-                sender: Address([2u8; 32]),
-                lease: [3u8; 32],
-            },
-            Round(100),
-        )]),
-        creatables: HashMap::new(),
-        hdr: None,
-        state_proof_next: Round(0),
-        prev_timestamp: 0,
-        totals: AccountTotals::default(),
-    };
-    node.state_deltas.insert(42, delta);
-    node
-}
-
-#[tokio::test]
-async fn get_state_delta_json_returns_200() {
-    let server = TestServer::start(mock_with_delta()).await;
-
-    let resp = server
-        .client
-        .get(server.url("/v2/deltas/42"))
-        .header("X-Algo-API-Token", &server.api_token)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    assert_eq!(resp.headers()["content-type"], "application/json");
-
-    let body: serde_json::Value = resp.json().await.unwrap();
-    // Txleases is zeroed out (None) in JSON responses (Txlease can't be a
-    // JSON map key), but issue #576 established that `ledgercore.StateDelta`
-    // carries no `_struct codec:",omitempty,omitemptyarray"` marker, so the
-    // key itself is never omitted -- it's `null`, not absent.
-    assert_eq!(
-        body.get("Txleases"),
-        Some(&serde_json::Value::Null),
-        "Txleases should be present as null (not absent) in JSON: {body}"
-    );
-    // Accts should be present.
-    assert!(
-        body.get("Accts").is_some(),
-        "Accts should be present in JSON"
-    );
-}
-
-#[tokio::test]
-async fn get_state_delta_msgpack_returns_200_with_txleases() {
-    let server = TestServer::start(mock_with_delta()).await;
-
-    let resp = server
-        .client
-        .get(server.url("/v2/deltas/42?format=msgpack"))
-        .header("X-Algo-API-Token", &server.api_token)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    assert_eq!(resp.headers()["content-type"], "application/msgpack");
-
-    let body = resp.bytes().await.unwrap();
-    let decoded: StateDelta = rmp_serde::from_slice(&body).unwrap();
-    // Txleases should be PRESENT in msgpack responses.
-    assert!(
-        decoded.txleases.is_some(),
-        "Txleases should be present in msgpack"
-    );
-    assert_eq!(decoded.txleases.as_ref().unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn get_state_delta_not_found_returns_404() {
-    let server = TestServer::start(mock_with_delta()).await;
-
-    let resp = server
-        .client
-        .get(server.url("/v2/deltas/999"))
-        .header("X-Algo-API-Token", &server.api_token)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 404);
 }
 
 // ===========================================================================
@@ -12077,7 +11889,7 @@ async fn pending_transaction_json_is_go_shaped_and_parses_with_the_rust_client()
 }
 
 #[tokio::test]
-async fn simulate_json_is_go_shaped_and_reads_back() {
+async fn simulate_json_is_go_shaped() {
     use algo_rest_api::models::{
         PreEncodedTxInfo, SimulateResponse, SimulateTransactionGroupResult,
         SimulateTransactionResult,
@@ -12146,9 +11958,6 @@ async fn simulate_json_is_go_shaped_and_reads_back() {
     assert_eq!(result["txn"]["txn"]["gh"], STANDARD.encode([0xAB; 32]));
     assert_eq!(result["txn"]["txn"]["selkey"], STANDARD.encode([0x22; 32]));
     assert_eq!(result["logs"], serde_json::json!([STANDARD.encode([9])]));
-
-    let back: SimulateResponse = serde_json::from_value(json).expect("typed round trip");
-    assert_eq!(back.txn_groups[0].txn_results[0].txn_result.txn, stxn);
 }
 
 // ===========================================================================

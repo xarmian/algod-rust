@@ -998,7 +998,7 @@ pub async fn account_information<N: NodeInterface>(
         parsed_exclude.created_assets_params,
         &consensus,
     );
-    format::encode_response(&response, resp_format)
+    format::json(&response)
 }
 
 // ---------------------------------------------------------------------------
@@ -1061,7 +1061,7 @@ pub async fn account_asset_information<N: NodeInterface>(
         response.created_asset = Some(asset.params);
     }
 
-    format::encode_response(&response, resp_format)
+    format::json(&response)
 }
 
 // ---------------------------------------------------------------------------
@@ -1124,7 +1124,7 @@ pub async fn account_application_information<N: NodeInterface>(
         response.app_local_state = Some(models::app_local_state_to_api(app_id, local_state));
     }
 
-    format::encode_response(&response, resp_format)
+    format::json(&response)
 }
 
 // ---------------------------------------------------------------------------
@@ -3179,7 +3179,7 @@ pub async fn simulate_transaction<N: NodeInterface>(
     match node.simulate(request).await {
         // go reads the format option only to encode a successful result.
         Ok(response) => match format::negotiate_format(params.format.as_deref()) {
-            Ok(resp_format) => format::encode_response(&response, resp_format),
+            Ok(resp_format) => format::encode_codec_response(&response, resp_format),
             Err(e) => *e,
         },
         Err(NodeError::NotFound(msg)) => error::not_found(msg),
@@ -3219,16 +3219,13 @@ pub async fn get_state_delta<N: NodeInterface>(
 
     match node.get_state_delta_for_round(params.round).await {
         Ok(mut delta) => {
-            // go-algorand nils Txleases in JSON responses.
+            // go nils Txleases in JSON (it cannot be represented with an object key).
             if resp_format == format::ResponseFormat::Json {
-                delta.txleases = None;
+                delta.txleases.clear();
             }
-            format::encode_response(&delta, resp_format)
+            format::encode_codec_response(&delta, resp_format)
         }
-        Err(NodeError::NotFound(msg)) => {
-            error::not_found(format!("failed retrieving State Delta: {msg}"))
-        }
-        Err(e) => error::internal_error(format!("failed retrieving State Delta: {e}")),
+        Err(e) => error::not_found(format!("failed retrieving State Delta: {e}")),
     }
 }
 
@@ -3258,17 +3255,14 @@ pub async fn get_txn_group_delta<N: NodeInterface>(
         Ok(mut delta) => {
             // go nils Txleases in JSON (it cannot be represented with an object key).
             if resp_format == format::ResponseFormat::Json {
-                delta.txleases = None;
+                delta.txleases.clear();
             }
-            format::encode_response(&delta, resp_format)
+            format::encode_codec_response(&delta, resp_format)
         }
         Err(NodeError::NotImplemented(_)) => {
             error::not_implemented("failed retrieving the expected tracer from ledger")
         }
-        Err(NodeError::NotFound(msg)) => {
-            error::not_found(format!("failed retrieving State Delta: {msg}"))
-        }
-        Err(e) => error::internal_error(format!("failed retrieving State Delta: {e}")),
+        Err(e) => error::not_found(format!("failed retrieving State Delta: {e}")),
     }
 }
 
@@ -3294,24 +3288,23 @@ pub async fn get_txn_group_deltas_for_round<N: NodeInterface>(
             // go nils Txleases in JSON for each group's delta.
             if resp_format == format::ResponseFormat::Json {
                 for d in &mut deltas {
-                    d.delta.txleases = None;
+                    d.delta.txleases.clear();
                 }
             }
             // go wraps the list as `{ "Deltas": [...] }`.
+            // A round without groups has a nil list.
             #[derive(serde::Serialize)]
             struct DeltasResponse {
                 #[serde(rename = "Deltas")]
-                deltas: Vec<crate::node::TxnGroupDeltaWithIds>,
+                deltas: Option<Vec<crate::node::TxnGroupDeltaWithIds>>,
             }
-            format::encode_response(&DeltasResponse { deltas }, resp_format)
+            let deltas = Some(deltas).filter(|d| !d.is_empty());
+            format::encode_codec_response(&DeltasResponse { deltas }, resp_format)
         }
         Err(NodeError::NotImplemented(_)) => {
             error::not_implemented("failed retrieving the expected tracer from ledger")
         }
-        Err(NodeError::NotFound(msg)) => {
-            error::not_found(format!("failed retrieving State Delta: {msg}"))
-        }
-        Err(e) => error::internal_error(format!("failed retrieving State Delta: {e}")),
+        Err(e) => error::not_found(format!("failed retrieving State Delta: {e}")),
     }
 }
 

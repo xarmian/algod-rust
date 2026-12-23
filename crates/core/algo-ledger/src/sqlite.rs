@@ -4251,11 +4251,10 @@ impl SqliteLedger {
                 let Some(name) = key.strip_prefix(app_prefix.as_slice()) else {
                     continue;
                 };
-                if kv_delta.old_data.is_empty() {
-                    state.remove(name);
-                } else {
-                    state.insert(name.to_vec(), kv_delta.old_data.clone());
-                }
+                match &kv_delta.old_data {
+                    None => state.remove(name),
+                    Some(value) => state.insert(name.to_vec(), value.clone()),
+                };
             }
         }
 
@@ -14440,6 +14439,18 @@ mod tests {
     /// value the box held at the end of each historical round.
     #[test]
     fn reconstruct_box_state_at_round_across_create_mutate_delete() {
+        reconstruct_box_after("aaaaa", "bbbbb");
+    }
+
+    /// A box of length 0 exists: it isn't a box that was never there.
+    #[test]
+    fn reconstruct_box_state_at_round_keeps_an_empty_box() {
+        reconstruct_box_after("", "");
+    }
+
+    /// Round 1 creates a box with `first`, round 2 writes `second`, round 3
+    /// deletes it.
+    fn reconstruct_box_after(first: &str, second: &str) {
         use algo_types::{AppParams, BoxRef, SignedTransaction, StateSchema, Transaction};
         use serde_bytes::ByteBuf;
 
@@ -14476,7 +14487,7 @@ mod tests {
             app_id,
             AppParams {
                 creator,
-                approval_program: box_put_program("mybox", "aaaaa"),
+                approval_program: box_put_program("mybox", first),
                 clear_state_program: vec![0x08, 0x81, 0x01], // v8, pushint 1
                 global_state: BTreeMap::new(),
                 local_state_schema: StateSchema {
@@ -14510,15 +14521,15 @@ mod tests {
             ..Default::default()
         };
 
-        // Round 1: create the box with "aaaaa".
+        // Round 1: create the box with `first`.
         apply_execute_round(&mut ledger, 1, fee_sink, appl_txn(1_000));
 
-        // Round 2: mutate to "bbbbb" (same size, box_put requires it).
+        // Round 2: mutate to `second` (same size, box_put requires it).
         ledger.set_app_params(
             app_id,
             AppParams {
                 creator,
-                approval_program: box_put_program("mybox", "bbbbb"),
+                approval_program: box_put_program("mybox", second),
                 clear_state_program: vec![0x08, 0x81, 0x01],
                 global_state: BTreeMap::new(),
                 local_state_schema: StateSchema {
@@ -14566,7 +14577,7 @@ mod tests {
             .expect("round 2 is within the delta cache window");
         assert_eq!(
             at_round_2.get(b"mybox".as_slice()),
-            Some(&b"bbbbb".to_vec())
+            Some(&second.as_bytes().to_vec())
         );
 
         let at_round_1 = ledger
@@ -14574,7 +14585,7 @@ mod tests {
             .expect("round 1 is within the delta cache window");
         assert_eq!(
             at_round_1.get(b"mybox".as_slice()),
-            Some(&b"aaaaa".to_vec())
+            Some(&first.as_bytes().to_vec())
         );
 
         let at_round_0 = ledger
@@ -14594,7 +14605,10 @@ mod tests {
             .lookup_kv_pairs_by_prefix_at_round(app_id, 1, b"", None, None, true)
             .expect("round 1 is within the delta cache window");
         assert!(!more);
-        assert_eq!(page, vec![(b"mybox".to_vec(), Some(b"aaaaa".to_vec()))]);
+        assert_eq!(
+            page,
+            vec![(b"mybox".to_vec(), Some(first.as_bytes().to_vec()))]
+        );
     }
 
     /// A round older than the `DeltaCache`'s retained window must fail to
