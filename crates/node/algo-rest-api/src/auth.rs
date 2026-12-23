@@ -143,6 +143,55 @@ mod tests {
         assert_ne!(t1, t2);
     }
 
+    /// The table of go's `TestAuth`. Its token in the path is for the pprof
+    /// routes of the Go runtime, which this node does not have.
+    #[tokio::test]
+    async fn requests_are_authorized_as_in_go() {
+        use axum::body::{to_bytes, Body};
+        use tower::ServiceExt;
+
+        let tokens = vec!["token1".to_string(), "token2".to_string()];
+        let app = axum::Router::new()
+            .route("/", axum::routing::any(|| async { "in" }))
+            .layer(axum::middleware::from_fn_with_state(tokens, require_token));
+        let (own, bearer) = (API_TOKEN_HEADER, AUTHORIZATION_HEADER);
+        for (method, headers, authorized) in [
+            ("GET", &[(own, "token1")][..], true),
+            ("GET", &[(own, "token2")], true),
+            ("GET", &[(bearer, "Bearer token1")], true),
+            ("GET", &[(bearer, "Bearer token2")], true),
+            ("GET", &[(bearer, "bEARER token2")], true),
+            ("GET", &[(own, "invalid_token")], false),
+            ("GET", &[(bearer, "Bearer invalid_token")], false),
+            ("GET", &[(bearer, "Bearer  token1")], false),
+            ("GET", &[(bearer, "token1")], false),
+            ("GET", &[(bearer, "Basic token1")], false),
+            ("GET", &[(own, "invalid"), (bearer, "Bearer token1")], false),
+            ("GET", &[(own, ""), (bearer, "Bearer token1")], true),
+            ("GET", &[], false),
+            ("POST", &[], false),
+            ("OPTIONS", &[(own, "invalid_token")], true),
+            ("OPTIONS", &[(bearer, "Bearer invalid_token")], true),
+        ] {
+            let mut request = Request::builder().method(method).uri("/");
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            let request = request.body(Body::empty()).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 1000).await.unwrap();
+            let expected: (_, &[u8]) = match authorized {
+                true => (StatusCode::OK, b"in"),
+                false => (
+                    StatusCode::UNAUTHORIZED,
+                    b"{\"message\":\"Invalid API Token\"}\n",
+                ),
+            };
+            assert_eq!((status, &body[..]), expected, "{method} {headers:?}");
+        }
+    }
+
     #[test]
     fn invalid_token_message_matches_go_algorand() {
         assert_eq!(INVALID_TOKEN_MESSAGE, "Invalid API Token");

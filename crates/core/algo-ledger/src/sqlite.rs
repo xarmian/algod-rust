@@ -10052,6 +10052,50 @@ mod tests {
         );
     }
 
+    /// go `TestCatchpointTrackerNonblockingCatchpointWriting` and
+    /// `TestCatchpointTrackerWaitNotBlocking`: a catchpoint that is being
+    /// written holds up neither the next rounds nor a read, and what is due
+    /// meanwhile is made after it.
+    #[test]
+    fn rounds_are_committed_while_a_catchpoint_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("ledger");
+        let mut ledger = SqliteLedger::open(&prefix).unwrap();
+        ledger.set_protocol(algo_types::consensus::CONSENSUS_V38.to_string());
+        ledger.configure_automatic_catchpoints(Some(crate::catchpoint::AutoCatchpointConfig {
+            interval: 10,
+            file_history_length: -1,
+            dir: dir.path().join("files"),
+        }));
+        let (release, stalled) = std::sync::mpsc::channel::<()>();
+        ledger.catchpoint_worker = Some(std::thread::spawn(move || {
+            stalled.recv().unwrap();
+            None
+        }));
+        let address = Address([7; 32]);
+        for round in 1..=25 {
+            ledger.begin_block().unwrap();
+            ledger.set_current_round(Round(round));
+            ledger.put_account_totals_seed(1, 0, 0, 0, 0, 0).unwrap();
+            let account = AccountData {
+                micro_algos: round,
+                ..Default::default()
+            };
+            ledger.set_account(&address, account);
+            ledger.commit_block().unwrap();
+            let account = ledger.get_account(&address).unwrap();
+            assert_eq!(account.micro_algos, round);
+        }
+        let stages = || {
+            let dir = first_stage_dir_for_prefix(&prefix);
+            [10, 20].map(|round| dir.join(format!("{round}.info")).exists())
+        };
+        assert_eq!(stages(), [false; 2]);
+        release.send(()).unwrap();
+        ledger.wait_for_pending_catchpoint_export();
+        assert_eq!(stages(), [true; 2]);
+    }
+
     // Issue #2138: the shutdown wait must not hold the ledger mutex.
     #[test]
     fn off_lock_wait_lets_other_threads_take_the_ledger_lock_while_pending() {
