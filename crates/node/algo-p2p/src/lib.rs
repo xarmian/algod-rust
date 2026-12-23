@@ -85,12 +85,11 @@ pub use identity::{
     IdentityConfig, DEFAULT_PRIV_KEY_FILENAME,
 };
 pub use identity_tracker::IdentityTracker;
-pub use metrics::{GossipsubMetrics, GossipsubTagCounts};
+pub use metrics::{GossipEvent, GossipTracer};
 pub use peerstore::{PersistentPeerStore, DEFAULT_PEERSTORE_FILENAME};
 pub use pubsub::{
-    derive_algorand_gossipsub_params, ident_topic, tag_code_for_topic_name,
-    topic_name_for_tag_code, GossipsubMeshParams, DIRECT_CONNECT_INITIAL_DELAY,
-    IWANT_FOLLOWUP_TIME, TX_TOPIC,
+    derive_algorand_gossipsub_params, ident_topic, topic_name_for_tag_code, GossipsubMeshParams,
+    DIRECT_CONNECT_INITIAL_DELAY, IWANT_FOLLOWUP_TIME, TX_TOPIC,
 };
 pub use streams::{should_initiate_stream, DispatchError, LogLevel, StreamManager, StreamSetup};
 pub use wsproto::{

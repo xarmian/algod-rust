@@ -405,6 +405,21 @@ async fn get_block_hash(
         .to_string()
 }
 
+/// Panics unless each of these counters is above zero at the `/metrics` of the
+/// node.
+async fn assert_counted(client: &reqwest::Client, node: &NodeProcess, names: &[&str]) {
+    let url = format!("http://{}/metrics", node.rest_addr);
+    let response = client.get(&url).send().await.expect("GET /metrics");
+    let text = response.text().await.expect("the metrics");
+    for name in names {
+        let value = text
+            .lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '));
+        let value = value.and_then(|v| v.parse::<u64>().ok());
+        assert!(value > Some(0), "{name} at {url}: {value:?}");
+    }
+}
+
 /// Posts a payment of nothing to a node, as go's `TestNodeHybridP2PGossipSend`
 /// does, and returns its ID.
 async fn post_payment(
@@ -595,7 +610,28 @@ async fn a_payment_crosses_a_hybrid_relay_from_p2p_to_ws() {
         };
         found.push((round, hash));
     }
-    net.stop(found[0].0.is_none() || found.iter().any(|f| *f != found[0]));
+    let failed = found[0].0.is_none() || found.iter().any(|f| *f != found[0]);
+    if !failed {
+        // go's counters of both transports show the way that it took
+        for (i, names) in [
+            &["algod_network_received_bytes_TX"][..],
+            &[
+                "algod_network_p2p_received_bytes_TX",
+                "algod_transaction_messages_p2p_delivered",
+                "algod_network_sent_bytes_TX",
+            ],
+            &[
+                "algod_network_p2p_message_received_total",
+                "algod_transaction_messages_p2p_delivered",
+            ],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_counted(&net.client, &net.nodes[i].0, names).await;
+        }
+    }
+    net.stop(failed);
     assert!(found[0].0.is_some(), "{txid} is in no block");
     assert_eq!(found, vec![found[0].clone(); 3]);
 }

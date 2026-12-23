@@ -1099,7 +1099,7 @@ impl PeerHandle {
                                     // placement right after a successful
                                     // `decode_frame`.
                                     if let Some(ref m) = read_network_metrics {
-                                        m.record_received(tag, payload.len() as u64 + 2);
+                                        m.ws.record_received(tag, payload.len() as u64 + 2);
                                     }
 
                                     // go-algorand compresses every proposal
@@ -1133,6 +1133,7 @@ impl PeerHandle {
                                     // Shares the exact same logic as the
                                     // outbound path's `read_loop` via
                                     // `decompress_incoming_vote`.
+                                    let wire_tag = tag;
                                     let payload = match decompress_incoming_vote(
                                         &mut tag,
                                         payload,
@@ -1147,13 +1148,9 @@ impl PeerHandle {
                                         None => continue,
                                     };
 
-                                    // Issue #1425: post-decompression byte
-                                    // count, keyed by the (possibly VP->AV
-                                    // retagged) final tag — mirrors the
-                                    // outbound read loop's identical
-                                    // placement.
+                                    // go counts it before a VP becomes an AV.
                                     if let Some(ref m) = read_network_metrics {
-                                        m.record_received_uncompressed(tag, payload.len() as u64 + 2);
+                                        m.ws.record_received_uncompressed(wire_tag, payload.len() as u64 + 2);
                                     }
 
                                     // --- NI (NetIDVerification) handling (issue #1445) ---
@@ -1541,6 +1538,7 @@ async fn write_inbound_data_message(
         },
     };
 
+    let sent_tag = frame_tag(&frame, tag);
     let sent_len = frame.len() as u64;
     if ws_writer
         .send(axum::extract::ws::Message::Binary(frame.into()))
@@ -1552,9 +1550,15 @@ async fn write_inbound_data_message(
     // Issue #1425: count sent bytes/messages by tag only on a successful
     // write, mirroring the outbound write loop's identical placement.
     if let Some(m) = network_metrics {
-        m.record_sent(tag, sent_len);
+        m.ws.record_sent(sent_tag, sent_len, sm.enqueued.elapsed());
     }
     Ok(())
+}
+
+/// The tag of a frame, which is `VP` for a vote that was compressed statefully.
+/// `tag` is that of the message.
+pub fn frame_tag(frame: &[u8], tag: Tag) -> Tag {
+    crate::framing::decode_frame(frame).map_or(tag, |(tag, _)| tag)
 }
 
 /// Writes a `VP` + [`VOTE_COMPRESSION_ABORT_BYTE`] control frame directly to
@@ -2458,7 +2462,7 @@ async fn read_loop_with_progress<St>(
                 // (`networkReceivedBytesByTag.Add(string(tag[:]),
                 // uint64(len(msg.Data)+2))`, `+2` for the tag prefix).
                 if let Some(ref m) = network_metrics {
-                    m.record_received(tag, payload.len() as u64 + 2);
+                    m.ws.record_received(tag, payload.len() as u64 + 2);
                 }
 
                 // Decompress PP payloads that carry the zstd frame magic.
@@ -2505,6 +2509,7 @@ async fn read_loop_with_progress<St>(
                 // `wsPeerMsgCodec.decompress()` (`network/msgCompressor.go`).
                 // Shared with the axum-based inbound read loop (`new_inbound`)
                 // via `decompress_incoming_vote` — see that function's docs.
+                let wire_tag = tag;
                 let payload = match decompress_incoming_vote(
                     &mut tag,
                     payload,
@@ -2519,12 +2524,11 @@ async fn read_loop_with_progress<St>(
                     None => continue,
                 };
 
-                // Issue #1425: post-decompression byte count, keyed by the
-                // (possibly VP->AV retagged) final tag. Go:
+                // Issue #1425: post-decompression byte count, before a VP becomes an AV. Go:
                 // `networkReceivedUncompressedBytesByTag.Add(string(msg.Tag),
                 // uint64(len(msg.Data)+2))`.
                 if let Some(ref m) = network_metrics {
-                    m.record_received_uncompressed(tag, payload.len() as u64 + 2);
+                    m.ws.record_received_uncompressed(wire_tag, payload.len() as u64 + 2);
                 }
 
                 if tag == Tag::NetIDVerification {
@@ -3127,6 +3131,7 @@ where
             // enqueue-to-write window.
             let remaining_budget =
                 MAX_MESSAGE_QUEUE_DURATION.saturating_sub(send_msg.enqueued.elapsed());
+            let sent_tag = frame_tag(&data, tag);
             let sent_len = data.len() as u64;
             match tokio::time::timeout(remaining_budget, sink.send(WsMessage::Binary(data.into())))
                 .await
@@ -3137,7 +3142,7 @@ where
                     // `networkSentBytesByTag.Add`/`networkMessageSentByTag
                     // .Add` right after `wp.conn.WriteMessage` succeeds.
                     if let Some(m) = network_metrics {
-                        m.record_sent(tag, sent_len);
+                        m.ws.record_sent(sent_tag, sent_len, send_msg.enqueued.elapsed());
                     }
                 }
                 Ok(Err(e)) => return Err(format!("write error: {e}")),
@@ -4724,22 +4729,22 @@ mod tests {
         // compressed).
         let expected_len = payload.len() as u64 + 2;
 
-        assert_eq!(sent_metrics.messages_sent(Tag::Transaction), 1);
-        assert_eq!(sent_metrics.sent_bytes(Tag::Transaction), expected_len);
-        assert_eq!(received_metrics.messages_received(Tag::Transaction), 1);
+        assert_eq!(sent_metrics.ws.messages_sent(Tag::Transaction), 1);
+        assert_eq!(sent_metrics.ws.sent_bytes(Tag::Transaction), expected_len);
+        assert_eq!(received_metrics.ws.messages_received(Tag::Transaction), 1);
         assert_eq!(
-            received_metrics.received_bytes(Tag::Transaction),
+            received_metrics.ws.received_bytes(Tag::Transaction),
             expected_len
         );
         assert_eq!(
-            received_metrics.received_uncompressed_bytes(Tag::Transaction),
+            received_metrics
+                .ws
+                .received_uncompressed_bytes(Tag::Transaction),
             expected_len
         );
         // No unrelated tag's bucket should have moved.
-        assert_eq!(sent_metrics.messages_sent(Tag::AgreementVote), 0);
-        assert_eq!(received_metrics.messages_received(Tag::AgreementVote), 0);
-        assert_eq!(sent_metrics.unknown_sent_bytes(), 0);
-        assert_eq!(received_metrics.unknown_received_bytes(), 0);
+        assert_eq!(sent_metrics.ws.messages_sent(Tag::AgreementVote), 0);
+        assert_eq!(received_metrics.ws.messages_received(Tag::AgreementVote), 0);
 
         client_closing.cancel();
         server_closing.cancel();

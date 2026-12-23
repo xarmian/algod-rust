@@ -76,6 +76,7 @@ use algo_network::ws_network::{
     NodeInfo, WANT_TX_GOSSIP_NO, WANT_TX_GOSSIP_UNK, WANT_TX_GOSSIP_YES,
 };
 use algo_network::ws_peer::{compress_outgoing_vote, decompress_incoming_vote_core};
+use algo_network::NetworkTagMetrics;
 use algo_network::{
     encode_uvarint, hash_topics, ForwardingPolicy, GossipNode, IdentityDedupHook, IncomingMessage,
     NetworkAdvanceMonitor, Peer, PeerError, PeerOption, RequestTracker, Router, Tag,
@@ -443,6 +444,7 @@ fn spawn_ws_peer(
     let mux = Arc::clone(&gossip.mux);
     let stream_manager = Arc::clone(&gossip.streams);
     let cmd_tx = gossip.cmd_tx.clone();
+    let metrics = Arc::clone(&gossip.metrics);
     let (tx, mut rx) = mpsc::channel::<P2pOutboundMsg>(SEND_BUFFER_LENGTH);
     let request_tracker = Arc::new(RequestTracker::new());
     // A clone of `tx` outlives the map insertion below so the reader half
@@ -645,6 +647,9 @@ fn spawn_ws_peer(
                 {
                     break;
                 }
+                let sent = algo_network::ws_peer::frame_tag(&frame, tag);
+                let len = frame.len() as u64;
+                metrics.p2p.record_sent(sent, len, enqueued.elapsed());
             }
         };
         let reader = async {
@@ -657,6 +662,12 @@ fn spawn_ws_peer(
                     Err(_) => break,
                 };
                 if let Ok((mut tag, raw_payload)) = algo_network::framing::decode_frame(&body) {
+                    let wire_tag = tag;
+                    let traffic = &metrics.p2p;
+                    traffic.record_received(tag, body.len() as u64);
+                    if matches!(tag, Tag::MsgOfInterest | Tag::TopicMsgResp) {
+                        traffic.record_received_uncompressed(tag, body.len() as u64);
+                    }
                     if tag == Tag::MsgOfInterest {
                         match algo_network::unmarshal_msg_of_interest(raw_payload) {
                             Ok(tags) => {
@@ -760,6 +771,8 @@ fn spawn_ws_peer(
                     } else {
                         vpack_result
                     };
+                    // go counts it before a VP becomes an AV.
+                    traffic.record_received_uncompressed(wire_tag, payload.len() as u64 + 2);
                     // The response-hash correlation (below) is computed over
                     // the exact bytes the requester hashed on their side —
                     // the raw, pre-dispatch request payload — so capture it
@@ -848,6 +861,7 @@ struct GossipSetup {
     /// The [`StreamPeerHandle::generation`] of the next stream.
     generation: Arc<AtomicU64>,
     cmd_tx: mpsc::UnboundedSender<P2pCommand>,
+    metrics: Arc<NetworkTagMetrics>,
 }
 
 /// Ends the counted attempt of a gossip setup.
@@ -1696,6 +1710,8 @@ pub struct P2pTransport {
     /// Mirrors go's `P2PNetwork.wantTXGossip` and
     /// `ws_network.rs`'s `WebsocketNetwork::want_tx_gossip`.
     want_tx_gossip: Arc<AtomicU8>,
+    #[cfg(test)]
+    metrics: Arc<NetworkTagMetrics>,
     /// Test-only introspection counter: phonebook dials issued by mesh
     /// passes — see [`Self::test_bootstrap_redial_attempts`].
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1754,6 +1770,18 @@ enum P2pCommand {
     Stop(tokio::sync::oneshot::Sender<()>),
 }
 
+/// Counts what go's `pubsubMetricsTracer` counts.
+fn gossip_tracer(metrics: Arc<NetworkTagMetrics>) -> algo_p2p::GossipTracer {
+    use algo_p2p::GossipEvent;
+    Box::new(move |event| match event {
+        GossipEvent::Received(len) => metrics.record_gossip_received(len as u64),
+        GossipEvent::Duplicates(n) => metrics.record_gossip_duplicates(n),
+        GossipEvent::Delivered => metrics.record_gossip_delivered(),
+        GossipEvent::Failed => metrics.record_gossip_failed(),
+        GossipEvent::Ignored => metrics.record_gossip_ignored(),
+    })
+}
+
 impl P2pTransport {
     /// Build and start a P2P transport: creates the host, optionally
     /// listens, dials bootstrap peers, subscribes every propagation topic,
@@ -1764,7 +1792,7 @@ impl P2pTransport {
     /// WS-gossip node's own "register before traffic can arrive" ordering.
     #[cfg_attr(not(test), allow(dead_code))] // production starts with the hook (issue #2720)
     pub async fn start(cfg: P2pTransportConfig) -> Result<Self, anyhow::Error> {
-        Self::start_with_identity_dedup_hook(cfg, None).await
+        Self::start_with_identity_dedup_hook(cfg, None, Arc::default()).await
     }
 
     /// [`Self::start`] with the cross-transport duplicate-identity hook in
@@ -1774,10 +1802,12 @@ impl P2pTransport {
     /// (`identityOpts{tracker: identityTracker}`,
     /// `network/hybridNetwork.go:50`, `:66`), so no connection is ever
     /// established without it. [`Self::set_identity_dedup_hook`] after
-    /// `start` leaves the first connections unclaimed.
+    /// `start` leaves the first connections unclaimed. The traffic is counted in
+    /// `metrics`, which the websocket network of a hybrid node shares.
     pub async fn start_with_identity_dedup_hook(
         cfg: P2pTransportConfig,
         identity_dedup_hook: Option<Arc<dyn IdentityDedupHook>>,
+        metrics: Arc<NetworkTagMetrics>,
     ) -> Result<Self, anyhow::Error> {
         let identity_cfg = IdentityConfig {
             private_key_path: cfg.private_key_path.clone(),
@@ -1806,6 +1836,7 @@ impl P2pTransport {
         };
         let mut host = P2pHost::new(&identity_cfg, &cfg.network_id, &host_cfg)
             .map_err(|e| anyhow::anyhow!("failed to build P2P host: {e}"))?;
+        host.trace_gossipsub(gossip_tracer(Arc::clone(&metrics)));
         let peer_id = host.peer_id();
         // Same key `peer_id` is derived from — see
         // `P2pTransport::identity_signing_key`'s doc comment (issue #1133).
@@ -2023,6 +2054,7 @@ impl P2pTransport {
             mux: Arc::clone(&multiplexer),
             generation: Arc::default(),
             cmd_tx: cmd_tx.clone(),
+            metrics: Arc::clone(&metrics),
         };
         if let Some(incoming) = incoming_ws_streams {
             let accept = gossip
@@ -2091,6 +2123,8 @@ impl P2pTransport {
         // for the pool, and this task must not.
         let validation_rt = tokio::runtime::Handle::current();
         let validations = Arc::new(tokio::sync::Semaphore::new(TX_VALIDATE_CONCURRENCY));
+        #[cfg(test)]
+        let metrics_of_node = Arc::clone(&metrics);
         let task = dedicated_rt_handle.spawn(async move {
             let mut dns_lookup_running = false;
             // The next pass is the one that uses what the last lookup found.
@@ -2374,7 +2408,13 @@ impl P2pTransport {
                                     .clone();
                                 let admitted = known
                                     || match (hook, peer_id_to_verifying_key(&peer_id)) {
-                                        (Some(hook), Some(key)) => hook.claim(&peer_id.to_string(), key),
+                                        (Some(hook), Some(key)) => {
+                                            let claimed = hook.claim(&peer_id.to_string(), key);
+                                            if !claimed {
+                                                metrics.record_identity_duplicate();
+                                            }
+                                            claimed
+                                        }
                                         _ => true,
                                     };
                                 if admitted && !known {
@@ -2631,6 +2671,8 @@ impl P2pTransport {
             relay_messages: cfg.relay_messages,
             force_fetch_transactions: cfg.force_fetch_transactions,
             node_info: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            metrics: metrics_of_node,
             want_tx_gossip: Arc::new(AtomicU8::new(want_tx_gossip_seed)),
             bootstrap_redial_attempts,
             _task: task,
@@ -5372,6 +5414,7 @@ mod tests {
             "precondition: stateful vote compression negotiated"
         );
 
+        let (received_in, sent_in) = (listener.metrics.clone(), dialer.metrics.clone());
         let listener: Arc<dyn GossipNode> = Arc::new(listener);
         let dialer: Arc<dyn GossipNode> = Arc::new(dialer);
 
@@ -5391,6 +5434,8 @@ mod tests {
         // messages, so this exercises the table's cross-message state, not
         // just a single independent compress/decompress call.
         let votes: Vec<Vec<u8>> = (0..5).map(sample_vote_msgpack).collect();
+        // The vote of round 0 has no round, so it is not compressed.
+        assert!(algo_network::vpack::compress_vote(&votes[0]).is_err());
         for vote in &votes {
             let vote = vote.clone();
             tokio::task::spawn_blocking({
@@ -5436,6 +5481,23 @@ mod tests {
             received, sent,
             "every vote should round-trip byte-for-byte through the compressed P2P stream"
         );
+
+        // go's counters (issue #2935): the votes are `VP` on the wire.
+        let (vp, av) = (Tag::VotePacked, Tag::AgreementVote);
+        let n = votes.len() as u64 - 1;
+        let (out, back) = (&sent_in.p2p, &received_in.p2p);
+        // a message is counted after its write
+        while out.messages_sent(vp) < n && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!((out.messages_sent(vp), back.messages_received(vp)), (n, n));
+        assert_eq!(out.sent_bytes(vp), back.received_bytes(vp));
+        let plain: usize = votes[1..].iter().map(|v| v.len() + 2).sum();
+        assert_eq!(back.received_uncompressed_bytes(vp), plain as u64);
+        assert!(back.received_bytes(vp) < plain as u64);
+        assert_eq!((out.messages_sent(av), back.messages_received(av)), (1, 1));
+        let plain = votes[0].len() as u64 + 2;
+        assert_eq!(back.received_uncompressed_bytes(av), plain);
     }
 
     /// TDD anchor for #925, part 3: exercises the *exact* production

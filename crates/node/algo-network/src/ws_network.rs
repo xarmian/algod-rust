@@ -4707,9 +4707,14 @@ mod tests {
         let (server_net, mut captured) = start_capturing_relay("testnet-v1.0").await;
         let (addr, _) = server_net.address();
 
+        let client_metrics = Arc::new(crate::NetworkTagMetrics::new());
         let connect_config = ConnectConfig {
             genesis_id: "testnet-v1.0".to_string(),
             our_features: advertise_vote_compression(true, 2048),
+            peer_config: Some(crate::ws_peer::WsPeerConfig {
+                network_metrics: Some(client_metrics.clone()),
+                ..Default::default()
+            }),
             ..ConnectConfig::default()
         };
         let client_handle = try_connect(&addr, &connect_config)
@@ -4764,6 +4769,27 @@ mod tests {
             incoming.data, vote_to_client,
             "outbound (client) read loop must decompress the server's stateful (VP) vote exactly"
         );
+
+        // go counts both as `VP`, which they are on the wire (issue #2935).
+        let (vp, av) = (Tag::VotePacked, Tag::AgreementVote);
+        let (server, client) = (&server_net.network_metrics().ws, &client_metrics.ws);
+        for (from, to, vote) in [
+            (client, server, &vote_to_server),
+            (server, client, &vote_to_client),
+        ] {
+            // a message is counted after its write
+            for _ in 0..100 {
+                if from.messages_sent(vp) == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!((from.messages_sent(vp), to.messages_received(vp)), (1, 1));
+            assert_eq!(from.sent_bytes(vp), to.received_bytes(vp));
+            assert_eq!(to.received_uncompressed_bytes(vp), vote.len() as u64 + 2);
+            assert_eq!(from.messages_sent(av) + to.messages_received(av), 0);
+            assert_eq!(to.received_uncompressed_bytes(av), 0);
+        }
 
         client_handle.close();
         server_net.stop().await;
@@ -6866,14 +6892,19 @@ mod tests {
                     .await
                     .unwrap();
                 for _ in 0..1000 {
-                    if relay.network_metrics().messages_received(Tag::Transaction) > 0 {
+                    if relay
+                        .network_metrics()
+                        .ws
+                        .messages_received(Tag::Transaction)
+                        > 0
+                    {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
                 let metrics = relay.network_metrics();
-                assert_eq!(metrics.messages_received(Tag::Transaction), 1);
-                assert_eq!(metrics.messages_received(Tag::NetPrioResponse), 0);
+                assert_eq!(metrics.ws.messages_received(Tag::Transaction), 1);
+                assert_eq!(metrics.ws.messages_received(Tag::NetPrioResponse), 0);
                 node.stop().await;
                 relay.stop().await;
             }
@@ -6914,7 +6945,7 @@ mod tests {
                         .unwrap();
                 }
                 let received = |net: &WebsocketNetwork| {
-                    net.network_metrics().messages_received(Tag::Transaction)
+                    net.network_metrics().ws.messages_received(Tag::Transaction)
                 };
                 for _ in 0..1000 {
                     if received(&heavy) == MESSAGES {

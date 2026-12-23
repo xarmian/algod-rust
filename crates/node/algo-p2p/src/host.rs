@@ -103,7 +103,7 @@ use crate::dht_behaviour::DhtBehaviour;
 use crate::errors::P2pError;
 use crate::filtered_identify::AddressFilteringBehaviour;
 use crate::identity::{to_identity_signing_key, IdentityConfig};
-use crate::metrics::GossipsubMetrics;
+use crate::metrics::{GossipEvent, GossipTracer, Trace};
 use crate::observed_addrs::ObservedAddrs;
 use crate::pubsub::{
     derive_algorand_gossipsub_params, peer_score, subscription_filter, GossipsubMeshParams,
@@ -152,7 +152,7 @@ pub struct P2pBehaviour {
     /// wrapper exists at all (`rust-libp2p` has no `AddrsFactory`
     /// equivalent to hook into directly).
     identify: AddressFilteringBehaviour<identify::Behaviour>,
-    gossipsub: gossipsub::Behaviour<gossipsub::IdentityTransform, SubscriptionFilter>,
+    gossipsub: gossipsub::Behaviour<Trace, SubscriptionFilter>,
     stream: libp2p_stream::Behaviour,
     /// Enforces [`derive_conn_limits`]'s output as hard admission control on
     /// established connections. Go: `network/p2p/p2p.go` `MakeHost`'s
@@ -345,10 +345,11 @@ pub struct P2pHost {
     /// [`P2pHost::applied_gossipsub_params`] (tests/diagnostics), for the
     /// same reason as `applied_connection_limits` above.
     applied_gossipsub_params: GossipsubMeshParams,
-    /// Per-Algorand-tag gossipsub send/receive counters — see
-    /// [`crate::metrics::GossipsubMetrics`] for why this lives here rather
-    /// than on `gossipsub::Behaviour` itself (issue #1085).
-    gossipsub_metrics: GossipsubMetrics,
+    trace: Trace,
+    /// The new messages with a number that gossipsub has reported, and the
+    /// duplicates counted.
+    new_messages: u64,
+    duplicates: u64,
     /// The raw Ed25519 signing key underlying this host's identity
     /// keypair (`identity::to_identity_signing_key`), kept alongside the
     /// swarm — which takes ownership of the `Keypair` itself — so a
@@ -392,6 +393,8 @@ impl P2pHost {
         let gossipsub_params = derive_algorand_gossipsub_params(host_cfg.gossip_fanout);
 
         let dials = Dials::default();
+        let trace = Trace::default();
+        let gossipsub_trace = trace.clone();
         let swarm = SwarmBuilder::with_existing_identity(keypair)
             .with_tokio()
             .with_other_transport(|key| {
@@ -435,12 +438,14 @@ impl P2pHost {
                 let gossipsub_config = gossipsub_config_builder
                     .build()
                     .map_err(|e| Box::<dyn std::error::Error + Send + Sync>::from(e.to_string()))?;
-                let mut gossipsub = gossipsub::Behaviour::new_with_subscription_filter(
-                    gossipsub::MessageAuthenticity::Anonymous,
-                    gossipsub_config,
-                    subscription_filter(),
-                )
-                .map_err(Box::<dyn std::error::Error + Send + Sync>::from)?;
+                let mut gossipsub =
+                    gossipsub::Behaviour::new_with_subscription_filter_and_transform(
+                        gossipsub::MessageAuthenticity::Anonymous,
+                        gossipsub_config,
+                        subscription_filter(),
+                        gossipsub_trace,
+                    )
+                    .map_err(Box::<dyn std::error::Error + Send + Sync>::from)?;
                 let (score, thresholds) = peer_score();
                 gossipsub
                     .with_peer_score(score, thresholds)
@@ -476,7 +481,9 @@ impl P2pHost {
             observed_addrs: ObservedAddrs::default(),
             applied_connection_limits: conn_limits_cfg,
             applied_gossipsub_params: gossipsub_params,
-            gossipsub_metrics: GossipsubMetrics::new(),
+            trace,
+            new_messages: 0,
+            duplicates: 0,
             identity_signing_key,
         })
     }
@@ -497,11 +504,9 @@ impl P2pHost {
         self.applied_gossipsub_params
     }
 
-    /// Per-Algorand-tag gossipsub send/receive counters recorded so far —
-    /// see [`crate::metrics::GossipsubMetrics`]. Go: the per-tag Prometheus
-    /// series `pubsubMetricsTracer` (`network/metrics.go`) maintains.
-    pub fn gossipsub_metrics(&self) -> &GossipsubMetrics {
-        &self.gossipsub_metrics
+    /// Passes the events of gossipsub on that go counts.
+    pub fn trace_gossipsub(&self, tracer: GossipTracer) {
+        self.trace.set(tracer);
     }
 
     /// This host's [`PeerId`], derived from its identity keypair's public
@@ -806,21 +811,22 @@ impl P2pHost {
             }
         }
 
-        // Go: `pubsubMetricsTracer.RecvRPC`, which counts an incoming
-        // message's bytes against its topic's tag as soon as the RPC
-        // carrying it is received — before the message is handed to the
-        // application's own validator (reported back separately via
-        // `report_message_validation_result`). `gossipsub::Event::Message`
-        // is rust-libp2p's equivalent per-message (already unwrapped from
-        // its RPC) observation point.
+        // only the messages that are counted have a number
         if let SwarmEvent::Behaviour(P2pBehaviourEvent::Gossipsub(gossipsub::Event::Message {
-            message,
+            message:
+                gossipsub::Message {
+                    sequence_number: Some(number),
+                    ..
+                },
             ..
         })) = &event
         {
-            if let Some(tag) = crate::pubsub::tag_code_for_topic_name(message.topic.as_str()) {
-                self.gossipsub_metrics
-                    .record_received(tag, message.data.len());
+            self.new_messages += 1;
+            let known = number.saturating_sub(self.new_messages);
+            if known > self.duplicates {
+                self.trace
+                    .event(GossipEvent::Duplicates(known - self.duplicates));
+                self.duplicates = known;
             }
         }
 
@@ -959,29 +965,24 @@ impl P2pHost {
         topic_name: &str,
         data: Vec<u8>,
     ) -> Result<MessageId, P2pError> {
-        let payload_len = data.len();
         let result = self
             .swarm
             .behaviour_mut()
             .gossipsub
-            .publish(crate::pubsub::ident_topic(topic_name), data)
-            .map_err(|source| P2pError::GossipsubPublish {
-                topic: topic_name.to_string(),
-                source: Box::new(source),
-            });
-        // Go: `pubsubMetricsTracer.SendRPC`, called for every RPC gossipsub
-        // actually hands to a peer connection. `publish()` fans the message
-        // out to this host's whole mesh in one call rather than per-peer
-        // RPCs, so — unlike go, which increments once per outbound RPC (one
-        // per mesh peer) — this counts once per logical publish; the
-        // byte/message-count *shape* (one series per tag) still matches,
-        // just not the exact multiplier for a multi-peer mesh.
-        if result.is_ok() {
-            if let Some(tag) = crate::pubsub::tag_code_for_topic_name(topic_name) {
-                self.gossipsub_metrics.record_sent(tag, payload_len);
+            .publish(crate::pubsub::ident_topic(topic_name), data);
+        // go delivers our own message whether it can be sent or not.
+        use gossipsub::PublishError::{AllQueuesFull, Duplicate, NoPeersSubscribedToTopic};
+        match &result {
+            Ok(_) | Err(NoPeersSubscribedToTopic | AllQueuesFull(_)) => {
+                self.trace.event(GossipEvent::Delivered)
             }
+            Err(Duplicate) => self.trace.event(GossipEvent::Duplicates(1)),
+            Err(_) => {}
         }
-        result
+        result.map_err(|source| P2pError::GossipsubPublish {
+            topic: topic_name.to_string(),
+            source: Box::new(source),
+        })
     }
 
     /// Report the outcome of validating a received gossipsub message
@@ -1000,6 +1001,11 @@ impl P2pHost {
         propagation_source: &PeerId,
         result: MessageValidationResult,
     ) {
+        self.trace.event(match result {
+            MessageValidationResult::Accept => GossipEvent::Delivered,
+            MessageValidationResult::Reject => GossipEvent::Failed,
+            MessageValidationResult::Ignore => GossipEvent::Ignored,
+        });
         // A `false` return (message no longer in the validation cache —
         // e.g. reported twice, or reported after the cache evicted it) is
         // not actionable by the caller and mirrors go's own
@@ -1960,133 +1966,108 @@ mod tests {
         );
     }
 
-    /// TDD anchor for issue #1085: sending and receiving a `TX`-tagged
-    /// gossipsub message updates both sides' per-tag counters
-    /// ([`crate::metrics::GossipsubMetrics`]), mirroring go-algorand's
-    /// `pubsubMetricsTracer` (`network/metrics.go`) — the publisher's
-    /// `SendRPC`-equivalent count and the subscriber's `RecvRPC`-equivalent
-    /// count, both keyed by the `TX` tag derived from
-    /// [`crate::pubsub::TX_TOPIC`].
+    /// The events that go's `pubsubMetricsTracer` counts: `b` gets the same
+    /// message from two peers that do not know each other.
     #[tokio::test]
-    async fn gossipsub_publish_and_receive_update_per_tag_metrics() {
-        let mut publisher = new_test_host();
-        let mut subscriber = new_test_host();
-
-        let listen_addr = start_listening(&mut subscriber).await;
-        let subscriber_peer_id = subscriber.peer_id();
-        let dial_addr = listen_addr.with(libp2p::multiaddr::Protocol::P2p(subscriber_peer_id));
-
-        publisher
-            .gossipsub_subscribe(crate::pubsub::TX_TOPIC)
-            .expect("publisher subscribe");
-        subscriber
-            .gossipsub_subscribe(crate::pubsub::TX_TOPIC)
-            .expect("subscriber subscribe");
-
-        publisher.dial(dial_addr).expect("dial should be accepted");
-
-        let mut publisher_saw_subscriber = false;
-        let mut subscriber_saw_publisher = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while !(publisher_saw_subscriber && subscriber_saw_publisher) {
-            tokio::select! {
-                ev = publisher.next_event() => {
-                    if let SwarmEvent::Behaviour(P2pBehaviourEvent::Gossipsub(gossipsub::Event::Subscribed { peer_id, .. })) = ev {
-                        if peer_id == subscriber_peer_id { publisher_saw_subscriber = true; }
-                    }
-                }
-                ev = subscriber.next_event() => {
-                    if let SwarmEvent::Behaviour(P2pBehaviourEvent::Gossipsub(gossipsub::Event::Subscribed { peer_id, .. })) = ev {
-                        subscriber_saw_publisher = true;
-                        let _ = peer_id;
-                    }
-                }
-                _ = tokio::time::sleep_until(deadline) => {
-                    panic!("timed out before both sides observed Subscribed");
-                }
-            }
+    async fn the_tracer_gets_what_go_counts() {
+        const TOPIC: &str = crate::pubsub::TX_TOPIC;
+        let mut hosts = [new_test_host(), new_test_host(), new_test_host()];
+        let address = start_listening(&mut hosts[0]).await;
+        let peer = hosts[0].peer_id();
+        let address = address.with(libp2p::multiaddr::Protocol::P2p(peer));
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        hosts[0].trace_gossipsub(Box::new(move |event| tx.send(event).unwrap()));
+        for host in &mut hosts {
+            host.gossipsub_subscribe(TOPIC).unwrap();
         }
+        let [mut b, mut a, mut c] = hosts;
+        a.dial(address.clone()).unwrap();
+        c.dial(address).unwrap();
 
-        // Before anything is published, both sides' TX counters are zero —
-        // proof the test below is measuring an actual increment, not a
-        // pre-existing nonzero baseline.
-        assert_eq!(
-            publisher.gossipsub_metrics().sent_for_tag("TX"),
-            crate::metrics::GossipsubTagCounts::default()
-        );
-        assert_eq!(
-            subscriber.gossipsub_metrics().received_for_tag("TX"),
-            crate::metrics::GossipsubTagCounts::default()
-        );
-
-        let subscriber_task = tokio::spawn(async move {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-            loop {
-                tokio::select! {
-                    ev = subscriber.next_event() => {
-                        if let SwarmEvent::Behaviour(P2pBehaviourEvent::Gossipsub(gossipsub::Event::Message {
-                            propagation_source,
-                            message_id,
-                            ..
-                        })) = ev
-                        {
-                            subscriber.report_message_validation_result(
-                                &message_id,
-                                &propagation_source,
-                                MessageValidationResult::Accept,
-                            );
-                            return subscriber.gossipsub_metrics().received_for_tag("TX");
-                        }
-                    }
-                    _ = tokio::time::sleep_until(deadline) => {
-                        return subscriber.gossipsub_metrics().received_for_tag("TX");
+        // Every message is judged by its first byte.
+        let judge = |data: &[u8]| match data[0] {
+            b'r' => MessageValidationResult::Reject,
+            b'i' => MessageValidationResult::Ignore,
+            _ => MessageValidationResult::Accept,
+        };
+        let (mut subscribed, mut seen) = (0, Vec::new());
+        let (mut a_ready, mut c_ready) = (false, false);
+        let mut step = 0;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while step < 5 {
+            use gossipsub::Event::{Message, Subscribed};
+            type Event = SwarmEvent<P2pBehaviourEvent>;
+            let is_subscribed = |event: &Event| {
+                matches!(
+                    event,
+                    SwarmEvent::Behaviour(P2pBehaviourEvent::Gossipsub(Subscribed { .. }))
+                )
+            };
+            tokio::select! {
+                event = b.next_event() => {
+                    subscribed += usize::from(is_subscribed(&event));
+                    if let SwarmEvent::Behaviour(P2pBehaviourEvent::Gossipsub(Message {
+                        propagation_source, message_id, message,
+                    })) = event {
+                        let verdict = judge(&message.data);
+                        b.report_message_validation_result(&message_id, &propagation_source, verdict);
                     }
                 }
+                event = a.next_event() => a_ready |= is_subscribed(&event),
+                event = c.next_event() => c_ready |= is_subscribed(&event),
+                _ = tokio::time::sleep_until(deadline) => panic!("step {step}: {seen:?}"),
             }
-        });
-
-        let mesh_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while tokio::time::Instant::now() < mesh_deadline {
-            tokio::select! {
-                _ = publisher.next_event() => {}
-                _ = tokio::time::sleep_until(mesh_deadline) => {}
+            while let Ok(event) = events.try_recv() {
+                seen.push(event);
             }
+            let received = |n: usize| {
+                seen.iter()
+                    .filter(|e| matches!(e, GossipEvent::Received(_)))
+                    .count()
+                    == n
+            };
+            // `a` and `c` send the same; the rest is sent when `b` has both.
+            let next = match step {
+                0 if subscribed == 2 && a_ready && c_ready => {
+                    c.gossipsub_publish(TOPIC, b"same".to_vec()).unwrap();
+                    b"same".to_vec()
+                }
+                1 if received(2) => b"refused".to_vec(),
+                2 if seen.contains(&GossipEvent::Failed) => b"ignored".to_vec(),
+                3 if seen.contains(&GossipEvent::Ignored) => {
+                    b.gossipsub_publish(TOPIC, b"our own".to_vec()).unwrap();
+                    b.gossipsub_publish(TOPIC, b"our own".to_vec()).unwrap_err();
+                    step += 1;
+                    continue;
+                }
+                4 => {
+                    step += 1;
+                    continue;
+                }
+                _ => continue,
+            };
+            a.gossipsub_publish(TOPIC, next).unwrap();
+            step += 1;
         }
-
-        let payload = b"serialized SignedTxn bytes".to_vec();
-        publisher
-            .gossipsub_publish(crate::pubsub::TX_TOPIC, payload.clone())
-            .expect("publish should be accepted by a meshed topic");
-
+        while let Ok(event) = events.try_recv() {
+            seen.push(event);
+        }
+        // The one that came second is known to be a duplicate with the next.
+        seen.sort_by_key(|e| format!("{e:?}"));
         assert_eq!(
-            publisher.gossipsub_metrics().sent_for_tag("TX"),
-            crate::metrics::GossipsubTagCounts {
-                messages: 1,
-                bytes: payload.len() as u64,
-            },
-            "publisher's own sent-side counter should update synchronously on a successful publish"
-        );
-
-        let publisher_pump = tokio::spawn(async move {
-            loop {
-                publisher.next_event().await;
-            }
-        });
-
-        let received_counts = tokio::time::timeout(Duration::from_secs(15), subscriber_task)
-            .await
-            .expect("subscriber task timed out")
-            .expect("subscriber task panicked");
-
-        publisher_pump.abort();
-
-        assert_eq!(
-            received_counts,
-            crate::metrics::GossipsubTagCounts {
-                messages: 1,
-                bytes: payload.len() as u64,
-            },
-            "expected the subscriber's TX receive-side counter to record exactly one message of the published size"
+            seen,
+            [
+                GossipEvent::Delivered,
+                GossipEvent::Delivered,
+                GossipEvent::Duplicates(1),
+                GossipEvent::Duplicates(1),
+                GossipEvent::Failed,
+                GossipEvent::Ignored,
+                GossipEvent::Received(4),
+                GossipEvent::Received(4),
+                GossipEvent::Received(7),
+                GossipEvent::Received(7),
+            ]
         );
     }
 

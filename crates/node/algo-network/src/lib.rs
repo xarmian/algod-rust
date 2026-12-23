@@ -302,7 +302,7 @@ pub use agreement_network::{
 // Re-exports: per-wire-tag byte/message metrics counters (issue #1425)
 // ---------------------------------------------------------------------------
 
-pub use metrics::{NetworkTagMetrics, TagCounter};
+pub use metrics::{NetworkTagMetrics, TagCounter, TrafficMetrics};
 
 // ---------------------------------------------------------------------------
 // Re-exports: Transaction synchronizer (Plan 33, gap G1 — skeleton)

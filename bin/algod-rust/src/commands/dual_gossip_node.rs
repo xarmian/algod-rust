@@ -1224,11 +1224,12 @@ mod tests {
         // The Hybrid node: the table first, then the P2P leg with its hook.
         let table = Arc::new(HybridIdentityCoordinator::new_tracker());
         let node = P2pTransport::start_with_identity_dedup_hook(
-            p2p_config(vec![peer_addr], false),
+            p2p_config(vec![peer_addr.clone()], false),
             Some(Arc::new(LegIdentityDedupHook::new(
                 Arc::clone(&table),
                 IdentityLeg::P2p,
             ))),
+            Arc::default(),
         )
         .await
         .expect("node starts");
@@ -1247,6 +1248,26 @@ mod tests {
             "the bootstrap connection must be claimed (node connections: {})",
             node.connected_peer_count()
         );
+
+        // Issue #2935: with the peer on the websocket leg the connection is
+        // refused, which counts for both transports.
+        let table = Arc::new(HybridIdentityCoordinator::new_tracker());
+        assert!(table.claim_identity(IdentityLeg::Ws, "peer:4160", peer_key));
+        let metrics = Arc::new(algo_network::NetworkTagMetrics::new());
+        let hook = LegIdentityDedupHook::new(table, IdentityLeg::P2p);
+        let refused = P2pTransport::start_with_identity_dedup_hook(
+            p2p_config(vec![peer_addr], false),
+            Some(Arc::new(hook)),
+            metrics.clone(),
+        )
+        .await
+        .expect("node starts");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while metrics.identity_duplicates() == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(metrics.identity_duplicates(), 1);
+        assert_eq!(refused.connected_peer_count(), 0);
     }
 
     /// TDD anchor for issue #1445: a real relay (`WebsocketNetwork` +

@@ -1,0 +1,48 @@
+// Copyright (C) 2019-2026 Algorand Foundation Ltd.
+// Modifications Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package network
+
+// Writes the names, help texts and types of the counters of go's network
+// package, which the counters of algod-rust are compared with (issue #2935).
+// In a go-algorand v5.1.2-stable checkout, after `make libsodium`, copy this
+// file to network/zz_metrics_test.go and run
+//
+//	OUT=/tmp/m.txt go test ./network -run TestRecordNetworkMetrics -count=1
+//	LC_ALL=C grep -E '^# [A-Z]+ algod_(broadcasts|network|outgoing_network|peer|transaction_messages_p2p)_' /tmp/m.txt |
+//	  LC_ALL=C sort > crates/node/algo-network/tests/fixtures/network_metrics_go.txt
+
+import (
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/algorand/go-algorand/protocol"
+	"github.com/algorand/go-algorand/util/metrics"
+)
+
+func TestRecordNetworkMetrics(t *testing.T) {
+	for _, tc := range []*metrics.TagCounter{
+		networkSentBytesByTag, networkReceivedBytesByTag, networkReceivedUncompressedBytesByTag,
+		networkMessageSentByTag, networkMessageReceivedByTag, networkHandleCountByTag, networkHandleMicrosByTag,
+		networkP2PSentBytesByTag, networkP2PReceivedBytesByTag, networkP2PReceivedUncompressedBytesByTag,
+		networkP2PMessageSentByTag, networkP2PMessageReceivedByTag,
+	} {
+		for _, tag := range protocol.TagList {
+			tc.Add(string(tag), 0)
+		}
+		tc.Add("??", 0)
+	}
+	for _, reason := range []string{"throttled", "full", "failed", "ignored", "other"} {
+		transactionMessagesP2PRejectMessage.Add(reason, 0)
+	}
+	var buf strings.Builder
+	metrics.DefaultRegistry().WriteMetrics(&buf, "")
+	if err := os.WriteFile(os.Getenv("OUT"), []byte(buf.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

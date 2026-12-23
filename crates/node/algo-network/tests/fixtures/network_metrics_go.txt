@@ -1,0 +1,420 @@
+# HELP algod_broadcasts_dropped_total number of broadcast messages not sent to any peer
+# HELP algod_network_broadcast_queue_full_total number of messages that were drops due to full broadcast queue
+# HELP algod_network_broadcast_queue_micros_total microseconds broadcast requests sit on queue
+# HELP algod_network_broadcast_send_micros_total microseconds spent broadcasting
+# HELP algod_network_broadcasts_total number of broadcast operations
+# HELP algod_network_connections_dropped_total Total number of connections that were dropped before a message
+# HELP algod_network_duplicate_filter_received_total Total number of duplicate filter messages that were received from the network
+# HELP algod_network_duplicate_message_received_bytes_total The total number ,in bytes, of the duplicate messages that were received from the network
+# HELP algod_network_duplicate_message_received_total Total number of duplicate messages that were received from the network
+# HELP algod_network_identity_duplicate number of times identity challenge cause us to disconnect a peer
+# HELP algod_network_identity_error number of times an error occurs (besides expected) when processing identity challenges
+# HELP algod_network_idle_drops_total number of peers dropped due to idle connection
+# HELP algod_network_incoming_connections Number of incoming connections
+# HELP algod_network_incoming_peers Number of active incoming peers.
+# HELP algod_network_message_received_AV Number of complete messages that were received from the network for AV messages
+# HELP algod_network_message_received_MI Number of complete messages that were received from the network for MI messages
+# HELP algod_network_message_received_MS Number of complete messages that were received from the network for MS messages
+# HELP algod_network_message_received_NI Number of complete messages that were received from the network for NI messages
+# HELP algod_network_message_received_NP Number of complete messages that were received from the network for NP messages
+# HELP algod_network_message_received_PP Number of complete messages that were received from the network for PP messages
+# HELP algod_network_message_received_SP Number of complete messages that were received from the network for SP messages
+# HELP algod_network_message_received_TS Number of complete messages that were received from the network for TS messages
+# HELP algod_network_message_received_TX Number of complete messages that were received from the network for TX messages
+# HELP algod_network_message_received_UE Number of complete messages that were received from the network for UE messages
+# HELP algod_network_message_received_UNK Number of complete messages that were received from the network for UNK messages
+# HELP algod_network_message_received_VB Number of complete messages that were received from the network for VB messages
+# HELP algod_network_message_received_VP Number of complete messages that were received from the network for VP messages
+# HELP algod_network_message_received_total Total number of complete messages that were received from the network
+# HELP algod_network_message_sent_AV Number of complete messages that were sent to the network for AV messages
+# HELP algod_network_message_sent_MI Number of complete messages that were sent to the network for MI messages
+# HELP algod_network_message_sent_MS Number of complete messages that were sent to the network for MS messages
+# HELP algod_network_message_sent_NI Number of complete messages that were sent to the network for NI messages
+# HELP algod_network_message_sent_NP Number of complete messages that were sent to the network for NP messages
+# HELP algod_network_message_sent_PP Number of complete messages that were sent to the network for PP messages
+# HELP algod_network_message_sent_SP Number of complete messages that were sent to the network for SP messages
+# HELP algod_network_message_sent_TS Number of complete messages that were sent to the network for TS messages
+# HELP algod_network_message_sent_TX Number of complete messages that were sent to the network for TX messages
+# HELP algod_network_message_sent_UE Number of complete messages that were sent to the network for UE messages
+# HELP algod_network_message_sent_UNK Number of complete messages that were sent to the network for UNK messages
+# HELP algod_network_message_sent_VB Number of complete messages that were sent to the network for VB messages
+# HELP algod_network_message_sent_VP Number of complete messages that were sent to the network for VP messages
+# HELP algod_network_message_sent_queue_micros_total Total microseconds message spent waiting in queue to be sent
+# HELP algod_network_message_sent_total Total number of complete messages that were sent to the network
+# HELP algod_network_outgoing_connections Number of outgoing connections
+# HELP algod_network_outgoing_peers Number of active outgoing peers.
+# HELP algod_network_p2p_gs_received_bytes_total Total number of bytes received through gossipsub
+# HELP algod_network_p2p_gs_sent_bytes_total Total number of bytes sent through gossipsub
+# HELP algod_network_p2p_message_received_AV Number of complete messages that were received from the network for AV messages
+# HELP algod_network_p2p_message_received_MI Number of complete messages that were received from the network for MI messages
+# HELP algod_network_p2p_message_received_MS Number of complete messages that were received from the network for MS messages
+# HELP algod_network_p2p_message_received_NI Number of complete messages that were received from the network for NI messages
+# HELP algod_network_p2p_message_received_NP Number of complete messages that were received from the network for NP messages
+# HELP algod_network_p2p_message_received_PP Number of complete messages that were received from the network for PP messages
+# HELP algod_network_p2p_message_received_SP Number of complete messages that were received from the network for SP messages
+# HELP algod_network_p2p_message_received_TS Number of complete messages that were received from the network for TS messages
+# HELP algod_network_p2p_message_received_TX Number of complete messages that were received from the network for TX messages
+# HELP algod_network_p2p_message_received_UE Number of complete messages that were received from the network for UE messages
+# HELP algod_network_p2p_message_received_UNK Number of complete messages that were received from the network for UNK messages
+# HELP algod_network_p2p_message_received_VB Number of complete messages that were received from the network for VB messages
+# HELP algod_network_p2p_message_received_VP Number of complete messages that were received from the network for VP messages
+# HELP algod_network_p2p_message_received_total Total number of complete messages that were received from the p2p network
+# HELP algod_network_p2p_message_sent_AV Number of complete messages that were sent to the network for AV messages
+# HELP algod_network_p2p_message_sent_MI Number of complete messages that were sent to the network for MI messages
+# HELP algod_network_p2p_message_sent_MS Number of complete messages that were sent to the network for MS messages
+# HELP algod_network_p2p_message_sent_NI Number of complete messages that were sent to the network for NI messages
+# HELP algod_network_p2p_message_sent_NP Number of complete messages that were sent to the network for NP messages
+# HELP algod_network_p2p_message_sent_PP Number of complete messages that were sent to the network for PP messages
+# HELP algod_network_p2p_message_sent_SP Number of complete messages that were sent to the network for SP messages
+# HELP algod_network_p2p_message_sent_TS Number of complete messages that were sent to the network for TS messages
+# HELP algod_network_p2p_message_sent_TX Number of complete messages that were sent to the network for TX messages
+# HELP algod_network_p2p_message_sent_UE Number of complete messages that were sent to the network for UE messages
+# HELP algod_network_p2p_message_sent_UNK Number of complete messages that were sent to the network for UNK messages
+# HELP algod_network_p2p_message_sent_VB Number of complete messages that were sent to the network for VB messages
+# HELP algod_network_p2p_message_sent_VP Number of complete messages that were sent to the network for VP messages
+# HELP algod_network_p2p_message_sent_queue_micros_total Total microseconds p2p message spent waiting in queue to be sent
+# HELP algod_network_p2p_message_sent_total Total number of complete messages that were sent to the p2p network
+# HELP algod_network_p2p_received_bytes_AV Number of bytes that were received from the network for AV messages
+# HELP algod_network_p2p_received_bytes_MI Number of bytes that were received from the network for MI messages
+# HELP algod_network_p2p_received_bytes_MS Number of bytes that were received from the network for MS messages
+# HELP algod_network_p2p_received_bytes_NI Number of bytes that were received from the network for NI messages
+# HELP algod_network_p2p_received_bytes_NP Number of bytes that were received from the network for NP messages
+# HELP algod_network_p2p_received_bytes_PP Number of bytes that were received from the network for PP messages
+# HELP algod_network_p2p_received_bytes_SP Number of bytes that were received from the network for SP messages
+# HELP algod_network_p2p_received_bytes_TS Number of bytes that were received from the network for TS messages
+# HELP algod_network_p2p_received_bytes_TX Number of bytes that were received from the network for TX messages
+# HELP algod_network_p2p_received_bytes_UE Number of bytes that were received from the network for UE messages
+# HELP algod_network_p2p_received_bytes_UNK Number of bytes that were received from the network for UNK messages
+# HELP algod_network_p2p_received_bytes_VB Number of bytes that were received from the network for VB messages
+# HELP algod_network_p2p_received_bytes_VP Number of bytes that were received from the network for VP messages
+# HELP algod_network_p2p_received_bytes_total Total number of bytes that were received from the p2p network
+# HELP algod_network_p2p_received_uncompressed_bytes_AV Number of bytes after decompression that were received from the network for AV messages
+# HELP algod_network_p2p_received_uncompressed_bytes_MI Number of bytes after decompression that were received from the network for MI messages
+# HELP algod_network_p2p_received_uncompressed_bytes_MS Number of bytes after decompression that were received from the network for MS messages
+# HELP algod_network_p2p_received_uncompressed_bytes_NI Number of bytes after decompression that were received from the network for NI messages
+# HELP algod_network_p2p_received_uncompressed_bytes_NP Number of bytes after decompression that were received from the network for NP messages
+# HELP algod_network_p2p_received_uncompressed_bytes_PP Number of bytes after decompression that were received from the network for PP messages
+# HELP algod_network_p2p_received_uncompressed_bytes_SP Number of bytes after decompression that were received from the network for SP messages
+# HELP algod_network_p2p_received_uncompressed_bytes_TS Number of bytes after decompression that were received from the network for TS messages
+# HELP algod_network_p2p_received_uncompressed_bytes_TX Number of bytes after decompression that were received from the network for TX messages
+# HELP algod_network_p2p_received_uncompressed_bytes_UE Number of bytes after decompression that were received from the network for UE messages
+# HELP algod_network_p2p_received_uncompressed_bytes_UNK Number of bytes after decompression that were received from the network for UNK messages
+# HELP algod_network_p2p_received_uncompressed_bytes_VB Number of bytes after decompression that were received from the network for VB messages
+# HELP algod_network_p2p_received_uncompressed_bytes_VP Number of bytes after decompression that were received from the network for VP messages
+# HELP algod_network_p2p_sent_bytes_AV Number of bytes that were sent over the network for AV messages
+# HELP algod_network_p2p_sent_bytes_MI Number of bytes that were sent over the network for MI messages
+# HELP algod_network_p2p_sent_bytes_MS Number of bytes that were sent over the network for MS messages
+# HELP algod_network_p2p_sent_bytes_NI Number of bytes that were sent over the network for NI messages
+# HELP algod_network_p2p_sent_bytes_NP Number of bytes that were sent over the network for NP messages
+# HELP algod_network_p2p_sent_bytes_PP Number of bytes that were sent over the network for PP messages
+# HELP algod_network_p2p_sent_bytes_SP Number of bytes that were sent over the network for SP messages
+# HELP algod_network_p2p_sent_bytes_TS Number of bytes that were sent over the network for TS messages
+# HELP algod_network_p2p_sent_bytes_TX Number of bytes that were sent over the network for TX messages
+# HELP algod_network_p2p_sent_bytes_UE Number of bytes that were sent over the network for UE messages
+# HELP algod_network_p2p_sent_bytes_UNK Number of bytes that were sent over the network for UNK messages
+# HELP algod_network_p2p_sent_bytes_VB Number of bytes that were sent over the network for VB messages
+# HELP algod_network_p2p_sent_bytes_VP Number of bytes that were sent over the network for VP messages
+# HELP algod_network_p2p_sent_bytes_total Total number of bytes that were sent over the p2p network
+# HELP algod_network_peers Number of active peers.
+# HELP algod_network_prio_response_repeated_total number of priority responses ignored because the peer had already sent one
+# HELP algod_network_received_bytes_AV Number of bytes that were received from the network for AV messages
+# HELP algod_network_received_bytes_MI Number of bytes that were received from the network for MI messages
+# HELP algod_network_received_bytes_MS Number of bytes that were received from the network for MS messages
+# HELP algod_network_received_bytes_NI Number of bytes that were received from the network for NI messages
+# HELP algod_network_received_bytes_NP Number of bytes that were received from the network for NP messages
+# HELP algod_network_received_bytes_PP Number of bytes that were received from the network for PP messages
+# HELP algod_network_received_bytes_SP Number of bytes that were received from the network for SP messages
+# HELP algod_network_received_bytes_TS Number of bytes that were received from the network for TS messages
+# HELP algod_network_received_bytes_TX Number of bytes that were received from the network for TX messages
+# HELP algod_network_received_bytes_UE Number of bytes that were received from the network for UE messages
+# HELP algod_network_received_bytes_UNK Number of bytes that were received from the network for UNK messages
+# HELP algod_network_received_bytes_VB Number of bytes that were received from the network for VB messages
+# HELP algod_network_received_bytes_VP Number of bytes that were received from the network for VP messages
+# HELP algod_network_received_bytes_total Total number of bytes that were received from the network
+# HELP algod_network_received_uncompressed_bytes_AV Number of bytes after decompression that were received from the network for AV messages
+# HELP algod_network_received_uncompressed_bytes_MI Number of bytes after decompression that were received from the network for MI messages
+# HELP algod_network_received_uncompressed_bytes_MS Number of bytes after decompression that were received from the network for MS messages
+# HELP algod_network_received_uncompressed_bytes_NI Number of bytes after decompression that were received from the network for NI messages
+# HELP algod_network_received_uncompressed_bytes_NP Number of bytes after decompression that were received from the network for NP messages
+# HELP algod_network_received_uncompressed_bytes_PP Number of bytes after decompression that were received from the network for PP messages
+# HELP algod_network_received_uncompressed_bytes_SP Number of bytes after decompression that were received from the network for SP messages
+# HELP algod_network_received_uncompressed_bytes_TS Number of bytes after decompression that were received from the network for TS messages
+# HELP algod_network_received_uncompressed_bytes_TX Number of bytes after decompression that were received from the network for TX messages
+# HELP algod_network_received_uncompressed_bytes_UE Number of bytes after decompression that were received from the network for UE messages
+# HELP algod_network_received_uncompressed_bytes_UNK Number of bytes after decompression that were received from the network for UNK messages
+# HELP algod_network_received_uncompressed_bytes_VB Number of bytes after decompression that were received from the network for VB messages
+# HELP algod_network_received_uncompressed_bytes_VP Number of bytes after decompression that were received from the network for VP messages
+# HELP algod_network_rx_buffer_micros_total microseconds spent by incoming messages on the receive buffer
+# HELP algod_network_rx_handle_countbytag_AV count of handler calls in the receive thread for AV messages
+# HELP algod_network_rx_handle_countbytag_MI count of handler calls in the receive thread for MI messages
+# HELP algod_network_rx_handle_countbytag_MS count of handler calls in the receive thread for MS messages
+# HELP algod_network_rx_handle_countbytag_NI count of handler calls in the receive thread for NI messages
+# HELP algod_network_rx_handle_countbytag_NP count of handler calls in the receive thread for NP messages
+# HELP algod_network_rx_handle_countbytag_PP count of handler calls in the receive thread for PP messages
+# HELP algod_network_rx_handle_countbytag_SP count of handler calls in the receive thread for SP messages
+# HELP algod_network_rx_handle_countbytag_TS count of handler calls in the receive thread for TS messages
+# HELP algod_network_rx_handle_countbytag_TX count of handler calls in the receive thread for TX messages
+# HELP algod_network_rx_handle_countbytag_UE count of handler calls in the receive thread for UE messages
+# HELP algod_network_rx_handle_countbytag_UNK count of handler calls in the receive thread for UNK messages
+# HELP algod_network_rx_handle_countbytag_VB count of handler calls in the receive thread for VB messages
+# HELP algod_network_rx_handle_countbytag_VP count of handler calls in the receive thread for VP messages
+# HELP algod_network_rx_handle_micros_total microseconds spent by protocol handlers in the receive thread
+# HELP algod_network_rx_handle_microsbytag_AV microseconds spent by protocol handlers in the receive thread for AV messages
+# HELP algod_network_rx_handle_microsbytag_MI microseconds spent by protocol handlers in the receive thread for MI messages
+# HELP algod_network_rx_handle_microsbytag_MS microseconds spent by protocol handlers in the receive thread for MS messages
+# HELP algod_network_rx_handle_microsbytag_NI microseconds spent by protocol handlers in the receive thread for NI messages
+# HELP algod_network_rx_handle_microsbytag_NP microseconds spent by protocol handlers in the receive thread for NP messages
+# HELP algod_network_rx_handle_microsbytag_PP microseconds spent by protocol handlers in the receive thread for PP messages
+# HELP algod_network_rx_handle_microsbytag_SP microseconds spent by protocol handlers in the receive thread for SP messages
+# HELP algod_network_rx_handle_microsbytag_TS microseconds spent by protocol handlers in the receive thread for TS messages
+# HELP algod_network_rx_handle_microsbytag_TX microseconds spent by protocol handlers in the receive thread for TX messages
+# HELP algod_network_rx_handle_microsbytag_UE microseconds spent by protocol handlers in the receive thread for UE messages
+# HELP algod_network_rx_handle_microsbytag_UNK microseconds spent by protocol handlers in the receive thread for UNK messages
+# HELP algod_network_rx_handle_microsbytag_VB microseconds spent by protocol handlers in the receive thread for VB messages
+# HELP algod_network_rx_handle_microsbytag_VP microseconds spent by protocol handlers in the receive thread for VP messages
+# HELP algod_network_sent_bytes_AV Number of bytes that were sent over the network for AV messages
+# HELP algod_network_sent_bytes_MI Number of bytes that were sent over the network for MI messages
+# HELP algod_network_sent_bytes_MS Number of bytes that were sent over the network for MS messages
+# HELP algod_network_sent_bytes_NI Number of bytes that were sent over the network for NI messages
+# HELP algod_network_sent_bytes_NP Number of bytes that were sent over the network for NP messages
+# HELP algod_network_sent_bytes_PP Number of bytes that were sent over the network for PP messages
+# HELP algod_network_sent_bytes_SP Number of bytes that were sent over the network for SP messages
+# HELP algod_network_sent_bytes_TS Number of bytes that were sent over the network for TS messages
+# HELP algod_network_sent_bytes_TX Number of bytes that were sent over the network for TX messages
+# HELP algod_network_sent_bytes_UE Number of bytes that were sent over the network for UE messages
+# HELP algod_network_sent_bytes_UNK Number of bytes that were sent over the network for UNK messages
+# HELP algod_network_sent_bytes_VB Number of bytes that were sent over the network for VB messages
+# HELP algod_network_sent_bytes_VP Number of bytes that were sent over the network for VP messages
+# HELP algod_network_sent_bytes_total Total number of bytes that were sent over the network
+# HELP algod_network_slow_drops_total number of peers dropped for being slow to send to
+# HELP algod_network_unk_tag_messages_total Total number of unknown protocol tag messages received from the network
+# HELP algod_network_vote_compressed_bytes_broadcast_total Total AV message bytes broadcast after applying stateless compression
+# HELP algod_network_vote_uncompressed_bytes_broadcast_total Total AV message bytes broadcast before applying stateless compression
+# HELP algod_network_vpack_abort_messages_received_total Total number of vpack abort messages received from peers
+# HELP algod_network_vpack_abort_messages_sent_total Total number of vpack abort messages sent to peers
+# HELP algod_network_vpack_compressed_bytes_sent_total Total VP message bytes sent, after compressing AV to VP messages
+# HELP algod_network_vpack_compression_errors_total Total number of stateful vote compression errors
+# HELP algod_network_vpack_decompression_errors_total Total number of stateful vote decompression errors
+# HELP algod_network_vpack_uncompressed_bytes_sent_total Total VP message bytes sent, before compressing AV to VP messages
+# HELP algod_outgoing_network_message_filtered_out_bytes_total Total number of bytes saved by not sending messages that were asked not to be sent by peer
+# HELP algod_outgoing_network_message_filtered_out_total Total number of messages that were not sent per peer request
+# HELP algod_peer_broadcast_dropped_total number of broadcast messages not sent to some peer
+# HELP algod_peer_p2p_broadcast_dropped_total number of broadcast messages not sent to some p2p peer
+# HELP algod_transaction_messages_p2p_delivered Number of delivered p2p pubsub transaction messages
+# HELP algod_transaction_messages_p2p_duplicate Number of duplicate p2p pubsub transaction messages
+# HELP algod_transaction_messages_p2p_reject_failed Number of rejected p2p pubsub transaction messages
+# HELP algod_transaction_messages_p2p_reject_full Number of rejected p2p pubsub transaction messages
+# HELP algod_transaction_messages_p2p_reject_ignored Number of rejected p2p pubsub transaction messages
+# HELP algod_transaction_messages_p2p_reject_other Number of rejected p2p pubsub transaction messages
+# HELP algod_transaction_messages_p2p_reject_throttled Number of rejected p2p pubsub transaction messages
+# HELP algod_transaction_messages_p2p_undeliverable Number of undeliverable p2p pubsub transaction messages
+# TYPE algod_broadcasts_dropped_total counter
+# TYPE algod_network_broadcast_queue_full_total counter
+# TYPE algod_network_broadcast_queue_micros_total counter
+# TYPE algod_network_broadcast_send_micros_total counter
+# TYPE algod_network_broadcasts_total counter
+# TYPE algod_network_connections_dropped_total counter
+# TYPE algod_network_duplicate_filter_received_total counter
+# TYPE algod_network_duplicate_message_received_bytes_total counter
+# TYPE algod_network_duplicate_message_received_total counter
+# TYPE algod_network_identity_duplicate counter
+# TYPE algod_network_identity_error counter
+# TYPE algod_network_idle_drops_total counter
+# TYPE algod_network_incoming_connections gauge
+# TYPE algod_network_incoming_peers gauge
+# TYPE algod_network_message_received_AV counter
+# TYPE algod_network_message_received_MI counter
+# TYPE algod_network_message_received_MS counter
+# TYPE algod_network_message_received_NI counter
+# TYPE algod_network_message_received_NP counter
+# TYPE algod_network_message_received_PP counter
+# TYPE algod_network_message_received_SP counter
+# TYPE algod_network_message_received_TS counter
+# TYPE algod_network_message_received_TX counter
+# TYPE algod_network_message_received_UE counter
+# TYPE algod_network_message_received_UNK counter
+# TYPE algod_network_message_received_VB counter
+# TYPE algod_network_message_received_VP counter
+# TYPE algod_network_message_received_total counter
+# TYPE algod_network_message_sent_AV counter
+# TYPE algod_network_message_sent_MI counter
+# TYPE algod_network_message_sent_MS counter
+# TYPE algod_network_message_sent_NI counter
+# TYPE algod_network_message_sent_NP counter
+# TYPE algod_network_message_sent_PP counter
+# TYPE algod_network_message_sent_SP counter
+# TYPE algod_network_message_sent_TS counter
+# TYPE algod_network_message_sent_TX counter
+# TYPE algod_network_message_sent_UE counter
+# TYPE algod_network_message_sent_UNK counter
+# TYPE algod_network_message_sent_VB counter
+# TYPE algod_network_message_sent_VP counter
+# TYPE algod_network_message_sent_queue_micros_total counter
+# TYPE algod_network_message_sent_total counter
+# TYPE algod_network_outgoing_connections gauge
+# TYPE algod_network_outgoing_peers gauge
+# TYPE algod_network_p2p_gs_received_bytes_total counter
+# TYPE algod_network_p2p_gs_sent_bytes_total counter
+# TYPE algod_network_p2p_message_received_AV counter
+# TYPE algod_network_p2p_message_received_MI counter
+# TYPE algod_network_p2p_message_received_MS counter
+# TYPE algod_network_p2p_message_received_NI counter
+# TYPE algod_network_p2p_message_received_NP counter
+# TYPE algod_network_p2p_message_received_PP counter
+# TYPE algod_network_p2p_message_received_SP counter
+# TYPE algod_network_p2p_message_received_TS counter
+# TYPE algod_network_p2p_message_received_TX counter
+# TYPE algod_network_p2p_message_received_UE counter
+# TYPE algod_network_p2p_message_received_UNK counter
+# TYPE algod_network_p2p_message_received_VB counter
+# TYPE algod_network_p2p_message_received_VP counter
+# TYPE algod_network_p2p_message_received_total counter
+# TYPE algod_network_p2p_message_sent_AV counter
+# TYPE algod_network_p2p_message_sent_MI counter
+# TYPE algod_network_p2p_message_sent_MS counter
+# TYPE algod_network_p2p_message_sent_NI counter
+# TYPE algod_network_p2p_message_sent_NP counter
+# TYPE algod_network_p2p_message_sent_PP counter
+# TYPE algod_network_p2p_message_sent_SP counter
+# TYPE algod_network_p2p_message_sent_TS counter
+# TYPE algod_network_p2p_message_sent_TX counter
+# TYPE algod_network_p2p_message_sent_UE counter
+# TYPE algod_network_p2p_message_sent_UNK counter
+# TYPE algod_network_p2p_message_sent_VB counter
+# TYPE algod_network_p2p_message_sent_VP counter
+# TYPE algod_network_p2p_message_sent_queue_micros_total counter
+# TYPE algod_network_p2p_message_sent_total counter
+# TYPE algod_network_p2p_received_bytes_AV counter
+# TYPE algod_network_p2p_received_bytes_MI counter
+# TYPE algod_network_p2p_received_bytes_MS counter
+# TYPE algod_network_p2p_received_bytes_NI counter
+# TYPE algod_network_p2p_received_bytes_NP counter
+# TYPE algod_network_p2p_received_bytes_PP counter
+# TYPE algod_network_p2p_received_bytes_SP counter
+# TYPE algod_network_p2p_received_bytes_TS counter
+# TYPE algod_network_p2p_received_bytes_TX counter
+# TYPE algod_network_p2p_received_bytes_UE counter
+# TYPE algod_network_p2p_received_bytes_UNK counter
+# TYPE algod_network_p2p_received_bytes_VB counter
+# TYPE algod_network_p2p_received_bytes_VP counter
+# TYPE algod_network_p2p_received_bytes_total counter
+# TYPE algod_network_p2p_received_uncompressed_bytes_AV counter
+# TYPE algod_network_p2p_received_uncompressed_bytes_MI counter
+# TYPE algod_network_p2p_received_uncompressed_bytes_MS counter
+# TYPE algod_network_p2p_received_uncompressed_bytes_NI counter
+# TYPE algod_network_p2p_received_uncompressed_bytes_NP counter
+# TYPE algod_network_p2p_received_uncompressed_bytes_PP counter
+# TYPE algod_network_p2p_received_uncompressed_bytes_SP counter
+# TYPE algod_network_p2p_received_uncompressed_bytes_TS counter
+# TYPE algod_network_p2p_received_uncompressed_bytes_TX counter
+# TYPE algod_network_p2p_received_uncompressed_bytes_UE counter
+# TYPE algod_network_p2p_received_uncompressed_bytes_UNK counter
+# TYPE algod_network_p2p_received_uncompressed_bytes_VB counter
+# TYPE algod_network_p2p_received_uncompressed_bytes_VP counter
+# TYPE algod_network_p2p_sent_bytes_AV counter
+# TYPE algod_network_p2p_sent_bytes_MI counter
+# TYPE algod_network_p2p_sent_bytes_MS counter
+# TYPE algod_network_p2p_sent_bytes_NI counter
+# TYPE algod_network_p2p_sent_bytes_NP counter
+# TYPE algod_network_p2p_sent_bytes_PP counter
+# TYPE algod_network_p2p_sent_bytes_SP counter
+# TYPE algod_network_p2p_sent_bytes_TS counter
+# TYPE algod_network_p2p_sent_bytes_TX counter
+# TYPE algod_network_p2p_sent_bytes_UE counter
+# TYPE algod_network_p2p_sent_bytes_UNK counter
+# TYPE algod_network_p2p_sent_bytes_VB counter
+# TYPE algod_network_p2p_sent_bytes_VP counter
+# TYPE algod_network_p2p_sent_bytes_total counter
+# TYPE algod_network_peers gauge
+# TYPE algod_network_prio_response_repeated_total counter
+# TYPE algod_network_received_bytes_AV counter
+# TYPE algod_network_received_bytes_MI counter
+# TYPE algod_network_received_bytes_MS counter
+# TYPE algod_network_received_bytes_NI counter
+# TYPE algod_network_received_bytes_NP counter
+# TYPE algod_network_received_bytes_PP counter
+# TYPE algod_network_received_bytes_SP counter
+# TYPE algod_network_received_bytes_TS counter
+# TYPE algod_network_received_bytes_TX counter
+# TYPE algod_network_received_bytes_UE counter
+# TYPE algod_network_received_bytes_UNK counter
+# TYPE algod_network_received_bytes_VB counter
+# TYPE algod_network_received_bytes_VP counter
+# TYPE algod_network_received_bytes_total counter
+# TYPE algod_network_received_uncompressed_bytes_AV counter
+# TYPE algod_network_received_uncompressed_bytes_MI counter
+# TYPE algod_network_received_uncompressed_bytes_MS counter
+# TYPE algod_network_received_uncompressed_bytes_NI counter
+# TYPE algod_network_received_uncompressed_bytes_NP counter
+# TYPE algod_network_received_uncompressed_bytes_PP counter
+# TYPE algod_network_received_uncompressed_bytes_SP counter
+# TYPE algod_network_received_uncompressed_bytes_TS counter
+# TYPE algod_network_received_uncompressed_bytes_TX counter
+# TYPE algod_network_received_uncompressed_bytes_UE counter
+# TYPE algod_network_received_uncompressed_bytes_UNK counter
+# TYPE algod_network_received_uncompressed_bytes_VB counter
+# TYPE algod_network_received_uncompressed_bytes_VP counter
+# TYPE algod_network_rx_buffer_micros_total counter
+# TYPE algod_network_rx_handle_countbytag_AV counter
+# TYPE algod_network_rx_handle_countbytag_MI counter
+# TYPE algod_network_rx_handle_countbytag_MS counter
+# TYPE algod_network_rx_handle_countbytag_NI counter
+# TYPE algod_network_rx_handle_countbytag_NP counter
+# TYPE algod_network_rx_handle_countbytag_PP counter
+# TYPE algod_network_rx_handle_countbytag_SP counter
+# TYPE algod_network_rx_handle_countbytag_TS counter
+# TYPE algod_network_rx_handle_countbytag_TX counter
+# TYPE algod_network_rx_handle_countbytag_UE counter
+# TYPE algod_network_rx_handle_countbytag_UNK counter
+# TYPE algod_network_rx_handle_countbytag_VB counter
+# TYPE algod_network_rx_handle_countbytag_VP counter
+# TYPE algod_network_rx_handle_micros_total counter
+# TYPE algod_network_rx_handle_microsbytag_AV counter
+# TYPE algod_network_rx_handle_microsbytag_MI counter
+# TYPE algod_network_rx_handle_microsbytag_MS counter
+# TYPE algod_network_rx_handle_microsbytag_NI counter
+# TYPE algod_network_rx_handle_microsbytag_NP counter
+# TYPE algod_network_rx_handle_microsbytag_PP counter
+# TYPE algod_network_rx_handle_microsbytag_SP counter
+# TYPE algod_network_rx_handle_microsbytag_TS counter
+# TYPE algod_network_rx_handle_microsbytag_TX counter
+# TYPE algod_network_rx_handle_microsbytag_UE counter
+# TYPE algod_network_rx_handle_microsbytag_UNK counter
+# TYPE algod_network_rx_handle_microsbytag_VB counter
+# TYPE algod_network_rx_handle_microsbytag_VP counter
+# TYPE algod_network_sent_bytes_AV counter
+# TYPE algod_network_sent_bytes_MI counter
+# TYPE algod_network_sent_bytes_MS counter
+# TYPE algod_network_sent_bytes_NI counter
+# TYPE algod_network_sent_bytes_NP counter
+# TYPE algod_network_sent_bytes_PP counter
+# TYPE algod_network_sent_bytes_SP counter
+# TYPE algod_network_sent_bytes_TS counter
+# TYPE algod_network_sent_bytes_TX counter
+# TYPE algod_network_sent_bytes_UE counter
+# TYPE algod_network_sent_bytes_UNK counter
+# TYPE algod_network_sent_bytes_VB counter
+# TYPE algod_network_sent_bytes_VP counter
+# TYPE algod_network_sent_bytes_total counter
+# TYPE algod_network_slow_drops_total counter
+# TYPE algod_network_unk_tag_messages_total counter
+# TYPE algod_network_vote_compressed_bytes_broadcast_total counter
+# TYPE algod_network_vote_uncompressed_bytes_broadcast_total counter
+# TYPE algod_network_vpack_abort_messages_received_total counter
+# TYPE algod_network_vpack_abort_messages_sent_total counter
+# TYPE algod_network_vpack_compressed_bytes_sent_total counter
+# TYPE algod_network_vpack_compression_errors_total counter
+# TYPE algod_network_vpack_decompression_errors_total counter
+# TYPE algod_network_vpack_uncompressed_bytes_sent_total counter
+# TYPE algod_outgoing_network_message_filtered_out_bytes_total counter
+# TYPE algod_outgoing_network_message_filtered_out_total counter
+# TYPE algod_peer_broadcast_dropped_total counter
+# TYPE algod_peer_p2p_broadcast_dropped_total counter
+# TYPE algod_transaction_messages_p2p_delivered counter
+# TYPE algod_transaction_messages_p2p_duplicate counter
+# TYPE algod_transaction_messages_p2p_reject_failed counter
+# TYPE algod_transaction_messages_p2p_reject_full counter
+# TYPE algod_transaction_messages_p2p_reject_ignored counter
+# TYPE algod_transaction_messages_p2p_reject_other counter
+# TYPE algod_transaction_messages_p2p_reject_throttled counter
+# TYPE algod_transaction_messages_p2p_undeliverable counter
