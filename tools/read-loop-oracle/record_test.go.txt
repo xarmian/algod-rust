@@ -103,9 +103,12 @@ func recCounters() map[string]uint64 {
 	out := map[string]uint64{}
 	for _, line := range strings.Split(buf.String(), "\n") {
 		name, value, ok := strings.Cut(line, " ")
-		if ok && strings.Contains(name, "_received_") && !strings.Contains(name, "duplicate") &&
-			!strings.Contains(name, "vpack") && !strings.Contains(name, "gs_") {
-			name, _, _ = strings.Cut(name, "{")
+		// a line is the name, labels that may have spaces, and the value
+		if i := strings.LastIndex(line, " "); i > 0 {
+			name, value = line[:i], line[i+1:]
+		}
+		if ok && strings.HasPrefix(name, "algod_") && strings.Contains(name, "network") && !strings.Contains(name, "micros") {
+			name = strings.Replace(name, "{}", "", 1)
 			n, err := strconv.ParseUint(value, 10, 64)
 			if err != nil {
 				panic(err)

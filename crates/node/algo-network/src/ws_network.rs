@@ -68,7 +68,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::broadcast::{
-    inner_broadcast, BroadcastHandle, BroadcastPeer, BroadcastRequest, BroadcastThread,
+    BroadcastHandle, BroadcastPeer, BroadcastRequest, BroadcastThread, Broadcaster,
 };
 use crate::conn_perf_monitor::{ConnectionPerformanceMonitor, NetworkAdvanceMonitor};
 use crate::connect::{try_connect_with_phonebook, ConnectConfig};
@@ -85,6 +85,7 @@ use crate::identity::{attach_response_header, verify_challenge_and_respond, Iden
 use crate::mesh::{ConnectFn, MeshRequest, MeshThread, PeerCounter};
 use crate::message::OutgoingMessage;
 use crate::message_filter::{dedup_safe_tag, digest_on_arrival, digest_on_relay, MessageFilter};
+use crate::metrics::{CountedPeer, NetworkTagMetrics};
 use crate::msg_of_interest::marshal_msg_of_interest;
 use crate::net_prio::{
     NetPrioScheme, PeerPrio, PrioRegistration, PrioTracker, PRIORITY_CHALLENGE_HEADER,
@@ -670,6 +671,8 @@ struct PeerEntry {
     /// broadcasts (go `wsPeer.prioWeight`). `0` until the peer proves an
     /// account with stake.
     prio: PrioRegistration,
+    /// This peer's place in the gauges of the metrics.
+    _counted: CountedPeer,
 }
 
 // ---------------------------------------------------------------------------
@@ -819,7 +822,7 @@ pub struct WebsocketNetwork {
     /// (`networkSentBytesByTag` etc., `network/metrics.go`). One instance is
     /// shared across every peer this network accepts or dials, so counts
     /// aggregate node-wide traffic exactly like go's package-level vars.
-    network_metrics: Arc<crate::metrics::NetworkTagMetrics>,
+    network_metrics: Arc<NetworkTagMetrics>,
 
     // -------------------------------------------------------------------
     // Cross-connection/cross-transport identity (issue #1445)
@@ -906,7 +909,7 @@ impl WebsocketNetwork {
             use_x_forwarded_for_address_field: config.use_x_forwarded_for_address_field.clone(),
             incoming_connections_limit: config.incoming_connections_limit,
         }));
-        let network_metrics = Arc::new(crate::metrics::NetworkTagMetrics::new());
+        let network_metrics = Arc::new(NetworkTagMetrics::new());
         Self {
             config,
             peers: Arc::new(RwLock::new(HashMap::new())),
@@ -1072,7 +1075,7 @@ impl WebsocketNetwork {
     /// mirrors go's process-global `network.TagCounter` vars. Use this to
     /// expose `to_prometheus_text()` via a `/metrics` endpoint, or to read
     /// individual counts for diagnostics/tests.
-    pub fn network_metrics(&self) -> &Arc<crate::metrics::NetworkTagMetrics> {
+    pub fn network_metrics(&self) -> &Arc<NetworkTagMetrics> {
         &self.network_metrics
     }
 
@@ -1434,6 +1437,9 @@ impl WebsocketNetwork {
                     outgoing_filter,
                     throttled_outgoing_connection,
                     prio: self.prio_tracker.register(Arc::clone(&prio)),
+                    _counted: self
+                        .network_metrics
+                        .count_peer(direction == PeerDirection::Inbound),
                 },
             );
             if let (Some(tags), Some(entry)) = (
@@ -1458,13 +1464,13 @@ impl WebsocketNetwork {
             // filter instance (each connection has its own, see
             // `PeerEntry::outgoing_filter` / issue #803).
             let outgoing_filtering_enabled = self.config.enable_outgoing_network_message_filtering;
-            let broadcast_connections_limit = self.config.broadcast_connections_limit;
+            let broadcaster = self.broadcaster();
             let broadcast_handle: Option<BroadcastHandle> = {
                 let guard = self
                     .broadcast_thread
                     .lock()
                     .expect("broadcast_thread lock poisoned");
-                guard.as_ref().map(|bt| bt.handle())
+                guard.as_ref().map(|bt| bt.handle().clone())
             };
             // Issue #1101: go only feeds `connPerfMonitor.Notify` from
             // *outgoing* peers (`network/wsPeer.go`'s `connMonitor` field is
@@ -1497,6 +1503,8 @@ impl WebsocketNetwork {
                                         .expect("conn_perf_monitor lock poisoned")
                                         .notify(&incoming);
                                 }
+                                let handling =
+                                    broadcaster.metrics.handling(tag, incoming.received_at);
                                 if tag == Tag::NetPrioResponse {
                                     if let Some(scheme) = prio_tracker.accept_first_response(&prio)
                                     {
@@ -1541,12 +1549,13 @@ impl WebsocketNetwork {
                                         &peers,
                                         digest,
                                         &peer_addr,
-                                        broadcast_connections_limit,
+                                        &broadcaster,
                                     )
                                     .await;
                                 }
                                 // Dispatch to the multiplexer.
                                 let out = multiplexer.handle(incoming).await;
+                                drop(handling);
                                 // Act on forwarding policy.
                                 match out.action {
                                     ForwardingPolicy::Broadcast => {
@@ -1681,6 +1690,15 @@ impl WebsocketNetwork {
         }
     }
 
+    /// What sends messages to all peers.
+    fn broadcaster(&self) -> Broadcaster {
+        Broadcaster {
+            connections_limit: self.config.broadcast_connections_limit,
+            vote_compression: self.config.enable_vote_compression,
+            metrics: Arc::clone(&self.network_metrics),
+        }
+    }
+
     /// Send a message to all connected peers, optionally excluding one.
     ///
     /// Note: the `_wait` parameter is accepted for API compatibility with Go's
@@ -1734,14 +1752,13 @@ impl WebsocketNetwork {
         // go sends its own and relayed messages alike (`msgBroadcaster`): the
         // peers with the highest priority first, up to the limit.
         let peers = broadcast_peers(&*self.peers.read().await);
-        inner_broadcast(
+        self.broadcaster().send(
             BroadcastRequest {
                 msg: OutgoingMessage::new(tag, data),
                 enqueued: std::time::Instant::now(),
                 exclude_peer: except.map(str::to_string),
             },
             &peers,
-            self.config.broadcast_connections_limit,
         );
         Ok(())
     }
@@ -2059,7 +2076,10 @@ impl WebsocketNetwork {
 
         // go's `RequestTracker` handles every request before the router does.
         app = app.layer(axum::middleware::from_fn_with_state(
-            self.connection_tracker.clone(),
+            (
+                self.connection_tracker.clone(),
+                Arc::clone(&self.network_metrics),
+            ),
             track_request,
         ));
 
@@ -2203,6 +2223,7 @@ impl WebsocketNetwork {
         let cancel = self.cancel.clone();
         let max_message_read_duration = self.config.max_message_read_duration;
         let tracker = self.connection_tracker.clone();
+        let metrics = Arc::clone(&self.network_metrics);
 
         let server_task = tokio::spawn(async move {
             loop {
@@ -2214,7 +2235,13 @@ impl WebsocketNetwork {
                     result = limit_listener.accept() => {
                         match result {
                             Ok((stream, remote_addr, conn_guard)) => {
-                                let connection = match tracker.admit_connection(remote_addr.ip()) {
+                                let admission = tracker.admit_connection(remote_addr.ip());
+                                if !matches!(admission, Admission::Accepted(_)) {
+                                    metrics.record_dropped(
+                                        "incoming_connection_per_ip_tcp_rate_limit",
+                                    );
+                                }
+                                let connection = match admission {
                                     Admission::Accepted(connection) => connection,
                                     Admission::Blocked => {
                                         let tracker = tracker.clone();
@@ -2423,7 +2450,7 @@ async fn send_digest_skip_notification(
     peers: &RwLock<HashMap<String, PeerEntry>>,
     digest: [u8; 32],
     except: &str,
-    broadcast_connections_limit: u32,
+    broadcaster: &Broadcaster,
 ) {
     let peers = broadcast_peers(&*peers.read().await);
     let request = BroadcastRequest {
@@ -2431,7 +2458,7 @@ async fn send_digest_skip_notification(
         enqueued: std::time::Instant::now(),
         exclude_peer: Some(except.to_string()),
     };
-    inner_broadcast(request, &peers, broadcast_connections_limit);
+    broadcaster.send(request, &peers);
 }
 
 // ---------------------------------------------------------------------------
@@ -2479,7 +2506,7 @@ impl GossipNode for WebsocketNetwork {
                 &self.peers,
                 digest,
                 except_addr.as_deref().unwrap_or(""),
-                self.config.broadcast_connections_limit,
+                &self.broadcaster(),
             )
             .await;
         }
@@ -2497,7 +2524,7 @@ impl GossipNode for WebsocketNetwork {
                 .expect("broadcast_thread lock poisoned");
             if let Some(ref bt) = *guard {
                 let exclude = except.as_ref().map(|p| p.get_address().to_string());
-                Some(bt.enqueue(tag, data.clone(), exclude))
+                Some(bt.handle().enqueue(tag, data.clone(), exclude))
             } else {
                 None
             }
@@ -2859,11 +2886,7 @@ impl WebsocketNetwork {
             }
         };
 
-        let bt = BroadcastThread::start(
-            peers_fn,
-            self.config.broadcast_connections_limit,
-            self.cancel.clone(),
-        );
+        let bt = BroadcastThread::start(peers_fn, self.broadcaster(), self.cancel.clone());
 
         {
             let mut guard = self
@@ -2978,7 +3001,7 @@ struct RemoteHost(std::net::IpAddr);
 
 /// Apply the request limits of [`ConnectionTracker`].
 async fn track_request(
-    State(tracker): State<Arc<ConnectionTracker>>,
+    State((tracker, metrics)): State<(Arc<ConnectionTracker>, Arc<NetworkTagMetrics>)>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
@@ -2995,7 +3018,13 @@ async fn track_request(
             request.extensions_mut().insert(RemoteHost(host));
             next.run(request).await
         }
-        Err(refused) => refused.into_response(),
+        Err(refused) => {
+            metrics.record_dropped(match refused.0 {
+                StatusCode::TOO_MANY_REQUESTS => "incoming_connection_per_ip_rate_limit",
+                _ => "rt_incoming_connection_limit",
+            });
+            refused.into_response()
+        }
     }
 }
 
@@ -3009,8 +3038,11 @@ async fn validate_incoming_connection(
     headers: &HeaderMap,
     tracking_ip: std::net::IpAddr,
 ) -> ValidationResult {
-    let reject =
-        |status, message: String| ValidationResult::Rejected((status, message).into_response());
+    let metrics = &network.network_metrics;
+    let reject = |status, reason, message: String| {
+        metrics.record_dropped(reason);
+        ValidationResult::Rejected((status, message).into_response())
+    };
 
     if !network.config.enable_gossip_service {
         return ValidationResult::Rejected(StatusCode::NOT_FOUND.into_response());
@@ -3023,6 +3055,10 @@ async fn validate_incoming_connection(
         Ok(pending) => pending,
         Err(limit) => {
             tracing::warn!(ip = %tracking_ip, ?limit, "incoming connection: limit reached");
+            metrics.record_dropped(match limit {
+                IncomingLimit::Total => "incoming_connection_limit",
+                IncomingLimit::PerIp => "incoming_connection_per_ip_limit",
+            });
             return ValidationResult::Rejected(StatusCode::SERVICE_UNAVAILABLE.into_response());
         }
     };
@@ -3040,6 +3076,7 @@ async fn validate_incoming_connection(
             );
             return reject(
                 StatusCode::PRECONDITION_FAILED,
+                "mismatching protocol version",
                 format!(
                     "unsupported protocol version (server supports [{}])",
                     our_versions.join(" ")
@@ -3056,6 +3093,7 @@ async fn validate_incoming_connection(
         );
         return reject(
             StatusCode::PRECONDITION_FAILED,
+            "mismatching genesis-id",
             "mismatching genesis ID".into(),
         );
     }
@@ -3068,6 +3106,7 @@ async fn validate_incoming_connection(
         tracing::warn!("incoming connection: missing NodeRandom header");
         return reject(
             StatusCode::PRECONDITION_FAILED,
+            "missing random ID header",
             "Request was missing a X-Algorand-NodeRandom header".into(),
         );
     }
@@ -3075,6 +3114,7 @@ async fn validate_incoming_connection(
         tracing::debug!("incoming connection: self-loop detected");
         return reject(
             StatusCode::LOOP_DETECTED,
+            "matching random ID header",
             format!("Request included matching X-Algorand-NodeRandom={other_random} header"),
         );
     }
@@ -3272,6 +3312,7 @@ async fn gossip_upgrade_handler(
         Ok(ws) => ws,
         // As go's websocket upgrader replies to a request that is not one.
         Err(rejection) => {
+            network.network_metrics.record_dropped("ws upgrade fail");
             let status = match rejection {
                 WebSocketUpgradeRejection::MethodNotGet(_) => StatusCode::METHOD_NOT_ALLOWED,
                 _ => StatusCode::BAD_REQUEST,
@@ -3460,6 +3501,7 @@ async fn handle_gossip_websocket(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::Event;
 
     // -----------------------------------------------------------------------
     // WebsocketNetworkConfig
@@ -4166,6 +4208,53 @@ mod tests {
         assert!(pending_hosts(&net).is_empty());
     }
 
+    /// The connections that were dropped, by reason.
+    fn dropped(net: &WebsocketNetwork) -> Vec<(String, u64)> {
+        let text = net.network_metrics().to_prometheus_text();
+        let name = "algod_network_connections_dropped_total{reason=\"";
+        text.lines()
+            .filter_map(|line| line.strip_prefix(name)?.split_once("\"} "))
+            .map(|(reason, n)| (reason.to_string(), n.parse().unwrap()))
+            .collect()
+    }
+
+    /// The connections over the limits of go's `RequestTracker` are counted.
+    #[tokio::test]
+    async fn connections_over_the_rate_limit_are_counted() {
+        let mut config = make_relay_network("testnet-v1.0").config;
+        config.connections_rate_limiting_count = 2;
+        config.disable_localhost_connection_rate_limit = false;
+        let phonebook = Arc::new(Phonebook::new(10, Duration::from_secs(60)));
+        let net = Arc::new(WebsocketNetwork::new(config, phonebook));
+        for status in [404, 404, 429] {
+            let request = http::Request::get("/nothing")
+                .extension(ConnectInfo(SocketAddr::from(([10, 0, 0, 9], 1))))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let reply = tower::ServiceExt::oneshot(net.build_relay_router(), request);
+            assert_eq!(reply.await.unwrap().status().as_u16(), status);
+        }
+        net.start_relay_server().await.unwrap();
+        let addr = net.address().0;
+        let addr = addr.trim_start_matches("http://").to_string();
+        let mut open = Vec::new();
+        for _ in 0..3 {
+            open.push(tokio::net::TcpStream::connect(&addr).await.unwrap());
+        }
+        let want = [
+            ("incoming_connection_per_ip_rate_limit".to_string(), 1),
+            ("incoming_connection_per_ip_tcp_rate_limit".to_string(), 1),
+        ];
+        for _ in 0..500 {
+            if dropped(&net) == want {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(dropped(&net), want);
+        net.stop().await;
+    }
+
     /// The replies of go's `ServeHTTP` to a request that gets no peer, in the
     /// order of its checks (`TestWebsocketNetworkHTTPClient` has the version
     /// message).
@@ -4222,6 +4311,18 @@ mod tests {
         );
         let _held = net.reserve_incoming_connection("10.0.0.9".into()).await;
         assert_eq!(reply(&net, "x", HeaderMap::new()).await, (503, "".into()));
+        assert_eq!(
+            dropped(&net),
+            [
+                ("incoming_connection_per_ip_limit", 1),
+                ("matching random ID header", 1),
+                ("mismatching genesis-id", 1),
+                ("mismatching protocol version", 2),
+                ("missing random ID header", 1),
+                ("ws upgrade fail", 1),
+            ]
+            .map(|(reason, n)| (reason.to_string(), n))
+        );
 
         let mut off = make_relay_network("testnet-v1.0");
         off.config.enable_gossip_service = false;
@@ -4695,6 +4796,21 @@ mod tests {
         stop.send(()).unwrap();
         let _not_read = connection.await.unwrap();
 
+        let gauges = || {
+            let text = relay.network_metrics().to_prometheus_text();
+            let count = |name| {
+                let line = format!("\nalgod_network_{name} 1\n");
+                text.contains(&line) as u32
+            };
+            [
+                count("peers"),
+                count("incoming_peers"),
+                count("incoming_connections"),
+                count("outgoing_peers"),
+                count("outgoing_connections"),
+            ]
+        };
+        assert_eq!(gauges(), [1, 1, 1, 0, 0]);
         let queues = relay
             .peers
             .read()
@@ -4718,6 +4834,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(start.elapsed() >= Duration::from_secs(1));
+        assert_eq!(gauges(), [0; 5]);
+        assert_eq!(relay.network_metrics().events(Event::SlowDrops), 1);
         relay.stop().await;
     }
 
@@ -4781,6 +4899,9 @@ mod tests {
             received, vote_to_server,
             "inbound read loop must decompress the client's stateful (VP) vote exactly"
         );
+
+        let metrics = server_net.network_metrics().to_prometheus_text();
+        assert!(metrics.contains("\nalgod_network_rx_handle_countbytag_AV 1\n"));
 
         // --- Write direction: server -> client ---
         let vote_to_client = sample_vote_msgpack(2000);

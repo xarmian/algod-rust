@@ -28,10 +28,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use algo_network::broadcast::{BroadcastPeer, BroadcastRequest, Broadcaster};
 use algo_network::frame_reader::Transport;
-use algo_network::frame_writer::{
-    Broadcast, FrameSink, FrameWriter, SendQueues, SEND_BUFFER_LENGTH,
-};
+use algo_network::frame_writer::{FrameSink, FrameWriter, SendQueues, SEND_BUFFER_LENGTH};
+use algo_network::message::OutgoingMessage;
 use algo_network::message_filter::MessageFilter;
 use algo_network::metrics::NetworkTagMetrics;
 use algo_network::msg_of_interest::unmarshal_msg_of_interest;
@@ -111,7 +111,7 @@ fn counters(metrics: &NetworkTagMetrics) -> BTreeMap<String, u64> {
     let text = metrics.to_prometheus_text();
     text.lines()
         .filter(|line| !line.starts_with('#') && !line.contains("micros"))
-        .map(|line| line.split_once(' ').expect("a name and a value"))
+        .map(|line| line.rsplit_once(' ').expect("a name and a value"))
         .map(|(name, value)| (name.to_string(), value.parse().expect("a number")))
         .filter(|(_, value)| *value != 0)
         .collect()
@@ -149,16 +149,28 @@ async fn messages_are_written_as_go_writes_them() {
             (!row.no_filter).then(|| Arc::clone(&has)),
             Some(Arc::clone(&metrics)),
         );
+        let broadcaster = Broadcaster {
+            connections_limit: u32::MAX,
+            vote_compression: true,
+            metrics: Arc::clone(&metrics),
+        };
         for op in row.ops.iter().flatten() {
             let data = [hex::decode(&op.hex).expect("hex"), vec![0; op.zero]].concat();
             let enqueued = Instant::now() - Duration::from_millis(op.age_ms);
             let tag = || Tag::from_bytes(op.tag.as_bytes()).expect("a tag");
             match op.op.as_str() {
                 "broadcast" => {
-                    // go's broadcast thread drops it before it gets to a peer
-                    if let Some(message) = Broadcast::new(tag(), &data, enqueued) {
-                        queues.broadcast(&message).unwrap();
-                    }
+                    let request = BroadcastRequest {
+                        msg: OutgoingMessage::new(tag(), data),
+                        enqueued,
+                        exclude_peer: None,
+                    };
+                    let peer = BroadcastPeer {
+                        addr: at.clone(),
+                        handle: Arc::new(queues.clone()),
+                        prio_weight: 0,
+                    };
+                    broadcaster.send(request, &[peer]);
                 }
                 "unicast" => queues.unicast(tag(), &data, false, enqueued).unwrap(),
                 "respond" => queues.unfiltered(tag(), &data, enqueued, None).unwrap(),

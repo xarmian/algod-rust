@@ -287,8 +287,8 @@ pub use mesh::{
 
 // Background broadcast with priority queues and connection limit
 pub use broadcast::{
-    inner_broadcast, is_high_priority_tag, BroadcastError, BroadcastHandle, BroadcastPeer,
-    BroadcastRequest, BroadcastThread, PeerSendRef, MAX_MESSAGE_QUEUE_DURATION,
+    is_high_priority_tag, BroadcastError, BroadcastHandle, BroadcastPeer, BroadcastRequest,
+    BroadcastThread, Broadcaster, PeerSendRef, MAX_MESSAGE_QUEUE_DURATION,
 };
 
 // ---------------------------------------------------------------------------

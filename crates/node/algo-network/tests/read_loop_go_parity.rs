@@ -37,6 +37,7 @@ use algo_network::topics::Topics;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Deserialize)]
 struct GoFrame {
@@ -84,7 +85,7 @@ fn counters(metrics: &NetworkTagMetrics) -> BTreeMap<String, u64> {
     let text = metrics.to_prometheus_text();
     text.lines()
         .filter(|line| !line.starts_with('#'))
-        .map(|line| line.split_once(' ').expect("a name and a value"))
+        .map(|line| line.rsplit_once(' ').expect("a name and a value"))
         .map(|(name, value)| (name.to_string(), value.parse().expect("a number")))
         .filter(|(_, value)| *value != 0)
         .collect()
@@ -172,6 +173,11 @@ async fn frames_have_the_effects_they_have_in_go() {
             }
         }
         count += 1;
+        if !closed {
+            // go comes to the end of the frames, also when the handler has
+            // the peer dropped
+            reader.record_read_error(&CancellationToken::new());
+        }
         if dropped_by_handler {
             assert_eq!(from_go.next(), Some(&Message::new("PP", &frames[0][2..])));
             assert!(!row.closed, "{at}");

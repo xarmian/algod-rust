@@ -72,7 +72,7 @@ use crate::gossip_node::{Peer, UnicastPeer};
 use crate::identity::{verify_identity_verification, IdentityChallengeValue, IdentityDedupHook};
 use crate::message::IncomingMessage;
 use crate::message_filter::MessageFilter;
-use crate::metrics::NetworkTagMetrics;
+use crate::metrics::{Event, NetworkTagMetrics};
 use crate::peer_features::{self, PeerFeatureFlags};
 use crate::read_progress::{read_deadline_passed, ProgressIo, ReadProgress};
 use crate::request_response::{RequestTracker, DEFAULT_REQUEST_TIMEOUT};
@@ -512,6 +512,7 @@ impl Connection {
             Arc::clone(&self.last_packet_time),
             peer.closing.clone(),
             peer.remote_addr.clone(),
+            self.metrics.clone(),
         ));
         let writer = FrameWriter {
             remote_addr: peer.remote_addr.clone(),
@@ -585,7 +586,7 @@ pub struct PeerHandle {
 impl PeerHandle {
     /// Sends a message to the peer as [`crate::broadcast`] does.
     pub fn send(&self, tag: Tag, data: &[u8]) -> Result<(), PeerError> {
-        match Broadcast::new(tag, data, Instant::now()) {
+        match Broadcast::new(tag, data, Instant::now(), true) {
             Some(message) => self.peer.queues.broadcast(&message),
             None => Ok(()),
         }
@@ -845,6 +846,7 @@ impl PeerHandle {
                             addr = %read_addr,
                             "inbound read loop: a message started and was not completed in time; dropping the peer"
                         );
+                        frames.record_read_error(&read_closing);
                         read_closing.cancel();
                         break;
                     }
@@ -866,6 +868,9 @@ impl PeerHandle {
                                     // that does drops a peer whose message
                                     // does not prove the identity it claimed.
                                     if tag == Tag::NetIDVerification {
+                                        let _handling = read_network_metrics
+                                            .as_ref()
+                                            .map(|m| m.handling(tag, now_ns()));
                                         let Some(ours) = read_identity_pending.as_ref() else {
                                             continue;
                                         };
@@ -933,15 +938,11 @@ impl PeerHandle {
                                         continue;
                                     }
 
-                                    let now_ns = std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .unwrap_or_default()
-                                        .as_nanos() as i64;
                                     let incoming = IncomingMessage {
                                         tag,
                                         data: payload,
                                         sender: read_addr.clone(),
-                                        received_at: now_ns,
+                                        received_at: now_ns(),
                                         sender_routing_addr: (!read_routing_addr.is_empty())
                                             .then(|| read_routing_addr.clone()),
                                         outgoing: false,
@@ -952,17 +953,27 @@ impl PeerHandle {
                                     }
 
                             }
-                            Some(Ok(axum::extract::ws::Message::Close(_))) | None => {
+                            Some(Ok(axum::extract::ws::Message::Close(close))) => {
                                 tracing::info!(addr = %read_addr, "inbound peer disconnected");
+                                if !is_deliberate_close(close.map(|c| c.code)) {
+                                    frames.record_read_error(&read_closing);
+                                }
+                                break;
+                            }
+                            None => {
+                                tracing::info!(addr = %read_addr, "inbound peer disconnected");
+                                frames.record_read_error(&read_closing);
                                 break;
                             }
                             Some(Ok(axum::extract::ws::Message::Text(_))) => {
                                 tracing::error!(addr = %read_addr, "a text message, disconnecting");
+                                frames.record_not_binary();
                                 break;
                             }
                             Some(Ok(_)) => { /* Ping/Pong — ignore */ }
                             Some(Err(e)) => {
                                 tracing::warn!(addr = %read_addr, error = %e, "inbound read error");
+                                frames.record_read_error(&read_closing);
                                 break;
                             }
                         }
@@ -1230,6 +1241,20 @@ impl UnicastPeer for UnicastPeerRef {
     }
 }
 
+/// Whether the code of a close message says that the peer wanted to end the
+/// connection. go takes any other, or none, as an error.
+fn is_deliberate_close(code: Option<u16>) -> bool {
+    matches!(code, Some(1000 | 1001))
+}
+
+/// Nanoseconds since 1970.
+fn now_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as i64
+}
+
 /// Queues a message of a peer, which waits for a place as in go: what the peer
 /// sends meanwhile stays in the connection. `false` if the connection ends.
 async fn queue_incoming(
@@ -1366,6 +1391,7 @@ async fn read_loop_with_progress<St>(
                     peer = %remote_addr,
                     "read_loop: a message started and was not completed in time; dropping the peer"
                 );
+                frames.record_read_error(&closing);
                 closing.cancel();
                 return;
             }
@@ -1386,12 +1412,14 @@ async fn read_loop_with_progress<St>(
                 } else {
                     tracing::warn!(peer = %remote_addr, error = %e, "read_loop: read error");
                 }
+                frames.record_read_error(&closing);
                 closing.cancel();
                 return;
             }
             None => {
                 // Stream ended.
                 tracing::debug!(peer = %remote_addr, "read_loop: stream ended");
+                frames.record_read_error(&closing);
                 closing.cancel();
                 return;
             }
@@ -1416,6 +1444,7 @@ async fn read_loop_with_progress<St>(
                 };
 
                 if tag == Tag::NetIDVerification {
+                    let _handling = network_metrics.as_ref().map(|m| m.handling(tag, now_ns()));
                     if refuse_identity_messages {
                         if let Some(ref m) = network_metrics {
                             m.record_identity_error();
@@ -1431,13 +1460,8 @@ async fn read_loop_with_progress<St>(
                 }
 
                 // Build the incoming message.
-                let now_ns = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos() as i64;
-
                 let mut incoming_msg =
-                    IncomingMessage::new(tag, payload, remote_addr.clone(), now_ns)
+                    IncomingMessage::new(tag, payload, remote_addr.clone(), now_ns())
                         .with_outgoing(true);
                 if !routing_addr.is_empty() {
                     incoming_msg = incoming_msg.with_routing_addr(routing_addr.clone());
@@ -1448,8 +1472,11 @@ async fn read_loop_with_progress<St>(
                     return;
                 }
             }
-            WsMessage::Close(_) => {
+            WsMessage::Close(close) => {
                 tracing::debug!(peer = %remote_addr, "read_loop: received close frame");
+                if !is_deliberate_close(close.map(|c| c.code.into())) {
+                    frames.record_read_error(&closing);
+                }
                 closing.cancel();
                 return;
             }
@@ -1463,6 +1490,7 @@ async fn read_loop_with_progress<St>(
                     peer = %remote_addr,
                     "read_loop: unexpected text frame, disconnecting"
                 );
+                frames.record_not_binary();
                 closing.cancel();
                 return;
             }
@@ -1478,6 +1506,7 @@ async fn close_when_idle(
     last_packet_time: Arc<RwLock<Instant>>,
     closing: CancellationToken,
     remote_addr: String,
+    metrics: Option<Arc<NetworkTagMetrics>>,
 ) {
     let mut interval = tokio::time::interval(CONNECTIVITY_CHECK_INTERVAL);
     loop {
@@ -1488,6 +1517,9 @@ async fn close_when_idle(
         let idle = last_packet_time.read().await.elapsed();
         if idle > MAX_PEER_INACTIVITY {
             tracing::warn!(peer = %remote_addr, ?idle, "the connection is idle, closing");
+            if let Some(metrics) = &metrics {
+                metrics.count(Event::IdleDrops, 1);
+            }
             closing.cancel();
             return;
         }
@@ -1522,9 +1554,16 @@ mod tests {
             let last = Instant::now() - Duration::from_secs(idle);
             let last = Arc::new(RwLock::new(last));
             let closing = CancellationToken::new();
-            let check = close_when_idle(last, closing.clone(), "test".to_string());
+            let metrics = Arc::new(NetworkTagMetrics::new());
+            let check = close_when_idle(
+                last,
+                closing.clone(),
+                "test".to_string(),
+                Some(Arc::clone(&metrics)),
+            );
             let _ = tokio::time::timeout(Duration::from_secs(1), check).await;
             assert_eq!(closing.is_cancelled(), closed, "idle for {idle} s");
+            assert_eq!(metrics.events(Event::IdleDrops), closed as u64);
         }
     }
 

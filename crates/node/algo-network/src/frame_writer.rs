@@ -43,7 +43,7 @@ use crate::compression::zstd_compress_msg;
 use crate::errors::PeerError;
 use crate::frame_reader::Transport;
 use crate::message_filter::{generate_message_digest, MessageFilter, MESSAGE_FILTER_SIZE};
-use crate::metrics::NetworkTagMetrics;
+use crate::metrics::{Event, NetworkTagMetrics};
 use crate::peer_features::{stateful_table_size, PeerFeatureFlags};
 use crate::read_progress::PEER_DISCONNECTION_ACK_DURATION;
 use crate::request_response::{encode_uvarint, RequestTracker, RESPONSE_HASH_FIELD};
@@ -71,7 +71,7 @@ fn frame(tag: Tag, data: &[u8]) -> Bytes {
 pub struct Broadcast {
     pub(crate) frame: Bytes,
     /// The frame for the peers that take compressed votes.
-    compressed_vote: Option<Bytes>,
+    pub(crate) compressed_vote: Option<Bytes>,
     /// Zeros for a small message.
     digest: [u8; 32],
     high_priority: bool,
@@ -80,13 +80,14 @@ pub struct Broadcast {
 
 impl Broadcast {
     /// `enqueued` is when the node wanted to send it. `None` if that is too long
-    /// ago.
-    pub fn new(tag: Tag, data: &[u8], enqueued: Instant) -> Option<Self> {
+    /// ago. The vote for the peers that take compressed ones is made only if this
+    /// node does so too (`vote_compression`).
+    pub fn new(tag: Tag, data: &[u8], enqueued: Instant, vote_compression: bool) -> Option<Self> {
         if enqueued.elapsed() > MAX_MESSAGE_QUEUE_DURATION {
             return None;
         }
         let compressed_vote = match tag {
-            Tag::AgreementVote => vpack::compress_vote(data)
+            Tag::AgreementVote if vote_compression => vpack::compress_vote(data)
                 .inspect_err(|error| tracing::warn!(%error, "a vote is sent uncompressed"))
                 .ok(),
             _ => None,
@@ -412,6 +413,8 @@ impl FrameWriter {
                     peer = %self.remote_addr, %error,
                     "ending the compression of votes with state"
                 );
+                self.count(Event::VpackCompressionErrors, 1);
+                self.count(Event::VpackAbortsSent, 1);
                 self.stateful_vote_enabled.store(false, Ordering::Release);
                 let abort = self::frame(Tag::VotePacked, &[VOTE_COMPRESSION_ABORT_BYTE]);
                 let abort = self.write_in_time(sink, abort, MAX_MESSAGE_QUEUE_DURATION, closing);
@@ -423,10 +426,17 @@ impl FrameWriter {
         let age = message.enqueued.elapsed();
         let Some(left) = MAX_MESSAGE_QUEUE_DURATION.checked_sub(age) else {
             tracing::warn!(peer = %self.remote_addr, %tag, ?age, "a message is stale");
+            self.record_dropped("stale message");
             return Err(STALE_WRITE);
         };
         let len = frame.len() as u64;
-        self.write_in_time(sink, frame, left, closing).await?;
+        let written = self.write_in_time(sink, frame, left, closing).await;
+        match written {
+            Err(SLOW_CONNECTION) => self.count(Event::SlowDrops, 1),
+            Err(_) if !closing.is_cancelled() => self.record_dropped("write err"),
+            _ => {}
+        }
+        written?;
         *self.last_packet_time.write().await = Instant::now();
         if let Some(metrics) = &self.metrics {
             let traffic = match self.transport {
@@ -454,7 +464,22 @@ impl FrameWriter {
             Some(encoder) => encoder,
             none => none.insert(StatefulEncoder::new(stateful_table_size(self.features))?),
         };
-        encoder.compress(data).map(Some)
+        let vote = encoder.compress(data)?;
+        self.count(Event::VpackUncompressedBytes, data.len() as u64);
+        self.count(Event::VpackCompressedBytes, vote.len() as u64);
+        Ok(Some(vote))
+    }
+
+    fn count(&self, event: Event, n: u64) {
+        if let Some(metrics) = &self.metrics {
+            metrics.count(event, n);
+        }
+    }
+
+    fn record_dropped(&self, reason: &'static str) {
+        if let Some(metrics) = &self.metrics {
+            metrics.record_dropped(reason);
+        }
     }
 
     /// Writes to a websocket within `limit`; when it closes, the write has as

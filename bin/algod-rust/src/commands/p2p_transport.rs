@@ -79,7 +79,7 @@ use algo_network::ws_network::{
 };
 use algo_network::NetworkTagMetrics;
 use algo_network::{
-    hash_topics, inner_broadcast, BroadcastPeer, BroadcastRequest, ForwardingPolicy, GossipNode,
+    hash_topics, BroadcastPeer, BroadcastRequest, Broadcaster, ForwardingPolicy, GossipNode,
     IdentityDedupHook, IncomingMessage, NetworkAdvanceMonitor, OutgoingMessage, Peer, PeerOption,
     RequestTracker, Router, Tag, UnicastPeerRef, DEFAULT_REQUEST_TIMEOUT, SEND_BUFFER_LENGTH,
 };
@@ -293,7 +293,7 @@ fn broadcast_to_streams(
     tag: Tag,
     data: &[u8],
     except: Option<PeerId>,
-    limit: u32,
+    broadcaster: &Broadcaster,
 ) {
     let request = BroadcastRequest {
         msg: OutgoingMessage::new(tag, data.to_vec()),
@@ -310,7 +310,7 @@ fn broadcast_to_streams(
             prio_weight: 0,
         })
         .collect();
-    inner_broadcast(request, &peers, limit);
+    broadcaster.send(request, &peers);
 }
 
 /// The write half of a gossip stream. Its task resets the stream at the end.
@@ -392,7 +392,7 @@ fn spawn_ws_peer(
     let stream_manager_for_routing = Arc::clone(&stream_manager);
     let abort_queues = peer.queues.clone();
     let respond_to: Arc<dyn UnicastPeer> = Arc::new(peer);
-    let broadcast_connections_limit = gossip.broadcast_connections_limit;
+    let broadcaster = gossip.broadcaster.clone();
     tokio::spawn(async move {
         let _closed = closed.clone().drop_guard();
         let (mut read_half, write_half) = stream.split();
@@ -427,7 +427,7 @@ fn spawn_ws_peer(
             last_packet_time: Arc::new(tokio::sync::RwLock::new(Instant::now())),
             encoder: None,
         }
-        .run(StreamSink(write_half), messages, closed);
+        .run(StreamSink(write_half), messages, closed.clone());
         let reader = async {
             let mut frames = FrameReader {
                 remote_addr: remote_addr.clone(),
@@ -448,6 +448,7 @@ fn spawn_ws_peer(
                     Ok(body) => body,
                     Err(error) => {
                         tracing::debug!(%peer_id, %error, "P2P algorand-ws stream: read error");
+                        frames.record_read_error(&closed);
                         break;
                     }
                 };
@@ -489,16 +490,17 @@ fn spawn_ws_peer(
                     .and_then(|_| digest_on_arrival(&tag, &request_payload_for_hash));
                 if let Some(digest) = digest {
                     let streams = &stream_manager_for_routing;
-                    let limit = broadcast_connections_limit;
                     broadcast_to_streams(
                         streams,
                         Tag::MsgDigestSkip,
                         &digest,
                         Some(peer_id),
-                        limit,
+                        &broadcaster,
                     );
                 }
+                let handling = metrics.handling(tag, msg.received_at);
                 let out = mux.handle(msg).await;
+                drop(handling);
                 if trace_agreement {
                     tracing::debug!(
                         %peer_id,
@@ -531,8 +533,7 @@ fn spawn_ws_peer(
                     // what goes by topic is sent on by gossipsub
                     let data = &request_payload_for_hash;
                     let streams = &stream_manager_for_routing;
-                    let limit = broadcast_connections_limit;
-                    broadcast_to_streams(streams, tag, data, Some(peer_id), limit);
+                    broadcast_to_streams(streams, tag, data, Some(peer_id), &broadcaster);
                 }
                 if out.action == ForwardingPolicy::Disconnect {
                     tracing::info!(%peer_id, %tag, "the handler disconnects the P2P peer");
@@ -572,8 +573,8 @@ struct GossipSetup {
     metrics: Arc<NetworkTagMetrics>,
     /// See [`P2pTransportConfig`].
     outgoing_message_filter: Option<(usize, usize)>,
-    /// See [`P2pTransportConfig::broadcast_connections_limit`].
-    broadcast_connections_limit: u32,
+    /// What sends messages to all peers with a stream.
+    broadcaster: Broadcaster,
     max_message_read_duration: Duration,
 }
 
@@ -1265,8 +1266,8 @@ pub struct P2pTransport {
     relay_messages: bool,
     /// Whether peers are told which large messages this node has.
     outgoing_message_filtering: bool,
-    /// See [`P2pTransportConfig::broadcast_connections_limit`].
-    broadcast_connections_limit: u32,
+    /// What sends messages to all peers with a stream.
+    broadcaster: Broadcaster,
     /// This transport's own `cfg.ForceFetchTransactions` value. Never
     /// changes after construction.
     force_fetch_transactions: bool,
@@ -1555,6 +1556,11 @@ impl P2pTransport {
             cfg.enable_vote_compression,
             cfg.vote_compression_table_size,
         );
+        let broadcaster = Broadcaster {
+            connections_limit: cfg.broadcast_connections_limit,
+            vote_compression: cfg.enable_vote_compression,
+            metrics: Arc::clone(&metrics),
+        };
         let our_ws_headers = build_headers(
             &cfg.network_id,
             "",
@@ -1627,7 +1633,7 @@ impl P2pTransport {
             cmd_tx: cmd_tx.clone(),
             metrics: Arc::clone(&metrics),
             outgoing_message_filter: cfg.outgoing_message_filter,
-            broadcast_connections_limit: cfg.broadcast_connections_limit,
+            broadcaster: broadcaster.clone(),
             max_message_read_duration: cfg.max_message_read_duration,
         };
         if let Some(incoming) = incoming_ws_streams {
@@ -2244,7 +2250,7 @@ impl P2pTransport {
             network_advance_monitor: Arc::new(std::sync::Mutex::new(NetworkAdvanceMonitor::new())),
             relay_messages: cfg.relay_messages,
             outgoing_message_filtering: cfg.outgoing_message_filter.is_some(),
-            broadcast_connections_limit: cfg.broadcast_connections_limit,
+            broadcaster: broadcaster.clone(),
             force_fetch_transactions: cfg.force_fetch_transactions,
             node_info: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
@@ -2610,8 +2616,7 @@ impl P2pTransport {
     /// It is made once for all, see [`algo_network::frame_writer`].
     fn stream_broadcast(&self, tag: Tag, data: &[u8], except: Option<&str>) {
         let except = except.and_then(|id| id.parse().ok());
-        let limit = self.broadcast_connections_limit;
-        broadcast_to_streams(&self.stream_peers, tag, data, except, limit);
+        broadcast_to_streams(&self.stream_peers, tag, data, except, &self.broadcaster);
     }
 
     /// Whether stateless/stateful vpack vote compression is currently
