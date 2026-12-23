@@ -528,6 +528,35 @@ mod tests {
         }
     }
 
+    /// go `writeLoop` takes from `sendBufferHighPrio` before `sendBufferBulk`.
+    /// Votes and proposals for all peers go there, go `highPriorityTag`.
+    #[tokio::test]
+    async fn votes_and_proposals_are_written_before_what_waits() {
+        let (queues, mut messages) = queues(10);
+        let now = Instant::now();
+        for tag in [
+            Tag::Transaction,
+            Tag::AgreementVote,
+            Tag::VoteBundle,
+            Tag::ProposalPayload,
+        ] {
+            let message = Broadcast::new(tag, b"all", now).unwrap();
+            queues.broadcast(&message).unwrap();
+        }
+        queues
+            .unicast(Tag::TopicMsgResp, b"one", true, now)
+            .unwrap();
+        queues
+            .unicast(Tag::AgreementVote, b"one", false, now)
+            .unwrap();
+        drop(queues);
+        let mut order = Vec::new();
+        while let Some(message) = messages.next().await {
+            order.push(String::from_utf8(message.frame[..2].to_vec()).unwrap());
+        }
+        assert_eq!(order, ["AV", "PP", "TS", "TX", "VB", "AV"]);
+    }
+
     /// Queues a response that counts its release.
     fn respond(
         queues: &SendQueues,
