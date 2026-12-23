@@ -66,7 +66,7 @@ use std::time::{Duration, Instant};
 use algo_network::frame_reader::{Frame, FrameReader, Transport};
 use algo_network::gossip_node::UnicastPeer;
 use algo_network::handler::{Multiplexer, TaggedMessageHandler, TaggedMessageValidatorHandler};
-use algo_network::message_filter::MessageFilter;
+use algo_network::message_filter::{digest_on_arrival, digest_on_relay, MessageFilter};
 use algo_network::peer_features::{
     advertise_vote_compression, decode_peer_features, encode_peer_features, stateful_table_size,
     PeerFeatureFlags,
@@ -349,6 +349,15 @@ struct StreamPeerHandle {
 
 /// The gossip streams of the peers, shared with the tasks that set them up.
 type StreamPeers = Arc<Mutex<StreamManager<StreamPeerHandle>>>;
+
+/// Queues a message for every gossip stream but that of `except`.
+fn broadcast_to_streams(streams: &StreamPeers, tag: Tag, data: &[u8], except: Option<PeerId>) {
+    let enqueued = Instant::now();
+    let streams = streams.lock().expect("stream_peers mutex poisoned");
+    for (_, handle) in streams.iter().filter(|(id, _)| Some(**id) != except) {
+        let _ = handle.tx.try_send((tag, data.to_vec(), enqueued, None));
+    }
+}
 
 /// `write_frame`, bounded by `budget` (issue #1220).
 ///
@@ -717,6 +726,13 @@ fn spawn_ws_peer(
                     tag,
                     Tag::AgreementVote | Tag::ProposalPayload | Tag::VoteBundle
                 );
+                let digest = outgoing_filter
+                    .as_ref()
+                    .and_then(|_| digest_on_arrival(&tag, &request_payload_for_hash));
+                if let Some(digest) = digest {
+                    let streams = &stream_manager_for_routing;
+                    broadcast_to_streams(streams, Tag::MsgDigestSkip, &digest, Some(peer_id));
+                }
                 let out = mux.handle(msg).await;
                 if trace_agreement {
                     tracing::debug!(
@@ -1627,6 +1643,8 @@ pub struct P2pTransport {
     /// [`Self::on_network_advance`] doesn't need to thread it through
     /// separately. Never changes after construction.
     relay_messages: bool,
+    /// Whether peers are told which large messages this node has.
+    outgoing_message_filtering: bool,
     /// This transport's own `cfg.ForceFetchTransactions` value. Never
     /// changes after construction.
     force_fetch_transactions: bool,
@@ -2602,6 +2620,7 @@ impl P2pTransport {
             http_stream_control,
             network_advance_monitor: Arc::new(std::sync::Mutex::new(NetworkAdvanceMonitor::new())),
             relay_messages: cfg.relay_messages,
+            outgoing_message_filtering: cfg.outgoing_message_filter.is_some(),
             force_fetch_transactions: cfg.force_fetch_transactions,
             node_info: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
@@ -2974,15 +2993,8 @@ impl P2pTransport {
     /// single pre-framed buffer can no longer be computed once here and
     /// cloned out to every peer.
     fn stream_broadcast(&self, tag: Tag, data: &[u8], except: Option<&str>) {
-        let enqueued = Instant::now();
-        let except: Option<PeerId> = except.and_then(|id| id.parse().ok());
-        let peers = self
-            .stream_peers
-            .lock()
-            .expect("stream_peers mutex poisoned");
-        for (_, handle) in peers.iter().filter(|(id, _)| Some(**id) != except) {
-            let _ = handle.tx.try_send((tag, data.to_vec(), enqueued, None));
-        }
+        let except = except.and_then(|id| id.parse().ok());
+        broadcast_to_streams(&self.stream_peers, tag, data, except);
     }
 
     /// Whether stateless/stateful vpack vote compression is currently
@@ -3051,6 +3063,14 @@ impl GossipNode for P2pTransport {
         wait: bool,
         except: Option<Arc<dyn Peer>>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if let Some(digest) = self
+            .outgoing_message_filtering
+            .then(|| digest_on_relay(&tag, &data))
+            .flatten()
+        {
+            let except = except.as_ref().map(|peer| peer.get_address());
+            self.stream_broadcast(Tag::MsgDigestSkip, &digest, except);
+        }
         // go `P2PNetwork.Relay`: only a relay relays.
         if !self.relay_messages {
             return Ok(());
@@ -4407,6 +4427,7 @@ mod tests {
                 peer.next_event().await;
             }
         });
+        let count = listener.stream_peer_count();
         let connections = control.clone();
         wait_until("a connection", || !connections.connections().is_empty()).await;
         let conn = control.connections()[0].id;
@@ -4415,7 +4436,7 @@ mod tests {
             .await
             .unwrap();
         handshake_v1_outbound(&mut stream).await.unwrap();
-        wait_until("the peer", || listener.stream_peer_count() == 1).await;
+        wait_until("the peer", || listener.stream_peer_count() > count).await;
         stream
     }
 
@@ -4536,6 +4557,64 @@ mod tests {
                     .unwrap();
                 assert_eq!(body.len(), want + 2, "{filter:?}");
             }
+        }
+    }
+
+    /// go `messageHandlerThread`, `sendRelayFilterMessage`: the other peers are
+    /// told which large messages this node has.
+    #[tokio::test]
+    async fn stream_peers_are_told_which_large_messages_we_have() {
+        for filter in [Some((3, 128)), None] {
+            let listener = P2pTransport::start(P2pTransportConfig {
+                listen_multiaddr: Some("/ip4/127.0.0.1/tcp/0".parse().unwrap()),
+                outgoing_message_filter: filter,
+                // it does not relay, but still says so
+                ..plain_non_relay_config("test-2940")
+            })
+            .await
+            .unwrap();
+            let (tx, mut received) = mpsc::unbounded_channel();
+            let handlers =
+                [Tag::VoteBundle, Tag::ProposalPayload].map(|tag| TaggedMessageHandler {
+                    tag,
+                    handler: Arc::new(DropBad(tx.clone())),
+                });
+            listener.multiplexer().register_handlers(handlers.into());
+            let mut from = raw_stream(&listener, "test-2940").await;
+            let except: Vec<PeerId> = {
+                let streams = listener.stream_peers.lock().unwrap();
+                streams.iter().map(|(id, _)| *id).collect()
+            };
+            let mut other = raw_stream(&listener, "test-2940").await;
+
+            let (small, large) = ([1; 4999], [2; 5000]);
+            let proposal = algo_network::zstd_compress(&large).unwrap();
+            for (tag, data) in [("VB", &small[..]), ("PP", &proposal), ("VB", &large)] {
+                let body = [tag.as_bytes(), data].concat();
+                write_frame(&mut from, &body).await.unwrap();
+                received.recv().await.unwrap();
+            }
+            for data in [&small[..], &large] {
+                let except: Arc<dyn Peer> = Arc::new(algo_network::AddrPeer(except[0].to_string()));
+                listener
+                    .relay(Tag::ProposalPayload, data.to_vec(), false, Some(except))
+                    .await
+                    .unwrap();
+            }
+            listener.stream_broadcast(Tag::VoteBundle, b"last", None);
+
+            let digest = |tag| [b"MS", &generate_message_digest(&tag, &large)[..]].concat();
+            let mut want = vec![b"VBlast".to_vec()];
+            if filter.is_some() {
+                want.insert(0, digest(Tag::ProposalPayload));
+                want.insert(0, digest(Tag::VoteBundle));
+            }
+            for want in want {
+                let limit = Duration::from_secs(10);
+                assert_eq!(read_frame(&mut other, limit).await.unwrap(), want);
+            }
+            let limit = Duration::from_secs(10);
+            assert_eq!(read_frame(&mut from, limit).await.unwrap(), b"VBlast");
         }
     }
 

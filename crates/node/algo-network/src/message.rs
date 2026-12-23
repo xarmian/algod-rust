@@ -30,13 +30,11 @@ use crate::forwarding_policy::ForwardingPolicy;
 use crate::gossip_node::UnicastPeer;
 use crate::tag::Tag;
 use crate::topics::Topics;
-use crate::ws_peer::PeerSender;
 
 /// A message received from a remote peer.
 ///
-/// Mirrors Go's `network.IncomingMessage`.  The `peer` field provides a
-/// shareable reference to the sending peer so that message handlers can
-/// respond (unicast) or disconnect the sender.
+/// Mirrors Go's `network.IncomingMessage`.  A handler answers through
+/// `respond_to`, or has the network drop the sender by its result.
 #[derive(Clone)]
 pub struct IncomingMessage {
     /// The protocol tag identifying the message type.
@@ -51,12 +49,6 @@ pub struct IncomingMessage {
     /// Timestamp when the message was received, as nanoseconds since the
     /// Unix epoch (matches Go's `time.Time.UnixNano()`).
     pub received_at: i64,
-
-    /// Shareable reference to the peer that sent this message.
-    ///
-    /// Wrapped in `Arc` so it can be shared across handlers and tasks.
-    /// `None` when the message was constructed synthetically (e.g. in tests).
-    pub peer: Option<Arc<PeerSender>>,
 
     /// The routing address of the sender when the transport knows it better
     /// than the `sender` string does (a P2P peer: the IP of its connection,
@@ -77,8 +69,7 @@ pub struct IncomingMessage {
 
 impl PartialEq for IncomingMessage {
     fn eq(&self, other: &Self) -> bool {
-        // Compare value fields only — the peer handle is an opaque resource
-        // that doesn't have meaningful equality semantics.
+        // Compare value fields only: `respond_to` has no equality.
         self.tag == other.tag
             && self.data == other.data
             && self.sender == other.sender
@@ -95,23 +86,18 @@ impl std::fmt::Debug for IncomingMessage {
             .field("data_len", &self.data.len())
             .field("sender", &self.sender)
             .field("received_at", &self.received_at)
-            .field("peer", &self.peer.as_ref().map(|p| p.remote_addr()))
             .finish()
     }
 }
 
 impl IncomingMessage {
-    /// Create a new `IncomingMessage` without a peer handle.
-    ///
-    /// This is the original constructor kept for backward compatibility and
-    /// for test code that doesn't need peer access.
+    /// Create a new `IncomingMessage` that only has a sender's address.
     pub fn new(tag: Tag, data: Vec<u8>, sender: String, received_at: i64) -> Self {
         Self {
             tag,
             data,
             sender,
             received_at,
-            peer: None,
             sender_routing_addr: None,
             outgoing: false,
             respond_to: None,
@@ -136,31 +122,6 @@ impl IncomingMessage {
     pub fn with_respond_to(mut self, sender: Arc<dyn UnicastPeer>) -> Self {
         self.respond_to = Some(sender);
         self
-    }
-
-    /// Create a new `IncomingMessage` with a peer sender reference. Only the
-    /// peers that this node dialed have one ([`crate::ws_peer::WsPeer`]).
-    pub fn with_peer(
-        tag: Tag,
-        data: Vec<u8>,
-        sender: String,
-        received_at: i64,
-        peer: Arc<PeerSender>,
-    ) -> Self {
-        // The peer's routing address, when known (issue #2705: the proposal
-        // queue keys by it, go `proposalSource`).
-        let routing = peer.routing_addr();
-        let sender_routing_addr = (!routing.is_empty()).then(|| routing.to_vec());
-        Self {
-            tag,
-            data,
-            sender,
-            received_at,
-            peer: Some(peer),
-            sender_routing_addr,
-            outgoing: true,
-            respond_to: None,
-        }
     }
 }
 
@@ -231,7 +192,6 @@ mod tests {
         assert_eq!(msg.data, vec![1, 2, 3]);
         assert_eq!(msg.sender, "127.0.0.1:4160");
         assert_eq!(msg.received_at, 1_700_000_000_000_000_000);
-        assert!(msg.peer.is_none());
     }
 
     #[test]

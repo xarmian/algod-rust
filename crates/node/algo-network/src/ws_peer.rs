@@ -71,12 +71,10 @@ use crate::forwarding_policy::ForwardingPolicy;
 use crate::frame_reader::{Frame, FrameReader, Transport};
 use crate::framing::encode_frame;
 use crate::gossip_node::{Peer, UnicastPeer};
-use crate::handler::Multiplexer;
 use crate::identity::{verify_identity_verification, IdentityChallengeValue, IdentityDedupHook};
 use crate::message::{IncomingMessage, OutgoingMessage};
 use crate::message_filter::{
-    dedup_safe_tag, digest_filtered_tag, generate_message_digest, MessageFilter,
-    MESSAGE_FILTER_SIZE,
+    digest_filtered_tag, generate_message_digest, MessageFilter, MESSAGE_FILTER_SIZE,
 };
 use crate::metrics::NetworkTagMetrics;
 use crate::peer_features::{self, PeerFeatureFlags};
@@ -310,7 +308,6 @@ type WsStream = SplitStream<WebSocketStream<WsTransport>>;
 /// When provided to [`WsPeer::with_config`], these components enable
 /// advanced message processing in the read and write loops:
 ///
-/// - **multiplexer**: dispatches incoming messages to registered handlers
 /// - **incoming_filter**: deduplicates incoming messages (for AV and TX tags)
 /// - **outgoing_filter**: tracks digests the peer already has (via MsgDigestSkip)
 /// - **request_tracker**: correlates TopicMsgResp responses to pending requests
@@ -320,8 +317,6 @@ type WsStream = SplitStream<WebSocketStream<WsTransport>>;
 /// can pass `WsPeerConfig::default()` (all `None`).
 #[derive(Default, Clone)]
 pub struct WsPeerConfig {
-    /// Message multiplexer for handler dispatch.
-    pub multiplexer: Option<Arc<Multiplexer>>,
     /// Incoming message dedup filter.
     pub incoming_filter: Option<Arc<MessageFilter>>,
     /// Outgoing message filter (digests the peer already has).
@@ -480,7 +475,7 @@ impl WsPeer {
     /// Create a new `WsPeer` with optional message-handling components.
     ///
     /// Like [`new`](Self::new) but accepts a [`WsPeerConfig`] that can wire
-    /// up a multiplexer, message filters, and a request tracker.
+    /// up message filters and a request tracker.
     #[allow(clippy::too_many_arguments)]
     pub fn with_config(
         ws_stream: WebSocketStream<WsTransport>,
@@ -531,7 +526,6 @@ impl WsPeer {
         let identity = self.identity;
 
         // Extract optional config components.
-        let multiplexer = self.config.multiplexer;
         let incoming_filter = self.config.incoming_filter;
         let outgoing_filter = self.config.outgoing_filter;
         let request_tracker = self.config.request_tracker;
@@ -556,20 +550,11 @@ impl WsPeer {
         let send_high_prio_rx = self.send_high_prio_rx;
         let send_bulk_rx = self.send_bulk_rx;
 
-        // Create a shareable PeerSender that the read loop can attach to
-        // IncomingMessages so that handlers can respond to the peer.
         // go `wsPeer.RoutingAddr()`: the connection's IP (issue #2705).
         let routing_addr = compute_routing_addr(
             socket_ip.or_else(|| parse_remote_ip(&remote_addr)),
             origin_address.as_deref(),
         );
-        let peer_sender = Arc::new(PeerSender {
-            send_high_prio: self.send_high_prio_tx.clone(),
-            send_bulk: self.send_bulk_tx.clone(),
-            closing: closing.clone(),
-            remote_addr: remote_addr.clone(),
-            routing_addr: routing_addr.clone(),
-        });
 
         // Stateful vote compression negotiation: `features` is already the
         // intersection of our advertised bits and the remote's (see
@@ -599,11 +584,10 @@ impl WsPeer {
             closing.clone(),
             remote_addr.clone(),
             features,
-            multiplexer,
             incoming_filter,
             outgoing_filter.clone(),
             request_tracker,
-            peer_sender,
+            routing_addr.clone(),
             stateful_vote_enabled.clone(),
             network_metrics.clone(),
             read_progress,
@@ -651,37 +635,21 @@ impl WsPeer {
 }
 
 // ---------------------------------------------------------------------------
-// PeerSender — sharable peer reference for message handlers
+// PeerSender — sharable peer reference
 // ---------------------------------------------------------------------------
 
-/// A lightweight, shareable reference to a peer's send channels and identity.
+/// A lightweight, shareable reference to a peer's send queue.
 ///
-/// This is the peer reference carried by [`IncomingMessage`] so that message
-/// handlers can respond to or disconnect the sending peer.  Unlike
-/// [`PeerHandle`], this type does not own the incoming message receiver or
-/// task handles, so it can be wrapped in `Arc` and shared freely.
+/// Unlike [`PeerHandle`], this type does not own the incoming message receiver
+/// or task handles, so it can be wrapped in `Arc` and shared freely.
 pub struct PeerSender {
-    /// Sender for high-priority messages.
-    send_high_prio: mpsc::Sender<WriteCommand>,
     /// Sender for bulk/normal data messages.
     send_bulk: mpsc::Sender<WriteCommand>,
     /// Cancellation token for shutdown.
     closing: CancellationToken,
-    /// Remote address of the peer (e.g. "1.2.3.4:4160").
-    remote_addr: String,
-    /// The peer's routing address (go `RoutingAddr`, see
-    /// [`Peer::routing_addr`]); empty when unknown. Carried onto the
-    /// messages read from the peer (issue #2705).
-    routing_addr: Vec<u8>,
 }
 
 impl PeerSender {
-    /// The peer's routing address (go `wsPeer.RoutingAddr()`); empty when
-    /// unknown.
-    pub fn routing_addr(&self) -> &[u8] {
-        &self.routing_addr
-    }
-
     /// Answer the request whose payload is `request`.
     #[allow(clippy::result_large_err)]
     pub(crate) fn respond(&self, request: &[u8], topics: Topics) -> Result<(), PeerError> {
@@ -705,29 +673,6 @@ impl PeerSender {
         self.send_bulk
             .try_send(cmd)
             .map_err(|_| PeerError::SendBufferFull)
-    }
-
-    /// Send a message on the high-priority channel.
-    #[allow(clippy::result_large_err)]
-    pub fn send_priority(&self, msg: OutgoingMessage) -> Result<(), PeerError> {
-        let cmd = WriteCommand::Data(SendMessage {
-            msg,
-            enqueued: Instant::now(),
-            on_release: None,
-        });
-        self.send_high_prio
-            .try_send(cmd)
-            .map_err(|_| PeerError::SendBufferFull)
-    }
-
-    /// Trigger graceful shutdown.
-    pub fn close(&self) {
-        self.closing.cancel();
-    }
-
-    /// The remote address of this peer.
-    pub fn remote_addr(&self) -> &str {
-        &self.remote_addr
     }
 }
 
@@ -899,11 +844,8 @@ impl PeerHandle {
     /// (e.g. for the broadcast thread's peer snapshot).
     pub fn sender(&self) -> PeerSender {
         PeerSender {
-            send_high_prio: self.send_high_prio.clone(),
             send_bulk: self.send_bulk.clone(),
             closing: self.closing.clone(),
-            remote_addr: self.remote_addr.clone(),
-            routing_addr: self.routing_addr.clone(),
         }
     }
 
@@ -1190,13 +1132,12 @@ impl PeerHandle {
                                         data: payload,
                                         sender: read_addr.clone(),
                                         received_at: now_ns,
-                                        peer: None,
                                         sender_routing_addr: (!read_routing_addr.is_empty())
                                             .then(|| read_routing_addr.clone()),
                                         outgoing: false,
                                         respond_to: None,
                                     };
-                                    if incoming_tx.send(incoming).await.is_err() {
+                                    if !queue_incoming(&incoming_tx, &read_closing, incoming).await {
                                         break;
                                     }
 
@@ -1958,6 +1899,19 @@ impl PeerHandle {
     }
 }
 
+/// Queues a message of a peer, which waits for a place as in go: what the peer
+/// sends meanwhile stays in the connection. `false` if the connection ends.
+async fn queue_incoming(
+    incoming_tx: &mpsc::Sender<IncomingMessage>,
+    closing: &CancellationToken,
+    msg: IncomingMessage,
+) -> bool {
+    tokio::select! {
+        () = closing.cancelled() => false,
+        sent = incoming_tx.send(msg) => sent.is_ok(),
+    }
+}
+
 /// [`read_loop_with_progress`] without a read deadline (the tests that drive
 /// the loop over a bare `WebSocketStream<TcpStream>`).
 #[allow(clippy::too_many_arguments)]
@@ -1971,11 +1925,10 @@ async fn read_loop<St>(
     closing: CancellationToken,
     remote_addr: String,
     features: PeerFeatureFlags,
-    multiplexer: Option<Arc<Multiplexer>>,
     incoming_filter: Option<Arc<MessageFilter>>,
     outgoing_filter: Option<Arc<MessageFilter>>,
     request_tracker: Option<Arc<RequestTracker>>,
-    peer_sender: Arc<PeerSender>,
+    routing_addr: Vec<u8>,
     stateful_vote_enabled: Arc<AtomicBool>,
     network_metrics: Option<Arc<NetworkTagMetrics>>,
 ) where
@@ -1991,11 +1944,10 @@ async fn read_loop<St>(
         closing,
         remote_addr,
         features,
-        multiplexer,
         incoming_filter,
         outgoing_filter,
         request_tracker,
-        peer_sender,
+        routing_addr,
         stateful_vote_enabled,
         network_metrics,
         None,
@@ -2026,11 +1978,10 @@ async fn read_loop_with_progress<St>(
     // (see issue #478); the vpack (AV/VP) decompression path added for
     // issue #817 does.
     features: PeerFeatureFlags,
-    multiplexer: Option<Arc<Multiplexer>>,
     incoming_filter: Option<Arc<MessageFilter>>,
     outgoing_filter: Option<Arc<MessageFilter>>,
     request_tracker: Option<Arc<RequestTracker>>,
-    peer_sender: Arc<PeerSender>,
+    routing_addr: Vec<u8>,
     // Shared with `write_loop`: sending an abort message (either received
     // one, or hit a stateful decode error and are about to send one)
     // disables stateful vote compression for both directions of this
@@ -2148,124 +2099,6 @@ async fn read_loop_with_progress<St>(
                     continue;
                 }
 
-                // --- Multiplexer dispatch ---
-                if let Some(ref mux) = multiplexer {
-                    let now_ns = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_nanos() as i64;
-
-                    let incoming_msg = IncomingMessage::with_peer(
-                        tag,
-                        payload.clone(),
-                        remote_addr.clone(),
-                        now_ns,
-                        peer_sender.clone(),
-                    );
-
-                    // --- Filter notification ---
-                    // For dedup-safe tags with large payloads, compute the
-                    // digest and add it to our outgoing filter. In a full
-                    // network implementation this would also broadcast a
-                    // MsgDigestSkip to other peers.
-                    if dedup_safe_tag(&tag) && payload.len() >= MESSAGE_FILTER_SIZE {
-                        let digest = generate_message_digest(&tag, &payload);
-                        if let Some(ref of) = outgoing_filter {
-                            of.check_digest(&digest, true, false);
-                        }
-                        tracing::trace!(
-                            peer = %remote_addr,
-                            tag = %tag,
-                            "read_loop: large message processed, filter notification \
-                             would be broadcast (not yet wired to network layer)"
-                        );
-                    }
-
-                    // Use validate_handle for unified dispatch: tries
-                    // validator handlers first, then falls through to
-                    // regular handlers.
-                    let out = mux.validate_handle(incoming_msg).await;
-
-                    match out.action {
-                        ForwardingPolicy::Ignore => {
-                            // Do nothing.
-                        }
-                        ForwardingPolicy::Disconnect => {
-                            tracing::info!(
-                                peer = %remote_addr,
-                                tag = %tag,
-                                "read_loop: handler requested disconnect"
-                            );
-                            closing.cancel();
-                            return;
-                        }
-                        ForwardingPolicy::Broadcast => {
-                            // Forward the message to the incoming channel so
-                            // the network layer can broadcast it to other
-                            // peers.  This matches Go's messageHandlerThread
-                            // which calls net.Broadcast() when the handler
-                            // returns Broadcast.
-                            //
-                            // Additionally, if the outgoing filter is present
-                            // and the message is large enough, add its digest
-                            // so we don't re-send it to this peer.
-                            if dedup_safe_tag(&tag) && payload.len() >= MESSAGE_FILTER_SIZE {
-                                let digest = generate_message_digest(&tag, &payload);
-                                if let Some(ref of) = outgoing_filter {
-                                    of.check_digest(&digest, true, false);
-                                }
-                            }
-
-                            let broadcast_msg = IncomingMessage::with_peer(
-                                tag,
-                                payload.clone(),
-                                remote_addr.clone(),
-                                std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_nanos() as i64,
-                                peer_sender.clone(),
-                            );
-                            match incoming_tx.try_send(broadcast_msg) {
-                                Ok(()) => {}
-                                Err(mpsc::error::TrySendError::Full(_)) => {
-                                    tracing::warn!(
-                                        peer = %remote_addr,
-                                        tag = %tag,
-                                        "read_loop: incoming channel full, \
-                                         dropping broadcast message"
-                                    );
-                                }
-                                Err(mpsc::error::TrySendError::Closed(_)) => {
-                                    tracing::debug!(
-                                        peer = %remote_addr,
-                                        "read_loop: incoming channel closed"
-                                    );
-                                    closing.cancel();
-                                    return;
-                                }
-                            }
-                        }
-                        ForwardingPolicy::Respond => {
-                            let topics = out.topics.unwrap_or_else(Topics::new);
-                            if let Err(e) = peer_sender.respond(&payload, topics) {
-                                tracing::debug!(
-                                    peer = %remote_addr,
-                                    error = %e,
-                                    "read_loop: failed to enqueue response"
-                                );
-                            }
-                        }
-                        ForwardingPolicy::Accept => {
-                            // Message was accepted/processed; nothing more to do.
-                        }
-                    }
-
-                    continue;
-                }
-
-                // --- Fallback: no multiplexer, send to incoming channel ---
-
                 // Build the incoming message.
                 let now_ns = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -2275,35 +2108,13 @@ async fn read_loop_with_progress<St>(
                 let mut incoming_msg =
                     IncomingMessage::new(tag, payload, remote_addr.clone(), now_ns)
                         .with_outgoing(true);
-                if !peer_sender.routing_addr().is_empty() {
-                    incoming_msg =
-                        incoming_msg.with_routing_addr(peer_sender.routing_addr().to_vec());
+                if !routing_addr.is_empty() {
+                    incoming_msg = incoming_msg.with_routing_addr(routing_addr.clone());
                 }
 
-                // Dispatch to the incoming channel.
-                //
-                // Use try_send instead of send().await to avoid blocking the
-                // read loop when the incoming buffer is full.  Blocking here
-                // would prevent us from processing WebSocket pings/pongs and
-                // updating last_packet_time, causing keepalive_loop to
-                // declare the peer idle and disconnect it.
-                match incoming_tx.try_send(incoming_msg) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        tracing::warn!(
-                            peer = %remote_addr,
-                            tag = %tag,
-                            "read_loop: incoming channel full, dropping message (backpressure)"
-                        );
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        tracing::debug!(
-                            peer = %remote_addr,
-                            "read_loop: incoming channel closed"
-                        );
-                        closing.cancel();
-                        return;
-                    }
+                if !queue_incoming(&incoming_tx, &closing, incoming_msg).await {
+                    closing.cancel();
+                    return;
                 }
             }
             WsMessage::Pong(_) => {
@@ -2937,19 +2748,6 @@ mod tests {
     use std::time::Duration;
     use tokio::net::{TcpListener, TcpStream};
 
-    /// Helper: create a dummy PeerSender for testing read_loop calls.
-    fn make_test_peer_sender(closing: CancellationToken) -> Arc<PeerSender> {
-        let (high_prio_tx, _high_prio_rx) = mpsc::channel(10);
-        let (bulk_tx, _bulk_rx) = mpsc::channel(10);
-        Arc::new(PeerSender {
-            send_high_prio: high_prio_tx,
-            send_bulk: bulk_tx,
-            closing,
-            remote_addr: "test-peer".to_string(),
-            routing_addr: Vec::new(),
-        })
-    }
-
     // Helper: create a raw TCP-based WebSocket pair for testing components.
     async fn ws_raw_pair() -> (WebSocketStream<TcpStream>, WebSocketStream<TcpStream>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3147,6 +2945,54 @@ mod tests {
         }
     }
 
+    /// go's `readLoop` waits for a place in the queue: no message is lost, and
+    /// a peer that is closed meanwhile does not hold the loop.
+    #[tokio::test]
+    async fn a_message_waits_for_a_place_in_the_queue() {
+        let (client_ws, server_ws) = ws_raw_pair().await;
+        let (mut client_sink, _client_stream) = client_ws.split();
+        let (_server_sink, server_stream) = server_ws.split();
+        let (incoming_tx, mut incoming_rx) = mpsc::channel(1);
+        let (high_prio_tx, _high_prio_rx) = mpsc::channel(1);
+        let closing = CancellationToken::new();
+        let read_task = tokio::spawn(read_loop(
+            server_stream,
+            incoming_tx,
+            high_prio_tx,
+            Arc::new(RwLock::new(default_send_message_tags())),
+            Arc::new(RwLock::new(Instant::now())),
+            closing.clone(),
+            "test-peer".to_string(),
+            PeerFeatureFlags::empty(),
+            None,
+            None,
+            None,
+            vec![1, 2, 3, 4],
+            Arc::new(AtomicBool::new(false)),
+            None,
+        ));
+        for i in 0..20 {
+            let frame = encode_frame(&Tag::VoteBundle, &[i]).unwrap();
+            client_sink
+                .send(WsMessage::Binary(frame.into()))
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for i in 0..10 {
+            let msg = incoming_rx.recv().await.unwrap();
+            assert_eq!(msg.data, [i]);
+            assert_eq!(msg.sender_routing_addr, Some(vec![1, 2, 3, 4]));
+        }
+        // the queue is full again
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        closing.cancel();
+        tokio::time::timeout(Duration::from_secs(5), read_task)
+            .await
+            .expect("the read loop ends")
+            .unwrap();
+    }
+
     // -----------------------------------------------------------------------
     // Write command processing
     // -----------------------------------------------------------------------
@@ -3176,8 +3022,7 @@ mod tests {
             None,
             None,
             None,
-            None,
-            make_test_peer_sender(closing.clone()),
+            Vec::new(),
             Arc::new(AtomicBool::new(false)),
             None,
         ));
@@ -3974,8 +3819,7 @@ mod tests {
             None,
             None,
             None,
-            None,
-            make_test_peer_sender(closing.clone()),
+            Vec::new(),
             Arc::new(AtomicBool::new(false)),
             None,
         ));
@@ -4035,8 +3879,7 @@ mod tests {
             None,
             None,
             None,
-            None,
-            make_test_peer_sender(closing.clone()),
+            Vec::new(),
             Arc::new(AtomicBool::new(false)),
             None,
         ));
@@ -4102,8 +3945,7 @@ mod tests {
             None,
             None,
             None,
-            None,
-            make_test_peer_sender(closing.clone()),
+            Vec::new(),
             Arc::new(AtomicBool::new(false)),
             None,
         ));
@@ -4209,8 +4051,7 @@ mod tests {
             None,
             None,
             None,
-            None,
-            make_test_peer_sender(server_closing.clone()),
+            Vec::new(),
             Arc::new(AtomicBool::new(false)),
             Some(received_metrics.clone()),
         ));
@@ -4293,8 +4134,7 @@ mod tests {
             None,
             None,
             None,
-            None,
-            make_test_peer_sender(closing.clone()),
+            Vec::new(),
             Arc::new(AtomicBool::new(false)),
             None,
         ));
@@ -4434,8 +4274,7 @@ mod tests {
             None,
             None,
             None,
-            None,
-            make_test_peer_sender(closing.clone()),
+            Vec::new(),
             Arc::new(AtomicBool::new(false)),
             None,
         ));
@@ -4521,10 +4360,9 @@ mod tests {
             "test-peer".to_string(),
             PeerFeatureFlags::empty(),
             None,
-            None,
             Some(outgoing_filter.clone()),
             None,
-            make_test_peer_sender(closing.clone()),
+            Vec::new(),
             Arc::new(AtomicBool::new(false)),
             None,
         ));
@@ -4582,11 +4420,10 @@ mod tests {
             closing_clone,
             "test-peer".to_string(),
             PeerFeatureFlags::empty(),
-            None,
             Some(incoming_filter.clone()),
             None,
             None,
-            make_test_peer_sender(closing.clone()),
+            Vec::new(),
             Arc::new(AtomicBool::new(false)),
             None,
         ));
@@ -4663,9 +4500,8 @@ mod tests {
             PeerFeatureFlags::empty(),
             None,
             None,
-            None,
             Some(request_tracker.clone()),
-            make_test_peer_sender(closing.clone()),
+            Vec::new(),
             Arc::new(AtomicBool::new(false)),
             None,
         ));
@@ -4791,9 +4627,8 @@ mod tests {
             PeerFeatureFlags::empty(),
             None,
             None,
-            None,
             Some(request_tracker.clone()),
-            make_test_peer_sender(closing.clone()),
+            Vec::new(),
             Arc::new(AtomicBool::new(false)),
             None,
         ));
@@ -4833,254 +4668,6 @@ mod tests {
 
         // The counter reflects the violation.
         assert_eq!(request_tracker.outstanding_topic_requests(), -1);
-    }
-
-    #[tokio::test]
-    async fn multiplexer_dispatch_routes_by_tag_and_acts_on_policy() {
-        use crate::handler::{MessageHandler, TaggedMessageHandler};
-        use async_trait::async_trait;
-
-        // Handler that returns Broadcast for TX messages.
-        struct BroadcastHandler;
-        #[async_trait]
-        impl MessageHandler for BroadcastHandler {
-            async fn handle(&self, msg: IncomingMessage) -> OutgoingMessage {
-                OutgoingMessage {
-                    action: ForwardingPolicy::Broadcast,
-                    tag: msg.tag,
-                    payload: msg.data.clone(),
-                    topics: None,
-                }
-            }
-        }
-
-        // Handler that returns Disconnect for AV messages.
-        struct DisconnectHandler;
-        #[async_trait]
-        impl MessageHandler for DisconnectHandler {
-            async fn handle(&self, msg: IncomingMessage) -> OutgoingMessage {
-                OutgoingMessage {
-                    action: ForwardingPolicy::Disconnect,
-                    tag: msg.tag,
-                    payload: Vec::new(),
-                    topics: None,
-                }
-            }
-        }
-
-        let mux = Arc::new(Multiplexer::new());
-        mux.register_handlers(vec![
-            TaggedMessageHandler {
-                tag: Tag::Transaction,
-                handler: Arc::new(BroadcastHandler),
-            },
-            TaggedMessageHandler {
-                tag: Tag::AgreementVote,
-                handler: Arc::new(DisconnectHandler),
-            },
-        ]);
-
-        // Test 1: TX message with Broadcast policy (should not disconnect).
-        {
-            let (client_ws, server_ws) = ws_raw_pair().await;
-            let (mut client_sink, _client_stream) = client_ws.split();
-            let (_server_sink, server_stream) = server_ws.split();
-
-            let (incoming_tx, mut incoming_rx) = mpsc::channel(10);
-            let (high_prio_tx, _high_prio_rx) = mpsc::channel(10);
-            let closing = CancellationToken::new();
-            let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-            let last_packet_time = Arc::new(RwLock::new(Instant::now()));
-
-            let closing_clone = closing.clone();
-            let _read_task = tokio::spawn(read_loop(
-                server_stream,
-                incoming_tx,
-                high_prio_tx,
-                send_message_tags,
-                last_packet_time,
-                closing_clone,
-                "test-peer".to_string(),
-                PeerFeatureFlags::empty(),
-                Some(mux.clone()),
-                None,
-                None,
-                None,
-                make_test_peer_sender(closing.clone()),
-                Arc::new(AtomicBool::new(false)),
-                None,
-            ));
-
-            let frame = encode_frame(&Tag::Transaction, b"tx-data").unwrap();
-            client_sink
-                .send(WsMessage::Binary(frame.into()))
-                .await
-                .unwrap();
-
-            // Give it time to process.
-            tokio::time::sleep(Duration::from_millis(100)).await;
-
-            // Broadcast policy forwards the message to the incoming channel
-            // so the network layer can broadcast it to other peers.
-            let result = tokio::time::timeout(Duration::from_millis(500), incoming_rx.recv()).await;
-            assert!(
-                result.is_ok(),
-                "Broadcast policy should forward the message to the incoming channel"
-            );
-            let forwarded = result.unwrap().expect("channel should not be closed");
-            assert_eq!(forwarded.tag, Tag::Transaction);
-            assert_eq!(forwarded.data, b"tx-data");
-
-            // Connection should still be open.
-            assert!(
-                !closing.is_cancelled(),
-                "Broadcast policy should not close connection"
-            );
-
-            closing.cancel();
-        }
-
-        // Test 2: AV message with Disconnect policy (should close).
-        {
-            let (client_ws, server_ws) = ws_raw_pair().await;
-            let (mut client_sink, _client_stream) = client_ws.split();
-            let (_server_sink, server_stream) = server_ws.split();
-
-            let (incoming_tx, _incoming_rx) = mpsc::channel(10);
-            let (high_prio_tx, _high_prio_rx) = mpsc::channel(10);
-            let closing = CancellationToken::new();
-            let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-            let last_packet_time = Arc::new(RwLock::new(Instant::now()));
-
-            let closing_clone = closing.clone();
-            let _read_task = tokio::spawn(read_loop(
-                server_stream,
-                incoming_tx,
-                high_prio_tx,
-                send_message_tags,
-                last_packet_time,
-                closing_clone,
-                "test-peer".to_string(),
-                PeerFeatureFlags::empty(),
-                Some(mux.clone()),
-                None,
-                None,
-                None,
-                make_test_peer_sender(closing.clone()),
-                Arc::new(AtomicBool::new(false)),
-                None,
-            ));
-
-            let frame = encode_frame(&Tag::AgreementVote, b"bad-vote").unwrap();
-            client_sink
-                .send(WsMessage::Binary(frame.into()))
-                .await
-                .unwrap();
-
-            // Give it time to process.
-            tokio::time::sleep(Duration::from_millis(200)).await;
-
-            assert!(
-                closing.is_cancelled(),
-                "Disconnect policy should close the connection"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn multiplexer_respond_sends_reply() {
-        use crate::handler::{MessageHandler, TaggedMessageHandler};
-        use async_trait::async_trait;
-
-        // Handler that returns Respond with echoed data.
-        struct RespondHandler;
-        #[async_trait]
-        impl MessageHandler for RespondHandler {
-            async fn handle(&self, msg: IncomingMessage) -> OutgoingMessage {
-                OutgoingMessage {
-                    action: ForwardingPolicy::Respond,
-                    tag: Tag::UniEnsBlockReq,
-                    payload: msg.data.clone(),
-                    topics: None,
-                }
-            }
-        }
-
-        let mux = Arc::new(Multiplexer::new());
-        mux.register_handlers(vec![TaggedMessageHandler {
-            tag: Tag::UniEnsBlockReq,
-            handler: Arc::new(RespondHandler),
-        }]);
-
-        let (client_ws, server_ws) = ws_raw_pair().await;
-        let (mut client_sink, _client_stream) = client_ws.split();
-        let (_server_sink, server_stream) = server_ws.split();
-
-        let (incoming_tx, _incoming_rx) = mpsc::channel(10);
-        let (high_prio_tx, _high_prio_rx) = mpsc::channel::<WriteCommand>(10);
-        let (send_bulk, mut bulk_rx) = mpsc::channel(10);
-        let closing = CancellationToken::new();
-        let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-        let last_packet_time = Arc::new(RwLock::new(Instant::now()));
-
-        let closing_clone = closing.clone();
-        let _read_task = tokio::spawn(read_loop(
-            server_stream,
-            incoming_tx,
-            high_prio_tx.clone(),
-            send_message_tags,
-            last_packet_time,
-            closing_clone,
-            "test-peer".to_string(),
-            PeerFeatureFlags::empty(),
-            Some(mux),
-            None,
-            None,
-            None,
-            Arc::new(PeerSender {
-                send_high_prio: high_prio_tx.clone(),
-                send_bulk,
-                closing: closing.clone(),
-                remote_addr: "test-peer".to_string(),
-                routing_addr: Vec::new(),
-            }),
-            Arc::new(AtomicBool::new(false)),
-            None,
-        ));
-
-        let frame = encode_frame(&Tag::UniEnsBlockReq, b"request-data").unwrap();
-        client_sink
-            .send(WsMessage::Binary(frame.into()))
-            .await
-            .unwrap();
-
-        // The Respond action should enqueue a reply on the bulk channel.
-        let cmd = tokio::time::timeout(Duration::from_secs(2), bulk_rx.recv())
-            .await
-            .expect("timeout waiting for response command")
-            .expect("channel closed");
-
-        match cmd {
-            WriteCommand::Data(send_msg) => {
-                // The Respond path now builds a proper TopicMsgResp with the
-                // request hash appended as a topic.
-                assert_eq!(send_msg.msg.tag, Tag::TopicMsgResp);
-
-                // The payload should be serialized Topics containing the
-                // RequestHash topic.
-                use crate::topics::Topics;
-                let topics = Topics::unmarshal(&send_msg.msg.payload)
-                    .expect("payload should be valid Topics");
-                let hash_val = topics.get_value(crate::request_response::RESPONSE_HASH_FIELD);
-                assert!(
-                    hash_val.is_some(),
-                    "response must include RequestHash topic"
-                );
-            }
-            other => panic!("expected Data, got: {other:?}"),
-        }
-
-        closing.cancel();
     }
 
     #[tokio::test]
@@ -5247,11 +4834,10 @@ mod tests {
             closing_clone,
             "test-peer".to_string(),
             PeerFeatureFlags::empty(),
-            None, // no multiplexer
             None, // no incoming filter
             None, // no outgoing filter
             None, // no request tracker
-            make_test_peer_sender(closing.clone()),
+            Vec::new(),
             Arc::new(AtomicBool::new(false)),
             None,
         ));
@@ -5277,7 +4863,6 @@ mod tests {
     #[test]
     fn ws_peer_config_default_all_none() {
         let config = WsPeerConfig::default();
-        assert!(config.multiplexer.is_none());
         assert!(config.incoming_filter.is_none());
         assert!(config.outgoing_filter.is_none());
         assert!(config.request_tracker.is_none());
@@ -5408,7 +4993,6 @@ mod tests {
         let (read_high_prio_tx, _read_high_prio_rx) = mpsc::channel(10);
         let read_send_tags = Arc::new(RwLock::new(default_send_message_tags()));
         let last_packet_time = Arc::new(RwLock::new(Instant::now()));
-        let peer_sender = make_test_peer_sender(closing.clone());
         let _read_task = tokio::spawn(read_loop(
             client_stream,
             read_incoming_tx,
@@ -5420,9 +5004,8 @@ mod tests {
             PeerFeatureFlags::empty(),
             None,
             None,
-            None,
             Some(read_tracker),
-            peer_sender,
+            Vec::new(),
             Arc::new(AtomicBool::new(false)),
             None,
         ));
@@ -6090,8 +5673,7 @@ mod tests {
             None,
             None,
             None,
-            None,
-            make_test_peer_sender(closing.clone()),
+            Vec::new(),
             Arc::new(AtomicBool::new(false)),
             None,
         ));
@@ -6147,8 +5729,7 @@ mod tests {
             None,
             None,
             None,
-            None,
-            make_test_peer_sender(closing.clone()),
+            Vec::new(),
             stateful_enabled,
             None,
         ));
@@ -6216,8 +5797,7 @@ mod tests {
             None,
             None,
             None,
-            None,
-            make_test_peer_sender(closing.clone()),
+            Vec::new(),
             Arc::new(AtomicBool::new(false)),
             None,
         ));
@@ -6283,8 +5863,7 @@ mod tests {
             None,
             None,
             None,
-            None,
-            make_test_peer_sender(closing.clone()),
+            Vec::new(),
             stateful_enabled,
             None,
         ));
