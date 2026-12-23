@@ -1,0 +1,266 @@
+// Copyright (C) 2019-2026 Algorand Foundation Ltd.
+// Modifications Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package ledger
+
+// Records what go's own ledger tests do: the genesis of every simple ledger,
+// every block that ends, and every group that is refused, with go's words.
+// See run.sh.
+
+import (
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/algorand/go-algorand/config"
+	"github.com/algorand/go-algorand/data/basics"
+	"github.com/algorand/go-algorand/data/bookkeeping"
+	"github.com/algorand/go-algorand/data/transactions"
+	"github.com/algorand/go-algorand/data/txntest"
+	"github.com/algorand/go-algorand/ledger/eval"
+	ledgertesting "github.com/algorand/go-algorand/ledger/testing"
+	"github.com/algorand/go-algorand/protocol"
+)
+
+type recordedRow struct {
+	Test    string `json:"test,omitempty"`
+	Genesis string `json:"genesis,omitempty"`
+	// The accounts that a genesis cannot say are eligible for incentives.
+	Eligible []string `json:"eligible,omitempty"`
+	Block    string   `json:"block,omitempty"`
+	Prior    []string `json:"prior,omitempty"`
+	Group    string   `json:"group,omitempty"`
+	Error    string   `json:"error,omitempty"`
+}
+
+var recorded = struct {
+	sync.Mutex
+	files map[*Ledger]string
+	prior map[*eval.BlockEvaluator][]string
+}{files: map[*Ledger]string{}, prior: map[*eval.BlockEvaluator][]string{}}
+
+func recordRow(l *Ledger, row recordedRow) {
+	name := recorded.files[l]
+	if name == "" {
+		return
+	}
+	line, err := json.Marshal(row)
+	if err != nil {
+		panic(err)
+	}
+	f, err := os.OpenFile(name, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		panic(err)
+	}
+	defer f.Close()
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		panic(err)
+	}
+}
+
+func recordGenesis(t testing.TB, l *Ledger, block bookkeeping.Block, balances bookkeeping.GenesisBalances) {
+	recorded.Lock()
+	defer recorded.Unlock()
+	g := bookkeeping.Genesis{
+		SchemaID: "test", Network: "test", Proto: block.CurrentProtocol,
+		FeeSink: balances.FeeSink.String(), RewardsPool: balances.RewardsPool.String(),
+	}
+	var eligible []string
+	for addr, ad := range balances.Balances {
+		if len(ad.AssetParams)+len(ad.Assets)+len(ad.AppParams)+len(ad.AppLocalStates) > 0 {
+			return // not something that a genesis can hold
+		}
+		if ad.IncentiveEligible {
+			eligible = append(eligible, addr.String())
+		}
+		g.Allocation = append(g.Allocation, bookkeeping.GenesisAllocation{
+			Address: addr.String(),
+			State: bookkeeping.GenesisAccountData{
+				Status: ad.Status, MicroAlgos: ad.MicroAlgos, VoteID: ad.VoteID,
+				StateProofID: ad.StateProofID, SelectionID: ad.SelectionID,
+				VoteFirstValid: ad.VoteFirstValid, VoteLastValid: ad.VoteLastValid,
+				VoteKeyDilution: ad.VoteKeyDilution,
+			},
+		})
+	}
+	name := strings.NewReplacer("/", "_", " ", "_", "=", "_").Replace(t.Name())
+	f, err := os.CreateTemp(os.Getenv("RECORD_DIR"), name+".*.jsonl")
+	if err != nil {
+		panic(err)
+	}
+	f.Close()
+	recorded.files[l] = filepath.Clean(f.Name())
+	recordRow(l, recordedRow{
+		Test:     t.Name(),
+		Genesis:  string(protocol.EncodeJSON(g)),
+		Block:    base64.StdEncoding.EncodeToString(protocol.Encode(&block)),
+		Eligible: eligible,
+	})
+}
+
+func recordBlock(l *Ledger, block bookkeeping.Block) {
+	recorded.Lock()
+	defer recorded.Unlock()
+	recordRow(l, recordedRow{Block: base64.StdEncoding.EncodeToString(protocol.Encode(&block))})
+}
+
+func recordGroup(l *Ledger, ev *eval.BlockEvaluator, group []transactions.SignedTxn, err error) {
+	recorded.Lock()
+	defer recorded.Unlock()
+	var bytes []byte
+	for _, stx := range group {
+		bytes = append(bytes, protocol.Encode(&stx)...)
+	}
+	encoded := base64.StdEncoding.EncodeToString(bytes)
+	if err == nil {
+		recorded.prior[ev] = append(recorded.prior[ev], encoded)
+		return
+	}
+	recordRow(l, recordedRow{Prior: recorded.prior[ev], Group: encoded, Error: err.Error()})
+}
+
+// What an inner group creates is there for the calls after it in that group,
+// which go's own tests do not try.
+func TestRecordedInnerSiblings(t *testing.T) {
+	genBalances, addrs, _ := ledgertesting.NewTestGenesis()
+	ledgertesting.TestConsensusRange(t, 31, 0, func(t *testing.T, ver int, cv protocol.ConsensusVersion, cfg config.Local) {
+		dl := NewDoubleLedger(t, genBalances, cv, cfg)
+		defer dl.Close()
+		reads := func(op string) basics.AppIndex {
+			return dl.fundedApp(addrs[0], 1_000_000, main("txna ApplicationArgs 0; btoi; "+op+"; assert; pop"))
+		}
+		asset := reads("asset_params_get AssetTotal")
+		app := reads("app_params_get AppCreator")
+		makes := dl.fundedApp(addrs[0], 1_000_000, main(`
+ itxn_begin
+  txna ApplicationArgs 1; btoi; bz app
+  int acfg; itxn_field TypeEnum
+  int 10; itxn_field ConfigAssetTotal
+  b call
+ app:
+  int appl; itxn_field TypeEnum
+  byte 0x068101; dup; itxn_field ApprovalProgram; itxn_field ClearStateProgram
+ call:
+ itxn_next
+  int appl; itxn_field TypeEnum
+  txna Applications 1; itxn_field ApplicationID
+  txna ApplicationArgs 0; itxn_field ApplicationArgs
+ itxn_submit`))
+		call := func(of basics.AppIndex, is string, id basics.AppIndex, problem ...string) {
+			dl.txn(&txntest.Txn{Type: "appl", Sender: addrs[0], ApplicationID: makes, ForeignApps: []basics.AppIndex{of},
+				Fee: 3000, ApplicationArgs: [][]byte{binary.BigEndian.AppendUint64(nil, uint64(id)), {is[0] - '0'}}}, problem...)
+		}
+		call(asset, "1", makes+3)
+		call(app, "0", makes+6)
+		call(asset, "1", makes+10, "unavailable Asset")
+		call(app, "0", makes+10, "unavailable App")
+	})
+}
+
+// What a clear state program made is gone when it fails, before v31 forbids it
+// to make anything.
+func TestRecordedFailingClear(t *testing.T) {
+	genBalances, addrs, _ := ledgertesting.NewTestGenesis()
+	dl := NewDoubleLedger(t, genBalances, protocol.ConsensusV30, config.GetDefaultLocal())
+	defer dl.Close()
+	create := txntest.Txn{Type: "appl", Sender: addrs[0], ApprovalProgram: "int 1", ClearStateProgram: `
+ itxn_begin
+  int acfg; itxn_field TypeEnum
+  int 10; itxn_field ConfigAssetTotal
+ itxn_submit
+ int 0`}
+	vb := dl.fullBlock(&create)
+	id := vb.Block().Payset[0].ApplicationID
+	dl.fullBlock(&txntest.Txn{Type: "pay", Sender: addrs[0], Receiver: id.Address(), Amount: 1_000_000},
+		&txntest.Txn{Type: "appl", Sender: addrs[1], ApplicationID: id, OnCompletion: transactions.OptInOC})
+	dl.fullBlock(&txntest.Txn{Type: "appl", Sender: addrs[1], ApplicationID: id, OnCompletion: transactions.ClearStateOC})
+	// The clear was transaction 4, so the asset was to be 5.
+	dl.fullBlock(&txntest.Txn{Type: "appl", Sender: addrs[0], ForeignAssets: []basics.AssetIndex{5},
+		ApprovalProgram: "int 5; asset_params_get AssetTotal; !; assert; !"})
+	dl.fullBlock(&txntest.Txn{Type: "acfg", Sender: addrs[0], AssetParams: basics.AssetParams{Total: 7}})
+	dl.txn(&txntest.Txn{Type: "pay", Sender: addrs[0], Receiver: addrs[1], Amount: 1, Note: "id " + strconv.Itoa(int(id))})
+}
+
+// The same for what was there before: a failed clear state program changes no
+// asset, no holding and no balance.
+func TestRecordedFailingClearOfOthers(t *testing.T) {
+	genBalances, addrs, _ := ledgertesting.NewTestGenesis()
+	dl := NewDoubleLedger(t, genBalances, protocol.ConsensusV30, config.GetDefaultLocal())
+	defer dl.Close()
+	create := txntest.Txn{Type: "appl", Sender: addrs[0], ApprovalProgram: "int 1", ClearStateProgram: `
+ itxn_begin
+  int axfer; itxn_field TypeEnum
+  txna Assets 0; itxn_field XferAsset
+  global CurrentApplicationAddress; itxn_field AssetReceiver
+ itxn_submit
+ itxn_begin
+  int axfer; itxn_field TypeEnum
+  txna Assets 0; itxn_field XferAsset
+  int 3; itxn_field AssetAmount
+  txna Accounts 1; itxn_field AssetSender
+  global CurrentApplicationAddress; itxn_field AssetReceiver
+ itxn_submit
+ itxn_begin
+  int afrz; itxn_field TypeEnum
+  txna Assets 0; itxn_field FreezeAsset
+  txna Accounts 1; itxn_field FreezeAssetAccount
+  int 1; itxn_field FreezeAssetFrozen
+ itxn_submit
+ itxn_begin
+  int acfg; itxn_field TypeEnum
+  txna Assets 0; itxn_field ConfigAsset
+  txn Sender; itxn_field ConfigAssetManager
+ itxn_submit
+ itxn_begin
+  int acfg; itxn_field TypeEnum
+  txna Assets 1; itxn_field ConfigAsset
+ itxn_submit
+ itxn_begin
+  int pay; itxn_field TypeEnum
+  txna Accounts 2; itxn_field Receiver
+  int 200000; itxn_field Amount
+ itxn_submit
+ txn NumAppArgs`}
+	id := dl.fullBlock(&create).Block().Payset[0].ApplicationID
+	mine := basics.AssetParams{Total: 10, Manager: id.Address(), Freeze: id.Address(), Clawback: id.Address()}
+	vb := dl.fullBlock(&txntest.Txn{Type: "pay", Sender: addrs[0], Receiver: id.Address(), Amount: 1_000_000},
+		&txntest.Txn{Type: "acfg", Sender: addrs[0], AssetParams: mine},
+		&txntest.Txn{Type: "acfg", Sender: addrs[0], AssetParams: mine, Note: "b"},
+		&txntest.Txn{Type: "appl", Sender: addrs[1], ApplicationID: id, OnCompletion: transactions.OptInOC},
+		&txntest.Txn{Type: "appl", Sender: addrs[2], ApplicationID: id, OnCompletion: transactions.OptInOC})
+	a, b := vb.Block().Payset[1].ConfigAsset, vb.Block().Payset[2].ConfigAsset
+	dl.fullBlock(&txntest.Txn{Type: "axfer", Sender: addrs[3], XferAsset: a, AssetReceiver: addrs[3]},
+		&txntest.Txn{Type: "axfer", Sender: addrs[0], XferAsset: a, AssetReceiver: addrs[3], AssetAmount: 5})
+	clear := txntest.Txn{Type: "appl", ApplicationID: id, OnCompletion: transactions.ClearStateOC,
+		ForeignAssets: []basics.AssetIndex{a, b}, Accounts: []basics.Address{addrs[3], {0xfe, 0xed}}}
+	look := func(changed string) {
+		dl.txn(&txntest.Txn{Type: "appl", Sender: addrs[0], ForeignAssets: []basics.AssetIndex{a, b},
+			Accounts: []basics.Address{addrs[3], id.Address(), {0xfe, 0xed}}, Note: changed,
+			ApplicationArgs: [][]byte{binary.BigEndian.AppendUint64(nil, uint64(len(changed)))},
+			ApprovalProgram: main(`
+ int 1; int 0; asset_holding_get AssetFrozen; assert; txna ApplicationArgs 0; btoi; ==; assert
+ int 1; int 0; asset_holding_get AssetBalance; assert; int 5; txna ApplicationArgs 0; btoi; int 3; *; -; ==; assert
+ int 2; int 0; asset_holding_get AssetBalance; txna ApplicationArgs 0; btoi; ==; assert; pop
+ int 0; asset_params_get AssetManager; assert; int 2; txn Sender; pop; pop; pop
+ int 1; asset_params_get AssetTotal; txna ApplicationArgs 0; btoi; !=; assert; pop
+ int 3; balance; int 200000; txna ApplicationArgs 0; btoi; *; ==; assert`)})
+	}
+	failing, passing := clear, clear
+	failing.Sender = addrs[1]
+	dl.txn(&failing)
+	look("")
+	passing.Sender = addrs[2]
+	passing.ApplicationArgs = [][]byte{{1}}
+	dl.txn(&passing)
+	look("x")
+}

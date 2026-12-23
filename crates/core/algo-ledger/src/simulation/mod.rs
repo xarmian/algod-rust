@@ -1507,13 +1507,8 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
         for i in 0..verify_group.len() {
             let stx = &mut verify_group[i];
 
-            // Check well-formedness. Pass `allow_fee_pooling = enable_fee_pooling`
-            // so that on pre-fee-pooling protocols (before v28) each transaction
-            // is held to the per-transaction minimum fee, matching go-algorand's
-            // `Transaction.WellFormed` (`!proto.EnableFeePooling && fee < min`).
-            // On fee-pooling protocols the per-txn check is skipped here and the
-            // pooled group-fee check below enforces the minimum (mirroring
-            // `verify.TxnGroup`).
+            // Check well-formedness. The fees are judged for the group, below,
+            // on every protocol (go `verify.TxnGroup`).
             // A well-formedness failure is attributable to this transaction
             // (go-algorand's `txnBatchPrep` wraps `Transaction.WellFormed`
             // errors as `TxGroupError{GroupIndex: i}` -- known index, so
@@ -1525,12 +1520,8 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
             // frame OUTSIDE the `TxGroupError`, and `Simulate` reports the
             // `TxGroupError`'s own text: the bare reason (issue #2451). It is
             // the submission's `WellFormed`, which rejects an unknown type.
-            if let Err(e) = validate_transaction_wellformed(
-                &stx.txn,
-                consensus.enable_fee_pooling,
-                consensus,
-                Some(&spec),
-            ) {
+            if let Err(e) = validate_transaction_wellformed(&stx.txn, true, consensus, Some(&spec))
+            {
                 return Ok(CheckOutcome::RecoverableFailure {
                     index: i,
                     message: go_error_text(&e),
