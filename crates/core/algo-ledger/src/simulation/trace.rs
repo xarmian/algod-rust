@@ -24,7 +24,7 @@
 //! the internal simulation result structure. They are separate from the REST
 //! API model types; conversion to REST types happens in the API layer.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use algo_avm::tracer::{AppStateAccess, AppStateOp, AppStateType};
 use algo_types::consensus::ConsensusParams;
@@ -87,12 +87,14 @@ pub struct OpcodeTraceUnit {
 ///
 /// Separate from `algo_avm::machine::AvmValue` to allow serialization-friendly
 /// representation without requiring the AVM crate's internal types.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AvmValueTrace {
     /// Unsigned 64-bit integer.
     Uint64(u64),
     /// Byte string.
     Bytes(Vec<u8>),
+    /// No value: that of a key that was read or deleted and did not exist.
+    Empty,
 }
 
 /// An application state change recorded during tracing.
@@ -203,6 +205,11 @@ pub struct TxnResult {
     /// and round up once for the whole tree, so usage is only actionable at
     /// the group level (see [`TxnGroupResult::group_usage`]).
     pub fees_paid: u64,
+    /// Accounts, assets and apps that were not named and that only this
+    /// transaction may use: those its programs used before resource sharing
+    /// (version 9). Everything else is in
+    /// [`TxnGroupResult::unnamed_resources_accessed`].
+    pub unnamed_resources_accessed: Option<UnnamedResourcesAccessed>,
 }
 
 /// Result for a transaction group.
@@ -221,9 +228,9 @@ pub struct TxnGroupResult {
     /// Total application budget consumed by this group.
     pub app_budget_consumed: u64,
     /// Unnamed resources accessed by the group, populated when the request
-    /// set `allow_unnamed_resources` and any were accessed. Always reported
-    /// at the group level (go-algorand additionally reports per-transaction
-    /// for pre-resource-sharing program versions; this engine does not).
+    /// set `allow_unnamed_resources` and any were accessed. What programs used
+    /// before resource sharing is in
+    /// [`TxnResult::unnamed_resources_accessed`].
     pub unnamed_resources_accessed: Option<UnnamedResourcesAccessed>,
     /// Total fee usage (in `Micros`, see [`algo_validate::fee`]) required by
     /// this group and all descendant inner-transaction groups, recursively
@@ -307,11 +314,11 @@ pub struct UnnamedResourcesAccessed {
     pub apps: BTreeSet<u64>,
     /// Boxes `(app_id, name)` accessed without a matching box reference.
     pub boxes: BTreeSet<(u64, Vec<u8>)>,
-    /// Asset holdings `(account, asset)` whose halves are named but never by
-    /// the same transaction.
+    /// Asset holdings `(account, asset)` that no transaction makes available,
+    /// though the account and the asset are available each on its own.
     pub asset_holdings: BTreeSet<(Address, u64)>,
-    /// App local states `(account, app)` whose halves are named but never by
-    /// the same transaction.
+    /// App local states `(account, app)` that no transaction makes available,
+    /// though the account and the app are available each on its own.
     pub app_locals: BTreeSet<(Address, u64)>,
     /// Number of additional empty box refs the group should add to satisfy
     /// I/O-budget requirements (or to reach a box owned by an app created
@@ -320,11 +327,9 @@ pub struct UnnamedResourcesAccessed {
     /// name)` refs. Mirrors go-algorand's `ResourceTracker.NumEmptyBoxRefs`
     /// (`ledger/simulation/resources.go`, `1088a2aad7e` / `v3.18.0-beta`).
     pub num_empty_box_refs: usize,
-    /// Largest number of additional new accounts the group could still
-    /// accept beyond what is already named, computed from the submitted
-    /// group's txn types and named reference-array lengths. Mirrors
-    /// go-algorand's `ResourceTracker.MaxAccounts`
-    /// (`makeGlobalResourceTracker`, `ledger/simulation/resources.go`).
+    /// Largest number of new accounts the transaction or group could still
+    /// name, after those in [`Self::accounts`]. Mirrors go-algorand's
+    /// `ResourceTracker.MaxAccounts` (`ledger/simulation/resources.go`).
     pub max_accounts: usize,
     /// Largest number of additional new assets the group could still accept.
     /// Mirrors go-algorand's `ResourceTracker.MaxAssets`.
@@ -343,228 +348,6 @@ pub struct UnnamedResourcesAccessed {
     /// references the group could still accept. Mirrors go-algorand's
     /// `ResourceTracker.MaxCrossProductReferences`.
     pub max_cross_product_references: usize,
-}
-
-impl UnnamedResourcesAccessed {
-    /// Whether any unnamed resource was recorded (go-algorand's
-    /// `HasResources`). The `Max*`/`MaxCrossProductReferences` capacity
-    /// fields are excluded, matching go's own `HasResources`, which never
-    /// consults them either.
-    pub fn has_resources(&self) -> bool {
-        !(self.accounts.is_empty()
-            && self.assets.is_empty()
-            && self.apps.is_empty()
-            && self.boxes.is_empty()
-            && self.asset_holdings.is_empty()
-            && self.app_locals.is_empty()
-            && self.num_empty_box_refs == 0)
-    }
-
-    /// Merge another set of accesses into this one. `Max*` capacity fields
-    /// are group-level constants (see [`Self::set_capacity_fields`]), not
-    /// per-transaction accumulations, so they are left untouched here --
-    /// callers compute and assign them once, after merging every
-    /// transaction's accesses.
-    pub fn merge(&mut self, other: UnnamedResourcesAccessed) {
-        self.accounts.extend(other.accounts);
-        self.assets.extend(other.assets);
-        self.apps.extend(other.apps);
-        self.boxes.extend(other.boxes);
-        self.asset_holdings.extend(other.asset_holdings);
-        self.app_locals.extend(other.app_locals);
-        self.num_empty_box_refs += other.num_empty_box_refs;
-    }
-
-    /// Populate the `Max*`/`MaxCrossProductReferences` capacity fields for
-    /// the submitted group. See [`compute_resource_capacity`].
-    pub fn set_capacity_fields(
-        &mut self,
-        txgroup: &[SignedTransaction],
-        consensus: &ConsensusParams,
-    ) {
-        let cap = compute_resource_capacity(txgroup, consensus);
-        self.max_accounts = cap.max_accounts;
-        self.max_assets = cap.max_assets;
-        self.max_apps = cap.max_apps;
-        self.max_boxes = cap.max_boxes;
-        self.max_total_refs = cap.max_total_refs;
-        self.max_cross_product_references = cap.max_cross_product_references;
-    }
-}
-
-/// The `Max*`/`MaxCrossProductReferences` capacity fields of go-algorand's
-/// `ResourceTracker` (`ledger/simulation/resources.go`), computed for one
-/// transaction group.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ResourceCapacity {
-    /// Largest number of additional new accounts the group could accept.
-    pub max_accounts: usize,
-    /// Largest number of additional new assets the group could accept.
-    pub max_assets: usize,
-    /// Largest number of additional new apps the group could accept.
-    pub max_apps: usize,
-    /// Largest number of additional new box refs the group could accept.
-    pub max_boxes: usize,
-    /// Largest number of additional new references of any kind the group
-    /// could accept.
-    pub max_total_refs: usize,
-    /// Largest number of additional asset-holding/app-local cross-product
-    /// references the group could accept.
-    pub max_cross_product_references: usize,
-}
-
-/// Compute the `Max*`/`MaxCrossProductReferences` capacity fields for a
-/// transaction group, mirroring go-algorand's `makeGlobalResourceTracker`
-/// (`ledger/simulation/resources.go`, `1088a2aad7e` / `v3.18.0-beta`).
-///
-/// These are static capacity numbers derived purely from the group's txn
-/// types and named reference-array lengths -- how many *additional* unnamed
-/// resources of each kind the group could accept in principle. They are used
-/// both to populate [`UnnamedResourcesAccessed::set_capacity_fields`] (an
-/// internal, non-wire field -- go's own `SimulateUnnamedResourcesAccessed`
-/// REST model has no `Max*`/cross-product wire fields either, only
-/// `extra-box-refs`) and, in `avm_context`, to cap how many unnamed
-/// resources are *recorded* into the reported access sets once a group's
-/// actual capacity for a category is exhausted. This crate (unlike
-/// go-algorand's `ResourceTracker.add*`) does not reject the underlying AVM
-/// access once capacity is exhausted -- only the *reporting* is
-/// capacity-aware; see issue #970's tracking notes for that remaining
-/// enforcement gap.
-pub fn compute_resource_capacity(
-    txgroup: &[SignedTransaction],
-    consensus: &ConsensusParams,
-) -> ResourceCapacity {
-    let unused_txns = consensus.max_tx_group_size.saturating_sub(txgroup.len());
-    let mut non_app_calls = 0usize;
-    let (mut sum_accounts, mut sum_assets, mut sum_apps, mut sum_boxes, mut sum_total_refs) =
-        (0usize, 0usize, 0usize, 0usize, 0usize);
-
-    for stxn in txgroup {
-        let txn = &stxn.txn;
-        if txn.txn_type != "appl" {
-            non_app_calls += 1;
-            continue;
-        }
-        let n_accounts = txn.accounts.as_ref().map_or(0, |v| v.len());
-        let n_foreign_apps = txn.foreign_apps.as_ref().map_or(0, |v| v.len());
-        let n_foreign_assets = txn.foreign_assets.as_ref().map_or(0, |v| v.len());
-        let n_boxes = txn.boxes.as_ref().map_or(0, |v| v.len());
-
-        sum_accounts += (consensus.max_app_txn_accounts + consensus.max_app_txn_foreign_apps)
-            .saturating_sub(n_accounts)
-            .saturating_sub(n_foreign_apps);
-        sum_assets += consensus
-            .max_app_txn_foreign_assets
-            .saturating_sub(n_foreign_assets);
-        sum_apps += consensus
-            .max_app_txn_foreign_apps
-            .saturating_sub(n_foreign_apps);
-        sum_boxes += consensus.max_app_box_references.saturating_sub(n_boxes);
-        sum_total_refs += consensus
-            .max_app_total_txn_references
-            .saturating_sub(n_accounts)
-            .saturating_sub(n_foreign_assets)
-            .saturating_sub(n_foreign_apps)
-            .saturating_sub(n_boxes);
-    }
-
-    // (MaxAppTxnForeignApps + 1) apps crossed with (MaxAppTxnForeignApps + 2)
-    // accounts, minus the trivially-available app-own-account locals -- see
-    // go's `makeGlobalResourceTracker` comment for the full derivation of
-    // this simplified form.
-    let max_cross_products_per_app_call =
-        consensus.max_app_txn_foreign_apps * (consensus.max_app_txn_foreign_apps + 2);
-
-    ResourceCapacity {
-        max_cross_product_references: max_cross_products_per_app_call
-            .saturating_mul(consensus.max_tx_group_size.saturating_sub(non_app_calls)),
-        max_accounts: unused_txns
-            .saturating_mul(consensus.max_app_txn_accounts + consensus.max_app_txn_foreign_apps)
-            .saturating_add(sum_accounts),
-        max_assets: unused_txns
-            .saturating_mul(consensus.max_app_txn_foreign_assets)
-            .saturating_add(sum_assets),
-        max_apps: unused_txns
-            .saturating_mul(consensus.max_app_txn_foreign_apps)
-            .saturating_add(sum_apps),
-        max_boxes: unused_txns
-            .saturating_mul(consensus.max_app_box_references)
-            .saturating_add(sum_boxes),
-        max_total_refs: unused_txns
-            .saturating_mul(consensus.max_app_total_txn_references)
-            .saturating_add(sum_total_refs),
-    }
-}
-
-/// The `Max*` capacity fields of go-algorand's per-transaction
-/// `ResourceTracker` (`ledger/simulation/resources.go`'s
-/// `makeTxnResourceTracker`), computed for one transaction in a group.
-///
-/// Unlike [`ResourceCapacity`], this omits `max_boxes` and
-/// `max_cross_product_references`: go's `groupResourceTracker` tracks boxes
-/// and asset-holding/app-local cross-products purely at the group level
-/// (`hasBox`/`addBox`/`hasHolding`/`addHolding`/`hasLocal`/`addLocal` always
-/// consult `globalResources`, never `localTxnResources`), so no
-/// local-vs-global split is needed for those two categories (issue #1128).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct TxnResourceCapacity {
-    /// Largest number of additional new accounts this transaction alone
-    /// could accept as a purely local (non-group-shared) resource.
-    pub max_accounts: usize,
-    /// Largest number of additional new assets this transaction alone
-    /// could accept as a purely local resource.
-    pub max_assets: usize,
-    /// Largest number of additional new apps this transaction alone could
-    /// accept as a purely local resource.
-    pub max_apps: usize,
-    /// Largest number of additional new references of any kind this
-    /// transaction alone could accept as a purely local resource.
-    pub max_total_refs: usize,
-}
-
-/// Compute the per-transaction `Max*` capacity fields for every transaction
-/// in a group, mirroring go-algorand's `makeTxnResourceTracker`
-/// (`ledger/simulation/resources.go`, `1088a2aad7e` / `v3.18.0-beta`).
-///
-/// A non-`appl` transaction contributes the zero tracker (matching go's
-/// early return), since only application calls can name/consume unnamed
-/// resources. Used by [`crate::avm_context::UnnamedCapacityTracker::new`] to
-/// size the per-transaction local trackers that back the local-vs-global
-/// unnamed-resource split (issue #1128).
-pub fn compute_txn_resource_capacity(
-    txgroup: &[SignedTransaction],
-    consensus: &ConsensusParams,
-) -> Vec<TxnResourceCapacity> {
-    txgroup
-        .iter()
-        .map(|stxn| {
-            let txn = &stxn.txn;
-            if txn.txn_type != "appl" {
-                return TxnResourceCapacity::default();
-            }
-            let n_accounts = txn.accounts.as_ref().map_or(0, |v| v.len());
-            let n_foreign_apps = txn.foreign_apps.as_ref().map_or(0, |v| v.len());
-            let n_foreign_assets = txn.foreign_assets.as_ref().map_or(0, |v| v.len());
-            let n_boxes = txn.boxes.as_ref().map_or(0, |v| v.len());
-            TxnResourceCapacity {
-                max_accounts: (consensus.max_app_txn_accounts + consensus.max_app_txn_foreign_apps)
-                    .saturating_sub(n_accounts)
-                    .saturating_sub(n_foreign_apps),
-                max_assets: consensus
-                    .max_app_txn_foreign_assets
-                    .saturating_sub(n_foreign_assets),
-                max_apps: consensus
-                    .max_app_txn_foreign_apps
-                    .saturating_sub(n_foreign_apps),
-                max_total_refs: consensus
-                    .max_app_total_txn_references
-                    .saturating_sub(n_accounts)
-                    .saturating_sub(n_foreign_assets)
-                    .saturating_sub(n_foreign_apps)
-                    .saturating_sub(n_boxes),
-            }
-        })
-        .collect()
 }
 
 /// Hard limit on how many bytes a transaction may log during simulation when
@@ -618,7 +401,7 @@ pub struct AppInitialState {
     #[allow(clippy::type_complexity)]
     pub local_states: Vec<(Address, Vec<(Vec<u8>, AvmValueTrace)>)>,
     /// Initial box contents, keyed by box name.
-    pub boxes: Vec<(Vec<u8>, Vec<u8>)>,
+    pub boxes: Vec<(Vec<u8>, AvmValueTrace)>,
 }
 
 /// The top-level simulation result.
@@ -654,235 +437,84 @@ impl SimulationResult {
     }
 }
 
-/// Accumulates pre-simulation ("initial") application state captured during
-/// execution, mirroring go-algorand's `ResourcesInitialStates`
-/// (`ledger/simulation/initialStates.go`).
+/// The state of applications as it was before the simulation, for what the
+/// group has accessed: go's `ResourcesInitialStates`
+/// (`ledger/simulation/initialStates.go`). There is one for the whole group.
 ///
-/// Recording follows go-algorand's first-touch-wins semantics: the first time
-/// an app global/local/box key is accessed, its value *before* the operation
-/// is recorded; subsequent accesses to the same key are ignored. Keys created
-/// during simulation, and apps created during simulation, are excluded.
-///
-/// Divergence note: go-algorand records an *empty* value when a never-existed
-/// key is read or deleted. This accumulator instead omits such keys — an absent
-/// entry and a recorded-empty entry carry the same "no initial value" meaning,
-/// and the internal [`AvmValueTrace`] has no empty representation. The only
-/// observable difference is an extra empty kv-pair in go-algorand's response
-/// for the never-existed-key read/delete edge case.
+/// The first access to a key decides: a write that creates the key leaves
+/// nothing to report, then or later, while a read or a delete of a key that
+/// does not exist reports an empty value. What applications created by the
+/// group do is not looked at.
 #[derive(Debug, Clone, Default)]
 pub struct InitialStatesAccumulator {
-    /// Per-app captured state, keyed by app ID.
     apps: BTreeMap<u64, SingleAppInitialStates>,
-    /// Apps created during simulation; their states are never recorded.
     created_apps: HashSet<u64>,
 }
 
-/// Captured initial state for a single application.
+/// The value of every key accessed, `None` if the group has created the key.
+type InitialValues = BTreeMap<Vec<u8>, Option<AvmValueTrace>>;
+
 #[derive(Debug, Clone, Default)]
 struct SingleAppInitialStates {
-    globals: BTreeMap<Vec<u8>, TealValue>,
-    created_globals: HashSet<Vec<u8>>,
-    locals: HashMap<Address, BTreeMap<Vec<u8>, TealValue>>,
-    created_locals: HashMap<Address, HashSet<Vec<u8>>>,
-    boxes: BTreeMap<Vec<u8>, TealValue>,
-    created_boxes: HashSet<Vec<u8>>,
-}
-
-impl SingleAppInitialStates {
-    fn has_been_recorded(&self, state: AppStateType, key: &[u8], addr: Option<Address>) -> bool {
-        match state {
-            AppStateType::Global => self.globals.contains_key(key),
-            AppStateType::Box => self.boxes.contains_key(key),
-            AppStateType::Local => addr
-                .and_then(|a| self.locals.get(&a))
-                .is_some_and(|m| m.contains_key(key)),
-        }
-    }
-
-    fn has_been_created(&self, state: AppStateType, key: &[u8], addr: Option<Address>) -> bool {
-        match state {
-            AppStateType::Global => self.created_globals.contains(key),
-            AppStateType::Box => self.created_boxes.contains(key),
-            AppStateType::Local => addr
-                .and_then(|a| self.created_locals.get(&a))
-                .is_some_and(|s| s.contains(key)),
-        }
-    }
-
-    fn record_creation(&mut self, state: AppStateType, key: &[u8], addr: Option<Address>) {
-        match state {
-            AppStateType::Global => {
-                self.created_globals.insert(key.to_vec());
-            }
-            AppStateType::Box => {
-                self.created_boxes.insert(key.to_vec());
-            }
-            AppStateType::Local => {
-                if let Some(a) = addr {
-                    self.created_locals
-                        .entry(a)
-                        .or_default()
-                        .insert(key.to_vec());
-                }
-            }
-        }
-    }
-
-    fn record_value(
-        &mut self,
-        state: AppStateType,
-        key: &[u8],
-        addr: Option<Address>,
-        value: TealValue,
-    ) {
-        match state {
-            AppStateType::Global => {
-                self.globals.insert(key.to_vec(), value);
-            }
-            AppStateType::Box => {
-                self.boxes.insert(key.to_vec(), value);
-            }
-            AppStateType::Local => {
-                if let Some(a) = addr {
-                    self.locals
-                        .entry(a)
-                        .or_default()
-                        .insert(key.to_vec(), value);
-                }
-            }
-        }
-    }
-
-    /// Merge `other` into `self`, preserving `self`'s earlier-recorded values
-    /// (first-touch-wins) and unioning the created-key sets.
-    fn merge(&mut self, other: SingleAppInitialStates) {
-        for (k, v) in other.globals {
-            self.globals.entry(k).or_insert(v);
-        }
-        self.created_globals.extend(other.created_globals);
-        for (k, v) in other.boxes {
-            self.boxes.entry(k).or_insert(v);
-        }
-        self.created_boxes.extend(other.created_boxes);
-        for (addr, kvs) in other.locals {
-            let entry = self.locals.entry(addr).or_default();
-            for (k, v) in kvs {
-                entry.entry(k).or_insert(v);
-            }
-        }
-        for (addr, keys) in other.created_locals {
-            self.created_locals.entry(addr).or_default().extend(keys);
-        }
-    }
+    globals: InitialValues,
+    locals: BTreeMap<Address, InitialValues>,
+    boxes: InitialValues,
 }
 
 impl InitialStatesAccumulator {
-    /// Mark an application as created during simulation, excluding its state
-    /// from capture (matches go-algorand's `CreatedApp` set).
+    /// The group has created `app_id`.
     pub fn mark_created_app(&mut self, app_id: u64) {
         self.created_apps.insert(app_id);
     }
 
-    /// Snapshot of the apps created so far during simulation. Used to seed a
-    /// later transaction's tracer so the created-app exclusion persists across
-    /// the whole group (go-algorand keeps one `ResourcesInitialStates` for the
-    /// entire simulation; the Rust engine uses per-transaction tracers).
-    pub fn created_app_ids(&self) -> Vec<u64> {
-        self.created_apps.iter().copied().collect()
-    }
-
-    /// Record an application-state access, following go-algorand's
-    /// `AppsInitialStates.increment` semantics.
-    pub fn record(&mut self, access: &AppStateAccess<'_>) {
-        // Exclude accesses made from within an app created during simulation
-        // (go-algorand checks `CreatedApp.Contains(cx.AppID())`).
+    /// go's `AppsInitialStates.increment`.
+    pub fn record(&mut self, access: &AppStateAccess) {
         if self.created_apps.contains(&access.executing_app_id) {
             return;
         }
-
-        let addr = access.account.map(Address);
         let app = self.apps.entry(access.app_id).or_default();
-
-        // First-touch-wins: skip keys already recorded or already created.
-        if app.has_been_recorded(access.state, access.key, addr) {
-            return;
-        }
-        if app.has_been_created(access.state, access.key, addr) {
-            return;
-        }
-
-        match access.op {
-            // Writing to a non-existent key creates it; record as a creation
-            // rather than capturing an initial value.
-            AppStateOp::Write if access.pre_value.is_none() => {
-                app.record_creation(access.state, access.key, addr);
+        let values = match access.state {
+            AppStateType::Global => &mut app.globals,
+            AppStateType::Box => &mut app.boxes,
+            AppStateType::Local => {
+                let account = access.account.map(Address).unwrap_or_default();
+                app.locals.entry(account).or_default()
             }
-            // Read / Delete / write-over-existing: capture the pre-op value.
-            // Never-existed reads/deletes (pre_value None) are omitted — see the
-            // divergence note on [`InitialStatesAccumulator`].
-            _ => {
-                if let Some(value) = access.pre_value.clone() {
-                    app.record_value(access.state, access.key, addr, value);
-                }
-            }
-        }
+        };
+        values
+            .entry(access.key.to_vec())
+            .or_insert_with(|| match (&access.value, access.op) {
+                (Some(value), _) => Some(teal_to_trace(value)),
+                (None, AppStateOp::Write) => None,
+                (None, _) => Some(AvmValueTrace::Empty),
+            });
     }
 
-    /// Merge another accumulator (e.g. from a later transaction's tracer) into
-    /// this one, preserving earlier-recorded values.
-    pub fn merge(&mut self, other: InitialStatesAccumulator) {
-        self.created_apps.extend(other.created_apps);
-        for (app_id, app) in other.apps {
-            self.apps.entry(app_id).or_default().merge(app);
-        }
-    }
-
-    /// Convert into the output [`ResourcesInitialStates`]. App and key order is
-    /// deterministic (apps and global/box keys sorted; local accounts sorted by
-    /// address bytes).
+    /// What is reported, in the order of the applications, accounts and keys.
     pub fn into_resources_initial_states(self) -> ResourcesInitialStates {
-        let app_initial_states = self
-            .apps
-            .into_iter()
-            .map(|(app_id, app)| {
-                let global_state = app
-                    .globals
-                    .into_iter()
-                    .map(|(k, v)| (k, teal_to_trace(&v)))
-                    .collect();
-
-                let mut local_accounts: Vec<(Address, BTreeMap<Vec<u8>, TealValue>)> =
-                    app.locals.into_iter().collect();
-                local_accounts.sort_by_key(|(addr, _)| addr.0);
-                let local_states = local_accounts
-                    .into_iter()
-                    .map(|(addr, kvs)| {
-                        let kv = kvs
-                            .into_iter()
-                            .map(|(k, v)| (k, teal_to_trace(&v)))
-                            .collect();
-                        (addr, kv)
-                    })
-                    .collect();
-
-                let boxes = app
-                    .boxes
-                    .into_iter()
-                    .map(|(k, v)| (k, teal_to_bytes(v)))
-                    .collect();
-
-                (
-                    app_id,
-                    AppInitialState {
-                        global_state,
-                        local_states,
-                        boxes,
-                    },
-                )
-            })
-            .collect();
-
-        ResourcesInitialStates { app_initial_states }
+        let known = |values: InitialValues| -> Vec<_> {
+            values
+                .into_iter()
+                .filter_map(|(key, value)| Some((key, value?)))
+                .collect()
+        };
+        let state = |app: SingleAppInitialStates| AppInitialState {
+            global_state: known(app.globals),
+            local_states: app
+                .locals
+                .into_iter()
+                .map(|(account, values)| (account, known(values)))
+                .filter(|(_, values)| !values.is_empty())
+                .collect(),
+            boxes: known(app.boxes),
+        };
+        ResourcesInitialStates {
+            app_initial_states: self
+                .apps
+                .into_iter()
+                .map(|(id, app)| (id, state(app)))
+                .collect(),
+        }
     }
 }
 
@@ -891,14 +523,6 @@ fn teal_to_trace(v: &TealValue) -> AvmValueTrace {
     match v {
         TealValue::Uint(n) => AvmValueTrace::Uint64(*n),
         TealValue::Bytes(b) => AvmValueTrace::Bytes(b.clone()),
-    }
-}
-
-/// Extract raw box bytes from a [`TealValue`] (box contents are always bytes).
-fn teal_to_bytes(v: TealValue) -> Vec<u8> {
-    match v {
-        TealValue::Bytes(b) => b,
-        TealValue::Uint(_) => Vec::new(),
     }
 }
 
@@ -929,22 +553,21 @@ mod tests {
 
     // --- InitialStatesAccumulator tests ---
 
-    fn global_access<'a>(
+    fn global_access(
         executing_app: u64,
         app_id: u64,
         op: AppStateOp,
-        key: &'a [u8],
+        key: &[u8],
         pre: Option<TealValue>,
-    ) -> AppStateAccess<'a> {
+    ) -> AppStateAccess {
         AppStateAccess {
             executing_app_id: executing_app,
             app_id,
             state: AppStateType::Global,
             op,
             account: None,
-            key,
-            pre_value: pre,
-            new_value: None,
+            key: key.to_vec(),
+            value: pre,
         }
     }
 
@@ -1056,9 +679,8 @@ mod tests {
             state: AppStateType::Local,
             op: AppStateOp::Read,
             account: Some(addr),
-            key: b"lk",
-            pre_value: Some(TealValue::Uint(3)),
-            new_value: None,
+            key: b"lk".to_vec(),
+            value: Some(TealValue::Uint(3)),
         });
         acc.record(&AppStateAccess {
             executing_app_id: 100,
@@ -1066,9 +688,8 @@ mod tests {
             state: AppStateType::Box,
             op: AppStateOp::Read,
             account: None,
-            key: b"bk",
-            pre_value: Some(TealValue::Bytes(b"boxval".to_vec())),
-            new_value: None,
+            key: b"bk".to_vec(),
+            value: Some(TealValue::Bytes(b"boxval".to_vec())),
         });
         let states = acc.into_resources_initial_states();
         let (_, app) = &states.app_initial_states[0];
@@ -1077,33 +698,7 @@ mod tests {
         assert_eq!(app.local_states[0].1.len(), 1);
         assert_eq!(app.boxes.len(), 1);
         assert_eq!(app.boxes[0].0, b"bk");
-        assert_eq!(app.boxes[0].1, b"boxval");
-    }
-
-    #[test]
-    fn accumulator_merge_preserves_earliest_value() {
-        let mut first = InitialStatesAccumulator::default();
-        first.record(&global_access(
-            100,
-            100,
-            AppStateOp::Read,
-            b"k",
-            Some(TealValue::Uint(1)),
-        ));
-        let mut second = InitialStatesAccumulator::default();
-        second.record(&global_access(
-            100,
-            100,
-            AppStateOp::Read,
-            b"k",
-            Some(TealValue::Uint(2)),
-        ));
-        // Merging the later transaction's capture must not overwrite the
-        // earlier value (first-touch-wins across transactions).
-        first.merge(second);
-        let states = first.into_resources_initial_states();
-        let (_, app) = &states.app_initial_states[0];
-        assert!(matches!(app.global_state[0].1, AvmValueTrace::Uint64(1)));
+        assert_eq!(app.boxes[0].1, AvmValueTrace::Bytes(b"boxval".to_vec()));
     }
 
     #[test]
@@ -1238,151 +833,5 @@ mod tests {
         let b = stxn_with_inner(u64::MAX, vec![]);
         let (_usage, paid) = summarize_txn_group_fee_usage(&[a, b], &p);
         assert_eq!(paid, u64::MAX);
-    }
-
-    // --- compute_resource_capacity (issue #970) ---
-
-    /// Small, hand-computable consensus params so expected capacity numbers
-    /// can be verified by hand rather than depending on the exact (and
-    /// subject-to-change) production constants.
-    fn small_consensus() -> ConsensusParams {
-        ConsensusParams {
-            max_tx_group_size: 4,
-            max_app_txn_accounts: 2,
-            max_app_txn_foreign_apps: 3,
-            max_app_txn_foreign_assets: 5,
-            max_app_box_references: 6,
-            max_app_total_txn_references: 10,
-            ..ConsensusParams::default()
-        }
-    }
-
-    fn appl_txn() -> SignedTransaction {
-        SignedTransaction {
-            txn: algo_types::Transaction {
-                txn_type: "appl".into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        }
-    }
-
-    fn pay_txn() -> SignedTransaction {
-        SignedTransaction {
-            txn: algo_types::Transaction {
-                txn_type: "pay".into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        }
-    }
-
-    /// Single-txn group, no named resources: every `Max*` field equals
-    /// `unusedTxns * txnLimit + txnLimit` (this txn's own full allowance,
-    /// since nothing is named), matching go-algorand's
-    /// `makeGlobalResourceTracker` for a lone app call.
-    #[test]
-    fn compute_resource_capacity_single_unnamed_appl_txn() {
-        let p = small_consensus();
-        let cap = compute_resource_capacity(&[appl_txn()], &p);
-        // unused_txns = 4 - 1 = 3
-        assert_eq!(cap.max_accounts, 3 * (2 + 3) + (2 + 3));
-        assert_eq!(cap.max_assets, 3 * 5 + 5);
-        assert_eq!(cap.max_apps, 3 * 3 + 3);
-        assert_eq!(cap.max_boxes, 3 * 6 + 6);
-        assert_eq!(cap.max_total_refs, 3 * 10 + 10);
-        // maxCrossProductsPerAppCall = 3*(3+2) = 15; non_app_calls = 0.
-        assert_eq!(cap.max_cross_product_references, 15 * 4);
-    }
-
-    /// Named reference-array entries on the txn reduce that txn's own
-    /// per-category allowance (but not the credit from unused group slots).
-    #[test]
-    fn compute_resource_capacity_named_arrays_reduce_per_txn_allowance() {
-        let p = small_consensus();
-        let mut txn = appl_txn();
-        txn.txn.accounts = Some(vec![algo_types::Address([1; 32])]);
-        txn.txn.foreign_apps = Some(vec![7]);
-        txn.txn.foreign_assets = Some(vec![9]);
-        txn.txn.boxes = Some(vec![algo_types::BoxRef {
-            index: 0,
-            name: Some(b"b".to_vec().into()),
-        }]);
-        let cap = compute_resource_capacity(&[txn], &p);
-        // unused_txns = 3; this txn's own allowance drops by the named count.
-        assert_eq!(cap.max_accounts, 3 * 5 + (5 - 1 - 1)); // accounts + foreign_apps both count
-        assert_eq!(cap.max_assets, 3 * 5 + (5 - 1));
-        assert_eq!(cap.max_apps, 3 * 3 + (3 - 1));
-        assert_eq!(cap.max_boxes, 3 * 6 + (6 - 1));
-        assert_eq!(cap.max_total_refs, 3 * 10 + (10 - 1 - 1 - 1 - 1));
-    }
-
-    /// A non-app-call txn contributes nothing to the per-txn sums (mirrors
-    /// go's `makeTxnResourceTracker` returning a zero tracker for it) but
-    /// still counts toward `nonAppCalls`, shrinking
-    /// `MaxCrossProductReferences`.
-    #[test]
-    fn compute_resource_capacity_non_app_call_excluded_from_sums() {
-        let p = small_consensus();
-        let cap = compute_resource_capacity(&[pay_txn(), appl_txn()], &p);
-        // unused_txns = 4 - 2 = 2; only the appl txn contributes to sums.
-        assert_eq!(cap.max_accounts, 2 * 5 + 5);
-        assert_eq!(cap.max_assets, 2 * 5 + 5);
-        assert_eq!(cap.max_apps, 2 * 3 + 3);
-        assert_eq!(cap.max_boxes, 2 * 6 + 6);
-        assert_eq!(cap.max_total_refs, 2 * 10 + 10);
-        // non_app_calls = 1: maxCrossProductsPerAppCall * (4 - 1) = 15 * 3.
-        assert_eq!(cap.max_cross_product_references, 15 * 3);
-    }
-
-    #[test]
-    fn unnamed_resources_accessed_set_capacity_fields_matches_compute() {
-        let p = small_consensus();
-        let group = [appl_txn()];
-        let mut unnamed = UnnamedResourcesAccessed::default();
-        unnamed.set_capacity_fields(&group, &p);
-        let cap = compute_resource_capacity(&group, &p);
-        assert_eq!(unnamed.max_accounts, cap.max_accounts);
-        assert_eq!(unnamed.max_assets, cap.max_assets);
-        assert_eq!(unnamed.max_apps, cap.max_apps);
-        assert_eq!(unnamed.max_boxes, cap.max_boxes);
-        assert_eq!(unnamed.max_total_refs, cap.max_total_refs);
-        assert_eq!(
-            unnamed.max_cross_product_references,
-            cap.max_cross_product_references
-        );
-    }
-
-    /// `has_resources` must treat a nonzero `num_empty_box_refs` as a real
-    /// accessed resource (go's own `HasResources` includes
-    /// `NumEmptyBoxRefs != 0`), even when every set-valued field is empty.
-    #[test]
-    fn has_resources_true_for_empty_box_refs_alone() {
-        let mut unnamed = UnnamedResourcesAccessed::default();
-        assert!(!unnamed.has_resources());
-        unnamed.num_empty_box_refs = 1;
-        assert!(unnamed.has_resources());
-    }
-
-    /// `merge` sums `num_empty_box_refs` across transactions (each
-    /// transaction's own tracer only counts its own accesses) but leaves the
-    /// `Max*` capacity fields alone -- those are a group-level constant the
-    /// caller assigns once via `set_capacity_fields`, not a per-transaction
-    /// accumulation.
-    #[test]
-    fn merge_sums_empty_box_refs_but_not_capacity_fields() {
-        let mut a = UnnamedResourcesAccessed {
-            num_empty_box_refs: 2,
-            max_accounts: 100,
-            ..Default::default()
-        };
-        let b = UnnamedResourcesAccessed {
-            num_empty_box_refs: 3,
-            max_accounts: 999,
-            ..Default::default()
-        };
-        a.merge(b);
-        assert_eq!(a.num_empty_box_refs, 5);
-        assert_eq!(a.max_accounts, 100, "merge must not touch capacity fields");
     }
 }

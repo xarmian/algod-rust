@@ -1023,8 +1023,8 @@ mod full {
             };
             let app = AppInitialState {
                 global_state: vec![(b"g".to_vec(), AvmValueTrace::Uint64(0))],
-                local_states: vec![(address(2), vec![(b"l".to_vec(), AvmValueTrace::Uint64(9))])],
-                boxes: vec![(b"b\xff".to_vec(), b"v\xff".to_vec())],
+                local_states: vec![(address(2), vec![(b"l".to_vec(), AvmValueTrace::Empty)])],
+                boxes: vec![(b"b\xff".to_vec(), AvmValueTrace::Bytes(b"v\xff".to_vec()))],
             };
             result.initial_states = Some(ResourcesInitialStates {
                 app_initial_states: vec![(3, app)],
@@ -1093,6 +1093,16 @@ mod full {
             inner_traces: vec![inner, Default::default()],
             ..Default::default()
         };
+        let unnamed = UnnamedResourcesAccessed {
+            accounts: [address(1)].into(),
+            assets: [2].into(),
+            apps: [3].into(),
+            boxes: [(4, b"b\xff".to_vec())].into(),
+            asset_holdings: [(address(6), 7)].into(),
+            app_locals: [(address(8), 9)].into(),
+            num_empty_box_refs: 5,
+            ..Default::default()
+        };
         TxnGroupResult {
             txn_results: vec![TxnResult {
                 app_budget_consumed: 20,
@@ -1112,19 +1122,11 @@ mod full {
                     derived_application_id: 0,
                 }),
                 fees_paid: 1000,
+                unnamed_resources_accessed: Some(unnamed.clone()),
             }],
             app_budget_added: 700,
             app_budget_consumed: 20,
-            unnamed_resources_accessed: Some(UnnamedResourcesAccessed {
-                accounts: [address(1)].into(),
-                assets: [2].into(),
-                apps: [3].into(),
-                boxes: [(4, b"b\xff".to_vec())].into(),
-                asset_holdings: [(address(6), 7)].into(),
-                app_locals: [(address(8), 9)].into(),
-                num_empty_box_refs: 5,
-                ..Default::default()
-            }),
+            unnamed_resources_accessed: Some(unnamed),
             group_usage: 3,
             group_fees_paid: 1000,
             ..Default::default()

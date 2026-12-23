@@ -33,6 +33,7 @@
 //! [`LedgerStore::restore_snapshot`] to ensure that no permanent state
 //! changes are made.
 
+pub(crate) mod resources;
 pub mod trace;
 pub mod tracer;
 
@@ -48,7 +49,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use algo_avm::group::GroupBudget;
 use algo_codec::canonical_encode_transaction;
@@ -61,12 +61,13 @@ use algo_validate::{
 };
 use ed25519_dalek::{Signer, SigningKey};
 
+use self::resources::GroupResourceTracker;
 use crate::apply::{
     apply_transaction_with_budget, compute_group_fee_credit_and_residue, withdraw_block_rewards,
     ApplyContext, ApplyMode, AvmEvalOverrides, BlockRewardsWithdrawal, BoxBudgetState, GroupInfo,
     TESTNET_BANK_ADDRESS,
 };
-use crate::avm_context::{NamedGroupResources, StoreSigBlockSource, UnnamedCapacityTracker};
+use crate::avm_context::StoreSigBlockSource;
 use crate::block_header::next_block_protocol;
 use crate::recording_store::{RecordingStore, ResourceTouches};
 use crate::rewards::{balance_with_rewards, next_rewards_state, RewardsState};
@@ -968,17 +969,10 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
             compute_group_fee_credit_and_residue(&group_refs, &consensus)
         };
 
-        // Capacity accounting for unnamed-resource reporting: constructed
-        // once for the whole group (shared, via `Rc<RefCell<_>>`, across
-        // every top-level transaction and inner call) so a category's
-        // capacity is only ever exhausted once, group-wide -- matching
-        // go-algorand's single per-group `ResourceTracker`. Must be computed
-        // before `consensus` is moved into `apply_ctx` below.
-        let unnamed_capacity = request.allow_unnamed_resources.then(|| {
-            Rc::new(RefCell::new(UnnamedCapacityTracker::new(
-                &eval_group,
-                &consensus,
-            )))
+        // What the programs may use unnamed, shared by the whole group.
+        let unnamed = request.allow_unnamed_resources.then(|| {
+            let tracker = GroupResourceTracker::new(&eval_group, &consensus);
+            Rc::new(RefCell::new(tracker))
         });
 
         // go `StartEvaluator`: withdraw the block's rewards from the pool
@@ -1052,10 +1046,7 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
             avm_overrides: AvmEvalOverrides {
                 max_log_calls: result.eval_overrides.max_log_calls,
                 max_log_size: result.eval_overrides.max_log_size,
-                unnamed_tracking: request
-                    .allow_unnamed_resources
-                    .then(|| Arc::new(NamedGroupResources::from_group(&eval_group))),
-                unnamed_capacity,
+                unnamed: unnamed.clone(),
             },
             failed_apply_data: Cell::new(None),
             avm_timing: Default::default(),
@@ -1103,10 +1094,6 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
         // captures into its own accumulator; we merge them here with
         // first-touch-wins semantics so the earliest-seen pre-value persists.
         let mut initial_states = InitialStatesAccumulator::default();
-
-        // Unnamed resources accessed across the whole group (populated only
-        // when `allow_unnamed_resources` is requested).
-        let mut group_unnamed = UnnamedResourcesAccessed::default();
 
         // Inner transaction groups submitted across the whole group (summed
         // from each top-level transaction's tracer). Each unit adds one
@@ -1173,6 +1160,9 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
                 break;
             }
             apply_ctx.txn_index.set(i);
+            if let Some(unnamed) = &unnamed {
+                unnamed.borrow_mut().begin_txn(i);
+            }
 
             // Non-pooled protocol versions (pre-v30): each top-level app
             // call gets a fresh, independent budget -- nothing carries over
@@ -1184,11 +1174,8 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
             }
 
             // Create a per-transaction tracer to capture execution details.
-            // Seed it with apps created by earlier transactions in the group so
-            // the created-app exclusion persists across the whole simulation
-            // (go-algorand keeps a single ResourcesInitialStates for the run).
-            let mut tracer = SimulationTracer::new(request.trace_config.clone());
-            tracer.seed_created_apps(&initial_states.created_app_ids());
+            let mut tracer = SimulationTracer::new(request.trace_config.clone())
+                .with_initial_states(std::mem::take(&mut initial_states));
 
             // Use apply_transaction_with_budget for ALL transactions (not just appl)
             // so they all share the group context. The group refs are rebuilt
@@ -1270,8 +1257,7 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
                     group_effects.record(i, &apply_data);
                     drop_unrecorded_ids(&mut apply_data, &apply_ctx.consensus);
                     group_result.txn_results[i].apply_data = Some(apply_data);
-                    initial_states.merge(tracer.take_initial_states());
-                    group_unnamed.merge(tracer.take_unnamed_resources());
+                    initial_states = tracer.take_initial_states();
                     group_result.txn_results[i].trace =
                         merge_logicsig_trace(tracer.into_transaction_trace(), &logicsig_traces, i);
 
@@ -1322,8 +1308,7 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
                         }
                         None => vec![i],
                     });
-                    initial_states.merge(tracer.take_initial_states());
-                    group_unnamed.merge(tracer.take_unnamed_resources());
+                    initial_states = tracer.take_initial_states();
                     group_result.txn_results[i].trace =
                         merge_logicsig_trace(tracer.into_transaction_trace(), &logicsig_traces, i);
                     group_result.txn_results[i].apply_data = apply_ctx.failed_apply_data.take();
@@ -1389,15 +1374,11 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
         group_result.failure_message = failure_message;
         group_result.failed_at = failed_at;
 
-        // Report unnamed resources accessed by the group (go-algorand drops
-        // the field entirely when nothing was recorded). The `Max*`
-        // capacity fields are group-level constants derived purely from the
-        // submitted group, so compute them once here rather than per
-        // transaction (see `UnnamedResourcesAccessed::set_capacity_fields`).
-        if request.allow_unnamed_resources {
-            group_unnamed.set_capacity_fields(&eval_group, &apply_ctx.consensus);
-            if group_unnamed.has_resources() {
-                group_result.unnamed_resources_accessed = Some(group_unnamed);
+        if let Some(unnamed) = &unnamed {
+            let (of_group, of_txns) = unnamed.borrow().reports();
+            group_result.unnamed_resources_accessed = of_group;
+            for (txn, own) in group_result.txn_results.iter_mut().zip(of_txns) {
+                txn.unnamed_resources_accessed = own;
             }
         }
 

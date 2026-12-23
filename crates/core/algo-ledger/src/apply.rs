@@ -204,15 +204,10 @@ pub struct AvmEvalOverrides {
     pub max_log_calls: Option<u64>,
     /// Raised total log size limit (simulation `allow_more_logging`).
     pub max_log_size: Option<u64>,
-    /// Enable unnamed-resource tracking (simulation `allow_unnamed_resources`).
-    /// Holds the group's named resources, shared across all transactions.
-    pub unnamed_tracking: Option<std::sync::Arc<crate::avm_context::NamedGroupResources>>,
-    /// Live capacity accounting for unnamed-resource reporting (see
-    /// [`crate::avm_context::UnnamedCapacityTracker`]), shared across all
-    /// transactions in the group. `Some` exactly when `unnamed_tracking` is
-    /// `Some`.
-    pub unnamed_capacity:
-        Option<std::rc::Rc<std::cell::RefCell<crate::avm_context::UnnamedCapacityTracker>>>,
+    /// The resources that programs may use unnamed (simulation
+    /// `allow_unnamed_resources`), shared by all transactions of the group.
+    pub unnamed:
+        Option<std::rc::Rc<std::cell::RefCell<crate::simulation::resources::GroupResourceTracker>>>,
 }
 
 impl ApplyContext {
@@ -268,11 +263,8 @@ impl ApplyContext {
                     .unwrap_or(crate::avm_context::MAX_LOG_SIZE),
             );
         }
-        if let Some(named) = &self.avm_overrides.unnamed_tracking {
-            avm_ctx.enable_unnamed_resource_tracking(named.clone());
-        }
-        if let Some(capacity) = &self.avm_overrides.unnamed_capacity {
-            avm_ctx.enable_unnamed_capacity_tracking(capacity.clone());
+        if let Some(unnamed) = &self.avm_overrides.unnamed {
+            avm_ctx.allow_unnamed_resources(unnamed.clone());
         }
     }
 }
@@ -5789,10 +5781,6 @@ fn apply_appl<L: crate::store_trait::LedgerStore>(
                             .map(|p| p.version)
                             .unwrap_or(0),
                     );
-                    // Issue #1128: this is a top-level call (no caller), so
-                    // unnamed-resource group sharing is purely this
-                    // transaction's own program-version eligibility.
-                    avm_ctx.init_top_level_sharing();
                     avm_ctx.fee_sink = ctx.fee_sink;
                     avm_ctx.txn_counter = ctx.txn_counter.get();
                     avm_ctx.fee_credit = ctx.fee_credit.get();
@@ -5974,10 +5962,6 @@ fn apply_appl<L: crate::store_trait::LedgerStore>(
                         .map(|p| p.version)
                         .unwrap_or(0),
                 );
-                // Issue #1128: this is a top-level call (no caller), so
-                // unnamed-resource group sharing is purely this
-                // transaction's own program-version eligibility.
-                avm_ctx.init_top_level_sharing();
                 avm_ctx.fee_sink = ctx.fee_sink;
                 avm_ctx.txn_counter = ctx.txn_counter.get();
                 avm_ctx.fee_credit = ctx.fee_credit.get();
@@ -16717,7 +16701,7 @@ return
     // unconditionally -- regardless of whether any box opcode ever runs.
     // This is distinct from issue #723's create/update WRITE-budget check
     // (`consider_budget_program_writes`, only active while creating/
-    // updating/deleting) and issue #1020's `capacity_allows_app`
+    // updating/deleting) and issue #1020's budget of an unnamed app
     // (only active under simulation/unnamed-resource tracking) -- neither
     // of those paths fires for a plain NoOp call to an already-created app.
 

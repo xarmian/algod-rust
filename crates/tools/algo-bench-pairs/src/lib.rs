@@ -738,7 +738,6 @@ impl AppRunner {
             0,
         );
         ctx.set_program_version(self.program.first().copied().unwrap_or(0));
-        ctx.init_top_level_sharing();
         let mut budget = GroupBudget::new(1);
         let before = budget.remaining();
         let r = run_approval_program(&self.program, &mut ctx, &mut budget)

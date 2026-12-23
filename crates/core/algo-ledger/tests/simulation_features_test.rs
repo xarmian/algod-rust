@@ -793,10 +793,7 @@ fn fix_signers_requires_allow_empty_signatures() {
 /// of unnamed accesses only kicks in at `SHARED_RESOURCES_VERSION` (9, see
 /// `avm_context::LedgerAvmContext::global_sharing`'s doc comment) -- below
 /// that, an access is recorded purely into the accessing top-level
-/// transaction's own local pool, which this engine's only exposed
-/// `unnamed_resources_accessed` field (group-level) never surfaces, exactly
-/// like go-algorand's `groupResourceTracker.addAsset` never touches
-/// `globalResources.Assets` pre-v9 (`ledger/simulation/resources.go`).
+/// transaction's own resources (go's `groupResourceTracker.addAsset`).
 fn asset_params_program_v(asset_id: u64, version: u8) -> Vec<u8> {
     let mut p = vec![version, 0x81];
     // varint asset_id
@@ -1061,9 +1058,8 @@ fn unnamed_box_access_fails_without_flag_and_tracked_with_flag() {
 // `acct_params_get AcctAuthAddr`, and the `ResourceTracker` shape
 // transition at `SHARED_RESOURCES_VERSION` (9) -- below that version an
 // unnamed access is recorded only into the accessing top-level
-// transaction's own local pool (never surfaced by this engine's group-level
-// `unnamed_resources_accessed`, per go's `groupResourceTracker.addAccount`
-// never touching `globalResources.Accounts` pre-v9); at/above it, the
+// transaction's own resources, as in go's `groupResourceTracker.addAccount`;
+// at/above it, the
 // access is shared group-wide and does appear in the group-level report.
 // ---------------------------------------------------------------------------
 
@@ -1146,6 +1142,9 @@ fn unnamed_account_access_below_shared_resources_version_not_promoted_to_group_l
          globalResources.Accounts pre-v9): {:?}",
         group.unnamed_resources_accessed
     );
+    let own = group.txn_results[0].unnamed_resources_accessed.as_ref();
+    let own = own.expect("the transaction reports it");
+    assert_eq!(own.accounts.len(), 1);
 }
 
 #[test]

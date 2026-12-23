@@ -2933,7 +2933,7 @@ struct PcTracer {
 }
 
 impl algo_avm::EvalTracer for PcTracer {
-    fn before_opcode(&mut self, pc: usize, _opcode: u8) {
+    fn before_opcode(&mut self, pc: usize, _opcode: u8, _explained: algo_avm::Explained) {
         self.before.push(pc);
     }
     fn after_opcode(

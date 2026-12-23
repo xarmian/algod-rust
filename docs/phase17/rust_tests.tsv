@@ -4771,7 +4771,7 @@ crates/core/algo-ledger	is_local_available_group_shared_pair	crates/core/algo-le
 crates/core/algo-ledger	is_holding_available_created_asset_any_available_account	crates/core/algo-ledger/src/avm_context.rs	13652
 crates/core/algo-ledger	is_local_available_created_app_any_available_account	crates/core/algo-ledger/src/avm_context.rs	13668
 crates/core/algo-ledger	is_holding_available_created_app_address_any_available_asset	crates/core/algo-ledger/src/avm_context.rs	13681
-crates/core/algo-ledger	is_holding_available_and_is_local_available_bypass_under_unnamed_tracking	crates/core/algo-ledger/src/avm_context.rs	13698
+crates/core/algo-ledger	unnamed_holdings_and_locals_are_available_if_allowed	crates/core/algo-ledger/src/avm_context.rs	13698
 crates/core/algo-ledger	gitxn_reads_correct_fields_from_inner_group	crates/core/algo-ledger/src/avm_context.rs	13713
 crates/core/algo-ledger	inner_txid_reads_reuse_recorded_ids_and_match_recompute	crates/core/algo-ledger/src/avm_context.rs	13779
 crates/core/algo-ledger	inner_txn_ids_accumulate_across_submissions	crates/core/algo-ledger/src/avm_context.rs	13856

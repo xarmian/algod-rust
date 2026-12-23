@@ -15,8 +15,11 @@ use std::io::{BufRead, BufReader};
 use algo_ledger::apply::{apply_block, apply_block_capturing_apply_data, ApplyData, ApplyMode};
 use algo_ledger::rewards::REWARD_UNITS;
 use algo_ledger::shadow_execute::shadow_check_replay_block;
-use algo_ledger::simulation::trace::UnnamedResourcesAccessed;
-use algo_ledger::simulation::{SimulationRequest, Simulator};
+use algo_ledger::simulation::trace::{ResourcesInitialStates, UnnamedResourcesAccessed};
+use algo_ledger::simulation::{
+    AvmValueTrace, ExecTraceConfig, ProgramTrace, SimulationRequest, Simulator, StateChangeKind,
+    StateChangeOp, TransactionTrace,
+};
 use algo_ledger::sqlite::SqliteLedger;
 use algo_ledger::LedgerStore;
 use algo_types::genesis_restore::GenesisRestoreRule;
@@ -61,6 +64,9 @@ struct GoBlock {
 #[derive(Deserialize)]
 struct GoGroup {
     group: String,
+    /// The round whose state it is simulated on, if not the latest.
+    #[serde(default)]
+    round: Option<u64>,
     txns: String,
     #[serde(default)]
     unnamed: bool,
@@ -71,6 +77,16 @@ struct GoGroup {
     apply_data: Option<Vec<String>>,
     #[serde(default)]
     added: Vec<String>,
+    /// The limits of what may be added, in the order of `added`.
+    #[serde(default)]
+    max: Vec<[usize; 6]>,
+    /// Whether the initial states were asked for.
+    #[serde(default)]
+    state: bool,
+    #[serde(default)]
+    initial: Vec<String>,
+    #[serde(default)]
+    trace: Vec<String>,
 }
 
 fn bytes32(hex: &str) -> [u8; 32] {
@@ -175,6 +191,91 @@ fn added(r: Option<&UnnamedResourcesAccessed>) -> String {
     out.join(", ")
 }
 
+fn limits(r: Option<&UnnamedResourcesAccessed>) -> [usize; 6] {
+    r.map_or([0; 6], |r| {
+        [
+            r.max_accounts,
+            r.max_assets,
+            r.max_apps,
+            r.max_boxes,
+            r.max_total_refs,
+            r.max_cross_product_references,
+        ]
+    })
+}
+
+fn value(value: Option<&AvmValueTrace>) -> String {
+    match value {
+        None | Some(AvmValueTrace::Empty) => "0  0".to_string(),
+        Some(AvmValueTrace::Bytes(b)) => format!("1 {} 0", hex::encode(b)),
+        Some(AvmValueTrace::Uint64(n)) => format!("2  {n}"),
+    }
+}
+
+/// What every opcode did, as `tools/apply-oracle` prints it.
+fn trace(out: &mut Vec<String>, path: &str, of: Option<&TransactionTrace>) {
+    let Some(of) = of else { return };
+    let mut program = |name: &str, program: Option<&ProgramTrace>| {
+        for u in program.iter().flat_map(|p| &p.opcodes) {
+            let mut line = format!("{path} {name} {}:", u.pc);
+            if u.stack_pop_count > 0 {
+                line += &format!(" pops {}", u.stack_pop_count);
+            }
+            for v in &u.stack_additions {
+                line += &format!(" adds {}", value(Some(v)));
+            }
+            for (slot, v) in &u.scratch_changes {
+                line += &format!(" stores {slot} = {}", value(Some(v)));
+            }
+            for i in &u.spawned_inners {
+                line += &format!(" calls {i}");
+            }
+            for c in &u.state_changes {
+                let op = match c.op {
+                    StateChangeOp::Write => "writes",
+                    StateChangeOp::Delete => "deletes",
+                };
+                let kind = match c.kind {
+                    StateChangeKind::GlobalState => "global".to_string(),
+                    StateChangeKind::LocalState => format!("local {}", c.account.unwrap()),
+                    StateChangeKind::BoxState => "box".to_string(),
+                };
+                let (key, new) = (hex::encode(&c.key), value(c.new_value.as_ref()));
+                line += &format!(" {op} app {} {kind} {key} = {new}", c.app_id);
+            }
+            out.push(line);
+        }
+    };
+    program("approval", of.approval_program_trace.as_ref());
+    program("clear", of.clear_state_program_trace.as_ref());
+    for (i, inner) in of.inner_traces.iter().enumerate() {
+        trace(out, &format!("{path}.{i}"), Some(inner));
+    }
+}
+
+/// The initial states as `tools/apply-oracle` prints them.
+fn initial(states: Option<ResourcesInitialStates>) -> Vec<String> {
+    let mut out = Vec::new();
+    for (id, app) in states.into_iter().flat_map(|s| s.app_initial_states) {
+        out.push(format!("app {id}"));
+        let mut values = |of: String, kvs: Vec<(Vec<u8>, AvmValueTrace)>| {
+            for (key, v) in kvs {
+                let (key, v) = (hex::encode(key), value(Some(&v)));
+                out.push(format!("app {id} {of} {key} = {v}"));
+            }
+        };
+        values("global".into(), app.global_state);
+        values("box".into(), app.boxes);
+        let accounts: Vec<_> = app.local_states.iter().map(|(at, _)| *at).collect();
+        for (at, kvs) in app.local_states {
+            values(format!("local {at}"), kvs);
+        }
+        out.extend(accounts.iter().map(|at| format!("app {id} local {at}")));
+    }
+    out.sort();
+    out
+}
+
 fn differences(store: &mut SqliteLedger, go: &GoGroup) -> Vec<String> {
     let group = match algo_codec::decode_signed_txn_stream(&hex::decode(&go.txns).unwrap()) {
         Ok(group) => group,
@@ -193,10 +294,17 @@ fn differences(store: &mut SqliteLedger, go: &GoGroup) -> Vec<String> {
         txn_groups: vec![group],
         allow_empty_signatures: true,
         allow_unnamed_resources: go.unnamed,
+        trace_config: ExecTraceConfig {
+            enable: go.state,
+            stack: go.state,
+            scratch: go.state,
+            state: go.state,
+        },
+        round: go.round.map(Round),
         ..Default::default()
     };
-    let g = match Simulator::new(store).simulate(request) {
-        Ok(mut result) => result.txn_groups.remove(0),
+    let (g, states) = match Simulator::new_with_developer_api(store).simulate(request) {
+        Ok(mut result) => (result.txn_groups.remove(0), result.initial_states),
         Err(e) => {
             let e = e.to_string();
             let e = e.trim_start_matches("invalid simulation request: ");
@@ -227,11 +335,36 @@ fn differences(store: &mut SqliteLedger, go: &GoGroup) -> Vec<String> {
         let rust = encoded(g.txn_results.get(i).and_then(|t| t.apply_data.as_ref()));
         differ(&format!("apply data {i}"), rust, go_ad.clone());
     }
-    // What one transaction alone may use is not reported apart (yet).
-    if go.unnamed && go.added[1..].iter().all(String::is_empty) {
+    if go.unnamed {
         let rust = added(g.unnamed_resources_accessed.as_ref());
-        differ("added", rust, go.added[0].clone());
+        differ("added to the group", rust, go.added[0].clone());
+        for (i, go) in go.added[1..].iter().enumerate() {
+            let txn = g.txn_results.get(i);
+            let rust = added(txn.and_then(|t| t.unnamed_resources_accessed.as_ref()));
+            differ(&format!("added to transaction {i}"), rust, go.clone());
+        }
+        for (i, go) in go.max.iter().enumerate() {
+            let rust = limits(match i {
+                0 => g.unnamed_resources_accessed.as_ref(),
+                _ => g.txn_results[i - 1].unnamed_resources_accessed.as_ref(),
+            });
+            differ("limits", format!("{i} {rust:?}"), format!("{i} {go:?}"));
+        }
     }
+    let mut lines = Vec::new();
+    for (i, txn) in g.txn_results.iter().enumerate() {
+        trace(&mut lines, &i.to_string(), txn.trace.as_ref());
+    }
+    let opcodes = lines.len().max(go.trace.len());
+    let line = |of: &[String], i| of.get(i).cloned().unwrap_or_default();
+    if let Some(i) = (0..opcodes).find(|i| lines.get(*i) != go.trace.get(*i)) {
+        differ("trace", line(&lines, i), line(&go.trace, i));
+    }
+    differ(
+        "initial states",
+        initial(states).join(", "),
+        go.initial.join(", "),
+    );
     out
 }
 
@@ -366,6 +499,69 @@ groups_as_in_go! {
     rewards_current_0: "373d10", true, 0 of 3;
     rewards_current_1: "373d10", true, 1 of 3;
     rewards_current_2: "373d10", true, 2 of 3;
+}
+
+/// What the simulator says besides, of calls of applications of versions 5 to
+/// 11: the resources only one transaction of a group may use and those of the
+/// group, the limits of both, and what state the calls found.
+#[test]
+fn simulations_are_as_in_go() {
+    let rows = GzDecoder::new(&include_bytes!("fixtures/simulate_go.jsonl.gz")[..]);
+    let mut store = None;
+    let (mut n, mut wrong, mut own, mut empty) = (0, 0, 0, 0);
+    for row in BufReader::new(rows).lines().map(Result::unwrap) {
+        if row.starts_with(r#"{"ledger""#) {
+            store = Some(seed(&serde_json::from_str(&row).unwrap()).0);
+            continue;
+        }
+        let go: GoGroup = serde_json::from_str(&row).unwrap();
+        n += 1;
+        own += usize::from(go.added.iter().skip(1).any(|r| !r.is_empty()));
+        empty += usize::from(go.initial.iter().any(|v| v.ends_with("= 0  0")));
+        let diffs = differences(store.as_mut().unwrap(), &go);
+        if !diffs.is_empty() {
+            wrong += 1;
+            println!("@@ {} unnamed={}", go.group, go.unnamed);
+            diffs.iter().for_each(|d| println!("  {d}"));
+        }
+    }
+    assert_eq!(wrong, 0, "of {n}");
+    assert!(own > 200 && empty > 200, "{n} {own} {empty}");
+}
+
+/// What programs find that read accounts, holdings, assets, applications, their
+/// states and boxes, and what transactions do, on the state after each of the
+/// rounds of a ledger that made, changed, removed and made again all of these.
+#[test]
+fn past_rounds_are_simulated_as_in_go() {
+    let rows = GzDecoder::new(&include_bytes!("fixtures/past_go.jsonl.gz")[..]);
+    let mut ledgers: Vec<(SqliteLedger, Vec<GoGroup>)> = Vec::new();
+    for row in BufReader::new(rows).lines().map(Result::unwrap) {
+        if row.starts_with(r#"{"ledger""#) {
+            let mut empty = SqliteLedger::open_in_memory().unwrap();
+            empty.set_undo_window(32);
+            let go = serde_json::from_str(&row).unwrap();
+            ledgers.push((seed_in(&go, empty).0, Vec::new()));
+        } else {
+            let of = &mut ledgers.last_mut().unwrap().1;
+            of.push(serde_json::from_str(&row).unwrap());
+        }
+    }
+    let (mut n, mut wrong) = (0, 0);
+    for (store, groups) in &mut ledgers {
+        // Backwards as well: each simulation leaves the ledger as it was.
+        for go in groups.iter().chain(groups.iter().rev()) {
+            n += 1;
+            let diffs = differences(store, go);
+            if !diffs.is_empty() {
+                wrong += 1;
+                println!("@@ {} at {:?}", go.group, go.round);
+                diffs.iter().for_each(|d| println!("  {d}"));
+            }
+        }
+    }
+    assert_eq!(wrong, 0, "of {n}");
+    assert_eq!(n, 2 * 2 * 11 * 17);
 }
 
 /// Blocks of payments, closes, inner payments and payouts, under six protocols
