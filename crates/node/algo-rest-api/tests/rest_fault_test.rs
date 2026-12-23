@@ -702,6 +702,8 @@ struct Row {
     path: String,
     #[serde(default)]
     req: String,
+    /// Names and values that are sent instead of the admin token.
+    headers: Option<Vec<[String; 2]>>,
     status: u16,
     #[serde(rename = "type")]
     content_type: String,
@@ -720,7 +722,7 @@ async fn every_route_answers_as_go_does_when_the_node_fails() {
         "/tests/fixtures/rest_fault.jsonl.gz"
     );
     let file = flate2::read::GzDecoder::new(std::fs::File::open(file).expect("fixture"));
-    let token = "a".repeat(64);
+    let (api_token, admin_token) = ("a".repeat(64), "b".repeat(64));
     let mut routers = BTreeMap::new();
     let mut pool: Vec<SignedTransaction> = Vec::new();
     let (mut rows, mut wrong) = (0, Vec::new());
@@ -752,18 +754,24 @@ async fn every_route_answers_as_go_does_when_the_node_fails() {
                 },
             };
             let tokens = TokenConfig {
-                api_token: token.clone(),
-                admin_token: token.clone(),
+                api_token: api_token.clone(),
+                admin_token: admin_token.clone(),
                 enable_experimental_api: node.enable_experimental_api(),
                 disable_api_auth: false,
                 enable_private_network_access_header: false,
             };
             build_router(Arc::new(node), tokens)
         });
-        let request = axum::http::Request::builder()
+        let mut request = axum::http::Request::builder()
             .method(row.method.as_str())
-            .uri(&row.path)
-            .header("X-Algo-API-Token", &token)
+            .uri(&row.path);
+        for [name, value] in row.headers.iter().flatten() {
+            request = request.header(base64(name), base64(value));
+        }
+        if row.headers.is_none() {
+            request = request.header("X-Algo-API-Token", &admin_token);
+        }
+        let request = request
             .body(axum::body::Body::from(base64(&row.req)))
             .expect("request");
         let response = router.clone().oneshot(request).await.expect("response");
@@ -777,11 +785,17 @@ async fn every_route_answers_as_go_does_when_the_node_fails() {
         rows += 1;
         if (status, &content_type, &body[..]) != (row.status, &row.content_type, &expected[..]) {
             wrong.push(format!(
-                "{} {} {} {:?}\n    go   {} {} {}\n    rust {status} {content_type} {}",
+                "{} {} {} {:?} {:?}\n    go   {} {} {}\n    rust {status} {content_type} {}",
                 row.mode,
                 row.method,
                 row.path,
                 String::from_utf8_lossy(&base64(&row.req)),
+                row.headers
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .map(|h| base64(h).escape_ascii().to_string())
+                    .collect::<Vec<_>>(),
                 row.status,
                 row.content_type,
                 expected.escape_ascii(),

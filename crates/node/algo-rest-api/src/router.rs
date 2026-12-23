@@ -395,6 +395,14 @@ pub fn build_router<N: NodeInterface>(node: Arc<N>, tokens: TokenConfig) -> Rout
     // go-algorand, where routing determines there is no match (and therefore
     // no middleware chain to run) before any auth check (issue #129).
     router = router.fallback(unmatched_route_fallback);
+    // echo refuses a method that the path does not have before any auth check
+    // too, so this replaces the 405 that is inside the auth layers.
+    router = router.method_not_allowed_fallback(|| async {
+        crate::error::error_response(
+            axum::http::StatusCode::METHOD_NOT_ALLOWED,
+            "Method Not Allowed",
+        )
+    });
 
     // Outermost layer: guarantees every error response — including axum's
     // default extractor-rejection bodies, which never reach a handler — is

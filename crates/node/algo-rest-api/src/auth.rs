@@ -29,9 +29,9 @@
 //! Token comparison uses constant-time equality to prevent timing attacks.
 
 use axum::extract::Request;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use subtle::ConstantTimeEq;
 
 /// HTTP header name for the API authentication token.
@@ -80,25 +80,23 @@ pub async fn require_token(
         return next.run(request).await;
     }
 
-    // Try X-Algo-API-Token header first
-    let mut provided = request
-        .headers()
-        .get(API_TOKEN_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
+    if has_token(request.headers(), &accepted_tokens) {
+        next.run(request).await
+    } else {
+        crate::error::error_response(StatusCode::UNAUTHORIZED, INVALID_TOKEN_MESSAGE)
+    }
+}
 
-    // Fallback: Accept tokens provided in Authorization: Bearer <token> format
+/// Whether the request carries one of `accepted`.
+fn has_token(headers: &HeaderMap, accepted: &[String]) -> bool {
+    // Only an absent or an empty header makes the next one count, as in go.
+    let header = |name| headers.get(name).map_or(&b""[..], |v| v.as_bytes());
+    let mut provided = header(API_TOKEN_HEADER);
     if provided.is_empty() {
-        if let Some(auth_value) = request
-            .headers()
-            .get(AUTHORIZATION_HEADER)
-            .and_then(|v| v.to_str().ok())
-        {
-            if let Some((bearer, token)) = auth_value.split_once(' ') {
-                if bearer.eq_ignore_ascii_case("Bearer") {
-                    provided = token.to_string();
-                }
+        let value = header(AUTHORIZATION_HEADER);
+        if let Some(space) = value.iter().position(|&b| b == b' ') {
+            if value[..space].eq_ignore_ascii_case(b"Bearer") {
+                provided = &value[space + 1..];
             }
         }
     }
@@ -107,24 +105,11 @@ pub async fn require_token(
     // side-channels. We OR the per-token results and check once at the end so
     // the matched token's position isn't observable. `ct_eq` on byte slices
     // already handles unequal lengths in constant time.
-    let provided_bytes = provided.as_bytes();
     let mut matched = subtle::Choice::from(0u8);
-    for token in &accepted_tokens {
-        matched |= provided_bytes.ct_eq(token.as_bytes());
+    for token in accepted {
+        matched |= provided.ct_eq(token.as_bytes());
     }
-    if matched.into() {
-        next.run(request).await
-    } else {
-        let body = crate::error::ErrorResponse::new(INVALID_TOKEN_MESSAGE);
-        let json = serde_json::to_string(&body)
-            .unwrap_or_else(|_| r#"{"message":"internal error"}"#.to_string());
-        (
-            StatusCode::UNAUTHORIZED,
-            [("content-type", "application/json")],
-            json,
-        )
-            .into_response()
-    }
+    matched.into()
 }
 
 /// Generate a new random 64-character hex API token.

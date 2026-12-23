@@ -422,10 +422,14 @@ type faultRow struct {
 	Method string `json:"method"`
 	Path   string `json:"path"`
 	Req    []byte `json:"req,omitempty"`
-	Status int    `json:"status"`
-	Type   string `json:"type"`
-	Body   []byte `json:"body"`
+	// Headers are the names and values sent instead of the admin token.
+	Headers [][2][]byte `json:"headers,omitempty"`
+	Status  int         `json:"status"`
+	Type    string      `json:"type"`
+	Body    []byte      `json:"body"`
 }
+
+var apiToken, adminToken = strings.Repeat("a", 64), strings.Repeat("b", 64)
 
 func faultRequests() (reqs []faultRow) {
 	add := func(method string, body []byte, paths ...string) {
@@ -595,6 +599,25 @@ func faultRequests() (reqs []faultRow) {
 	for _, b := range []string{"\x08\x81\x01", "\x08", "\x7f\x81\x01", "\x08\x81"} {
 		add("POST", []byte(b), "/v2/teal/disassemble")
 	}
+
+	const bearer = "Authorization"
+	for _, headers := range [][][2]string{
+		{{"X-Other", "x"}}, {{TokenHeader, ""}}, {{TokenHeader, "x"}}, {{TokenHeader, apiToken}}, {{TokenHeader, apiToken[1:]}},
+		{{TokenHeader, adminToken + "b"}}, {{TokenHeader, "\xff"}}, {{TokenHeader, "\xff"}, {bearer, "Bearer " + adminToken}},
+		{{TokenHeader, "x"}, {bearer, "Bearer " + adminToken}}, {{TokenHeader, ""}, {bearer, "Bearer " + adminToken}},
+		{{TokenHeader, "x"}, {TokenHeader, adminToken}}, {{TokenHeader, adminToken}, {TokenHeader, "x"}},
+		{{bearer, "Bearer " + adminToken}}, {{bearer, "bEARER " + apiToken}}, {{bearer, "Bearer  " + adminToken}}, {{bearer, "Bearer" + adminToken}},
+		{{bearer, "Basic " + adminToken}}, {{bearer, adminToken}}, {{bearer, "Bearer \xff"}},
+	} {
+		var sent [][2][]byte
+		for _, h := range headers {
+			sent = append(sent, [2][]byte{[]byte(h[0]), []byte(h[1])})
+		}
+		for _, r := range [][2]string{{"GET", "/v2/status"}, {"GET", "/v2/ledger/sync"}, {"GET", "/v2/participation"}, {"GET", "/health"}, {"GET", "/v2/nothing"},
+			{"GET", "/v2/blocks/x"}, {"POST", "/v2/teal/compile"}, {"OPTIONS", "/v2/status"}, {"PATCH", "/v2/status"}, {"HEAD", "/v2/status"}, {"PUT", "/debug/settings/pprof"}} {
+			reqs = append(reqs, faultRow{Method: r[0], Path: r[1], Headers: sent})
+		}
+	}
 	return reqs
 }
 
@@ -610,7 +633,6 @@ func TestRestFaultOracle(t *testing.T) {
 	enc.SetEscapeHTML(false)
 	log := logging.NewLogger()
 	log.SetOutput(io.Discard)
-	token := strings.Repeat("a", 64)
 	// what the pool of mode "full" holds, in go's own encoding
 	for _, row := range []faultRow{
 		{Path: "call", Body: protocol.Encode(&transactions.SignedTxnWithAD{SignedTxn: fullCall, ApplyData: fullApply})},
@@ -621,10 +643,15 @@ func TestRestFaultOracle(t *testing.T) {
 		require.NoError(t, enc.Encode(row))
 	}
 	for _, mode := range []string{"empty", "ledger", "status", "catchup", "noentry", "wrong", "follower", "full"} {
-		router := NewRouter(log, faultNode{mode}, make(chan struct{}), token, token, nil, 1000)
+		router := NewRouter(log, faultNode{mode}, make(chan struct{}), apiToken, adminToken, nil, 1000)
 		for _, r := range faultRequests() {
 			req := httptest.NewRequest(r.Method, r.Path, bytes.NewReader(r.Req))
-			req.Header.Set(TokenHeader, token)
+			if r.Headers == nil {
+				req.Header.Set(TokenHeader, adminToken)
+			}
+			for _, h := range r.Headers {
+				req.Header.Add(string(h[0]), string(h[1]))
+			}
 			rec := httptest.NewRecorder()
 			router.ServeHTTP(rec, req)
 			r.Mode, r.Status, r.Type, r.Body = mode, rec.Code, rec.Header().Get("Content-Type"), rec.Body.Bytes()
