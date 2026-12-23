@@ -47,6 +47,7 @@ rmp-serde.workspace = true
 rmp.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 void = "1"
 flate2.workspace = true
 tempfile = "3"

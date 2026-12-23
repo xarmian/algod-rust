@@ -799,13 +799,20 @@ mod tests {
         let remote = peer(1);
         let (mut sm, conns) = manager(true);
         sm.begin_dial(remote);
-        let conn = conns.add(remote, true);
-        sm.begin_peer_attempt(remote); // the one that succeeds
+        conns.add(remote, true);
         sm.end_dial(remote, true);
-        assert_eq!(stream_handler(&mut sm, conn, "bad", false), Ok(()));
+        let incoming = conns.add(remote, false);
+
+        // the handler of the good stream runs while the bad one fails
+        assert_eq!(sm.accept(&incoming), Ok(()));
+        sm.begin_peer_attempt(remote);
+        assert_eq!(stream_handler(&mut sm, incoming, "bad", false), Ok(()));
+        assert!(!sm.has_stream(&remote));
         assert!(sm.is_protected(&remote));
-        sm.add_accepted(conn, "good").unwrap();
-        sm.end_conn_attempt(&conn);
+
+        assert_eq!(sm.add_accepted(incoming, "good"), Ok(None));
+        sm.end_conn_attempt(&incoming);
+        assert_eq!(sm.get(&remote), Some(&"good"));
         assert!(sm.is_protected(&remote), "it has a stream");
     }
 
