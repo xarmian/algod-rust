@@ -370,7 +370,7 @@ pub async fn genesis<N: NodeInterface>(State(node): State<AppState<N>>) -> Respo
     (
         StatusCode::OK,
         [("content-type", "application/json")],
-        node.genesis_json().to_string(),
+        algo_types::raw_text::decode(node.genesis_json()).into_owned(),
     )
         .into_response()
 }

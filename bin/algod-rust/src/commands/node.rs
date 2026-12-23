@@ -259,7 +259,7 @@ async fn run_start(
     let genesis_path = genesis_path_arg
         .map(Path::to_path_buf)
         .unwrap_or_else(|| data_dir.join("genesis.json"));
-    let genesis_str = std::fs::read_to_string(&genesis_path)
+    let genesis_str = algo_ledger::read_genesis_text(&genesis_path)
         .with_context(|| format!("reading genesis.json at {}", genesis_path.display()))?;
     let genesis = parse_genesis_json(&genesis_str)
         .map_err(|e| anyhow::anyhow!("parsing genesis.json: {e}"))?;

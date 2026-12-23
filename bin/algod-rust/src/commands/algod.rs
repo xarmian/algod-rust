@@ -116,7 +116,7 @@ pub fn plan(args: &AlgodArgs, algorand_data_env: Option<&str>) -> Result<Outcome
         .genesis
         .clone()
         .unwrap_or_else(|| data_dir.join("genesis.json"));
-    let genesis_text = std::fs::read_to_string(&genesis_path)
+    let genesis_text = algo_ledger::read_genesis_text(&genesis_path)
         .map_err(|e| format!("Error loading genesis file ({genesis_arg}): {e}"))?;
     let genesis = algo_ledger::genesis::parse_genesis_json(&genesis_text)
         .map_err(|e| format!("Error loading genesis file ({genesis_arg}): {e}"))?;

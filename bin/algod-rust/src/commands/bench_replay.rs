@@ -599,7 +599,7 @@ pub fn replay_corpus(args: &ReplayCorpusArgs) -> anyhow::Result<ReplayResult> {
     };
 
     let genesis_str =
-        std::fs::read_to_string(file("genesis")?).context("reading the corpus genesis")?;
+        algo_ledger::read_genesis_text(&file("genesis")?).context("reading the corpus genesis")?;
     let genesis = algo_ledger::parse_genesis_json(&genesis_str).map_err(|e| anyhow!("{e}"))?;
     let gh = data_encoding::BASE64.encode(&algo_ledger::genesis::genesis_hash(&genesis));
     if meta["network"]["genesis_hash"].as_str() != Some(gh.as_str()) {

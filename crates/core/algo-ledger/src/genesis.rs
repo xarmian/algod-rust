@@ -20,21 +20,20 @@
 
 use std::path::Path;
 
+use algo_codec::go_codec_json::{self, Field, Ty};
 use algo_error::AlgoError;
-use algo_types::{AccountData, AccountStatus, Address};
+use algo_types::{raw_text, AccountData, AccountStatus, Address};
 use data_encoding::BASE64;
-use serde::Deserialize;
+use serde_json::Value;
 use sha2::{Digest as _, Sha512_256};
 
 use crate::state::LedgerState;
+use crate::state_delta::AlgoCount;
 
-/// Parsed genesis.json representation.
-///
-/// Field set + JSON keys match
-/// `../go-algorand/data/bookkeeping/genesis.go:44-84` byte-for-byte —
-/// keeping them in sync is what makes the G7 genesis-hash computation
-/// agree with Go.
-#[derive(Debug, Deserialize)]
+/// go's `bookkeeping.Genesis` (`data/bookkeeping/genesis.go`), as
+/// [`parse_genesis_json`] reads it from a genesis.json. The strings are in the
+/// form of [`raw_text`]: a go string is any byte string.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenesisJson {
     pub network: String,
     pub id: String,
@@ -42,59 +41,69 @@ pub struct GenesisJson {
     pub alloc: Vec<GenesisAllocation>,
     pub fees: String,
     pub rwd: String,
-    /// Genesis block timestamp (seconds since epoch). Required for
-    /// hash parity with Go — every shipped network's `genesis.json`
-    /// carries this field (mainnet = 1560211200, etc.). Defaults to
-    /// 0 so older test fixtures without the field still parse.
-    #[serde(default)]
+    /// Genesis block timestamp (seconds since epoch).
     pub timestamp: i64,
-    /// Arbitrary genesis comment string. Go's `genesis.go` marks this
-    /// as `omitempty` so we treat empty / missing identically.
-    #[serde(default)]
-    pub comment: Option<String>,
-    /// Developer-mode network indicator. Go's `genesis.go`:
-    /// "Developer mode networks are a single node network, that
-    /// operates without the agreement service being active." Default
-    /// false matches Go's omitempty behaviour.
-    #[serde(default)]
+    pub comment: String,
+    /// "Developer mode networks are a single node network, that operates
+    /// without the agreement service being active."
     pub devmode: bool,
 }
 
-/// A single account allocation from genesis.json.
-///
-/// NOTE: in Go's `genesis.go:155-164`, `GenesisAllocation` is the
-/// outlier — the comment explicitly says "we forgot to specify
-/// omitempty, and now this struct must be encoded without omitempty
-/// for the Address, Comment, and State fields." Our canonical
-/// encoder must therefore emit `addr`, `comment`, and `state` for
-/// every allocation, even when empty.
-#[derive(Debug, Deserialize)]
+/// go's `GenesisAllocation`: one account of the genesis block.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenesisAllocation {
     pub addr: String,
-    /// `comment` is always serialized (no omitempty in Go), so we
-    /// normalize JSON `null` / absent to the empty string at canonical-
-    /// encoding time.
-    #[serde(default)]
-    pub comment: Option<String>,
+    pub comment: String,
     pub state: GenesisAccountState,
 }
 
-/// Account state fields within a genesis allocation.
-#[derive(Debug, Deserialize)]
+/// go's `GenesisAccountData`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenesisAccountState {
-    #[serde(default)]
+    pub onl: u8,
     pub algo: u64,
-    pub onl: Option<u8>,
-    pub sel: Option<String>,
-    pub vote: Option<String>,
-    #[serde(rename = "voteKD")]
-    pub vote_kd: Option<u64>,
-    #[serde(rename = "voteFst")]
-    pub vote_fst: Option<u64>,
-    #[serde(rename = "voteLst")]
-    pub vote_lst: Option<u64>,
-    pub stprf: Option<String>,
+    pub vote: [u8; 32],
+    pub stprf: [u8; 64],
+    pub sel: [u8; 32],
+    pub vote_fst: u64,
+    pub vote_lst: u64,
+    pub vote_kd: u64,
 }
+
+/// The type go decodes a genesis.json into, fields in go's order.
+const GENESIS: Ty = Ty::Struct(&[
+    Field("id", Ty::Str),
+    Field("network", Ty::Str),
+    Field("proto", Ty::Str),
+    Field(
+        "alloc",
+        Ty::Slice(
+            &Ty::Struct(&[
+                Field("addr", Ty::Str),
+                Field("comment", Ty::Str),
+                Field(
+                    "state",
+                    Ty::Struct(&[
+                        Field("onl", Ty::U8),
+                        Field("algo", Ty::U64),
+                        Field("vote", Ty::ByteArray(32)),
+                        Field("stprf", Ty::ByteArray(64)),
+                        Field("sel", Ty::ByteArray(32)),
+                        Field("voteFst", Ty::U64),
+                        Field("voteLst", Ty::U64),
+                        Field("voteKD", Ty::U64),
+                    ]),
+                ),
+            ]),
+            "[]bookkeeping.GenesisAllocation",
+        ),
+    ),
+    Field("rwd", Ty::Str),
+    Field("fees", Ty::Str),
+    Field("timestamp", Ty::I64),
+    Field("comment", Ty::Str),
+    Field("devmode", Ty::Bool),
+]);
 
 /// Resolve the account status a genesis allocation entry should actually get.
 ///
@@ -122,17 +131,20 @@ pub struct GenesisAccountState {
 /// `docker/localnet-rust/data/genesis.json`), the distinction becomes
 /// observable and the original claim doesn't hold.
 fn effective_genesis_status(
-    addr: &str,
+    addr: &Address,
     state: &GenesisAccountState,
-    fee_sink: &str,
+    fee_sink: &Address,
     force_fee_sink_not_participating: bool,
-) -> AccountStatus {
+) -> Result<AccountStatus, AlgoError> {
     if addr == fee_sink && force_fee_sink_not_participating {
-        return AccountStatus::NotParticipating;
+        return Ok(AccountStatus::NotParticipating);
     }
     match state.onl {
-        Some(v) => AccountStatus::from(v),
-        None => AccountStatus::Offline,
+        0..=2 => Ok(AccountStatus::from(state.onl)),
+        // go's `AccountTotals.statusField` panics on it
+        other => Err(AlgoError::Ledger {
+            message: format!("AccountTotals: unknown status {other}"),
+        }),
     }
 }
 
@@ -149,9 +161,14 @@ struct GenesisAddresses {
 /// address may appear in them once, then the fee sink, then the rewards pool.
 fn genesis_addresses(genesis: &GenesisJson) -> Result<GenesisAddresses, AlgoError> {
     let parse = |what: &str, addr: &str| {
-        Address::from_algorand_string(addr).map_err(|e| AlgoError::Ledger {
-            message: format!("cannot parse {what} addr {addr}: {e}"),
-        })
+        go_codec_json::go_unmarshal_checksum_address(&raw_text::decode(addr))
+            .map(Address)
+            .map_err(|e| AlgoError::Ledger {
+                message: format!(
+                    "cannot parse {what} addr {addr}: {}",
+                    String::from_utf8_lossy(&e)
+                ),
+            })
     };
     let mut seen = std::collections::HashSet::new();
     let mut alloc = Vec::with_capacity(genesis.alloc.len());
@@ -171,6 +188,122 @@ fn genesis_addresses(genesis: &GenesisJson) -> Result<GenesisAddresses, AlgoErro
     })
 }
 
+/// The accounts a ledger starts with, and what they hold by status.
+struct GenesisAccounts {
+    accounts: Vec<(Address, AccountData)>,
+    fee_sink: Address,
+    rewards_pool: Address,
+    online: AlgoCount,
+    offline: AlgoCount,
+    not_participating: AlgoCount,
+}
+
+/// The accounts of a new ledger, as go's `LoadLedger` (`data/ledger.go`) and
+/// `accountsInit` (`ledger/store/trackerdb/sqlitedriver/schema.go`) make them.
+/// From v15 on the fee sink is an account that does not participate, also when
+/// the file allocates nothing to it. What go's database cannot hold, a number
+/// above `i64::MAX` in the totals or in the last round of an online account's
+/// keys, is refused.
+fn genesis_accounts(genesis: &GenesisJson) -> Result<GenesisAccounts, AlgoError> {
+    let addresses = genesis_addresses(genesis)?;
+
+    // Go: `config.Consensus[genesisProto].ForceNonParticipatingFeeSink`
+    // (`data/ledger.go`'s `LoadLedger`) -- an unrecognized/unmodeled genesis
+    // protocol conservatively defaults to `false` (the pre-v15 behavior),
+    // matching go's zero-value `ConsensusParams` for a version it doesn't
+    // know either.
+    let force_fee_sink_not_participating = algo_types::consensus_params_for_version(&genesis.proto)
+        .map(|p| p.force_non_participating_fee_sink)
+        .unwrap_or(false);
+
+    let mut out = GenesisAccounts {
+        accounts: Vec::with_capacity(genesis.alloc.len() + 1),
+        fee_sink: addresses.fee_sink,
+        rewards_pool: addresses.rewards_pool,
+        online: AlgoCount::default(),
+        offline: AlgoCount::default(),
+        not_participating: AlgoCount::default(),
+    };
+    for (alloc, addr) in genesis.alloc.iter().zip(&addresses.alloc) {
+        let state = &alloc.state;
+        let status =
+            effective_genesis_status(addr, state, &out.fee_sink, force_fee_sink_not_participating)?;
+        if status == AccountStatus::Online {
+            check_storable("voteLst", state.vote_lst)?;
+        }
+        out.accounts.push((
+            *addr,
+            AccountData {
+                micro_algos: state.algo,
+                status,
+                vote_id: nonzero(state.vote),
+                selection_id: nonzero(state.sel),
+                state_proof_id: nonzero(state.stprf),
+                vote_first_valid: state.vote_fst,
+                vote_last_valid: state.vote_lst,
+                vote_key_dilution: state.vote_kd,
+                ..Default::default()
+            },
+        ));
+    }
+    if force_fee_sink_not_participating && !addresses.alloc.contains(&out.fee_sink) {
+        out.accounts.push((
+            out.fee_sink,
+            AccountData {
+                status: AccountStatus::NotParticipating,
+                ..Default::default()
+            },
+        ));
+    }
+
+    // Reward units per account are floor(microAlgos / RewardUnit), summed by
+    // status — go's `AccountTotals` (`AlgoCount.RewardUnits`). The per-account
+    // floor means the sum differs from total_money / RewardUnit, so it must be
+    // accumulated per account, not derived from the status totals. These feed
+    // the per-round rewards-level advance (`next_rewards_state`).
+    //
+    // RewardUnit is a fixed 1e6 microAlgos across every consensus version (go
+    // documents it must never change), so use the crate constant rather than a
+    // protocol lookup — consistent with `compute_pending_rewards`, and it avoids
+    // erroring on the placeholder protocols used in some genesis fixtures.
+    for (_, account) in &out.accounts {
+        let count = match account.status {
+            AccountStatus::Online => &mut out.online,
+            AccountStatus::Offline => &mut out.offline,
+            AccountStatus::NotParticipating => &mut out.not_participating,
+        };
+        // the reward units, a millionth, cannot overflow where this does not
+        count.money = count
+            .money
+            .checked_add(account.micro_algos)
+            .ok_or_else(|| AlgoError::Ledger {
+                message: "overflow computing totals".to_string(),
+            })?;
+        count.reward_units += account.micro_algos / crate::rewards::REWARD_UNITS;
+    }
+    for count in [&out.online, &out.offline, &out.not_participating] {
+        check_storable("total", count.money)?;
+    }
+    Ok(out)
+}
+
+/// go's `database/sql` refuses a `uint64` with the high bit set.
+fn check_storable(what: &str, value: u64) -> Result<(), AlgoError> {
+    if value > i64::MAX as u64 {
+        return Err(AlgoError::Ledger {
+            message: format!(
+                "genesis {what} {value}: uint64 values with high bit set are not supported"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// A key, unless it is go's zero value.
+fn nonzero<const N: usize>(key: [u8; N]) -> Option<[u8; N]> {
+    (key != [0; N]).then_some(key)
+}
+
 /// Populate any `LedgerStore` backend from parsed genesis data.
 ///
 /// Sets fee_sink, rewards_pool, genesis_id, protocol, genesis_hash,
@@ -186,59 +319,76 @@ pub fn populate_store<L: crate::store_trait::LedgerStore>(
     store: &mut L,
     genesis: &GenesisJson,
 ) -> Result<(), AlgoError> {
-    let addresses = genesis_addresses(genesis)?;
+    let start = genesis_accounts(genesis)?;
 
-    store.set_fee_sink(addresses.fee_sink);
-    store.set_rewards_pool(addresses.rewards_pool);
+    store.set_fee_sink(start.fee_sink);
+    store.set_rewards_pool(start.rewards_pool);
     store.set_genesis_id(format!("{}-{}", genesis.network, genesis.id));
     store.set_genesis_hash(genesis_hash(genesis));
     store.set_protocol(genesis.proto.clone());
-
-    // Go: `config.Consensus[genesisProto].ForceNonParticipatingFeeSink`
-    // (`data/ledger.go`'s `LoadLedger`) -- an unrecognized/unmodeled genesis
-    // protocol conservatively defaults to `false` (the pre-v15 behavior),
-    // matching go's zero-value `ConsensusParams` for a version it doesn't
-    // know either.
-    let force_fee_sink_not_participating = algo_types::consensus_params_for_version(&genesis.proto)
-        .map(|p| p.force_non_participating_fee_sink)
-        .unwrap_or(false);
-
-    // Process allocations
-    for (alloc, addr) in genesis.alloc.iter().zip(&addresses.alloc) {
-        let status = effective_genesis_status(
-            &alloc.addr,
-            &alloc.state,
-            &genesis.fees,
-            force_fee_sink_not_participating,
-        );
-
-        let vote_id = decode_key_32(&alloc.state.vote, "vote")?;
-        let selection_id = decode_key_32(&alloc.state.sel, "sel")?;
-        let state_proof_id = decode_key_64(&alloc.state.stprf, "stprf")?;
-
-        let account = AccountData {
-            micro_algos: alloc.state.algo,
-            status,
-            vote_id,
-            selection_id,
-            state_proof_id,
-            vote_first_valid: alloc.state.vote_fst.unwrap_or(0),
-            vote_last_valid: alloc.state.vote_lst.unwrap_or(0),
-            vote_key_dilution: alloc.state.vote_kd.unwrap_or(0),
-            ..Default::default()
-        };
-
-        store.set_account(addr, account);
+    for (addr, account) in start.accounts {
+        store.set_account(&addr, account);
     }
 
     Ok(())
 }
 
-/// Parse genesis JSON string into its typed representation.
-pub fn parse_genesis_json(json_str: &str) -> Result<GenesisJson, AlgoError> {
-    serde_json::from_str(json_str).map_err(|e| AlgoError::Ledger {
-        message: format!("failed to parse genesis JSON: {e}"),
+/// The text of a genesis.json in the form of [`raw_text`], which keeps every
+/// byte of it: go reads the file as bytes and serves them at `/genesis`.
+pub fn read_genesis_text(path: &Path) -> std::io::Result<String> {
+    Ok(raw_text::encode(&std::fs::read(path)?).into_owned())
+}
+
+/// Read a genesis.json (`text` as of [`read_genesis_text`]) as go does:
+/// `protocol.DecodeJSON` into a `bookkeeping.Genesis`. A field that go does not
+/// know is refused, one that is missing is its zero value.
+pub fn parse_genesis_json(text: &str) -> Result<GenesisJson, go_codec_json::Error> {
+    let g = go_codec_json::decode_file(&raw_text::decode(text), &GENESIS)?;
+    let alloc = g["alloc"].as_array().map_or(&[][..], Vec::as_slice);
+    Ok(GenesisJson {
+        network: text_of(&g["network"]),
+        id: text_of(&g["id"]),
+        proto: text_of(&g["proto"]),
+        alloc: alloc
+            .iter()
+            .map(|a| {
+                let state = &a["state"];
+                GenesisAllocation {
+                    addr: text_of(&a["addr"]),
+                    comment: text_of(&a["comment"]),
+                    state: GenesisAccountState {
+                        onl: state["onl"].as_u64().unwrap_or_default() as u8,
+                        algo: state["algo"].as_u64().unwrap_or_default(),
+                        vote: key_of(&state["vote"]),
+                        stprf: key_of(&state["stprf"]),
+                        sel: key_of(&state["sel"]),
+                        vote_fst: state["voteFst"].as_u64().unwrap_or_default(),
+                        vote_lst: state["voteLst"].as_u64().unwrap_or_default(),
+                        vote_kd: state["voteKD"].as_u64().unwrap_or_default(),
+                    },
+                }
+            })
+            .collect(),
+        fees: text_of(&g["fees"]),
+        rwd: text_of(&g["rwd"]),
+        timestamp: g["timestamp"].as_i64().unwrap_or_default(),
+        comment: text_of(&g["comment"]),
+        devmode: g["devmode"].as_bool().unwrap_or_default(),
     })
+}
+
+/// A decoded `string`.
+fn text_of(v: &Value) -> String {
+    v.as_str().unwrap_or_default().to_string()
+}
+
+/// A decoded `[N]byte`, which is shown as the base64 of its `N` bytes.
+fn key_of<const N: usize>(v: &Value) -> [u8; N] {
+    BASE64
+        .decode(v.as_str().unwrap_or_default().as_bytes())
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .unwrap_or([0; N])
 }
 
 // ===========================================================================
@@ -280,9 +430,8 @@ pub fn canonical_encode_genesis(genesis: &GenesisJson) -> Vec<u8> {
     }
 
     // "comment" — omitempty string.
-    let comment = genesis.comment.as_deref().unwrap_or("");
-    if !comment.is_empty() {
-        fields.push(("comment", encode_str(comment)));
+    if !genesis.comment.is_empty() {
+        fields.push(("comment", encode_str(&genesis.comment)));
     }
 
     // "devmode" — omitempty bool (skip when false).
@@ -370,7 +519,7 @@ pub fn make_genesis_block(genesis: &GenesisJson) -> Result<algo_types::Block, Al
     let params =
         algo_types::consensus::consensus_params_for_version(&genesis.proto).ok_or_else(|| {
             AlgoError::Ledger {
-                message: format!("make_genesis_block: unknown protocol '{}'", genesis.proto),
+                message: format!("unsupported protocol {}", genesis.proto),
             }
         })?;
     let gh = genesis_hash(genesis);
@@ -451,8 +600,7 @@ fn encode_allocation(a: &GenesisAllocation) -> Vec<u8> {
     out.extend_from_slice(&encode_str(&a.addr));
 
     rmp::encode::write_str(&mut out, "comment").unwrap();
-    let comment = a.comment.as_deref().unwrap_or("");
-    out.extend_from_slice(&encode_str(comment));
+    out.extend_from_slice(&encode_str(&a.comment));
 
     rmp::encode::write_str(&mut out, "state").unwrap();
     out.extend_from_slice(&encode_account_state(&a.state));
@@ -470,46 +618,26 @@ fn encode_allocation(a: &GenesisAllocation) -> Vec<u8> {
 fn encode_account_state(s: &GenesisAccountState) -> Vec<u8> {
     let mut fields: Vec<(&'static str, Vec<u8>)> = Vec::new();
 
-    if s.algo != 0 {
-        let mut buf = Vec::new();
-        rmp::encode::write_uint(&mut buf, s.algo).unwrap();
-        fields.push(("algo", buf));
-    }
-    if let Some(v) = s.onl {
-        if v != 0 {
+    for (name, n) in [
+        ("algo", s.algo),
+        ("onl", u64::from(s.onl)),
+        ("voteFst", s.vote_fst),
+        ("voteKD", s.vote_kd),
+        ("voteLst", s.vote_lst),
+    ] {
+        if n != 0 {
             let mut buf = Vec::new();
-            rmp::encode::write_uint(&mut buf, v as u64).unwrap();
-            fields.push(("onl", buf));
+            rmp::encode::write_uint(&mut buf, n).unwrap();
+            fields.push((name, buf));
         }
     }
-    if let Some(b) = decode_b64_nonempty(&s.sel) {
-        fields.push(("sel", encode_bin(&b)));
-    }
-    if let Some(b) = decode_b64_nonempty(&s.stprf) {
-        fields.push(("stprf", encode_bin(&b)));
-    }
-    if let Some(b) = decode_b64_nonempty(&s.vote) {
-        fields.push(("vote", encode_bin(&b)));
-    }
-    if let Some(v) = s.vote_fst {
-        if v != 0 {
-            let mut buf = Vec::new();
-            rmp::encode::write_uint(&mut buf, v).unwrap();
-            fields.push(("voteFst", buf));
-        }
-    }
-    if let Some(v) = s.vote_kd {
-        if v != 0 {
-            let mut buf = Vec::new();
-            rmp::encode::write_uint(&mut buf, v).unwrap();
-            fields.push(("voteKD", buf));
-        }
-    }
-    if let Some(v) = s.vote_lst {
-        if v != 0 {
-            let mut buf = Vec::new();
-            rmp::encode::write_uint(&mut buf, v).unwrap();
-            fields.push(("voteLst", buf));
+    for (name, key) in [
+        ("sel", &s.sel[..]),
+        ("stprf", &s.stprf[..]),
+        ("vote", &s.vote[..]),
+    ] {
+        if key.iter().any(|&b| b != 0) {
+            fields.push((name, encode_bin(key)));
         }
     }
 
@@ -524,9 +652,12 @@ fn encode_account_state(s: &GenesisAccountState) -> Vec<u8> {
     out
 }
 
+/// A go string, any bytes, `s` in the form of [`raw_text`].
 fn encode_str(s: &str) -> Vec<u8> {
+    let bytes = raw_text::decode(s);
     let mut buf = Vec::new();
-    rmp::encode::write_str(&mut buf, s).unwrap();
+    rmp::encode::write_str_len(&mut buf, bytes.len() as u32).unwrap();
+    buf.extend_from_slice(&bytes);
     buf
 }
 
@@ -546,22 +677,6 @@ fn encode_i64(buf: &mut Vec<u8>, v: i64) {
         rmp::encode::write_uint(buf, v as u64).unwrap();
     } else {
         rmp::encode::write_sint(buf, v).unwrap();
-    }
-}
-
-/// Decode an optional base64 string into bytes, returning `None`
-/// for absent / empty / all-zero values (matches Go's omitempty for
-/// fixed-size byte arrays).
-fn decode_b64_nonempty(value: &Option<String>) -> Option<Vec<u8>> {
-    let s = value.as_ref()?;
-    if s.is_empty() {
-        return None;
-    }
-    let bytes = BASE64.decode(s.as_bytes()).ok()?;
-    if bytes.iter().all(|&b| b == 0) {
-        None
-    } else {
-        Some(bytes)
     }
 }
 
@@ -585,60 +700,14 @@ pub fn seed_account_totals_from_genesis(
     ledger: &mut crate::sqlite::SqliteLedger,
     genesis: &GenesisJson,
 ) -> Result<(), AlgoError> {
-    genesis_addresses(genesis)?;
-    let force_fee_sink_not_participating = algo_types::consensus_params_for_version(&genesis.proto)
-        .map(|p| p.force_non_participating_fee_sink)
-        .unwrap_or(false);
-
-    // Reward units per account are floor(microAlgos / RewardUnit), summed by
-    // status — go's `AccountTotals` (`AlgoCount.RewardUnits`). The per-account
-    // floor means the sum differs from total_money / RewardUnit, so it must be
-    // accumulated per account, not derived from the status totals. These feed
-    // the per-round rewards-level advance (`next_rewards_state`).
-    //
-    // RewardUnit is a fixed 1e6 microAlgos across every consensus version (go
-    // documents it must never change), so use the crate constant rather than a
-    // protocol lookup — consistent with `compute_pending_rewards`, and it avoids
-    // erroring on the placeholder protocols used in some genesis fixtures.
-    let reward_unit = crate::rewards::REWARD_UNITS;
-
-    let mut online: u64 = 0;
-    let mut offline: u64 = 0;
-    let mut not_participating: u64 = 0;
-    let mut online_ru: u64 = 0;
-    let mut offline_ru: u64 = 0;
-    let mut not_participating_ru: u64 = 0;
-    for alloc in &genesis.alloc {
-        let status = effective_genesis_status(
-            &alloc.addr,
-            &alloc.state,
-            &genesis.fees,
-            force_fee_sink_not_participating,
-        );
-        let algo = alloc.state.algo;
-        let ru = algo / reward_unit;
-        match status {
-            AccountStatus::Online => {
-                online = online.saturating_add(algo);
-                online_ru = online_ru.saturating_add(ru);
-            }
-            AccountStatus::Offline => {
-                offline = offline.saturating_add(algo);
-                offline_ru = offline_ru.saturating_add(ru);
-            }
-            AccountStatus::NotParticipating => {
-                not_participating = not_participating.saturating_add(algo);
-                not_participating_ru = not_participating_ru.saturating_add(ru);
-            }
-        }
-    }
+    let start = genesis_accounts(genesis)?;
     ledger.put_account_totals_seed(
-        online,
-        online_ru,
-        offline,
-        offline_ru,
-        not_participating,
-        not_participating_ru,
+        start.online.money,
+        start.online.reward_units,
+        start.offline.money,
+        start.offline.reward_units,
+        start.not_participating.money,
+        start.not_participating.reward_units,
     )?;
     // Issue #523: `populate_store` above ran through `LedgerStore::set_account`
     // for every allocation, which (as of #523's fix) accumulates a
@@ -654,7 +723,7 @@ pub fn seed_account_totals_from_genesis(
 impl LedgerState {
     /// Load ledger state from a genesis.json file on disk.
     pub fn from_genesis(path: &Path) -> Result<LedgerState, AlgoError> {
-        let json_str = std::fs::read_to_string(path).map_err(|e| AlgoError::Ledger {
+        let json_str = read_genesis_text(path).map_err(|e| AlgoError::Ledger {
             message: format!("failed to read genesis file {}: {e}", path.display()),
         })?;
         Self::from_genesis_json(&json_str)
@@ -665,44 +734,12 @@ impl LedgerState {
     /// Populates accounts from allocations, sets fee_sink, rewards_pool,
     /// genesis_id, and protocol version.
     pub fn from_genesis_json(json_str: &str) -> Result<LedgerState, AlgoError> {
-        let genesis = parse_genesis_json(json_str)?;
+        let genesis = parse_genesis_json(json_str).map_err(|e| AlgoError::Ledger {
+            message: format!("failed to parse genesis JSON: {e}"),
+        })?;
         let mut state = LedgerState::new();
         populate_store(&mut state, &genesis)?;
         Ok(state)
-    }
-}
-
-/// Decode an optional base64 string into a 32-byte key.
-fn decode_key_32(value: &Option<String>, field_name: &str) -> Result<Option<[u8; 32]>, AlgoError> {
-    match value {
-        None => Ok(None),
-        Some(s) if s.is_empty() => Ok(None),
-        Some(s) => {
-            let bytes = BASE64.decode(s.as_bytes()).map_err(|e| AlgoError::Ledger {
-                message: format!("invalid base64 for {field_name}: {e}"),
-            })?;
-            let arr: [u8; 32] = bytes.try_into().map_err(|v: Vec<u8>| AlgoError::Ledger {
-                message: format!("{field_name}: expected 32 bytes, got {}", v.len()),
-            })?;
-            Ok(Some(arr))
-        }
-    }
-}
-
-/// Decode an optional base64 string into a 64-byte key (state proof key).
-fn decode_key_64(value: &Option<String>, field_name: &str) -> Result<Option<[u8; 64]>, AlgoError> {
-    match value {
-        None => Ok(None),
-        Some(s) if s.is_empty() => Ok(None),
-        Some(s) => {
-            let bytes = BASE64.decode(s.as_bytes()).map_err(|e| AlgoError::Ledger {
-                message: format!("invalid base64 for {field_name}: {e}"),
-            })?;
-            let arr: [u8; 64] = bytes.try_into().map_err(|v: Vec<u8>| AlgoError::Ledger {
-                message: format!("{field_name}: expected 64 bytes, got {}", v.len()),
-            })?;
-            Ok(Some(arr))
-        }
     }
 }
 
@@ -1123,7 +1160,8 @@ mod tests {
                 for r in results {
                     r.unwrap_or_else(|e| panic!("{name}: {e}"));
                 }
-                assert_eq!(state.accounts.len(), alloc.len(), "{name}");
+                // and the fee sink, which nothing is allocated to
+                assert_eq!(state.accounts.len(), alloc.len() + 1, "{name}");
                 for (addr, algo) in alloc {
                     let addr = Address::from_algorand_string(addr).unwrap();
                     assert_eq!(state.accounts[&addr].micro_algos, *algo, "{name}");
@@ -1284,7 +1322,7 @@ mod tests {
             fees: "7777777777777777777777777777777777777777777777777774MSJUVU".to_string(),
             rwd: "7777777777777777777777777777777777777777777777777774MSJUVU".to_string(),
             timestamp: 0,
-            comment: None,
+            comment: String::new(),
             devmode: false,
         };
         let bytes = canonical_encode_genesis(&genesis);
@@ -1318,7 +1356,7 @@ mod tests {
             fees: "7777777777777777777777777777777777777777777777777774MSJUVU".to_string(),
             rwd: "7777777777777777777777777777777777777777777777777774MSJUVU".to_string(),
             timestamp: 42,
-            comment: Some("dev".to_string()),
+            comment: "dev".to_string(),
             devmode: true,
         };
         let a = canonical_encode_genesis(&genesis);

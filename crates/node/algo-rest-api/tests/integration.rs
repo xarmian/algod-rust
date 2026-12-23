@@ -1588,6 +1588,22 @@ async fn genesis_returns_200_with_json_content() {
     assert_eq!(body["network"].as_str().unwrap(), "testnet");
 }
 
+/// go keeps the file as it read it, also when it is not UTF-8.
+#[tokio::test]
+async fn genesis_is_served_byte_for_byte() {
+    let text = b"{ \"network\": \"testnet\", \"comment\": \"\xff\xc3\xa9\" }\n";
+    let mut node = MockNode::synced();
+    node.genesis_json = algo_types::raw_text::encode(text).into_owned();
+    let server = TestServer::start(node).await;
+    let resp = server
+        .client
+        .get(server.url("/genesis"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.bytes().await.unwrap(), &text[..]);
+}
+
 // ===========================================================================
 // Swagger endpoint tests
 // ===========================================================================

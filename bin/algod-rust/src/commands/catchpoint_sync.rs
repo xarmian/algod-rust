@@ -2153,7 +2153,9 @@ pub async fn run(
 
     // The catchpoint holds the state, but not whether the chain is a devmode one.
     let genesis_devmode = match genesis_path {
-        Some(path) => algo_ledger::parse_genesis_json(&std::fs::read_to_string(path)?)?.devmode,
+        Some(path) => {
+            algo_ledger::parse_genesis_json(&algo_ledger::read_genesis_text(path)?)?.devmode
+        }
         None => false,
     };
 

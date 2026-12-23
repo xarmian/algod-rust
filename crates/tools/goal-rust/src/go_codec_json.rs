@@ -21,9 +21,7 @@
 //! The Go answer types goal decodes with go-codec's JSON decoder (issue
 //! #2466); the decoder itself is [`algo_codec::go_codec_json`].
 
-pub use algo_codec::go_codec_json::{
-    decode, decode_file, decode_guarded, decode_reading, Error, Field, Ty,
-};
+pub use algo_codec::go_codec_json::{decode, decode_guarded, decode_reading, Error, Field, Ty};
 
 // ---- the Go types goal reads ----------------------------------------------
 
@@ -393,50 +391,13 @@ pub static PENDING_TRANSACTION: Ty = Ty::Struct(&[
     Field("txn", Ty::Map(&Ty::Str, &Ty::Any)),
 ]);
 
-/// `bookkeeping.Genesis`, its `GenesisAllocation`s and their
-/// `GenesisAccountData`, fields in go's order.
-const GENESIS: Ty = Ty::Struct(&[
-    Field("id", Ty::Str),
-    Field("network", Ty::Str),
-    Field("proto", Ty::Str),
-    Field(
-        "alloc",
-        Ty::Slice(
-            &Ty::Struct(&[
-                Field("addr", Ty::Str),
-                Field("comment", Ty::Str),
-                Field(
-                    "state",
-                    Ty::Struct(&[
-                        Field("onl", Ty::U8),
-                        Field("algo", Ty::U64),
-                        Field("vote", Ty::ByteArray(32)),
-                        Field("stprf", Ty::ByteArray(64)),
-                        Field("sel", Ty::ByteArray(32)),
-                        Field("voteFst", Ty::U64),
-                        Field("voteLst", Ty::U64),
-                        Field("voteKD", Ty::U64),
-                    ]),
-                ),
-            ]),
-            "[]bookkeeping.GenesisAllocation",
-        ),
-    ),
-    Field("rwd", Ty::Str),
-    Field("fees", Ty::Str),
-    Field("timestamp", Ty::I64),
-    Field("comment", Ty::Str),
-    Field("devmode", Ty::Bool),
-]);
-
 /// The genesis ID (`<network>-<id>`) go's `goal` reads from a `genesis.json`
 /// holding `text` (`protocol.DecodeJSON` into a `bookkeeping.Genesis`), or
 /// go's error text, in the form of [`algo_types::raw_text`].
 pub fn decode_genesis_id(text: &[u8]) -> Result<String, String> {
-    let genesis = decode_file(text, &GENESIS)
+    let genesis = algo_ledger::parse_genesis_json(&algo_types::raw_text::encode(text))
         .map_err(|e| algo_types::raw_text::encode(&e.to_bytes()).into_owned())?;
-    let field = |k: &str| genesis[k].as_str().unwrap_or("").to_string();
-    Ok(format!("{}-{}", field("network"), field("id")))
+    Ok(format!("{}-{}", genesis.network, genesis.id))
 }
 
 #[cfg(test)]
