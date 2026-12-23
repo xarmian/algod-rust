@@ -84,8 +84,8 @@ so the tables below never drift from what `main` actually covers.
 |---|---|---|
 | `matched-1:1` | 1,356 | 39% |
 | `matched-1:many` | 1,050 | 30% |
-| `out-of-scope` | 729 | 21% |
-| `matched-many:1` | 329 | 9% |
+| `out-of-scope` | 731 | 21% |
+| `matched-many:1` | 327 | 9% |
 | `partial` | 3 | 0% |
 | `not-implemented` | 0 | 0% |
 | `missing-test` | 0 | 0% |
@@ -106,7 +106,7 @@ were triaged into tracked issues.
 | Transactions core (`data/transactions`) | [parity_txn_core.md](phase17/parity_txn_core.md) | 208 | 104 | 40 | 44 | 0 | 0 | 0 | 20 |
 | Ledger core (`ledger`, `ledger/eval`, `ledger/apply`, `ledger/ledgercore`, `ledger/store`, `ledger/encoded`) | [parity_ledger_core.md](phase17/parity_ledger_core.md) | 511 | 56 | 183 | 62 | 0 | 0 | 0 | 210 |
 | Ledger simulation (`ledger/simulation`) | [parity_ledger_sim.md](phase17/parity_ledger_sim.md) | 70 | 37 | 32 | 0 | 0 | 0 | 0 | 1 |
-| Agreement protocol (`agreement`) | [parity_agreement.md](phase17/parity_agreement.md) | 358 | 168 | 78 | 98 | 3 | 0 | 0 | 11 |
+| Agreement protocol (`agreement`) | [parity_agreement.md](phase17/parity_agreement.md) | 358 | 168 | 78 | 96 | 3 | 0 | 0 | 13 |
 | e2e integration (`test/e2e-go`) | [parity_e2e.md](phase17/parity_e2e.md) | 195 | 79 | 46 | 3 | 0 | 0 | 0 | 67 |
 | Networking (`network`, `network/p2p`, ...) | [parity_network.md](phase17/parity_network.md) | 299 | 143 | 103 | 12 | 0 | 0 | 0 | 41 |
 | Crypto (`crypto`, `crypto/stateproof`, ...) | [parity_crypto.md](phase17/parity_crypto.md) | 303 | 164 | 49 | 25 | 0 | 0 | 0 | 65 |
@@ -117,5 +117,5 @@ were triaged into tracked issues.
 | Tools/CLI (`tools/*`, `cmd/*`, ...) | [parity_tools_cmd.md](phase17/parity_tools_cmd.md) | 194 | 75 | 17 | 12 | 0 | 0 | 0 | 90 |
 | Logging (`logging/*`) | [parity_logging.md](phase17/parity_logging.md) | 41 | 0 | 0 | 0 | 0 | 0 | 0 | 41 |
 | Catchup (`catchup`) | [parity_catchup.md](phase17/parity_catchup.md) | 57 | 31 | 22 | 0 | 0 | 0 | 0 | 4 |
-| **Total** | | **3,467** | **1356** | **1050** | **329** | **3** | **0** | **0** | **729** |
+| **Total** | | **3,467** | **1356** | **1050** | **327** | **3** | **0** | **0** | **731** |
 

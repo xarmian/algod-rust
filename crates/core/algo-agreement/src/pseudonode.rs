@@ -311,8 +311,8 @@ where
     ///
     /// Mirrors Go's `asyncPseudonode.loadRoundParticipationKeys`.
     fn load_round_participation_keys(&mut self, vote_round: Round) -> &[ParticipationRecord] {
-        // If we've already loaded keys for this round, return the cached copy.
-        if self.participation_keys_round == vote_round && !self.participation_keys.is_empty() {
+        // Loaded for this round already, even if there were none.
+        if self.participation_keys_round == vote_round {
             return &self.participation_keys;
         }
 
@@ -1170,18 +1170,6 @@ mod tests {
     //   and `make_votes_gracefully_skips_all_failing_accounts_at_scale`.
     // * **Event-shape happy path** (Go lines 196-232) needs real keys and is in
     //   `tests/pseudonode_test.rs`.
-    // * **`participationKeys = nil` retention** (Go test lines 432-436):
-    //   the Go test relies on `nil` vs empty-slice distinction to verify
-    //   that clearing `participationKeys` is NOT re-populated on a
-    //   subsequent call with the same round. Rust's cache check
-    //   `participation_keys_round == vote_round && !participation_keys
-    //   .is_empty()` intentionally reloads when the cache is empty —
-    //   making this a Rust-specific behavior divergence that is safer
-    //   than the Go semantics (no risk of running with a mysteriously
-    //   empty cache).
-    //
-    // The four ported scenarios together cover the portion of the Go
-    // test file that maps onto the Rust API surface.
 
     /// Proxy KeyManager that captures every call to `voting_keys` so
     /// tests can assert the arguments the pseudonode passes in. Mirrors
@@ -1264,9 +1252,7 @@ mod tests {
         // Go's "check that participationKeysRound is preserved" assertion
         // at pseudonode_test.go:429-430 — without it, a regression that
         // re-fetches keys on every call would still pass the populate
-        // check above. Mirrors Go test lines 432-435 (cache-keep
-        // semantics) modulo the documented divergence on the
-        // `participationKeys = nil` retention edge case.
+        // check above.
         let _reloaded = pn.load_round_participation_keys(Round(1));
         assert_eq!(
             pn.keys.calls().len(),
@@ -1274,6 +1260,11 @@ mod tests {
             "second load with same round must hit cache, not re-invoke voting_keys",
         );
         assert_eq!(pn.participation_keys_round, Round(1));
+
+        // Go test lines 432-436: no keys are kept as the answer, too.
+        pn.participation_keys = Vec::new();
+        assert!(pn.load_round_participation_keys(Round(1)).is_empty());
+        assert_eq!(pn.keys.calls().len(), 1);
     }
 
     /// Go test lines 438-442 ("check that it's being updated when asked
