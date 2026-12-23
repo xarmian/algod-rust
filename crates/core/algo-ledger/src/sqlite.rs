@@ -8612,12 +8612,6 @@ impl SqliteLedger {
         Some(root)
     }
 
-    /// How many recent rounds of undo data (pre-images, issue #2148) this
-    /// store retains for `simulate` at a past round; `0` = none.
-    pub fn undo_window(&self) -> u64 {
-        self.undo.window()
-    }
-
     /// The estimated bytes and the number of rounds of undo data retained.
     pub fn undo_retained(&self) -> (usize, usize) {
         self.undo.retained()

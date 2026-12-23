@@ -398,30 +398,6 @@ impl ParticipationStore {
         Ok(records)
     }
 
-    /// Get a participation record (metadata only) for a specific round.
-    ///
-    /// Returns `None` if the key is not found or the round is outside the
-    /// valid range.
-    ///
-    /// For a full `Participation` with signing-capable voting secrets, use
-    /// [`get_for_round`](Self::get_for_round) instead.
-    pub fn get_record_for_round(
-        &self,
-        id: &ParticipationID,
-        round: Round,
-    ) -> Result<Option<ParticipationRecord>, rusqlite::Error> {
-        let sql = format!(
-            "{SELECT_RECORDS} WHERE k.participationID = ?1 AND k.firstValidRound <= ?2 AND k.lastValidRound >= ?2"
-        );
-        self.conn
-            .query_row(
-                &sql,
-                params![id.0.as_slice(), round.0 as i64],
-                Self::scan_record,
-            )
-            .optional()
-    }
-
     /// Get a full `Participation` (with signing-capable voting secrets) for a
     /// specific round.
     ///
@@ -1597,36 +1573,6 @@ mod tests {
     }
 
     #[test]
-    fn get_record_for_round_within_range() {
-        let store = ParticipationStore::open_in_memory().unwrap();
-        let part = make_test_participation(1, 100, 200, 10);
-        let id = store.insert(&part).unwrap();
-
-        let result = store.get_record_for_round(&id, Round(150)).unwrap();
-        assert!(result.is_some());
-        let r = result.unwrap();
-        assert_eq!(r.account, Address([1u8; 32]));
-        assert_eq!(r.first_valid, Round(100));
-        assert_eq!(r.last_valid, Round(200));
-    }
-
-    #[test]
-    fn get_record_for_round_outside_range() {
-        let store = ParticipationStore::open_in_memory().unwrap();
-        let part = make_test_participation(1, 100, 200, 10);
-        let id = store.insert(&part).unwrap();
-
-        assert!(store
-            .get_record_for_round(&id, Round(50))
-            .unwrap()
-            .is_none());
-        assert!(store
-            .get_record_for_round(&id, Round(250))
-            .unwrap()
-            .is_none());
-    }
-
-    #[test]
     fn insert_duplicate_participation_id_fails() {
         let store = ParticipationStore::open_in_memory().unwrap();
         let part = make_test_participation(1, 100, 200, 10);
@@ -1833,8 +1779,6 @@ mod tests {
 
     #[test]
     fn voting_keys_for_round_filtering() {
-        use super::super::KeyManager;
-
         let store = ParticipationStore::open_in_memory().unwrap();
 
         // Key valid for rounds 100-200.
@@ -1846,17 +1790,17 @@ mod tests {
         store.insert(&p2).unwrap();
 
         // Round 150 should only match p1.
-        let keys = store.voting_keys_for_round(Round(150)).unwrap();
+        let keys = store.get_for_voting_round(Round(150)).unwrap();
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].account, Address([1u8; 32]));
 
         // Round 350 should only match p2.
-        let keys = store.voting_keys_for_round(Round(350)).unwrap();
+        let keys = store.get_for_voting_round(Round(350)).unwrap();
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].account, Address([2u8; 32]));
 
         // Round 250 matches neither.
-        let keys = store.voting_keys_for_round(Round(250)).unwrap();
+        let keys = store.get_for_voting_round(Round(250)).unwrap();
         assert!(keys.is_empty());
     }
 

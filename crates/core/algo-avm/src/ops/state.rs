@@ -1361,9 +1361,6 @@ mod tests {
                 })
         }
 
-        fn is_app_mode(&self) -> bool {
-            true
-        }
         fn current_app_id(&self) -> u64 {
             self.app_id
         }

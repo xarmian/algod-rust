@@ -516,7 +516,6 @@ mod tests {
         assert!(ctx.itxn_begin().is_err());
 
         // Not app mode.
-        assert!(!ctx.is_app_mode());
     }
 
     // ---- "effects" field rejection in Signature mode ----

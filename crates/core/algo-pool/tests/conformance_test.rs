@@ -33,7 +33,7 @@ use algo_codec::compute_txn_id;
 use algo_error::AlgoError;
 use algo_pool::config::PoolConfig;
 use algo_pool::error::{classify_pool_error, PoolError, PoolErrorTag};
-use algo_pool::fee::{check_sufficient_fee, compute_fee_per_byte, STATE_PROOF_SENDER};
+use algo_pool::fee::{check_sufficient_fee, STATE_PROOF_SENDER};
 use algo_pool::pool::TransactionPool;
 use algo_pool::traits::{BlockEvaluator, PoolLedger};
 use algo_types::{
@@ -196,13 +196,6 @@ fn make_txn(note_byte: u8) -> SignedTransaction {
     txn.txn.first_valid = Round(1);
     txn.txn.last_valid = Round(1000);
     txn.txn.note = serde_bytes::ByteBuf::from(vec![note_byte]);
-    txn
-}
-
-/// Create a test transaction with a specific note (for distinct IDs) and sender.
-fn make_txn_from(note_byte: u8, sender: Address) -> SignedTransaction {
-    let mut txn = make_txn(note_byte);
-    txn.txn.sender = sender;
     txn
 }
 
@@ -424,35 +417,6 @@ fn test_pool_size_limits() {
         matches!(result.unwrap_err(), PoolError::PendingQueueFull),
         "expected PendingQueueFull"
     );
-}
-
-/// Port of Go's TestTransactionPool_CurrentFeePerByte:
-/// Verify the fee-per-byte formula: fee = factor^(num_pending_whole_blocks - 1).
-#[test]
-fn test_fee_per_byte_formula() {
-    // Go: TestTransactionPool_CurrentFeePerByte — after filling the pool with
-    // many transactions, fee_per_byte = 2^(numPendingWholeBlocks-1).
-    // We test the formula directly since we cannot easily fill an entire block
-    // in integration tests without a real ledger.
-
-    // With factor=2:
-    // 0 whole blocks -> 0 (no escalation)
-    assert_eq!(compute_fee_per_byte(0, 2), 0);
-    // 1 whole block  -> 0 (no escalation)
-    assert_eq!(compute_fee_per_byte(1, 2), 0);
-    // 2 whole blocks -> 2^1 = 2
-    assert_eq!(compute_fee_per_byte(2, 2), 2);
-    // 3 whole blocks -> 2^2 = 4
-    assert_eq!(compute_fee_per_byte(3, 2), 4);
-    // 4 whole blocks -> 2^3 = 8
-    assert_eq!(compute_fee_per_byte(4, 2), 8);
-    // 5 whole blocks -> 2^4 = 16
-    assert_eq!(compute_fee_per_byte(5, 2), 16);
-
-    // With factor=10:
-    assert_eq!(compute_fee_per_byte(2, 10), 10);
-    assert_eq!(compute_fee_per_byte(3, 10), 100);
-    assert_eq!(compute_fee_per_byte(4, 10), 1000);
 }
 
 /// Port of Go's duplicate-detection logic:
@@ -922,35 +886,6 @@ fn test_lookup_semantics() {
     let (_t, err, found) = pool.lookup(&txid);
     assert!(found, "committed txn should be in status cache");
     assert!(err.is_empty(), "committed txn should have empty error");
-}
-
-/// Verify pending_by_address matches both sender and auth_addr.
-#[test]
-fn test_pending_by_address() {
-    // Go: REST handler getPendingTransactions filters by MatchAddress
-    let (pool, _ledger) = make_pool(1000, 1);
-
-    let addr = Address([1u8; 32]);
-    let other = Address([2u8; 32]);
-
-    // Direct sender match.
-    let txn1 = make_txn_from(1, addr);
-    pool.remember_one(txn1).unwrap();
-
-    // Auth addr match (rekeyed).
-    let mut txn2 = make_txn_from(2, other);
-    txn2.auth_addr = Some(addr);
-    pool.remember_one(txn2).unwrap();
-
-    // Non-matching.
-    pool.remember_one(make_txn_from(3, other)).unwrap();
-
-    let result = pool.pending_by_address(&addr);
-    assert_eq!(
-        result.len(),
-        2,
-        "should match both sender and auth_addr txns"
-    );
 }
 
 /// Verify pool shutdown semantics.

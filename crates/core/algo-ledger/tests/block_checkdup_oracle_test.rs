@@ -216,7 +216,7 @@ fn proposal_validator_rejects_like_go_validate() {
 }
 
 /// The validator exactly as `participate.rs` wires it for agreement
-/// (`algo_ledger::agreement_block_validator`, a `PayoutCheckingValidator`
+/// (`algo_ledger::agreement_block_validator_with_cache`, a `PayoutCheckingValidator`
 /// around the `BlockValidatorBridge`). It includes the in-group lease conflict
 /// (#2129), which no stateless check rejects. The go-signed blocks
 /// pass the stateless checks, then go's `checkDup` rejects them.
@@ -226,11 +226,12 @@ fn agreement_validator_wiring_rejects_like_go_validate() {
     let block1 = block(&o.block1);
     let ledger = Arc::new(Mutex::new(sqlite(&o)));
     // The function the node's `participate` command assembles.
-    let validator = algo_ledger::agreement_block_validator(
+    let validator = algo_ledger::agreement_block_validator_with_cache(
         o.genesis_id.clone(),
         b64(&o.genesis_hash).try_into().expect("genesis hash"),
         Some(block1.timestamp),
         ledger,
+        Arc::new(algo_validate::VerifiedTransactionCache::new(100)),
     );
     for sc in &o.scenarios {
         match validator.validate(&block(&sc.block)).map(|_| ()) {

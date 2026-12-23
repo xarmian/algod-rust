@@ -4020,6 +4020,13 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
     }
 }
 
+#[cfg(test)]
+impl<L: LedgerStore> LedgerAvmContext<'_, L> {
+    fn num_inner_txns(&self) -> usize {
+        self.inner_txns.iter().map(|g| g.len()).sum()
+    }
+}
+
 impl<L: LedgerStore> LedgerAvmContext<'_, L> {
     /// Roll the store back to `snapshot` after an inner group failed, and
     /// drop every asset/app the group created that the snapshot could not
@@ -7080,15 +7087,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         self.stxn_field(&last_group[group_index], field, array_index, group_index)
     }
 
-    fn num_inner_txns(&self) -> usize {
-        self.inner_txns.iter().map(|g| g.len()).sum()
-    }
-
     // ---- Execution mode / identity ----
-
-    fn is_app_mode(&self) -> bool {
-        self.app_mode
-    }
 
     // An Application-mode program's own transaction is, by construction, an
     // `ApplicationCallTx`, which unconditionally raises go-algorand's
@@ -11463,7 +11462,7 @@ mod tests {
         let mut store = LedgerState::new();
         let ctx = make_context(&mut store, vec![txn]);
 
-        assert!(ctx.is_app_mode());
+        assert!(ctx.app_mode);
         assert_eq!(ctx.current_app_id(), 42);
         assert_eq!(ctx.program_hash(), [2u8; 32]);
     }

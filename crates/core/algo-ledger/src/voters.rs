@@ -55,7 +55,7 @@
 //!   `eval.validate` branch);
 //! - the network-wide *running* total-online-stake tracker go maintains
 //!   independently of any single top-N query (`onlineAccounts.onlineTotalsEx`).
-//!   [`build_voters_tree`]'s returned `total_weight` is only the sum of the
+//!   [`build_voters_tree_and_participants`]'s returned `total_weight` is only the sum of the
 //!   *selected* top-N participants' rewards-adjusted balances, which
 //!   under-counts go's `StateProofOnlineTotalWeight` whenever more than `n`
 //!   accounts are online -- callers must not treat it as a drop-in
@@ -215,8 +215,8 @@ fn create_state_proof_participant(state_proof_id: [u8; 64], weight: u64) -> cryp
 /// go's `votersForRound.LoadTree` (`ledger/ledgercore/votersForRound.go:122`)
 /// -- the `basics.Participant` array construction half only (see
 /// [`commit_participants`] for the vector-commitment tree half, and
-/// [`build_voters_tree`]/[`build_voters_tree_and_participants`] for callers
-/// that need both).
+/// [`build_voters_tree_and_participants`] for callers that need
+/// both).
 ///
 /// `rewards_level` is the block header's `RewardsLevel` at the snapshot
 /// round (go: `hdr.RewardsLevel`); `reward_unit` is `params.RewardUnit`.
@@ -228,7 +228,7 @@ fn create_state_proof_participant(state_proof_id: [u8; 64], weight: u64) -> cryp
 /// order (index == vector-commitment array position), matching `selected`'s
 /// order.
 ///
-/// Split out from [`build_voters_tree`] by issue #912: a state-proof
+/// Split out from [`build_voters_tree_and_participants`] by issue #912: a state-proof
 /// signing/proving daemon needs the participant array itself (to rebuild a
 /// `stateproof::Prover`), not just the commitment root -- see
 /// `algo_ledger::voters_tracker::record_voters_snapshot`, which persists
@@ -290,24 +290,8 @@ pub fn commit_participants(
 /// go's `votersForRound.LoadTree` (`ledger/ledgercore/votersForRound.go:122`):
 /// turn a selected top-N account slice (already in commitment order -- see
 /// [`select_top_online_accounts`]) into the `basics.Participant` array and
-/// build the vector-commitment Merkle tree over it.
-///
-/// Returns `(root, total_weight)` only -- see
-/// [`build_voters_tree_and_participants`] for a variant that also returns
-/// the participant array itself (needed to persist a full voters snapshot,
-/// issue #912).
-pub fn build_voters_tree(
-    selected: &[OnlineAccountCandidate],
-    rewards_level: u64,
-    reward_unit: u64,
-) -> Result<(Vec<u8>, u64), VotersError> {
-    let (root, total_weight, _participants) =
-        build_voters_tree_and_participants(selected, rewards_level, reward_unit)?;
-    Ok((root, total_weight))
-}
-
-/// Like [`build_voters_tree`], but also returns the constructed
-/// `Vec<Participant>` array itself -- the shape
+/// build the vector-commitment Merkle tree over it. Returns the root, the
+/// total weight and the array itself -- the shape
 /// `algo_ledger::voters_tracker::record_voters_snapshot` needs to persist a
 /// full voters snapshot (issue #912), not just its compact commitment.
 pub fn build_voters_tree_and_participants(
@@ -395,6 +379,15 @@ mod tests {
     use super::*;
 
     const REWARD_UNIT: u64 = 1_000_000;
+
+    fn build_voters_tree(
+        selected: &[OnlineAccountCandidate],
+        rewards_level: u64,
+        reward_unit: u64,
+    ) -> Result<(Vec<u8>, u64), VotersError> {
+        build_voters_tree_and_participants(selected, rewards_level, reward_unit)
+            .map(|(root, weight, _)| (root, weight))
+    }
 
     fn addr(byte: u8) -> Address {
         Address([byte; 32])
@@ -632,19 +625,7 @@ mod tests {
     // ── build_voters_tree_and_participants / codec (issue #912) ────────
 
     #[test]
-    fn build_voters_tree_and_participants_matches_build_voters_tree() {
-        let a = candidate(addr(1), 5_000_000);
-        let b = candidate(addr(2), 3_000_000);
-        let (root, weight) = build_voters_tree(&[a.clone(), b.clone()], 0, REWARD_UNIT).unwrap();
-        let (root2, weight2, participants) =
-            build_voters_tree_and_participants(&[a, b], 0, REWARD_UNIT).unwrap();
-        assert_eq!(root, root2, "must produce the identical commitment root");
-        assert_eq!(weight, weight2);
-        assert_eq!(participants.len(), 2);
-    }
-
-    #[test]
-    fn commit_participants_rebuilds_the_same_root_as_build_voters_tree() {
+    fn commit_participants_rebuilds_the_same_root() {
         // The whole point of persisting only the participant array (issue
         // #912) rather than the tree itself: rebuilding the tree from the
         // persisted array must reproduce the exact root computed at

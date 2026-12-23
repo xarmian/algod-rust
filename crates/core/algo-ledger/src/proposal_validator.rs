@@ -96,22 +96,10 @@ pub fn payout_check_fallbacks() -> u64 {
 /// runs: the stateless validation has no lease check of its own (go has none,
 /// issue #2129), so an in-block lease or txid conflict is rejected here, by
 /// go's `checkDup` (issue #2127, PR #2128), before the node votes.
-pub fn agreement_block_validator(
-    genesis_id: String,
-    genesis_hash: [u8; 32],
-    prev_timestamp: Option<i64>,
-    ledger: Arc<Mutex<SqliteLedger>>,
-) -> PayoutCheckingValidator<algo_agreement::BlockValidatorBridge> {
-    PayoutCheckingValidator::new(
-        algo_agreement::BlockValidatorBridge::new(genesis_id, genesis_hash, prev_timestamp),
-        ledger,
-    )
-}
-
-/// [`agreement_block_validator`] sharing the node's verified-transaction
-/// cache, so the transactions of a proposal that the pool already verified
-/// are not verified again (go: `ledger/eval` `GetUnverifiedTransactionGroups`,
-/// issue #2344).
+///
+/// It shares the node's verified-transaction cache, so the transactions of a
+/// proposal that the pool already verified are not verified again (go:
+/// `ledger/eval` `GetUnverifiedTransactionGroups`, issue #2344).
 pub fn agreement_block_validator_with_cache(
     genesis_id: String,
     genesis_hash: [u8; 32],

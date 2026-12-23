@@ -239,17 +239,6 @@ pub fn pending_info(txn: &serde_json::Value) -> algo_rest_client::PendingTxnInfo
     }
 }
 
-/// [`wait_for_commit`], the committed transaction as a
-/// [`algo_rest_client::PendingTxnInfo`].
-pub fn wait_for_commit_info(
-    rt: &tokio::runtime::Runtime,
-    algod: &AlgodClient,
-    txid: &str,
-    last_valid: u64,
-) -> Result<algo_rest_client::PendingTxnInfo, String> {
-    wait_for_commit(rt, algod, txid, last_valid).map(|t| pending_info(&t))
-}
-
 /// go's `reportInfof`: the text on stdout.
 fn report_info(msg: &str) {
     use std::io::Write as _;

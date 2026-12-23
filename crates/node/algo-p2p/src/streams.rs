@@ -105,34 +105,6 @@ impl fmt::Display for DispatchError {
 
 impl std::error::Error for DispatchError {}
 
-/// A single protocol-ID-to-handler registration. Go: one element of the
-/// `StreamHandlers` slice `makeStreamManager` is constructed with.
-#[derive(Clone)]
-pub struct HandlerEntry<H> {
-    pub protocol: StreamProtocol,
-    pub handler: H,
-}
-
-/// The set of protocol handlers a [`StreamManager`] dispatches against. Go:
-/// `StreamHandlers` (`[]struct{ ProtoID protocol.ID; Handler StreamHandler }`).
-pub type StreamHandlers<H> = Vec<HandlerEntry<H>>;
-
-/// First-match lookup of the handler registered for `protocol`.
-///
-/// Go: `streamManager.dispatch`'s handler-table scan (this function returns
-/// the matched handler rather than invoking it, since a real handler
-/// invocation is async I/O this transport-agnostic module deliberately
-/// doesn't own — see this module's doc comment).
-pub fn find_handler<'a, H>(
-    handlers: &'a [HandlerEntry<H>],
-    protocol: &StreamProtocol,
-) -> Option<&'a H> {
-    handlers
-        .iter()
-        .find(|entry| &entry.protocol == protocol)
-        .map(|entry| &entry.handler)
-}
-
 /// Go: `streamManager.Connected`'s ordering rule — `if localPeer >
 /// remotePeer { ignore }`. Of the two ends of a connection, only the
 /// numerically lower `PeerId` opens the outbound stream that will carry the
@@ -589,33 +561,8 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // find_handler / dispatch-by-protocol
+    // dispatch errors
     // -----------------------------------------------------------------
-
-    #[test]
-    fn find_handler_matches_registered_protocol() {
-        let handlers: StreamHandlers<&str> = vec![
-            HandlerEntry {
-                protocol: StreamProtocol::new("/algorand-ws/1.0.0"),
-                handler: "v1",
-            },
-            HandlerEntry {
-                protocol: StreamProtocol::new("/algorand-ws/2.2.0"),
-                handler: "v22",
-            },
-        ];
-        let found = find_handler(&handlers, &StreamProtocol::new("/algorand-ws/2.2.0"));
-        assert_eq!(found, Some(&"v22"));
-    }
-
-    #[test]
-    fn find_handler_returns_none_for_unregistered_protocol() {
-        let handlers: StreamHandlers<&str> = vec![HandlerEntry {
-            protocol: StreamProtocol::new("/algorand-ws/1.0.0"),
-            handler: "v1",
-        }];
-        assert!(find_handler(&handlers, &StreamProtocol::new("/other/1.0.0")).is_none());
-    }
 
     #[test]
     fn no_handler_error_matches_go_message_shape() {

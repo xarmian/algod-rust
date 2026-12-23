@@ -140,9 +140,7 @@ pub use catchup_service::{
     BlockFetcher, CatchupConfig, CatchupLedger, CatchupService, FetchError, FetchedBlockCert,
     InitialSyncHook,
 };
-pub use proposal_validator::{
-    agreement_block_validator, agreement_block_validator_with_cache, PayoutCheckingValidator,
-};
+pub use proposal_validator::{agreement_block_validator_with_cache, PayoutCheckingValidator};
 pub use state_delta::{
     AccountBaseData, AccountDeltas, AccountTotals, AlgoCount, AppLocalStateDelta, AppParamsDelta,
     AppResourceRecord, AssetHoldingDelta, AssetParamsDelta, AssetResourceRecord, BalanceRecord,

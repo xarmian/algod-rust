@@ -186,13 +186,11 @@ fn stress_concurrent_remember() {
     );
 }
 
-/// Readers (pending_by_address, lookup) running concurrently with writers (remember).
+/// Readers (pending_tx_groups, lookup) running concurrently with writers (remember).
 /// Verifies no deadlocks or panics.
 #[test]
 fn stress_concurrent_read_write() {
     let (pool, _ledger) = make_pool(50_000, 1);
-    let addr = Address([1u8; 32]);
-
     let num_writers = 4;
     let num_readers = 4;
     let ops_per_thread = 200;
@@ -215,13 +213,13 @@ fn stress_concurrent_read_write() {
         }));
     }
 
-    // Reader threads: query pending_by_address and lookup.
+    // Reader threads: query pending_tx_groups and lookup.
     for _t in 0..num_readers {
         let pool = pool.clone();
         handles.push(thread::spawn(move || {
             for i in 0..ops_per_thread {
-                // pending_by_address read.
-                let _result = pool.pending_by_address(&addr);
+                // pending_tx_groups read.
+                let _result = pool.pending_tx_groups();
 
                 // lookup read.
                 let fake_txid = algo_types::Digest([i as u8; 32]);
@@ -344,7 +342,7 @@ fn stress_concurrent_shutdown() {
 }
 
 /// Multiple threads doing a mix of remember, on_new_block, lookup,
-/// pending_by_address, pending_count, pending_tx_groups, and test.
+/// pending_count, pending_tx_groups, and test.
 /// This is the kitchen-sink stress test.
 #[test]
 fn stress_mixed_operations() {
@@ -373,9 +371,8 @@ fn stress_mixed_operations() {
                         let _ = pool.lookup(&fake_txid);
                     }
                     2 => {
-                        // pending_by_address
-                        let addr = Address([t as u8; 32]);
-                        let _ = pool.pending_by_address(&addr);
+                        // pending_tx_groups
+                        let _ = pool.pending_tx_groups();
                     }
                     3 => {
                         // pending_count + pending_tx_ids

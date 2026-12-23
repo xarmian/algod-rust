@@ -1249,37 +1249,14 @@ pub fn logicsig_group_size(group: &[SignedTransaction]) -> u64 {
     total
 }
 
-/// Verify that the pooled LogicSig size for a group does not exceed the limit.
-///
-/// Called when `EnableLogicSigSizePooling` is true (v40+). The total available
-/// pool is `group_size * LogicSigMaxSize`.
-pub fn verify_group_logicsig_size(
-    group: &[SignedTransaction],
-    consensus: &ConsensusParams,
-) -> Result<(), AlgoError> {
-    let pooled_size = logicsig_group_size(group);
-    let max_pooled = group.len() as u64 * consensus.logic_sig_max_size;
-    if pooled_size > max_pooled {
-        return Err(AlgoError::Validation {
-            message: format!(
-                "txgroup had {pooled_size} bytes of LogicSigs, more than the available pool of {max_pooled} bytes"
-            ),
-        });
-    }
-    Ok(())
-}
-
 /// Group-level LogicSig size check (Go: `verify.logicSigGroupSizeCheck`,
-/// `data/transactions/verify/txn.go`, v5.0.0-stable). Replaces
-/// [`verify_group_logicsig_size`]'s flat total-byte pool (which unconditionally
-/// pools *both* program and arg bytes) with version-aware behavior:
+/// `data/transactions/verify/txn.go`, v5.0.0-stable):
 ///
 /// - A LogicSig with no program but non-empty other fields (msig/args/lmsig)
 ///   is rejected once `TxnSizePricingEnabled()` (v42+, `per_byte_txn_surcharge
 ///   != 0`) — an "orphan" LogicSig can no longer carry unpriced content.
 /// - Before size pricing, the *entire* pooled size (program + args) must fit
-///   `len(group) * LogicSigMaxSize` — this is the same check
-///   [`verify_group_logicsig_size`] performs, now folded in here.
+///   `len(group) * LogicSigMaxSize`.
 /// - Once size pricing is enabled, program bytes are billed via
 ///   [`crate::fee::logic_sig_program_fee_contribution`] instead of pool-capped,
 ///   so only LogicSig *args* remain subject to the pool.

@@ -734,15 +734,19 @@ mod tests {
             }
         }
 
+        // The next test, in its own process, may take 8080 for a moment after
+        // the probe: only a port that is still free counts as passed over.
         let requested = SocketAddr::from((host, 0));
-        let listener = bind_listener(requested)
-            .await
-            .expect("bind_listener must succeed");
-        assert_eq!(
-            listener.local_addr().unwrap(),
-            probe_addr,
-            "port 0 must fall back to port 8080 when it's free"
-        );
+        for _ in 0..100 {
+            let listener = bind_listener(requested)
+                .await
+                .expect("bind_listener must succeed");
+            if listener.local_addr().unwrap() == probe_addr {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("port 0 must fall back to port 8080 when it's free");
     }
 
     /// TDD anchor for issue #953, mirroring go-algorand's

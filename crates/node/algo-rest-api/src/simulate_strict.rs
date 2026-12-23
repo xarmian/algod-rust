@@ -35,14 +35,13 @@
 //! failed to decode object: json decode error [pos 1]: only encoded map or array can be decoded into a struct
 //! ```
 //!
-//! JSON bodies are a separate go path with their own offsets and are not
-//! handled here (see #1971). They are decoded here only in go's JSON form
-//! (see [`parse_json_request`], issue #1972).
+//! JSON bodies are a separate go path with their own offsets, see
+//! [`go_json_decode_request`].
 
 use algo_types::{without_msgp_checks, SignedTransaction};
 use rmpv::Value;
 
-use crate::json_scan::{parse_ordered, Member, Node};
+use crate::json_scan::Node;
 
 /// go's response for a msgpack simulate body that its strict msgpack decode rejects.
 pub const GO_MSGPACK_REJECTION: &str = "failed to decode object: json decode error [pos 1]: only encoded map or array can be decoded into a struct";
@@ -401,211 +400,6 @@ pub fn json_to_msgpack(node: &Node, key: &str, parent: &str) -> Option<Value> {
         )),
         scalar => scalar_to_value(scalar, key, parent),
     }
-}
-
-/// Where a key's bytes end in an encoded transaction, and where that key sits
-/// in the JSON text, to turn the strict reader's byte offset into go's JSON one.
-struct KeyMark {
-    end: usize,
-    after_colon: usize,
-    key: String,
-}
-
-fn write_len(out: &mut Vec<u8>, n: usize, fix: u8, b16: u8, b32: u8) {
-    if n < 16 {
-        out.push(fix | n as u8);
-    } else if n <= u16::MAX as usize {
-        out.push(b16);
-        out.extend_from_slice(&(n as u16).to_be_bytes());
-    } else {
-        out.push(b32);
-        out.extend_from_slice(&(n as u32).to_be_bytes());
-    }
-}
-
-/// Encode `node` (as [`json_to_msgpack`] would) while recording every map key's
-/// end offset, in stream order. A scalar that does not convert (the value of an
-/// unknown key can be anything) is written as `nil` and sets `lossy`: a scan
-/// that stops at an unknown key before reaching it is still right, one that
-/// gets past it is not to be trusted.
-fn encode_node(
-    node: &Node,
-    key: &str,
-    parent: &str,
-    out: &mut Vec<u8>,
-    marks: &mut Vec<KeyMark>,
-    lossy: &mut bool,
-) -> Option<()> {
-    match node {
-        Node::Object(members) => {
-            write_len(out, members.len(), 0x80, 0xde, 0xdf);
-            for m in members {
-                rmpv::encode::write_value(out, &Value::String(m.key.as_str().into())).ok()?;
-                marks.push(KeyMark {
-                    end: out.len(),
-                    after_colon: m.after_colon,
-                    key: m.key.clone(),
-                });
-                encode_node(&m.value, &m.key, key, out, marks, lossy)?;
-            }
-            Some(())
-        }
-        Node::Array(items) => {
-            write_len(out, items.len(), 0x90, 0xdc, 0xdd);
-            items
-                .iter()
-                .try_for_each(|i| encode_node(i, key, parent, out, marks, lossy))
-        }
-        scalar => {
-            let value = scalar_to_value(scalar, key, parent).unwrap_or_else(|| {
-                *lossy = true;
-                Value::Nil
-            });
-            rmpv::encode::write_value(out, &value).ok()
-        }
-    }
-}
-
-/// An unknown key as go reports it for a JSON body.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JsonUnknownField {
-    /// Byte offset just after the colon that follows the key.
-    pub pos: usize,
-    pub key: String,
-}
-
-impl JsonUnknownField {
-    /// go's response text.
-    pub fn message(&self) -> String {
-        format!(
-            "failed to decode object: json decode error [pos {}]: no matching struct field found when decoding stream map with key {}",
-            self.pos, self.key
-        )
-    }
-}
-
-fn unknown_at(m: &Member) -> JsonUnknownField {
-    JsonUnknownField {
-        pos: m.after_colon,
-        key: m.key.clone(),
-    }
-}
-
-/// The first unknown key inside one `SignedTxn` node, in stream order, found by
-/// running the strict reader over its msgpack form in scan mode (go's JSON
-/// decoder enforces no required fields, so the scan must not stop on them).
-/// `Err(())`: the node is not go's JSON form, or fails for another reason.
-fn signed_txn_unknown(node: &Node) -> Result<Option<JsonUnknownField>, ()> {
-    let mut bytes = Vec::new();
-    let mut marks = Vec::new();
-    let mut lossy = false;
-    encode_node(node, "", "", &mut bytes, &mut marks, &mut lossy).ok_or(())?;
-    let _scan = algo_types::strict_unknown_fields_scan(&bytes);
-    let mut cursor = &bytes[..];
-    match SignedTransaction::decode_from_reader(&mut cursor) {
-        // no unknown key found, but a value was replaced by a placeholder:
-        // this is not go's JSON form and the scan cannot vouch for it
-        Ok(_) if lossy => Err(()),
-        Ok(_) => Ok(None),
-        Err(algo_error::AlgoError::Codec { source, .. }) => {
-            let Some(u) = source.downcast_ref::<algo_types::UnknownFieldError>() else {
-                return Err(());
-            };
-            let mark = marks.iter().find(|m| m.end == u.pos).ok_or(())?;
-            Ok(Some(JsonUnknownField {
-                pos: mark.after_colon,
-                key: mark.key.clone(),
-            }))
-        }
-        Err(_) => Err(()),
-    }
-}
-
-/// The first unknown key of a request in stream order: request keys, then each
-/// group's keys, each transaction's keys at every nesting level, the trace
-/// config's keys, in the order the text has them (go's decoder stops at the
-/// first one it meets).
-fn first_unknown(members: &[Member]) -> Result<Option<JsonUnknownField>, ()> {
-    for m in members {
-        if !REQUEST_KEYS.contains(&m.key.as_str()) {
-            return Ok(Some(unknown_at(m)));
-        }
-        match (m.key.as_str(), &m.value) {
-            ("txn-groups", Node::Array(groups)) => {
-                for group in groups {
-                    let Node::Object(gm) = group else {
-                        continue;
-                    };
-                    for g in gm {
-                        if g.key != "txns" {
-                            return Ok(Some(unknown_at(g)));
-                        }
-                        if let Node::Array(txns) = &g.value {
-                            for t in txns {
-                                if let Some(u) = signed_txn_unknown(t)? {
-                                    return Ok(Some(u));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            ("exec-trace-config", Node::Object(cfg)) => {
-                if let Some(c) = cfg
-                    .iter()
-                    .find(|c| !TRACE_CONFIG_KEYS.contains(&c.key.as_str()))
-                {
-                    return Ok(Some(unknown_at(c)));
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(None)
-}
-
-/// The outcome of parsing a JSON simulate body.
-pub enum JsonSimulate {
-    /// Not JSON, or not go's JSON form, or it fails for a reason other than an
-    /// unknown key: the caller keeps its older serde-form handling.
-    NotGoForm,
-    /// go's strict JSON decode rejects the body at this key (issue #1971).
-    UnknownField(JsonUnknownField),
-    Decoded(DecodedMsgpackRequest),
-}
-
-/// Not used by the handler any more (issue #2608: go-codec's own decode, with
-/// per-transaction positions, is the answer; see [`go_json_decode_request`]);
-/// kept for the tests that pin its key tables.
-///
-/// Parse a JSON simulate body written in go's JSON form (issues #1972, #1971):
-/// an unknown key anywhere is reported with go's offset and text, otherwise the
-/// body goes through the same pipeline as a msgpack one.
-pub fn parse_json_request(body: &[u8]) -> JsonSimulate {
-    let Ok(text) = std::str::from_utf8(body) else {
-        return JsonSimulate::NotGoForm;
-    };
-    let Some(Node::Object(members)) = parse_ordered(text) else {
-        return JsonSimulate::NotGoForm;
-    };
-    match first_unknown(&members) {
-        Ok(Some(u)) => return JsonSimulate::UnknownField(u),
-        Ok(None) => {}
-        Err(()) => return JsonSimulate::NotGoForm,
-    }
-    let Some(pairs) = members
-        .iter()
-        .map(|m| {
-            Some((
-                Value::String(m.key.as_str().into()),
-                json_to_msgpack(&m.value, &m.key, "")?,
-            ))
-        })
-        .collect::<Option<Vec<_>>>()
-    else {
-        return JsonSimulate::NotGoForm;
-    };
-    parse_request_pairs(pairs).map_or(JsonSimulate::NotGoForm, JsonSimulate::Decoded)
 }
 
 /// go's `decodeSimulateRequest` for a JSON body (issues #2477, #2608):
@@ -1214,20 +1008,11 @@ mod tests {
         .into_bytes()
     }
 
+    /// As the handler does it.
     fn decoded_json(body: &[u8]) -> DecodedMsgpackRequest {
-        match parse_json_request(body) {
-            JsonSimulate::Decoded(d) => d,
-            JsonSimulate::UnknownField(u) => panic!("unknown field: {}", u.message()),
-            JsonSimulate::NotGoForm => panic!("not go's JSON form"),
-        }
-    }
-
-    fn unknown_of(text: &str) -> JsonUnknownField {
-        match parse_json_request(text.as_bytes()) {
-            JsonSimulate::UnknownField(u) => u,
-            JsonSimulate::Decoded(_) => panic!("accepted: {text}"),
-            JsonSimulate::NotGoForm => panic!("not go's JSON form: {text}"),
-        }
+        let value = go_json_decode_request(body)
+            .unwrap_or_else(|e| panic!("{}", String::from_utf8_lossy(&e)));
+        request_from_go_value(&value).expect("the value is a request")
     }
 
     /// Issue #1972: go's JSON form of a SignedTxn (base64 `sig`, address
@@ -1252,7 +1037,7 @@ mod tests {
     }
 
     fn convert(text: &str, key: &str, parent: &str) -> Option<Value> {
-        json_to_msgpack(&parse_ordered(text).unwrap(), key, parent)
+        json_to_msgpack(&crate::json_scan::parse_ordered(text).unwrap(), key, parent)
     }
 
     #[test]
@@ -1312,9 +1097,8 @@ mod tests {
     }
 
     #[test]
-    fn json_that_is_not_go_form_is_not_go_form() {
-        let not_go =
-            |text: &str| matches!(parse_json_request(text.as_bytes()), JsonSimulate::NotGoForm);
+    fn json_go_does_not_decode_is_refused() {
+        let not_go = |text: &str| go_json_decode_request(text.as_bytes()).is_err();
         // an address with a bad checksum, bytes that are not base64, a float
         let bad_addr = "A".repeat(58);
         assert!(not_go(&format!(
@@ -1333,147 +1117,13 @@ mod tests {
         assert!(not_go("not json"));
     }
 
-    /// Positions captured from a real go-algorand v5.0.5-stable node
-    /// (`curl -X POST -H 'Content-Type: application/json' --data-binary @body
-    /// /v2/transactions/simulate`): go reports the first unknown key in stream
-    /// order with the offset just after the colon that follows it.
-    #[test]
-    fn unknown_keys_get_gos_offset_and_text() {
-        let samples: &[(&str, usize, &str)] = &[
-            (
-                r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"z":1}]}]}"#,
-                50,
-                "z",
-            ),
-            (
-                r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"zzz":1}]}]}"#,
-                52,
-                "zzz",
-            ),
-            (
-                r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"zzzzzzzz":1}]}]}"#,
-                57,
-                "zzzzzzzz",
-            ),
-            (
-                r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"zzz":"hello"}]}]}"#,
-                52,
-                "zzz",
-            ),
-            (
-                r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"zzz":1234567890}]}]}"#,
-                52,
-                "zzz",
-            ),
-            (
-                r#"{ "txn-groups" : [ { "txns" : [ { "txn" : { "type" : "pay" } , "zzz" : 1 } ] } ] }"#,
-                70,
-                "zzz",
-            ),
-            (
-                r#"{"txn-groups":[{"txns":[{"zzz":1,"txn":{"type":"pay"}}]}]}"#,
-                31,
-                "zzz",
-            ),
-            (
-                r#"{"zzz":1,"txn-groups":[{"txns":[{"txn":{"type":"pay"}}]}]}"#,
-                7,
-                "zzz",
-            ),
-            (
-                r#"{"txn-groups":[{"zzz":1,"txns":[{"txn":{"type":"pay"}}]}]}"#,
-                22,
-                "zzz",
-            ),
-            (
-                r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"}}]}],"zzz":1}"#,
-                56,
-                "zzz",
-            ),
-            (
-                r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"lsig":{"l":"BoEB","zzz":1}}]}]}"#,
-                71,
-                "zzz",
-            ),
-            (
-                r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"msig":{"subsig":[{"pk":"AAAA","zzz":1}],"thr":1,"v":1}}]}]}"#,
-                83,
-                "zzz",
-            ),
-            (
-                r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"pqsig":{"sch":"ZjE=","zzz":1}}]}]}"#,
-                74,
-                "zzz",
-            ),
-            (
-                r#"{"txn-groups":[{"txns":[{"hgi":true,"txn":{"type":"pay"}}]}]}"#,
-                31,
-                "hgi",
-            ),
-            (
-                r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"}}]}],"exec-trace-config":{"zzz":true}}"#,
-                77,
-                "zzz",
-            ),
-            (
-                r#"{"txn-groups":[{"txns":[{"txn":{"type":"acfg","apar":{"zzz":1}}}]}]}"#,
-                60,
-                "zzz",
-            ),
-            // the first unknown key in stream order, not the last
-            (
-                r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay","aaa":1,"bbb":2}}]}],"ccc":3}"#,
-                51,
-                "aaa",
-            ),
-            (
-                r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"}},{"txn":{"type":"pay"},"zzz":1}]}]}"#,
-                75,
-                "zzz",
-            ),
-            // the key is reported with its escapes decoded
-            (
-                r#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"},"zAz":1}]}]}"#,
-                52,
-                "zAz",
-            ),
-            // python's json.dumps spacing
-            (
-                r#"{"txn-groups": [{"txns": [{"txn": {"type": "pay"}, "zzz": 1}]}]}"#,
-                57,
-                "zzz",
-            ),
-            (
-                r#"{"txn-groups": [{"txns": [{"txn": {"type": "pay", "zzz": 1}}]}]}"#,
-                56,
-                "zzz",
-            ),
-        ];
-        for (text, pos, key) in samples {
-            let u = unknown_of(text);
-            assert_eq!((u.pos, u.key.as_str()), (*pos, *key), "{text}");
-            assert_eq!(
-                u.message(),
-                format!(
-                    "failed to decode object: json decode error [pos {pos}]: no matching struct field found when decoding stream map with key {key}"
-                )
-            );
-        }
-    }
-
     #[test]
     fn a_clean_go_form_body_has_no_unknown_field() {
         let body = json_request(&[go_json_stxn_text()], "");
-        assert!(matches!(
-            parse_json_request(&body),
-            JsonSimulate::Decoded(_)
-        ));
+        decoded_json(&body);
         // a missing sender is not an unknown field, and go-codec enforces no
         // required field: go decodes the body (issue #2477)
-        assert!(matches!(
-            parse_json_request(br#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"}}]}]}"#),
-            JsonSimulate::Decoded(_)
-        ));
+        decoded_json(br#"{"txn-groups":[{"txns":[{"txn":{"type":"pay"}}]}]}"#);
     }
 
     #[test]

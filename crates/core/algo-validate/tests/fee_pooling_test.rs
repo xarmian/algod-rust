@@ -20,12 +20,31 @@
 
 //! Integration tests for fee pooling validation (Epic 12).
 //!
-//! Tests validate_group_fees and validate_transaction_rules with allow_fee_pooling.
+//! Group fees, and the rules of a transaction with allow_fee_pooling.
 
 use algo_types::{Address, Round, SignedTransaction, Transaction};
 use algo_validate::{
-    compute_group_id, validate_group_fees, validate_transaction_rules, MIN_TXN_FEE,
+    compute_group_id, validate_group_fees_with_params, validate_transaction_wellformed,
+    ConsensusParams, MIN_TXN_FEE,
 };
+
+/// The rules without fee pooling, on their own.
+fn validate_transaction_rules(
+    txn: &Transaction,
+    allow_fee_pooling: bool,
+) -> Result<(), algo_error::AlgoError> {
+    let params = ConsensusParams {
+        enable_fee_pooling: false,
+        ..ConsensusParams::default()
+    };
+    validate_transaction_wellformed(txn, allow_fee_pooling, &params, None)
+}
+
+fn validate_group_fees(
+    txns: &[&SignedTransaction],
+) -> Result<(), algo_validate::BlockValidationError> {
+    validate_group_fees_with_params(txns, &ConsensusParams::default())
+}
 
 /// A non-zero sender address for tests.
 const TEST_SENDER: Address = Address([1u8; 32]);

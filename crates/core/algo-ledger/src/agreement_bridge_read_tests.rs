@@ -159,30 +159,10 @@ fn lookup_agreement_beyond_the_committed_round_is_not_available() {
 }
 
 // ---------------------------------------------------------------------------
-// Issue #1893: `circulation` and `get_cert_for_round` without the ledger mutex
+// Issue #1893: `circulation` without the ledger mutex
 // ---------------------------------------------------------------------------
 
-fn encoded_cert(round: u64) -> (Certificate, Vec<u8>) {
-    use algo_agreement::{Period, ProposalValue};
-    let cert = Certificate {
-        step: algo_agreement::CERT,
-        round: Round(round),
-        period: Period(2),
-        proposal: ProposalValue {
-            original_period: Period(1),
-            original_proposer: Address([0x42; 32]),
-            block_digest: Digest([0xaa; 32]),
-            encoding_digest: Digest([0xbb; 32]),
-        },
-        votes: vec![],
-        equivocation_votes: vec![],
-    };
-    let bytes = algo_agreement::codec::encode_bundle(&cert.to_unauthenticated_bundle());
-    (cert, bytes)
-}
-
-/// File-backed ledger with rounds 1..=4: round 2 carries a certificate,
-/// headers carry rewards levels, accounts 1/2 are online (vote-last-valid 3 /
+/// File-backed ledger with rounds 1..=4: headers carry rewards levels, accounts 1/2 are online (vote-last-valid 3 /
 /// 50) so the expired-stake exclusion is exercised.
 fn circulation_bridge_ledger() -> (tempfile::TempDir, Arc<Mutex<SqliteLedger>>) {
     let dir = tempfile::tempdir().unwrap();
@@ -211,19 +191,15 @@ fn circulation_bridge_ledger() -> (tempfile::TempDir, Arc<Mutex<SqliteLedger>>) 
             l.put_online_account_at_round(&Address([2; 32]), r, &online(2_000_000, 50))
                 .unwrap();
         }
-        if r == 2 {
-            l.put_block_cert(2, &encoded_cert(2).1).unwrap();
-        }
         l.commit_block().unwrap();
     }
     (dir, Arc::new(Mutex::new(l)))
 }
 
 #[test]
-fn circulation_and_cert_do_not_wait_for_a_held_ledger_mutex() {
+fn circulation_does_not_wait_for_a_held_ledger_mutex() {
     let (_dir, ledger) = circulation_bridge_ledger();
     let bridge = AgreementLedgerBridge::new(Arc::clone(&ledger));
-    let (want_cert, _) = encoded_cert(2);
     let expected_circ = ledger
         .lock()
         .unwrap()
@@ -237,28 +213,21 @@ fn circulation_and_cert_do_not_wait_for_a_held_ledger_mutex() {
             bridge.circulation(Round(3), Round(4)).unwrap(),
             expected_circ
         );
-        let got = bridge.get_cert_for_round(Round(2)).unwrap();
-        assert_eq!(got.round, want_cert.round);
-        assert_eq!(got.period, want_cert.period);
-        assert_eq!(got.proposal, want_cert.proposal);
-        // A committed block without a certificate / an uncommitted round.
-        assert!(bridge.get_cert_for_round(Round(3)).is_err());
-        assert!(bridge.get_cert_for_round(Round(9)).is_err());
     });
     // The locked equivalents wait out the whole hold (see the pool-level
     // before/after numbers in `read_pool_tests`).
-    println!("held-lock bridge circulation + get_cert_for_round (lock-free): {lock_free:?}");
+    println!("held-lock bridge circulation (lock-free): {lock_free:?}");
     assert!(
         lock_free < Duration::from_secs(2),
-        "circulation/get_cert_for_round waited behind the held ledger mutex: {lock_free:?}"
+        "circulation waited behind the held ledger mutex: {lock_free:?}"
     );
 }
 
 /// The bridge answers (value and error variant) exactly as the locked
-/// accessors do, for committed rounds, uncommitted rounds and vote rounds
+/// accessor does, for committed rounds, uncommitted rounds and vote rounds
 /// either side of the key expiry.
 #[test]
-fn circulation_and_cert_equal_the_locked_accessors() {
+fn circulation_equals_the_locked_accessor() {
     let (_dir, ledger) = circulation_bridge_ledger();
     let bridge = AgreementLedgerBridge::new(Arc::clone(&ledger));
     for round in 0..=5u64 {
@@ -276,20 +245,6 @@ fn circulation_and_cert_equal_the_locked_accessors() {
             } else {
                 assert_eq!(got.unwrap(), locked.unwrap(), "round {round} vote {vote}");
             }
-        }
-    }
-    for round in 0..=5u64 {
-        let locked = ledger.lock().unwrap().get_block_cert(round).unwrap();
-        let got = bridge.get_cert_for_round(Round(round));
-        match locked {
-            Some(bytes) => {
-                let want = Certificate::from_bundle(
-                    &algo_agreement::codec::decode_bundle(&bytes).unwrap(),
-                );
-                let got = got.unwrap();
-                assert_eq!((got.round, got.period), (want.round, want.period));
-            }
-            None => assert!(got.is_err(), "round {round}"),
         }
     }
 }

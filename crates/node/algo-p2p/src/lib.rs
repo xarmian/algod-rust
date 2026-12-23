@@ -69,8 +69,8 @@ pub use addr::{
 };
 pub use capabilities::Capability;
 pub use conn_limits::{
-    address_filter, derive_conn_limits, is_ip_unspecified, needs_address_filter,
-    net_address_to_listen_address, ConnLimitConfig,
+    address_filter, derive_conn_limits, is_ip_unspecified, net_address_to_listen_address,
+    ConnLimitConfig,
 };
 pub use dht::{dht_protocol_name, resolve_dht_mode};
 pub use dnsaddr::{resolve_multiaddrs, DnsaddrResolver, HickoryDnsaddrResolver, TxtResolver};
@@ -92,10 +92,7 @@ pub use pubsub::{
     topic_name_for_tag_code, GossipsubMeshParams, DIRECT_CONNECT_INITIAL_DELAY,
     IWANT_FOLLOWUP_TIME, TX_TOPIC,
 };
-pub use streams::{
-    find_handler, should_initiate_stream, DispatchError, HandlerEntry, LogLevel, StreamHandlers,
-    StreamManager, StreamSetup,
-};
+pub use streams::{should_initiate_stream, DispatchError, LogLevel, StreamManager, StreamSetup};
 pub use wsproto::{
     build_headers, handshake_inbound, handshake_outbound, handshake_v1_inbound,
     handshake_v1_outbound, read_frame, write_frame, PeerMeta, PeerMetaHeaders, WsProtoError,

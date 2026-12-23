@@ -258,18 +258,6 @@ impl Credential {
 
         lowest.unwrap_or_default()
     }
-
-    /// Returns the lowestOutput as a Digest (for debugging/display).
-    pub fn lowest_output_digest(&self) -> Digest {
-        let lo = self.lowest_output();
-        let lo_bytes = lo.to_bytes_be();
-        let mut out = [0u8; 32];
-        if lo_bytes.len() <= 32 {
-            // Right-align the bytes in the digest
-            out[32 - lo_bytes.len()..].copy_from_slice(&lo_bytes);
-        }
-        Digest(out)
-    }
 }
 
 /// The hashable form of a credential, used for domain-separated hashing.
@@ -980,28 +968,6 @@ mod tests {
     }
 
     #[test]
-    fn lowest_output_digest_roundtrip() {
-        let cred = Credential {
-            weight: 1,
-            vrf_out: Digest([0xcc; 32]),
-            domain_separation_enabled: true,
-            hashable: HashableCredential {
-                raw_out: [0x11; VRF_OUTPUT_SIZE],
-                member: Address([0x22; 32]),
-                iter: 0,
-            },
-            proof: [0; VRF_PROOF_SIZE],
-        };
-
-        let digest = cred.lowest_output_digest();
-        let lo = cred.lowest_output();
-        let lo_bytes = lo.to_bytes_be();
-
-        // The digest should contain the lowestOutput bytes right-aligned
-        assert_eq!(&digest.0[32 - lo_bytes.len()..], &lo_bytes);
-    }
-
-    #[test]
     fn credential_less_comparison() {
         // Create two credentials with different VRF outputs — one will be "less"
         let cred_a = Credential {
@@ -1106,7 +1072,6 @@ mod tests {
                 assert!(cred.domain_separation_enabled);
                 // lowest_output should be computable without panic
                 let _ = cred.lowest_output();
-                let _ = cred.lowest_output_digest();
                 break;
             }
         }

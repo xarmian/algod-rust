@@ -19,10 +19,24 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use algo_codec::decode_block_response;
+use algo_types::Transaction;
 use algo_validate::{
-    validate_genesis_consistency, validate_transaction_group, validate_transaction_rules,
+    validate_genesis_consistency, validate_transaction_group, validate_transaction_wellformed,
+    ConsensusParams,
 };
 use std::path::PathBuf;
+
+/// The rules without fee pooling, on their own.
+fn validate_transaction_rules(
+    txn: &Transaction,
+    allow_fee_pooling: bool,
+) -> Result<(), algo_error::AlgoError> {
+    let params = ConsensusParams {
+        enable_fee_pooling: false,
+        ..ConsensusParams::default()
+    };
+    validate_transaction_wellformed(txn, allow_fee_pooling, &params, None)
+}
 
 fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../core/algo-codec/tests/fixtures")

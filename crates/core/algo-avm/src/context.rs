@@ -359,17 +359,7 @@ pub trait AvmContext {
         unavailable("last_itxn_group_field")
     }
 
-    /// Number of inner transactions submitted so far.
-    fn num_inner_txns(&self) -> usize {
-        0
-    }
-
     // ---- Execution mode / identity ----
-
-    /// `true` for application calls, `false` for LogicSig.
-    fn is_app_mode(&self) -> bool {
-        false
-    }
 
     /// The ID of the application currently being executed.
     fn current_app_id(&self) -> u64 {
@@ -737,8 +727,6 @@ mod tests {
         let ctx = NullContext;
         assert_eq!(ctx.group_index(), 0);
         assert!(ctx.args().is_empty());
-        assert_eq!(ctx.num_inner_txns(), 0);
-        assert!(!ctx.is_app_mode());
         assert_eq!(ctx.current_app_id(), 0);
         assert_eq!(ctx.program_hash(), [0u8; 32]);
         assert_eq!(ctx.caller_app_id(), 0);
