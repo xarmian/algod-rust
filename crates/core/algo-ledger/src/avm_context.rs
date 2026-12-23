@@ -114,7 +114,13 @@ fn box_name_hex(name: &[u8]) -> String {
 /// attributes to the caller's evaluation error. A failed application creation
 /// names no application, so the hash of its approval program goes with it.
 fn inner_txn_failure(i: usize, txn: &Transaction, err: &AlgoError) -> (String, AlgoError) {
-    let msg = err.to_string();
+    let msg = match err {
+        // go has no words for the kind of an error.
+        AlgoError::Ledger { message }
+        | AlgoError::Avm { message }
+        | AlgoError::Validation { message } => message.clone(),
+        _ => err.to_string(),
+    };
     let message = format!("inner tx {i} failed: {msg}");
     let approval_program_hash = (txn.txn_type == "appl" && txn.application_id == 0).then(|| {
         // Of the bare bytes, not go's `HashProgram`.
@@ -1861,8 +1867,13 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
             // Matches go-algorand's `EvalContract` read-budget error exactly
             // (`data/transactions/logic/eval.go:1324`):
             // `fmt.Errorf("read budget exceeded (%d > %d)", bytesRead, cx.ioBudget)`.
+            let message = format!("read budget exceeded ({} > {})", used, self.io_budget);
             return Err(AlgoError::Avm {
-                message: format!("read budget exceeded ({} > {})", used, self.io_budget),
+                message: if self.consensus.enable_bare_budget_error {
+                    message
+                } else {
+                    format!("logic eval error: {message}")
+                },
             });
         }
 
@@ -2860,6 +2871,11 @@ fn execute_inner_appl<L: LedgerStore>(
     let inherited_assets = created_assets_snapshot.len();
     inner_ctx.created_apps = created_apps_snapshot;
     inner_ctx.created_assets = created_assets_snapshot;
+    // go `EvalContract`: an application is one of the created before its
+    // program runs, for what it calls and for its own boxes.
+    if called_app_id == 0 {
+        inner_ctx.created_apps.push(effective_app_id);
+    }
     // Issue #1322: inherit the TOP-LEVEL group's resource-sharing catalog
     // (accounts/assets/apps named via Accounts/ForeignApps/ForeignAssets/
     // Access on ANY sibling of the outermost atomic group, plus the
@@ -5229,12 +5245,9 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                         {
                             extra_created_asset_ids.push(ad.config_asset);
                         }
-                        if ad.application_id != 0
-                            && !snapshotted_app_ids.contains(&ad.application_id)
-                        {
-                            extra_created_app_ids.push(ad.application_id);
-                        }
                         // P1-3: Also track resources created by nested inner txns
+                        // (`nested_created_apps` starts with the called app
+                        // itself, if this call created it)
                         // within the child (e.g., the child app issued its own
                         // itxn_submit that created assets/apps).
                         for &nested_id in &ad.nested_created_assets {
@@ -5377,6 +5390,11 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                         {
                             extra_created_asset_ids.push(ad.config_asset);
                         }
+                        // Available to the next one of this inner group (go
+                        // `RecordAD`).
+                        if ad.config_asset != 0 {
+                            self.created_assets.push(ad.config_asset);
+                        }
                         // Notify tracer of successful inner transaction.
                         if let Some(p) = self.tracer_ptr {
                             unsafe { &mut *p }.after_txn(i, None);
@@ -5428,20 +5446,6 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         // correctly for both top-level contexts (outer txn ID) and nested
         // inner contexts (the inner appl txn's own computed ID).
         let ids = child_ids;
-
-        // ── Track created resources (assets and apps) ──
-        //
-        // When inner transactions create new assets or apps, those resources
-        // become available to subsequent opcodes (matches go-algorand
-        // `createdAsas` / `createdApps`).
-        for stxn in &txns {
-            if stxn.apply_data_config_asset != 0 {
-                self.created_assets.push(stxn.apply_data_config_asset);
-            }
-            if stxn.apply_data_application_id != 0 {
-                self.created_apps.push(stxn.apply_data_application_id);
-            }
-        }
 
         // ── Record completed inner transactions ──
         self.inner_txns.push(txns);

@@ -17859,6 +17859,10 @@ mod tests {
 }
 
 #[cfg(test)]
+#[path = "participate_go_ledger_tests.rs"]
+mod go_ledger_tests;
+
+#[cfg(test)]
 #[path = "participate_exec_tests.rs"]
 mod exec_admission_tests;
 

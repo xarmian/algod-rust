@@ -5850,6 +5850,7 @@ fn apply_appl<L: crate::store_trait::LedgerStore>(
                     seed_avm_scratch_from_group(&mut avm_ctx, group_info);
                     seed_avm_txid_cache_from_group(&mut avm_ctx, group_info);
                     seed_avm_created_resources_from_group(&mut avm_ctx, group_info);
+                    let created_before = avm_ctx.created_assets.len();
                     if let Some(ref mut t) = tracer {
                         avm_ctx.tracer_ptr = Some(*t as *mut dyn EvalTracer);
                     }
@@ -5939,13 +5940,15 @@ fn apply_appl<L: crate::store_trait::LedgerStore>(
                     // written, not a zero-filled placeholder (issue #686).
                     record_group_member_scratch(group_info, &result.scratch);
                     record_group_created_resources(group_info, &avm_ctx);
+                    let created_assets = avm_ctx.created_assets.split_off(created_before);
                     // Propagate updated counters back to context.
-                    ctx.txn_counter.set(avm_ctx.txn_counter);
                     ctx.fee_credit.set(avm_ctx.fee_credit);
                     ctx.fee_residue.set(avm_ctx.fee_residue);
-                    // Inner fees count only when the program approved: go
-                    // swallows a failed ClearState and drops its child cow.
+                    // Inner fees and inner transactions count only when the
+                    // program approved: go swallows a failed ClearState and
+                    // drops its child cow.
                     if result.approved {
+                        ctx.txn_counter.set(avm_ctx.txn_counter);
                         ctx.fees_collected.set(
                             ctx.fees_collected
                                 .get()
@@ -5957,6 +5960,10 @@ fn apply_appl<L: crate::store_trait::LedgerStore>(
                         // program made during execution. The on-completion branch
                         // below will still clear local state regardless.
                         store.restore_snapshot(cs_snapshot);
+                        for id in created_assets {
+                            store.remove_asset_params(id);
+                            store.remove_all_asset_holdings_for_asset(id);
+                        }
                     } else {
                         // Report the clear-state program's state changes / logs.
                         captured_eval_delta = crate::eval_delta::encode_eval_delta(
@@ -6084,10 +6091,14 @@ fn apply_appl<L: crate::store_trait::LedgerStore>(
                 // && pass` gates `considerBudgetProgramWrites`, and a
                 // failure there flips `pass` to false the same as any other
                 // post-execution rejection (issue #723).
+                let mut over_budget = None;
                 if result.approved {
                     if let Err(e) = avm_ctx.consider_budget_program_writes() {
                         result.approved = false;
-                        result.error = Some(e.to_string());
+                        over_budget = Some(match e {
+                            AlgoError::Avm { message } => message,
+                            e => e.to_string(),
+                        });
                     }
                 }
                 // Export box I/O budget state back to the group-scoped
@@ -6142,6 +6153,14 @@ fn apply_appl<L: crate::store_trait::LedgerStore>(
                         ),
                         ..Default::default()
                     }));
+                    // The one failure here that is no `logic.EvalError` of go.
+                    if let Some(message) = over_budget {
+                        return Err(AlgoError::Rejected {
+                            source: None,
+                            message,
+                            class: algo_error::RejectClass::Other,
+                        });
+                    }
                     let rejected = AlgoError::ApprovalRejected {
                         app_id,
                         reason: result.error.clone(),
