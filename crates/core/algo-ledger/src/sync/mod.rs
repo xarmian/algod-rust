@@ -8383,6 +8383,173 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A node whose chain grows once the replay has reached its tip. Its first
+    /// status after that and the first fetch of a new block fail, and the
+    /// second new block has a payment of `amount`.
+    struct GrowingBackend {
+        window: Box<dyn SyncBackend>,
+        amount: u64,
+        cancel: CancellationToken,
+        cancel_at: u64,
+        polls: std::sync::atomic::AtomicU32,
+        fetches: std::sync::atomic::AtomicU32,
+    }
+
+    const FOLLOWED_PAYEE: [u8; 32] = [3; 32];
+
+    impl SyncBackend for GrowingBackend {
+        fn download_catchpoint(
+            &self,
+            genesis_id: &str,
+            round: u64,
+            dest_path: &std::path::Path,
+        ) -> Result<(), AlgoError> {
+            self.window
+                .download_catchpoint(genesis_id, round, dest_path)
+        }
+        fn fetch_block_raw(&self, round: u64) -> Result<(String, Vec<u8>, Vec<u8>), AlgoError> {
+            self.window.fetch_block_raw(round)
+        }
+        fn fetch_block(&self, round: u64) -> Result<Block, AlgoError> {
+            if self
+                .fetches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                return Err(not_served(1));
+            }
+            if round == self.cancel_at {
+                self.cancel.cancel();
+            }
+            let mut block = self.window.fetch_block(round)?;
+            if round == WINDOW_BLOCKS_ROUND + 3 {
+                let mut stx = algo_types::SignedTransaction::default();
+                stx.txn.txn_type = "pay".into();
+                stx.txn.sender = algo_types::Address([1; 32]);
+                stx.txn.receiver = algo_types::Address(FOLLOWED_PAYEE);
+                stx.txn.amount = self.amount;
+                stx.txn.fee = 1_000;
+                stx.txn.first_valid = round.into();
+                stx.txn.last_valid = round.into();
+                block.payset.push(stx);
+                block = crate::block_header::with_valid_payout_header(block);
+            }
+            Ok(block)
+        }
+        fn fetch_block_range(
+            &self,
+            start: u64,
+            end: u64,
+            concurrency: usize,
+            cancel: &CancellationToken,
+        ) -> BatchFetch {
+            self.window
+                .fetch_block_range(start, end, concurrency, cancel)
+        }
+        fn get_current_round(&self) -> Result<u64, AlgoError> {
+            match self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 | 2 => Ok(WINDOW_BLOCKS_ROUND + 1),
+                1 => Err(not_served(1)),
+                _ => Ok(WINDOW_BLOCKS_ROUND + 4),
+            }
+        }
+        fn discover_catchpoint(&self) -> Result<Option<String>, AlgoError> {
+            self.window.discover_catchpoint()
+        }
+    }
+
+    /// `sync --catchpoint <label> --follow` until `cancel_at` is applied, with
+    /// `--compare` and `--trie` or without. Returns the outcome, the round of
+    /// the ledger and what [`FOLLOWED_PAYEE`] has.
+    async fn follow(
+        tag: &str,
+        amount: u64,
+        cancel_at: u64,
+        compare_and_trie: bool,
+    ) -> (Result<SyncResult, AlgoError>, u64, u64) {
+        let (mut o, dir) = window_fixture(tag, BatchMode::Serve, 0, None, |c| {
+            c.follow_after_sync = true;
+            c.compare_mode = compare_and_trie;
+            c.trie_path = compare_and_trie.then(|| "trie".into());
+        });
+        let cancel = CancellationToken::new();
+        o.set_cancel(cancel.clone());
+        o.backend = Box::new(GrowingBackend {
+            window: std::mem::replace(&mut o.backend, Box::new(NoopBackend)),
+            amount,
+            cancel,
+            cancel_at,
+            polls: Default::default(),
+            fetches: Default::default(),
+        });
+        let result = tokio::time::timeout(Duration::from_secs(120), o.run())
+            .await
+            .expect("follow mode ends when it is cancelled");
+        assert_eq!(
+            matches!(o.state, SyncState::Complete),
+            result.is_ok(),
+            "{:?}",
+            o.state
+        );
+        let mut ledger = crate::sqlite::SqliteLedger::open_with_prefix(&o.config.db_path).unwrap();
+        if compare_and_trie {
+            ledger.load_trie().unwrap();
+            let kept = ledger.trie_root().unwrap();
+            let conn = o.open_db().unwrap();
+            assert!(conn.execute("DELETE FROM accounthashes", []).unwrap() > 0);
+            ledger.load_trie().unwrap();
+            let rebuilt = ledger.trie_root().unwrap();
+            assert_eq!(kept, rebuilt, "the trie is that of the accounts");
+        }
+        let payee = ledger.get_account(&algo_types::Address(FOLLOWED_PAYEE));
+        let out = (
+            result,
+            ledger.current_round().0,
+            payee.map_or(0, |a| a.micro_algos),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn follow_mode_applies_new_blocks_until_it_is_cancelled() {
+        let mut runs = tokio::task::JoinSet::new();
+        for compare_and_trie in [false, true] {
+            // Cancelled at the tip, and with a block still to come.
+            for last in [WINDOW_BLOCKS_ROUND + 4, WINDOW_BLOCKS_ROUND + 3] {
+                runs.spawn(async move {
+                    let tag = format!("follow-{compare_and_trie}-{last}");
+                    let (result, round, paid) = follow(&tag, 250_000, last, compare_and_trie).await;
+                    let result = result.expect("a cancelled follow is a success");
+                    assert_eq!((result.final_round, round), (last, last));
+                    // With the 320 blocks up to the catchpoint.
+                    assert_eq!(result.blocks_replayed, last - 1000);
+                    assert_eq!(paid, 250_000);
+                });
+            }
+        }
+        while let Some(run) = runs.join_next().await {
+            run.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn follow_mode_ends_at_a_block_that_does_not_apply() {
+        let bad = |compare_and_trie| async move {
+            let tag = format!("follow-bad-{compare_and_trie}");
+            let (result, round, paid) =
+                follow(&tag, u64::MAX / 2, u64::MAX, compare_and_trie).await;
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("follow mode: block apply failed at round 1323"),
+                "{error}"
+            );
+            assert_eq!((round, paid), (WINDOW_BLOCKS_ROUND + 2, 0));
+        };
+        let (plain, compared) = tokio::join!(tokio::spawn(bad(false)), tokio::spawn(bad(true)));
+        plain.and(compared).unwrap();
+    }
+
     /// The live-catchup path (`follow_after_sync == false`) keeps the Ok
     /// hand-off and carries the stop in the result.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
