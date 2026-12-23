@@ -565,7 +565,7 @@ mod tests {
             Tag::VoteBundle,
             Tag::ProposalPayload,
         ] {
-            let message = Broadcast::new(tag, b"all", now).unwrap();
+            let message = Broadcast::new(tag, b"all", now, false).unwrap();
             queues.broadcast(&message).unwrap();
         }
         queues
