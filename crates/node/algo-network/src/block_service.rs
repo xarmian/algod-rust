@@ -1294,6 +1294,37 @@ mod tests {
         assert_eq!(latest_round, 10);
     }
 
+    /// go `TestHandleCatchupReqNegative`, with its words.
+    #[test]
+    fn ws_block_requests_without_a_round_or_type_are_answered_as_in_go() {
+        let ledger = Arc::new(MockLedger::new());
+        let service = BlockService::new(ledger, "test".to_string(), DEFAULT_BLOCK_SERVICE_MEM_CAP);
+        let round = || Topic::new(ROUND_KEY, Vec::new());
+        let block_and_cert = Topic::new(REQUEST_DATA_TYPE_KEY, BLOCK_AND_CERT_VALUE.as_bytes());
+        for (request, error) in [
+            (
+                Vec::new(),
+                "UnmarshallTopics: could not read the number of topics",
+            ),
+            (
+                Topics::from_vec(vec![]).marshal(),
+                "can't find the round number",
+            ),
+            (
+                Topics::from_vec(vec![round()]).marshal(),
+                "can't find the data-type",
+            ),
+            (
+                Topics::from_vec(vec![round(), block_and_cert]).marshal(),
+                "unable to parse round number",
+            ),
+        ] {
+            let (response, size) = service.ws_response(&request);
+            assert_eq!(response.get_value(ERROR_KEY), Some(error.as_bytes()));
+            assert_eq!(size, 0);
+        }
+    }
+
     #[test]
     fn ws_block_request_missing_round_key() {
         let ledger = Arc::new(MockLedger::new());

@@ -2475,6 +2475,11 @@ mod tests {
         #[test]
         fn prop_window_hpack() {
             let mut w = PropWindow::default();
+            assert_eq!(
+                w.lookup(&make_test_prop_bundle(1)),
+                0,
+                "nothing is known yet"
+            );
 
             for i in 0..PROPOSAL_WINDOW_SIZE {
                 let pb = make_test_prop_bundle(i as u8);

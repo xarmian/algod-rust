@@ -663,23 +663,6 @@ fn test_state_proof_wrong_sender_no_exemption() {
     );
 }
 
-/// Port of Go's TestPoolFeeClassification:
-/// Verify that FeeBelowThreshold errors are classified as "fee" tag.
-#[test]
-fn test_pool_fee_classification() {
-    // Go: TestPoolFeeClassification — fill pool past one block to trigger
-    // fee escalation, then submit a low-fee txn. The error should classify
-    // as TxPoolErrTagFee.
-    let err = PoolError::FeeBelowThreshold {
-        fee: 1000,
-        fee_threshold: 5000,
-        fee_per_byte: 5,
-        encoded_len: 1000,
-    };
-    assert_eq!(classify_pool_error(&err), PoolErrorTag::Fee);
-    assert_eq!(PoolErrorTag::Fee.as_str(), "fee");
-}
-
 /// Port of Go's error classification coverage:
 /// Verify that all pool error types classify to the correct tags.
 #[test]
@@ -729,53 +712,9 @@ fn test_pool_error_classification() {
 // go's `TestPoolLeaseReevalClassification` is ported against the real
 // re-evaluation path (the node's pool evaluator re-evaluating a committed
 // lease): `bin/algod-rust/src/commands/participate_exec_tests.rs`
-// `pool_lease_reeval_classification` (issue #2127).
-
-/// Port of Go's `TestPoolAssetBalanceClassification`
-/// (`data/pools/transactionPool_test.go`): a transfer of more of an asset
-/// than the sender holds must classify as `AssetBalance`, mirroring Go's
-/// `ledgercore.AssetBalanceError` case in `ClassifyTxPoolError`. The
-/// message text is go's `takeOut` (`ledger/apply/asset.go`), which is what a
-/// real evaluator surfaces through `PoolError::Evaluator`.
-#[test]
-fn test_pool_asset_balance_classification() {
-    let err = PoolError::Evaluator(
-        "transaction TXID: underflow on subtracting 10 from sender amount 0".to_string(),
-    );
-    assert_eq!(classify_pool_error(&err), PoolErrorTag::AssetBalance);
-}
-
-/// Port of Go's `TestPoolTealRejectClassification`
-/// (`data/pools/transactionPool_test.go`): an approval program that simply
-/// returns false (no runtime error) must classify as `TealReject`,
-/// mirroring Go's `ledgercore.ApprovalProgramRejectedError` case. The
-/// message text pinned here is `algo-ledger`'s `apply.rs` `apply_appl`
-/// rejection message with no `result.error` suffix (i.e. no trailing
-/// `": <err>"`).
-#[test]
-fn test_pool_teal_reject_classification() {
-    let err = PoolError::Evaluator(
-        "appl execute: app 1 approval program rejected transaction".to_string(),
-    );
-    assert_eq!(classify_pool_error(&err), PoolErrorTag::TealReject);
-}
-
-/// Port of Go's `TestPoolTealErrClassification`
-/// (`data/pools/transactionPool_test.go`): an approval program that hits a
-/// runtime error (e.g. the `err` opcode) must classify as `TealErr`,
-/// mirroring Go's `logic.EvalError` case. The message text pinned here is
-/// `algo-ledger`'s `apply.rs` `apply_appl` rejection message *with* a
-/// `result.error` suffix (`": <err>"`), which is how a genuine runtime
-/// error (as opposed to an explicit `return 0`) is distinguished from a
-/// plain reject at the message-text level.
-#[test]
-fn test_pool_teal_err_classification() {
-    let err = PoolError::Evaluator(
-        "appl execute: app 1 approval program rejected transaction: err opcode executed"
-            .to_string(),
-    );
-    assert_eq!(classify_pool_error(&err), PoolErrorTag::TealErr);
-}
+// `pool_lease_reeval_classification` (issue #2127), as are the classifications
+// of fees, asset balances and programs
+// (`rejections_of_the_pool_have_the_tags_of_go`, issue #2928).
 
 /// Verify exact error string format for FeeBelowThreshold matches Go's
 /// `fmt.Sprintf("fee %d below threshold %d (%d per byte * %d bytes)", ...)`.

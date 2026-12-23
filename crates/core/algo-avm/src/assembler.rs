@@ -5698,10 +5698,31 @@ dup
         assert_eq!(text, "// unsupported version 17\n");
     }
 
+    /// go's `TestStringLiteralParsing`.
     #[test]
-    fn test_parse_string_literal_escapes() {
-        let result = parse_string_literal(r#""hello\nworld""#).unwrap();
-        assert_eq!(result, b"hello\nworld");
+    fn string_literals_are_parsed_as_in_go() {
+        for (literal, want) in [
+            (r#""test""#, Ok(&b"test"[..])),
+            (r#""test\n""#, Ok(b"test\n")),
+            (r#""test\x0a""#, Ok(b"test\n")),
+            (r#""test\n\t\"""#, Ok(b"test\n\t\"")),
+            (r#""test\ra""#, Ok(b"test\x0da")),
+            (r#""test\\""#, Ok(b"test\\")),
+            (r#""test 123""#, Ok(b"test 123")),
+            (r#""\x74\x65\x73\x74\x31\x32\x33""#, Ok(b"test123")),
+            (r#""""#, Ok(b"")),
+            (r#""test"#, Err("no quotes")),
+            (r#"test"#, Err("no quotes")),
+            (r#"test""#, Err("no quotes")),
+            (r#""test\""#, Err("non-terminated escape sequence")),
+            (r#""test\x\""#, Err("escape sequence inside hex number")),
+            (r#""test\a""#, Err("invalid escape sequence \\a")),
+            (r#""test\x10\x1""#, Err("non-terminated hex sequence")),
+        ] {
+            let got = parse_string_literal(literal);
+            let got = got.as_deref().map_err(String::as_str);
+            assert_eq!(got, want, "{literal}");
+        }
     }
 
     #[test]

@@ -539,14 +539,16 @@ fn main_loop<L, K, BF, R>(
                 "unable to retrieve consensus version for round {}, defaulting to binary consensus version",
                 next_round
             );
-            algo_types::CONSENSUS_V41.to_string()
+            algo_types::consensus::CONSENSUS_CURRENT_VERSION.to_string()
         });
 
     // Look up consensus params for the filter timeout.
     let cparams = ledger.consensus_params(next_round).unwrap_or_else(|_| {
         algo_types::consensus::consensus_params_for_version(&next_version).unwrap_or_else(|| {
-            algo_types::consensus::consensus_params_for_version(algo_types::CONSENSUS_V41)
-                .expect("v41 params must exist")
+            algo_types::consensus::consensus_params_for_version(
+                algo_types::consensus::CONSENSUS_CURRENT_VERSION,
+            )
+            .expect("the params of the current version")
         })
     });
 
@@ -2031,10 +2033,6 @@ impl<L: LedgerReader + Send + Sync + 'static> LedgerReader for LedgerReaderRef<L
 
     fn consensus_version(&self, round: Round) -> Result<String, crate::ledger_reader::LedgerError> {
         self.0.consensus_version(round)
-    }
-
-    fn wait_for_round(&self, round: Round) -> Result<(), crate::ledger_reader::LedgerError> {
-        self.0.wait_for_round(round)
     }
 
     fn round_notify(&self, round: Round) -> crossbeam_channel::Receiver<Round> {

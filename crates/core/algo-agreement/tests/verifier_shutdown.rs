@@ -129,9 +129,6 @@ impl LedgerReader for GatedLedger {
     fn consensus_version(&self, round: Round) -> Result<String, LedgerError> {
         self.inner.consensus_version(round)
     }
-    fn wait_for_round(&self, round: Round) -> Result<(), LedgerError> {
-        self.inner.wait_for_round(round)
-    }
     fn round_notify(&self, round: Round) -> Receiver<Round> {
         self.inner.round_notify(round)
     }

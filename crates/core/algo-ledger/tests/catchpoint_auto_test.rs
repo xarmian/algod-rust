@@ -443,3 +443,91 @@ fn automatic_catchpoint_generation_zero_interval_is_a_noop() {
     let _ = std::fs::remove_dir_all(&catchpoint_dir);
     remove_ledger(&ledger_path);
 }
+
+/// go `TestCatchpointReproducibleLabels`: a node that takes up an earlier
+/// state and gets the same rounds makes the same labels, whatever files it
+/// keeps.
+#[test]
+fn the_same_rounds_make_the_same_catchpoint_labels() {
+    fn open(prefix: &std::path::Path, history: i64, files: &std::path::Path) -> SqliteLedger {
+        let mut ledger = SqliteLedger::open(prefix).unwrap();
+        ledger.set_protocol(algo_types::consensus::CONSENSUS_V38.to_string());
+        ledger.configure_automatic_catchpoints(Some(AutoCatchpointConfig {
+            interval: 50,
+            file_history_length: history,
+            dir: files.to_path_buf(),
+        }));
+        ledger
+    }
+    /// Applies a round and says the last label after it.
+    fn apply(ledger: &mut SqliteLedger, round: u64) -> String {
+        ledger.begin_block().unwrap();
+        ledger.set_current_round(algo_types::Round(round));
+        ledger
+            .put_account_totals_seed(1_000_000 + round, 0, 0, 0, 0, 0)
+            .unwrap();
+        // accounts that come, change and go
+        for (seed, balance) in [(round % 23, round), (round % 7, 0), (100, round * 3)] {
+            let account = algo_types::AccountData {
+                micro_algos: balance,
+                ..Default::default()
+            };
+            let address = algo_types::Address([seed as u8 + 1; 32]);
+            ledger.set_account(&address, account);
+        }
+        ledger.commit_block().unwrap();
+        ledger.wait_for_pending_catchpoint_export();
+        ledger.last_catchpoint_label().unwrap()
+    }
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let to = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy(&entry.path(), &to);
+            } else {
+                std::fs::copy(entry.path(), to).unwrap();
+            }
+        }
+    }
+
+    const LAST: u64 = 550;
+    let dir = tempfile::tempdir().unwrap();
+    let files = dir.path().join("files");
+    std::fs::create_dir_all(&files).unwrap();
+    let node = |name: &str| dir.path().join(name);
+    let mut labels = std::collections::BTreeMap::new();
+    let mut ledger = open(&node_prefix(&node("first")), -1, &files);
+    for round in 1..=LAST {
+        let label = apply(&mut ledger, round);
+        if round % 50 == 0 && round > CATCHPOINT_LOOKBACK {
+            assert!(label.starts_with(&format!("{round}#")), "{round}: {label}");
+            labels.insert(round, label);
+            drop(ledger);
+            copy(&node("first"), &node(&round.to_string()));
+            ledger = open(&node_prefix(&node("first")), -1, &files);
+        }
+    }
+    let distinct: std::collections::BTreeSet<_> = labels
+        .values()
+        .map(|l| l.split_once('#').unwrap().1)
+        .collect();
+    assert_eq!((labels.len(), distinct.len()), (5, 5));
+
+    for (from, history) in [(500, -1), (450, 1), (400, 2), (350, -1)] {
+        let mut ledger = open(&node_prefix(&node(&from.to_string())), history, &files);
+        for round in from + 1..=LAST {
+            let label = apply(&mut ledger, round);
+            if let Some(first) = labels.get(&round) {
+                assert_eq!(&label, first, "from round {from}");
+            }
+        }
+    }
+}
+
+/// The ledger of a node in `dir`.
+fn node_prefix(dir: &std::path::Path) -> std::path::PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    dir.join("ledger")
+}

@@ -15,8 +15,10 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,8 +30,10 @@ import (
 	"github.com/algorand/go-algorand/data/transactions"
 	"github.com/algorand/go-algorand/data/txntest"
 	"github.com/algorand/go-algorand/ledger/eval"
+	"github.com/algorand/go-algorand/ledger/ledgercore"
 	ledgertesting "github.com/algorand/go-algorand/ledger/testing"
 	"github.com/algorand/go-algorand/protocol"
+	"github.com/stretchr/testify/require"
 )
 
 type recordedRow struct {
@@ -263,4 +267,108 @@ func TestRecordedFailingClearOfOthers(t *testing.T) {
 	passing.ApplicationArgs = [][]byte{{1}}
 	dl.txn(&passing)
 	look("x")
+}
+
+// The programs of go's `TestAppGlobalReadWrite` and `TestAppLocalStateReadWrite`
+// (`logic/evalStateful_test.go`), and some that delete, run on a real ledger:
+// first without a value there, then with one.
+func TestRecordedStateWrites(t *testing.T) {
+	genBalances, addrs, _ := ledgertesting.NewTestGenesis()
+	programs := []string{
+		// new values of both kinds, read by every name of this application
+		`byte "ALGO"; int 0x77; GPUT; byte "ALGOA"; byte "ALGO"; GPUT
+		 byte "ALGOA"; GGET; byte "ALGO"; ==; assert_
+		 int 0; byte "ALGOA"; GGETX; assert_; byte "ALGO"; ==; assert_
+		 THISAPP; byte "ALGOA"; GGETX; assert_; byte "ALGO"; ==; assert_
+		 int 0; byte "ALGO"; GGETX; assert_; int 0x77; ==; assert_
+		 THISAPP; byte "ALGO"; GGETX; assert_; int 0x77; ==`,
+		// the value that is there, before and after a read
+		`byte "ALGO"; int 0x77; GPUT; byte "ALGO"; GGET; int 0x77; ==`,
+		`int 0; byte "ALGO"; GGETX; assert_; pop; byte "ALGO"; int 0x77; GPUT; byte "ALGO"; GGET; int 0x77; ==`,
+		// other values, before and after a read
+		`byte "ALGO"; int 0x78; GPUT; int 0; byte "ALGO"; GGETX; assert_; int 0x78; ==`,
+		`int 0; byte "ALGO"; GGETX; assert_; pop; byte "ALGO"; int 0x78; GPUT
+		 int 0; byte "ALGO"; GGETX; assert_; int 0x78; ==; assert_
+		 byte "ALGOA"; byte "ALGO"; GPUT; int 0; byte "ALGOA"; GGETX; assert_; byte "ALGO"; ==`,
+		`byte "ALGOA"; int 0x78; GPUT; int 1`,
+		// there and back again
+		`byte "ALGO"; int 0x78; GPUT; byte "ALGO"; int 0x77; GPUT; int 1`,
+		`byte "ALGO"; int 0x78; GPUT; byte "ALGO"; byte "bytes"; GPUT; int 1`,
+		// deletes
+		`byte "ALGO"; GDEL; int 0; byte "ALGO"; GGETX; !; assert_; !`,
+		`byte "ALGO"; GDEL; byte "ALGO"; int 0x77; GPUT; int 1`,
+		`byte "ALGO"; int 0x78; GPUT; byte "ALGO"; GDEL; int 1`,
+		`byte "ALGOA"; int 0x78; GPUT; byte "ALGOA"; GDEL; byte "ALGOA"; GDEL; byte "ALGOA"; GGET; !`,
+		// more than the schema has room for, at the end and for a while
+		`byte "a"; int 1; GPUT; byte "b"; int 1; GPUT; byte "c"; int 1; GPUT; int 1`,
+		`byte "a"; int 1; GPUT; byte "b"; int 1; GPUT; byte "c"; int 1; GPUT; byte "a"; GDEL; byte "b"; GDEL; int 1`,
+	}
+	// a few values of two accounts
+	both := `ME; byte "ALGO"; int 0x77; app_local_put; ME; byte "ALGO"; int 0x78; app_local_put
+		 ME; byte "ALGOA"; int 0x78; app_local_put; OTHER; byte "ALGO"; int 0x79; app_local_put; int 1`
+	global := strings.NewReplacer("GPUT", "app_global_put", "GGETX", "app_global_get_ex", "GGET", "app_global_get", "GDEL", "app_global_del")
+	// The account goes first: a program names it before the key.
+	local := func(source string) string {
+		source = strings.NewReplacer(`int 0; byte "`, `ME; int 0; byte "`, `THISAPP; byte "`, `ME; THISAPP; byte "`).Replace(source)
+		key := regexp.MustCompile(`(^|; |\s)byte ("\w+"); (int \w+; GPUT|byte "\w+"; GPUT|GGET;|GDEL)`)
+		source = key.ReplaceAllString(source, `${1}ME; byte $2; $3`)
+		return strings.NewReplacer("GPUT", "app_local_put", "GGETX", "app_local_get_ex", "GGET", "app_local_get", "GDEL", "app_local_del").Replace(source)
+	}
+	ledgertesting.TestConsensusRange(t, 24, 0, func(t *testing.T, ver int, cv protocol.ConsensusVersion, cfg config.Local) {
+		l := newSimpleLedgerWithConsensusVersion(t, genBalances, cv, cfg)
+		defer l.Close()
+		block := func(txns ...*txntest.Txn) (*ledgercore.ValidatedBlock, error) {
+			ev := nextBlock(t, l)
+			err := txgroup(t, l, ev, txns...)
+			return endBlock(t, l, ev), err
+		}
+		names := []string{"ME", "txn Sender", "OTHER", "txn Accounts 1", "THISAPP", "global CurrentApplicationID"}
+		if config.Consensus[cv].LogicSigVersion < 4 {
+			names = []string{"ME", "int 0", "OTHER", "int 1", "THISAPP", "int 1"}
+		}
+		passed, failed := 0, 0
+		run := func(source, seed string) {
+			n := 0
+			source = regexp.MustCompile("assert_").ReplaceAllStringFunc(source, func(string) string {
+				n++
+				return fmt.Sprintf("bnz ok%d; err; ok%d:", n, n)
+			})
+			source = strings.NewReplacer(names...).Replace(fmt.Sprintf(`txn ApplicationID; !; txn OnCompletion; ||; txn NumAppArgs; ||; bz go
+				txn NumAppArgs; bz done; %s
+				done: int 1; return
+				go: %s`, seed, source))
+			schema := basics.StateSchema{NumUint: 2, NumByteSlice: 1}
+			vb, err := block(&txntest.Txn{Type: "appl", Sender: addrs[0], GlobalStateSchema: schema, LocalStateSchema: schema,
+				ApprovalProgram: strings.ReplaceAll(source, ";", "\n")})
+			require.NoError(t, err)
+			// Blocks do not say what they create before v30.
+			id := basics.AppIndex(vb.Block().TxnCounter)
+			_, err = block(&txntest.Txn{Type: "appl", Sender: addrs[0], ApplicationID: id, OnCompletion: transactions.OptInOC},
+				&txntest.Txn{Type: "appl", Sender: addrs[1], ApplicationID: id, OnCompletion: transactions.OptInOC})
+			require.NoError(t, err)
+			for range 2 {
+				call := txntest.Txn{Type: "appl", Sender: addrs[0], ApplicationID: id,
+					Accounts: []basics.Address{addrs[1]}, ForeignApps: []basics.AppIndex{id}}
+				if _, err := block(&call); err != nil {
+					failed++
+				} else {
+					passed++
+				}
+				_, err = block(&txntest.Txn{Type: "appl", Sender: addrs[0], ApplicationID: id, ApplicationArgs: [][]byte{{1}}})
+				require.NoError(t, err)
+			}
+			// An account has only ten of these at first.
+			_, err = block(&txntest.Txn{Type: "appl", Sender: addrs[0], ApplicationID: id, OnCompletion: transactions.ClearStateOC},
+				&txntest.Txn{Type: "appl", Sender: addrs[1], ApplicationID: id, OnCompletion: transactions.ClearStateOC},
+				&txntest.Txn{Type: "appl", Sender: addrs[0], ApplicationID: id, OnCompletion: transactions.DeleteApplicationOC})
+			require.NoError(t, err)
+		}
+		for _, source := range programs {
+			run(global.Replace(source), `byte "ALGO"; int 0x77; app_global_put`)
+			run(local(source), `ME; byte "ALGO"; int 0x77; app_local_put`)
+		}
+		run(both, `ME; byte "ALGO"; int 0x77; app_local_put`)
+		t.Log(passed, "passed,", failed, "failed")
+		require.Greater(t, passed, 2*failed)
+	})
 }

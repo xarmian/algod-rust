@@ -7205,7 +7205,7 @@ async fn raw_transaction_fee_below_minimum_returns_400() {
 /// asserting `a.Error(err)` -- the client-visible failure is exactly the
 /// fee-too-low rejection this test pins at the REST layer, complementing
 /// `algo_validate::fee`'s existing unit coverage
-/// (`txn_fee_factor_oversized_note_charges_surcharge`,
+/// (`fee_factor_of_big_notes_is_as_in_go`,
 /// `test_note_over_soft_cap_v42_is_well_formed_but_needs_higher_fee`) of the
 /// same surcharge formula with a live `POST /v2/transactions` passthrough
 /// test, using `MockNode.broadcast_result` the same way every other

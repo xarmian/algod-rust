@@ -1565,40 +1565,79 @@ mod tests {
         assert_eq!(compute_bonus(1, 0, V40_PLAN, V40_PLAN), 10_000_000);
     }
 
+    /// go's `TestBonusUpgrades`: (current round, previous bonus, plan, previous
+    /// plan, bonus). A plan is (base round, base amount, decay interval).
     #[test]
-    fn bonus_applies_base_amount_at_upgrade() {
-        // Plan differs from the previous round's plan → upgrade, and the base
-        // round (0) has already passed → set the base amount.
-        assert_eq!(compute_bonus(500, 7, V40_PLAN, (0, 0, 0)), 10_000_000);
+    fn bonus_follows_plans_as_in_go() {
+        let none = (0, 0, 0);
+        let plan = (0, 0, 100);
+        let d90 = (0, 0, 90);
+        let d90_amount = (0, 200, 90);
+        let d90_round = (150, 200, 90);
+        for (current, prev, cur_plan, prev_plan, want) in [
+            // Nothing happens with empty plans.
+            (1, 0, none, none, 0),
+            (1, 100, none, none, 100),
+            // The plan does not change: a decay on the intervals.
+            (1, 100, plan, plan, 100),
+            (99, 100, plan, plan, 100),
+            (100, 100, plan, plan, 99),
+            (101, 100, plan, plan, 100),
+            (10_000, 100, plan, plan, 99),
+            // The plan changes: the new decay is in effect.
+            (100, 100, d90, plan, 100),
+            (180, 100, d90, plan, 99),
+            // The plan changes and has an amount: it is installed.
+            (100, 100, d90_amount, plan, 200),
+            (180, 100, d90_amount, plan, 200),
+            (180, 200, d90_amount, d90_amount, 198),
+            (180, 100, d90_amount, d90_amount, 99),
+            // The amount is installed at the base round, or at a later upgrade.
+            (90, 100, d90_round, plan, 99),
+            (149, 100, d90_round, plan, 100),
+            (150, 100, d90_round, plan, 200),
+            (151, 100, d90_round, plan, 200),
+            // The same without an upgrade.
+            (90, 100, d90_round, d90_round, 99),
+            (149, 100, d90_round, d90_round, 100),
+            (150, 100, d90_round, d90_round, 200),
+            (151, 100, d90_round, d90_round, 100),
+        ] {
+            assert_eq!(
+                compute_bonus(current, prev, cur_plan, prev_plan),
+                want,
+                "round {current}, bonus {prev}, plan {cur_plan:?} after {prev_plan:?}"
+            );
+        }
     }
 
+    /// go's `TestFirstYearsBonus`: what the current plan pays in three years.
     #[test]
-    fn bonus_applies_base_amount_exactly_at_base_round() {
-        let plan = (900, 10_000_000, 1_000_000);
-        assert_eq!(compute_bonus(900, 7, plan, plan), 10_000_000);
-        // Before the base round, with no plan change, nothing happens.
-        assert_eq!(compute_bonus(899, 7, plan, plan), 7);
-    }
-
-    #[test]
-    fn bonus_carries_forward_between_decays() {
-        assert_eq!(compute_bonus(2, 10_000_000, V40_PLAN, V40_PLAN), 10_000_000);
-        assert_eq!(
-            compute_bonus(999_999, 10_000_000, V40_PLAN, V40_PLAN),
-            10_000_000
+    fn bonus_of_the_first_years_is_as_in_go() {
+        let params = algo_types::consensus_params_for_version("future").unwrap();
+        let plan = (
+            params.bonus_base_round,
+            params.bonus_base_amount,
+            params.bonus_decay_interval,
         );
-    }
-
-    #[test]
-    fn bonus_decays_one_percent_on_interval() {
-        // floor(prev * 99 / 100), go's NewPercent(99).DivvyAlgos.
-        assert_eq!(
-            compute_bonus(1_000_000, 10_000_000, V40_PLAN, V40_PLAN),
-            9_900_000
-        );
-        assert_eq!(compute_bonus(2_000_000, 101, V40_PLAN, V40_PLAN), 99);
-        // No decay configured → carry forward.
-        assert_eq!(compute_bonus(1_000_000, 101, (0, 0, 0), (0, 0, 0)), 101);
+        let year_rounds = (365.0 * 24.0 * 60.0 * 60.0 / 2.9) as u64;
+        let (mut bonus, mut paid) = (0, 0);
+        let mut round = 0;
+        for (algos, left) in [
+            (103_500_000u64, 0.90),
+            (196_300_000, 0.81),
+            (279_500_000, 0.72),
+        ] {
+            for _ in 0..year_rounds {
+                round += 1;
+                bonus = compute_bonus(round, bonus, plan, plan);
+                paid += bonus;
+            }
+            let paid = paid / 1_000_000;
+            assert!(paid.abs_diff(algos) <= 100_000, "{paid} after {round}");
+            let part = bonus as f64 / plan.1 as f64;
+            assert!((part - left).abs() <= 0.01, "{part} after {round}");
+        }
     }
 
     #[test]

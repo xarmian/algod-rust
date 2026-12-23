@@ -89,9 +89,6 @@ impl LedgerReader for TestLedger {
     fn consensus_version(&self, _round: Round) -> Result<String, LedgerError> {
         Ok(CONSENSUS_V41.to_string())
     }
-    fn wait_for_round(&self, _round: Round) -> Result<(), LedgerError> {
-        Ok(())
-    }
     fn round_notify(&self, _round: Round) -> crossbeam_channel::Receiver<Round> {
         crossbeam_channel::bounded(1).1
     }

@@ -502,6 +502,110 @@ fn assembled_block_drops_an_injected_unapplyable_group_and_carries_apply_data() 
     );
 }
 
+/// Groups that fail are dropped one by one; from the eighth pass on, the one
+/// that fails and all that follow it.
+#[test]
+fn assembly_drops_a_long_run_of_failing_groups() {
+    let a = key(1);
+    let b = key(2);
+    let c = key(6);
+    let accounts = [(a.0, funded(50_000_000)), (c.0, holder(5_000_000))];
+    // `c` holds an asset, so that it cannot be closed.
+    let unapplyable = |n: u64| {
+        let mut close = base_txn(c.0, TxnType::Pay);
+        close.close_remainder_to = a.0;
+        close.fee = 1_000 + n;
+        sign(close, &c.1)
+    };
+    let new_evaluator = || {
+        let (ledger, _pool) = fixture(&accounts, &[(c.0, 77)]);
+        PoolLedgerAdapter::new(ledger)
+            .start_simple_evaluator(genesis_header(), 0, 0)
+            .expect("start_evaluator")
+    };
+
+    for (failing, kept, passes) in [(7, 2, 8), (8, 1, 9), (9, 1, 9)] {
+        let mut eval = new_evaluator();
+        let payments = [200_000, 200_001].map(|amount| pay(&a, b.0, amount, None));
+        eval.transaction_group(&payments[..1]).expect("a payment");
+        for n in 0..failing {
+            eval.admit_group_apply_path_only_for_test(&[unapplyable(n)]);
+        }
+        eval.admit_group_apply_path_only_for_test(&payments[1..]);
+        let block = eval.generate_block(&[]).expect("generate_block");
+        let amounts: Vec<u64> = block.payset.iter().map(|s| s.txn.amount).collect();
+        assert_eq!(amounts, [200_000, 200_001][..kept], "{failing}");
+        assert_eq!(block.fees_collected, 1_000 * kept as u64, "{failing}");
+        assert_eq!(eval.exec.as_ref().unwrap().last_passes, passes, "{failing}");
+    }
+
+    let mut eval = new_evaluator();
+    eval.admit_group_apply_path_only_for_test(&[unapplyable(0)]);
+    let block = eval.generate_block(&[]).expect("generate_block");
+    assert!(block.payset.is_empty());
+    assert_eq!(block.fees_collected, 0);
+}
+
+/// go's `TransactionGroup` encodes a member after it applied it: a group that
+/// fails is reported for its failure when the block has no space for it
+/// either, unless a member before the failing one does not fit.
+#[test]
+fn a_failing_group_is_reported_for_its_failure_in_a_full_block() {
+    let s = key(3);
+    let (ledger, mut eval) = evaluator(&[(s.0, funded(5_000_000))]);
+    put_app(&ledger, 901, s.0, "#pragma version 8\nint 0\n");
+    let encoded = |eval: &SimpleBlockEvaluator, stx: &SignedTransaction| {
+        let mut stib = stx.clone();
+        eval.genesis_rule().strip(&mut stib);
+        canonical_encode_signed_txn_in_block(&stib).len()
+    };
+    let no_space = "block does not have space for transaction";
+
+    let payment = pay(&s, key(4).0, 200_000, None);
+    eval.max_txn_bytes = encoded(&eval, &payment) - 1;
+    let error = eval.transaction_group(&[payment]).expect_err("no space");
+    assert!(error.to_string().contains(no_space), "{error}");
+
+    let call = app_call(&s, 901, vec![], 1_000);
+    let error = eval.transaction_group(&[call]).expect_err("rejected");
+    assert!(
+        error.to_string().contains("rejected by ApprovalProgram"),
+        "{error}"
+    );
+
+    let mut call = base_txn(s.0, TxnType::Appl);
+    call.application_id = 901;
+    let group = signed_group(vec![pay_txn(&s, key(4).0, 200_000, 1), call], &s);
+    let error = eval.transaction_group(&group).expect_err("no space");
+    assert!(error.to_string().contains(no_space), "{error}");
+    eval.max_txn_bytes = encoded(&eval, &group[0]);
+    let error = eval.transaction_group(&group).expect_err("rejected");
+    assert!(
+        error.to_string().contains("rejected by ApprovalProgram"),
+        "{error}"
+    );
+    assert!(eval.included_txns.is_empty());
+}
+
+/// A transaction that go's decoder would not take back from the block (here:
+/// no sender) is refused with the decoder's text behind its id (issue #2309).
+#[test]
+fn a_transaction_that_does_not_decode_back_is_refused() {
+    let (_ledger, mut eval) = evaluator(&[(Address::default(), funded(5_000_000))]);
+    let mut unsent = pay(&key(3), key(4).0, 200_000, None);
+    unsent.txn.sender = Address::default();
+    let error = eval
+        .transaction_group_verified(std::slice::from_ref(&unsent))
+        .expect_err("it has no sender");
+    assert!(
+        error.to_string().ends_with(&format!(
+            "transaction {}: missing required field: snd at Txn",
+            txid(&unsent)
+        )),
+        "{error}"
+    );
+}
+
 // ---- review findings: overlay and admitted set stay consistent ----
 
 /// A concrete evaluator on a fresh fixture ledger (round 0 committed).
@@ -5313,4 +5417,90 @@ fn go_rejection_decides_framing_from_the_type_not_the_text() {
         out.to_string(),
         "transaction TXID: account ADDR balance 50 below min 100000 (0 assets)"
     );
+}
+
+/// go's `TestPoolAssetBalanceClassification`, `TestPoolTealRejectClassification`
+/// and `TestPoolTealErrClassification`: what the evaluator of the pool refuses
+/// has the tag of its kind. Issue #2928.
+#[test]
+fn rejections_of_the_pool_have_the_tags_of_go() {
+    use algo_pool::error::{classify_pool_error, PoolErrorTag};
+    let sender = key(3);
+    let creator = key(4);
+    const ASSET: u64 = 1;
+    let (ledger, pool) = fixture(
+        &[
+            (sender.0, holder(5_000_000)),
+            (creator.0, holder(5_000_000)),
+        ],
+        &[(sender.0, ASSET), (creator.0, ASSET)],
+    );
+    let refusal = |body: &str| {
+        format!("#pragma version 2\ntxn ApplicationID\nbz accept\n{body}\naccept:\nint 1\n")
+    };
+    put_app(&ledger, 901, creator.0, &refusal("int 0\nreturn"));
+    put_app(&ledger, 902, creator.0, &refusal("err"));
+    let mut transfer = base_txn(sender.0, TxnType::Axfer);
+    transfer.xaid = ASSET;
+    transfer.asset_amount = 10;
+    transfer.asset_receiver = Some(creator.0);
+    for (txn, tag, text) in [
+        (
+            sign(transfer, &sender.1),
+            PoolErrorTag::AssetBalance,
+            "underflow on subtracting 10 from sender amount 0",
+        ),
+        (
+            app_call(&sender, 901, vec![], 1_000),
+            PoolErrorTag::TealReject,
+            "transaction rejected by ApprovalProgram",
+        ),
+        (
+            app_call(&sender, 902, vec![], 1_000),
+            PoolErrorTag::TealErr,
+            "logic eval error: err opcode executed. Details: app=902, pc=9",
+        ),
+    ] {
+        let id = txid(&txn);
+        let err = pool.remember_one(txn).expect_err(text);
+        assert_eq!(
+            err.to_string(),
+            format!("TransactionPool.Remember: transaction {id}: {text}")
+        );
+        assert_eq!(classify_pool_error(&err), tag, "{err}");
+    }
+}
+
+/// go's `TestPoolFeeClassification`: behind whole pending blocks the minimum fee
+/// does not pay for a big transaction any more. A protocol with blocks of 1 MB
+/// fills them sooner. Issue #2928.
+#[test]
+fn a_low_fee_behind_full_blocks_has_the_tag_of_go() {
+    use algo_pool::error::{classify_pool_error, PoolErrorTag};
+    let sender = key(3);
+    let header = BlockHeader {
+        current_protocol: algo_types::consensus::CONSENSUS_V30.to_string(),
+        ..genesis_header()
+    };
+    let (_ledger, pool) = fixture_at(&[(sender.0, funded(1 << 40))], &[], None, header);
+    let txn = |n: u64, fee: u64| {
+        let mut t = base_txn(sender.0, TxnType::Pay);
+        t.fee = fee;
+        t.note = vec![0u8; 1024].into();
+        t.receiver = sender.0;
+        t.amount = n;
+        t
+    };
+    let max = algo_types::consensus_params_for_version(algo_types::consensus::CONSENSUS_V30)
+        .unwrap()
+        .max_txn_bytes_per_block as u64;
+    for group in 0..=2 * max / 1024 / 16 {
+        let members = (0..16).map(|i| txn(group * 16 + i, 100_000)).collect();
+        pool.remember(signed_group(members, &sender))
+            .expect("a group");
+    }
+    let err = pool
+        .remember_one(sign(txn(1 << 30, 1_000), &sender.1))
+        .expect_err("a low fee");
+    assert_eq!(classify_pool_error(&err), PoolErrorTag::Fee, "{err}");
 }

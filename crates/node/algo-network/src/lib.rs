@@ -166,7 +166,7 @@ pub use peer_features::{decode_peer_features, encode_peer_features, PeerFeatureF
 
 // WebSocket peer abstraction
 pub use ws_peer::{
-    routing_addr_for_ip, InboundIdentityPending, PeerHandle, PeerSender, UnicastPeerRef, WsPeer,
+    routing_addr_for_ip, InboundIdentity, PeerHandle, PeerSender, UnicastPeerRef, WsPeer,
     WsPeerConfig, SEND_BUFFER_LENGTH,
 };
 

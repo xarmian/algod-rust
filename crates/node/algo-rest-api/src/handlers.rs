@@ -4592,6 +4592,73 @@ mod handlers_pure_fn_tests {
 #[cfg(test)]
 mod txn_merkle_array_tests {
     use super::*;
+
+    /// go's `TestTxnMerkle` and `TestBlock_TxnMerkleTreeSHA256`: the tree a
+    /// proof comes from has the root that the header of the block commits to,
+    /// and the proof of every transaction verifies against it.
+    #[test]
+    fn proofs_verify_against_the_commitment_of_the_block() {
+        use algo_consensus_crypto::merklearray::{
+            build, build_vector_commitment_tree, verify, verify_vector_commitment, HashFactory,
+            HashType,
+        };
+        let params = algo_types::consensus_params_for_version(algo_types::CONSENSUS_V41).unwrap();
+        for n in 0..128u64 {
+            let genesis_hash = [n as u8 + 1; 32];
+            let block = algo_types::Block {
+                current_protocol: algo_types::CONSENSUS_V41.into(),
+                genesis_hash,
+                payset: (0..n)
+                    .map(|amount| algo_types::SignedTransaction {
+                        txn: algo_types::Transaction {
+                            txn_type: algo_types::TxnType::Pay,
+                            amount,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            for sha256 in [false, true] {
+                let array = TxnMerkleArray {
+                    block: &block,
+                    hash_type: if sha256 { "sha256" } else { "sha512_256" },
+                    rule: GenesisRestoreRule::for_params(&params, &block),
+                };
+                let (tree, commitment) = if sha256 {
+                    let factory = HashFactory::new(HashType::Sha256);
+                    let root = algo_validate::merkle::compute_vector_commitment(
+                        &block,
+                        algo_validate::merkle::HashAlgo::Sha256,
+                    );
+                    (build_vector_commitment_tree(&array, factory), root)
+                } else {
+                    let factory = HashFactory::new(HashType::Sha512_256);
+                    let root = algo_validate::merkle::compute_payset_merkle_root(&block);
+                    (build(&array, factory), root.to_vec())
+                };
+                let tree = tree.unwrap();
+                let root = tree.root();
+                // The root of no transactions is empty; the header has zeros.
+                let mut padded = root.clone();
+                padded.resize(32, 0);
+                assert_eq!(padded, commitment, "{n} transactions, sha256 {sha256}");
+                for i in 0..n {
+                    let proof = tree.prove(&[i]).unwrap();
+                    let elem = array.marshal(i).unwrap();
+                    let check = if sha256 {
+                        verify_vector_commitment
+                    } else {
+                        verify
+                    };
+                    check(&root, &[(i, elem.as_ref())], &proof)
+                        .unwrap_or_else(|e| panic!("{i} of {n}, sha256 {sha256}: {e}"));
+                }
+            }
+        }
+    }
+
     use algo_consensus_crypto::merklearray::Array;
     use algo_types::genesis_restore::GenesisRestoreRule;
 

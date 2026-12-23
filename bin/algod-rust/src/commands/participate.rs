@@ -3621,31 +3621,8 @@ impl SimpleBlockEvaluator {
                     }
                 }
                 Err(ScratchFailure::Txn { index, error }) => {
-                    let pos = groups
-                        .iter()
-                        .position(|g| index >= g.start && index < g.start + g.len);
-                    let Some(pos) = pos else {
-                        warn!(index, error = %error, "block assembly: unattributable failure; bisecting");
-                        if !bisected {
-                            match self.bisect_prefix(
-                                &template,
-                                &mut pristine,
-                                &mut groups,
-                                &mut passes,
-                            )? {
-                                true => {
-                                    bisected = true;
-                                    continue;
-                                }
-                                false => {
-                                    algo_ledger::proposal_eval::count_scratch_failure();
-                                    break self.empty_payset_parts();
-                                }
-                            }
-                        }
-                        algo_ledger::proposal_eval::count_scratch_failure();
-                        break self.empty_payset_parts();
-                    };
+                    // The groups cover the payset.
+                    let pos = groups.partition_point(|g| g.start + g.len <= index);
                     warn!(index, error = %error, "block assembly: dropping group that fails evaluation");
                     if passes >= MAX_FAILURE_PASSES {
                         dropped += groups.len() - pos;
@@ -3678,13 +3655,10 @@ impl SimpleBlockEvaluator {
                         debug!(cause = %cause, "block assembly: transient evaluation failure; retrying once");
                         continue;
                     }
-                    if bisected {
-                        warn!(cause = %cause, "block assembly: evaluation failed again after bisecting; proposing an empty payset");
-                        algo_ledger::proposal_eval::count_scratch_failure();
-                        break self.empty_payset_parts();
-                    }
-                    warn!(cause = %cause, "block assembly: evaluation keeps failing; keeping the longest prefix that evaluates cleanly");
-                    if self.bisect_prefix(&template, &mut pristine, &mut groups, &mut passes)? {
+                    warn!(cause = %cause, bisected, "block assembly: evaluation keeps failing; keeping the longest prefix that evaluates cleanly, once");
+                    if !bisected
+                        && self.bisect_prefix(&template, &mut pristine, &mut groups, &mut passes)?
+                    {
                         bisected = true;
                         continue;
                     }
@@ -3874,12 +3848,7 @@ impl SimpleBlockEvaluator {
             return Err(reject.error);
         };
         // Nothing to ask of an evaluator without a usable real apply.
-        let runnable = self.exec.as_ref().is_some_and(|exec| {
-            !exec.incomplete
-                && exec.spent < EXEC_ADMISSION_BUDGET
-                && exec.reconcile_spent < RECONCILE_BUDGET
-                && exec.reconcile_runs < RECONCILE_MAX_RUNS
-        });
+        let runnable = self.can_reconcile();
         if reject.txids.len() != txgroup.len() {
             return Err(reject.error);
         }
@@ -3945,6 +3914,33 @@ impl SimpleBlockEvaluator {
                 Ok((reject.txids, None))
             }
             Reconciled::FailedAt(..) | Reconciled::Unknown => Err(reject.error),
+        }
+    }
+
+    /// Whether a dry run of the real apply can be made.
+    fn can_reconcile(&self) -> bool {
+        self.exec.as_ref().is_some_and(|exec| {
+            !exec.incomplete
+                && exec.spent < EXEC_ADMISSION_BUDGET
+                && exec.reconcile_spent < RECONCILE_BUDGET
+                && exec.reconcile_runs < RECONCILE_MAX_RUNS
+        })
+    }
+
+    /// The failure of the real apply of `stibs`, if one of the members up to
+    /// `last` is the first that fails.
+    fn apply_failure_up_to(
+        &mut self,
+        last: usize,
+        stibs: &[algo_types::SignedTransaction],
+        txids: Vec<algo_types::Digest>,
+    ) -> Option<algo_error::AlgoError> {
+        if !self.can_reconcile() {
+            return None;
+        }
+        match self.reconcile_group(stibs, txids) {
+            Reconciled::FailedAt(index, error) if index <= last => Some(error),
+            _ => None,
         }
     }
 
@@ -4314,88 +4310,59 @@ impl SimpleBlockEvaluator {
 
         // Convert each transaction to STIB (SignedTxnInBlock) format:
         // strip genesis fields and set has_genesis_id / has_genesis_hash flags.
-        // This mirrors go-algorand's BlockHeader.EncodeSignedTxn().
-        //
-        // Before stripping, validate that genesis fields match the block
-        // header. Go returns an error on mismatch — we do the same.
-        let mut stibs: Vec<algo_types::SignedTransaction> = Vec::with_capacity(txgroup.len());
-        // Resolved once per group from the evaluator's consensus params.
+        // This mirrors go-algorand's BlockHeader.EncodeSignedTxn(). A genesis ID
+        // or hash that is not the header's was refused above (`alive_member`).
         let genesis_rule = self.genesis_rule();
-        for stx in txgroup {
-            let mut stib = stx.clone();
+        let stibs: Vec<algo_types::SignedTransaction> = txgroup
+            .iter()
+            .map(|stx| {
+                let mut stib = stx.clone();
+                genesis_rule.strip(&mut stib);
+                stib
+            })
+            .collect();
 
-            // Reject transactions whose genesis_id doesn't match the block.
-            if !stib.txn.genesis_id.is_empty() && stib.txn.genesis_id != self.hdr.genesis_id {
-                return Err(algo_error::AlgoError::Validation {
-                    message: format!(
-                        "transaction genesis_id '{}' does not match block header '{}'",
-                        stib.txn.genesis_id, self.hdr.genesis_id,
-                    ),
-                });
-            }
-
-            // Reject transactions whose genesis_hash doesn't match the block.
-            if stib.txn.genesis_hash != [0u8; 32] && stib.txn.genesis_hash != self.hdr.genesis_hash
-            {
-                return Err(algo_error::AlgoError::Validation {
-                    message: "transaction genesis_hash does not match block header".into(),
-                });
-            }
-
-            // If the protocol requires genesis_hash, reject transactions with a zero hash.
-            if self.consensus_params.require_genesis_hash && stib.txn.genesis_hash == [0u8; 32] {
-                return Err(algo_error::AlgoError::Validation {
-                    message: "transaction genesis_hash is required but missing".into(),
-                });
-            }
-
-            // Build the in-block form from scratch (go `EncodeSignedTxn`):
-            // discards any hgi/hgh, strips the matched fields (verified
-            // above) and sets the flags per the rule; a no-op copy on a
-            // pre-v11 protocol.
-            genesis_rule.strip(&mut stib);
-
-            stibs.push(stib);
-        }
-
-        // Use exact byte counting via canonical STIB encoding.
-        let max_bytes = self.max_txn_bytes;
-        // This evaluator only ever generates (pool admission, proposal
-        // assembly), so each transaction must also decode back from what is
-        // encoded: go `TransactionGroup` calls
-        // `GetEncodedLength(eval.generate)` (v5.0.5-stable, issue #2309) and
-        // fails the group with `transaction <id>: <decode error>`. Received
-        // blocks are validated elsewhere and never take this check.
+        // Exact byte counting via canonical STIB encoding. This evaluator only
+        // ever generates (pool admission, proposal assembly), so each
+        // transaction must also decode back from what is encoded: go
+        // `TransactionGroup` calls `GetEncodedLength(eval.generate)`
+        // (v5.0.5-stable, issue #2309) and fails the group with `transaction
+        // <id>: <decode error>`. Received blocks are validated elsewhere and
+        // never take this check.
         let mut exact_bytes: usize = 0;
-        for (i, stib) in stibs.iter().enumerate() {
-            match algo_codec::signed_txn_in_block_encoded_len(stib, true) {
-                Ok(n) => exact_bytes += n,
-                Err(e) => {
-                    let txid = txids
-                        .get(i)
-                        .map(|d| d.to_string())
-                        .unwrap_or_else(|| algo_types::Digest(compute_txid(&stib.txn)).to_string());
-                    // `AlgoError::Codec`'s Display prints only its context;
-                    // the decoder's text ("missing required field ...") is
-                    // the source.
-                    let reason = std::error::Error::source(&e)
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| e.to_string());
-                    return Err(algo_error::AlgoError::Validation {
-                        message: format!("transaction {txid}: {reason}"),
-                    });
+        for (member, stib) in stibs.iter().enumerate() {
+            let error = match algo_codec::signed_txn_in_block_encoded_len(stib, true) {
+                Ok(n) => {
+                    exact_bytes += n;
+                    if self.txn_bytes + exact_bytes <= self.max_txn_bytes {
+                        continue;
+                    }
+                    // go's `ledgercore.ErrNoSpace`, verbatim: the pool answers
+                    // it by starting another pending block and finishes the
+                    // assembly of a full one (issue #2626).
+                    algo_error::AlgoError::Ledger {
+                        message: "block does not have space for transaction".to_string(),
+                    }
                 }
-            }
-        }
-
-        if self.txn_bytes + exact_bytes > max_bytes {
-            // go's `ledgercore.ErrNoSpace` (`ledger/eval`: `blockTxBytes +
-            // groupTxBytes > maxTxnBytesPerBlock`), verbatim: the pool answers
-            // it by starting another pending block and finishes the assembly
-            // of a full one (issue #2626).
-            return Err(algo_error::AlgoError::Ledger {
-                message: "block does not have space for transaction".to_string(),
-            });
+                Err(e) => {
+                    // go's text for the bytes it cannot take back; the flags of
+                    // the in-block form, which always decode, are left out.
+                    let mut signed = stib.clone();
+                    signed.has_genesis_id = false;
+                    signed.has_genesis_hash = false;
+                    let bytes = algo_codec::canonical_encode_signed_transaction(&signed);
+                    let reason = algo_codec::decode_signed_txn_go(&bytes)
+                        .map_or_else(|go| go.to_string(), |_| e.to_string());
+                    algo_error::AlgoError::Validation {
+                        message: format!("transaction {}: {reason}", txids[member]),
+                    }
+                }
+            };
+            // go encodes each member after it applied it: a failure of its
+            // apply, or of an earlier member's, is what go reports.
+            return Err(self
+                .apply_failure_up_to(member, &stibs, txids)
+                .unwrap_or(error));
         }
 
         // ── Tentative apply with rollback ────────────────────────────
@@ -6116,7 +6083,55 @@ fn move_file(src: &Path, dst: &Path) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    std::fs::remove_file(src)
+    std::fs::remove_file(src).map_err(|e| {
+        std::io::Error::other(format!(
+            "failed to remove source file '{}' after moving it to '{}': {e}",
+            src.display(),
+            dst.display()
+        ))
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod move_file_tests {
+    use super::move_file;
+    use std::os::unix::fs::MetadataExt;
+
+    /// `rename` fails between two filesystems, and the file is copied.
+    #[test]
+    fn a_file_is_moved_to_another_filesystem() {
+        let here = tempfile::tempdir().expect("tempdir");
+        let there = tempfile::tempdir_in("/dev/shm").expect("tempdir in memory");
+        let device = |dir: &tempfile::TempDir| dir.path().metadata().expect("metadata").dev();
+        assert_ne!(device(&here), device(&there), "two filesystems");
+        let entries = || std::fs::read_dir(there.path()).expect("list").count();
+        let src = here.path().join("crash.sqlite");
+        let dst = there.path().join("crash.sqlite");
+
+        let missing = move_file(&src, &dst).expect_err("no source");
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+
+        std::fs::write(&src, b"votes").expect("write");
+        std::fs::write(&dst, b"older and longer").expect("write");
+        move_file(&src, &dst).expect("moved over the older file");
+        assert_eq!(std::fs::read(&dst).expect("read"), b"votes");
+        assert!(!src.exists());
+        assert_eq!(entries(), 1, "no temporary file is left");
+
+        let link = here.path().join("link");
+        std::os::unix::fs::symlink(&dst, &link).expect("symlink");
+        let error = move_file(&link, &dst).expect_err("a link").to_string();
+        assert!(error.ends_with("it is not a regular file"), "{error}");
+
+        std::fs::write(&src, b"votes").expect("write");
+        let error = move_file(&src, there.path())
+            .expect_err("a directory")
+            .to_string();
+        assert!(error.ends_with("destination is a directory"), "{error}");
+        move_file(&src, &there.path().join("none").join("x")).expect_err("no directory");
+        assert!(src.exists(), "the source stays when the copy fails");
+        assert_eq!(entries(), 1);
+    }
 }
 
 /// go `moveDirIfExists` (v5.1.1): move the `files` that exist in `srcdir` to

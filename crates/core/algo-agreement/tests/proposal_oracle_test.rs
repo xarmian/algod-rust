@@ -110,9 +110,6 @@ impl LedgerReader for RowLedger {
     fn next_round(&self) -> Round {
         Round(self.row.current)
     }
-    fn wait_for_round(&self, _: Round) -> Result<(), LedgerError> {
-        Ok(())
-    }
     fn round_notify(&self, _: Round) -> crossbeam_channel::Receiver<Round> {
         crossbeam_channel::never()
     }

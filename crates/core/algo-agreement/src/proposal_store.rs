@@ -1187,6 +1187,55 @@ mod tests {
     /// `authenticator(p)` returns `None` when no votes are stored. Go
     /// returns the zero `vote{}`; Rust returns `Option::None` — same
     /// semantics. Mirrors the "no vote authenticators" row.
+    /// The payload keeps the time its first message arrived at.
+    #[test]
+    fn a_bound_payload_has_the_time_of_its_arrival() {
+        let arrived = std::time::Duration::from_millis(1234);
+        let up = UnauthenticatedProposal {
+            received_at: arrived,
+            ..UnauthenticatedProposal::default()
+        };
+        let ba = BlockAssembler::default().pipeline(up).unwrap();
+        let ba = ba.bind(Proposal::default()).unwrap();
+        assert_eq!(ba.payload.unwrap().received_at, arrived);
+    }
+
+    /// go's `lastRelevant`, which says for a payload that waited for its round
+    /// whose validation request it belongs to.
+    #[test]
+    fn a_waiting_payload_belongs_to_the_pinned_or_latest_request() {
+        let [pv, other] = [1, 2].map(make_proposal_value);
+        let waiting = BlockAssembler {
+            filled: true,
+            authenticators: vec![vote_in_period(Period(2))],
+            ..BlockAssembler::default()
+        };
+        for (pinned, relevant, want) in [
+            (pv, vec![(1, pv)], (Period(0), true)),
+            (
+                other,
+                vec![(1, pv), (3, pv), (4, other)],
+                (Period(3), false),
+            ),
+            (BOTTOM, vec![(4, other)], (Period(0), false)),
+        ] {
+            let relevant = relevant.into_iter().map(|(p, v)| (Period(p), v));
+            let mut store = ProposalStore {
+                pinned,
+                relevant: relevant.collect(),
+                assemblers: [(pv, waiting.clone())].into(),
+                ..ProposalStore::default()
+            };
+            let e = store.handle(Period(2), Event::NewRound(crate::events::NewRoundEvent));
+            let Event::PayloadProcessed(e) = e else {
+                panic!("{e:?}");
+            };
+            assert_eq!((e.t, e.proposal), (EventType::PayloadPipelined, pv));
+            assert_eq!((e.period, e.pinned), want);
+            assert_eq!(e.vote.unwrap().raw_vote.period, Period(2));
+        }
+    }
+
     #[test]
     fn block_assembler_authenticator_returns_empty_when_none() {
         let ba = BlockAssembler::default();

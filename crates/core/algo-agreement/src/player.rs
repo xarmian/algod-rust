@@ -2683,37 +2683,79 @@ mod tests {
         assert_eq!(player.deadline.timeout_type, TimeoutType::Deadline);
     }
 
-    // ---- Enter period resets credential arrivals for non-zero period ----
+    // ---- The filter timeout from the arrival of past credentials ----
 
-    #[test]
-    fn player_enter_period_resets_credential_arrivals_for_nonzero_period() {
+    fn player_with_arrivals(arrival: Duration) -> Player {
         let mut player = Player {
             round: Round(10),
-            period: Period(0),
             step: NEXT,
             ..Player::default()
         };
-        // Fill up some arrivals
-        for i in 0..5 {
-            player
-                .lowest_credential_arrivals
-                .store(Duration::from_millis(i * 100));
+        for _ in 0..DYNAMIC_FILTER_CREDENTIAL_ARRIVAL_HISTORY {
+            player.lowest_credential_arrivals.store(arrival);
+        }
+        player
+    }
+
+    #[test]
+    fn filter_timeout_follows_the_arrivals_within_bounds() {
+        let params = test_params();
+        assert!(params.dynamic_filter_timeout);
+        let ms = Duration::from_millis;
+        let default = filter_timeout(Period(0), &params);
+        for (arrival, want) in [
+            (ms(100), DYNAMIC_FILTER_TIMEOUT_LOWER_BOUND),
+            (ms(2449), DYNAMIC_FILTER_TIMEOUT_LOWER_BOUND),
+            (ms(2600), ms(2650)),
+            (ms(60_000), default),
+        ] {
+            let mut player = player_with_arrivals(arrival);
+            assert_eq!(player.calculate_filter_timeout(&params), want);
+            assert_eq!(player.dynamic_filter_timeout, arrival + ms(50));
+
+            // measured, and not used, where the protocol does not have it
+            let old = ConsensusParams {
+                dynamic_filter_timeout: false,
+                ..params.clone()
+            };
+            let mut player = player_with_arrivals(arrival);
+            assert_eq!(player.calculate_filter_timeout(&old), default);
+            assert_eq!(player.dynamic_filter_timeout, arrival + ms(50));
         }
 
-        let mut router = RootRouter::default();
+        // the 38th of the 40 arrivals counts
+        let mut player = player_with_arrivals(ms(9000));
+        for i in 0..DYNAMIC_FILTER_CREDENTIAL_ARRIVAL_HISTORY as u64 {
+            player.lowest_credential_arrivals.store(ms(2500 + i));
+        }
+        assert_eq!(player.calculate_filter_timeout(&params), ms(2537 + 50));
+    }
+
+    /// go's `TestDynamicFilterTimeoutResets`: a period without a block makes
+    /// the player collect a whole history before it trusts it again.
+    #[test]
+    fn filter_timeout_starts_over_after_a_new_period() {
         let params = test_params();
+        let default = filter_timeout(Period(0), &params);
+        let arrival = Duration::from_millis(100);
+        let mut player = player_with_arrivals(arrival);
+        assert!(player.calculate_filter_timeout(&params) < default);
 
         let te = ThresholdEvent {
             t: EventType::NextThreshold,
             round: Round(10),
-            period: Period(0),
             step: NEXT,
-            proposal: BOTTOM,
             ..ThresholdEvent::default()
         };
-        player.handle(&mut router, Event::Threshold(te), &params);
+        player.handle(&mut RootRouter::default(), Event::Threshold(te), &params);
+        assert_eq!(player.period, Period(1));
+        assert_eq!(player.deadline.duration, filter_timeout(Period(1), &params));
 
-        // Period 1 => credential arrivals should be reset
-        assert!(!player.lowest_credential_arrivals.is_full());
+        player.period = Period(0); // of the next round
+        for _ in 0..DYNAMIC_FILTER_CREDENTIAL_ARRIVAL_HISTORY {
+            assert_eq!(player.calculate_filter_timeout(&params), default);
+            player.lowest_credential_arrivals.store(arrival);
+        }
+        assert!(player.calculate_filter_timeout(&params) < default);
     }
 }

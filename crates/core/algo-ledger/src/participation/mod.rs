@@ -590,69 +590,33 @@ mod tests {
         );
     }
 
+    /// go's `TestOverlapsInterval`, for a key valid from 100 to 110.
     #[test]
-    fn test_overlaps_interval_fully_inside() {
-        assert!(overlaps_interval(
-            Round(10),
-            Round(20),
-            Round(12),
-            Round(18)
-        ));
-    }
-
-    #[test]
-    fn test_overlaps_interval_fully_outside_before() {
-        assert!(!overlaps_interval(Round(10), Round(20), Round(1), Round(9)));
-    }
-
-    #[test]
-    fn test_overlaps_interval_fully_outside_after() {
-        assert!(!overlaps_interval(
-            Round(10),
-            Round(20),
-            Round(21),
-            Round(30)
-        ));
-    }
-
-    #[test]
-    fn test_overlaps_interval_touches_start() {
-        assert!(overlaps_interval(Round(10), Round(20), Round(5), Round(10)));
-    }
-
-    #[test]
-    fn test_overlaps_interval_touches_end() {
-        assert!(overlaps_interval(
-            Round(10),
-            Round(20),
-            Round(20),
-            Round(25)
-        ));
-    }
-
-    #[test]
-    fn test_overlaps_interval_key_inside_query() {
-        assert!(overlaps_interval(Round(10), Round(20), Round(5), Round(25)));
-    }
-
-    #[test]
-    fn test_overlaps_interval_single_round() {
-        assert!(overlaps_interval(
-            Round(10),
-            Round(10),
-            Round(10),
-            Round(10)
-        ));
-    }
-
-    #[test]
-    fn test_overlaps_interval_adjacent_no_overlap() {
-        assert!(!overlaps_interval(
-            Round(10),
-            Round(20),
-            Round(21),
-            Round(21)
-        ));
+    fn intervals_overlap_as_in_go() {
+        let (before, start, middle, end, after) = (95, 100, 105, 110, 115);
+        for (first, last, want) in [
+            (before, before, false),
+            (after, after, false),
+            (before, start, true),
+            (before, middle, true),
+            (before, end, true),
+            (before, after, true),
+            (start, start, true),
+            (start, middle, true),
+            (start, end, true),
+            (start, after, true),
+            (middle, middle, true),
+            (middle, end, true),
+            (middle, after, true),
+            (end, end, true),
+            (end, after, true),
+        ] {
+            assert_eq!(
+                overlaps_interval(Round(start), Round(end), Round(first), Round(last)),
+                want,
+                "[{first}, {last}]"
+            );
+        }
     }
 
     #[test]

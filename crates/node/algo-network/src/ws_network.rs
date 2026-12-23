@@ -70,6 +70,7 @@ use tokio_util::sync::CancellationToken;
 use crate::broadcast::{BroadcastHandle, BroadcastPeer, BroadcastThread};
 use crate::conn_perf_monitor::{ConnectionPerformanceMonitor, NetworkAdvanceMonitor};
 use crate::connect::{try_connect_with_phonebook, ConnectConfig};
+use crate::errors::IdentityError;
 use crate::forwarding_policy::ForwardingPolicy;
 use crate::gossip_node::{GossipNode, Peer, PeerOption};
 use crate::handler::{Multiplexer, TaggedMessageHandler, TaggedMessageValidatorHandler};
@@ -96,7 +97,7 @@ use crate::request_tracker::{
 };
 use crate::tag::Tag;
 use crate::topics::Topics;
-use crate::ws_peer::{default_send_message_tags, InboundIdentityPending, PeerHandle};
+use crate::ws_peer::{default_send_message_tags, InboundIdentity, PeerHandle};
 
 // ---------------------------------------------------------------------------
 // Constants (matching go-algorand defaults)
@@ -3171,24 +3172,6 @@ async fn gossip_upgrade_handler(
             } => (matched_version, pending),
             ValidationResult::Rejected(response) => return response,
         };
-    let ws = match ws {
-        Ok(ws) => ws,
-        // As go's websocket upgrader replies to a request that is not one.
-        Err(rejection) => {
-            let status = match rejection {
-                WebSocketUpgradeRejection::MethodNotGet(_) => StatusCode::METHOD_NOT_ALLOWED,
-                _ => StatusCode::BAD_REQUEST,
-            };
-            let reason = status.canonical_reason().unwrap_or_default();
-            return (
-                status,
-                [("sec-websocket-version", "13")],
-                format!("{reason}\n"),
-            )
-                .into_response();
-        }
-    };
-
     // Resolve the effective peer address used as this peer's rootURL — see
     // `resolve_incoming_peer_address`'s doc comment (issue #1421).
     let mut resolved_addr = resolve_incoming_peer_address(remote_addr, tracking_ip, &headers);
@@ -3255,62 +3238,81 @@ async fn gossip_upgrade_handler(
     // Identity challenge/response (issue #1445, message 1/2 of go's
     // netidentity exchange — `network/netidentity.go`). Only runs when this
     // node has a signing key configured (via `set_identity`, e.g. the
-    // `Hybrid`-mode wiring in `dual_gossip_node.rs`) *and* the client sent a
-    // signed `X-Algorand-IdentityChallenge` header — otherwise identity
-    // exchange is skipped entirely, exactly like a client with no identity
-    // key (`client_without_identity_key_connects_without_error`). Message 3
-    // (verifying the client actually holds the claimed key) is handled
-    // asynchronously by the inbound read loop once the connection is
-    // upgraded — see `PeerHandle::new_inbound`'s doc comment.
-    let identity_pending = network
+    // `Hybrid`-mode wiring in `dual_gossip_node.rs`). Message 3 (verifying the
+    // client actually holds the claimed key) is handled asynchronously by the
+    // inbound read loop once the connection is upgraded — see
+    // `PeerHandle::new_inbound`'s doc comment.
+    let signing_key = network
         .identity_signing_key
         .lock()
         .expect("identity_signing_key mutex poisoned")
-        .clone()
-        .and_then(|signing_key| {
-            let challenge_header = headers
-                .get(HeaderName::from_static("x-algorand-identitychallenge"))
-                .and_then(|v| v.to_str().ok())?;
+        .clone();
+    let mut identity = None;
+    if let Some(signing_key) = signing_key {
+        let mut exchange = None;
+        let challenge_header = headers
+            .get(HeaderName::from_static("x-algorand-identitychallenge"))
+            .filter(|v| !v.is_empty());
+        if let Some(challenge_header) = challenge_header {
             let our_addresses = network.own_addresses();
-            let our_addresses_refs: Vec<&str> =
-                our_addresses.iter().map(String::as_str).collect();
+            let our_addresses_refs: Vec<&str> = our_addresses.iter().map(String::as_str).collect();
             match verify_challenge_and_respond(challenge_header, &signing_key, &our_addresses_refs)
             {
                 Ok((response_signed, response_challenge, peer_public_key)) => {
-                    // Same header name as the request side
-                    // (`x-algorand-identitychallenge`) — request and
+                    // Same header name as the request side: request and
                     // response headers are different namespaces, so go
-                    // reuses one constant for both directions (see
-                    // `connect.rs::extract_and_verify_identity`, the
-                    // existing, already-tested outbound counterpart of
-                    // this lookup).
+                    // reuses one constant for both directions.
                     response_headers.insert(
                         HeaderName::from_static("x-algorand-identitychallenge"),
                         attach_response_header(&response_signed)
                             .parse()
                             .expect("valid header value"),
                     );
-                    let dedup_hook = network
-                        .identity_dedup_hook
-                        .lock()
-                        .expect("identity_dedup_hook mutex poisoned")
-                        .clone();
-                    Some(InboundIdentityPending {
-                        expected_challenge: response_challenge,
-                        peer_public_key,
-                        dedup_hook,
-                    })
+                    exchange = Some((response_challenge, peer_public_key));
                 }
+                // Meant for another node, perhaps by a wrong PublicAddress of
+                // the operator: no reason to refuse a peer.
+                Err(IdentityError::AddressNotMatched) => {}
                 Err(e) => {
-                    tracing::debug!(
+                    network.network_metrics.record_identity_error();
+                    tracing::warn!(
                         addr = %remote_addr,
                         error = %e,
-                        "inbound: identity challenge present but not verified; skipping identity exchange"
+                        "peer supplied an invalid identity challenge, abandoning peering"
                     );
-                    None
+                    // go's handler returns without a word, which net/http
+                    // turns into this.
+                    return StatusCode::OK.into_response();
                 }
             }
+        }
+        identity = Some(InboundIdentity {
+            exchange,
+            dedup_hook: network
+                .identity_dedup_hook
+                .lock()
+                .expect("identity_dedup_hook mutex poisoned")
+                .clone(),
         });
+    }
+
+    let ws = match ws {
+        Ok(ws) => ws,
+        // As go's websocket upgrader replies to a request that is not one.
+        Err(rejection) => {
+            let status = match rejection {
+                WebSocketUpgradeRejection::MethodNotGet(_) => StatusCode::METHOD_NOT_ALLOWED,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            let reason = status.canonical_reason().unwrap_or_default();
+            return (
+                status,
+                [("sec-websocket-version", "13")],
+                format!("{reason}\n"),
+            )
+                .into_response();
+        }
+    };
 
     // Perform the WebSocket upgrade and attach the response headers
     // to the 101 Switching Protocols response.
@@ -3356,7 +3358,7 @@ async fn gossip_upgrade_handler(
                 // folds in the (untrusted) `X-Algorand-Location` header value
                 // per `resolve_incoming_peer_address`'s doc comment above.
                 Some(tracking_ip.to_string()),
-                identity_pending,
+                identity,
                 read_progress,
                 prio_challenge,
             )
@@ -3389,9 +3391,8 @@ async fn handle_gossip_websocket(
     // `PeerHandle::new_inbound`'s `RoutingAddr()` normalization — see
     // `resolve_incoming_peer_address`'s caller for what this is.
     origin_address: Option<String>,
-    // Issue #1445: message 1/2 result, if identity exchange started — see
-    // `gossip_upgrade_handler`'s doc comment on this variable.
-    identity_pending: Option<InboundIdentityPending>,
+    // Issue #1445: what the identity exchange knows of this peer.
+    identity: Option<InboundIdentity>,
     // Issue #2612: follows the frames read from this connection.
     read_progress: Option<crate::read_progress::ReadProgress>,
     // The priority challenge in our handshake response, empty for none.
@@ -3432,7 +3433,7 @@ async fn handle_gossip_websocket(
         // Issue #1453: this connection's claimed origin address, for
         // `RoutingAddr()` normalization.
         origin_address,
-        identity_pending,
+        identity,
         read_progress,
     );
 
@@ -5643,7 +5644,7 @@ mod tests {
     /// configuring `our_identity_key`. `gossip_upgrade_handler`'s
     /// `headers.get(...IDENTITYCHALLENGE...)?` lookup (`ws_network.rs`)
     /// short-circuits to `None` when that header is absent, so
-    /// `identity_pending` is never populated and the dedup hook is never
+    /// `identity` is never populated and the dedup hook is never
     /// consulted — matching go's `getSetCount() == 0` on both sides.
     #[tokio::test]
     async fn receiver_only_identity_key_yields_no_identity_exchange() {

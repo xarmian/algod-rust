@@ -257,8 +257,8 @@ impl AgreementLedgerBridge {
     ///
     /// This is suitable for the catchup service's own bridge: it shares the
     /// same `round_advanced` condvar as the agreement bridge so that blocks
-    /// committed by the catchup service wake any agreement threads blocked in
-    /// `wait_for_round` or `round_notify`.
+    /// committed by the catchup service wake any agreement threads that wait
+    /// for a round (`round_notify`).
     pub fn new_with_advancer_and_condvar(
         ledger: Arc<Mutex<SqliteLedger>>,
         network_advancer: Arc<dyn NetworkAdvancer>,
@@ -495,6 +495,28 @@ impl AgreementLedgerBridge {
     }
 }
 
+/// The version of `round`, a round after the one of the `latest` header, as far
+/// as that header tells (go `data.Ledger.ConsensusVersion`): with no upgrade
+/// pending, the current one for `UpgradeVoteRounds` more rounds; with one, the
+/// current one before the switch, and the next one at it once the vote is over.
+fn deduce_version(latest: &algo_types::BlockHeader, round: Round) -> Result<String, LedgerError> {
+    let switch_on = latest.next_protocol_switch_on.0;
+    let current = if switch_on == 0 {
+        let vote_rounds = consensus_params_for_version(&latest.current_protocol)
+            .map_or(0, |params| params.upgrade_vote_rounds);
+        round.0 <= latest.round.0.saturating_add(vote_rounds)
+    } else {
+        round.0 < switch_on
+    };
+    if current {
+        Ok(latest.current_protocol.clone())
+    } else if round.0 == switch_on && latest.round.0 >= latest.next_protocol_vote_before.0 {
+        Ok(latest.next_protocol.clone())
+    } else {
+        Err(LedgerError::RoundNotAvailable(round))
+    }
+}
+
 impl AgreementLedgerBridge {
     /// Lock-free form of the future-round deduction in `consensus_version`:
     /// `None` means "cannot answer authoritatively, use the locked path"
@@ -510,20 +532,11 @@ impl AgreementLedgerBridge {
         if round.0 < latest {
             return Some(Err(LedgerError::RoundNotAvailable(round)));
         }
-        let PoolRead::Found(latest_proto) = pool.block_proto(latest) else {
-            return None;
-        };
         let PoolRead::Found(hdr_bytes) = pool.block_header_data(latest) else {
             return None;
         };
         let hdr = algo_types::BlockHeader::decode_from_reader(&mut hdr_bytes.as_slice()).ok()?;
-        if hdr.next_protocol_switch_on.0 == 0 || round.0 < hdr.next_protocol_switch_on.0 {
-            Some(Ok(latest_proto))
-        } else if !hdr.next_protocol.is_empty() {
-            Some(Ok(hdr.next_protocol.clone()))
-        } else {
-            Some(Err(LedgerError::RoundNotAvailable(round)))
-        }
+        Some(deduce_version(&hdr, round))
     }
 
     /// The stored header bytes for `round`: lock-free for a committed round
@@ -686,61 +699,11 @@ impl LedgerReader for AgreementLedgerBridge {
             // An older round we genuinely do not have: unknowable.
             return Err(LedgerError::RoundNotAvailable(round));
         }
-        let latest_proto = if latest.0 == 0 {
-            ledger.protocol().to_string()
-        } else {
-            ledger
-                .get_block_proto(latest.0)
-                .map_err(|e| LedgerError::Other(format!("get_block_proto: {e}")))?
-                .ok_or(LedgerError::RoundNotAvailable(latest))?
-        };
         let hdr = ledger
             .get_block_header(latest.0)
             .map_err(|e| LedgerError::Other(format!("get_block_header: {e}")))?
             .ok_or(LedgerError::RoundNotAvailable(latest))?;
-        // No upgrade pending, or the requested round is still before the
-        // switch-on round: the protocol is unchanged. Otherwise report the
-        // upgrade target, matching Go.
-        if hdr.next_protocol_switch_on.0 == 0 || round.0 < hdr.next_protocol_switch_on.0 {
-            Ok(latest_proto)
-        } else if !hdr.next_protocol.is_empty() {
-            Ok(hdr.next_protocol.clone())
-        } else {
-            Err(LedgerError::RoundNotAvailable(round))
-        }
-    }
-
-    fn wait_for_round(&self, round: Round) -> Result<(), LedgerError> {
-        const TIMEOUT: Duration = Duration::from_secs(300); // 5 minutes max wait
-
-        let mut ledger = self
-            .ledger
-            .lock()
-            .map_err(|e| LedgerError::Other(format!("ledger lock poisoned: {e}")))?;
-
-        // Use condvar-based waiting instead of polling.
-        // The condvar is notified by ensure_block when a new block is committed.
-        let deadline = std::time::Instant::now() + TIMEOUT;
-        while ledger.current_round().0 < round.0 {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(LedgerError::Other(format!(
-                    "timed out waiting for round {round}"
-                )));
-            }
-            let (guard, result) = self
-                .round_advanced
-                .wait_timeout(ledger, remaining)
-                .map_err(|e| LedgerError::Other(format!("ledger lock poisoned: {e}")))?;
-            ledger = guard;
-            if result.timed_out() && ledger.current_round().0 < round.0 {
-                return Err(LedgerError::Other(format!(
-                    "timed out waiting for round {round}"
-                )));
-            }
-        }
-
-        Ok(())
+        deduce_version(&hdr, round)
     }
 
     fn round_notify(&self, round: Round) -> crossbeam_channel::Receiver<Round> {
@@ -982,7 +945,7 @@ impl LedgerWriter for AgreementLedgerBridge {
                         );
                     }
 
-                    // Notify any threads waiting in wait_for_round.
+                    // Notify the threads that wait for a round (`round_notify`).
                     self.round_advanced.notify_all();
 
                     // Let the network know that we've made some progress.
@@ -1645,7 +1608,7 @@ mod tests {
     /// passed in, not mint a fresh one — this is what lets a pause/resume
     /// cycle (issue #940) rebuild the agreement bridge without breaking
     /// sibling threads still waiting on the original condvar via
-    /// `wait_for_round`/`round_notify`.
+    /// `round_notify`.
     #[test]
     fn new_with_catchup_and_condvar_reuses_the_given_condvar() {
         let ledger = Arc::new(Mutex::new(SqliteLedger::open_in_memory().unwrap()));
@@ -1951,6 +1914,158 @@ mod tests {
             current_protocol: algo_types::consensus::CONSENSUS_V41.to_string(),
             ..algo_types::Block::default()
         })
+    }
+
+    /// go `TestConsensusVersion` (`data/ledger_test.go`): the version of the
+    /// rounds that have a block, and what the latest header tells of others,
+    /// read without the ledger lock (a file) and with it (in memory).
+    #[test]
+    fn consensus_version_of_known_and_future_rounds() {
+        use algo_types::consensus::{CONSENSUS_V41, CONSENSUS_V42};
+        const VOTE_ROUNDS: u64 = 10_000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut file = SqliteLedger::open(&dir.path().join("ledger")).expect("open");
+        crate::apply::pool_fixtures::fund_test_rewards_pool(&mut file);
+        for ledger in [file, crate::apply::pool_fixtures::funded_sqlite_ledger()] {
+            let ledger = Arc::new(Mutex::new(ledger));
+            let bridge = AgreementLedgerBridge::new(Arc::clone(&ledger));
+            bridge.ensure_block(&make_round1_block(), &make_cert_with_proposal(1));
+            assert_eq!(bridge.next_round(), Round(2));
+            let version = |round: u64| bridge.consensus_version(Round(round)).ok();
+            let old = Some(CONSENSUS_V41.to_string());
+            let unknown = bridge.consensus_version(Round(2 + VOTE_ROUNDS));
+            assert_eq!(
+                unknown,
+                Err(LedgerError::RoundNotAvailable(Round(2 + VOTE_ROUNDS)))
+            );
+            for round in [1, 2, 1 + VOTE_ROUNDS] {
+                assert_eq!(version(round), old, "{round}");
+            }
+
+            // An upgrade is proposed; the vote on it is over, or is not.
+            for (vote_before, at_switch) in [(1, Some(CONSENSUS_V42)), (2, None)] {
+                let header = algo_types::BlockHeader {
+                    round: Round(1),
+                    current_protocol: CONSENSUS_V41.to_string(),
+                    next_protocol: CONSENSUS_V42.to_string(),
+                    next_protocol_vote_before: Round(vote_before),
+                    next_protocol_switch_on: Round(50),
+                    ..Default::default()
+                };
+                let put = ledger.lock().unwrap().put_header_fixture(&header);
+                put.expect("the header");
+                assert_eq!(version(49), old);
+                assert_eq!(version(50).as_deref(), at_switch);
+                assert_eq!(version(51), None);
+            }
+        }
+    }
+
+    /// go's `TestLedgerSeed` and `TestLedgerCirculation` (`data/ledger_test.go`):
+    /// what agreement reads of the latest round, of the one before it and of
+    /// one that has no block, while an online account pays one that does not
+    /// participate. Read without the ledger lock (a file) and with it.
+    #[test]
+    fn seeds_and_circulation_follow_the_blocks() {
+        use crate::genesis::{
+            make_genesis_block, parse_genesis_json, populate_store,
+            seed_account_totals_from_genesis,
+        };
+        use algo_types::{SignedTransaction, Transaction};
+        const ONLINE: u64 = 1 << 40;
+        const COST: u64 = 10_001;
+        let params = consensus_params_for_version(algo_types::consensus::CONSENSUS_V41).unwrap();
+        let vote_offset = 2 * params.seed_refresh_interval * params.seed_lookback;
+        let (source, dest) = (Address([1; 32]), Address([2; 32]));
+        let account = |byte: u8, money: u64, status: u8| {
+            let key = if status == 1 { [byte; 32] } else { [0; 32] };
+            let key = data_encoding::BASE64.encode(&key);
+            serde_json::json!({
+                "addr": Address([byte; 32]).to_algorand_string(), "comment": "",
+                "state": {"algo": money, "onl": status, "vote": key, "sel": key,
+                          "voteLst": 1 << 20, "voteKD": 100},
+            })
+        };
+        let genesis = serde_json::json!({
+            "network": "n", "id": "v", "proto": algo_types::consensus::CONSENSUS_V41,
+            "alloc": [account(1, ONLINE, 1), account(2, 1_000_000, 2), account(3, ONLINE, 1),
+                      account(4, 1_000_000, 0), account(5, 1_000_000, 0)],
+            "fees": Address([4; 32]).to_algorand_string(),
+            "rwd": Address([5; 32]).to_algorand_string(),
+        });
+        let genesis = parse_genesis_json(&genesis.to_string()).unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = SqliteLedger::open(&dir.path().join("ledger")).expect("open");
+        for mut ledger in [file, SqliteLedger::open_in_memory().unwrap()] {
+            ledger.begin_block().unwrap();
+            populate_store(&mut ledger, &genesis).unwrap();
+            seed_account_totals_from_genesis(&mut ledger, &genesis).unwrap();
+            let block = make_genesis_block(&genesis).unwrap();
+            ledger
+                .put_block(
+                    0,
+                    &block.current_protocol,
+                    &algo_codec::canonical_encode_block_header_from_block(&block),
+                    &algo_codec::canonical_encode_block(&block),
+                )
+                .unwrap();
+            ledger.commit_block().unwrap();
+            let bridge = AgreementLedgerBridge::new(Arc::new(Mutex::new(ledger)));
+            let seed_of = |round: u64| {
+                let mut seed = [0u8; 32];
+                seed[..8].copy_from_slice(&round.to_le_bytes());
+                seed
+            };
+            let check = |round: u64| {
+                let r = Round(round);
+                assert_eq!(bridge.seed(r).unwrap().0, seed_of(round), "{round}");
+                assert_eq!(
+                    bridge.circulation(r, Round(round + vote_offset)).unwrap(),
+                    2 * ONLINE - round * COST,
+                    "{round}"
+                );
+                let stake = bridge.lookup_agreement(r, &source).unwrap();
+                assert_eq!(stake.micro_algos, ONLINE - round * COST, "{round}");
+            };
+            for round in 1..=20u64 {
+                let pay = Transaction {
+                    txn_type: "pay".into(),
+                    sender: source,
+                    receiver: dest,
+                    amount: 1,
+                    fee: COST - 1,
+                    first_valid: Round(round),
+                    last_valid: Round(round + 999),
+                    ..Default::default()
+                };
+                let block = crate::block_header::with_valid_payout_header(algo_types::Block {
+                    round: Round(round),
+                    seed: seed_of(round),
+                    fee_sink: Address([4; 32]),
+                    rewards_pool: Address([5; 32]),
+                    current_protocol: algo_types::consensus::CONSENSUS_V41.to_string(),
+                    payset: vec![SignedTransaction {
+                        txn: pay,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
+                bridge.ensure_block(&block, &make_cert_with_proposal(round));
+                assert_eq!(bridge.next_round(), Round(round + 1));
+                check(round);
+                if round > 1 {
+                    check(round - 1);
+                }
+                let next = Round(round + 1);
+                let missing = LedgerError::RoundNotAvailable(next);
+                assert_eq!(bridge.seed(next), Err(missing.clone()));
+                assert_eq!(
+                    bridge.circulation(next, Round(round + 1 + vote_offset)),
+                    Err(missing.clone())
+                );
+                assert_eq!(bridge.lookup_agreement(next, &source).err(), Some(missing));
+            }
+        }
     }
 
     /// Build a certificate with non-default fields so we can verify round-trip fidelity.

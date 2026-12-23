@@ -179,6 +179,10 @@ pub struct NetworkTagMetrics {
     message_received: TagCounter,
     /// go `networkPrioResponseRepeated`.
     prio_response_repeated: AtomicU64,
+    /// go `networkPeerIdentityDisconnect`.
+    identity_duplicate: AtomicU64,
+    /// go `networkPeerIdentityError`.
+    identity_error: AtomicU64,
 }
 
 impl NetworkTagMetrics {
@@ -216,6 +220,28 @@ impl NetworkTagMetrics {
     /// The number of ignored repeated priority responses.
     pub fn prio_responses_repeated(&self) -> u64 {
         self.prio_response_repeated.load(Ordering::Relaxed)
+    }
+
+    /// Count a peer dropped because its identity is in use. Go:
+    /// `networkPeerIdentityDisconnect.Inc(nil)`.
+    pub fn record_identity_duplicate(&self) {
+        self.identity_duplicate.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The number of peers dropped because their identity was in use.
+    pub fn identity_duplicates(&self) -> u64 {
+        self.identity_duplicate.load(Ordering::Relaxed)
+    }
+
+    /// Count an invalid message of the identity exchange. Go:
+    /// `networkPeerIdentityError.Inc(nil)`.
+    pub fn record_identity_error(&self) {
+        self.identity_error.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The number of invalid messages of the identity exchange.
+    pub fn identity_errors(&self) -> u64 {
+        self.identity_error.load(Ordering::Relaxed)
     }
 
     /// Bytes sent for `tag`'s own bucket.
@@ -278,12 +304,27 @@ impl NetworkTagMetrics {
             "algod_network_message_received",
             "Number of complete messages that were received from the network for {TAG} messages",
         ));
-        let name = "algod_network_prio_response_repeated_total";
-        out.push_str(&format!(
-            "# HELP {name} number of priority responses ignored because the peer had already sent one\n\
-             # TYPE {name} counter\n{name} {}\n",
-            self.prio_responses_repeated()
-        ));
+        for (name, help, value) in [
+            (
+                "algod_network_identity_duplicate",
+                "number of times identity challenge cause us to disconnect a peer",
+                self.identity_duplicates(),
+            ),
+            (
+                "algod_network_identity_error",
+                "number of times an error occurs (besides expected) when processing identity challenges",
+                self.identity_errors(),
+            ),
+            (
+                "algod_network_prio_response_repeated_total",
+                "number of priority responses ignored because the peer had already sent one",
+                self.prio_responses_repeated(),
+            ),
+        ] {
+            out.push_str(&format!(
+                "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}\n"
+            ));
+        }
         out
     }
 }
@@ -418,7 +459,15 @@ mod tests {
         // a counter without tags is reported at zero, as in go
         assert_eq!(
             m.to_prometheus_text(),
-            "# HELP algod_network_prio_response_repeated_total number of priority responses \
+            "# HELP algod_network_identity_duplicate number of times identity challenge cause us \
+             to disconnect a peer\n\
+             # TYPE algod_network_identity_duplicate counter\n\
+             algod_network_identity_duplicate 0\n\
+             # HELP algod_network_identity_error number of times an error occurs (besides \
+             expected) when processing identity challenges\n\
+             # TYPE algod_network_identity_error counter\n\
+             algod_network_identity_error 0\n\
+             # HELP algod_network_prio_response_repeated_total number of priority responses \
              ignored because the peer had already sent one\n\
              # TYPE algod_network_prio_response_repeated_total counter\n\
              algod_network_prio_response_repeated_total 0\n"

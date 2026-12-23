@@ -196,13 +196,6 @@ pub trait LedgerReader {
     /// Mirrors Go's `LedgerReader.ConsensusVersion()`.
     fn consensus_version(&self, round: Round) -> Result<String, LedgerError>;
 
-    /// Blocks until the specified round completes and is durably stored.
-    ///
-    /// Mirrors Go's `LedgerReader.Wait()` which returns a channel that fires
-    /// when the round is available. In Rust we use a blocking call instead.
-    /// The non-blocking variant is available via `round_notify()`.
-    fn wait_for_round(&self, round: Round) -> Result<(), LedgerError>;
-
     /// Returns a receiver that will receive a notification when the ledger
     /// reaches or passes the given round. The receiver fires at most once.
     ///
