@@ -683,12 +683,15 @@ no row for it`): 2 of 40 randomized kills in the #2166 kill test.
 - Pruning: the archive prune of a span (`forget_before`) is committed with the
   buffer, i.e. before the tracker's own `txtail` deletion of the same call. That
   is safe because both prune strictly BELOW a round far under the committed
-  tracker round (`apply_block` calls `forget_before((round + 1) - (MaxTxnLife + DeeperBlockHeaderHistory))` or less),
+  tracker round (`apply_block` calls `forget_before(round - (MaxTxnLife + DeeperBlockHeaderHistory))` or less),
   the only readers of old blocks are lookback reads of rounds at or above that
   bound, and the crash window only ever leaves the archive pruned FURTHER than
   the tracker (never the reverse); `crash_after_an_archive_commit_that_pruned_reopens_and_continues`
   kills right between the two commits of pruning blocks and reopens, continues,
   and ends on the uninterrupted state.
+  As in go (`ledger/store/blockdb` `BlockForgetBefore`) one prune deletes at most
+  10,000 rounds, so after a change of the retention the archive keeps older
+  blocks for some rounds more; nothing reads them by their absence.
 
 **Cost.** One extra archive commit per block (the block file was already
 fsynced as part of the single multi-file commit; now it has its own commit).
