@@ -8450,6 +8450,7 @@ pub async fn run(
                         dual_gossip_node::IdentityLeg::P2p,
                     )) as Arc<dyn algo_network::IdentityDedupHook>
                 }),
+                gossip_node.network_metrics().clone(),
             )
             .await
             .map_err(|e| anyhow::anyhow!("failed to start P2P transport: {e}"))?,

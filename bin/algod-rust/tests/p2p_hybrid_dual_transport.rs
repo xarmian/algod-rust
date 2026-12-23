@@ -18,81 +18,27 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Three-real-process proof that `--enable-p2p --enable-p2p-hybrid-mode`
-//! (go: `EnableP2PHybridMode`) actually runs the classic WS-gossip stack and
-//! the libp2p P2P stack *simultaneously* for one `algod-rust participate`
-//! process, and that both transports carry real, live traffic for it — the
-//! last remaining gap this session's `docs/phase17/parity_daemon_node.md`
-//! row for go-algorand's `TestNodeHybridTopology`
-//! (`../go-algorand/node/node_test.go:919`) called out:
-//! "the additional `EnableP2PHybridMode` dual-transport wiring on top of
-//! [the DHT-auto-dial mesh-discovery piece landed by issue #1073] (the
-//! hybrid half of this specific test's topology) remains unexercised".
-//!
-//! ## Topology
-//!
-//! One hybrid leader `h`, two single-transport followers:
+//! go's `TestNodeHybridP2PGossipSend` (`node/node_test.go`) with processes: a
+//! node in hybrid mode is the only link between one that has only the websocket
+//! transport and one that has only P2P.
 //!
 //! ```text
-//!         WS-gossip              libp2p P2P
-//!   o_ws <----------- h -----------------> o_p2p
+//!        websocket               P2P
+//!   o_ws -----------> h <----------------- o_p2p
 //! ```
 //!
-//! - `h` holds 100% of genesis online stake plus a real, freshly generated
-//!   VRF + one-time-signature participation key and runs
-//!   `--enable-p2p --enable-p2p-hybrid-mode` with both a WS listen address
-//!   (`--listen-address`) and a P2P listen address (`--p2p-listen-address`)
-//!   open at once — `NetworkMode::Hybrid` per `p2p_transport.rs`'s
-//!   `hybrid_runs_both` unit test, exercised here for the first time across
-//!   real child processes. Because it holds all online stake, real Algorand
-//!   sortition selects it into essentially every committee, so it proposes,
-//!   votes, and certifies real blocks by itself.
-//! - `o_ws` is a plain WS-gossip-only follower (`NetworkMode::WsOnly`, no
-//!   `--enable-p2p` at all), peered at `h`'s WS gossip address
-//!   (`--peers`). It has no participation key, so its only way to advance
-//!   is `participate.rs`'s `GossipBlockFetcher` catchup path over the WS
-//!   transport.
-//! - `o_p2p` is a plain P2P-only follower (`--enable-p2p`, no hybrid mode,
-//!   `NetworkMode::P2pOnly`), dialing `h`'s P2P multiaddr directly
-//!   (`--p2p-bootstrap-peers`). It has no participation key either, so its
-//!   only way to advance is `P2pBlockFetcher`'s catchup path over the
-//!   libp2p transport.
+//! With all the stake at `o_ws`, a payment that is sent to `o_p2p` can only be in
+//! a block if `h` passes the transaction on from P2P to the websocket peers, and
+//! `o_p2p` only has that block if it gets it from `h`.
 //!
-//! ## What this proves
+//! With half the stake at each end, as in go's `TestNodeHybridTopology`, there is
+//! no block at all unless `h` passes on the votes and proposals of both.
 //!
-//! `h`'s single `participate` process serves real, independently-verified
-//! catchup traffic to `o_ws` purely over WS gossip and to `o_p2p` purely
-//! over the libp2p P2P transport, at the same time, from the same running
-//! node — the concrete, testable meaning of "hybrid mode's dual-transport
-//! wiring exercised end-to-end in a real multi-process scenario". The test
-//! asserts all three nodes agree on the same round's block hash.
+//! `#[ignore]` as the other tests here that run real processes:
 //!
-//! ## What this intentionally does not cover
-//!
-//! This is deliberately *not* a literal reproduction of go's
-//! `TestNodeHybridTopology` `N -- R -- A` topology, which additionally
-//! requires: a relay `R` with block-serving disabled so `N` is forced to
-//! *discover* `A` purely via the DHT (rather than being told `A`'s address
-//! directly, as `o_ws`/`o_p2p` are told `h`'s addresses here), and all three
-//! nodes running hybrid mode rather than one hybrid node plus two
-//! single-transport observers. Composing DHT-driven discovery (issue #1073,
-//! proven in `p2p_dht_mesh_discovery.rs`) with a *second* hybrid node behind
-//! a relay is a materially larger harness (four-plus processes, a
-//! block-service-disabled relay, and DHT propagation timing on top of
-//! hybrid dual-transport startup) and was not attempted in this pass. What
-//! this file closes is the specific, narrower gap the parity doc's own note
-//! named as still unexercised: hybrid mode's dual-transport wiring itself,
-//! proven with real traffic on both sides.
-//!
-//! ## Running
-//!
-//! ```text
-//! cargo test --package algod-rust --test p2p_hybrid_dual_transport \
-//!   -- --ignored --nocapture
+//! ```bash
+//! cargo test -p algod-rust --test p2p_hybrid_dual_transport -- --ignored
 //! ```
-//!
-//! `#[ignore]` for the same reason every other file in this family is: real
-//! child processes, real BFT agreement, tens of seconds of wall clock.
 
 mod common;
 
@@ -126,70 +72,76 @@ const REWARDS_POOL_ALGOS: u64 = 100_000_000_000;
 // Genesis + participation-key construction (pure Rust, no go-algorand)
 // ---------------------------------------------------------------------------
 
-struct OnlineGenesis {
-    genesis_json: String,
-    stake_address: Address,
+/// An account that is online in the genesis block.
+struct Staked {
+    address: Address,
+    key: ed25519_dalek::SigningKey,
     participation: Participation,
 }
 
-fn build_online_genesis() -> OnlineGenesis {
-    let mut seed = [0u8; 32];
-    rand::Rng::fill_bytes(&mut rand::rng(), &mut seed);
-    let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
-    let stake_address = Address(sk.verifying_key().to_bytes());
+impl Staked {
+    fn generate() -> Self {
+        let mut seed = [0u8; 32];
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut seed);
+        let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let address = Address(key.verifying_key().to_bytes());
+        let participation = Participation::generate(
+            address,
+            Round(0),
+            Round(10_000),
+            /* key_dilution */ 0,
+            /* key_lifetime */ 0,
+        )
+        .expect("generate online participation key");
+        Self {
+            address,
+            key,
+            participation,
+        }
+    }
 
-    let first_valid = Round(0);
-    let last_valid = Round(10_000);
-    let participation = Participation::generate(
-        stake_address,
-        first_valid,
-        last_valid,
-        /* key_dilution */ 0,
-        /* key_lifetime */ 0,
-    )
-    .expect("generate online participation key");
+    fn alloc(&self) -> serde_json::Value {
+        let part = &self.participation;
+        serde_json::json!({
+            "addr": self.address.to_string(),
+            "comment": "stake",
+            "state": {
+                "algo": STAKE_ACCOUNT_ALGOS,
+                "onl": 1,
+                "sel": BASE64_STANDARD.encode(part.vrf_pubkey().0),
+                "vote": BASE64_STANDARD.encode(part.voting.verifier()),
+                "voteKD": part.key_dilution,
+                "voteFst": 0,
+                "voteLst": 10_000,
+            }
+        })
+    }
+}
 
-    let vrf_pk_b64 = BASE64_STANDARD.encode(participation.vrf_pubkey().0);
-    let vote_id_b64 = BASE64_STANDARD.encode(participation.voting.verifier());
-
+/// A genesis file in which `staked` have all the online stake, in equal parts.
+fn build_genesis(staked: &[Staked]) -> String {
+    let mut alloc: Vec<_> = staked.iter().map(Staked::alloc).collect();
+    alloc.extend([
+        serde_json::json!({
+            "addr": FEE_SINK_ADDR,
+            "comment": "FeeSink",
+            "state": { "algo": 0, "onl": 0 }
+        }),
+        serde_json::json!({
+            "addr": REWARDS_POOL_ADDR,
+            "comment": "RewardsPool",
+            "state": { "algo": REWARDS_POOL_ALGOS, "onl": 0 }
+        }),
+    ]);
     let genesis = serde_json::json!({
         "network": NETWORK_NAME,
         "id": GENESIS_ID,
         "proto": algo_types::consensus::CONSENSUS_V41,
         "fees": FEE_SINK_ADDR,
         "rwd": REWARDS_POOL_ADDR,
-        "alloc": [
-            {
-                "addr": stake_address.to_string(),
-                "comment": "stake",
-                "state": {
-                    "algo": STAKE_ACCOUNT_ALGOS,
-                    "onl": 1,
-                    "sel": vrf_pk_b64,
-                    "vote": vote_id_b64,
-                    "voteKD": participation.key_dilution,
-                    "voteFst": first_valid.0,
-                    "voteLst": last_valid.0,
-                }
-            },
-            {
-                "addr": FEE_SINK_ADDR,
-                "comment": "FeeSink",
-                "state": { "algo": 0, "onl": 0 }
-            },
-            {
-                "addr": REWARDS_POOL_ADDR,
-                "comment": "RewardsPool",
-                "state": { "algo": REWARDS_POOL_ALGOS, "onl": 0 }
-            },
-        ],
+        "alloc": alloc,
     });
-
-    OnlineGenesis {
-        genesis_json: serde_json::to_string_pretty(&genesis).expect("encode genesis.json"),
-        stake_address,
-        participation,
-    }
+    serde_json::to_string_pretty(&genesis).expect("encode genesis.json")
 }
 
 // ---------------------------------------------------------------------------
@@ -254,19 +206,24 @@ impl Drop for NodeProcess {
 }
 
 /// What kind of node to spawn — which transport it runs and how it
-/// reaches `h`, the hybrid leader. `h` itself is spawned by
-/// [`spawn_hybrid_leader_with_identity`] instead, since its P2P identity
+/// reaches `h`, the hybrid relay. `h` itself is spawned by
+/// [`spawn_hybrid_relay_with_identity`] instead, since its P2P identity
 /// must be pre-generated and reused (see that function's doc comment).
 enum Role {
-    /// `o_ws`: WS-gossip only, dials `h` at `peer_ws_addr`.
-    WsOnlyFollower { peer_ws_addr: String },
-    /// `o_p2p`: libp2p P2P only, dials `h` at `peer_multiaddr`.
-    P2pOnlyFollower { peer_multiaddr: Multiaddr },
+    /// `o_ws`: WS-gossip only, dials `h` at this address.
+    WsOnly(String),
+    /// `o_p2p`: libp2p P2P only, dials `h` at this address.
+    P2pOnly(Multiaddr),
 }
 
 /// Spawn one `algod-rust participate` child process per [`Role`]. See this
 /// file's module doc comment for the overall topology.
-fn spawn_node(rest_port: u16, genesis_json: &str, role: Role) -> NodeProcess {
+fn spawn_node(
+    rest_port: u16,
+    genesis_json: &str,
+    role: Role,
+    staked: Option<&Staked>,
+) -> NodeProcess {
     let data_dir = tempfile::Builder::new()
         .prefix("algod-rust-hybrid-node-")
         .tempdir()
@@ -302,19 +259,19 @@ fn spawn_node(rest_port: u16, genesis_json: &str, role: Role) -> NodeProcess {
         .arg("--data-dir")
         .arg(&data_dir_path);
 
-    match role {
-        Role::WsOnlyFollower { peer_ws_addr } => {
-            std::fs::File::create(&partkey_path).expect("create empty partkey file");
-            cmd.arg("--peers").arg(peer_ws_addr);
-        }
-        Role::P2pOnlyFollower { peer_multiaddr } => {
-            std::fs::File::create(&partkey_path).expect("create empty partkey file");
-            cmd.arg("--enable-p2p")
-                .arg("--p2p-persist-peer-id")
-                .arg("--p2p-bootstrap-peers")
-                .arg(peer_multiaddr.to_string());
-        }
+    let store = ParticipationStore::open(&partkey_path).expect("open partkey store");
+    if let Some(staked) = staked {
+        store.insert(&staked.participation).expect("insert the key");
     }
+    drop(store);
+    match role {
+        Role::WsOnly(peer) => cmd.arg("--peers").arg(peer),
+        Role::P2pOnly(peer) => cmd
+            .arg("--enable-p2p")
+            .arg("--p2p-persist-peer-id")
+            .arg("--p2p-bootstrap-peers")
+            .arg(peer.to_string()),
+    };
 
     cmd.env(
         "RUST_LOG",
@@ -448,6 +405,97 @@ async fn get_block_hash(
         .to_string()
 }
 
+/// Panics unless each of these counters is above zero at the `/metrics` of the
+/// node.
+async fn assert_counted(client: &reqwest::Client, node: &NodeProcess, names: &[&str]) {
+    let url = format!("http://{}/metrics", node.rest_addr);
+    let response = client.get(&url).send().await.expect("GET /metrics");
+    let text = response.text().await.expect("the metrics");
+    for name in names {
+        let value = text
+            .lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '));
+        let value = value.and_then(|v| v.parse::<u64>().ok());
+        assert!(value > Some(0), "{name} at {url}: {value:?}");
+    }
+}
+
+/// Posts a payment of nothing to a node, as go's `TestNodeHybridP2PGossipSend`
+/// does, and returns its ID.
+async fn post_payment(
+    client: &reqwest::Client,
+    node: &NodeProcess,
+    token: &str,
+    from: &Staked,
+    note: &str,
+) -> String {
+    use ed25519_dalek::Signer as _;
+    let url = format!("http://{}/v2/transactions/params", node.rest_addr);
+    let get = client.get(&url).header("X-Algo-API-Token", token);
+    let params: serde_json::Value = get.send().await.unwrap().json().await.unwrap();
+    let last_round = params["last-round"].as_u64().unwrap();
+    let genesis_hash = params["genesis-hash"].as_str().unwrap();
+    let txn = algo_types::Transaction {
+        txn_type: "pay".into(),
+        sender: from.address,
+        receiver: from.address,
+        fee: 1000,
+        first_valid: Round(last_round),
+        last_valid: Round(last_round + 500),
+        genesis_id: params["genesis-id"].as_str().unwrap().into(),
+        genesis_hash: BASE64_STANDARD
+            .decode(genesis_hash)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        note: note.as_bytes().to_vec().into(),
+        ..Default::default()
+    };
+    let bytes = [&b"TX"[..], &algo_codec::canonical_encode_transaction(&txn)].concat();
+    let signed = algo_types::SignedTransaction {
+        sig: from.key.sign(&bytes).to_bytes(),
+        txn,
+        ..Default::default()
+    };
+    let response = client
+        .post(format!("http://{}/v2/transactions", node.rest_addr))
+        .header("X-Algo-API-Token", token)
+        .header("Content-Type", "application/x-binary")
+        .body(algo_codec::canonical_encode_signed_transaction(&signed))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert!(status.is_success(), "{status}: {body}");
+    body["txId"].as_str().unwrap().to_string()
+}
+
+/// The round of the block up to `last` of `node` that has a transaction with
+/// this note.
+async fn round_with_note(
+    client: &reqwest::Client,
+    node: &NodeProcess,
+    token: &str,
+    note: &str,
+    last: u64,
+    deadline: Instant,
+    label: &str,
+) -> Option<u64> {
+    let note = serde_json::Value::from(BASE64_STANDARD.encode(note));
+    for round in 1..=last {
+        wait_for_round(client, &node.rest_addr, token, round, deadline, label).await;
+        let url = format!("http://{}/v2/blocks/{round}", node.rest_addr);
+        let get = client.get(&url).header("X-Algo-API-Token", token);
+        let block: serde_json::Value = get.send().await.unwrap().json().await.unwrap();
+        let txns = block["block"]["txns"].as_array();
+        if txns.is_some_and(|txns| txns.iter().any(|t| t["txn"]["note"] == note)) {
+            return Some(round);
+        }
+    }
+    None
+}
+
 fn dump_node_logs(node: &NodeProcess, label: &str) {
     let log_path = node.data_dir_path.join("algod.stderr.log");
     let contents = std::fs::read_to_string(&log_path).unwrap_or_default();
@@ -465,147 +513,158 @@ fn dump_node_logs(node: &NodeProcess, label: &str) {
 // Test
 // ---------------------------------------------------------------------------
 
-/// Node `h` runs `--enable-p2p --enable-p2p-hybrid-mode` with 100% of
-/// genesis online stake, producing real, agreement-certified blocks over
-/// both transports at once. `o_ws` (WS-gossip only) and `o_p2p` (libp2p P2P
-/// only) each dial `h` directly on their own transport and catch up with no
-/// chain history of their own. All three must agree on the same round's
-/// block hash — proving `h`'s hybrid dual-transport wiring
-/// (`bin/algod-rust/src/commands/dual_gossip_node.rs`,
-/// `bin/algod-rust/src/commands/participate.rs`'s `FallbackBlockFetcher`/
-/// `NetworkMode::Hybrid` construction) carries real traffic on both sides at
-/// once, closing the last gap left open by this session's `TestNodeP2PRelays`
-/// work (issue #1073).
-#[tokio::test]
-#[ignore = "spawns three real algod-rust processes (one in hybrid WS+P2P mode) and runs \
-            real BFT agreement; run with --ignored"]
-async fn hybrid_leader_serves_both_a_ws_only_and_a_p2p_only_follower() {
-    let online = build_online_genesis();
-
-    let ws_port_h = alloc_loopback_port();
-    let p2p_port_h = alloc_loopback_port();
-    let rest_h = alloc_loopback_port();
-    let rest_ws = alloc_loopback_port();
-    let rest_p2p = alloc_loopback_port();
-
-    // `h`'s P2P identity must be known before it starts, since `o_p2p`
-    // dials it directly by multiaddr (no DHT discovery in this harness).
-    // Pre-generate the identity directly into the directory that becomes
-    // `h`'s own data dir (`spawn_hybrid_leader_with_identity` below reuses
-    // it verbatim), so the child process's `--p2p-persist-peer-id` startup
-    // loads this exact key instead of generating a fresh one.
-    let identity_dir = tempfile::Builder::new()
-        .prefix("algod-rust-hybrid-h-identity-")
-        .tempdir()
-        .expect("tempdir for h's pre-generated identity");
-    let peer_id_h = pregenerate_p2p_identity(identity_dir.path());
-    let multiaddr_h = p2p_multiaddr(p2p_port_h, peer_id_h);
-
-    let mut h = spawn_hybrid_leader_with_identity(
-        rest_h,
-        &online.genesis_json,
-        &online.participation,
-        ws_port_h,
-        p2p_port_h,
-        identity_dir,
-    );
-
-    let client = http_client();
-    let overall_deadline = Instant::now() + Duration::from_secs(150);
-
-    wait_for_rest_ready(&client, &h.rest_addr, overall_deadline).await;
-    let token_h = read_api_token(&h.data_dir_path, overall_deadline).await;
-
-    // Let `h`, running real agreement alone with 100% of online stake over
-    // both transports, produce a handful of real certified rounds before
-    // either follower joins.
-    const TARGET_ROUND: u64 = 3;
-    let round_h = wait_for_round(
-        &client,
-        &h.rest_addr,
-        &token_h,
-        TARGET_ROUND,
-        overall_deadline,
-        "h",
-    )
-    .await;
-
-    let mut o_ws = spawn_node(
-        rest_ws,
-        &online.genesis_json,
-        Role::WsOnlyFollower {
-            peer_ws_addr: format!("127.0.0.1:{ws_port_h}"),
-        },
-    );
-    let mut o_p2p = spawn_node(
-        rest_p2p,
-        &online.genesis_json,
-        Role::P2pOnlyFollower {
-            peer_multiaddr: multiaddr_h,
-        },
-    );
-
-    wait_for_rest_ready(&client, &o_ws.rest_addr, overall_deadline).await;
-    wait_for_rest_ready(&client, &o_p2p.rest_addr, overall_deadline).await;
-    let token_ws = read_api_token(&o_ws.data_dir_path, overall_deadline).await;
-    let token_p2p = read_api_token(&o_p2p.data_dir_path, overall_deadline).await;
-
-    let round_ws = wait_for_round(
-        &client,
-        &o_ws.rest_addr,
-        &token_ws,
-        round_h,
-        overall_deadline,
-        "o_ws",
-    )
-    .await;
-    let round_p2p = wait_for_round(
-        &client,
-        &o_p2p.rest_addr,
-        &token_p2p,
-        round_h,
-        overall_deadline,
-        "o_p2p",
-    )
-    .await;
-
-    let compare_round = round_h.min(round_ws).min(round_p2p);
-    let hash_h = get_block_hash(&client, &h.rest_addr, &token_h, compare_round).await;
-    let hash_ws = get_block_hash(&client, &o_ws.rest_addr, &token_ws, compare_round).await;
-    let hash_p2p = get_block_hash(&client, &o_p2p.rest_addr, &token_p2p, compare_round).await;
-
-    if hash_h != hash_ws || hash_h != hash_p2p {
-        dump_node_logs(&h, "h (hybrid leader)");
-        dump_node_logs(&o_ws, "o_ws (WS-only follower)");
-        dump_node_logs(&o_p2p, "o_p2p (P2P-only follower)");
-    }
-    o_p2p.shutdown();
-    o_ws.shutdown();
-    h.shutdown();
-
-    assert_eq!(
-        hash_h, hash_ws,
-        "WS-only follower's synced block at round {compare_round} does not match hybrid leader's \
-         (stake account {}) -- WS side of hybrid mode did not carry real traffic",
-        online.stake_address
-    );
-    assert_eq!(
-        hash_h, hash_p2p,
-        "P2P-only follower's synced block at round {compare_round} does not match hybrid leader's \
-         (stake account {}) -- P2P side of hybrid mode did not carry real traffic",
-        online.stake_address
-    );
+/// `o_ws`, `h` and `o_p2p`, all in round 3 or later.
+struct Network {
+    client: reqwest::Client,
+    deadline: Instant,
+    nodes: Vec<(NodeProcess, &'static str)>,
+    tokens: Vec<String>,
 }
 
-/// Spawns `h` (the hybrid leader) reusing a data dir that already has a
+impl Network {
+    /// The stake of `o_ws` and of `o_p2p`.
+    async fn start(genesis_json: &str, ws: Option<&Staked>, p2p: Option<&Staked>) -> Self {
+        let ws_port_h = alloc_loopback_port();
+        let p2p_port_h = alloc_loopback_port();
+        let rest_h = alloc_loopback_port();
+        let rest_ws = alloc_loopback_port();
+        let rest_p2p = alloc_loopback_port();
+
+        // `o_p2p` dials `h` by a multiaddr with its peer ID, so that has to be
+        // known before `h` starts.
+        let identity_dir = tempfile::Builder::new()
+            .prefix("algod-rust-hybrid-h-identity-")
+            .tempdir()
+            .expect("tempdir for h's pre-generated identity");
+        let peer_id_h = pregenerate_p2p_identity(identity_dir.path());
+        let multiaddr_h = p2p_multiaddr(p2p_port_h, peer_id_h);
+
+        let client = http_client();
+        let deadline = Instant::now() + Duration::from_secs(150);
+        let h = spawn_hybrid_relay_with_identity(
+            rest_h,
+            genesis_json,
+            ws_port_h,
+            p2p_port_h,
+            identity_dir,
+        );
+        wait_for_rest_ready(&client, &h.rest_addr, deadline).await;
+        let ws_role = Role::WsOnly(format!("127.0.0.1:{ws_port_h}"));
+        let o_ws = spawn_node(rest_ws, genesis_json, ws_role, ws);
+        let o_p2p = spawn_node(rest_p2p, genesis_json, Role::P2pOnly(multiaddr_h), p2p);
+
+        let mut network = Self {
+            client,
+            deadline,
+            nodes: vec![(o_ws, "o_ws"), (h, "h"), (o_p2p, "o_p2p")],
+            tokens: Vec::new(),
+        };
+        for (node, _) in &network.nodes {
+            wait_for_rest_ready(&network.client, &node.rest_addr, deadline).await;
+            let token = read_api_token(&node.data_dir_path, deadline).await;
+            network.tokens.push(token);
+        }
+        for i in 0..3 {
+            network.wait_for_round(i, 3).await;
+        }
+        network
+    }
+
+    /// Waits for a round of the node and returns the one it is in.
+    async fn wait_for_round(&self, i: usize, round: u64) -> u64 {
+        let (node, label) = &self.nodes[i];
+        let (addr, token) = (&node.rest_addr, &self.tokens[i]);
+        wait_for_round(&self.client, addr, token, round, self.deadline, label).await
+    }
+
+    fn stop(&mut self, dump: bool) {
+        for (node, label) in &mut self.nodes {
+            if dump {
+                dump_node_logs(node, label);
+            }
+            node.shutdown();
+        }
+    }
+}
+
+/// go's `TestNodeHybridP2PGossipSend`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "spawns three real algod-rust processes (one in hybrid WS+P2P mode) and runs \
+            real BFT agreement; run with --ignored"]
+async fn a_payment_crosses_a_hybrid_relay_from_p2p_to_ws() {
+    let staked = [Staked::generate()];
+    let mut net = Network::start(&build_genesis(&staked), Some(&staked[0]), None).await;
+
+    const NOTE: &str = "sent over P2P";
+    // As in go: ten rounds, in which no transaction sync comes to help.
+    let last = net.wait_for_round(0, 1).await + 10;
+    let o_p2p = &net.nodes[2].0;
+    let txid = post_payment(&net.client, o_p2p, &net.tokens[2], &staked[0], NOTE).await;
+    let mut found = Vec::new();
+    for ((node, label), token) in net.nodes.iter().zip(&net.tokens) {
+        let (client, deadline) = (&net.client, net.deadline);
+        let round = round_with_note(client, node, token, NOTE, last, deadline, label).await;
+        let hash = match round {
+            Some(round) => get_block_hash(client, &node.rest_addr, token, round).await,
+            None => String::new(),
+        };
+        found.push((round, hash));
+    }
+    let failed = found[0].0.is_none() || found.iter().any(|f| *f != found[0]);
+    if !failed {
+        // go's counters of both transports show the way that it took
+        for (i, names) in [
+            &["algod_network_received_bytes_TX"][..],
+            &[
+                "algod_network_p2p_received_bytes_TX",
+                "algod_transaction_messages_p2p_delivered",
+                "algod_network_sent_bytes_TX",
+            ],
+            &[
+                "algod_network_p2p_message_received_total",
+                "algod_transaction_messages_p2p_delivered",
+            ],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_counted(&net.client, &net.nodes[i].0, names).await;
+        }
+    }
+    net.stop(failed);
+    assert!(found[0].0.is_some(), "{txid} is in no block");
+    assert_eq!(found, vec![found[0].clone(); 3]);
+}
+
+/// The stake of go's `TestNodeHybridTopology`: half with each of two nodes, so
+/// each block needs votes of both, and here they only meet through the relay.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "spawns three real algod-rust processes (one in hybrid WS+P2P mode) and runs \
+            real BFT agreement; run with --ignored"]
+async fn votes_cross_a_hybrid_relay_both_ways() {
+    let staked = [Staked::generate(), Staked::generate()];
+    let (ws, p2p) = (Some(&staked[0]), Some(&staked[1]));
+    let mut net = Network::start(&build_genesis(&staked), ws, p2p).await;
+
+    let target = net.wait_for_round(0, 1).await + 10;
+    let mut hashes = Vec::new();
+    for i in 0..3 {
+        net.wait_for_round(i, target).await;
+        let addr = &net.nodes[i].0.rest_addr;
+        hashes.push(get_block_hash(&net.client, addr, &net.tokens[i], target).await);
+    }
+    net.stop(hashes.iter().any(|h| *h != hashes[0]));
+    assert_eq!(hashes, vec![hashes[0].clone(); 3]);
+}
+
+/// Spawns `h` (the hybrid relay) reusing a data dir that already has a
 /// pre-generated `peerIDPrivKey.key` in it, so this test's own
 /// `pregenerate_p2p_identity` call and the child process end up agreeing on
 /// the same `PeerId` (needed so `o_p2p`'s bootstrap multiaddr is valid
 /// *before* `h` ever starts).
-fn spawn_hybrid_leader_with_identity(
+fn spawn_hybrid_relay_with_identity(
     rest_port: u16,
     genesis_json: &str,
-    online_participation: &Participation,
     ws_listen_port: u16,
     p2p_listen_port: u16,
     identity_dir: TempDir,
@@ -627,10 +686,7 @@ fn spawn_hybrid_leader_with_identity(
 
     let ledger_path = data_dir_path.join("ledger.sqlite");
     let partkey_path = data_dir_path.join("partkey.sqlite");
-    let store = ParticipationStore::open(&partkey_path).expect("open partkey store");
-    store
-        .insert(online_participation)
-        .expect("insert online participation key");
+    std::fs::File::create(&partkey_path).expect("create empty partkey file");
 
     let rest_addr = format!("127.0.0.1:{rest_port}");
 

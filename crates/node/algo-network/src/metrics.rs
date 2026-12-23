@@ -18,38 +18,16 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Per-wire-tag byte/message metrics counters (issue #1425).
+//! The network counters of go's `network/metrics.go`: the traffic of each
+//! transport by tag and in total, and the events of gossipsub.
 //!
-//! Go's `network/metrics.go` declares a family of `*metrics.TagCounter`
-//! instances (`util/metrics/tagcounter.go`) for the classic WS transport:
-//! `networkSentBytesByTag`, `networkReceivedBytesByTag`,
-//! `networkReceivedUncompressedBytesByTag`, `networkMessageSentByTag`,
-//! `networkMessageReceivedByTag` — each a bounded-cardinality, per-tag
-//! Prometheus-style counter (`algod_network_sent_bytes_{TAG}` etc.) built via
-//! `metrics.NewTagCounterFiltered(rootName, desc, tagStringList, "UNK")`:
-//! only tags in `tagStringList` (go's `protocol.TagList`, i.e. the *active*
-//! tag set) get their own bucket; any other tag folds into a shared `"UNK"`
-//! bucket rather than growing an unbounded metric-series label set. Go's
-//! `TestTagCounterFiltering` (`network/wsPeer_test.go`) pins exactly this
-//! property: adding a value under an unrecognized tag makes the rendered
-//! metric text contain the `_UNK` series and never a series named after the
-//! unrecognized tag itself.
-//!
-//! `algod-rust`'s [`Tag`] enum is a closed, compile-time-known set (mirroring
-//! go's `protocol.Tag` values), and [`Tag::ACTIVE_TAGS`] is exactly go's
-//! `protocol.TagList` allowlist — so unlike `algo_p2p::metrics::
-//! GossipsubMetrics` (an open-ended `BTreeMap` keyed by arbitrary topic
-//! strings) or `agreement_network::AgreementMessageCounters` (a fixed
-//! 3-element array with no fallback bucket, since its 3 message types are
-//! the only ones that can ever occur), [`TagCounter`] here needs exactly:
-//! one atomic per [`Tag::ACTIVE_TAGS`] entry, plus one fallback atomic for
-//! everything else (a deprecated tag like `pi`/`pj`, which go's `TagList`
-//! also excludes). This mirrors go's design precisely while staying
-//! allocation-free and lock-free on the hot path, following the same
-//! fixed-array pattern `AgreementMessageCounters` already established in
-//! this crate.
+//! go's `metrics.NewTagCounterFiltered` has a counter for each tag of
+//! `protocol.TagList` and one, `UNK`, for all others, so a peer cannot make new
+//! series (`TestTagCounterFiltering`). [`TagCounter`] is the same with a fixed
+//! array, as [`Tag::ACTIVE_TAGS`] is known here.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use crate::tag::Tag;
 
@@ -119,9 +97,7 @@ impl TagCounter {
     /// tag bucket (`{metric_prefix}_{TAG}`), plus `{metric_prefix}_UNK` for
     /// the fallback bucket if it is nonzero. Matches go's `metrics.TagCounter
     /// .WriteMetric`'s naming convention of substituting the tag into the
-    /// metric name itself, not as a label (see `algo_p2p::metrics::
-    /// GossipsubMetrics::to_prometheus_text` for the same established
-    /// pattern in this workspace).
+    /// metric name itself, not as a label.
     pub fn to_prometheus_text(&self, metric_prefix: &str, help: &str) -> String {
         let mut out = String::with_capacity(256);
         for (i, tag) in Tag::ACTIVE_TAGS.iter().enumerate() {
@@ -147,36 +123,173 @@ impl TagCounter {
     }
 }
 
-/// The classic WS transport's full family of per-tag traffic counters
-/// (issue #1425).
-///
-/// Mirrors go's `network/metrics.go` package-level `*metrics.TagCounter`
-/// vars for the non-P2P transport:
-///
-/// | Field                        | Go variable                              |
-/// |-------------------------------|------------------------------------------|
-/// | [`sent_bytes`]                | `networkSentBytesByTag`                   |
-/// | [`received_bytes`]            | `networkReceivedBytesByTag`               |
-/// | [`received_uncompressed_bytes`] | `networkReceivedUncompressedBytesByTag` |
-/// | [`message_sent`]              | `networkMessageSentByTag`                 |
-/// | [`message_received`]          | `networkMessageReceivedByTag`             |
-///
-/// [`sent_bytes`]: Self::sent_bytes
-/// [`received_bytes`]: Self::received_bytes
-/// [`received_uncompressed_bytes`]: Self::received_uncompressed_bytes
-/// [`message_sent`]: Self::message_sent
-/// [`message_received`]: Self::message_received
-///
-/// A single instance is meant to be shared (via `Arc`) across every peer of
-/// one [`crate::ws_network::WebsocketNetwork`] — go's counters are process-
-/// global, aggregating traffic across all peers, not per-connection.
+/// The traffic of one transport: by tag, and the totals of go's `network/metrics.go`.
 #[derive(Debug, Default)]
-pub struct NetworkTagMetrics {
+pub struct TrafficMetrics {
     sent_bytes: TagCounter,
     received_bytes: TagCounter,
     received_uncompressed_bytes: TagCounter,
     message_sent: TagCounter,
     message_received: TagCounter,
+    sent_bytes_total: AtomicU64,
+    received_bytes_total: AtomicU64,
+    message_sent_total: AtomicU64,
+    message_received_total: AtomicU64,
+    /// The time that sent messages have been in the queue.
+    queue_micros: AtomicU64,
+}
+
+fn add(counter: &AtomicU64, n: u64) {
+    counter.fetch_add(n, Ordering::Relaxed);
+}
+
+impl TrafficMetrics {
+    /// Counts a message of `len` bytes with its tag, after its successful
+    /// write, that was `queued` for so long. `tag` is the one that is sent: a
+    /// vote that is compressed statefully counts as `VP`.
+    pub fn record_sent(&self, tag: Tag, len: u64, queued: Duration) {
+        self.sent_bytes.add(tag, len);
+        self.message_sent.add(tag, 1);
+        add(&self.sent_bytes_total, len);
+        add(&self.message_sent_total, 1);
+        add(&self.queue_micros, queued.as_micros() as u64);
+    }
+
+    /// Counts a message of `len` bytes with its tag, as it was received.
+    pub fn record_received(&self, tag: Tag, len: u64) {
+        self.received_bytes.add(tag, len);
+        self.message_received.add(tag, 1);
+        add(&self.received_bytes_total, len);
+        add(&self.message_received_total, 1);
+    }
+
+    /// Counts the size of a received message after decompression, with its
+    /// tag. `tag` is the one that was received (`VP` for such a vote).
+    pub fn record_received_uncompressed(&self, tag: Tag, len: u64) {
+        self.received_uncompressed_bytes.add(tag, len);
+    }
+
+    /// Bytes sent with this tag.
+    pub fn sent_bytes(&self, tag: Tag) -> u64 {
+        self.sent_bytes.count(tag)
+    }
+
+    /// Bytes received with this tag.
+    pub fn received_bytes(&self, tag: Tag) -> u64 {
+        self.received_bytes.count(tag)
+    }
+
+    /// Bytes received with this tag, after decompression.
+    pub fn received_uncompressed_bytes(&self, tag: Tag) -> u64 {
+        self.received_uncompressed_bytes.count(tag)
+    }
+
+    /// Messages sent with this tag.
+    pub fn messages_sent(&self, tag: Tag) -> u64 {
+        self.message_sent.count(tag)
+    }
+
+    /// Messages received with this tag.
+    pub fn messages_received(&self, tag: Tag) -> u64 {
+        self.message_received.count(tag)
+    }
+
+    /// Writes the series `{prefix}_...`; `network` is the network in the help
+    /// text of the totals.
+    fn write(&self, out: &mut String, prefix: &str, network: &str) {
+        for (counter, name, help) in [
+            (
+                &self.sent_bytes,
+                "sent_bytes",
+                "Number of bytes that were sent over the network for {TAG} messages",
+            ),
+            (
+                &self.received_bytes,
+                "received_bytes",
+                "Number of bytes that were received from the network for {TAG} messages",
+            ),
+            (
+                &self.received_uncompressed_bytes,
+                "received_uncompressed_bytes",
+                "Number of bytes after decompression that were received from the network for {TAG} messages",
+            ),
+            (
+                &self.message_sent,
+                "message_sent",
+                "Number of complete messages that were sent to the network for {TAG} messages",
+            ),
+            (
+                &self.message_received,
+                "message_received",
+                "Number of complete messages that were received from the network for {TAG} messages",
+            ),
+        ] {
+            out.push_str(&counter.to_prometheus_text(&format!("{prefix}_{name}"), help));
+        }
+        for (counter, name, help) in [
+            (
+                &self.received_bytes_total,
+                "received_bytes_total",
+                "Total number of bytes that were received from the",
+            ),
+            (
+                &self.message_sent_total,
+                "message_sent_total",
+                "Total number of complete messages that were sent to the",
+            ),
+            (
+                &self.message_received_total,
+                "message_received_total",
+                "Total number of complete messages that were received from the",
+            ),
+        ] {
+            write_counter(
+                out,
+                &format!("{prefix}_{name}"),
+                &format!("{help} {network}"),
+                counter,
+            );
+        }
+    }
+}
+
+fn write_counter(out: &mut String, name: &str, help: &str, counter: &AtomicU64) {
+    let value = counter.load(Ordering::Relaxed);
+    out.push_str(&format!(
+        "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}\n"
+    ));
+}
+
+/// What go's `pubsubMetricsTracer` counts of the transactions in gossipsub.
+///
+/// libp2p does not say what it sends to each peer, or the size of an RPC. So
+/// `algod_network_p2p_gs_{sent,received}_bytes_total` are not here, nor is
+/// `algod_network_p2p_sent_bytes_total`, which would lack the transactions, and
+/// `algod_network_p2p_{sent_bytes,message_sent}_TX` do not have those of
+/// gossipsub. The messages that libp2p reports as not sent to a slow peer
+/// include those that waited too long, which go does not have, so
+/// `algod_peer_p2p_broadcast_dropped_total` is not here either. go's other
+/// rejections are of queues that libp2p does not have.
+#[derive(Debug, Default)]
+struct GossipsubMetrics {
+    delivered: AtomicU64,
+    duplicate: AtomicU64,
+    failed: AtomicU64,
+    ignored: AtomicU64,
+}
+
+/// The counters of go's `network/metrics.go` that this node keeps.
+///
+/// One instance is shared (via `Arc`) by every peer of both transports, as go's
+/// are global.
+#[derive(Debug, Default)]
+pub struct NetworkTagMetrics {
+    /// The websocket transport.
+    pub ws: TrafficMetrics,
+    /// The libp2p transport: its streams, and the transactions received by
+    /// gossipsub.
+    pub p2p: TrafficMetrics,
+    gossipsub: GossipsubMetrics,
     /// go `networkPrioResponseRepeated`.
     prio_response_repeated: AtomicU64,
     /// go `networkPeerIdentityDisconnect`.
@@ -191,30 +304,38 @@ impl NetworkTagMetrics {
         Self::default()
     }
 
-    /// Record `len` bytes sent for `tag`. Go:
-    /// `networkSentBytesByTag.Add(string(tag), uint64(len(dataToSend)))`.
-    pub fn record_sent(&self, tag: Tag, len: u64) {
-        self.sent_bytes.add(tag, len);
-        self.message_sent.add(tag, 1);
+    /// Count a transaction of `len` bytes from gossipsub, new or not. As in go
+    /// it is in the bytes of the transport, but not in its total of messages.
+    pub fn record_gossip_received(&self, len: u64) {
+        self.p2p.received_bytes.add(Tag::Transaction, len);
+        self.p2p.message_received.add(Tag::Transaction, 1);
+        add(&self.p2p.received_bytes_total, len);
     }
 
-    /// Record `len` bytes received (on-wire, pre-decompression) for `tag`.
-    /// Go: `networkReceivedBytesByTag.Add(string(tag[:]), ...)`.
-    pub fn record_received(&self, tag: Tag, len: u64) {
-        self.received_bytes.add(tag, len);
-        self.message_received.add(tag, 1);
+    /// Count a gossipsub transaction that was accepted, or is our own.
+    pub fn record_gossip_delivered(&self) {
+        add(&self.gossipsub.delivered, 1);
     }
 
-    /// Record `len` bytes after decompression for `tag`. Go:
-    /// `networkReceivedUncompressedBytesByTag.Add(string(msg.Tag), ...)`.
-    pub fn record_received_uncompressed(&self, tag: Tag, len: u64) {
-        self.received_uncompressed_bytes.add(tag, len);
+    /// Count `n` gossipsub transactions that were already known.
+    pub fn record_gossip_duplicates(&self, n: u64) {
+        add(&self.gossipsub.duplicate, n);
+    }
+
+    /// Count a gossipsub transaction whose validation failed.
+    pub fn record_gossip_failed(&self) {
+        add(&self.gossipsub.failed, 1);
+    }
+
+    /// Count a gossipsub transaction that the validator ignored.
+    pub fn record_gossip_ignored(&self) {
+        add(&self.gossipsub.ignored, 1);
     }
 
     /// Count an `NP` message that was ignored because its peer had already sent
     /// one. Go: `networkPrioResponseRepeated.Inc(nil)`.
     pub fn record_prio_response_repeated(&self) {
-        self.prio_response_repeated.fetch_add(1, Ordering::Relaxed);
+        add(&self.prio_response_repeated, 1);
     }
 
     /// The number of ignored repeated priority responses.
@@ -225,7 +346,7 @@ impl NetworkTagMetrics {
     /// Count a peer dropped because its identity is in use. Go:
     /// `networkPeerIdentityDisconnect.Inc(nil)`.
     pub fn record_identity_duplicate(&self) {
-        self.identity_duplicate.fetch_add(1, Ordering::Relaxed);
+        add(&self.identity_duplicate, 1);
     }
 
     /// The number of peers dropped because their identity was in use.
@@ -236,7 +357,7 @@ impl NetworkTagMetrics {
     /// Count an invalid message of the identity exchange. Go:
     /// `networkPeerIdentityError.Inc(nil)`.
     pub fn record_identity_error(&self) {
-        self.identity_error.fetch_add(1, Ordering::Relaxed);
+        add(&self.identity_error, 1);
     }
 
     /// The number of invalid messages of the identity exchange.
@@ -244,86 +365,71 @@ impl NetworkTagMetrics {
         self.identity_error.load(Ordering::Relaxed)
     }
 
-    /// Bytes sent for `tag`'s own bucket.
-    pub fn sent_bytes(&self, tag: Tag) -> u64 {
-        self.sent_bytes.count(tag)
-    }
-
-    /// Bytes received for `tag`'s own bucket.
-    pub fn received_bytes(&self, tag: Tag) -> u64 {
-        self.received_bytes.count(tag)
-    }
-
-    /// Post-decompression bytes received for `tag`'s own bucket.
-    pub fn received_uncompressed_bytes(&self, tag: Tag) -> u64 {
-        self.received_uncompressed_bytes.count(tag)
-    }
-
-    /// Messages sent for `tag`'s own bucket.
-    pub fn messages_sent(&self, tag: Tag) -> u64 {
-        self.message_sent.count(tag)
-    }
-
-    /// Messages received for `tag`'s own bucket.
-    pub fn messages_received(&self, tag: Tag) -> u64 {
-        self.message_received.count(tag)
-    }
-
-    /// Fallback ("UNK") bucket, sent-bytes count. Nonzero only if a message
-    /// carrying a tag outside [`Tag::ACTIVE_TAGS`] (e.g. a deprecated `pi`/
-    /// `pj` tag) was ever sent.
-    pub fn unknown_sent_bytes(&self) -> u64 {
-        self.sent_bytes.unknown()
-    }
-
-    /// Fallback ("UNK") bucket, received-bytes count.
-    pub fn unknown_received_bytes(&self) -> u64 {
-        self.received_bytes.unknown()
-    }
-
     /// Render the full family as Prometheus text exposition format.
     pub fn to_prometheus_text(&self) -> String {
-        let mut out = String::with_capacity(1024);
-        out.push_str(&self.sent_bytes.to_prometheus_text(
-            "algod_network_sent_bytes",
-            "Number of bytes that were sent over the network for {TAG} messages",
-        ));
-        out.push_str(&self.received_bytes.to_prometheus_text(
-            "algod_network_received_bytes",
-            "Number of bytes that were received from the network for {TAG} messages",
-        ));
-        out.push_str(&self.received_uncompressed_bytes.to_prometheus_text(
-            "algod_network_received_uncompressed_bytes",
-            "Number of bytes after decompression that were received from the network for {TAG} messages",
-        ));
-        out.push_str(&self.message_sent.to_prometheus_text(
-            "algod_network_message_sent",
-            "Number of complete messages that were sent to the network for {TAG} messages",
-        ));
-        out.push_str(&self.message_received.to_prometheus_text(
-            "algod_network_message_received",
-            "Number of complete messages that were received from the network for {TAG} messages",
-        ));
-        for (name, help, value) in [
+        let mut out = String::with_capacity(4096);
+        self.ws.write(&mut out, "algod_network", "network");
+        self.p2p.write(&mut out, "algod_network_p2p", "p2p network");
+        let gossipsub = &self.gossipsub;
+        const REJECTED: &str = "Number of rejected p2p pubsub transaction messages";
+        for (counter, name, help) in [
             (
+                &self.ws.sent_bytes_total,
+                "algod_network_sent_bytes_total",
+                "Total number of bytes that were sent over the network",
+            ),
+            (
+                &self.ws.queue_micros,
+                "algod_network_message_sent_queue_micros_total",
+                "Total microseconds message spent waiting in queue to be sent",
+            ),
+            (
+                &self.p2p.queue_micros,
+                "algod_network_p2p_message_sent_queue_micros_total",
+                "Total microseconds p2p message spent waiting in queue to be sent",
+            ),
+            (
+                &self.identity_duplicate,
                 "algod_network_identity_duplicate",
                 "number of times identity challenge cause us to disconnect a peer",
-                self.identity_duplicates(),
             ),
             (
+                &self.identity_error,
                 "algod_network_identity_error",
                 "number of times an error occurs (besides expected) when processing identity challenges",
-                self.identity_errors(),
             ),
             (
+                &self.prio_response_repeated,
                 "algod_network_prio_response_repeated_total",
                 "number of priority responses ignored because the peer had already sent one",
-                self.prio_responses_repeated(),
+            ),
+            (
+                &gossipsub.delivered,
+                "algod_transaction_messages_p2p_delivered",
+                "Number of delivered p2p pubsub transaction messages",
+            ),
+            (
+                &gossipsub.duplicate,
+                "algod_transaction_messages_p2p_duplicate",
+                "Number of duplicate p2p pubsub transaction messages",
             ),
         ] {
-            out.push_str(&format!(
-                "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}\n"
-            ));
+            write_counter(&mut out, name, help, counter);
+        }
+        // go counts these by tag: none is there before its first message
+        for (counter, name) in [
+            (
+                &gossipsub.failed,
+                "algod_transaction_messages_p2p_reject_failed",
+            ),
+            (
+                &gossipsub.ignored,
+                "algod_transaction_messages_p2p_reject_ignored",
+            ),
+        ] {
+            if counter.load(Ordering::Relaxed) != 0 {
+                write_counter(&mut out, name, REJECTED, counter);
+            }
         }
         out
     }
@@ -395,82 +501,142 @@ mod tests {
         assert!(!text.contains("m_UNK"));
     }
 
-    // -----------------------------------------------------------------
-    // NetworkTagMetrics — bundled sent/received bytes+messages family
-    // -----------------------------------------------------------------
-
+    /// Every series is one that go has, with go's help and type
+    /// (`tools/network-metrics-oracle`), and the ones of go that are not here
+    /// are known.
     #[test]
-    fn record_sent_increments_bytes_and_message_count() {
+    fn series_are_those_of_go() {
+        // libp2p does not show these (see `GossipsubMetrics`).
+        const NOT_IN_LIBP2P: [&str; 8] = [
+            "algod_network_p2p_gs_received_bytes_total",
+            "algod_network_p2p_gs_sent_bytes_total",
+            "algod_network_p2p_sent_bytes_total",
+            "algod_peer_p2p_broadcast_dropped_total",
+            "algod_transaction_messages_p2p_reject_full",
+            "algod_transaction_messages_p2p_reject_other",
+            "algod_transaction_messages_p2p_reject_throttled",
+            "algod_transaction_messages_p2p_undeliverable",
+        ];
+        // Not counted yet (#2937), with the two that go has by tag.
+        const TO_DO_BY_TAG: [&str; 2] = [
+            "algod_network_rx_handle_countbytag",
+            "algod_network_rx_handle_microsbytag",
+        ];
+        const TO_DO: [&str; 30] = [
+            "algod_broadcasts_dropped_total",
+            "algod_network_broadcast_queue_full_total",
+            "algod_network_broadcast_queue_micros_total",
+            "algod_network_broadcast_send_micros_total",
+            "algod_network_broadcasts_total",
+            "algod_network_connections_dropped_total",
+            "algod_network_duplicate_filter_received_total",
+            "algod_network_duplicate_message_received_bytes_total",
+            "algod_network_duplicate_message_received_total",
+            "algod_network_idle_drops_total",
+            "algod_network_incoming_connections",
+            "algod_network_incoming_peers",
+            "algod_network_outgoing_connections",
+            "algod_network_outgoing_peers",
+            "algod_network_peers",
+            "algod_network_rx_buffer_micros_total",
+            "algod_network_rx_handle_micros_total",
+            "algod_network_slow_drops_total",
+            "algod_network_unk_tag_messages_total",
+            "algod_network_vote_compressed_bytes_broadcast_total",
+            "algod_network_vote_uncompressed_bytes_broadcast_total",
+            "algod_network_vpack_abort_messages_received_total",
+            "algod_network_vpack_abort_messages_sent_total",
+            "algod_network_vpack_compressed_bytes_sent_total",
+            "algod_network_vpack_compression_errors_total",
+            "algod_network_vpack_decompression_errors_total",
+            "algod_network_vpack_uncompressed_bytes_sent_total",
+            "algod_outgoing_network_message_filtered_out_bytes_total",
+            "algod_outgoing_network_message_filtered_out_total",
+            "algod_peer_broadcast_dropped_total",
+        ];
+        let go: std::collections::BTreeSet<_> =
+            include_str!("../tests/fixtures/network_metrics_go.txt")
+                .lines()
+                .collect();
+        let unknown = Tag::PingDeprecated;
+        let tags = Tag::ACTIVE_TAGS.iter().copied().chain([unknown]);
         let m = NetworkTagMetrics::new();
-        m.record_sent(Tag::Transaction, 100);
-        m.record_sent(Tag::Transaction, 50);
-
-        assert_eq!(m.sent_bytes(Tag::Transaction), 150);
-        assert_eq!(m.messages_sent(Tag::Transaction), 2);
-        assert_eq!(m.sent_bytes(Tag::AgreementVote), 0);
-    }
-
-    #[test]
-    fn record_received_increments_bytes_and_message_count() {
-        let m = NetworkTagMetrics::new();
-        m.record_received(Tag::AgreementVote, 30);
-
-        assert_eq!(m.received_bytes(Tag::AgreementVote), 30);
-        assert_eq!(m.messages_received(Tag::AgreementVote), 1);
-    }
-
-    #[test]
-    fn record_received_uncompressed_is_tracked_separately() {
-        let m = NetworkTagMetrics::new();
-        m.record_received(Tag::ProposalPayload, 20); // on-wire, compressed
-        m.record_received_uncompressed(Tag::ProposalPayload, 500); // post-decompress
-
-        assert_eq!(m.received_bytes(Tag::ProposalPayload), 20);
-        assert_eq!(m.received_uncompressed_bytes(Tag::ProposalPayload), 500);
-    }
-
-    #[test]
-    fn deprecated_tag_traffic_folds_into_unknown_bucket() {
-        let m = NetworkTagMetrics::new();
-        m.record_sent(Tag::PingDeprecated, 4);
-        m.record_received(Tag::PingReplyDeprecated, 9);
-
-        assert_eq!(m.unknown_sent_bytes(), 4);
-        assert_eq!(m.unknown_received_bytes(), 9);
-    }
-
-    #[test]
-    fn prometheus_text_includes_tag_in_series_name_not_as_label() {
-        let m = NetworkTagMetrics::new();
-        m.record_sent(Tag::Transaction, 42);
-        m.record_received(Tag::Transaction, 9);
+        for traffic in [&m.ws, &m.p2p] {
+            for tag in tags.clone() {
+                traffic.record_sent(tag, 1, Duration::ZERO);
+                traffic.record_received(tag, 1);
+                traffic.record_received_uncompressed(tag, 1);
+            }
+        }
+        m.record_gossip_failed();
+        m.record_gossip_ignored();
         let text = m.to_prometheus_text();
-
-        assert!(text.contains("algod_network_sent_bytes_TX 42\n"));
-        assert!(text.contains("algod_network_message_sent_TX 1\n"));
-        assert!(text.contains("algod_network_received_bytes_TX 9\n"));
-        assert!(text.contains("algod_network_message_received_TX 1\n"));
-        assert!(!text.contains("tag=\""));
+        let mut missing = go.clone();
+        for line in text.lines().filter(|l| l.starts_with('#')) {
+            assert!(missing.remove(line), "not in go, or twice: {line}");
+        }
+        let missing: Vec<_> = missing
+            .iter()
+            .filter_map(|l| l.strip_prefix("# TYPE ")?.split(' ').next())
+            .collect();
+        let names = tags.map(|t| if t == unknown { "UNK" } else { t.as_str() });
+        let mut known: Vec<_> = names
+            .flat_map(|tag| TO_DO_BY_TAG.map(|name| format!("{name}_{tag}")))
+            .chain(
+                [&NOT_IN_LIBP2P[..], &TO_DO]
+                    .concat()
+                    .iter()
+                    .map(|n| n.to_string()),
+            )
+            .collect();
+        known.sort_unstable();
+        assert_eq!(missing, known);
     }
 
     #[test]
-    fn prometheus_text_empty_metrics_emits_no_tag_series() {
+    fn traffic_is_counted_as_in_go() {
         let m = NetworkTagMetrics::new();
-        // a counter without tags is reported at zero, as in go
+        m.ws.record_sent(Tag::VotePacked, 100, Duration::from_micros(7));
+        m.ws.record_sent(Tag::VotePacked, 50, Duration::from_micros(5));
+        m.ws.record_received(Tag::ProposalPayload, 20);
+        m.ws.record_received_uncompressed(Tag::ProposalPayload, 500);
+        m.p2p.record_received(Tag::PingDeprecated, 9);
+        m.record_gossip_received(30);
+        m.record_gossip_received(30);
+        m.record_gossip_duplicates(1);
+        m.record_gossip_delivered();
+        m.record_gossip_ignored();
+        m.record_identity_duplicate();
+        let text = m.to_prometheus_text();
+        let mut values: Vec<_> = text
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.ends_with(" 0"))
+            .collect();
+        values.sort_unstable();
         assert_eq!(
-            m.to_prometheus_text(),
-            "# HELP algod_network_identity_duplicate number of times identity challenge cause us \
-             to disconnect a peer\n\
-             # TYPE algod_network_identity_duplicate counter\n\
-             algod_network_identity_duplicate 0\n\
-             # HELP algod_network_identity_error number of times an error occurs (besides \
-             expected) when processing identity challenges\n\
-             # TYPE algod_network_identity_error counter\n\
-             algod_network_identity_error 0\n\
-             # HELP algod_network_prio_response_repeated_total number of priority responses \
-             ignored because the peer had already sent one\n\
-             # TYPE algod_network_prio_response_repeated_total counter\n\
-             algod_network_prio_response_repeated_total 0\n"
+            values,
+            [
+                "algod_network_identity_duplicate 1",
+                "algod_network_message_received_PP 1",
+                "algod_network_message_received_total 1",
+                "algod_network_message_sent_VP 2",
+                "algod_network_message_sent_queue_micros_total 12",
+                "algod_network_message_sent_total 2",
+                "algod_network_p2p_message_received_TX 2",
+                "algod_network_p2p_message_received_UNK 1",
+                "algod_network_p2p_message_received_total 1",
+                "algod_network_p2p_received_bytes_TX 60",
+                "algod_network_p2p_received_bytes_UNK 9",
+                "algod_network_p2p_received_bytes_total 69",
+                "algod_network_received_bytes_PP 20",
+                "algod_network_received_bytes_total 20",
+                "algod_network_received_uncompressed_bytes_PP 500",
+                "algod_network_sent_bytes_VP 150",
+                "algod_network_sent_bytes_total 150",
+                "algod_transaction_messages_p2p_delivered 1",
+                "algod_transaction_messages_p2p_duplicate 1",
+                "algod_transaction_messages_p2p_reject_ignored 1",
+            ]
         );
     }
 }
