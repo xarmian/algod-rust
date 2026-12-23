@@ -502,6 +502,66 @@ fn assembled_block_drops_an_injected_unapplyable_group_and_carries_apply_data() 
     );
 }
 
+/// go's `TransactionGroup` encodes a member after it applied it: a group that
+/// fails is reported for its failure when the block has no space for it
+/// either, unless a member before the failing one does not fit.
+#[test]
+fn a_failing_group_is_reported_for_its_failure_in_a_full_block() {
+    let s = key(3);
+    let (ledger, mut eval) = evaluator(&[(s.0, funded(5_000_000))]);
+    put_app(&ledger, 901, s.0, "#pragma version 8\nint 0\n");
+    let encoded = |eval: &SimpleBlockEvaluator, stx: &SignedTransaction| {
+        let mut stib = stx.clone();
+        eval.genesis_rule().strip(&mut stib);
+        canonical_encode_signed_txn_in_block(&stib).len()
+    };
+    let no_space = "block does not have space for transaction";
+
+    let payment = pay(&s, key(4).0, 200_000, None);
+    eval.max_txn_bytes = encoded(&eval, &payment) - 1;
+    let error = eval.transaction_group(&[payment]).expect_err("no space");
+    assert!(error.to_string().contains(no_space), "{error}");
+
+    let call = app_call(&s, 901, vec![], 1_000);
+    let error = eval.transaction_group(&[call]).expect_err("rejected");
+    assert!(
+        error.to_string().contains("rejected by ApprovalProgram"),
+        "{error}"
+    );
+
+    let mut call = base_txn(s.0, TxnType::Appl);
+    call.application_id = 901;
+    let group = signed_group(vec![pay_txn(&s, key(4).0, 200_000, 1), call], &s);
+    let error = eval.transaction_group(&group).expect_err("no space");
+    assert!(error.to_string().contains(no_space), "{error}");
+    eval.max_txn_bytes = encoded(&eval, &group[0]);
+    let error = eval.transaction_group(&group).expect_err("rejected");
+    assert!(
+        error.to_string().contains("rejected by ApprovalProgram"),
+        "{error}"
+    );
+    assert!(eval.included_txns.is_empty());
+}
+
+/// A transaction that go's decoder would not take back from the block (here:
+/// no sender) is refused with the decoder's text behind its id (issue #2309).
+#[test]
+fn a_transaction_that_does_not_decode_back_is_refused() {
+    let (_ledger, mut eval) = evaluator(&[(Address::default(), funded(5_000_000))]);
+    let mut unsent = pay(&key(3), key(4).0, 200_000, None);
+    unsent.txn.sender = Address::default();
+    let error = eval
+        .transaction_group_verified(std::slice::from_ref(&unsent))
+        .expect_err("it has no sender");
+    assert!(
+        error.to_string().ends_with(&format!(
+            "transaction {}: missing required field: snd at Txn",
+            txid(&unsent)
+        )),
+        "{error}"
+    );
+}
+
 // ---- review findings: overlay and admitted set stay consistent ----
 
 /// A concrete evaluator on a fresh fixture ledger (round 0 committed).
