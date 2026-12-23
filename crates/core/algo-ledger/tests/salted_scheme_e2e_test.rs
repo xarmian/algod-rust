@@ -124,7 +124,7 @@ fn set_payset(block: &mut Block, mut txns: Vec<algo_types::SignedTransaction>) {
 /// crypto-clean blocks except the one that specifically expects
 /// `apply_block_validating` (ledger-state authorizer check) to reject.
 ///
-/// Recomputes `block.load` first (V42's `LoadTracking`/"bad load" check —
+/// Sets the payset commitments, and recomputes `block.load` first (V42's `LoadTracking`/"bad load" check —
 /// see `algo_validate::block`'s own `set_expected_load` test helper): this
 /// file's blocks are built directly via `make_next_block_header`, which
 /// deliberately leaves `load: 0` and defers the real computation to
@@ -140,6 +140,10 @@ fn assert_block_validates(block: &mut Block, genesis_hash: &[u8; 32]) {
     if let Ok(max_bytes) = algo_validate::rules::max_txn_bytes_per_block(&block.current_protocol) {
         block.load = algo_validate::rules::compute_expected_load(total_bytes, max_bytes);
     }
+
+    algo_validate::payset_commit(block, None)
+        .unwrap()
+        .store(block);
 
     let result = validate_block(block, None, "", genesis_hash, None);
     assert!(

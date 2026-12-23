@@ -917,165 +917,17 @@ pub fn scratch_execute_payset<L: LedgerStore>(
     scratch_execute_with(store, block, &mut probe)
 }
 
-/// Which of go `Ledger.Validate`'s checks a proposal failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ViolationKind {
-    /// `validateForPayouts`: `FeesCollected` / `Proposer` / `ProposerPayout`.
-    Payouts,
-    /// `BlockEvaluator.transaction`'s prologue: `Alive`, `checkDup` or the
-    /// authorizer check (issue #2127).
-    Transaction,
-}
-
-impl std::fmt::Display for ViolationKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Payouts => "validateForPayouts",
-            Self::Transaction => "transaction validation",
-        })
-    }
-}
-
-/// Outcome of [`scratch_proposal_check`].
+/// What go's `Ledger.Validate` says of a proposal
+/// ([`crate::proposal_eval::evaluate_proposal_check`]).
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProposalCheck {
-    /// go accepts the block on the checks run here.
+    /// go accepts the block.
     Valid,
-    /// A genuine verdict: go rejects the block with `message` (its text).
-    Violation {
-        kind: ViolationKind,
-        message: String,
-    },
-    /// The evaluation could not reach a verdict (store cannot roll back,
-    /// payset transaction not evaluable in Execute mode, panic, ...). Says
-    /// nothing about the block. `transient`: retrying the same evaluation
-    /// shortly may succeed (the store was busy), unlike a deterministic
-    /// failure.
-    NoVerdict { reason: String, transient: bool },
-}
-
-/// Judge a peer proposal's `FeesCollected` / `Proposer` / `ProposerPayout`
-/// header fields against the pre-block state (go `validateForPayouts`, issue
-/// #1798), and each transaction against go's `BlockEvaluator.transaction`
-/// prologue (`Alive`, `checkDup`, the authorizer; issue #2127): the whole
-/// block is evaluated in [`ApplyMode::Execute`] on a rolled-back scratch
-/// apply with only those validations switched on, so nothing is persisted
-/// and no other validate-mode check can reject a block go would accept.
-/// `store` must be at `block.round - 1`. Only a payout or prologue rejection
-/// is a [`ProposalCheck::Violation`]; every other failure is
-/// [`ProposalCheck::NoVerdict`], unless the execution-free
-/// [`crate::check_dup::prologue_prepass`] over the whole payset still finds
-/// an `Alive` / `checkDup` rejection.
-pub fn scratch_proposal_check<L: LedgerStore>(store: &mut L, block: &Block) -> ProposalCheck {
-    let mut probe = proposal_check_probe();
-    let result = scratch_execute_with(store, block, &mut probe);
-    let check = proposal_check_from(result, &probe);
-    if !matches!(check, ProposalCheck::NoVerdict { .. })
-        || store.current_round().0.checked_add(1) != Some(block.round.0)
-    {
-        return check;
-    }
-    // The execution's txids and confirmed set are reused (issue #2134): the
-    // scratch apply ran on this very store at this very round.
-    with_prologue_prepass(
-        check,
-        crate::check_dup::prologue_prepass_reusing(&*store, block, probe.out.ledger_dups.take())
-            .violation(),
-    )
-}
-
-/// A proposal check that reached no verdict, settled by
-/// [`crate::check_dup::prologue_prepass`] (run against the pre-block state)
-/// when that finds a transaction go's prologue rejects. Only a no-verdict is
-/// ever replaced: when the execution reached a verdict, every transaction up
-/// to the failing one passed the same checks, so the pre-pass could only
-/// repeat it.
-pub(crate) fn with_prologue_prepass(
-    check: ProposalCheck,
-    prepass: Option<String>,
-) -> ProposalCheck {
-    match (check, prepass) {
-        (ProposalCheck::NoVerdict { .. }, Some(message)) => ProposalCheck::Violation {
-            kind: ViolationKind::Transaction,
-            message,
-        },
-        (check, _) => check,
-    }
-}
-
-/// The [`ExecProbe`] of a proposal check: go `Ledger.Validate`'s
-/// `validateForPayouts` and `checkDup`, nothing else.
-pub(crate) fn proposal_check_probe() -> ExecProbe {
-    ExecProbe {
-        request: ProbeRequest {
-            validate_payouts: true,
-            check_dup: true,
-            keep_ledger_dups: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    }
-}
-
-/// Map a proposal-check evaluation to its [`ProposalCheck`]: when the
-/// evaluation failed on a transaction's prologue (`Alive`, `checkDup` or the
-/// authorizer), that is a verdict (go `Ledger.Validate` fails the block on it), unless the base
-/// moved during the evaluation. The rejection must be of the very transaction
-/// the evaluation failed on: one recorded for a group that was rolled back
-/// is no verdict on a later, unrelated failure. Everything else as
-/// [`payout_check_from`].
-pub(crate) fn proposal_check_from<T>(
-    result: Result<T, ScratchFailure>,
-    probe: &ExecProbe,
-) -> ProposalCheck {
-    match (&result, &probe.out.dup_violation) {
-        (Err(ScratchFailure::Txn { index, .. }), Some((rejected, violation)))
-            if index == rejected =>
-        {
-            ProposalCheck::Violation {
-                kind: ViolationKind::Transaction,
-                message: violation.clone(),
-            }
-        }
-        _ => payout_check_from(result),
-    }
-}
-
-/// Map a `validate_payouts` evaluation outcome to its [`ProposalCheck`]; shared
-/// by the locked ([`scratch_proposal_check`]) and overlay
-/// ([`crate::proposal_eval::evaluate_proposal_check`]) paths so their
-/// verdicts cannot diverge.
-pub(crate) fn payout_check_from<T>(result: Result<T, ScratchFailure>) -> ProposalCheck {
-    match result {
-        Ok(_) => ProposalCheck::Valid,
-        Err(failure) => match failure {
-            // The only verdict: go's `validateForPayouts` rejected the header.
-            ScratchFailure::Other(AlgoError::PayoutViolation { message }) => {
-                ProposalCheck::Violation {
-                    kind: ViolationKind::Payouts,
-                    message,
-                }
-            }
-            failure => match failure {
-                ScratchFailure::Txn { index, error } => ProposalCheck::NoVerdict {
-                    reason: format!("payset transaction {index} not evaluable: {error}"),
-                    transient: false,
-                },
-                ScratchFailure::Other(error) => ProposalCheck::NoVerdict {
-                    reason: error.to_string(),
-                    transient: false,
-                },
-                ScratchFailure::Unsupported => ProposalCheck::NoVerdict {
-                    reason: "ledger cannot roll back a scratch apply".into(),
-                    transient: true,
-                },
-                ScratchFailure::Stale => ProposalCheck::NoVerdict {
-                    reason: "ledger advanced during the evaluation".into(),
-                    transient: true,
-                },
-            },
-        },
-    }
+    /// go rejects the block, for this reason.
+    Violation(String),
+    /// Nothing was decided: the ledger moved while the block was evaluated,
+    /// or nobody wants the answer any more.
+    NoVerdict(String),
 }
 
 fn scratch_execute_with<L: LedgerStore>(
@@ -1592,6 +1444,57 @@ pub(crate) fn diff_eval_delta(
     }
 }
 
+/// The fields of the `ApplyData` recorded with `stx` that differ from the
+/// computed `c`, as go's `ApplyData.Equal` compares them.
+fn apply_data_fields(stx: &algo_types::SignedTransaction, c: &ApplyData) -> Vec<FieldDiff> {
+    let mut fields: Vec<FieldDiff> = Vec::new();
+    macro_rules! scalar {
+        ($($rec:expr, $comp:expr, $name:literal);* $(;)?) => {$(
+            if $rec != $comp {
+                fields.push(($name.to_string(), $rec.to_string(), $comp.to_string()));
+            }
+        )*};
+    }
+    scalar!(
+        stx.closing_amount, c.closing_amount, "closing_amount";
+        stx.asset_closing_amount, c.asset_closing_amount, "asset_closing_amount";
+        stx.sender_rewards, c.sender_rewards, "sender_rewards";
+        stx.receiver_rewards, c.receiver_rewards, "receiver_rewards";
+        stx.close_rewards, c.close_rewards, "close_rewards";
+        stx.apply_data_config_asset, c.config_asset, "config_asset";
+    );
+    // `application_id` prefers the recorded apid when replaying; the
+    // counter-derived value is what go's evaluator would produce.
+    if stx.txn.txn_type == "appl" && stx.txn.application_id == 0 {
+        scalar!(
+            stx.apply_data_application_id,
+            c.derived_application_id,
+            "application_id"
+        );
+    } else {
+        scalar!(
+            stx.apply_data_application_id,
+            c.application_id,
+            "application_id"
+        );
+    }
+    diff_eval_delta(
+        "eval_delta",
+        stx.eval_delta.as_ref(),
+        c.eval_delta.as_ref(),
+        &mut fields,
+    );
+    fields
+}
+
+/// Whether the block records `computed` with `stx`: go's `ApplyData.Equal`.
+pub(crate) fn records_apply_data(
+    stx: &algo_types::SignedTransaction,
+    computed: &ApplyData,
+) -> bool {
+    apply_data_fields(stx, computed).is_empty()
+}
+
 /// Compare the ApplyData `Execute` computed for each payset transaction with
 /// the ApplyData recorded in the block (`SignedTxnInBlock` fields), using
 /// go's `ApplyData.Equal` semantics.
@@ -1611,44 +1514,7 @@ pub fn compare_recorded_apply_data(block: &Block, computed: &[ApplyData]) -> Vec
         return out;
     }
     for (i, (stx, c)) in block.payset.iter().zip(computed).enumerate() {
-        let mut fields: Vec<FieldDiff> = Vec::new();
-        macro_rules! scalar {
-            ($($rec:expr, $comp:expr, $name:literal);* $(;)?) => {$(
-                if $rec != $comp {
-                    fields.push(($name.to_string(), $rec.to_string(), $comp.to_string()));
-                }
-            )*};
-        }
-        scalar!(
-            stx.closing_amount, c.closing_amount, "closing_amount";
-            stx.asset_closing_amount, c.asset_closing_amount, "asset_closing_amount";
-            stx.sender_rewards, c.sender_rewards, "sender_rewards";
-            stx.receiver_rewards, c.receiver_rewards, "receiver_rewards";
-            stx.close_rewards, c.close_rewards, "close_rewards";
-            stx.apply_data_config_asset, c.config_asset, "config_asset";
-        );
-        // `application_id` prefers the recorded apid when replaying; the
-        // counter-derived value is what go's evaluator would produce.
-        if stx.txn.txn_type == "appl" && stx.txn.application_id == 0 {
-            scalar!(
-                stx.apply_data_application_id,
-                c.derived_application_id,
-                "application_id"
-            );
-        } else {
-            scalar!(
-                stx.apply_data_application_id,
-                c.application_id,
-                "application_id"
-            );
-        }
-        diff_eval_delta(
-            "eval_delta",
-            stx.eval_delta.as_ref(),
-            c.eval_delta.as_ref(),
-            &mut fields,
-        );
-        for (field, rec, comp) in fields {
+        for (field, rec, comp) in apply_data_fields(stx, c) {
             out.push(ShadowDiff {
                 round: block.round.0,
                 txn_index: Some(i),
@@ -2845,43 +2711,5 @@ return
         assert!(!l.admit("p", 10).0);
         assert_eq!(l.take_suppressed(), 2);
         assert_eq!(l.take_suppressed(), 0);
-    }
-
-    /// A prologue rejection is the proposal check's verdict only for the
-    /// transaction the evaluation failed on: one recorded earlier (for a
-    /// group that was rolled back) is no verdict on a later, unrelated
-    /// failure (issue #2127).
-    #[test]
-    fn prologue_violation_is_a_verdict_only_for_the_failing_transaction() {
-        let mut probe = proposal_check_probe();
-        probe.out.dup_violation = Some((3, "transaction already in ledger: X".into()));
-        let fail = |index| -> Result<(), ScratchFailure> {
-            Err(ScratchFailure::Txn {
-                index,
-                error: AlgoError::Ledger {
-                    message: "overspend".into(),
-                },
-            })
-        };
-        assert!(matches!(
-            proposal_check_from(fail(5), &probe),
-            ProposalCheck::NoVerdict { .. }
-        ));
-        assert!(matches!(
-            proposal_check_from(
-                Err::<(), _>(ScratchFailure::Other(AlgoError::Ledger {
-                    message: "end of block".into()
-                })),
-                &probe
-            ),
-            ProposalCheck::NoVerdict { .. }
-        ));
-        assert_eq!(
-            proposal_check_from(fail(3), &probe),
-            ProposalCheck::Violation {
-                kind: ViolationKind::Transaction,
-                message: "transaction already in ledger: X".into(),
-            }
-        );
     }
 }

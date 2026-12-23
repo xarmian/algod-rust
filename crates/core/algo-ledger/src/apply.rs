@@ -33,6 +33,7 @@ use algo_types::{
     AccountData, AccountStatus, Address, AppLocalState, AppParams, AssetHolding, AssetParamsRecord,
     Block, Round, SignedTransaction, TealValue,
 };
+use algo_validate::fee::format_micro_algos;
 use sha2::{Digest, Sha512_256};
 
 use crate::avm_context::LedgerAvmContext;
@@ -719,8 +720,7 @@ pub(crate) fn collect_txn_addresses(
 /// apply, the proposal check, block generation: [`ApplyContext::checkdup`]
 /// is set): `BlockHeader.Alive` and `checkDup`
 /// ([`crate::check_dup::BlockCheckDup`]), then the authorizer. The one place
-/// both apply loops run it, so the order and the checks cannot drift; every
-/// rejection is the proposal check's verdict.
+/// both apply loops run it, so the order and the checks cannot drift.
 pub(crate) fn txn_prologue<S: crate::store_trait::LedgerStore>(
     store: &S,
     ctx: &ApplyContext,
@@ -741,11 +741,7 @@ pub(crate) fn txn_prologue<S: crate::store_trait::LedgerStore>(
     let mut checkdup = checkdup.borrow_mut();
     checkdup.check(store, &ctx.consensus, genesis_rule, stx, index)?;
     let txid = checkdup.txids().get(index).copied();
-    if let Err(e) = check_authorizer_for(store, stx, txid) {
-        checkdup.record_violation(index, &e.to_string());
-        return Err(e);
-    }
-    Ok(())
+    check_authorizer_for(store, stx, txid)
 }
 
 /// Apply one atomic transaction group's transactions against `store`, in
@@ -885,17 +881,53 @@ fn frame_apply_error(
     stx: &SignedTransaction,
     idx: usize,
 ) -> AlgoError {
-    algo_error::frame_min_balance(err, || {
-        let hashed = ctx
-            .checkdup
-            .as_ref()
-            .and_then(|c| c.borrow().txids().get(idx).copied());
-        hashed
-            .unwrap_or_else(|| {
-                let (genesis_id, genesis_hash) = genesis_rule.restored_genesis(stx);
-                algo_codec::compute_txn_id_with_genesis(&stx.txn, genesis_id, genesis_hash)
-            })
-            .to_string()
+    algo_error::frame_min_balance(err, || txid_at(ctx, genesis_rule, stx, idx).to_string())
+}
+
+/// The id of the block's transaction `stx`, whose position is `idx`.
+fn txid_at(
+    ctx: &ApplyContext,
+    genesis_rule: &algo_types::genesis_restore::GenesisRestoreRule<'_>,
+    stx: &SignedTransaction,
+    idx: usize,
+) -> algo_types::Digest {
+    let hashed = ctx
+        .checkdup
+        .as_ref()
+        .and_then(|c| c.borrow().txids().get(idx).copied());
+    hashed.unwrap_or_else(|| {
+        let (genesis_id, genesis_hash) = genesis_rule.restored_genesis(stx);
+        algo_codec::compute_txn_id_with_genesis(&stx.txn, genesis_id, genesis_hash)
+    })
+}
+
+/// go: "Validate applyData if we are validating an existing block"
+/// (`BlockEvaluator.transaction`).
+fn check_recorded_apply_data(
+    ctx: &ApplyContext,
+    genesis_rule: &algo_types::genesis_restore::GenesisRestoreRule<'_>,
+    stx: &SignedTransaction,
+    idx: usize,
+    ad: &ApplyData,
+) -> Result<(), AlgoError> {
+    let computed = if ctx.consensus.apply_data {
+        ad
+    } else {
+        &ApplyData::default()
+    };
+    if crate::shadow_execute::records_apply_data(stx, computed) {
+        return Ok(());
+    }
+    let what = if ctx.consensus.apply_data {
+        "mismatch"
+    } else {
+        "not supported"
+    };
+    Err(AlgoError::Eval {
+        message: format!(
+            "transaction {}: applyData {what}",
+            txid_at(ctx, genesis_rule, stx, idx)
+        ),
     })
 }
 
@@ -912,6 +944,7 @@ fn apply_group_transactions<S: crate::store_trait::LedgerStore>(
     mut apply_data_out: Option<&mut Vec<ApplyData>>,
     global_txn_idx: &mut usize,
     failed_txn: &mut Option<usize>,
+    check_apply_data: bool,
 ) -> Result<(), AlgoError> {
     let cells = GroupCells::capture(ctx, *global_txn_idx, &apply_data_out);
     let result = apply_group_transactions_inner(
@@ -925,6 +958,7 @@ fn apply_group_transactions<S: crate::store_trait::LedgerStore>(
         apply_data_out.as_deref_mut(),
         global_txn_idx,
         failed_txn,
+        check_apply_data,
     );
     if result.is_err() {
         cells.restore(ctx, global_txn_idx, &mut apply_data_out);
@@ -944,6 +978,7 @@ fn apply_group_transactions_inner<S: crate::store_trait::LedgerStore>(
     mut apply_data_out: Option<&mut Vec<ApplyData>>,
     global_txn_idx: &mut usize,
     failed_txn: &mut Option<usize>,
+    check_apply_data: bool,
 ) -> Result<(), AlgoError> {
     // Shared across every member of this atomic group so `gload`/`gloads`/
     // `gloadss` in a later transaction can see whether an earlier sibling
@@ -968,7 +1003,8 @@ fn apply_group_transactions_inner<S: crate::store_trait::LedgerStore>(
             created: &group_created,
             effects: &group_effects,
         };
-        if stx.txn.txn_type == "appl" {
+        let idx = *global_txn_idx;
+        let applied = if stx.txn.txn_type == "appl" {
             // App-call opcode budget is pooled across the whole atomic
             // group's top-level app calls only when `EnableAppCostPooling`
             // is set for this block's protocol version (go: v30+,
@@ -983,16 +1019,11 @@ fn apply_group_transactions_inner<S: crate::store_trait::LedgerStore>(
             if !ctx.consensus.enable_app_cost_pooling {
                 *group_budget = GroupBudget::new(1);
             }
-            // Fresh per-call re-borrow via explicit `match`-bound reborrow.
-            // The inner `&mut dyn EvalTracer` lives only for the duration
-            // of this synchronous call; matching binds a fresh borrow with
-            // a local lifetime that the borrow checker can prove doesn't
-            // outlive the call.
-            let tracer_ref: Option<&mut dyn EvalTracer> = match tracer {
+            let tracer: Option<&mut dyn EvalTracer> = match tracer {
                 Some(ref mut t) => Some(&mut **t),
                 None => None,
             };
-            let ad = apply_transaction_with_budget(
+            apply_transaction_with_budget(
                 store,
                 stx,
                 ctx,
@@ -1000,26 +1031,27 @@ fn apply_group_transactions_inner<S: crate::store_trait::LedgerStore>(
                 Some(&mut *group_budget),
                 Some(&mut *group_box_budget),
                 Some(&gi),
-                tracer_ref,
+                tracer,
             )
-            .map_err(|e| frame_apply_error(e, ctx, genesis_rule, stx, *global_txn_idx))
-            .inspect_err(|_| {
-                *failed_txn = Some(*global_txn_idx);
-            })?;
-            group_effects.record(gi_idx, &ad);
-            if let Some(out) = apply_data_out.as_deref_mut() {
-                out.push(ad);
-            }
         } else {
-            let ad = apply_transaction(store, stx, ctx, 0)
-                .map_err(|e| frame_apply_error(e, ctx, genesis_rule, stx, *global_txn_idx))
-                .inspect_err(|_| {
-                    *failed_txn = Some(*global_txn_idx);
-                })?;
-            group_effects.record(gi_idx, &ad);
-            if let Some(out) = apply_data_out.as_deref_mut() {
-                out.push(ad);
-            }
+            apply_transaction(store, stx, ctx, 0)
+        };
+        let mut ad = applied
+            .map_err(|e| frame_apply_error(e, ctx, genesis_rule, stx, idx))
+            .inspect_err(|_| *failed_txn = Some(idx))?;
+        group_effects.record(gi_idx, &ad);
+        // go `applyTransaction`: the ids of what was created are recorded from
+        // the protocol on that has inner transactions, which need them.
+        if ctx.consensus.max_inner_transactions == 0 {
+            ad.application_id = 0;
+            ad.derived_application_id = 0;
+            ad.config_asset = 0;
+        }
+        if check_apply_data {
+            check_recorded_apply_data(ctx, genesis_rule, stx, idx, &ad)?;
+        }
+        if let Some(out) = apply_data_out.as_deref_mut() {
+            out.push(ad);
         }
         *global_txn_idx += 1;
     }
@@ -1150,25 +1182,19 @@ pub struct ProbeRequest {
     pub want_fee_sink_available: bool,
     /// Run go's `validateForPayouts` (see `validate_proposer_payout`)
     /// in the end-of-block step even though the rest of the apply is not in
-    /// validating mode. Used by the scratch proposal check so a peer's
-    /// payout / fees / proposer header fields are judged against the
-    /// pre-block state without turning on every other validate-mode check.
+    /// validating mode (a certified block).
     pub validate_payouts: bool,
+    /// Require of the block everything go's `eval.Eval` with `validate` does,
+    /// the header and the recorded `ApplyData` included (a proposal).
+    pub validate_block: bool,
     /// Run go's `Alive` and `checkDup` (see
     /// [`crate::check_dup::BlockCheckDup`]) even though the apply is not in
-    /// validating mode, and report the first rejection in
-    /// [`ProbeOutput::dup_violation`]. Set by the agreement proposal check
-    /// (go `Ledger.Validate`'s verdict) and by block generation (go's
-    /// Generate + Validate evaluator).
+    /// validating mode. Set by block generation (go's Generate + Validate
+    /// evaluator).
     pub check_dup: bool,
     /// The payset's txids (as the txtail records them), when the caller
     /// already hashed them; otherwise the apply hashes them for `checkDup`.
     pub txids: Option<Vec<algo_types::Digest>>,
-    /// Hand the `checkDup` ledger half (the payset's txids and the confirmed
-    /// set the apply loaded) back in [`ProbeOutput::ledger_dups`], for a
-    /// caller that continues with the same payset (the proposal check's
-    /// pre-pass, issue #2134). Needs [`Self::check_dup`].
-    pub keep_ledger_dups: bool,
     /// The txids and leases the earlier groups of the same pending block
     /// hold, when the caller keeps them across groups (the pool's evaluator,
     /// issue #2131): `checkDup` then starts from them instead of an empty
@@ -1204,12 +1230,6 @@ pub struct ProbeRequest {
 /// What an apply reports back to its [`ExecProbe`] caller.
 #[derive(Debug, Default)]
 pub struct ProbeOutput {
-    /// The latest prologue (`Alive` / `checkDup` / authorizer) rejection
-    /// when [`ProbeRequest::check_dup`] (or validation) ran it: the payset
-    /// index it rejected and go's error text.
-    pub dup_violation: Option<(usize, String)>,
-    /// The `checkDup` ledger half, when [`ProbeRequest::keep_ledger_dups`].
-    pub ledger_dups: Option<crate::check_dup::LedgerDups>,
     /// Payset index of the transaction whose apply failed. `None` when the
     /// apply did not fail, or failed in a group-level step that no single
     /// transaction owns.
@@ -1773,6 +1793,8 @@ fn apply_block_probing<L: crate::store_trait::LedgerStore>(
     scratch: bool,
     mut probe: Option<&mut ExecProbe>,
 ) -> Result<(), AlgoError> {
+    let validate_block = probe.as_ref().is_some_and(|p| p.request.validate_block);
+    let validate = validate || validate_block;
     let skip_epilogue = probe.as_ref().is_some_and(|p| p.request.skip_epilogue);
     let pool_withdrawn = probe.as_ref().is_some_and(|p| p.request.pool_withdrawn);
     let generate = probe.as_ref().is_some_and(|p| p.request.generate);
@@ -1891,6 +1913,10 @@ fn apply_block_probing<L: crate::store_trait::LedgerStore>(
         return Err(AlgoError::Ledger {
             message: format!("expected round {}, got {}", expected, block.round),
         });
+    }
+
+    if validate_block {
+        crate::block_header::validate_start(store, &crate::round_delta::header(block))?;
     }
 
     // Save rewards state and addresses for rollback on error.
@@ -2115,6 +2141,7 @@ fn apply_block_probing<L: crate::store_trait::LedgerStore>(
                             apply_data_out.as_deref_mut(),
                             &mut global_txn_idx,
                             &mut failed_txn,
+                            validate_block,
                         ) {
                             break 'block Err(e);
                         }
@@ -2144,6 +2171,7 @@ fn apply_block_probing<L: crate::store_trait::LedgerStore>(
                         apply_data_out.as_deref_mut(),
                         &mut global_txn_idx,
                         &mut failed_txn,
+                        validate_block,
                     ) {
                         break 'block Err(e);
                     }
@@ -2163,18 +2191,6 @@ fn apply_block_probing<L: crate::store_trait::LedgerStore>(
     };
     if let Some(p) = probe {
         p.out.failed_txn_index = if result.is_err() { failed_txn } else { None };
-        p.out.dup_violation = ctx
-            .checkdup
-            .as_ref()
-            .and_then(|c| c.borrow().violation().map(|(i, m)| (i, m.to_owned())));
-        // The last reader of `ctx.checkdup` (nothing after this block reads
-        // it, and the spent checker refuses further checks).
-        if p.request.keep_ledger_dups {
-            p.out.ledger_dups = ctx
-                .checkdup
-                .as_ref()
-                .map(|c| c.borrow_mut().take_ledger_dups());
-        }
         if result.is_ok() {
             p.out.final_txn_counter = ctx.txn_counter.get();
             p.out.final_fees_collected = ctx.fees_collected.get();
@@ -2281,12 +2297,24 @@ fn apply_block_probing<L: crate::store_trait::LedgerStore>(
             reset_expired_online_accounts(store, block, &consensus)?;
             validate_absent_online_accounts(store, block, &consensus, ctx.validate)?;
             suspend_absent_accounts(store, block, &consensus)?;
+            if validate_block {
+                let counted = if consensus.has_txn_counter {
+                    ctx.txn_counter.get()
+                } else {
+                    0
+                };
+                if block.txn_counter != counted {
+                    return Err(AlgoError::Eval {
+                        message: format!("txn count wrong: {} != {counted}", block.txn_counter),
+                    });
+                }
+            }
             // go order: `validateForPayouts` precedes the state proof checks.
             if check_payouts {
                 validate_proposer_payout(store, block, &consensus, ctx.fees_collected.get())?;
             }
             if ctx.validate {
-                validate_state_proof_tracking(store, &ctx, block, &consensus)?;
+                validate_state_proof_tracking(store, &ctx, block, &consensus, validate_block)?;
             }
             apply_proposer_payout(store, block, &consensus)?;
             record_proposal(store, block)
@@ -2492,7 +2520,7 @@ fn validate_expired_online_accounts<L: crate::store_trait::LedgerStore>(
 
     // If the length exceeds the max, it is an error (also handles max==0 disabling the feature).
     if expired.len() > max_expired {
-        return Err(AlgoError::Ledger {
+        return Err(AlgoError::Eval {
             message: format!(
                 "length of expired accounts ({}) was greater than expected ({})",
                 expired.len(),
@@ -2506,7 +2534,7 @@ fn validate_expired_online_accounts<L: crate::store_trait::LedgerStore>(
     let mut seen = std::collections::HashSet::with_capacity(expired.len());
     for addr in expired {
         if !seen.insert(*addr) {
-            return Err(AlgoError::Ledger {
+            return Err(AlgoError::Eval {
                 message: format!("duplicate address found: {}", addr),
             });
         }
@@ -2515,7 +2543,7 @@ fn validate_expired_online_accounts<L: crate::store_trait::LedgerStore>(
 
         // Go: if acctData.VoteID.IsEmpty() -> error
         if acct.vote_id.is_none() || acct.vote_id.as_ref().is_some_and(|v| v == &[0u8; 32]) {
-            return Err(AlgoError::Ledger {
+            return Err(AlgoError::Eval {
                 message: format!(
                     "endOfBlock found expiration candidate {} had no vote key",
                     addr
@@ -2524,7 +2552,7 @@ fn validate_expired_online_accounts<L: crate::store_trait::LedgerStore>(
         }
         // Go: if acctData.VoteLastValid >= currentRound -> error
         if acct.vote_last_valid >= round {
-            return Err(AlgoError::Ledger {
+            return Err(AlgoError::Eval {
                 message: format!(
                     "endOfBlock found {} round ({}) was not less than current round ({})",
                     addr, acct.vote_last_valid, round
@@ -2693,7 +2721,7 @@ pub(crate) fn validate_absent_online_accounts<L: crate::store_trait::LedgerStore
 
     // If the length exceeds the max, it is an error (also handles max==0 disabling the feature).
     if absent.len() > max_suspensions {
-        return Err(AlgoError::Ledger {
+        return Err(AlgoError::Eval {
             message: format!(
                 "length of absent accounts ({}) was greater than expected ({})",
                 absent.len(),
@@ -2745,7 +2773,7 @@ pub(crate) fn validate_absent_online_accounts<L: crate::store_trait::LedgerStore
     let mut seen = std::collections::HashSet::with_capacity(absent.len());
     for addr in absent {
         if !seen.insert(*addr) {
-            return Err(AlgoError::Ledger {
+            return Err(AlgoError::Eval {
                 message: format!("duplicate address found: {}", addr),
             });
         }
@@ -2753,7 +2781,7 @@ pub(crate) fn validate_absent_online_accounts<L: crate::store_trait::LedgerStore
         let acct = store.get_or_default_account(addr);
 
         if acct.status != AccountStatus::Online {
-            return Err(AlgoError::Ledger {
+            return Err(AlgoError::Eval {
                 message: format!(
                     "proposed absent account {} was {:?}, not Online",
                     addr, acct.status
@@ -2761,12 +2789,12 @@ pub(crate) fn validate_absent_online_accounts<L: crate::store_trait::LedgerStore
             });
         }
         if acct.micro_algos == 0 {
-            return Err(AlgoError::Ledger {
+            return Err(AlgoError::Eval {
                 message: format!("proposed absent account {} with zero algos", addr),
             });
         }
         if !acct.incentive_eligible {
-            return Err(AlgoError::Ledger {
+            return Err(AlgoError::Eval {
                 message: format!("proposed absent account {} not IncentiveEligible", addr),
             });
         }
@@ -2782,7 +2810,7 @@ pub(crate) fn validate_absent_online_accounts<L: crate::store_trait::LedgerStore
         if is_absent(total_online_stake, acct_stake, last_seen, block.round.0) {
             continue; // ok. it's "normal absent"
         }
-        return Err(AlgoError::Ledger {
+        return Err(AlgoError::Eval {
             message: format!(
                 "proposed absent account {} is not absent in {}, {}",
                 addr, acct.last_proposed, acct.last_heartbeat
@@ -2878,7 +2906,29 @@ fn validate_state_proof_tracking<L: crate::store_trait::LedgerStore>(
     ctx: &ApplyContext,
     block: &Block,
     consensus: &ConsensusParams,
+    whole_block: bool,
 ) -> Result<(), AlgoError> {
+    if whole_block {
+        validate_voters_commitment_and_weight(store, block, consensus)?;
+        let expected = if consensus.state_proof_interval == 0 {
+            let prev = ctx.require_previous_header(store)?;
+            crate::block_header::state_proof_next_round(&prev.state_proof_tracking)
+        } else {
+            expected_state_proof_next(store, ctx, block)?
+        };
+        let actual = crate::block_header::state_proof_next_round(&block.state_proof_tracking);
+        if actual != expected {
+            return Err(AlgoError::Eval {
+                message: format!("StateProofNextRound wrong: {actual} != {expected}"),
+            });
+        }
+        return match crate::block_header::unexpected_state_proof_type(&block.state_proof_tracking) {
+            Some(unexpected) => Err(AlgoError::Eval {
+                message: format!("StateProofType {unexpected} unexpected"),
+            }),
+            None => Ok(()),
+        };
+    }
     if consensus.state_proof_interval == 0 {
         return Ok(());
     }
@@ -2939,9 +2989,11 @@ fn validate_voters_commitment_and_weight<L: crate::store_trait::LedgerStore>(
         crate::block_header::state_proof_online_total_weight(&block.state_proof_tracking);
 
     if actual_root != expected_root {
-        return Err(AlgoError::Ledger {
+        return Err(AlgoError::Eval {
             message: format!(
-                "StateProofVotersCommitment wrong: {actual_root:?} != {expected_root:?}"
+                "StateProofVotersCommitment wrong: {} != {}",
+                hex::encode(actual_root),
+                hex::encode(expected_root)
             ),
         });
     }
@@ -2951,9 +3003,11 @@ fn validate_voters_commitment_and_weight<L: crate::store_trait::LedgerStore>(
     }
 
     if consensus.exclude_expired_circulation {
-        return Err(AlgoError::Ledger {
+        return Err(AlgoError::Eval {
             message: format!(
-                "StateProofOnlineTotalWeight wrong: {actual_weight} != {expected_weight}"
+                "StateProofOnlineTotalWeight wrong: {} != {}",
+                format_micro_algos(actual_weight),
+                format_micro_algos(expected_weight)
             ),
         });
     }
@@ -2967,10 +3021,11 @@ fn validate_voters_commitment_and_weight<L: crate::store_trait::LedgerStore>(
     };
     let allowed_delta = ((expected_weight as u128) / 100) as u64;
     if high - low > allowed_delta {
-        return Err(AlgoError::Ledger {
+        return Err(AlgoError::Eval {
             message: format!(
-                "StateProofOnlineTotalWeight wrong: {actual_weight} != {expected_weight} greater \
-                 than {allowed_delta}"
+                "StateProofOnlineTotalWeight wrong: {} != {} greater than {allowed_delta}",
+                format_micro_algos(actual_weight),
+                format_micro_algos(expected_weight)
             ),
         });
     }
@@ -3026,7 +3081,7 @@ fn validate_proposer_payout<L: crate::store_trait::LedgerStore>(
     consensus: &ConsensusParams,
     paid: u64,
 ) -> Result<(), AlgoError> {
-    let err = |message: String| Err(AlgoError::PayoutViolation { message });
+    let err = |message: String| Err(AlgoError::Eval { message });
     if !consensus.payouts_enabled {
         if block.fees_collected != 0 {
             return err(format!(
@@ -3054,7 +3109,8 @@ fn validate_proposer_payout<L: crate::store_trait::LedgerStore>(
     if block.fees_collected != paid {
         return err(format!(
             "fees collected wrong: {} != {}",
-            block.fees_collected, paid
+            format_micro_algos(block.fees_collected),
+            format_micro_algos(paid)
         ));
     }
 
@@ -3067,7 +3123,7 @@ fn validate_proposer_payout<L: crate::store_trait::LedgerStore>(
         block.bonus,
         available,
     )
-    .map_err(|e| AlgoError::PayoutViolation {
+    .map_err(|e| AlgoError::Eval {
         message: e.to_string(),
     })?;
     if block.proposer_payout > allowed {
@@ -4161,7 +4217,7 @@ pub(crate) fn move_algos<L: crate::store_trait::LedgerStore>(
             rejected(format!(
                 "balance overflow (account {to}, data {}, was going to receive {})",
                 algo_validate::overspend::format_account_data(&before),
-                algo_validate::fee::format_micro_algos(amount),
+                format_micro_algos(amount),
             ))
         })?;
         auto_heartbeat(before.micro_algos, &mut account, block);
@@ -10055,10 +10111,10 @@ mod tests {
     fn validating_rejects_forged_fees_collected() {
         let (mut state, mut block, _, _) = payout_case(5_000_000, 0, 0);
         block.fees_collected = 2_000;
-        assert!(validating_err(&mut state, &block).contains("fees collected wrong: 2000 != 1000"),);
+        assert!(validating_err(&mut state, &block).contains("fees collected wrong: 2mA != 1mA"));
         let (mut state, mut block, _, _) = payout_case(5_000_000, 0, 0);
         block.fees_collected = 0;
-        assert!(validating_err(&mut state, &block).contains("fees collected wrong: 0 != 1000"));
+        assert!(validating_err(&mut state, &block).contains("fees collected wrong: 0.0A != 1mA"));
     }
 
     /// Fees paid BY the fee sink add no net algos and are not collected.
@@ -10122,17 +10178,17 @@ mod tests {
         let allowed = crate::block_header::proposer_payout(&params, 1_000, 0, u64::MAX).unwrap();
         let (mut state, block, _, _) = payout_case(5_000_000, 0, allowed + 1);
         let err = apply_block_executing_app_calls(&mut state, &block).unwrap_err();
-        assert!(matches!(err, AlgoError::PayoutViolation { .. }), "{err}");
+        assert!(matches!(err, AlgoError::Eval { .. }), "{err}");
 
         let (mut state, mut block, _, _) = payout_case(5_000_000, 0, 0);
         block.fees_collected = 999;
         let err = apply_block_checking_payouts(&mut state, &block, ApplyMode::Replay).unwrap_err();
-        assert!(matches!(err, AlgoError::PayoutViolation { .. }), "{err}");
+        assert!(matches!(err, AlgoError::Eval { .. }), "{err}");
 
         let (mut state, mut block, _, _) = payout_case(5_000_000, 0, 0);
         block.proposer = Address::ZERO;
         let err = apply_block_checking_payouts(&mut state, &block, ApplyMode::Replay).unwrap_err();
-        assert!(matches!(err, AlgoError::PayoutViolation { .. }), "{err}");
+        assert!(matches!(err, AlgoError::Eval { .. }), "{err}");
     }
 
     /// Valid payout headers, and pre-payouts protocols with all-zero payout
@@ -12204,10 +12260,7 @@ return
         block.fees_collected = 1_000; // the top-level-only sum (the old bug)
         let err = apply_block_executing_app_calls(&mut state, &block).unwrap_err();
         assert!(
-            matches!(err, AlgoError::PayoutViolation { .. })
-                && err
-                    .to_string()
-                    .contains("fees collected wrong: 1000 != 2000"),
+            err.to_string().contains("fees collected wrong: 1mA != 2mA"),
             "{err}"
         );
     }
@@ -12249,8 +12302,7 @@ return
         let err =
             apply_block_checking_payouts(&mut state, &recorded, ApplyMode::Replay).unwrap_err();
         assert!(
-            err.to_string()
-                .contains("fees collected wrong: 1000 != 2000"),
+            err.to_string().contains("fees collected wrong: 1mA != 2mA"),
             "{err}"
         );
     }
@@ -13877,10 +13929,10 @@ return
                 None,
             )
         };
-        validate_state_proof_tracking(&state, &ctx, &block(1280), &consensus)
+        validate_state_proof_tracking(&state, &ctx, &block(1280), &consensus, false)
             .expect("the header carrying the advanced round is correct");
-        let err =
-            validate_state_proof_tracking(&state, &ctx, &block(1024), &consensus).unwrap_err();
+        let err = validate_state_proof_tracking(&state, &ctx, &block(1024), &consensus, false)
+            .unwrap_err();
         assert!(
             err.to_string()
                 .contains("StateProofNextRound wrong: 1024 != 1280"),
@@ -14062,6 +14114,7 @@ return
             Some(&mut out),
             &mut idx,
             &mut failed,
+            false,
         );
         assert!(err.is_err(), "the second member must fail");
         assert_eq!(failed, Some(5), "the failing member is still reported");
@@ -14098,6 +14151,7 @@ return
             None,
             &mut idx,
             &mut failed,
+            false,
         )
         .expect("stpf alone applies");
         assert_eq!(ctx.state_proof_next.get(), 1280);
@@ -14153,6 +14207,7 @@ return
                 None,
                 &mut idx,
                 &mut failed,
+                false,
             )
         };
         let err = run(&[&overspend], 0).expect_err("the overspend fails");
@@ -14199,6 +14254,7 @@ return
             None,
             &mut idx,
             &mut failed,
+            false,
         )
         .expect_err("a dead transaction is rejected");
         assert_eq!(err.to_string(), "txn dead: round 1172 outside of 1--10");
@@ -14218,6 +14274,7 @@ return
             None,
             &mut idx,
             &mut failed,
+            false,
         )
         .expect("replay applies it");
     }

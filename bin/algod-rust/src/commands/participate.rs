@@ -36,7 +36,7 @@ use algo_codec::{
 use algo_ledger::catchpoint::{get_catchpoint_stream, CatchpointError};
 use algo_ledger::participation::{restore_participation, ParticipationStore, RestoreError};
 use algo_ledger::store_trait::LedgerStore;
-use algo_ledger::PayoutCheckingValidator;
+use algo_ledger::LedgerValidator;
 use algo_ledger::{
     make_genesis_block, parse_genesis_json, populate_store, seed_account_totals_from_genesis,
     AgreementKeyManagerBridge, AgreementLedgerBridge, BlockFetcher, CatchupService, FetchError,
@@ -55,8 +55,6 @@ use algo_rest_api::server::{ApiServer, ApiServerConfig};
 use algo_rest_client::GossipBlockSource;
 use algo_types::consensus::CONSENSUS_V41;
 use algo_types::{AccountData, Address, BlockHeader, Digest, Round, TxnType};
-use algo_validate::merkle::{compute_payset_merkle_root, compute_vector_commitment, HashAlgo};
-use algo_validate::rules::{has_txn256, has_txn512};
 use algo_validate::signature::verify_transaction_signature;
 use rand::RngExt;
 use sha2::{Digest as _, Sha512_256};
@@ -1012,7 +1010,7 @@ impl ParticipateAgreementControl {
         // proposal's FeesCollected / Proposer / ProposerPayout, replayed or
         // repeated txids and live-lease conflicts are judged before this
         // node votes (go `Ledger.Validate`).
-        let block_validator: Arc<PayoutCheckingValidator<BlockValidatorBridge>> =
+        let block_validator: Arc<LedgerValidator<BlockValidatorBridge>> =
             Arc::new(algo_ledger::agreement_block_validator_with_cache(
                 self.resolved_genesis_id.clone(),
                 self.genesis_hash,
@@ -5189,25 +5187,9 @@ impl algo_pool::traits::BlockEvaluator for SimpleBlockEvaluator {
             ..header_block(&self.hdr)
         };
 
-        // Compute the SHA-512/256 Merkle root (the primary `txn` commitment).
-        // This matches go-algorand's PaysetCommit() → paysetCommit(PaysetCommitMerkle).
-        block.txn_commitment = compute_payset_merkle_root(&block);
-
-        // Protocol-gated vector commitments.
-        let proto = &self.hdr.current_protocol;
-
-        // SHA-256 vector commitment (txn256 field, v34+).
-        if has_txn256(proto) {
-            let vc256 = compute_vector_commitment(&block, HashAlgo::Sha256);
-            block.txn256.copy_from_slice(&vc256);
-        }
-
-        // SHA-512 vector commitment (txn512 field, v41+).
-        if has_txn512(proto) {
-            let vc512 = compute_vector_commitment(&block, HashAlgo::Sha512);
-            block.txn512.copy_from_slice(&vc512);
-        }
-
+        algo_validate::payset_commit(&block, None)
+            .map_err(|message| algo_error::AlgoError::Eval { message })?
+            .store(&mut block);
         Ok(block)
     }
 
@@ -14243,16 +14225,6 @@ mod tests {
 
         let block = eval.generate_block(&[]).unwrap();
 
-        // V41 has both txn256 (v34+) and txn512 (v41+)
-        assert!(
-            algo_validate::rules::has_txn256(CONSENSUS_V41),
-            "V41 should support txn256"
-        );
-        assert!(
-            algo_validate::rules::has_txn512(CONSENSUS_V41),
-            "V41 should support txn512"
-        );
-
         assert_ne!(
             block.txn256, [0u8; 32],
             "txn256 should be non-zero for V41 with non-empty payset"
@@ -14324,8 +14296,6 @@ mod tests {
 
         let block = eval.generate_block(&[]).unwrap();
 
-        assert!(!algo_validate::rules::has_txn256(v30_proto));
-        assert!(!algo_validate::rules::has_txn512(v30_proto));
         assert_eq!(block.txn256, [0u8; 32], "v30 should not compute txn256");
         assert_eq!(block.txn512, [0u8; 64], "v30 should not compute txn512");
     }
@@ -14541,7 +14511,7 @@ mod tests {
     /// Round-3 review of #1727: the proposer's strip rule is derived from the
     /// resolved consensus params, so on a pre-v11 protocol (no
     /// `SupportSignedTxnInBlock`) it copies the txn untouched like go's
-    /// `EncodeSignedTxn`, agreeing with the validator's `for_params` rule.
+    /// `EncodeSignedTxn`.
     #[test]
     fn proposer_does_not_strip_on_pre_v11_protocol() {
         let ledger = test_ledger();
@@ -14560,18 +14530,16 @@ mod tests {
             ..Default::default()
         };
         eval.transaction_group(&[stx]).unwrap();
-        let block = eval.generate_block(&[]).unwrap();
-        let stib = &block.payset[0];
+        let stib = &eval.included_txns[0];
         assert_eq!(
             stib.txn.genesis_id, "test-v1",
             "pre-v11: txn copied untouched"
         );
         assert!(!stib.has_genesis_id);
         assert!(!stib.has_genesis_hash);
-        // The validator builds its rule from the same V10 params (for_params)
-        // and so accepts the untouched txn: proposer and validator agree.
-        let result = validate_proposal(&block);
-        assert!(result.is_valid, "{:?}", result.errors);
+        // go has no commitment to a payset before v11, so no such block either.
+        let err = eval.generate_block(&[]).unwrap_err();
+        assert_eq!(err.to_string(), "unsupported payset commit type 0");
     }
 
     /// Mirrors go-algorand's `TestEncodeDecodeSignedTxn`

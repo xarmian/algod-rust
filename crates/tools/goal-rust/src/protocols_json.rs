@@ -32,26 +32,6 @@ use algo_types::consensus::{self as c, ConsensusParams};
 
 use crate::transcode::{encode_protocol_json, Json};
 
-/// The protocols whose `ApplyData` is false: `config/consensus.go` sets it
-/// on `v14` and every later version derives from that one.
-const BEFORE_APPLY_DATA: [&str; 7] = [
-    c::CONSENSUS_V7,
-    c::CONSENSUS_V8,
-    c::CONSENSUS_V9,
-    c::CONSENSUS_V10,
-    c::CONSENSUS_V11,
-    c::CONSENSUS_V12,
-    c::CONSENSUS_V13,
-];
-
-/// The protocols whose `TxnCounter` is false: go sets it on `v18`.
-const BEFORE_TXN_COUNTER: [&str; 4] = [
-    c::CONSENSUS_V14,
-    c::CONSENSUS_V15,
-    c::CONSENSUS_V16,
-    c::CONSENSUS_V17,
-];
-
 /// The `ApprovedUpgrades` of the test-network protocols
 /// (`config/consensus.go`: `vAlphaN.ApprovedUpgrades[vAlphaN+1]`,
 /// `vFnetN.ApprovedUpgrades[...]`), which
@@ -524,16 +504,8 @@ fn params_json(version: &str, p: &ConsensusParams) -> Json {
         ("UnifyInnerTxIDs", Json::Bool(p.unify_inner_tx_ids)),
         ("UpgradeThreshold", Json::Uint(p.upgrade_threshold)),
         ("UpgradeVoteRounds", Json::Uint(p.upgrade_vote_rounds)),
-        (
-            "ApplyData",
-            Json::Bool(!BEFORE_APPLY_DATA.contains(&version)),
-        ),
-        (
-            "TxnCounter",
-            Json::Bool(
-                !BEFORE_APPLY_DATA.contains(&version) && !BEFORE_TXN_COUNTER.contains(&version),
-            ),
-        ),
+        ("ApplyData", Json::Bool(p.apply_data)),
+        ("TxnCounter", Json::Bool(p.has_txn_counter)),
         ("ApprovedUpgrades", approved_upgrades(version)),
         (
             "Bonus",

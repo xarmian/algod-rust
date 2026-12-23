@@ -42,18 +42,47 @@
 use algo_codec::{compute_block_header_digest, compute_block_header_digest_512};
 use algo_error::AlgoError;
 use algo_types::consensus::consensus_params_for_version;
-use algo_types::{Address, BlockHeader, ConsensusParams, Round};
+use algo_types::{Address, BlockHeader, ConsensusParams, Digest, Round};
+use algo_validate::fee::format_micro_algos;
 
 use crate::rewards::RewardsState;
 
 /// The upgrade-state fields carried on a block header, resolved for the next
 /// round. Mirrors go's `UpgradeState`.
+#[derive(Clone, PartialEq, Eq)]
 struct NextUpgradeState {
     current_protocol: String,
     next_protocol: String,
     next_protocol_approvals: u64,
     next_protocol_vote_before: Round,
     next_protocol_switch_on: Round,
+}
+
+impl NextUpgradeState {
+    fn of(header: &BlockHeader) -> Self {
+        Self {
+            current_protocol: header.current_protocol.clone(),
+            next_protocol: header.next_protocol.clone(),
+            next_protocol_approvals: header.next_protocol_approvals,
+            next_protocol_vote_before: header.next_protocol_vote_before,
+            next_protocol_switch_on: header.next_protocol_switch_on,
+        }
+    }
+}
+
+/// As go prints an `UpgradeState` with `%v`.
+impl std::fmt::Display for NextUpgradeState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{{{} {} {} {} {}}}",
+            self.current_protocol,
+            self.next_protocol,
+            self.next_protocol_approvals,
+            self.next_protocol_vote_before.0,
+            self.next_protocol_switch_on.0
+        )
+    }
 }
 
 /// The upgrade-vote fields cast on the new block header. Mirrors go's
@@ -93,8 +122,8 @@ fn apply_upgrade_vote(
     // Apply proposal of upgrade to a new protocol.
     if !vote.upgrade_propose.is_empty() {
         if !next_protocol.is_empty() {
-            return Err(AlgoError::Ledger {
-                message: "apply_upgrade_vote: new proposal during existing proposal".to_string(),
+            return Err(AlgoError::Eval {
+                message: "applyUpgradeVote: new proposal during existing proposal".to_string(),
             });
         }
 
@@ -103,9 +132,9 @@ fn apply_upgrade_vote(
         if algo_types::raw_text::raw_len(&vote.upgrade_propose) as u64
             > params.max_version_string_len
         {
-            return Err(AlgoError::Ledger {
+            return Err(AlgoError::Eval {
                 message: format!(
-                    "apply_upgrade_vote: proposed protocol version {} too long",
+                    "applyUpgradeVote: proposed protocol version {} too long",
                     vote.upgrade_propose
                 ),
             });
@@ -114,10 +143,9 @@ fn apply_upgrade_vote(
         let upgrade_delay = if vote.upgrade_delay > params.max_upgrade_wait_rounds
             || vote.upgrade_delay < params.min_upgrade_wait_rounds
         {
-            return Err(AlgoError::Ledger {
+            return Err(AlgoError::Eval {
                 message: format!(
-                    "apply_upgrade_vote: proposed upgrade wait rounds {} out of permissible \
-                     range [{}, {}]",
+                    "applyUpgradeVote: proposed upgrade wait rounds {} out of permissible range [{}, {}]",
                     vote.upgrade_delay,
                     params.min_upgrade_wait_rounds,
                     params.max_upgrade_wait_rounds
@@ -134,9 +162,9 @@ fn apply_upgrade_vote(
         next_protocol_vote_before = r + params.upgrade_vote_rounds;
         next_protocol_switch_on = r + params.upgrade_vote_rounds + upgrade_delay;
     } else if vote.upgrade_delay != 0 {
-        return Err(AlgoError::Ledger {
+        return Err(AlgoError::Eval {
             message: format!(
-                "apply_upgrade_vote: upgrade delay {} nonzero when not proposing",
+                "applyUpgradeVote: upgrade delay {} nonzero when not proposing",
                 vote.upgrade_delay
             ),
         });
@@ -145,13 +173,13 @@ fn apply_upgrade_vote(
     // Apply approval of existing protocol upgrade.
     if vote.upgrade_approve {
         if next_protocol.is_empty() {
-            return Err(AlgoError::Ledger {
-                message: "apply_upgrade_vote: approval without an active proposal".to_string(),
+            return Err(AlgoError::Eval {
+                message: "applyUpgradeVote: approval without an active proposal".to_string(),
             });
         }
         if r >= next_protocol_vote_before {
-            return Err(AlgoError::Ledger {
-                message: "apply_upgrade_vote: approval after vote deadline".to_string(),
+            return Err(AlgoError::Eval {
+                message: "applyUpgradeVote: approval after vote deadline".to_string(),
             });
         }
         next_protocol_approvals += 1;
@@ -239,24 +267,215 @@ fn process_upgrade_params(
             .is_some_and(|(target, _)| target == prev.next_protocol);
     }
 
-    let prev_state = NextUpgradeState {
-        current_protocol: prev.current_protocol.clone(),
-        next_protocol: prev.next_protocol.clone(),
-        next_protocol_approvals: prev.next_protocol_approvals,
-        next_protocol_vote_before: prev.next_protocol_vote_before,
-        next_protocol_switch_on: prev.next_protocol_switch_on,
-    };
-    let state = apply_upgrade_vote(&prev_state, round, &vote, prev_params).map_err(|e| {
-        AlgoError::Ledger {
+    let state = apply_upgrade_vote(&NextUpgradeState::of(prev), round, &vote, prev_params)
+        .map_err(|e| AlgoError::Ledger {
             message: format!(
                 "process_upgrade_params: constructed invalid upgrade vote for round {round} in \
                  state (next_protocol={:?}, next_protocol_vote_before={:?}): {e}",
                 prev.next_protocol, prev.next_protocol_vote_before
             ),
-        }
-    })?;
+        })?;
 
     Ok((vote, state))
+}
+
+/// go's `BlockHeader.PreCheck(prev)` (`data/bookkeeping/block.go`): whether
+/// `header` can follow `prev`, with go's order of the checks and its texts.
+pub fn pre_check(header: &BlockHeader, prev: &BlockHeader) -> Result<(), AlgoError> {
+    let wrong = |message: String| Err(AlgoError::Eval { message });
+    let Some(params) = consensus_params_for_version(&header.current_protocol) else {
+        return wrong(format!(
+            "BlockHeader.PreCheck: protocol {} not supported",
+            header.current_protocol
+        ));
+    };
+    let round = prev.round.0.wrapping_add(1);
+    if round != header.round.0 {
+        return wrong(format!(
+            "block round incorrect {} != {round}",
+            header.round.0
+        ));
+    }
+    let branch = compute_block_header_digest(prev);
+    if header.branch != branch.0 {
+        return wrong(format!(
+            "block branch incorrect blk-{} != blk-{branch}",
+            Digest(header.branch)
+        ));
+    }
+    if params.enable_sha512_block_hash {
+        let branch512 = compute_block_header_digest_512(prev);
+        if header.prev512 != branch512 {
+            return wrong(format!(
+                "block branch512 incorrect {} != {}",
+                hex::encode(header.prev512),
+                hex::encode(branch512)
+            ));
+        }
+    } else if header.prev512 != [0; 64] {
+        return wrong(format!(
+            "block branch512 not allowed: {}",
+            hex::encode(header.prev512)
+        ));
+    }
+
+    let Some(prev_params) = consensus_params_for_version(&prev.current_protocol) else {
+        return wrong(format!(
+            "applyUpgradeVote: unsupported protocol {}",
+            prev.current_protocol
+        ));
+    };
+    let vote = NextUpgradeVote {
+        upgrade_propose: header.upgrade_propose.clone(),
+        upgrade_delay: header.upgrade_delay,
+        upgrade_approve: header.upgrade_approve,
+    };
+    let expected = apply_upgrade_vote(&NextUpgradeState::of(prev), round, &vote, &prev_params)?;
+    let state = NextUpgradeState::of(header);
+    if expected != state {
+        return wrong(format!("UpgradeState mismatch: {expected} != {state}"));
+    }
+
+    // Before the first positive timestamp of a chain any one is allowed.
+    if prev.timestamp > 0 {
+        let latest = prev.timestamp.wrapping_add(params.max_timestamp_increment);
+        if header.timestamp < prev.timestamp {
+            return wrong(format!(
+                "bad timestamp: current {} < previous {}",
+                header.timestamp, prev.timestamp
+            ));
+        }
+        if header.timestamp > latest {
+            return wrong(format!(
+                "bad timestamp: current {} > previous {}, max increment = {} ",
+                header.timestamp, prev.timestamp, params.max_timestamp_increment
+            ));
+        }
+    }
+
+    let bonus = next_bonus(prev, &params, &prev_params);
+    if header.bonus != bonus {
+        return wrong(format!(
+            "bad bonus: {} != {} ",
+            format_micro_algos(header.bonus),
+            format_micro_algos(bonus)
+        ));
+    }
+    let tax = next_congestion_tax(prev.load, prev.congestion_tax);
+    if header.congestion_tax != tax {
+        return wrong(format!(
+            "bad congestion tax: {} != {}",
+            format_micros(header.congestion_tax),
+            format_micros(tax)
+        ));
+    }
+    if !params.load_tracking && header.load != 0 {
+        return wrong(format!(
+            "load should be zero when congestion measurement is disabled, got {}",
+            format_micros(header.load)
+        ));
+    }
+
+    if header.genesis_id.is_empty() {
+        return wrong("genesis ID missing".into());
+    }
+    if !prev.genesis_id.is_empty() && prev.genesis_id != header.genesis_id {
+        return wrong(format!(
+            "genesis ID mismatch: {} != {}",
+            header.genesis_id, prev.genesis_id
+        ));
+    }
+    if params.support_genesis_hash {
+        if header.genesis_hash == [0; 32] {
+            return wrong("genesis hash missing".into());
+        }
+        if prev.genesis_hash != [0; 32] && prev.genesis_hash != header.genesis_hash {
+            return wrong(format!(
+                "genesis hash mismatch: {} != {}",
+                Digest(header.genesis_hash),
+                Digest(prev.genesis_hash)
+            ));
+        }
+    } else if header.genesis_hash != [0; 32] {
+        return wrong(format!(
+            "genesis hash not allowed: {}",
+            Digest(header.genesis_hash)
+        ));
+    }
+    Ok(())
+}
+
+/// go's `basics.Micros.String`.
+fn format_micros(micros: u64) -> String {
+    format!("{}.{:06}", micros / 1_000_000, micros % 1_000_000)
+}
+
+/// What go's `StartEvaluator` requires of the block after `prev` when it
+/// validates: [`pre_check`], the rewards state that follows from `store`, the
+/// ledger at `prev`, and the genesis hash of the ledger.
+pub(crate) fn validate_start<L: crate::store_trait::LedgerStore>(
+    store: &L,
+    header: &BlockHeader,
+) -> Result<(), AlgoError> {
+    let wrong = |message: String| Err(AlgoError::Eval { message });
+    let round = header.round.0;
+    let Some(before) = round.checked_sub(1) else {
+        return wrong("cannot start evaluator for round 0".into());
+    };
+    let Some(prev) = store.get_block_header(before)? else {
+        return wrong(format!(
+            "can't evaluate block {round} without previous header"
+        ));
+    };
+    let Some(params) = consensus_params_for_version(&header.current_protocol) else {
+        return wrong(format!(
+            "protocol not supported: {}",
+            header.current_protocol
+        ));
+    };
+    let pool = match store.get_account(&prev.rewards_pool) {
+        Some(pool) => crate::rewards::balance_with_rewards(&pool, prev.rewards_level)?,
+        None => 0,
+    };
+    let units = store.account_totals().reward_units();
+    pre_check(header, &prev)?;
+
+    let rewards =
+        crate::rewards::next_rewards_state(rewards_of(&prev), round, &params, pool, units);
+    let addresses = (header.fee_sink, header.rewards_pool);
+    let expected_addresses = (prev.fee_sink, prev.rewards_pool);
+    if rewards_of(header) != rewards || addresses != expected_addresses {
+        return wrong(format!(
+            "bad rewards state: {} != {}",
+            format_rewards(addresses, &rewards_of(header)),
+            format_rewards(expected_addresses, &rewards)
+        ));
+    }
+    if params.support_genesis_hash && header.genesis_hash != *store.genesis_hash() {
+        return wrong(format!(
+            "wrong genesis hash: {} != {}",
+            Digest(header.genesis_hash),
+            Digest(*store.genesis_hash())
+        ));
+    }
+    Ok(())
+}
+
+fn rewards_of(header: &BlockHeader) -> RewardsState {
+    RewardsState {
+        rewards_level: header.rewards_level,
+        rewards_rate: header.rewards_rate,
+        rewards_residue: header.rewards_residue,
+        rewards_recalculation_round: header.rewards_recalculation_round.0,
+    }
+}
+
+/// As go prints a `RewardsState` with `%+v`.
+fn format_rewards((fee_sink, pool): (Address, Address), r: &RewardsState) -> String {
+    format!(
+        "{{_struct:{{}} FeeSink:{fee_sink} RewardsPool:{pool} RewardsLevel:{} RewardsRate:{} RewardsResidue:{} RewardsRecalculationRound:{}}}",
+        r.rewards_level, r.rewards_rate, r.rewards_residue, r.rewards_recalculation_round
+    )
 }
 
 /// The fee sink's available balance in `store`: `micro_algos` minus its minimum
@@ -610,6 +829,16 @@ pub fn initial_state_proof_next_round(
         interval,
     )
     .saturating_add(interval)
+}
+
+/// A state proof type of `tracking` that is not the basic one, which is all
+/// that a block may have.
+pub(crate) fn unexpected_state_proof_type(tracking: &Option<rmpv::Value>) -> Option<u64> {
+    let rmpv::Value::Map(types) = tracking.as_ref()? else {
+        return None;
+    };
+    let mut types = types.iter().filter_map(|(k, _)| k.as_u64());
+    types.find(|kind| *kind != STATE_PROOF_BASIC)
 }
 
 /// Read `StateProofTracking[StateProofBasic].VotersCommitment` (the `"v"`
@@ -1806,5 +2035,54 @@ mod tests {
                 ("t", rmpv::Value::from(1u64)),
             ])
         );
+    }
+
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default)]
+    struct Pair {
+        name: String,
+        prev: String,
+        block: String,
+        error: String,
+    }
+
+    /// Every pair of `gz` (JSON lines), judged as go did.
+    fn check_pairs(gz: &[u8]) -> usize {
+        use base64::prelude::*;
+        use std::io::{BufRead, BufReader};
+        let header = |s: &str| {
+            let block = algo_codec::decode_block(&BASE64_STANDARD.decode(s).unwrap()).unwrap();
+            crate::round_delta::header(&block)
+        };
+        let mut n = 0;
+        for line in BufReader::new(flate2::read::GzDecoder::new(gz)).lines() {
+            let pair: Pair = serde_json::from_str(&line.unwrap()).unwrap();
+            let (prev, next) = (header(&pair.prev), header(&pair.block));
+            let ours = pre_check(&next, &prev)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert_eq!(ours, pair.error, "{} round {}", pair.name, next.round.0);
+            n += 1;
+        }
+        n
+    }
+
+    /// go's `BlockHeader.PreCheck` of header pairs with congestion, bonus
+    /// decays, votes and changes of protocol
+    /// (`tools/ledger-validate-oracle precheck`).
+    #[test]
+    fn pre_check_matches_go() {
+        let rows = include_bytes!("../tests/fixtures/header_precheck_go.jsonl.gz");
+        assert_eq!(check_pairs(rows), 3947);
+    }
+
+    /// Mainnet follows its own rules: the headers around every change of
+    /// protocol since v7 (first vote, vote deadline, switch) and around the
+    /// decays of the bonus.
+    #[test]
+    fn pre_check_accepts_mainnet_headers() {
+        let rows = include_bytes!("../tests/fixtures/header_pairs_mainnet.jsonl.gz");
+        assert_eq!(check_pairs(rows), 176);
     }
 }

@@ -52,14 +52,7 @@ fn every_go_consensus_field_is_modelled() {
     for params in table.as_object().unwrap().values() {
         go_keys.extend(params.as_object().unwrap().keys().cloned());
     }
-    // `ApplyData` (v14+) and `TxnCounter` (v17+) are historical block-format
-    // flags go still carries; algod-rust's block codec always accepts both
-    // (they are true in every version from v14/v17 on, including every version
-    // a v5.1.1 node can validate), so there is nothing to gate on.
-    let missing: Vec<&String> = go_keys
-        .iter()
-        .filter(|k| !ours.contains(k) && !["ApplyData", "TxnCounter"].contains(&k.as_str()))
-        .collect();
+    let missing: Vec<&String> = go_keys.iter().filter(|k| !ours.contains(k)).collect();
     assert!(
         missing.is_empty(),
         "go fields algod-rust does not model: {missing:?}"

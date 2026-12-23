@@ -769,6 +769,11 @@ pub struct ConsensusParams {
     /// advance, rather than the previous round's rate (Go:
     /// `RewardsCalculationFix`, v31+).
     pub rewards_calculation_fix: bool,
+    /// Blocks record each transaction's `ApplyData` (Go: `ApplyData`, v14+).
+    pub apply_data: bool,
+    /// Blocks record how many transactions there have been (Go: `TxnCounter`,
+    /// v18+).
+    pub has_txn_counter: bool,
     /// Record per-transaction rewards (`SenderRewards`/`ReceiverRewards`/
     /// `CloseRewards`) in `ApplyData` (Go: `RewardsInApplyData`, v15+).
     /// Before v15, `ApplyData` never carried these fields even though the
@@ -1279,6 +1284,8 @@ fn built_in_consensus_params(version: &str) -> Option<ConsensusParams> {
         initial_rewards_rate_calculation: false,
         no_empty_local_deltas: false,
         rewards_calculation_fix: false,
+        apply_data: false,
+        has_txn_counter: false,
         rewards_in_apply_data: false,
         force_non_participating_fee_sink: false,
         unify_inner_tx_ids: false,
@@ -1368,6 +1375,7 @@ fn built_in_consensus_params(version: &str) -> Option<ConsensusParams> {
     // ── v14 ─────────────────────────────────────────────────────
     let mut v14 = v13.clone();
     v14.support_genesis_hash = true;
+    v14.apply_data = true;
     if version == CONSENSUS_V14 {
         return Some(v14);
     }
@@ -1398,6 +1406,7 @@ fn built_in_consensus_params(version: &str) -> Option<ConsensusParams> {
     // ── v18 ─────────────────────────────────────────────────────
     let mut v18 = v17.clone();
     v18.asset = true;
+    v18.has_txn_counter = true;
     v18.logic_sig_version = 1;
     v18.logic_sig_max_size = 1000;
     v18.max_absolute_logic_sig_program_size = 1000;
@@ -2160,6 +2169,10 @@ pub struct ConsensusParamsOverride {
     pub initial_rewards_rate_calculation: bool,
     pub no_empty_local_deltas: bool,
     pub rewards_calculation_fix: bool,
+    pub apply_data: bool,
+    /// Go: `TxnCounter`.
+    #[serde(rename = "TxnCounter")]
+    pub has_txn_counter: bool,
     pub rewards_in_apply_data: bool,
     pub force_non_participating_fee_sink: bool,
     #[serde(rename = "UnifyInnerTxIDs")]
@@ -2366,6 +2379,8 @@ impl ConsensusParamsOverride {
             initial_rewards_rate_calculation: self.initial_rewards_rate_calculation,
             no_empty_local_deltas: self.no_empty_local_deltas,
             rewards_calculation_fix: self.rewards_calculation_fix,
+            apply_data: self.apply_data,
+            has_txn_counter: self.has_txn_counter,
             rewards_in_apply_data: self.rewards_in_apply_data,
             force_non_participating_fee_sink: self.force_non_participating_fee_sink,
             unify_inner_tx_ids: self.unify_inner_tx_ids,

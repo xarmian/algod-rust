@@ -1133,8 +1133,8 @@ fn proposer_built_block_passes_the_validating_apply() {
 /// stateless validator wrapped with go's `validateForPayouts` over the ledger.
 fn payout_validator(
     ledger: &Arc<Mutex<SqliteLedger>>,
-) -> algo_ledger::PayoutCheckingValidator<algo_agreement::StubBlockValidator> {
-    algo_ledger::PayoutCheckingValidator::new(
+) -> algo_ledger::LedgerValidator<algo_agreement::StubBlockValidator> {
+    algo_ledger::LedgerValidator::new(
         algo_agreement::StubBlockValidator::accepting(),
         ledger.clone(),
     )
@@ -1353,8 +1353,7 @@ fn proposal_fees_collected_includes_inner_transaction_fees() {
         .err()
         .expect("the top-level-only sum is wrong");
     assert!(
-        err.to_string()
-            .contains("fees collected wrong: 1000 != 2000"),
+        err.to_string().contains("fees collected wrong: 1mA != 2mA"),
         "{err}"
     );
 }

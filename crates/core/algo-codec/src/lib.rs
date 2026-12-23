@@ -37,9 +37,6 @@ pub use sp_prover::{
     canonical_encode_sp_prover,
 };
 
-#[cfg(any(test, feature = "test-hooks"))]
-pub use canonical::payset_txid_hash_runs;
-
 pub use canonical::{
     block_txids_with_rule, build_txtail_from_block, build_txtail_from_block_with_rule,
     build_txtail_from_block_with_txids, canonical_encode_account_application_model,

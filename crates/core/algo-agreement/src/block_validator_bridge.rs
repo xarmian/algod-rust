@@ -80,7 +80,7 @@ impl ValidatedBlock for ValidatedBlockImpl {
 /// lease) or txid, in a group or in the block, because go has no stateless
 /// check for it (go's `checkDup` runs only in the validating evaluator,
 /// issue #2129). The node never uses the bridge bare: it wraps it in
-/// `algo_ledger::PayoutCheckingValidator` (`agreement_block_validator_with_cache`), which
+/// `algo_ledger::LedgerValidator` (`agreement_block_validator_with_cache`), which
 /// adds go's `Alive`/`checkDup`/authorizer/payout checks against the ledger
 /// (issues #2127, PR #2128).
 pub struct BlockValidatorBridge {
@@ -177,15 +177,23 @@ mod tests {
     use super::*;
     use algo_types::Round;
 
+    fn commit(block: &mut Block) {
+        algo_validate::payset_commit(block, None)
+            .unwrap()
+            .store(block);
+    }
+
     fn make_valid_empty_block() -> Block {
-        Block {
+        let mut block = Block {
             round: Round(1),
             timestamp: 100,
             genesis_id: "test-v1".into(),
             genesis_hash: [0xAA; 32],
             current_protocol: "future".into(),
             ..Default::default()
-        }
+        };
+        commit(&mut block);
+        block
     }
 
     #[test]
@@ -248,6 +256,7 @@ mod tests {
             ..Default::default()
         };
         block.payset = vec![stx.clone()];
+        commit(&mut block);
         if let Ok(max) = algo_validate::rules::max_txn_bytes_per_block(&block.current_protocol) {
             let bytes: usize = block
                 .payset

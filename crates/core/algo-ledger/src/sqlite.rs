@@ -2156,9 +2156,6 @@ pub struct SqliteLedger {
     /// Test hook: in-span txtail row reads (decoded or absent) so far.
     #[cfg(any(test, feature = "test-hooks"))]
     span_row_reads: std::sync::atomic::AtomicU64,
-    /// Test hook: [`LedgerStore::txtail_confirmed_txids`] calls so far.
-    #[cfg(any(test, feature = "test-hooks"))]
-    confirmed_txid_loads: std::sync::atomic::AtomicU64,
     /// Snapshot of `lease_table` taken at `begin_block`, restored by
     /// `rollback_block`. The SQLite/trie rollback does not cover the in-memory
     /// lease table, so without this a partially-applied-then-rolled-back block
@@ -3086,8 +3083,6 @@ impl SqliteLedger {
             span_rows_decoded: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
             span_row_reads: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(any(test, feature = "test-hooks"))]
-            confirmed_txid_loads: std::sync::atomic::AtomicU64::new(0),
             lease_snapshot: None,
             chain_snapshot: None,
             pending_abort: false,
@@ -3323,14 +3318,6 @@ impl SqliteLedger {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn span_row_reads(&self) -> u64 {
         self.span_row_reads
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Test hook (issue #2134): confirmed-txid loads (`txtail_confirmed_txids`)
-    /// so far.
-    #[cfg(any(test, feature = "test-hooks"))]
-    pub fn confirmed_txid_loads(&self) -> u64 {
-        self.confirmed_txid_loads
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -9378,9 +9365,6 @@ impl LedgerStore for SqliteLedger {
         txids: &[algo_types::Digest],
         max_txn_life: u64,
     ) -> std::collections::HashSet<algo_types::Digest> {
-        #[cfg(any(test, feature = "test-hooks"))]
-        self.confirmed_txid_loads
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.txtail_found(txids, max_txn_life)
     }
 
@@ -17682,7 +17666,7 @@ mod tests {
         let mut no_proposer = trivial_block(1, 3);
         no_proposer.proposer = Address::ZERO;
         let err = l.apply_block_caching_delta(&no_proposer).unwrap_err();
-        assert!(matches!(err, AlgoError::PayoutViolation { .. }), "{err}");
+        assert!(matches!(err, AlgoError::Eval { .. }), "{err}");
 
         let mut l = crate::apply::pool_fixtures::funded_sqlite_ledger();
         l.set_devmode_chain(true);
@@ -17787,7 +17771,6 @@ mod tests {
             span_txids: _,  // derived from the span's txtail rows
             span_rows_decoded: _,
             span_row_reads: _,
-            confirmed_txid_loads: _,
             lease_snapshot: _,
             chain_snapshot: _,
             pending_abort: _,

@@ -38,6 +38,7 @@ use std::sync::Arc;
 
 use algo_avm::group::GroupBudget;
 use algo_codec::canonical_encode_signed_txn_in_block;
+use algo_types::consensus::{PAYSET_COMMIT_FLAT, PAYSET_COMMIT_MERKLE};
 use algo_types::{Block, SignedTransaction};
 
 #[cfg(test)]
@@ -46,10 +47,9 @@ use crate::merkle::{
     compute_payset_commitments, compute_payset_flat_commitment, compute_payset_flat_commitment_raw,
 };
 use crate::rules::{
-    consensus_params_for_version, has_payset_commit_merkle, has_txn256, has_txn512,
-    max_txn_bytes_per_block, validate_genesis_consistency, validate_group_fees_with_params,
-    validate_transaction_group, validate_transaction_wellformed, SpecialAddresses,
-    MAX_TIMESTAMP_INCREMENT,
+    consensus_params_for_version, max_txn_bytes_per_block, validate_genesis_consistency,
+    validate_group_fees_with_params, validate_transaction_group, validate_transaction_wellformed,
+    SpecialAddresses, MAX_TIMESTAMP_INCREMENT,
 };
 use crate::signature::{
     logic_sig_group_size_check, verify_auth_addr_sender_diff, verify_member_heartbeat_proof,
@@ -258,7 +258,7 @@ pub fn restore_payset_genesis_fields(
 /// with `Validate: true`), never by `AddBlock` (catchup/replay). Rejecting it
 /// here would refuse blocks go accepts (the offline `replay`/`bench`
 /// commands). `algo_ledger::check_dup` ports it; the node's agreement wiring
-/// (`algo_ledger::agreement_block_validator_with_cache`, `PayoutCheckingValidator`
+/// (`algo_ledger::agreement_block_validator_with_cache`, `LedgerValidator`
 /// around `BlockValidatorBridge`; issues #2127/#2129, PR #2128) runs it before
 /// a vote. Calling this function alone does not judge lease or txid conflicts.
 ///
@@ -647,16 +647,7 @@ pub fn validate_block_with_cache(
     // 6. Payset commitment (6, 6b, 6c).
     // Delegate to the shared helper that checks txn_commitment, txn256, txn512.
     let raw_payset_blobs = raw_payset_blobs.filter(|blobs| blobs.len() == block.payset.len());
-    let has_raw = raw_payset_blobs.is_some();
-    let commitment_errors = verify_payset_commitments(block, raw_payset_blobs);
-    for ce in commitment_errors {
-        if has_raw {
-            errors.push(ce);
-        } else {
-            // Warn-only when no raw blobs (unit tests, backward compat).
-            eprintln!("WARNING: round {}: {}", round, ce);
-        }
-    }
+    errors.extend(verify_payset_commitments(block, raw_payset_blobs));
 
     // 7. Aggregate block size.
     if !block.current_protocol.is_empty() {
@@ -694,99 +685,105 @@ pub fn validate_block_with_cache(
     }
 }
 
-/// Shared helper: verify all payset commitment fields (txn_commitment, txn256, txn512).
+/// go's `TxnCommitments`: what the header of a block says of its payset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxnCommitments {
+    /// `txn`: SHA-512/256.
+    pub txn: [u8; 32],
+    /// `txn256`: SHA-256, zero before v34.
+    pub txn256: [u8; 32],
+    /// `txn512`: SHA-512, zero before v41.
+    pub txn512: [u8; 64],
+}
+
+impl TxnCommitments {
+    /// Puts the commitments in the header of `block`.
+    pub fn store(self, block: &mut Block) {
+        block.txn_commitment = self.txn;
+        block.txn256 = self.txn256;
+        block.txn512 = self.txn512;
+    }
+}
+
+/// go's `Block.PaysetCommit`: the commitments the protocol of `block` wants for
+/// its payset, whose stored encodings are `raw_payset_blobs` if there are any
+/// (go encodes the decoded payset again).
 ///
-/// Returns a list of `BlockValidationError`s for any mismatches. An empty vec means
-/// all commitments match. When `raw_payset_blobs` is `Some`, raw bytes are used for
-/// STIB hashing; otherwise typed re-encoding is used.
-///
-/// This is the core logic behind both `validate_block` (step 6) and
-/// `contents_match_header`.
+/// The Merkle root and the two vector commitments come from ONE pass over the
+/// payset, each transaction encoded once (issue #2327).
+pub fn payset_commit(
+    block: &Block,
+    raw_payset_blobs: Option<&[Vec<u8>]>,
+) -> Result<TxnCommitments, String> {
+    let Some(params) = consensus_params_for_version(&block.current_protocol) else {
+        return Err(format!("unsupported protocol {}", block.current_protocol));
+    };
+    let merkle = match params.payset_commit {
+        PAYSET_COMMIT_MERKLE => true,
+        PAYSET_COMMIT_FLAT => false,
+        other => return Err(format!("unsupported payset commit type {other}")),
+    };
+    let trees = compute_payset_commitments(
+        block,
+        merkle,
+        params.enable_sha256_txn_commitment_header,
+        params.enable_sha512_block_hash,
+        raw_payset_blobs,
+    );
+    let txn = trees.txn.unwrap_or_else(|| match raw_payset_blobs {
+        Some(raw) => compute_payset_flat_commitment_raw(raw),
+        None => compute_payset_flat_commitment(&block.payset),
+    });
+    let mut commitments = TxnCommitments {
+        txn,
+        txn256: [0; 32],
+        txn512: [0; 64],
+    };
+    if let Some(root) = trees.txn256 {
+        commitments.txn256.copy_from_slice(&root);
+    }
+    if let Some(root) = trees.txn512 {
+        commitments.txn512.copy_from_slice(&root);
+    }
+    Ok(commitments)
+}
+
+/// What differs between the commitments in the header of `block` and those of
+/// its payset ([`payset_commit`]). A protocol nobody knows is not judged here.
 fn verify_payset_commitments(
     block: &Block,
     raw_payset_blobs: Option<&[Vec<u8>]>,
 ) -> Vec<BlockValidationError> {
+    if consensus_params_for_version(&block.current_protocol).is_none() {
+        return Vec::new();
+    }
+    let computed = match payset_commit(block, raw_payset_blobs) {
+        Ok(computed) => computed,
+        Err(computed) => {
+            return vec![BlockValidationError::PaysetCommitmentMismatch {
+                expected: hex::encode(block.txn_commitment),
+                computed,
+            }]
+        }
+    };
     let mut errors = Vec::new();
-    let version = &block.current_protocol;
-
-    // Issue #2327: the Merkle `txn` root and the two vector commitments come
-    // from ONE pass over the payset (each transaction encoded once), computed
-    // up front for exactly the commitments this protocol version checks.
-    let check_txn = (block.txn_commitment != [0u8; 32] || !block.payset.is_empty())
-        && has_payset_commit_merkle(version);
-    let check_256 = has_txn256(version);
-    let check_512 = has_txn512(version);
-    let combined =
-        compute_payset_commitments(block, check_txn, check_256, check_512, raw_payset_blobs);
-
-    // 6. Primary payset commitment (txn field).
-    if block.txn_commitment != [0u8; 32] || !block.payset.is_empty() {
-        if has_payset_commit_merkle(version) {
-            let computed_root = combined.txn.expect("requested above");
-            if block.txn_commitment.as_ref() != computed_root.as_slice() {
-                errors.push(BlockValidationError::PaysetCommitmentMismatch {
-                    expected: hex::encode(block.txn_commitment),
-                    computed: hex::encode(computed_root),
-                });
-            }
-        } else {
-            let computed_flat = if let Some(raw_blobs) = raw_payset_blobs {
-                compute_payset_flat_commitment_raw(raw_blobs)
-            } else {
-                compute_payset_flat_commitment(&block.payset)
-            };
-            if block.txn_commitment.as_ref() != computed_flat.as_slice() {
-                errors.push(BlockValidationError::PaysetCommitmentMismatch {
-                    expected: hex::encode(block.txn_commitment),
-                    computed: hex::encode(computed_flat),
-                });
-            }
-        }
-    }
-
-    // 6b. Vector commitment: txn256 (SHA-256, v34+).
-    if check_256 {
-        let computed = combined.txn256.expect("requested above");
-        if block.txn256.as_ref() != computed.as_slice() {
-            errors.push(BlockValidationError::VectorCommitmentMismatch {
-                field: "txn256".into(),
-                expected: hex::encode(block.txn256),
-                computed: hex::encode(&computed),
-            });
-        }
-    }
-
-    // 6c. Vector commitment: txn512 (SHA-512, v41+).
-    if check_512 {
-        let computed = combined.txn512.expect("requested above");
-        if block.txn512.as_ref() != computed.as_slice() {
-            errors.push(BlockValidationError::VectorCommitmentMismatch {
-                field: "txn512".into(),
-                expected: hex::encode(block.txn512),
-                computed: hex::encode(&computed),
-            });
-        }
-    }
-
-    // 7d. Disabled commitment fields must be zero.
-    // Go's ContentsMatchHeader does full struct equality on TxnCommitments,
-    // so if a field is not enabled for this protocol version but is non-zero,
-    // it's a mismatch.
-    if !has_txn256(version) && block.txn256.iter().any(|&b| b != 0) {
-        errors.push(BlockValidationError::VectorCommitmentMismatch {
-            field: "txn256".into(),
-            expected: hex::encode(block.txn256),
-            computed: hex::encode([0u8; 32]),
+    if block.txn_commitment != computed.txn {
+        errors.push(BlockValidationError::PaysetCommitmentMismatch {
+            expected: hex::encode(block.txn_commitment),
+            computed: hex::encode(computed.txn),
         });
     }
-    if !has_txn512(version) && block.txn512.iter().any(|&b| b != 0) {
-        errors.push(BlockValidationError::VectorCommitmentMismatch {
-            field: "txn512".into(),
-            expected: hex::encode(block.txn512),
-            computed: hex::encode([0u8; 64]),
-        });
-    }
-
+    let mut vector = |field: &str, header: &[u8], computed: &[u8]| {
+        if header != computed {
+            errors.push(BlockValidationError::VectorCommitmentMismatch {
+                field: field.into(),
+                expected: hex::encode(header),
+                computed: hex::encode(computed),
+            });
+        }
+    };
+    vector("txn256", &block.txn256, &computed.txn256);
+    vector("txn512", &block.txn512, &computed.txn512);
     errors
 }
 
@@ -966,7 +963,7 @@ mod tests {
 
     /// Build a minimal valid block with zero transactions.
     fn empty_block() -> Block {
-        Block {
+        let mut block = Block {
             round: Round(1),
             branch: [0u8; 32],
             seed: [0u8; 32],
@@ -1002,7 +999,15 @@ mod tests {
             load: 0,
             congestion_tax: 0,
             payset: vec![],
-        }
+        };
+        seal(&mut block);
+        block
+    }
+
+    /// The header fields that follow from the payset: commitments and load.
+    fn seal(block: &mut Block) {
+        payset_commit(block, None).unwrap().store(block);
+        set_expected_load(block);
     }
 
     /// Set `block.load` to the value `validate_block` will actually expect,
@@ -1269,10 +1274,7 @@ mod tests {
 
         let mut block = empty_block();
         block.payset = vec![stx];
-        // Compute the correct commitment (needs full block for genesis restoration).
-        let root = compute_payset_merkle_root(&block);
-        block.txn_commitment = root;
-        set_expected_load(&mut block);
+        seal(&mut block);
 
         let result = validate_block(&block, Some(90), "test-v1", &test_genesis_hash(), None);
         assert!(
@@ -1310,8 +1312,7 @@ mod tests {
         let mut block = empty_block();
         block.current_protocol = proto.into();
         block.payset = vec![stx];
-        block.txn_commitment = compute_payset_merkle_root(&block);
-        set_expected_load(&mut block);
+        seal(&mut block);
         block
     }
 
@@ -1327,8 +1328,7 @@ mod tests {
             args: Some(vec![Some(serde_bytes::ByteBuf::from(vec![7u8]))]),
             ..Default::default()
         });
-        b.txn_commitment = compute_payset_merkle_root(&b);
-        set_expected_load(&mut b);
+        seal(&mut b);
         b
     }
 
@@ -1543,9 +1543,7 @@ mod tests {
         let mut block = empty_block();
         block.round = Round(round);
         block.payset = vec![stx];
-        let root = compute_payset_merkle_root(&block);
-        block.txn_commitment = root;
-        set_expected_load(&mut block);
+        seal(&mut block);
         block
     }
 
@@ -1637,9 +1635,7 @@ mod tests {
 
         let mut block = empty_block();
         block.payset = vec![stx.clone()];
-        let root = compute_payset_merkle_root(&block);
-        block.txn_commitment = root;
-        set_expected_load(&mut block);
+        seal(&mut block);
 
         let cache = VerifiedTransactionCache::new(100);
 
@@ -1731,7 +1727,6 @@ mod tests {
         let key = test_signing_key();
         let mut block = empty_block();
         block.payset = (0..5u64).map(|i| make_signed_txn(&key, 5000 + i)).collect();
-        assert!(has_txn256(&block.current_protocol) && has_txn512(&block.current_protocol));
         crate::merkle::encode_count::take();
         let _ = verify_payset_commitments(&block, None);
         assert_eq!(
@@ -1879,9 +1874,7 @@ mod tests {
 
         let mut block = empty_block();
         block.payset = vec![stx];
-        let root = compute_payset_merkle_root(&block);
-        block.txn_commitment = root;
-        set_expected_load(&mut block);
+        seal(&mut block);
 
         let cache = VerifiedTransactionCache::new(100);
 
@@ -1900,9 +1893,7 @@ mod tests {
         // erroneously treated as already-verified.
         let key2 = test_signing_key();
         block.payset[0] = make_signed_txn(&key2, 5000);
-        let root2 = compute_payset_merkle_root(&block);
-        block.txn_commitment = root2;
-        set_expected_load(&mut block);
+        seal(&mut block);
 
         let second = validate_block_with_cache(
             &block,
@@ -1919,29 +1910,32 @@ mod tests {
         );
     }
 
+    /// Each protocol commits in its own way (go `Block.PaysetCommit`), also to
+    /// an empty payset, and one that has no way is an error.
     #[test]
-    fn payset_commitment_mismatch_warns_not_errors() {
-        let key = test_signing_key();
-        let stx = make_signed_txn(&key, 5000);
-
-        let mut block = empty_block();
-        block.payset = vec![stx];
-        // Wrong commitment — should warn (eprintln) but not produce a validation error.
-        // Commitment verification is warn-only until Epic 12a implements raw-passthrough
-        // encoding for STIB hashing.
-        block.txn_commitment = [0xFF; 32];
-        set_expected_load(&mut block);
-
-        let result = validate_block(&block, Some(90), "test-v1", &test_genesis_hash(), None);
-        assert!(
-            result.is_valid,
-            "commitment mismatch should be warn-only, but got errors: {:?}",
-            result.errors
-        );
-        assert!(!result
-            .errors
-            .iter()
-            .any(|e| matches!(e, BlockValidationError::PaysetCommitmentMismatch { .. })));
+    fn commitments_follow_the_protocol() {
+        use algo_types::consensus::{CONSENSUS_V10, CONSENSUS_V25, CONSENSUS_V30, CONSENSUS_V39};
+        for payset in [vec![], vec![make_signed_txn(&test_signing_key(), 5000)]] {
+            for version in [CONSENSUS_V25, CONSENSUS_V30, CONSENSUS_V39, "future"] {
+                let mut block = empty_block();
+                block.current_protocol = version.into();
+                block.payset = payset.clone();
+                seal(&mut block);
+                let flat = compute_payset_flat_commitment(&block.payset);
+                assert_eq!(block.txn_commitment == flat, version == CONSENSUS_V25);
+                assert_eq!(contents_match_header(&block, None), Ok(true), "{version}");
+                block.txn_commitment[0] ^= 1;
+                assert_eq!(contents_match_header(&block, None), Ok(false), "{version}");
+            }
+            let mut block = empty_block();
+            block.current_protocol = CONSENSUS_V10.into();
+            block.payset = payset;
+            assert_eq!(contents_match_header(&block, None), Ok(false));
+            assert_eq!(
+                payset_commit(&block, None).unwrap_err(),
+                "unsupported payset commit type 0"
+            );
+        }
     }
 
     #[test]
@@ -2155,30 +2149,16 @@ mod tests {
 
     // ── Tests for contents_match_header ──
 
-    /// Build a block with valid commitments for the "future" protocol.
-    fn valid_empty_future_block() -> Block {
-        use crate::merkle::{compute_vector_commitment, HashAlgo};
-
-        let mut block = empty_block();
-        // txn_commitment for empty Merkle payset is [0u8; 32] (already default).
-        // Compute the correct vector commitments for empty payset.
-        let vc256 = compute_vector_commitment(&block, HashAlgo::Sha256);
-        let vc512 = compute_vector_commitment(&block, HashAlgo::Sha512);
-        block.txn256.copy_from_slice(&vc256);
-        block.txn512.copy_from_slice(&vc512);
-        block
-    }
-
     #[test]
     fn contents_match_header_valid_empty_payset() {
-        let block = valid_empty_future_block();
+        let block = empty_block();
         let result = contents_match_header(&block, None);
         assert_eq!(result, Ok(true), "valid empty block should match header");
     }
 
     #[test]
     fn contents_match_header_tampered_txn_commitment() {
-        let mut block = valid_empty_future_block();
+        let mut block = empty_block();
         block.payset = vec![]; // still empty
         block.txn_commitment = [0xFF; 32]; // tampered
         let result = contents_match_header(&block, None);
@@ -2191,7 +2171,7 @@ mod tests {
 
     #[test]
     fn contents_match_header_tampered_txn256() {
-        let mut block = valid_empty_future_block();
+        let mut block = empty_block();
         block.txn256 = [0xFF; 32]; // tampered
         let result = contents_match_header(&block, None);
         assert_eq!(result, Ok(false), "tampered txn256 should not match");
@@ -2199,7 +2179,7 @@ mod tests {
 
     #[test]
     fn contents_match_header_tampered_txn512() {
-        let mut block = valid_empty_future_block();
+        let mut block = empty_block();
         block.txn512 = [0xFF; 64]; // tampered
         let result = contents_match_header(&block, None);
         assert_eq!(result, Ok(false), "tampered txn512 should not match");
@@ -2280,7 +2260,7 @@ mod tests {
 
     #[test]
     fn contents_match_header_empty_protocol_returns_err() {
-        let mut block = valid_empty_future_block();
+        let mut block = empty_block();
         block.current_protocol = String::new();
         let result = contents_match_header(&block, None);
         assert!(result.is_err(), "empty protocol should return Err");
@@ -2289,7 +2269,7 @@ mod tests {
 
     #[test]
     fn contents_match_header_unknown_protocol_returns_err() {
-        let mut block = valid_empty_future_block();
+        let mut block = empty_block();
         block.current_protocol = "v99-nonexistent".into();
         let result = contents_match_header(&block, None);
         assert!(result.is_err(), "unknown protocol should return Err");
@@ -2412,8 +2392,7 @@ mod tests {
         };
         let mut block = empty_block();
         block.payset = vec![stx];
-        block.txn_commitment = compute_payset_merkle_root(&block);
-        set_expected_load(&mut block);
+        seal(&mut block);
         block
     }
 
@@ -2482,9 +2461,7 @@ mod tests {
         stx.txn.txn_type = "bogus".into();
         let mut block = empty_block();
         block.payset = vec![stx];
-        let root = compute_payset_merkle_root(&block);
-        block.txn_commitment = root;
-        set_expected_load(&mut block);
+        seal(&mut block);
 
         let result = validate_block(&block, Some(90), "test-v1", &test_genesis_hash(), None);
         assert!(!result.is_valid);

@@ -33,8 +33,8 @@ pub mod verified_txn_cache;
 pub use alive::{block_alive, block_alive_with_genesis, txn_dead_message};
 pub use batch_verify::{BatchVerifier, BatchVerifierConfig, BatchVerifyRequest};
 pub use block::{
-    contents_match_header, restore_payset_genesis_fields, validate_block, BlockValidationError,
-    BlockValidationResult,
+    contents_match_header, payset_commit, restore_payset_genesis_fields, validate_block,
+    BlockValidationError, BlockValidationResult, TxnCommitments,
 };
 pub use checks::{check_payset, check_payset_group, check_txn_group};
 pub use fee::{
