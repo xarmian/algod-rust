@@ -5415,10 +5415,11 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
 
     fn app_global_get(&self, app_id: u64, key: &[u8]) -> Result<Option<TealValue>, AlgoError> {
         self.note_app_access(app_id);
-        let value = match self.store.get_app_params(app_id) {
-            Some(params) => params.global_state.get(key).cloned(),
-            None => None,
-        };
+        let params = self.store.get_app_params(app_id);
+        let params = params.ok_or_else(|| AlgoError::Avm {
+            message: format!("app {app_id} does not exist"),
+        })?;
+        let value = params.global_state.get(key).cloned();
         self.record_app_state_access(
             app_id,
             AppStateType::Global,
@@ -9482,9 +9483,9 @@ mod tests {
         let val = ctx.app_global_get(42, b"missing").unwrap();
         assert_eq!(val, None);
 
-        // Non-existent app
-        let val = ctx.app_global_get(999, b"counter").unwrap();
-        assert_eq!(val, None);
+        // Non-existent app: go's `GetGlobal` looks up the creator first.
+        let err = ctx.app_global_get(999, b"counter").unwrap_err();
+        assert!(err.to_string().contains("app 999 does not exist"), "{err}");
     }
 
     /// TestAppGlobalDelete (evalStateful_test.go): after writing two global
