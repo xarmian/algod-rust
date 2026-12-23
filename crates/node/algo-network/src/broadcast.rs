@@ -54,6 +54,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::frame_writer::{Broadcast, SendQueues, SEND_BUFFER_LENGTH};
 use crate::message::OutgoingMessage;
+use crate::metrics::{Event, NetworkTagMetrics};
 use crate::tag::Tag;
 
 // ---------------------------------------------------------------------------
@@ -152,8 +153,11 @@ impl PeerSendRef for SendQueues {
 /// that need to enqueue relay messages (e.g. the receive/dispatch loop).
 #[derive(Clone)]
 pub struct BroadcastHandle {
+    /// Sender for the high-priority queue.
     tx_high: mpsc::Sender<BroadcastRequest>,
+    /// Sender for the bulk queue.
     tx_bulk: mpsc::Sender<BroadcastRequest>,
+    metrics: Arc<NetworkTagMetrics>,
 }
 
 impl BroadcastHandle {
@@ -169,16 +173,14 @@ impl BroadcastHandle {
             enqueued: Instant::now(),
             exclude_peer,
         };
-
-        if is_high_priority_tag(&tag) {
-            self.tx_high
-                .try_send(request)
-                .map_err(|_| BroadcastError::QueueFull)
-        } else {
-            self.tx_bulk
-                .try_send(request)
-                .map_err(|_| BroadcastError::QueueFull)
-        }
+        let queue = match is_high_priority_tag(&tag) {
+            true => &self.tx_high,
+            false => &self.tx_bulk,
+        };
+        queue.try_send(request).map_err(|_| {
+            self.metrics.count(Event::BroadcastQueueFull, 1);
+            BroadcastError::QueueFull
+        })
     }
 }
 
@@ -192,10 +194,7 @@ impl BroadcastHandle {
 /// priority order, drops stale messages, and delivers each message to
 /// at most `broadcast_connections_limit` connected peers.
 pub struct BroadcastThread {
-    /// Sender for the high-priority queue.
-    tx_high: mpsc::Sender<BroadcastRequest>,
-    /// Sender for the bulk queue.
-    tx_bulk: mpsc::Sender<BroadcastRequest>,
+    handle: BroadcastHandle,
     /// Handle to the background task (for shutdown awaiting).
     task: Option<JoinHandle<()>>,
     /// Cancellation token for coordinated shutdown.
@@ -209,74 +208,39 @@ impl BroadcastThread {
     ///
     /// * `peers_fn` — closure called each broadcast cycle to obtain the
     ///   current list of connected peers.  Called from the background task.
-    /// * `broadcast_connections_limit` — maximum number of peers to send
-    ///   each broadcast message to.
+    /// * `broadcaster` — sends each message to the peers.
     /// * `cancel` — cancellation token for coordinated shutdown.
-    pub fn start<F>(
-        peers_fn: F,
-        broadcast_connections_limit: u32,
-        cancel: CancellationToken,
-    ) -> Self
+    pub fn start<F>(peers_fn: F, broadcaster: Broadcaster, cancel: CancellationToken) -> Self
     where
         F: Fn() -> Vec<BroadcastPeer> + Send + 'static,
     {
         let (tx_high, rx_high) = mpsc::channel(HIGH_PRIO_BUFFER);
         let (tx_bulk, rx_bulk) = mpsc::channel(BULK_BUFFER);
 
+        let handle = BroadcastHandle {
+            tx_high,
+            tx_bulk,
+            metrics: Arc::clone(&broadcaster.metrics),
+        };
         let inner_cancel = cancel.clone();
         let task = tokio::spawn(broadcast_loop(
             rx_high,
             rx_bulk,
             peers_fn,
-            broadcast_connections_limit,
+            broadcaster,
             inner_cancel,
         ));
 
         Self {
-            tx_high,
-            tx_bulk,
+            handle,
             task: Some(task),
             cancel,
         }
     }
 
-    /// Enqueue a message for broadcast.
-    ///
-    /// Routes to the high-priority or bulk channel based on the message tag.
-    /// Returns `Err` if the appropriate channel is full (non-blocking send).
-    pub fn enqueue(
-        &self,
-        tag: Tag,
-        data: Vec<u8>,
-        exclude_peer: Option<String>,
-    ) -> Result<(), BroadcastError> {
-        let request = BroadcastRequest {
-            msg: OutgoingMessage::new(tag, data),
-            enqueued: Instant::now(),
-            exclude_peer,
-        };
-
-        if is_high_priority_tag(&tag) {
-            self.tx_high
-                .try_send(request)
-                .map_err(|_| BroadcastError::QueueFull)
-        } else {
-            self.tx_bulk
-                .try_send(request)
-                .map_err(|_| BroadcastError::QueueFull)
-        }
-    }
-
-    /// Get a cloneable handle for enqueuing broadcast messages.
-    ///
-    /// The returned [`BroadcastHandle`] can be cloned and passed to
-    /// background tasks (e.g. receive/dispatch loops) that need to
-    /// relay messages.
-    pub fn handle(&self) -> BroadcastHandle {
-        BroadcastHandle {
-            tx_high: self.tx_high.clone(),
-            tx_bulk: self.tx_bulk.clone(),
-        }
+    /// The handle to queue messages, which tasks can clone.
+    pub fn handle(&self) -> &BroadcastHandle {
+        &self.handle
     }
 
     /// Signal shutdown and await the background task.
@@ -324,7 +288,7 @@ async fn broadcast_loop<F>(
     mut rx_high: mpsc::Receiver<BroadcastRequest>,
     mut rx_bulk: mpsc::Receiver<BroadcastRequest>,
     peers_fn: F,
-    broadcast_connections_limit: u32,
+    broadcaster: Broadcaster,
     cancel: CancellationToken,
 ) where
     F: Fn() -> Vec<BroadcastPeer> + Send + 'static,
@@ -333,20 +297,20 @@ async fn broadcast_loop<F>(
         // Phase 1: drain all pending high-priority messages.
         while let Ok(request) = rx_high.try_recv() {
             let peers = peers_fn();
-            inner_broadcast(request, &peers, broadcast_connections_limit);
+            broadcaster.send(request, &peers);
         }
 
         // Phase 2: try both queues non-blocking.
         let mut got_message = false;
         if let Ok(request) = rx_high.try_recv() {
             let peers = peers_fn();
-            inner_broadcast(request, &peers, broadcast_connections_limit);
+            broadcaster.send(request, &peers);
             got_message = true;
         }
         if !got_message {
             if let Ok(request) = rx_bulk.try_recv() {
                 let peers = peers_fn();
-                inner_broadcast(request, &peers, broadcast_connections_limit);
+                broadcaster.send(request, &peers);
                 got_message = true;
             }
         }
@@ -363,66 +327,83 @@ async fn broadcast_loop<F>(
             }
             Some(request) = rx_high.recv() => {
                 let peers = peers_fn();
-                inner_broadcast(request, &peers, broadcast_connections_limit);
+                broadcaster.send(request, &peers);
             }
             Some(request) = rx_bulk.recv() => {
                 let peers = peers_fn();
-                inner_broadcast(request, &peers, broadcast_connections_limit);
+                broadcaster.send(request, &peers);
             }
         }
     }
 }
 
-/// Deliver a single broadcast request to peers.
-///
-/// - Drops the message if it has been queued longer than
-///   [`MAX_MESSAGE_QUEUE_DURATION`].
-/// - Skips the excluded peer (the originator).
-/// - Orders peers by descending [`BroadcastPeer::prio_weight`] before
-///   applying the cap (mirrors go's `peersHeap`-ordered `wn.peers` —
-///   `network/peersheap.go`'s `Less`, present since the original open-source
-///   release — so `innerBroadcast`'s linear scan there already visits
-///   higher-priority peers first; here the ordering is applied explicitly
-///   since `peers` isn't necessarily kept pre-sorted between broadcasts). A
-///   stable sort preserves the incoming relative order among peers with
-///   equal weight (notably, the common case where every weight is `0`),
-///   matching the current no-priority-tracking behavior exactly when no
-///   priority has been set on any peer.
-/// - Sends to at most `broadcast_connections_limit` peers.
-pub fn inner_broadcast(
-    request: BroadcastRequest,
-    peers: &[BroadcastPeer],
-    broadcast_connections_limit: u32,
-) {
-    let message = &request.msg;
-    let Some(message) = Broadcast::new(message.tag, &message.payload, request.enqueued) else {
-        tracing::debug!(tag = %message.tag, "dropping a stale broadcast message");
-        return;
-    };
+/// Sends messages to the peers of a transport (go `msgBroadcaster`).
+#[derive(Clone)]
+pub struct Broadcaster {
+    /// To how many peers a message goes (go `BroadcastConnectionsLimit`).
+    pub connections_limit: u32,
+    /// go `EnableVoteCompression`.
+    pub vote_compression: bool,
+    /// The counters of the node.
+    pub metrics: Arc<NetworkTagMetrics>,
+}
 
-    let mut ordered: Vec<&BroadcastPeer> = peers.iter().collect();
-    ordered.sort_by_key(|p| std::cmp::Reverse(p.prio_weight));
-
-    let mut sent_count: u32 = 0;
-    for peer in ordered {
-        if sent_count >= broadcast_connections_limit {
-            break;
+impl Broadcaster {
+    /// Deliver a single broadcast request to peers.
+    ///
+    /// - Drops the message if it has been queued longer than
+    ///   [`MAX_MESSAGE_QUEUE_DURATION`].
+    /// - Skips the excluded peer (the originator).
+    /// - Orders peers by descending [`BroadcastPeer::prio_weight`] before
+    ///   applying the cap (mirrors go's `peersHeap`-ordered `wn.peers` —
+    ///   `network/peersheap.go`'s `Less`, present since the original open-source
+    ///   release — so `innerBroadcast`'s linear scan there already visits
+    ///   higher-priority peers first; here the ordering is applied explicitly
+    ///   since `peers` isn't necessarily kept pre-sorted between broadcasts). A
+    ///   stable sort preserves the incoming relative order among peers with
+    ///   equal weight (notably, the common case where every weight is `0`),
+    ///   matching the current no-priority-tracking behavior exactly when no
+    ///   priority has been set on any peer.
+    /// - Sends to at most `connections_limit` peers.
+    pub fn send(&self, request: BroadcastRequest, peers: &[BroadcastPeer]) {
+        let metrics = &self.metrics;
+        let queued = request.enqueued.elapsed().as_micros() as u64;
+        metrics.count(Event::BroadcastQueueMicros, queued);
+        let start = Instant::now();
+        let (tag, data) = (request.msg.tag, &request.msg.payload);
+        let message = Broadcast::new(tag, data, request.enqueued, self.vote_compression);
+        let Some(message) = message else {
+            tracing::debug!(%tag, "dropping a stale broadcast message");
+            metrics.count(Event::BroadcastsDropped, 1);
+            return;
+        };
+        if self.vote_compression && tag == Tag::AgreementVote {
+            metrics.count(Event::VoteUncompressedBytes, data.len() as u64);
+            let compressed = message.compressed_vote.as_ref().map_or(0, |v| v.len());
+            metrics.count(Event::VoteCompressedBytes, compressed as u64);
         }
-        // Skip the originating peer.
-        if let Some(ref exclude) = request.exclude_peer {
-            if peer.addr == *exclude {
+
+        let mut ordered: Vec<&BroadcastPeer> = peers.iter().collect();
+        ordered.sort_by_key(|p| std::cmp::Reverse(p.prio_weight));
+        let mut sent = 0;
+        for peer in ordered {
+            if sent >= self.connections_limit {
+                break;
+            }
+            if request.exclude_peer.as_ref() == Some(&peer.addr) {
                 continue;
             }
+            match peer.handle.send(&message) {
+                Ok(()) => sent += 1,
+                Err(error) => {
+                    tracing::debug!(addr = %peer.addr, %error, "a peer does not get a message");
+                    metrics.count(Event::PeerBroadcastDropped, 1);
+                }
+            }
         }
-        if let Err(e) = peer.handle.send(&message) {
-            tracing::debug!(
-                addr = %peer.addr,
-                error = %e,
-                "failed to send broadcast to peer"
-            );
-        } else {
-            sent_count += 1;
-        }
+        metrics.count(Event::Broadcasts, 1);
+        let took = start.elapsed().as_micros() as u64;
+        metrics.count(Event::BroadcastSendMicros, took);
     }
 }
 
@@ -440,6 +421,68 @@ mod tests {
     // -----------------------------------------------------------------------
     // Mock peer sender
     // -----------------------------------------------------------------------
+
+    fn broadcaster(connections_limit: u32) -> Broadcaster {
+        Broadcaster {
+            connections_limit,
+            vote_compression: true,
+            metrics: Arc::default(),
+        }
+    }
+
+    /// What happens to a message for all peers is counted as in go.
+    #[test]
+    fn messages_for_all_peers_are_counted() {
+        struct Full;
+        impl PeerSendRef for Full {
+            fn send(&self, _: &Broadcast) -> Result<(), crate::errors::PeerError> {
+                Err(crate::errors::PeerError::SendBufferFull)
+            }
+        }
+        let mut broadcaster = broadcaster(35);
+        let (good, _sent) = make_mock_peer("good");
+        let full = BroadcastPeer {
+            addr: "full".into(),
+            handle: Arc::new(Full),
+            prio_weight: 0,
+        };
+        let peers = [good, full];
+        let send = |broadcaster: &Broadcaster, age| {
+            let request = BroadcastRequest {
+                msg: OutgoingMessage::new(Tag::AgreementVote, b"no vote".to_vec()),
+                enqueued: Instant::now() - Duration::from_secs(age),
+                exclude_peer: None,
+            };
+            broadcaster.send(request, &peers);
+        };
+        let count = |event| broadcaster.metrics.events(event);
+        send(&broadcaster, 2);
+        send(&broadcaster, 26);
+        assert_eq!(count(Event::Broadcasts), 1);
+        assert_eq!(count(Event::BroadcastsDropped), 1);
+        assert_eq!(count(Event::PeerBroadcastDropped), 1);
+        let queued = count(Event::BroadcastQueueMicros) / 1_000_000;
+        assert_eq!(queued, 28);
+        assert_eq!(count(Event::VoteUncompressedBytes), 7);
+
+        // nothing takes the messages out of the queue
+        let (tx_high, _high) = mpsc::channel(1);
+        let (tx_bulk, _bulk) = mpsc::channel(1);
+        let handle = BroadcastHandle {
+            tx_high,
+            tx_bulk,
+            metrics: Arc::clone(&broadcaster.metrics),
+        };
+        handle.enqueue(Tag::Transaction, vec![1], None).unwrap();
+        assert_eq!(count(Event::BroadcastQueueFull), 0);
+        handle.enqueue(Tag::Transaction, vec![1], None).unwrap_err();
+        assert_eq!(count(Event::BroadcastQueueFull), 1);
+
+        broadcaster.vote_compression = false;
+        send(&broadcaster, 0);
+        assert_eq!(broadcaster.metrics.events(Event::VoteUncompressedBytes), 7);
+        assert_eq!(broadcaster.metrics.events(Event::Broadcasts), 2);
+    }
 
     /// A mock peer sender that records all messages sent to it.
     #[derive(Default, Clone)]
@@ -506,9 +549,11 @@ mod tests {
             move || p.lock().unwrap().clone()
         };
 
-        let mut bt = BroadcastThread::start(peers_fn, 35, cancel.clone());
+        let mut bt = BroadcastThread::start(peers_fn, broadcaster(35), cancel.clone());
 
-        bt.enqueue(Tag::AgreementVote, vec![1, 2, 3], None).unwrap();
+        bt.handle()
+            .enqueue(Tag::AgreementVote, vec![1, 2, 3], None)
+            .unwrap();
 
         // Give the background task time to process.
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -534,9 +579,11 @@ mod tests {
             move || p.lock().unwrap().clone()
         };
 
-        let mut bt = BroadcastThread::start(peers_fn, 35, cancel.clone());
+        let mut bt = BroadcastThread::start(peers_fn, broadcaster(35), cancel.clone());
 
-        bt.enqueue(Tag::ProposalPayload, vec![4, 5], None).unwrap();
+        bt.handle()
+            .enqueue(Tag::ProposalPayload, vec![4, 5], None)
+            .unwrap();
 
         tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -561,9 +608,11 @@ mod tests {
             move || p.lock().unwrap().clone()
         };
 
-        let mut bt = BroadcastThread::start(peers_fn, 35, cancel.clone());
+        let mut bt = BroadcastThread::start(peers_fn, broadcaster(35), cancel.clone());
 
-        bt.enqueue(Tag::Transaction, vec![6, 7], None).unwrap();
+        bt.handle()
+            .enqueue(Tag::Transaction, vec![6, 7], None)
+            .unwrap();
 
         tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -649,7 +698,13 @@ mod tests {
             move || p.lock().unwrap().clone()
         };
 
-        let task = tokio::spawn(broadcast_loop(rx_high, rx_bulk, peers_fn, 35, inner_cancel));
+        let task = tokio::spawn(broadcast_loop(
+            rx_high,
+            rx_bulk,
+            peers_fn,
+            broadcaster(35),
+            inner_cancel,
+        ));
 
         // Wait for processing.
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -696,7 +751,7 @@ mod tests {
             exclude_peer: None,
         };
 
-        inner_broadcast(stale_request, &peers, 35);
+        broadcaster(35).send(stale_request, &peers);
 
         let msgs = sender.messages.lock().unwrap();
         assert!(msgs.is_empty(), "stale message should have been dropped");
@@ -713,7 +768,7 @@ mod tests {
             exclude_peer: None,
         };
 
-        inner_broadcast(fresh_request, &peers, 35);
+        broadcaster(35).send(fresh_request, &peers);
 
         let msgs = sender.messages.lock().unwrap();
         assert_eq!(msgs.len(), 1);
@@ -740,7 +795,7 @@ mod tests {
         };
 
         // Limit to 3 peers.
-        inner_broadcast(request, &peers, 3);
+        broadcaster(3).send(request, &peers);
 
         let total_sent: usize = senders
             .iter()
@@ -765,7 +820,7 @@ mod tests {
         // but with u32 this is always >= 0, and sentCount 0 >= 0, so none are sent.
         // Actually Go: `if wn.config.BroadcastConnectionsLimit >= 0 && sentMessageCount >= wn.config.BroadcastConnectionsLimit`
         // With limit=0, 0 >= 0 is true, so break immediately.
-        inner_broadcast(request, &peers, 0);
+        broadcaster(0).send(request, &peers);
 
         let msgs = sender.messages.lock().unwrap();
         assert!(msgs.is_empty(), "limit=0 should send to no peers");
@@ -794,7 +849,7 @@ mod tests {
             exclude_peer: None,
         };
 
-        inner_broadcast(request, &peers, 1);
+        broadcaster(1).send(request, &peers);
 
         assert_eq!(
             sender_b.messages.lock().unwrap().len(),
@@ -822,7 +877,7 @@ mod tests {
             exclude_peer: None,
         };
 
-        inner_broadcast(request, &peers, u32::MAX);
+        broadcaster(u32::MAX).send(request, &peers);
 
         assert_eq!(sender_low.messages.lock().unwrap().len(), 1);
         assert_eq!(sender_high.messages.lock().unwrap().len(), 1);
@@ -848,7 +903,7 @@ mod tests {
             exclude_peer: None,
         };
 
-        inner_broadcast(request, &peers, 3);
+        broadcaster(3).send(request, &peers);
 
         // The first 3 peers in insertion order receive it, same as before
         // priority ordering existed.
@@ -876,7 +931,7 @@ mod tests {
             exclude_peer: Some("10.0.0.2:4160".to_string()),
         };
 
-        inner_broadcast(request, &peers, 35);
+        broadcaster(35).send(request, &peers);
 
         assert_eq!(
             sender1.messages.lock().unwrap().len(),
@@ -910,7 +965,7 @@ mod tests {
             exclude_peer: Some("10.0.0.2:4160".to_string()),
         };
 
-        inner_broadcast(request, &peers, 2);
+        broadcaster(2).send(request, &peers);
 
         // Peer 2 is skipped, peers 1 and 3 receive (limit = 2).
         assert_eq!(sender1.messages.lock().unwrap().len(), 1);
@@ -925,20 +980,20 @@ mod tests {
     #[tokio::test]
     async fn start_and_stop() {
         let cancel = CancellationToken::new();
-        let mut bt = BroadcastThread::start(Vec::new, 35, cancel);
+        let mut bt = BroadcastThread::start(Vec::new, broadcaster(35), cancel);
         bt.stop().await;
     }
 
     #[tokio::test]
     async fn enqueue_after_stop_returns_error() {
         let cancel = CancellationToken::new();
-        let mut bt = BroadcastThread::start(Vec::new, 35, cancel);
+        let mut bt = BroadcastThread::start(Vec::new, broadcaster(35), cancel);
         bt.stop().await;
 
         // After stop, channels are closed, so enqueue should fail.
         // Actually tx channels are still alive since BroadcastThread owns them.
         // But the receiver is dropped, so try_send will fail.
-        let result = bt.enqueue(Tag::Transaction, vec![1], None);
+        let result = bt.handle().enqueue(Tag::Transaction, vec![1], None);
         assert!(result.is_err());
     }
 
@@ -949,10 +1004,12 @@ mod tests {
     #[tokio::test]
     async fn broadcast_with_no_peers() {
         let cancel = CancellationToken::new();
-        let mut bt = BroadcastThread::start(Vec::new, 35, cancel.clone());
+        let mut bt = BroadcastThread::start(Vec::new, broadcaster(35), cancel.clone());
 
         // Should not panic or hang.
-        bt.enqueue(Tag::Transaction, vec![1], None).unwrap();
+        bt.handle()
+            .enqueue(Tag::Transaction, vec![1], None)
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         bt.stop().await;

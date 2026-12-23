@@ -31,10 +31,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 
 use crate::compression::decompress_proposal;
 use crate::message_filter::{dedup_safe_tag, MessageFilter};
-use crate::metrics::{NetworkTagMetrics, TrafficMetrics};
+use crate::metrics::{Event, NetworkTagMetrics, TrafficMetrics};
 use crate::msg_of_interest::unmarshal_msg_of_interest;
 use crate::peer_features::{stateful_table_size, PeerFeatureFlags};
 use crate::request_response::RequestTracker;
@@ -98,10 +99,36 @@ impl FrameReader {
         })
     }
 
+    fn count(&self, event: Event, n: u64) {
+        if let Some(metrics) = &self.metrics {
+            metrics.count(event, n);
+        }
+    }
+
+    fn record_dropped(&self, reason: &'static str) {
+        if let Some(metrics) = &self.metrics {
+            metrics.record_dropped(reason);
+        }
+    }
+
+    /// Counts a connection that cannot be read any more, if it was not already
+    /// being closed (go `reportReadErr`).
+    pub fn record_read_error(&self, closing: &CancellationToken) {
+        if !closing.is_cancelled() {
+            self.record_dropped("reader err");
+        }
+    }
+
+    /// Counts a connection that ends for a message that is not binary.
+    pub fn record_not_binary(&self) {
+        self.record_dropped("protocol");
+    }
+
     /// Handles a frame: the tag, and the data of the message.
     pub async fn handle(&mut self, frame: &[u8]) -> Frame {
         let Some((tag, data)) = frame.split_first_chunk::<2>() else {
             tracing::warn!(peer = %self.remote_addr, "a frame without a tag, disconnecting");
+            self.record_dropped("reader err");
             return Frame::Disconnect;
         };
         // An unknown tag has no limit, and is counted and dropped, as the
@@ -119,6 +146,7 @@ impl FrameReader {
                 }
                 Err(error) => {
                     tracing::warn!(peer = %self.remote_addr, %error, "disconnecting");
+                    self.record_dropped("unrequestedTS");
                     return Frame::Disconnect;
                 }
             }
@@ -128,6 +156,7 @@ impl FrameReader {
                 peer = %self.remote_addr, %tag, len = data.len(),
                 "a message is too large, disconnecting"
             );
+            self.record_dropped("reader err");
             return Frame::Disconnect;
         }
 
@@ -153,6 +182,7 @@ impl FrameReader {
                         peer = %self.remote_addr, %error,
                         "a bad message of interest, disconnecting"
                     );
+                    self.record_dropped("protocol");
                     return Frame::Disconnect;
                 }
             },
@@ -168,7 +198,9 @@ impl FrameReader {
                 if let Some(filter) = &self.outgoing_filter {
                     match data.as_slice().try_into() {
                         Ok(digest) => {
-                            filter.check_digest(&digest, true, true);
+                            if filter.check_digest(&digest, true, true) {
+                                self.count(Event::DuplicateFilters, 1);
+                            }
                         }
                         Err(_) => tracing::warn!(
                             peer = %self.remote_addr, len = data.len(),
@@ -194,6 +226,7 @@ impl FrameReader {
             }
             _ if !active => {
                 tracing::debug!(peer = %self.remote_addr, "a message with an unknown tag");
+                self.count(Event::UnknownTags, 1);
                 return Frame::Skip;
             }
             _ => {}
@@ -209,6 +242,8 @@ impl FrameReader {
                 && filter.check_incoming_message(&tag, &data, true, true)
             {
                 tracing::trace!(peer = %self.remote_addr, %tag, "a message seen before");
+                self.count(Event::DuplicateMessages, 1);
+                self.count(Event::DuplicateMessageBytes, data.len() as u64 + 2);
                 return Frame::Skip;
             }
         }
@@ -237,6 +272,7 @@ impl FrameReader {
                         peer = %self.remote_addr,
                         "the peer ends the compression of votes with state"
                     );
+                    self.count(Event::VpackAbortsReceived, 1);
                     self.stateful_vote_enabled.store(false, Ordering::Release);
                     return None;
                 }
@@ -254,6 +290,8 @@ impl FrameReader {
                             peer = %self.remote_addr, %error,
                             "ending the compression of votes with state"
                         );
+                        self.count(Event::VpackDecompressionErrors, 1);
+                        self.count(Event::VpackAbortsSent, 1);
                         self.stateful_vote_enabled.store(false, Ordering::Release);
                         (self.send_vote_abort)();
                         None

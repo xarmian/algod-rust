@@ -26,8 +26,10 @@
 //! series (`TestTagCounterFiltering`). [`TagCounter`] is the same with a fixed
 //! array, as [`Tag::ACTIVE_TAGS`] is known here.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::tag::Tag;
 
@@ -278,6 +280,202 @@ struct GossipsubMetrics {
     ignored: AtomicU64,
 }
 
+/// What is counted in one place of the code, whatever the transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    /// A message was too old to be sent to anyone.
+    BroadcastsDropped,
+    /// There was no place in the queue of messages for all peers.
+    BroadcastQueueFull,
+    /// The time that messages were in that queue.
+    BroadcastQueueMicros,
+    /// The time to put messages into the queues of the peers.
+    BroadcastSendMicros,
+    /// A message was put into the queues of the peers.
+    Broadcasts,
+    /// A peer said again that it has a message.
+    DuplicateFilters,
+    /// The size of the messages that were received before.
+    DuplicateMessageBytes,
+    /// A message was received before.
+    DuplicateMessages,
+    /// A connection was closed as nothing went over it.
+    IdleDrops,
+    /// The time from a message to its handler.
+    RxBufferMicros,
+    /// The time in the handlers.
+    RxHandleMicros,
+    /// A connection was closed as the peer does not read.
+    SlowDrops,
+    /// A message had an unknown tag.
+    UnknownTags,
+    /// The size of the votes for all peers, compressed.
+    VoteCompressedBytes,
+    /// The size of the votes for all peers.
+    VoteUncompressedBytes,
+    /// A peer ended the compression of votes with state.
+    VpackAbortsReceived,
+    /// This node ended it.
+    VpackAbortsSent,
+    /// The size of the votes compressed with state.
+    VpackCompressedBytes,
+    /// A vote could not be compressed with state.
+    VpackCompressionErrors,
+    /// A vote compressed with state could not be read.
+    VpackDecompressionErrors,
+    /// The size of the votes before the compression with state.
+    VpackUncompressedBytes,
+    /// A message for all peers found no place in the queue of one.
+    PeerBroadcastDropped,
+}
+
+/// The events with the names and help texts of go, in the order of [`Event`].
+const EVENTS: [(Event, &str, &str); 22] = [
+    (
+        Event::BroadcastsDropped,
+        "algod_broadcasts_dropped_total",
+        "number of broadcast messages not sent to any peer",
+    ),
+    (
+        Event::BroadcastQueueFull,
+        "algod_network_broadcast_queue_full_total",
+        "number of messages that were drops due to full broadcast queue",
+    ),
+    (
+        Event::BroadcastQueueMicros,
+        "algod_network_broadcast_queue_micros_total",
+        "microseconds broadcast requests sit on queue",
+    ),
+    (
+        Event::BroadcastSendMicros,
+        "algod_network_broadcast_send_micros_total",
+        "microseconds spent broadcasting",
+    ),
+    (
+        Event::Broadcasts,
+        "algod_network_broadcasts_total",
+        "number of broadcast operations",
+    ),
+    (
+        Event::DuplicateFilters,
+        "algod_network_duplicate_filter_received_total",
+        "Total number of duplicate filter messages that were received from the network",
+    ),
+    (
+        Event::DuplicateMessageBytes,
+        "algod_network_duplicate_message_received_bytes_total",
+        "The total number ,in bytes, of the duplicate messages that were received from the network",
+    ),
+    (
+        Event::DuplicateMessages,
+        "algod_network_duplicate_message_received_total",
+        "Total number of duplicate messages that were received from the network",
+    ),
+    (
+        Event::IdleDrops,
+        "algod_network_idle_drops_total",
+        "number of peers dropped due to idle connection",
+    ),
+    (
+        Event::RxBufferMicros,
+        "algod_network_rx_buffer_micros_total",
+        "microseconds spent by incoming messages on the receive buffer",
+    ),
+    (
+        Event::RxHandleMicros,
+        "algod_network_rx_handle_micros_total",
+        "microseconds spent by protocol handlers in the receive thread",
+    ),
+    (
+        Event::SlowDrops,
+        "algod_network_slow_drops_total",
+        "number of peers dropped for being slow to send to",
+    ),
+    (
+        Event::UnknownTags,
+        "algod_network_unk_tag_messages_total",
+        "Total number of unknown protocol tag messages received from the network",
+    ),
+    (
+        Event::VoteCompressedBytes,
+        "algod_network_vote_compressed_bytes_broadcast_total",
+        "Total AV message bytes broadcast after applying stateless compression",
+    ),
+    (
+        Event::VoteUncompressedBytes,
+        "algod_network_vote_uncompressed_bytes_broadcast_total",
+        "Total AV message bytes broadcast before applying stateless compression",
+    ),
+    (
+        Event::VpackAbortsReceived,
+        "algod_network_vpack_abort_messages_received_total",
+        "Total number of vpack abort messages received from peers",
+    ),
+    (
+        Event::VpackAbortsSent,
+        "algod_network_vpack_abort_messages_sent_total",
+        "Total number of vpack abort messages sent to peers",
+    ),
+    (
+        Event::VpackCompressedBytes,
+        "algod_network_vpack_compressed_bytes_sent_total",
+        "Total VP message bytes sent, after compressing AV to VP messages",
+    ),
+    (
+        Event::VpackCompressionErrors,
+        "algod_network_vpack_compression_errors_total",
+        "Total number of stateful vote compression errors",
+    ),
+    (
+        Event::VpackDecompressionErrors,
+        "algod_network_vpack_decompression_errors_total",
+        "Total number of stateful vote decompression errors",
+    ),
+    (
+        Event::VpackUncompressedBytes,
+        "algod_network_vpack_uncompressed_bytes_sent_total",
+        "Total VP message bytes sent, before compressing AV to VP messages",
+    ),
+    (
+        Event::PeerBroadcastDropped,
+        "algod_peer_broadcast_dropped_total",
+        "number of broadcast messages not sent to some peer",
+    ),
+];
+
+/// A peer in the gauges, for as long as this exists.
+#[derive(Debug)]
+pub struct CountedPeer {
+    metrics: Arc<NetworkTagMetrics>,
+    incoming: bool,
+}
+
+impl Drop for CountedPeer {
+    fn drop(&mut self) {
+        self.metrics
+            .peers(self.incoming)
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Counts the handling of a message when it is dropped, see
+/// [`NetworkTagMetrics::handling`].
+#[derive(Debug)]
+pub struct Handling<'a> {
+    metrics: &'a NetworkTagMetrics,
+    tag: Tag,
+    start: Instant,
+}
+
+impl Drop for Handling<'_> {
+    fn drop(&mut self) {
+        let micros = self.start.elapsed().as_micros() as u64;
+        self.metrics.count(Event::RxHandleMicros, micros);
+        self.metrics.handle_micros.add(self.tag, micros);
+        self.metrics.handle_count.add(self.tag, 1);
+    }
+}
+
 /// The counters of go's `network/metrics.go` that this node keeps.
 ///
 /// One instance is shared (via `Arc`) by every peer of both transports, as go's
@@ -290,6 +488,15 @@ pub struct NetworkTagMetrics {
     /// gossipsub.
     pub p2p: TrafficMetrics,
     gossipsub: GossipsubMetrics,
+    events: [AtomicU64; EVENTS.len()],
+    /// go `networkConnectionsDroppedTotal`, by its `reason`.
+    dropped: Mutex<BTreeMap<&'static str, u64>>,
+    /// go `networkHandleCountByTag`.
+    handle_count: TagCounter,
+    /// go `networkHandleMicrosByTag`.
+    handle_micros: TagCounter,
+    incoming_peers: AtomicU64,
+    outgoing_peers: AtomicU64,
     /// go `outgoingNetworkMessageFilteredOutTotal`.
     filtered_out: AtomicU64,
     /// go `outgoingNetworkMessageFilteredOutBytesTotal`.
@@ -306,6 +513,53 @@ impl NetworkTagMetrics {
     /// A fresh, all-zero metrics set.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Adds `n` to the counter of `event`.
+    pub fn count(&self, event: Event, n: u64) {
+        add(&self.events[event as usize], n);
+    }
+
+    /// The counter of `event`.
+    pub fn events(&self, event: Event) -> u64 {
+        self.events[event as usize].load(Ordering::Relaxed)
+    }
+
+    /// Counts a connection that ended, or was not made, for this reason of go.
+    pub fn record_dropped(&self, reason: &'static str) {
+        let mut dropped = self.dropped.lock().expect("dropped lock poisoned");
+        *dropped.entry(reason).or_default() += 1;
+    }
+
+    /// Counts the handling of a message, received at `received_at` (ns since
+    /// 1970), until the result is dropped.
+    pub fn handling(&self, tag: Tag, received_at: i64) -> Handling<'_> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let waited = (now.as_nanos() as i64).saturating_sub(received_at).max(0) as u64;
+        self.count(Event::RxBufferMicros, waited / 1000);
+        Handling {
+            metrics: self,
+            tag,
+            start: Instant::now(),
+        }
+    }
+
+    fn peers(&self, incoming: bool) -> &AtomicU64 {
+        match incoming {
+            true => &self.incoming_peers,
+            false => &self.outgoing_peers,
+        }
+    }
+
+    /// Counts a websocket peer. go has no gauges of libp2p peers.
+    pub fn count_peer(self: &Arc<Self>, incoming: bool) -> CountedPeer {
+        add(self.peers(incoming), 1);
+        CountedPeer {
+            metrics: Arc::clone(self),
+            incoming,
+        }
     }
 
     /// Count a transaction of `len` bytes from gossipsub, new or not. As in go
@@ -437,6 +691,25 @@ impl NetworkTagMetrics {
         ] {
             write_counter(&mut out, name, help, counter);
         }
+        for (event, name, help) in EVENTS {
+            write_counter(&mut out, name, help, &self.events[event as usize]);
+        }
+        self.write_dropped(&mut out);
+        self.write_peers(&mut out);
+        for (counter, name, help) in [
+            (
+                &self.handle_count,
+                "algod_network_rx_handle_countbytag",
+                "count of handler calls in the receive thread for {TAG} messages",
+            ),
+            (
+                &self.handle_micros,
+                "algod_network_rx_handle_microsbytag",
+                "microseconds spent by protocol handlers in the receive thread for {TAG} messages",
+            ),
+        ] {
+            out.push_str(&counter.to_prometheus_text(name, help));
+        }
         // go counts these by tag: none is there before its first message
         for (counter, name) in [
             (
@@ -453,6 +726,54 @@ impl NetworkTagMetrics {
             }
         }
         out
+    }
+
+    fn write_dropped(&self, out: &mut String) {
+        const NAME: &str = "algod_network_connections_dropped_total";
+        out.push_str(&format!(
+            "# HELP {NAME} Total number of connections that were dropped before a message\n\
+             # TYPE {NAME} counter\n"
+        ));
+        let dropped = self.dropped.lock().expect("dropped lock poisoned");
+        if dropped.is_empty() {
+            out.push_str(&format!("{NAME} 0\n"));
+        }
+        for (reason, n) in dropped.iter() {
+            out.push_str(&format!("{NAME}{{reason=\"{reason}\"}} {n}\n"));
+        }
+    }
+
+    fn write_peers(&self, out: &mut String) {
+        let count = |incoming| self.peers(incoming).load(Ordering::Relaxed);
+        let (incoming, outgoing) = (count(true), count(false));
+        for (name, help, n) in [
+            ("peers", "Number of active peers.", incoming + outgoing),
+            (
+                "incoming_peers",
+                "Number of active incoming peers.",
+                incoming,
+            ),
+            (
+                "outgoing_peers",
+                "Number of active outgoing peers.",
+                outgoing,
+            ),
+            (
+                "incoming_connections",
+                "Number of incoming connections",
+                incoming,
+            ),
+            (
+                "outgoing_connections",
+                "Number of outgoing connections",
+                outgoing,
+            ),
+        ] {
+            out.push_str(&format!(
+                "# HELP algod_network_{name} {help}\n# TYPE algod_network_{name} gauge\n\
+                 algod_network_{name} {n}\n"
+            ));
+        }
     }
 }
 
@@ -538,41 +859,6 @@ mod tests {
             "algod_transaction_messages_p2p_reject_throttled",
             "algod_transaction_messages_p2p_undeliverable",
         ];
-        // Not counted yet (#2937), with the two that go has by tag.
-        const TO_DO_BY_TAG: [&str; 2] = [
-            "algod_network_rx_handle_countbytag",
-            "algod_network_rx_handle_microsbytag",
-        ];
-        const TO_DO: [&str; 28] = [
-            "algod_broadcasts_dropped_total",
-            "algod_network_broadcast_queue_full_total",
-            "algod_network_broadcast_queue_micros_total",
-            "algod_network_broadcast_send_micros_total",
-            "algod_network_broadcasts_total",
-            "algod_network_connections_dropped_total",
-            "algod_network_duplicate_filter_received_total",
-            "algod_network_duplicate_message_received_bytes_total",
-            "algod_network_duplicate_message_received_total",
-            "algod_network_idle_drops_total",
-            "algod_network_incoming_connections",
-            "algod_network_incoming_peers",
-            "algod_network_outgoing_connections",
-            "algod_network_outgoing_peers",
-            "algod_network_peers",
-            "algod_network_rx_buffer_micros_total",
-            "algod_network_rx_handle_micros_total",
-            "algod_network_slow_drops_total",
-            "algod_network_unk_tag_messages_total",
-            "algod_network_vote_compressed_bytes_broadcast_total",
-            "algod_network_vote_uncompressed_bytes_broadcast_total",
-            "algod_network_vpack_abort_messages_received_total",
-            "algod_network_vpack_abort_messages_sent_total",
-            "algod_network_vpack_compressed_bytes_sent_total",
-            "algod_network_vpack_compression_errors_total",
-            "algod_network_vpack_decompression_errors_total",
-            "algod_network_vpack_uncompressed_bytes_sent_total",
-            "algod_peer_broadcast_dropped_total",
-        ];
         let go: std::collections::BTreeSet<_> =
             include_str!("../tests/fixtures/network_metrics_go.txt")
                 .lines()
@@ -587,6 +873,11 @@ mod tests {
                 traffic.record_received_uncompressed(tag, 1);
             }
         }
+        for tag in tags {
+            drop(m.handling(tag, 0));
+            // a time of zero has no series
+            m.handle_micros.add(tag, 1);
+        }
         m.record_gossip_failed();
         m.record_gossip_ignored();
         let text = m.to_prometheus_text();
@@ -598,18 +889,14 @@ mod tests {
             .iter()
             .filter_map(|l| l.strip_prefix("# TYPE ")?.split(' ').next())
             .collect();
-        let names = tags.map(|t| if t == unknown { "UNK" } else { t.as_str() });
-        let mut known: Vec<_> = names
-            .flat_map(|tag| TO_DO_BY_TAG.map(|name| format!("{name}_{tag}")))
-            .chain(
-                [&NOT_IN_LIBP2P[..], &TO_DO]
-                    .concat()
-                    .iter()
-                    .map(|n| n.to_string()),
-            )
-            .collect();
-        known.sort_unstable();
-        assert_eq!(missing, known);
+        assert_eq!(missing, NOT_IN_LIBP2P);
+    }
+
+    #[test]
+    fn an_event_has_its_own_counter() {
+        for (i, (event, name, _)) in EVENTS.into_iter().enumerate() {
+            assert_eq!(event as usize, i, "{name}");
+        }
     }
 
     #[test]

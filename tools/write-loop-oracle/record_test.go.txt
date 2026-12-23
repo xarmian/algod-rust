@@ -119,9 +119,13 @@ func wlCounters() map[string]uint64 {
 	out := map[string]uint64{}
 	for _, line := range strings.Split(buf.String(), "\n") {
 		name, value, ok := strings.Cut(line, " ")
-		if ok && (strings.Contains(name, "_sent_") || strings.Contains(name, "filtered_out") || strings.Contains(name, "outgoing_network_message")) &&
-			!strings.Contains(name, "vpack") && !strings.Contains(name, "gs_") && !strings.Contains(name, "micros") {
-			name, _, _ = strings.Cut(name, "{")
+		// a line is the name, labels that may have spaces, and the value
+		if i := strings.LastIndex(line, " "); i > 0 {
+			name, value = line[:i], line[i+1:]
+		}
+		if ok && strings.HasPrefix(name, "algod_") && (strings.Contains(name, "network") || strings.Contains(name, "broadcast")) &&
+			!strings.Contains(name, "micros") {
+			name = strings.Replace(name, "{}", "", 1)
 			n, err := strconv.ParseUint(value, 10, 64)
 			if err != nil {
 				panic(err)
