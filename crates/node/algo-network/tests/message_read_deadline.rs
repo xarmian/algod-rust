@@ -231,3 +231,35 @@ async fn inbound_idle_peer_and_progressing_message_are_kept() {
     );
     relay.stop().await;
 }
+
+/// A frame without a whole tag, and a text message, end the connection of either
+/// side; an unknown tag does not (go `readLoop`, issue #2938).
+#[tokio::test]
+async fn a_frame_that_is_no_message_drops_the_peer() {
+    for (kind, body) in [(0x82, &b"T"[..]), (0x82, b""), (0x81, b"TXtext")] {
+        let frame = |masked: bool| {
+            let mut frame = whole_binary_frame(masked);
+            frame.push(kind);
+            frame.push(if masked { 0x80 } else { 0 } | body.len() as u8);
+            if masked {
+                frame.extend_from_slice(&[0, 0, 0, 0]);
+            }
+            frame.extend_from_slice(body);
+            frame
+        };
+        let limit = Duration::from_secs(10);
+        let (handle, mut server) = outbound_pair().await;
+        server.write_all(&whole_binary_frame(false)).await.unwrap();
+        tokio::time::sleep(MAX / 4).await;
+        assert!(!handle.is_closed(), "an unknown tag is skipped");
+        server.write_all(&frame(false)).await.unwrap();
+        wait_until("the outbound peer is dropped", limit, || handle.is_closed()).await;
+
+        let (relay, mut client) = inbound_pair().await;
+        client.write_all(&whole_binary_frame(true)).await.unwrap();
+        tokio::time::sleep(MAX / 4).await;
+        assert_eq!(relay.peer_count().await, 1, "an unknown tag is skipped");
+        client.write_all(&frame(true)).await.unwrap();
+        wait_for_peers(&relay, 0).await;
+    }
+}

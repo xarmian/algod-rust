@@ -31,12 +31,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use algo_network::handler::{MessageHandler, TaggedMessageHandler};
 use algo_network::message_filter::{generate_message_digest, MESSAGE_FILTER_SIZE};
 use algo_network::peer_role::RELAY_ROLE;
 use algo_network::phonebook::Phonebook;
 use algo_network::tag::Tag;
 use algo_network::ws_network::{WebsocketNetwork, WebsocketNetworkConfig};
-use algo_network::GossipNode;
+use algo_network::{ForwardingPolicy, GossipNode, IncomingMessage, OutgoingMessage};
 
 fn init_tracing() {
     let _ = tracing_subscriber::fmt()
@@ -223,4 +224,67 @@ async fn large_vote_bundle_triggers_a_filter_message_to_the_other_peers() {
         seen,
         "C never received A's filter message for the vote bundle"
     );
+}
+
+/// Records a message, and wants it to be sent on.
+struct PassOn(tokio::sync::mpsc::UnboundedSender<Vec<u8>>);
+
+#[async_trait::async_trait]
+impl MessageHandler for PassOn {
+    async fn handle(&self, msg: IncomingMessage) -> OutgoingMessage {
+        let _ = self.0.send(msg.data.clone());
+        OutgoingMessage {
+            action: ForwardingPolicy::Broadcast,
+            tag: msg.tag,
+            payload: msg.data,
+            topics: None,
+        }
+    }
+}
+
+/// go `messageHandlerThread` broadcasts for a handler on every node: only `Relay`
+/// asks whether the node is a relay.
+#[tokio::test]
+async fn a_node_that_is_no_relay_sends_on_what_a_handler_wants() {
+    init_tracing();
+    let node = build_node(false);
+    let mut addrs = Vec::new();
+    let mut relays = Vec::new();
+    for _ in 0..2 {
+        let relay = build_node(true);
+        relay.start_arc().await.unwrap();
+        addrs.push(relay.address().0);
+        relays.push(relay);
+    }
+    let mut received = Vec::new();
+    for net in relays.iter().chain([&node]) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        net.register_handlers(vec![TaggedMessageHandler {
+            tag: Tag::VoteBundle,
+            handler: Arc::new(PassOn(tx)),
+        }]);
+        received.push(rx);
+    }
+    node.phonebook()
+        .replace_peer_list(&addrs, "test", RELAY_ROLE);
+    node.start_arc().await.unwrap();
+    node.request_connect_outgoing(false).await;
+    wait_for_peer_count(&node, 2).await;
+    for relay in &relays {
+        wait_for_peer_count(relay, 1).await;
+    }
+
+    let data = b"bundle".to_vec();
+    relays[0]
+        .broadcast(Tag::VoteBundle, data.clone(), false, None)
+        .await
+        .unwrap();
+    for i in [2, 1] {
+        let got = tokio::time::timeout(Duration::from_secs(5), received[i].recv()).await;
+        assert_eq!(got.expect("no message"), Some(data.clone()), "{i}");
+    }
+    node.stop().await;
+    for relay in relays {
+        relay.stop().await;
+    }
 }

@@ -62,6 +62,7 @@
 use std::time::{Duration, Instant};
 
 use algo_network::framing;
+use algo_network::read_progress::MAX_MESSAGE_READ_DURATION;
 use algo_network::tag::Tag;
 use algo_p2p::{
     build_headers, handshake_outbound, read_frame, write_frame, IdentityConfig, P2pHost,
@@ -273,7 +274,12 @@ pub async fn inject_one_p2p(
         if remaining.is_zero() {
             break false;
         }
-        match tokio::time::timeout(remaining, read_frame(&mut stream)).await {
+        match tokio::time::timeout(
+            remaining,
+            read_frame(&mut stream, MAX_MESSAGE_READ_DURATION),
+        )
+        .await
+        {
             // A frame we can't even decode still proves the stream is alive;
             // keep waiting rather than treating it as a reset.
             Ok(Ok(body)) => {
@@ -330,7 +336,12 @@ pub async fn capture_proposal_p2p(cfg: &P2pInjectorConfig) -> Result<Vec<u8>> {
                 cfg.observe
             ));
         }
-        match tokio::time::timeout(remaining, read_frame(&mut stream)).await {
+        match tokio::time::timeout(
+            remaining,
+            read_frame(&mut stream, MAX_MESSAGE_READ_DURATION),
+        )
+        .await
+        {
             Ok(Ok(body)) => match framing::decode_frame(&body) {
                 Ok((Tag::ProposalPayload, payload)) => {
                     let payload = if algo_network::compression::is_zstd_compressed(payload) {
@@ -464,7 +475,7 @@ mod tests {
             handshake_inbound(&mut stream, &our_headers, ALGORAND_WS_SUPPORTED_VERSIONS)
                 .await
                 .expect("inbound algorand-ws handshake");
-            let body = read_frame(&mut stream)
+            let body = read_frame(&mut stream, MAX_MESSAGE_READ_DURATION)
                 .await
                 .expect("expected the injected frame");
             let (_tag, payload) = framing::decode_frame(&body).expect("must decode tag+payload");

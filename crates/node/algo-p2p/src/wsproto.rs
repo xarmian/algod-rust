@@ -72,6 +72,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::time::Duration;
 
 use futures_util::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use libp2p::StreamProtocol;
@@ -92,14 +93,8 @@ pub const ALGORAND_WS_PROTOCOL_V1: StreamProtocol = StreamProtocol::new("/algora
 /// this module's doc comment).
 pub const ALGORAND_WS_PROTOCOL_V22: StreamProtocol = StreamProtocol::new("/algorand-ws/2.2.0");
 
-/// Maximum single-frame length this side will accept, mirroring go's
-/// `MaxMessageLength` (`network/wsNetwork.go`) sanity bound against a
-/// corrupt or malicious peer claiming an unbounded frame size. go's own
-/// constant is `config.MaxTxGroupSize*proto.MaxTxnNoteBytes` in the worst
-/// case; a flat generous ceiling well above any real Algorand message
-/// (largest today: certificates / vote bundles) is used here instead of
-/// threading consensus params through this transport-only crate.
-pub const MAX_FRAME_LENGTH: u32 = 32 * 1024 * 1024;
+/// Maximum length of a frame, go's `MaxMessageLength` (`network/wsPeer.go`).
+pub const MAX_FRAME_LENGTH: u32 = 6 * 1024 * 1024;
 
 /// Errors from the raw-stream framing/handshake layer.
 #[derive(Debug, thiserror::Error)]
@@ -125,15 +120,26 @@ pub enum WsProtoError {
 ///
 /// Go: `wsPeerConnP2P.NextReader` (`network/p2pPeer.go`) — a 4-byte
 /// big-endian length prefix followed by exactly that many bytes.
-pub async fn read_frame<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8>, WsProtoError> {
+///
+/// The wait for a frame has no limit, but once its length is there the rest has
+/// to come within `limit` (go `maxMessageReadDuration`). As in go, a frame that
+/// is cut off by the end of the stream is returned as it is, and its memory
+/// grows with what arrives.
+pub async fn read_frame<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    limit: Duration,
+) -> Result<Vec<u8>, WsProtoError> {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf);
     if len > MAX_FRAME_LENGTH {
         return Err(WsProtoError::FrameTooLarge(len));
     }
-    let mut body = vec![0u8; len as usize];
-    stream.read_exact(&mut body).await?;
+    let mut body = Vec::new();
+    let mut rest = stream.take(len.into());
+    tokio::time::timeout(limit, rest.read_to_end(&mut body))
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
     Ok(body)
 }
 
@@ -501,15 +507,54 @@ mod tests {
         );
     }
 
+    const LIMIT: Duration = Duration::from_secs(5);
+
     #[tokio::test]
     async fn frame_round_trips_through_length_prefix() {
         let (mut a, mut b) = duplex_pair();
         let payload = b"\x00\x01hello world".to_vec();
         let writer = write_frame(&mut a, &payload);
-        let reader = read_frame(&mut b);
+        let reader = read_frame(&mut b, LIMIT);
         let (write_res, read_res) = tokio::join!(writer, reader);
         write_res.unwrap();
         assert_eq!(read_res.unwrap(), payload);
+    }
+
+    /// go sets its deadline when the length of a message is there.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_that_has_started_has_to_end_in_time() {
+        let (mut a, mut b) = duplex_pair();
+        let writer = async {
+            // longer than the limit: nothing has started
+            tokio::time::sleep(LIMIT * 10).await;
+            a.write_all(&[0, 0, 0, 3, b'T', b'X']).await.unwrap();
+            tokio::time::sleep(LIMIT / 2).await;
+            a.write_all(b"t").await.unwrap();
+            tokio::time::sleep(LIMIT * 10).await;
+            a.write_all(&[0, 0, 0, 3, b'T', b'X']).await.unwrap();
+            std::future::pending::<()>().await;
+        };
+        let reader = async {
+            assert_eq!(read_frame(&mut b, LIMIT).await.unwrap(), b"TXt");
+            let error = read_frame(&mut b, LIMIT).await.unwrap_err();
+            assert!(
+                matches!(&error, WsProtoError::Io(e) if e.kind() == io::ErrorKind::TimedOut),
+                "{error}"
+            );
+        };
+        tokio::select! {
+            () = writer => {}
+            () = reader => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn a_frame_cut_off_by_the_end_of_the_stream_is_returned() {
+        let (mut a, mut b) = duplex_pair();
+        a.write_all(&[0, 0, 0, 9, b'T', b'X']).await.unwrap();
+        drop(a);
+        assert_eq!(read_frame(&mut b, LIMIT).await.unwrap(), b"TX");
+        assert!(read_frame(&mut b, LIMIT).await.is_err());
     }
 
     #[tokio::test]
@@ -521,7 +566,7 @@ mod tests {
             AsyncWriteExt::write_all(&mut a, &bogus_len).await.unwrap();
             AsyncWriteExt::flush(&mut a).await.unwrap();
         };
-        let reader = read_frame(&mut b);
+        let reader = read_frame(&mut b, LIMIT);
         let (_, read_res) = tokio::join!(writer, reader);
         assert!(matches!(read_res, Err(WsProtoError::FrameTooLarge(_))));
     }

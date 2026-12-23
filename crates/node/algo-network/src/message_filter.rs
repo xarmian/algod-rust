@@ -112,6 +112,21 @@ pub fn digest_filtered_tag(tag: &Tag) -> bool {
     )
 }
 
+/// The digest to send to the other peers when a message arrives, so that they do
+/// not send it here (go `messageHandlerThread`). A proposal still is compressed
+/// then in go, so its digest is sent when it is relayed: [`digest_on_relay`].
+pub fn digest_on_arrival(tag: &Tag, data: &[u8]) -> Option<[u8; 32]> {
+    (*tag != Tag::ProposalPayload && digest_filtered_tag(tag) && data.len() >= MESSAGE_FILTER_SIZE)
+        .then(|| generate_message_digest(tag, data))
+}
+
+/// The digest to send to the other peers when a message is relayed, even by a
+/// node that does not relay (go `sendRelayFilterMessage`).
+pub fn digest_on_relay(tag: &Tag, data: &[u8]) -> Option<[u8; 32]> {
+    (*tag == Tag::ProposalPayload && data.len() >= MESSAGE_FILTER_SIZE)
+        .then(|| generate_message_digest(tag, data))
+}
+
 // ---------------------------------------------------------------------------
 // MessageFilter
 // ---------------------------------------------------------------------------

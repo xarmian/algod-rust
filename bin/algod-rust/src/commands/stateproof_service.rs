@@ -870,7 +870,6 @@ mod tests {
             data,
             sender: "1.2.3.4:4160".to_string(),
             received_at: 0,
-            peer: None,
             sender_routing_addr: None,
             outgoing: false,
             respond_to: None,

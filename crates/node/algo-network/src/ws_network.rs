@@ -82,10 +82,7 @@ use crate::health_service::health_router;
 use crate::identity::{attach_response_header, verify_challenge_and_respond, IdentityDedupHook};
 use crate::mesh::{ConnectFn, MeshRequest, MeshThread, PeerCounter};
 use crate::message::OutgoingMessage;
-use crate::message_filter::{
-    dedup_safe_tag, digest_filtered_tag, generate_message_digest, MessageFilter,
-    MESSAGE_FILTER_SIZE,
-};
+use crate::message_filter::{dedup_safe_tag, digest_on_arrival, digest_on_relay, MessageFilter};
 use crate::msg_of_interest::marshal_msg_of_interest;
 use crate::net_prio::{
     NetPrioScheme, PeerPrio, PrioRegistration, PrioTracker, PRIORITY_CHALLENGE_HEADER,
@@ -1536,12 +1533,9 @@ impl WebsocketNetwork {
                                 // for any large dedup-safe message *before*
                                 // wn.Handle() decides what to do with it
                                 // (network/wsNetwork.go:1249-1251).
-                                if outgoing_filtering_enabled
-                                    && filter_message_on_arrival(&tag)
-                                    && request_data.len() >= MESSAGE_FILTER_SIZE
-                                {
-                                    let digest =
-                                        generate_message_digest(&tag, &request_data);
+                                let digest = outgoing_filtering_enabled
+                                    .then(|| digest_on_arrival(&tag, &request_data));
+                                if let Some(digest) = digest.flatten() {
                                     send_digest_skip_notification(&peers, digest, &peer_addr)
                                         .await;
                                 }
@@ -2416,15 +2410,6 @@ fn broadcast_peers(peers: &HashMap<String, PeerEntry>) -> Vec<BroadcastPeer> {
         .collect()
 }
 
-/// go v5.1.1 `messageHandlerThread`: a filter message is sent as every large
-/// broadcast message arrives, except a proposal payload, whose filter message
-/// `Relay` sends over the uncompressed data (the payload is compressed on
-/// arrival in go; see [`WebsocketNetwork::relay`]). Not restricted to the tags
-/// the incoming filter dedups (`AV`/`TX`, go's `dedupSafeTag`).
-fn filter_message_on_arrival(tag: &Tag) -> bool {
-    *tag != Tag::ProposalPayload && digest_filtered_tag(tag)
-}
-
 /// Broadcast a `MsgDigestSkip` notification (a 32-byte digest) to every
 /// connected peer except `except`, telling them "I already have this exact
 /// message, don't bother re-sending it to me".
@@ -2498,14 +2483,12 @@ impl GossipNode for WebsocketNetwork {
         // proposal payload is sent here, over the uncompressed data, because
         // `messageHandlerThread` skips PP on receipt. It is sent even when this
         // node does not relay messages.
-        if tag == Tag::ProposalPayload
-            && self.config.enable_outgoing_network_message_filtering
-            && data.len() >= MESSAGE_FILTER_SIZE
-        {
+        let filtering = self.config.enable_outgoing_network_message_filtering;
+        if let Some(digest) = filtering.then(|| digest_on_relay(&tag, &data)).flatten() {
             let except_addr = except.as_ref().map(|p| p.get_address().to_string());
             send_digest_skip_notification(
                 &self.peers,
-                generate_message_digest(&tag, &data),
+                digest,
                 except_addr.as_deref().unwrap_or(""),
             )
             .await;
@@ -2875,36 +2858,35 @@ impl WebsocketNetwork {
             tasks.push(moi_task);
         }
 
-        // Start the broadcast thread if relay mode is active.
-        if self.effective_relay_messages() {
-            let peers_ref = Arc::clone(&self.peers);
-            let peers_fn = move || {
-                // Use try_read to avoid blocking the broadcast thread.
-                match peers_ref.try_read() {
-                    Ok(peers) => broadcast_peers(&peers),
-                    Err(_) => Vec::new(),
-                }
-            };
-
-            let bt = BroadcastThread::start(
-                peers_fn,
-                self.config.broadcast_connections_limit,
-                self.cancel.clone(),
-            );
-
-            {
-                let mut guard = self
-                    .broadcast_thread
-                    .lock()
-                    .expect("broadcast_thread lock poisoned");
-                *guard = Some(bt);
+        // Sends what is relayed, and what a handler wants to be sent on, which a
+        // node that is no relay does too (go `messageHandlerThread`).
+        let peers_ref = Arc::clone(&self.peers);
+        let peers_fn = move || {
+            // Use try_read to avoid blocking the broadcast thread.
+            match peers_ref.try_read() {
+                Ok(peers) => broadcast_peers(&peers),
+                Err(_) => Vec::new(),
             }
+        };
 
-            tracing::info!(
-                limit = self.config.broadcast_connections_limit,
-                "broadcast thread started (relay mode)"
-            );
+        let bt = BroadcastThread::start(
+            peers_fn,
+            self.config.broadcast_connections_limit,
+            self.cancel.clone(),
+        );
+
+        {
+            let mut guard = self
+                .broadcast_thread
+                .lock()
+                .expect("broadcast_thread lock poisoned");
+            *guard = Some(bt);
         }
+
+        tracing::info!(
+            limit = self.config.broadcast_connections_limit,
+            "broadcast thread started"
+        );
 
         // Start the relay server if configured.
         self.start_relay_server().await?;
@@ -4695,7 +4677,7 @@ mod tests {
     /// - **Read direction** (client → server, exercising the new inbound
     ///   read loop): the client's already-verified outbound `write_loop`
     ///   (PR #915) stateful-compresses the vote to a `VP` frame; only a
-    ///   correct inbound `decompress_incoming_vote` wiring can recover the
+    ///   correct inbound `FrameReader` wiring can recover the
     ///   original bytes for the `CaptureHandler` to observe.
     /// - **Write direction** (server → client, exercising the new inbound
     ///   write loop): `net.broadcast` sends the vote to the inbound peer's
@@ -5786,15 +5768,6 @@ mod tests {
             routing == vec![127, 0, 0, 1] || routing == vec![0, 0, 0, 1],
             "routed by the connection's IP, not the name: {routing:?}"
         );
-        assert_eq!(handle.sender().routing_addr(), routing.as_slice());
-        let msg = crate::message::IncomingMessage::with_peer(
-            Tag::ProposalPayload,
-            vec![1],
-            "localhost".to_string(),
-            0,
-            Arc::new(handle.sender()),
-        );
-        assert_eq!(msg.sender_routing_addr, Some(routing));
         handle.close();
         server_net.stop().await;
     }
@@ -6990,7 +6963,7 @@ mod tests {
             let response = node_scheme.make_prio_response("challenge-0").unwrap();
             for _ in 0..COPIES {
                 let copy = || OutgoingMessage::new(Tag::NetPrioResponse, response.clone());
-                while sender.send_priority(copy()).is_err() {
+                while sender.send(copy()).is_err() {
                     assert!(!closed.is_cancelled(), "the relay closed the connection");
                     tokio::time::sleep(Duration::from_micros(50)).await;
                 }
