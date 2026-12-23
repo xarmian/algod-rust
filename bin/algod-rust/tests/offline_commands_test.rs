@@ -34,7 +34,9 @@ use std::time::{Duration, Instant};
 
 use algo_bench::corpus;
 use algo_bench::replay_state::{compare_with_corpus, compute_final_state, KnownSet};
+use algo_ledger::store_trait::LedgerStore;
 use algo_ledger::SqliteLedger;
+use algo_types::AccountStatus;
 use axum::extract::Path as UrlPath;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
@@ -166,6 +168,11 @@ fn node_on(chain: &'static Blocks, tip: u64, replaced: &[(u64, Vec<u8>)]) -> Str
         .route("/v1/{genesis}/block/{round}", get(peer_block))
         .route("/v1/{genesis}/ledger/{round}", get(ledger));
 
+    serve(router)
+}
+
+/// Serve `router` for as long as the test process lives; returns the base URL.
+fn serve(router: axum::Router) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
     listener.set_nonblocking(true).expect("nonblocking");
     let url = format!("http://{}", listener.local_addr().expect("address"));
@@ -571,6 +578,185 @@ fn a_tampered_block_fails_every_command() {
         ],
     )
     .fails_with("block fetch pipeline failed");
+}
+
+/// The account answers of a node, by address; 404 for others.
+fn accounts_node(accounts: BTreeMap<String, serde_json::Value>) -> String {
+    let account = move |UrlPath(address): UrlPath<String>| {
+        let answer = accounts.get(&address).cloned();
+        async move { answer.map(axum::Json).ok_or(StatusCode::NOT_FOUND) }
+    };
+    serve(axum::Router::new().route("/v2/accounts/{address}", get(account)))
+}
+
+/// A replay resumes, and compares the accounts of a block with a node.
+#[test]
+fn a_stateful_replay_resumes_and_compares_accounts() {
+    const END: u64 = 150;
+    let dir = TempDir::new().expect("tempdir");
+    let (url, genesis) = (node(END, &[]), genesis_path());
+    let replay = |db: &str, end: u64, extra: &[&str]| {
+        let end = end.to_string();
+        let args = [
+            &["replay", "--stateful", "--start", "1", "--end", &end][..],
+            &["--algod-url", &url, "--db", db, "--genesis", &genesis],
+            extra,
+        ]
+        .concat();
+        algod_rust(dir.path(), &args)
+    };
+    replay("all", END, &["--avm-execute"]).succeeds();
+    let mut touched = 0;
+    let ledger = SqliteLedger::open(&dir.path().join("all")).expect("open the ledger");
+    let genesis_accounts = std::fs::read_to_string(&genesis).expect("genesis.json");
+    let mut known =
+        KnownSet::new(&algo_ledger::parse_genesis_json(&genesis_accounts).expect("genesis.json"))
+            .expect("genesis accounts");
+    for body in blocks().range(1..=END).map(|(_, body)| body) {
+        let block = algo_codec::decode_block_response(body)
+            .expect("block")
+            .block;
+        touched = block.payset.len();
+        known.add_block(&block);
+    }
+    assert!(touched > 0, "the compared block has transactions");
+    let accounts: BTreeMap<_, _> = known
+        .addresses()
+        .iter()
+        .map(|address| {
+            let account = ledger.get_or_default_account(address);
+            let status = match account.status {
+                AccountStatus::Offline => "Offline",
+                AccountStatus::Online => "Online",
+                AccountStatus::NotParticipating => "Not Participating",
+            };
+            let answer = serde_json::json!({
+                "address": address.to_algorand_string(),
+                "amount": account.micro_algos,
+                "amount-without-pending-rewards": account.micro_algos,
+                "pending-rewards": 0,
+                "rewards": 0,
+                "min-balance": 0,
+                "round": END,
+                "status": status,
+                "total-assets-opted-in": account.total_assets_opted_in,
+                "total-created-assets": account.total_created_assets,
+                "total-apps-opted-in": account.total_apps_opted_in,
+                "total-created-apps": account.total_created_apps,
+            });
+            (address.to_algorand_string(), answer)
+        })
+        .collect();
+    drop(ledger);
+
+    let wrong: BTreeMap<_, _> = accounts
+        .iter()
+        .map(|(address, answer)| {
+            let mut answer = answer.clone();
+            for (_, value) in answer.as_object_mut().expect("an object") {
+                if let Some(n) = value.as_u64() {
+                    *value = (n + 1).into();
+                }
+            }
+            answer["status"] = "Unknown".into();
+            (address.clone(), answer)
+        })
+        .collect();
+    // Only the last round is compared.
+    let sample = END.to_string();
+    let compare = |db: &str, answers: BTreeMap<_, _>| {
+        let node = accounts_node(answers);
+        replay(db, END - 1, &[]).succeeds();
+        let text = [
+            &["--compare", "--compare-url", &node][..],
+            &["--sample-rate", &sample],
+        ];
+        let run = replay(db, END, &text.concat());
+        assert!(run.text.contains(&format!("{END} - {END}")), "{}", run.text);
+        run
+    };
+    let text = compare("same", accounts).succeeds();
+    assert!(text.contains("State mismatches: 0"), "{text}");
+    assert!(replay("same", END, &[])
+        .succeeds()
+        .contains("already past end round"));
+    let run = compare("wrong", wrong);
+    for field in [
+        "amount_without_pending_rewards",
+        "status",
+        "total_assets_opted_in",
+        "total_created_assets",
+        "total_apps_opted_in",
+        "total_created_apps",
+    ] {
+        assert!(run.text.contains(field), "no {field} in:\n{}", run.text);
+    }
+    run.fails_with("state mismatches found during conformance comparison");
+    compare("none", BTreeMap::new()).fails_with("accounts could not be compared");
+}
+
+/// Blocks that cannot be had, read or applied end a stateful replay, and every
+/// one after them fails too; `--fail-fast` ends it at the first. A ledger
+/// without the blocks it has applied is refused.
+#[test]
+fn a_stateful_replay_reports_the_blocks_that_fail() {
+    let genesis = genesis_path();
+    let other = blocks()[&21].clone();
+    // (what the node has at round 20, blocks it has, what the report says)
+    for (body, tip, stateless, want) in [
+        (Some(vec![0x81]), 22, true, "decode error"),
+        (None, 19, true, "fetch error"),
+        (Some(other), 22, false, "apply_block error"),
+    ] {
+        let replaced: Vec<_> = body.map(|b| (20, b)).into_iter().collect();
+        let url = node(tip, &replaced);
+        for (kind, fail_fast, failed) in [
+            ("--stateful", false, 3),
+            ("--stateful", true, 1),
+            ("--fail-fast", false, 1),
+        ] {
+            let dir = TempDir::new().expect("tempdir");
+            let mut args = vec!["replay", "--start", "1", "--end", "22", kind];
+            args.extend(["--algod-url", &url, "--report", "report.json"]);
+            if kind == "--stateful" {
+                args.extend(["--genesis", &genesis, "--db", "ledger"]);
+            } else if !stateless {
+                continue;
+            }
+            if fail_fast {
+                args.push("--fail-fast");
+            }
+            algod_rust(dir.path(), &args).fails_with(&format!("{failed} blocks failed"));
+            let report = report(dir.path(), "report.json");
+            assert_eq!(report["blocks_passed"], 19, "{want}");
+            let failures = report["failures"].as_array().expect("failures");
+            assert_eq!(failures.len(), failed, "{want}");
+            assert_eq!(failures[0]["round"], 20);
+            let text = failures[0]["errors"][0].as_str().expect("a text");
+            assert!(text.starts_with(want), "{text}");
+        }
+    }
+
+    let url = node(30, &[]);
+    for (keep, want) in [
+        (19, "tracker at round 20 but blockdb.blocks max is 19"),
+        (-1, "the ledger is catchpoint-only at round 20"),
+    ] {
+        let dir = TempDir::new().expect("tempdir");
+        let replay = |end: &str| {
+            let args = ["replay", "--stateful", "--start", "1", "--end", end];
+            let of = ["--algod-url", &url, "--genesis", &genesis, "--db", "ledger"];
+            algod_rust(dir.path(), &[&args[..], &of].concat())
+        };
+        replay("20").succeeds();
+        let blocks = rusqlite::Connection::open(dir.path().join("ledger.block.sqlite"))
+            .expect("the block file");
+        blocks
+            .execute("UPDATE blocks SET blkdata = x'' WHERE rnd > ?1", [keep])
+            .expect("update");
+        drop(blocks);
+        replay("30").fails_with(want);
+    }
 }
 
 #[test]
