@@ -274,33 +274,25 @@ pub async fn run(
     let effective_start = if db_exists {
         // Detect the cross-file split-commit gap before deciding where to
         // resume from. `CatchpointOnly` is the legitimate shape after
-        // `catchpoint import` (blockdb fully empty); sync accepts it and
-        // continues downloading forward.
-        //
-        // KNOWN GAP: the standalone `algod-rust catchpoint import` does
-        // not download lookback blocks (see the warning emitted by
-        // `bin/algod-rust/src/commands/catchpoint.rs` step 8). Resuming
-        // forward from `tracker + 1` therefore leaves
-        // `[catchpoint - MaxTxnLife, catchpoint]` empty in `blockdb`,
-        // which breaks lease validation and cert cross-verify for those
-        // rounds. The full catchpoint orchestrator (`algod-rust
-        // catchpoint sync`) downloads the lookback range and ends up in
-        // `Consistent`. Re-emit the same warning here so operators see
-        // it on every sync resume, not only at import time. Backfilling
-        // the lookback range from this path is tracked separately under
-        // PLAN-35.
+        // `catchpoint import`, which has no block source: the blocks before
+        // the next one are fetched here.
         match store.reconcile_cross_file()? {
             algo_ledger::CrossFileState::Empty | algo_ledger::CrossFileState::Consistent { .. } => {
             }
             algo_ledger::CrossFileState::CatchpointOnly { tracker_round } => {
-                warn!(
+                info!(
                     tracker_round,
-                    "catchpoint-only state detected (blockdb empty); sync will download blocks \
-                     forward, but [catchpoint - MaxTxnLife, catchpoint] remains EMPTY — lease \
-                     validation and cert cross-verify for those rounds will be unavailable. \
-                     Use `algod-rust catchpoint sync` (full orchestrator) instead of \
-                     `catchpoint import` + `sync` to fill the lookback range."
+                    "the ledger has a catchpoint and no blocks; downloading those before it"
                 );
+                drop(store);
+                super::catchpoint_sync::download_lookback_after_import(
+                    algod_url,
+                    algod_token,
+                    db_path,
+                    tracker_round,
+                    concurrency,
+                )?;
+                store = SqliteLedger::open(db_path)?;
             }
             algo_ledger::CrossFileState::BlockBehind {
                 tracker_round,
@@ -514,6 +506,7 @@ pub async fn run(
     // Check if the pipeline closed before we received the target round.
     // This distinguishes fetch failures from apply failures (which are tracked via blocks_failed).
     let pipeline_failed = match last_received_round {
+        _ if fail_fast && blocks_failed > 0 => false, // stopped on purpose
         Some(r) if r >= target => false,
         _ if blocks_applied + blocks_failed == 0 && effective_start <= target => true,
         Some(_) => true, // last received round < target means pipeline stopped early

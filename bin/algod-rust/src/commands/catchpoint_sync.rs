@@ -2033,6 +2033,62 @@ fn report_stopped_early(result: &algo_ledger::sync::SyncResult, opt_in: bool) {
     );
 }
 
+/// Fetches the blocks up to `round` that the ledger at `db_path` lacks after
+/// `catchpoint import`: the next block needs the header of `round` and the
+/// transactions and leases of the last `MaxTxnLife` rounds.
+pub(crate) fn download_lookback_after_import(
+    algod_url: &str,
+    algod_token: &str,
+    db_path: &std::path::Path,
+    round: u64,
+    concurrency: usize,
+) -> anyhow::Result<()> {
+    let defaults = algo_config::Local::default();
+    let backend = build_catchpoint_backend(
+        false,
+        algod_url,
+        algod_token,
+        "",
+        Vec::new(),
+        &[],
+        concurrency,
+        algo_rest_client::CatchpointDownloadConfig::default(),
+        ledger_download_retry_attempts_from_node_config(
+            defaults.catchup_ledger_download_retry_attempts,
+        ),
+        http_block_fetch_timeout_from_node_config(defaults.catchup_http_block_fetch_timeout_sec),
+        catchup_gossip_block_fetch_timeout_from_node_config(
+            defaults.catchup_gossip_block_fetch_timeout_sec,
+        ),
+        None,
+        CancellationToken::new(),
+    )?;
+    let config = SyncConfig {
+        catchpoint_label: None,
+        algod_url: algod_url.to_string(),
+        algod_token: algod_token.to_string(),
+        genesis_id: String::new(),
+        genesis_hash: [0; 32],
+        db_path: db_path.to_path_buf(),
+        concurrency,
+        follow_after_sync: false,
+        compare_mode: false,
+        trie_path: None,
+        avm_execute: false,
+        fail_fast: true,
+        end_round: None,
+        accounts_rebuild_synchronous_mode: defaults.accounts_rebuild_synchronous_mode,
+        catchup_block_download_retry_attempts: defaults.catchup_block_download_retry_attempts.max(0)
+            as u64,
+        handoff_min_lag_rounds: sync_tuning().handoff_min_lag_rounds,
+        devmode_chain: false,
+    };
+    tokio::task::block_in_place(|| {
+        SyncOrchestrator::with_backend(config, backend).download_lookback_after_import(round)
+    })?;
+    Ok(())
+}
+
 /// Run the catchpoint sync path: build a SyncConfig from CLI args, construct
 /// a SyncOrchestrator, and drive it through all phases.
 ///

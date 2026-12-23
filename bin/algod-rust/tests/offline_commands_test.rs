@@ -27,6 +27,7 @@
 //! comes from there.
 
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, OnceLock};
@@ -34,7 +35,9 @@ use std::time::{Duration, Instant};
 
 use algo_bench::corpus;
 use algo_bench::replay_state::{compare_with_corpus, compute_final_state, KnownSet};
+use algo_ledger::store_trait::LedgerStore;
 use algo_ledger::SqliteLedger;
+use algo_types::AccountStatus;
 use axum::extract::Path as UrlPath;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
@@ -166,6 +169,11 @@ fn node_on(chain: &'static Blocks, tip: u64, replaced: &[(u64, Vec<u8>)]) -> Str
         .route("/v1/{genesis}/block/{round}", get(peer_block))
         .route("/v1/{genesis}/ledger/{round}", get(ledger));
 
+    serve(router)
+}
+
+/// Serve `router` for as long as the test process lives; returns the base URL.
+fn serve(router: axum::Router) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
     listener.set_nonblocking(true).expect("nonblocking");
     let url = format!("http://{}", listener.local_addr().expect("address"));
@@ -571,6 +579,305 @@ fn a_tampered_block_fails_every_command() {
         ],
     )
     .fails_with("block fetch pipeline failed");
+}
+
+/// `sync` into `<dir>/ledger` from `url`.
+fn sync(dir: &Path, url: &str, extra: &[&str]) -> Run {
+    let genesis = genesis_path();
+    let args = ["sync", "--algod-url", url, "--db", "ledger"];
+    algod_rust(dir, &[&args[..], &["--genesis", &genesis], extra].concat())
+}
+
+/// Leaves only the headers of the blocks after `keep` in `<dir>/ledger`, as a
+/// catchpoint import does.
+fn drop_blocks_after(dir: &Path, keep: i64) {
+    rusqlite::Connection::open(dir.join("ledger.block.sqlite"))
+        .expect("the block file")
+        .execute("UPDATE blocks SET blkdata = x'' WHERE rnd > ?1", [keep])
+        .expect("update");
+}
+
+#[test]
+fn sync_reports_a_block_that_does_not_apply() {
+    // Round 20 is answered with the block of round 21.
+    let url = node(22, &[(20, blocks()[&21].clone())]);
+    for (extra, failed) in [(&[][..], 3), (&["--fail-fast"], 1), (&["--avm-execute"], 3)] {
+        let dir = TempDir::new().expect("tempdir");
+        let run = sync(dir.path(), &url, extra);
+        assert!(!run.ok, "{}", run.text);
+        assert!(run.text.contains("(19 passed, "), "{}", run.text);
+        assert!(
+            run.text.contains(&format!(", {failed} failed)")),
+            "{}",
+            run.text
+        );
+        let ledger = SqliteLedger::open(&dir.path().join("ledger")).expect("open the ledger");
+        assert_eq!(ledger.current_round().0, 19);
+    }
+    let url = node(30, &[]);
+    let dir = TempDir::new().expect("tempdir");
+    let text = sync(
+        dir.path(),
+        &url,
+        &["--end", "20", "--trie", "--avm-execute"],
+    )
+    .succeeds();
+    assert!(text.contains("Trie enabled:     yes"), "{text}");
+    drop_blocks_after(dir.path(), 19);
+    sync(dir.path(), &url, &[]).fails_with("tracker at round 20 but blockdb.blocks max is 19");
+}
+
+/// Without a relay that serves blocks, `sync --gossip` takes them from REST. It
+/// asks the node for the genesis id of a network that it does not know.
+#[test]
+fn sync_over_gossip_falls_back_to_rest() {
+    let url = node(30, &[]);
+    for relay in [&["--relay-addr", "127.0.0.1:1"][..], &[]] {
+        let dir = TempDir::new().expect("tempdir");
+        let text = sync(dir.path(), &url, &[&["--gossip"], relay].concat()).succeeds();
+        assert!(
+            text.contains("fetched genesis ID from REST endpoint"),
+            "{text}"
+        );
+        assert!(text.contains("(30 passed, 0 failed)"), "{text}");
+    }
+}
+
+/// go's catchpoint file, imported without the blocks before it: `sync` takes
+/// the chain from there to the state of go. A changed file is not verified,
+/// and its accounts do not stay in the ledger.
+#[test]
+fn an_imported_catchpoint_is_synced_from_and_a_changed_one_is_refused() {
+    let url = node(LAST, &[]);
+    let go = std::fs::read(corpus_dir("small-catchpoint").join("catchpoint.tar")).expect("file");
+    let (label, ..) = go_catchpoint();
+    let import = |dir: &Path, file: &[u8], extra: &[&str]| {
+        std::fs::write(dir.join("go.tar"), file).expect("file");
+        let args = ["catchpoint", "import", "--file", "go.tar", "--db", "ledger"];
+        algod_rust(dir, &[&args[..], extra].concat())
+    };
+    let dir = TempDir::new().expect("tempdir");
+    let text = import(dir.path(), &go, &["--no-verify"]).succeeds();
+    assert!(!text.contains("Verification"), "{text}");
+    let text = sync(dir.path(), &url, &[]).succeeds();
+    assert!(
+        text.contains("the ledger has a catchpoint and no blocks"),
+        "{text}"
+    );
+    assert_final_state_of_go(dir.path(), "small-catchpoint");
+    assert!(stored_accounts(dir.path()) > 0);
+
+    let key = b"\xb1blockHeaderDigest\xc4\x20";
+    let mut tar = Vec::new();
+    flate2::read::GzDecoder::new(go.as_slice())
+        .read_to_end(&mut tar)
+        .expect("go's file is gzip");
+    let digest = tar
+        .windows(key.len())
+        .position(|w| w == key)
+        .expect("a digest");
+    tar[digest + key.len()] ^= 1;
+    let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    packed.write_all(&tar).expect("write");
+    let changed = packed.finish().expect("gzip");
+    let dir = TempDir::new().expect("tempdir");
+    let run = import(dir.path(), &changed, &[]);
+    assert!(
+        run.text.contains(&format!("Expected: {label}")),
+        "{}",
+        run.text
+    );
+    run.fails_with("catchpoint verification failed");
+    assert_eq!(stored_accounts(dir.path()), 0);
+}
+
+/// The accounts in a ledger's tracker file, 0 when it has no such table.
+fn stored_accounts(dir: &Path) -> i64 {
+    let tracker = rusqlite::Connection::open_with_flags(
+        dir.join("ledger.tracker.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("the tracker file");
+    if !tracker.table_exists(None, "accountbase").expect("tables") {
+        return 0;
+    }
+    tracker
+        .query_row("SELECT count(*) FROM accountbase", [], |row| row.get(0))
+        .expect("count")
+}
+
+/// The account answers of a node, by address; 404 for others.
+fn accounts_node(accounts: BTreeMap<String, serde_json::Value>) -> String {
+    let account = move |UrlPath(address): UrlPath<String>| {
+        let answer = accounts.get(&address).cloned();
+        async move { answer.map(axum::Json).ok_or(StatusCode::NOT_FOUND) }
+    };
+    serve(axum::Router::new().route("/v2/accounts/{address}", get(account)))
+}
+
+/// A replay resumes, and compares the accounts of a block with a node.
+#[test]
+fn a_stateful_replay_resumes_and_compares_accounts() {
+    const END: u64 = 150;
+    let dir = TempDir::new().expect("tempdir");
+    let (url, genesis) = (node(END, &[]), genesis_path());
+    let replay = |db: &str, end: u64, extra: &[&str]| {
+        let end = end.to_string();
+        let args = [
+            &["replay", "--stateful", "--start", "1", "--end", &end][..],
+            &["--algod-url", &url, "--db", db, "--genesis", &genesis],
+            extra,
+        ]
+        .concat();
+        algod_rust(dir.path(), &args)
+    };
+    replay("all", END, &["--avm-execute"]).succeeds();
+    let mut touched = 0;
+    let ledger = SqliteLedger::open(&dir.path().join("all")).expect("open the ledger");
+    let genesis_accounts = std::fs::read_to_string(&genesis).expect("genesis.json");
+    let mut known =
+        KnownSet::new(&algo_ledger::parse_genesis_json(&genesis_accounts).expect("genesis.json"))
+            .expect("genesis accounts");
+    for body in blocks().range(1..=END).map(|(_, body)| body) {
+        let block = algo_codec::decode_block_response(body)
+            .expect("block")
+            .block;
+        touched = block.payset.len();
+        known.add_block(&block);
+    }
+    assert!(touched > 0, "the compared block has transactions");
+    let accounts: BTreeMap<_, _> = known
+        .addresses()
+        .iter()
+        .map(|address| {
+            let account = ledger.get_or_default_account(address);
+            let status = match account.status {
+                AccountStatus::Offline => "Offline",
+                AccountStatus::Online => "Online",
+                AccountStatus::NotParticipating => "Not Participating",
+            };
+            let answer = serde_json::json!({
+                "address": address.to_algorand_string(),
+                "amount": account.micro_algos,
+                "amount-without-pending-rewards": account.micro_algos,
+                "pending-rewards": 0,
+                "rewards": 0,
+                "min-balance": 0,
+                "round": END,
+                "status": status,
+                "total-assets-opted-in": account.total_assets_opted_in,
+                "total-created-assets": account.total_created_assets,
+                "total-apps-opted-in": account.total_apps_opted_in,
+                "total-created-apps": account.total_created_apps,
+            });
+            (address.to_algorand_string(), answer)
+        })
+        .collect();
+    drop(ledger);
+
+    let wrong: BTreeMap<_, _> = accounts
+        .iter()
+        .map(|(address, answer)| {
+            let mut answer = answer.clone();
+            for (_, value) in answer.as_object_mut().expect("an object") {
+                if let Some(n) = value.as_u64() {
+                    *value = (n + 1).into();
+                }
+            }
+            answer["status"] = "Unknown".into();
+            (address.clone(), answer)
+        })
+        .collect();
+    // Only the last round is compared.
+    let sample = END.to_string();
+    let compare = |db: &str, answers: BTreeMap<_, _>| {
+        let node = accounts_node(answers);
+        replay(db, END - 1, &[]).succeeds();
+        let text = [
+            &["--compare", "--compare-url", &node][..],
+            &["--sample-rate", &sample],
+        ];
+        let run = replay(db, END, &text.concat());
+        assert!(run.text.contains(&format!("{END} - {END}")), "{}", run.text);
+        run
+    };
+    let text = compare("same", accounts).succeeds();
+    assert!(text.contains("State mismatches: 0"), "{text}");
+    assert!(replay("same", END, &[])
+        .succeeds()
+        .contains("already past end round"));
+    let run = compare("wrong", wrong);
+    for field in [
+        "amount_without_pending_rewards",
+        "status",
+        "total_assets_opted_in",
+        "total_created_assets",
+        "total_apps_opted_in",
+        "total_created_apps",
+    ] {
+        assert!(run.text.contains(field), "no {field} in:\n{}", run.text);
+    }
+    run.fails_with("state mismatches found during conformance comparison");
+    compare("none", BTreeMap::new()).fails_with("accounts could not be compared");
+}
+
+/// Blocks that cannot be had, read or applied end a stateful replay, and every
+/// one after them fails too; `--fail-fast` ends it at the first. A ledger
+/// without the blocks it has applied is refused.
+#[test]
+fn a_stateful_replay_reports_the_blocks_that_fail() {
+    let genesis = genesis_path();
+    let other = blocks()[&21].clone();
+    // (what the node has at round 20, blocks it has, what the report says)
+    for (body, tip, stateless, want) in [
+        (Some(vec![0x81]), 22, true, "decode error"),
+        (None, 19, true, "fetch error"),
+        (Some(other), 22, false, "apply_block error"),
+    ] {
+        let replaced: Vec<_> = body.map(|b| (20, b)).into_iter().collect();
+        let url = node(tip, &replaced);
+        for (kind, fail_fast, failed) in [
+            ("--stateful", false, 3),
+            ("--stateful", true, 1),
+            ("--fail-fast", false, 1),
+        ] {
+            let dir = TempDir::new().expect("tempdir");
+            let mut args = vec!["replay", "--start", "1", "--end", "22", kind];
+            args.extend(["--algod-url", &url, "--report", "report.json"]);
+            if kind == "--stateful" {
+                args.extend(["--genesis", &genesis, "--db", "ledger"]);
+            } else if !stateless {
+                continue;
+            }
+            if fail_fast {
+                args.push("--fail-fast");
+            }
+            algod_rust(dir.path(), &args).fails_with(&format!("{failed} blocks failed"));
+            let report = report(dir.path(), "report.json");
+            assert_eq!(report["blocks_passed"], 19, "{want}");
+            let failures = report["failures"].as_array().expect("failures");
+            assert_eq!(failures.len(), failed, "{want}");
+            assert_eq!(failures[0]["round"], 20);
+            let text = failures[0]["errors"][0].as_str().expect("a text");
+            assert!(text.starts_with(want), "{text}");
+        }
+    }
+
+    let url = node(30, &[]);
+    for (keep, want) in [
+        (19, "tracker at round 20 but blockdb.blocks max is 19"),
+        (-1, "the ledger is catchpoint-only at round 20"),
+    ] {
+        let dir = TempDir::new().expect("tempdir");
+        let replay = |end: &str| {
+            let args = ["replay", "--stateful", "--start", "1", "--end", end];
+            let of = ["--algod-url", &url, "--genesis", &genesis, "--db", "ledger"];
+            algod_rust(dir.path(), &[&args[..], &of].concat())
+        };
+        replay("20").succeeds();
+        drop_blocks_after(dir.path(), keep);
+        replay("30").fails_with(want);
+    }
 }
 
 #[test]

@@ -321,11 +321,6 @@ pub async fn run_import(
         // catchpoint into a DB that previously held testnet data).
         let genesis_id = "";
         let genesis_hash = [0u8; 32];
-        warn!("genesis metadata not set. Use --genesis-id and --genesis-hash flags or configure via genesis file before processing blocks");
-        println!("  WARNING: genesis_id and genesis_hash are not set.");
-        println!("           Use --genesis-id and --genesis-hash flags or configure via");
-        println!("           genesis file before processing blocks.");
-
         if let Err(e) = algo_ledger::sqlite::initialize_meta_from_catchpoint(
             &conn,
             import_result.round,
@@ -349,30 +344,11 @@ pub async fn run_import(
         }
     }
 
-    // Step 8: Warn about lease table reconstruction.
-    //
-    // The import pipeline does not download lookback blocks or reconstruct
-    // the lease table. Without these steps, the node cannot safely validate
-    // lease constraints for new blocks that reference leases created in
-    // the lookback window (up to MaxTxnLife rounds before the catchpoint).
-    //
-    // In go-algorand, the catchpoint restore process downloads lookback
-    // blocks and replays them to rebuild the lease table and the txtail.
-    // Our import path does not yet do this automatically because it
-    // requires network access (a block source / algod URL).
+    // Step 8: the blocks before the catchpoint, which the first block after it
+    // needs, take a block source.
     println!();
-    println!("WARNING: Lease table not reconstructed after catchpoint import.");
-    println!("  The node cannot safely process new blocks until lookback blocks");
-    println!("  are downloaded and leases are rebuilt. To complete the import:");
-    println!();
-    println!("  1. Run `algod-rust sync` from the catchpoint round to download");
-    println!("     lookback blocks and reconstruct the lease table, OR");
-    println!("  2. If resuming from a trusted state, ensure no active leases");
-    println!("     exist in the lookback window (MaxTxnLife = 1000 rounds).");
-    println!();
-    println!("  Without this step, blocks containing lease-constrained transactions");
-    println!("  may be incorrectly accepted or rejected.");
-    warn!("lease table not reconstructed — lookback block download required before processing new blocks");
+    println!("The ledger has no blocks yet. `algod-rust sync --genesis <file> --algod-url <url>`");
+    println!("downloads those of the last MaxTxnLife rounds and follows the chain from there.");
 
     // Step 9: Optionally optimize (VACUUM) the freshly-imported accounts
     // database — go's `OptimizeAccountsDatabaseOnStartup` (issue #749).
