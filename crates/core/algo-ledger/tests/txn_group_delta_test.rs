@@ -22,10 +22,12 @@
 
 use std::collections::HashSet;
 
+use algo_ledger::apply::apply_block_with_delta_mode_for;
+use algo_ledger::state_delta::StateDelta;
 use algo_ledger::{
-    apply_block_capturing_group_deltas, apply_block_with_delta, LedgerState, LedgerStore,
-    TxnGroupDeltaTracer,
+    apply_block_with_delta, ApplyMode, LedgerState, LedgerStore, TxnGroupDeltaTracer,
 };
+use algo_types::genesis_restore::GenesisRestoreRule;
 use algo_types::{AccountData, Address, Block, Digest, Round, SignedTransaction};
 
 fn make_state(balances: &[(Address, u64)], fee_sink: Address) -> LedgerState {
@@ -102,6 +104,14 @@ fn delta_addrs(accts: &algo_ledger::state_delta::AccountDeltas) -> HashSet<Addre
     accts.accts.iter().map(|r| r.addr).collect()
 }
 
+fn apply_capturing(
+    state: &mut LedgerState,
+    block: &Block,
+    tracer: &mut TxnGroupDeltaTracer,
+) -> StateDelta {
+    apply_block_with_delta_mode_for(state, block, ApplyMode::Execute, false, Some(tracer)).unwrap()
+}
+
 #[test]
 fn captures_per_group_deltas_indexed_by_txn_and_group_id() {
     let a = Address([1u8; 32]);
@@ -123,7 +133,7 @@ fn captures_per_group_deltas_indexed_by_txn_and_group_id() {
     let block = minimal_block(fee_sink, 1, payset);
 
     let mut tracer = TxnGroupDeltaTracer::new(8);
-    apply_block_capturing_group_deltas(&mut state, &block, &mut tracer).unwrap();
+    apply_capturing(&mut state, &block, &mut tracer);
 
     // Two groups captured for round 1.
     let groups = tracer.get_deltas_for_round(1).expect("round 1 retained");
@@ -134,55 +144,38 @@ fn captures_per_group_deltas_indexed_by_txn_and_group_id() {
     );
 
     // The atomic group is indexed by both txn IDs and the group ID; all resolve
-    // to the same delta, which touches a, b, c (+ fee sink).
+    // to the same delta, which touches a, b, c (+ fee sink). One is listed.
     let atomic = &groups[0];
-    assert!(
-        atomic.ids.contains(&Digest(g1)),
-        "atomic group must be indexed by its group id"
-    );
-    assert_eq!(
-        atomic.ids.len(),
-        3,
-        "two txn ids + one group id index the atomic group"
-    );
-    for id in &atomic.ids {
-        let d = tracer.get_delta_for_id(id).expect("id resolves to a delta");
+    let ids = {
+        let rule = GenesisRestoreRule::for_block(&block);
+        algo_codec::block_txids_with_rule(&block, &rule)
+    };
+    assert_eq!(atomic.ids, ids[..1]);
+    for id in [ids[0], ids[1], Digest(g1)] {
+        let d = tracer
+            .get_delta_for_id(&id)
+            .expect("id resolves to a delta");
         assert_eq!(delta_addrs(&d.accts), delta_addrs(&atomic.delta.accts));
     }
     let atomic_addrs = delta_addrs(&atomic.delta.accts);
     assert!(atomic_addrs.contains(&a) && atomic_addrs.contains(&b) && atomic_addrs.contains(&c));
 
     // The standalone group has a single txn id and no group id.
-    let standalone = &groups[1];
-    assert_eq!(standalone.ids.len(), 1);
-    assert!(!standalone.ids.contains(&Digest([0u8; 32])));
+    assert_eq!(groups[1].ids, ids[2..]);
+    assert!(tracer.get_delta_for_id(&Digest([0u8; 32])).is_none());
 
     // Unknown id resolves to nothing.
     assert!(tracer.get_delta_for_id(&Digest([0x99u8; 32])).is_none());
 }
 
-/// Blocks whose payset contains a transaction type the diff-based delta cannot
-/// fully reconstruct are left unretained, so the endpoints report the delta
-/// as unavailable rather than serving a partial one (consistent with the
-/// per-round delta cache's completeness gate).
+/// The delta of a round has the round of the next state proof if the round has
+/// a state proof transaction, and the timestamp of the round before.
 #[test]
-fn incomplete_block_is_not_captured() {
+fn a_state_proof_moves_its_next_round() {
     let creator = Address([1u8; 32]);
     let fee_sink = Address([3u8; 32]);
     let balances = [(creator, 5_000_000), (fee_sink, 0)];
 
-    // A state-proof transaction -- `Stpf` stays excluded from
-    // `block_state_delta_is_complete` regardless of payset content (unlike
-    // `Appl`, which issue #609 widened the gate to admit once #604's inner-
-    // transaction resource-collection gap was fixed).
-    //
-    // Issue #626 replaced the unconditional stpf no-op with real
-    // round-matching + crypto verification (see
-    // `algo_ledger::apply_stateproof` for that coverage) -- so this txn now
-    // needs a ledger that actually tracks a matching `StateProofNext` round
-    // to be *applied* at all (this test uses `apply_block_capturing_group_deltas`,
-    // which runs in Replay mode / `validate=false`, so only round-matching
-    // is exercised here, not the crypto path).
     let last_attested_round = 100u64;
     let mut stpf = SignedTransaction::default();
     stpf.txn.txn_type = "stpf".into();
@@ -199,6 +192,7 @@ fn incomplete_block_is_not_captured() {
     // txn is for.
     let prev_hdr = algo_types::BlockHeader {
         round: Round(0),
+        timestamp: 77,
         current_protocol: algo_types::consensus::CONSENSUS_V41.to_string(),
         state_proof_tracking: Some(rmpv::Value::Map(vec![(
             rmpv::Value::from(0u64),
@@ -217,14 +211,10 @@ fn incomplete_block_is_not_captured() {
     let block = minimal_block(fee_sink, 1, vec![stpf]);
 
     let mut tracer = TxnGroupDeltaTracer::new(8);
-    apply_block_capturing_group_deltas(&mut state, &block, &mut tracer).unwrap();
-
-    // The round is not retained → endpoints will report "unavailable".
-    assert!(
-        !tracer.has_round(1),
-        "incomplete block must not be captured"
-    );
-    assert!(tracer.get_deltas_for_round(1).is_none());
+    let delta = apply_capturing(&mut state, &block, &mut tracer);
+    assert_eq!(delta.state_proof_next, Round(last_attested_round + 256));
+    assert_eq!(delta.prev_timestamp, 77);
+    assert_eq!(tracer.get_deltas_for_round(1).unwrap().len(), 1);
 }
 
 #[test]
@@ -246,7 +236,7 @@ fn per_group_deltas_aggregate_to_round_delta() {
     let mut s1 = make_state(&balances, fee_sink);
     let block = minimal_block(fee_sink, 1, payset.clone());
     let mut tracer = TxnGroupDeltaTracer::new(8);
-    apply_block_capturing_group_deltas(&mut s1, &block, &mut tracer).unwrap();
+    apply_capturing(&mut s1, &block, &mut tracer);
 
     let mut union: HashSet<Address> = HashSet::new();
     for g in tracer.get_deltas_for_round(1).unwrap() {
@@ -258,8 +248,9 @@ fn per_group_deltas_aggregate_to_round_delta() {
     let round_delta = apply_block_with_delta(&mut s2, &block).unwrap();
     let round_addrs: HashSet<Address> = round_delta.accts.accts.iter().map(|r| r.addr).collect();
 
-    // The union of per-group account deltas reconstructs the round's changed
-    // accounts.
+    // The round also holds the rewards pool, which is written when the round
+    // starts and so belongs to no group.
+    assert!(union.insert(block.rewards_pool));
     assert_eq!(
         union, round_addrs,
         "per-group account deltas must aggregate to the round delta's accounts"
@@ -267,8 +258,7 @@ fn per_group_deltas_aggregate_to_round_delta() {
 }
 
 /// End-to-end: a SqliteLedger with the tracer enabled feeds per-group deltas
-/// through `apply_block_caching_delta` (scratch-savepoint capture), and the
-/// query methods back the REST endpoints. Disabled by default (→ 501).
+/// through `apply_block_caching_delta`, and the query methods back the REST endpoints. Disabled by default (→ 501).
 #[test]
 fn sqlite_ledger_feeds_group_tracer_when_enabled() {
     let a = Address([1u8; 32]);
@@ -300,8 +290,6 @@ fn sqlite_ledger_feeds_group_tracer_when_enabled() {
     ));
     ledger.apply_block_caching_delta(&block).unwrap();
 
-    // The block committed once (a debited amount + fee), not twice — the scratch
-    // capture is rolled back by the savepoint.
     assert_eq!(
         ledger.get_account(&a).unwrap().micro_algos,
         5_000_000 - 100_000 - 1000
@@ -326,9 +314,7 @@ fn sqlite_ledger_feeds_group_tracer_when_enabled() {
 }
 
 /// Regression: a transaction carrying a nonzero lease must still apply with the
-/// tracer enabled. The scratch capture records the lease in the in-memory lease
-/// table (not covered by the savepoint); without restoring it the authoritative
-/// apply would reject the block as a duplicate lease.
+/// tracer enabled.
 #[test]
 fn group_tracer_does_not_poison_lease_table() {
     let a = Address([1u8; 32]);

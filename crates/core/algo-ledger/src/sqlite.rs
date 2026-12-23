@@ -2542,71 +2542,6 @@ impl AccountTotalsDelta {
     }
 }
 
-/// Whether the current `apply_block_with_delta` builder produces a
-/// `StateDelta` that is safe to cache and return through the REST
-/// `GET /v2/deltas/:round` endpoint for `block`. Consulted only by
-/// `apply_block_caching_delta`, i.e. the *sync* path
-/// (`bin/algod-rust/src/commands/sync.rs`) that replays blocks received
-/// from peers. The `--dev`-mode self-produced-block path
-/// (`bin/algod-rust/src/dev_producer.rs`) always runs `ApplyMode::Execute`
-/// to build the block in the first place, so it calls
-/// `SqliteLedger::cache_state_delta` directly with the real delta it
-/// already has in hand and never consults this gate at all.
-///
-/// `Pay` and `Keyreg` payloads touch only the account-base fields of the
-/// accounts already collected by `apply::collect_txn_addresses`, so they
-/// were always admitted. Issue #586 then made `app_resources` /
-/// `asset_resources` / `creatables` / `totals` real (previously
-/// `TODO(#190)`-stubbed) for `Acfg` / `Axfer` / `Afrz` / `Appl`'s
-/// **top-level** transaction fields (`apply.rs`'s step "2b"/"3b" resource-key
-/// collection) — issue #603 widens this gate to admit `Acfg` / `Axfer` /
-/// `Afrz` accordingly, since none of those three types can spawn inner
-/// transactions, so top-level-only resource-key collection is already
-/// complete for them.
-///
-/// `Appl` was excluded until issue #609: an approval program's `itxn_submit`
-/// can create/update/destroy assets and apps, transfer assets, and opt other
-/// accounts' apps in/out via *inner* transactions, and `apply.rs`'s
-/// resource-key collection originally only walked `block.payset` (top-level
-/// transactions), never inner transactions embedded in an `appl` call's
-/// `EvalDelta` — a real gap, not just an unexercised one (issue #604).
-/// Issue #604 closed that gap for [`crate::apply::apply_block_with_delta_mode`]
-/// (this gate's own consumer, via `apply_block_caching_delta` below) using a
-/// [`crate::recording_store::RecordingStore`] wrapper that records every
-/// account/resource mutation's pre-image as it happens, at any call depth —
-/// so resource-key collection no longer needs to know the keys up front.
-/// Issue #609 then fixed the *other* caller gated on this same predicate
-/// (`apply.rs`'s `Execute`-mode per-group delta capture, used by
-/// `TxnGroupDeltaTracer`) with an equivalent group-scoped `RecordingStore`
-/// wrap, and fixed `apply_block_caching_delta`'s "complete" branch to select
-/// `ApplyMode::Execute` (not the hard-coded `Replay` it used before) for a
-/// block containing an `appl` call — see [`block_has_app_call`]. With both
-/// gaps closed, `Appl` is now admitted here too.
-///
-/// `Hb` (heartbeat) is intentionally excluded: `apply::apply_heartbeat`
-/// mutates the heartbeat **target**'s `last_heartbeat`, but the target
-/// address isn't currently included in the diff's address set, so a
-/// heartbeat for an off-payset target would produce an incomplete `accts`
-/// delta. `Stpf` / `Unknown(_)` remain excluded — `state_proof_next` is
-/// still `TODO(#586)`-stubbed regardless of payset content.
-///
-/// See `apply_block_caching_delta` for the rest of the contract, including
-/// the per-field gaps that remain even on cached rounds (#190).
-pub(crate) fn block_state_delta_is_complete(block: &algo_types::Block) -> bool {
-    use algo_types::TxnType;
-    block.payset.iter().all(|stx| {
-        matches!(
-            stx.txn.txn_type,
-            TxnType::Pay
-                | TxnType::Keyreg
-                | TxnType::Acfg
-                | TxnType::Axfer
-                | TxnType::Afrz
-                | TxnType::Appl
-        )
-    })
-}
-
 /// Whether `block` contains any `appl` transaction (issue #574).
 ///
 /// Box create/put/replace/resize/splice/delete only ever happen inside AVM
@@ -3817,9 +3752,8 @@ impl SqliteLedger {
     /// this method's SQL transaction plus the in-memory `chain_snapshot` /
     /// `lease_snapshot` (the whole block); [`SqliteSnapshot`] SAVEPOINTs
     /// (`snapshot` / `restore_snapshot`, used by per-group and end-of-block
-    /// rollback inside a block); the shadow-execute `ChainFields` and the
-    /// scratch group-delta capture (scratch applies rolled back inside an open
-    /// block). Each restores only what it captured.
+    /// rollback inside a block); the shadow-execute `ChainFields`
+    /// (a scratch apply rolled back inside an open block). Each restores only what it captured.
     pub fn begin_block(&mut self) -> Result<(), AlgoError> {
         self.sync_tracker_level();
         // A legacy database missing its online-account history is upgraded
@@ -4314,45 +4248,6 @@ impl SqliteLedger {
         Some((results, more_data))
     }
 
-    /// Apply a block and, when safe, populate the in-memory delta cache as
-    /// a side effect.
-    ///
-    /// The cache is populated only when [`block_state_delta_is_complete`]
-    /// reports the block's payset is fully covered by the current
-    /// [`crate::apply::apply_block_with_delta_mode`] builder — practically
-    /// that means a payset of only `Pay` / `Keyreg` / `Acfg` / `Axfer` /
-    /// `Afrz` / `Appl` transactions (issue #609 widened this to admit
-    /// `Appl` once #604's `RecordingStore`-based inner-transaction fix
-    /// landed). Blocks that contain `Stpf` / `Hb` transactions (or any
-    /// unrecognized type) skip the delta build entirely — the REST endpoint
-    /// returns `NotFound` for those rounds, which is strictly preferable to
-    /// serving a known-incomplete `StateDelta` (`state_proof_next` is still
-    /// `TODO(#190)`-stubbed in the builder, and `Hb`'s target address isn't
-    /// covered by the diff's address set). This "complete" branch selects
-    /// [`crate::apply::ApplyMode::Execute`] (real AVM execution) instead of
-    /// the cheaper `Replay` mode whenever the block contains an `appl` call
-    /// — see [`block_has_app_call`] (issue #574) for why: box mutations
-    /// only happen inside AVM execution, and go-algorand's own
-    /// `EvalDelta`/`ApplyData` carries no box-content field for `Replay` to
-    /// fall back on. Of the uncached ("incomplete") blocks, one containing
-    /// an `appl` call similarly still runs `ApplyMode::Execute` rather than
-    /// the cheaper bare [`crate::apply::apply_block`] Replay path, for the
-    /// same box-correctness reason.
-    ///
-    /// **Known limitation even on cached rounds** (#190): a few
-    /// `StateDelta` fields are still unconditionally defaulted by
-    /// `apply_block_with_delta` regardless of payset content —
-    /// `totals` (zero), `prev_timestamp` (zero), and `state_proof_next`
-    /// (zero). Consumers that rely on these fields must wait for #190 to
-    /// land before trusting the response. The `accts` / `txids` /
-    /// `txleases` / `hdr` fields are computed correctly under the gating
-    /// rule above, which is the primary use case today (account-balance /
-    /// keyreg replay).
-    ///
-    /// The wider node-level apply driver
-    /// (`bin/algod-rust/src/commands/sync.rs`) calls this instead of the
-    /// bare `apply_block` so a node serving REST populates the cache as a
-    /// normal side effect of block application.
     /// Enable per-transaction-group delta tracking with the given lookback
     /// window, so the `GET /v2/deltas/txn/group/...` endpoints serve data
     /// instead of 501. Opt-in, matching go-algorand's configured tracer.
@@ -4401,117 +4296,30 @@ impl SqliteLedger {
             .and_then(|t| t.get_deltas_for_round(round).map(|g| g.to_vec()))
     }
 
-    /// Feed the per-group delta tracer on a scratch SAVEPOINT that is rolled
-    /// back, leaving every piece of ledger state exactly as it was.
-    pub(crate) fn scratch_capture_group_deltas(
-        &mut self,
-        block: &algo_types::Block,
-        tracer: &mut crate::txn_group_delta_tracer::TxnGroupDeltaTracer,
-    ) {
-        // The SQLite SAVEPOINT rolls back account/DB state, but the
-        // apply path also mutates in-memory ledger fields (the round
-        // counter, rewards state, reward addresses, protocol, txn counter, and
-        // lease table) that the savepoint does not cover. Save and
-        // restore exactly those (the same set `begin_block` snapshots) so the
-        // scratch capture leaves the ledger identical for the authoritative
-        // apply below.
-        let saved_chain = self.capture_chain_snapshot(true);
-        // The in-memory lease table is not covered by the savepoint
-        // either; without restoring it the authoritative apply below
-        // sees the scratch apply's leases as duplicates and rejects any
-        // block whose transactions carry a nonzero lease.
-        let saved_leases = self.lease_table.clone();
-        // Trie-tracking pre-mutations are an append-only in-memory log
-        // (cleared only at commit, which this path does not call), so the
-        // scratch apply's entries must be truncated away or they would be
-        // consumed by the authoritative commit's trie finalization.
-        let saved_pre_mutations_len = self.pre_mutations.len();
-        // Issue #523/#1521: the scratch apply's `set_account`/
-        // `remove_account` calls also accumulate into
-        // `pending_totals_delta`/`pending_online_touched`; without
-        // restoring them the authoritative apply below would
-        // double-count every account touched by the scratch run on
-        // top of its own. `snapshot`/`restore_snapshot` now save and
-        // restore both fields generically (see `SqliteSnapshot`), so
-        // no separate manual save/restore is needed here.
-        let sp = self.snapshot(&[]);
-        let _ = crate::apply::apply_block_capturing_group_deltas(self, block, tracer);
-        self.restore_snapshot(sp);
-        self.pre_mutations.truncate(saved_pre_mutations_len);
-
-        self.apply_chain_snapshot(saved_chain);
-        if self.lease_table.replace_with(saved_leases) {
-            tracing::error!(
-                "group-delta scratch apply found an open lease undo journal; rolled it back"
-            );
-        }
-    }
-
+    /// Apply `block`, keeping its state delta, and that of each of its groups if
+    /// asked to ([`Self::enable_group_delta_tracer`]).
     pub fn apply_block_caching_delta(
         &mut self,
         block: &algo_types::Block,
     ) -> Result<(), AlgoError> {
-        if block_state_delta_is_complete(block) {
-            let round = block.round.0;
-            // Feed the per-group delta tracer (opt-in) on a scratch SAVEPOINT
-            // that is rolled back, so the authoritative per-round commit below
-            // is unchanged. The Execute-mode group capture and the Replay-mode
-            // per-round delta both commit the block, so they cannot share one
-            // apply; the scratch apply keeps them independent.
-            if let Some(mut tracer) = self.group_delta_tracer.take() {
-                self.scratch_capture_group_deltas(block, &mut tracer);
-                self.group_delta_tracer = Some(tracer);
-            }
-            // Issue #609: this branch used to hard-code `ApplyMode::Replay`
-            // via `apply_block_with_delta` (never runs the AVM), which was
-            // safe only while `Appl` was excluded from
-            // `block_state_delta_is_complete` above. Now that `Appl` is
-            // admitted, mirror the "incomplete" branch's own
-            // `block_has_app_call` check below so a real `appl` call still
-            // runs through the AVM for real — otherwise box mutations
-            // (issue #574) would silently regress for exactly the blocks
-            // this widening was meant to newly support.
-            let mode = if block_has_app_call(block) {
-                crate::apply::ApplyMode::Execute
-            } else {
-                crate::apply::ApplyMode::Replay
-            };
-            // No payout check on a go devmode chain (issues #1803, #2105).
-            let check_payouts = !self.devmode_chain;
-            let delta =
-                crate::apply::apply_block_with_delta_mode_for(self, block, mode, check_payouts)?;
-            self.cache_state_delta(round, delta);
-            Ok(())
-        } else {
-            // Incomplete block: still advance the group window so stale deltas
-            // are evicted on schedule (the round itself stays unretained →
-            // endpoints report it unavailable).
-            if let Some(t) = self.group_delta_tracer.as_mut() {
-                t.advance(block.round.0);
-            }
-            // Payset contains a transaction type the builder doesn't yet
-            // fully cover. Leave the cache empty — the handler will return
-            // `NotFound` for this round rather than a partial delta. Still
-            // advance the rolling window so stale entries from earlier
-            // cached rounds are evicted on schedule even when long runs of
-            // unsupported blocks intervene.
-            //
-            // Issue #574: a block containing an `appl` call must still run
-            // the AVM for real (`ApplyMode::Execute`), or box mutations
-            // (create/put/replace/resize/splice/delete) are silently never
-            // applied to `LedgerStore` — see `block_has_app_call`'s doc
-            // comment for why `ApplyMode::Replay` can never observe them.
-            // Blocks with no `appl` transaction (Acfg/Axfer/Afrz/Stpf/Hb)
-            // cannot touch box storage, so they keep the cheaper Replay
-            // path. `apply_block_executing_app_calls_for` makes exactly that
-            // choice, honours the shadow-execute switch, and skips the payout
-            // check on a go devmode chain (issues #1803, #2105) -- the same
-            // entry point as the catchup / agreement commit.
-            let check_payouts = !self.devmode_chain;
-            crate::apply::apply_block_executing_app_calls_for(self, block, check_payouts)?;
-            self.delta_cache.advance(block.round.0);
-            Ok(())
-        }
+        let mut groups = self.group_delta_tracer.take();
+        // What a block of no application calls writes, its apply data says.
+        let mode = match groups.is_some() || block_has_app_call(block) {
+            true => crate::apply::ApplyMode::Execute,
+            false => crate::apply::ApplyMode::Replay,
+        };
+        // No payout check on a go devmode chain (issues #1803, #2105).
+        let check_payouts = !self.devmode_chain;
+        let delta = crate::apply::apply_block_with_delta_mode_for(
+            self,
+            block,
+            mode,
+            check_payouts,
+            groups.as_mut(),
+        );
+        self.group_delta_tracer = groups;
+        self.cache_state_delta(block.round.0, delta?);
+        Ok(())
     }
 
     /// Flush the block's accumulated `accounttotals` delta ([`AccountTotalsDelta`])
@@ -7199,10 +7007,7 @@ CREATE TABLE IF NOT EXISTS catchpointstateproofverification (
 /// transaction that touches an account and then fails a later check
 /// permanently double-counts into `accounttotals`. Restoring these two
 /// fields alongside the SAVEPOINT rollback closes that gap generically for
-/// every `restore_snapshot` call site (mirrors the manual save/restore the
-/// `group_delta_tracer` scratch-apply path already did locally around line
-/// 3358 for `pending_totals_delta` alone; that manual workaround becomes
-/// redundant once this snapshot/restore path covers it and is removed).
+/// every `restore_snapshot` call site.
 pub struct SqliteSnapshot {
     scope: SnapshotScope,
     totals_delta: AccountTotalsDelta,
@@ -9211,8 +9016,7 @@ impl LedgerStore for SqliteLedger {
         // scratch-apply time and must stay untouched.
         // The SAVEPOINT covers the SQL tables and `snapshot` the totals
         // delta; the lease table and the append-only trie pre-mutation log
-        // are in-memory only (same pair `apply_block_caching_delta`'s
-        // group-delta scratch apply restores by hand).
+        // are in-memory only.
         if !self.lease_table.try_begin_undo() {
             // A journal is already open (an earlier scratch apply never
             // restored). Opening a second would corrupt both: report the
@@ -13884,10 +13688,7 @@ mod tests {
     }
 
     /// Regression (TASK-257): enabling the per-group delta tracer must not
-    /// change the committed trie. The scratch capture appends trie
-    /// pre-mutations that the savepoint does not roll back; if they leaked they
-    /// would be consumed by the authoritative commit's `finalize_trie_updates`
-    /// and corrupt the root.
+    /// change the committed trie.
     #[test]
     fn group_tracer_does_not_leak_trie_pre_mutations() {
         use crate::store_trait::LedgerStore;
@@ -14000,9 +13801,7 @@ mod tests {
     /// which is the default) must still replicate box mutations from `appl`
     /// transactions.
     ///
-    /// Before the fix, `apply_block_caching_delta` routed any block whose
-    /// payset failed `block_state_delta_is_complete` (which excludes `Appl`
-    /// among other types) to the bare `apply_block` helper -- always
+    /// Before the fix, `apply_block_caching_delta` applied such a block with
     /// `ApplyMode::Replay`. Replay mode never runs the AVM, so it never
     /// reaches the box-mutation call sites in `avm_context.rs`; a normally
     /// synced node would silently never see this `box_put`, even though the
@@ -14111,17 +13910,6 @@ mod tests {
     /// `StateDelta.creatables` too -- for a normally-synced `Appl` block
     /// whose approval program issues an inner `acfg` (asset create) via
     /// `itxn_submit`.
-    ///
-    /// Before this fix, `block_state_delta_is_complete` excluded any block
-    /// containing an `Appl` transaction (issue #604's still-open inner-txn
-    /// resource-collection gap), so this round would never be cached at
-    /// all -- `get_cached_state_delta` would return `None` and
-    /// `GET /v2/deltas/{round}` would report `NotFound`, even though #604
-    /// had already fixed `apply_block_with_delta_mode_and_apply_data`
-    /// itself to correctly attribute the inner-created asset. Confirms both
-    /// halves of #609's fix: the gate now admits `Appl`, and the
-    /// "complete" branch runs `ApplyMode::Execute` (not the hard-coded
-    /// `Replay` it used before) so the inner `itxn_submit` actually runs.
     #[test]
     fn apply_block_caching_delta_caches_full_delta_for_appl_with_inner_acfg() {
         use algo_types::{AppParams, Block, SignedTransaction, StateSchema, Transaction};
@@ -14216,24 +14004,15 @@ mod tests {
             ..Block::default()
         });
 
-        // Precondition: the widened gate must admit this payset.
-        assert!(
-            block_state_delta_is_complete(&block),
-            "Appl block must pass the widened #609 gate"
-        );
-
         // This is exactly what `commands/sync.rs`'s default (non-
         // `--avm-execute`) branch calls per received block.
         ledger.begin_block().unwrap();
         ledger.apply_block_caching_delta(&block).unwrap();
         ledger.commit_block().unwrap();
 
-        let delta = ledger.get_cached_state_delta(1).unwrap_or_else(|| {
-            panic!(
-                "round 1 must now be cached (Appl is admitted by the widened gate); \
-                 GET /v2/deltas/1 would incorrectly report NotFound otherwise"
-            )
-        });
+        let delta = ledger
+            .get_cached_state_delta(1)
+            .unwrap_or_else(|| panic!("round 1 must be cached"));
 
         // Confirm the mutation itself really happened.
         let created_asset_id = *ledger
@@ -14278,15 +14057,8 @@ mod tests {
         );
     }
 
-    /// TDD regression for issue #609's other gap: the per-group delta
-    /// tracer (`TxnGroupDeltaTracer`, opt-in via `enable_group_delta_tracer`)
-    /// is gated on the same `block_state_delta_is_complete` predicate as
-    /// `apply_block_caching_delta`, but its own account-address collection
-    /// (`apply::collect_txn_addresses`) never recursed into inner
-    /// transactions. An account only ever touched by an `appl` call's
-    /// `itxn_submit` (never named in the outer transaction's own fields)
-    /// must still appear in the group's recorded `accts` diff, not be
-    /// silently dropped.
+    /// An account that only an inner transaction of an application call touches
+    /// is in the delta of its group (issue #609).
     #[test]
     fn group_delta_tracer_captures_inner_txn_only_touched_account_for_appl() {
         use algo_types::{AppParams, Block, SignedTransaction, StateSchema, Transaction};
@@ -14410,12 +14182,9 @@ mod tests {
             "inner itxn_submit payment must have landed"
         );
 
-        let group_delta = ledger.txn_group_delta_for_id(&tid).unwrap_or_else(|| {
-            panic!(
-                "group delta must be retained for this Appl round now that the \
-                 widened gate admits it"
-            )
-        });
+        let group_delta = ledger
+            .txn_group_delta_for_id(&tid)
+            .unwrap_or_else(|| panic!("group delta must be retained"));
         assert!(
             group_delta
                 .accts
@@ -14666,102 +14435,6 @@ mod tests {
         ledger.rollback_block().unwrap();
         let root_after_rollback = ledger.trie.as_mut().unwrap().root_hash().unwrap();
         assert_eq!(root_after_commit, root_after_rollback);
-    }
-
-    /// PLAN-36 TASK-128 / issue #603 / issue #609: the payset-completeness
-    /// gate that controls whether `apply_block_caching_delta` caches a
-    /// delta. Pay / Keyreg / Acfg / Axfer / Afrz / Appl blocks (including
-    /// the empty-payset case) pass; `Stpf` / `Hb`, or an `Unknown(_)`
-    /// fallback — fails the gate so the REST endpoint stays at
-    /// `NotFound` rather than serving a known-incomplete delta. `Appl` was
-    /// excluded until issue #609 because its resource-key collection didn't
-    /// recurse into inner transactions (issue #604); now that #604's
-    /// `RecordingStore`-based fix covers both `apply_block_with_delta_mode`
-    /// callers, `Appl` is admitted too. `Hb` is excluded because the
-    /// heartbeat target address isn't included in the diff's address set
-    /// (see `block_state_delta_is_complete`).
-    #[test]
-    fn test_block_state_delta_is_complete_gate() {
-        use algo_types::{Block, SignedTransaction, Transaction, TxnType};
-
-        fn block_with_types(types: &[TxnType]) -> Block {
-            Block {
-                payset: types
-                    .iter()
-                    .map(|t| SignedTransaction {
-                        txn: Transaction {
-                            txn_type: t.clone(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    })
-                    .collect(),
-                ..Block::default()
-            }
-        }
-
-        // Empty payset is trivially "delta-complete".
-        assert!(block_state_delta_is_complete(&block_with_types(&[])));
-        // Pure Pay / Keyreg / Acfg / Axfer / Afrz payloads pass (issue
-        // #603 widened the gate to admit the latter three now that #586
-        // makes their top-level resource-key collection complete).
-        assert!(block_state_delta_is_complete(&block_with_types(&[
-            TxnType::Pay
-        ])));
-        assert!(block_state_delta_is_complete(&block_with_types(&[
-            TxnType::Pay,
-            TxnType::Keyreg,
-        ])));
-        assert!(block_state_delta_is_complete(&block_with_types(&[
-            TxnType::Acfg,
-            TxnType::Axfer,
-            TxnType::Afrz,
-        ])));
-        assert!(block_state_delta_is_complete(&block_with_types(&[
-            TxnType::Pay,
-            TxnType::Keyreg,
-            TxnType::Acfg,
-            TxnType::Axfer,
-            TxnType::Afrz,
-        ])));
-        // Issue #609: `Appl` is now admitted -- #604 fixed the resource-key
-        // collection gap (inner transactions recursed into via
-        // `RecordingStore`'s `touches`), and `apply_block_caching_delta`'s
-        // "complete" branch now selects `ApplyMode::Execute` for a block
-        // containing an `appl` call, so kv_mods/app_resources/
-        // asset_resources/creatables are all correctly populated for a
-        // normally-synced Appl block too.
-        assert!(block_state_delta_is_complete(&block_with_types(&[
-            TxnType::Appl
-        ])));
-        assert!(block_state_delta_is_complete(&block_with_types(&[
-            TxnType::Pay,
-            TxnType::Appl,
-            TxnType::Acfg,
-        ])));
-
-        // Any other transaction type still fails the gate. `Hb` is excluded
-        // because `apply::collect_txn_addresses` does not include the
-        // heartbeat target — the resulting `accts` diff would be incomplete
-        // for off-payset targets.
-        for unsupported in [
-            TxnType::Stpf,
-            TxnType::Hb,
-            TxnType::Unknown(String::new()),
-            TxnType::Unknown("future-type".into()),
-        ] {
-            assert!(
-                !block_state_delta_is_complete(&block_with_types(std::slice::from_ref(
-                    &unsupported
-                ))),
-                "expected gate to reject {unsupported:?}"
-            );
-            // Single bad txn taints an otherwise-pure block.
-            assert!(
-                !block_state_delta_is_complete(&block_with_types(&[TxnType::Pay, unsupported,])),
-                "mixed payset should fail the gate"
-            );
-        }
     }
 
     /// PLAN-36 TASK-128: `cache_state_delta` / `get_cached_state_delta`
@@ -18083,21 +17756,6 @@ mod tests {
         l.rollback_block().unwrap();
         assert!(l.delta_cache.get(1).is_none());
         assert!(!l.group_delta_tracer.as_ref().unwrap().has_round(1));
-    }
-
-    #[test]
-    fn scratch_group_delta_capture_leaves_the_protocol_and_chain_fields_unchanged() {
-        let mut l = SqliteLedger::open_in_memory().unwrap();
-        l.begin_block().unwrap();
-        let before = chain_fields(&l);
-        assert_eq!(before.7, "", "fresh ledger has no live protocol yet");
-        // The block's apply sets the live protocol to the block's protocol;
-        // the scratch capture must undo that along with the other fields.
-        let b = trivial_block(1, 9);
-        let mut tracer = crate::txn_group_delta_tracer::TxnGroupDeltaTracer::new(8);
-        l.scratch_capture_group_deltas(&b, &mut tracer);
-        assert_eq!(chain_fields(&l), before);
-        l.rollback_block().unwrap();
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //! protocol versions: the failure text, or the ApplyData and the resources a
 //! permissive simulation adds (`tools/apply-oracle`, which documents the rows).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
 
 use algo_ledger::apply::{apply_block, apply_block_capturing_apply_data, ApplyData, ApplyMode};
@@ -19,7 +19,8 @@ use algo_ledger::simulation::trace::UnnamedResourcesAccessed;
 use algo_ledger::simulation::{SimulationRequest, Simulator};
 use algo_ledger::sqlite::SqliteLedger;
 use algo_ledger::LedgerStore;
-use algo_types::{AccountData, AccountStatus, Address, Block, Round, SignedTransaction};
+use algo_types::genesis_restore::GenesisRestoreRule;
+use algo_types::{AccountData, AccountStatus, Address, Block, Digest, Round, SignedTransaction};
 use algo_validate::overspend::format_account_data;
 use flate2::read::GzDecoder;
 use serde::Deserialize;
@@ -132,7 +133,7 @@ fn seed_in(go: &GoLedger, empty: SqliteLedger) -> (SqliteLedger, Block) {
         store.set_fee_sink(block.fee_sink);
         store.set_rewards_pool(block.rewards_pool);
         store.begin_block().unwrap();
-        apply_block(&mut store, &block).unwrap();
+        apply_block_capturing_apply_data(&mut store, &block, ApplyMode::Execute).unwrap();
         store.commit_block().unwrap();
         last = block;
     }
@@ -441,6 +442,170 @@ fn balances_move_as_in_go() {
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// A block, and what go says that it and each of its groups changes.
+#[derive(Deserialize)]
+struct GoDelta {
+    #[serde(default)]
+    name: String,
+    block: String,
+    /// Whether the next block is evaluated on top of it.
+    #[serde(default)]
+    added: bool,
+    /// Whether go puts the application resources in another order each time.
+    #[serde(default)]
+    any_order: bool,
+    delta: String,
+    groups: Vec<String>,
+}
+
+/// Where two encoded deltas differ. The records of a list are compared by what
+/// each is about, and then their order.
+fn delta_differences(at: &str, rust: &rmpv::Value, go: &rmpv::Value, out: &mut Vec<String>) {
+    use rmpv::Value;
+    fn text(v: &Value) -> String {
+        match v {
+            Value::Binary(b) => hex::encode(b),
+            Value::Map(entries) => {
+                let fields: BTreeMap<_, _> =
+                    entries.iter().map(|(k, v)| (text(k), text(v))).collect();
+                format!("{fields:?}")
+            }
+            other => format!("{other}"),
+        }
+    }
+    let fields = |v: &Value| -> Option<Vec<(String, Value)>> {
+        match v {
+            Value::Map(entries) => {
+                Some(entries.iter().map(|(k, v)| (text(k), v.clone())).collect())
+            }
+            Value::Array(records) => records
+                .iter()
+                .map(|r| {
+                    let r = r.as_map()?;
+                    let of = |key| r.iter().find(|(k, _)| k.as_str() == Some(key));
+                    let (addr, aidx) = (&of("Addr")?.1, of("Aidx").map(|(_, id)| text(id)));
+                    let key = format!("{} {}", &text(addr)[..8], aidx.unwrap_or_default());
+                    Some((key, Value::Map(r.clone())))
+                })
+                .collect(),
+            _ => None,
+        }
+    };
+    if let (Some(rust_fields), Some(go_fields)) = (fields(rust), fields(go)) {
+        let order = |fields: &[(String, Value)]| -> Vec<String> {
+            fields.iter().map(|(key, _)| key.clone()).collect()
+        };
+        let (rust_order, go_order) = (order(&rust_fields), order(&go_fields));
+        let rust_fields: BTreeMap<_, _> = rust_fields.into_iter().collect();
+        let go_fields: BTreeMap<_, _> = go_fields.into_iter().collect();
+        let keys: BTreeSet<&String> = rust_fields.keys().chain(go_fields.keys()).collect();
+        for key in keys {
+            let at = format!("{at}/{key}");
+            match (rust_fields.get(key), go_fields.get(key)) {
+                (Some(rust), Some(go)) => delta_differences(&at, rust, go, out),
+                (Some(rust), None) => out.push(format!("{at}: only rust {}", text(rust))),
+                (_, go) => out.push(format!("{at}: only go {}", go.map(text).unwrap())),
+            }
+        }
+        if rust.is_array() && rust_order != go_order {
+            out.push(format!("{at}: order: rust {rust_order:?} go {go_order:?}"));
+        }
+    } else if rust != go {
+        out.push(format!("{at}: rust {} go {}", text(rust), text(go)));
+    }
+}
+
+/// The delta of each block, and of each of its groups, from a node that keeps
+/// those of groups and from one that does not.
+#[test]
+fn state_deltas_are_as_in_go() {
+    let rows: Box<dyn BufRead> = match std::env::var_os("DELTAS_GO") {
+        Some(path) => Box::new(BufReader::new(std::fs::File::open(path).unwrap())),
+        None => Box::new(BufReader::new(GzDecoder::new(
+            &include_bytes!("fixtures/deltas_go.jsonl.gz")[..],
+        ))),
+    };
+    let tree = |bytes: &[u8]| rmpv::decode::read_value(&mut &bytes[..]).unwrap();
+    let from_go = |hex: &str| tree(&hex::decode(hex).unwrap());
+    let mut ledger = None;
+    let (mut n, mut random, mut wrong) = (0, 0, 0);
+    for row in rows.lines().map(Result::unwrap) {
+        if row.starts_with(r#"{"ledger""#) {
+            let go = serde_json::from_str::<GoLedger>(&row).unwrap();
+            let (plain, _) = seed(&go);
+            let (mut tracing, _) = seed(&go);
+            tracing.enable_group_delta_tracer(8);
+            ledger = Some((go.ledger, [plain, tracing]));
+            continue;
+        }
+        let (proto, stores) = ledger.as_mut().unwrap();
+        let go: GoDelta = serde_json::from_str(&row).unwrap();
+        let block = algo_codec::decode_block(&hex::decode(&go.block).unwrap()).unwrap();
+        let params = algo_types::consensus_params_for_version(&block.current_protocol).unwrap();
+        let rule = GenesisRestoreRule::for_params(&params, &block);
+        // The ids of each group: those of its transactions, and its own.
+        let mut groups: Vec<([u8; 32], Vec<Digest>)> = Vec::new();
+        for (stx, id) in block
+            .payset
+            .iter()
+            .zip(algo_codec::block_txids_with_rule(&block, &rule))
+        {
+            let group = stx.txn.group;
+            match groups.last_mut() {
+                Some((last, ids)) if group != [0; 32] && *last == group => ids.push(id),
+                _ => groups.push((group, vec![id])),
+            }
+        }
+        assert_eq!(groups.len(), go.groups.len());
+        let mut out = Vec::new();
+        for store in stores {
+            let traced = store.group_delta_tracer_enabled();
+            store.set_fee_sink(block.fee_sink);
+            store.set_rewards_pool(block.rewards_pool);
+            store.begin_block().unwrap();
+            store.apply_block_caching_delta(&block).unwrap();
+            match store.get_cached_state_delta(block.round.0) {
+                Some(delta) => {
+                    let rust = algo_codec::to_vec_named_str_preserving(&delta).unwrap();
+                    let at = if traced { "" } else { "untraced" };
+                    delta_differences(at, &tree(&rust), &from_go(&go.delta), &mut out);
+                }
+                None => out.push("no delta".to_string()),
+            }
+            for (i, (of_go, (group, ids))) in go.groups.iter().zip(&groups).enumerate() {
+                let own = (*group != [0; 32]).then_some(Digest(*group));
+                for (j, id) in ids.iter().chain(&own).enumerate() {
+                    let at = format!("group {i} by id {j}: ");
+                    match store.txn_group_delta_for_id(id) {
+                        Some(delta) if traced => {
+                            let rust = algo_codec::to_vec_named_str_preserving(&delta).unwrap();
+                            delta_differences(&at, &tree(&rust), &from_go(of_go), &mut out);
+                        }
+                        None if !traced => {}
+                        delta => out.push(format!("{at}{}", delta.is_some())),
+                    }
+                }
+            }
+            match go.added {
+                true => store.commit_block().unwrap(),
+                false => store.rollback_block().unwrap(),
+            }
+        }
+        n += 1;
+        if go.any_order {
+            random += 1;
+            out.retain(|d| !d.contains(r#""AppResources": order: "#));
+        }
+        if !out.is_empty() {
+            wrong += 1;
+            println!("@@ {proto} {} {}", go.name, block.round.0);
+            out.iter().for_each(|d| println!("  {d}"));
+        }
+    }
+    assert_eq!(wrong, 0, "of {n}");
+    assert!(n > 500 && random < 30, "{random} of {n}");
 }
 
 /// A row with go's `failed` is refused: there is none.

@@ -30,8 +30,8 @@ use algo_avm::tracer::EvalTracer;
 use algo_error::AlgoError;
 use algo_types::consensus::{consensus_params_for_version, ConsensusParams};
 use algo_types::{
-    AccountData, AccountStatus, Address, AppLocalState, AppParams, AssetHolding, AssetParams,
-    AssetParamsRecord, Block, Round, SignedTransaction, TealValue,
+    AccountData, AccountStatus, Address, AppLocalState, AppParams, AssetHolding, AssetParamsRecord,
+    Block, Round, SignedTransaction, TealValue,
 };
 use sha2::{Digest, Sha512_256};
 
@@ -39,11 +39,6 @@ use crate::avm_context::LedgerAvmContext;
 use crate::eval_compare::{EvalDeltaMismatchDetail, EvalDeltaStats, FieldMismatch};
 use crate::eval_delta::{apply_eval_delta, parse_eval_delta};
 use crate::rewards::{apply_rewards, balance_with_rewards};
-
-/// Box-modification deltas accumulated during a block apply, keyed by the
-/// raw KV-store key bytes (`make_box_key`). See [`apply_block_with_delta_mode`]
-/// and [`crate::state_delta::StateDelta::kv_mods`] (issue #570).
-pub type KvModsMap = std::collections::HashMap<Vec<u8>, crate::state_delta::KvValueDelta>;
 
 /// Results of applying a transaction, capturing all side-effect data.
 ///
@@ -192,12 +187,6 @@ pub struct ApplyContext {
     ///
     /// The caller `take`s it, so that it never reaches a later transaction.
     pub failed_apply_data: Cell<Option<ApplyData>>,
-    /// Shared per-round box-modification recorder for `StateDelta.kv_mods`
-    /// (issue #570). Only set (by [`apply_block_with_delta_mode`]) when the
-    /// caller runs in [`ApplyMode::Execute`] and wants box deltas back —
-    /// `Replay` mode never mutates box storage (box mutations only happen
-    /// inside AVM execution), so there is nothing to record there.
-    pub kv_mods_recorder: Option<crate::avm_context::KvModsRecorder>,
     /// This apply's own top-level AVM time accumulator (issue #1815). Both
     /// the approval and the ClearState call sites time into it through
     /// `follow_timing::AvmTimer`; the apply entry point publishes the total
@@ -259,7 +248,6 @@ impl ApplyContext {
             consensus: ConsensusParams::default(),
             avm_overrides: AvmEvalOverrides::default(),
             failed_apply_data: Cell::new(None),
-            kv_mods_recorder: None,
             avm_timing: Default::default(),
         }
     }
@@ -286,9 +274,6 @@ impl ApplyContext {
         if let Some(capacity) = &self.avm_overrides.unnamed_capacity {
             avm_ctx.enable_unnamed_capacity_tracking(capacity.clone());
         }
-        if let Some(recorder) = &self.kv_mods_recorder {
-            avm_ctx.kv_mods_recorder = Some(recorder.clone());
-        }
     }
 }
 
@@ -300,16 +285,7 @@ pub fn apply_block<L: crate::store_trait::LedgerStore>(
     store: &mut L,
     block: &Block,
 ) -> Result<(), AlgoError> {
-    apply_block_impl(
-        store,
-        block,
-        ApplyMode::Replay,
-        false,
-        None,
-        None,
-        None,
-        None,
-    )
+    apply_block_impl(store, block, ApplyMode::Replay, false, None, None, None)
 }
 
 /// Whether `block` contains any top-level `appl` transaction.
@@ -407,6 +383,7 @@ pub fn apply_block_with_delta_mode_for<L: crate::store_trait::LedgerStore>(
     block: &Block,
     mode: ApplyMode,
     check_payouts: bool,
+    group_deltas: Option<&mut crate::txn_group_delta_tracer::TxnGroupDeltaTracer>,
 ) -> Result<crate::state_delta::StateDelta, AlgoError> {
     let (delta, _apply_data) = apply_block_with_delta_mode_and_apply_data(
         store,
@@ -414,6 +391,7 @@ pub fn apply_block_with_delta_mode_for<L: crate::store_trait::LedgerStore>(
         mode,
         DeltaApplyOptions {
             validate_payouts: check_payouts,
+            group_deltas,
             ..DeltaApplyOptions::default()
         },
     )?;
@@ -448,7 +426,6 @@ pub fn apply_block_checking_payouts<L: crate::store_trait::LedgerStore>(
         None,
         None,
         None,
-        None,
         false,
         Some(&mut probe),
     )
@@ -462,7 +439,7 @@ pub fn apply_block_with_mode<L: crate::store_trait::LedgerStore>(
     block: &Block,
     mode: ApplyMode,
 ) -> Result<(), AlgoError> {
-    apply_block_impl(store, block, mode, false, None, None, None, None)
+    apply_block_impl(store, block, mode, false, None, None, None)
 }
 
 /// Apply a full block to the ledger state with validation enabled.
@@ -474,38 +451,7 @@ pub fn apply_block_validating<L: crate::store_trait::LedgerStore>(
     store: &mut L,
     block: &Block,
 ) -> Result<(), AlgoError> {
-    apply_block_impl(
-        store,
-        block,
-        ApplyMode::Replay,
-        true,
-        None,
-        None,
-        None,
-        None,
-    )
-}
-
-/// Apply a full block (Execute mode) while capturing per-transaction-group
-/// state deltas into `group_deltas`, for the `GET /v2/deltas/txn/group/...`
-/// endpoints. The tracer records each group's delta indexed by every txn ID and
-/// the group ID, within its rolling lookback window. Behaves like
-/// [`apply_block_with_mode`] with [`ApplyMode::Execute`] otherwise.
-pub fn apply_block_capturing_group_deltas<L: crate::store_trait::LedgerStore>(
-    store: &mut L,
-    block: &Block,
-    group_deltas: &mut crate::txn_group_delta_tracer::TxnGroupDeltaTracer,
-) -> Result<(), AlgoError> {
-    apply_block_impl(
-        store,
-        block,
-        ApplyMode::Execute,
-        false,
-        None,
-        Some(group_deltas),
-        None,
-        None,
-    )
+    apply_block_impl(store, block, ApplyMode::Replay, true, None, None, None)
 }
 
 /// Apply `block` in `mode`, returning the per-transaction [`ApplyData`] in
@@ -521,7 +467,7 @@ pub fn apply_block_capturing_apply_data<L: crate::store_trait::LedgerStore>(
     mode: ApplyMode,
 ) -> Result<Vec<ApplyData>, AlgoError> {
     let mut out = Vec::with_capacity(block.payset.len());
-    apply_block_impl(store, block, mode, false, None, None, Some(&mut out), None)?;
+    apply_block_impl(store, block, mode, false, None, None, Some(&mut out))?;
     Ok(out)
 }
 
@@ -559,143 +505,10 @@ pub fn apply_block_capturing_probe_output<L: crate::store_trait::LedgerStore>(
         None,
         None,
         Some(&mut out),
-        None,
         false,
         Some(&mut probe),
     )?;
     Ok((out, probe.out))
-}
-
-/// Build a `StateDelta` balance record from an account's post-state, matching
-/// the field mapping in [`apply_block_with_delta`] and the per-group capture in
-/// [`apply_block_impl`].
-fn balance_record_for(
-    addr: &Address,
-    ad: &algo_types::AccountData,
-) -> crate::state_delta::BalanceRecord {
-    use crate::state_delta::{AccountBaseData, BalanceRecord, LedgercoreAccountData, VotingData};
-    let voting = VotingData {
-        vote_id: ad.vote_id.unwrap_or([0u8; 32]),
-        selection_id: ad.selection_id.unwrap_or([0u8; 32]),
-        state_proof_id: ad.state_proof_id.unwrap_or([0u8; 64]),
-        vote_first_valid: Round(ad.vote_first_valid),
-        vote_last_valid: Round(ad.vote_last_valid),
-        vote_key_dilution: ad.vote_key_dilution,
-    };
-    let base = AccountBaseData {
-        status: ad.status as u64,
-        micro_algos: ad.micro_algos,
-        rewards_base: ad.rewards_base,
-        rewarded_micro_algos: ad.rewarded_micro_algos,
-        auth_addr: ad.auth_addr.unwrap_or(Address::ZERO),
-        incentive_eligible: ad.incentive_eligible,
-        total_app_schema: ad.total_app_schema.clone(),
-        total_extra_app_pages: ad.total_extra_app_pages,
-        total_app_params: ad.total_created_apps,
-        total_app_local_states: ad.total_apps_opted_in,
-        total_asset_params: ad.total_created_assets,
-        total_assets: ad.total_assets_opted_in,
-        total_boxes: ad.total_boxes,
-        total_box_bytes: ad.total_box_bytes,
-        last_proposed: Round(ad.last_proposed),
-        last_heartbeat: Round(ad.last_heartbeat),
-    };
-    BalanceRecord {
-        addr: *addr,
-        account_data: LedgercoreAccountData { base, voting },
-    }
-}
-
-/// Convert the ledger's `AssetParams` (asset-config transaction payload
-/// shape) into the `StateDelta` wire record (`crate::state_delta::
-/// AssetParamsRecord`, go's `basics.AssetParams`). Field-for-field copy;
-/// the two types differ only in that the ledger type uses `Option<Address>`
-/// for role addresses (matching itxn-field semantics, see `apply_acfg`)
-/// while the wire record uses the plain zero-address per go's own
-/// `basics.AssetParams` (issue #579).
-fn asset_params_record(p: &AssetParams) -> crate::state_delta::AssetParamsRecord {
-    crate::state_delta::AssetParamsRecord {
-        total: p.total,
-        decimals: p.decimals,
-        default_frozen: p.default_frozen,
-        unit_name: p.unit_name.clone(),
-        asset_name: p.asset_name.clone(),
-        url: p.url.clone(),
-        metadata_hash: p.metadata_hash,
-        manager: p.manager.unwrap_or(Address::ZERO),
-        reserve: p.reserve.unwrap_or(Address::ZERO),
-        freeze: p.freeze.unwrap_or(Address::ZERO),
-        clawback: p.clawback.unwrap_or(Address::ZERO),
-    }
-}
-
-/// Convert the ledger's `AssetHolding` into the `StateDelta` wire record.
-fn asset_holding_record(h: &AssetHolding) -> crate::state_delta::AssetHoldingRecord {
-    crate::state_delta::AssetHoldingRecord {
-        amount: h.amount,
-        frozen: h.frozen,
-    }
-}
-
-/// Convert the ledger's `AppParams` into the `StateDelta` wire record
-/// (`crate::state_delta::AppParamsRecord`, go's `basics.AppParams`).
-///
-/// Issue #602: `algo_types::AppParams` now tracks real `version`/
-/// `size_sponsor` values (set at app-create/update apply time in
-/// `create_application`/`apply_appl_on_completion`), so both are threaded
-/// through here instead of being hard-coded to zero.
-fn app_params_record(p: &AppParams) -> crate::state_delta::AppParamsRecord {
-    crate::state_delta::AppParamsRecord {
-        approval_program: p.approval_program.clone(),
-        clear_state_program: p.clear_state_program.clone(),
-        global_state: teal_kv_to_record_map(&p.global_state),
-        local_state_schema: p.local_state_schema.clone(),
-        global_state_schema: p.global_state_schema.clone(),
-        extra_program_pages: p.extra_program_pages,
-        version: p.version,
-        size_sponsor: p.size_sponsor,
-        foreign_box_reads: p.foreign_box_reads,
-        family_box_access: p.family_box_access,
-    }
-}
-
-/// Convert the ledger's `AppLocalState` into the `StateDelta` wire record.
-fn app_local_state_record(s: &AppLocalState) -> crate::state_delta::AppLocalStateRecord {
-    crate::state_delta::AppLocalStateRecord {
-        schema: s.schema.clone(),
-        key_value: teal_kv_to_record_map(&s.key_value),
-    }
-}
-
-/// Convert a `TealValue` key-value map (global or local state) into the
-/// `StateDelta` wire shape.
-fn teal_kv_to_record_map(
-    kv: &std::collections::BTreeMap<Vec<u8>, algo_types::TealValue>,
-) -> std::collections::HashMap<Vec<u8>, crate::state_delta::TealValueRecord> {
-    use crate::state_delta::TealValueRecord;
-    let record = |value: &algo_types::TealValue| match value {
-        algo_types::TealValue::Bytes(bytes) => TealValueRecord {
-            value_type: 1,
-            bytes: bytes.clone(),
-            uint: 0,
-        },
-        algo_types::TealValue::Uint(uint) => TealValueRecord {
-            value_type: 2,
-            bytes: Vec::new(),
-            uint: *uint,
-        },
-    };
-    kv.iter().map(|(k, v)| (k.clone(), record(v))).collect()
-}
-
-/// Compute a transaction's ID: `SHA-512/256("TX" || canonical(txn))`.
-fn transaction_id(txn: &algo_types::Transaction) -> algo_types::Digest {
-    let canonical = algo_codec::canonical_encode_transaction(txn);
-    let mut hasher = Sha512_256::new();
-    hasher.update(b"TX");
-    hasher.update(&canonical);
-    let hash: [u8; 32] = hasher.finalize().into();
-    algo_types::Digest(hash)
 }
 
 /// Apply a full block and return the resulting [`StateDelta`], using
@@ -710,10 +523,6 @@ pub fn apply_block_with_delta<L: crate::store_trait::LedgerStore>(
 }
 
 /// Apply a full block and return the resulting [`StateDelta`].
-///
-/// Wraps [`apply_block_impl`]: snapshots pre-state for all addresses
-/// referenced in the payset (and end-of-block participation lists), applies
-/// the block, then diffs pre vs post state to build the delta.
 ///
 /// `mode` controls how the block is applied. `Replay` (the historical
 /// default, still what [`apply_block_with_delta`] uses) never runs the AVM,
@@ -776,15 +585,6 @@ pub fn apply_generated_block_capturing_apply_data_with_delta_or_failed_txn<
 /// issue #581) doesn't have to apply the block a second time to also get a
 /// fully-populated `StateDelta`.
 ///
-/// The returned `StateDelta` has the same field coverage as
-/// [`apply_block_with_delta_mode`]: `Accts` (base account data only, no
-/// per-resource deltas), `Txids`, `Txleases`, `Hdr`, and `KvMods` (real box
-/// deltas under `Execute` mode) are populated; `Accts.AppResources`/
-/// `AssetResources`, `Creatables`, `Totals`, and `StateProofNext` stay at
-/// their zero values — computing those is tracked separately in #586, not
-/// something this function (or issue #581's dev-mode caching fix) is
-/// responsible for.
-///
 /// It applies a block the node generated (the dev-mode producer): go's dev
 /// block comes out of a Generate + Validate evaluator
 /// (`AssembleDevModeBlock`), so go's `Alive`, `checkDup` and authorizer run
@@ -803,7 +603,7 @@ pub fn apply_generated_block_capturing_apply_data_with_delta<L: crate::store_tra
 /// apply itself.
 #[derive(Default)]
 struct DeltaApplyOptions<'a> {
-    /// Return the per-transaction `ApplyData` (always captured internally).
+    /// Return the per-transaction `ApplyData`.
     capture_apply_data: bool,
     /// Run go's `validateForPayouts` (a certified block from the network).
     validate_payouts: bool,
@@ -812,6 +612,8 @@ struct DeltaApplyOptions<'a> {
     check_dup: bool,
     /// Receives the payset index of the failing transaction, if any.
     failed_txn_out: Option<&'a mut Option<usize>>,
+    /// Also receives the delta of each group ([`ApplyMode::Execute`] only).
+    group_deltas: Option<&'a mut crate::txn_group_delta_tracer::TxnGroupDeltaTracer>,
 }
 
 fn apply_block_with_delta_mode_and_apply_data<L: crate::store_trait::LedgerStore>(
@@ -820,219 +622,16 @@ fn apply_block_with_delta_mode_and_apply_data<L: crate::store_trait::LedgerStore
     mode: ApplyMode,
     options: DeltaApplyOptions<'_>,
 ) -> Result<(crate::state_delta::StateDelta, Vec<ApplyData>), AlgoError> {
-    let DeltaApplyOptions {
-        capture_apply_data,
-        validate_payouts,
-        check_dup,
-        failed_txn_out,
-    } = options;
-    use std::collections::{HashMap, HashSet};
+    let previous = block.round.0.checked_sub(1);
+    let previous = previous.map(|round| store.get_block_header(round));
+    let prev_timestamp = previous.transpose()?.flatten().map_or(0, |h| h.timestamp);
 
-    use crate::state_delta::{
-        AccountBaseData, AccountDeltas, BalanceRecord, IncludedTransactions, LedgercoreAccountData,
-        StateDelta, Txlease, VotingData,
-    };
-
-    // ── 1. Collect all addresses referenced in the payset ──────────
-    let mut addrs = HashSet::new();
-    for stx in &block.payset {
-        collect_txn_addresses(&stx.txn, &mut addrs);
-    }
-    // End-of-block participation accounts.
-    if let Some(ref expired) = block.expired_participation_accounts {
-        for a in expired {
-            addrs.insert(*a);
-        }
-    }
-    if let Some(ref absent) = block.absent_participation_accounts {
-        for a in absent {
-            addrs.insert(*a);
-        }
-    }
-    // Always include fee sink and rewards pool.
-    addrs.insert(block.fee_sink);
-    addrs.insert(block.rewards_pool);
-
-    // ── 2. Snapshot pre-state for all collected addresses ──────────
-    let mut addr_list: Vec<Address> = addrs.iter().copied().collect();
-    let mut pre_accounts: HashMap<Address, Option<algo_types::AccountData>> = HashMap::new();
-    for addr in &addr_list {
-        pre_accounts.insert(*addr, store.get_account(addr));
-    }
-    // TODO(#190): prev_timestamp should be the previous block's timestamp.
-    // We don't have easy access to it here; callers can fill it in if needed.
-    let prev_timestamp = 0i64;
-
-    // ── 2b. Collect app/asset resource keys touched by top-level txns and
-    // snapshot their pre-state (issue #586) ────────────────────────────
-    //
-    // Mirrors go-algorand's `roundCowState` resource tracking
-    // (`ledger/eval/cow.go`'s `Put`/`putAsset`), but scoped to what the
-    // payset's *top-level* transaction fields name directly. This pass
-    // alone does not recurse into inner transactions (an app call's inner
-    // `acfg`/`axfer`/`afrz`/`appl` can touch resources it never names) --
-    // step 3c below closes that gap (and `collect_txn_addresses`'s
-    // matching account-address gap) using a different mechanism, since
-    // the resource keys an inner transaction touches aren't knowable
-    // until after the block has actually been applied (issue #604; see
-    // `recording_store`'s module doc comment for why).
-    //
-    // - Acfg (update/destroy, `config_asset != 0`): the asset's params
-    //   delta is attributed to the *creator* address (go keys
-    //   `AssetParamsDelta` by creator, not by whoever signed the reconfig/
-    //   destroy as manager) — resolved from the pre-image below, since
-    //   `apply_acfg`'s own destroy path removes the params record entirely.
-    // - Acfg (create, `config_asset == 0`): the new asset id doesn't exist
-    //   pre-apply, so it's resolved post-apply from `ApplyData::config_asset`
-    //   instead (below, after applying the block).
-    // - Axfer: holding changes for every address the transfer can touch
-    //   (sender, receiver, close-to, clawback source).
-    // - Afrz: the holding (frozen flag) change for the target account.
-    // - Appl: local-state changes are always attributed to the *sender*
-    //   (go-algorand only ever lets a call mutate its own sender's local
-    //   state via `AppLocalPut`/`AppLocalDel`, regardless of on-completion —
-    //   not just at OptIn/CloseOut/ClearState) plus any `accounts` array
-    //   entries (an app can also write another opted-in account's local
-    //   state when that account is named in the call's `Accounts` array).
-    //   Params changes are attributed to the creator, resolved from the
-    //   pre-image (Update/Delete) or, for a create, from `ApplyData::
-    //   application_id` post-apply.
-    let mut asset_holding_keys: HashSet<(Address, u64)> = HashSet::new();
-    // Issue #603 (live-verification against a real go-algorand
-    // v4.7.0-stable node found this): go-algorand's `AccountDeltas` entries
-    // are "was this resource `Put` during the round"-tracked
-    // (`ledger/eval/cow.go`), not before/after diffed the way this
-    // function's own `pre != post` gating works elsewhere. Concretely, a
-    // *reconfigure* Acfg that re-affirms identical manager/reserve/freeze/
-    // clawback values (a legal, real no-op reconfigure) still produces a
-    // full `AssetResourceRecord` on go's wire response -- both `Params` and
-    // (unexpectedly) `Holding`, even though neither value actually changed.
-    // Every key in this set is force-emitted below regardless of the
-    // pre/post diff. Originally scoped to just the (creator, asset) key an
-    // existing-asset Acfg (reconfigure/destroy) resolves in the loop below
-    // (that key never itself goes through `set_asset_holding`/
-    // `remove_asset_holding` for a reconfigure, so it can't be discovered
-    // via `touches` -- go's own combined `UpsertAssetResource` call from
-    // `putAssetParams` is what forces the creator's holding onto the wire
-    // even though the holding itself wasn't `Put`). Issue #608 widened this
-    // to *also* be populated from `touches.asset_holdings` below (every key
-    // an actual `set_asset_holding`/`remove_asset_holding` call touched,
-    // top-level or inner, any txn type) -- live-verification confirmed
-    // go's `AssetFreeze`/`AssetTransfer` (`ledger/apply/asset.go`) call
-    // `PutAssetHolding` unconditionally too, so Axfer/Afrz-touched holdings
-    // need the same force-emit treatment as the Acfg case.
-    let mut asset_holding_force_emit: HashSet<(Address, u64)> = HashSet::new();
-    let mut asset_creators: HashMap<u64, Address> = HashMap::new();
-    let mut asset_params_pre: HashMap<u64, Option<AssetParams>> = HashMap::new();
-    let mut asset_ids_resolved: HashSet<u64> = HashSet::new();
-    let mut app_state_keys: HashSet<(Address, u64)> = HashSet::new();
-    let mut app_creators: HashMap<u64, Address> = HashMap::new();
-    let mut app_params_pre: HashMap<u64, Option<AppParams>> = HashMap::new();
-    let mut app_ids_resolved: HashSet<u64> = HashSet::new();
-
-    for stx in &block.payset {
-        let txn = &stx.txn;
-        match txn.txn_type {
-            algo_types::TxnType::Acfg => {
-                if txn.config_asset != 0 && asset_ids_resolved.insert(txn.config_asset) {
-                    if let Some(rec) = store.get_asset_params(txn.config_asset) {
-                        asset_creators.insert(txn.config_asset, rec.creator);
-                        asset_params_pre.insert(txn.config_asset, Some(rec.params));
-                        // A destroy Acfg removes the creator's holding too
-                        // (`apply_acfg`'s destroy branch calls
-                        // `remove_asset_holding`); a reconfigure never
-                        // changes it. Either way, track it as force-emit
-                        // (see `asset_holding_force_emit`'s doc comment) so
-                        // it always appears in the resulting
-                        // `AssetResourceRecord`, matching go.
-                        asset_holding_keys.insert((rec.creator, txn.config_asset));
-                        asset_holding_force_emit.insert((rec.creator, txn.config_asset));
-                    } else {
-                        asset_params_pre.insert(txn.config_asset, None);
-                    }
-                }
-            }
-            algo_types::TxnType::Axfer => {
-                if txn.xaid != 0 {
-                    asset_holding_keys.insert((txn.sender, txn.xaid));
-                    if let Some(r) = txn.asset_receiver {
-                        if !r.is_zero() {
-                            asset_holding_keys.insert((r, txn.xaid));
-                        }
-                    }
-                    if let Some(c) = txn.asset_close_to {
-                        if !c.is_zero() {
-                            asset_holding_keys.insert((c, txn.xaid));
-                        }
-                    }
-                    if let Some(s) = txn.asset_sender {
-                        if !s.is_zero() {
-                            asset_holding_keys.insert((s, txn.xaid));
-                        }
-                    }
-                }
-            }
-            algo_types::TxnType::Afrz => {
-                if txn.freeze_asset != 0 {
-                    if let Some(a) = txn.freeze_account {
-                        if !a.is_zero() {
-                            asset_holding_keys.insert((a, txn.freeze_asset));
-                        }
-                    }
-                }
-            }
-            algo_types::TxnType::Appl if txn.application_id != 0 => {
-                app_state_keys.insert((txn.sender, txn.application_id));
-                if let Some(ref accts) = txn.accounts {
-                    for a in accts {
-                        if !a.is_zero() {
-                            app_state_keys.insert((*a, txn.application_id));
-                        }
-                    }
-                }
-                if app_ids_resolved.insert(txn.application_id) {
-                    if let Some(params) = store.get_app_params(txn.application_id) {
-                        app_creators.insert(txn.application_id, params.creator);
-                        app_params_pre.insert(txn.application_id, Some(params));
-                    } else {
-                        app_params_pre.insert(txn.application_id, None);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let mut asset_holding_pre: HashMap<(Address, u64), Option<AssetHolding>> = HashMap::new();
-    for &(addr, aid) in &asset_holding_keys {
-        asset_holding_pre.insert((addr, aid), store.get_asset_holding(&addr, aid));
-    }
-    let mut app_state_pre: HashMap<(Address, u64), Option<AppLocalState>> = HashMap::new();
-    for &(addr, aid) in &app_state_keys {
-        app_state_pre.insert((addr, aid), store.get_app_local_state(&addr, aid));
-    }
-
-    // ── 3. Apply the block ────────────────────────────────────────
-    let mut kv_mods: HashMap<Vec<u8>, crate::state_delta::KvValueDelta> = HashMap::new();
-    // Always capture ApplyData internally -- resource-delta attribution for
-    // Acfg/Appl *creates* needs the created id regardless of whether the
-    // caller itself wants ApplyData back (`capture_apply_data`); the return
-    // value below still honors that flag.
     let mut apply_data: Vec<ApplyData> = Vec::new();
-    // Issue #604: wrap `store` for the duration of the real apply so that
-    // every account/resource mutation -- top-level *or* inner-transaction,
-    // at any nesting depth -- has its pre-mutation value recorded as it
-    // happens. This is what lets step 3c below attribute resource deltas
-    // for resources only ever touched by an `itxn_submit`-driven inner
-    // transaction, which the top-level-only scan in step 2b can't see and
-    // which (for a freshly-executed, not-yet-recorded block) can't be
-    // discovered before the apply either. See `recording_store`'s module
-    // doc comment for why a pre-apply snapshot alone doesn't work here.
     let mut recording_store = crate::recording_store::RecordingStore::new(store);
     let mut probe = ExecProbe {
         request: ProbeRequest {
-            validate_payouts,
-            check_dup,
+            validate_payouts: options.validate_payouts,
+            check_dup: options.check_dup,
             ..ProbeRequest::default()
         },
         ..ExecProbe::default()
@@ -1043,511 +642,41 @@ fn apply_block_with_delta_mode_and_apply_data<L: crate::store_trait::LedgerStore
         mode,
         false,
         None,
-        None,
-        Some(&mut apply_data),
-        Some(&mut kv_mods),
+        options.group_deltas,
+        options.capture_apply_data.then_some(&mut apply_data),
         false,
         Some(&mut probe),
     );
-    if let Some(out) = failed_txn_out {
+    if let Some(out) = options.failed_txn_out {
         *out = probe.out.failed_txn_index;
     }
     applied?;
-    let touches = recording_store.touches;
+    let touches = recording_store.into_touches();
 
-    // ── 3b. Resolve create-time resource keys now that new ids exist ───
-    for (stx, ad) in block.payset.iter().zip(apply_data.iter()) {
-        let txn = &stx.txn;
-        if txn.txn_type == algo_types::TxnType::Acfg
-            && txn.config_asset == 0
-            && ad.config_asset != 0
-        {
-            asset_holding_keys.insert((txn.sender, ad.config_asset));
-            asset_creators.insert(ad.config_asset, txn.sender);
-            asset_params_pre.entry(ad.config_asset).or_insert(None);
-        }
-        if txn.txn_type == algo_types::TxnType::Appl
-            && txn.application_id == 0
-            && ad.application_id != 0
-        {
-            app_state_keys.insert((txn.sender, ad.application_id));
-            app_creators.insert(ad.application_id, txn.sender);
-            app_params_pre.entry(ad.application_id).or_insert(None);
-        }
+    let mut delta = crate::round_delta::of_round(store, &touches);
+    let consensus = consensus_params_for_version(&block.current_protocol)
+        .expect("the block was applied by this protocol");
+    let genesis_rule =
+        algo_types::genesis_restore::GenesisRestoreRule::for_params(&consensus, block);
+    crate::round_delta::add_transactions(
+        &mut delta,
+        crate::round_delta::header(block),
+        &block.payset,
+        &algo_codec::block_txids_with_rule(block, &genesis_rule),
+    );
+    // go has it only of a round with a state proof transaction.
+    delta.state_proof_next = Round(probe.out.final_state_proof_next.unwrap_or_default());
+    delta.prev_timestamp = prev_timestamp;
+    delta.totals = store.account_totals();
+    match store.take_fault() {
+        Some(fault) => Err(fault),
+        None => Ok((delta, apply_data)),
     }
-    // Newly-created ids have no pre-image holding/local-state to look up
-    // (the account couldn't hold/opt into a resource that didn't exist yet).
-    for &(addr, aid) in &asset_holding_keys {
-        asset_holding_pre.entry((addr, aid)).or_insert(None);
-    }
-    for &(addr, aid) in &app_state_keys {
-        app_state_pre.entry((addr, aid)).or_insert(None);
-    }
-
-    // ── 3c. Merge in resources/accounts only ever touched by an inner
-    // transaction (issue #604) ──────────────────────────────────────────
-    //
-    // `touches` (populated by the `RecordingStore` wrapper around step 3)
-    // captured the pre-mutation value of every account/asset/app resource
-    // actually written this round, including ones only reachable via
-    // `itxn_submit` at any nesting depth -- something the top-level-only
-    // scan in step 2b (and `collect_txn_addresses`'s own long-standing
-    // TODO(#190) gap, in step 1) can't see. Keys step 1/2b/3b already
-    // resolved are left untouched here (their pre-image was captured
-    // correctly, before the block applied, which is strictly more
-    // reliable than a post-apply store read for a key that step 2b/3b
-    // themselves mutated); this only *adds* newly-discovered
-    // inner-transaction-only keys, using each one's actual first-touch
-    // pre-mutation value (not a post-apply read, which would silently
-    // read the *post* value for a key mutated earlier in the same round).
-    for (&aid, pre) in &touches.asset_params {
-        if asset_params_pre.contains_key(&aid) {
-            continue;
-        }
-        let creator = match pre {
-            Some(rec) => rec.creator,
-            None => match store.get_asset_params(aid) {
-                Some(rec) => rec.creator,
-                // Created and destroyed within the same round, leaving no
-                // surviving params record to resolve a creator from --
-                // nothing stable to attribute a delta to.
-                None => continue,
-            },
-        };
-        asset_creators.insert(aid, creator);
-        asset_params_pre.insert(aid, pre.as_ref().map(|rec| rec.params.clone()));
-        if let Some(pre_rec) = pre {
-            // Existing asset touched (reconfigure/destroy semantics) --
-            // mirror issue #603's force-emit of the creator's holding
-            // record for a top-level Acfg on an existing asset (go's
-            // `AccountDeltas` are "was this resource `Put`"-tracked, not
-            // value-diffed).
-            asset_holding_keys.insert((pre_rec.creator, aid));
-            asset_holding_force_emit.insert((pre_rec.creator, aid));
-        }
-    }
-    for (&app_id, pre) in &touches.app_params {
-        if app_params_pre.contains_key(&app_id) {
-            continue;
-        }
-        let creator = match pre {
-            Some(p) => p.creator,
-            None => match store.get_app_params(app_id) {
-                Some(p) => p.creator,
-                None => continue,
-            },
-        };
-        app_creators.insert(app_id, creator);
-        app_params_pre.insert(app_id, pre.clone());
-    }
-    for (&(addr, aid), pre) in &touches.asset_holdings {
-        asset_holding_keys.insert((addr, aid));
-        asset_holding_pre
-            .entry((addr, aid))
-            .or_insert_with(|| pre.clone());
-        // Issue #608 (widening #603's Acfg-only fix): `touches.asset_holdings`
-        // is populated by `RecordingStore` on every `set_asset_holding`/
-        // `remove_asset_holding` call made *anywhere* during this block's
-        // apply -- top-level or inner, and for every txn type (Acfg's own
-        // creator-holding writes, Axfer's opt-in/transfer/close-out, Afrz's
-        // freeze/unfreeze), not just Acfg. That's the exact same "was this
-        // resource `Put`" signal go-algorand's `roundCowState.putAssetHolding`
-        // (`ledger/eval/cow_creatables.go`) uses to force an entry into
-        // `AccountDeltas` -- go calls `PutAssetHolding` unconditionally
-        // whenever `takeOut`/`putIn`/`AssetFreeze` run (`ledger/apply/
-        // asset.go`), even when the resulting value is byte-identical to the
-        // value already there (e.g. a non-zero-amount self-transfer, or a
-        // re-freeze to the already-current flag). Force-emitting every
-        // touched key, not just the Acfg-derived ones, makes algod-rust
-        // match that unconditional-Put semantics for Axfer/Afrz too.
-        asset_holding_force_emit.insert((addr, aid));
-    }
-    // Issue #608 (the other half of go's combined-record semantics): go's
-    // `putAssetHolding` (`ledger/eval/cow_creatables.go`) doesn't just
-    // upsert the touched `Holding` -- it calls `lookupAssetParams(addr,
-    // aidx, cacheOnly=true)` first and bundles *that* onto the very same
-    // `AssetResourceRecord`. When the touched address is the asset's own
-    // creator (e.g. the creator self-transfers or freezes their own asset,
-    // live-verified: a value-identical self-transfer's wire record from a
-    // real go-algorand v4.7.0-stable node carries a full `Params` object,
-    // not null), go's response shows the asset's actual (round-unchanged)
-    // `Params` on that record too. Resolve and attach it here if no Acfg
-    // already did so above -- since nothing touched the params this round,
-    // the post-apply store read *is* the correct pre-image too (nothing to
-    // diff against a stale value).
-    for &(addr, aid) in touches.asset_holdings.keys() {
-        if asset_creators.contains_key(&aid) {
-            continue;
-        }
-        if let Some(rec) = store.get_asset_params(aid) {
-            if rec.creator == addr {
-                asset_creators.insert(aid, addr);
-                asset_params_pre.insert(aid, Some(rec.params));
-            }
-        }
-    }
-    for (&(addr, app_id), pre) in &touches.app_local_states {
-        app_state_keys.insert((addr, app_id));
-        app_state_pre
-            .entry((addr, app_id))
-            .or_insert_with(|| pre.clone());
-    }
-    // Same first-touch-wins merge for accounts (issue #190's gap, folded
-    // into #604's fix since it needs the identical mechanism): an account
-    // only ever referenced by an inner transaction (e.g. an inner `axfer`
-    // receiver never named in the outer txn's own fields or `Accounts`
-    // array) was never added to `addr_list`/`pre_accounts` in step 1/2.
-    for (&addr, pre) in &touches.accounts {
-        if let std::collections::hash_map::Entry::Vacant(e) = pre_accounts.entry(addr) {
-            e.insert(pre.clone());
-            addr_list.push(addr);
-        }
-    }
-
-    // ── 4. Build the StateDelta by diffing pre vs post state ──────
-    let mut accts = Vec::new();
-    for addr in &addr_list {
-        let post = store.get_account(addr);
-        let pre = pre_accounts.get(addr).cloned().flatten();
-        // Only include in delta if something actually changed.
-        if pre != post {
-            let ad = post.unwrap_or_default();
-            let voting = VotingData {
-                vote_id: ad.vote_id.unwrap_or([0u8; 32]),
-                selection_id: ad.selection_id.unwrap_or([0u8; 32]),
-                state_proof_id: ad.state_proof_id.unwrap_or([0u8; 64]),
-                vote_first_valid: Round(ad.vote_first_valid),
-                vote_last_valid: Round(ad.vote_last_valid),
-                vote_key_dilution: ad.vote_key_dilution,
-            };
-            let base = AccountBaseData {
-                status: ad.status as u64,
-                micro_algos: ad.micro_algos,
-                rewards_base: ad.rewards_base,
-                rewarded_micro_algos: ad.rewarded_micro_algos,
-                auth_addr: ad.auth_addr.unwrap_or(Address::ZERO),
-                incentive_eligible: ad.incentive_eligible,
-                total_app_schema: ad.total_app_schema.clone(),
-                total_extra_app_pages: ad.total_extra_app_pages,
-                total_app_params: ad.total_created_apps,
-                total_app_local_states: ad.total_apps_opted_in,
-                total_asset_params: ad.total_created_assets,
-                total_assets: ad.total_assets_opted_in,
-                total_boxes: ad.total_boxes,
-                total_box_bytes: ad.total_box_bytes,
-                last_proposed: Round(ad.last_proposed),
-                last_heartbeat: Round(ad.last_heartbeat),
-            };
-            accts.push(BalanceRecord {
-                addr: *addr,
-                account_data: LedgercoreAccountData { base, voting },
-            });
-        }
-    }
-
-    // ── 4b. Build app_resources/asset_resources/creatables by diffing the
-    // resource keys collected in step 2b/3b against their post-apply state
-    // (issue #586) ───────────────────────────────────────────────────────
-    use crate::state_delta::{
-        AppLocalStateDelta, AppParamsDelta, AppResourceRecord, AssetHoldingDelta, AssetParamsDelta,
-        AssetResourceRecord, ModifiedCreatable,
-    };
-
-    let mut asset_records: HashMap<(Address, u64), AssetResourceRecord> = HashMap::new();
-    let mut creatables: HashMap<u64, ModifiedCreatable> = HashMap::new();
-
-    for (&aid, &creator) in &asset_creators {
-        let pre = asset_params_pre.get(&aid).cloned().flatten();
-        let post_rec = store.get_asset_params(aid);
-        let post = post_rec.as_ref().map(|r| r.params.clone());
-        // `asset_creators` is populated solely by processing an Acfg (see
-        // step 2b/3b above) -- create, reconfigure, or destroy. Emit
-        // unconditionally, not gated on `pre != post`: go-algorand's own
-        // `/v2/deltas` response always carries an `AssetResourceRecord.Params`
-        // entry for any Acfg that touches an existing asset, even a
-        // no-op reconfigure that re-affirms identical values (issue #603,
-        // live-verified against a real go-algorand v4.7.0-stable node).
-        let delta = match &post {
-            Some(p) => AssetParamsDelta {
-                params: Some(asset_params_record(p)),
-                deleted: false,
-            },
-            None => AssetParamsDelta {
-                params: None,
-                deleted: true,
-            },
-        };
-        asset_records
-            .entry((creator, aid))
-            .or_insert_with(|| AssetResourceRecord {
-                aidx: aid,
-                addr: creator,
-                params: AssetParamsDelta::default(),
-                holding: AssetHoldingDelta::default(),
-            })
-            .params = delta;
-        match (pre.is_some(), post.is_some()) {
-            (false, true) => {
-                creatables.insert(
-                    aid,
-                    ModifiedCreatable {
-                        ctype: 0,
-                        created: true,
-                        creator,
-                        ndeltas: 1,
-                    },
-                );
-            }
-            (true, false) => {
-                creatables.insert(
-                    aid,
-                    ModifiedCreatable {
-                        ctype: 0,
-                        created: false,
-                        creator,
-                        ndeltas: 1,
-                    },
-                );
-            }
-            _ => {}
-        }
-    }
-    for &(addr, aid) in &asset_holding_keys {
-        let pre = asset_holding_pre.get(&(addr, aid)).cloned().flatten();
-        let post = store.get_asset_holding(&addr, aid);
-        // See `asset_holding_force_emit`'s doc comment: an existing-asset
-        // Acfg (reconfigure/destroy) always emits the creator's holding on
-        // go's wire response too, even when its value is unchanged.
-        if pre != post || asset_holding_force_emit.contains(&(addr, aid)) {
-            let delta = match &post {
-                Some(h) => AssetHoldingDelta {
-                    holding: Some(asset_holding_record(h)),
-                    deleted: false,
-                },
-                None => AssetHoldingDelta {
-                    holding: None,
-                    deleted: true,
-                },
-            };
-            asset_records
-                .entry((addr, aid))
-                .or_insert_with(|| AssetResourceRecord {
-                    aidx: aid,
-                    addr,
-                    params: AssetParamsDelta::default(),
-                    holding: AssetHoldingDelta::default(),
-                })
-                .holding = delta;
-        }
-    }
-    let asset_resources: Vec<AssetResourceRecord> = asset_records.into_values().collect();
-
-    let mut app_records: HashMap<(Address, u64), AppResourceRecord> = HashMap::new();
-    for (&aid, &creator) in &app_creators {
-        let pre = app_params_pre.get(&aid).cloned().flatten();
-        let post = store.get_app_params(aid);
-        if pre != post {
-            let delta = match &post {
-                Some(p) => AppParamsDelta {
-                    params: Some(app_params_record(p)),
-                    deleted: false,
-                },
-                None => AppParamsDelta {
-                    params: None,
-                    deleted: true,
-                },
-            };
-            app_records
-                .entry((creator, aid))
-                .or_insert_with(|| AppResourceRecord {
-                    aidx: aid,
-                    addr: creator,
-                    params: AppParamsDelta::default(),
-                    state: AppLocalStateDelta::default(),
-                })
-                .params = delta;
-            match (pre.is_some(), post.is_some()) {
-                (false, true) => {
-                    creatables.insert(
-                        aid,
-                        ModifiedCreatable {
-                            ctype: 1,
-                            created: true,
-                            creator,
-                            ndeltas: 1,
-                        },
-                    );
-                }
-                (true, false) => {
-                    creatables.insert(
-                        aid,
-                        ModifiedCreatable {
-                            ctype: 1,
-                            created: false,
-                            creator,
-                            ndeltas: 1,
-                        },
-                    );
-                }
-                _ => {}
-            }
-        }
-    }
-    for &(addr, aid) in &app_state_keys {
-        let pre = app_state_pre.get(&(addr, aid)).cloned().flatten();
-        let post = store.get_app_local_state(&addr, aid);
-        if pre != post {
-            let delta = match &post {
-                Some(s) => AppLocalStateDelta {
-                    local_state: Some(app_local_state_record(s)),
-                    deleted: false,
-                },
-                None => AppLocalStateDelta {
-                    local_state: None,
-                    deleted: true,
-                },
-            };
-            app_records
-                .entry((addr, aid))
-                .or_insert_with(|| AppResourceRecord {
-                    aidx: aid,
-                    addr,
-                    params: AppParamsDelta::default(),
-                    state: AppLocalStateDelta::default(),
-                })
-                .state = delta;
-        }
-    }
-    let app_resources: Vec<AppResourceRecord> = app_records.into_values().collect();
-
-    // ── 5. Build Txids from the payset ────────────────────────────
-    let mut txids: HashMap<algo_types::Digest, IncludedTransactions> = HashMap::new();
-    for (i, stx) in block.payset.iter().enumerate() {
-        let canonical = algo_codec::canonical_encode_transaction(&stx.txn);
-        let mut hasher = Sha512_256::new();
-        hasher.update(b"TX");
-        hasher.update(&canonical);
-        let hash: [u8; 32] = hasher.finalize().into();
-        txids.insert(
-            algo_types::Digest(hash),
-            IncludedTransactions {
-                last_valid: stx.txn.last_valid,
-                intra: i as u64,
-            },
-        );
-    }
-
-    // ── 6. Build Txleases from the payset ─────────────────────────
-    let mut txleases: HashMap<Txlease, Round> = HashMap::new();
-    for stx in &block.payset {
-        if stx.txn.lease != [0u8; 32] {
-            txleases.insert(
-                Txlease {
-                    sender: stx.txn.sender,
-                    lease: stx.txn.lease,
-                },
-                stx.txn.last_valid,
-            );
-        }
-    }
-
-    // ── 7. Build block header ─────────────────────────────────────
-    let hdr = algo_types::BlockHeader {
-        round: block.round,
-        branch: block.branch,
-        seed: block.seed,
-        txn_commitment: block.txn_commitment,
-        timestamp: block.timestamp,
-        genesis_id: block.genesis_id.clone(),
-        genesis_hash: block.genesis_hash,
-        proposer: block.proposer,
-        fee_sink: block.fee_sink,
-        rewards_pool: block.rewards_pool,
-        fees_collected: block.fees_collected,
-        bonus: block.bonus,
-        proposer_payout: block.proposer_payout,
-        rewards_level: block.rewards_level,
-        rewards_rate: block.rewards_rate,
-        rewards_residue: block.rewards_residue,
-        rewards_recalculation_round: block.rewards_recalculation_round,
-        current_protocol: block.current_protocol.clone(),
-        next_protocol: block.next_protocol.clone(),
-        next_protocol_approvals: block.next_protocol_approvals,
-        next_protocol_vote_before: block.next_protocol_vote_before,
-        next_protocol_switch_on: block.next_protocol_switch_on,
-        txn_counter: block.txn_counter,
-        state_proof_tracking: block.state_proof_tracking.clone(),
-        prev512: block.prev512,
-        txn256: block.txn256,
-        txn512: block.txn512,
-        upgrade_propose: block.upgrade_propose.clone(),
-        upgrade_delay: block.upgrade_delay,
-        upgrade_approve: block.upgrade_approve,
-        expired_participation_accounts: block.expired_participation_accounts.clone(),
-        absent_participation_accounts: block.absent_participation_accounts.clone(),
-        load: block.load,
-        congestion_tax: block.congestion_tax,
-    };
-
-    let delta = StateDelta {
-        accts: AccountDeltas {
-            accts,
-            app_resources,
-            asset_resources,
-        },
-        kv_mods,
-        txids,
-        txleases,
-        creatables,
-        hdr: Some(hdr),
-        // Closes #586: mirrors go's `endOfBlock` (`ledger/eval/eval.go:1391-1400`),
-        // which reads the cow's (post-`apply.StateProof`) `StateProofNextRound`
-        // back into the header's `StateProofTracking[StateProofBasic].NextRound`.
-        // For any block received from the wire (the state proof security-relevant
-        // path this issue is about), `block.state_proof_tracking` already carries
-        // that real value from go-algorand's own block production -- so reading
-        // it back out of the header we just built is exactly the cow readback,
-        // without needing a separate per-round mutable tracking field threaded
-        // through `apply_transaction_inner`.
-        state_proof_next: Round(crate::block_header::state_proof_next_round(
-            &block.state_proof_tracking,
-        )),
-        prev_timestamp,
-        totals: store.account_totals(),
-    };
-
-    // Preserve the pre-#586 contract: ApplyData is only actually returned
-    // (non-empty) when the caller opted in via `capture_apply_data`, even
-    // though it's now always populated internally above (needed to attribute
-    // Acfg/Appl *create* resource deltas to the right id -- see step 3b).
-    let apply_data = if capture_apply_data {
-        apply_data
-    } else {
-        Vec::new()
-    };
-
-    Ok((delta, apply_data))
 }
 
 /// Collect all addresses referenced by a transaction (sender, receiver, etc.).
 ///
-/// Deliberately does not recurse into inner transactions -- an address only
-/// referenced by an inner app call isn't knowable from the top-level
-/// transaction fields alone (issue #190/#604). For
-/// [`apply_block_with_delta_mode_and_apply_data`], that gap is closed by a
-/// different mechanism (step 3c's `RecordingStore`-captured `touches`,
-/// which sees every address actually mutated regardless of nesting depth)
-/// rather than by extending this function -- see that function's step 2b
-/// doc comment. The other caller (this function's use inside `Execute`
-/// mode's per-group delta capture, gated by
-/// `sqlite::block_state_delta_is_complete`) had the same gap until issue
-/// #609, which closed it the same way: a group-scoped
-/// [`crate::recording_store::RecordingStore`] wraps `store` for the
-/// duration of each group's apply (see the `capture_group_deltas` branch
-/// below), and any address only ever touched by that group's inner
-/// transactions is merged into the group's pre-image map from the
-/// wrapper's `touches.accounts`, using each address's actual first-touch
-/// pre-mutation value.
+/// Those of inner transactions are not in it.
 pub(crate) fn collect_txn_addresses(
     txn: &algo_types::Transaction,
     addrs: &mut std::collections::HashSet<Address>,
@@ -1694,12 +823,9 @@ fn check_authorizer_for<L: crate::store_trait::LedgerStore>(
 /// members itself and only reads `failed_apply_data` / `txn_index` after a
 /// failure). The restore keeps the context consistent for any future caller.
 ///
-/// Deliberately NOT restored:
-/// * `failed_apply_data`: it exists to carry the failing member's partial
-///   ApplyData out to the tracer / simulator (CLAUDE.md, "Simulation
-///   EvalDelta-on-Error Semantics"); it is only written on failure.
-/// * `kv_mods_recorder`: an append-only recorder read by the caller only after
-///   a successful block (a failed block drops it).
+/// Deliberately NOT restored: `failed_apply_data`. It exists to carry the failing member's partial
+/// ApplyData out to the tracer / simulator (CLAUDE.md, "Simulation
+/// EvalDelta-on-Error Semantics"); it is only written on failure.
 struct GroupCells {
     state_proof_next: u64,
     txn_counter: u64,
@@ -1956,7 +1082,6 @@ fn apply_block_impl<L: crate::store_trait::LedgerStore>(
     tracer: Option<&mut dyn EvalTracer>,
     group_deltas: Option<&mut crate::txn_group_delta_tracer::TxnGroupDeltaTracer>,
     apply_data_out: Option<&mut Vec<ApplyData>>,
-    kv_mods_out: Option<&mut KvModsMap>,
 ) -> Result<(), AlgoError> {
     apply_block_impl_ex(
         store,
@@ -1966,7 +1091,6 @@ fn apply_block_impl<L: crate::store_trait::LedgerStore>(
         tracer,
         group_deltas,
         apply_data_out,
-        kv_mods_out,
         false,
     )
 }
@@ -1986,7 +1110,6 @@ pub(crate) fn apply_block_impl_ex<L: crate::store_trait::LedgerStore>(
     tracer: Option<&mut dyn EvalTracer>,
     group_deltas: Option<&mut crate::txn_group_delta_tracer::TxnGroupDeltaTracer>,
     apply_data_out: Option<&mut Vec<ApplyData>>,
-    kv_mods_out: Option<&mut KvModsMap>,
     scratch: bool,
 ) -> Result<(), AlgoError> {
     apply_block_impl_probe(
@@ -1997,7 +1120,6 @@ pub(crate) fn apply_block_impl_ex<L: crate::store_trait::LedgerStore>(
         tracer,
         group_deltas,
         apply_data_out,
-        kv_mods_out,
         scratch,
         None,
     )
@@ -2624,7 +1746,6 @@ pub(crate) fn apply_block_impl_probe<L: crate::store_trait::LedgerStore>(
     tracer: Option<&mut dyn EvalTracer>,
     group_deltas: Option<&mut crate::txn_group_delta_tracer::TxnGroupDeltaTracer>,
     apply_data_out: Option<&mut Vec<ApplyData>>,
-    kv_mods_out: Option<&mut KvModsMap>,
     scratch: bool,
     probe: Option<&mut ExecProbe>,
 ) -> Result<(), AlgoError> {
@@ -2638,7 +1759,6 @@ pub(crate) fn apply_block_impl_probe<L: crate::store_trait::LedgerStore>(
         tracer,
         group_deltas,
         apply_data_out,
-        kv_mods_out,
         scratch,
         probe,
     );
@@ -2658,7 +1778,6 @@ fn apply_block_probing<L: crate::store_trait::LedgerStore>(
     mut tracer: Option<&mut dyn EvalTracer>,
     mut group_deltas: Option<&mut crate::txn_group_delta_tracer::TxnGroupDeltaTracer>,
     mut apply_data_out: Option<&mut Vec<ApplyData>>,
-    kv_mods_out: Option<&mut KvModsMap>,
     scratch: bool,
     mut probe: Option<&mut ExecProbe>,
 ) -> Result<(), AlgoError> {
@@ -2774,13 +1893,6 @@ fn apply_block_probing<L: crate::store_trait::LedgerStore>(
     } else {
         (None, None)
     };
-    // Issue #570: only allocate the shared box-delta recorder when a caller
-    // actually wants `kv_mods` back (Execute mode, via
-    // `apply_block_with_delta_mode`) — this keeps the hot Replay-mode sync
-    // path free of the extra `Rc<RefCell<_>>` bookkeeping.
-    let kv_mods_recorder = kv_mods_out
-        .is_some()
-        .then(|| std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::new())));
     // Validate round monotonicity.
     let expected = Round(store.current_round().0 + 1);
     if block.round != expected {
@@ -2898,7 +2010,6 @@ fn apply_block_probing<L: crate::store_trait::LedgerStore>(
             .for_block(&block.current_protocol, &block.next_protocol),
         avm_overrides: Default::default(),
         failed_apply_data: Cell::new(None),
-        kv_mods_recorder: kv_mods_recorder.clone(),
         avm_timing: Default::default(),
     };
     // Publishes this apply's AVM total to the follow scope on every exit
@@ -2942,26 +2053,12 @@ fn apply_block_probing<L: crate::store_trait::LedgerStore>(
                 let groups = detect_transaction_groups(&block.payset);
                 let mut global_txn_idx: usize = 0;
 
-                // Per-group state-delta capture (opt-in via `group_deltas`),
-                // gated on the same completeness check as the per-round delta
-                // cache. The diff-based capture only reconstructs full deltas for
-                // pay/keyreg blocks, because `collect_txn_addresses` does not
-                // enumerate every account touched by app calls, asset ops, or
-                // heartbeats. For incomplete blocks the round is left unretained,
-                // so the endpoints report the delta as unavailable rather than
-                // returning a partial one.
-                let capture_group_deltas =
-                    group_deltas.is_some() && crate::sqlite::block_state_delta_is_complete(block);
-                if let Some(t) = group_deltas.as_deref_mut() {
-                    if capture_group_deltas {
-                        // Advance the window and retain this round for recording.
-                        t.before_block(block.round.0);
-                    } else {
-                        // Still advance/evict the window so a run of incomplete
-                        // blocks can't leave stale deltas past the lookback, but
-                        // leave this round unretained (delta unavailable).
-                        t.advance(block.round.0);
-                    }
+                // Of the round so far, for `group_deltas`.
+                let mut so_far = crate::round_delta::RoundSoFar::default();
+                let mut txids = Vec::new();
+                if let Some(deltas) = group_deltas.as_deref_mut() {
+                    deltas.before_block(block.round.0);
+                    txids = algo_codec::block_txids_with_rule(stored_block, &genesis_rule);
                 }
 
                 for group in &groups {
@@ -2998,46 +2095,7 @@ fn apply_block_probing<L: crate::store_trait::LedgerStore>(
                     ctx.fee_credit.set(group_fee_credit);
                     ctx.fee_residue.set(group_fee_residue);
 
-                    // Snapshot the group's touched accounts before applying it, so
-                    // the per-group state delta can be built by diffing afterwards
-                    // (the diff-based equivalent of go's per-group cow delta).
                     let group_start_idx = global_txn_idx;
-                    let group_pre: Option<
-                        std::collections::HashMap<Address, Option<algo_types::AccountData>>,
-                    > = if capture_group_deltas {
-                        let mut addrs = std::collections::HashSet::new();
-                        for stx in group.iter() {
-                            collect_txn_addresses(&stx.txn, &mut addrs);
-                        }
-                        addrs.insert(ctx.fee_sink);
-                        addrs.insert(block.rewards_pool);
-                        Some(
-                            addrs
-                                .into_iter()
-                                .map(|a| (a, store.get_account(&a)))
-                                .collect(),
-                        )
-                    } else {
-                        None
-                    };
-
-                    // Issue #609: run this group's transactions through a
-                    // group-scoped `RecordingStore` whenever the group's
-                    // delta is actually being captured, so that an account
-                    // only ever touched by one of this group's *inner*
-                    // transactions (an `appl` call's `itxn_submit`, at any
-                    // nesting depth) is still picked up by the diff below --
-                    // `collect_txn_addresses` above only sees each
-                    // top-level transaction's own fields, the same
-                    // long-standing gap issue #604 fixed for the per-round
-                    // delta cache's own resource-key collection. Scoped
-                    // fresh per group (not once for the whole block) so
-                    // that an address touched again in a later group still
-                    // gets that later group's own correct first-touch
-                    // pre-value, not an earlier group's.
-                    let mut inner_touched_accounts: Option<
-                        std::collections::HashMap<Address, Option<algo_types::AccountData>>,
-                    > = None;
                     // Fresh per-iteration reborrow via explicit `match`, same
                     // rationale as `apply_group_transactions`'s own per-call
                     // reborrow: a plain `.as_deref_mut()` here makes rustc
@@ -3051,7 +2109,7 @@ fn apply_block_probing<L: crate::store_trait::LedgerStore>(
                         Some(ref mut t) => Some(&mut **t),
                         None => None,
                     };
-                    if capture_group_deltas {
+                    if let Some(deltas) = group_deltas.as_deref_mut() {
                         let mut recording_store =
                             crate::recording_store::RecordingStore::new(store);
                         if let Err(e) = apply_group_transactions(
@@ -3068,7 +2126,21 @@ fn apply_block_probing<L: crate::store_trait::LedgerStore>(
                         ) {
                             break 'block Err(e);
                         }
-                        inner_touched_accounts = Some(recording_store.touches.accounts);
+                        let touches = recording_store.into_touches();
+                        let mut delta = crate::round_delta::of_group(store, &touches, &mut so_far);
+                        let txids = &txids[group_start_idx..global_txn_idx];
+                        let header = crate::round_delta::header(block);
+                        crate::round_delta::add_transactions(
+                            &mut delta,
+                            header,
+                            group.iter().copied(),
+                            txids,
+                        );
+                        let mut ids = txids.to_vec();
+                        if group[0].txn.group != [0u8; 32] {
+                            ids.push(algo_types::Digest(group[0].txn.group));
+                        }
+                        deltas.record_group(&ids, delta);
                     } else if let Err(e) = apply_group_transactions(
                         store,
                         group,
@@ -3082,55 +2154,6 @@ fn apply_block_probing<L: crate::store_trait::LedgerStore>(
                         &mut failed_txn,
                     ) {
                         break 'block Err(e);
-                    }
-
-                    // Build and record this group's state delta (account diff +
-                    // txids + txleases, matching the per-round delta's scope).
-                    if let (Some(t), Some(mut pre)) = (group_deltas.as_deref_mut(), group_pre) {
-                        use crate::state_delta::{IncludedTransactions, StateDelta, Txlease};
-                        if let Some(extra) = inner_touched_accounts {
-                            for (addr, pre_val) in extra {
-                                pre.entry(addr).or_insert(pre_val);
-                            }
-                        }
-                        let mut delta = StateDelta::default();
-                        for (addr, pre_ad) in &pre {
-                            let post = store.get_account(addr);
-                            if *pre_ad != post {
-                                delta
-                                    .accts
-                                    .accts
-                                    .push(balance_record_for(addr, &post.unwrap_or_default()));
-                            }
-                        }
-                        let mut ids = Vec::new();
-                        let mut group_id_added = false;
-                        for (j, stx) in group.iter().enumerate() {
-                            let tid = transaction_id(&stx.txn);
-                            delta.txids.insert(
-                                tid,
-                                IncludedTransactions {
-                                    last_valid: stx.txn.last_valid,
-                                    intra: (group_start_idx + j) as u64,
-                                },
-                            );
-                            ids.push(tid);
-                            // The shared group ID resolves to the same delta.
-                            if stx.txn.group != [0u8; 32] && !group_id_added {
-                                ids.push(algo_types::Digest(stx.txn.group));
-                                group_id_added = true;
-                            }
-                            if stx.txn.lease != [0u8; 32] {
-                                delta.txleases.insert(
-                                    Txlease {
-                                        sender: stx.txn.sender,
-                                        lease: stx.txn.lease,
-                                    },
-                                    stx.txn.last_valid,
-                                );
-                            }
-                        }
-                        t.record_group(ids, delta);
                     }
                 }
             }
@@ -3321,11 +2344,6 @@ fn apply_block_probing<L: crate::store_trait::LedgerStore>(
     // the real apply gains must stay below this early return (a scratch pass
     // must never persist anything).
     if scratch {
-        if let (Some(out), Some(recorder)) = (kv_mods_out, kv_mods_recorder) {
-            *out = Rc::try_unwrap(recorder)
-                .map(RefCell::into_inner)
-                .unwrap_or_else(|rc| rc.borrow().clone());
-        }
         return Ok(());
     }
 
@@ -3452,13 +2470,6 @@ fn apply_block_probing<L: crate::store_trait::LedgerStore>(
             "prune_voters_snapshots failed for round {}: {e}",
             block.round.0
         );
-    }
-
-    // Issue #570: hand the accumulated box deltas back to the caller.
-    if let (Some(out), Some(recorder)) = (kv_mods_out, kv_mods_recorder) {
-        *out = Rc::try_unwrap(recorder)
-            .map(RefCell::into_inner)
-            .unwrap_or_else(|rc| rc.borrow().clone());
     }
 
     Ok(())
@@ -7623,6 +6634,7 @@ pub mod pool_fixtures {
 mod tests {
     use super::pool_fixtures::*;
     use super::*;
+    use algo_types::AssetParams;
 
     /// `block_with_restored_genesis_fields` with the rule resolved from `b`.
     fn restored_copy(b: &Block) -> Option<Block> {
@@ -7706,21 +6718,6 @@ mod tests {
         // liveness set `first_valid`/`last_valid` explicitly.
         stx.txn.last_valid = Round(1_000_000);
         stx
-    }
-
-    /// Issue #602: `app_params_record` must thread real `version`/
-    /// `size_sponsor` values through instead of hard-coding zero.
-    #[test]
-    fn test_app_params_record_threads_version_and_size_sponsor() {
-        let p = AppParams {
-            creator: Address([1u8; 32]),
-            version: 4,
-            size_sponsor: Address([9u8; 32]),
-            ..Default::default()
-        };
-        let record = app_params_record(&p);
-        assert_eq!(record.version, 4);
-        assert_eq!(record.size_sponsor, Address([9u8; 32]));
     }
 
     #[test]
@@ -8098,7 +7095,6 @@ mod tests {
             &block,
             ApplyMode::Execute,
             true,
-            None,
             None,
             None,
             None,
@@ -11193,7 +10189,6 @@ mod tests {
                 None,
                 None,
                 None,
-                None,
                 false,
                 Some(&mut probe),
             )
@@ -11839,7 +10834,6 @@ mod tests {
             consensus,
             avm_overrides: Default::default(),
             failed_apply_data: Cell::new(None),
-            kv_mods_recorder: None,
             avm_timing: Default::default(),
         }
     }
@@ -12417,7 +11411,6 @@ mod tests {
             consensus,
             avm_overrides: Default::default(),
             failed_apply_data: Cell::new(None),
-            kv_mods_recorder: None,
             avm_timing: Default::default(),
         };
         let stx = heartbeat_txn(sender, target, vote_id, 10, 1_000);
@@ -12607,7 +11600,6 @@ mod tests {
             consensus,
             avm_overrides: Default::default(),
             failed_apply_data: Cell::new(None),
-            kv_mods_recorder: None,
             avm_timing: Default::default(),
         }
     }
@@ -12636,7 +11628,6 @@ mod tests {
             consensus,
             avm_overrides: Default::default(),
             failed_apply_data: Cell::new(None),
-            kv_mods_recorder: None,
             avm_timing: Default::default(),
         }
     }
@@ -13253,7 +12244,6 @@ return
             None,
             None,
             Some(&mut ad),
-            None,
             true,
             Some(&mut probe),
         )
@@ -14273,7 +13263,6 @@ return
             consensus,
             avm_overrides: Default::default(),
             failed_apply_data: Cell::new(None),
-            kv_mods_recorder: None,
             avm_timing: Default::default(),
         }
     }
@@ -16346,7 +15335,6 @@ return
             consensus,
             avm_overrides: Default::default(),
             failed_apply_data: Cell::new(None),
-            kv_mods_recorder: None,
             avm_timing: Default::default(),
         };
 

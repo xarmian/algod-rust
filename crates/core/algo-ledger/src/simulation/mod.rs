@@ -1058,7 +1058,6 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
                 unnamed_capacity,
             },
             failed_apply_data: Cell::new(None),
-            kv_mods_recorder: None,
             avm_timing: Default::default(),
         };
 

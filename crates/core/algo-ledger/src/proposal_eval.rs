@@ -200,7 +200,6 @@ fn evaluate_group_impl<B: OverlayBase + ?Sized>(
                 None,
                 None,
                 Some(&mut ad),
-                None,
                 true,
                 Some(&mut probe),
             )
@@ -451,7 +450,6 @@ fn evaluate_block_on_overlay_with<B: OverlayBase + ?Sized>(
                 None,
                 None,
                 Some(&mut ad),
-                None,
                 true,
                 Some(&mut *probe),
             )

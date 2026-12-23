@@ -27,12 +27,8 @@
 //! `lookback`-round window. This backs the `GET /v2/deltas/txn/group/{id}` and
 //! `GET /v2/deltas/{round}/txn/group` REST endpoints.
 //!
-//! Unlike go's incremental copy-on-write evaluator, the Rust apply path is
-//! diff-based, so the per-group delta is captured by snapshotting the group's
-//! touched accounts before the group and diffing after it (see
-//! `apply_block_impl`). The captured fields (account deltas, txids, txleases)
-//! match the scope of the per-round [`StateDelta`]; summed across a round's
-//! groups they reconstruct that round's account deltas.
+//! `apply_block_impl` records the writes of each group, from which
+//! [`crate::round_delta`] makes the delta.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -40,12 +36,12 @@ use algo_types::Digest;
 
 use crate::state_delta::{StateDelta, StateDeltaSubset};
 
-/// A single group's state delta together with all IDs (txn IDs + group ID)
-/// that resolve to it. Mirrors go's `TxnGroupDeltaWithIds`.
+/// A single group's state delta and an ID of the group. Mirrors go's
+/// `TxnGroupDeltaWithIds`.
 #[derive(Debug, Clone)]
 pub struct TxnGroupDelta {
-    /// All identifiers (each transaction's ID, plus the group ID when set)
-    /// that map to this delta.
+    /// One of the IDs that map to this delta, of the first transaction. go's
+    /// `GetDeltasForRound` lists one too, any.
     pub ids: Vec<Digest>,
     /// The state delta produced by applying this group, narrowed to the
     /// group-scoped subset of fields go-algorand's `StateDeltaSubset` wire
@@ -83,17 +79,6 @@ impl TxnGroupDeltaTracer {
         }
     }
 
-    /// Advance the rolling window to `round`, evicting the round that has aged
-    /// out of the `lookback` window, without retaining `round` itself. Called
-    /// for *every* applied block (including those whose deltas are not captured)
-    /// so stale deltas can never outlive the window.
-    pub fn advance(&mut self, round: u64) {
-        if let Some(expired) = round.checked_sub(self.lookback) {
-            self.rounds.remove(&expired);
-        }
-        self.latest_round = round;
-    }
-
     /// Drop the captured deltas of rounds after `round` (a block that never
     /// committed) and rewind the latest round to at most `round`.
     pub fn remove_after(&mut self, round: u64) {
@@ -101,28 +86,26 @@ impl TxnGroupDeltaTracer {
         self.latest_round = self.latest_round.min(round);
     }
 
-    /// Begin capturing deltas for `round`: advance the window and retain an
-    /// (initially empty) entry for `round`. Mirrors go's `BeforeBlock`.
+    /// Begin capturing deltas for `round`, evicting the round that has aged out
+    /// of the `lookback` window. Mirrors go's `BeforeBlock`.
     pub fn before_block(&mut self, round: u64) {
-        self.advance(round);
-        self.rounds.entry(round).or_default();
+        if let Some(expired) = round.checked_sub(self.lookback) {
+            self.rounds.remove(&expired);
+        }
+        self.latest_round = round;
+        self.rounds.insert(round, RoundDeltas::default());
     }
 
     /// Record a group's `delta`, indexed by every `id` (each transaction's ID
-    /// and the group ID when set). Mirrors go's `AfterTxnGroup`, which
-    /// snapshots the group's delta through `convertStateDelta` at capture
-    /// time; narrowing to [`StateDeltaSubset`] here (rather than at read
-    /// time) means the round-scoped fields never exist in a stored group
-    /// delta at all.
-    pub fn record_group(&mut self, ids: Vec<Digest>, delta: StateDelta) {
-        let round = self.latest_round;
-        let entry = self.rounds.entry(round).or_default();
+    /// and the group ID when set). Mirrors go's `AfterTxnGroup`.
+    pub fn record_group(&mut self, ids: &[Digest], delta: StateDelta) {
+        let entry = self.rounds.entry(self.latest_round).or_default();
         let idx = entry.groups.len();
-        for id in &ids {
+        for id in ids {
             entry.by_id.insert(*id, idx);
         }
         entry.groups.push(TxnGroupDelta {
-            ids,
+            ids: ids[..1].to_vec(),
             delta: delta.into(),
         });
     }
@@ -170,7 +153,7 @@ mod tests {
             },
         );
         // group of two txns sharing a group id
-        t.record_group(vec![digest(0xAA), digest(0xBB), digest(0x01)], delta);
+        t.record_group(&[digest(0xAA), digest(0xBB), digest(0x01)], delta);
 
         // every id resolves to the same delta
         assert!(t.get_delta_for_id(&digest(0xAA)).is_some());
@@ -180,7 +163,7 @@ mod tests {
 
         let round = t.get_deltas_for_round(10).unwrap();
         assert_eq!(round.len(), 1);
-        assert_eq!(round[0].ids.len(), 3);
+        assert_eq!(round[0].ids, [digest(0xAA)]);
     }
 
     #[test]
@@ -192,23 +175,5 @@ mod tests {
         assert!(!t.has_round(1));
         assert!(t.has_round(2));
         assert!(t.has_round(3));
-    }
-
-    /// `advance` evicts aged-out rounds even when no group is recorded, so a run
-    /// of uncaptured (incomplete) blocks can't leave stale deltas behind.
-    #[test]
-    fn advance_evicts_without_recording() {
-        let mut t = TxnGroupDeltaTracer::new(2);
-        t.before_block(1);
-        t.record_group(vec![digest(0xAA)], StateDelta::default());
-        assert!(t.has_round(1));
-        assert!(t.get_delta_for_id(&digest(0xAA)).is_some());
-
-        // Incomplete blocks at rounds 2 and 3 — no recording, but the window
-        // still advances and round 1 (== 3 - 2) is evicted.
-        t.advance(2);
-        t.advance(3);
-        assert!(!t.has_round(1));
-        assert!(t.get_delta_for_id(&digest(0xAA)).is_none());
     }
 }
