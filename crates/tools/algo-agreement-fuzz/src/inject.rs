@@ -49,7 +49,6 @@
 use std::time::{Duration, Instant};
 
 use algo_network::connect::{try_connect, ConnectConfig};
-use algo_network::message::OutgoingMessage;
 use algo_network::peer_features::PeerFeatureFlags;
 use algo_network::tag::Tag;
 use anyhow::{Context, Result};
@@ -139,7 +138,7 @@ pub async fn inject_one(
 
     let sent_at = Instant::now();
     handle
-        .send_priority(OutgoingMessage::new(tag, payload))
+        .send(tag, &payload)
         .map_err(|e| anyhow::anyhow!("failed to enqueue injected message: {e:?}"))?;
 
     let mut frames = Vec::new();

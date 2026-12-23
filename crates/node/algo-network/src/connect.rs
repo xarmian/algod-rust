@@ -53,7 +53,6 @@ use crate::identity::{
     verify_challenge_response, IdentityChallengeValue, IdentityDedupHook,
 };
 use crate::limitcaller::{rate_limited_call, RateLimitError, DEFAULT_QUEUEING_TIMEOUT};
-use crate::message::OutgoingMessage;
 use crate::msg_of_interest::marshal_msg_of_interest;
 use crate::net_prio::{NetPrioScheme, PRIORITY_CHALLENGE_HEADER};
 use crate::peer_features::{decode_peer_features, encode_peer_features, PeerFeatureFlags};
@@ -534,8 +533,7 @@ async fn try_connect_inner(
     // to be sent before any gossip traffic. Go relays that enforce identity
     // flow ordering will drop the connection otherwise.
     if let Some(verification_bytes) = id_verification_bytes {
-        let ni_msg = OutgoingMessage::new(Tag::NetIDVerification, verification_bytes);
-        if let Err(e) = handle.send_priority(ni_msg) {
+        if let Err(e) = handle.send_priority(Tag::NetIDVerification, &verification_bytes) {
             tracing::warn!(
                 addr = %addr,
                 error = %e,
@@ -546,8 +544,8 @@ async fn try_connect_inner(
 
     // Step 13: Send MsgOfInterest
     if let Some(tags) = &config.messages_of_interest {
-        let mi_msg = OutgoingMessage::new(Tag::MsgOfInterest, marshal_msg_of_interest(tags));
-        if let Err(e) = handle.send_priority(mi_msg) {
+        let tags = marshal_msg_of_interest(tags);
+        if let Err(e) = handle.send_priority(Tag::MsgOfInterest, &tags) {
             tracing::warn!(
                 addr = %addr,
                 error = %e,
@@ -567,8 +565,7 @@ async fn try_connect_inner(
                     None
                 });
         if let Some(response) = response {
-            let msg = OutgoingMessage::new(Tag::NetPrioResponse, response);
-            if let Err(e) = handle.send_priority(msg) {
+            if let Err(e) = handle.send_priority(Tag::NetPrioResponse, &response) {
                 tracing::warn!(addr = %addr, error = %e, "could not send the priority response");
             } else {
                 tracing::debug!(addr = %addr, "answered the priority challenge");

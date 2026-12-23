@@ -386,8 +386,8 @@ mod tests {
         let request_topics = Topics::from_vec(vec![Topic::new("key", b"value".to_vec())]);
         let (_serialized, hash, rx) = tracker.prepare_request(request_topics).await;
         // Simulate the request having actually been enqueued for sending
-        // (mirrors ws_peer.rs's `request_with_timeout_via_tracker` calling
-        // this only once `try_send` succeeds).
+        // (`SendQueues::request` calls
+        // this only once the message is queued).
         tracker.mark_request_sent();
 
         assert_eq!(tracker.pending_count().await, 1);
@@ -498,7 +498,7 @@ mod tests {
     }
 
     /// Issue #2251: a request whose enqueue failed (`try_send` full) is
-    /// cancelled and never counted (`request_with_timeout_via_tracker`). While
+    /// cancelled and never counted (`SendQueues::request`). While
     /// another request is pending a stray reply is judged like any reply with a
     /// pending request (delivered or logged stale, no violation); once nothing
     /// is pending, a reply beyond the requests ever counted is the violation.

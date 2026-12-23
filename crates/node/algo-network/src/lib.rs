@@ -33,6 +33,7 @@ pub mod fair_queue;
 pub mod fd_limits;
 pub mod forwarding_policy;
 pub mod frame_reader;
+pub mod frame_writer;
 pub mod framing;
 pub mod handler;
 pub mod handshake;
@@ -165,10 +166,12 @@ pub use identity::{
 // Peer feature negotiation
 pub use peer_features::{decode_peer_features, encode_peer_features, PeerFeatureFlags};
 
+// The queues of a peer
+pub use frame_writer::SEND_BUFFER_LENGTH;
+
 // WebSocket peer abstraction
 pub use ws_peer::{
-    routing_addr_for_ip, InboundIdentity, PeerHandle, PeerSender, UnicastPeerRef, WsPeer,
-    WsPeerConfig, SEND_BUFFER_LENGTH,
+    routing_addr_for_ip, InboundIdentity, PeerHandle, UnicastPeerRef, WsPeer, WsPeerConfig,
 };
 
 // Reconnection supervisor with exponential backoff
@@ -284,8 +287,8 @@ pub use mesh::{
 
 // Background broadcast with priority queues and connection limit
 pub use broadcast::{
-    is_high_priority_tag, BroadcastError, BroadcastHandle, BroadcastPeer, BroadcastThread,
-    PeerSendRef, MAX_MESSAGE_QUEUE_DURATION,
+    inner_broadcast, is_high_priority_tag, BroadcastError, BroadcastHandle, BroadcastPeer,
+    BroadcastRequest, BroadcastThread, PeerSendRef, MAX_MESSAGE_QUEUE_DURATION,
 };
 
 // ---------------------------------------------------------------------------

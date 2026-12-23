@@ -3623,6 +3623,7 @@ pub(crate) mod tests {
             disable_v22_protocol: false,
             dns_bootstrap: None,
             outgoing_message_filter: Some((3, 128)),
+            broadcast_connections_limit: u32::MAX,
             max_message_read_duration: algo_network::read_progress::MAX_MESSAGE_READ_DURATION,
         })
         .await
@@ -3659,6 +3660,7 @@ pub(crate) mod tests {
             disable_v22_protocol: false,
             dns_bootstrap: None,
             outgoing_message_filter: Some((3, 128)),
+            broadcast_connections_limit: u32::MAX,
             max_message_read_duration: algo_network::read_progress::MAX_MESSAGE_READ_DURATION,
         })
         .await

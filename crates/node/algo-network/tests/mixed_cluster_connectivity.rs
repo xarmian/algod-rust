@@ -49,7 +49,6 @@ use std::time::Duration;
 
 use algo_network::connect::{try_connect, ConnectConfig};
 use algo_network::handshake::PROTOCOL_VERSION;
-use algo_network::message::OutgoingMessage;
 use algo_network::msg_of_interest::marshal_msg_of_interest;
 use algo_network::peer_features::PeerFeatureFlags;
 use algo_network::tag::Tag;
@@ -315,9 +314,8 @@ async fn test_msg_of_interest_bidirectional() {
     // Send a MsgOfInterest declaring interest in all active tags.
     let all_tags = Tag::active_tags();
     let mi_payload = marshal_msg_of_interest(&all_tags);
-    let mi_msg = OutgoingMessage::new(Tag::MsgOfInterest, mi_payload);
     handle
-        .send_priority(mi_msg)
+        .send_priority(Tag::MsgOfInterest, &mi_payload)
         .expect("should send MI to go-relay");
 
     // The connection should remain alive after sending MI.
@@ -364,9 +362,8 @@ async fn test_msg_of_interest_bidirectional() {
         .expect("connect to rust-relay should succeed");
 
     let mi_payload = marshal_msg_of_interest(&all_tags);
-    let mi_msg = OutgoingMessage::new(Tag::MsgOfInterest, mi_payload);
     handle
-        .send_priority(mi_msg)
+        .send_priority(Tag::MsgOfInterest, &mi_payload)
         .expect("should send MI to rust-relay");
 
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -408,9 +405,8 @@ async fn test_rust_observer_receives_blocks() {
     // Send an explicit MI to be certain the relay knows our interests.
     let all_tags = Tag::active_tags();
     let mi_payload = marshal_msg_of_interest(&all_tags);
-    let mi_msg = OutgoingMessage::new(Tag::MsgOfInterest, mi_payload);
     handle
-        .send_priority(mi_msg)
+        .send_priority(Tag::MsgOfInterest, &mi_payload)
         .expect("should send MI to go-relay");
 
     // Wait for block-related messages (AgreementVote, ProposalPayload,
@@ -510,9 +506,8 @@ async fn test_vote_proposal_deserialization() {
     // Send MI to ensure we receive agreement traffic.
     let all_tags = Tag::active_tags();
     let mi_payload = marshal_msg_of_interest(&all_tags);
-    let mi_msg = OutgoingMessage::new(Tag::MsgOfInterest, mi_payload);
     handle
-        .send_priority(mi_msg)
+        .send_priority(Tag::MsgOfInterest, &mi_payload)
         .expect("should send MI to go-relay");
 
     // Collect vote/proposal messages and verify deserialization.

@@ -67,7 +67,9 @@ use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::broadcast::{BroadcastHandle, BroadcastPeer, BroadcastThread};
+use crate::broadcast::{
+    inner_broadcast, BroadcastHandle, BroadcastPeer, BroadcastRequest, BroadcastThread,
+};
 use crate::conn_perf_monitor::{ConnectionPerformanceMonitor, NetworkAdvanceMonitor};
 use crate::connect::{try_connect_with_phonebook, ConnectConfig};
 use crate::errors::IdentityError;
@@ -89,6 +91,7 @@ use crate::net_prio::{
 };
 use crate::peer_role::{ARCHIVAL_ROLE, RELAY_ROLE};
 use crate::phonebook::Phonebook;
+use crate::request_response::hash_topics;
 use crate::request_tracker::{
     Admission, ConnectionTracker, ConnectionTrackerConfig, GuardedIo, TrackedConnection,
 };
@@ -623,8 +626,8 @@ enum IncomingLimit {
 /// about `VP`: go v4.3 and older disconnect on a tag they do not know.
 fn send_messages_of_interest(handle: &PeerHandle, tags: &HashSet<Tag>) {
     let tags = tags_for_peer(handle.features(), tags);
-    let msg = OutgoingMessage::new(Tag::MsgOfInterest, marshal_msg_of_interest(&tags));
-    if let Err(e) = handle.send_priority(msg) {
+    let tags = marshal_msg_of_interest(&tags);
+    if let Err(e) = handle.send_priority(Tag::MsgOfInterest, &tags) {
         tracing::debug!(error = %e, "failed to send messages-of-interest to peer");
     }
 }
@@ -1378,9 +1381,6 @@ impl WebsocketNetwork {
         // Take the incoming receiver before storing the handle.
         let incoming_rx = handle.take_incoming();
 
-        // Clone the peer sender before moving the handle — needed for
-        // sending Respond messages back (e.g. UniEnsBlockReq responses).
-        let peer_sender = handle.sender();
         let respond_to: Arc<dyn crate::gossip_node::UnicastPeer> = Arc::new(handle.unicast_ref());
         let prio = Arc::new(PeerPrio::new(prio_challenge));
 
@@ -1458,6 +1458,7 @@ impl WebsocketNetwork {
             // filter instance (each connection has its own, see
             // `PeerEntry::outgoing_filter` / issue #803).
             let outgoing_filtering_enabled = self.config.enable_outgoing_network_message_filtering;
+            let broadcast_connections_limit = self.config.broadcast_connections_limit;
             let broadcast_handle: Option<BroadcastHandle> = {
                 let guard = self
                     .broadcast_thread
@@ -1536,8 +1537,13 @@ impl WebsocketNetwork {
                                 let digest = outgoing_filtering_enabled
                                     .then(|| digest_on_arrival(&tag, &request_data));
                                 if let Some(digest) = digest.flatten() {
-                                    send_digest_skip_notification(&peers, digest, &peer_addr)
-                                        .await;
+                                    send_digest_skip_notification(
+                                        &peers,
+                                        digest,
+                                        &peer_addr,
+                                        broadcast_connections_limit,
+                                    )
+                                    .await;
                                 }
                                 // Dispatch to the multiplexer.
                                 let out = multiplexer.handle(incoming).await;
@@ -1557,7 +1563,8 @@ impl WebsocketNetwork {
                                     }
                                     ForwardingPolicy::Respond => {
                                         let topics = out.topics.unwrap_or_else(Topics::new);
-                                        if let Err(e) = peer_sender.respond(&request_data, topics) {
+                                        let hash = hash_topics(&request_data);
+                                        if let Err(e) = respond_to.respond(hash, topics).await {
                                             tracing::debug!(
                                                 addr = %peer_addr,
                                                 error = %e,
@@ -1727,8 +1734,8 @@ impl WebsocketNetwork {
         // go sends its own and relayed messages alike (`msgBroadcaster`): the
         // peers with the highest priority first, up to the limit.
         let peers = broadcast_peers(&*self.peers.read().await);
-        crate::broadcast::inner_broadcast(
-            crate::broadcast::BroadcastRequest {
+        inner_broadcast(
+            BroadcastRequest {
                 msg: OutgoingMessage::new(tag, data),
                 enqueued: std::time::Instant::now(),
                 exclude_peer: except.map(str::to_string),
@@ -2404,45 +2411,27 @@ fn broadcast_peers(peers: &HashMap<String, PeerEntry>) -> Vec<BroadcastPeer> {
         .filter(|(_, entry)| !entry.handle.is_closed())
         .map(|(addr, entry)| BroadcastPeer {
             addr: addr.clone(),
-            handle: Arc::new(entry.handle.sender()),
+            handle: Arc::new(entry.handle.queues()),
             prio_weight: entry.prio.weight(),
         })
         .collect()
 }
 
-/// Broadcast a `MsgDigestSkip` notification (a 32-byte digest) to every
-/// connected peer except `except`, telling them "I already have this exact
-/// message, don't bother re-sending it to me".
-///
-/// Mirrors go's `msgHandler.sendFilterMessage()` (`network/wsNetwork.go:1326`),
-/// which is invoked from `messageHandlerThread` right after a large
-/// (`>= messageFilterSize`) message is pulled off the read buffer —
-/// `net.Broadcast(ctx, protocol.MsgDigestSkipTag, digest[:], false, msg.Sender)`.
-/// Called from the real peer receive-dispatch loops
-/// ([`WebsocketNetwork::add_peer`]'s recv task, covering both the inbound
-/// accept path and `mesh_connect`'s outbound dial path, and
-/// `NetworkConnectFn::try_dial`'s recv task, covering `MeshThread`'s
-/// periodic outbound dial) rather than duplicating the peer-iteration
-/// logic in each.
+/// Tells every peer but `except` that this node has the message with this
+/// digest (go `sendFilterMessage`, a broadcast like others).
 async fn send_digest_skip_notification(
-    peers: &Arc<RwLock<HashMap<String, PeerEntry>>>,
+    peers: &RwLock<HashMap<String, PeerEntry>>,
     digest: [u8; 32],
     except: &str,
+    broadcast_connections_limit: u32,
 ) {
-    let msg = OutgoingMessage::new(Tag::MsgDigestSkip, digest.to_vec());
-    let peers_guard = peers.read().await;
-    for (addr, entry) in peers_guard.iter() {
-        if addr == except {
-            continue;
-        }
-        if let Err(e) = entry.handle.send(msg.clone()) {
-            tracing::debug!(
-                addr = %addr,
-                error = %e,
-                "failed to enqueue MsgDigestSkip notification"
-            );
-        }
-    }
+    let peers = broadcast_peers(&*peers.read().await);
+    let request = BroadcastRequest {
+        msg: OutgoingMessage::new(Tag::MsgDigestSkip, digest.to_vec()),
+        enqueued: std::time::Instant::now(),
+        exclude_peer: Some(except.to_string()),
+    };
+    inner_broadcast(request, &peers, broadcast_connections_limit);
 }
 
 // ---------------------------------------------------------------------------
@@ -2490,6 +2479,7 @@ impl GossipNode for WebsocketNetwork {
                 &self.peers,
                 digest,
                 except_addr.as_deref().unwrap_or(""),
+                self.config.broadcast_connections_limit,
             )
             .await;
         }
@@ -4670,18 +4660,79 @@ mod tests {
         (net, rx)
     }
 
+    /// Ports go `TestSlowPeerDisconnection`: a peer that stops reading is gone
+    /// when the message for it is 25 seconds old (here it is 24 at the start).
+    #[tokio::test]
+    async fn a_peer_that_does_not_read_is_disconnected() {
+        let (relay, _received) = start_capturing_relay("testnet-v1.0").await;
+        // what the relay sends goes through here, until this stops
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let relay_addr = relay.address().0;
+        let relay_addr = relay_addr.trim_start_matches("http://").to_string();
+        let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+        let connection = tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut relay = tokio::net::TcpStream::connect(relay_addr).await.unwrap();
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut client, &mut relay) => {}
+                _ = &mut stopped => {}
+            }
+            (client, relay)
+        });
+        let config = ConnectConfig {
+            genesis_id: "testnet-v1.0".to_string(),
+            ..ConnectConfig::default()
+        };
+        let _peer = try_connect(&addr, &config).await.expect("connected");
+        for _ in 0..500 {
+            if relay.peer_count().await == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(relay.peer_count().await, 1);
+        stop.send(()).unwrap();
+        let _not_read = connection.await.unwrap();
+
+        let queues = relay
+            .peers
+            .read()
+            .await
+            .values()
+            .next()
+            .unwrap()
+            .handle
+            .queues();
+        let start = std::time::Instant::now();
+        let enqueued = start - Duration::from_secs(24);
+        // more than the buffers of the connection hold
+        let message = vec![0; 4 << 20];
+        for _ in 0..8 {
+            queues
+                .unicast(Tag::TopicMsgResp, &message, false, enqueued)
+                .unwrap();
+        }
+        while relay.peer_count().await > 0 {
+            assert!(start.elapsed() < Duration::from_secs(5), "still connected");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        relay.stop().await;
+    }
+
     /// Full bidirectional round trip with stateful vote compression
     /// negotiated on both sides (client advertises `avvpack`+`avvpack2048`,
     /// matching the server's own default).
     ///
     /// - **Read direction** (client → server, exercising the new inbound
-    ///   read loop): the client's already-verified outbound `write_loop`
-    ///   (PR #915) stateful-compresses the vote to a `VP` frame; only a
+    ///   read loop): the client's `FrameWriter`
+    ///   stateful-compresses the vote to a `VP` frame; only a
     ///   correct inbound `FrameReader` wiring can recover the
     ///   original bytes for the `CaptureHandler` to observe.
     /// - **Write direction** (server → client, exercising the new inbound
     ///   write loop): `net.broadcast` sends the vote to the inbound peer's
-    ///   send channel; only a correct inbound `compress_outgoing_vote`
+    ///   send channel; only a correct inbound `FrameWriter`
     ///   wiring produces a `VP` frame the client's already-verified
     ///   outbound `read_loop` can decompress back to the original bytes.
     #[tokio::test]
@@ -4719,10 +4770,7 @@ mod tests {
         // --- Read direction: client -> server ---
         let vote_to_server = sample_vote_msgpack(1000);
         client_handle
-            .send(OutgoingMessage::new(
-                Tag::AgreementVote,
-                vote_to_server.clone(),
-            ))
+            .send(Tag::AgreementVote, &vote_to_server)
             .expect("send from client");
 
         let received = tokio::time::timeout(Duration::from_secs(5), captured.recv())
@@ -4808,10 +4856,7 @@ mod tests {
 
         let vote_to_server = sample_vote_msgpack(3000);
         client_handle
-            .send(OutgoingMessage::new(
-                Tag::AgreementVote,
-                vote_to_server.clone(),
-            ))
+            .send(Tag::AgreementVote, &vote_to_server)
             .expect("send from client");
 
         let received = tokio::time::timeout(Duration::from_secs(5), captured.recv())
@@ -6957,13 +7002,16 @@ mod tests {
             let (sender, closed) = {
                 let peers = node.peers.read().await;
                 let handle = &peers.values().next().unwrap().handle;
-                (handle.sender(), handle.unicast_ref().closed())
+                (handle.queues(), handle.unicast_ref().closed())
             };
             // the relay's first challenge
             let response = node_scheme.make_prio_response("challenge-0").unwrap();
             for _ in 0..COPIES {
-                let copy = || OutgoingMessage::new(Tag::NetPrioResponse, response.clone());
-                while sender.send(copy()).is_err() {
+                let copy = || {
+                    let now = std::time::Instant::now();
+                    sender.unicast(Tag::NetPrioResponse, &response, false, now)
+                };
+                while copy().is_err() {
                     assert!(!closed.is_cancelled(), "the relay closed the connection");
                     tokio::time::sleep(Duration::from_micros(50)).await;
                 }

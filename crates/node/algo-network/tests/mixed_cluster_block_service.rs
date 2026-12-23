@@ -138,7 +138,6 @@ async fn test_rust_relay_forwards_messages() {
     skip_unless_mixed_cluster!();
 
     use algo_network::connect::{try_connect, ConnectConfig};
-    use algo_network::message::OutgoingMessage;
     use algo_network::msg_of_interest::marshal_msg_of_interest;
     use algo_network::peer_features::PeerFeatureFlags;
     use algo_network::tag::Tag;
@@ -209,9 +208,8 @@ async fn test_rust_relay_forwards_messages() {
     // Send MsgOfInterest for all active tags so the relay forwards us messages.
     let all_tags = Tag::active_tags();
     let mi_payload = marshal_msg_of_interest(&all_tags);
-    let mi_msg = OutgoingMessage::new(Tag::MsgOfInterest, mi_payload);
     handle
-        .send_priority(mi_msg)
+        .send_priority(Tag::MsgOfInterest, &mi_payload)
         .expect("should send MsgOfInterest");
 
     // Wait for gossip messages from the Rust relay. With real consensus

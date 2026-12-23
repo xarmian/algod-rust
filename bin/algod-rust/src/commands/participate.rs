@@ -7991,6 +7991,7 @@ pub async fn run(
     };
 
     // both transports filter alike
+    let broadcast_connections_limit = net_config.broadcast_connections_limit;
     let outgoing_message_filter = net_config
         .enable_outgoing_network_message_filtering
         .then_some((
@@ -8451,6 +8452,7 @@ pub async fn run(
                         &node_config,
                     ),
                     outgoing_message_filter,
+                    broadcast_connections_limit,
                     max_message_read_duration:
                         algo_network::read_progress::MAX_MESSAGE_READ_DURATION,
                 },
@@ -11176,6 +11178,7 @@ mod tests {
             disable_v22_protocol: false,
             dns_bootstrap: None,
             outgoing_message_filter: Some((3, 128)),
+            broadcast_connections_limit: u32::MAX,
             max_message_read_duration: algo_network::read_progress::MAX_MESSAGE_READ_DURATION,
         })
         .await

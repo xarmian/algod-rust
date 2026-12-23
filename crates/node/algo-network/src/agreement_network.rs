@@ -94,7 +94,7 @@ pub const DEFAULT_BUNDLE_QUEUE_LEN: usize = 15;
 ///
 /// Used inside `MessageMetadata` so the agreement service can pass peer
 /// references back to `GossipNode::relay` and `GossipNode::disconnect`
-/// without requiring a full `PeerHandle` or `PeerSender`.
+/// without requiring a full `PeerHandle`.
 struct PeerRef {
     addr: String,
     routing: Vec<u8>,

@@ -128,7 +128,7 @@ pub enum ConnectionFailure {
     /// The failure is temporary — the connection may succeed later.
     ///
     /// Examples: DNS errors, TCP timeouts, WebSocket upgrade rejection,
-    /// read/write errors on an established peer, keepalive timeout.
+    /// errors of an established peer.
     Transient,
 }
 
@@ -170,8 +170,6 @@ pub fn classify_handshake_error(err: &HandshakeError) -> ConnectionFailure {
 /// All peer-level runtime errors are transient because the underlying
 /// connection may be re-established.
 pub fn classify_peer_error(_err: &PeerError) -> ConnectionFailure {
-    // SendBufferFull, ReadError, WriteError, KeepaliveTimeout,
-    // ConnectionClosed, Tungstenite — all transient.
     ConnectionFailure::Transient
 }
 
@@ -769,13 +767,7 @@ mod tests {
 
     #[test]
     fn peer_errors_are_transient() {
-        let cases = vec![
-            PeerError::SendBufferFull,
-            PeerError::ReadError("broken pipe".into()),
-            PeerError::WriteError("reset".into()),
-            PeerError::KeepaliveTimeout,
-            PeerError::ConnectionClosed,
-        ];
+        let cases = vec![PeerError::SendBufferFull, PeerError::ConnectionClosed];
         for err in &cases {
             assert_eq!(
                 classify_peer_error(err),
@@ -1102,7 +1094,7 @@ mod tests {
         let e = SupervisorError::Handshake(HandshakeError::SelfLoop);
         assert_eq!(e.classify(), ConnectionFailure::Terminal);
 
-        let e = SupervisorError::Peer(PeerError::KeepaliveTimeout);
+        let e = SupervisorError::Peer(PeerError::ConnectionClosed);
         assert_eq!(e.classify(), ConnectionFailure::Transient);
 
         let e = SupervisorError::Shutdown;
@@ -1122,7 +1114,7 @@ mod tests {
             },
             ReconnectEvent::Disconnected {
                 addr: "1.2.3.4:4160".into(),
-                reason: "keepalive timeout".into(),
+                reason: "idle".into(),
             },
             ReconnectEvent::Retrying {
                 addr: "1.2.3.4:4160".into(),

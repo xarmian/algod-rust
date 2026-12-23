@@ -54,7 +54,7 @@
 //! # Wiring into the live network path
 //!
 //! This module is wired into the outbound (`connect.rs`/`ws_peer.rs`
-//! tokio-tungstenite) websocket peer path: `ws_peer.rs`'s `write_loop`
+//! tokio-tungstenite) websocket peer path: the `FrameWriter`
 //! calls [`compress_vote`] (and, if the stateful tier was negotiated,
 //! [`StatefulEncoder::compress`]) on outgoing `AgreementVoteTag` payloads,
 //! and its `read_loop` calls [`decompress_vote`] (and
@@ -69,9 +69,7 @@
 //! The inbound (axum-based `PeerHandle::new_inbound`) path negotiates and
 //! applies the same stateless/stateful compression and abort handshake as
 //! the outbound path (issue #817), sharing the sink-agnostic
-//! `FrameReader` and the `compress_outgoing_vote` helper in
-//! `ws_peer.rs` — see that constructor's doc comment for the negotiation
-//! flow. So do the streams of the libp2p transport (issue #925).
+//! `FrameReader` and `FrameWriter`. So do the streams of the libp2p transport (issue #925).
 //!
 //! # Wire format
 //!
@@ -670,7 +668,7 @@ fn proposal_value_map_size(mask: u8) -> u8 {
 /// Uncompressed msgpack votes start with `0x83` (fixmap marker, 3
 /// elements: cred, r, sig), followed by `0xa4` (fixstr length 4), then
 /// `"cred"`.
-fn is_likely_uncompressed_msgpack(src: &[u8]) -> bool {
+pub(crate) fn is_likely_uncompressed_msgpack(src: &[u8]) -> bool {
     src.len() > 5 && src[0] == 0x83 && src[1] == 0xa4 && &src[2..6] == b"cred"
 }
 

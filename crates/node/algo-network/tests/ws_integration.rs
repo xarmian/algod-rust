@@ -53,7 +53,6 @@ use std::time::Duration;
 
 use algo_network::connect::{try_connect, ConnectConfig};
 use algo_network::handshake::PROTOCOL_VERSION;
-use algo_network::message::OutgoingMessage;
 use algo_network::msg_of_interest::marshal_msg_of_interest;
 use algo_network::peer_features::PeerFeatureFlags;
 use algo_network::reconnect::{
@@ -380,9 +379,8 @@ async fn test_message_send_receive() {
     // Send another one explicitly to declare interest in everything.
     let all_tags = Tag::active_tags();
     let mi_payload = marshal_msg_of_interest(&all_tags);
-    let mi_msg = OutgoingMessage::new(Tag::MsgOfInterest, mi_payload);
     handle
-        .send_priority(mi_msg)
+        .send_priority(Tag::MsgOfInterest, &mi_payload)
         .expect("should be able to send MsgOfInterest");
 
     // Wait for an incoming message from the relay.
@@ -421,34 +419,6 @@ async fn test_message_send_receive() {
 
     // The connection should still be alive (unless the relay closed it).
     // Either way, clean up.
-    handle.close();
-}
-
-/// Verify that WebSocket ping/pong keepalive keeps the connection alive.
-///
-/// We connect, wait several seconds, and verify the connection has not been
-/// dropped due to inactivity.
-#[tokio::test]
-async fn test_keepalive_maintains_connection() {
-    init_tracing();
-    skip_unless_relay!();
-
-    let addr = relay_addr();
-    let config = default_connect_config().await;
-
-    let handle = try_connect(&addr, &config)
-        .await
-        .expect("connect should succeed");
-
-    // Wait a few seconds — the keepalive loop should be sending pings.
-    tokio::time::sleep(Duration::from_secs(5)).await;
-
-    // The connection should still be alive.
-    assert!(
-        !handle.is_closed(),
-        "connection should survive 5 seconds of inactivity with keepalive"
-    );
-
     handle.close();
 }
 

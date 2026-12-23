@@ -64,6 +64,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use algo_network::frame_reader::{Frame, FrameReader, Transport};
+use algo_network::frame_writer::{Bytes, FrameSink, FrameWriter, SendQueues};
 use algo_network::gossip_node::UnicastPeer;
 use algo_network::handler::{Multiplexer, TaggedMessageHandler, TaggedMessageValidatorHandler};
 use algo_network::message_filter::{digest_on_arrival, digest_on_relay, MessageFilter};
@@ -71,18 +72,16 @@ use algo_network::peer_features::{
     advertise_vote_compression, decode_peer_features, encode_peer_features, stateful_table_size,
     PeerFeatureFlags,
 };
-use algo_network::topics::{Topic, Topics};
-use algo_network::vpack::{StatefulEncoder, VOTE_COMPRESSION_ABORT_BYTE};
+use algo_network::topics::Topics;
 use algo_network::write_deadline::{DeadlineIo, WriteDeadline, HTTP_SERVER_WRITE_TIMEOUT};
 use algo_network::ws_network::{
     NodeInfo, WANT_TX_GOSSIP_NO, WANT_TX_GOSSIP_UNK, WANT_TX_GOSSIP_YES,
 };
-use algo_network::ws_peer::{compress_outgoing_vote, outgoing_filter_suppresses};
 use algo_network::NetworkTagMetrics;
 use algo_network::{
-    encode_uvarint, hash_topics, ForwardingPolicy, GossipNode, IdentityDedupHook, IncomingMessage,
-    NetworkAdvanceMonitor, Peer, PeerError, PeerOption, RequestTracker, Router, Tag,
-    DEFAULT_REQUEST_TIMEOUT, MAX_MESSAGE_QUEUE_DURATION, RESPONSE_HASH_FIELD, SEND_BUFFER_LENGTH,
+    hash_topics, inner_broadcast, BroadcastPeer, BroadcastRequest, ForwardingPolicy, GossipNode,
+    IdentityDedupHook, IncomingMessage, NetworkAdvanceMonitor, OutgoingMessage, Peer, PeerOption,
+    RequestTracker, Router, Tag, UnicastPeerRef, DEFAULT_REQUEST_TIMEOUT, SEND_BUFFER_LENGTH,
 };
 use algo_p2p::{
     build_headers, handshake_inbound, handshake_outbound, handshake_v1_inbound,
@@ -99,7 +98,7 @@ use libp2p::swarm::{ConnectionId, DialError, Stream as P2pRawStream, SwarmEvent}
 use libp2p::{gossipsub, Multiaddr, PeerId, StreamProtocol};
 use libp2p_stream::Connection;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::sync::mpsc;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tokio_util::sync::CancellationToken;
 
@@ -271,176 +270,64 @@ impl Drop for PerPeerSlot {
     }
 }
 
-/// One outbound `(tag, payload)` pair queued for a stream peer's writer
-/// task, plus the `Instant` it was enqueued at (issue #1220) — the P2P
-/// stream's counterpart of `ws_peer.rs`'s `SendMessage::enqueued`, used to
-/// bound the writer task's `write_frame` call to the remaining slice of
-/// [`MAX_MESSAGE_QUEUE_DURATION`] so a stalled peer (TCP/stream accepts the
-/// write but never drains it) cannot pin the writer task open indefinitely.
-///
-/// The queue holds [`SEND_BUFFER_LENGTH`] messages, as a WS peer's does. Dropping
-/// the message releases the last field.
-type P2pOutboundMsg = (Tag, Vec<u8>, Instant, Option<OnRelease>);
-
-/// Calls the callback of [`UnicastPeer::respond_with_release`] when the message
-/// it belongs to was written or dropped.
-struct OnRelease(Arc<dyn Fn() + Send + Sync>);
-
-impl Drop for OnRelease {
-    fn drop(&mut self) {
-        (self.0)();
-    }
-}
-
-/// Everything [`P2pTransport`] tracks for one currently-established
-/// `/algorand-ws/2.2.0` stream peer: the outgoing frame sender
-/// [`P2pTransport::stream_broadcast`] fans agreement traffic out to, and
-/// (issue #591) the [`RequestTracker`] that correlates this peer's
-/// `TopicMsgResp` replies to our own outstanding `UniEnsBlockReq`
-/// catch-up-fetch requests — mirroring `ws_peer.rs`'s per-peer
-/// `request_tracker`, since a P2P `/algorand-ws` stream is a
-/// request/response-capable channel exactly like a WS peer connection.
+/// What [`P2pTransport`] keeps of a peer with a gossip stream.
 struct StreamPeerHandle {
-    /// Sends an (unframed, uncompressed) `(tag, payload, enqueued)` triple
-    /// to this peer's writer task. Framing (`algo_network::framing::encode_frame`)
-    /// and, for `AgreementVote`, vpack compression now happen inside the
-    /// writer task itself (issue #925) rather than at the call site, since
-    /// vote compression state (the stateful encoder's LRU table) is
-    /// per-peer — a single pre-framed/pre-compressed buffer can no longer
-    /// be computed once and cloned out to every peer, mirroring
-    /// `ws_peer.rs`'s `write_loop`, which frames+compresses per outgoing
-    /// message, per peer. `enqueued` (issue #1220) is the timestamp this
-    /// message was pushed onto the channel, used by `spawn_ws_peer`'s
-    /// writer task to bound the outbound `write_frame` call to the
-    /// remaining slice of `MAX_MESSAGE_QUEUE_DURATION`, mirroring
-    /// `ws_peer.rs`'s `SendMessage::enqueued`.
-    tx: mpsc::Sender<P2pOutboundMsg>,
-    /// Correlates outbound unicast requests (see [`P2pTransport::unicast_peers`])
-    /// to this peer's `TopicMsgResp` replies.
-    request_tracker: Arc<RequestTracker>,
-    /// Monotonically increasing id assigned when this handle is installed
-    /// into the shared [`StreamManager`] (issue #952's live wiring) — lets a
-    /// stream's own cleanup task (see `spawn_ws_peer`) tell whether it is
-    /// still the currently-installed handle for its peer before removing
-    /// the entry, so a *stale* task (one whose stream was already replaced
-    /// by a newer successful dispatch — go's "Replacing old stream"
-    /// scenario in `streamHandler`) can't race and evict the newer stream
-    /// out from under it. `StreamManager` itself does not compare handle
-    /// identity (its `S` is caller-defined), so this is the mechanism this
-    /// caller supplies for that guarantee.
+    /// How to send to the peer.
+    peer: UnicastPeerRef,
+    /// Which stream this is, so that the task of a stream that was replaced does
+    /// not remove its successor.
     generation: u64,
-    /// This stream's negotiated vote-compression feature set (issue #925):
-    /// the intersection of both peers' advertised `PeerFeatureFlags`,
-    /// computed once from the `/algorand-ws/2.2.0` handshake's peer-meta
-    /// headers — mirrors `algo_network::connect`'s
-    /// `PeerFeatureFlags::negotiate`. Read-only after
-    /// construction; exposed for tests via
-    /// [`P2pTransport::stream_peer_vote_compression`]. `cfg(test)`-only:
-    /// production code already gets the equivalent visibility from
-    /// `spawn_ws_peer`'s own `tracing::debug!` at negotiation time, so this
-    /// field would otherwise sit unused in a release build.
+    /// The features that both sides have.
     #[cfg(test)]
     negotiated_features: PeerFeatureFlags,
     /// The task of the stream ends, and resets it, when this is dropped.
     _in_use: tokio::sync::oneshot::Sender<()>,
-    /// See [`UnicastPeer::closed`].
-    closed: CancellationToken,
 }
 
 /// The gossip streams of the peers, shared with the tasks that set them up.
 type StreamPeers = Arc<Mutex<StreamManager<StreamPeerHandle>>>;
 
-/// Queues a message for every gossip stream but that of `except`.
-fn broadcast_to_streams(streams: &StreamPeers, tag: Tag, data: &[u8], except: Option<PeerId>) {
-    let enqueued = Instant::now();
-    let streams = streams.lock().expect("stream_peers mutex poisoned");
-    for (_, handle) in streams.iter().filter(|(id, _)| Some(**id) != except) {
-        let _ = handle.tx.try_send((tag, data.to_vec(), enqueued, None));
-    }
-}
-
-/// `write_frame`, bounded by `budget` (issue #1220).
-///
-/// go's watchdog (`wsPeer.checkSlowWritingPeer`, `network/wsPeer.go:1014`,
-/// driven by `checkSlowWritingPeers`, `network/wsNetwork.go:1309`)
-/// force-disconnects a peer whose currently in-flight write has blocked past
-/// `maxMessageQueueDuration` (25s) — this stream had no equivalent at all
-/// (unlike the classic WS-gossip transport's `ws_peer.rs`, whose
-/// `process_write_command` at least checked *pre-write* staleness): a peer
-/// that keeps this stream's underlying substream open but stops reading
-/// could block the writer task's `write_frame` (`write_all`+`flush`)
-/// indefinitely. Wrapping the call in `tokio::time::timeout` bounds it
-/// without a second timer/task, matching the fix applied to
-/// `ws_peer.rs::process_write_command`'s `WriteCommand::Data` arm.
-///
-/// On a timeout, the caller must treat the peer exactly like any other
-/// `write_frame` error (tear the stream down, do not attempt to reuse
-/// `write_half`) — a timed-out write can leave a partial length-prefixed
-/// frame (or just the 4-byte length header) written but not the rest of the
-/// body, and this connection has no framing-resync mechanism.
-async fn timed_write_frame<S: libp2p::futures::AsyncWrite + Unpin>(
-    stream: &mut S,
-    body: &[u8],
-    budget: Duration,
-) -> Result<(), ()> {
-    match tokio::time::timeout(budget, write_frame(stream, body)).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(_)) => Err(()),
-        Err(_elapsed) => Err(()),
-    }
-}
-
-/// Applies zstd compression to an outgoing `ProposalPayload` (PP) tag
-/// payload, returning an already-tag-prefixed frame on success.
-///
-/// Returns `Ok(None)` when compression does not apply (a different tag, an
-/// empty payload, or the peer never negotiated [`PeerFeatureFlags::COMPRESSED_PROPOSAL`])
-/// — the caller falls back to a plain, uncompressed frame via
-/// [`algo_network::framing::encode_frame`] in that case. Returns `Err` only
-/// when `zstd_compress` itself fails, so the caller can log and fall back
-/// the same way.
-///
-/// Mirrors go-algorand's `msgBroadcaster.preparePeerData`
-/// (`network/wsNetwork.go`), which zstd-compresses every proposal
-/// broadcast unconditionally once the wsnet protocol version is 2.2, and
-/// `ws_peer.rs`'s `write_loop`, which applies the identical compression to
-/// the classic WS-gossip transport's outgoing PP frames. Factored out (like
-/// [`algo_network::ws_peer::compress_outgoing_vote`] is for vote
-/// compression) so the exact production logic is directly unit-testable
-/// without a live tokio stream — see
-/// `p2p_outgoing_proposal_is_zstd_compressed` below.
-fn compress_outgoing_proposal(
+/// Queues a message for the peers with a gossip stream, but not for `except`.
+fn broadcast_to_streams(
+    streams: &StreamPeers,
     tag: Tag,
-    payload: &[u8],
-    negotiated_features: PeerFeatureFlags,
-) -> Result<Option<Vec<u8>>, algo_network::compression::CompressionError> {
-    if tag != Tag::ProposalPayload
-        || payload.is_empty()
-        || !negotiated_features.contains(PeerFeatureFlags::COMPRESSED_PROPOSAL)
-    {
-        return Ok(None);
-    }
-    let compressed = algo_network::compression::zstd_compress_msg(payload);
-    let mut frame = Vec::with_capacity(2 + compressed.len());
-    frame.extend_from_slice(&Tag::ProposalPayload.as_bytes());
-    frame.extend_from_slice(&compressed);
-    Ok(Some(frame))
+    data: &[u8],
+    except: Option<PeerId>,
+    limit: u32,
+) {
+    let request = BroadcastRequest {
+        msg: OutgoingMessage::new(tag, data.to_vec()),
+        enqueued: Instant::now(),
+        exclude_peer: except.map(|id| id.to_string()),
+    };
+    let peers: Vec<_> = streams
+        .lock()
+        .expect("stream_peers mutex poisoned")
+        .iter()
+        .map(|(_, handle)| BroadcastPeer {
+            addr: handle.peer.remote_addr.clone(),
+            handle: Arc::new(handle.peer.queues.clone()),
+            prio_weight: 0,
+        })
+        .collect();
+    inner_broadcast(request, &peers, limit);
 }
 
-/// Run the post-handshake read/write loop for one peer's `/algorand-ws`
-/// stream: registers a [`StreamPeerHandle`] in `stream_peers` (its sender is
-/// what [`P2pTransport::stream_broadcast`] fans agreement traffic out to,
-/// and what [`P2pTransport::unicast_peers`] hands to a
-/// [`P2pUnicastPeer`] for request/response traffic), dispatches every
-/// non-`TopicMsgResp` frame this peer sends into `mux` (the same
-/// [`Multiplexer`] gossipsub messages are dispatched to), and — issue #591 —
-/// actually writes back a `Respond`-action handler result as a `TopicMsgResp`
-/// frame, and routes an incoming `TopicMsgResp` to this peer's own
-/// `RequestTracker` instead of `mux` (mirroring `ws_peer.rs`'s read loop's
-/// "(c) Request/response correlation" step, which this stream never had
-/// before this issue — every P2P catch-up fetch attempt failed with
-/// `NoPeersAvailable` because `mux.handle`'s `Respond` result was silently
-/// dropped and no `TopicMsgResp` was ever written back).
+/// The write half of a gossip stream. Its task resets the stream at the end.
+struct StreamSink<S>(S);
+
+impl<S: libp2p::futures::AsyncWrite + Unpin + Send> FrameSink for StreamSink<S> {
+    async fn write(&mut self, frame: Bytes) -> Result<(), String> {
+        write_frame(&mut self.0, &frame)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn close(&mut self) {}
+}
+
+/// Reads and writes the gossip stream of a peer, as `ws_peer` does with a
+/// websocket, and gives its messages to the handlers.
 ///
 /// `opened_here` tells which side opened the stream. If the peer got another
 /// stream during the handshake, or the connection closed, this one is reset.
@@ -460,20 +347,26 @@ fn spawn_ws_peer(
     let outgoing_filter = gossip
         .outgoing_message_filter
         .map(|(buckets, size)| Arc::new(MessageFilter::new(buckets, size)));
-    let (tx, mut rx) = mpsc::channel::<P2pOutboundMsg>(SEND_BUFFER_LENGTH);
     let request_tracker = Arc::new(RequestTracker::new());
-    // A clone of `tx` outlives the map insertion below so the reader half
-    // (see the `Respond` handling further down, and the VP-abort send on a
-    // stateful vpack decode failure) can still queue a message onto this
-    // same peer's writer task.
-    let reply_tx = tx.clone();
+    let (queues, messages) = SendQueues::new(
+        SEND_BUFFER_LENGTH,
+        negotiated_features,
+        outgoing_filter.clone(),
+        Some(Arc::clone(&metrics)),
+    );
     let (in_use, replaced) = tokio::sync::oneshot::channel();
     let generation = gossip.generation.fetch_add(1, AtomicOrdering::Relaxed);
     let closed = CancellationToken::new();
+    let peer = UnicastPeerRef {
+        queues,
+        closing: closed.clone(),
+        remote_addr: peer_id.to_string(),
+        routing_addr: peer_id.to_bytes(),
+        request_tracker: Some(Arc::clone(&request_tracker)),
+        request_timeout: DEFAULT_REQUEST_TIMEOUT,
+    };
     let handle = StreamPeerHandle {
-        tx,
-        closed: closed.clone(),
-        request_tracker: Arc::clone(&request_tracker),
+        peer: peer.clone(),
         generation,
         #[cfg(test)]
         negotiated_features,
@@ -497,27 +390,16 @@ fn spawn_ws_peer(
     }
 
     let stream_manager_for_routing = Arc::clone(&stream_manager);
-    let respond_to: Arc<dyn UnicastPeer> = Arc::new(P2pUnicastPeer {
-        routing: peer_id.to_bytes(),
-        peer_id_str: peer_id.to_string(),
-        tx: reply_tx.clone(),
-        request_tracker: Arc::clone(&request_tracker),
-        request_timeout: DEFAULT_REQUEST_TIMEOUT,
-        closed: closed.clone(),
-    });
+    let abort_queues = peer.queues.clone();
+    let respond_to: Arc<dyn UnicastPeer> = Arc::new(peer);
+    let broadcast_connections_limit = gossip.broadcast_connections_limit;
     tokio::spawn(async move {
-        let _closed = closed.drop_guard();
-        let (mut read_half, mut write_half) = stream.split();
+        let _closed = closed.clone().drop_guard();
+        let (mut read_half, write_half) = stream.split();
         let remote_addr = peer_id.to_string();
 
-        // Vote-compression negotiation (issue #925): reuses
-        // `algo_network::ws_peer`'s exact stateless/stateful vpack state
-        // machine, as go's P2P transport wraps every libp2p stream in the
-        // `wsPeer` of the classic one (`baseWsStreamHandler`): go's
-        // `wsPeerMsgCodec.statefulVoteEnabled`. Shared between the
-        // reader and writer tasks below so either side's decode/encode
-        // failure (or a received abort) disables both directions for the
-        // rest of this stream's lifetime.
+        // Shared, so that the failure of one direction ends the compression with
+        // state in both.
         let vote_table_size = stateful_table_size(negotiated_features);
         let stateful_vote_enabled = Arc::new(AtomicBool::new(vote_table_size > 0));
         tracing::debug!(
@@ -534,139 +416,18 @@ fn spawn_ws_peer(
             algo_network::ws_peer::default_send_message_tags(),
         ));
 
-        let writer = async {
-            // vpack stateful encoder state, owned exclusively by this task
-            // — mirrors `ws_peer.rs`'s `write_loop`.
-            let mut stateful_encoder: Option<StatefulEncoder> = None;
-            while let Some((tag, payload, enqueued, _on_release)) = rx.recv().await {
-                if !send_tags.read().await.contains(&tag)
-                    || outgoing_filter_suppresses(&tag, &payload, &outgoing_filter)
-                {
-                    continue;
-                }
-                // Optionally vpack-compress AV (AgreementVote) tag
-                // payloads. Mirrors go-algorand's `wsPeerMsgCodec.compress()`
-                // via the exact same shared core `ws_peer.rs` uses for the
-                // classic transport.
-                let vote_compressed = if tag == Tag::AgreementVote
-                    && negotiated_features.contains(PeerFeatureFlags::COMPRESSED_VOTE_VPACK)
-                    && !payload.is_empty()
-                {
-                    let (frame, need_abort) = compress_outgoing_vote(
-                        &payload,
-                        vote_table_size,
-                        &stateful_vote_enabled,
-                        &mut stateful_encoder,
-                        &remote_addr,
-                    );
-                    if need_abort {
-                        match algo_network::framing::encode_frame(
-                            &Tag::VotePacked,
-                            &[VOTE_COMPRESSION_ABORT_BYTE],
-                        ) {
-                            Ok(abort_frame) => {
-                                // Not itself subject to queueing (generated
-                                // synchronously here), so it gets the full
-                                // budget — same reasoning as `ws_peer.rs`'s
-                                // `send_vp_abort`, which is likewise
-                                // unbounded on the classic transport (a
-                                // vote-compression abort is rare control
-                                // traffic, not a queued message).
-                                if timed_write_frame(
-                                    &mut write_half,
-                                    &abort_frame,
-                                    MAX_MESSAGE_QUEUE_DURATION,
-                                )
-                                .await
-                                .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Err(e) => tracing::warn!(
-                                %peer_id,
-                                error = %e,
-                                "P2P algorand-ws stream: failed to encode VP abort frame"
-                            ),
-                        }
-                    }
-                    frame
-                } else {
-                    None
-                };
-
-                // Optionally zstd-compress PP (ProposalPayload) tag
-                // payloads — mirrors `ws_peer.rs`'s `write_loop` (issue
-                // #478's fix for the classic transport) and go-algorand's
-                // `msgBroadcaster.preparePeerData` (`network/wsNetwork.go`),
-                // which compresses every proposal unconditionally once the
-                // wsnet protocol version is 2.2. This stream's read side
-                // already decompresses incoming zstd-compressed PP payloads
-                // (see this file's read loop below), but until now nothing
-                // compressed *outgoing* PP payloads before writing them —
-                // found live while investigating issue #1580: a real
-                // go-algorand peer logs `"peer %s supported zstd but sent
-                // non-compressed data"` for every single proposal this
-                // stream sends, and the resulting oversized, uncompressed
-                // frames share this same per-peer write queue/task with
-                // time-critical agreement votes, so a large uncompressed
-                // proposal write can delay a vote queued right behind it.
-                let proposal_compressed = match compress_outgoing_proposal(
-                    tag,
-                    &payload,
-                    negotiated_features,
-                ) {
-                    Ok(frame) => frame,
-                    Err(e) => {
-                        tracing::warn!(
-                            %peer_id,
-                            error = %e,
-                            "P2P algorand-ws stream: PP compression failed, sending uncompressed"
-                        );
-                        None
-                    }
-                };
-
-                let frame = if let Some(frame) = vote_compressed {
-                    frame
-                } else if let Some(frame) = proposal_compressed {
-                    frame
-                } else {
-                    match algo_network::framing::encode_frame(&tag, &payload) {
-                        Ok(f) => f,
-                        Err(e) => {
-                            tracing::warn!(
-                                %peer_id,
-                                %tag,
-                                error = %e,
-                                "P2P algorand-ws stream: dropping oversized outbound message"
-                            );
-                            continue;
-                        }
-                    }
-                };
-
-                // Bound the write to the remaining slice of this message's
-                // MAX_MESSAGE_QUEUE_DURATION budget (issue #1220) — mirrors
-                // `ws_peer.rs`'s `process_write_command` fix for the classic
-                // WS-gossip transport: this stream is raw `AsyncWrite`
-                // (`write_frame` does `write_all`+`flush`), so a peer that
-                // stops reading can otherwise block this task's underlying
-                // `.await` indefinitely, just like an unguarded
-                // `sink.send()` could on the tungstenite path.
-                let remaining_budget =
-                    MAX_MESSAGE_QUEUE_DURATION.saturating_sub(enqueued.elapsed());
-                if timed_write_frame(&mut write_half, &frame, remaining_budget)
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-                let sent = algo_network::ws_peer::frame_tag(&frame, tag);
-                let len = frame.len() as u64;
-                metrics.p2p.record_sent(sent, len, enqueued.elapsed());
-            }
-        };
+        let writer = FrameWriter {
+            remote_addr: remote_addr.clone(),
+            transport: Transport::P2p,
+            features: negotiated_features,
+            stateful_vote_enabled: Arc::clone(&stateful_vote_enabled),
+            send_message_tags: Arc::clone(&send_tags),
+            metrics: Some(Arc::clone(&metrics)),
+            // go does not end a stream that is idle
+            last_packet_time: Arc::new(tokio::sync::RwLock::new(Instant::now())),
+            encoder: None,
+        }
+        .run(StreamSink(write_half), messages, closed);
         let reader = async {
             let mut frames = FrameReader {
                 remote_addr: remote_addr.clone(),
@@ -679,10 +440,7 @@ fn spawn_ws_peer(
                 incoming_filter: None,
                 request_tracker: Some(request_tracker),
                 metrics: Some(Arc::clone(&metrics)),
-                send_vote_abort: Box::new(move || {
-                    let abort = vec![VOTE_COMPRESSION_ABORT_BYTE];
-                    let _ = reply_tx.try_send((Tag::VotePacked, abort, Instant::now(), None));
-                }),
+                send_vote_abort: Box::new(move || abort_queues.end_stateful_votes()),
                 decoder: None,
             };
             loop {
@@ -731,7 +489,14 @@ fn spawn_ws_peer(
                     .and_then(|_| digest_on_arrival(&tag, &request_payload_for_hash));
                 if let Some(digest) = digest {
                     let streams = &stream_manager_for_routing;
-                    broadcast_to_streams(streams, Tag::MsgDigestSkip, &digest, Some(peer_id));
+                    let limit = broadcast_connections_limit;
+                    broadcast_to_streams(
+                        streams,
+                        Tag::MsgDigestSkip,
+                        &digest,
+                        Some(peer_id),
+                        limit,
+                    );
                 }
                 let out = mux.handle(msg).await;
                 if trace_agreement {
@@ -765,7 +530,9 @@ fn spawn_ws_peer(
                 if out.action == ForwardingPolicy::Broadcast {
                     // what goes by topic is sent on by gossipsub
                     let data = &request_payload_for_hash;
-                    broadcast_to_streams(&stream_manager_for_routing, tag, data, Some(peer_id));
+                    let streams = &stream_manager_for_routing;
+                    let limit = broadcast_connections_limit;
+                    broadcast_to_streams(streams, tag, data, Some(peer_id), limit);
                 }
                 if out.action == ForwardingPolicy::Disconnect {
                     tracing::info!(%peer_id, %tag, "the handler disconnects the P2P peer");
@@ -805,6 +572,8 @@ struct GossipSetup {
     metrics: Arc<NetworkTagMetrics>,
     /// See [`P2pTransportConfig`].
     outgoing_message_filter: Option<(usize, usize)>,
+    /// See [`P2pTransportConfig::broadcast_connections_limit`].
+    broadcast_connections_limit: u32,
     max_message_read_duration: Duration,
 }
 
@@ -1052,163 +821,6 @@ fn routing_addr_of_multiaddr(addr: &Multiaddr) -> Option<Vec<u8>> {
         }
         _ => None,
     })
-}
-
-/// A [`UnicastPeer`] backed by one peer's `/algorand-ws/2.2.0` stream
-/// (issue #591): request/response traffic (currently `UniEnsBlockReq`
-/// catch-up block fetches) is sent as a normal tag+payload frame over the
-/// same stream AV/PP/VB traffic already uses, correlated to its
-/// `TopicMsgResp` reply via `request_tracker` — the same mechanism
-/// `ws_peer.rs`'s `UnicastPeerRef` uses for the WS-gossip transport,
-/// re-implemented here because the P2P stream's framing/dispatch lives in
-/// this module (`algo-p2p` deliberately has no `algo-network` dependency —
-/// see `algo_p2p::wsproto`'s doc comment).
-struct P2pUnicastPeer {
-    /// The routing address of the peer's connection, see
-    /// [`routing_addr_of_multiaddr`].
-    routing: Vec<u8>,
-    /// `PeerId`'s string form, cached at construction since
-    /// [`Peer::get_address`] returns `&str` and `PeerId::to_string()`
-    /// allocates.
-    peer_id_str: String,
-    /// Sends an unframed `(tag, payload)` pair to this peer's writer task —
-    /// the same channel [`P2pTransport::stream_broadcast`] uses. See
-    /// [`StreamPeerHandle::tx`]'s doc comment for why framing/compression
-    /// now happen in the writer task rather than at the call site.
-    tx: mpsc::Sender<P2pOutboundMsg>,
-    request_tracker: Arc<RequestTracker>,
-    request_timeout: Duration,
-    /// See [`UnicastPeer::closed`].
-    closed: CancellationToken,
-}
-
-impl Peer for P2pUnicastPeer {
-    fn get_address(&self) -> &str {
-        &self.peer_id_str
-    }
-
-    fn get_connection_latency(&self) -> Duration {
-        Duration::ZERO
-    }
-
-    fn routing_addr(&self) -> &[u8] {
-        &self.routing
-    }
-}
-
-/// Send a `UniEnsBlockReq`-style request over `tx` and await the correlated
-/// `TopicMsgResp`, bounding the wait with an explicitly supplied `timeout`.
-///
-/// Shared by [`P2pUnicastPeer`]'s `request`/`request_with_timeout`
-/// implementations (mirroring `ws_peer.rs`'s
-/// `request_with_timeout_via_tracker`, which plays the same role for
-/// `PeerHandle`/`UnicastPeerRef`) so the `RequestTracker`-leak-safety
-/// pattern — cancel the pending entry on every non-success exit — lives in
-/// exactly one place rather than being duplicated (and potentially drifting)
-/// across both call paths.
-async fn p2p_request_with_timeout_via_tracker(
-    tracker: &RequestTracker,
-    tx: &mpsc::Sender<P2pOutboundMsg>,
-    tag: Tag,
-    topics: Topics,
-    timeout: Duration,
-) -> Result<Topics, PeerError> {
-    let (serialized, hash, rx) = tracker.prepare_request(topics).await;
-
-    if let Err(error) = tx.try_send((tag, serialized, Instant::now(), None)) {
-        tracker.cancel_request(hash).await;
-        return Err(match error {
-            TrySendError::Full(_) => PeerError::SendBufferFull,
-            TrySendError::Closed(_) => PeerError::ConnectionClosed,
-        });
-    }
-    // Only now that the request has actually been handed off to the send
-    // queue do we count it as outstanding — mirroring go's
-    // `wp.outstandingTopicRequests.Add(1)` (`network/wsPeer.go:1064`) and
-    // `ws_peer.rs`'s `request_with_timeout_via_tracker`. Without this,
-    // the `RequestTracker`'s outstanding-counter decrement
-    // (added for issue #1429's flow control) goes negative on the very
-    // first reply, which makes it return `UnrequestedResponse` and bail out
-    // *before* ever consulting the `pending` map — so the real response is
-    // silently dropped and the waiting `request`/`request_with_timeout`
-    // call always times out (issue: P2P unicast block fetch never
-    // completes).
-    tracker.mark_request_sent();
-
-    match tokio::time::timeout(timeout, rx).await {
-        Ok(Ok(response_topics)) => Ok(response_topics),
-        Ok(Err(_recv_error)) => Err(PeerError::ResponseChannelClosed),
-        Err(_timeout) => {
-            tracker.cancel_request(hash).await;
-            Err(PeerError::RequestTimeout)
-        }
-    }
-}
-
-#[async_trait]
-impl UnicastPeer for P2pUnicastPeer {
-    /// Send a `UniEnsBlockReq`-style request over this peer's
-    /// `/algorand-ws` stream and await the correlated `TopicMsgResp`.
-    /// Mirrors `ws_peer.rs`'s `UnicastPeerRef::request` exactly (same
-    /// `RequestTracker` protocol), just framed onto this stream's own
-    /// outgoing sender instead of a WS write-command channel.
-    async fn request(&self, tag: Tag, topics: Topics) -> Result<Topics, PeerError> {
-        p2p_request_with_timeout_via_tracker(
-            &self.request_tracker,
-            &self.tx,
-            tag,
-            topics,
-            self.request_timeout,
-        )
-        .await
-    }
-
-    /// Same as `request`, but bounds the wait with a caller-supplied
-    /// timeout rather than this peer's connection-level default — see
-    /// [`UnicastPeer::request_with_timeout`]'s doc comment (issue #1292).
-    async fn request_with_timeout(
-        &self,
-        tag: Tag,
-        topics: Topics,
-        timeout: Duration,
-    ) -> Result<Topics, PeerError> {
-        p2p_request_with_timeout_via_tracker(&self.request_tracker, &self.tx, tag, topics, timeout)
-            .await
-    }
-
-    /// Send a response to a previously received request over this peer's
-    /// stream: how a handler answers after it returned
-    /// ([`IncomingMessage::respond_to`]).
-    async fn respond(&self, request_hash: u64, topics: Topics) -> Result<(), PeerError> {
-        self.respond_with_release(request_hash, topics, None).await
-    }
-
-    fn closed(&self) -> CancellationToken {
-        self.closed.clone()
-    }
-
-    async fn respond_with_release(
-        &self,
-        request_hash: u64,
-        topics: Topics,
-        on_release: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> Result<(), PeerError> {
-        let on_release = on_release.map(OnRelease);
-        let mut response_topics = topics;
-        response_topics.0.push(Topic::new(
-            RESPONSE_HASH_FIELD,
-            encode_uvarint(request_hash),
-        ));
-        let serialized = response_topics.marshal();
-        match self
-            .tx
-            .try_send((Tag::TopicMsgResp, serialized, Instant::now(), on_release))
-        {
-            // go `wsPeer.Respond`: a closed peer needs no answer.
-            Ok(()) | Err(TrySendError::Closed(_)) => Ok(()),
-            Err(TrySendError::Full(_)) => Err(PeerError::SendBufferFull),
-        }
-    }
 }
 
 /// Which transport(s) a node brings up. Mirrors go-algorand's precedence:
@@ -1525,6 +1137,9 @@ pub struct P2pTransportConfig {
     /// `OutgoingMessageFilterBucketCount` and `…Size`, with
     /// `EnableOutgoingNetworkMessageFiltering`).
     pub outgoing_message_filter: Option<(usize, usize)>,
+    /// To how many peers with a gossip stream a message is sent (go
+    /// `BroadcastConnectionsLimit`).
+    pub broadcast_connections_limit: u32,
     /// How long a peer may take to send a message that it has started (go
     /// `maxMessageReadDuration`).
     pub max_message_read_duration: Duration,
@@ -1650,6 +1265,8 @@ pub struct P2pTransport {
     relay_messages: bool,
     /// Whether peers are told which large messages this node has.
     outgoing_message_filtering: bool,
+    /// See [`P2pTransportConfig::broadcast_connections_limit`].
+    broadcast_connections_limit: u32,
     /// This transport's own `cfg.ForceFetchTransactions` value. Never
     /// changes after construction.
     force_fetch_transactions: bool,
@@ -2010,6 +1627,7 @@ impl P2pTransport {
             cmd_tx: cmd_tx.clone(),
             metrics: Arc::clone(&metrics),
             outgoing_message_filter: cfg.outgoing_message_filter,
+            broadcast_connections_limit: cfg.broadcast_connections_limit,
             max_message_read_duration: cfg.max_message_read_duration,
         };
         if let Some(incoming) = incoming_ws_streams {
@@ -2626,6 +2244,7 @@ impl P2pTransport {
             network_advance_monitor: Arc::new(std::sync::Mutex::new(NetworkAdvanceMonitor::new())),
             relay_messages: cfg.relay_messages,
             outgoing_message_filtering: cfg.outgoing_message_filter.is_some(),
+            broadcast_connections_limit: cfg.broadcast_connections_limit,
             force_fetch_transactions: cfg.force_fetch_transactions,
             node_info: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
@@ -2743,13 +2362,9 @@ impl P2pTransport {
         manager
             .iter()
             .map(|(peer_id, handle)| {
-                Arc::new(P2pUnicastPeer {
-                    routing: manager.routing_addr(peer_id),
-                    peer_id_str: peer_id.to_string(),
-                    tx: handle.tx.clone(),
-                    request_tracker: Arc::clone(&handle.request_tracker),
-                    request_timeout: DEFAULT_REQUEST_TIMEOUT,
-                    closed: handle.closed.clone(),
+                Arc::new(UnicastPeerRef {
+                    routing_addr: manager.routing_addr(peer_id),
+                    ..handle.peer.clone()
                 }) as Arc<dyn UnicastPeer>
             })
             .collect()
@@ -2992,14 +2607,11 @@ impl P2pTransport {
     /// `/algorand-ws/2.2.0` stream peer. Best-effort: a peer whose queue is full
     /// or whose writer task has already exited does not get it.
     ///
-    /// Framing and compression are applied per-peer, inside each peer's own
-    /// writer task (see [`StreamPeerHandle::tx`]'s doc comment) — vote
-    /// compression state is per-connection, so (unlike before issue #925) a
-    /// single pre-framed buffer can no longer be computed once here and
-    /// cloned out to every peer.
+    /// It is made once for all, see [`algo_network::frame_writer`].
     fn stream_broadcast(&self, tag: Tag, data: &[u8], except: Option<&str>) {
         let except = except.and_then(|id| id.parse().ok());
-        broadcast_to_streams(&self.stream_peers, tag, data, except);
+        let limit = self.broadcast_connections_limit;
+        broadcast_to_streams(&self.stream_peers, tag, data, except, limit);
     }
 
     /// Whether stateless/stateful vpack vote compression is currently
@@ -3370,39 +2982,6 @@ impl algo_rest_client::http_over_stream::HttpPeerTransport for P2pHttpPeerTransp
 #[cfg(test)]
 mod tests {
     /// go v5.1.1 `p2pHandshakeTimeout`.
-    /// go's `TestRespondSendQueueFull` and `TestRespondAfterClose` for a P2P
-    /// peer, which has the same `wsPeer.Respond` there.
-    #[tokio::test]
-    async fn p2p_respond_drops_the_response_if_the_queue_is_full_or_closed() {
-        let (tx, rx) = mpsc::channel(2);
-        let peer = P2pUnicastPeer {
-            routing: Vec::new(),
-            peer_id_str: "test-peer".into(),
-            tx,
-            request_tracker: Arc::new(RequestTracker::new()),
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            closed: CancellationToken::new(),
-        };
-        let released = Arc::new(AtomicU64::new(0));
-        let respond = || {
-            let released = Arc::clone(&released);
-            let on_release = Arc::new(move || {
-                released.fetch_add(1, AtomicOrdering::SeqCst);
-            });
-            peer.respond_with_release(1, Topics::new(), Some(on_release))
-        };
-        respond().await.unwrap();
-        respond().await.unwrap();
-        assert_eq!(released.load(AtomicOrdering::SeqCst), 0);
-        let error = respond().await.unwrap_err();
-        assert!(matches!(error, PeerError::SendBufferFull), "{error:?}");
-        assert_eq!(released.load(AtomicOrdering::SeqCst), 1);
-        drop(rx);
-        assert_eq!(released.load(AtomicOrdering::SeqCst), 3);
-        respond().await.unwrap();
-        assert_eq!(released.load(AtomicOrdering::SeqCst), 4);
-    }
-
     #[test]
     fn handshake_timeout_matches_go() {
         assert_eq!(super::HANDSHAKE_TIMEOUT, std::time::Duration::from_secs(10));
@@ -3586,6 +3165,7 @@ mod tests {
             disable_v22_protocol: false,
             dns_bootstrap: None,
             outgoing_message_filter: Some((3, 128)),
+            broadcast_connections_limit: u32::MAX,
             max_message_read_duration: algo_network::read_progress::MAX_MESSAGE_READ_DURATION,
         })
         .await
@@ -3626,6 +3206,7 @@ mod tests {
             disable_v22_protocol: false,
             dns_bootstrap: None,
             outgoing_message_filter: Some((3, 128)),
+            broadcast_connections_limit: u32::MAX,
             max_message_read_duration: algo_network::read_progress::MAX_MESSAGE_READ_DURATION,
         })
         .await
@@ -3664,6 +3245,7 @@ mod tests {
             disable_v22_protocol: false,
             dns_bootstrap: None,
             outgoing_message_filter: Some((3, 128)),
+            broadcast_connections_limit: u32::MAX,
             max_message_read_duration: algo_network::read_progress::MAX_MESSAGE_READ_DURATION,
         })
         .await
@@ -3709,6 +3291,7 @@ mod tests {
             disable_v22_protocol: false,
             dns_bootstrap: None,
             outgoing_message_filter: Some((3, 128)),
+            broadcast_connections_limit: u32::MAX,
             max_message_read_duration: algo_network::read_progress::MAX_MESSAGE_READ_DURATION,
         })
         .await
@@ -3745,6 +3328,7 @@ mod tests {
             disable_v22_protocol: false,
             dns_bootstrap: None,
             outgoing_message_filter: Some((3, 128)),
+            broadcast_connections_limit: u32::MAX,
             max_message_read_duration: algo_network::read_progress::MAX_MESSAGE_READ_DURATION,
         })
         .await
@@ -3800,6 +3384,7 @@ mod tests {
             disable_v22_protocol: false,
             dns_bootstrap: None,
             outgoing_message_filter: Some((3, 128)),
+            broadcast_connections_limit: u32::MAX,
             max_message_read_duration: algo_network::read_progress::MAX_MESSAGE_READ_DURATION,
         }
     }
@@ -4082,6 +3667,7 @@ mod tests {
             disable_v22_protocol: false,
             dns_bootstrap: None,
             outgoing_message_filter: Some((3, 128)),
+            broadcast_connections_limit: u32::MAX,
             max_message_read_duration: algo_network::read_progress::MAX_MESSAGE_READ_DURATION,
         })
         .await
@@ -4122,6 +3708,7 @@ mod tests {
             disable_v22_protocol: false,
             dns_bootstrap: None,
             outgoing_message_filter: Some((3, 128)),
+            broadcast_connections_limit: u32::MAX,
             max_message_read_duration: algo_network::read_progress::MAX_MESSAGE_READ_DURATION,
         })
         .await
@@ -4152,6 +3739,7 @@ mod tests {
             disable_v22_protocol: false,
             dns_bootstrap: None,
             outgoing_message_filter: Some((3, 128)),
+            broadcast_connections_limit: u32::MAX,
             max_message_read_duration: algo_network::read_progress::MAX_MESSAGE_READ_DURATION,
         })
         .await
@@ -4529,6 +4117,7 @@ mod tests {
             let listener = P2pTransport::start(P2pTransportConfig {
                 listen_multiaddr: Some("/ip4/127.0.0.1/tcp/0".parse().unwrap()),
                 outgoing_message_filter: filter,
+                broadcast_connections_limit: u32::MAX,
                 ..plain_non_relay_config("test-2938")
             })
             .await
@@ -4575,6 +4164,7 @@ mod tests {
             let listener = P2pTransport::start(P2pTransportConfig {
                 listen_multiaddr: Some("/ip4/127.0.0.1/tcp/0".parse().unwrap()),
                 outgoing_message_filter: filter,
+                broadcast_connections_limit: u32::MAX,
                 // it does not relay, but still says so
                 ..plain_non_relay_config("test-2940")
             })
@@ -4769,6 +4359,7 @@ mod tests {
             disable_v22_protocol: false,
             dns_bootstrap: None,
             outgoing_message_filter: Some((3, 128)),
+            broadcast_connections_limit: u32::MAX,
             max_message_read_duration: algo_network::read_progress::MAX_MESSAGE_READ_DURATION,
         })
         .await
@@ -4802,6 +4393,7 @@ mod tests {
             disable_v22_protocol: false,
             dns_bootstrap: None,
             outgoing_message_filter: Some((3, 128)),
+            broadcast_connections_limit: u32::MAX,
             max_message_read_duration: algo_network::read_progress::MAX_MESSAGE_READ_DURATION,
         })
         .await
@@ -5387,8 +4979,8 @@ mod tests {
     // negotiate vpack vote compression during the handshake, exactly as
     // `algo_network::connect`'s classic-transport negotiation does
     // (`PeerFeatureFlags::negotiate`), and (2) the
-    // production write/read-loop code paths (`compress_outgoing_vote`/
-    // `FrameReader`, reused verbatim from `algo_network`) actually apply that negotiated compression to the raw
+    // production write/read-loop code paths (`FrameWriter`/
+    // `FrameReader` of `algo_network`) actually apply that negotiated compression to the raw
     // bytes placed on the wire, not just that data eventually arrives
     // correctly (which could also happen if compression silently never
     // engaged, since `AgreementVote`-tag decompression tolerates a plain
@@ -5514,6 +5106,7 @@ mod tests {
             disable_v22_protocol: false,
             dns_bootstrap: None,
             outgoing_message_filter: Some((3, 128)),
+            broadcast_connections_limit: u32::MAX,
             max_message_read_duration: algo_network::read_progress::MAX_MESSAGE_READ_DURATION,
         })
         .await
@@ -5550,6 +5143,7 @@ mod tests {
             disable_v22_protocol: true,
             dns_bootstrap: None,
             outgoing_message_filter: Some((3, 128)),
+            broadcast_connections_limit: u32::MAX,
             max_message_read_duration: algo_network::read_progress::MAX_MESSAGE_READ_DURATION,
         })
         .await
@@ -5696,263 +5290,6 @@ mod tests {
         assert_eq!((out.messages_sent(av), back.messages_received(av)), (1, 1));
         let plain = votes[0].len() as u64 + 2;
         assert_eq!(back.received_uncompressed_bytes(av), plain);
-    }
-
-    /// TDD anchor for #925, part 3: exercises the *exact* production
-    /// compression functions `spawn_ws_peer`'s writer/reader loops call
-    /// (`compress_outgoing_vote` and `FrameReader`) directly over a real, genuinely
-    /// async duplex byte stream — the same shape a raw libp2p `Stream`
-    /// exposes (`futures::AsyncRead`/`AsyncWrite`) — to prove *byte-for-byte
-    /// on the wire* that stateful vpack compression is actually applied,
-    /// not merely that end-to-end delivery happens to still work (which
-    /// would also pass if compression were silently a no-op, since AV-tag
-    /// decompression tolerates an uncompressed fallback).
-    ///
-    /// This is the P2P-transport counterpart of
-    /// `algo_network::ws_peer`'s own `write_command_compresses_agreement_vote_stateful`
-    /// (issue #817) — same assertions (wire tag becomes `VP`, decompressing
-    /// the captured wire bytes recovers the exact original vote), adapted
-    /// to the P2P raw-stream framing (`algo_p2p::wsproto::{read_frame,
-    /// write_frame}`) instead of a WebSocket sink/stream, since the two
-    /// transports share the compression core but not the outer transport
-    /// framing.
-    #[tokio::test]
-    async fn p2p_stream_wire_bytes_are_vpack_compressed_for_agreement_votes() {
-        use std::sync::atomic::AtomicBool;
-        use tokio_util::compat::TokioAsyncReadCompatExt;
-
-        let (client_half, server_half) = tokio::io::duplex(64 * 1024);
-        let (client_read, mut client_write) = client_half.compat().split();
-        let (mut server_read, _server_write) = server_half.compat().split();
-
-        // Both sides negotiated stateful (table size 2048), matching what
-        // `real_p2p_peers_negotiate_stateful_vote_compression_over_loopback`
-        // proves happens for a real handshake.
-        let negotiated = advertise_vote_compression(true, 2048);
-        let vote_table_size = stateful_table_size(negotiated);
-        assert_eq!(vote_table_size, 2048);
-        let stateful_vote_enabled = Arc::new(AtomicBool::new(true));
-        let mut stateful_encoder: Option<StatefulEncoder> = None;
-
-        let raw_vote = sample_vote_msgpack(42);
-
-        // Exactly what `spawn_ws_peer`'s writer loop does for an
-        // `AgreementVote`-tag message once vpack compression is negotiated.
-        let (frame, need_abort) = compress_outgoing_vote(
-            &raw_vote,
-            vote_table_size,
-            &stateful_vote_enabled,
-            &mut stateful_encoder,
-            "test-peer",
-        );
-        assert!(
-            !need_abort,
-            "compression must not fail against a fresh encoder"
-        );
-        let frame = frame.expect("stateless vpack compression should succeed for a real vote");
-        write_frame(&mut client_write, &frame)
-            .await
-            .expect("write compressed frame to the duplex stream");
-
-        let body = read_frame(&mut server_read, Duration::from_secs(5))
-            .await
-            .expect("read the frame back off the wire");
-        let (tag, wire_payload) =
-            algo_network::framing::decode_frame(&body).expect("decode tag+payload");
-
-        // The wire tag must be VP (stateful), not AV — proof the stateful
-        // tier actually engaged for this outgoing vote, not just the
-        // stateless layer.
-        assert_eq!(
-            tag,
-            Tag::VotePacked,
-            "first vote on a stateful-negotiated connection should already be sent as VP"
-        );
-        assert_ne!(
-            wire_payload, raw_vote,
-            "the bytes on the wire must not be the plain uncompressed vote"
-        );
-
-        // Decompress exactly what a real peer's reader loop would, via the
-        // same production core function `spawn_ws_peer`'s reader uses.
-        let mut frames = FrameReader {
-            remote_addr: "test-peer".to_string(),
-            transport: Transport::P2p,
-            features: negotiated,
-            stateful_vote_enabled: Arc::new(AtomicBool::new(true)),
-            send_message_tags: Arc::default(),
-            outgoing_filter: None,
-            incoming_filter: None,
-            request_tracker: None,
-            metrics: None,
-            send_vote_abort: Box::new(|| panic!("the vote can be read")),
-            decoder: None,
-        };
-        assert_eq!(
-            frames.handle(&body).await,
-            Frame::Deliver(Tag::AgreementVote, raw_vote),
-            "decompressing the exact wire bytes must recover the original vote"
-        );
-
-        drop(client_read);
-    }
-
-    /// TDD anchor for issue #1580's investigation: pins that
-    /// [`compress_outgoing_proposal`] — the function `spawn_ws_peer`'s
-    /// writer loop now calls for every outgoing `ProposalPayload` (PP) tag
-    /// message — actually zstd-compresses the payload and prefixes the PP
-    /// tag, exactly like `ws_peer.rs`'s classic-transport write loop
-    /// already does (`write_command_proposal_payload_is_zstd_compressed_with_magic_prefix`).
-    ///
-    /// Before this fix, this stream's writer task never compressed
-    /// outgoing PP frames at all (only the *read* side decompressed
-    /// incoming ones) — confirmed live against a real go-algorand P2P peer
-    /// via `ops/mixed-cluster-p2p/`: every single proposal this stream
-    /// sent logged go's `wsPeerMsgCodec.decompress()` warning `"peer %s
-    /// supported zstd but sent non-compressed data"` (174 times in one
-    /// ~10-minute run). This test fails against the pre-fix code (which
-    /// had no `compress_outgoing_proposal` function at all — the writer
-    /// loop fell straight through to `encode_frame`, producing raw,
-    /// uncompressed bytes for every PP tag message) and passes now that
-    /// the writer loop applies the same compression the classic WS-gossip
-    /// transport already does.
-    #[test]
-    fn p2p_outgoing_proposal_is_zstd_compressed() {
-        let negotiated = advertise_vote_compression(true, 2048);
-        assert!(
-            negotiated.contains(PeerFeatureFlags::COMPRESSED_PROPOSAL),
-            "COMPRESSED_PROPOSAL is always advertised regardless of vote-compression config"
-        );
-
-        let payload = b"a genuine block proposal payload, repeated repeated repeated repeated repeated repeated repeated repeated repeated to be compressible".to_vec();
-
-        let frame = compress_outgoing_proposal(Tag::ProposalPayload, &payload, negotiated)
-            .expect("zstd compression must not fail for well-formed input")
-            .expect("PP tag with negotiated COMPRESSED_PROPOSAL must produce a compressed frame");
-
-        let (tag, wire_payload) =
-            algo_network::framing::decode_frame(&frame).expect("decode tag+payload");
-        assert_eq!(tag, Tag::ProposalPayload, "wire tag must stay PP");
-        assert_ne!(
-            wire_payload, payload,
-            "the bytes on the wire must not be the plain uncompressed proposal"
-        );
-        assert!(
-            algo_network::compression::is_zstd_compressed(wire_payload),
-            "the compressed frame must carry the zstd magic prefix go's \
-             wsPeerMsgCodec.ppdec.accept() checks for"
-        );
-
-        let decompressed = algo_network::compression::zstd_decompress(
-            wire_payload,
-            algo_network::compression::MAX_DECOMPRESSED_MESSAGE_SIZE,
-        )
-        .expect("a real peer must be able to zstd-decompress what this function produced");
-        assert_eq!(
-            decompressed, payload,
-            "decompressing the wire bytes must recover the original proposal payload"
-        );
-    }
-
-    /// A tag other than `ProposalPayload` (e.g. `AgreementVote`, handled by
-    /// its own vpack path) must never be zstd-compressed by this function.
-    #[test]
-    fn p2p_outgoing_proposal_compression_only_applies_to_pp_tag() {
-        let negotiated = advertise_vote_compression(true, 2048);
-        let payload = b"not a proposal".to_vec();
-        assert_eq!(
-            compress_outgoing_proposal(Tag::AgreementVote, &payload, negotiated).unwrap(),
-            None
-        );
-        assert_eq!(
-            compress_outgoing_proposal(Tag::VoteBundle, &payload, negotiated).unwrap(),
-            None
-        );
-    }
-
-    /// An empty payload, or a peer that never negotiated
-    /// `COMPRESSED_PROPOSAL`, must fall back to `None` (plain frame) rather
-    /// than compressing.
-    #[test]
-    fn p2p_outgoing_proposal_compression_skipped_when_not_applicable() {
-        let payload = b"a proposal payload".to_vec();
-
-        // Empty payload: never compressed regardless of negotiation.
-        let negotiated = advertise_vote_compression(true, 2048);
-        assert_eq!(
-            compress_outgoing_proposal(Tag::ProposalPayload, &[], negotiated).unwrap(),
-            None
-        );
-
-        // Peer never advertised/negotiated COMPRESSED_PROPOSAL.
-        let no_compression = PeerFeatureFlags::empty();
-        assert_eq!(
-            compress_outgoing_proposal(Tag::ProposalPayload, &payload, no_compression).unwrap(),
-            None
-        );
-    }
-
-    // -------------------------------------------------------------------
-    // Blocked outbound write is bounded (issue #1220)
-    // -------------------------------------------------------------------
-
-    /// An `AsyncWrite` whose `poll_write`/`poll_flush` never resolve —
-    /// simulates a `/algorand-ws` libp2p stream peer that keeps the
-    /// substream open but stops reading, so `write_frame`'s underlying
-    /// `write_all`/`flush` would otherwise block forever. Mirrors
-    /// `algo_network::ws_peer`'s own `BlockedWsHalf` test double (used to
-    /// pin the identical fix on the classic WS-gossip transport), adapted
-    /// to `futures_util::AsyncWrite` since this transport's `write_frame`
-    /// is raw-stream framing rather than a WebSocket sink.
-    struct BlockedAsyncWrite;
-
-    impl libp2p::futures::AsyncWrite for BlockedAsyncWrite {
-        fn poll_write(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-            _buf: &[u8],
-        ) -> std::task::Poll<std::io::Result<usize>> {
-            std::task::Poll::Pending
-        }
-
-        fn poll_flush(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Pending
-        }
-
-        fn poll_close(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Pending
-        }
-    }
-
-    /// `timed_write_frame` against a stream whose write blocks forever must
-    /// fail within `budget`, not hang indefinitely — the P2P-stream
-    /// counterpart of `algo_network::ws_peer`'s
-    /// `write_command_blocked_send_times_out`, proving `spawn_ws_peer`'s
-    /// writer task got the same fix as the classic WS-gossip transport
-    /// (acceptance criterion: "same gap checked and addressed... in
-    /// `p2p_transport.rs`'s `spawn_ws_peer`").
-    #[tokio::test]
-    async fn timed_write_frame_blocked_write_times_out() {
-        let mut stream = BlockedAsyncWrite;
-        let budget = Duration::from_millis(100);
-
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            timed_write_frame(&mut stream, b"payload", budget),
-        )
-        .await
-        .expect("timed_write_frame must return well within the 5s test timeout");
-
-        assert!(
-            result.is_err(),
-            "a write that blocks past its budget must be reported as failed, not hang forever"
-        );
     }
 
     /// TDD anchor for issue #1442: go's `AlgorandFullNode.Capabilities()`
@@ -6263,6 +5600,7 @@ mod tests {
             disable_v22_protocol: false,
             dns_bootstrap: None,
             outgoing_message_filter: Some((3, 128)),
+            broadcast_connections_limit: u32::MAX,
             max_message_read_duration: algo_network::read_progress::MAX_MESSAGE_READ_DURATION,
         })
         .await
@@ -6657,6 +5995,7 @@ mod tests {
             disable_v22_protocol: false,
             dns_bootstrap: None,
             outgoing_message_filter: Some((3, 128)),
+            broadcast_connections_limit: u32::MAX,
             max_message_read_duration: algo_network::read_progress::MAX_MESSAGE_READ_DURATION,
         })
         .await

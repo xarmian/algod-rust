@@ -22,8 +22,7 @@
 //!
 //! `WsPeer` wraps a live `tokio-tungstenite` WebSocket stream together with
 //! the handshake results (genesis, protocol version, identity public key,
-//! feature set).  It provides typed send/receive of Algorand framed messages
-//! and manages keepalive pings.
+//! feature set).  It provides typed send/receive of Algorand framed messages.
 //!
 //! # Architecture
 //!
@@ -33,11 +32,10 @@
 //!
 //! - **read_loop** — reads WebSocket frames, parses tag + payload, handles MI
 //!   messages locally, and dispatches everything else to an `incoming` channel.
-//! - **write_loop** — drains high-priority and bulk send channels (high-prio
-//!   first), applies the message-of-interest filter, encodes tag+payload,
-//!   optionally compresses, and writes to the WebSocket sink.
-//! - **keepalive_loop** — sends periodic WebSocket pings and monitors for idle
-//!   connections (no packets within [`MAX_PEER_INACTIVITY`]).
+//! - **[`FrameWriter`]** — writes the queued messages, high priority first.
+//!   The streams of the libp2p transport have the same writer.
+//! - **close_when_idle** — closes a connection that has had no message for
+//!   [`MAX_PEER_INACTIVITY`].
 //!
 //! Shutdown is coordinated via a [`CancellationToken`].  Callers interact
 //! through the returned [`PeerHandle`] which exposes `send`, `send_priority`,
@@ -49,7 +47,7 @@
 //! - `network/wsNetwork.go` — constants, `checkPeersConnectivity`
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -64,41 +62,26 @@ use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tokio_util::sync::CancellationToken;
 
-use crate::compression::zstd_compress_msg;
 use crate::errors::IdentityError;
 use crate::errors::PeerError;
-use crate::forwarding_policy::ForwardingPolicy;
 use crate::frame_reader::{Frame, FrameReader, Transport};
-use crate::framing::encode_frame;
+use crate::frame_writer::{
+    Broadcast, FrameSink, FrameWriter, OnRelease, SendQueues, SEND_BUFFER_LENGTH,
+};
 use crate::gossip_node::{Peer, UnicastPeer};
 use crate::identity::{verify_identity_verification, IdentityChallengeValue, IdentityDedupHook};
-use crate::message::{IncomingMessage, OutgoingMessage};
-use crate::message_filter::{
-    digest_filtered_tag, generate_message_digest, MessageFilter, MESSAGE_FILTER_SIZE,
-};
+use crate::message::IncomingMessage;
+use crate::message_filter::MessageFilter;
 use crate::metrics::NetworkTagMetrics;
 use crate::peer_features::{self, PeerFeatureFlags};
-use crate::read_progress::{
-    read_deadline_passed, ProgressIo, ReadProgress, PEER_DISCONNECTION_ACK_DURATION,
-};
-use crate::request_response::{
-    encode_uvarint, hash_topics, RequestTracker, DEFAULT_REQUEST_TIMEOUT, RESPONSE_HASH_FIELD,
-};
+use crate::read_progress::{read_deadline_passed, ProgressIo, ReadProgress};
+use crate::request_response::{RequestTracker, DEFAULT_REQUEST_TIMEOUT};
 use crate::tag::Tag;
-use crate::topics::{Topic, Topics};
-use crate::vpack::{self, StatefulEncoder, VOTE_COMPRESSION_ABORT_BYTE};
-use crate::NetworkError;
+use crate::topics::Topics;
 
 // ---------------------------------------------------------------------------
 // Constants (matching go-algorand)
 // ---------------------------------------------------------------------------
-
-/// Size of the high-priority and bulk send channel buffers.
-///
-/// Go uses `outgoingMessagesBufferSize` which is derived from consensus
-/// committee sizes (~2500+).  We use 2500 to better match Go's dynamic
-/// calculation.
-pub const SEND_BUFFER_LENGTH: usize = 2500;
 
 /// Maximum number of messages from a single peer that can be queued in the
 /// per-peer incoming read buffer at a time before `read_loop` starts
@@ -135,15 +118,9 @@ pub const SEND_BUFFER_LENGTH: usize = 2500;
 /// Sized in the same order of magnitude as [`SEND_BUFFER_LENGTH`] (Go's
 /// shared buffer is comparable in scale to its own outgoing buffer sizing)
 /// to give real bursts realistic headroom while keeping `try_send`'s
-/// non-blocking property (blocking here would stall keepalive/ping
+/// non-blocking property (blocking here would stall ping
 /// processing — see the `read_loop` comment at the `try_send` call site).
 const MSGS_IN_READ_BUFFER_PER_PEER: usize = 2000;
-
-/// Maximum time a message can sit in the send queue before being considered
-/// stale and causing the connection to be torn down.
-///
-/// Matches `maxMessageQueueDuration` in `go-algorand/network/wsNetwork.go`.
-const MAX_MESSAGE_QUEUE_DURATION: Duration = Duration::from_secs(25);
 
 /// Maximum duration of inactivity before a peer is considered idle and
 /// disconnected.
@@ -155,9 +132,6 @@ const MAX_PEER_INACTIVITY: Duration = Duration::from_secs(5 * 60);
 ///
 /// Matches `connectionActivityMonitorInterval` in Go (3 minutes).
 const CONNECTIVITY_CHECK_INTERVAL: Duration = Duration::from_secs(3 * 60);
-
-/// WebSocket ping payload length (matches `PingLength` in Go).
-const PING_LENGTH: usize = 8;
 
 // ---------------------------------------------------------------------------
 // Default message tags (matching Go's defaultSendMessageTags)
@@ -188,102 +162,6 @@ pub fn default_send_message_tags() -> HashSet<Tag> {
     tags.insert(Tag::VoteBundle);
     tags.insert(Tag::VotePacked);
     tags
-}
-
-// ---------------------------------------------------------------------------
-// Internal message wrapper (carries enqueue timestamp for staleness check)
-// ---------------------------------------------------------------------------
-
-/// Internal send message with enqueue timestamp for stale-message detection.
-///
-/// Mirrors Go's `sendMessage` struct.
-struct SendMessage {
-    /// The outgoing message (tag + payload).
-    msg: OutgoingMessage,
-    /// When this message was first enqueued (for staleness detection).
-    enqueued: Instant,
-    /// Callback invoked exactly once this message is released — either by
-    /// being sent, or by being dropped/discarded (queue drained on close).
-    ///
-    /// Mirrors Go's `sendMessage.onRelease` (`network/wsPeer.go:123-124`),
-    /// which is copied from the caller-supplied `OutgoingMessage.OnRelease`
-    /// when `wsPeer.Respond()` builds the outgoing `sendMessage`. Used by
-    /// callers that need outgoing-message lifecycle notification (e.g.
-    /// releasing in-flight resource accounting once a queued response has
-    /// actually left the send queue).
-    on_release: Option<Arc<dyn Fn() + Send + Sync>>,
-}
-
-impl std::fmt::Debug for SendMessage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SendMessage")
-            .field("msg", &self.msg)
-            .field("enqueued", &self.enqueued)
-            .field("on_release", &self.on_release.is_some())
-            .finish()
-    }
-}
-
-impl SendMessage {
-    /// Build a `SendMessage` with no release callback (the common case).
-    fn new(msg: OutgoingMessage) -> Self {
-        Self {
-            msg,
-            enqueued: Instant::now(),
-            on_release: None,
-        }
-    }
-
-    /// Build a `SendMessage` carrying a release callback, invoked once the
-    /// message is sent or dropped. Mirrors Go's `wsPeer.Respond()` copying
-    /// `outMsg.OnRelease` onto the `sendMessage` it enqueues.
-    fn with_release(msg: OutgoingMessage, on_release: Arc<dyn Fn() + Send + Sync>) -> Self {
-        Self {
-            msg,
-            enqueued: Instant::now(),
-            on_release: Some(on_release),
-        }
-    }
-}
-
-impl Drop for SendMessage {
-    /// Mirrors Go's `wsPeer.Close()` draining loop (`network/wsPeer.go:982-995`,
-    /// `msgs.onRelease()`), which walks any messages still sitting in
-    /// `sendBufferBulk` when the peer closes and fires their callback so
-    /// callers relying on release notification (e.g. in-flight resource
-    /// accounting) aren't left hanging. Because every code path that
-    /// consumes a `SendMessage` — a successful write, a filtered/suppressed/
-    /// encode-failed drop, an `mpsc::Sender::try_send` failure (channel
-    /// full), or the receiver being dropped when the peer shuts down and
-    /// still-buffered messages are discarded — ultimately drops the value,
-    /// running this once per message covers every "sent or discarded" exit
-    /// Go's `defer msg.onRelease()` covers, without needing to thread an
-    /// explicit call through each call site.
-    fn drop(&mut self) {
-        if let Some(cb) = self.on_release.take() {
-            cb();
-        }
-    }
-}
-
-/// What the write loop takes from its queues.
-#[derive(Debug)]
-enum WriteCommand {
-    /// Send a data message.
-    Data(SendMessage),
-    /// Send a WebSocket Ping frame.
-    Ping(Vec<u8>),
-    /// Send a `VP` + [`crate::vpack::VOTE_COMPRESSION_ABORT_BYTE`] control
-    /// frame, signalling the peer to disable stateful vote compression.
-    ///
-    /// Sent by `read_loop` (which doesn't own the write sink) when a
-    /// stateful vote decode fails; `write_loop` (which owns the sink)
-    /// sends it directly rather than routing through this channel when its
-    /// own encode fails. Bypasses the message-of-interest tag filter, like
-    /// [`WriteCommand::Ping`] — it's a low-level connection control signal,
-    /// not a normal gossip message. Mirrors go-algorand's
-    /// `wsPeer.handleVPError`/`sendControlMessage`.
-    VpAbort,
 }
 
 // ---------------------------------------------------------------------------
@@ -418,16 +296,8 @@ pub struct WsPeer {
     sink: WsSink,
     /// WebSocket read half.
     stream: WsStream,
-    /// High-priority send channel (MI updates, VP abort, etc.).
-    send_high_prio_tx: mpsc::Sender<WriteCommand>,
-    send_high_prio_rx: mpsc::Receiver<WriteCommand>,
-    /// Bulk send channel (normal data messages).
-    send_bulk_tx: mpsc::Sender<WriteCommand>,
-    send_bulk_rx: mpsc::Receiver<WriteCommand>,
     /// Shared shutdown signal.
     closing: CancellationToken,
-    /// Message interest filter: only send messages whose tag is in this set.
-    send_message_tags: Arc<RwLock<HashSet<Tag>>>,
     /// The peer's identity state. See [`IdentitySlot`]'s doc comment.
     identity: IdentitySlot,
     /// Negotiated peer feature flags.
@@ -436,8 +306,6 @@ pub struct WsPeer {
     version: String,
     /// Remote address of the peer (e.g. "1.2.3.4:4160").
     remote_addr: String,
-    /// Timestamp of the last successful communication with this peer.
-    last_packet_time: Arc<RwLock<Instant>>,
     /// Optional message handling components.
     config: WsPeerConfig,
 }
@@ -489,38 +357,25 @@ impl WsPeer {
     ) -> Self {
         let (sink, stream) = ws_stream.split();
 
-        let (send_high_prio_tx, send_high_prio_rx) = mpsc::channel(SEND_BUFFER_LENGTH);
-        let (send_bulk_tx, send_bulk_rx) = mpsc::channel(SEND_BUFFER_LENGTH);
-        let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-        let last_packet_time = Arc::new(RwLock::new(Instant::now()));
-
         Self {
             sink,
             stream,
-            send_high_prio_tx,
-            send_high_prio_rx,
-            send_bulk_tx,
-            send_bulk_rx,
             closing,
-            send_message_tags,
             identity: Arc::new(std::sync::Mutex::new((identity_key, identity_verified))),
             features,
             version,
             remote_addr,
-            last_packet_time,
             config,
         }
     }
 
-    /// Spawn the read, write, and keepalive loops and return a [`PeerHandle`]
+    /// Spawn the read and write loops and the idle check and return a [`PeerHandle`]
     /// for interacting with this peer.
     pub fn start(self) -> PeerHandle {
         // Create the incoming channel whose receiver goes to PeerHandle.
         let (incoming_tx, incoming_rx) = mpsc::channel(MSGS_IN_READ_BUFFER_PER_PEER);
 
         let closing = self.closing.clone();
-        let send_message_tags = self.send_message_tags.clone();
-        let last_packet_time = self.last_packet_time.clone();
         let remote_addr = self.remote_addr.clone();
         let features = self.features;
         let identity = self.identity;
@@ -547,8 +402,6 @@ impl WsPeer {
         // Extract fields for the individual tasks.
         let stream = self.stream;
         let sink = self.sink;
-        let send_high_prio_rx = self.send_high_prio_rx;
-        let send_bulk_rx = self.send_bulk_rx;
 
         // go `wsPeer.RoutingAddr()`: the connection's IP (issue #2705).
         let routing_addr = compute_routing_addr(
@@ -556,129 +409,146 @@ impl WsPeer {
             origin_address.as_deref(),
         );
 
-        // Stateful vote compression negotiation: `features` is already the
-        // intersection of our advertised bits and the remote's (see
-        // `connect.rs`'s `peer_features`), so a nonzero
-        // `stateful_table_size` means both sides agreed on a stateful vpack
-        // tier. This flag starts at that negotiated state and is shared
-        // between the read and write loops so either side's decode/encode
-        // failure (or a received abort message) disables both directions
-        // for the rest of the connection's lifetime — mirrors go-algorand's
-        // `wsPeerMsgCodec.statefulVoteEnabled` (`network/msgCompressor.go`).
-        let negotiated_table_size = peer_features::stateful_table_size(features);
-        let stateful_vote_enabled = Arc::new(AtomicBool::new(negotiated_table_size > 0));
-        tracing::debug!(
-            peer = %remote_addr,
-            features = ?features,
-            stateless_vote_compression = features.contains(PeerFeatureFlags::COMPRESSED_VOTE_VPACK),
-            stateful_vote_table_size = negotiated_table_size,
-            "vpack vote compression negotiated for this connection"
+        let connection = Connection::new(
+            &remote_addr,
+            features,
+            outgoing_filter.clone(),
+            network_metrics.clone(),
         );
 
         let read_handle = tokio::spawn(read_loop_with_progress(
             stream,
             incoming_tx,
-            self.send_high_prio_tx.clone(),
-            send_message_tags.clone(),
-            last_packet_time.clone(),
+            connection.queues.clone(),
+            connection.send_message_tags.clone(),
+            connection.last_packet_time.clone(),
             closing.clone(),
             remote_addr.clone(),
             features,
             incoming_filter,
-            outgoing_filter.clone(),
+            outgoing_filter,
             request_tracker,
             routing_addr.clone(),
-            stateful_vote_enabled.clone(),
-            network_metrics.clone(),
+            connection.stateful_vote_enabled.clone(),
+            network_metrics,
             read_progress,
             refuse_identity_messages,
         ));
 
-        let write_handle = tokio::spawn(write_loop(
-            sink,
-            send_high_prio_rx,
-            send_bulk_rx,
-            send_message_tags.clone(),
-            closing.clone(),
-            remote_addr.clone(),
-            features,
-            outgoing_filter,
-            stateful_vote_enabled,
-            network_metrics,
-        ));
-
-        let keepalive_handle = tokio::spawn(keepalive_loop(
-            last_packet_time.clone(),
-            self.send_high_prio_tx.clone(),
-            closing.clone(),
-            remote_addr.clone(),
-        ));
-
-        PeerHandle {
-            send_high_prio: self.send_high_prio_tx,
-            send_bulk: self.send_bulk_tx,
-            incoming: incoming_rx,
+        let peer = UnicastPeerRef {
+            queues: connection.queues.clone(),
             closing,
             remote_addr,
             routing_addr,
+            request_tracker: handle_request_tracker,
+            request_timeout,
+        };
+        let sink = WebSocketSink(sink, WsMessage::Binary);
+        let (write_handle, idle_handle) = connection.write_to(sink, &peer);
+        PeerHandle {
+            peer,
+            incoming: incoming_rx,
             origin_address,
             identity,
             features,
             version: self.version,
-            request_tracker: handle_request_tracker,
-            request_timeout,
             _read_handle: read_handle,
             _write_handle: write_handle,
-            _keepalive_handle: keepalive_handle,
+            _idle_handle: idle_handle,
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// PeerSender — sharable peer reference
-// ---------------------------------------------------------------------------
-
-/// A lightweight, shareable reference to a peer's send queue.
-///
-/// Unlike [`PeerHandle`], this type does not own the incoming message receiver
-/// or task handles, so it can be wrapped in `Arc` and shared freely.
-pub struct PeerSender {
-    /// Sender for bulk/normal data messages.
-    send_bulk: mpsc::Sender<WriteCommand>,
-    /// Cancellation token for shutdown.
-    closing: CancellationToken,
+/// The writing side of a connection, and what it has in common with the read
+/// loop.
+struct Connection {
+    queues: SendQueues,
+    messages: crate::frame_writer::QueuedMessages,
+    features: PeerFeatureFlags,
+    metrics: Option<Arc<NetworkTagMetrics>>,
+    /// What the peer wants to receive, which its `MsgOfInterest` sets.
+    send_message_tags: Arc<RwLock<HashSet<Tag>>>,
+    /// See [`FrameReader::stateful_vote_enabled`].
+    stateful_vote_enabled: Arc<AtomicBool>,
+    last_packet_time: Arc<RwLock<Instant>>,
 }
 
-impl PeerSender {
-    /// Answer the request whose payload is `request`.
-    #[allow(clippy::result_large_err)]
-    pub(crate) fn respond(&self, request: &[u8], topics: Topics) -> Result<(), PeerError> {
-        enqueue_response(
-            &self.send_bulk,
-            &self.closing,
-            hash_topics(request),
-            topics,
-            None,
-        )
+impl Connection {
+    fn new(
+        remote_addr: &str,
+        features: PeerFeatureFlags,
+        outgoing_filter: Option<Arc<MessageFilter>>,
+        metrics: Option<Arc<NetworkTagMetrics>>,
+    ) -> Self {
+        let table_size = peer_features::stateful_table_size(features);
+        tracing::debug!(
+            peer = %remote_addr, ?features, table_size,
+            "the compression of votes on this connection"
+        );
+        let (queues, messages) = SendQueues::new(
+            SEND_BUFFER_LENGTH,
+            features,
+            outgoing_filter,
+            metrics.clone(),
+        );
+        Self {
+            queues,
+            messages,
+            features,
+            metrics,
+            send_message_tags: Arc::new(RwLock::new(default_send_message_tags())),
+            stateful_vote_enabled: Arc::new(AtomicBool::new(table_size > 0)),
+            last_packet_time: Arc::new(RwLock::new(Instant::now())),
+        }
     }
 
-    /// Send a message on the bulk (normal priority) channel.
-    #[allow(clippy::result_large_err)]
-    pub fn send(&self, msg: OutgoingMessage) -> Result<(), PeerError> {
-        let cmd = WriteCommand::Data(SendMessage {
-            msg,
-            enqueued: Instant::now(),
-            on_release: None,
+    /// Starts the write loop and the idle check.
+    fn write_to(
+        self,
+        sink: impl FrameSink + 'static,
+        peer: &UnicastPeerRef,
+    ) -> (JoinHandle<()>, JoinHandle<()>) {
+        let idle = tokio::spawn(close_when_idle(
+            Arc::clone(&self.last_packet_time),
+            peer.closing.clone(),
+            peer.remote_addr.clone(),
+        ));
+        let writer = FrameWriter {
+            remote_addr: peer.remote_addr.clone(),
+            transport: Transport::Ws,
+            features: self.features,
+            stateful_vote_enabled: self.stateful_vote_enabled,
+            send_message_tags: self.send_message_tags,
+            metrics: self.metrics,
+            last_packet_time: self.last_packet_time,
+            encoder: None,
+        };
+        let closing = peer.closing.clone();
+        let write = tokio::spawn(async move {
+            writer.run(sink, self.messages, closing).await;
         });
-        self.send_bulk
-            .try_send(cmd)
-            .map_err(|_| PeerError::SendBufferFull)
+        (write, idle)
     }
 }
 
-impl crate::broadcast::PeerSendRef for PeerSender {
-    fn send(&self, msg: OutgoingMessage) -> Result<(), crate::errors::PeerError> {
-        self.send(msg)
+/// The write half of a websocket of either library, and how a binary message is
+/// made for it.
+struct WebSocketSink<S, M>(S, fn(bytes::Bytes) -> M);
+
+impl<S, M: Send> FrameSink for WebSocketSink<S, M>
+where
+    S: futures_util::Sink<M, Error: std::fmt::Display> + Unpin + Send,
+{
+    async fn write(&mut self, frame: bytes::Bytes) -> Result<(), String> {
+        let message = (self.1)(frame);
+        self.0
+            .send(message)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn close(&mut self) {
+        let _ = self.0.close().await;
     }
 }
 
@@ -691,21 +561,10 @@ impl crate::broadcast::PeerSendRef for PeerSender {
 /// This is the public API that callers use to send messages, receive incoming
 /// messages, and shut down the peer.  It is returned by [`WsPeer::start`].
 pub struct PeerHandle {
-    /// Sender for high-priority messages (MI updates, control messages).
-    send_high_prio: mpsc::Sender<WriteCommand>,
-    /// Sender for bulk/normal data messages.
-    send_bulk: mpsc::Sender<WriteCommand>,
+    /// How to send to the peer.
+    peer: UnicastPeerRef,
     /// Receiver for incoming messages from the peer.
     pub(crate) incoming: mpsc::Receiver<IncomingMessage>,
-    /// Cancellation token for shutdown.
-    closing: CancellationToken,
-    /// Remote address of the peer.
-    remote_addr: String,
-    /// Precomputed `RoutingAddr()` normalization of this peer's address
-    /// (issue #1453) — see [`compute_routing_addr`]. Computed once at
-    /// construction time since [`Peer::routing_addr`] must return a
-    /// borrowed `&[u8]`.
-    routing_addr: Vec<u8>,
     /// The host an accepted connection came from (go `OriginAddress`).
     origin_address: Option<String>,
     /// The peer's identity state. See [`IdentitySlot`]'s doc comment — for
@@ -717,66 +576,39 @@ pub struct PeerHandle {
     features: PeerFeatureFlags,
     /// Negotiated protocol version.
     version: String,
-    /// Request/response correlation tracker for unicast request/response.
-    ///
-    /// Shared with the read loop which routes `TopicMsgResp` responses
-    /// back to pending request receivers.
-    request_tracker: Option<Arc<RequestTracker>>,
-    /// Timeout for unicast requests.
-    ///
-    /// Defaults to [`DEFAULT_REQUEST_TIMEOUT`] (60s) but can be overridden
-    /// via [`WsPeerConfig::request_timeout`] or [`PeerHandle::set_request_timeout`].
-    request_timeout: Duration,
     /// Task handles (kept alive so tasks are not dropped prematurely).
     _read_handle: JoinHandle<()>,
     _write_handle: JoinHandle<()>,
-    _keepalive_handle: JoinHandle<()>,
+    _idle_handle: JoinHandle<()>,
 }
 
 impl PeerHandle {
-    /// Send a message on the bulk (normal priority) channel.
-    ///
-    /// Returns `Err(PeerError::SendBufferFull)` if the channel is full.
-    #[allow(clippy::result_large_err)]
-    pub fn send(&self, msg: OutgoingMessage) -> Result<(), PeerError> {
-        let cmd = WriteCommand::Data(SendMessage {
-            msg,
-            enqueued: Instant::now(),
-            on_release: None,
-        });
-        self.send_bulk
-            .try_send(cmd)
-            .map_err(|_| PeerError::SendBufferFull)
+    /// Sends a message to the peer as [`crate::broadcast`] does.
+    pub fn send(&self, tag: Tag, data: &[u8]) -> Result<(), PeerError> {
+        match Broadcast::new(tag, data, Instant::now()) {
+            Some(message) => self.peer.queues.broadcast(&message),
+            None => Ok(()),
+        }
     }
 
-    /// Send a message on the high-priority channel.
-    ///
-    /// Returns `Err(PeerError::SendBufferFull)` if the channel is full.
-    #[allow(clippy::result_large_err)]
-    pub fn send_priority(&self, msg: OutgoingMessage) -> Result<(), PeerError> {
-        let cmd = WriteCommand::Data(SendMessage {
-            msg,
-            enqueued: Instant::now(),
-            on_release: None,
-        });
-        self.send_high_prio
-            .try_send(cmd)
-            .map_err(|_| PeerError::SendBufferFull)
+    /// Sends a message to the peer as it is, before the others.
+    pub fn send_priority(&self, tag: Tag, data: &[u8]) -> Result<(), PeerError> {
+        self.peer.queues.unicast(tag, data, true, Instant::now())
     }
 
     /// Trigger graceful shutdown of all peer tasks.
     pub fn close(&self) {
-        self.closing.cancel();
+        self.peer.closing.cancel();
     }
 
     /// Whether the peer connection has been shut down.
     pub fn is_closed(&self) -> bool {
-        self.closing.is_cancelled()
+        self.peer.closing.is_cancelled()
     }
 
     /// The remote address of this peer (e.g. "1.2.3.4:4160").
     pub fn remote_addr(&self) -> &str {
-        &self.remote_addr
+        &self.peer.remote_addr
     }
 
     /// The host an accepted connection came from (go `OriginAddress`).
@@ -787,29 +619,29 @@ impl PeerHandle {
     /// An open connection that never sends anything.
     #[cfg(test)]
     pub(crate) fn idle_for_test(remote_addr: &str, origin_address: Option<&str>) -> Self {
-        let (send_high_prio, high_prio) = mpsc::channel(1);
-        let (send_bulk, bulk) = mpsc::channel(1);
+        let (queues, messages) = SendQueues::new(1, PeerFeatureFlags::default(), None, None);
         let (incoming_tx, incoming) = mpsc::channel(1);
         let idle = || tokio::spawn(std::future::pending::<()>());
         Self {
-            send_high_prio,
-            send_bulk,
+            peer: UnicastPeerRef {
+                queues,
+                closing: CancellationToken::new(),
+                remote_addr: remote_addr.to_string(),
+                routing_addr: Vec::new(),
+                request_tracker: None,
+                request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            },
             incoming,
-            closing: CancellationToken::new(),
-            remote_addr: remote_addr.to_string(),
-            routing_addr: Vec::new(),
             origin_address: origin_address.map(str::to_string),
             identity: IdentitySlot::default(),
             features: PeerFeatureFlags::default(),
             version: String::new(),
-            request_tracker: None,
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
             _read_handle: tokio::spawn(async move {
-                let _open = (high_prio, bulk, incoming_tx);
+                let _open = (messages, incoming_tx);
                 std::future::pending::<()>().await;
             }),
             _write_handle: idle(),
-            _keepalive_handle: idle(),
+            _idle_handle: idle(),
         }
     }
 
@@ -833,20 +665,14 @@ impl PeerHandle {
         &self.version
     }
 
-    /// Returns the currently configured request timeout.
-    pub fn request_timeout(&self) -> Duration {
-        self.request_timeout
+    /// The queues of the peer, to share them.
+    pub fn queues(&self) -> SendQueues {
+        self.peer.queues.clone()
     }
 
-    /// Create a shareable [`PeerSender`] from this handle's channels.
-    ///
-    /// The returned `PeerSender` can be wrapped in `Arc` and shared freely
-    /// (e.g. for the broadcast thread's peer snapshot).
-    pub fn sender(&self) -> PeerSender {
-        PeerSender {
-            send_bulk: self.send_bulk.clone(),
-            closing: self.closing.clone(),
-        }
+    /// A reference to the peer that does not own the connection.
+    pub fn unicast_ref(&self) -> UnicastPeerRef {
+        self.peer.clone()
     }
 
     /// Receive the next incoming message from this peer.
@@ -916,10 +742,8 @@ impl PeerHandle {
     /// `X-Algorand-Peer-Features` request header and intersects it with
     /// this node's own advertised features, mirroring the outbound path's
     /// `connect.rs::try_connect` ([`PeerFeatureFlags::negotiate`]).
-    /// The read and write loops below negotiate/apply stateless (`AV`-tag)
-    /// and stateful (`VP`-tag) vote compression exactly like the outbound
-    /// tokio-tungstenite path's `read_loop`/`write_loop`, sharing
-    /// [`FrameReader`] and `compress_outgoing_vote` so the wire behaviour is identical in both directions.
+    /// The connection is read and written as an outbound one, by [`FrameReader`]
+    /// and [`FrameWriter`].
     #[allow(clippy::too_many_arguments)]
     pub fn new_inbound(
         socket: axum::extract::ws::WebSocket,
@@ -947,30 +771,15 @@ impl PeerHandle {
         // [`crate::read_progress`]).
         read_progress: Option<ReadProgress>,
     ) -> Self {
-        use futures_util::{SinkExt, StreamExt};
+        let (ws_writer, mut ws_reader) = socket.split();
 
-        let (mut ws_writer, mut ws_reader) = socket.split();
-
-        let (send_high_prio_tx, mut send_high_prio_rx) =
-            mpsc::channel::<WriteCommand>(SEND_BUFFER_LENGTH);
-        let (send_bulk_tx, mut send_bulk_rx) = mpsc::channel::<WriteCommand>(SEND_BUFFER_LENGTH);
         let (incoming_tx, incoming_rx) = mpsc::channel(MSGS_IN_READ_BUFFER_PER_PEER);
 
-        // What the peer wants to receive: the read loop sets it from the peer's
-        // `MsgOfInterest`, the write loop drops the rest (issue #1156).
-        let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-
-        // Stateful vote compression negotiation, shared between the read and
-        // write loops below — see `WsPeer::start`'s identical setup for the
-        // outbound path.
-        let negotiated_table_size = peer_features::stateful_table_size(features);
-        let stateful_vote_enabled = Arc::new(AtomicBool::new(negotiated_table_size > 0));
-        tracing::debug!(
-            peer = %remote_addr,
-            features = ?features,
-            stateless_vote_compression = features.contains(PeerFeatureFlags::COMPRESSED_VOTE_VPACK),
-            stateful_vote_table_size = negotiated_table_size,
-            "inbound: vpack vote compression negotiated for this connection"
+        let connection = Connection::new(
+            &remote_addr,
+            features,
+            outgoing_filter.clone(),
+            network_metrics.clone(),
         );
 
         // go `wsPeer.RoutingAddr()` (origin address, else the connection IP),
@@ -980,11 +789,11 @@ impl PeerHandle {
         let read_routing_addr = routing_addr.clone();
         let read_closing = closing.clone();
         let read_addr = remote_addr.clone();
-        let read_outgoing_filter = outgoing_filter.clone();
-        let read_send_high_prio_tx = send_high_prio_tx.clone();
-        let read_send_message_tags = Arc::clone(&send_message_tags);
-        let read_stateful_vote_enabled = stateful_vote_enabled.clone();
-        let read_network_metrics = network_metrics.clone();
+        let read_queues = connection.queues.clone();
+        let read_send_message_tags = Arc::clone(&connection.send_message_tags);
+        let read_stateful_vote_enabled = Arc::clone(&connection.stateful_vote_enabled);
+        let read_last_packet_time = Arc::clone(&connection.last_packet_time);
+        let read_network_metrics = network_metrics;
 
         // Issue #1445: identity state shared with the returned `PeerHandle`
         // — starts unverified and is updated in place by the read loop's
@@ -1008,12 +817,12 @@ impl PeerHandle {
                 features,
                 stateful_vote_enabled: read_stateful_vote_enabled,
                 send_message_tags: read_send_message_tags,
-                outgoing_filter: read_outgoing_filter,
+                outgoing_filter,
                 incoming_filter,
                 request_tracker: Some(read_request_tracker),
                 metrics: read_network_metrics.clone(),
                 send_vote_abort: Box::new(move || {
-                    let _ = read_send_high_prio_tx.try_send(WriteCommand::VpAbort);
+                    read_queues.end_stateful_votes();
                 }),
                 decoder: None,
             };
@@ -1043,6 +852,7 @@ impl PeerHandle {
                         match msg {
                             Some(Ok(axum::extract::ws::Message::Binary(data))) => {
                                 handled_data = true;
+                                *read_last_packet_time.write().await = Instant::now();
                                 let (tag, payload) = match frames.handle(&data).await {
                                     Frame::Deliver(tag, payload) => (tag, payload),
                                     Frame::Skip => continue,
@@ -1163,291 +973,37 @@ impl PeerHandle {
             read_closing.cancel();
         });
 
-        let write_closing = closing.clone();
-        let write_addr = remote_addr.clone();
-
-        // Write loop: drains high-prio and bulk channels, writes to axum WebSocket.
-        let write_handle = tokio::spawn(async move {
-            let vote_table_size = negotiated_table_size;
-            let mut stateful_encoder: Option<StatefulEncoder> = None;
-            loop {
-                // Prefer high-priority messages.
-                tokio::select! {
-                    biased;
-                    _ = write_closing.cancelled() => {
-                        tracing::debug!(addr = %write_addr, "inbound write loop cancelled");
-                        break;
-                    }
-                    cmd = send_high_prio_rx.recv() => {
-                        match cmd {
-                            Some(WriteCommand::Data(sm)) => {
-                                if write_inbound_data_message(
-                                    sm,
-                                    &mut ws_writer,
-                                    &outgoing_filter,
-                                    &send_message_tags,
-                                    features,
-                                    vote_table_size,
-                                    &stateful_vote_enabled,
-                                    &mut stateful_encoder,
-                                    &write_addr,
-                                    &network_metrics,
-                                ).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Some(WriteCommand::Ping(data)) => {
-                                if ws_writer.send(axum::extract::ws::Message::Ping(data.into())).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Some(WriteCommand::VpAbort) => {
-                                send_vp_abort_axum(&mut ws_writer, &write_addr).await;
-                            }
-                            None => break,
-                        }
-                    }
-                    cmd = send_bulk_rx.recv() => {
-                        match cmd {
-                            Some(WriteCommand::Data(sm)) => {
-                                if write_inbound_data_message(
-                                    sm,
-                                    &mut ws_writer,
-                                    &outgoing_filter,
-                                    &send_message_tags,
-                                    features,
-                                    vote_table_size,
-                                    &stateful_vote_enabled,
-                                    &mut stateful_encoder,
-                                    &write_addr,
-                                    &network_metrics,
-                                ).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Some(WriteCommand::Ping(data)) => {
-                                if ws_writer.send(axum::extract::ws::Message::Ping(data.into())).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Some(WriteCommand::VpAbort) => {
-                                send_vp_abort_axum(&mut ws_writer, &write_addr).await;
-                            }
-                            None => break,
-                        }
-                    }
-                }
-            }
-            // go `CloseWithMessage(.., now + peerDisconnectionAckDuration)`: write the
-            // close frame, but a peer that does not read must not hold the socket:
-            // it is dropped when the deadline passes (#2612)
-            let _ = tokio::time::timeout(PEER_DISCONNECTION_ACK_DURATION, ws_writer.close()).await;
-        });
-
-        // No separate keepalive loop for inbound peers — the write loop
-        // handles shutdown via the cancellation token.
-        let keepalive_closing = closing.clone();
-        let keepalive_handle = tokio::spawn(async move {
-            keepalive_closing.cancelled().await;
-        });
-
-        PeerHandle {
-            send_high_prio: send_high_prio_tx,
-            send_bulk: send_bulk_tx,
-            incoming: incoming_rx,
+        let peer = UnicastPeerRef {
+            queues: connection.queues.clone(),
             closing,
             remote_addr,
             routing_addr,
+            request_tracker: Some(request_tracker),
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+        };
+        let sink = WebSocketSink(ws_writer, axum::extract::ws::Message::Binary);
+        let (write_handle, idle_handle) = connection.write_to(sink, &peer);
+        PeerHandle {
+            peer,
+            incoming: incoming_rx,
             origin_address,
             identity,
             features,
             version,
-            request_tracker: Some(request_tracker),
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
             _read_handle: read_handle,
             _write_handle: write_handle,
-            _keepalive_handle: keepalive_handle,
+            _idle_handle: idle_handle,
         }
     }
-}
-
-/// Sends a single outgoing data message on the axum inbound write loop:
-/// applies the outgoing dedup filter, vpack-compresses `AgreementVote`
-/// payloads (mirroring [`compress_outgoing_vote`]/`try_compress_vote` on the
-/// outbound path), falls back to [`encode_inbound_frame`] for everything
-/// else (including an AV message whose stateless compression failed), and
-/// writes the resulting frame to `ws_writer`.
-///
-/// Returns `Err(())` only on a fatal WebSocket send error (caller should
-/// close the connection); a dropped/suppressed/oversized message is `Ok(())`.
-#[allow(clippy::too_many_arguments)]
-async fn write_inbound_data_message(
-    sm: SendMessage,
-    ws_writer: &mut SplitSink<axum::extract::ws::WebSocket, axum::extract::ws::Message>,
-    outgoing_filter: &Option<Arc<MessageFilter>>,
-    send_message_tags: &Arc<RwLock<HashSet<Tag>>>,
-    features: PeerFeatureFlags,
-    vote_table_size: u32,
-    stateful_vote_enabled: &Arc<AtomicBool>,
-    stateful_encoder: &mut Option<StatefulEncoder>,
-    remote_addr: &str,
-    // Issue #1425: shared per-tag traffic counters (`None` disables
-    // counting).
-    network_metrics: &Option<Arc<NetworkTagMetrics>>,
-) -> Result<(), ()> {
-    use futures_util::SinkExt;
-
-    // `sm`'s `on_release` callback (issue #1429) fires via `SendMessage`'s
-    // `Drop` impl once `sm` goes out of scope at the end of this function,
-    // regardless of which path below handled it (filtered, suppressed,
-    // encode failure, write failure, or a successful write) — mirroring
-    // Go's `writeLoopSend`'s `defer msg.onRelease()`.
-    let tag = sm.msg.tag;
-
-    // Issue #1156: message-of-interest filter — the peer is not interested
-    // in this tag, silently drop (mirrors the outbound write loop's
-    // identical check in `process_write_command`).
-    {
-        let tags = send_message_tags.read().await;
-        if !tags.contains(&tag) {
-            return Ok(());
-        }
-    }
-
-    if outgoing_filter_suppresses(&sm.msg.tag, &sm.msg.payload, outgoing_filter) {
-        return Ok(());
-    }
-    let vote_compressed = if tag == Tag::AgreementVote
-        && features.contains(PeerFeatureFlags::COMPRESSED_VOTE_VPACK)
-        && !sm.msg.payload.is_empty()
-        && sm.msg.topics.is_none()
-    {
-        let (frame, need_abort) = compress_outgoing_vote(
-            &sm.msg.payload,
-            vote_table_size,
-            stateful_vote_enabled,
-            stateful_encoder,
-            remote_addr,
-        );
-        if need_abort {
-            send_vp_abort_axum(ws_writer, remote_addr).await;
-        }
-        frame
-    } else {
-        None
-    };
-
-    let frame = match vote_compressed {
-        Some(f) => f,
-        None => match encode_inbound_frame(&sm.msg) {
-            Ok(f) => f,
-            Err(_) => return Ok(()),
-        },
-    };
-
-    let sent_tag = frame_tag(&frame, tag);
-    let sent_len = frame.len() as u64;
-    if ws_writer
-        .send(axum::extract::ws::Message::Binary(frame.into()))
-        .await
-        .is_err()
-    {
-        return Err(());
-    }
-    // Issue #1425: count sent bytes/messages by tag only on a successful
-    // write, mirroring the outbound write loop's identical placement.
-    if let Some(m) = network_metrics {
-        m.ws.record_sent(sent_tag, sent_len, sm.enqueued.elapsed());
-    }
-    Ok(())
-}
-
-/// The tag of a frame, which is `VP` for a vote that was compressed statefully.
-/// `tag` is that of the message.
-pub fn frame_tag(frame: &[u8], tag: Tag) -> Tag {
-    crate::framing::decode_frame(frame).map_or(tag, |(tag, _)| tag)
-}
-
-/// Writes a `VP` + [`VOTE_COMPRESSION_ABORT_BYTE`] control frame directly to
-/// the axum WebSocket sink, bypassing the message-of-interest filter — the
-/// axum-sink counterpart of [`send_vp_abort`] for the inbound write loop.
-async fn send_vp_abort_axum(
-    ws_writer: &mut SplitSink<axum::extract::ws::WebSocket, axum::extract::ws::Message>,
-    remote_addr: &str,
-) {
-    use futures_util::SinkExt;
-
-    let mut frame = Vec::with_capacity(3);
-    frame.extend_from_slice(&Tag::VotePacked.as_bytes());
-    frame.push(VOTE_COMPRESSION_ABORT_BYTE);
-    if ws_writer
-        .send(axum::extract::ws::Message::Binary(frame.into()))
-        .await
-        .is_err()
-    {
-        tracing::warn!(
-            peer = %remote_addr,
-            "inbound write_loop: failed to send VP abort message"
-        );
-    }
-}
-
-/// Whether the filter of a peer, which its `MS` messages fill, has a message, so
-/// that it is not sent (go `writeNonBlock`). `innerBroadcast` makes a digest for
-/// every broadcast message of at least `messageFilterSize` bytes; unicast writes
-/// carry a zero digest.
-pub fn outgoing_filter_suppresses(
-    tag: &Tag,
-    payload: &[u8],
-    outgoing_filter: &Option<Arc<MessageFilter>>,
-) -> bool {
-    let Some(filter) = outgoing_filter else {
-        return false;
-    };
-    digest_filtered_tag(tag)
-        && payload.len() >= MESSAGE_FILTER_SIZE
-        && filter.check_digest(&generate_message_digest(tag, payload), false, false)
-}
-
-/// Encode an outgoing message for an inbound (server-side) peer connection.
-///
-/// Mirrors the parts of the outbound `write_loop` that matter on the wire:
-///
-/// * a message carrying `topics` (e.g. a `TopicMsgResp` answering a
-///   `UniEnsBlockReq`) is serialized from its topics, not from the empty
-///   `payload` field — without this, inbound peers could never be answered
-///   with a block, so a Go node that dialed a Rust relay could not catch up
-///   from it;
-/// * `PP` payloads are zstd-compressed, matching go-algorand's
-///   `msgBroadcaster.preparePeerData` (`network/wsNetwork.go:1471`), which
-///   compresses every proposal unconditionally at wsnet 2.2.
-fn encode_inbound_frame(msg: &OutgoingMessage) -> Result<Vec<u8>, NetworkError> {
-    let topics_serialized;
-    let payload: &[u8] = if let Some(ref topics) = msg.topics {
-        topics_serialized = topics.marshal();
-        &topics_serialized
-    } else {
-        &msg.payload
-    };
-
-    if msg.tag == Tag::ProposalPayload && !payload.is_empty() {
-        let compressed = zstd_compress_msg(payload);
-        let mut frame = Vec::with_capacity(2 + compressed.len());
-        frame.extend_from_slice(&msg.tag.as_bytes());
-        frame.extend_from_slice(&compressed);
-        return Ok(frame);
-    }
-
-    encode_frame(&msg.tag, payload)
 }
 
 impl Drop for PeerHandle {
     fn drop(&mut self) {
         // Ensure all tasks are cancelled when the handle is dropped.
-        self.closing.cancel();
+        self.peer.closing.cancel();
         self._read_handle.abort();
         self._write_handle.abort();
-        self._keepalive_handle.abort();
+        self._idle_handle.abort();
     }
 }
 
@@ -1584,223 +1140,39 @@ fn parse_remote_ip(remote_addr: &str) -> Option<std::net::IpAddr> {
 }
 
 // ---------------------------------------------------------------------------
-// Peer trait implementation for PeerHandle
+// UnicastPeerRef
 // ---------------------------------------------------------------------------
 
 impl Peer for PeerHandle {
     fn get_address(&self) -> &str {
-        &self.remote_addr
+        self.peer.get_address()
     }
 
     fn get_connection_latency(&self) -> Duration {
-        // Latency measurement is not yet implemented for WS peers.
-        Duration::ZERO
+        self.peer.get_connection_latency()
     }
 
     fn routing_addr(&self) -> &[u8] {
-        &self.routing_addr
+        self.peer.routing_addr()
     }
 }
 
-// ---------------------------------------------------------------------------
-// Shared request/response-with-timeout helper
-// ---------------------------------------------------------------------------
-
-/// Send a topic-based request over `send_bulk` and await the correlated
-/// response, bounding the wait with an explicitly supplied `timeout`
-/// (rather than a field baked into the caller's struct).
-///
-/// Shared by [`PeerHandle`] and [`UnicastPeerRef`]'s `request`/
-/// `request_with_timeout` implementations — both hold the same shape of
-/// send channel, request tracker, and closing token, so this is the one
-/// place the leak-safety pattern (cancel the pending [`RequestTracker`]
-/// entry on every non-success exit: send failure, peer closing, or
-/// timeout) needs to be gotten right. `request(tag, topics)` calls this
-/// with the peer's own configured `request_timeout`; `request_with_timeout`
-/// calls it with the caller-supplied override — the same function either
-/// way, so a future change to the leak-safety handling can't accidentally
-/// apply to only one of the two call paths.
-async fn request_with_timeout_via_tracker(
-    tracker: &RequestTracker,
-    send_bulk: &mpsc::Sender<WriteCommand>,
-    closing: &CancellationToken,
-    tag: Tag,
-    topics: Topics,
-    timeout: Duration,
-) -> Result<Topics, PeerError> {
-    // 1. Prepare the request: append nonce, serialize, hash, register receiver.
-    let (serialized, hash, rx) = tracker.prepare_request(topics).await;
-
-    // 2. Send the serialized topics as the payload with the given tag.
-    let msg = OutgoingMessage::new(tag, serialized);
-    let cmd = WriteCommand::Data(SendMessage::new(msg));
-    if send_bulk.try_send(cmd).is_err() {
-        // Clean up the pending request entry to prevent a leak.
-        tracker.cancel_request(hash).await;
-        return Err(PeerError::SendBufferFull);
-    }
-    // Only now that the request has actually been handed off to the send
-    // queue do we count it as outstanding — mirroring go's
-    // `wp.outstandingTopicRequests.Add(1)` (`network/wsPeer.go:1064`),
-    // which likewise only fires on the successful-enqueue branch of the
-    // `select` in `Request()`.
-    tracker.mark_request_sent();
-
-    // 3. Await the response with a timeout, cancelling on peer close.
-    let result = tokio::select! {
-        biased;
-        _ = closing.cancelled() => {
-            // Peer is closing; cancel the pending request.
-            tracker.cancel_request(hash).await;
-            return Err(PeerError::ConnectionClosed);
-        }
-        resp = tokio::time::timeout(timeout, rx) => {
-            resp
-        }
-    };
-
-    match result {
-        Ok(Ok(response_topics)) => Ok(response_topics),
-        Ok(Err(_recv_error)) => {
-            // The sender was dropped (peer closed or request cancelled).
-            Err(PeerError::ResponseChannelClosed)
-        }
-        Err(_timeout) => {
-            // Clean up the pending request on timeout.
-            tracker.cancel_request(hash).await;
-            Err(PeerError::RequestTimeout)
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// UnicastPeer trait implementation for PeerHandle
-// ---------------------------------------------------------------------------
-
-#[async_trait]
-impl UnicastPeer for PeerHandle {
-    async fn request(&self, tag: Tag, topics: Topics) -> Result<Topics, PeerError> {
-        let tracker = self
-            .request_tracker
-            .as_ref()
-            .ok_or(PeerError::NoRequestTracker)?;
-        request_with_timeout_via_tracker(
-            tracker,
-            &self.send_bulk,
-            &self.closing,
-            tag,
-            topics,
-            self.request_timeout,
-        )
-        .await
-    }
-
-    async fn request_with_timeout(
-        &self,
-        tag: Tag,
-        topics: Topics,
-        timeout: Duration,
-    ) -> Result<Topics, PeerError> {
-        let tracker = self
-            .request_tracker
-            .as_ref()
-            .ok_or(PeerError::NoRequestTracker)?;
-        request_with_timeout_via_tracker(
-            tracker,
-            &self.send_bulk,
-            &self.closing,
-            tag,
-            topics,
-            timeout,
-        )
-        .await
-    }
-
-    async fn respond(&self, request_hash: u64, topics: Topics) -> Result<(), PeerError> {
-        self.respond_with_release(request_hash, topics, None).await
-    }
-
-    fn closed(&self) -> CancellationToken {
-        self.closing.clone()
-    }
-
-    async fn respond_with_release(
-        &self,
-        request_hash: u64,
-        topics: Topics,
-        on_release: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> Result<(), PeerError> {
-        enqueue_response(
-            &self.send_bulk,
-            &self.closing,
-            request_hash,
-            topics,
-            on_release,
-        )
-    }
-}
-
-/// Queue the `TopicMsgResp` that answers a request (go `wsPeer.Respond`), behind
-/// the other bulk messages. Never waits: with a full queue the response is
-/// dropped with [`PeerError::SendBufferFull`]. A closing peer needs no answer,
-/// so dropping the response is no error then.
-///
-/// `on_release` is called once, when the response was sent or dropped.
-#[allow(clippy::result_large_err)]
-fn enqueue_response(
-    send_bulk: &mpsc::Sender<WriteCommand>,
-    closing: &CancellationToken,
-    request_hash: u64,
-    topics: Topics,
-    on_release: Option<Arc<dyn Fn() + Send + Sync>>,
-) -> Result<(), PeerError> {
-    let request_hash_data = encode_uvarint(request_hash);
-    let mut response_topics = topics;
-    response_topics
-        .0
-        .push(Topic::new(RESPONSE_HASH_FIELD, request_hash_data));
-
-    let serialized = response_topics.marshal();
-    let msg = OutgoingMessage {
-        action: ForwardingPolicy::Respond,
-        tag: Tag::TopicMsgResp,
-        payload: serialized,
-        topics: None,
-    };
-
-    let sm = match on_release {
-        Some(cb) => SendMessage::with_release(msg, cb),
-        None => SendMessage::new(msg),
-    };
-    if closing.is_cancelled() {
-        return Ok(());
-    }
-    match send_bulk.try_send(WriteCommand::Data(sm)) {
-        Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => Ok(()),
-        Err(mpsc::error::TrySendError::Full(_)) => Err(PeerError::SendBufferFull),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// UnicastPeerRef — lightweight clone of PeerHandle for block fetching
-// ---------------------------------------------------------------------------
-
-/// A lightweight, cloneable reference to a [`PeerHandle`] that implements
-/// [`UnicastPeer`] for block request/response flows.
-///
-/// Unlike `PeerHandle` (which owns task handles and the incoming receiver),
-/// `UnicastPeerRef` holds only the send channel, request tracker, and
-/// cancellation token — all of which are cheaply cloneable.  This allows
-/// callers (e.g. `GossipBlockSource`) to obtain unicast-capable peer
-/// references from the [`WebsocketNetwork`] peer registry without taking
-/// ownership of the underlying connection.
+/// A connection of either transport, to ask the peer for something and to answer
+/// it. It does not own the connection.
+#[derive(Clone)]
 pub struct UnicastPeerRef {
-    send_bulk: mpsc::Sender<WriteCommand>,
-    closing: CancellationToken,
-    remote_addr: String,
-    routing_addr: Vec<u8>,
-    request_tracker: Option<Arc<RequestTracker>>,
-    request_timeout: Duration,
+    /// Where the messages go.
+    pub queues: SendQueues,
+    /// Cancelled when the connection ends, or to end it.
+    pub closing: CancellationToken,
+    /// See [`Peer::get_address`].
+    pub remote_addr: String,
+    /// See [`Peer::routing_addr`].
+    pub routing_addr: Vec<u8>,
+    /// Shared with the read loop, which gives it the responses.
+    pub request_tracker: Option<Arc<RequestTracker>>,
+    /// How long [`UnicastPeer::request`] waits.
+    pub request_timeout: Duration,
 }
 
 impl Peer for UnicastPeerRef {
@@ -1820,19 +1192,8 @@ impl Peer for UnicastPeerRef {
 #[async_trait]
 impl UnicastPeer for UnicastPeerRef {
     async fn request(&self, tag: Tag, topics: Topics) -> Result<Topics, PeerError> {
-        let tracker = self
-            .request_tracker
-            .as_ref()
-            .ok_or(PeerError::NoRequestTracker)?;
-        request_with_timeout_via_tracker(
-            tracker,
-            &self.send_bulk,
-            &self.closing,
-            tag,
-            topics,
-            self.request_timeout,
-        )
-        .await
+        self.request_with_timeout(tag, topics, self.request_timeout)
+            .await
     }
 
     async fn request_with_timeout(
@@ -1845,15 +1206,9 @@ impl UnicastPeer for UnicastPeerRef {
             .request_tracker
             .as_ref()
             .ok_or(PeerError::NoRequestTracker)?;
-        request_with_timeout_via_tracker(
-            tracker,
-            &self.send_bulk,
-            &self.closing,
-            tag,
-            topics,
-            timeout,
-        )
-        .await
+        self.queues
+            .request(tracker, &self.closing, tag, topics, timeout)
+            .await
     }
 
     async fn respond(&self, request_hash: u64, topics: Topics) -> Result<(), PeerError> {
@@ -1868,34 +1223,10 @@ impl UnicastPeer for UnicastPeerRef {
         &self,
         request_hash: u64,
         topics: Topics,
-        on_release: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_release: Option<OnRelease>,
     ) -> Result<(), PeerError> {
-        enqueue_response(
-            &self.send_bulk,
-            &self.closing,
-            request_hash,
-            topics,
-            on_release,
-        )
-    }
-}
-
-impl PeerHandle {
-    /// Create a lightweight [`UnicastPeerRef`] that shares this handle's
-    /// send channel and request tracker.
-    ///
-    /// The returned reference can be used for unicast request/response
-    /// (e.g. block fetching) without owning the connection's task handles
-    /// or incoming message receiver.
-    pub fn unicast_ref(&self) -> UnicastPeerRef {
-        UnicastPeerRef {
-            send_bulk: self.send_bulk.clone(),
-            closing: self.closing.clone(),
-            remote_addr: self.remote_addr.clone(),
-            routing_addr: self.routing_addr.clone(),
-            request_tracker: self.request_tracker.clone(),
-            request_timeout: self.request_timeout,
-        }
+        self.queues
+            .respond(&self.closing, request_hash, topics, on_release)
     }
 }
 
@@ -1919,7 +1250,7 @@ async fn queue_incoming(
 async fn read_loop<St>(
     stream: SplitStream<St>,
     incoming_tx: mpsc::Sender<IncomingMessage>,
-    send_high_prio_tx: mpsc::Sender<WriteCommand>,
+    queues: SendQueues,
     send_message_tags: Arc<RwLock<HashSet<Tag>>>,
     last_packet_time: Arc<RwLock<Instant>>,
     closing: CancellationToken,
@@ -1938,7 +1269,7 @@ async fn read_loop<St>(
     read_loop_with_progress(
         stream,
         incoming_tx,
-        send_high_prio_tx,
+        queues,
         send_message_tags,
         last_packet_time,
         closing,
@@ -1969,7 +1300,7 @@ async fn read_loop<St>(
 async fn read_loop_with_progress<St>(
     mut stream: SplitStream<St>,
     incoming_tx: mpsc::Sender<IncomingMessage>,
-    send_high_prio_tx: mpsc::Sender<WriteCommand>,
+    queues: SendQueues,
     send_message_tags: Arc<RwLock<HashSet<Tag>>>,
     last_packet_time: Arc<RwLock<Instant>>,
     closing: CancellationToken,
@@ -1982,7 +1313,7 @@ async fn read_loop_with_progress<St>(
     outgoing_filter: Option<Arc<MessageFilter>>,
     request_tracker: Option<Arc<RequestTracker>>,
     routing_addr: Vec<u8>,
-    // Shared with `write_loop`: sending an abort message (either received
+    // Shared with the `FrameWriter`: sending an abort message (either received
     // one, or hit a stateful decode error and are about to send one)
     // disables stateful vote compression for both directions of this
     // connection. See go-algorand's `wsPeerMsgCodec.statefulVoteEnabled`.
@@ -2011,7 +1342,7 @@ async fn read_loop_with_progress<St>(
         request_tracker,
         metrics: network_metrics.clone(),
         send_vote_abort: Box::new(move || {
-            let _ = send_high_prio_tx.try_send(WriteCommand::VpAbort);
+            queues.end_stateful_votes();
         }),
         decoder: None,
     };
@@ -2117,22 +1448,14 @@ async fn read_loop_with_progress<St>(
                     return;
                 }
             }
-            WsMessage::Pong(_) => {
-                // Update last packet time on pong receipt.
-                let mut lpt = last_packet_time.write().await;
-                *lpt = Instant::now();
-            }
             WsMessage::Close(_) => {
                 tracing::debug!(peer = %remote_addr, "read_loop: received close frame");
                 closing.cancel();
                 return;
             }
-            WsMessage::Ping(_data) => {
-                // tokio-tungstenite handles pong replies automatically.
-                // We still update the timestamp.
-                let mut lpt = last_packet_time.write().await;
-                *lpt = Instant::now();
-            }
+            // answered by tungstenite; only messages keep a connection from
+            // being idle
+            WsMessage::Ping(_) | WsMessage::Pong(_) => {}
             // Text frames are not expected in the Algorand protocol.
             // Disconnect immediately, matching Go's behavior.
             WsMessage::Text(_) => {
@@ -2149,583 +1472,24 @@ async fn read_loop_with_progress<St>(
     }
 }
 
-// ---------------------------------------------------------------------------
-// write_loop
-// ---------------------------------------------------------------------------
-
-/// Drains high-priority and bulk send channels, applies the message filter,
-/// encodes tag+payload, optionally compresses, and writes to the WebSocket.
-///
-/// Mirrors Go's `wsPeer.writeLoop()`.
-///
-/// Generic over `Sk` so that tests can use `WebSocketStream<TcpStream>` while
-/// production code uses `WebSocketStream<MaybeTlsStream<TcpStream>>`.
-#[allow(clippy::too_many_arguments)]
-async fn write_loop<Sk>(
-    mut sink: SplitSink<Sk, WsMessage>,
-    mut send_high_prio_rx: mpsc::Receiver<WriteCommand>,
-    mut send_bulk_rx: mpsc::Receiver<WriteCommand>,
-    send_message_tags: Arc<RwLock<HashSet<Tag>>>,
-    closing: CancellationToken,
-    remote_addr: String,
-    features: PeerFeatureFlags,
-    outgoing_filter: Option<Arc<MessageFilter>>,
-    // Shared with `read_loop` — see that function's parameter doc.
-    stateful_vote_enabled: Arc<AtomicBool>,
-    // Issue #1425: shared per-tag traffic counters (`None` disables
-    // counting). Go: `networkSentBytesByTag`/`networkMessageSentByTag`.
-    network_metrics: Option<Arc<NetworkTagMetrics>>,
-) where
-    Sk: futures_util::Sink<WsMessage, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
-{
-    // vpack stateful encoder state, owned exclusively by this task.
-    let vote_table_size = peer_features::stateful_table_size(features);
-    let mut stateful_encoder: Option<StatefulEncoder> = None;
-
-    loop {
-        // First: try to drain the high-prio channel (non-blocking).
-        // This matches Go's first `select` with `default:` fallthrough.
-        match send_high_prio_rx.try_recv() {
-            Ok(cmd) => {
-                if let Err(reason) = process_write_command(
-                    cmd,
-                    &mut sink,
-                    &send_message_tags,
-                    &remote_addr,
-                    features,
-                    &outgoing_filter,
-                    vote_table_size,
-                    &stateful_vote_enabled,
-                    &mut stateful_encoder,
-                    &network_metrics,
-                )
-                .await
-                {
-                    tracing::warn!(
-                        peer = %remote_addr,
-                        reason = %reason,
-                        "write_loop: error, closing"
-                    );
-                    closing.cancel();
-                    return;
-                }
-                continue;
-            }
-            Err(mpsc::error::TryRecvError::Empty) => {
-                // No high-prio message; fall through to blocking select.
-            }
-            Err(mpsc::error::TryRecvError::Disconnected) => {
-                tracing::debug!(
-                    peer = %remote_addr,
-                    "write_loop: high-prio channel closed"
-                );
-                closing.cancel();
-                return;
-            }
-        }
-
-        // If nothing high-prio, block on either channel or closing.
-        let cmd = tokio::select! {
-            biased;
-            _ = closing.cancelled() => {
-                tracing::debug!(peer = %remote_addr, "write_loop: closing");
-                // Try to send a close frame before returning.
-                // go `CloseWithMessage(.., now + peerDisconnectionAckDuration)`: a peer
-                // that does not read must not hold the close, the socket is dropped
-                // when the deadline passes (#2612)
-                let _ = tokio::time::timeout(PEER_DISCONNECTION_ACK_DURATION, sink.close()).await;
-                return;
-            }
-            cmd = send_high_prio_rx.recv() => {
-                match cmd {
-                    Some(c) => c,
-                    None => {
-                        closing.cancel();
-                        return;
-                    }
-                }
-            }
-            cmd = send_bulk_rx.recv() => {
-                match cmd {
-                    Some(c) => c,
-                    None => {
-                        closing.cancel();
-                        return;
-                    }
-                }
-            }
-        };
-
-        if let Err(reason) = process_write_command(
-            cmd,
-            &mut sink,
-            &send_message_tags,
-            &remote_addr,
-            features,
-            &outgoing_filter,
-            vote_table_size,
-            &stateful_vote_enabled,
-            &mut stateful_encoder,
-            &network_metrics,
-        )
-        .await
-        {
-            tracing::warn!(
-                peer = %remote_addr,
-                reason = %reason,
-                "write_loop: error, closing"
-            );
-            closing.cancel();
-            return;
-        }
-    }
-}
-
-/// Process a single write command.
-///
-/// Returns `Ok(())` on success, `Err(reason)` if the connection should close.
-///
-/// Note: this function intentionally does NOT update `last_packet_time`.
-/// Only inbound traffic (received frames, pongs) should refresh the idle
-/// timer.  Updating on outbound writes would mask dead peers whose TCP
-/// stack still accepts writes.
-#[allow(clippy::too_many_arguments)]
-async fn process_write_command<Sk>(
-    cmd: WriteCommand,
-    sink: &mut SplitSink<Sk, WsMessage>,
-    send_message_tags: &Arc<RwLock<HashSet<Tag>>>,
-    remote_addr: &str,
-    features: PeerFeatureFlags,
-    outgoing_filter: &Option<Arc<MessageFilter>>,
-    vote_table_size: u32,
-    stateful_vote_enabled: &Arc<AtomicBool>,
-    stateful_encoder: &mut Option<StatefulEncoder>,
-    // Issue #1425: shared per-tag traffic counters (`None` disables
-    // counting).
-    network_metrics: &Option<Arc<NetworkTagMetrics>>,
-) -> Result<(), String>
-where
-    Sk: futures_util::Sink<WsMessage, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
-{
-    match cmd {
-        WriteCommand::VpAbort => {
-            send_vp_abort(sink, remote_addr).await;
-            Ok(())
-        }
-        WriteCommand::Ping(payload) => {
-            // Send a WebSocket Ping frame.
-            if let Err(e) = sink.send(WsMessage::Ping(payload.into())).await {
-                return Err(format!("ping write error: {e}"));
-            }
-            // Do NOT update last_packet_time here — only inbound traffic
-            // (received frames, pongs) should refresh the idle timer.
-            // Updating on outbound pings would mask dead peers whose TCP
-            // stack still accepts writes.
-            Ok(())
-        }
-        WriteCommand::Data(send_msg) => {
-            let tag = send_msg.msg.tag;
-
-            // Check message-of-interest filter.
-            {
-                let tags = send_message_tags.read().await;
-                if !tags.contains(&tag) {
-                    // The peer is not interested in this tag; silently drop.
-                    return Ok(());
-                }
-            }
-
-            // Check outgoing dedup filter.
-            //
-            // For dedup-safe tags, compute the digest and check whether the
-            // peer already has this message (via a prior MsgDigestSkip
-            // notification). Reference: Go's writeNonBlock() in wsPeer.go.
-            if let Some(ref of) = outgoing_filter {
-                // go `innerBroadcast`/`writeNonBlock`: broadcast tags only.
-                if digest_filtered_tag(&tag) && send_msg.msg.payload.len() >= MESSAGE_FILTER_SIZE {
-                    let digest = generate_message_digest(&tag, &send_msg.msg.payload);
-                    if of.check_digest(&digest, false, false) {
-                        // Peer already has this message; skip sending.
-                        tracing::trace!(
-                            peer = %remote_addr,
-                            tag = %tag,
-                            "write_loop: outgoing filter suppressed duplicate"
-                        );
-                        return Ok(());
-                    }
-                }
-            }
-
-            // Check staleness.
-            let age = send_msg.enqueued.elapsed();
-            if age > MAX_MESSAGE_QUEUE_DURATION {
-                tracing::warn!(
-                    peer = %remote_addr,
-                    tag = %tag,
-                    age_ms = age.as_millis() as u64,
-                    "write_loop: stale message"
-                );
-                return Err("stale message".to_string());
-            }
-
-            // Determine the payload to send: if the message carries
-            // Topics, serialize them as the wire payload (matching Go's
-            // Respond path which serializes topics into the data field).
-            let topics_serialized;
-            let payload: &[u8] = if let Some(ref topics) = send_msg.msg.topics {
-                topics_serialized = topics.marshal();
-                &topics_serialized
-            } else {
-                &send_msg.msg.payload
-            };
-
-            // Optionally vpack-compress AV (AgreementVote) tag payloads.
-            // Mirrors go-algorand's `wsPeerMsgCodec.compress()`
-            // (`network/msgCompressor.go`) plus the stateless compression
-            // step go performs earlier, at broadcast time
-            // (`msgBroadcaster.preparePeerData`) — this crate has no
-            // separate broadcast-time compression stage, so both layers
-            // are applied here, per outgoing message, per peer.
-            let vote_compressed = if tag == Tag::AgreementVote
-                && features.contains(PeerFeatureFlags::COMPRESSED_VOTE_VPACK)
-                && !payload.is_empty()
-            {
-                try_compress_vote(
-                    payload,
-                    vote_table_size,
-                    stateful_vote_enabled,
-                    stateful_encoder,
-                    sink,
-                    remote_addr,
-                )
-                .await
-            } else {
-                None
-            };
-
-            // Optionally compress PP tag payloads with zstd.
-            //
-            // encode_frame failures (e.g. payload exceeds MAX_MESSAGE_LENGTH)
-            // are non-fatal: log a warning and drop the single oversized
-            // message rather than tearing down the entire peer connection.
-            // Only actual WebSocket I/O errors below should cause disconnection.
-            let data = if let Some(frame) = vote_compressed {
-                frame
-            } else if tag == Tag::ProposalPayload
-                && features.contains(PeerFeatureFlags::COMPRESSED_PROPOSAL)
-                && !payload.is_empty()
-            {
-                // go's `zstdCompressMsg`: the frame, or the data as it is
-                // when compression fails or does not shorten it.
-                let compressed = zstd_compress_msg(payload);
-                let mut frame = Vec::with_capacity(2 + compressed.len());
-                frame.extend_from_slice(&tag.as_bytes());
-                frame.extend_from_slice(&compressed);
-                frame
-            } else {
-                match encode_frame(&tag, payload) {
-                    Ok(frame) => frame,
-                    Err(e) => {
-                        tracing::warn!(
-                            peer = %remote_addr,
-                            tag = %tag,
-                            error = %e,
-                            "write_loop: dropping oversized outbound message"
-                        );
-                        return Ok(());
-                    }
-                }
-            };
-
-            // Write to the WebSocket, bounded by the remaining slice of the
-            // message's MAX_MESSAGE_QUEUE_DURATION budget (issue #1220).
-            //
-            // Go's watchdog (`wsPeer.checkSlowWritingPeer`,
-            // `network/wsPeer.go:1014`) runs on an independent periodic
-            // timer and force-disconnects a peer whose *currently in-flight*
-            // write has been blocked past `maxMessageQueueDuration` (25s).
-            // We have no second timer/task; instead we bound the awaited
-            // `sink.send()` itself so a peer that accepts the TCP connection
-            // but stops reading cannot pin this task open indefinitely.
-            // `remaining_budget` is recomputed here (rather than reusing
-            // `age` above) so that time already spent in filtering/encoding
-            // counts against the same 25s ceiling as Go's single
-            // enqueue-to-write window.
-            let remaining_budget =
-                MAX_MESSAGE_QUEUE_DURATION.saturating_sub(send_msg.enqueued.elapsed());
-            let sent_tag = frame_tag(&data, tag);
-            let sent_len = data.len() as u64;
-            match tokio::time::timeout(remaining_budget, sink.send(WsMessage::Binary(data.into())))
-                .await
-            {
-                Ok(Ok(())) => {
-                    // Issue #1425: count sent bytes/messages by tag only on
-                    // a successful write, mirroring go's placement of
-                    // `networkSentBytesByTag.Add`/`networkMessageSentByTag
-                    // .Add` right after `wp.conn.WriteMessage` succeeds.
-                    if let Some(m) = network_metrics {
-                        m.ws.record_sent(sent_tag, sent_len, send_msg.enqueued.elapsed());
-                    }
-                }
-                Ok(Err(e)) => return Err(format!("write error: {e}")),
-                Err(_) => {
-                    // The send timed out. Per tokio_tungstenite's
-                    // `Sink::send` contract, an incomplete/timed-out send
-                    // can leave the underlying `WebSocketStream` mid-frame
-                    // (a partial write buffered but not flushed) — the same
-                    // hazard the existing "stale message" branch above
-                    // avoids by never touching the sink at all. Do not
-                    // attempt to reuse `sink` after this; treat it exactly
-                    // like the stale-message and write-error paths and
-                    // close the connection.
-                    tracing::warn!(
-                        peer = %remote_addr,
-                        tag = %tag,
-                        "write_loop: write timed out (blocked past MAX_MESSAGE_QUEUE_DURATION budget)"
-                    );
-                    return Err("write timed out".to_string());
-                }
-            }
-
-            // Do NOT update last_packet_time here — only inbound traffic
-            // (received frames, pongs) should refresh the idle timer.
-            // Updating on outbound writes would mask dead peers.
-
-            Ok(())
-        }
-    }
-}
-
-/// Attempts vpack compression for an outgoing `AgreementVoteTag` message.
-///
-/// Returns `Some(frame)` (already tag-prefixed: either `AV` + stateless
-/// bytes, or `VP` + stateful bytes) when compression was applied
-/// successfully. Returns `None` if the stateless layer itself failed to
-/// compress (the caller should fall back to a plain `encode_frame(&AV,
-/// payload)`, matching go-algorand's `vpackCompressVote` fallback).
-///
-/// `payload` is the raw (uncompressed) msgpack vote. `vote_table_size` is
-/// this connection's negotiated stateful table size (`0` disables the
-/// stateful tier — only the stateless layer applies). On a stateful
-/// encode/init failure, this disables `stateful_vote_enabled` for both
-/// directions of the connection, sends a `VP` abort frame directly to
-/// `sink` (this function is only ever called from within `write_loop`,
-/// which owns the sink), and still returns the stateless-only frame — the
-/// vote itself is not dropped, only the stateful layer is skipped for it
-/// and all subsequent votes. Mirrors go-algorand's
-/// `wsPeerMsgCodec.compress()` (`network/msgCompressor.go`).
-#[allow(clippy::too_many_arguments)]
-async fn try_compress_vote<Sk>(
-    payload: &[u8],
-    vote_table_size: u32,
-    stateful_vote_enabled: &Arc<AtomicBool>,
-    stateful_encoder: &mut Option<StatefulEncoder>,
-    sink: &mut SplitSink<Sk, WsMessage>,
-    remote_addr: &str,
-) -> Option<Vec<u8>>
-where
-    Sk: futures_util::Sink<WsMessage, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
-{
-    let (frame, need_abort) = compress_outgoing_vote(
-        payload,
-        vote_table_size,
-        stateful_vote_enabled,
-        stateful_encoder,
-        remote_addr,
-    );
-    if need_abort {
-        send_vp_abort(sink, remote_addr).await;
-    }
-    frame
-}
-
-/// Applies vpack vote compression to an outgoing `AgreementVote` payload.
-///
-/// Sink-agnostic core of [`try_compress_vote`], factored out so the axum
-/// inbound write loop (`PeerHandle::new_inbound`) can share the exact same
-/// stateless/stateful compression logic without depending on
-/// tokio-tungstenite's sink type. Returns `(frame, need_abort)`:
-///
-/// * `frame` mirrors `try_compress_vote`'s return value — `Some` with an
-///   already-tag-prefixed frame (`AV` stateless or `VP` stateful) on
-///   success, `None` if the stateless layer itself failed (caller should
-///   fall back to a plain uncompressed `AV` frame).
-/// * `need_abort` is `true` when a stateful encode/init failure just
-///   disabled `stateful_vote_enabled` for this connection — the caller
-///   must send a `VP` + [`VOTE_COMPRESSION_ABORT_BYTE`] control frame on
-///   its own sink type (this function cannot do so itself, having no sink).
-///
-/// Mirrors go-algorand's `wsPeerMsgCodec.compress()` (`network/msgCompressor.go`).
-///
-/// `pub` (not just `pub(crate)`): reused as-is by `bin/algod-rust`'s P2P
-/// `/algorand-ws/2.2.0` stream write path (issue #925), which has no
-/// `WriteCommand`/sink type of its own. The read side shares [`FrameReader`].
-pub fn compress_outgoing_vote(
-    payload: &[u8],
-    vote_table_size: u32,
-    stateful_vote_enabled: &Arc<AtomicBool>,
-    stateful_encoder: &mut Option<StatefulEncoder>,
-    remote_addr: &str,
-) -> (Option<Vec<u8>>, bool) {
-    let stateless = match vpack::compress_vote(payload) {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(
-                peer = %remote_addr,
-                error = %e,
-                "write_loop: vpack stateless vote compression failed, sending uncompressed"
-            );
-            return (None, false);
-        }
-    };
-
-    let stateless_frame = |body: &[u8]| {
-        let mut f = Vec::with_capacity(2 + body.len());
-        f.extend_from_slice(&Tag::AgreementVote.as_bytes());
-        f.extend_from_slice(body);
-        f
-    };
-
-    if vote_table_size == 0 || !stateful_vote_enabled.load(Ordering::Acquire) {
-        return (Some(stateless_frame(&stateless)), false);
-    }
-
-    if stateful_encoder.is_none() {
-        match StatefulEncoder::new(vote_table_size) {
-            Ok(enc) => {
-                tracing::debug!(
-                    peer = %remote_addr,
-                    table_size = vote_table_size,
-                    "write_loop: stateful vote encoder initialized"
-                );
-                *stateful_encoder = Some(enc);
-            }
-            Err(e) => {
-                tracing::warn!(
-                    peer = %remote_addr,
-                    error = %e,
-                    "write_loop: failed to init stateful vote encoder, disabling"
-                );
-                stateful_vote_enabled.store(false, Ordering::Release);
-                return (Some(stateless_frame(&stateless)), true);
-            }
-        }
-    }
-
-    let enc = stateful_encoder
-        .as_mut()
-        .expect("stateful_encoder just initialized above");
-    match enc.compress(&stateless) {
-        Ok(vp_bytes) => {
-            tracing::debug!(
-                peer = %remote_addr,
-                raw_len = payload.len(),
-                stateless_len = stateless.len(),
-                stateful_len = vp_bytes.len(),
-                "write_loop: sent stateful (VP) vote compression"
-            );
-            let mut f = Vec::with_capacity(2 + vp_bytes.len());
-            f.extend_from_slice(&Tag::VotePacked.as_bytes());
-            f.extend_from_slice(&vp_bytes);
-            (Some(f), false)
-        }
-        Err(e) => {
-            tracing::warn!(
-                peer = %remote_addr,
-                error = %e,
-                "write_loop: stateful vote compression failed, disabling"
-            );
-            stateful_vote_enabled.store(false, Ordering::Release);
-            (Some(stateless_frame(&stateless)), true)
-        }
-    }
-}
-
-/// Writes a `VP` + [`crate::vpack::VOTE_COMPRESSION_ABORT_BYTE`] control
-/// frame directly to `sink`, bypassing the message-of-interest filter (this
-/// is a low-level connection control signal, not a gossip message).
-/// Mirrors go-algorand's `wsPeer.handleVPError`.
-async fn send_vp_abort<Sk>(sink: &mut SplitSink<Sk, WsMessage>, remote_addr: &str)
-where
-    Sk: futures_util::Sink<WsMessage, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
-{
-    let mut frame = Vec::with_capacity(3);
-    frame.extend_from_slice(&Tag::VotePacked.as_bytes());
-    frame.push(VOTE_COMPRESSION_ABORT_BYTE);
-    if let Err(e) = sink.send(WsMessage::Binary(frame.into())).await {
-        tracing::warn!(
-            peer = %remote_addr,
-            error = %e,
-            "write_loop: failed to send VP abort message"
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
-// keepalive_loop
-// ---------------------------------------------------------------------------
-
-/// Periodically sends WebSocket Ping frames and monitors for idle connections.
-///
-/// Go does not have a dedicated keepalive goroutine; instead,
-/// `checkPeersConnectivity()` runs on a timer in the network's message
-/// handler thread.  We model this as a separate task for simplicity.
-///
-/// Pings are sent via the high-priority write channel so they flow through
-/// the write_loop (which owns the WebSocket sink).
-async fn keepalive_loop(
+/// Ends a connection on which no message went either way for
+/// [`MAX_PEER_INACTIVITY`] (go `checkPeersConnectivity`).
+async fn close_when_idle(
     last_packet_time: Arc<RwLock<Instant>>,
-    send_high_prio_tx: mpsc::Sender<WriteCommand>,
     closing: CancellationToken,
     remote_addr: String,
 ) {
     let mut interval = tokio::time::interval(CONNECTIVITY_CHECK_INTERVAL);
-    // The first tick fires immediately; skip it so we wait a full interval.
-    interval.tick().await;
-
     loop {
         tokio::select! {
-            biased;
-            _ = closing.cancelled() => {
-                tracing::debug!(peer = %remote_addr, "keepalive_loop: closing");
-                return;
-            }
-            _ = interval.tick() => {
-                let idle_duration = {
-                    let lpt = last_packet_time.read().await;
-                    lpt.elapsed()
-                };
-
-                if idle_duration > MAX_PEER_INACTIVITY {
-                    tracing::warn!(
-                        peer = %remote_addr,
-                        idle_secs = idle_duration.as_secs(),
-                        "keepalive_loop: peer idle too long, closing"
-                    );
-                    closing.cancel();
-                    return;
-                }
-
-                // Send a WebSocket Ping frame to keep the connection alive.
-                let ping_payload: Vec<u8> = (0..PING_LENGTH)
-                    .map(|_| rand::random::<u8>())
-                    .collect();
-                if send_high_prio_tx
-                    .try_send(WriteCommand::Ping(ping_payload))
-                    .is_err()
-                {
-                    tracing::warn!(
-                        peer = %remote_addr,
-                        "keepalive_loop: failed to enqueue ping"
-                    );
-                }
-
-                tracing::trace!(
-                    peer = %remote_addr,
-                    idle_secs = idle_duration.as_secs(),
-                    "keepalive_loop: peer still active, sent ping"
-                );
-            }
+            () = closing.cancelled() => return,
+            _ = interval.tick() => {}
+        }
+        let idle = last_packet_time.read().await.elapsed();
+        if idle > MAX_PEER_INACTIVITY {
+            tracing::warn!(peer = %remote_addr, ?idle, "the connection is idle, closing");
+            closing.cancel();
+            return;
         }
     }
 }
@@ -2737,16 +1501,32 @@ async fn keepalive_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compression::{is_zstd_compressed, zstd_decompress, MAX_DECOMPRESSED_MESSAGE_SIZE};
+    use crate::compression::is_zstd_compressed;
     use crate::framing::decode_frame;
     use crate::framing::encode_frame;
     use crate::msg_of_interest::marshal_msg_of_interest;
     use crate::tag::Tag;
-    use crate::vpack::StatefulDecoder;
+    use crate::vpack::{self, StatefulEncoder};
     use futures_util::{SinkExt, StreamExt};
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
     use tokio::net::{TcpListener, TcpStream};
+
+    fn send_queues() -> (SendQueues, crate::frame_writer::QueuedMessages) {
+        SendQueues::new(10, PeerFeatureFlags::empty(), None, None)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_an_idle_connection_is_closed() {
+        for (idle, closed) in [(200, false), (301, true)] {
+            let last = Instant::now() - Duration::from_secs(idle);
+            let last = Arc::new(RwLock::new(last));
+            let closing = CancellationToken::new();
+            let check = close_when_idle(last, closing.clone(), "test".to_string());
+            let _ = tokio::time::timeout(Duration::from_secs(1), check).await;
+            assert_eq!(closing.is_cancelled(), closed, "idle for {idle} s");
+        }
+    }
 
     // Helper: create a raw TCP-based WebSocket pair for testing components.
     async fn ws_raw_pair() -> (WebSocketStream<TcpStream>, WebSocketStream<TcpStream>) {
@@ -2767,78 +1547,6 @@ mod tests {
         };
 
         tokio::join!(client_fut, server_fut)
-    }
-
-    // -----------------------------------------------------------------------
-    // Blocked-write test infrastructure (issue #1220)
-    // -----------------------------------------------------------------------
-
-    /// A `Stream + Sink<WsMessage>` that never completes a write.
-    ///
-    /// `poll_ready`/`start_send`/`poll_flush` all return [`Poll::Pending`]
-    /// forever (without registering a waker — nothing but an external
-    /// timer, e.g. `tokio::time::timeout`, will ever cause the task polling
-    /// this sink to be woken again). Simulates a peer whose TCP socket
-    /// accepted the connection but stopped reading: a real stalled
-    /// connection is hard to reproduce deterministically and fast in a
-    /// loopback-socket test, so this stands in for it.
-    ///
-    /// Implements `Stream` too (always `Poll::Pending`) purely so it can be
-    /// `.split()` into a `SplitSink` the same way a real
-    /// `WebSocketStream` is — [`process_write_command`]/[`write_loop`] are
-    /// generic over the sink half, not the combined stream, so the stream
-    /// side is never actually polled in these tests.
-    struct BlockedWsHalf;
-
-    impl futures_util::Stream for BlockedWsHalf {
-        type Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>;
-
-        fn poll_next(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Option<Self::Item>> {
-            std::task::Poll::Pending
-        }
-    }
-
-    impl futures_util::Sink<WsMessage> for BlockedWsHalf {
-        type Error = tokio_tungstenite::tungstenite::Error;
-
-        fn poll_ready(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), Self::Error>> {
-            std::task::Poll::Pending
-        }
-
-        fn start_send(self: std::pin::Pin<&mut Self>, _item: WsMessage) -> Result<(), Self::Error> {
-            unreachable!("poll_ready never resolves, so start_send is never called")
-        }
-
-        fn poll_flush(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), Self::Error>> {
-            std::task::Poll::Pending
-        }
-
-        fn poll_close(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), Self::Error>> {
-            std::task::Poll::Pending
-        }
-    }
-
-    /// Backdate an `enqueued` timestamp so only `remaining` of the real
-    /// [`MAX_MESSAGE_QUEUE_DURATION`] (25s) budget is left — the same
-    /// "manipulate the enqueue timestamp" technique
-    /// `write_command_stale_message_returns_error` already uses to
-    /// exercise the staleness check without a real 25s wait. Lets the new
-    /// blocked-write tests below observe a `tokio::time::timeout` firing in
-    /// well under a second, without touching the production constant.
-    fn enqueued_with_remaining_budget(remaining: Duration) -> Instant {
-        Instant::now() - MAX_MESSAGE_QUEUE_DURATION.saturating_sub(remaining)
     }
 
     // -----------------------------------------------------------------------
@@ -2953,12 +1661,12 @@ mod tests {
         let (mut client_sink, _client_stream) = client_ws.split();
         let (_server_sink, server_stream) = server_ws.split();
         let (incoming_tx, mut incoming_rx) = mpsc::channel(1);
-        let (high_prio_tx, _high_prio_rx) = mpsc::channel(1);
+        let (queues, _messages) = send_queues();
         let closing = CancellationToken::new();
         let read_task = tokio::spawn(read_loop(
             server_stream,
             incoming_tx,
-            high_prio_tx,
+            queues,
             Arc::new(RwLock::new(default_send_message_tags())),
             Arc::new(RwLock::new(Instant::now())),
             closing.clone(),
@@ -3007,13 +1715,13 @@ mod tests {
         let (_server_sink, server_stream) = server_ws.split();
         let (incoming_tx, mut incoming_rx) = mpsc::channel(10);
         // Smaller than the number of filters; no write loop takes from it.
-        let (high_prio_tx, mut high_prio_rx) = mpsc::channel::<WriteCommand>(1);
+        let (queues, _messages) = send_queues();
         let closing = CancellationToken::new();
         let filter = Arc::new(RwLock::new(HashSet::from([Tag::Transaction])));
         let read_task = tokio::spawn(read_loop(
             server_stream,
             incoming_tx,
-            high_prio_tx,
+            queues,
             Arc::clone(&filter),
             Arc::new(RwLock::new(Instant::now())),
             closing.clone(),
@@ -3051,32 +1759,6 @@ mod tests {
         assert_eq!(next.tag, Tag::Transaction, "a filter is not dispatched");
         let last = HashSet::from([Tag::ProposalPayload]);
         assert_eq!(*filter.read().await, last);
-        assert!(high_prio_rx.try_recv().is_err());
-
-        // Only the last filter counts for the next messages.
-        let (out_ws, in_ws) = ws_raw_pair().await;
-        let (mut sink, _out_stream) = out_ws.split();
-        let (_in_sink, mut in_stream) = in_ws.split();
-        for tag in [Tag::Transaction, Tag::AgreementVote, Tag::ProposalPayload] {
-            process_write_command(
-                WriteCommand::Data(SendMessage::new(OutgoingMessage::new(tag, vec![1]))),
-                &mut sink,
-                &filter,
-                "test",
-                PeerFeatureFlags::empty(),
-                &None,
-                0,
-                &Arc::new(AtomicBool::new(false)),
-                &mut None,
-                &None,
-            )
-            .await
-            .unwrap();
-        }
-        let WsMessage::Binary(sent) = in_stream.next().await.unwrap().unwrap() else {
-            panic!("expected a binary message");
-        };
-        assert_eq!(decode_frame(&sent).unwrap().0, Tag::ProposalPayload);
 
         let frame = encode_frame(&Tag::MsgOfInterest, b"invalid").unwrap();
         client_sink
@@ -3091,705 +1773,6 @@ mod tests {
         assert_eq!(*filter.read().await, last);
     }
 
-    /// Port of go's `TestRespondSendQueueFull`: a response that finds the queue
-    /// full is dropped at once, and released.
-    #[tokio::test]
-    async fn respond_drops_the_response_if_the_queue_is_full() {
-        const QUEUE_LEN: usize = 4;
-        let (send_bulk, queue) = mpsc::channel(QUEUE_LEN);
-        let released = Arc::new(AtomicUsize::new(0));
-
-        let peer = make_unicast_ref(send_bulk, CancellationToken::new());
-        let respond = || respond_counting(&peer, &released);
-        for _ in 0..QUEUE_LEN {
-            respond().await.unwrap();
-        }
-        assert_eq!(queue.len(), QUEUE_LEN);
-        assert_eq!(released.load(Ordering::SeqCst), 0);
-
-        let error = tokio::time::timeout(Duration::from_secs(1), respond())
-            .await
-            .expect("must not wait for room")
-            .unwrap_err();
-        assert!(matches!(error, PeerError::SendBufferFull), "{error:?}");
-        assert_eq!(queue.len(), QUEUE_LEN);
-        assert_eq!(released.load(Ordering::SeqCst), 1);
-    }
-
-    /// Port of go's `TestRespondAfterClose`: a response to a closed peer is no
-    /// error, is not queued, and is released once.
-    #[tokio::test]
-    async fn respond_after_close_releases_every_response() {
-        const RESPONSES: usize = 100;
-        // The queue still open (its write loop has not ended yet), full or not,
-        // and gone.
-        for (queue_len, write_loop_ended) in [(SEND_BUFFER_LENGTH, false), (1, false), (1, true)] {
-            let (send_bulk, queue) = mpsc::channel(queue_len);
-            let closing = CancellationToken::new();
-            let released = Arc::new(AtomicUsize::new(0));
-            let peer = make_unicast_ref(send_bulk, closing.clone());
-            let mut queue = Some(queue);
-            let mut expected = RESPONSES;
-            if write_loop_ended {
-                queue = None;
-            } else {
-                if queue_len == 1 {
-                    respond_counting(&peer, &released).await.unwrap();
-                    expected += 1;
-                }
-                closing.cancel();
-            }
-            for _ in 0..RESPONSES {
-                respond_counting(&peer, &released).await.unwrap();
-            }
-            drop(queue);
-            assert_eq!(released.load(Ordering::SeqCst), expected);
-        }
-    }
-
-    fn make_unicast_ref(
-        send_bulk: mpsc::Sender<WriteCommand>,
-        closing: CancellationToken,
-    ) -> UnicastPeerRef {
-        UnicastPeerRef {
-            send_bulk,
-            closing,
-            remote_addr: "test-peer".to_string(),
-            routing_addr: Vec::new(),
-            request_tracker: None,
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
-        }
-    }
-
-    async fn respond_counting(
-        peer: &UnicastPeerRef,
-        released: &Arc<AtomicUsize>,
-    ) -> Result<(), PeerError> {
-        let released = Arc::clone(released);
-        let on_release = Arc::new(move || {
-            released.fetch_add(1, Ordering::SeqCst);
-        });
-        let topics = Topics::from_vec(vec![Topic::new("val", b"blah".to_vec())]);
-        peer.respond_with_release(1, topics, Some(on_release)).await
-    }
-
-    /// Ports go-algorand's `TestSendMessageCallbacks`
-    /// (`network/wsNetwork_test.go:4646`): a caller-supplied release
-    /// callback (issue #1429's `OnRelease`-equivalent) must fire once the
-    /// message is actually written to the connection.
-    #[tokio::test]
-    async fn on_release_fires_when_message_is_sent() {
-        let (client_ws, server_ws) = ws_raw_pair().await;
-        let (mut sink, _client_stream) = client_ws.split();
-        let (_server_sink, mut server_stream) = server_ws.split();
-
-        let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-
-        let released = Arc::new(AtomicBool::new(false));
-        let released_for_callback = released.clone();
-        let msg = OutgoingMessage::new(Tag::Transaction, b"hello".to_vec());
-        let sm = SendMessage::with_release(
-            msg,
-            Arc::new(move || {
-                released_for_callback.store(true, Ordering::SeqCst);
-            }),
-        );
-        let cmd = WriteCommand::Data(sm);
-
-        assert!(
-            !released.load(Ordering::SeqCst),
-            "must not fire before the message is processed"
-        );
-
-        let result = process_write_command(
-            cmd,
-            &mut sink,
-            &send_message_tags,
-            "test",
-            PeerFeatureFlags::empty(),
-            &None,
-            0,
-            &Arc::new(AtomicBool::new(false)),
-            &mut None,
-            &None,
-        )
-        .await;
-        assert!(result.is_ok());
-        assert!(
-            released.load(Ordering::SeqCst),
-            "on_release must fire once the message has actually been sent"
-        );
-
-        // Sanity: the message really did go out over the wire.
-        let received = server_stream.next().await.unwrap().unwrap();
-        match received {
-            WsMessage::Binary(data) => {
-                let (tag, payload) = decode_frame(&data).unwrap();
-                assert_eq!(tag, Tag::Transaction);
-                assert_eq!(payload, b"hello");
-            }
-            other => panic!("expected binary message, got: {other:?}"),
-        }
-    }
-
-    /// Ports go-algorand's `TestSendMessageCallbackDrain`
-    /// (`network/wsNetwork_test.go:4690`): a release callback must still
-    /// fire for a message that was queued but never actually got a chance
-    /// to be sent, because the peer's send loop shut down first — mirroring
-    /// Go's `wsPeer.Close()` draining loop over `sendBufferBulk`
-    /// (`network/wsPeer.go:982-995`).
-    #[tokio::test]
-    async fn on_release_fires_when_queue_drained_on_close() {
-        let (client_ws, _server_ws) = ws_raw_pair().await;
-        let (sink, _client_stream) = client_ws.split();
-
-        let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-        let (_high_prio_tx, high_prio_rx) = mpsc::channel::<WriteCommand>(SEND_BUFFER_LENGTH);
-        let (bulk_tx, bulk_rx) = mpsc::channel::<WriteCommand>(SEND_BUFFER_LENGTH);
-        let closing = CancellationToken::new();
-
-        // Queue up several messages, each with its own release callback,
-        // and never let the write loop actually process them: the
-        // `closing` token is already cancelled before `write_loop` is even
-        // spawned, so on its very first iteration it takes the
-        // `closing.cancelled()` branch and returns immediately, dropping
-        // `bulk_rx` (and every `SendMessage` still buffered inside it).
-        const N: usize = 10;
-        let released_flags: Vec<Arc<AtomicBool>> =
-            (0..N).map(|_| Arc::new(AtomicBool::new(false))).collect();
-        for flag in &released_flags {
-            let flag = flag.clone();
-            let msg = OutgoingMessage::new(Tag::Transaction, b"queued".to_vec());
-            let sm = SendMessage::with_release(
-                msg,
-                Arc::new(move || {
-                    flag.store(true, Ordering::SeqCst);
-                }),
-            );
-            bulk_tx.try_send(WriteCommand::Data(sm)).unwrap();
-        }
-
-        closing.cancel();
-
-        let write_task = tokio::spawn(write_loop(
-            sink,
-            high_prio_rx,
-            bulk_rx,
-            send_message_tags,
-            closing,
-            "test".to_string(),
-            PeerFeatureFlags::empty(),
-            None,
-            Arc::new(AtomicBool::new(false)),
-            None,
-        ));
-
-        tokio::time::timeout(Duration::from_secs(2), write_task)
-            .await
-            .expect("write_loop should return promptly once closing")
-            .expect("write_loop task panicked");
-
-        for (i, flag) in released_flags.iter().enumerate() {
-            assert!(
-                flag.load(Ordering::SeqCst),
-                "message {i} should have had its on_release callback fired \
-                 when the queue was drained on close"
-            );
-        }
-    }
-
-    /// A release callback must also fire immediately when a message is
-    /// dropped because the send queue is full (`try_send` failing) —
-    /// mirroring go's `Respond()` invoking `outMsg.OnRelease()` directly
-    /// on the `case <-wp.closing` / `case <-ctx.Done()` branches when it
-    /// can't hand the message to `sendBufferBulk`.
-    #[tokio::test]
-    async fn on_release_fires_when_dropped_due_to_full_queue() {
-        let (tx, _rx) = mpsc::channel::<WriteCommand>(1);
-
-        // Fill the channel's one slot so the next try_send fails.
-        let filler = OutgoingMessage::new(Tag::Transaction, b"filler".to_vec());
-        tx.try_send(WriteCommand::Data(SendMessage::new(filler)))
-            .unwrap();
-
-        let released = Arc::new(AtomicBool::new(false));
-        let released_for_callback = released.clone();
-        let msg = OutgoingMessage::new(Tag::Transaction, b"overflow".to_vec());
-        let sm = SendMessage::with_release(
-            msg,
-            Arc::new(move || {
-                released_for_callback.store(true, Ordering::SeqCst);
-            }),
-        );
-
-        let send_result = tx.try_send(WriteCommand::Data(sm));
-        assert!(send_result.is_err(), "channel should be full");
-        // Dropping the failed send's returned command releases it — this is
-        // exactly what `.map_err(|_| PeerError::SendBufferFull)` does at the
-        // real call sites (`PeerHandle::respond`/`respond_with_release`).
-        drop(send_result);
-
-        assert!(
-            released.load(Ordering::SeqCst),
-            "on_release must fire when the message is dropped due to a full queue"
-        );
-    }
-
-    #[tokio::test]
-    async fn write_command_sends_data() {
-        let (client_ws, server_ws) = ws_raw_pair().await;
-        let (mut sink, _client_stream) = client_ws.split();
-        let (_server_sink, mut server_stream) = server_ws.split();
-
-        let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-
-        let msg = OutgoingMessage::new(Tag::Transaction, b"hello".to_vec());
-        let cmd = WriteCommand::Data(SendMessage {
-            msg,
-            enqueued: Instant::now(),
-            on_release: None,
-        });
-
-        let result = process_write_command(
-            cmd,
-            &mut sink,
-            &send_message_tags,
-            "test",
-            PeerFeatureFlags::empty(),
-            &None,
-            0,
-            &Arc::new(AtomicBool::new(false)),
-            &mut None,
-            &None,
-        )
-        .await;
-        assert!(result.is_ok());
-
-        // Read the frame from the server side.
-        let received = server_stream.next().await.unwrap().unwrap();
-        match received {
-            WsMessage::Binary(data) => {
-                let (tag, payload) = decode_frame(&data).unwrap();
-                assert_eq!(tag, Tag::Transaction);
-                assert_eq!(payload, b"hello");
-            }
-            other => panic!("expected binary message, got: {other:?}"),
-        }
-    }
-
-    /// Mirrors go's `TestPreparePeerData`: for a plain, uncompressible tag
-    /// (e.g. `TX`), the outgoing wire frame is exactly `tag || data`
-    /// unchanged, regardless of whether the peer negotiated any
-    /// compression feature at all. Go additionally asserts this via a
-    /// separate `preparePeerData(req, prio)` call returning
-    /// `(data, compressedData, digest)`; this crate has no equivalent
-    /// broadcast-time preparation stage (see `process_write_command`'s own
-    /// `msgBroadcaster.preparePeerData` doc comment above — compression
-    /// happens per-peer, per-message, inside this same function instead),
-    /// so the property is proven here against the one place that
-    /// computation happens.
-    #[tokio::test]
-    async fn write_command_plain_tag_is_uncompressed_tag_plus_data() {
-        let (client_ws, server_ws) = ws_raw_pair().await;
-        let (mut sink, _client_stream) = client_ws.split();
-        let (_server_sink, mut server_stream) = server_ws.split();
-
-        let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-
-        // Even with every compression feature negotiated, a non-AV/PP tag
-        // (here Transaction, one of go's exact test tags) must pass through
-        // unmodified.
-        let features = PeerFeatureFlags::COMPRESSED_VOTE_VPACK
-            | PeerFeatureFlags::COMPRESSED_VOTE_VPACK_STATEFUL_16
-            | PeerFeatureFlags::COMPRESSED_PROPOSAL;
-
-        let msg = OutgoingMessage::new(Tag::Transaction, b"stateproof".to_vec());
-        let cmd = WriteCommand::Data(SendMessage {
-            msg,
-            enqueued: Instant::now(),
-            on_release: None,
-        });
-
-        let result = process_write_command(
-            cmd,
-            &mut sink,
-            &send_message_tags,
-            "test",
-            features,
-            &None,
-            2048,
-            &Arc::new(AtomicBool::new(true)),
-            &mut None,
-            &None,
-        )
-        .await;
-        assert!(result.is_ok());
-
-        let received = server_stream.next().await.unwrap().unwrap();
-        match received {
-            WsMessage::Binary(data) => {
-                let (tag, payload) = decode_frame(&data).unwrap();
-                assert_eq!(tag, Tag::Transaction);
-                assert_eq!(payload, b"stateproof");
-            }
-            other => panic!("expected binary message, got: {other:?}"),
-        }
-    }
-
-    /// Mirrors go's `TestPreparePeerData`'s proposal-payload case: with
-    /// `COMPRESSED_PROPOSAL` negotiated, an outgoing `PP` frame is
-    /// zstd-compressed and the wire bytes begin with `tag || zstd magic`.
-    #[tokio::test]
-    async fn write_command_proposal_payload_is_zstd_compressed_with_magic_prefix() {
-        let (client_ws, server_ws) = ws_raw_pair().await;
-        let (mut sink, _client_stream) = client_ws.split();
-        let (_server_sink, mut server_stream) = server_ws.split();
-
-        let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-
-        // compressible: go v5.1.1 sends the zstd frame only when it is shorter
-        // than the data (a 4-byte payload is sent raw, see
-        // `write_command_proposal_payload_that_does_not_shrink_is_sent_raw`)
-        let original = b"data".repeat(64);
-        let msg = OutgoingMessage::new(Tag::ProposalPayload, original.clone());
-        let cmd = WriteCommand::Data(SendMessage {
-            msg,
-            enqueued: Instant::now(),
-            on_release: None,
-        });
-
-        let result = process_write_command(
-            cmd,
-            &mut sink,
-            &send_message_tags,
-            "test",
-            PeerFeatureFlags::COMPRESSED_PROPOSAL,
-            &None,
-            0,
-            &Arc::new(AtomicBool::new(false)),
-            &mut None,
-            &None,
-        )
-        .await;
-        assert!(result.is_ok());
-
-        let received = server_stream.next().await.unwrap().unwrap();
-        match received {
-            WsMessage::Binary(data) => {
-                assert_eq!(&data[..2], Tag::ProposalPayload.as_bytes());
-                assert_eq!(&data[2..6], &crate::compression::ZSTD_MAGIC);
-                let (tag, payload) = decode_frame(&data).unwrap();
-                assert_eq!(tag, Tag::ProposalPayload);
-                let decompressed = zstd_decompress(payload, MAX_DECOMPRESSED_MESSAGE_SIZE).unwrap();
-                assert_eq!(decompressed, original);
-            }
-            other => panic!("expected binary message, got: {other:?}"),
-        }
-    }
-
-    /// go v5.1.1 `zstdCompressMsg`: a proposal whose zstd frame is not shorter
-    /// is sent as it is (receivers accept both), so the receiver's
-    /// `MaxMessageSize` check never sees more bytes than the data.
-    #[tokio::test]
-    async fn write_command_proposal_payload_that_does_not_shrink_is_sent_raw() {
-        let (client_ws, server_ws) = ws_raw_pair().await;
-        let (mut sink, _client_stream) = client_ws.split();
-        let (_server_sink, mut server_stream) = server_ws.split();
-        let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-        let cmd = WriteCommand::Data(SendMessage {
-            msg: OutgoingMessage::new(Tag::ProposalPayload, b"data".to_vec()),
-            enqueued: Instant::now(),
-            on_release: None,
-        });
-        let result = process_write_command(
-            cmd,
-            &mut sink,
-            &send_message_tags,
-            "test",
-            PeerFeatureFlags::COMPRESSED_PROPOSAL,
-            &None,
-            0,
-            &Arc::new(AtomicBool::new(false)),
-            &mut None,
-            &None,
-        )
-        .await;
-        assert!(result.is_ok());
-        match server_stream.next().await.unwrap().unwrap() {
-            WsMessage::Binary(data) => {
-                assert_eq!(&data[..2], Tag::ProposalPayload.as_bytes());
-                assert_eq!(&data[2..], b"data");
-            }
-            other => panic!("expected binary message, got: {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn write_command_drops_filtered_message() {
-        let (client_ws, _server_ws) = ws_raw_pair().await;
-        let (mut sink, _client_stream) = client_ws.split();
-
-        // Only interested in AV.
-        let mut tags = HashSet::new();
-        tags.insert(Tag::AgreementVote);
-        let send_message_tags = Arc::new(RwLock::new(tags));
-
-        // Try to send TX — should be silently dropped.
-        let msg = OutgoingMessage::new(Tag::Transaction, b"filtered".to_vec());
-        let cmd = WriteCommand::Data(SendMessage {
-            msg,
-            enqueued: Instant::now(),
-            on_release: None,
-        });
-
-        let result = process_write_command(
-            cmd,
-            &mut sink,
-            &send_message_tags,
-            "test",
-            PeerFeatureFlags::empty(),
-            &None,
-            0,
-            &Arc::new(AtomicBool::new(false)),
-            &mut None,
-            &None,
-        )
-        .await;
-
-        // Should succeed (silently dropped, not an error).
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn write_command_stale_message_returns_error() {
-        let (client_ws, _server_ws) = ws_raw_pair().await;
-        let (mut sink, _client_stream) = client_ws.split();
-
-        let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-
-        // Create a message that is older than MAX_MESSAGE_QUEUE_DURATION.
-        let msg = OutgoingMessage::new(Tag::Transaction, b"old".to_vec());
-        let cmd = WriteCommand::Data(SendMessage {
-            msg,
-            enqueued: Instant::now() - MAX_MESSAGE_QUEUE_DURATION - Duration::from_secs(1),
-            on_release: None,
-        });
-
-        let result = process_write_command(
-            cmd,
-            &mut sink,
-            &send_message_tags,
-            "test",
-            PeerFeatureFlags::empty(),
-            &None,
-            0,
-            &Arc::new(AtomicBool::new(false)),
-            &mut None,
-            &None,
-        )
-        .await;
-
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("stale"));
-    }
-
-    // -----------------------------------------------------------------------
-    // Blocked outbound write is bounded (issue #1220)
-    // -----------------------------------------------------------------------
-
-    /// A write whose *send* blocks past the remaining message-queue budget
-    /// must fail (closing the peer), not hang forever.
-    ///
-    /// Before the fix, `process_write_command`'s `WriteCommand::Data` arm
-    /// awaited `sink.send(...)` with no timeout at all, so this test would
-    /// hang until the test harness's own timeout killed it — this pins the
-    /// correct behavior: bounded by the remaining slice of
-    /// `MAX_MESSAGE_QUEUE_DURATION`, wrapped here in an outer
-    /// `tokio::time::timeout` so a regression fails fast instead of hanging
-    /// the whole test suite.
-    #[tokio::test]
-    async fn write_command_blocked_send_times_out() {
-        let (mut sink, _stream) = BlockedWsHalf.split();
-        let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-
-        // Only 100ms of the 25s budget remains — the blocked send must be
-        // aborted well within that, not after the full 25s.
-        let msg = OutgoingMessage::new(Tag::Transaction, b"stuck".to_vec());
-        let cmd = WriteCommand::Data(SendMessage {
-            msg,
-            enqueued: enqueued_with_remaining_budget(Duration::from_millis(100)),
-            on_release: None,
-        });
-
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            process_write_command(
-                cmd,
-                &mut sink,
-                &send_message_tags,
-                "test",
-                PeerFeatureFlags::empty(),
-                &None,
-                0,
-                &Arc::new(AtomicBool::new(false)),
-                &mut None,
-                &None,
-            ),
-        )
-        .await
-        .expect("process_write_command must return well within the 5s test timeout");
-
-        assert!(result.is_err(), "a blocked send must fail, not succeed");
-        assert!(
-            result.unwrap_err().contains("timed out"),
-            "must be reported as a timeout, not some other error"
-        );
-    }
-
-    /// `close()` (i.e. cancelling the shared `CancellationToken`) during a
-    /// blocked write must not hang `write_loop` until `Drop`'s hard
-    /// `JoinHandle::abort()` — the write-timeout fix incidentally makes the
-    /// loop responsive again once the in-flight write's budget elapses, and
-    /// this proves that end-to-end through the real `write_loop` (not just
-    /// `process_write_command` in isolation).
-    #[tokio::test]
-    async fn close_during_blocked_write_terminates_write_loop() {
-        let (sink, _stream) = BlockedWsHalf.split();
-        let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-        let closing = CancellationToken::new();
-
-        let (high_prio_tx, high_prio_rx) = mpsc::channel::<WriteCommand>(10);
-        let (_bulk_tx, bulk_rx) = mpsc::channel::<WriteCommand>(10);
-
-        // Enqueue a message with only a sliver of budget left so the test
-        // doesn't wait anywhere near the real 25s ceiling.
-        let msg = OutgoingMessage::new(Tag::Transaction, b"stuck".to_vec());
-        high_prio_tx
-            .send(WriteCommand::Data(SendMessage {
-                msg,
-                enqueued: enqueued_with_remaining_budget(Duration::from_millis(100)),
-                on_release: None,
-            }))
-            .await
-            .unwrap();
-
-        let closing_clone = closing.clone();
-        let write_task = tokio::spawn(write_loop(
-            sink,
-            high_prio_rx,
-            bulk_rx,
-            send_message_tags,
-            closing_clone,
-            "test".to_string(),
-            PeerFeatureFlags::empty(),
-            None,
-            Arc::new(AtomicBool::new(false)),
-            None,
-        ));
-
-        // Simulate a `close()` request arriving while the write is stuck:
-        // write_loop cannot observe this until the in-flight write's own
-        // timeout resolves (it's only checked between writes), which is
-        // exactly the "incidental" responsiveness the fix provides.
-        closing.cancel();
-
-        let result = tokio::time::timeout(Duration::from_secs(5), write_task).await;
-        assert!(
-            result.is_ok(),
-            "write_loop must terminate within the message's timeout budget, \
-             not hang until Drop's abort()"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // High-priority channel drains before bulk
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn high_prio_drains_before_bulk() {
-        let (client_ws, server_ws) = ws_raw_pair().await;
-        let (sink, _client_stream) = client_ws.split();
-        let (_server_sink, mut server_stream) = server_ws.split();
-
-        let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-        let closing = CancellationToken::new();
-
-        let (high_prio_tx, high_prio_rx) = mpsc::channel::<WriteCommand>(10);
-        let (bulk_tx, bulk_rx) = mpsc::channel::<WriteCommand>(10);
-
-        // Enqueue a bulk message first, then a high-prio message.
-        let bulk_msg = OutgoingMessage::new(Tag::Transaction, b"bulk".to_vec());
-        bulk_tx
-            .send(WriteCommand::Data(SendMessage {
-                msg: bulk_msg,
-                enqueued: Instant::now(),
-                on_release: None,
-            }))
-            .await
-            .unwrap();
-
-        let prio_msg = OutgoingMessage::new(Tag::AgreementVote, b"prio".to_vec());
-        high_prio_tx
-            .send(WriteCommand::Data(SendMessage {
-                msg: prio_msg,
-                enqueued: Instant::now(),
-                on_release: None,
-            }))
-            .await
-            .unwrap();
-
-        // Run the write loop briefly — it should process high-prio first.
-        let closing_clone = closing.clone();
-        let write_task = tokio::spawn(write_loop(
-            sink,
-            high_prio_rx,
-            bulk_rx,
-            send_message_tags,
-            closing_clone,
-            "test".to_string(),
-            PeerFeatureFlags::empty(),
-            None,
-            Arc::new(AtomicBool::new(false)),
-            None,
-        ));
-
-        // Read the first two messages from the server.
-        let msg1 = tokio::time::timeout(Duration::from_secs(2), server_stream.next())
-            .await
-            .expect("timeout waiting for msg1")
-            .unwrap()
-            .unwrap();
-
-        let msg2 = tokio::time::timeout(Duration::from_secs(2), server_stream.next())
-            .await
-            .expect("timeout waiting for msg2")
-            .unwrap()
-            .unwrap();
-
-        closing.cancel();
-        let _ = tokio::time::timeout(Duration::from_secs(1), write_task).await;
-
-        // First message should be the high-prio AV message.
-        match msg1 {
-            WsMessage::Binary(data) => {
-                let (tag, payload) = decode_frame(&data).unwrap();
-                assert_eq!(tag, Tag::AgreementVote);
-                assert_eq!(payload, b"prio");
-            }
-            other => panic!("expected binary, got: {other:?}"),
-        }
-
-        // Second message should be the bulk TX message.
-        match msg2 {
-            WsMessage::Binary(data) => {
-                let (tag, payload) = decode_frame(&data).unwrap();
-                assert_eq!(tag, Tag::Transaction);
-                assert_eq!(payload, b"bulk");
-            }
-            other => panic!("expected binary, got: {other:?}"),
-        }
-    }
-
     // -----------------------------------------------------------------------
     // Read loop: binary frame dispatch
     // -----------------------------------------------------------------------
@@ -3801,7 +1784,7 @@ mod tests {
         let (_server_sink, server_stream) = server_ws.split();
 
         let (incoming_tx, mut incoming_rx) = mpsc::channel(10);
-        let (high_prio_tx, _high_prio_rx) = mpsc::channel(10);
+        let (queues, _messages) = send_queues();
         let closing = CancellationToken::new();
         let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
         let last_packet_time = Arc::new(RwLock::new(Instant::now()));
@@ -3810,7 +1793,7 @@ mod tests {
         let _read_task = tokio::spawn(read_loop(
             server_stream,
             incoming_tx,
-            high_prio_tx,
+            queues,
             send_message_tags,
             last_packet_time,
             closing_clone,
@@ -3861,7 +1844,7 @@ mod tests {
         let (_server_sink, server_stream) = server_ws.split();
 
         let (incoming_tx, mut incoming_rx) = mpsc::channel(10);
-        let (high_prio_tx, mut high_prio_rx) = mpsc::channel::<WriteCommand>(10);
+        let (queues, _messages) = send_queues();
         let closing = CancellationToken::new();
         let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
         let last_packet_time = Arc::new(RwLock::new(Instant::now()));
@@ -3870,7 +1853,7 @@ mod tests {
         let read_task = tokio::spawn(read_loop(
             server_stream,
             incoming_tx,
-            high_prio_tx,
+            queues,
             send_message_tags,
             last_packet_time,
             closing_clone,
@@ -3911,198 +1894,7 @@ mod tests {
 
         // Neither a filter update nor a forwarded message should have been
         // produced from the bad MI payload.
-        assert!(high_prio_rx.try_recv().is_err());
         assert!(incoming_rx.try_recv().is_err());
-    }
-
-    // -----------------------------------------------------------------------
-    // Close propagation
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn close_stops_all_loops() {
-        let (client_ws, server_ws) = ws_raw_pair().await;
-        let (_client_sink, _client_stream) = client_ws.split();
-        let (server_sink, server_stream) = server_ws.split();
-
-        let (incoming_tx, _incoming_rx) = mpsc::channel(10);
-        let (high_prio_tx, high_prio_rx) = mpsc::channel::<WriteCommand>(10);
-        let (_bulk_tx, bulk_rx) = mpsc::channel::<WriteCommand>(10);
-        let closing = CancellationToken::new();
-        let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-        let last_packet_time = Arc::new(RwLock::new(Instant::now()));
-
-        let closing_clone = closing.clone();
-        let read_task = tokio::spawn(read_loop(
-            server_stream,
-            incoming_tx,
-            high_prio_tx,
-            send_message_tags.clone(),
-            last_packet_time.clone(),
-            closing_clone,
-            "test".to_string(),
-            PeerFeatureFlags::empty(),
-            None,
-            None,
-            None,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-            None,
-        ));
-
-        let closing_clone = closing.clone();
-        let write_task = tokio::spawn(write_loop(
-            server_sink,
-            high_prio_rx,
-            bulk_rx,
-            send_message_tags.clone(),
-            closing_clone,
-            "test".to_string(),
-            PeerFeatureFlags::empty(),
-            None,
-            Arc::new(AtomicBool::new(false)),
-            None,
-        ));
-
-        let (keepalive_prio_tx, _keepalive_prio_rx) = mpsc::channel::<WriteCommand>(10);
-        let closing_clone = closing.clone();
-        let keepalive_task = tokio::spawn(keepalive_loop(
-            last_packet_time,
-            keepalive_prio_tx,
-            closing_clone,
-            "test".to_string(),
-        ));
-
-        // Cancel and verify all tasks stop.
-        closing.cancel();
-
-        let read_result = tokio::time::timeout(Duration::from_secs(2), read_task).await;
-        assert!(read_result.is_ok(), "read_loop should stop after cancel");
-
-        let write_result = tokio::time::timeout(Duration::from_secs(2), write_task).await;
-        assert!(write_result.is_ok(), "write_loop should stop after cancel");
-
-        let keepalive_result = tokio::time::timeout(Duration::from_secs(2), keepalive_task).await;
-        assert!(
-            keepalive_result.is_ok(),
-            "keepalive_loop should stop after cancel"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // Per-tag traffic metrics wired into real read/write loops (issue #1425)
-    // -----------------------------------------------------------------------
-
-    /// Drives an actual client write_loop -> (real TCP WebSocket) ->
-    /// server read_loop round trip and asserts that the shared
-    /// [`NetworkTagMetrics`] instances attached to each side are updated
-    /// from the real traffic — not just the [`NetworkTagMetrics`]/
-    /// [`crate::metrics::TagCounter`] unit-level behavior already covered
-    /// in `metrics.rs`'s own tests. This is the "counts verified against
-    /// actual traffic" half of issue #1425's acceptance criteria.
-    #[tokio::test]
-    async fn network_metrics_record_real_sent_and_received_traffic() {
-        let (client_ws, server_ws) = ws_raw_pair().await;
-        let (client_sink, _client_stream) = client_ws.split();
-        let (_server_sink, server_stream) = server_ws.split();
-
-        // Client side: a write_loop whose outbound traffic is counted by
-        // `sent_metrics`.
-        let (client_high_prio_tx, client_high_prio_rx) = mpsc::channel::<WriteCommand>(10);
-        let (_client_bulk_tx, client_bulk_rx) = mpsc::channel::<WriteCommand>(10);
-        let client_send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-        let client_closing = CancellationToken::new();
-        let sent_metrics = Arc::new(NetworkTagMetrics::new());
-
-        let write_task = tokio::spawn(write_loop(
-            client_sink,
-            client_high_prio_rx,
-            client_bulk_rx,
-            client_send_message_tags,
-            client_closing.clone(),
-            "client".to_string(),
-            PeerFeatureFlags::empty(),
-            None,
-            Arc::new(AtomicBool::new(false)),
-            Some(sent_metrics.clone()),
-        ));
-
-        // Server side: a read_loop whose inbound traffic is counted by
-        // `received_metrics`.
-        let (incoming_tx, mut incoming_rx) = mpsc::channel(10);
-        // read_loop's own outbound channel (for MI/VP-abort replies) — not
-        // exercised by this test, so a plain unattached sender is enough.
-        let (server_send_high_prio_tx, _server_send_high_prio_rx) =
-            mpsc::channel::<WriteCommand>(10);
-        let server_send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-        let server_last_packet_time = Arc::new(RwLock::new(Instant::now()));
-        let server_closing = CancellationToken::new();
-        let received_metrics = Arc::new(NetworkTagMetrics::new());
-
-        let read_task = tokio::spawn(read_loop(
-            server_stream,
-            incoming_tx,
-            server_send_high_prio_tx,
-            server_send_message_tags,
-            server_last_packet_time,
-            server_closing.clone(),
-            "server".to_string(),
-            PeerFeatureFlags::empty(),
-            None,
-            None,
-            None,
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-            Some(received_metrics.clone()),
-        ));
-
-        // Send one real Transaction-tagged message over the wire.
-        let payload = b"issue-1425 real traffic".to_vec();
-        let msg = OutgoingMessage::new(Tag::Transaction, payload.clone());
-        client_high_prio_tx
-            .send(WriteCommand::Data(SendMessage {
-                msg,
-                enqueued: Instant::now(),
-                on_release: None,
-            }))
-            .await
-            .unwrap();
-
-        // Wait for the server side to actually receive it (proves the
-        // message really crossed the wire, not just that a counter was
-        // incremented in isolation).
-        let received = tokio::time::timeout(Duration::from_secs(2), incoming_rx.recv())
-            .await
-            .expect("timed out waiting for server to receive the message")
-            .expect("incoming channel closed unexpectedly");
-        assert_eq!(received.tag, Tag::Transaction);
-        assert_eq!(received.data, payload);
-
-        // The on-wire frame is 2 tag bytes + payload (Transaction is not
-        // compressed).
-        let expected_len = payload.len() as u64 + 2;
-
-        assert_eq!(sent_metrics.ws.messages_sent(Tag::Transaction), 1);
-        assert_eq!(sent_metrics.ws.sent_bytes(Tag::Transaction), expected_len);
-        assert_eq!(received_metrics.ws.messages_received(Tag::Transaction), 1);
-        assert_eq!(
-            received_metrics.ws.received_bytes(Tag::Transaction),
-            expected_len
-        );
-        assert_eq!(
-            received_metrics
-                .ws
-                .received_uncompressed_bytes(Tag::Transaction),
-            expected_len
-        );
-        // No unrelated tag's bucket should have moved.
-        assert_eq!(sent_metrics.ws.messages_sent(Tag::AgreementVote), 0);
-        assert_eq!(received_metrics.ws.messages_received(Tag::AgreementVote), 0);
-
-        client_closing.cancel();
-        server_closing.cancel();
-        let _ = tokio::time::timeout(Duration::from_secs(2), write_task).await;
-        let _ = tokio::time::timeout(Duration::from_secs(2), read_task).await;
     }
 
     // -----------------------------------------------------------------------
@@ -4116,7 +1908,7 @@ mod tests {
         let (_server_sink, server_stream) = server_ws.split();
 
         let (incoming_tx, _incoming_rx) = mpsc::channel(10);
-        let (high_prio_tx, _high_prio_rx) = mpsc::channel(10);
+        let (queues, _messages) = send_queues();
         let closing = CancellationToken::new();
         let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
         let last_packet_time = Arc::new(RwLock::new(Instant::now()));
@@ -4125,7 +1917,7 @@ mod tests {
         let read_task = tokio::spawn(read_loop(
             server_stream,
             incoming_tx,
-            high_prio_tx,
+            queues,
             send_message_tags,
             last_packet_time,
             closing_clone,
@@ -4154,11 +1946,8 @@ mod tests {
 
     #[test]
     fn constants_match_go() {
-        assert_eq!(MAX_MESSAGE_QUEUE_DURATION, Duration::from_secs(25));
         assert_eq!(MAX_PEER_INACTIVITY, Duration::from_secs(300));
         assert_eq!(CONNECTIVITY_CHECK_INTERVAL, Duration::from_secs(180));
-        assert_eq!(PING_LENGTH, 8);
-        assert_eq!(SEND_BUFFER_LENGTH, 2500);
         // Issue #1616: this used to be `10`, a literal (and semantically
         // mismatched — see the constant's doc comment) copy of Go's
         // `msgsInReadBufferPerPeer` fairness limit, which silently dropped
@@ -4204,60 +1993,6 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // SendMessage / WriteCommand debug formatting
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn send_message_debug() {
-        let sm = SendMessage {
-            msg: OutgoingMessage::new(Tag::Transaction, vec![1, 2, 3]),
-            enqueued: Instant::now(),
-            on_release: None,
-        };
-        let s = format!("{sm:?}");
-        assert!(!s.is_empty());
-    }
-
-    // -----------------------------------------------------------------------
-    // Keepalive idle detection
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn keepalive_idle_detection_logic() {
-        // Set last_packet_time far in the past so the check triggers.
-        let last_packet_time = Arc::new(RwLock::new(
-            Instant::now() - MAX_PEER_INACTIVITY - Duration::from_secs(1),
-        ));
-        let closing = CancellationToken::new();
-
-        // Verify the idle detection logic directly (the keepalive_loop uses
-        // a 3-minute timer which is too slow for unit tests).
-        let idle_duration = {
-            let lpt = last_packet_time.read().await;
-            lpt.elapsed()
-        };
-        assert!(idle_duration > MAX_PEER_INACTIVITY);
-
-        // Verify the cancel logic works.
-        closing.cancel();
-        assert!(closing.is_cancelled());
-    }
-
-    // -----------------------------------------------------------------------
-    // PeerHandle accessor coverage
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn peer_handle_accessors() {
-        // We cannot easily create a PeerHandle without a real WsPeer, but
-        // we can verify the type API compiles correctly through a
-        // compile-time check (the struct fields and methods exist).
-        // This test is intentionally minimal.
-        fn _assert_send_sync<T: Send>() {}
-        _assert_send_sync::<mpsc::Sender<WriteCommand>>();
-    }
-
-    // -----------------------------------------------------------------------
     // Message handler framework integration tests
     // -----------------------------------------------------------------------
 
@@ -4270,7 +2005,7 @@ mod tests {
         let (_server_sink, server_stream) = server_ws.split();
 
         let (incoming_tx, mut incoming_rx) = mpsc::channel(10);
-        let (high_prio_tx, _high_prio_rx) = mpsc::channel(10);
+        let (queues, _messages) = send_queues();
         let closing = CancellationToken::new();
         let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
         let last_packet_time = Arc::new(RwLock::new(Instant::now()));
@@ -4281,7 +2016,7 @@ mod tests {
         let _read_task = tokio::spawn(read_loop(
             server_stream,
             incoming_tx,
-            high_prio_tx,
+            queues,
             send_message_tags,
             last_packet_time,
             closing_clone,
@@ -4331,7 +2066,7 @@ mod tests {
         let (_server_sink, server_stream) = server_ws.split();
 
         let (incoming_tx, mut incoming_rx) = mpsc::channel(10);
-        let (high_prio_tx, _high_prio_rx) = mpsc::channel(10);
+        let (queues, _messages) = send_queues();
         let closing = CancellationToken::new();
         let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
         let last_packet_time = Arc::new(RwLock::new(Instant::now()));
@@ -4342,7 +2077,7 @@ mod tests {
         let _read_task = tokio::spawn(read_loop(
             server_stream,
             incoming_tx,
-            high_prio_tx,
+            queues,
             send_message_tags,
             last_packet_time,
             closing_clone,
@@ -4400,7 +2135,7 @@ mod tests {
         let (_server_sink, server_stream) = server_ws.split();
 
         let (incoming_tx, mut incoming_rx) = mpsc::channel(10);
-        let (high_prio_tx, _high_prio_rx) = mpsc::channel(10);
+        let (queues, _messages) = send_queues();
         let closing = CancellationToken::new();
         let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
         let last_packet_time = Arc::new(RwLock::new(Instant::now()));
@@ -4420,7 +2155,7 @@ mod tests {
         let _read_task = tokio::spawn(read_loop(
             server_stream,
             incoming_tx,
-            high_prio_tx,
+            queues,
             send_message_tags,
             last_packet_time,
             closing_clone,
@@ -4484,42 +2219,6 @@ mod tests {
         closing.cancel();
     }
 
-    /// Issue #2251: when the send queue is full, `request_with_timeout_via_tracker`
-    /// cancels the pending entry and never counts the request.
-    #[tokio::test]
-    async fn a_request_that_failed_to_enqueue_leaves_no_pending_entry_and_no_count() {
-        use crate::topics::{Topic, Topics};
-
-        let tracker = RequestTracker::new();
-        let (send_tx, _send_rx) = mpsc::channel(1);
-        // Fill the queue so the request's `try_send` fails.
-        send_tx
-            .try_send(WriteCommand::Data(SendMessage::new(OutgoingMessage::new(
-                Tag::AgreementVote,
-                vec![0u8],
-            ))))
-            .expect("the first message fits");
-        let closing = CancellationToken::new();
-
-        let err = request_with_timeout_via_tracker(
-            &tracker,
-            &send_tx,
-            &closing,
-            Tag::UniEnsBlockReq,
-            Topics::from_vec(vec![Topic::new("q", b"x".to_vec())]),
-            Duration::from_millis(50),
-        )
-        .await
-        .expect_err("the send queue is full");
-        assert!(matches!(err, PeerError::SendBufferFull), "{err:?}");
-        assert_eq!(tracker.pending_count().await, 0, "the entry is cancelled");
-        assert_eq!(
-            tracker.outstanding_topic_requests(),
-            0,
-            "a request that was never enqueued is never counted"
-        );
-    }
-
     /// Ports go-algorand's `TestDiscardUnrequestedBlockResponse`
     /// (`network/wsNetwork_test.go:4182`) at the `read_loop` level: a peer
     /// that sends a `TopicMsgResp` with no matching outstanding request is a
@@ -4534,7 +2233,7 @@ mod tests {
         let (_server_sink, server_stream) = server_ws.split();
 
         let (incoming_tx, mut incoming_rx) = mpsc::channel(10);
-        let (high_prio_tx, _high_prio_rx) = mpsc::channel(10);
+        let (queues, _messages) = send_queues();
         let closing = CancellationToken::new();
         let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
         let last_packet_time = Arc::new(RwLock::new(Instant::now()));
@@ -4547,7 +2246,7 @@ mod tests {
         let read_task = tokio::spawn(read_loop(
             server_stream,
             incoming_tx,
-            high_prio_tx,
+            queues,
             send_message_tags,
             last_packet_time,
             closing_clone,
@@ -4599,146 +2298,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn outgoing_filter_prevents_sending_already_seen() {
-        // If the outgoing filter has a digest for a message, the write loop
-        // should skip sending that message. Only messages >= MESSAGE_FILTER_SIZE
-        // (5000 bytes) are checked against the outgoing filter (matching Go's
-        // writeNonBlock behavior).
-        let (client_ws, server_ws) = ws_raw_pair().await;
-        let (mut sink, _client_stream) = client_ws.split();
-        let (_server_sink, mut server_stream) = server_ws.split();
-
-        let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-
-        let outgoing_filter = Arc::new(MessageFilter::new(2, 1024));
-
-        // Pre-populate the outgoing filter with the digest of a large TX
-        // message (>= MESSAGE_FILTER_SIZE so the outgoing filter is consulted).
-        let tx_payload = vec![0xAB; MESSAGE_FILTER_SIZE];
-        let digest = generate_message_digest(&Tag::Transaction, &tx_payload);
-        outgoing_filter.check_digest(&digest, true, false);
-
-        // Try to send the same TX message — should be filtered out.
-        let msg = OutgoingMessage::new(Tag::Transaction, tx_payload.clone());
-        let cmd = WriteCommand::Data(SendMessage {
-            msg,
-            enqueued: Instant::now(),
-            on_release: None,
-        });
-
-        let result = process_write_command(
-            cmd,
-            &mut sink,
-            &send_message_tags,
-            "test",
-            PeerFeatureFlags::empty(),
-            &Some(outgoing_filter.clone()),
-            0,
-            &Arc::new(AtomicBool::new(false)),
-            &mut None,
-            &None,
-        )
-        .await;
-        assert!(result.is_ok(), "should succeed (silently dropped)");
-
-        // Send a different large TX message — should go through.
-        let new_payload = vec![0xCD; MESSAGE_FILTER_SIZE];
-        let msg2 = OutgoingMessage::new(Tag::Transaction, new_payload.clone());
-        let cmd2 = WriteCommand::Data(SendMessage {
-            msg: msg2,
-            enqueued: Instant::now(),
-            on_release: None,
-        });
-
-        let result2 = process_write_command(
-            cmd2,
-            &mut sink,
-            &send_message_tags,
-            "test",
-            PeerFeatureFlags::empty(),
-            &Some(outgoing_filter),
-            0,
-            &Arc::new(AtomicBool::new(false)),
-            &mut None,
-            &None,
-        )
-        .await;
-        assert!(result2.is_ok());
-
-        // Read the frame from the server side — should only be the new TX.
-        let received = tokio::time::timeout(Duration::from_secs(2), server_stream.next())
-            .await
-            .expect("timeout")
-            .unwrap()
-            .unwrap();
-
-        match received {
-            WsMessage::Binary(data) => {
-                let (tag, payload) = decode_frame(&data).unwrap();
-                assert_eq!(tag, Tag::Transaction);
-                assert_eq!(payload, new_payload.as_slice());
-            }
-            other => panic!("expected binary message, got: {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn outgoing_filter_does_not_affect_non_dedup_tags() {
-        // Non dedup-safe tags (e.g., PP) should NOT be filtered by the
-        // outgoing filter, even if their digest is present.
-        let (client_ws, server_ws) = ws_raw_pair().await;
-        let (mut sink, _client_stream) = client_ws.split();
-        let (_server_sink, mut server_stream) = server_ws.split();
-
-        let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-
-        let outgoing_filter = Arc::new(MessageFilter::new(2, 1024));
-
-        // Add the digest for a PP message.
-        let pp_payload = b"proposal-payload";
-        let digest = generate_message_digest(&Tag::ProposalPayload, pp_payload);
-        outgoing_filter.check_digest(&digest, true, false);
-
-        // Sending the PP message should still go through (PP is not dedup-safe).
-        let msg = OutgoingMessage::new(Tag::ProposalPayload, pp_payload.to_vec());
-        let cmd = WriteCommand::Data(SendMessage {
-            msg,
-            enqueued: Instant::now(),
-            on_release: None,
-        });
-
-        let result = process_write_command(
-            cmd,
-            &mut sink,
-            &send_message_tags,
-            "test",
-            PeerFeatureFlags::empty(),
-            &Some(outgoing_filter),
-            0,
-            &Arc::new(AtomicBool::new(false)),
-            &mut None,
-            &None,
-        )
-        .await;
-        assert!(result.is_ok());
-
-        // Read the frame from the server side — PP should have gone through.
-        let received = tokio::time::timeout(Duration::from_secs(2), server_stream.next())
-            .await
-            .expect("timeout")
-            .unwrap()
-            .unwrap();
-
-        match received {
-            WsMessage::Binary(data) => {
-                let (tag, _payload) = decode_frame(&data).unwrap();
-                assert_eq!(tag, Tag::ProposalPayload);
-            }
-            other => panic!("expected binary message, got: {other:?}"),
-        }
-    }
-
-    #[tokio::test]
     async fn backward_compat_no_optional_components() {
         // When no optional components are provided, behavior is identical
         // to the original WsPeer (messages flow through the incoming channel).
@@ -4747,7 +2306,7 @@ mod tests {
         let (_server_sink, server_stream) = server_ws.split();
 
         let (incoming_tx, mut incoming_rx) = mpsc::channel(10);
-        let (high_prio_tx, _high_prio_rx) = mpsc::channel(10);
+        let (queues, _messages) = send_queues();
         let closing = CancellationToken::new();
         let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
         let last_packet_time = Arc::new(RwLock::new(Instant::now()));
@@ -4756,7 +2315,7 @@ mod tests {
         let _read_task = tokio::spawn(read_loop(
             server_stream,
             incoming_tx,
-            high_prio_tx,
+            queues,
             send_message_tags,
             last_packet_time,
             closing_clone,
@@ -4794,505 +2353,6 @@ mod tests {
         assert!(config.incoming_filter.is_none());
         assert!(config.outgoing_filter.is_none());
         assert!(config.request_tracker.is_none());
-    }
-
-    // -----------------------------------------------------------------------
-    // UnicastPeer: respond() constructs correct TopicMsgResp
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn unicast_respond_sends_topic_msg_resp() {
-        let (client_ws, server_ws) = ws_raw_pair().await;
-        let (mut _server_sink, mut server_stream) = server_ws.split();
-        let closing = CancellationToken::new();
-
-        // Create channels manually to build a PeerHandle-like struct.
-        let (high_prio_tx, _high_prio_rx) = mpsc::channel(10);
-        let (bulk_tx, bulk_rx) = mpsc::channel(10);
-        let (_incoming_tx, _incoming_rx) = mpsc::channel(10);
-
-        // Set up the write loop to actually send the message.
-        let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-        let (client_sink, _client_stream) = client_ws.split();
-        let closing_clone = closing.clone();
-        let _write_task = tokio::spawn(write_loop(
-            client_sink,
-            _high_prio_rx,
-            bulk_rx,
-            send_message_tags,
-            closing_clone,
-            "test".to_string(),
-            PeerFeatureFlags::empty(),
-            None,
-            Arc::new(AtomicBool::new(false)),
-            None,
-        ));
-
-        // Build a PeerHandle with a request tracker.
-        let tracker = Arc::new(RequestTracker::new());
-        let handle = PeerHandle {
-            send_high_prio: high_prio_tx,
-            send_bulk: bulk_tx,
-            incoming: _incoming_rx,
-            closing: closing.clone(),
-            remote_addr: "127.0.0.1:9999".to_string(),
-            routing_addr: Vec::new(),
-            origin_address: None,
-            identity: Arc::new(std::sync::Mutex::new((None, false))),
-            features: PeerFeatureFlags::empty(),
-            version: "2.2".to_string(),
-            request_tracker: Some(tracker),
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            _read_handle: tokio::spawn(async {}),
-            _write_handle: tokio::spawn(async {}),
-            _keepalive_handle: tokio::spawn(async {}),
-        };
-
-        // Send a response via UnicastPeer::respond().
-        let request_hash = 0xDEAD_BEEF_u64;
-        let response_topics = Topics::from_vec(vec![Topic::new("result", b"success".to_vec())]);
-        handle.respond(request_hash, response_topics).await.unwrap();
-
-        // Read the frame from the server side.
-        let received = tokio::time::timeout(Duration::from_secs(2), server_stream.next())
-            .await
-            .expect("timeout")
-            .unwrap()
-            .unwrap();
-
-        match received {
-            WsMessage::Binary(data) => {
-                let (tag, payload) = decode_frame(&data).unwrap();
-                assert_eq!(tag, Tag::TopicMsgResp);
-
-                // Deserialize the payload as Topics and verify.
-                let decoded = Topics::unmarshal(payload).unwrap();
-
-                // Should contain "result" and "RequestHash" topics.
-                assert_eq!(decoded.get_value("result"), Some(b"success".as_slice()));
-                let hash_bytes = decoded.get_value(RESPONSE_HASH_FIELD).unwrap();
-                let encoded_hash = encode_uvarint(request_hash);
-                assert_eq!(hash_bytes, &encoded_hash[..]);
-            }
-            other => panic!("expected binary message, got: {other:?}"),
-        }
-
-        closing.cancel();
-    }
-
-    // -----------------------------------------------------------------------
-    // UnicastPeer: request() + response round-trip
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn unicast_request_response_roundtrip() {
-        let (client_ws, server_ws) = ws_raw_pair().await;
-        let (server_sink, mut server_stream) = server_ws.split();
-        let closing = CancellationToken::new();
-
-        let (high_prio_tx, high_prio_rx) = mpsc::channel(10);
-        let (bulk_tx, bulk_rx) = mpsc::channel(10);
-        let (_incoming_tx, incoming_rx) = mpsc::channel(10);
-
-        // Set up the write loop so messages actually get sent.
-        let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-        let (client_sink, client_stream) = client_ws.split();
-        let closing_clone = closing.clone();
-        let _write_task = tokio::spawn(write_loop(
-            client_sink,
-            high_prio_rx,
-            bulk_rx,
-            send_message_tags.clone(),
-            closing_clone,
-            "test".to_string(),
-            PeerFeatureFlags::empty(),
-            None,
-            Arc::new(AtomicBool::new(false)),
-            None,
-        ));
-
-        // Set up the request tracker (shared between PeerHandle and read loop).
-        let tracker = Arc::new(RequestTracker::new());
-
-        // Set up the read loop so TopicMsgResp responses get routed.
-        let read_closing = closing.clone();
-        let read_tracker = tracker.clone();
-        let (read_incoming_tx, _read_incoming_rx) = mpsc::channel(10);
-        let (read_high_prio_tx, _read_high_prio_rx) = mpsc::channel(10);
-        let read_send_tags = Arc::new(RwLock::new(default_send_message_tags()));
-        let last_packet_time = Arc::new(RwLock::new(Instant::now()));
-        let _read_task = tokio::spawn(read_loop(
-            client_stream,
-            read_incoming_tx,
-            read_high_prio_tx,
-            read_send_tags,
-            last_packet_time,
-            read_closing,
-            "test-peer".to_string(),
-            PeerFeatureFlags::empty(),
-            None,
-            None,
-            Some(read_tracker),
-            Vec::new(),
-            Arc::new(AtomicBool::new(false)),
-            None,
-        ));
-
-        // Build the PeerHandle.
-        let handle = PeerHandle {
-            send_high_prio: high_prio_tx,
-            send_bulk: bulk_tx,
-            incoming: incoming_rx,
-            closing: closing.clone(),
-            remote_addr: "127.0.0.1:9999".to_string(),
-            routing_addr: Vec::new(),
-            origin_address: None,
-            identity: Arc::new(std::sync::Mutex::new((None, false))),
-            features: PeerFeatureFlags::empty(),
-            version: "2.2".to_string(),
-            request_tracker: Some(tracker.clone()),
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            _read_handle: tokio::spawn(async {}),
-            _write_handle: tokio::spawn(async {}),
-            _keepalive_handle: tokio::spawn(async {}),
-        };
-
-        // Spawn the request in a background task.
-        let request_topics = Topics::from_vec(vec![Topic::new("query", b"blocks".to_vec())]);
-        let request_handle =
-            tokio::spawn(async move { handle.request(Tag::UniEnsBlockReq, request_topics).await });
-
-        // On the "server" side, read the request, extract its hash, and
-        // send back a TopicMsgResp response.
-        let request_frame = tokio::time::timeout(Duration::from_secs(2), server_stream.next())
-            .await
-            .expect("timeout waiting for request")
-            .unwrap()
-            .unwrap();
-
-        let request_payload = match request_frame {
-            WsMessage::Binary(data) => {
-                let (tag, payload) = decode_frame(&data).unwrap();
-                assert_eq!(tag, Tag::UniEnsBlockReq);
-                payload.to_vec()
-            }
-            other => panic!("expected binary, got: {other:?}"),
-        };
-
-        // Compute the request hash (same as RequestTracker does).
-        let request_hash = hash_topics(&request_payload);
-
-        // Build a response with the request hash.
-        let hash_data = encode_uvarint(request_hash);
-        let resp_topics = Topics::from_vec(vec![
-            Topic::new(RESPONSE_HASH_FIELD, hash_data),
-            Topic::new("block", b"block-data-here".to_vec()),
-        ]);
-        let resp_payload = resp_topics.marshal();
-        let resp_frame = encode_frame(&Tag::TopicMsgResp, &resp_payload).unwrap();
-
-        // Send the response back through the server sink.
-        let mut server_sink = server_sink;
-        server_sink
-            .send(WsMessage::Binary(resp_frame.into()))
-            .await
-            .unwrap();
-
-        // The request task should now complete with the response topics.
-        let result = tokio::time::timeout(Duration::from_secs(2), request_handle)
-            .await
-            .expect("timeout waiting for request result")
-            .expect("request task panicked");
-
-        let response = result.expect("request failed");
-        assert_eq!(
-            response.get_value("block"),
-            Some(b"block-data-here".as_slice())
-        );
-
-        // Verify the tracker is now empty.
-        assert_eq!(tracker.pending_count().await, 0);
-
-        closing.cancel();
-    }
-
-    // -----------------------------------------------------------------------
-    // UnicastPeer: request() without tracker returns error
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn unicast_request_no_tracker_returns_error() {
-        let (client_ws, _server_ws) = ws_raw_pair().await;
-        let closing = CancellationToken::new();
-
-        let (high_prio_tx, _high_prio_rx) = mpsc::channel(10);
-        let (bulk_tx, _bulk_rx) = mpsc::channel(10);
-        let (_incoming_tx, incoming_rx) = mpsc::channel(10);
-
-        let (client_sink, _client_stream) = client_ws.split();
-        drop(client_sink);
-
-        let handle = PeerHandle {
-            send_high_prio: high_prio_tx,
-            send_bulk: bulk_tx,
-            incoming: incoming_rx,
-            closing: closing.clone(),
-            remote_addr: "127.0.0.1:9999".to_string(),
-            routing_addr: Vec::new(),
-            origin_address: None,
-            identity: Arc::new(std::sync::Mutex::new((None, false))),
-            features: PeerFeatureFlags::empty(),
-            version: "2.2".to_string(),
-            request_tracker: None, // No tracker configured!
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            _read_handle: tokio::spawn(async {}),
-            _write_handle: tokio::spawn(async {}),
-            _keepalive_handle: tokio::spawn(async {}),
-        };
-
-        let topics = Topics::from_vec(vec![Topic::new("q", b"test".to_vec())]);
-        let result = handle.request(Tag::UniEnsBlockReq, topics).await;
-
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(
-            matches!(err, PeerError::NoRequestTracker),
-            "expected NoRequestTracker, got: {err}"
-        );
-
-        closing.cancel();
-    }
-
-    // -----------------------------------------------------------------------
-    // UnicastPeer: request() returns ResponseChannelClosed when sender dropped
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn unicast_request_response_channel_closed() {
-        let (_client_ws, _server_ws) = ws_raw_pair().await;
-        let closing = CancellationToken::new();
-
-        let (high_prio_tx, _high_prio_rx) = mpsc::channel(10);
-        let (bulk_tx, _bulk_rx) = mpsc::channel(10);
-        let (_incoming_tx, incoming_rx) = mpsc::channel(10);
-
-        let tracker = Arc::new(RequestTracker::new());
-
-        let handle = PeerHandle {
-            send_high_prio: high_prio_tx,
-            send_bulk: bulk_tx,
-            incoming: incoming_rx,
-            closing: closing.clone(),
-            remote_addr: "127.0.0.1:9999".to_string(),
-            routing_addr: Vec::new(),
-            origin_address: None,
-            identity: Arc::new(std::sync::Mutex::new((None, false))),
-            features: PeerFeatureFlags::empty(),
-            version: "2.2".to_string(),
-            request_tracker: Some(tracker.clone()),
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            _read_handle: tokio::spawn(async {}),
-            _write_handle: tokio::spawn(async {}),
-            _keepalive_handle: tokio::spawn(async {}),
-        };
-
-        // Spawn the request, then cancel it from the tracker side
-        // to simulate a dropped sender (e.g. peer disconnect cleanup).
-        let tracker_clone = tracker.clone();
-        let topics = Topics::from_vec(vec![Topic::new("q", b"test".to_vec())]);
-        let request_handle =
-            tokio::spawn(async move { handle.request(Tag::UniEnsBlockReq, topics).await });
-
-        // Wait briefly for the request to be registered, then cancel it.
-        tokio::task::yield_now().await;
-
-        // There should be exactly one pending request.
-        assert_eq!(tracker_clone.pending_count().await, 1);
-
-        // Get the hash from the tracker by preparing and cancelling.
-        // Instead, just cancel all pending by dropping the tracker state.
-        // We can't easily get the hash, so we cancel by index. The simplest
-        // way is to cancel the pending request which drops the sender.
-        // Since we can't know the hash, use the closing token instead.
-        closing.cancel();
-
-        let result = tokio::time::timeout(Duration::from_secs(2), request_handle)
-            .await
-            .expect("timeout waiting for request")
-            .expect("request task panicked");
-
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(
-            matches!(err, PeerError::ConnectionClosed),
-            "expected ConnectionClosed, got: {err}"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // UnicastPeer: request() returns ConnectionClosed when peer closes
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn unicast_request_peer_closing() {
-        let (_client_ws, _server_ws) = ws_raw_pair().await;
-        let closing = CancellationToken::new();
-
-        let (high_prio_tx, _high_prio_rx) = mpsc::channel(10);
-        let (bulk_tx, _bulk_rx) = mpsc::channel(10);
-        let (_incoming_tx, incoming_rx) = mpsc::channel(10);
-
-        let tracker = Arc::new(RequestTracker::new());
-
-        let handle = PeerHandle {
-            send_high_prio: high_prio_tx,
-            send_bulk: bulk_tx,
-            incoming: incoming_rx,
-            closing: closing.clone(),
-            remote_addr: "127.0.0.1:9999".to_string(),
-            routing_addr: Vec::new(),
-            origin_address: None,
-            identity: Arc::new(std::sync::Mutex::new((None, false))),
-            features: PeerFeatureFlags::empty(),
-            version: "2.2".to_string(),
-            request_tracker: Some(tracker.clone()),
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            _read_handle: tokio::spawn(async {}),
-            _write_handle: tokio::spawn(async {}),
-            _keepalive_handle: tokio::spawn(async {}),
-        };
-
-        // Cancel immediately so the request observes the closing signal.
-        closing.cancel();
-
-        let topics = Topics::from_vec(vec![Topic::new("q", b"test".to_vec())]);
-        let result = handle.request(Tag::UniEnsBlockReq, topics).await;
-
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(
-            matches!(err, PeerError::ConnectionClosed),
-            "expected ConnectionClosed, got: {err}"
-        );
-
-        // The pending request should have been cleaned up.
-        assert_eq!(tracker.pending_count().await, 0);
-    }
-
-    // -----------------------------------------------------------------------
-    // UnicastPeer: request_with_timeout() honors a per-call override,
-    // independent of the connection's own (much longer) default, and does
-    // not leak RequestTracker state on expiry (issue #1292).
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn unicast_request_with_timeout_overrides_connection_default_without_leaking() {
-        let (_client_ws, _server_ws) = ws_raw_pair().await;
-        let closing = CancellationToken::new();
-
-        // Nobody ever reads `_bulk_rx`, but it stays alive so `try_send`
-        // below succeeds (a dropped receiver would fail the send for an
-        // unrelated reason before the timeout logic is even exercised).
-        let (high_prio_tx, _high_prio_rx) = mpsc::channel(10);
-        let (bulk_tx, _bulk_rx) = mpsc::channel(10);
-        let (_incoming_tx, incoming_rx) = mpsc::channel(10);
-
-        let tracker = Arc::new(RequestTracker::new());
-
-        let handle = PeerHandle {
-            send_high_prio: high_prio_tx,
-            send_bulk: bulk_tx,
-            incoming: incoming_rx,
-            closing: closing.clone(),
-            remote_addr: "127.0.0.1:9999".to_string(),
-            routing_addr: Vec::new(),
-            origin_address: None,
-            identity: Arc::new(std::sync::Mutex::new((None, false))),
-            features: PeerFeatureFlags::empty(),
-            version: "2.2".to_string(),
-            request_tracker: Some(tracker.clone()),
-            // Connection-level default is the generous 60s fallback.
-            // Nothing ever replies on this connection, so a plain
-            // request() call would hang for the full 60s. The catchup
-            // gossip block-fetch path (go: `context.WithTimeout(ctx,
-            // CatchupGossipBlockFetchTimeoutSec)` in
-            // catchup/universalFetcher.go's getBlockBytes) needs a much
-            // tighter, per-call-scoped bound instead.
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            _read_handle: tokio::spawn(async {}),
-            _write_handle: tokio::spawn(async {}),
-            _keepalive_handle: tokio::spawn(async {}),
-        };
-
-        let topics = Topics::from_vec(vec![Topic::new("q", b"test".to_vec())]);
-
-        // Bound the whole test itself well under the connection's 60s
-        // default: if request_with_timeout regressed to using
-        // `self.request_timeout` instead of the supplied override, this
-        // outer timeout fires first and fails the test with a clear
-        // message rather than hanging.
-        let result = tokio::time::timeout(
-            Duration::from_secs(2),
-            handle.request_with_timeout(Tag::UniEnsBlockReq, topics, Duration::from_millis(50)),
-        )
-        .await
-        .expect(
-            "request_with_timeout must honor its own short timeout, \
-             not fall back to the connection's 60s default",
-        );
-
-        assert!(
-            matches!(result, Err(PeerError::RequestTimeout)),
-            "expected RequestTimeout, got: {result:?}"
-        );
-
-        // Leak-safety: the pending RequestTracker entry registered by
-        // prepare_request() must be cancelled on timeout, exactly like
-        // request()'s own timeout branch does — otherwise every timed-out
-        // catchup gossip block-fetch would permanently grow the tracker's
-        // pending map.
-        assert_eq!(tracker.pending_count().await, 0);
-
-        closing.cancel();
-    }
-
-    // -----------------------------------------------------------------------
-    // Peer trait: get_address, get_connection_latency, routing_addr
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn peer_handle_peer_trait_methods() {
-        let (_client_ws, _server_ws) = ws_raw_pair().await;
-        let closing = CancellationToken::new();
-
-        let (high_prio_tx, _high_prio_rx) = mpsc::channel(10);
-        let (bulk_tx, _bulk_rx) = mpsc::channel(10);
-        let (_incoming_tx, incoming_rx) = mpsc::channel(10);
-
-        let handle = PeerHandle {
-            send_high_prio: high_prio_tx,
-            send_bulk: bulk_tx,
-            incoming: incoming_rx,
-            closing: closing.clone(),
-            remote_addr: "10.0.0.1:4160".to_string(),
-            routing_addr: vec![10, 0, 0, 1],
-            origin_address: None,
-            identity: Arc::new(std::sync::Mutex::new((None, false))),
-            features: PeerFeatureFlags::empty(),
-            version: "2.2".to_string(),
-            request_tracker: None,
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            _read_handle: tokio::spawn(async {}),
-            _write_handle: tokio::spawn(async {}),
-            _keepalive_handle: tokio::spawn(async {}),
-        };
-
-        // Test Peer trait methods.
-        assert_eq!(handle.get_address(), "10.0.0.1:4160");
-        assert_eq!(handle.get_connection_latency(), Duration::ZERO);
-        assert_eq!(handle.routing_addr(), &[10, 0, 0, 1]);
-
-        closing.cancel();
     }
 
     // -----------------------------------------------------------------------
@@ -5426,161 +2486,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_command_compresses_agreement_vote_stateless() {
-        let (client_ws, server_ws) = ws_raw_pair().await;
-        let (mut sink, _client_stream) = client_ws.split();
-        let (_server_sink, mut server_stream) = server_ws.split();
-
-        let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-        let raw_vote = sample_vote_msgpack(1000);
-
-        let msg = OutgoingMessage::new(Tag::AgreementVote, raw_vote.clone());
-        let cmd = WriteCommand::Data(SendMessage {
-            msg,
-            enqueued: Instant::now(),
-            on_release: None,
-        });
-
-        // Stateless-only: COMPRESSED_VOTE_VPACK negotiated, no stateful tier.
-        let features = PeerFeatureFlags::COMPRESSED_VOTE_VPACK;
-        let result = process_write_command(
-            cmd,
-            &mut sink,
-            &send_message_tags,
-            "test",
-            features,
-            &None,
-            0, // vote_table_size = 0 → stateful disabled
-            &Arc::new(AtomicBool::new(false)),
-            &mut None,
-            &None,
-        )
-        .await;
-        assert!(result.is_ok());
-
-        let received = server_stream.next().await.unwrap().unwrap();
-        match received {
-            WsMessage::Binary(data) => {
-                let (tag, payload) = decode_frame(&data).unwrap();
-                // Stateless-only compression keeps the AV tag.
-                assert_eq!(tag, Tag::AgreementVote);
-                assert_ne!(
-                    payload, raw_vote,
-                    "vpack should have compressed the payload"
-                );
-                let decompressed = vpack::decompress_vote(payload).unwrap();
-                assert_eq!(decompressed, raw_vote);
-            }
-            other => panic!("expected binary message, got: {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn write_command_compresses_agreement_vote_stateful() {
-        let (client_ws, server_ws) = ws_raw_pair().await;
-        let (mut sink, _client_stream) = client_ws.split();
-        let (_server_sink, mut server_stream) = server_ws.split();
-
-        let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-        let raw_vote = sample_vote_msgpack(2000);
-
-        let msg = OutgoingMessage::new(Tag::AgreementVote, raw_vote.clone());
-        let cmd = WriteCommand::Data(SendMessage {
-            msg,
-            enqueued: Instant::now(),
-            on_release: None,
-        });
-
-        let features = PeerFeatureFlags::COMPRESSED_VOTE_VPACK
-            | PeerFeatureFlags::COMPRESSED_VOTE_VPACK_STATEFUL_16;
-        let stateful_enabled = Arc::new(AtomicBool::new(true));
-        let mut encoder: Option<StatefulEncoder> = None;
-        let result = process_write_command(
-            cmd,
-            &mut sink,
-            &send_message_tags,
-            "test",
-            features,
-            &None,
-            16, // negotiated stateful table size
-            &stateful_enabled,
-            &mut encoder,
-            &None,
-        )
-        .await;
-        assert!(result.is_ok());
-        assert!(
-            encoder.is_some(),
-            "stateful encoder should have been lazily initialized"
-        );
-        assert!(stateful_enabled.load(Ordering::Acquire));
-
-        let received = server_stream.next().await.unwrap().unwrap();
-        match received {
-            WsMessage::Binary(data) => {
-                let (tag, payload) = decode_frame(&data).unwrap();
-                // Stateful compression re-tags the frame to VP.
-                assert_eq!(tag, Tag::VotePacked);
-                let mut dec = StatefulDecoder::new(16).unwrap();
-                let stateless = dec.decompress(payload).unwrap();
-                let decompressed = vpack::decompress_vote(&stateless).unwrap();
-                assert_eq!(decompressed, raw_vote);
-            }
-            other => panic!("expected binary message, got: {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn write_command_skips_compression_without_negotiated_feature() {
-        let (client_ws, server_ws) = ws_raw_pair().await;
-        let (mut sink, _client_stream) = client_ws.split();
-        let (_server_sink, mut server_stream) = server_ws.split();
-
-        let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
-        let raw_vote = sample_vote_msgpack(3000);
-
-        let msg = OutgoingMessage::new(Tag::AgreementVote, raw_vote.clone());
-        let cmd = WriteCommand::Data(SendMessage {
-            msg,
-            enqueued: Instant::now(),
-            on_release: None,
-        });
-
-        // No COMPRESSED_VOTE_VPACK bit negotiated — must send plain AV.
-        let result = process_write_command(
-            cmd,
-            &mut sink,
-            &send_message_tags,
-            "test",
-            PeerFeatureFlags::empty(),
-            &None,
-            0,
-            &Arc::new(AtomicBool::new(false)),
-            &mut None,
-            &None,
-        )
-        .await;
-        assert!(result.is_ok());
-
-        let received = server_stream.next().await.unwrap().unwrap();
-        match received {
-            WsMessage::Binary(data) => {
-                let (tag, payload) = decode_frame(&data).unwrap();
-                assert_eq!(tag, Tag::AgreementVote);
-                assert_eq!(payload, raw_vote, "must send the raw, uncompressed vote");
-            }
-            other => panic!("expected binary message, got: {other:?}"),
-        }
-    }
-
-    #[tokio::test]
     async fn read_loop_decompresses_stateless_agreement_vote() {
         let (client_ws, server_ws) = ws_raw_pair().await;
         let (_client_sink, client_stream) = client_ws.split();
         let (mut server_sink, _server_stream) = server_ws.split();
 
         let (incoming_tx, mut incoming_rx) = mpsc::channel(10);
-        let (high_prio_tx, _high_prio_rx) = mpsc::channel(10);
+        let (queues, _messages) = send_queues();
         let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
         let last_packet_time = Arc::new(RwLock::new(Instant::now()));
         let closing = CancellationToken::new();
@@ -5592,7 +2504,7 @@ mod tests {
         let _read_task = tokio::spawn(read_loop(
             client_stream,
             incoming_tx,
-            high_prio_tx,
+            queues,
             send_message_tags,
             last_packet_time,
             closing_clone,
@@ -5630,7 +2542,7 @@ mod tests {
         let (mut server_sink, _server_stream) = server_ws.split();
 
         let (incoming_tx, mut incoming_rx) = mpsc::channel(10);
-        let (high_prio_tx, _high_prio_rx) = mpsc::channel(10);
+        let (queues, _messages) = send_queues();
         let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
         let last_packet_time = Arc::new(RwLock::new(Instant::now()));
         let closing = CancellationToken::new();
@@ -5648,7 +2560,7 @@ mod tests {
         let _read_task = tokio::spawn(read_loop(
             client_stream,
             incoming_tx,
-            high_prio_tx,
+            queues,
             send_message_tags,
             last_packet_time,
             closing_clone,
@@ -5700,7 +2612,7 @@ mod tests {
         let (mut server_sink, _server_stream) = server_ws.split();
 
         let (incoming_tx, mut incoming_rx) = mpsc::channel(10);
-        let (high_prio_tx, _high_prio_rx) = mpsc::channel(10);
+        let (queues, _messages) = send_queues();
         let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
         let last_packet_time = Arc::new(RwLock::new(Instant::now()));
         let closing = CancellationToken::new();
@@ -5716,7 +2628,7 @@ mod tests {
         let _read_task = tokio::spawn(read_loop(
             client_stream,
             incoming_tx,
-            high_prio_tx,
+            queues,
             send_message_tags,
             last_packet_time,
             closing_clone,
@@ -5768,7 +2680,7 @@ mod tests {
         let (mut server_sink, _server_stream) = server_ws.split();
 
         let (incoming_tx, mut incoming_rx) = mpsc::channel(10);
-        let (high_prio_tx, _high_prio_rx) = mpsc::channel(10);
+        let (queues, _messages) = send_queues();
         let send_message_tags = Arc::new(RwLock::new(default_send_message_tags()));
         let last_packet_time = Arc::new(RwLock::new(Instant::now()));
         let closing = CancellationToken::new();
@@ -5782,7 +2694,7 @@ mod tests {
         let _read_task = tokio::spawn(read_loop(
             client_stream,
             incoming_tx,
-            high_prio_tx,
+            queues,
             send_message_tags,
             last_packet_time,
             closing_clone,
@@ -5836,52 +2748,5 @@ mod tests {
         assert!(!identity_already_verified(&slot));
         slot.lock().unwrap().1 = true;
         assert!(identity_already_verified(&slot));
-    }
-
-    /// go `innerBroadcast` computes a digest only for broadcast messages (unicast
-    /// writes carry a zero digest): a peer's skip for the bytes of a large
-    /// broadcast tag suppresses the send, a large unicast response with the same
-    /// bytes is still delivered.
-    #[test]
-    fn outgoing_filter_suppresses_broadcast_tags_only() {
-        let filter = Arc::new(MessageFilter::new(3, 128));
-        let payload = vec![7u8; MESSAGE_FILTER_SIZE];
-        for tag in [Tag::VoteBundle, Tag::TopicMsgResp, Tag::UniEnsBlockReq] {
-            filter.check_digest(&generate_message_digest(&tag, &payload), true, false);
-        }
-        let of = Some(filter);
-        let suppresses = |tag| outgoing_filter_suppresses(&tag, &payload, &of);
-        assert!(suppresses(Tag::VoteBundle));
-        assert!(!suppresses(Tag::TopicMsgResp));
-        assert!(!suppresses(Tag::UniEnsBlockReq));
-        assert!(!suppresses(Tag::MsgDigestSkip));
-    }
-
-    /// go `CloseWithMessage(.., now + peerDisconnectionAckDuration)` (#2612): a
-    /// peer that does not read must not hold the close frame; the write loop
-    /// gives up and drops the socket once the acknowledgement deadline passes.
-    #[tokio::test(start_paused = true)]
-    async fn close_frame_write_is_bounded_by_the_disconnection_ack_duration() {
-        let (sink, _stream) = BlockedWsHalf.split();
-        let (_high_tx, high_rx) = mpsc::channel::<WriteCommand>(10);
-        let (_bulk_tx, bulk_rx) = mpsc::channel::<WriteCommand>(10);
-        let closing = CancellationToken::new();
-        let write_task = tokio::spawn(write_loop(
-            sink,
-            high_rx,
-            bulk_rx,
-            Arc::new(RwLock::new(default_send_message_tags())),
-            closing.clone(),
-            "test".to_string(),
-            PeerFeatureFlags::empty(),
-            None,
-            Arc::new(AtomicBool::new(false)),
-            None,
-        ));
-        let started = tokio::time::Instant::now();
-        closing.cancel();
-        write_task.await.unwrap();
-        assert_eq!(started.elapsed(), PEER_DISCONNECTION_ACK_DURATION);
-        assert_eq!(PEER_DISCONNECTION_ACK_DURATION, Duration::from_secs(5));
     }
 }

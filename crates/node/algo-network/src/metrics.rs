@@ -290,6 +290,10 @@ pub struct NetworkTagMetrics {
     /// gossipsub.
     pub p2p: TrafficMetrics,
     gossipsub: GossipsubMetrics,
+    /// go `outgoingNetworkMessageFilteredOutTotal`.
+    filtered_out: AtomicU64,
+    /// go `outgoingNetworkMessageFilteredOutBytesTotal`.
+    filtered_out_bytes: AtomicU64,
     /// go `networkPrioResponseRepeated`.
     prio_response_repeated: AtomicU64,
     /// go `networkPeerIdentityDisconnect`.
@@ -330,6 +334,13 @@ impl NetworkTagMetrics {
     /// Count a gossipsub transaction that the validator ignored.
     pub fn record_gossip_ignored(&self) {
         add(&self.gossipsub.ignored, 1);
+    }
+
+    /// Count a message of `len` bytes, with its tag, that is not sent to a peer
+    /// that has it.
+    pub fn record_filtered_out(&self, len: u64) {
+        add(&self.filtered_out, 1);
+        add(&self.filtered_out_bytes, len);
     }
 
     /// Count an `NP` message that was ignored because its peer had already sent
@@ -402,6 +413,16 @@ impl NetworkTagMetrics {
                 &self.prio_response_repeated,
                 "algod_network_prio_response_repeated_total",
                 "number of priority responses ignored because the peer had already sent one",
+            ),
+            (
+                &self.filtered_out,
+                "algod_outgoing_network_message_filtered_out_total",
+                "Total number of messages that were not sent per peer request",
+            ),
+            (
+                &self.filtered_out_bytes,
+                "algod_outgoing_network_message_filtered_out_bytes_total",
+                "Total number of bytes saved by not sending messages that were asked not to be sent by peer",
             ),
             (
                 &gossipsub.delivered,
@@ -522,7 +543,7 @@ mod tests {
             "algod_network_rx_handle_countbytag",
             "algod_network_rx_handle_microsbytag",
         ];
-        const TO_DO: [&str; 30] = [
+        const TO_DO: [&str; 28] = [
             "algod_broadcasts_dropped_total",
             "algod_network_broadcast_queue_full_total",
             "algod_network_broadcast_queue_micros_total",
@@ -550,8 +571,6 @@ mod tests {
             "algod_network_vpack_compression_errors_total",
             "algod_network_vpack_decompression_errors_total",
             "algod_network_vpack_uncompressed_bytes_sent_total",
-            "algod_outgoing_network_message_filtered_out_bytes_total",
-            "algod_outgoing_network_message_filtered_out_total",
             "algod_peer_broadcast_dropped_total",
         ];
         let go: std::collections::BTreeSet<_> =
