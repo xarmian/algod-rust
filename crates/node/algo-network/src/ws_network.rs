@@ -2858,36 +2858,35 @@ impl WebsocketNetwork {
             tasks.push(moi_task);
         }
 
-        // Start the broadcast thread if relay mode is active.
-        if self.effective_relay_messages() {
-            let peers_ref = Arc::clone(&self.peers);
-            let peers_fn = move || {
-                // Use try_read to avoid blocking the broadcast thread.
-                match peers_ref.try_read() {
-                    Ok(peers) => broadcast_peers(&peers),
-                    Err(_) => Vec::new(),
-                }
-            };
-
-            let bt = BroadcastThread::start(
-                peers_fn,
-                self.config.broadcast_connections_limit,
-                self.cancel.clone(),
-            );
-
-            {
-                let mut guard = self
-                    .broadcast_thread
-                    .lock()
-                    .expect("broadcast_thread lock poisoned");
-                *guard = Some(bt);
+        // Sends what is relayed, and what a handler wants to be sent on, which a
+        // node that is no relay does too (go `messageHandlerThread`).
+        let peers_ref = Arc::clone(&self.peers);
+        let peers_fn = move || {
+            // Use try_read to avoid blocking the broadcast thread.
+            match peers_ref.try_read() {
+                Ok(peers) => broadcast_peers(&peers),
+                Err(_) => Vec::new(),
             }
+        };
 
-            tracing::info!(
-                limit = self.config.broadcast_connections_limit,
-                "broadcast thread started (relay mode)"
-            );
+        let bt = BroadcastThread::start(
+            peers_fn,
+            self.config.broadcast_connections_limit,
+            self.cancel.clone(),
+        );
+
+        {
+            let mut guard = self
+                .broadcast_thread
+                .lock()
+                .expect("broadcast_thread lock poisoned");
+            *guard = Some(bt);
         }
+
+        tracing::info!(
+            limit = self.config.broadcast_connections_limit,
+            "broadcast thread started"
+        );
 
         // Start the relay server if configured.
         self.start_relay_server().await?;

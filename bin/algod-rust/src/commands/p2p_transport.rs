@@ -762,6 +762,11 @@ fn spawn_ws_peer(
                         tracing::debug!(%peer_id, %error, "P2P response dropped");
                     }
                 }
+                if out.action == ForwardingPolicy::Broadcast {
+                    // what goes by topic is sent on by gossipsub
+                    let data = &request_payload_for_hash;
+                    broadcast_to_streams(&stream_manager_for_routing, tag, data, Some(peer_id));
+                }
                 if out.action == ForwardingPolicy::Disconnect {
                     tracing::info!(%peer_id, %tag, "the handler disconnects the P2P peer");
                     break;
@@ -4440,16 +4445,17 @@ mod tests {
         stream
     }
 
-    /// Asks for the peer of a `VB` message "bad" to be dropped, and records the
-    /// others.
+    /// Asks for the peer of a `VB` message "bad" to be dropped and for "pass on"
+    /// to be sent to the others, and records the messages.
     struct DropBad(mpsc::UnboundedSender<Vec<u8>>);
 
     #[async_trait]
     impl algo_network::handler::MessageHandler for DropBad {
         async fn handle(&self, msg: IncomingMessage) -> algo_network::OutgoingMessage {
-            let action = match msg.data == b"bad" {
-                true => ForwardingPolicy::Disconnect,
-                false => ForwardingPolicy::Ignore,
+            let action = match &msg.data[..] {
+                b"bad" => ForwardingPolicy::Disconnect,
+                b"pass on" => ForwardingPolicy::Broadcast,
+                _ => ForwardingPolicy::Ignore,
             };
             let _ = self.0.send(msg.data);
             algo_network::OutgoingMessage {
@@ -4561,7 +4567,8 @@ mod tests {
     }
 
     /// go `messageHandlerThread`, `sendRelayFilterMessage`: the other peers are
-    /// told which large messages this node has.
+    /// told which large messages this node has, and get what a handler wants
+    /// to be sent on.
     #[tokio::test]
     async fn stream_peers_are_told_which_large_messages_we_have() {
         for filter in [Some((3, 128)), None] {
@@ -4589,7 +4596,12 @@ mod tests {
 
             let (small, large) = ([1; 4999], [2; 5000]);
             let proposal = algo_network::zstd_compress(&large).unwrap();
-            for (tag, data) in [("VB", &small[..]), ("PP", &proposal), ("VB", &large)] {
+            for (tag, data) in [
+                ("VB", &small[..]),
+                ("PP", &proposal),
+                ("VB", &large),
+                ("VB", b"pass on"),
+            ] {
                 let body = [tag.as_bytes(), data].concat();
                 write_frame(&mut from, &body).await.unwrap();
                 received.recv().await.unwrap();
@@ -4604,10 +4616,10 @@ mod tests {
             listener.stream_broadcast(Tag::VoteBundle, b"last", None);
 
             let digest = |tag| [b"MS", &generate_message_digest(&tag, &large)[..]].concat();
-            let mut want = vec![b"VBlast".to_vec()];
+            let mut want = vec![b"VBpass on".to_vec(), b"VBlast".to_vec()];
             if filter.is_some() {
-                want.insert(0, digest(Tag::ProposalPayload));
                 want.insert(0, digest(Tag::VoteBundle));
+                want.insert(2, digest(Tag::ProposalPayload));
             }
             for want in want {
                 let limit = Duration::from_secs(10);
