@@ -42,23 +42,17 @@
 //! Because algod-rust's ledger backends (`LedgerState`, `SqliteLedger`) hold
 //! only the *current* committed state (no historical per-round *aggregate*
 //! online-set snapshots), the snapshot must be taken synchronously, in the
-//! same call that applies the snapshot round's block -- there is no cheap
-//! way to later reconstruct "the full online set as of round r" after round
-//! r+1 has been applied (it would require scanning every address's history
-//! rather than one aggregate query). This differs from go's
+//! same call that applies the snapshot round's block. This differs from go's
 //! `votersTracker.loadTree`, which spawns a background goroutine
 //! (`VotersForStateProof` blocks on its completion); algod-rust does the
 //! equivalent work inline, which is fine at the actual sizes involved
 //! (`StateProofTopVoters` truncates the tree to at most 1024 participants).
 //!
-//! This is now a narrower claim than it used to be: since issue #960,
-//! `SqliteLedger::commit_block` appends a genuine per-round `onlineaccounts`
-//! history row for every touched *individual* address (not just catchpoint
-//! import), so a single address's online status/balance as of an old round
-//! *is* answerable via `get_online_account_at_round`. What's still missing
-//! is an efficient index over "every address online as of round r" -- this
-//! module's synchronous full-participant-array snapshot remains the right
-//! tool for that specific query.
+//! A ledger that is restored from a catchpoint file has not applied the block
+//! of the last snapshot round. When it is opened, the voters of such a round
+//! are taken from the online account history of the file, as go's
+//! `votersTracker.loadFromDisk` does on every start
+//! (`SqliteLedger::restore_voters`, issue #2930).
 //!
 //! # Full participant retention (issue #912)
 //!
@@ -330,11 +324,25 @@ pub fn record_voters_snapshot<L: LedgerStore>(
         return Ok(());
     }
 
+    let accounts = store.online_accounts();
+    put_voters_of(store, round, &accounts, rewards_level, params)
+}
+
+/// go's `VotersForRound.LoadTree`: the voters of the snapshot round `round`,
+/// of which `accounts` are all the online accounts.
+pub(crate) fn put_voters_of<L: LedgerStore>(
+    store: &mut L,
+    round: u64,
+    accounts: &[(algo_types::Address, AccountData)],
+    rewards_level: u64,
+    params: &ConsensusParams,
+) -> Result<(), AlgoError> {
     // The round whose voting participants this snapshot will serve --
     // go's `stateProofRound := r + lookback + interval` (`LoadTree`).
-    let vote_rnd = round.saturating_add(lookback).saturating_add(interval);
+    let vote_rnd = round
+        .saturating_add(params.state_proof_voters_lookback)
+        .saturating_add(params.state_proof_interval);
 
-    let accounts = store.online_accounts();
     let candidates: Vec<OnlineAccountCandidate> = accounts
         .iter()
         .map(|(addr, acct)| to_candidate(*addr, acct))
@@ -354,14 +362,13 @@ pub fn record_voters_snapshot<L: LedgerStore>(
     // total (go's `onlineTotalsEx`), not the sum of the *selected* top-N
     // participants -- see this module's `total_online_stake` doc comment.
     let total_weight = total_online_stake(
-        &accounts,
+        accounts,
         rewards_level,
         vote_rnd,
         params.exclude_expired_circulation,
         params.state_proof_exclude_total_weight_with_rewards,
     )?;
 
-    store.put_voters_snapshot(round, root, total_weight)?;
     // Full, address-tagged participant array (issue #912, extended by
     // issue #814 to carry each participant's address): persisted alongside
     // the compact commitment above, at the same round key, so a
@@ -374,7 +381,9 @@ pub fn record_voters_snapshot<L: LedgerStore>(
         .map(|c| c.address)
         .zip(participants)
         .collect();
-    store.put_voters_participants(round, &addressed)
+    store.put_voters_participants(round, &addressed)?;
+    // Last, as a round that has it is complete (`restore_voters`).
+    store.put_voters_snapshot(round, root, total_weight)
 }
 
 /// Prune voters snapshots no longer needed, given the block just applied at

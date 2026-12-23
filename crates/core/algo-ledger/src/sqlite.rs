@@ -515,6 +515,47 @@ pub(crate) fn online_circulation(
     }
 }
 
+/// The rewards level and the protocol of `round`.
+fn level_and_protocol(c: &Connection, round: u64) -> Result<(u64, String), AlgoError> {
+    match online_round_params(c, round)? {
+        Some((_, level, proto)) if !proto.is_empty() => Ok((level, proto)),
+        // The block they are taken from has them too.
+        _ => {
+            let hdr: Vec<u8> = c
+                .prepare_cached("SELECT hdrdata FROM blockdb.blocks WHERE rnd = ?1")
+                .and_then(|mut s| s.query_row(params![round as i64], |row| row.get(0)))
+                .map_err(|e| AlgoError::Ledger {
+                    message: format!("online circulation: header of round {round}: {e}"),
+                })?;
+            let hdr = BlockHeader::decode_from_bytes(&hdr)?;
+            Ok((hdr.rewards_level, hdr.current_protocol))
+        }
+    }
+}
+
+/// Every account online at `round`, from the history (go `AccountsOnlineTop`,
+/// without its limit).
+fn online_accounts_at(
+    c: &Connection,
+    round: u64,
+) -> Result<Vec<(Address, AccountData)>, AlgoError> {
+    // SQLite takes `data` from the row with the greatest `updround`.
+    let mut stmt = c
+        .prepare(
+            "SELECT address, data, MAX(updround) FROM onlineaccounts WHERE updround <= ?1 \
+             GROUP BY address HAVING normalizedonlinebalance > 0",
+        )
+        .map_err(tracker_error)?;
+    let mut rows = stmt.query(params![round as i64]).map_err(tracker_error)?;
+    let mut accounts = Vec::new();
+    while let Some(row) = rows.next().map_err(tracker_error)? {
+        let address = Address(row.get(0).map_err(tracker_error)?);
+        let data: Vec<u8> = row.get(1).map_err(tracker_error)?;
+        accounts.push((address, decode_online_account_data(&data)?));
+    }
+    Ok(accounts)
+}
+
 /// `total`, the online stake of `round`, without that of accounts whose keys
 /// end before `vote_rnd`, if the protocol of `round` excludes it. go excludes
 /// nothing from round 0, whose balances are used for the first rounds.
@@ -527,20 +568,7 @@ fn exclude_expired(
     if round == 0 {
         return Ok(total);
     }
-    let (level, proto) = match online_round_params(c, round)? {
-        Some((_, level, proto)) if !proto.is_empty() => (level, proto),
-        // The block they are taken from has them too.
-        _ => {
-            let hdr: Vec<u8> = c
-                .prepare_cached("SELECT hdrdata FROM blockdb.blocks WHERE rnd = ?1")
-                .and_then(|mut s| s.query_row(params![round as i64], |row| row.get(0)))
-                .map_err(|e| AlgoError::Ledger {
-                    message: format!("online circulation: header of round {round}: {e}"),
-                })?;
-            let hdr = BlockHeader::decode_from_bytes(&hdr)?;
-            (hdr.rewards_level, hdr.current_protocol)
-        }
-    };
+    let (level, proto) = level_and_protocol(c, round)?;
     let params = algo_types::consensus::consensus_params_for_version(&proto);
     if !params.is_some_and(|p| p.exclude_expired_circulation) {
         return Ok(total);
@@ -2677,7 +2705,10 @@ impl SqliteLedger {
     /// stake 0. From balance round `tip` on, rows are real and the checks decide
     /// normally. Marker value 0 means nothing was synthesized (a fresh or
     /// catchpoint-imported database).
-    pub fn upgrade_legacy_online_history(&self) -> Result<(), AlgoError> {
+    ///
+    /// The voters for state proofs that the database does not have yet are
+    /// taken from the history then ([`Self::restore_voters`]).
+    pub fn upgrade_legacy_online_history(&mut self) -> Result<(), AlgoError> {
         if self
             .online_history_checked
             .load(std::sync::atomic::Ordering::Acquire)
@@ -2685,8 +2716,64 @@ impl SqliteLedger {
             return Ok(());
         }
         self.backfill_legacy_online_history()?;
+        self.restore_voters()?;
         self.online_history_checked
             .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    /// go `votersTracker.loadFromDisk`: a ledger that is restored from a
+    /// catchpoint file did not apply the blocks of the rounds in the file's
+    /// history, so the voters for state proofs of these rounds are made from
+    /// that history (issue #2930), if the proof is still expected. As in go, a
+    /// round of which they cannot be made is only logged.
+    fn restore_voters(&mut self) -> Result<(), AlgoError> {
+        let rounds: Vec<i64> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT rnd FROM onlineroundparamstail \
+                     WHERE rnd NOT IN (SELECT round FROM votersnapshot)",
+                )
+                .map_err(tracker_error)?;
+            let rows = stmt
+                .query_map([], |row| row.get(0))
+                .map_err(tracker_error)?;
+            rows.collect::<Result<_, _>>().map_err(tracker_error)?
+        };
+        let latest = self.current_round.0;
+        let next_proof = match self.get_block_header_data(latest)? {
+            Some(hdr) => crate::block_header::state_proof_next_round(
+                &BlockHeader::decode_from_bytes(&hdr)?.state_proof_tracking,
+            ),
+            None => 0,
+        };
+        for round in rounds.into_iter().map(|round| round as u64) {
+            let made = level_and_protocol(&self.conn, round).and_then(|(level, proto)| {
+                let params = algo_types::consensus::consensus_params_for_version(&proto);
+                let Some(params) = params.filter(|p| {
+                    let (lookback, interval) =
+                        (p.state_proof_voters_lookback, p.state_proof_interval);
+                    let oldest = crate::voters_tracker::get_oldest_expected_state_proof(
+                        latest,
+                        next_proof,
+                        interval,
+                        p.state_proof_max_recovery_intervals,
+                    );
+                    crate::voters_tracker::is_voters_round(round, lookback, interval)
+                        && !crate::voters_tracker::should_remove_voters_snapshot(
+                            round, oldest, lookback, interval,
+                        )
+                }) else {
+                    return Ok(());
+                };
+                let accounts = online_accounts_at(&self.conn, round)?;
+                crate::voters_tracker::put_voters_of(self, round, &accounts, level, &params)
+            });
+            if let Err(e) = made {
+                tracing::warn!("the voters of round {round} could not be restored: {e}");
+            }
+        }
         Ok(())
     }
 
@@ -17328,7 +17415,7 @@ mod tests {
         let holder = Connection::open(tracker_path_for_prefix(&prefix)).unwrap();
         holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
         let started = std::time::Instant::now();
-        let ledger =
+        let mut ledger =
             SqliteLedger::open_with_prefix(&prefix).expect("open must not need the write lock");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
@@ -17379,7 +17466,7 @@ mod tests {
         let prefix = dir.path().join("ledger");
         let (x, z) = legacy_ledger_with_quiet_new_account(&prefix);
 
-        let ledger = SqliteLedger::open_with_prefix(&prefix).unwrap();
+        let mut ledger = SqliteLedger::open_with_prefix(&prefix).unwrap();
         ledger.upgrade_legacy_online_history().unwrap();
         assert_eq!(ledger.current_round().0, 400);
         assert_eq!(
@@ -17456,7 +17543,7 @@ mod tests {
     #[test]
     fn fresh_database_has_no_uncertain_history() {
         let dir = tempfile::tempdir().unwrap();
-        let ledger = SqliteLedger::open_with_prefix(&dir.path().join("ledger")).unwrap();
+        let mut ledger = SqliteLedger::open_with_prefix(&dir.path().join("ledger")).unwrap();
         ledger.upgrade_legacy_online_history().unwrap();
         let marker: i64 = ledger
             .conn
