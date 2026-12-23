@@ -213,18 +213,6 @@ pub enum PeerError {
     #[error("send buffer full")]
     SendBufferFull,
 
-    /// A read from the WebSocket returned an error.
-    #[error("read error: {0}")]
-    ReadError(String),
-
-    /// A write to the WebSocket returned an error.
-    #[error("write error: {0}")]
-    WriteError(String),
-
-    /// The peer did not send a keepalive/ping within the expected interval.
-    #[error("keepalive timeout")]
-    KeepaliveTimeout,
-
     /// The connection was closed by the remote peer.
     #[error("connection closed by remote")]
     ConnectionClosed,
@@ -240,10 +228,6 @@ pub enum PeerError {
     /// No request tracker is configured on this peer.
     #[error("no request tracker configured")]
     NoRequestTracker,
-
-    /// Tungstenite-level error on an active connection.
-    #[error("WebSocket error: {0}")]
-    Tungstenite(#[from] tokio_tungstenite::tungstenite::Error),
 }
 
 // ---------------------------------------------------------------------------

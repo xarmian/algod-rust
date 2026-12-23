@@ -52,6 +52,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::frame_writer::{Broadcast, SendQueues, SEND_BUFFER_LENGTH};
 use crate::message::OutgoingMessage;
 use crate::tag::Tag;
 
@@ -67,9 +68,8 @@ pub const MAX_MESSAGE_QUEUE_DURATION: Duration = Duration::from_secs(25);
 
 /// Channel buffer size for the high-priority broadcast queue.
 ///
-/// Go sizes `broadcastQueueHighPrio` to `outgoingMessagesBufferSize` which is
-/// derived from consensus committee sizes (~2500).  We use the same value.
-const HIGH_PRIO_BUFFER: usize = 2500;
+/// As in go, that of a peer's queues.
+const HIGH_PRIO_BUFFER: usize = SEND_BUFFER_LENGTH;
 
 /// Channel buffer size for the bulk broadcast queue.
 ///
@@ -83,13 +83,13 @@ const BULK_BUFFER: usize = 100;
 /// A message queued for broadcast, carrying enqueue timestamp and an
 /// optional peer address to exclude from delivery.
 #[derive(Debug)]
-pub(crate) struct BroadcastRequest {
+pub struct BroadcastRequest {
     /// The outgoing message (tag + payload).
-    pub(crate) msg: OutgoingMessage,
+    pub msg: OutgoingMessage,
     /// When the message was enqueued (for stale detection).
-    pub(crate) enqueued: Instant,
+    pub enqueued: Instant,
     /// Remote address of the peer to exclude (the originator).
-    pub(crate) exclude_peer: Option<String>,
+    pub exclude_peer: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -131,13 +131,15 @@ pub struct BroadcastPeer {
 }
 
 /// Trait-object-safe interface for sending a message to a peer.
-///
-/// This wraps `PeerHandle::send` so the broadcast module doesn't need
-/// to depend on the full `PeerHandle` directly (useful for testing).
 pub trait PeerSendRef: Send + Sync {
-    /// Send an outgoing message to this peer (bulk channel).
-    #[allow(clippy::result_large_err)]
-    fn send(&self, msg: OutgoingMessage) -> Result<(), crate::errors::PeerError>;
+    /// Queues the message for this peer.
+    fn send(&self, message: &Broadcast) -> Result<(), crate::errors::PeerError>;
+}
+
+impl PeerSendRef for SendQueues {
+    fn send(&self, message: &Broadcast) -> Result<(), crate::errors::PeerError> {
+        self.broadcast(message)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -387,20 +389,16 @@ async fn broadcast_loop<F>(
 ///   matching the current no-priority-tracking behavior exactly when no
 ///   priority has been set on any peer.
 /// - Sends to at most `broadcast_connections_limit` peers.
-pub(crate) fn inner_broadcast(
+pub fn inner_broadcast(
     request: BroadcastRequest,
     peers: &[BroadcastPeer],
     broadcast_connections_limit: u32,
 ) {
-    let elapsed = request.enqueued.elapsed();
-    if elapsed > MAX_MESSAGE_QUEUE_DURATION {
-        tracing::debug!(
-            tag = %request.msg.tag,
-            age_ms = elapsed.as_millis(),
-            "dropping stale broadcast message (queued > 25s)"
-        );
+    let message = &request.msg;
+    let Some(message) = Broadcast::new(message.tag, &message.payload, request.enqueued) else {
+        tracing::debug!(tag = %message.tag, "dropping a stale broadcast message");
         return;
-    }
+    };
 
     let mut ordered: Vec<&BroadcastPeer> = peers.iter().collect();
     ordered.sort_by_key(|p| std::cmp::Reverse(p.prio_weight));
@@ -416,7 +414,7 @@ pub(crate) fn inner_broadcast(
                 continue;
             }
         }
-        if let Err(e) = peer.handle.send(request.msg.clone()) {
+        if let Err(e) = peer.handle.send(&message) {
             tracing::debug!(
                 addr = %peer.addr,
                 error = %e,
@@ -435,6 +433,8 @@ pub(crate) fn inner_broadcast(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::framing::decode_frame;
+    use bytes::Bytes;
     use std::sync::{Arc, Mutex};
 
     // -----------------------------------------------------------------------
@@ -444,12 +444,12 @@ mod tests {
     /// A mock peer sender that records all messages sent to it.
     #[derive(Default, Clone)]
     struct MockPeerSender {
-        messages: Arc<Mutex<Vec<OutgoingMessage>>>,
+        messages: Arc<Mutex<Vec<Bytes>>>,
     }
 
     impl PeerSendRef for MockPeerSender {
-        fn send(&self, msg: OutgoingMessage) -> Result<(), crate::errors::PeerError> {
-            self.messages.lock().unwrap().push(msg);
+        fn send(&self, message: &Broadcast) -> Result<(), crate::errors::PeerError> {
+            self.messages.lock().unwrap().push(message.frame.clone());
             Ok(())
         }
     }
@@ -516,8 +516,7 @@ mod tests {
         {
             let msgs = sender.messages.lock().unwrap();
             assert_eq!(msgs.len(), 1);
-            assert_eq!(msgs[0].tag, Tag::AgreementVote);
-            assert_eq!(msgs[0].payload, vec![1, 2, 3]);
+            assert_eq!(msgs[0], &b"AV\x01\x02\x03"[..]);
         }
 
         bt.stop().await;
@@ -544,7 +543,7 @@ mod tests {
         {
             let msgs = sender.messages.lock().unwrap();
             assert_eq!(msgs.len(), 1);
-            assert_eq!(msgs[0].tag, Tag::ProposalPayload);
+            assert!(msgs[0].starts_with(b"PP"));
         }
 
         bt.stop().await;
@@ -571,7 +570,7 @@ mod tests {
         {
             let msgs = sender.messages.lock().unwrap();
             assert_eq!(msgs.len(), 1);
-            assert_eq!(msgs[0].tag, Tag::Transaction);
+            assert!(msgs[0].starts_with(b"TX"));
         }
 
         bt.stop().await;
@@ -598,8 +597,9 @@ mod tests {
         }
 
         impl PeerSendRef for LoggingSender {
-            fn send(&self, msg: OutgoingMessage) -> Result<(), crate::errors::PeerError> {
-                self.log.lock().unwrap().push((msg.tag, msg.payload));
+            fn send(&self, message: &Broadcast) -> Result<(), crate::errors::PeerError> {
+                let (tag, data) = decode_frame(&message.frame).unwrap();
+                self.log.lock().unwrap().push((tag, data.to_vec()));
                 Ok(())
             }
         }
