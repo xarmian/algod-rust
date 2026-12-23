@@ -1,0 +1,308 @@
+// Copyright (C) 2019-2026 Algorand Foundation Ltd.
+// Modifications Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package network
+
+// Writes what go sends to a peer of each transport, from the broadcast to the
+// write: `msgBroadcaster.innerBroadcast`, `wsPeer.writeNonBlock` and
+// `wsPeer.writeLoop`, for crates/node/algo-network/src/frame_writer.rs (issue
+// #2941). In a go-algorand v5.1.2-stable checkout, after `make libsodium`, copy
+// this file to network/zz_write_loop_test.go and run
+//
+//	OUT=<algod-rust>/crates/node/algo-network/tests/fixtures/write_loop_go.jsonl \
+//	  go test ./network -run TestRecordWriteLoop -count=1
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/algorand/go-algorand/config"
+	"github.com/algorand/go-algorand/crypto"
+	"github.com/algorand/go-algorand/logging"
+	"github.com/algorand/go-algorand/protocol"
+	"github.com/algorand/go-algorand/util/metrics"
+)
+
+// wlOp is one step before the write loop runs, on a message of Hex followed by
+// so many zero bytes.
+//
+//	broadcast  innerBroadcast to the peer
+//	unicast    writeNonBlock without a digest, as for a request
+//	respond    a response in the bulk queue
+//	abort      the read loop ends the compression of votes with state
+//	has        the peer says that it has the message of this digest
+//	interest   the peer wants the messages of these tags (Hex: a list of tags)
+type wlOp struct {
+	Op    string `json:"op"`
+	Tag   string `json:"tag,omitempty"`
+	Hex   string `json:"hex,omitempty"`
+	Zero  int    `json:"zero,omitempty"`
+	AgeMs int64  `json:"age_ms,omitempty"`
+}
+
+type wlFrame struct {
+	Tag    string `json:"tag"`
+	Len    int    `json:"len"`
+	Sha256 string `json:"sha256"`
+}
+
+type wlRow struct {
+	Name     string `json:"name"`
+	P2P      bool   `json:"p2p"`
+	Features uint64 `json:"features"`
+	NoFilter bool   `json:"no_filter,omitempty"`
+	FailAt   int    `json:"fail_at,omitempty"` // the write that fails, from 1
+	Ops      []wlOp `json:"ops"`
+
+	Written  []wlFrame         `json:"written"`
+	Reason   string            `json:"reason"`   // why the loop ended by itself
+	NotIdle  bool              `json:"not_idle"` // whether a write counts as activity
+	Stateful bool              `json:"stateful"` // votes are still compressed with state
+	Metrics  map[string]uint64 `json:"metrics"`
+}
+
+type wlConn struct {
+	nopConn
+	row *wlRow
+	n   int
+}
+
+func (c *wlConn) WriteMessage(kind int, data []byte) error {
+	c.n++
+	if c.n == c.row.FailAt {
+		return errors.New("write failed")
+	}
+	sum := sha256.Sum256(data)
+	c.row.Written = append(c.row.Written, wlFrame{string(data[:2]), len(data), hex.EncodeToString(sum[:])})
+	return nil
+}
+
+type wlNet struct {
+	GossipNode
+	reason disconnectReason
+}
+
+func (n *wlNet) peerRemoteClose(_ *wsPeer, reason disconnectReason) { n.reason = reason }
+
+// wlEnd is the context of a last message, which the write loop asks for when it
+// has sent all others.
+type wlEnd struct {
+	context.Context
+	reached chan struct{}
+}
+
+func (c wlEnd) Done() <-chan struct{} {
+	close(c.reached)
+	done := make(chan struct{})
+	close(done)
+	return done
+}
+
+func wlCounters() map[string]uint64 {
+	var buf strings.Builder
+	metrics.DefaultRegistry().WriteMetrics(&buf, "")
+	out := map[string]uint64{}
+	for _, line := range strings.Split(buf.String(), "\n") {
+		name, value, ok := strings.Cut(line, " ")
+		if ok && (strings.Contains(name, "_sent_") || strings.Contains(name, "filtered_out") || strings.Contains(name, "outgoing_network_message")) &&
+			!strings.Contains(name, "vpack") && !strings.Contains(name, "gs_") && !strings.Contains(name, "micros") {
+			name, _, _ = strings.Cut(name, "{")
+			n, err := strconv.ParseUint(value, 10, 64)
+			if err != nil {
+				panic(err)
+			}
+			out[name] = n
+		}
+	}
+	return out
+}
+
+func wlRun(t *testing.T, row *wlRow) {
+	row.Written = []wlFrame{}
+	net := &wlNet{}
+	wp := &wsPeer{
+		wsPeerCore:               makePeerCore(context.Background(), net, logging.TestingLog(t), make(chan IncomingMessage), "", nil, ""),
+		conn:                     &wlConn{row: row},
+		features:                 peerFeatureFlag(row.Features),
+		enableVoteCompression:    true,
+		voteCompressionTableSize: 2048,
+	}
+	if row.P2P {
+		wp.peerType = peerTypeP2P
+	}
+	cfg := config.GetDefaultLocal()
+	cfg.EnableOutgoingNetworkMessageFiltering = !row.NoFilter
+	wp.init(cfg, outgoingMessagesBufferSize)
+	wp.closing = make(chan struct{})
+	caster := msgBroadcaster{log: wp.log, config: cfg, enableVoteCompression: true, ctx: context.Background()}
+
+	before := wlCounters()
+	for _, op := range row.Ops {
+		data, err := hex.DecodeString(op.Hex)
+		require.NoError(t, err)
+		data = append(data, make([]byte, op.Zero)...)
+		tag := protocol.Tag(op.Tag)
+		frame := append([]byte(op.Tag), data...)
+		at := time.Now().Add(-time.Duration(op.AgeMs) * time.Millisecond)
+		switch op.Op {
+		case "broadcast":
+			caster.innerBroadcast(broadcastRequest{tag: tag, data: data, enqueueTime: at, ctx: context.Background()}, highPriorityTag(tag), []*wsPeer{wp})
+		case "unicast":
+			require.True(t, wp.writeNonBlock(context.Background(), frame, false, crypto.Digest{}, at))
+		case "respond":
+			wp.sendBufferBulk <- sendMessage{data: frame, enqueued: at, peerEnqueued: at, ctx: context.Background()}
+		case "abort":
+			wp.sendControlMessage(sendMessage{data: []byte{'V', 'P', voteCompressionAbortMessage}, enqueued: at, peerEnqueued: at, ctx: context.Background()})
+			if wp.msgCodec != nil {
+				wp.msgCodec.switchOffStatefulVoteCompression()
+			}
+		case "has":
+			wp.handleFilterMessage(IncomingMessage{Data: data})
+		case "interest":
+			wp.handleMessageOfInterest(IncomingMessage{Data: data})
+		default:
+			t.Fatal(op.Op)
+		}
+	}
+	reached := make(chan struct{})
+	ended := make(chan struct{})
+	wp.sendBufferBulk <- sendMessage{ctx: wlEnd{context.Background(), reached}}
+	wp.lastPacketTime.Store(0)
+	wp.wg.Add(1)
+	go func() {
+		wp.writeLoop()
+		close(ended)
+	}()
+	select {
+	case <-reached:
+		wp.Close(time.Now())
+		<-ended
+	case <-ended:
+		row.Reason = string(net.reason)
+	}
+	row.NotIdle = wp.lastPacketTime.Load() != 0
+	row.Stateful = wp.msgCodec != nil && wp.msgCodec.statefulVoteEnabled.Load()
+	row.Metrics = map[string]uint64{}
+	for name, n := range wlCounters() {
+		if n != before[name] {
+			row.Metrics[name] = n - before[name]
+		}
+	}
+}
+
+func TestRecordWriteLoop(t *testing.T) {
+	const av, stateful = uint64(pfCompressedVoteVpack), uint64(pfCompressedVoteVpack | pfCompressedVoteVpackStateful256)
+	const proposal = uint64(pfCompressedProposal)
+	op := func(op, tag, data string) wlOp { return wlOp{Op: op, Tag: tag, Hex: hex.EncodeToString([]byte(data))} }
+	cast := func(tag, data string) wlOp { return op("broadcast", tag, data) }
+	sized := func(o wlOp, n int) wlOp { o.Zero = n; return o }
+	aged := func(o wlOp, age time.Duration) wlOp { o.AgeMs = age.Milliseconds(); return o }
+	has := func(tag string, n int) wlOp {
+		d := generateMessageDigest(protocol.Tag(tag), make([]byte, n))
+		return op("has", "", string(d[:]))
+	}
+	zeros := op("has", "", string(make([]byte, 32)))
+	interest := func(tags ...protocol.Tag) wlOp { return op("interest", "", string(marshallMessageOfInterest(tags))) }
+	stale := maxMessageQueueDuration + time.Second
+	fresh := maxMessageQueueDuration - 5*time.Second
+	var votes []string
+	for _, v := range []any{sampleVote1, sampleVote2, sampleVote3} {
+		votes = append(votes, string(protocol.EncodeReflect(v)))
+	}
+	tx := cast("TX", "t")
+
+	var rows []wlRow
+	add := func(name string, features uint64, ops ...wlOp) *wlRow {
+		rows = append(rows, wlRow{Name: name, Features: features, Ops: ops})
+		return &rows[len(rows)-1]
+	}
+	for _, tag := range append(slices.Clone(protocol.TagList), protocol.DeprecatedTagList...) {
+		add("a "+string(tag), stateful|proposal, cast(string(tag), "data"), tx)
+		add("a "+string(tag)+" to one peer", stateful|proposal, op("unicast", string(tag), "data"), tx)
+		add("an empty "+string(tag), stateful|proposal, cast(string(tag), ""), tx)
+		add("a large "+string(tag)+" that the peer has", 0, has(string(tag), 5000), sized(cast(string(tag), ""), 5000), tx)
+	}
+	add("nothing", 0)
+	add("order", 0, tx, cast("VB", "bundle"), op("respond", "TS", "r"), cast("AV", votes[0]), cast("PP", "p"), cast("AV", votes[1]), cast("MS", string(make([]byte, 32))))
+	add("abort first", stateful, tx, cast("AV", votes[0]), op("abort", "", ""), cast("AV", votes[1]))
+
+	for _, f := range []uint64{0, av, stateful, uint64(pfCompressedVoteVpackStateful256)} {
+		name := " (features " + strconv.FormatUint(f, 10) + ")"
+		add("votes"+name, f, cast("AV", votes[0]), cast("AV", votes[1]), cast("AV", votes[2]))
+		add("a vote to one peer"+name, f, op("unicast", "AV", votes[0]), cast("AV", votes[1]))
+		add("what is no vote"+name, f, cast("AV", votes[0]), cast("AV", "no vote"), cast("AV", votes[1]))
+		add("half a vote"+name, f, cast("AV", votes[0][:len(votes[0])/2]), cast("AV", votes[1]))
+		add("votes after an abort"+name, f, op("abort", "", ""), cast("AV", votes[0]))
+	}
+	for _, f := range []uint64{0, proposal} {
+		name := " (features " + strconv.FormatUint(f, 10) + ")"
+		add("a proposal"+name, f, sized(cast("PP", "p"), 10000))
+		add("a short proposal"+name, f, cast("PP", "p"))
+		add("a proposal to one peer"+name, f, sized(op("unicast", "PP", "p"), 10000))
+	}
+
+	for _, n := range []int{4997, 4998, 4999, 5000, 5001} {
+		size := strconv.Itoa(n)
+		for _, o := range []string{"broadcast", "unicast", "respond"} {
+			message := sized(op(o, "VB", ""), n)
+			add(o+" of "+size+" that the peer has", 0, has("VB", n), message, tx)
+			add(o+" of "+size+" after a digest of zeros", 0, zeros, message, tx)
+			add(o+" of "+size+", no filter", 0, has("VB", n), zeros, message, tx).NoFilter = true
+		}
+	}
+	add("a proposal that the peer has", proposal, has("PP", 10000), sized(cast("PP", ""), 10000), tx)
+	var noise []byte // which does not get shorter
+	for d := crypto.Hash(nil); len(noise) < 5100; d = crypto.Hash(d[:]) {
+		noise = append(noise, d[:]...)
+	}
+	for _, n := range []int{4999, 5000, len(noise)} {
+		d := generateMessageDigest("PP", noise[:n])
+		add("a proposal of "+strconv.Itoa(n)+" that the peer has", proposal, op("has", "", string(d[:])), cast("PP", string(noise[:n])), tx)
+	}
+	add("another message than the peer has", 0, has("VB", 5000), sized(cast("VB", ""), 5001), tx)
+	add("a message that the peer has too late", 0, sized(cast("VB", ""), 5000), has("VB", 5000), tx)
+
+	for _, o := range []string{"broadcast", "unicast", "respond"} {
+		add("a message of the largest size, "+o, 0, sized(op(o, "TX", ""), MaxMessageLength-2), tx)
+		add("a message that is too large, "+o, 0, sized(op(o, "TX", ""), MaxMessageLength-1), tx)
+		add("a stale message, "+o, 0, tx, aged(op(o, "TX", "old"), stale), tx)
+		add("an old message, "+o, 0, tx, aged(op(o, "TX", "old"), fresh), tx)
+		add("a stale message that is not wanted, "+o, 0, interest(protocol.TxnTag), aged(op(o, "VB", "old"), stale), tx)
+		add("a stale message that is too large, "+o, 0, sized(aged(op(o, "TX", "old"), stale), MaxMessageLength), tx)
+	}
+	add("a stale vote", stateful, aged(op("unicast", "AV", votes[0]), stale), cast("AV", votes[1]))
+	add("interest", 0, interest(protocol.AgreementVoteTag), tx, cast("AV", votes[0]), cast("VB", "b"))
+	add("interest that comes later", 0, tx, cast("AV", votes[0]), interest(protocol.AgreementVoteTag))
+	add("interest in nothing", stateful, interest(), tx, cast("AV", votes[0]), op("abort", "", ""))
+	add("interest in votes, compressed", stateful, interest(protocol.AgreementVoteTag), cast("AV", votes[0]), op("abort", "", ""))
+	add("the first write fails", 0, tx, cast("VB", "b")).FailAt = 1
+	add("the second write fails", 0, tx, cast("VB", "b"), tx).FailAt = 2
+
+	f, err := os.Create(os.Getenv("OUT"))
+	require.NoError(t, err)
+	out := json.NewEncoder(f)
+	for _, row := range rows {
+		for _, p2p := range []bool{false, true} {
+			row := row
+			row.P2P = p2p
+			wlRun(t, &row)
+			require.NoError(t, out.Encode(row))
+		}
+	}
+	require.NoError(t, f.Close())
+}
