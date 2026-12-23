@@ -82,8 +82,8 @@ so the tables below never drift from what `main` actually covers.
 
 | status | count | share |
 |---|---|---|
-| `matched-1:1` | 1,404 | 40% |
-| `matched-1:many` | 1,015 | 29% |
+| `matched-1:1` | 1,406 | 41% |
+| `matched-1:many` | 1,013 | 29% |
 | `out-of-scope` | 730 | 21% |
 | `matched-many:1` | 315 | 9% |
 | `partial` | 3 | 0% |
@@ -104,7 +104,7 @@ were triaged into tracked issues.
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | AVM/TEAL opcodes (`data/transactions/logic`) | [parity_txn_logic.md](phase17/parity_txn_logic.md) | 470 | 160 | 265 | 6 | 0 | 0 | 0 | 39 |
 | Transactions core (`data/transactions`) | [parity_txn_core.md](phase17/parity_txn_core.md) | 208 | 103 | 41 | 44 | 0 | 0 | 0 | 20 |
-| Ledger core (`ledger`, `ledger/eval`, `ledger/apply`, `ledger/ledgercore`, `ledger/store`, `ledger/encoded`) | [parity_ledger_core.md](phase17/parity_ledger_core.md) | 511 | 83 | 156 | 62 | 0 | 0 | 0 | 210 |
+| Ledger core (`ledger`, `ledger/eval`, `ledger/apply`, `ledger/ledgercore`, `ledger/store`, `ledger/encoded`) | [parity_ledger_core.md](phase17/parity_ledger_core.md) | 511 | 85 | 154 | 62 | 0 | 0 | 0 | 210 |
 | Ledger simulation (`ledger/simulation`) | [parity_ledger_sim.md](phase17/parity_ledger_sim.md) | 70 | 38 | 31 | 0 | 0 | 0 | 0 | 1 |
 | Agreement protocol (`agreement`) | [parity_agreement.md](phase17/parity_agreement.md) | 358 | 179 | 72 | 94 | 3 | 0 | 0 | 10 |
 | e2e integration (`test/e2e-go`) | [parity_e2e.md](phase17/parity_e2e.md) | 195 | 79 | 46 | 3 | 0 | 0 | 0 | 67 |
@@ -117,5 +117,5 @@ were triaged into tracked issues.
 | Tools/CLI (`tools/*`, `cmd/*`, ...) | [parity_tools_cmd.md](phase17/parity_tools_cmd.md) | 194 | 75 | 17 | 12 | 0 | 0 | 0 | 90 |
 | Logging (`logging/*`) | [parity_logging.md](phase17/parity_logging.md) | 41 | 0 | 0 | 0 | 0 | 0 | 0 | 41 |
 | Catchup (`catchup`) | [parity_catchup.md](phase17/parity_catchup.md) | 57 | 31 | 22 | 0 | 0 | 0 | 0 | 4 |
-| **Total** | | **3,467** | **1404** | **1015** | **315** | **3** | **0** | **0** | **730** |
+| **Total** | | **3,467** | **1406** | **1013** | **315** | **3** | **0** | **0** | **730** |
 

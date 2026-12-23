@@ -1669,11 +1669,8 @@ fn apply_block_with_delta_execute_mode_populates_kv_mods_for_box_put() {
         .kv_mods
         .get(&key)
         .expect("kv_mods must contain the box_put'd box");
-    assert_eq!(entry.data, b"hello");
-    assert!(
-        entry.old_data.is_empty(),
-        "box didn't exist before this round"
-    );
+    assert_eq!(entry.data.as_deref(), Some(&b"hello"[..]));
+    assert_eq!(entry.old_data, None);
 
     // Confirm the box was really written to the store too (not just recorded).
     assert_eq!(
@@ -1731,8 +1728,8 @@ fn apply_block_with_delta_execute_mode_populates_kv_mods_for_box_del_and_replay_
         .kv_mods
         .get(&key)
         .expect("kv_mods must contain the box_del'd box");
-    assert_eq!(entry.old_data, b"hello");
-    assert!(entry.data.is_empty());
+    assert_eq!(entry.old_data.as_deref(), Some(&b"hello"[..]));
+    assert_eq!(entry.data, None);
     assert_eq!(
         algo_ledger::LedgerStore::get_box(&exec_state, app_id, b"mybox"),
         None,

@@ -136,7 +136,7 @@ impl<'de> Deserialize<'de> for TxnType {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SignedTransaction {
     /// The transaction body.
-    #[serde(rename = "txn")]
+    #[serde(rename = "txn", skip_serializing_if = "skip_zero_txn")]
     pub txn: Transaction,
 
     /// Ed25519 signature (ed25519Signature = [64]byte in Go).
@@ -297,11 +297,11 @@ impl Default for SignedTransaction {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Transaction {
     /// Transaction type ("pay", "axfer", "acfg", "afrz", "appl", "keyreg", "stpf", "hb").
-    #[serde(rename = "type")]
+    #[serde(rename = "type", skip_serializing_if = "skip_zero_type")]
     pub txn_type: TxnType,
 
     /// Sender address.
-    #[serde(rename = "snd")]
+    #[serde(rename = "snd", skip_serializing_if = "skip_zero_sender")]
     pub sender: Address,
 
     /// Fee (in microAlgos).
@@ -536,10 +536,10 @@ thread_local! {
     static OMIT_ZERO_HEADER_FIELDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Run `f` with the serde derive of [`Transaction`] omitting a zero `fee`,
-/// `fv` and `lv`, as go's msgp/codec encoders omit every zero field
-/// (`omitempty` semantics). Off by default: the plain derive always writes
-/// them and other callers depend on that. Only response rendering (a REST
+/// Run `f` with the serde derive of [`Transaction`] omitting every zero field,
+/// as go's msgp/codec encoders do (`omitempty` semantics). Off by default: the
+/// plain derive always writes the type, sender, fee and rounds and other
+/// callers depend on that. Only response rendering (a REST
 /// `PreEncodedTxInfo.txn`, issue #2178) turns it on; canonical txn encoding
 /// for txids and signing is separate (`algo-codec`'s `canonical.rs`) and is
 /// not affected.
@@ -550,12 +550,28 @@ pub fn with_zero_header_fields_omitted<R>(f: impl FnOnce() -> R) -> R {
     out
 }
 
+fn omit(zero: bool) -> bool {
+    zero && OMIT_ZERO_HEADER_FIELDS.with(|c| c.get())
+}
+
+fn skip_zero_txn(v: &Transaction) -> bool {
+    omit(true) && *v == Transaction::default()
+}
+
+fn skip_zero_type(v: &TxnType) -> bool {
+    omit(v.as_str().is_empty())
+}
+
+fn skip_zero_sender(v: &Address) -> bool {
+    omit(v.is_zero())
+}
+
 fn skip_zero_fee(v: &u64) -> bool {
-    *v == 0 && OMIT_ZERO_HEADER_FIELDS.with(|c| c.get())
+    omit(*v == 0)
 }
 
 fn skip_zero_round(v: &Round) -> bool {
-    v.0 == 0 && OMIT_ZERO_HEADER_FIELDS.with(|c| c.get())
+    omit(v.0 == 0)
 }
 
 fn is_empty_bytes(v: &ByteBuf) -> bool {

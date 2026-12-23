@@ -668,46 +668,24 @@ fn app_local_state_record(s: &AppLocalState) -> crate::state_delta::AppLocalStat
 }
 
 /// Convert a `TealValue` key-value map (global or local state) into the
-/// `StateDelta` wire shape (`HashMap<String, TealValueRecord>`, `None` when
-/// empty — go leaves an untouched `TealKeyValue` map nil).
-///
-/// Key encoding: go's `basics.TealKeyValue` is `map[string]TealValue` where
-/// the "string" is a raw-byte state key reinterpreted as a Go string (Go
-/// strings are byte sequences with no UTF-8 validity requirement). This
-/// repo's msgpack encoder already tunnels genuinely non-UTF-8 keys through
-/// safely for `KvMods` (see `state_delta::serialize_kv_mods`'s
-/// `serde_raw_str` ext placeholder for the non-human-readable path); app/local state
-/// keys go through ordinary (lossy) `String` conversion here instead,
-/// matching this function's `HashMap<String, _>` value type and this PR's
-/// scope (real state keys are overwhelmingly ASCII in practice) — a
-/// byte-exact non-UTF-8 key round-trip for `AppResourceRecord`/
-/// `AppParamsRecord` is a narrower gap than the one #586 set out to close
-/// and is left for a follow-up if it proves to matter in practice.
+/// `StateDelta` wire shape.
 fn teal_kv_to_record_map(
     kv: &std::collections::BTreeMap<Vec<u8>, algo_types::TealValue>,
-) -> Option<std::collections::HashMap<String, crate::state_delta::TealValueRecord>> {
-    if kv.is_empty() {
-        return None;
-    }
-    Some(
-        kv.iter()
-            .map(|(k, v)| {
-                let record = match v {
-                    algo_types::TealValue::Bytes(b) => crate::state_delta::TealValueRecord {
-                        value_type: 1,
-                        bytes: String::from_utf8_lossy(b).into_owned(),
-                        uint: 0,
-                    },
-                    algo_types::TealValue::Uint(u) => crate::state_delta::TealValueRecord {
-                        value_type: 2,
-                        bytes: String::new(),
-                        uint: *u,
-                    },
-                };
-                (String::from_utf8_lossy(k).into_owned(), record)
-            })
-            .collect(),
-    )
+) -> std::collections::HashMap<Vec<u8>, crate::state_delta::TealValueRecord> {
+    use crate::state_delta::TealValueRecord;
+    let record = |value: &algo_types::TealValue| match value {
+        algo_types::TealValue::Bytes(bytes) => TealValueRecord {
+            value_type: 1,
+            bytes: bytes.clone(),
+            uint: 0,
+        },
+        algo_types::TealValue::Uint(uint) => TealValueRecord {
+            value_type: 2,
+            bytes: Vec::new(),
+            uint: *uint,
+        },
+    };
+    kv.iter().map(|(k, v)| (k.clone(), record(v))).collect()
 }
 
 /// Compute a transaction's ID: `SHA-512/256("TX" || canonical(txn))`.
@@ -1479,16 +1457,16 @@ fn apply_block_with_delta_mode_and_apply_data<L: crate::store_trait::LedgerStore
     }
 
     // ── 6. Build Txleases from the payset ─────────────────────────
-    let mut txleases: Vec<(Txlease, Round)> = Vec::new();
+    let mut txleases: HashMap<Txlease, Round> = HashMap::new();
     for stx in &block.payset {
         if stx.txn.lease != [0u8; 32] {
-            txleases.push((
+            txleases.insert(
                 Txlease {
                     sender: stx.txn.sender,
                     lease: stx.txn.lease,
                 },
                 stx.txn.last_valid,
-            ));
+            );
         }
     }
 
@@ -1538,11 +1516,7 @@ fn apply_block_with_delta_mode_and_apply_data<L: crate::store_trait::LedgerStore
         },
         kv_mods,
         txids,
-        txleases: if txleases.is_empty() {
-            None
-        } else {
-            Some(txleases)
-        },
+        txleases,
         creatables,
         hdr: Some(hdr),
         // Closes #586: mirrors go's `endOfBlock` (`ledger/eval/eval.go:1391-1400`),
@@ -3166,13 +3140,13 @@ fn apply_block_probing<L: crate::store_trait::LedgerStore>(
                                 group_id_added = true;
                             }
                             if stx.txn.lease != [0u8; 32] {
-                                delta.txleases.get_or_insert_with(Vec::new).push((
+                                delta.txleases.insert(
                                     Txlease {
                                         sender: stx.txn.sender,
                                         lease: stx.txn.lease,
                                     },
                                     stx.txn.last_valid,
-                                ));
+                                );
                             }
                         }
                         t.record_group(ids, delta);

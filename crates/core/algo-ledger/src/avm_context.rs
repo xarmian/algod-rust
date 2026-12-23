@@ -2762,7 +2762,7 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
     /// no recorder is attached (the default — most callers don't need
     /// round-level box deltas). Reads the post-mutation value from the store
     /// itself so partial writes (`box_replace`/`box_resize`/`box_splice`)
-    /// report the full resulting box, and a deleted box reports empty data,
+    /// report the full resulting box, and a deleted box reports no data,
     /// mirroring [`record_box_new_value`](Self::record_box_new_value).
     ///
     /// `pre` is the value read *before* the mutation, already computed by
@@ -2779,10 +2779,10 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
             return;
         };
         let key = crate::sqlite::make_box_key(app_id, name);
-        let new_data = self.store.get_box(app_id, name).unwrap_or_default();
+        let new_data = self.store.get_box(app_id, name);
         let old_data = match pre {
-            Some(TealValue::Bytes(b)) => b,
-            _ => Vec::new(),
+            Some(TealValue::Bytes(b)) => Some(b),
+            _ => None,
         };
         let mut map = recorder.borrow_mut();
         map.entry(key)
@@ -17395,7 +17395,7 @@ return";
     }
 
     #[test]
-    fn box_put_on_new_box_records_empty_old_data() {
+    fn box_put_on_new_box_records_no_old_data() {
         let mut store = LedgerState::new();
         let recorder: KvModsRecorder = Rc::new(RefCell::new(HashMap::new()));
         {
@@ -17407,11 +17407,8 @@ return";
         let map = recorder.borrow();
         let key = crate::sqlite::make_box_key(42, b"mybox");
         let delta = map.get(&key).expect("box_put must record a kv_mods entry");
-        assert_eq!(delta.data, b"hello");
-        assert!(
-            delta.old_data.is_empty(),
-            "box didn't exist before this round, so old_data must be empty"
-        );
+        assert_eq!(delta.data.as_deref(), Some(&b"hello"[..]));
+        assert_eq!(delta.old_data, None);
     }
 
     #[test]
@@ -17430,12 +17427,12 @@ return";
         let map = recorder.borrow();
         let key = crate::sqlite::make_box_key(42, b"mybox");
         let delta = map.get(&key).unwrap();
-        assert_eq!(delta.old_data, b"V1");
-        assert_eq!(delta.data, b"V2");
+        assert_eq!(delta.old_data.as_deref(), Some(&b"V1"[..]));
+        assert_eq!(delta.data.as_deref(), Some(&b"V2"[..]));
     }
 
     #[test]
-    fn box_del_records_new_data_as_empty() {
+    fn box_del_records_no_new_data() {
         let mut store = LedgerState::new();
         store.set_box(42, b"mybox", b"hello".to_vec());
         let recorder: KvModsRecorder = Rc::new(RefCell::new(HashMap::new()));
@@ -17448,8 +17445,8 @@ return";
         let map = recorder.borrow();
         let key = crate::sqlite::make_box_key(42, b"mybox");
         let delta = map.get(&key).expect("box_del must record a kv_mods entry");
-        assert_eq!(delta.old_data, b"hello");
-        assert!(delta.data.is_empty(), "deleted box must record empty data");
+        assert_eq!(delta.old_data.as_deref(), Some(&b"hello"[..]));
+        assert_eq!(delta.data, None);
     }
 
     #[test]
@@ -17488,11 +17485,8 @@ return";
         let map = recorder.borrow();
         let key = crate::sqlite::make_box_key(42, b"mybox");
         let delta = map.get(&key).unwrap();
-        assert_eq!(
-            delta.old_data, b"V1",
-            "old_data must be the round-start value"
-        );
-        assert_eq!(delta.data, b"V3", "data must be the round-end value");
+        assert_eq!(delta.old_data.as_deref(), Some(&b"V1"[..]));
+        assert_eq!(delta.data.as_deref(), Some(&b"V3"[..]));
     }
 
     /// A box created and deleted within the same round nets to no visible
@@ -17513,8 +17507,7 @@ return";
         let map = recorder.borrow();
         let key = crate::sqlite::make_box_key(42, b"mybox");
         let delta = map.get(&key).unwrap();
-        assert!(delta.old_data.is_empty());
-        assert!(delta.data.is_empty());
+        assert_eq!((&delta.old_data, &delta.data), (&None, &None));
     }
 
     #[test]

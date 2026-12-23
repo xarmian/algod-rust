@@ -44,7 +44,7 @@ pub struct BlockHeader {
     /// `reconstruct_lease_table` failing to decode a `TxTailRound` embedding
     /// a genesis (round 0) header during a live catchpoint-catchup's
     /// post-import lookback-block replay.
-    #[serde(rename = "rnd", default)]
+    #[serde(rename = "rnd", default, skip_serializing_if = "is_zero_round")]
     pub round: Round,
 
     /// Previous block hash (crypto.Digest = [32]byte in Go).
@@ -75,7 +75,7 @@ pub struct BlockHeader {
     pub txn_commitment: [u8; 32],
 
     /// Block timestamp (seconds since epoch).
-    #[serde(rename = "ts", default)]
+    #[serde(rename = "ts", default, skip_serializing_if = "is_zero_i64")]
     pub timestamp: i64,
 
     /// Genesis ID string (e.g., "mainnet-v1.0").
@@ -116,7 +116,7 @@ pub struct BlockHeader {
     pub rewards_residue: u64,
 
     /// Rewards state: round at which rates were last recalculated.
-    #[serde(rename = "rwcalr", default)]
+    #[serde(rename = "rwcalr", default, skip_serializing_if = "is_zero_round")]
     pub rewards_recalculation_round: Round,
 
     /// Current protocol version string.
@@ -136,11 +136,11 @@ pub struct BlockHeader {
     pub next_protocol_approvals: u64,
 
     /// Next protocol switch-on round.
-    #[serde(rename = "nextswitch", default)]
+    #[serde(rename = "nextswitch", default, skip_serializing_if = "is_zero_round")]
     pub next_protocol_switch_on: Round,
 
     /// Next protocol voting deadline.
-    #[serde(rename = "nextbefore", default)]
+    #[serde(rename = "nextbefore", default, skip_serializing_if = "is_zero_round")]
     pub next_protocol_vote_before: Round,
 
     /// Transaction counter.
@@ -241,6 +241,14 @@ pub struct BlockHeader {
 
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+fn is_zero_round(v: &Round) -> bool {
+    v.0 == 0
 }
 
 fn is_false(v: &bool) -> bool {

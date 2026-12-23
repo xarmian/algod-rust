@@ -1425,16 +1425,10 @@ pub struct PostTransactionsResponse {
 /// `GET /v2/accounts/{address}/transactions/pending`.
 ///
 /// Matches go-algorand's inline response struct in `getPendingTransactions`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PendingTransactionsResponse {
-    /// An array of signed transaction objects. In JSON each is go's
-    /// `transactions.SignedTxn` form (base64 byte fields, address strings; issue
-    /// #2304), in msgpack the plain struct.
-    #[serde(
-        rename = "top-transactions",
-        serialize_with = "serialize_signed_txns_go_json",
-        deserialize_with = "deserialize_signed_txns_go_json"
-    )]
+    /// An array of signed transaction objects.
+    #[serde(rename = "top-transactions", serialize_with = "serialize_signed_txns")]
     pub top_transactions: Vec<SignedTransaction>,
 
     /// Total number of transactions in the pool.
@@ -1449,7 +1443,7 @@ pub struct PendingTransactionsResponse {
 /// Represents a TEAL value delta in a state change.
 ///
 /// Matches go-algorand's `model.EvalDelta`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ApiEvalDelta {
     /// Delta action (go `basics.DeltaAction`): 1 = SetBytes, 2 = SetUint, 3 = Delete.
     pub action: u64,
@@ -1466,7 +1460,7 @@ pub struct ApiEvalDelta {
 /// A key-value pair in a state delta.
 ///
 /// Matches go-algorand's `model.EvalDeltaKeyValue`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct EvalDeltaKeyValue {
     /// Base64-encoded state key.
     pub key: String,
@@ -1483,7 +1477,7 @@ pub type StateDelta = Vec<EvalDeltaKeyValue>;
 /// Per-account application state delta.
 ///
 /// Matches go-algorand's `model.AccountStateDelta`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct AccountStateDelta {
     /// The account address.
     pub address: String,
@@ -1501,13 +1495,10 @@ pub struct AccountStateDelta {
 ///
 /// Matches go-algorand's `PreEncodedTxInfo` struct in handlers.go.
 /// Used for `GET /v2/transactions/pending/{txid}`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PreEncodedTxInfo {
     /// The signed transaction.
-    #[serde(
-        serialize_with = "serialize_signed_txn_go_json",
-        deserialize_with = "deserialize_signed_txn_go_json"
-    )]
+    #[serde(serialize_with = "serialize_signed_txn")]
     pub txn: SignedTransaction,
 
     /// Non-empty when the transaction was kicked from the pool.
@@ -1561,8 +1552,7 @@ pub struct PreEncodedTxInfo {
     #[serde(
         default,
         skip_serializing_if = "logs_absent_or_empty",
-        serialize_with = "serialize_logs_go_json",
-        deserialize_with = "deserialize_logs_go_json"
+        serialize_with = "serialize_logs"
     )]
     pub logs: Option<Vec<Vec<u8>>>,
 
@@ -1577,43 +1567,38 @@ fn serialize_go_string<S: serde::Serializer>(text: &str, s: S) -> Result<S::Ok, 
     algo_types::serde_bytes_array::serde_raw_str::serialize(&algo_types::raw_text::decode(text), s)
 }
 
-/// Serialize the embedded `SignedTxn` the way go's codec handle does (issue
-/// #2160). JSON renders each byte field as go does (address strings, base64 for
-/// the rest; only `SignedTxn`'s own keys, no apply data) -- the plain serde
-/// derive would emit digests as integer arrays. Binary formats keep the derive.
-fn serialize_signed_txn_go_json<S: serde::Serializer>(
+/// [`serialize_go_string`] of a field that is left out when it is `None`.
+fn serialize_go_string_opt<S: serde::Serializer>(
+    text: &Option<String>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    serialize_go_string(text.as_deref().unwrap_or_default(), s)
+}
+
+/// The embedded transaction is go's `SignedTxn`: without the in-block flags,
+/// the apply data and, as go's codec omits zeros, a zero fee or round.
+fn serialize_signed_txn<S: serde::Serializer>(
     txn: &SignedTransaction,
     s: S,
 ) -> Result<S::Ok, S::Error> {
-    if !s.is_human_readable() {
-        // go's `PreEncodedTxInfo.Txn` is a plain `SignedTxn` in msgpack too:
-        // drop the in-block flags and ApplyData, keep every other field's
-        // bytes exactly as the derive writes them.
-        let plain = SignedTransaction {
-            has_genesis_id: false,
-            has_genesis_hash: false,
-            closing_amount: 0,
-            asset_closing_amount: 0,
-            sender_rewards: 0,
-            receiver_rewards: 0,
-            close_rewards: 0,
-            eval_delta: None,
-            apply_data_config_asset: 0,
-            apply_data_application_id: 0,
-            ..txn.clone()
-        };
-        // go omits a zero fee/fv/lv (`omitempty`; a zero `fv` is the genesis
-        // round and omitted too): an inner transaction pays no fee of its own.
-        return algo_types::with_zero_header_fields_omitted(|| {
-            serde::Serialize::serialize(&plain, s)
-        });
-    }
-    serde::Serialize::serialize(&crate::block_json::signed_txn_go_json(txn), s)
+    let plain = SignedTransaction {
+        has_genesis_id: false,
+        has_genesis_hash: false,
+        closing_amount: 0,
+        asset_closing_amount: 0,
+        sender_rewards: 0,
+        receiver_rewards: 0,
+        close_rewards: 0,
+        eval_delta: None,
+        apply_data_config_asset: 0,
+        apply_data_application_id: 0,
+        ..txn.clone()
+    };
+    algo_types::with_zero_header_fields_omitted(|| plain.serialize(s))
 }
 
-/// A list of signed transactions in go's JSON form (issue #2304): each element as
-/// [`serialize_signed_txn_go_json`] writes it.
-fn serialize_signed_txns_go_json<S: serde::Serializer>(
+/// Each element as [`serialize_signed_txn`] writes it.
+fn serialize_signed_txns<S: serde::Serializer>(
     txns: &[SignedTransaction],
     s: S,
 ) -> Result<S::Ok, S::Error> {
@@ -1621,7 +1606,7 @@ fn serialize_signed_txns_go_json<S: serde::Serializer>(
     struct One<'a>(&'a SignedTransaction);
     impl Serialize for One<'_> {
         fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-            serialize_signed_txn_go_json(self.0, s)
+            serialize_signed_txn(self.0, s)
         }
     }
     let mut seq = s.serialize_seq(Some(txns.len()))?;
@@ -1631,120 +1616,19 @@ fn serialize_signed_txns_go_json<S: serde::Serializer>(
     seq.end()
 }
 
-/// Inverse of [`serialize_signed_txns_go_json`]: go's JSON form (or the older
-/// integer-array serde form) per element; binary formats use the derive.
-fn deserialize_signed_txns_go_json<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> Result<Vec<SignedTransaction>, D::Error> {
-    use serde::Deserialize;
-    if !d.is_human_readable() {
-        return Vec::<SignedTransaction>::deserialize(d);
-    }
-    struct One(SignedTransaction);
-    impl<'de> Deserialize<'de> for One {
-        fn deserialize<D2: serde::Deserializer<'de>>(d: D2) -> Result<Self, D2::Error> {
-            deserialize_signed_txn_go_json(d).map(One)
-        }
-    }
-    Ok(Vec::<One>::deserialize(d)?
-        .into_iter()
-        .map(|o| o.0)
-        .collect())
-}
-
-/// Inverse of [`serialize_signed_txn_go_json`]: go's JSON form is converted back
-/// to msgpack with the simulate request's JSON reader; the older serde form
-/// (integer arrays) is still accepted so documents written by earlier servers
-/// keep parsing. Non-UTF-8 text (e.g. an asset name) is rendered lossily, as go
-/// does, so that part of the JSON form is not reversible.
-fn deserialize_signed_txn_go_json<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> Result<SignedTransaction, D::Error> {
-    use serde::de::Error;
-    use serde::Deserialize;
-    if !d.is_human_readable() {
-        return SignedTransaction::deserialize(d);
-    }
-    let value = serde_json::Value::deserialize(d)?;
-    let go_form = crate::json_scan::parse_ordered(&value.to_string())
-        .and_then(|node| crate::simulate_strict::json_to_msgpack(&node, "", ""))
-        .and_then(|tree| {
-            let mut bytes = Vec::new();
-            rmpv::encode::write_value(&mut bytes, &tree).ok()?;
-            rmp_serde::from_slice::<SignedTransaction>(&bytes).ok()
-        });
-    match go_form {
-        Some(txn) => Ok(txn),
-        None => serde_json::from_value(value).map_err(D::Error::custom),
-    }
-}
-
 fn logs_absent_or_empty(logs: &Option<Vec<Vec<u8>>>) -> bool {
     logs.as_ref().is_none_or(|l| l.is_empty())
 }
 
-/// `[][]byte` logs: base64 strings in JSON (go's codec JSON handle), msgpack
-/// `bin` elements in binary formats. Serialized only when non-empty (go's
-/// `omitempty`).
-fn serialize_logs_go_json<S: serde::Serializer>(
+fn serialize_logs<S: serde::Serializer>(
     logs: &Option<Vec<Vec<u8>>>,
     s: S,
 ) -> Result<S::Ok, S::Error> {
-    use serde::ser::SerializeSeq;
-    let Some(items) = logs else {
-        return s.serialize_none();
-    };
-    let human = s.is_human_readable();
-    let mut seq = s.serialize_seq(Some(items.len()))?;
-    for item in items {
-        if human {
-            seq.serialize_element(&STANDARD.encode(item))?;
-        } else {
-            seq.serialize_element(serde_bytes::Bytes::new(item))?;
-        }
-    }
-    seq.end()
-}
-
-/// Accepts logs as base64 strings (go's JSON), msgpack `bin`, or the older
-/// integer-array form.
-fn deserialize_logs_go_json<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> Result<Option<Vec<Vec<u8>>>, D::Error> {
-    use serde::de::{Error, SeqAccess, Visitor};
-    use serde::Deserialize;
-
-    struct Log(Vec<u8>);
-    impl<'de> Deserialize<'de> for Log {
-        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            struct V;
-            impl<'de> Visitor<'de> for V {
-                type Value = Log;
-                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    f.write_str("a base64 string, bytes, or an array of byte values")
-                }
-                fn visit_str<E: Error>(self, v: &str) -> Result<Log, E> {
-                    STANDARD.decode(v).map(Log).map_err(E::custom)
-                }
-                fn visit_bytes<E: Error>(self, v: &[u8]) -> Result<Log, E> {
-                    Ok(Log(v.to_vec()))
-                }
-                fn visit_byte_buf<E: Error>(self, v: Vec<u8>) -> Result<Log, E> {
-                    Ok(Log(v))
-                }
-                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Log, A::Error> {
-                    let mut out = Vec::new();
-                    while let Some(b) = seq.next_element::<u8>()? {
-                        out.push(b);
-                    }
-                    Ok(Log(out))
-                }
-            }
-            d.deserialize_any(V)
-        }
-    }
-
-    Ok(Option::<Vec<Log>>::deserialize(d)?.map(|v| v.into_iter().map(|l| l.0).collect()))
+    s.collect_seq(
+        logs.iter()
+            .flatten()
+            .map(|log| serde_bytes::Bytes::new(log)),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1754,7 +1638,7 @@ fn deserialize_logs_go_json<'de, D: serde::Deserializer<'de>>(
 /// Trace configuration for simulation execution traces.
 ///
 /// Matches go-algorand's `model.SimulateTraceConfig`.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SimulateTraceConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable: Option<bool>,
@@ -1844,13 +1728,9 @@ pub struct SimulateRequest {
 /// AVM value (bytes or uint).
 ///
 /// Matches go-algorand's `model.AvmValue`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AvmValue {
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "optional_base64_bytes"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none", with = "serde_bytes")]
     pub bytes: Option<Vec<u8>>,
 
     #[serde(rename = "type")]
@@ -1863,9 +1743,9 @@ pub struct AvmValue {
 /// AVM key-value pair.
 ///
 /// Matches go-algorand's `model.AvmKeyValue`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct AvmKeyValue {
-    #[serde(with = "base64_bytes")]
+    #[serde(with = "serde_bytes")]
     pub key: Vec<u8>,
     pub value: AvmValue,
 }
@@ -1873,7 +1753,7 @@ pub struct AvmKeyValue {
 /// Scratch space change from an opcode.
 ///
 /// Matches go-algorand's `model.ScratchChange`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ScratchChange {
     #[serde(rename = "new-value")]
     pub new_value: AvmValue,
@@ -1883,7 +1763,7 @@ pub struct ScratchChange {
 /// Application state operation (write or delete).
 ///
 /// Matches go-algorand's `model.ApplicationStateOperation`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ApplicationStateOperation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
@@ -1891,7 +1771,7 @@ pub struct ApplicationStateOperation {
     #[serde(rename = "app-state-type")]
     pub app_state_type: String,
 
-    #[serde(with = "base64_bytes")]
+    #[serde(with = "serde_bytes")]
     pub key: Vec<u8>,
 
     #[serde(rename = "new-value", skip_serializing_if = "Option::is_none")]
@@ -1903,7 +1783,7 @@ pub struct ApplicationStateOperation {
 /// A single opcode trace unit within an execution trace.
 ///
 /// Matches go-algorand's `model.SimulationOpcodeTraceUnit`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SimulationOpcodeTraceUnit {
     pub pc: u64,
 
@@ -1926,13 +1806,12 @@ pub struct SimulationOpcodeTraceUnit {
 /// Full execution trace for a simulated transaction.
 ///
 /// Matches go-algorand's `model.SimulationTransactionExecTrace`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct SimulationTransactionExecTrace {
     #[serde(
         rename = "approval-program-hash",
-        default,
         skip_serializing_if = "Option::is_none",
-        with = "optional_base64_bytes"
+        with = "serde_bytes"
     )]
     pub approval_program_hash: Option<Vec<u8>>,
 
@@ -1944,9 +1823,8 @@ pub struct SimulationTransactionExecTrace {
 
     #[serde(
         rename = "clear-state-program-hash",
-        default,
         skip_serializing_if = "Option::is_none",
-        with = "optional_base64_bytes"
+        with = "serde_bytes"
     )]
     pub clear_state_program_hash: Option<Vec<u8>>,
 
@@ -1964,6 +1842,7 @@ pub struct SimulationTransactionExecTrace {
 
     #[serde(
         rename = "clear-state-rollback-error",
+        serialize_with = "serialize_go_string_opt",
         skip_serializing_if = "Option::is_none"
     )]
     pub clear_state_rollback_error: Option<String>,
@@ -1973,9 +1852,8 @@ pub struct SimulationTransactionExecTrace {
 
     #[serde(
         rename = "logic-sig-hash",
-        default,
         skip_serializing_if = "Option::is_none",
-        with = "optional_base64_bytes"
+        with = "serde_bytes"
     )]
     pub logic_sig_hash: Option<Vec<u8>>,
 
@@ -1986,7 +1864,7 @@ pub struct SimulationTransactionExecTrace {
 /// Reference to a local state account+app pair for unnamed resource tracking.
 ///
 /// Matches go-algorand's `model.ApplicationLocalReference`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ApplicationLocalReference {
     pub account: String,
     pub app: u64,
@@ -1995,7 +1873,7 @@ pub struct ApplicationLocalReference {
 /// Reference to an asset holding (account + asset) for unnamed resource tracking.
 ///
 /// Matches go-algorand's `model.AssetHoldingReference`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AssetHoldingReference {
     pub account: String,
     pub asset: u64,
@@ -2004,17 +1882,17 @@ pub struct AssetHoldingReference {
 /// Reference to a box (app + name) for unnamed resource tracking.
 ///
 /// Matches go-algorand's `model.BoxReference`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BoxReference {
     pub app: u64,
-    #[serde(with = "base64_bytes")]
+    #[serde(with = "serde_bytes")]
     pub name: Vec<u8>,
 }
 
 /// Unnamed resources accessed during simulation.
 ///
 /// Matches go-algorand's `model.SimulateUnnamedResourcesAccessed`.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct SimulateUnnamedResourcesAccessed {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accounts: Option<Vec<String>>,
@@ -2041,7 +1919,7 @@ pub struct SimulateUnnamedResourcesAccessed {
 /// Result for a single simulated transaction.
 ///
 /// Matches go-algorand's `model.SimulateTransactionResult`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SimulateTransactionResult {
     #[serde(
         rename = "app-budget-consumed",
@@ -2085,7 +1963,7 @@ pub struct SimulateTransactionResult {
 /// Result for a simulated transaction group.
 ///
 /// Matches go-algorand's `model.SimulateTransactionGroupResult`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SimulateTransactionGroupResult {
     #[serde(rename = "app-budget-added", skip_serializing_if = "Option::is_none")]
     pub app_budget_added: Option<u64>,
@@ -2099,7 +1977,11 @@ pub struct SimulateTransactionGroupResult {
     #[serde(rename = "failed-at", skip_serializing_if = "Option::is_none")]
     pub failed_at: Option<Vec<u64>>,
 
-    #[serde(rename = "failure-message", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "failure-message",
+        serialize_with = "serialize_go_string_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub failure_message: Option<String>,
 
     /// Total fee usage (in `Micros`, fixed-point 1e6 scale) required by this
@@ -2128,7 +2010,7 @@ pub struct SimulateTransactionGroupResult {
 /// Eval overrides applied during simulation.
 ///
 /// Matches go-algorand's `model.SimulationEvalOverrides`.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct SimulationEvalOverrides {
     #[serde(
         rename = "allow-empty-signatures",
@@ -2161,7 +2043,7 @@ pub struct SimulationEvalOverrides {
 /// KV storage for an application (global, local, or boxes).
 ///
 /// Matches go-algorand's `model.ApplicationKVStorage`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ApplicationKVStorage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
@@ -2172,7 +2054,7 @@ pub struct ApplicationKVStorage {
 /// Initial states for a single application.
 ///
 /// Matches go-algorand's `model.ApplicationInitialStates`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ApplicationInitialStates {
     #[serde(rename = "app-boxes", skip_serializing_if = "Option::is_none")]
     pub app_boxes: Option<ApplicationKVStorage>,
@@ -2189,7 +2071,7 @@ pub struct ApplicationInitialStates {
 /// Initial states snapshot before simulation.
 ///
 /// Matches go-algorand's `model.SimulateInitialStates`.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct SimulateInitialStates {
     #[serde(rename = "app-initial-states", skip_serializing_if = "Option::is_none")]
     pub app_initial_states: Option<Vec<ApplicationInitialStates>>,
@@ -2198,7 +2080,7 @@ pub struct SimulateInitialStates {
 /// Response from `POST /v2/transactions/simulate`.
 ///
 /// Matches go-algorand's `model.SimulateResponse`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SimulateResponse {
     #[serde(rename = "eval-overrides", skip_serializing_if = "Option::is_none")]
     pub eval_overrides: Option<SimulationEvalOverrides>,

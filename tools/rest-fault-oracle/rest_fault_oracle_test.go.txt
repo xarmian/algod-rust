@@ -46,9 +46,11 @@ import (
 	"github.com/algorand/go-algorand/data/account"
 	"github.com/algorand/go-algorand/data/basics"
 	"github.com/algorand/go-algorand/data/bookkeeping"
+	"github.com/algorand/go-algorand/data/committee"
 	"github.com/algorand/go-algorand/data/transactions"
 	"github.com/algorand/go-algorand/data/transactions/logic"
 	"github.com/algorand/go-algorand/ledger"
+	"github.com/algorand/go-algorand/ledger/eval"
 	"github.com/algorand/go-algorand/ledger/ledgercore"
 	"github.com/algorand/go-algorand/ledger/simulation"
 	"github.com/algorand/go-algorand/logging"
@@ -71,7 +73,7 @@ var errBoom = errors.New("boom \"<&>\"")
 //	noentry   no block, no key and no history
 //	wrong     the calls that may refuse a request do
 //	follower  nothing; the node is a follower, with go's own refusals
-//	full      nothing; the account, asset, application, boxes and pool hold data
+//	full      nothing; the ledger, the pool and the simulator hold data
 type faultNode struct {
 	mode string
 }
@@ -133,7 +135,10 @@ func (n faultNode) BroadcastSignedTxGroup([]transactions.SignedTxn) error {
 func (n faultNode) AsyncBroadcastSignedTxGroup([]transactions.SignedTxn) error {
 	return n.follower("broadcast txns")
 }
-func (n faultNode) Simulate(simulation.Request) (simulation.Result, error) {
+func (n faultNode) Simulate(r simulation.Request) (simulation.Result, error) {
+	if n.mode == "full" {
+		return fullSimulation(len(r.TxnGroups[0]))
+	}
 	if n.mode == "wrong" {
 		return simulation.Result{}, simulation.CheckTxnGroupCount(0)
 	}
@@ -413,9 +418,143 @@ func (n faultNode) TxnsFrom(basics.Address, basics.Round) ([]transactions.Transa
 	return nil, n.fail()
 }
 func (n faultNode) GetStateDeltaForRound(r basics.Round) (ledgercore.StateDelta, error) {
+	if n.mode == "full" {
+		return fullDelta(r)
+	}
 	return ledgercore.StateDelta{}, errBoom
 }
-func (n faultNode) GetTracer() logic.EvalTracer { return nil }
+
+// GetTracer knows, in mode "full", rounds 3, 4 and 5 with one group of one
+// transaction each and round 9 with none.
+func (n faultNode) GetTracer() logic.EvalTracer {
+	if n.mode != "full" {
+		return nil
+	}
+	tracer := eval.MakeTxnGroupDeltaTracer(10)
+	for r, txn := range []*transactions.SignedTxn{3: &fullPayment, 4: &fullConfig, 5: &fullInner.SignedTxn, 9: nil} {
+		if delta, err := fullDelta(basics.Round(r)); err == nil {
+			tracer.BeforeBlock(delta.Hdr)
+			if txn != nil {
+				tracer.AfterTxnGroup(&logic.EvalParams{TxnGroup: []transactions.SignedTxnWithAD{{SignedTxn: *txn}}}, &delta, nil)
+			}
+		}
+	}
+	return tracer
+}
+
+// fullDelta is what a round changed: everything once (3), deletions, empty
+// values and unset pointers (4), maps with several keys but no account (5) or
+// nothing (9).
+func fullDelta(r basics.Round) (ledgercore.StateDelta, error) {
+	hdr := &bookkeeping.BlockHeader{Round: r}
+	d := ledgercore.MakeStateDelta(hdr, 0, 1, 0)
+	switch r {
+	case 9:
+	case 5:
+		d.Accts.AppResources = []ledgercore.AppResourceRecord{{Aidx: 3}}
+		for _, k := range []string{"b", "\xff", "a\xff", "a", "ab", ""} {
+			d.AddKvMod(k, ledgercore.KvValueDelta{})
+		}
+		for _, i := range []byte{10, 2, 200, 1} {
+			d.Txids[transactions.Txid{i}] = ledgercore.IncludedTransactions{Intra: uint64(i)}
+			d.AddTxLease(ledgercore.Txlease{Sender: basics.Address{3}, Lease: [32]byte{i}}, basics.Round(i))
+			d.AddTxLease(ledgercore.Txlease{Sender: basics.Address{i}, Lease: [32]byte{3}}, basics.Round(i))
+			d.AddCreatable(basics.CreatableIndex(i), ledgercore.ModifiedCreatable{Ndeltas: -1})
+		}
+	case 4:
+		d.Accts.Accts = append(d.Accts.Accts, ledgercore.BalanceRecord{Addr: basics.Address{1}})
+		d.Accts.AppResources = []ledgercore.AppResourceRecord{{Aidx: 3, Addr: basics.Address{1},
+			Params: ledgercore.AppParamsDelta{Deleted: true}, State: ledgercore.AppLocalStateDelta{Deleted: true}},
+			{Aidx: 4, Params: ledgercore.AppParamsDelta{Params: &basics.AppParams{}}, State: ledgercore.AppLocalStateDelta{LocalState: &basics.AppLocalState{}}}}
+		d.Accts.AssetResources = []ledgercore.AssetResourceRecord{{Aidx: 5, Params: ledgercore.AssetParamsDelta{Params: &basics.AssetParams{}},
+			Holding: ledgercore.AssetHoldingDelta{Holding: &basics.AssetHolding{}}}}
+		d.AddKvMod("bx:", ledgercore.KvValueDelta{Data: []byte{}, OldData: []byte{1}})
+		d.AddCreatable(4, ledgercore.ModifiedCreatable{})
+	case 3:
+		*hdr = bookkeeping.BlockHeader{Round: r, Branch: bookkeeping.BlockHash{1}, Branch512: crypto.Sha512Digest{2}, Seed: committee.Seed{3},
+			TxnCommitments: bookkeeping.TxnCommitments{NativeSha512_256Commitment: crypto.Digest{4}, Sha256Commitment: crypto.Digest{5},
+				Sha512Commitment: crypto.Sha512Digest{6}}, TimeStamp: 7, GenesisID: "fault<", GenesisHash: crypto.Digest{8}, Proposer: basics.Address{9},
+			FeesCollected: basics.MicroAlgos{Raw: 10}, Bonus: basics.MicroAlgos{Raw: 11}, ProposerPayout: basics.MicroAlgos{Raw: 12},
+			RewardsState: bookkeeping.RewardsState{FeeSink: basics.Address{13}, RewardsPool: basics.Address{14}, RewardsLevel: 15, RewardsRate: 16,
+				RewardsResidue: 17, RewardsRecalculationRound: 18},
+			UpgradeState: bookkeeping.UpgradeState{CurrentProtocol: protocol.ConsensusV41, NextProtocol: "next", NextProtocolApprovals: 19,
+				NextProtocolVoteBefore: 20, NextProtocolSwitchOn: 21},
+			UpgradeVote: bookkeeping.UpgradeVote{UpgradePropose: "prop", UpgradeDelay: 22, UpgradeApprove: true}, TxnCounter: 23,
+			StateProofTracking: map[protocol.StateProofType]bookkeeping.StateProofTrackingData{protocol.StateProofBasic: {
+				StateProofVotersCommitment: crypto.GenericDigest{24}, StateProofOnlineTotalWeight: basics.MicroAlgos{Raw: 25}, StateProofNextRound: 26}},
+			ParticipationUpdates: bookkeeping.ParticipationUpdates{ExpiredParticipationAccounts: []basics.Address{{27}},
+				AbsentParticipationAccounts: []basics.Address{{28}}}}
+		d.StateProofNext, d.PrevTimestamp = 26, 6
+		d.Accts.Accts = append(d.Accts.Accts, ledgercore.BalanceRecord{Addr: basics.Address{1}, AccountData: ledgercore.AccountData{
+			AccountBaseData: ledgercore.AccountBaseData{Status: basics.Online, MicroAlgos: basics.MicroAlgos{Raw: 5000}, RewardsBase: 7,
+				RewardedMicroAlgos: basics.MicroAlgos{Raw: 9}, AuthAddr: basics.Address{6}, IncentiveEligible: true, TotalAppSchema: fullSchema,
+				TotalExtraAppPages: 1, TotalAppParams: 2, TotalAppLocalStates: 3, TotalAssetParams: 4, TotalAssets: 5, TotalBoxes: 6,
+				TotalBoxBytes: 7, LastProposed: 8, LastHeartbeat: 9}, VotingData: fullVoting}})
+		asset, app := fullAsset, fullApp
+		asset.Reserve, asset.Clawback = basics.Address{3}, basics.Address{4}
+		app.SizeSponsor, app.ForeignBoxReads, app.FamilyBoxAccess = basics.Address{5}, true, true
+		d.Accts.AppResources = []ledgercore.AppResourceRecord{{Aidx: 3, Addr: basics.Address{1}, Params: ledgercore.AppParamsDelta{Params: &app},
+			State: ledgercore.AppLocalStateDelta{LocalState: &fullLocal}}}
+		d.Accts.AssetResources = []ledgercore.AssetResourceRecord{{Aidx: 5, Addr: basics.Address{1}, Params: ledgercore.AssetParamsDelta{Params: &asset},
+			Holding: ledgercore.AssetHoldingDelta{Holding: &fullHolding, Deleted: true}}}
+		d.AddKvMod(apps.MakeBoxKey(200, "b<\xff"), ledgercore.KvValueDelta{Data: []byte("v\xff")})
+		d.Txids[transactions.Txid{2}] = ledgercore.IncludedTransactions{LastValid: 10, Intra: 1}
+		d.AddTxLease(ledgercore.Txlease{Sender: basics.Address{17}, Lease: [32]byte{10}}, 10)
+		d.AddCreatable(3, ledgercore.ModifiedCreatable{Ctype: basics.AppCreatable, Created: true, Creator: basics.Address{1}, Ndeltas: 1})
+		d.Totals = ledgercore.AccountTotals{Online: ledgercore.AlgoCount{Money: basics.MicroAlgos{Raw: 1}, RewardUnits: 2},
+			Offline: ledgercore.AlgoCount{Money: basics.MicroAlgos{Raw: 3}}, RewardsLevel: 4}
+	default:
+		return ledgercore.StateDelta{}, errBoom
+	}
+	return d, nil
+}
+
+// fullSimulation is a result with everything once for a group of one
+// transaction, a failure without a trace for a larger one, and nothing for an
+// empty one.
+func fullSimulation(txns int) (simulation.Result, error) {
+	res := simulation.Result{Version: simulation.ResultLatestVersion, LastRound: faultLatest, TxnGroups: []simulation.TxnGroupResult{{}}}
+	if txns == 0 {
+		return res, nil
+	}
+	if txns > 1 {
+		res.TxnGroups[0] = simulation.TxnGroupResult{Txns: make([]simulation.TxnResult, 2), FailureMessage: "no <\xff>", FailedAt: simulation.TxnPath{0, 1},
+			UnnamedResourcesAccessed: &simulation.ResourceTracker{}}
+		res.TxnGroups[0].Txns[0] = simulation.TxnResult{Txn: transactions.SignedTxnWithAD{SignedTxn: fullConfig}, Trace: &simulation.TransactionTrace{},
+			UnnamedResourcesAccessed: &simulation.ResourceTracker{}}
+		res.EvalOverrides = simulation.ResultEvalOverrides{ExtraOpcodeBudget: 5}
+		res.TraceConfig = simulation.ExecTraceConfig{Enable: true}
+		res.InitialStates = &simulation.ResourcesInitialStates{}
+		return res, nil
+	}
+	res.EvalOverrides = simulation.ResultEvalOverrides{AllowEmptySignatures: true, AllowUnnamedResources: true, ExtraOpcodeBudget: 5, FixSigners: true}.AllowMoreLogging(true)
+	res.TraceConfig = simulation.ExecTraceConfig{Enable: true, Stack: true, Scratch: true, State: true}
+	bytes, uint := basics.TealValue{Type: basics.TealBytesType, Bytes: "v\xff"}, basics.TealValue{Type: basics.TealUintType, Uint: 9}
+	noBytes, zero := basics.TealValue{Type: basics.TealBytesType}, basics.TealValue{Type: basics.TealUintType}
+	units := []simulation.OpcodeTraceUnit{{}, {PC: 1, SpawnedInners: []int{0, 1}, StackAdded: []basics.TealValue{bytes, uint, noBytes, zero}, StackPopCount: 2,
+		ScratchSlotChanges: []simulation.ScratchChange{{Slot: 3, NewValue: uint}, {NewValue: zero}},
+		StateChanges: []simulation.StateOperation{
+			{AppStateOp: logic.AppStateWrite, AppState: logic.GlobalState, AppID: 3, Key: "k\xff", NewValue: bytes},
+			{AppStateOp: logic.AppStateWrite, AppState: logic.LocalState, AppID: 3, Key: "", NewValue: zero, Account: basics.Address{2}},
+			{AppStateOp: logic.AppStateDelete, AppState: logic.BoxState, AppID: 3, Key: "b"}}}}
+	inner := simulation.TransactionTrace{ClearStateProgramTrace: units[:1], ClearStateProgramHash: crypto.Digest{2}, ClearStateRollback: true,
+		ClearStateRollbackError: "err <\xff>"}
+	resources := func() *simulation.ResourceTracker {
+		return &simulation.ResourceTracker{Accounts: map[basics.Address]struct{}{{1}: {}}, Assets: map[basics.AssetIndex]struct{}{2: {}},
+			Apps: map[basics.AppIndex]struct{}{3: {}}, Boxes: map[basics.BoxRef]simulation.BoxStat{{App: 4, Name: "b\xff"}: {}},
+			NumEmptyBoxRefs: 5, AssetHoldings: map[ledgercore.AccountAsset]struct{}{{Address: basics.Address{6}, Asset: 7}: {}},
+			AppLocals: map[ledgercore.AccountApp]struct{}{{Address: basics.Address{8}, App: 9}: {}}}
+	}
+	res.TxnGroups[0] = simulation.TxnGroupResult{AppBudgetAdded: 700, AppBudgetConsumed: 20, GroupUsage: 3, GroupFeesPaid: basics.MicroAlgos{Raw: 1000},
+		UnnamedResourcesAccessed: resources(), Txns: []simulation.TxnResult{{Txn: transactions.SignedTxnWithAD{SignedTxn: fullCall, ApplyData: fullApply},
+			AppBudgetConsumed: 20, LogicSigBudgetConsumed: 30, FeesPaid: basics.MicroAlgos{Raw: 1000}, FixedSigner: basics.Address{21},
+			Trace: &simulation.TransactionTrace{ApprovalProgramTrace: units, ApprovalProgramHash: crypto.Digest{1},
+				LogicSigTrace: units[:1], LogicSigHash: crypto.Digest{3}, InnerTraces: []simulation.TransactionTrace{inner, {}}}}}}
+	res.InitialStates = &simulation.ResourcesInitialStates{AllAppsInitialStates: simulation.AppsInitialStates{3: {
+		AppBoxes: simulation.AppKVPairs{"b\xff": bytes}, AppGlobals: simulation.AppKVPairs{"g": zero},
+		AppLocals: map[basics.Address]simulation.AppKVPairs{{2}: {"l": uint}}}}}
+	return res, nil
+}
 
 type faultRow struct {
 	Mode   string `json:"mode"`
@@ -488,6 +627,10 @@ func faultRequests() (reqs []faultRow) {
 	}
 	for _, q := range []string{"?hashtype=sha256", "?hashtype=sha512_256", "?hashtype=x", "?hashtype=", "?format=msgpack", "?format=x", "?format=json"} {
 		add("GET", nil, "/v2/blocks/3/transactions/"+id+"/proof"+q)
+	}
+	for _, f := range formats {
+		add("GET", nil, "/v2/deltas/4"+f, "/v2/deltas/4/txn/group"+f, "/v2/deltas/5"+f, "/v2/deltas/5/txn/group"+f, "/v2/deltas/9/txn/group"+f, "/v2/deltas/txn/group/"+fullPayment.ID().String()+f,
+			"/v2/deltas/txn/group/"+fullConfig.ID().String()+f)
 	}
 	for _, t := range []string{id, "x", strings.ToLower(id), id[:51]} {
 		add("GET", nil, "/v2/blocks/3/transactions/"+t+"/proof")
@@ -633,11 +776,13 @@ func TestRestFaultOracle(t *testing.T) {
 	enc.SetEscapeHTML(false)
 	log := logging.NewLogger()
 	log.SetOutput(io.Discard)
-	// what the pool of mode "full" holds, in go's own encoding
+	// what the pool of mode "full" holds and the transaction of round 5's group,
+	// in go's own encoding
 	for _, row := range []faultRow{
 		{Path: "call", Body: protocol.Encode(&transactions.SignedTxnWithAD{SignedTxn: fullCall, ApplyData: fullApply})},
 		{Path: "config", Body: protocol.Encode(&fullConfig)},
 		{Path: "payment", Body: protocol.Encode(&fullPayment)},
+		{Path: "inner", Body: protocol.Encode(&fullInner.SignedTxn)},
 	} {
 		row.Mode = "data"
 		require.NoError(t, enc.Encode(row))

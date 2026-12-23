@@ -57,6 +57,9 @@ use sha2::{Digest, Sha512_256};
 /// fields, which decode as integers, not binary, so they are unambiguous for a
 /// binary leaf.
 pub(crate) const ADDRESS_KEYS: &[&str] = &[
+    "Addr",
+    "AuthAddr",
+    "Creator",
     "a",
     "aclose",
     "apat",
@@ -80,7 +83,8 @@ pub(crate) const ADDRESS_KEYS: &[&str] = &[
 /// Asset-params address keys (`AssetParams` manager/reserve/freeze/clawback).
 /// These single letters collide with binary non-address fields elsewhere — most
 /// notably `c` is also `StateProof.SigCommit` (a 32-byte digest → base64) — so
-/// they are only treated as addresses when nested directly under `apar`.
+/// they are only treated as addresses when nested directly under `apar` or, in a
+/// state delta, `Params`.
 pub(crate) const APAR_ADDRESS_KEYS: &[&str] = &["c", "f", "m", "r"];
 
 /// Codec keys whose binary value is a `bookkeeping.BlockHash`, rendered as
@@ -109,9 +113,13 @@ fn base64_std(bytes: &[u8]) -> String {
 /// sits under and the `parent` key of the map containing it (needed to
 /// disambiguate the asset-params address letters from like-named binary fields).
 fn binary_to_string(bytes: &[u8], key: &str, parent: Option<&str>) -> String {
-    let is_address = (ADDRESS_KEYS.contains(&key)
-        || (APAR_ADDRESS_KEYS.contains(&key) && parent == Some("apar")))
-        && bytes.len() == 32;
+    let is_address = match parent {
+        Some("apar") => APAR_ADDRESS_KEYS.contains(&key),
+        // an application's size sponsor
+        Some("Params") => APAR_ADDRESS_KEYS.contains(&key) || key == "ss",
+        _ => false,
+    } || ADDRESS_KEYS.contains(&key);
+    let is_address = is_address && bytes.len() == 32;
     if BLOCKHASH_KEYS.contains(&key) {
         block_hash_to_string(bytes)
     } else if is_address {
@@ -124,9 +132,8 @@ fn binary_to_string(bytes: &[u8], key: &str, parent: Option<&str>) -> String {
 }
 
 /// Compare two msgpack map keys in go-codec's canonical order: integer keys
-/// numerically, string keys lexically. Mixed/other key types fall back to their
-/// string rendering (not expected in the block schema, where each map has a
-/// single key type).
+/// numerically, string keys lexically, and any other (a lease, which is an
+/// object) as it is encoded.
 fn cmp_map_keys(a: &rmpv::Value, b: &rmpv::Value) -> std::cmp::Ordering {
     fn as_i128(v: &rmpv::Value) -> Option<i128> {
         match v {
@@ -144,9 +151,16 @@ fn cmp_map_keys(a: &rmpv::Value, b: &rmpv::Value) -> std::cmp::Ordering {
         _ => match (a, b) {
             (rmpv::Value::String(x), rmpv::Value::String(y)) => x.as_bytes().cmp(y.as_bytes()),
             (rmpv::Value::Binary(x), rmpv::Value::Binary(y)) => x.cmp(y),
-            _ => map_key_to_string(a).cmp(&map_key_to_string(b)),
+            _ => encoded_sorted(a).cmp(&encoded_sorted(b)),
         },
     }
+}
+
+/// A value in go-codec's msgpack; writing to memory doesn't fail.
+fn encoded_sorted(value: &rmpv::Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = write_sorted(&mut out, &mut value.clone());
+    out
 }
 
 /// A map key's bytes as go-codec renders it: a string key keeps its raw bytes
@@ -435,28 +449,6 @@ pub fn signed_txn_tree_to_json(tree: &rmpv::Value) -> serde_json::Value {
     }
 }
 
-/// The JSON value go's codec JSON handle produces for the `SignedTxn` embedded in
-/// `PreEncodedTxInfo.Txn` (issue #2160). Total: go's encoder cannot fail on a
-/// valid transaction, so a (never expected) msgpack round-trip failure is logged
-/// and degrades to the plain serde form instead of failing the response.
-pub(crate) fn signed_txn_go_json(txn: &algo_types::SignedTransaction) -> serde_json::Value {
-    // go's codec omits every zero field (`omitempty`, a zero `fv` included): an
-    // inner transaction pays no fee of its own, so `fee: 0` must not render
-    // (issue #2178). The serde derive writes those three unless asked not to.
-    let tree = algo_types::with_zero_header_fields_omitted(|| {
-        algo_codec::to_vec_named_str_preserving(txn)
-    })
-    .map_err(|e| e.to_string())
-    .and_then(|bytes| rmpv::decode::read_value(&mut &bytes[..]).map_err(|e| e.to_string()));
-    match tree {
-        Ok(tree) => signed_txn_tree_to_json(&tree),
-        Err(e) => {
-            tracing::error!(err = %e, "failed to render a transaction in go's JSON form");
-            serde_json::to_value(txn).unwrap_or(serde_json::Value::Null)
-        }
-    }
-}
-
 /// Errors from canonical block JSON encoding.
 #[derive(Debug)]
 pub enum BlockJsonError {
@@ -480,37 +472,39 @@ impl std::error::Error for BlockJsonError {}
 /// A value in msgpack as go's `protocol.CodecHandle` writes it: the keys of
 /// every map in order.
 pub fn sorted_msgpack(msgpack: &[u8]) -> Result<Vec<u8>, BlockJsonError> {
-    use rmpv::{encode, Value};
-
-    fn write(out: &mut Vec<u8>, value: &mut Value) -> Result<(), encode::Error> {
-        match value {
-            Value::Array(items) => {
-                rmp::encode::write_array_len(out, items.len() as u32)?;
-                items.iter_mut().try_for_each(|item| write(out, item))
-            }
-            Value::Map(entries) => {
-                entries.sort_by(|a, b| cmp_map_keys(&a.0, &b.0));
-                rmp::encode::write_map_len(out, entries.len() as u32)?;
-                entries.iter_mut().try_for_each(|(key, value)| {
-                    write(out, key)?;
-                    write(out, value)
-                })
-            }
-            // `write_value` turns a string that isn't UTF-8 into binary.
-            Value::String(text) => {
-                rmp::encode::write_str_len(out, text.as_bytes().len() as u32)?;
-                out.extend_from_slice(text.as_bytes());
-                Ok(())
-            }
-            other => encode::write_value(out, other),
-        }
-    }
     let failed = |e: String| BlockJsonError::Decode(e);
     let mut tree =
         rmpv::decode::read_value(&mut &msgpack[..]).map_err(|e| failed(e.to_string()))?;
     let mut out = Vec::with_capacity(msgpack.len());
-    write(&mut out, &mut tree).map_err(|e| failed(e.to_string()))?;
+    write_sorted(&mut out, &mut tree).map_err(|e| failed(e.to_string()))?;
     Ok(out)
+}
+
+fn write_sorted(out: &mut Vec<u8>, value: &mut rmpv::Value) -> Result<(), rmpv::encode::Error> {
+    use rmpv::Value;
+    match value {
+        Value::Array(items) => {
+            rmp::encode::write_array_len(out, items.len() as u32)?;
+            items
+                .iter_mut()
+                .try_for_each(|item| write_sorted(out, item))
+        }
+        Value::Map(entries) => {
+            entries.sort_by(|a, b| cmp_map_keys(&a.0, &b.0));
+            rmp::encode::write_map_len(out, entries.len() as u32)?;
+            entries.iter_mut().try_for_each(|(key, value)| {
+                write_sorted(out, key)?;
+                write_sorted(out, value)
+            })
+        }
+        // `write_value` turns a string that isn't UTF-8 into binary.
+        Value::String(text) => {
+            rmp::encode::write_str_len(out, text.as_bytes().len() as u32)?;
+            out.extend_from_slice(text.as_bytes());
+            Ok(())
+        }
+        other => rmpv::encode::write_value(out, other),
+    }
 }
 
 /// The JSON of go's `protocol.JSONStrictHandle` for a value in msgpack.
@@ -552,21 +546,6 @@ pub fn encode_block_json(raw_block_response: &[u8]) -> Result<Vec<u8>, BlockJson
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Issue #2178: an inner transaction with no fee renders without `fee`, as
-    /// go's codec JSON omits zero fields; a nonzero fee is kept.
-    #[test]
-    fn signed_txn_go_json_omits_a_zero_fee() {
-        let mut stx = algo_types::SignedTransaction::default();
-        stx.txn.fee = 0;
-        stx.txn.first_valid = algo_types::Round(5);
-        let json = signed_txn_go_json(&stx);
-        assert!(json["txn"].get("fee").is_none(), "{json}");
-        assert!(json["txn"].get("lv").is_none(), "{json}");
-        assert_eq!(json["txn"]["fv"], 5);
-        stx.txn.fee = 1000;
-        assert_eq!(signed_txn_go_json(&stx)["txn"]["fee"], 1000);
-    }
 
     /// The single-letter asset-params address keys must only be treated as
     /// addresses under `apar`. In particular `c` is `AssetParams.Clawback`

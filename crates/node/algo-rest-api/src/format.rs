@@ -124,17 +124,6 @@ pub fn codec_response(msgpack: Vec<u8>, format: ResponseFormat) -> Response {
     (StatusCode::OK, headers, body).into_response()
 }
 
-/// Encode a serializable value in the negotiated format and return a full
-/// axum `Response` with the correct Content-Type header.
-///
-/// Returns a 500 error response if encoding fails.
-pub fn encode_response<T: Serialize>(value: &T, format: ResponseFormat) -> Response {
-    match format {
-        ResponseFormat::Json => json(value),
-        ResponseFormat::Msgpack => encode_codec_response(value, format),
-    }
-}
-
 /// Build a response from pre-encoded protocol-codec (canonical) msgpack bytes.
 ///
 /// This is used when the handler has already produced canonical msgpack via
@@ -246,12 +235,6 @@ pub async fn normalize_vary_header_casing(request: Request, next: Next) -> Respo
 mod tests {
     use super::*;
     use axum::body::to_bytes;
-    use serde::{Deserialize, Serialize};
-
-    #[derive(Serialize, Deserialize)]
-    struct TestData {
-        value: u64,
-    }
 
     #[test]
     fn negotiate_defaults_to_json() {
@@ -307,27 +290,5 @@ mod tests {
         let body = to_bytes(err_response.into_body(), 1024).await.unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(parsed["message"], "failed to parse the format option");
-    }
-
-    #[tokio::test]
-    async fn encode_json_response() {
-        let data = TestData { value: 42 };
-        let resp = encode_response(&data, ResponseFormat::Json);
-        assert_eq!(resp.status(), StatusCode::OK);
-
-        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
-        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(parsed["value"], 42);
-    }
-
-    #[tokio::test]
-    async fn encode_msgpack_response() {
-        let data = TestData { value: 42 };
-        let resp = encode_response(&data, ResponseFormat::Msgpack);
-        assert_eq!(resp.status(), StatusCode::OK);
-
-        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
-        let decoded: TestData = rmp_serde::from_slice(&body).unwrap();
-        assert_eq!(decoded.value, 42);
     }
 }
