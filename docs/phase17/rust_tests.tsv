@@ -1771,7 +1771,6 @@ crates/core/algo-agreement	stub_ledger_seed	crates/core/algo-agreement/src/stubs
 crates/core/algo-agreement	stub_ledger_lookup_agreement	crates/core/algo-agreement/src/stubs.rs	854
 crates/core/algo-agreement	stub_ledger_circulation	crates/core/algo-agreement/src/stubs.rs	880
 crates/core/algo-agreement	stub_ledger_consensus_version	crates/core/algo-agreement/src/stubs.rs	896
-crates/core/algo-agreement	stub_ledger_wait_for_round	crates/core/algo-agreement/src/stubs.rs	903
 crates/core/algo-agreement	stub_ledger_consensus_params_override	crates/core/algo-agreement/src/stubs.rs	914
 crates/core/algo-agreement	stub_ledger_ensure_block_records	crates/core/algo-agreement/src/stubs.rs	937
 crates/core/algo-agreement	stub_ledger_ensure_validated_block_records	crates/core/algo-agreement/src/stubs.rs	950

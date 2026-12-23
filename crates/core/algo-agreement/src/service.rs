@@ -539,14 +539,16 @@ fn main_loop<L, K, BF, R>(
                 "unable to retrieve consensus version for round {}, defaulting to binary consensus version",
                 next_round
             );
-            algo_types::CONSENSUS_V41.to_string()
+            algo_types::consensus::CONSENSUS_CURRENT_VERSION.to_string()
         });
 
     // Look up consensus params for the filter timeout.
     let cparams = ledger.consensus_params(next_round).unwrap_or_else(|_| {
         algo_types::consensus::consensus_params_for_version(&next_version).unwrap_or_else(|| {
-            algo_types::consensus::consensus_params_for_version(algo_types::CONSENSUS_V41)
-                .expect("v41 params must exist")
+            algo_types::consensus::consensus_params_for_version(
+                algo_types::consensus::CONSENSUS_CURRENT_VERSION,
+            )
+            .expect("the params of the current version")
         })
     });
 

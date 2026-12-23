@@ -26,15 +26,17 @@ use super::*;
 use crate::store_trait::LedgerStore;
 use algo_types::{AccountData, AccountStatus};
 
-/// msgpack `{"seed": bin(32)}`, the only header field `seed()` reads.
-fn seed_header(seed: [u8; 32]) -> Vec<u8> {
-    let v = rmpv::Value::Map(vec![(
-        rmpv::Value::from("seed"),
-        rmpv::Value::Binary(seed.to_vec()),
-    )]);
-    let mut out = Vec::new();
-    rmpv::encode::write_value(&mut out, &v).unwrap();
-    out
+const VERSION: &str = algo_types::consensus::CONSENSUS_V41;
+
+/// The header of `round`, with `round` in each byte of the seed.
+fn seed_header(round: u8) -> Vec<u8> {
+    rmp_serde::to_vec_named(&algo_types::BlockHeader {
+        round: Round(round.into()),
+        seed: [round; 32],
+        current_protocol: VERSION.to_string(),
+        ..Default::default()
+    })
+    .unwrap()
 }
 
 const ADDR: Address = Address([1u8; 32]);
@@ -56,7 +58,7 @@ fn file_bridge_ledger() -> (tempfile::TempDir, Arc<Mutex<SqliteLedger>>) {
     for r in 1..=3u64 {
         l.begin_block().unwrap();
         l.set_current_round(Round(r));
-        l.put_block(r, "v41", &seed_header([r as u8; 32]), b"blk")
+        l.put_block(r, VERSION, &seed_header(r as u8), b"blk")
             .unwrap();
         if r == 1 {
             l.put_online_account_at_round(&ADDR, 1, &online).unwrap();
@@ -103,9 +105,9 @@ fn committed_reads_do_not_wait_for_a_held_ledger_mutex() {
                 .micro_algos,
             42_000
         );
-        assert_eq!(bridge.consensus_version(Round(2)).unwrap(), "v41");
+        assert_eq!(bridge.consensus_version(Round(2)).unwrap(), VERSION);
         // Future round: deduced from the latest committed header.
-        assert_eq!(bridge.consensus_version(Round(4)).unwrap(), "v41");
+        assert_eq!(bridge.consensus_version(Round(4)).unwrap(), VERSION);
         assert!(matches!(
             bridge.seed(Round(9)),
             Err(LedgerError::RoundNotAvailable(_))

@@ -495,6 +495,28 @@ impl AgreementLedgerBridge {
     }
 }
 
+/// The version of `round`, a round after the one of the `latest` header, as far
+/// as that header tells (go `data.Ledger.ConsensusVersion`): with no upgrade
+/// pending, the current one for `UpgradeVoteRounds` more rounds; with one, the
+/// current one before the switch, and the next one at it once the vote is over.
+fn deduce_version(latest: &algo_types::BlockHeader, round: Round) -> Result<String, LedgerError> {
+    let switch_on = latest.next_protocol_switch_on.0;
+    let current = if switch_on == 0 {
+        let vote_rounds = consensus_params_for_version(&latest.current_protocol)
+            .map_or(0, |params| params.upgrade_vote_rounds);
+        round.0 <= latest.round.0.saturating_add(vote_rounds)
+    } else {
+        round.0 < switch_on
+    };
+    if current {
+        Ok(latest.current_protocol.clone())
+    } else if round.0 == switch_on && latest.round.0 >= latest.next_protocol_vote_before.0 {
+        Ok(latest.next_protocol.clone())
+    } else {
+        Err(LedgerError::RoundNotAvailable(round))
+    }
+}
+
 impl AgreementLedgerBridge {
     /// Lock-free form of the future-round deduction in `consensus_version`:
     /// `None` means "cannot answer authoritatively, use the locked path"
@@ -510,20 +532,11 @@ impl AgreementLedgerBridge {
         if round.0 < latest {
             return Some(Err(LedgerError::RoundNotAvailable(round)));
         }
-        let PoolRead::Found(latest_proto) = pool.block_proto(latest) else {
-            return None;
-        };
         let PoolRead::Found(hdr_bytes) = pool.block_header_data(latest) else {
             return None;
         };
         let hdr = algo_types::BlockHeader::decode_from_reader(&mut hdr_bytes.as_slice()).ok()?;
-        if hdr.next_protocol_switch_on.0 == 0 || round.0 < hdr.next_protocol_switch_on.0 {
-            Some(Ok(latest_proto))
-        } else if !hdr.next_protocol.is_empty() {
-            Some(Ok(hdr.next_protocol.clone()))
-        } else {
-            Some(Err(LedgerError::RoundNotAvailable(round)))
-        }
+        Some(deduce_version(&hdr, round))
     }
 
     /// The stored header bytes for `round`: lock-free for a committed round
@@ -686,28 +699,11 @@ impl LedgerReader for AgreementLedgerBridge {
             // An older round we genuinely do not have: unknowable.
             return Err(LedgerError::RoundNotAvailable(round));
         }
-        let latest_proto = if latest.0 == 0 {
-            ledger.protocol().to_string()
-        } else {
-            ledger
-                .get_block_proto(latest.0)
-                .map_err(|e| LedgerError::Other(format!("get_block_proto: {e}")))?
-                .ok_or(LedgerError::RoundNotAvailable(latest))?
-        };
         let hdr = ledger
             .get_block_header(latest.0)
             .map_err(|e| LedgerError::Other(format!("get_block_header: {e}")))?
             .ok_or(LedgerError::RoundNotAvailable(latest))?;
-        // No upgrade pending, or the requested round is still before the
-        // switch-on round: the protocol is unchanged. Otherwise report the
-        // upgrade target, matching Go.
-        if hdr.next_protocol_switch_on.0 == 0 || round.0 < hdr.next_protocol_switch_on.0 {
-            Ok(latest_proto)
-        } else if !hdr.next_protocol.is_empty() {
-            Ok(hdr.next_protocol.clone())
-        } else {
-            Err(LedgerError::RoundNotAvailable(round))
-        }
+        deduce_version(&hdr, round)
     }
 
     fn round_notify(&self, round: Round) -> crossbeam_channel::Receiver<Round> {
@@ -1918,6 +1914,51 @@ mod tests {
             current_protocol: algo_types::consensus::CONSENSUS_V41.to_string(),
             ..algo_types::Block::default()
         })
+    }
+
+    /// go `TestConsensusVersion` (`data/ledger_test.go`): the version of the
+    /// rounds that have a block, and what the latest header tells of others,
+    /// read without the ledger lock (a file) and with it (in memory).
+    #[test]
+    fn consensus_version_of_known_and_future_rounds() {
+        use algo_types::consensus::{CONSENSUS_V41, CONSENSUS_V42};
+        const VOTE_ROUNDS: u64 = 10_000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut file = SqliteLedger::open(&dir.path().join("ledger")).expect("open");
+        crate::apply::pool_fixtures::fund_test_rewards_pool(&mut file);
+        for ledger in [file, crate::apply::pool_fixtures::funded_sqlite_ledger()] {
+            let ledger = Arc::new(Mutex::new(ledger));
+            let bridge = AgreementLedgerBridge::new(Arc::clone(&ledger));
+            bridge.ensure_block(&make_round1_block(), &make_cert_with_proposal(1));
+            assert_eq!(bridge.next_round(), Round(2));
+            let version = |round: u64| bridge.consensus_version(Round(round)).ok();
+            let old = Some(CONSENSUS_V41.to_string());
+            let unknown = bridge.consensus_version(Round(2 + VOTE_ROUNDS));
+            assert_eq!(
+                unknown,
+                Err(LedgerError::RoundNotAvailable(Round(2 + VOTE_ROUNDS)))
+            );
+            for round in [1, 2, 1 + VOTE_ROUNDS] {
+                assert_eq!(version(round), old, "{round}");
+            }
+
+            // An upgrade is proposed; the vote on it is over, or is not.
+            for (vote_before, at_switch) in [(1, Some(CONSENSUS_V42)), (2, None)] {
+                let header = algo_types::BlockHeader {
+                    round: Round(1),
+                    current_protocol: CONSENSUS_V41.to_string(),
+                    next_protocol: CONSENSUS_V42.to_string(),
+                    next_protocol_vote_before: Round(vote_before),
+                    next_protocol_switch_on: Round(50),
+                    ..Default::default()
+                };
+                let put = ledger.lock().unwrap().put_header_fixture(&header);
+                put.expect("the header");
+                assert_eq!(version(49), old);
+                assert_eq!(version(50).as_deref(), at_switch);
+                assert_eq!(version(51), None);
+            }
+        }
     }
 
     /// Build a certificate with non-default fields so we can verify round-trip fidelity.

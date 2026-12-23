@@ -6162,21 +6162,26 @@ impl SqliteLedger {
         seed: [u8; 32],
         protocol: &str,
     ) -> Result<(), AlgoError> {
-        let hdr = algo_types::BlockHeader {
+        self.put_header_fixture(&algo_types::BlockHeader {
             round: Round(round),
             rewards_level,
             seed,
             current_protocol: protocol.to_string(),
             ..algo_types::BlockHeader::default()
-        };
-        let hdrdata = rmp_serde::to_vec_named(&hdr).map_err(|e| AlgoError::Ledger {
+        })
+    }
+
+    /// Test fixture: store `hdr` as the header of its round.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn put_header_fixture(&self, hdr: &algo_types::BlockHeader) -> Result<(), AlgoError> {
+        let hdrdata = rmp_serde::to_vec_named(hdr).map_err(|e| AlgoError::Ledger {
             message: format!("encode fixture header: {e}"),
         })?;
         self.conn
             .execute_cached(
                 "INSERT INTO blockdb.blocks (rnd, proto, hdrdata, blkdata) VALUES (?1, ?2, ?3, ?4) \
                  ON CONFLICT(rnd) DO UPDATE SET hdrdata=excluded.hdrdata",
-                params![round as i64, self.protocol, hdrdata, &[] as &[u8]],
+                params![hdr.round.0 as i64, self.protocol, hdrdata, &[] as &[u8]],
             )
             .map_err(|e| AlgoError::Ledger {
                 message: format!("insert fixture header error: {e}"),
