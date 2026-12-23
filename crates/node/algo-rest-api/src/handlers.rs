@@ -54,26 +54,198 @@
 //! - `GET /v2/participation/status` -- consensus-participation counters (issue #473)
 //! - `GET /metrics` -- the same counters in Prometheus text format (unauthenticated)
 
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use algo_codec::go_codec_json::{self, Field, Ty};
 use algo_ledger::participation::{ParticipationID, ParticipationRecord};
 use algo_metrics::{default_registry, Counter};
-use algo_types::Address;
-use axum::extract::{Path, Query, State};
+use algo_types::genesis_restore::GenesisRestoreRule;
+use algo_types::{Address, Digest, TxnType};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::block_json;
 use crate::error;
-use crate::format::{self, FormatParams};
+use crate::format;
 use crate::models;
 use crate::node::{NodeError, NodeInterface};
+use crate::params::{route_params, Bound, GoText, List, Required};
 
 /// Shared application state threaded through axum handlers.
 pub type AppState<N> = Arc<N>;
+
+// ---------------------------------------------------------------------------
+// The parameters of the routes
+// ---------------------------------------------------------------------------
+
+route_params! {
+    /// `/v2/accounts/{address}`
+    AccountInfoParams {
+        path address: Address = "address",
+        query exclude: List = "exclude",
+        query format: Option<GoText> = "format",
+    }
+
+    /// `/v2/accounts/{address}/applications`
+    AccountApplicationsParams {
+        path address: Address = "address",
+        query limit: Option<u64> = "limit",
+        query next: Option<GoText> = "next",
+        query include: List = "include",
+    }
+
+    /// `/v2/accounts/{address}/applications/{application-id}`
+    AccountApplicationParams {
+        path address: Address = "address",
+        path app_id: u64 = "application-id",
+        query format: Option<GoText> = "format",
+    }
+
+    /// `/v2/accounts/{address}/assets`
+    AccountAssetsParams {
+        path address: Address = "address",
+        query limit: Option<u64> = "limit",
+        query next: Option<GoText> = "next",
+    }
+
+    /// `/v2/accounts/{address}/assets/{asset-id}`
+    AccountAssetParams {
+        path address: Address = "address",
+        path asset_id: u64 = "asset-id",
+        query format: Option<GoText> = "format",
+    }
+
+    /// `/v2/accounts/{address}/transactions/pending`
+    AccountPendingParams {
+        path address: Address = "address",
+        query max: Option<u64> = "max",
+        query format: Option<GoText> = "format",
+    }
+
+    /// `/v2/applications/{application-id}`
+    ApplicationParams {
+        path app_id: u64 = "application-id",
+    }
+
+    /// `/v2/applications/{application-id}/box`
+    BoxParams {
+        path app_id: u64 = "application-id",
+        query name: Required<GoText> = "name",
+    }
+
+    /// `/v2/applications/{application-id}/boxes`. `max` belongs to the listing
+    /// without pages; each of the others asks for pages (go PR #6558).
+    BoxesParams {
+        path app_id: u64 = "application-id",
+        query max: Option<u64> = "max",
+        query limit: Option<u64> = "limit",
+        query next: Option<GoText> = "next",
+        query prefix: Option<GoText> = "prefix",
+        query include: List = "include",
+        query round: Option<u64> = "round",
+    }
+
+    /// `/v2/assets/{asset-id}`
+    AssetParams {
+        path asset_id: u64 = "asset-id",
+    }
+
+    /// `/v2/blocks/{round}`
+    BlockParams {
+        path round: u64 = "round",
+        query header_only: Option<bool> = "header-only",
+        query format: Option<GoText> = "format",
+    }
+
+    /// The routes that name only a round.
+    RoundParams {
+        path round: u64 = "round",
+    }
+
+    /// `/v2/blocks/{round}/transactions/{txid}/proof`
+    TransactionProofParams {
+        path round: u64 = "round",
+        path txid: GoText = "txid",
+        query hashtype: Option<GoText> = "hashtype",
+        query _format: Option<GoText> = "format",
+    }
+
+    /// `/v2/deltas/{round}` and `/v2/deltas/{round}/txn/group`
+    DeltaParams {
+        path round: u64 = "round",
+        query format: Option<GoText> = "format",
+    }
+
+    /// `/v2/deltas/txn/group/{id}`
+    GroupDeltaParams {
+        path id: GoText = "id",
+        query format: Option<GoText> = "format",
+    }
+
+    /// `/v2/devmode/blocks/offset/{offset}`
+    OffsetParams {
+        path offset: u64 = "offset",
+    }
+
+    /// `/v2/teal/compile`
+    CompileParams {
+        query sourcemap: Option<bool> = "sourcemap",
+    }
+
+    /// `/v2/transactions/simulate`
+    SimulateParams {
+        query format: Option<GoText> = "format",
+    }
+
+    /// `/v2/transactions` and `/v2/transactions/async`
+    RawTransactionParams {
+        query skip_pq_address_check: Option<bool> = "skip-pq-address-check",
+    }
+
+    /// `/v2/transactions/pending`
+    PendingParams {
+        query max: Option<u64> = "max",
+        query format: Option<GoText> = "format",
+    }
+
+    /// `/v2/transactions/pending/{txid}`
+    PendingTransactionParams {
+        path txid: GoText = "txid",
+        query format: Option<GoText> = "format",
+    }
+
+    /// `POST /v2/catchup/{catchpoint}`
+    StartCatchupParams {
+        path catchpoint: GoText = "catchpoint",
+        query min: Option<u64> = "min",
+    }
+
+    /// `DELETE /v2/catchup/{catchpoint}`
+    AbortCatchupParams {
+        path catchpoint: GoText = "catchpoint",
+    }
+
+    /// `/v2/shutdown` and `/v2/node/shutdown`
+    ShutdownParams {
+        query _timeout: Option<i64> = "timeout",
+    }
+
+    /// `/v2/participation/generate/{address}`
+    GenerateParams {
+        path address: Address = "address",
+        query dilution: Option<u64> = "dilution",
+        query first: Required<u64> = "first",
+        query last: Required<u64> = "last",
+    }
+
+    /// `/v2/participation/{participation-id}`
+    ParticipationParams {
+        path id: GoText = "participation-id",
+    }
+}
 
 // ---------------------------------------------------------------------------
 // GET /health
@@ -186,10 +358,7 @@ pub async fn versions<N: NodeInterface>(State(node): State<AppState<N>>) -> Resp
         },
     };
 
-    match serde_json::to_vec(&response) {
-        Ok(body) => (StatusCode::OK, [("content-type", "application/json")], body).into_response(),
-        Err(_) => error::internal_error("failed to encode versions response"),
-    }
+    format::json(&response)
 }
 
 // ---------------------------------------------------------------------------
@@ -294,10 +463,7 @@ pub async fn transaction_params<N: NodeInterface>(State(node): State<AppState<N>
         min_fee,
     };
 
-    match serde_json::to_vec(&response) {
-        Ok(body) => (StatusCode::OK, [("content-type", "application/json")], body).into_response(),
-        Err(_) => error::internal_error("failed to encode response"),
-    }
+    format::json(&response)
 }
 
 // ---------------------------------------------------------------------------
@@ -553,10 +719,7 @@ pub async fn get_status<N: NodeInterface>(State(node): State<AppState<N>>) -> Re
         response.upgrade_next_protocol_vote_before = Some(status.next_protocol_vote_before);
     }
 
-    match serde_json::to_vec(&response) {
-        Ok(body) => (StatusCode::OK, [("content-type", "application/json")], body).into_response(),
-        Err(_) => error::internal_error("failed to encode response"),
-    }
+    format::json(&response)
 }
 
 // ---------------------------------------------------------------------------
@@ -582,7 +745,7 @@ const WAIT_FOR_BLOCK_TIMEOUT: Duration = Duration::from_secs(60);
 /// - On timeout, returns 200 with current status (matching go-algorand).
 pub async fn wait_for_block<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(round): Path<u64>,
+    Bound(RoundParams { round }): Bound<RoundParams>,
 ) -> Response {
     // 0. go's `round basics.Round` (a `uint64`) computes `round+1` with
     // plain unsigned-integer wraparound, no overflow check at all --
@@ -651,18 +814,6 @@ pub async fn wait_for_block<N: NodeInterface>(
 // GET /v2/accounts/:address
 // ---------------------------------------------------------------------------
 
-/// Query parameters for the account information endpoint.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct AccountInfoParams {
-    /// Response format: "json" (default) or "msgpack"/"msgp".
-    pub format: Option<String>,
-    /// Exclude resources: comma-separated list of "all", "none",
-    /// "created-apps-params", "created-assets-params" (go-algorand
-    /// v4.6.0-stable, issue #507; `collectionFormat: csv` per
-    /// `algod.oas2.json`).
-    pub exclude: Option<String>,
-}
-
 /// Parsed, validated form of [`AccountInfoParams::exclude`].
 ///
 /// Matches go-algorand's `Handlers.AccountInformation` exclude-parsing
@@ -683,12 +834,12 @@ struct ParsedExclude {
     created_assets_params: bool,
 }
 
-fn parse_exclude(raw: Option<&str>) -> Result<ParsedExclude, ()> {
-    let values: Vec<&str> = match raw {
-        None => Vec::new(),
-        Some("") => Vec::new(),
-        Some(s) => s.split(',').map(str::trim).collect(),
-    };
+fn parse_exclude(values: &[GoText]) -> Result<ParsedExclude, ()> {
+    // go trims with strings.TrimSpace; a value it knows is ASCII
+    let values: Vec<&str> = values
+        .iter()
+        .map(|v| std::str::from_utf8(v).map(str::trim).map_err(|_| ()))
+        .collect::<Result<_, _>>()?;
 
     if values.len() == 1 {
         match values[0] {
@@ -741,26 +892,16 @@ fn parse_exclude(raw: Option<&str>) -> Result<ParsedExclude, ()> {
 /// resources are still listed, by ID).
 pub async fn account_information<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(address): Path<String>,
-    Query(params): Query<AccountInfoParams>,
+    Bound(params): Bound<AccountInfoParams>,
 ) -> Response {
     // Negotiate response format
-    let fmt_params = FormatParams {
-        format: params.format,
-    };
-    let resp_format = match format::negotiate_format(&fmt_params) {
+    let resp_format = match format::negotiate_format(params.format.as_deref()) {
         Ok(f) => f,
         Err(resp) => return *resp,
     };
 
-    // Validate address
-    let addr = match Address::from_str(&address) {
-        Ok(a) => a,
-        Err(_) => return error::bad_request("failed to parse the address"),
-    };
-
     // Validate exclude parameter
-    let parsed_exclude = match parse_exclude(params.exclude.as_deref()) {
+    let parsed_exclude = match parse_exclude(&params.exclude.0) {
         Ok(p) => p,
         Err(()) => return error::bad_request("failed to parse exclude"),
     };
@@ -768,14 +909,14 @@ pub async fn account_information<N: NodeInterface>(
     // Look up account — use the lightweight basic lookup when exclude=all to
     // avoid loading resource maps from the ledger.
     let lookup = if parsed_exclude.all {
-        match node.lookup_account_basic(&addr).await {
+        match node.lookup_account_basic(&params.address).await {
             Ok(l) => l,
             Err(_) => {
                 return error::internal_error("failed to retrieve information from the ledger")
             }
         }
     } else {
-        match node.lookup_account(&addr).await {
+        match node.lookup_account(&params.address).await {
             Ok(l) => l,
             Err(_) => {
                 return error::internal_error("failed to retrieve information from the ledger")
@@ -815,18 +956,7 @@ pub async fn account_information<N: NodeInterface>(
                     "total-created-apps".to_string(),
                     serde_json::Value::Number(record.total_created_apps.into()),
                 );
-                let body = error::ErrorResponse {
-                    message: "Result limit exceeded".to_string(),
-                    data: Some(data),
-                };
-                let json = serde_json::to_string(&body)
-                    .unwrap_or_else(|_| r#"{"message":"Result limit exceeded"}"#.to_string());
-                return (
-                    StatusCode::BAD_REQUEST,
-                    [("content-type", "application/json")],
-                    json,
-                )
-                    .into_response();
+                return error::result_limit_exceeded(data);
             }
         }
     }
@@ -851,13 +981,18 @@ pub async fn account_information<N: NodeInterface>(
     // Get consensus params for min balance computation
     let consensus = match node.consensus_params().await {
         Ok(c) => c,
-        Err(_) => return error::internal_error("failed retrieving consensus params"),
+        Err(_) => {
+            return error::internal_error(format!(
+                "could not retrieve consensus information for last round ({})",
+                lookup.last_round
+            ))
+        }
     };
 
     // Convert to API response (JSON path)
     let response = models::account_data_to_response(
         &lookup,
-        &addr,
+        &params.address,
         if parsed_exclude.all { "all" } else { "" },
         parsed_exclude.created_apps_params,
         parsed_exclude.created_assets_params,
@@ -879,20 +1014,15 @@ pub async fn account_information<N: NodeInterface>(
 /// address/asset pair.
 pub async fn account_asset_information<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path((address, asset_id)): Path<(String, u64)>,
-    Query(params): Query<FormatParams>,
+    Bound(params): Bound<AccountAssetParams>,
 ) -> Response {
     // Negotiate response format
-    let resp_format = match format::negotiate_format(&params) {
+    let resp_format = match format::negotiate_format(params.format.as_deref()) {
         Ok(f) => f,
         Err(resp) => return *resp,
     };
 
-    // Validate address
-    let addr = match Address::from_str(&address) {
-        Ok(a) => a,
-        Err(_) => return error::bad_request("failed to parse the address"),
-    };
+    let (addr, asset_id) = (params.address, params.asset_id);
 
     // Look up asset resource
     let lookup = match node.lookup_asset_resource(&addr, asset_id).await {
@@ -947,20 +1077,15 @@ pub async fn account_asset_information<N: NodeInterface>(
 /// address/app pair.
 pub async fn account_application_information<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path((address, app_id)): Path<(String, u64)>,
-    Query(params): Query<FormatParams>,
+    Bound(params): Bound<AccountApplicationParams>,
 ) -> Response {
     // Negotiate response format
-    let resp_format = match format::negotiate_format(&params) {
+    let resp_format = match format::negotiate_format(params.format.as_deref()) {
         Ok(f) => f,
         Err(resp) => return *resp,
     };
 
-    // Validate address
-    let addr = match Address::from_str(&address) {
-        Ok(a) => a,
-        Err(_) => return error::bad_request("failed to parse the address"),
-    };
+    let (addr, app_id) = (params.address, params.app_id);
 
     // Look up app resource
     let lookup = match node.lookup_app_resource(&addr, app_id).await {
@@ -1006,45 +1131,6 @@ pub async fn account_application_information<N: NodeInterface>(
 // GET /v2/applications/:application-id
 // ---------------------------------------------------------------------------
 
-/// Query parameters for the `get_application_box_by_name` endpoint.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct BoxNameParams {
-    /// Box name in goal-style encoding (e.g. "str:hello", "b64:AQID").
-    pub name: String,
-}
-
-/// Query parameters for the `get_application_boxes` endpoint.
-///
-/// `max` is the legacy (pre-#536) unpaginated call shape. `limit`, `next`,
-/// `prefix`, `include`, and `round` opt into the go-algorand v4.7.0-beta
-/// cursor-pagination mode (PR #6558) -- providing any of them switches the
-/// handler to the paginated branch.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct BoxesParams {
-    /// Maximum number of box names to return (legacy call shape only).
-    pub max: Option<u64>,
-
-    /// Maximum number of boxes to return per page (pagination mode).
-    pub limit: Option<u64>,
-
-    /// Pagination cursor: a box name in goal app call arg form
-    /// (`encoding:value`), representing the earliest box name to include in
-    /// results, exclusive. Use the `next-token` from a previous response.
-    pub next: Option<String>,
-
-    /// A box name prefix, in goal app call arg form, to filter results by.
-    /// Only boxes whose names start with this prefix are returned.
-    pub prefix: Option<String>,
-
-    /// Comma-separated list of additional items to include. Only the
-    /// `values` token is recognized -- it includes base64 box values in
-    /// the response.
-    pub include: Option<String>,
-
-    /// Return box data as of the given round (pagination mode only).
-    pub round: Option<u64>,
-}
-
 /// Returns application information for the given application ID.
 ///
 /// Matches go-algorand's `Handlers.GetApplicationByID` in
@@ -1053,7 +1139,7 @@ pub struct BoxesParams {
 /// Returns 404 if the application does not exist.
 pub async fn get_application_by_id<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(app_id): Path<u64>,
+    Bound(ApplicationParams { app_id }): Bound<ApplicationParams>,
 ) -> Response {
     let lookup = match node.lookup_application(app_id).await {
         Ok(l) => l,
@@ -1068,10 +1154,7 @@ pub async fn get_application_by_id<N: NodeInterface>(
     let response =
         models::app_params_to_api(app_id, &lookup.creator.to_algorand_string(), &app_params);
 
-    match serde_json::to_vec(&response) {
-        Ok(body) => (StatusCode::OK, [("content-type", "application/json")], body).into_response(),
-        Err(_) => error::internal_error("failed to encode response"),
-    }
+    format::json(&response)
 }
 
 // ---------------------------------------------------------------------------
@@ -1086,7 +1169,7 @@ pub async fn get_application_by_id<N: NodeInterface>(
 /// Returns 404 if the asset does not exist.
 pub async fn get_asset_by_id<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(asset_id): Path<u64>,
+    Bound(AssetParams { asset_id }): Bound<AssetParams>,
 ) -> Response {
     let lookup = match node.lookup_asset_by_id(asset_id).await {
         Ok(l) => l,
@@ -1101,10 +1184,7 @@ pub async fn get_asset_by_id<N: NodeInterface>(
     let creator = lookup.creator.to_algorand_string();
     let response = models::asset_params_to_api(asset_id, &creator, &asset_params);
 
-    match serde_json::to_vec(&response) {
-        Ok(body) => (StatusCode::OK, [("content-type", "application/json")], body).into_response(),
-        Err(_) => error::internal_error("failed to encode response"),
-    }
+    format::json(&response)
 }
 
 // ---------------------------------------------------------------------------
@@ -1119,15 +1199,14 @@ pub async fn get_asset_by_id<N: NodeInterface>(
 /// Returns 404 if the box does not exist.
 pub async fn get_application_box_by_name<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(app_id): Path<u64>,
-    Query(params): Query<BoxNameParams>,
+    Bound(BoxParams { app_id, name }): Bound<BoxParams>,
 ) -> Response {
     use crate::box_name;
 
     // Parse the goal-style encoded box name
-    let box_name = match box_name::parse_box_name(&params.name) {
+    let box_name = match box_name::parse_box_name(&name.0) {
         Ok(name) => name,
-        Err(e) => return error::bad_request(e.to_string()),
+        Err(e) => return error::bad_request(e),
     };
 
     // Look up the box value
@@ -1147,10 +1226,7 @@ pub async fn get_application_box_by_name<N: NodeInterface>(
         value,
     };
 
-    match serde_json::to_vec(&response) {
-        Ok(body) => (StatusCode::OK, [("content-type", "application/json")], body).into_response(),
-        Err(_) => error::internal_error("failed to encode response"),
-    }
+    format::json(&response)
 }
 
 // ---------------------------------------------------------------------------
@@ -1165,15 +1241,11 @@ pub async fn get_application_box_by_name<N: NodeInterface>(
 /// Returns 400 if the result limit is exceeded.
 pub async fn get_application_boxes<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(app_id): Path<u64>,
-    Query(params): Query<BoxesParams>,
+    Bound(params): Bound<BoxesParams>,
 ) -> Response {
+    let app_id = params.app_id;
     let limit = params.limit.unwrap_or(0);
-    let include_values = params
-        .include
-        .as_deref()
-        .map(|s| s.split(',').any(|part| part.trim() == "values"))
-        .unwrap_or(false);
+    let include_values = params.include.0.iter().any(|v| v == b"values");
     let has_prefix = params.prefix.as_deref().is_some_and(|p| !p.is_empty());
 
     // When none of the pagination-related params are provided, preserve
@@ -1236,18 +1308,7 @@ async fn get_application_boxes_legacy<N: NodeInterface>(
                 "total-boxes".to_string(),
                 serde_json::Value::Number(total_box_count.into()),
             );
-            let body = error::ErrorResponse {
-                message: "Result limit exceeded".to_string(),
-                data: Some(data),
-            };
-            let json = serde_json::to_string(&body)
-                .unwrap_or_else(|_| r#"{"message":"Result limit exceeded"}"#.to_string());
-            return (
-                StatusCode::BAD_REQUEST,
-                [("content-type", "application/json")],
-                json,
-            )
-                .into_response();
+            return error::result_limit_exceeded(data);
         }
     }
 
@@ -1271,10 +1332,7 @@ async fn get_application_boxes_legacy<N: NodeInterface>(
         round: None,
     };
 
-    match serde_json::to_vec(&response) {
-        Ok(body) => (StatusCode::OK, [("content-type", "application/json")], body).into_response(),
-        Err(_) => error::internal_error("failed to encode response"),
-    }
+    format::json(&response)
 }
 
 /// Cursor-paginated, prefix-filterable box listing (go-algorand v4.7.0-beta
@@ -1302,10 +1360,7 @@ async fn get_application_boxes_paginated<N: NodeInterface>(
     // just as go's own reference node would.
     let mut historical_round: Option<u64> = None;
     if let Some(requested_round) = params.round {
-        let latest_round = match node.status().await {
-            Ok(status) => status.last_round,
-            Err(e) => return error::ledger_error_response(e),
-        };
+        let latest_round = node.latest_round();
         if requested_round > latest_round {
             return error::bad_request("given round is greater than the latest round");
         }
@@ -1362,16 +1417,11 @@ async fn get_application_boxes_paginated<N: NodeInterface>(
         {
             Ok(Some((results, more_data))) => (results, requested_round, more_data),
             Ok(None) => {
-                // Outside the node's retained lookback window (or the node
-                // doesn't support historical box reconstruction at all) --
-                // mirrors go-algorand's `RoundOffsetError` for a round older
-                // than `accountUpdates.deltas`' bounded lookback.
-                return error::bad_request(format!(
-                    "historical round queries are only supported within this node's \
-                     retained delta-cache lookback window; round {requested_round} \
-                     is outside it (or historical box reconstruction is unsupported \
-                     for this node)"
-                ));
+                // go's `ledger.RoundOffsetError`: older than the retained
+                // lookback window
+                return error::bad_request(
+                    "given round is no longer available; use a more recent round",
+                );
             }
             Err(e) => return error::ledger_error_response(e),
         }
@@ -1412,10 +1462,7 @@ async fn get_application_boxes_paginated<N: NodeInterface>(
         round: Some(round),
     };
 
-    match serde_json::to_vec(&response) {
-        Ok(body) => (StatusCode::OK, [("content-type", "application/json")], body).into_response(),
-        Err(_) => error::internal_error("failed to encode response"),
-    }
+    format::json(&response)
 }
 
 /// Encode a raw box name as a `b64:`-prefixed goal app call arg string, for
@@ -1430,16 +1477,6 @@ fn encode_box_name_as_app_call_bytes(name: &[u8]) -> String {
 // ---------------------------------------------------------------------------
 // GET /v2/blocks/:round
 // ---------------------------------------------------------------------------
-
-/// Query parameters for the `GET /v2/blocks/:round` endpoint.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct GetBlockParams {
-    /// Response format: "json" (default) or "msgpack"/"msgp".
-    pub format: Option<String>,
-    /// If true, return only the block header (no payset or certificate).
-    #[serde(rename = "header-only")]
-    pub header_only: Option<bool>,
-}
 
 /// Returns the block for the given round.
 ///
@@ -1456,17 +1493,15 @@ pub struct GetBlockParams {
 /// - Returns 404 if the round is not available.
 pub async fn get_block<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(round): Path<u64>,
-    Query(params): Query<GetBlockParams>,
+    Bound(params): Bound<BlockParams>,
 ) -> Response {
     // Negotiate response format
-    let fmt_params = FormatParams {
-        format: params.format,
-    };
-    let resp_format = match format::negotiate_format(&fmt_params) {
+    let resp_format = match format::negotiate_format(params.format.as_deref()) {
         Ok(f) => f,
         Err(resp) => return *resp,
     };
+
+    let round = params.round;
 
     // If header-only is requested, handle that path
     if params.header_only.unwrap_or(false) {
@@ -1487,9 +1522,9 @@ pub async fn get_block<N: NodeInterface>(
                 )
                     .into_response();
             }
-            Err(e) => {
-                return error::ledger_error_response(e);
-            }
+            // go's `RawBlockBytes` branch answers with the error itself
+            Err(NodeError::Internal(e)) => return error::internal_error(e),
+            Err(e) => return error::ledger_error_response(e),
         }
     }
 
@@ -1527,13 +1562,8 @@ async fn get_block_header_response<N: NodeInterface>(
 ) -> Response {
     match node.get_block_header(round).await {
         Ok(header) => {
-            if resp_format == format::ResponseFormat::Msgpack {
-                // Canonical-encode: wrap in {"block": <header>} envelope
-                let bytes = algo_codec::canonical_encode_block_header_response(&header);
-                return format::encode_protocol_codec_response(bytes);
-            }
-            let response = models::BlockHeaderJsonResponse { block: header };
-            format::encode_response(&response, resp_format)
+            let bytes = algo_codec::canonical_encode_block_header_response(&header);
+            format::codec_response(bytes, resp_format)
         }
         Err(e) => error::ledger_error_response(e),
     }
@@ -1552,19 +1582,14 @@ async fn get_block_header_response<N: NodeInterface>(
 /// Returns 404 if the round does not exist, 500 on internal error.
 pub async fn get_block_hash<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(round): Path<u64>,
+    Bound(RoundParams { round }): Bound<RoundParams>,
 ) -> Response {
     match node.get_block_hash(round).await {
         Ok(Some(digest)) => {
             let response = models::BlockHashResponse {
                 block_hash: digest.to_string(),
             };
-            match serde_json::to_vec(&response) {
-                Ok(body) => {
-                    (StatusCode::OK, [("content-type", "application/json")], body).into_response()
-                }
-                Err(_) => error::internal_error("failed to encode response"),
-            }
+            format::json(&response)
         }
         Ok(None) => error::not_found("failed to retrieve information from the ledger"),
         Err(_) => error::internal_error("failed to retrieve information from the ledger"),
@@ -1630,7 +1655,7 @@ fn payset_txids(block: &algo_types::Block) -> Result<Vec<String>, Response> {
 /// Returns 404 if the round does not exist, 500 on internal error.
 pub async fn get_block_txids<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(round): Path<u64>,
+    Bound(RoundParams { round }): Bound<RoundParams>,
 ) -> Response {
     let block = match node.get_block(round).await {
         Ok(b) => b,
@@ -1644,10 +1669,7 @@ pub async fn get_block_txids<N: NodeInterface>(
 
     let response = models::BlockTxidsResponse { block_txids: txids };
 
-    match serde_json::to_vec(&response) {
-        Ok(body) => (StatusCode::OK, [("content-type", "application/json")], body).into_response(),
-        Err(_) => error::internal_error("failed to encode response"),
-    }
+    format::json(&response)
 }
 
 // ---------------------------------------------------------------------------
@@ -1667,7 +1689,7 @@ pub async fn get_block_txids<N: NodeInterface>(
 /// Returns 404 if the round does not exist, 500 on internal error.
 pub async fn get_block_logs<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(round): Path<u64>,
+    Bound(RoundParams { round }): Bound<RoundParams>,
 ) -> Response {
     let block = match node.get_block(round).await {
         Ok(b) => b,
@@ -1694,30 +1716,12 @@ pub async fn get_block_logs<N: NodeInterface>(
 
     let response = models::BlockLogsResponse { logs: block_logs };
 
-    match serde_json::to_vec(&response) {
-        Ok(body) => (StatusCode::OK, [("content-type", "application/json")], body).into_response(),
-        Err(_) => error::internal_error("failed to encode response"),
-    }
+    format::json(&response)
 }
 
 // ---------------------------------------------------------------------------
 // GET /v2/blocks/:round/transactions/:txid/proof
 // ---------------------------------------------------------------------------
-
-/// Query parameters for the transaction proof endpoint.
-#[derive(Debug, Deserialize)]
-pub struct TransactionProofParams {
-    /// The hash function used to create the proof. Must be "sha256" or
-    /// "sha512_256". Default: "sha512_256".
-    pub hashtype: Option<String>,
-}
-
-/// Path parameters for the transaction proof endpoint.
-#[derive(Debug, Deserialize)]
-pub struct TransactionProofPath {
-    pub round: u64,
-    pub txid: String,
-}
 
 /// Generates a Merkle proof for a transaction in a block.
 ///
@@ -1734,23 +1738,23 @@ pub struct TransactionProofPath {
 /// 7. Returns `TransactionProofResponse` with: idx, proof, stibhash, treedepth, hashtype
 pub async fn get_transaction_proof<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(path): Path<TransactionProofPath>,
-    Query(params): Query<TransactionProofParams>,
+    Bound(params): Bound<TransactionProofParams>,
 ) -> Response {
     // Parse the transaction ID from the path first (matching go-algorand's validation order).
-    let Ok(txid) = path.txid.parse::<algo_types::Digest>() else {
+    let Some(txid) = parse_txid(&params.txid) else {
         return error::bad_request("no valid transaction ID was specified");
     };
 
     // Validate hashtype query parameter (after txid, matching go-algorand's order).
-    let hashtype = params.hashtype.as_deref().unwrap_or("sha512_256");
-    if hashtype != "sha512_256" && hashtype != "sha256" {
-        return error::bad_request("invalid hash type");
-    }
+    let hashtype = match params.hashtype.as_deref() {
+        None | Some(b"sha512_256") => "sha512_256",
+        Some(b"sha256") => "sha256",
+        Some(_) => return error::bad_request("invalid hash type"),
+    };
 
     // Fetch the block. go-algorand always returns 500 (internalError) on
     // block lookup failures, regardless of the underlying cause.
-    let block = match node.get_block(path.round).await {
+    let block = match node.get_block(params.round).await {
         Ok(b) => b,
         Err(_) => {
             return error::internal_error("failed to retrieve information from the ledger");
@@ -1849,10 +1853,12 @@ pub async fn get_transaction_proof<N: NodeInterface>(
         treedepth: proof.proof.tree_depth as u64,
     };
 
-    match serde_json::to_vec(&response) {
-        Ok(body) => (StatusCode::OK, [("content-type", "application/json")], body).into_response(),
-        Err(_) => error::internal_error("failed to encode response"),
-    }
+    format::json(&response)
+}
+
+/// go's `Txid.FromString`.
+fn parse_txid(text: &[u8]) -> Option<Digest> {
+    std::str::from_utf8(text).ok()?.parse().ok()
 }
 
 /// Domain separation prefix for transaction ID hashing.
@@ -1912,17 +1918,11 @@ fn compute_txn_id_sha256(txn: &algo_types::Transaction) -> [u8; 32] {
 /// Matches go-algorand's `GetLightBlockHeaderProof` handler.
 pub async fn get_light_block_header_proof<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(round): Path<u64>,
+    Bound(RoundParams { round }): Bound<RoundParams>,
 ) -> Response {
     // Check that the requested round is not beyond the latest round.
-    let status = match node.status().await {
-        Ok(s) => s,
-        Err(e) => {
-            return error::internal_error(format!("could not get node status: {e}"));
-        }
-    };
-
-    if round > status.last_round {
+    let latest = node.latest_round();
+    if round > latest {
         return error::internal_error("given round is greater than the latest round");
     }
 
@@ -1978,7 +1978,6 @@ pub async fn get_light_block_header_proof<N: NodeInterface>(
             }
             // go: `ledgercore.ErrNoEntry`
             Err(NodeError::NotFound(_)) => {
-                let latest = status.last_round;
                 return error::not_found(format!(
                     "ledger does not have entry {r} (latest {latest}, committed {latest})"
                 ));
@@ -2016,10 +2015,7 @@ pub async fn get_light_block_header_proof<N: NodeInterface>(
         treedepth: proof.proof.tree_depth as u64,
     };
 
-    match serde_json::to_vec(&response) {
-        Ok(body) => (StatusCode::OK, [("content-type", "application/json")], body).into_response(),
-        Err(_) => error::internal_error("failed to encode response"),
-    }
+    format::json(&response)
 }
 
 /// Array adapter for building a Merkle tree from a block's payset.
@@ -2258,10 +2254,7 @@ pub async fn get_supply<N: NodeInterface>(State(node): State<AppState<N>>) -> Re
         total_money: supply.total_money,
     };
 
-    match serde_json::to_vec(&resp) {
-        Ok(body) => (StatusCode::OK, [("content-type", "application/json")], body).into_response(),
-        Err(_) => error::internal_error("failed to encode response"),
-    }
+    format::json(&resp)
 }
 
 // ---------------------------------------------------------------------------
@@ -2273,15 +2266,10 @@ pub async fn get_supply<N: NodeInterface>(State(node): State<AppState<N>>) -> Re
 /// Mirrors go-algorand's `GetStateProof` handler.
 pub async fn get_state_proof<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(round): Path<u64>,
+    Bound(RoundParams { round }): Bound<RoundParams>,
 ) -> Response {
     // Check that the requested round is not greater than the latest round
-    let status = match node.status().await {
-        Ok(s) => s,
-        Err(e) => return error::internal_error(e.to_string()),
-    };
-
-    if round > status.last_round {
+    if round > node.latest_round() {
         return error::internal_error("given round is greater than the latest round");
     }
 
@@ -2305,12 +2293,7 @@ pub async fn get_state_proof<N: NodeInterface>(
                 },
             };
 
-            match serde_json::to_vec(&resp) {
-                Ok(body) => {
-                    (StatusCode::OK, [("content-type", "application/json")], body).into_response()
-                }
-                Err(_) => error::internal_error("failed to encode response"),
-            }
+            format::json(&resp)
         }
         Ok(Err(e)) => match e {
             NodeError::NotFound(msg) => error::not_found(msg),
@@ -2347,16 +2330,6 @@ fn application_boxes_max_keys(requested_max: u64, algod_max: u64) -> u64 {
 // ---------------------------------------------------------------------------
 // POST /v2/transactions
 // ---------------------------------------------------------------------------
-
-/// Query parameters for the raw-transaction submission endpoints.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct RawTransactionParams {
-    /// When `true`, bypasses the PQ-authorizer-compliance and on-curve
-    /// escrow-LogicSig checks. Matches go-algorand's `skip-pq-address-check`
-    /// query parameter.
-    #[serde(rename = "skip-pq-address-check")]
-    pub skip_pq_address_check: Option<bool>,
-}
 
 /// Decode a request body of concatenated msgpack `SignedTxn` objects the way
 /// go v5.1.1's `decodeTxGroup` does (`daemon/algod/api/server/v2/handlers.go`,
@@ -2482,18 +2455,9 @@ fn string_keys(value: rmpv::Value) -> rmpv::Value {
 /// Matches go-algorand's `Handlers.RawTransaction`.
 pub async fn raw_transaction<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Query(params): Query<RawTransactionParams>,
+    Bound(params): Bound<RawTransactionParams>,
     body: axum::body::Bytes,
 ) -> Response {
-    // go-algorand's `AlgorandFollowerNode.BroadcastSignedTxGroup` (and its
-    // async twin) unconditionally reject in follower mode -- there's no
-    // agreement service or transaction pool to broadcast into
-    // (`node/follower_node.go`, matched by `node/follower_node_test.go`'s
-    // `TestErrors`).
-    if node.is_follower_mode() {
-        return error::bad_request("cannot broadcast txns in follower mode");
-    }
-
     // Check catchpoint status
     let status = match node.status().await {
         Ok(s) => s,
@@ -2532,13 +2496,7 @@ pub async fn raw_transaction<N: NodeInterface>(
     }
 
     // Return txid of first transaction (for backwards compatibility)
-    let response = models::PostTransactionsResponse { tx_id: txid };
-    (
-        StatusCode::OK,
-        [("content-type", "application/json")],
-        serde_json::to_string(&response).unwrap_or_default(),
-    )
-        .into_response()
+    format::json(&models::PostTransactionsResponse { tx_id: txid })
 }
 
 // ---------------------------------------------------------------------------
@@ -2696,7 +2654,8 @@ fn convert_local_state_delta(
                         None => continue,
                     };
                     let address = ed_index_to_address(index, txn, &shared_accts);
-                    let delta = parse_state_delta(state_delta_val);
+                    let delta = Some(parse_state_delta(state_delta_val));
+                    let delta = delta.filter(|changes| !changes.is_empty());
                     result.push(models::AccountStateDelta { address, delta });
                 }
                 if result.is_empty() {
@@ -2861,11 +2820,24 @@ pub fn eval_delta_parts(
 // GET /v2/transactions/pending/{txid}
 // ---------------------------------------------------------------------------
 
-/// Query parameters for pending transaction information.
-#[derive(Debug, Deserialize)]
-pub struct PendingTxnInfoParams {
-    /// Response format: "json" (default) or "msgpack"/"msgp".
-    pub format: Option<String>,
+/// The id that a confirmed transaction created (go: `computeAssetIndexFromTxn`
+/// and `computeAppIndexFromTxn`): the recorded one or, for a block older than
+/// inner transactions, the one that its place in the block gives.
+async fn created_index<N: NodeInterface>(
+    node: &N,
+    txid: &Digest,
+    round: u64,
+    recorded: Option<u64>,
+) -> Option<u64> {
+    if recorded.is_some() {
+        return recorded;
+    }
+    let block = node.get_block(round).await.ok()?;
+    let rule = GenesisRestoreRule::try_for_block(&block).ok()?;
+    let txids = algo_codec::block_txids_with_rule(&block, &rule);
+    let at = txids.iter().position(|id| id == txid)? as u64;
+    let before = block.txn_counter.wrapping_sub(txids.len() as u64);
+    Some(before.wrapping_add(at).wrapping_add(1))
 }
 
 /// Return details about a pending transaction by its txid.
@@ -2873,8 +2845,7 @@ pub struct PendingTxnInfoParams {
 /// Matches go-algorand's `Handlers.PendingTransactionInformation`.
 pub async fn pending_transaction_information<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(txid): Path<String>,
-    Query(params): Query<PendingTxnInfoParams>,
+    Bound(params): Bound<PendingTransactionParams>,
 ) -> Response {
     // Check catchpoint status
     let status = match node.status().await {
@@ -2887,7 +2858,7 @@ pub async fn pending_transaction_information<N: NodeInterface>(
 
     // Parse txid — go-algorand expects base32 (no padding) encoded 32 bytes.
     // Parsed before format negotiation to match go-algorand's error precedence.
-    let Ok(txid) = txid.parse::<algo_types::Digest>() else {
+    let Some(txid) = parse_txid(&params.txid) else {
         return error::bad_request("no valid transaction ID was specified");
     };
 
@@ -2903,10 +2874,7 @@ pub async fn pending_transaction_information<N: NodeInterface>(
     };
 
     // Negotiate format (after lookup, matching go-algorand's ordering)
-    let fmt_params = FormatParams {
-        format: params.format,
-    };
-    let resp_format = match format::negotiate_format(&fmt_params) {
+    let resp_format = match format::negotiate_format(params.format.as_deref()) {
         Ok(f) => f,
         Err(resp) => return *resp,
     };
@@ -2929,8 +2897,9 @@ pub async fn pending_transaction_information<N: NodeInterface>(
         inner_txns: None,
     };
 
-    if txn_status.confirmed_round != 0 {
-        response.confirmed_round = Some(txn_status.confirmed_round);
+    let confirmed_round = txn_status.confirmed_round;
+    if confirmed_round != 0 {
+        response.confirmed_round = Some(confirmed_round);
         // go: `&ApplyData.X` pointers under `omitempty` + `RecursiveEmptyCheck`,
         // so a zero value is omitted (issue #2161).
         response.closing_amount = nonzero_u64(txn_status.closing_amount);
@@ -2938,41 +2907,38 @@ pub async fn pending_transaction_information<N: NodeInterface>(
         response.sender_rewards = nonzero_u64(txn_status.sender_rewards);
         response.receiver_rewards = nonzero_u64(txn_status.receiver_rewards);
         response.close_rewards = nonzero_u64(txn_status.close_rewards);
-        response.asset_index = txn_status.asset_index;
-        response.application_index = txn_status.application_index;
-        response.logs = txn_status.logs;
+        let txn = &response.txn.txn;
+        let params = txn.asset_params.clone().unwrap_or_default();
+        if txn.config_asset == 0 && params != Default::default() {
+            let recorded = txn_status.asset_index;
+            response.asset_index = created_index(&*node, &txid, confirmed_round, recorded).await;
+        }
+        if txn.txn_type == TxnType::Appl && txn.application_id == 0 {
+            let recorded = txn_status.application_index;
+            response.application_index =
+                created_index(&*node, &txid, confirmed_round, recorded).await;
+        }
         if let Some(ref eval_delta) = txn_status.eval_delta {
             response.global_state_delta = convert_global_state_delta(eval_delta);
             response.local_state_delta = convert_local_state_delta(eval_delta, &response.txn);
-            if response.logs.is_none() {
-                response.logs = convert_logs(eval_delta);
-            }
+            response.logs = convert_logs(eval_delta);
             response.inner_txns = convert_inner_txns(eval_delta);
         }
     }
 
-    format::encode_response(&response, resp_format)
+    format::encode_codec_response(&response, resp_format)
 }
 
 // ---------------------------------------------------------------------------
 // GET /v2/transactions/pending
 // ---------------------------------------------------------------------------
 
-/// Query parameters for pending transactions list.
-#[derive(Debug, Deserialize)]
-pub struct PendingTxnsParams {
-    /// Response format.
-    pub format: Option<String>,
-    /// Maximum number of transactions to return.
-    pub max: Option<u64>,
-}
-
 /// Return all pending transactions in the pool.
 ///
 /// Matches go-algorand's `Handlers.GetPendingTransactions`.
 pub async fn get_pending_transactions<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Query(params): Query<PendingTxnsParams>,
+    Bound(params): Bound<PendingParams>,
 ) -> Response {
     get_pending_transactions_inner(node, params, None).await
 }
@@ -2986,14 +2952,14 @@ pub async fn get_pending_transactions<N: NodeInterface>(
 /// Matches go-algorand's `Handlers.GetPendingTransactionsByAddress`.
 pub async fn get_pending_transactions_by_address<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(address): Path<String>,
-    Query(params): Query<PendingTxnsParams>,
+    Bound(params): Bound<AccountPendingParams>,
 ) -> Response {
-    let addr = match Address::from_str(&address) {
-        Ok(a) => a,
-        Err(_) => return error::bad_request("failed to parse the address"),
-    };
-    get_pending_transactions_inner(node, params, Some(addr)).await
+    let AccountPendingParams {
+        address,
+        max,
+        format,
+    } = params;
+    get_pending_transactions_inner(node, PendingParams { max, format }, Some(address)).await
 }
 
 /// Shared implementation for pending transactions list endpoints.
@@ -3002,7 +2968,7 @@ pub async fn get_pending_transactions_by_address<N: NodeInterface>(
 /// `get_pending_transactions_by_address`.
 async fn get_pending_transactions_inner<N: NodeInterface>(
     node: Arc<N>,
-    params: PendingTxnsParams,
+    params: PendingParams,
     addr_filter: Option<Address>,
 ) -> Response {
     // Check catchpoint status
@@ -3015,10 +2981,7 @@ async fn get_pending_transactions_inner<N: NodeInterface>(
     }
 
     // Negotiate format
-    let fmt_params = FormatParams {
-        format: params.format,
-    };
-    let resp_format = match format::negotiate_format(&fmt_params) {
+    let resp_format = match format::negotiate_format(params.format.as_deref()) {
         Ok(f) => f,
         Err(resp) => return *resp,
     };
@@ -3062,7 +3025,7 @@ async fn get_pending_transactions_inner<N: NodeInterface>(
         total_transactions: total,
     };
 
-    format::encode_response(&response, resp_format)
+    format::encode_codec_response(&response, resp_format)
 }
 
 // ---------------------------------------------------------------------------
@@ -3087,7 +3050,7 @@ const MAX_SIMULATE_BYTES: usize = 1_000_000;
 /// Matches go-algorand's `Handlers.SimulateTransaction`.
 pub async fn simulate_transaction<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Query(format_params): Query<FormatParams>,
+    Bound(params): Bound<SimulateParams>,
     body: axum::body::Bytes,
 ) -> Response {
     // Check catchpoint status
@@ -3215,7 +3178,7 @@ pub async fn simulate_transaction<N: NodeInterface>(
     // Call the node's simulate method
     match node.simulate(request).await {
         // go reads the format option only to encode a successful result.
-        Ok(response) => match format::negotiate_format(&format_params) {
+        Ok(response) => match format::negotiate_format(params.format.as_deref()) {
             Ok(resp_format) => format::encode_response(&response, resp_format),
             Err(e) => *e,
         },
@@ -3247,15 +3210,14 @@ pub async fn simulate_transaction<N: NodeInterface>(
 /// Mirrors go-algorand's `GetLedgerStateDelta` handler.
 pub async fn get_state_delta<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(round): Path<u64>,
-    Query(params): Query<format::FormatParams>,
+    Bound(params): Bound<DeltaParams>,
 ) -> Response {
-    let resp_format = match format::negotiate_format(&params) {
+    let resp_format = match format::negotiate_format(params.format.as_deref()) {
         Ok(f) => f,
         Err(resp) => return *resp,
     };
 
-    match node.get_state_delta_for_round(round).await {
+    match node.get_state_delta_for_round(params.round).await {
         Ok(mut delta) => {
             // go-algorand nils Txleases in JSON responses.
             if resp_format == format::ResponseFormat::Json {
@@ -3279,19 +3241,17 @@ pub async fn get_state_delta<N: NodeInterface>(
 /// Mirrors go-algorand's `GetLedgerStateDeltaForTransactionGroup` handler.
 pub async fn get_txn_group_delta<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(id): Path<String>,
-    Query(params): Query<format::FormatParams>,
+    Bound(params): Bound<GroupDeltaParams>,
 ) -> Response {
     // Validate format first, matching go-algorand's ordering.
-    let resp_format = match format::negotiate_format(&params) {
+    let resp_format = match format::negotiate_format(params.format.as_deref()) {
         Ok(f) => f,
         Err(resp) => return *resp,
     };
 
     // Parse the txn/group ID (base32, like go's `crypto.DigestFromString`).
-    let digest = match id.parse::<algo_types::Digest>() {
-        Ok(d) => d,
-        Err(_) => return error::bad_request("no valid transaction ID was specified"),
+    let Some(digest) = parse_txid(&params.id) else {
+        return error::bad_request("no valid transaction ID was specified");
     };
 
     match node.get_txn_group_delta(&digest).await {
@@ -3321,16 +3281,15 @@ pub async fn get_txn_group_delta<N: NodeInterface>(
 /// Mirrors go-algorand's `GetTransactionGroupLedgerStateDeltasForRound` handler.
 pub async fn get_txn_group_deltas_for_round<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(round): Path<u64>,
-    Query(params): Query<format::FormatParams>,
+    Bound(params): Bound<DeltaParams>,
 ) -> Response {
     // Validate format first, matching go-algorand's ordering.
-    let resp_format = match format::negotiate_format(&params) {
+    let resp_format = match format::negotiate_format(params.format.as_deref()) {
         Ok(f) => f,
         Err(resp) => return *resp,
     };
 
-    match node.get_txn_group_deltas_for_round(round).await {
+    match node.get_txn_group_deltas_for_round(params.round).await {
         Ok(mut deltas) => {
             // go nils Txleases in JSON for each group's delta.
             if resp_format == format::ResponseFormat::Json {
@@ -3365,58 +3324,6 @@ pub async fn get_txn_group_deltas_for_round<N: NodeInterface>(
 /// Matches go-algorand's `MaxTealSourceBytes = 512 * 1024`.
 const MAX_TEAL_BODY_BYTES: usize = 512 * 1024;
 
-/// go's `strconv.Quote` for the characters a query value can plausibly carry.
-fn go_quote(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32))
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// go's `runtime.BindQueryParameter("form", true, false, "sourcemap", ...)`
-/// for an optional `*bool` (`generated/nonparticipating/public/routes.go`): no
-/// value is `None`, more than one value and an unparsable one (`strconv.ParseBool`
-/// accepts `1 t T TRUE true True 0 f F FALSE false False`) are the 400 message
-/// go's wrapper returns *before* the handler (and its `EnableDeveloperAPI`
-/// check) runs.
-fn bind_sourcemap_param(pairs: &[(String, String)]) -> Result<Option<bool>, String> {
-    let values: Vec<&str> = pairs
-        .iter()
-        .filter(|(k, _)| k == "sourcemap")
-        .map(|(_, v)| v.as_str())
-        .collect();
-    let value = match values.as_slice() {
-        [] => return Ok(None),
-        [v] => *v,
-        _ => {
-            return Err(
-                "Invalid format for parameter sourcemap: multiple values for single value parameter 'sourcemap'"
-                    .to_string(),
-            )
-        }
-    };
-    match value {
-        "1" | "t" | "T" | "TRUE" | "true" | "True" => Ok(Some(true)),
-        "0" | "f" | "F" | "FALSE" | "false" | "False" => Ok(Some(false)),
-        v => Err(format!(
-            "Invalid format for parameter sourcemap: error binding string parameter: strconv.ParseBool: parsing {}: invalid syntax",
-            go_quote(v)
-        )),
-    }
-}
-
 /// go's `http.MaxBytesReader` error text, which `badRequest` returns verbatim.
 const REQUEST_BODY_TOO_LARGE: &str = "http: request body too large";
 
@@ -3428,15 +3335,9 @@ const REQUEST_BODY_TOO_LARGE: &str = "http: request body too large";
 /// Matches go-algorand's `Handlers.TealCompile`.
 pub async fn teal_compile<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Query(pairs): Query<Vec<(String, String)>>,
+    Bound(params): Bound<CompileParams>,
     body: axum::body::Bytes,
 ) -> Response {
-    // go binds the query parameter before the handler runs.
-    let sourcemap_requested = match bind_sourcemap_param(&pairs) {
-        Ok(v) => v.unwrap_or(false),
-        Err(msg) => return error::bad_request(msg),
-    };
-
     // Check if developer API is enabled
     if !node.enable_developer_api() {
         return crate::error_envelope::plain_text_response(
@@ -3491,7 +3392,7 @@ pub async fn teal_compile<N: NodeInterface>(
         #[serde(skip_serializing_if = "Option::is_none")]
         sourcemap: Option<algo_avm::sourcemap::SourceMap>,
     }
-    let sourcemap = sourcemap_requested.then(|| {
+    let sourcemap = params.sourcemap.unwrap_or(false).then(|| {
         algo_avm::sourcemap::get_source_map(vec!["<body>".to_string()], &ops.offset_to_source)
     });
     let response = CompileOut {
@@ -3500,15 +3401,7 @@ pub async fn teal_compile<N: NodeInterface>(
         sourcemap,
     };
 
-    match serde_json::to_string(&response).map(|j| error::escape_json_like_go(&j)) {
-        Ok(bytes) => (
-            StatusCode::OK,
-            [("content-type", "application/json")],
-            bytes,
-        )
-            .into_response(),
-        Err(e) => error::internal_error(format!("failed to encode response: {e}")),
-    }
+    format::json(&response)
 }
 
 // ---------------------------------------------------------------------------
@@ -3546,15 +3439,7 @@ pub async fn teal_disassemble<N: NodeInterface>(
 
     let response = models::DisassembleResponse { result: program };
 
-    match serde_json::to_string(&response).map(|j| error::escape_json_like_go(&j)) {
-        Ok(bytes) => (
-            StatusCode::OK,
-            [("content-type", "application/json")],
-            bytes,
-        )
-            .into_response(),
-        Err(e) => error::internal_error(format!("failed to encode response: {e}")),
-    }
+    format::json(&response)
 }
 
 // ---------------------------------------------------------------------------
@@ -3637,13 +3522,7 @@ pub async fn get_participation_status<N: NodeInterface>(
     State(node): State<AppState<N>>,
 ) -> Response {
     match node.participation_status() {
-        Some(value) => (
-            StatusCode::OK,
-            [("content-type", "application/json")],
-            serde_json::to_string(&value)
-                .unwrap_or_else(|_| r#"{"message":"internal error"}"#.to_string()),
-        )
-            .into_response(),
+        Some(value) => format::json(&value),
         None => error::not_found("this node is not participating in consensus"),
     }
 }
@@ -3728,12 +3607,7 @@ pub async fn get_participation_keys<N: NodeInterface>(State(node): State<AppStat
             }
             let response: Vec<models::ParticipationKey> =
                 records.iter().map(convert_participation_record).collect();
-            match serde_json::to_vec(&response) {
-                Ok(body) => {
-                    (StatusCode::OK, [("content-type", "application/json")], body).into_response()
-                }
-                Err(e) => error::internal_error(format!("failed to encode response: {e}")),
-            }
+            format::json(&response)
         }
         Err(e) => error::bad_request(e.to_string()),
     }
@@ -3750,16 +3624,9 @@ pub async fn add_participation_key<N: NodeInterface>(
     State(node): State<AppState<N>>,
     body: axum::body::Bytes,
 ) -> Response {
-    // go's `AlgorandFollowerNode.InstallParticipationKey` unconditionally
-    // rejects in follower mode -- a follower has no agreement service to
-    // participate with (`node/follower_node.go`, `TestErrors`).
-    if node.is_follower_mode() {
-        return error::bad_request("cannot install participation key in follower mode");
-    }
-
     let data = body.to_vec();
     if data.is_empty() {
-        return error::bad_request("payload length is zero");
+        return error::bad_request("payload was of zero length");
     }
 
     match node.install_participation_key(data).await {
@@ -3767,12 +3634,7 @@ pub async fn add_participation_key<N: NodeInterface>(
             let response = models::PostParticipationResponse {
                 part_id: part_id.to_base32(),
             };
-            match serde_json::to_vec(&response) {
-                Ok(body) => {
-                    (StatusCode::OK, [("content-type", "application/json")], body).into_response()
-                }
-                Err(e) => error::internal_error(format!("failed to encode response: {e}")),
-            }
+            format::json(&response)
         }
         Err(e) => error::bad_request(e.to_string()),
     }
@@ -3781,17 +3643,6 @@ pub async fn add_participation_key<N: NodeInterface>(
 // ---------------------------------------------------------------------------
 // POST /v2/participation/generate/:address
 // ---------------------------------------------------------------------------
-
-/// Query parameters for the generate participation keys endpoint.
-#[derive(Debug, Deserialize)]
-pub struct GenerateParticipationKeysParams {
-    /// First valid round (required).
-    pub first: u64,
-    /// Last valid round (required).
-    pub last: u64,
-    /// Key dilution (optional).
-    pub dilution: Option<u64>,
-}
 
 /// Semaphore limiting concurrent key generation to 1 at a time.
 static KEYGEN_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -3802,15 +3653,8 @@ static KEYGEN_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_
 /// task and immediately returns 200 with "{}".
 pub async fn generate_participation_keys<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(address): Path<String>,
-    Query(params): Query<GenerateParticipationKeysParams>,
+    Bound(params): Bound<GenerateParams>,
 ) -> Response {
-    // Validate the address
-    let parsed_addr = match Address::from_str(&address) {
-        Ok(addr) => addr,
-        Err(_) => return error::bad_request(format!("invalid address: {address}")),
-    };
-
     // Try to acquire the semaphore (non-blocking, like Go's TryAcquire)
     let permit = match KEYGEN_SEMAPHORE.try_acquire() {
         Ok(permit) => permit,
@@ -3820,13 +3664,16 @@ pub async fn generate_participation_keys<N: NodeInterface>(
     };
 
     // Move the permit into the spawned task so it's released when done
-    let first = params.first;
-    let last = params.last;
-    let dilution = params.dilution;
+    let GenerateParams {
+        address,
+        first: Required(first),
+        last: Required(last),
+        dilution,
+    } = params;
     tokio::spawn(async move {
         let _permit = permit;
         match node
-            .generate_participation_keys(parsed_addr, first, last, dilution)
+            .generate_participation_keys(address, first, last, dilution)
             .await
         {
             Ok(part_id) => {
@@ -3861,15 +3708,9 @@ pub async fn generate_participation_keys<N: NodeInterface>(
 /// Matches go-algorand's `GetParticipationKeyByID`.
 pub async fn get_participation_key_by_id<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(participation_id): Path<String>,
+    Bound(params): Bound<ParticipationParams>,
 ) -> Response {
-    // go's `AlgorandFollowerNode.GetParticipationKey` unconditionally
-    // rejects in follower mode (`node/follower_node.go`, `TestErrors`).
-    if node.is_follower_mode() {
-        return error::bad_request("cannot get participation key in follower mode");
-    }
-
-    let decoded_id = match ParticipationID::from_base32(&participation_id) {
+    let decoded_id = match ParticipationID::parse(&params.id) {
         Ok(id) => id,
         Err(e) => return error::bad_request(e),
     };
@@ -3877,15 +3718,10 @@ pub async fn get_participation_key_by_id<N: NodeInterface>(
     match node.get_participation_key(&decoded_id).await {
         Ok(record) => {
             if record.is_zero() {
-                return error::not_found("participation id not found");
+                return error::not_found("the participation ID was not found");
             }
             let response = convert_participation_record(&record);
-            match serde_json::to_vec(&response) {
-                Ok(body) => {
-                    (StatusCode::OK, [("content-type", "application/json")], body).into_response()
-                }
-                Err(e) => error::internal_error(format!("failed to encode response: {e}")),
-            }
+            format::json(&response)
         }
         // go's `Node.GetParticipationKey` (`node/node.go`) always returns
         // `account.ErrParticipationIDNotFound` as an *error* for an unknown
@@ -3909,15 +3745,9 @@ pub async fn get_participation_key_by_id<N: NodeInterface>(
 /// Matches go-algorand's `DeleteParticipationKeyByID`.
 pub async fn delete_participation_key_by_id<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(participation_id): Path<String>,
+    Bound(params): Bound<ParticipationParams>,
 ) -> Response {
-    // go's `AlgorandFollowerNode.RemoveParticipationKey` unconditionally
-    // rejects in follower mode (`node/follower_node.go`, `TestErrors`).
-    if node.is_follower_mode() {
-        return error::bad_request("cannot remove participation key in follower mode");
-    }
-
-    let decoded_id = match ParticipationID::from_base32(&participation_id) {
+    let decoded_id = match ParticipationID::parse(&params.id) {
         Ok(id) => id,
         Err(e) => return error::bad_request(e),
     };
@@ -3938,32 +3768,25 @@ pub async fn delete_participation_key_by_id<N: NodeInterface>(
 /// Matches go-algorand's `AppendKeys`.
 pub async fn append_keys<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(participation_id): Path<String>,
+    Bound(params): Bound<ParticipationParams>,
     body: axum::body::Bytes,
 ) -> Response {
-    // go's `AlgorandFollowerNode.AppendParticipationKeys` unconditionally
-    // rejects in follower mode (`node/follower_node.go`, `TestErrors`).
-    if node.is_follower_mode() {
-        return error::bad_request("cannot append participation keys in follower mode");
-    }
-
-    let decoded_id = match ParticipationID::from_base32(&participation_id) {
+    let decoded_id = match ParticipationID::parse(&params.id) {
         Ok(id) => id,
         Err(e) => return error::bad_request(e),
     };
 
-    let data = body.to_vec();
-    if data.is_empty() {
-        return error::bad_request("unable to parse keys from body: EOF");
+    let keys = match algo_ledger::participation::decode_state_proof_keys(&body) {
+        Ok(keys) => keys,
+        Err(e) => return error::bad_request(format!("unable to parse keys from body: {e}")),
+    };
+    if keys.is_empty() {
+        return error::bad_request("empty request, please attach keys to request body");
     }
 
-    match node.append_participation_keys(&decoded_id, data).await {
+    // an error of the node is a 500, an unknown id too
+    match node.append_participation_keys(&decoded_id, keys).await {
         Ok(()) => StatusCode::OK.into_response(),
-        // Malformed / empty request bodies are client errors → 400, matching
-        // go-algorand's AppendKeys handler which `badRequest`s on a decode
-        // failure or an empty key list (handlers.go:405); an error of the node
-        // is a 500 there, an unknown id too.
-        Err(NodeError::BadRequest(msg)) => error::bad_request(msg),
         Err(e) => error::internal_error(e.to_string()),
     }
 }
@@ -3972,71 +3795,44 @@ pub async fn append_keys<N: NodeInterface>(
 // POST /v2/catchup/{catchpoint}  —  Start catchup
 // ---------------------------------------------------------------------------
 
-/// Query parameters for the start-catchup endpoint.
-#[derive(Debug, Deserialize)]
-pub struct StartCatchupParams {
-    /// Minimum number of rounds the ledger must be behind before starting
-    /// catchup. If the catchpoint round is within `min` rounds of the
-    /// current ledger round, catchup is skipped.
-    #[serde(default)]
-    pub min: u64,
-}
-
 /// Start a catchpoint catchup.
 ///
 /// Matches go-algorand's `Handlers.StartCatchup`.
 pub async fn start_catchup<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(catchpoint): Path<String>,
-    Query(params): Query<StartCatchupParams>,
+    Bound(StartCatchupParams { catchpoint, min }): Bound<StartCatchupParams>,
 ) -> Response {
     use crate::node::CatchupStartResult;
 
+    let min = min.unwrap_or(0);
+    let catchpoint = String::from_utf8_lossy(&catchpoint).into_owned();
     let Ok(label) = algo_ledger::catchpoint::parse_catchpoint_label(&catchpoint) else {
         return error::bad_request("failed to parse catchpoint");
     };
 
     // min-rounds check
-    if params.min > 0 {
-        let ledger_round = node.latest_round_for_catchup();
-        if label.round < ledger_round.saturating_add(params.min) {
+    if min > 0 {
+        let ledger_round = node.latest_round();
+        if label.round < ledger_round.wrapping_add(min) {
             let response = models::CatchpointStartResponse {
                 catchup_message: "the node has already been initialized".to_string(),
             };
-            return match serde_json::to_vec(&response) {
-                Ok(body) => {
-                    (StatusCode::OK, [("content-type", "application/json")], body).into_response()
-                }
-                Err(_) => error::internal_error("failed to encode response"),
-            };
+            return format::json(&response);
         }
     }
 
-    match node.start_catchup(&catchpoint, params.min).await {
+    match node.start_catchup(&catchpoint, min).await {
         Ok(CatchupStartResult::Created) => {
             let response = models::CatchpointStartResponse {
                 catchup_message: catchpoint,
             };
-            match serde_json::to_vec(&response) {
-                Ok(body) => (
-                    StatusCode::CREATED,
-                    [("content-type", "application/json")],
-                    body,
-                )
-                    .into_response(),
-                Err(_) => error::internal_error("failed to encode response"),
-            }
+            format::json_with_status(StatusCode::CREATED, &response)
         }
         Ok(CatchupStartResult::AlreadyInProgress) => {
             let response = models::CatchpointStartResponse {
                 catchup_message: catchpoint,
             };
-            match serde_json::to_vec(&response) {
-                Ok(body) => {
-                    (StatusCode::OK, [("content-type", "application/json")], body).into_response()
-                }
-                Err(_) => error::internal_error("failed to encode response"),
-            }
+            format::json(&response)
         }
         Ok(CatchupStartResult::Unable(msg)) => error::bad_request(msg),
         Ok(CatchupStartResult::StartError(msg)) => error::timeout(msg),
@@ -4053,8 +3849,9 @@ pub async fn start_catchup<N: NodeInterface>(
 /// Matches go-algorand's `Handlers.AbortCatchup`.
 pub async fn abort_catchup<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(catchpoint): Path<String>,
+    Bound(AbortCatchupParams { catchpoint }): Bound<AbortCatchupParams>,
 ) -> Response {
+    let catchpoint = String::from_utf8_lossy(&catchpoint).into_owned();
     if algo_ledger::catchpoint::parse_catchpoint_label(&catchpoint).is_err() {
         return error::bad_request("failed to parse catchpoint");
     }
@@ -4064,12 +3861,7 @@ pub async fn abort_catchup<N: NodeInterface>(
             let response = models::CatchpointAbortResponse {
                 catchup_message: catchpoint,
             };
-            match serde_json::to_vec(&response) {
-                Ok(body) => {
-                    (StatusCode::OK, [("content-type", "application/json")], body).into_response()
-                }
-                Err(_) => error::internal_error("failed to encode response"),
-            }
+            format::json(&response)
         }
         Err(e) => error::internal_error(format!("failed to abort catchup : {e}")),
     }
@@ -4093,7 +3885,7 @@ pub async fn abort_catchup<N: NodeInterface>(
 /// (see `router.rs`), mirroring go-algorand's `ShutdownNode` delegating to
 /// `ShutdownNode2` — both routes return byte-identical responses today
 /// since neither is actually implemented upstream yet.
-pub async fn shutdown_node<N: NodeInterface>(State(_node): State<AppState<N>>) -> Response {
+pub async fn shutdown_node(_: Bound<ShutdownParams>) -> Response {
     crate::error_envelope::plain_text_response(
         StatusCode::NOT_IMPLEMENTED,
         "Endpoint not implemented.",
@@ -4115,17 +3907,14 @@ pub async fn shutdown_node<N: NodeInterface>(State(_node): State<AppState<N>>) -
 pub async fn get_peers<N: NodeInterface>(State(node): State<AppState<N>>) -> Response {
     let (inbound, outbound) = match node.get_peers().await {
         Ok(peers) => peers,
-        Err(e) => return error::internal_error(format!("failed to get peers: {e}")),
+        Err(_) => return error::internal_error("failed to get connected peers from node"),
     };
 
     let mut peers = convert_peers(inbound, "inbound");
     peers.extend(convert_peers(outbound, "outbound"));
 
     let resp = models::GetPeersResponse { peers };
-    match serde_json::to_vec(&resp) {
-        Ok(body) => (StatusCode::OK, [("content-type", "application/json")], body).into_response(),
-        Err(_) => error::internal_error("failed to encode response"),
-    }
+    format::json(&resp)
 }
 
 /// Convert a single direction's connected-peer list into API `PeerStatus`
@@ -4164,18 +3953,14 @@ pub async fn get_block_timestamp_offset<N: NodeInterface>(
     match node.get_block_timestamp_offset().await {
         Ok(Some(offset)) => {
             let response = models::GetBlockTimeStampOffsetResponse { offset };
-            match serde_json::to_vec(&response) {
-                Ok(body) => {
-                    (StatusCode::OK, [("content-type", "application/json")], body).into_response()
-                }
-                Err(_) => error::internal_error("failed to encode response"),
-            }
+            format::json(&response)
         }
         Ok(None) => error::not_found(
-            "failed to retrieve timestamp offset from node: block timestamp offset was never set, using real clock for timestamps",
+            "failed retrieving timestamp offset from node: block timestamp offset was never set, using real clock for timestamps",
         ),
+        // go puts this text in place of whatever error the node gave
         Err(_) => error::bad_request(
-            "failed to retrieve timestamp offset from node: cannot get block timestamp offset because we are not in dev mode",
+            "failed retrieving timestamp offset from node: cannot get block timestamp offset because we are not in dev mode",
         ),
     }
 }
@@ -4189,7 +3974,7 @@ pub async fn get_block_timestamp_offset<N: NodeInterface>(
 /// Matches go-algorand's `Handlers.SetBlockTimeStampOffset`.
 pub async fn set_block_timestamp_offset<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(offset): Path<u64>,
+    Bound(OffsetParams { offset }): Bound<OffsetParams>,
 ) -> Response {
     if offset > i64::MAX as u64 {
         return error::bad_request(
@@ -4199,9 +3984,7 @@ pub async fn set_block_timestamp_offset<N: NodeInterface>(
 
     match node.set_block_timestamp_offset(offset as i64).await {
         Ok(()) => StatusCode::OK.into_response(),
-        Err(_) => error::bad_request(
-            "failed to set timestamp offset on the node: cannot set block timestamp offset because we are not in dev mode",
-        ),
+        Err(e) => error::bad_request(format!("failed to set timestamp offset on the node: {e}")),
     }
 }
 
@@ -4221,12 +4004,7 @@ pub async fn get_debug_settings_prof<N: NodeInterface>(
                 mutex_rate: Some(mutex_rate),
                 block_rate: Some(block_rate),
             };
-            match serde_json::to_vec(&response) {
-                Ok(body) => {
-                    (StatusCode::OK, [("content-type", "application/json")], body).into_response()
-                }
-                Err(_) => error::internal_error("failed to encode response"),
-            }
+            format::json(&response)
         }
         Err(e) => error::internal_error(e.to_string()),
     }
@@ -4243,9 +4021,24 @@ pub async fn put_debug_settings_prof<N: NodeInterface>(
     State(node): State<AppState<N>>,
     body: axum::body::Bytes,
 ) -> Response {
-    let settings: models::DebugSettingsProf = match serde_json::from_slice(&body) {
-        Ok(s) => s,
-        Err(e) => return error::bad_request(format!("failed to parse request body: {e}")),
+    const MAX_BODY_BYTES: usize = 128;
+    static SETTINGS: Ty = Ty::Struct(&[
+        Field("block-rate", Ty::Ptr(&Ty::U64)),
+        Field("mutex-rate", Ty::Ptr(&Ty::U64)),
+    ]);
+    if body.len() > MAX_BODY_BYTES {
+        return error::bad_request(REQUEST_BODY_TOO_LARGE);
+    }
+    let settings = match go_codec_json::decode_slice(&body, &SETTINGS) {
+        Ok(settings) => settings,
+        Err(e) => {
+            let why = [b"failed to decode object: ", &e.to_bytes()[..]].concat();
+            return error::bad_request_bytes(&why);
+        }
+    };
+    let settings = models::DebugSettingsProf {
+        block_rate: settings["block-rate"].as_u64(),
+        mutex_rate: settings["mutex-rate"].as_u64(),
     };
 
     // Validate rates <= max i32
@@ -4270,12 +4063,7 @@ pub async fn put_debug_settings_prof<N: NodeInterface>(
                 mutex_rate: old_mutex,
                 block_rate: old_block,
             };
-            match serde_json::to_vec(&response) {
-                Ok(body) => {
-                    (StatusCode::OK, [("content-type", "application/json")], body).into_response()
-                }
-                Err(_) => error::internal_error("failed to encode response"),
-            }
+            format::json(&response)
         }
         Err(e) => error::internal_error(e.to_string()),
     }
@@ -4290,12 +4078,7 @@ pub async fn put_debug_settings_prof<N: NodeInterface>(
 /// Matches go-algorand's `Handlers.GetConfig`.
 pub async fn get_config<N: NodeInterface>(State(node): State<AppState<N>>) -> Response {
     match node.get_config_json().await {
-        Ok(config) => match serde_json::to_vec(&config) {
-            Ok(body) => {
-                (StatusCode::OK, [("content-type", "application/json")], body).into_response()
-            }
-            Err(_) => error::internal_error("failed to encode response"),
-        },
+        Ok(config) => format::json(&config),
         Err(e) => error::internal_error(e.to_string()),
     }
 }
@@ -4312,12 +4095,7 @@ pub async fn get_sync_round<N: NodeInterface>(State(node): State<AppState<N>>) -
         Ok(0) => error::not_found("failed retrieving sync round from ledger"),
         Ok(round) => {
             let response = models::GetSyncRoundResponse { round };
-            match serde_json::to_vec(&response) {
-                Ok(body) => {
-                    (StatusCode::OK, [("content-type", "application/json")], body).into_response()
-                }
-                Err(_) => error::internal_error("failed to encode response"),
-            }
+            format::json(&response)
         }
         Err(e) => error::internal_error(e.to_string()),
     }
@@ -4332,11 +4110,11 @@ pub async fn get_sync_round<N: NodeInterface>(State(node): State<AppState<N>>) -
 /// Matches go-algorand's `Handlers.SetSyncRound`.
 pub async fn set_sync_round<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(round): Path<u64>,
+    Bound(RoundParams { round }): Bound<RoundParams>,
 ) -> Response {
     match node.set_sync_round(round).await {
         Ok(()) => StatusCode::OK.into_response(),
-        Err(NodeError::Internal(msg)) if msg.contains("invalid") => {
+        Err(NodeError::BadRequest(_)) => {
             error::bad_request("failed to set sync round on the ledger")
         }
         Err(_) => error::internal_error("failed to set sync round on the ledger"),
@@ -4407,15 +4185,6 @@ pub async fn experimental_check<N: NodeInterface>(State(_node): State<AppState<N
 // GET /v2/accounts/:address/assets  —  Account assets information
 // ---------------------------------------------------------------------------
 
-/// Query parameters for the account assets information endpoint.
-#[derive(Debug, Deserialize)]
-pub struct AccountAssetsInformationParams {
-    /// Maximum number of results to return.
-    pub limit: Option<u64>,
-    /// Pagination cursor: return assets with ID greater than this value.
-    pub next: Option<String>,
-}
-
 /// Return paginated asset holdings for an account.
 ///
 /// Matches go-algorand's `Handlers.AccountAssetsInformation`. As of
@@ -4427,18 +4196,11 @@ pub struct AccountAssetsInformationParams {
 /// `router.rs`; no handler-level gate remains here).
 pub async fn account_assets_information<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(address): Path<String>,
-    Query(params): Query<AccountAssetsInformationParams>,
+    Bound(params): Bound<AccountAssetsParams>,
 ) -> Response {
-    // Parse address
-    let addr = match Address::from_str(&address) {
-        Ok(a) => a,
-        Err(_) => return error::bad_request("failed to parse the address"),
-    };
-
     // Parse "next" pagination token
     let asset_greater_than: u64 = if let Some(ref next_str) = params.next {
-        match next_str.parse::<u64>() {
+        match algo_types::go_strconv::parse_uint(next_str, 64) {
             Ok(v) => v,
             Err(e) => {
                 return error::bad_request(format!("unable to parse next token: {e}"));
@@ -4466,7 +4228,7 @@ pub async fn account_assets_information<N: NodeInterface>(
 
     // Look up assets (request limit+1 to detect pagination)
     let (records, lookup_round) = match node
-        .lookup_assets(&addr, asset_greater_than, limit + 1)
+        .lookup_assets(&params.address, asset_greater_than, limit + 1)
         .await
     {
         Ok(result) => result,
@@ -4526,28 +4288,12 @@ pub async fn account_assets_information<N: NodeInterface>(
     }
     response.asset_holdings = Some(asset_holdings);
 
-    let body = match serde_json::to_string(&response) {
-        Ok(b) => b,
-        Err(_) => return error::internal_error("failed to encode response"),
-    };
-    (StatusCode::OK, [("content-type", "application/json")], body).into_response()
+    format::json(&response)
 }
 
 // ---------------------------------------------------------------------------
 // GET /v2/accounts/:address/applications  —  Account applications information
 // ---------------------------------------------------------------------------
-
-/// Query parameters for the account applications information endpoint.
-#[derive(Debug, Deserialize)]
-pub struct AccountApplicationsInformationParams {
-    /// Maximum number of results to return.
-    pub limit: Option<u64>,
-    /// Pagination cursor: return applications with ID greater than this value.
-    pub next: Option<String>,
-    /// Comma-separated list of additional items to include. Only `params`
-    /// is recognized (`style: form, explode: false` per `algod.oas3.yml`).
-    pub include: Option<String>,
-}
 
 /// Return paginated application resources (local state and, optionally,
 /// params) for an account.
@@ -4559,18 +4305,11 @@ pub struct AccountApplicationsInformationParams {
 /// [`algo_rest_api::node::AppResourceWithIDs`] for why.
 pub async fn account_applications_information<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Path(address): Path<String>,
-    Query(params): Query<AccountApplicationsInformationParams>,
+    Bound(params): Bound<AccountApplicationsParams>,
 ) -> Response {
-    // Parse address
-    let addr = match Address::from_str(&address) {
-        Ok(a) => a,
-        Err(_) => return error::bad_request("failed to parse the address"),
-    };
-
     // Parse "next" pagination token
     let app_greater_than: u64 = if let Some(ref next_str) = params.next {
-        match next_str.parse::<u64>() {
+        match algo_types::go_strconv::parse_uint(next_str, 64) {
             Ok(v) => v,
             Err(e) => {
                 return error::bad_request(format!("unable to parse next token: {e}"));
@@ -4582,11 +4321,7 @@ pub async fn account_applications_information<N: NodeInterface>(
 
     // `include=params` (comma-separated, matching the OAS `style: form,
     // explode: false` array encoding).
-    let include_params = params
-        .include
-        .as_deref()
-        .map(|v| v.split(',').any(|item| item == "params"))
-        .unwrap_or(false);
+    let include_params = params.include.0.iter().any(|v| v == b"params");
 
     // Choose the max limit based on whether params are included — matches
     // go-algorand's per-request limit validation.
@@ -4614,7 +4349,7 @@ pub async fn account_applications_information<N: NodeInterface>(
 
     // Look up applications (request limit+1 to detect pagination)
     let (records, lookup_round) = match node
-        .lookup_applications(&addr, app_greater_than, limit + 1, include_params)
+        .lookup_applications(&params.address, app_greater_than, limit + 1, include_params)
         .await
     {
         Ok(result) => result,
@@ -4701,11 +4436,7 @@ pub async fn account_applications_information<N: NodeInterface>(
     }
     response.application_resources = Some(application_resources);
 
-    let body = match serde_json::to_string(&response) {
-        Ok(b) => b,
-        Err(_) => return error::internal_error("failed to encode response"),
-    };
-    (StatusCode::OK, [("content-type", "application/json")], body).into_response()
+    format::json(&response)
 }
 
 // ---------------------------------------------------------------------------
@@ -4717,7 +4448,7 @@ pub async fn account_applications_information<N: NodeInterface>(
 /// Matches go-algorand's `Handlers.RawTransactionAsync`.
 pub async fn raw_transaction_async<N: NodeInterface>(
     State(node): State<AppState<N>>,
-    Query(params): Query<RawTransactionParams>,
+    Bound(params): Bound<RawTransactionParams>,
     body: axum::body::Bytes,
 ) -> Response {
     if !node.enable_experimental_api() {
@@ -4732,13 +4463,6 @@ pub async fn raw_transaction_async<N: NodeInterface>(
             "/transactions/async was not enabled in the configuration file by setting the EnableDeveloperAPI to true",
         );
     }
-    // See `raw_transaction`'s equivalent guard above -- go's
-    // `AlgorandFollowerNode.BroadcastInternalSignedTxGroup` also
-    // unconditionally rejects in follower mode.
-    if node.is_follower_mode() {
-        return error::bad_request("cannot broadcast internal signed txn group in follower mode");
-    }
-
     let max_group_size = node.max_tx_group_size();
     let txgroup = match decode_tx_group(&body, max_group_size) {
         Ok(g) => g,

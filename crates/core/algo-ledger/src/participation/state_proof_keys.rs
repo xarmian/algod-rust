@@ -41,11 +41,15 @@ const STATE_PROOF_KEYS: Ty = Ty::Slice(
     "account.StateProofKeys",
 );
 
+/// go's `account.StateProofKeys`: each round with its key, `None` where go is
+/// left with a nil pointer.
+pub type StateProofKeys = Vec<(u64, Option<FalconSigner>)>;
+
 /// Decode state proof keys as go's `AppendKeys` handler does: go-codec's
 /// reflection decoder (`protocol.NewDecoder(body).Decode(&keys)`), not the
 /// generated `UnmarshalMsg`. What follows the value is not looked at. A key is
 /// `None` where go is left with a nil pointer; the error is go's text.
-pub fn decode_state_proof_keys(body: &[u8]) -> Result<Vec<(u64, Option<FalconSigner>)>, String> {
+pub fn decode_state_proof_keys(body: &[u8]) -> Result<StateProofKeys, String> {
     let keys = Decoder::new(body)
         .decode(&STATE_PROOF_KEYS)
         .map_err(|e| String::from_utf8_lossy(&e.to_bytes()).into_owned())?;

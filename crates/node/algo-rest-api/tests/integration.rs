@@ -195,7 +195,6 @@ struct MockNode {
     /// Debug profiling rates: (mutex_rate, block_rate).
     debug_prof_rates: (u64, u64),
     /// Latest round for catchup min-rounds check.
-    latest_round_for_catchup: u64,
     /// Set sync round result: None = success, Some(msg) = error.
     set_sync_round_result: Option<String>,
     /// Consensus-participation metrics JSON (None = not participating).
@@ -273,7 +272,6 @@ impl Clone for MockNode {
             sync_round: self.sync_round,
             config_json: self.config_json.clone(),
             debug_prof_rates: self.debug_prof_rates,
-            latest_round_for_catchup: self.latest_round_for_catchup,
             set_sync_round_result: self.set_sync_round_result.clone(),
             participation_status: self.participation_status.clone(),
             metrics_exposition: self.metrics_exposition.clone(),
@@ -391,7 +389,6 @@ impl MockNode {
             sync_round: 0,
             config_json: None,
             debug_prof_rates: (0, 0),
-            latest_round_for_catchup: 0,
             set_sync_round_result: None,
             // Default mock is a non-participating node, so both #473
             // endpoints answer 404 unless a test opts in.
@@ -1178,7 +1175,7 @@ impl NodeInterface for MockNode {
     async fn append_participation_keys(
         &self,
         _id: &ParticipationID,
-        _keys: Vec<u8>,
+        _keys: algo_ledger::participation::StateProofKeys,
     ) -> Result<(), NodeError> {
         match &self.append_result {
             Some(msg) => Err(NodeError::Internal(msg.clone())),
@@ -1254,7 +1251,7 @@ impl NodeInterface for MockNode {
 
     async fn set_sync_round(&self, _round: u64) -> Result<(), NodeError> {
         match &self.set_sync_round_result {
-            Some(msg) => Err(NodeError::Internal(msg.clone())),
+            Some(msg) => Err(NodeError::BadRequest(msg.clone())),
             None => Ok(()),
         }
     }
@@ -1283,8 +1280,11 @@ impl NodeInterface for MockNode {
         Ok((Some(old_mutex), Some(old_block)))
     }
 
-    fn latest_round_for_catchup(&self) -> u64 {
-        self.latest_round_for_catchup
+    fn latest_round(&self) -> u64 {
+        match &self.status {
+            MockStatus::Ok(status) => status.last_round,
+            MockStatus::Err(_) => 0,
+        }
     }
 
     async fn get_peers(
@@ -3457,7 +3457,8 @@ async fn account_info_invalid_address_returns_400() {
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(
         body["message"].as_str().unwrap(),
-        "failed to parse the address"
+        "Invalid format for parameter address: error unmarshaling 'not-a-valid-address' text as *basics.Address: \
+         failed to decode address not-a-valid-address from base 32"
     );
 }
 
@@ -3505,7 +3506,10 @@ async fn account_info_mutated_checksum_address_returns_400() {
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(
         body["message"].as_str().unwrap(),
-        "failed to parse the address"
+        format!(
+            "Invalid format for parameter address: error unmarshaling '{mutated_addr}' text as \
+             *basics.Address: address {mutated_addr} is malformed, checksum verification failed"
+        )
     );
 }
 
@@ -3619,7 +3623,8 @@ async fn account_asset_info_invalid_address_returns_400() {
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(
         body["message"].as_str().unwrap(),
-        "failed to parse the address"
+        "Invalid format for parameter address: error unmarshaling 'not-valid' text as *basics.Address: \
+         failed to decode address not-valid from base 32"
     );
 }
 
@@ -3700,7 +3705,8 @@ async fn account_app_info_invalid_address_returns_400() {
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(
         body["message"].as_str().unwrap(),
-        "failed to parse the address"
+        "Invalid format for parameter address: error unmarshaling 'not-valid' text as *basics.Address: \
+         failed to decode address not-valid from base 32"
     );
 }
 
@@ -5256,9 +5262,9 @@ async fn get_application_boxes_round_outside_lookback_window_returns_400() {
     assert_eq!(resp.status(), 400);
     let body: serde_json::Value = resp.json().await.unwrap();
     let message = body["message"].as_str().unwrap();
-    assert!(
-        message.contains("lookback window") || message.contains("outside"),
-        "expected a window-boundary-specific message, got: {message}"
+    assert_eq!(
+        message,
+        "given round is no longer available; use a more recent round"
     );
 }
 
@@ -7506,8 +7512,6 @@ async fn pending_transaction_info_found() {
             asset_index: None,
             application_index: None,
             eval_delta: None,
-            logs: None,
-            inner_txns: None,
         },
     );
     let server = TestServer::start(node).await;
@@ -7555,8 +7559,6 @@ async fn pending_transaction_info_omits_zero_apply_data_like_go() {
             asset_index: None,
             application_index: None,
             eval_delta: None,
-            logs: None,
-            inner_txns: None,
         },
     );
     let server = TestServer::start(node).await;
@@ -7722,8 +7724,6 @@ async fn pending_transaction_info_with_global_state_delta() {
             asset_index: None,
             application_index: None,
             eval_delta: Some(eval_delta),
-            logs: None,
-            inner_txns: None,
         },
     );
     let server = TestServer::start(node).await;
@@ -7802,8 +7802,6 @@ async fn pending_transaction_info_with_local_state_delta() {
             asset_index: None,
             application_index: None,
             eval_delta: Some(eval_delta),
-            logs: None,
-            inner_txns: None,
         },
     );
     let server = TestServer::start(node).await;
@@ -7882,8 +7880,6 @@ async fn pending_transaction_info_inner_txn_reports_created_asset_index() {
             asset_index: None,
             application_index: None,
             eval_delta: Some(eval_delta),
-            logs: None,
-            inner_txns: None,
         },
     );
     let server = TestServer::start(node).await;
@@ -7946,8 +7942,6 @@ async fn pending_transaction_info_inner_payment_omits_zero_fee_in_json_and_msgpa
                 rmpv::Value::String("itx".into()),
                 rmpv::Value::Array(vec![inner_value]),
             )])),
-            logs: None,
-            inner_txns: None,
         },
     );
     let server = TestServer::start(node).await;
@@ -8020,9 +8014,7 @@ async fn pending_transaction_info_with_logs_from_eval_delta() {
             close_rewards: 0,
             asset_index: None,
             application_index: None,
-            eval_delta: Some(eval_delta),
-            logs: None, // logs not set directly, should come from eval_delta
-            inner_txns: None,
+            eval_delta: Some(eval_delta), // logs not set directly, should come from eval_delta
         },
     );
     let server = TestServer::start(node).await;
@@ -8085,8 +8077,6 @@ async fn pending_transaction_info_with_bytes_state_delta() {
             asset_index: None,
             application_index: None,
             eval_delta: Some(eval_delta),
-            logs: None,
-            inner_txns: None,
         },
     );
     let server = TestServer::start(node).await;
@@ -8148,8 +8138,6 @@ async fn pending_transaction_info_no_eval_delta_when_unconfirmed() {
             asset_index: None,
             application_index: None,
             eval_delta: Some(eval_delta),
-            logs: None,
-            inner_txns: None,
         },
     );
     let server = TestServer::start(node).await;
@@ -8384,10 +8372,9 @@ async fn simulate_returns_response() {
 }
 
 /// Port of `node/follower_node_test.go`'s `TestSimulate`: unlike
-/// `raw_transaction`/`raw_transaction_async`/the participation-key
-/// handlers (see `raw_transaction_rejected_in_follower_mode` and its
-/// siblings below), `/v2/transactions/simulate` is deliberately NOT
-/// follower-mode-gated -- go's own `TestErrors`/`TestSimulate` in
+/// broadcasting transactions and the participation keys, which the node
+/// refuses (`follower_refuses_what_gos_follower_node_refuses` in algod-rust),
+/// `/v2/transactions/simulate` is deliberately NOT follower-mode-gated -- go's own `TestErrors`/`TestSimulate` in
 /// `follower_node_test.go` show a follower's `Simulate` call succeeding
 /// same as a full node's. This was previously only exercised by generic,
 /// non-follower simulate coverage (`simulate_returns_response` above); this
@@ -10244,7 +10231,8 @@ async fn participation_append_keys_success() {
         .client
         .post(server.url(&format!("/v2/participation/{id_base32}")))
         .header("X-Algo-API-Token", &server.admin_token)
-        .body(vec![0xAA, 0xBB, 0xCC])
+        // one pair without a key, which only the node looks at
+        .body(b"\x91\x81\xa3rnd\x01".to_vec())
         .send()
         .await
         .unwrap();
@@ -10974,164 +10962,15 @@ async fn admin_token_works_on_sync_endpoints() {
 }
 
 // ===========================================================================
-// Follower-mode operation rejection (issue #827 theme 4; go-algorand's
-// `node/follower_node_test.go`'s `TestErrors`).
-//
-// go's `AlgorandFollowerNode` overrides `BroadcastSignedTxGroup`,
-// `BroadcastInternalSignedTxGroup`, `GetParticipationKey`,
-// `RemoveParticipationKey`, `AppendParticipationKeys`, and
-// `InstallParticipationKey` to unconditionally return an error in follower
-// mode (`node/follower_node.go`) -- broadcasting txns and mutating
-// participation keys make no sense on a node with no agreement service and
-// no transaction pool. (`Simulate` is deliberately excluded here: go's own
-// `AlgorandFollowerNode.Simulate` does *not* reject in follower mode --
-// `TestErrors`'s `Simulate(simulation.Request{})` call only errors because
-// an empty request has no txn groups, and `TestSimulate` in the same file
-// proves a real simulate request succeeds in follower mode.)
-//
-// algod-rust has no in-process node type analogous to
-// `AlgorandFollowerNode` -- `NodeInterface` is the trait every node
-// implementation (participate, follow, mock) sits behind -- so the
-// equivalent guard lives at the REST handler layer, gated on
-// `NodeInterface::is_follower_mode()`, matching how the sync-round
-// endpoints are already gated at the router layer just above.
-// ===========================================================================
-
-#[tokio::test]
-async fn raw_transaction_rejected_in_follower_mode() {
-    let mut node = MockNode::synced();
-    node.is_follower_mode = true;
-    let server = TestServer::start(node).await;
-
-    let stxn = make_test_signed_txn();
-    let body = encode_signed_txn_for_post(&stxn);
-
-    let resp = server
-        .client
-        .post(server.url("/v2/transactions"))
-        .header("X-Algo-API-Token", &server.api_token)
-        .header("Content-Type", "application/x-binary")
-        .body(body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 400);
-    let json: serde_json::Value = resp.json().await.unwrap();
-    assert!(
-        json["message"].as_str().unwrap().contains("follower mode"),
-        "error should mention follower mode, got: {}",
-        json["message"]
-    );
-}
-
-#[tokio::test]
-async fn raw_transaction_async_rejected_in_follower_mode() {
-    let mut node = mock_with_experimental_and_developer_api();
-    node.is_follower_mode = true;
-    let server = TestServer::start(node).await;
-
-    let stxn = make_test_signed_txn();
-    let body = encode_signed_txn_for_post(&stxn);
-
-    let resp = server
-        .client
-        .post(server.url("/v2/transactions/async"))
-        .header("X-Algo-API-Token", &server.api_token)
-        .header("Content-Type", "application/x-binary")
-        .body(body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 400);
-}
-
-#[tokio::test]
-async fn participation_add_key_rejected_in_follower_mode() {
-    let mut node = MockNode::synced();
-    node.is_follower_mode = true;
-    let server = TestServer::start(node).await;
-    let resp = server
-        .client
-        .post(server.url("/v2/participation"))
-        .header("X-Algo-API-Token", &server.admin_token)
-        .body(vec![0x01, 0x02, 0x03])
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 400);
-    let json: serde_json::Value = resp.json().await.unwrap();
-    assert!(
-        json["message"].as_str().unwrap().contains("follower mode"),
-        "error should mention follower mode, got: {}",
-        json["message"]
-    );
-}
-
-#[tokio::test]
-async fn participation_get_by_id_rejected_in_follower_mode() {
-    let mut node = MockNode::synced();
-    node.is_follower_mode = true;
-    let record = mock_participation_record();
-    let id_base32 = record.participation_id.to_base32();
-    node.participation_records.push(record);
-
-    let server = TestServer::start(node).await;
-    let resp = server
-        .client
-        .get(server.url(&format!("/v2/participation/{id_base32}")))
-        .header("X-Algo-API-Token", &server.admin_token)
-        .send()
-        .await
-        .unwrap();
-    // Rejected before the (found) record is even looked up.
-    assert_ne!(resp.status(), 200);
-}
-
-#[tokio::test]
-async fn participation_delete_rejected_in_follower_mode() {
-    let mut node = MockNode::synced();
-    node.is_follower_mode = true;
-    let server = TestServer::start(node).await;
-    let id = ParticipationID([0x01; 32]);
-    let id_base32 = id.to_base32();
-
-    let resp = server
-        .client
-        .delete(server.url(&format!("/v2/participation/{id_base32}")))
-        .header("X-Algo-API-Token", &server.admin_token)
-        .send()
-        .await
-        .unwrap();
-    assert_ne!(resp.status(), 200);
-}
-
-#[tokio::test]
-async fn participation_append_keys_rejected_in_follower_mode() {
-    let mut node = MockNode::synced();
-    node.is_follower_mode = true;
-    let server = TestServer::start(node).await;
-    let id = ParticipationID([0x01; 32]);
-    let id_base32 = id.to_base32();
-
-    let resp = server
-        .client
-        .post(server.url(&format!("/v2/participation/{id_base32}")))
-        .header("X-Algo-API-Token", &server.admin_token)
-        .body(vec![0xAA, 0xBB, 0xCC])
-        .send()
-        .await
-        .unwrap();
-    assert_ne!(resp.status(), 200);
-}
-
-// ===========================================================================
 // Min-rounds catchup check test
 // ===========================================================================
 
 #[tokio::test]
 async fn start_catchup_min_rounds_skip() {
     let mut node = MockNode::synced();
-    node.latest_round_for_catchup = 900;
+    if let MockStatus::Ok(status) = &mut node.status {
+        status.last_round = 900;
+    }
     node.catchup_start_result = Some(algo_rest_api::node::CatchupStartResult::Created);
     let server = TestServer::start(node).await;
 
@@ -12200,10 +12039,11 @@ async fn pending_transaction_json_is_go_shaped_and_parses_with_the_rust_client()
             receiver_rewards: 0,
             close_rewards: 0,
             asset_index: None,
-            application_index: Some(77),
-            eval_delta: None,
-            logs: Some(vec![vec![1, 2, 3], vec![0xff]]),
-            inner_txns: None,
+            application_index: None,
+            eval_delta: Some(rmpv::Value::Map(vec![(
+                "lg".into(),
+                rmpv::Value::Array(vec![vec![1u8, 2, 3].into(), vec![0xffu8].into()]),
+            )])),
         },
     );
     let server = TestServer::start(node).await;
@@ -12233,7 +12073,6 @@ async fn pending_transaction_json_is_go_shaped_and_parses_with_the_rust_client()
         .await
         .expect("the Rust client parses the Rust server's response");
     assert_eq!(info.confirmed_round, Some(9));
-    assert_eq!(info.application_index, Some(77));
     assert_eq!(info.logs, Some(vec![vec![1, 2, 3], vec![0xff]]));
 }
 

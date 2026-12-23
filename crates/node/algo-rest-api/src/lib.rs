@@ -35,6 +35,7 @@ pub mod handlers;
 pub mod json_scan;
 pub mod models;
 pub mod node;
+pub mod params;
 pub mod pq_compliance;
 pub mod process_metrics;
 pub mod router;

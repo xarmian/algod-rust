@@ -50,6 +50,7 @@ use algo_ledger::apply::ApplyData;
 use algo_ledger::erasable_db::ErasableDb;
 use algo_ledger::participation::{
     restore_participation, Participation, ParticipationID, ParticipationRecord, ParticipationStore,
+    StateProofKeys,
 };
 use algo_ledger::simulation::{
     AppInitialState, AvmValueTrace, ExecTraceConfig, OpcodeTraceUnit, ProgramTrace,
@@ -321,17 +322,6 @@ pub struct AlgodNodeInterface {
     /// against the same round before each other's `on_new_block` drains the
     /// pool. Mirrors go's `node.mu.Lock()` in dev-mode `BroadcastSignedTxGroup`.
     dev_produce_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Per-transaction ApplyData (created asset/app ids, eval delta) captured
-    /// from dev-mode commits, keyed by txid, so `get_pending_transaction` can
-    /// report it on confirmation. Dev blocks don't carry ApplyData in their
-    /// payset (the assembly evaluator doesn't run the AVM, so the txn commitment
-    /// is over the apply-data-free payset), so it's surfaced from this in-memory
-    /// side cache instead. Only entries with a created id or eval delta are
-    /// stored, so it stays small. Dev-mode only. (Execute mode doesn't yet
-    /// populate `eval_delta` — TASK-280 — so in practice this currently caches
-    /// asset/app creates; the `eval_delta` plumbing is already in place for when
-    /// it does.)
-    dev_apply_data: Arc<std::sync::Mutex<std::collections::HashMap<Digest, ApplyData>>>,
     /// Optional participation-key store backing the `/v2/participation*`
     /// endpoints (list/get/install/remove/append/generate). Persisted to
     /// `<genesisDir>/partregistry.sqlite` by `node start`, mirroring go's
@@ -472,7 +462,6 @@ impl AlgodNodeInterface {
             default_protocol: config.default_protocol,
             dev_mode: false,
             dev_produce_lock: Arc::new(tokio::sync::Mutex::new(())),
-            dev_apply_data: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             part_store: None,
             timestamp_offset: Arc::new(Mutex::new(None)),
             debug_settings_prof: Arc::new(Mutex::new((0, 0))),
@@ -971,9 +960,8 @@ impl AlgodNodeInterface {
     /// Search recent committed blocks for `txid`, returning its confirmed-round
     /// status. Bounded to the most recent [`CONFIRM_LOOKBACK_ROUNDS`] rounds.
     /// Returns `Ok(None)` when the transaction isn't found in that window. The
-    /// apply-data fields (closing amounts, rewards, created ids, eval delta) are
-    /// left at their defaults for now — only `confirmed_round` and the
-    /// transaction itself are populated; richer apply data is a follow-up.
+    /// apply data (created ids, rewards, closing amounts, eval delta) is what
+    /// the block records for the transaction.
     fn lookup_confirmed_txn(&self, txid: &Digest) -> Result<Option<TxnWithStatus>, NodeError> {
         let ledger = self.lock_ledger("get_pending_transaction")?;
         let current = ledger.current_round().0;
@@ -995,31 +983,7 @@ impl AlgodNodeInterface {
                 // transaction as signed.
                 let restored = crate::dev_producer::restore_with_rule(stx, &rule);
                 if compute_txn_id(&restored.txn) == *txid {
-                    // Surface ApplyData (created asset/app id, eval delta) from
-                    // the dev-mode side cache, if captured at commit time.
-                    let ad = self
-                        .dev_apply_data
-                        .lock()
-                        .ok()
-                        .and_then(|cache| cache.get(txid).cloned());
-                    return Ok(Some(TxnWithStatus {
-                        txn: restored,
-                        confirmed_round: round,
-                        pool_error: String::new(),
-                        closing_amount: ad.as_ref().map_or(0, |a| a.closing_amount),
-                        asset_closing_amount: ad.as_ref().map_or(0, |a| a.asset_closing_amount),
-                        sender_rewards: ad.as_ref().map_or(0, |a| a.sender_rewards),
-                        receiver_rewards: ad.as_ref().map_or(0, |a| a.receiver_rewards),
-                        close_rewards: ad.as_ref().map_or(0, |a| a.close_rewards),
-                        asset_index: ad.as_ref().map(|a| a.config_asset).filter(|id| *id != 0),
-                        application_index: ad
-                            .as_ref()
-                            .map(|a| a.application_id)
-                            .filter(|id| *id != 0),
-                        eval_delta: ad.and_then(|a| a.eval_delta),
-                        logs: None,
-                        inner_txns: None,
-                    }));
+                    return Ok(Some(TxnWithStatus::new(restored, round, String::new())));
                 }
             }
         }
@@ -1090,6 +1054,15 @@ impl AlgodNodeInterface {
                  while holding the lock"
             ))
         })
+    }
+
+    /// The refusal of go's `AlgorandFollowerNode`, which has no transaction
+    /// pool, participation keys or dev mode.
+    fn not_in_follower_mode(&self, what: &str) -> Result<(), NodeError> {
+        if self.is_follower_mode() {
+            return Err(NodeError::Internal(format!("{what} in follower mode")));
+        }
+        Ok(())
     }
 
     /// Return the attached broadcaster (or [`NodeError::NotImplemented`]
@@ -2196,6 +2169,9 @@ impl NodeInterface for AlgodNodeInterface {
     // ---- Pool-backed methods (TASK-76) ----
 
     async fn get_pending_txns_from_pool(&self) -> Result<Vec<SignedTransaction>, NodeError> {
+        if self.is_follower_mode() {
+            return Ok(Vec::new());
+        }
         let pool = self.pool("get_pending_txns_from_pool")?;
         // `pending_tx_groups` snapshots the pool's proposal-ordered groups.
         // Flatten into a single list — go-algorand's
@@ -2209,6 +2185,9 @@ impl NodeInterface for AlgodNodeInterface {
         &self,
         txid: &Digest,
     ) -> Result<Option<TxnWithStatus>, NodeError> {
+        if self.is_follower_mode() {
+            return Ok(None);
+        }
         let pool = self.pool("get_pending_transaction")?;
         let (txn, pool_error, found) = pool.lookup(txid);
         if let Some(status) = Self::map_pool_lookup(txn, pool_error, found) {
@@ -2237,6 +2216,7 @@ impl NodeInterface for AlgodNodeInterface {
         &self,
         tx_group: Vec<SignedTransaction>,
     ) -> Result<(), NodeError> {
+        self.not_in_follower_mode("cannot broadcast txns")?;
         // Dev mode: ingest directly into the pool and produce one block
         // (single-node, no gossip/agreement), mirroring go's
         // `BroadcastSignedTxGroup` → `writeDevmodeBlock`. The pool `remember`
@@ -2248,7 +2228,6 @@ impl NodeInterface for AlgodNodeInterface {
                 .clone()
                 .ok_or(NodeError::NotImplemented("broadcast_signed_tx_group (dev)"))?;
             let ledger = self.ledger.clone();
-            let apply_data_cache = self.dev_apply_data.clone();
             // Snapshot the configured dev-mode timestamp offset for this block.
             let timestamp_offset: Option<i64> = *self.timestamp_offset.lock().map_err(|_| {
                 NodeError::Internal(
@@ -2293,26 +2272,7 @@ impl NodeInterface for AlgodNodeInterface {
                     }
                 })?;
                 match crate::dev_producer::produce_dev_block(&pool, &ledger, timestamp_offset) {
-                    Ok((block, apply_data)) => {
-                        // Cache per-txn ApplyData (created ids / eval delta) for
-                        // get_pending_transaction to report on confirmation.
-                        if let Ok(mut cache) = apply_data_cache.lock() {
-                            let rule =
-                                algo_types::genesis_restore::GenesisRestoreRule::for_block(&block);
-                            for (stx, ad) in block.payset.iter().zip(apply_data.iter()) {
-                                if ad.config_asset != 0
-                                    || ad.application_id != 0
-                                    || ad.eval_delta.is_some()
-                                {
-                                    cache.insert(
-                                        compute_txn_id(&rule.restored_txn(stx)),
-                                        ad.clone(),
-                                    );
-                                }
-                            }
-                        }
-                        Ok::<(), NodeError>(())
-                    }
+                    Ok(_) => Ok::<(), NodeError>(()),
                     Err(e) => {
                         // No block could be written (a group the commit rejects
                         // is dropped and the block written without it, like
@@ -2368,6 +2328,7 @@ impl NodeInterface for AlgodNodeInterface {
         // without its own log (`local_tx_broadcast.rs:193`).
         // Callers that need synchronous rejection signals should use
         // `broadcast_signed_tx_group` instead.
+        self.not_in_follower_mode("cannot broadcast txns")?;
         let broadcaster = self.broadcaster("async_broadcast_signed_tx_group")?;
 
         // Preflight the obviously-bad cases synchronously so clients see
@@ -2462,6 +2423,9 @@ impl NodeInterface for AlgodNodeInterface {
     /// List all participation keys. Mirrors `Node.ListParticipationKeys`
     /// (`../go-algorand/node/node.go:878` → `Registry().GetAll()`).
     async fn list_participation_keys(&self) -> Result<Vec<ParticipationRecord>, NodeError> {
+        if self.is_follower_mode() {
+            return Ok(Vec::new());
+        }
         let store = self.lock_part_store("list_participation_keys")?;
         store
             .get_all()
@@ -2478,6 +2442,7 @@ impl NodeInterface for AlgodNodeInterface {
         &self,
         id: &ParticipationID,
     ) -> Result<ParticipationRecord, NodeError> {
+        self.not_in_follower_mode("cannot get participation key")?;
         let store = self.lock_part_store("get_participation_key")?;
         match store
             .get(id)
@@ -2494,6 +2459,7 @@ impl NodeInterface for AlgodNodeInterface {
     /// reject a zero parent, then register it (duplicates rejected). The temp
     /// file is removed before returning, matching go's `defer os.Remove`.
     async fn install_participation_key(&self, data: Vec<u8>) -> Result<ParticipationID, NodeError> {
+        self.not_in_follower_mode("cannot install participation key")?;
         // Fail fast with NotImplemented when no store is configured, before
         // doing the (potentially slow) decode work — matches the behavior of
         // the other participation methods.
@@ -2540,6 +2506,7 @@ impl NodeInterface for AlgodNodeInterface {
     /// stores keys in the registry DB only — there is no separate partkey file
     /// to unlink, unlike go's on-disk `.partkey` files.)
     async fn remove_participation_key(&self, id: &ParticipationID) -> Result<(), NodeError> {
+        self.not_in_follower_mode("cannot remove participation key")?;
         let store = self.lock_part_store("remove_participation_key")?;
         let deleted = store
             .delete(id)
@@ -2553,10 +2520,8 @@ impl NodeInterface for AlgodNodeInterface {
 
     /// Append state-proof keys to an existing participation key. Mirrors
     /// `Node.AppendParticipationKeys` (`../go-algorand/node/node.go:927` →
-    /// `Registry().AppendKeys`). `keys` is the raw `StateProofKeys`
-    /// (`[]merklesignature.KeyRoundPair`) msgpack body POSTed to
-    /// `/v2/participation/{id}`; we decode it and insert each key with its
-    /// explicit round, matching go's `appendKeysOp.apply`
+    /// `Registry().AppendKeys`): each key goes in with its explicit round, as
+    /// go's `appendKeysOp.apply`
     /// (`../go-algorand/data/account/registeryDbOps.go:304`). An unknown ID is
     /// go's `ErrParticipationIDNotFound` (`Registry.AppendKeys`,
     /// `../go-algorand/data/account/participationRegistry.go:746`), which the
@@ -2564,25 +2529,16 @@ impl NodeInterface for AlgodNodeInterface {
     async fn append_participation_keys(
         &self,
         id: &ParticipationID,
-        keys: Vec<u8>,
+        keys: StateProofKeys,
     ) -> Result<(), NodeError> {
-        // A malformed body or an empty key list is a client error (go's
-        // AppendKeys handler `badRequest`s on both — handlers.go:378), so these
-        // surface as 400, not 500.
-        let pairs = algo_ledger::participation::decode_state_proof_keys(&keys)
-            .map_err(|e| NodeError::BadRequest(format!("unable to parse keys from body: {e}")))?;
-        if pairs.is_empty() {
-            return Err(NodeError::BadRequest(
-                "empty request, please attach keys to request body".into(),
-            ));
-        }
+        self.not_in_follower_mode("cannot append participation keys")?;
         // go stores the pair without a look at the key, and its write thread
         // dies on the nil pointer
-        let pairs = pairs
+        let pairs = keys
             .into_iter()
             .map(|(round, key)| key.map(|key| (round, key)))
             .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| NodeError::BadRequest("a key round pair has no key".into()))?;
+            .ok_or_else(|| NodeError::Internal("a key round pair has no key".into()))?;
         let store = self.lock_part_store("append_participation_keys")?;
         let appended = store
             .append_state_proof_keys_with_rounds(id, &pairs)
@@ -2610,6 +2566,7 @@ impl NodeInterface for AlgodNodeInterface {
         last: u64,
         dilution: Option<u64>,
     ) -> Result<ParticipationID, NodeError> {
+        self.not_in_follower_mode("cannot install participation key")?;
         // Enforce the consensus `MaxKeyregValidPeriod` bound before generating,
         // matching go's `FillDBWithParticipationKeys`
         // (../go-algorand/data/account/participation.go:231), which reads the
@@ -2725,7 +2682,7 @@ impl NodeInterface for AlgodNodeInterface {
     /// go's `AlgorandFollowerNode.SetSyncRound` (`node/follower_node.go`).
     async fn set_sync_round(&self, round: u64) -> Result<(), NodeError> {
         match &self.follower_sync_round {
-            Some(state) => state.set(round).map_err(NodeError::Internal),
+            Some(state) => state.set(round).map_err(NodeError::BadRequest),
             None => Err(NodeError::NotImplemented("set_sync_round")),
         }
     }
@@ -2909,8 +2866,11 @@ impl NodeInterface for AlgodNodeInterface {
     /// value is always non-negative because `set_block_timestamp_offset` only
     /// accepts `offset >= 0` (the handler rejects values above `i64::MAX`).
     async fn get_block_timestamp_offset(&self) -> Result<Option<u64>, NodeError> {
+        self.not_in_follower_mode("cannot get block timestamp offset")?;
         if !self.is_dev_mode() {
-            return Err(NodeError::NotImplemented("get_block_timestamp_offset"));
+            return Err(NodeError::Internal(
+                "cannot get block timestamp offset because we are not in dev mode".into(),
+            ));
         }
         let offset = *self.timestamp_offset.lock().map_err(|_| {
             NodeError::Internal("get_block_timestamp_offset: timestamp offset lock poisoned".into())
@@ -2925,8 +2885,11 @@ impl NodeInterface for AlgodNodeInterface {
     /// dev block's timestamp is fixed at `prev.timestamp + offset` (see
     /// [`crate::dev_producer::produce_dev_block`]).
     async fn set_block_timestamp_offset(&self, offset: i64) -> Result<(), NodeError> {
+        self.not_in_follower_mode("cannot set block timestamp offset")?;
         if !self.is_dev_mode() {
-            return Err(NodeError::NotImplemented("set_block_timestamp_offset"));
+            return Err(NodeError::Internal(
+                "cannot set block timestamp offset because we are not in dev mode".into(),
+            ));
         }
         let mut slot = self.timestamp_offset.lock().map_err(|_| {
             NodeError::Internal("set_block_timestamp_offset: timestamp offset lock poisoned".into())
@@ -2991,9 +2954,8 @@ impl NodeInterface for AlgodNodeInterface {
         Ok(response)
     }
 
-    /// Latest committed round, used by the catchup handler's `min_rounds`
-    /// admission check. Falls back to 0 on a poisoned lock.
-    fn latest_round_for_catchup(&self) -> u64 {
+    /// Latest committed round. Falls back to 0 on a poisoned lock.
+    fn latest_round(&self) -> u64 {
         self.ledger.lock().map(|l| l.current_round().0).unwrap_or(0)
     }
 
@@ -3705,24 +3667,8 @@ impl AlgodNodeInterface {
         if !found {
             return None;
         }
-        Some(TxnWithStatus {
-            txn,
-            // `confirmed_round` stays 0 until the block-side confirmation
-            // lookup lands in a follow-up task — pool-only results are
-            // either in-pool (0 is correct) or evicted (0 is a stub).
-            confirmed_round: 0,
-            pool_error,
-            closing_amount: 0,
-            asset_closing_amount: 0,
-            sender_rewards: 0,
-            receiver_rewards: 0,
-            close_rewards: 0,
-            asset_index: None,
-            application_index: None,
-            eval_delta: None,
-            logs: None,
-            inner_txns: None,
-        })
+        // a round of 0: only the block lookup confirms
+        Some(TxnWithStatus::new(txn, 0, pool_error))
     }
 }
 
@@ -5455,6 +5401,78 @@ mod tests {
         );
     }
 
+    /// Outside dev mode too a confirmed transaction is reported with the apply
+    /// data of its block (go: `node.GetPendingTransaction`, issue #2914).
+    #[tokio::test]
+    async fn confirmed_transaction_carries_the_apply_data_of_its_block() {
+        use algo_types::{Round, SignedTransaction, Transaction, TxnType};
+
+        let adapter = adapter_with_pool();
+        assert!(!adapter.is_dev_mode());
+        let eval_delta = rmpv::Value::Map(vec![(
+            "lg".into(),
+            rmpv::Value::Array(vec!["logged".into()]),
+        )]);
+        let stib = SignedTransaction {
+            txn: Transaction {
+                txn_type: TxnType::Appl,
+                sender: Address([1; 32]),
+                fee: 1000,
+                first_valid: Round(1),
+                last_valid: Round(1000),
+                ..Default::default()
+            },
+            closing_amount: 11,
+            asset_closing_amount: 12,
+            sender_rewards: 13,
+            receiver_rewards: 14,
+            close_rewards: 15,
+            apply_data_config_asset: 16,
+            apply_data_application_id: 17,
+            eval_delta: Some(eval_delta.clone()),
+            ..Default::default()
+        };
+        let block = algo_types::Block {
+            round: Round(1),
+            current_protocol: CONSENSUS_V41.to_string(),
+            payset: vec![stib.clone()],
+            ..Default::default()
+        };
+        {
+            let mut ledger = adapter.ledger.lock().unwrap();
+            let header = algo_codec::canonical_encode_block_header_from_block(&block);
+            let bytes = algo_codec::canonical_encode_block(&block);
+            ledger.begin_block().unwrap();
+            ledger
+                .put_block(1, &block.current_protocol, &header, &bytes)
+                .unwrap();
+            ledger.set_current_round(Round(1));
+            ledger.commit_block().unwrap();
+        }
+
+        let restored = crate::dev_producer::restore_with_rule(
+            &stib,
+            &algo_types::genesis_restore::GenesisRestoreRule::for_block(&block),
+        );
+        let status = adapter
+            .get_pending_transaction(&compute_txn_id(&restored.txn))
+            .await
+            .unwrap()
+            .expect("confirmed");
+        assert_eq!(status.confirmed_round, 1);
+        assert_eq!(status.closing_amount, 11);
+        assert_eq!(status.asset_closing_amount, 12);
+        assert_eq!(status.sender_rewards, 13);
+        assert_eq!(status.receiver_rewards, 14);
+        assert_eq!(status.close_rewards, 15);
+        assert_eq!(status.asset_index, Some(16));
+        assert_eq!(status.application_index, Some(17));
+        assert_eq!(status.eval_delta, Some(eval_delta));
+        // and the transaction itself is what was signed
+        assert_eq!(status.txn.closing_amount, 0);
+        assert!(status.txn.eval_delta.is_none());
+    }
+
     #[tokio::test]
     async fn pool_methods_return_not_implemented_without_pool() {
         let adapter = make_adapter();
@@ -7097,25 +7115,6 @@ err
     }
 
     #[tokio::test]
-    async fn append_participation_keys_rejects_empty_body() {
-        let adapter = adapter_with_part_store();
-        let id = ParticipationID([0x11; 32]);
-        // An empty msgpack array (0x90) decodes to zero pairs → BadRequest
-        // (client error → 400), matching go's "empty request" message.
-        let err = adapter
-            .append_participation_keys(&id, vec![0x90])
-            .await
-            .unwrap_err();
-        match err {
-            NodeError::BadRequest(msg) => assert!(
-                msg.contains("empty request"),
-                "expected empty-request message, got {msg:?}"
-            ),
-            other => panic!("expected BadRequest(empty request), got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
     async fn append_participation_keys_refuses_unknown_id_and_missing_key() {
         let adapter = adapter_with_part_store();
         let id = ParticipationID([0x22; 32]);
@@ -7124,17 +7123,8 @@ err
         // (participationRegistry.go:750) and its handler answers 500.
         let mut signer = algo_consensus_crypto::merklesig::FalconSigner::default();
         signer.pk[0] = 0x01;
-        let mut body = Vec::new();
-        body.push(0x91); // fixarray of 1
-        body.push(0x82); // fixmap of 2
-        body.extend_from_slice(&[0xa3, b'k', b'e', b'y']);
-        body.extend_from_slice(&signer.to_msgpack());
-        body.extend_from_slice(&[0xa3, b'r', b'n', b'd']);
-        body.push(0xcd);
-        body.extend_from_slice(&256u16.to_be_bytes());
-
         let err = adapter
-            .append_participation_keys(&id, body)
+            .append_participation_keys(&id, vec![(256, Some(signer))])
             .await
             .unwrap_err();
         assert!(
@@ -7143,13 +7133,11 @@ err
         );
 
         // go would take these: a pair of no key kills its write thread
-        for body in [&b"\x91\x80"[..], b"\x91\x92\x01\xc0"] {
-            let err = adapter
-                .append_participation_keys(&id, body.to_vec())
-                .await
-                .unwrap_err();
-            assert!(matches!(err, NodeError::BadRequest(_)), "{err:?}");
-        }
+        let err = adapter
+            .append_participation_keys(&id, vec![(1, None)])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NodeError::Internal(_)), "{err:?}");
     }
 
     // ---- Asset / app / box resource lookups (TASK-266) ----
@@ -8240,14 +8228,17 @@ err
     async fn timestamp_offset_requires_dev_mode() {
         let adapter = make_adapter();
         assert!(!adapter.is_dev_mode());
-        assert!(matches!(
-            adapter.get_block_timestamp_offset().await,
-            Err(NodeError::NotImplemented(_)),
-        ));
-        assert!(matches!(
-            adapter.set_block_timestamp_offset(5).await,
-            Err(NodeError::NotImplemented(_)),
-        ));
+        for (what, refused) in [
+            ("get", adapter.get_block_timestamp_offset().await.err()),
+            ("set", adapter.set_block_timestamp_offset(5).await.err()),
+        ] {
+            let expected =
+                format!("cannot {what} block timestamp offset because we are not in dev mode");
+            assert!(
+                matches!(&refused, Some(NodeError::Internal(text)) if *text == expected),
+                "{refused:?}"
+            );
+        }
     }
 
     /// In dev mode the offset is `None` until set, then round-trips.
@@ -8540,16 +8531,16 @@ err
         assert_eq!(adapter.max_api_box_per_application(), 7);
     }
 
-    /// `latest_round_for_catchup` tracks the ledger's current round.
+    /// `latest_round` tracks the ledger's current round.
     #[tokio::test]
-    async fn latest_round_for_catchup_tracks_ledger() {
+    async fn latest_round_tracks_ledger() {
         use ed25519_dalek::SigningKey;
 
         let sender_key = SigningKey::from_bytes(&[0x77u8; 32]);
         let sender = Address(sender_key.verifying_key().to_bytes());
         let (adapter, _ledger, _gh) = seed_dev_adapter(sender, 10_000_000);
         // Genesis committed at round 0.
-        assert_eq!(adapter.latest_round_for_catchup(), 0);
+        assert_eq!(adapter.latest_round(), 0);
     }
 
     // ── Live catchpoint catchup (issue #937) ─────────────────────────
@@ -9080,8 +9071,7 @@ err
     /// go's `catchup.Service.SetDisableSyncRound` rejects a round that
     /// would put the disable-sync-round boundary behind the ledger's
     /// current round (`ErrSyncRoundInvalid`) — surfaced here as
-    /// `NodeError::Internal("sync round invalid")`, matching
-    /// `handlers.rs::set_sync_round`'s substring match for a 400 response.
+    /// `NodeError::BadRequest`, which the handler answers with a 400.
     #[tokio::test]
     async fn set_sync_round_rejects_round_behind_ledger() {
         let ledger = Arc::new(Mutex::new(
@@ -9094,9 +9084,75 @@ err
 
         let err = adapter.set_sync_round(0).await.unwrap_err();
         match err {
-            NodeError::Internal(msg) => assert!(msg.contains("invalid")),
-            other => panic!("expected NodeError::Internal, got {other:?}"),
+            NodeError::BadRequest(msg) => assert!(msg.contains("invalid")),
+            other => panic!("expected NodeError::BadRequest, got {other:?}"),
         }
+    }
+
+    /// go's `AlgorandFollowerNode` (`node/follower_node.go`, `TestErrors`): no
+    /// broadcast, participation key or timestamp offset, with go's texts; the
+    /// key list and the pool are empty and a transaction is never found.
+    #[tokio::test]
+    async fn follower_refuses_what_gos_follower_node_refuses() {
+        let ledger = Arc::new(Mutex::new(
+            crate::commands::test_support::funded_sqlite_ledger(),
+        ));
+        let state = FollowerSyncRoundState::new(ledger.clone(), 0);
+        let node = make_adapter_with_ledger(ledger).with_follower_mode(state);
+        let id = ParticipationID([1; 32]);
+        let text = |refused: Option<NodeError>| match refused {
+            Some(NodeError::Internal(text)) => text,
+            other => panic!("expected NodeError::Internal, got {other:?}"),
+        };
+        for (what, refused) in [
+            (
+                "cannot broadcast txns",
+                node.broadcast_signed_tx_group(vec![]).await.err(),
+            ),
+            (
+                "cannot broadcast txns",
+                node.async_broadcast_signed_tx_group(vec![]).await.err(),
+            ),
+            (
+                "cannot get participation key",
+                node.get_participation_key(&id).await.err(),
+            ),
+            (
+                "cannot install participation key",
+                node.install_participation_key(vec![]).await.err(),
+            ),
+            (
+                "cannot remove participation key",
+                node.remove_participation_key(&id).await.err(),
+            ),
+            (
+                "cannot append participation keys",
+                node.append_participation_keys(&id, vec![]).await.err(),
+            ),
+            (
+                "cannot install participation key",
+                node.generate_participation_keys(Address([1; 32]), 1, 2, None)
+                    .await
+                    .err(),
+            ),
+            (
+                "cannot get block timestamp offset",
+                node.get_block_timestamp_offset().await.err(),
+            ),
+            (
+                "cannot set block timestamp offset",
+                node.set_block_timestamp_offset(1).await.err(),
+            ),
+        ] {
+            assert_eq!(text(refused), format!("{what} in follower mode"));
+        }
+        assert!(node.list_participation_keys().await.unwrap().is_empty());
+        assert!(node.get_pending_txns_from_pool().await.unwrap().is_empty());
+        assert!(node
+            .get_pending_transaction(&Digest([1; 32]))
+            .await
+            .unwrap()
+            .is_none());
     }
 
     /// A minimal [`live_catchup::CatchupRunner`] fake that completes

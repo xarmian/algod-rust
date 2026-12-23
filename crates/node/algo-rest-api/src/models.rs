@@ -259,14 +259,14 @@ pub struct ApiApplicationParams {
     )]
     pub extra_program_pages: Option<u64>,
 
-    /// \[fbr\] whether any app may read (but not write) this app's boxes.
-    #[serde(rename = "foreign-box-reads", skip_serializing_if = "Option::is_none")]
-    pub foreign_box_reads: Option<bool>,
-
     /// \[fba\] whether any app with the same creator as this app may read
     /// and write this app's boxes.
     #[serde(rename = "family-box-access", skip_serializing_if = "Option::is_none")]
     pub family_box_access: Option<bool>,
+
+    /// \[fbr\] whether any app may read (but not write) this app's boxes.
+    #[serde(rename = "foreign-box-reads", skip_serializing_if = "Option::is_none")]
+    pub foreign_box_reads: Option<bool>,
 
     /// Represents a key-value store for use in an application.
     #[serde(rename = "global-state", skip_serializing_if = "Option::is_none")]
@@ -1235,10 +1235,9 @@ pub fn app_params_to_api(app_id: u64, creator: &str, params: &AppParams) -> ApiA
                 num_byte_slice: params.global_state_schema.num_byte_slice,
                 num_uint: params.global_state_schema.num_uint,
             }),
-            // version and size_sponsor are not yet tracked in our internal
-            // AppParams; set to None (omitted in JSON via skip_serializing_if).
-            version: None,
-            size_sponsor: None,
+            version: (params.version != 0).then_some(params.version),
+            size_sponsor: (params.size_sponsor != Address([0; 32]))
+                .then(|| params.size_sponsor.to_string()),
         },
     }
 }
@@ -1489,8 +1488,9 @@ pub struct AccountStateDelta {
     /// The account address.
     pub address: String,
 
-    /// Application state delta for this account.
-    pub delta: StateDelta,
+    /// Application state delta for this account; `None`, written as null, when
+    /// it has no changes.
+    pub delta: Option<StateDelta>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1511,7 +1511,7 @@ pub struct PreEncodedTxInfo {
     pub txn: SignedTransaction,
 
     /// Non-empty when the transaction was kicked from the pool.
-    #[serde(rename = "pool-error")]
+    #[serde(rename = "pool-error", serialize_with = "serialize_go_string")]
     pub pool_error: String,
 
     /// The round in which this transaction was confirmed (omitted if pending).
@@ -1571,6 +1571,12 @@ pub struct PreEncodedTxInfo {
     pub inner_txns: Option<Vec<PreEncodedTxInfo>>,
 }
 
+/// A go string: the bytes that a lossless `String` stands for
+/// ([`algo_types::raw_text`]).
+fn serialize_go_string<S: serde::Serializer>(text: &str, s: S) -> Result<S::Ok, S::Error> {
+    algo_types::serde_bytes_array::serde_raw_str::serialize(&algo_types::raw_text::decode(text), s)
+}
+
 /// Serialize the embedded `SignedTxn` the way go's codec handle does (issue
 /// #2160). JSON renders each byte field as go does (address strings, base64 for
 /// the rest; only `SignedTxn`'s own keys, no apply data) -- the plain serde
@@ -1606,18 +1612,21 @@ fn serialize_signed_txn_go_json<S: serde::Serializer>(
 }
 
 /// A list of signed transactions in go's JSON form (issue #2304): each element as
-/// [`serialize_signed_txn_go_json`] renders it; binary formats keep the derive.
+/// [`serialize_signed_txn_go_json`] writes it.
 fn serialize_signed_txns_go_json<S: serde::Serializer>(
     txns: &[SignedTransaction],
     s: S,
 ) -> Result<S::Ok, S::Error> {
     use serde::ser::SerializeSeq;
-    if !s.is_human_readable() {
-        return serde::Serialize::serialize(txns, s);
+    struct One<'a>(&'a SignedTransaction);
+    impl Serialize for One<'_> {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            serialize_signed_txn_go_json(self.0, s)
+        }
     }
     let mut seq = s.serialize_seq(Some(txns.len()))?;
     for txn in txns {
-        seq.serialize_element(&crate::block_json::signed_txn_go_json(txn))?;
+        seq.serialize_element(&One(txn))?;
     }
     seq.end()
 }
@@ -2395,9 +2404,6 @@ pub struct AccountAssetHolding {
 /// `model.AccountAssetsInformationResponse`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountAssetsInformationResponse {
-    /// The round at which the lookup was performed.
-    pub round: u64,
-
     /// The asset holdings for this account.
     #[serde(rename = "asset-holdings", skip_serializing_if = "Option::is_none")]
     pub asset_holdings: Option<Vec<AccountAssetHolding>>,
@@ -2405,6 +2411,9 @@ pub struct AccountAssetsInformationResponse {
     /// Pagination token for the next page of results.
     #[serde(rename = "next-token", skip_serializing_if = "Option::is_none")]
     pub next_token: Option<String>,
+
+    /// The round at which the lookup was performed.
+    pub round: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -2420,9 +2429,6 @@ pub struct AccountAssetsInformationResponse {
 /// `AccountApplicationsInformation`), so it is omitted here too.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountApplicationResource {
-    /// The application ID.
-    pub id: u64,
-
     /// Local state, present when the account has opted in.
     #[serde(rename = "app-local-state", skip_serializing_if = "Option::is_none")]
     pub app_local_state: Option<ApiApplicationLocalState>,
@@ -2431,6 +2437,9 @@ pub struct AccountApplicationResource {
     /// when the app no longer exists.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deleted: Option<bool>,
+
+    /// The application ID.
+    pub id: u64,
 
     /// Application params, present when the account is the creator AND
     /// `include-params` was requested.
@@ -2442,9 +2451,6 @@ pub struct AccountApplicationResource {
 /// go-algorand's `model.AccountApplicationsInformationResponse`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountApplicationsInformationResponse {
-    /// The round at which the lookup was performed.
-    pub round: u64,
-
     /// The application resources for this account.
     #[serde(
         rename = "application-resources",
@@ -2455,4 +2461,7 @@ pub struct AccountApplicationsInformationResponse {
     /// Pagination token for the next page of results.
     #[serde(rename = "next-token", skip_serializing_if = "Option::is_none")]
     pub next_token: Option<String>,
+
+    /// The round at which the lookup was performed.
+    pub round: u64,
 }

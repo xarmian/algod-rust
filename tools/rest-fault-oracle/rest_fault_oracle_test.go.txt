@@ -1,0 +1,634 @@
+// Copyright (C) 2019-2026 Algorand Foundation Ltd.
+// Modifications Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// algod-rust is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// algod-rust is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with algod-rust.  If not, see <https://www.gnu.org/licenses/>.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package server
+
+// Asks go's own router every route, with good and with malformed input, on a
+// node whose calls fail in a chosen way, and writes what it answers. Run by
+// run.sh; tests/rest_fault_test.rs asks algod-rust's router the same.
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/algorand/avm-abi/apps"
+	"github.com/algorand/go-algorand/agreement"
+	"github.com/algorand/go-algorand/catchup"
+	"github.com/algorand/go-algorand/config"
+	"github.com/algorand/go-algorand/crypto"
+	"github.com/algorand/go-algorand/crypto/merklesignature"
+	v2 "github.com/algorand/go-algorand/daemon/algod/api/server/v2"
+	"github.com/algorand/go-algorand/data/account"
+	"github.com/algorand/go-algorand/data/basics"
+	"github.com/algorand/go-algorand/data/bookkeeping"
+	"github.com/algorand/go-algorand/data/transactions"
+	"github.com/algorand/go-algorand/data/transactions/logic"
+	"github.com/algorand/go-algorand/ledger"
+	"github.com/algorand/go-algorand/ledger/ledgercore"
+	"github.com/algorand/go-algorand/ledger/simulation"
+	"github.com/algorand/go-algorand/logging"
+	"github.com/algorand/go-algorand/network"
+	"github.com/algorand/go-algorand/node"
+	"github.com/algorand/go-algorand/protocol"
+)
+
+const faultLatest = basics.Round(5)
+
+var errBoom = errors.New("boom \"<&>\"")
+
+// faultNode answers like a node with an empty ledger at round 5, except for
+// what its mode breaks:
+//
+//	empty     nothing
+//	ledger    everything but the status
+//	status    the status
+//	catchup   the node is in a fast catchup
+//	noentry   no block, no key and no history
+//	wrong     the calls that may refuse a request do
+//	follower  nothing; the node is a follower, with go's own refusals
+//	full      nothing; the account, asset, application, boxes and pool hold data
+type faultNode struct {
+	mode string
+}
+
+func (n faultNode) fail() error {
+	if n.mode == "ledger" {
+		return errBoom
+	}
+	return nil
+}
+
+func (n faultNode) refuse() error {
+	if n.mode == "wrong" {
+		return errBoom
+	}
+	return n.fail()
+}
+
+// follower gives the texts of node/follower_node.go.
+func (n faultNode) follower(what string) error {
+	if n.mode == "follower" {
+		return errors.New("cannot " + what + " in follower mode")
+	}
+	return n.refuse()
+}
+
+func (n faultNode) entry(r basics.Round) error {
+	if n.mode == "noentry" || (n.mode != "ledger" && r > faultLatest) {
+		return ledgercore.ErrNoEntry{Round: r, Latest: faultLatest, Committed: faultLatest}
+	}
+	return n.fail()
+}
+
+func (n faultNode) LedgerForAPI() v2.LedgerForAPI { return n }
+func (n faultNode) GenesisID() string             { return "fault-v1" }
+func (n faultNode) GenesisHash() crypto.Digest    { return crypto.Digest{7} }
+func (n faultNode) SuggestedFee() basics.MicroAlgos {
+	return basics.MicroAlgos{}
+}
+func (n faultNode) Status() (node.StatusReport, error) {
+	if n.mode == "status" {
+		return node.StatusReport{}, errBoom
+	}
+	s := node.StatusReport{
+		LastRound:            faultLatest,
+		LastVersion:          protocol.ConsensusV41,
+		NextVersion:          protocol.ConsensusV41,
+		NextVersionRound:     faultLatest + 1,
+		NextVersionSupported: true,
+	}
+	if n.mode == "catchup" {
+		s.Catchpoint = "5#AAAA"
+	}
+	return s, nil
+}
+func (n faultNode) BroadcastSignedTxGroup([]transactions.SignedTxn) error {
+	return n.follower("broadcast txns")
+}
+func (n faultNode) AsyncBroadcastSignedTxGroup([]transactions.SignedTxn) error {
+	return n.follower("broadcast txns")
+}
+func (n faultNode) Simulate(simulation.Request) (simulation.Result, error) {
+	if n.mode == "wrong" {
+		return simulation.Result{}, simulation.CheckTxnGroupCount(0)
+	}
+	return simulation.Result{}, errBoom
+}
+func (n faultNode) GetPeers() ([]network.Peer, []network.Peer, error) { return nil, nil, n.fail() }
+
+// GetPendingTransaction knows the zero id as a transaction that the pool threw
+// out, and every other id as a confirmed one: a config (2), a call that creates
+// an application (3), one whose block recorded nothing (4) or a plain call.
+func (n faultNode) GetPendingTransaction(id transactions.Txid) (node.TxnWithStatus, bool) {
+	if n.mode != "full" {
+		return node.TxnWithStatus{}, false
+	}
+	if id == (transactions.Txid{}) {
+		return node.TxnWithStatus{Txn: fullConfig, PoolError: "out <\xff>"}, true
+	}
+	create := fullCall
+	create.Txn.ApplicationID = 0
+	switch id[0] {
+	case 2:
+		return node.TxnWithStatus{Txn: fullConfig, ConfirmedRound: 4, ApplyData: fullApply}, true
+	case 3:
+		return node.TxnWithStatus{Txn: create, ConfirmedRound: 4, ApplyData: fullApply}, true
+	case 4:
+		return node.TxnWithStatus{Txn: create, ConfirmedRound: 4}, true
+	}
+	return node.TxnWithStatus{Txn: fullCall, ConfirmedRound: 4, ApplyData: fullApply}, true
+}
+func (n faultNode) GetPendingTxnsFromPool() ([]transactions.SignedTxn, error) {
+	if n.mode == "full" {
+		return []transactions.SignedTxn{fullCall, fullConfig, fullPayment}, nil
+	}
+	return nil, n.fail()
+}
+func (n faultNode) StartCatchup(c string) error {
+	switch n.mode {
+	case "wrong":
+		return node.MakeCatchpointUnableToStartError("6#AAAA", c)
+	case "catchup":
+		return node.MakeCatchpointAlreadyInProgressError(c)
+	case "noentry":
+		return node.MakeStartCatchpointError(c, errBoom)
+	}
+	return n.fail()
+}
+func (n faultNode) AbortCatchup(string) error { return n.refuse() }
+func (n faultNode) Config() config.Local {
+	c := config.GetDefaultLocal()
+	c.EnableFollowMode = n.mode != "empty"
+	c.EnableExperimentalAPI = n.mode != "status"
+	c.EnableDeveloperAPI = n.mode != "status"
+	return c
+}
+func (n faultNode) InstallParticipationKey([]byte) (account.ParticipationID, error) {
+	return account.ParticipationID{1}, n.follower("install participation key")
+}
+func (n faultNode) ListParticipationKeys() ([]account.ParticipationRecord, error) {
+	return nil, n.refuse()
+}
+func (n faultNode) GetParticipationKey(account.ParticipationID) (account.ParticipationRecord, error) {
+	return account.ParticipationRecord{}, n.follower("get participation key")
+}
+func (n faultNode) RemoveParticipationKey(account.ParticipationID) error {
+	if n.mode == "noentry" {
+		return account.ErrParticipationIDNotFound
+	}
+	return n.follower("remove participation key")
+}
+func (n faultNode) AppendParticipationKeys(account.ParticipationID, account.StateProofKeys) error {
+	return n.follower("append participation keys")
+}
+func (n faultNode) SetSyncRound(basics.Round) error {
+	if n.mode == "noentry" {
+		return catchup.ErrSyncRoundInvalid
+	}
+	return n.refuse()
+}
+func (n faultNode) GetSyncRound() basics.Round { return 0 }
+func (n faultNode) UnsetSyncRound()            {}
+func (n faultNode) GetBlockTimeStampOffset() (*int64, error) {
+	if n.mode == "wrong" {
+		offset := int64(17)
+		return &offset, nil
+	}
+	if n.mode == "follower" {
+		return nil, errors.New("cannot get block timestamp offset in follower mode")
+	}
+	return nil, n.fail()
+}
+func (n faultNode) SetBlockTimeStampOffset(int64) error {
+	return n.follower("set block timestamp offset")
+}
+
+var (
+	fullAsset = basics.AssetParams{Total: 1000, Decimals: 2, DefaultFrozen: true, UnitName: "UN<", AssetName: "name\xff",
+		URL: "u&", MetadataHash: [32]byte{1}, Manager: basics.Address{1}, Freeze: basics.Address{2}}
+	fullHolding = basics.AssetHolding{Amount: 7, Frozen: true}
+	fullApp     = basics.AppParams{ApprovalProgram: []byte{8, 0x81, 1}, ClearStateProgram: []byte{8, 0x81, 1},
+		GlobalState: basics.TealKeyValue{"k\xff": {Type: basics.TealBytesType, Bytes: "v\xff"}},
+		StateSchemas: basics.StateSchemas{LocalStateSchema: basics.StateSchema{NumUint: 1, NumByteSlice: 2},
+			GlobalStateSchema: basics.StateSchema{NumUint: 3, NumByteSlice: 4}},
+		ExtraProgramPages: 1, Version: 2}
+	fullLocal = basics.AppLocalState{Schema: basics.StateSchema{NumUint: 5, NumByteSlice: 6},
+		KeyValue: basics.TealKeyValue{"x": {Type: basics.TealUintType, Uint: 9}}}
+	fullSchema = basics.StateSchema{NumUint: 8, NumByteSlice: 10}
+	fullVoting = basics.VotingData{VoteID: crypto.OneTimeSignatureVerifier{3}, SelectionID: crypto.VRFVerifier{4},
+		StateProofID: merklesignature.Commitment{5}, VoteFirstValid: 11, VoteLastValid: 12, VoteKeyDilution: 13}
+)
+
+var (
+	fullCall = transactions.SignedTxn{Sig: crypto.Signature{1}, AuthAddr: basics.Address{6}, Txn: transactions.Transaction{
+		Type: protocol.ApplicationCallTx, Header: transactions.Header{Sender: basics.Address{17}, Fee: basics.MicroAlgos{Raw: 1000}, FirstValid: 1,
+			LastValid: 10, Note: []byte("<\xff"), GenesisID: "fault-v1", GenesisHash: crypto.Digest{7}, Group: crypto.Digest{9},
+			Lease: [32]byte{10}, RekeyTo: basics.Address{11}},
+		ApplicationCallTxnFields: transactions.ApplicationCallTxnFields{ApplicationID: 3, OnCompletion: transactions.OptInOC,
+			ApplicationArgs: [][]byte{{1}, {}}, Accounts: []basics.Address{{2}}, ForeignApps: []basics.AppIndex{4},
+			ForeignAssets: []basics.AssetIndex{5}, Boxes: []transactions.BoxRef{{Index: 1, Name: []byte("b\xff")}, {}},
+			ApprovalProgram: []byte{8, 0x81, 1}, GlobalStateSchema: basics.StateSchema{NumUint: 1}}}}
+	fullConfig = transactions.SignedTxn{
+		Msig: transactions.MultisigSig{Version: 1, Threshold: 1, Subsigs: []transactions.MultisigSubsig{{Key: crypto.PublicKey{12}, Sig: crypto.Signature{13}}, {Key: crypto.PublicKey{14}}}},
+		Lsig: transactions.LogicSig{Logic: []byte{1}, Args: [][]byte{{2}}},
+		Txn:  transactions.Transaction{Type: protocol.AssetConfigTx, Header: transactions.Header{Sender: basics.Address{18}}, AssetConfigTxnFields: transactions.AssetConfigTxnFields{AssetParams: fullAsset}}}
+	fullPayment = transactions.SignedTxn{Txn: transactions.Transaction{Type: protocol.PaymentTx, Header: transactions.Header{Sender: basics.Address{20}}}}
+	// one key in each map: go walks a map in no fixed order
+	fullOuter = transactions.EvalDelta{GlobalDelta: basics.StateDelta{"g\xff": {Action: basics.SetBytesAction, Bytes: "v\xff"}},
+		LocalDeltas: map[uint64]basics.StateDelta{2: {"c": {Action: basics.DeleteAction}}}, SharedAccts: []basics.Address{{12}},
+		Logs: []string{"l\xff", ""}, InnerTxns: []transactions.SignedTxnWithAD{fullInner, {SignedTxn: fullPayment, ApplyData: transactions.ApplyData{
+			EvalDelta: transactions.EvalDelta{GlobalDelta: basics.StateDelta{"i": {Action: basics.DeleteAction}},
+				LocalDeltas: map[uint64]basics.StateDelta{0: {"a": {Action: basics.SetUintAction, Uint: 9}}}}}}}}
+	fullInner = transactions.SignedTxnWithAD{
+		SignedTxn: transactions.SignedTxn{Txn: transactions.Transaction{Type: protocol.PaymentTx, Header: transactions.Header{Sender: basics.Address{19}},
+			PaymentTxnFields: transactions.PaymentTxnFields{Receiver: basics.Address{15}, CloseRemainderTo: basics.Address{16}}}},
+		ApplyData: transactions.ApplyData{ClosingAmount: basics.MicroAlgos{Raw: 31}, AssetClosingAmount: 32, SenderRewards: basics.MicroAlgos{Raw: 33},
+			ReceiverRewards: basics.MicroAlgos{Raw: 34}, CloseRewards: basics.MicroAlgos{Raw: 35}, ConfigAsset: 36, ApplicationID: 37, EvalDelta: transactions.EvalDelta{
+				GlobalDelta: basics.StateDelta{"h": {Action: basics.SetUintAction}}, LocalDeltas: map[uint64]basics.StateDelta{3: {}}}}}
+	fullApply = transactions.ApplyData{ClosingAmount: basics.MicroAlgos{Raw: 21}, AssetClosingAmount: 22, SenderRewards: basics.MicroAlgos{Raw: 23},
+		ReceiverRewards: basics.MicroAlgos{Raw: 24}, CloseRewards: basics.MicroAlgos{Raw: 25}, ConfigAsset: 26, ApplicationID: 27,
+		EvalDelta: fullOuter}
+)
+
+func (n faultNode) LookupAccount(basics.Round, basics.Address) (ledgercore.AccountData, basics.Round, basics.MicroAlgos, error) {
+	if n.mode == "full" {
+		return ledgercore.AccountData{AccountBaseData: ledgercore.AccountBaseData{
+			Status: basics.Online, MicroAlgos: basics.MicroAlgos{Raw: 5000}, RewardsBase: 14, RewardedMicroAlgos: basics.MicroAlgos{Raw: 15},
+			AuthAddr: basics.Address{6}, IncentiveEligible: true, TotalAppSchema: fullSchema, TotalExtraAppPages: 1, TotalAppParams: 1,
+			TotalAppLocalStates: 1, TotalAssetParams: 1, TotalAssets: 1, TotalBoxes: 2, TotalBoxBytes: 6, LastProposed: 16, LastHeartbeat: 17,
+		}, VotingData: fullVoting}, faultLatest, basics.MicroAlgos{Raw: 4990}, nil
+	}
+	return ledgercore.AccountData{}, faultLatest, basics.MicroAlgos{}, n.fail()
+}
+func (n faultNode) LookupLatest(basics.Address) (basics.AccountData, basics.Round, basics.MicroAlgos, error) {
+	if n.mode == "full" {
+		return basics.AccountData{
+			Status: basics.Online, MicroAlgos: basics.MicroAlgos{Raw: 5000}, RewardsBase: 14, RewardedMicroAlgos: basics.MicroAlgos{Raw: 15},
+			AuthAddr: basics.Address{6}, IncentiveEligible: true, TotalAppSchema: fullSchema, TotalExtraAppPages: 1,
+			TotalBoxes: 2, TotalBoxBytes: 6, LastProposed: 16, LastHeartbeat: 17,
+			VoteID: fullVoting.VoteID, SelectionID: fullVoting.SelectionID, StateProofID: fullVoting.StateProofID,
+			VoteFirstValid: 11, VoteLastValid: 12, VoteKeyDilution: 13,
+			AssetParams:    map[basics.AssetIndex]basics.AssetParams{3: fullAsset},
+			Assets:         map[basics.AssetIndex]basics.AssetHolding{3: fullHolding},
+			AppParams:      map[basics.AppIndex]basics.AppParams{3: fullApp},
+			AppLocalStates: map[basics.AppIndex]basics.AppLocalState{3: fullLocal},
+		}, faultLatest, basics.MicroAlgos{Raw: 4990}, nil
+	}
+	return basics.AccountData{}, faultLatest, basics.MicroAlgos{}, n.fail()
+}
+func (n faultNode) LookupKv(_ basics.Round, key string) ([]byte, error) {
+	if n.mode == "full" && key == apps.MakeBoxKey(3, "a") {
+		return []byte("one"), nil
+	}
+	return nil, n.fail()
+}
+func (n faultNode) LookupKeysByPrefix(basics.Round, string, uint64) ([]string, error) {
+	if n.mode == "full" {
+		return []string{apps.MakeBoxKey(3, "a"), apps.MakeBoxKey(3, "b\xff")}, nil
+	}
+	return nil, n.fail()
+}
+func (n faultNode) LookupKvPairsByPrefix(r basics.Round, _ string, _ string, limit uint64, _ uint64, values bool) ([]ledgercore.KvPairResult, basics.Round, bool, error) {
+	if n.mode == "full" {
+		all := []ledgercore.KvPairResult{{Key: apps.MakeBoxKey(3, "a")}, {Key: apps.MakeBoxKey(3, "b\xff")}}
+		if values {
+			all[0].Value, all[1].Value = []byte("one"), []byte{}
+		}
+		if limit < 2 {
+			return all[:limit], r, true, nil
+		}
+		return all, r, false, nil
+	}
+	if n.mode == "noentry" && r < n.Latest() {
+		return nil, r, false, &ledger.RoundOffsetError{}
+	}
+	return nil, r, false, n.fail()
+}
+func (n faultNode) ConsensusParams(basics.Round) (config.ConsensusParams, error) {
+	return config.Consensus[protocol.ConsensusV41], n.fail()
+}
+func (n faultNode) Latest() basics.Round { return faultLatest }
+func (n faultNode) LookupAsset(basics.Round, basics.Address, basics.AssetIndex) (ledgercore.AssetResource, error) {
+	if n.mode == "full" {
+		return ledgercore.AssetResource{AssetParams: &fullAsset, AssetHolding: &fullHolding}, nil
+	}
+	return ledgercore.AssetResource{}, n.fail()
+}
+func (n faultNode) LookupAssets(basics.Address, basics.AssetIndex, uint64) ([]ledgercore.AssetResourceWithIDs, basics.Round, error) {
+	if n.mode == "full" {
+		return []ledgercore.AssetResourceWithIDs{
+			{AssetResource: ledgercore.AssetResource{AssetParams: &fullAsset, AssetHolding: &fullHolding}, AssetID: 3, Creator: basics.Address{1}},
+			{AssetResource: ledgercore.AssetResource{AssetHolding: &fullHolding}, AssetID: 4},
+			{AssetID: 5},
+		}, faultLatest, nil
+	}
+	return nil, faultLatest, n.fail()
+}
+func (n faultNode) LookupApplication(basics.Round, basics.Address, basics.AppIndex) (ledgercore.AppResource, error) {
+	if n.mode == "full" {
+		return ledgercore.AppResource{AppParams: &fullApp, AppLocalState: &fullLocal}, nil
+	}
+	return ledgercore.AppResource{}, n.fail()
+}
+func (n faultNode) LookupApplications(_ basics.Address, _ basics.AppIndex, _ uint64, params bool) ([]ledgercore.AppResourceWithIDs, basics.Round, error) {
+	if n.mode == "full" {
+		all := []ledgercore.AppResourceWithIDs{
+			{AppResource: ledgercore.AppResource{AppLocalState: &fullLocal}, AppID: 3, Creator: basics.Address{1}},
+			{AppResource: ledgercore.AppResource{AppLocalState: &fullLocal}, AppID: 4},
+			{AppID: 5, Creator: basics.Address{1}},
+		}
+		if params {
+			all[0].AppParams, all[2].AppParams = &fullApp, &fullApp
+		}
+		return all, faultLatest, nil
+	}
+	return nil, faultLatest, n.fail()
+}
+func (n faultNode) block(r basics.Round) bookkeeping.Block {
+	var b bookkeeping.Block
+	b.BlockHeader.Round = r
+	b.CurrentProtocol = protocol.ConsensusV41
+	return b
+}
+func (n faultNode) BlockCert(r basics.Round) (bookkeeping.Block, agreement.Certificate, error) {
+	return n.block(r), agreement.Certificate{}, n.entry(r)
+}
+func (n faultNode) LatestTotals() (basics.Round, ledgercore.AccountTotals, error) {
+	return faultLatest, ledgercore.AccountTotals{}, n.fail()
+}
+func (n faultNode) OnlineCirculation(basics.Round, basics.Round) (basics.MicroAlgos, error) {
+	return basics.MicroAlgos{}, n.fail()
+}
+func (n faultNode) BlockHdr(r basics.Round) (bookkeeping.BlockHeader, error) {
+	return n.block(r).BlockHeader, n.entry(r)
+}
+func (n faultNode) Wait(basics.Round) chan struct{} {
+	c := make(chan struct{})
+	close(c)
+	return c
+}
+func (n faultNode) WaitWithCancel(r basics.Round) (chan struct{}, func()) {
+	return n.Wait(r), func() {}
+}
+func (n faultNode) GetCreator(basics.CreatableIndex, basics.CreatableType) (basics.Address, bool, error) {
+	if n.mode == "full" {
+		return basics.Address{1}, true, nil
+	}
+	return basics.Address{}, false, n.fail()
+}
+func (n faultNode) EncodedBlockCert(r basics.Round) ([]byte, []byte, error) {
+	if err := n.entry(r); err != nil {
+		return nil, nil, err
+	}
+	b := n.block(r)
+	return protocol.Encode(&b), protocol.Encode(&agreement.Certificate{}), nil
+}
+func (n faultNode) Block(r basics.Round) (bookkeeping.Block, error) { return n.block(r), n.entry(r) }
+func (n faultNode) TxnsFrom(basics.Address, basics.Round) ([]transactions.Transaction, error) {
+	return nil, n.fail()
+}
+func (n faultNode) GetStateDeltaForRound(r basics.Round) (ledgercore.StateDelta, error) {
+	return ledgercore.StateDelta{}, errBoom
+}
+func (n faultNode) GetTracer() logic.EvalTracer { return nil }
+
+type faultRow struct {
+	Mode   string `json:"mode"`
+	Method string `json:"method"`
+	Path   string `json:"path"`
+	Req    []byte `json:"req,omitempty"`
+	Status int    `json:"status"`
+	Type   string `json:"type"`
+	Body   []byte `json:"body"`
+}
+
+func faultRequests() (reqs []faultRow) {
+	add := func(method string, body []byte, paths ...string) {
+		for _, p := range paths {
+			reqs = append(reqs, faultRow{Method: method, Path: p, Req: body})
+		}
+	}
+	const zero = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY5HFKQ"
+	const id = "AEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	var addrs = []string{zero, "x", zero[:57] + "A"}
+	var numbers = []string{"3", "0", "9", "x", "-1", "18446744073709551616", "1.5", "+3", "0x3"}
+	formats := []string{"", "?format=json", "?format=msgpack", "?format=msgp", "?format=x", "?format="}
+
+	for _, a := range addrs {
+		base := "/v2/accounts/" + a
+		for _, f := range formats {
+			add("GET", nil, base+f, base+"/assets/3"+f, base+"/applications/3"+f, base+"/transactions/pending"+f)
+		}
+		add("GET", nil, base+"/assets", base+"/applications")
+	}
+	acct := "/v2/accounts/" + zero
+	for _, e := range []string{"all", "none", "", "x", "all,none", "none,all", "created-assets", "created-assets,x"} {
+		add("GET", nil, acct+"?exclude="+e, acct+"?format=msgpack&exclude="+e)
+	}
+	for _, l := range []string{"assets", "applications"} {
+		for _, q := range []string{"next=3", "next=x", "next=", "next=-1", "limit=0", "limit=1", "limit=x", "limit=-1",
+			"limit=10000", "limit=10001", "limit=1000000", "limit=", "include=params", "include=x", "include=", "limit=1&limit=2"} {
+			add("GET", nil, acct+"/"+l+"?"+q)
+		}
+	}
+	for _, q := range []string{"max=0", "max=1", "max=x", "max=-1", "max="} {
+		add("GET", nil, acct+"/transactions/pending?"+q, "/v2/transactions/pending?"+q)
+	}
+	for _, n := range numbers {
+		add("GET", nil, acct+"/assets/"+n, acct+"/applications/"+n, "/v2/assets/"+n, "/v2/applications/"+n,
+			"/v2/applications/"+n+"/box?name=str:a", "/v2/applications/"+n+"/boxes",
+			"/v2/blocks/"+n+"/hash", "/v2/blocks/"+n+"/txids", "/v2/blocks/"+n+"/logs",
+			"/v2/blocks/"+n+"/lightheader/proof", "/v2/blocks/"+n+"/transactions/"+id+"/proof",
+			"/v2/stateproofs/"+n, "/v2/deltas/"+n+"/txn/group", "/v2/status/wait-for-block-after/"+n)
+		for _, f := range formats {
+			add("GET", nil, "/v2/blocks/"+n+f, "/v2/deltas/"+n+f)
+		}
+		add("GET", nil, "/v2/blocks/"+n+"?header-only=true", "/v2/blocks/"+n+"?header-only=true&format=msgpack")
+		add("POST", nil, "/v2/ledger/sync/"+n, "/v2/devmode/blocks/offset/"+n)
+	}
+	add("POST", nil, "/v2/devmode/blocks/offset/9223372036854775807", "/v2/devmode/blocks/offset/9223372036854775808")
+	add("GET", nil, "/v2/blocks/3?header-only=x", "/v2/blocks/3?header-only=", "/v2/blocks/3?header-only=1",
+		"/v2/status/wait-for-block-after/18446744073709551615")
+	for _, q := range []string{"", "?name=", "?name=a", "?name=str:", "?name=x:a", "?name=int:1", "?name=int:x", "?name=b64:!", "?name=addr:x"} {
+		add("GET", nil, "/v2/applications/3/box"+q)
+	}
+	for _, q := range []string{"max=0", "max=1", "max=x", "max=-1", "limit=1", "limit=0", "limit=x", "limit=10000000", "next=x", "next=str:a",
+		"next=", "prefix=str:a", "prefix=x", "prefix=", "values=true", "values=x", "round=3", "round=5", "round=9", "round=x", "include=values",
+		"include=x", "limit=1&max=1", "limit=1&prefix=x", "limit=1&next=x", "limit=1&next=str:a", "limit=1&round=3", "limit=1&round=9"} {
+		add("GET", nil, "/v2/applications/3/boxes?"+q)
+	}
+	for _, q := range []string{"?hashtype=sha256", "?hashtype=sha512_256", "?hashtype=x", "?hashtype=", "?format=msgpack", "?format=x", "?format=json"} {
+		add("GET", nil, "/v2/blocks/3/transactions/"+id+"/proof"+q)
+	}
+	for _, t := range []string{id, "x", strings.ToLower(id), id[:51]} {
+		add("GET", nil, "/v2/blocks/3/transactions/"+t+"/proof")
+		for _, f := range formats {
+			add("GET", nil, "/v2/transactions/pending/"+t+f, "/v2/deltas/txn/group/"+t+f)
+		}
+		add("GET", nil, "/v2/participation/"+t)
+		add("DELETE", nil, "/v2/participation/"+t)
+		add("POST", nil, "/v2/participation/"+t)
+		add("POST", []byte("\x90"), "/v2/participation/"+t)
+		add("POST", []byte("x"), "/v2/participation/"+t)
+	}
+	for _, f := range formats {
+		add("GET", nil, "/v2/transactions/pending"+f, "/v2/deltas/3/txn/group"+f, "/v2/transactions/pending/"+strings.Repeat("A", 52)+f,
+			"/v2/transactions/pending/AI"+id[2:]+f, "/v2/transactions/pending/AM"+id[2:]+f, "/v2/transactions/pending/AQ"+id[2:]+f)
+	}
+	add("GET", nil, "/v2/participation", "/v2/ledger/sync", "/v2/ledger/supply", "/v2/transactions/params", "/v2/node/peers",
+		"/v2/devmode/blocks/offset", "/v2/experimental", "/ready", "/health", "/v2/nothing", "/v2/blocks", "/v2/blocks/3/", "/v2/shutdown")
+	add("DELETE", nil, "/v2/ledger/sync")
+	add("POST", nil, "/v2/participation", "/v2/shutdown", "/v2/node/shutdown", "/v2/shutdown?timeout=x", "/v2/node/shutdown?timeout=x",
+		"/v2/participation/generate/x?first=1&last=2", "/v2/participation/generate/"+zero, "/v2/participation/generate/"+zero+"?first=1",
+		"/v2/participation/generate/"+zero+"?first=x&last=2", "/v2/participation/generate/"+zero+"?first=1&last=x",
+		"/v2/participation/generate/"+zero+"?first=1&last=2&dilution=x")
+	add("POST", []byte("key"), "/v2/participation")
+
+	label := "5#" + strings.Repeat("A", 52)
+	for _, c := range []string{label, "7#" + label[2:], "x", "5#x", "x#" + label[2:], "-1#" + label[2:]} {
+		p := "/v2/catchup/" + strings.ReplaceAll(c, "#", "%23")
+		add("POST", nil, p, p+"?min=1", p+"?min=0", p+"?min=x", p+"?min=100")
+		add("DELETE", nil, p)
+	}
+
+	// What the router and the parameter binding do with the path and the query.
+	add("GET", nil, "/v2/blocks/%33", "/v2/blocks/%2533", "/v2/blocks/%20", "/v2/blocks/3%2Fhash", "/v2/blocks//hash", "/v2/blocks/3//hash",
+		"//v2/blocks/3", "/v2/accounts//assets", "/v2/accounts/%78", "/v2/accounts/"+zero[:56]+"%4B%51", "/v2/accounts/x%2Fy", "/v2/accounts/x%2Cy",
+		"/v2/transactions/pending/%20", "/v2/participation/%41", "/v2/status/", "/v2/status//", "/V2/status", "/v2/teal/compile",
+		"/v2/transactions/simulate", "/v2/catchup/x", "/v2/blocks/3?format=json&format=json", "/v2/blocks/3?Format=msgpack",
+		"/v2/blocks/3?format=msg%70ack", "/v2/blocks/3?format=%zz", "/v2/blocks/3?format=json;x=1", "/v2/blocks/3?format=json&header-only=x",
+		"/v2/blocks/3?format=x&header-only=x", "/v2/blocks/x?format=x", "/v2/blocks/3?header-only=T&header-only=T", "/v2/blocks/3?header-only=TRUE",
+		"/v2/blocks/3?header-only=tRUE", "/v2/blocks/3?header-only=0", "/v2/blocks/3?x=1", "/v2/blocks/3?format", "/v2/blocks/3?&&format=msgpack",
+		acct+"?exclude=all&exclude=all", acct+"/applications?include=params&include=params", acct+"/applications?include=params,x&limit=1",
+		acct+"/applications?include=params&limit=1001", acct+"/applications?limit=2&next=1", acct+"/assets?limit=2&next=1", acct+"/assets?next=1&next=2",
+		"/v2/applications/3/boxes?include=values&limit=1", "/v2/applications/3/boxes?include=values&include=values&limit=1",
+		"/v2/applications/3/boxes?limit=2", "/v2/applications/3/boxes?limit=2&round=1", "/v2/applications/3/boxes?limit=1&prefix=str:a&next=b64:YQ==", "/v2/applications/3/box?name=str:a&name=str:a",
+		"/v2/applications/3/boxes?prefix=str:a&next=x", "/v2/applications/3/box?name=str:a%2Bb+c")
+	add("GET", nil, "/v2/blocks/%25zz", "/v2/blocks/%ff", "/v2/blocks/%25ff", "/v2/blocks/%33/", "/v2/blocks/3//", "/v2/blocks//", "/v2/accounts//",
+		"/v2/accounts/%ff", "/v2/accounts/%25ff", acct+"/assets?next=%ff", "/v2/blocks/3?format=%ff", "/v2/blocks/+3", "/v2/blocks/a+b", "/v2/blocks/a%2Bb",
+		"/v2/blocks/%252B3", "/v2/blocks/%E2%82%AC", "/v2/blocks/%C2%80", "/v2/blocks/%22%5C%0A", "/v2/blocks/3/%68ash", "/v2/%73tatus",
+		"/v2/blocks/3?=1&format=msgpack", "/v2/blocks/3?header-only=%00", "/v2/blocks/3?header-only=%22", "/v2/blocks/3?header-only", "/v2/blocks/3?%66ormat=x",
+		"/v2/blocks/3/hash/", "/v2/deltas/txn", "/v2/deltas/txn/group", "/v2/deltas/txn/txn/group", "/v2/transactions/pending//", "/v2/participation/%ff",
+		"/v2/participation/A", "/v2/participation/AA", "/v2/participation/A%3D", "/v2/participation/"+id+"%0A", "/v2/participation/"+id+"AA")
+	for _, n := range []string{"str:%ff", "%ff:a", "int:%ff", "int:18446744073709551616", "int:", "integer:1", "b32:MFRA====", "b32:MFRA", "b32:mfra====",
+		"base32:MFRA%0A====", "b32:M%ffRA====", "b64:YQ", "base64:YQ==", "b64:%ff", "addr:" + zero, "address:" + zero[:57] + "A", "addr:AAAA", "addr:%ff",
+		"abi:uint64:1", "abi:uint64", "abi:x:1", "abi:uint8:256", "abi:uint64:x"} {
+		add("GET", nil, "/v2/applications/3/box?name="+n, "/v2/applications/3/boxes?next="+n)
+	}
+	add("HEAD", nil, "/v2/status", "/health", "/v2/nothing", "/v2/blocks/x")
+	add("OPTIONS", nil, "/v2/status", "/v2/nothing")
+	add("PATCH", nil, "/v2/status", "/v2/nothing")
+	add("DELETE", nil, "/v2/status", "/v2/transactions/pending")
+	add("PUT", nil, "/v2/ledger/sync/3")
+	add("POST", nil, "/v2/status", "/v2/ledger/sync/3?x=1", "/v2/ledger/sync/%33")
+	for _, q := range []string{"dilution=x&first=x&last=x", "first=x&last=x", "last=2", "first=1&first=2&last=3", "first=&last=3"} {
+		add("POST", nil, "/v2/participation/generate/"+zero+"?"+q)
+	}
+	for _, q := range []string{"skip-pq-address-check=x", "skip-pq-address-check=1", "skip-pq-address-check="} {
+		add("POST", nil, "/v2/transactions?"+q, "/v2/transactions/async?"+q)
+	}
+
+	// The rates start at 0 in every process and change with each request that
+	// is taken, so only refused bodies are asked here.
+	for _, b := range []string{"", "x", "[]", `{"mutex-rate":2147483648}`, `{"block-rate":2147483648}`, `{"mutex-rate":-1}`,
+		`{"mutex-rate":"1"}`, `{"x":1}`, strings.Repeat(" ", 129)} {
+		add("PUT", []byte(b), "/debug/settings/pprof")
+	}
+
+	stxn := transactions.SignedTxn{Txn: transactions.Transaction{Type: protocol.PaymentTx,
+		Header: transactions.Header{Sender: basics.Address{1}, LastValid: 9}}}
+	one := protocol.Encode(&stxn)
+	for _, b := range [][]byte{nil, one, bytes.Repeat(one, 16), bytes.Repeat(one, 17), []byte("\x80"), []byte("x"), append(one[:len(one):len(one)], 0xc1), one[:len(one)-1]} {
+		add("POST", b, "/v2/transactions", "/v2/transactions/async")
+	}
+	group := func(n int) v2.PreEncodedSimulateRequestTransactionGroup {
+		g := v2.PreEncodedSimulateRequestTransactionGroup{}
+		for i := 0; i < n; i++ {
+			g.Txns = append(g.Txns, stxn)
+		}
+		return g
+	}
+	for _, r := range []v2.PreEncodedSimulateRequest{
+		{},
+		{TxnGroups: []v2.PreEncodedSimulateRequestTransactionGroup{}},
+		{TxnGroups: []v2.PreEncodedSimulateRequestTransactionGroup{group(0)}},
+		{TxnGroups: []v2.PreEncodedSimulateRequestTransactionGroup{group(1)}},
+		{TxnGroups: []v2.PreEncodedSimulateRequestTransactionGroup{group(16)}},
+		{TxnGroups: []v2.PreEncodedSimulateRequestTransactionGroup{group(17)}},
+		{TxnGroups: []v2.PreEncodedSimulateRequestTransactionGroup{group(1), group(17)}},
+	} {
+		add("POST", protocol.EncodeReflect(&r), "/v2/transactions/simulate", "/v2/transactions/simulate?format=msgpack", "/v2/transactions/simulate?format=x")
+		add("POST", protocol.EncodeJSONStrict(&r), "/v2/transactions/simulate")
+	}
+	add("POST", nil, "/v2/transactions/simulate")
+	add("POST", []byte("x"), "/v2/transactions/simulate")
+	add("POST", []byte("[]"), "/v2/transactions/simulate")
+
+	for _, b := range []string{"", "int 1", "#pragma version 8\nint 1", "bad op", "int 1\nbad\nworse", "\xff"} {
+		add("POST", []byte(b), "/v2/teal/compile", "/v2/teal/compile?sourcemap=true", "/v2/teal/compile?sourcemap=x", "/v2/teal/disassemble")
+	}
+	for _, b := range []string{"\x08\x81\x01", "\x08", "\x7f\x81\x01", "\x08\x81"} {
+		add("POST", []byte(b), "/v2/teal/disassemble")
+	}
+	return reqs
+}
+
+func TestRestFaultOracle(t *testing.T) {
+	out := os.Getenv("REST_FAULT_OUT")
+	if out == "" {
+		t.Skip("REST_FAULT_OUT is not set")
+	}
+	f, err := os.Create(out)
+	require.NoError(t, err)
+	defer f.Close()
+	enc := json.NewEncoder(f)
+	enc.SetEscapeHTML(false)
+	log := logging.NewLogger()
+	log.SetOutput(io.Discard)
+	token := strings.Repeat("a", 64)
+	// what the pool of mode "full" holds, in go's own encoding
+	for _, row := range []faultRow{
+		{Path: "call", Body: protocol.Encode(&transactions.SignedTxnWithAD{SignedTxn: fullCall, ApplyData: fullApply})},
+		{Path: "config", Body: protocol.Encode(&fullConfig)},
+		{Path: "payment", Body: protocol.Encode(&fullPayment)},
+	} {
+		row.Mode = "data"
+		require.NoError(t, enc.Encode(row))
+	}
+	for _, mode := range []string{"empty", "ledger", "status", "catchup", "noentry", "wrong", "follower", "full"} {
+		router := NewRouter(log, faultNode{mode}, make(chan struct{}), token, token, nil, 1000)
+		for _, r := range faultRequests() {
+			req := httptest.NewRequest(r.Method, r.Path, bytes.NewReader(r.Req))
+			req.Header.Set(TokenHeader, token)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			r.Mode, r.Status, r.Type, r.Body = mode, rec.Code, rec.Header().Get("Content-Type"), rec.Body.Bytes()
+			require.NoError(t, enc.Encode(r))
+		}
+	}
+}

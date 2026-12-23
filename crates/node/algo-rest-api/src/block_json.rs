@@ -143,6 +143,7 @@ fn cmp_map_keys(a: &rmpv::Value, b: &rmpv::Value) -> std::cmp::Ordering {
         // key, not a lossy rendering), so keys with invalid UTF-8 order the same.
         _ => match (a, b) {
             (rmpv::Value::String(x), rmpv::Value::String(y)) => x.as_bytes().cmp(y.as_bytes()),
+            (rmpv::Value::Binary(x), rmpv::Value::Binary(y)) => x.cmp(y),
             _ => map_key_to_string(a).cmp(&map_key_to_string(b)),
         },
     }
@@ -475,6 +476,51 @@ impl std::fmt::Display for BlockJsonError {
 }
 
 impl std::error::Error for BlockJsonError {}
+
+/// A value in msgpack as go's `protocol.CodecHandle` writes it: the keys of
+/// every map in order.
+pub fn sorted_msgpack(msgpack: &[u8]) -> Result<Vec<u8>, BlockJsonError> {
+    use rmpv::{encode, Value};
+
+    fn write(out: &mut Vec<u8>, value: &mut Value) -> Result<(), encode::Error> {
+        match value {
+            Value::Array(items) => {
+                rmp::encode::write_array_len(out, items.len() as u32)?;
+                items.iter_mut().try_for_each(|item| write(out, item))
+            }
+            Value::Map(entries) => {
+                entries.sort_by(|a, b| cmp_map_keys(&a.0, &b.0));
+                rmp::encode::write_map_len(out, entries.len() as u32)?;
+                entries.iter_mut().try_for_each(|(key, value)| {
+                    write(out, key)?;
+                    write(out, value)
+                })
+            }
+            // `write_value` turns a string that isn't UTF-8 into binary.
+            Value::String(text) => {
+                rmp::encode::write_str_len(out, text.as_bytes().len() as u32)?;
+                out.extend_from_slice(text.as_bytes());
+                Ok(())
+            }
+            other => encode::write_value(out, other),
+        }
+    }
+    let failed = |e: String| BlockJsonError::Decode(e);
+    let mut tree =
+        rmpv::decode::read_value(&mut &msgpack[..]).map_err(|e| failed(e.to_string()))?;
+    let mut out = Vec::with_capacity(msgpack.len());
+    write(&mut out, &mut tree).map_err(|e| failed(e.to_string()))?;
+    Ok(out)
+}
+
+/// The JSON of go's `protocol.JSONStrictHandle` for a value in msgpack.
+pub fn msgpack_to_go_json(msgpack: &[u8]) -> Result<Vec<u8>, BlockJsonError> {
+    let tree = rmpv::decode::read_value(&mut &msgpack[..])
+        .map_err(|e| BlockJsonError::Decode(e.to_string()))?;
+    let mut out = String::new();
+    write_value(&mut out, &tree, None, None, 0);
+    Ok(out.into_bytes())
+}
 
 /// Encode the raw `{block, cert}` msgpack block response as canonical block JSON,
 /// matching go-algorand's `GET /v2/blocks/{round}?format=json` output. Only the

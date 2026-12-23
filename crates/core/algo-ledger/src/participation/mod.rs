@@ -50,7 +50,7 @@ pub use install::{
 pub use persist::{persist_new_parent, persist_participation, PersistError};
 pub use registration_txn::generate_registration_transaction;
 pub use restore::{restore_participation, Error as RestoreError};
-pub use state_proof_keys::decode_state_proof_keys;
+pub use state_proof_keys::{decode_state_proof_keys, StateProofKeys};
 pub use stateproof_persist::{
     install_state_proof_table, persist_secrets, StateProofPersistError,
     MERKLE_SIGNATURE_SCHEMA_VERSION, MERKLE_SIGNATURE_TABLE_SCHEMA_NAME,
@@ -86,12 +86,14 @@ impl ParticipationID {
         data_encoding::BASE32_NOPAD.encode(&self.0)
     }
 
-    /// Parse a base32 (no padding) string into a `ParticipationID`
-    /// (go: `account.ParseParticipationID`).
-    pub fn from_base32(s: &str) -> Result<Self, String> {
-        s.parse::<Digest>()
-            .map(Self::from)
-            .map_err(|e| e.to_string())
+    /// go's `account.ParseParticipationID`, with its error texts.
+    pub fn parse(text: &[u8]) -> Result<Self, String> {
+        let decoded = algo_types::go_base32::decode(text, false)
+            .map_err(|at| format!("illegal base32 data at input byte {at}"))?;
+        decoded.try_into().map(Self).map_err(|_| {
+            let text = algo_types::raw_text::go_lossy(text);
+            format!("attempted to decode a string which was not a participation id: \"{text}\"")
+        })
     }
 }
 
@@ -809,7 +811,7 @@ mod tests {
         bytes[31] = 0xCD;
         let id = ParticipationID(bytes);
         let s = id.to_base32();
-        let parsed = ParticipationID::from_base32(&s).unwrap();
+        let parsed = ParticipationID::parse(s.as_bytes()).unwrap();
         assert_eq!(id, parsed);
     }
 
