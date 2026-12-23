@@ -126,9 +126,10 @@ where
 
 /// Provides the mesh thread with the current outgoing peer count and the
 /// set of currently-connected addresses.
+#[async_trait::async_trait]
 pub trait PeerCounter: Send + Sync + 'static {
     /// Returns `(num_outgoing_peers, connected_addresses)`.
-    fn outgoing_peer_info(&self) -> (usize, HashSet<String>);
+    async fn outgoing_peer_info(&self) -> (usize, HashSet<String>);
 }
 
 // ---------------------------------------------------------------------------
@@ -175,7 +176,7 @@ pub struct MeshThread<C: ConnectFn, P: PeerCounter> {
 
     /// Our own public address — excluded from dial targets to prevent
     /// self-connections (mirrors Go's `wn.config.PublicAddress` filter).
-    public_address: Option<String>,
+    public_address: String,
 }
 
 impl<C: ConnectFn, P: PeerCounter> MeshThread<C, P> {
@@ -215,13 +216,19 @@ impl<C: ConnectFn, P: PeerCounter> MeshThread<C, P> {
                 BACKOFF_MULTIPLIER,
                 true, // jitter
             ),
-            public_address: None,
+            public_address: String::new(),
         }
     }
 
     /// Set our own public address to exclude from dial targets.
     pub fn with_public_address(mut self, addr: String) -> Self {
-        self.public_address = Some(addr);
+        self.public_address = addr;
+        self
+    }
+
+    /// Shares the set of addresses being dialed with another caller that dials.
+    pub fn with_in_progress(mut self, addrs: Arc<Mutex<HashSet<String>>>) -> Self {
+        self.in_progress = addrs;
         self
     }
 
@@ -281,7 +288,7 @@ impl<C: ConnectFn, P: PeerCounter> MeshThread<C, P> {
     ///
     /// Returns the number of connection attempts initiated.
     async fn mesh_cycle(&self) -> usize {
-        let (num_outgoing, connected_addrs) = self.peer_counter.outgoing_peer_info();
+        let (num_outgoing, connected_addrs) = self.peer_counter.outgoing_peer_info().await;
         let num_pending = {
             let guard = self.in_progress.lock().unwrap();
             guard.len()
@@ -318,10 +325,8 @@ impl<C: ConnectFn, P: PeerCounter> MeshThread<C, P> {
             }
 
             // Skip our own address.
-            if let Some(ref pub_addr) = self.public_address {
-                if addr == *pub_addr {
-                    continue;
-                }
+            if addr == self.public_address {
+                continue;
             }
 
             // Skip already-connected addresses.
@@ -419,8 +424,9 @@ mod tests {
         }
     }
 
+    #[async_trait::async_trait]
     impl PeerCounter for MockPeerCounter {
-        fn outgoing_peer_info(&self) -> (usize, HashSet<String>) {
+        async fn outgoing_peer_info(&self) -> (usize, HashSet<String>) {
             let count = self.outgoing.load(Ordering::SeqCst);
             let addrs = self.connected.lock().unwrap().clone();
             (count, addrs)
@@ -428,9 +434,10 @@ mod tests {
     }
 
     // Also implement for Arc<MockPeerCounter> for shared usage.
+    #[async_trait::async_trait]
     impl PeerCounter for Arc<MockPeerCounter> {
-        fn outgoing_peer_info(&self) -> (usize, HashSet<String>) {
-            (**self).outgoing_peer_info()
+        async fn outgoing_peer_info(&self) -> (usize, HashSet<String>) {
+            (**self).outgoing_peer_info().await
         }
     }
 
@@ -512,7 +519,7 @@ mod tests {
 
         assert_eq!(mesh.target_conn_count, 4);
         assert_eq!(mesh.mesh_interval, Duration::from_secs(60));
-        assert!(mesh.public_address.is_none());
+        assert!(mesh.public_address.is_empty());
     }
 
     #[test]
@@ -526,7 +533,7 @@ mod tests {
         let mesh = MeshThread::new(4, DEFAULT_MESH_INTERVAL, cancel, rx, pb, connect, counter)
             .with_public_address("my-addr:4161".into());
 
-        assert_eq!(mesh.public_address.as_deref(), Some("my-addr:4161"));
+        assert_eq!(mesh.public_address, "my-addr:4161");
     }
 
     #[tokio::test]

@@ -6938,6 +6938,28 @@ fn rest_participation_store(
     Ok(Arc::new(std::sync::Mutex::new(store)))
 }
 
+/// Gives a WS-only node its part in go's netidentity exchange, if it has a
+/// `PublicAddress`.
+pub(crate) fn start_ws_only_identity(gossip_node: &WebsocketNetwork, public_address: &str) {
+    if let Some((key, names)) = ws_only_identity(public_address) {
+        let coordinator = Arc::new(dual_gossip_node::HybridIdentityCoordinator::new(
+            key.clone(),
+        ));
+        gossip_node.set_identity(
+            key,
+            Arc::new(dual_gossip_node::LegIdentityDedupHook::new(
+                coordinator,
+                dual_gossip_node::IdentityLeg::Ws,
+            )),
+        );
+        gossip_node.set_identity_addresses(names);
+        info!(
+            public_address,
+            "netidentity exchange enabled (PublicAddress set)"
+        );
+    }
+}
+
 /// go `wsNetwork.setup` / `NewIdentityChallengeScheme` (issue #2704): a
 /// non-empty `PublicAddress` gives a WS-only node a fresh random identity key
 /// and that address as its only dedup name; an empty one gives no identity.
@@ -7910,6 +7932,7 @@ pub async fn run(
         max_connections_per_ip: resolved_net.max_connections_per_ip,
         incoming_connections_limit: resolved_net.incoming_connections_limit,
         enable_gossip_service: node_config.enable_gossip_service,
+        public_address: node_config.public_address.clone(),
         connections_rate_limiting_count: resolved_net.connections_rate_limiting_count,
         connections_rate_limiting_window: Duration::from_secs(rate_limit_window_secs),
         broadcast_connections_limit: resolved_net.broadcast_connections_limit,
@@ -8277,23 +8300,7 @@ pub async fn run(
             partkey_path,
             node_config.announce_participation_key,
         ));
-        if let Some((key, names)) = ws_only_identity(&node_config.public_address) {
-            let coordinator = Arc::new(dual_gossip_node::HybridIdentityCoordinator::new(
-                key.clone(),
-            ));
-            gossip_node.set_identity(
-                key,
-                Arc::new(dual_gossip_node::LegIdentityDedupHook::new(
-                    coordinator,
-                    dual_gossip_node::IdentityLeg::Ws,
-                )),
-            );
-            gossip_node.set_identity_addresses(names);
-            info!(
-                public_address = %node_config.public_address,
-                "netidentity exchange enabled (PublicAddress set)"
-            );
-        }
+        start_ws_only_identity(&gossip_node, &node_config.public_address);
     }
 
     // Issue #1189: `DisableNetworking` also gates the libp2p P2P transport,

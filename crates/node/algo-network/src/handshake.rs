@@ -32,7 +32,7 @@
 //! - `network/wsNetwork.go` — header constants, `setHeaders`, protocol version
 //!   checking, server response validation, `GossipNetworkPath`
 
-use http::header::HeaderName;
+use http::header::{HeaderName, HeaderValue, InvalidHeaderValue};
 use http::HeaderMap;
 
 use super::errors::HandshakeError;
@@ -172,12 +172,15 @@ pub const GOSSIP_NETWORK_PATH: &str = "/v1/{genesisID}/gossip";
 /// This is the Rust equivalent of Go's `peerMetadataProvider` interface fields
 /// consumed by `setHeaders`.
 pub struct OutgoingHeaderParams<'a> {
+    /// The version in `X-Algorand-Version`: ours in a request, the one that
+    /// matched in the answer.
+    pub protocol_version: &'a str,
     /// Genesis ID of the network we are connecting to.
     pub genesis_id: &'a str,
     /// Per-node random string for self-loop detection.
     pub node_random: &'a str,
     /// Optional public address (e.g. `"relay.example.com:4160"`).
-    pub location: Option<&'a str>,
+    pub location: Option<HeaderValue>,
     /// Instance name, used to distinguish multiple local nodes.
     pub instance_name: &'a str,
     /// Optional telemetry GUID for logging.
@@ -190,6 +193,27 @@ pub struct OutgoingHeaderParams<'a> {
     /// "no override" — falls back to [`SUPPORTED_PROTOCOL_VERSIONS`]). See
     /// [`effective_protocol_versions`].
     pub network_protocol_version: &'a str,
+}
+
+/// The public address, as the operator configured it, in a request: `None` if
+/// there is none. As go's `http.Header` writes it, a space for each line break
+/// and none at the ends. The error is for a value that go sends and that no
+/// server takes (400 Bad Request).
+pub fn request_location(address: &str) -> Result<Option<HeaderValue>, InvalidHeaderValue> {
+    if address.is_empty() {
+        return Ok(None);
+    }
+    let line = address.replace(['\r', '\n'], " ");
+    HeaderValue::from_bytes(line.trim_matches([' ', '\t']).as_bytes()).map(Some)
+}
+
+/// The public address in the answer to a request: a space for each control
+/// character, as in go's websocket `Upgrader`.
+pub fn answer_location(address: &str) -> Option<HeaderValue> {
+    let line = address.replace(|c| c <= '\x1f', " ");
+    HeaderValue::from_bytes(line.as_bytes())
+        .ok()
+        .filter(|_| !address.is_empty())
 }
 
 /// Builds the HTTP headers for an outgoing WebSocket upgrade request.
@@ -213,14 +237,12 @@ pub fn set_headers(params: &OutgoingHeaderParams<'_>) -> HeaderMap {
         params.instance_name.parse().expect("valid header value"),
     );
 
-    // Location (public address) — only set if non-empty
-    if let Some(location) = params.location {
-        if !location.is_empty() {
-            headers.insert(
-                HeaderName::from_static("x-algorand-location"),
-                location.parse().expect("valid header value"),
-            );
-        }
+    // Location (public address)
+    if let Some(location) = &params.location {
+        headers.insert(
+            HeaderName::from_static("x-algorand-location"),
+            location.clone(),
+        );
     }
 
     // Node random — only set if non-empty
@@ -247,7 +269,7 @@ pub fn set_headers(params: &OutgoingHeaderParams<'_>) -> HeaderMap {
     // Protocol version (for backward compatibility)
     headers.insert(
         HeaderName::from_static("x-algorand-version"),
-        PROTOCOL_VERSION.parse().expect("valid header value"),
+        params.protocol_version.parse().expect("valid header value"),
     );
 
     // Accept-version list — one entry per supported version, honoring
@@ -495,9 +517,10 @@ mod tests {
     #[test]
     fn set_headers_includes_all_expected() {
         let params = OutgoingHeaderParams {
+            protocol_version: PROTOCOL_VERSION,
             genesis_id: "testnet-v1.0",
             node_random: "abc123",
-            location: Some("relay.example.com:4160"),
+            location: request_location("relay.example.com:4160").unwrap(),
             instance_name: "my-node",
             telemetry_id: Some("tel-xyz"),
             identity_challenge: Some("base64challenge"),
@@ -602,6 +625,7 @@ mod tests {
     #[test]
     fn set_headers_honors_network_protocol_version_override() {
         let params = OutgoingHeaderParams {
+            protocol_version: PROTOCOL_VERSION,
             genesis_id: "testnet-v1.0",
             node_random: "abc123",
             location: None,
@@ -627,6 +651,7 @@ mod tests {
     #[test]
     fn set_headers_optional_fields_omitted() {
         let params = OutgoingHeaderParams {
+            protocol_version: PROTOCOL_VERSION,
             genesis_id: "mainnet-v1.0",
             node_random: "random123",
             location: None,
@@ -666,9 +691,10 @@ mod tests {
     #[test]
     fn set_headers_empty_location_omitted() {
         let params = OutgoingHeaderParams {
+            protocol_version: PROTOCOL_VERSION,
             genesis_id: "testnet-v1.0",
             node_random: "rand",
-            location: Some(""),
+            location: request_location("").unwrap(),
             instance_name: "node",
             telemetry_id: Some(""),
             identity_challenge: Some(""),
@@ -699,6 +725,7 @@ mod tests {
     #[test]
     fn set_headers_empty_node_random_omitted() {
         let params = OutgoingHeaderParams {
+            protocol_version: PROTOCOL_VERSION,
             genesis_id: "testnet-v1.0",
             node_random: "",
             location: None,

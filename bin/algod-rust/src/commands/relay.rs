@@ -640,6 +640,7 @@ pub async fn run(
         relay_messages: true,
         incoming_connections_limit: incoming_limit,
         enable_gossip_service: node_config.enable_gossip_service,
+        public_address: node_config.public_address.clone(),
         max_connections_per_ip: max_per_ip,
         connections_rate_limiting_count: rate_limit,
         connections_rate_limiting_window: Duration::from_secs(rate_limit_window_seconds),
@@ -900,6 +901,8 @@ pub async fn run(
             handler: block_request_handler,
         },
     ]);
+
+    super::participate::start_ws_only_identity(&net, &node_config.public_address);
 
     // Start the network (listener + mesh + monitor tasks).
     net.start_arc()

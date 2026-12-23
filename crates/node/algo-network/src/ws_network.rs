@@ -73,7 +73,10 @@ use crate::connect::{try_connect_with_phonebook, ConnectConfig};
 use crate::forwarding_policy::ForwardingPolicy;
 use crate::gossip_node::{GossipNode, Peer, PeerOption};
 use crate::handler::{Multiplexer, TaggedMessageHandler, TaggedMessageValidatorHandler};
-use crate::handshake::{check_protocol_version_match, effective_protocol_versions, VersionMatch};
+use crate::handshake::{
+    answer_location, check_protocol_version_match, effective_protocol_versions, set_headers,
+    OutgoingHeaderParams, VersionMatch,
+};
 use crate::health_service::health_router;
 use crate::identity::{attach_response_header, verify_challenge_and_respond, IdentityDedupHook};
 use crate::mesh::{ConnectFn, MeshRequest, MeshThread, PeerCounter};
@@ -465,7 +468,14 @@ pub struct WebsocketNetworkConfig {
     /// go `EnableGossipService`: whether the listener serves gossip
     /// connections.
     pub enable_gossip_service: bool,
+
+    /// go `PublicAddress`: what other nodes are told to connect to. Empty: the
+    /// address of the listener. `testing`: its host and port.
+    pub public_address: String,
 }
+
+/// go `testingPublicAddress`: the public address is that of the listener.
+const TESTING_PUBLIC_ADDRESS: &str = "testing";
 
 /// Default block-service memory cap: 500,000,000 bytes.
 ///
@@ -516,6 +526,7 @@ impl Default for WebsocketNetworkConfig {
             vote_compression_table_size: 2048,
             network_protocol_version: String::new(),
             enable_gossip_service: true,
+            public_address: String::new(),
         }
     }
 }
@@ -676,8 +687,9 @@ pub struct WebsocketNetwork {
     /// Wrapped in `Arc` so spawned receive tasks can access the map.
     peers: Arc<RwLock<HashMap<String, PeerEntry>>>,
 
-    /// Addresses currently being connected to (prevents duplicate dials).
-    connecting: Mutex<HashSet<String>>,
+    /// Addresses being dialed, by the mesh thread or by a mesh pass, that are
+    /// not to be dialed again (go `tryConnectAddrs`).
+    connecting: Arc<std::sync::Mutex<HashSet<String>>>,
 
     /// Shared phonebook for peer address management.
     phonebook: Arc<Phonebook>,
@@ -897,7 +909,7 @@ impl WebsocketNetwork {
         Self {
             config,
             peers: Arc::new(RwLock::new(HashMap::new())),
-            connecting: Mutex::new(HashSet::new()),
+            connecting: Default::default(),
             phonebook,
             // agreement traffic a peer replays at connect time arrives before
             // the agreement service has registered its handlers (issue #1987)
@@ -983,6 +995,45 @@ impl WebsocketNetwork {
         self.throttled_outgoing_connections.load(Ordering::SeqCst)
     }
 
+    fn connecting(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.connecting.lock().expect("connecting lock poisoned")
+    }
+
+    /// go `config.PublicAddress`, once `Start` has put the listener's host and
+    /// port in place of `testing`.
+    fn configured_public_address(&self) -> String {
+        let configured = &self.config.public_address;
+        let listening = *self.listen_addr.lock().expect("listen_addr lock poisoned");
+        match listening {
+            Some(addr) if configured == TESTING_PUBLIC_ADDRESS => addr.to_string(),
+            _ => configured.clone(),
+        }
+    }
+
+    /// What other nodes are told to connect to: go
+    /// `WebsocketNetwork.PublicAddress`, the configured address or else that of
+    /// the listener with its scheme.
+    fn public_address(&self) -> String {
+        let configured = self.configured_public_address();
+        if !configured.is_empty() {
+            return configured;
+        }
+        let listening = *self.listen_addr.lock().expect("listen_addr lock poisoned");
+        let host = match (listening, &self.config.net_address) {
+            (Some(addr), _) => addr.to_string(),
+            (None, Some(addr)) if !addr.is_empty() => addr.clone(),
+            _ => return String::new(),
+        };
+        let tls = [&self.config.tls_cert_file, &self.config.tls_key_file];
+        match tls
+            .iter()
+            .all(|f| f.as_ref().is_some_and(|f| !f.is_empty()))
+        {
+            true => format!("https://{host}"),
+            false => format!("http://{host}"),
+        }
+    }
+
     /// This node's own configured public address(es), for the identity
     /// challenge-response's address-match check (go's
     /// `identityChallengePublicKeyScheme.VerifyRequestAndAttachResponse`
@@ -998,7 +1049,11 @@ impl WebsocketNetwork {
             .expect("identity_addresses mutex poisoned")
             .clone();
         if !names.is_empty() {
-            return names;
+            let testing = |name| match name == TESTING_PUBLIC_ADDRESS {
+                true => self.configured_public_address(),
+                false => name,
+            };
+            return names.into_iter().map(testing).collect();
         }
         let mut addrs = Vec::new();
         if let Some(a) = &self.config.net_address {
@@ -1342,6 +1397,21 @@ impl WebsocketNetwork {
                 tracing::debug!(addr = %addr, "network is stopping, dropping peer");
                 handle.close();
                 release_identity_claim(&self.identity_dedup_hook, &addr, &handle);
+                return false;
+            }
+            if let Some(peer) = peers.get(&addr) {
+                // Registered since this connection was given its address.
+                let peer_identity = peer
+                    .handle
+                    .identity()
+                    .filter(|_| peer.handle.identity_verified());
+                let same_claim = peer_identity.is_some() && peer_identity == handle.identity();
+                drop(peers);
+                tracing::debug!(addr = %addr, "a peer has this address, dropping connection");
+                handle.close();
+                if !same_claim {
+                    release_identity_claim(&self.identity_dedup_hook, &addr, &handle);
+                }
                 return false;
             }
             if direction == PeerDirection::Inbound {
@@ -1709,101 +1779,27 @@ impl WebsocketNetwork {
             return current_out;
         }
 
-        let needed = target_conn_count - current_out;
-        let addresses = self.phonebook.get_addresses(needed, RELAY_ROLE);
+        let outgoing = current_out + self.connecting().len();
+        let mut need = target_conn_count.saturating_sub(outgoing);
+        // More than needed, as go: some are connected or being dialed.
+        let addresses = self
+            .phonebook
+            .get_addresses(target_conn_count + outgoing, RELAY_ROLE);
+        let own = self.configured_public_address();
 
         for addr in addresses {
-            // Skip if already connected or connecting.
-            {
-                let peers = self.peers.read().await;
-                if peers.contains_key(&addr) {
-                    continue;
-                }
+            if need == 0 {
+                break;
             }
-
-            {
-                let mut connecting = self.connecting.lock().await;
-                if connecting.contains(&addr) {
-                    continue;
-                }
-                connecting.insert(addr.clone());
+            if addr == own || self.peers.read().await.contains_key(&addr) {
+                continue;
             }
-
-            // Issue #789: thread this network's constructed incoming/outgoing
-            // MessageFilters into this dial path too. `mesh_connect` is a
-            // second, independent outbound-dial code path from
-            // `NetworkConnectFn::try_dial` (that one backs the periodic
-            // `MeshThread`; this one backs explicit
-            // `request_connect_outgoing` calls) — both establish real peer
-            // connections, so both must attach the filters or dedup only
-            // works depending on which path happened to dial.
-            //
-            // Issue #803: `outgoing_filter` must be a *fresh* instance per
-            // connection, not the (removed) network-wide shared Arc — a
-            // `MsgDigestSkip` from one peer must never suppress sends to a
-            // different one.
-            let outgoing_filter = self.new_outgoing_message_filter();
-            // Issue #1445: thread this network's identity signing key (if
-            // configured via `set_identity`) and dedup hook into this dial
-            // path too — mirrors the filters above, and matches
-            // `NetworkConnectFn::try_dial`'s identical wiring.
-            let our_identity_key = self
-                .identity_signing_key
-                .lock()
-                .expect("identity_signing_key mutex poisoned")
-                .clone();
-            let identity_dedup_hook = self
-                .identity_dedup_hook
-                .lock()
-                .expect("identity_dedup_hook mutex poisoned")
-                .clone();
-            let connect_config = ConnectConfig {
-                genesis_id: self.config.genesis_id.clone(),
-                our_features: crate::peer_features::advertise_vote_compression(
-                    self.config.enable_vote_compression,
-                    self.config.vote_compression_table_size,
-                ),
-                peer_config: Some(crate::ws_peer::WsPeerConfig {
-                    incoming_filter: self.incoming_message_filter.clone(),
-                    outgoing_filter: outgoing_filter.clone(),
-                    // Issue #1425: share this network's single counter
-                    // instance, matching the inbound path.
-                    network_metrics: Some(self.network_metrics.clone()),
-                    max_message_read_duration: Some(self.config.max_message_read_duration),
-                    ..crate::ws_peer::WsPeerConfig::default()
-                }),
-                network_protocol_version: self.config.network_protocol_version.clone(),
-                our_identity_key,
-                identity_dedup_hook,
-                prio_scheme: self.prio_tracker.scheme(),
-                messages_of_interest: None,
-                ..ConnectConfig::default()
-            };
-
-            let addr_clone = addr.clone();
-            // Issue #1101: route this real dial through the phonebook's
-            // rate limiter too (this is the second real outbound dial path,
-            // used by `GossipNode::start()`/`request_connect_outgoing`
-            // rather than the periodic `MeshThread`).
-            match try_connect_with_phonebook(&addr_clone, &connect_config, &self.phonebook).await {
-                Ok(handle) => {
-                    self.add_peer(handle, PeerDirection::Outbound, outgoing_filter)
-                        .await;
-                    tracing::info!(addr = %addr_clone, "outbound connection established");
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        addr = %addr_clone,
-                        error = %e,
-                        "failed to connect to peer"
-                    );
-                }
+            if !self.connecting().insert(addr.clone()) {
+                continue;
             }
-
-            {
-                let mut connecting = self.connecting.lock().await;
-                connecting.remove(&addr);
-            }
+            need -= 1;
+            let _reserved = Reserved(self, &addr);
+            self.dial(&addr).await;
         }
 
         let peers = self.peers.read().await;
@@ -1811,6 +1807,54 @@ impl WebsocketNetwork {
             .values()
             .filter(|e| e.direction == PeerDirection::Outbound)
             .count()
+    }
+
+    /// Dials `addr`, which the caller has put in [`Self::connecting`], and
+    /// serves the peer: go `tryConnect`. Returns whether it is one now.
+    async fn dial(&self, addr: &str) -> bool {
+        // One filter per connection: what a peer has must not keep a message
+        // from another one.
+        let outgoing_filter = self.new_outgoing_message_filter();
+        let config = ConnectConfig {
+            genesis_id: self.config.genesis_id.clone(),
+            node_random: self.node_random.parse().expect("made from a number"),
+            location: self.public_address(),
+            our_features: crate::peer_features::advertise_vote_compression(
+                self.config.enable_vote_compression,
+                self.config.vote_compression_table_size,
+            ),
+            peer_config: Some(crate::ws_peer::WsPeerConfig {
+                incoming_filter: self.incoming_message_filter.clone(),
+                outgoing_filter: outgoing_filter.clone(),
+                network_metrics: Some(self.network_metrics.clone()),
+                max_message_read_duration: Some(self.config.max_message_read_duration),
+                ..crate::ws_peer::WsPeerConfig::default()
+            }),
+            network_protocol_version: self.config.network_protocol_version.clone(),
+            our_identity_key: self
+                .identity_signing_key
+                .lock()
+                .expect("identity_signing_key mutex poisoned")
+                .clone(),
+            identity_dedup_hook: self
+                .identity_dedup_hook
+                .lock()
+                .expect("identity_dedup_hook mutex poisoned")
+                .clone(),
+            prio_scheme: self.prio_tracker.scheme(),
+            messages_of_interest: None,
+            ..ConnectConfig::default()
+        };
+        match try_connect_with_phonebook(addr, &config, &self.phonebook).await {
+            Ok(handle) => {
+                self.add_peer(handle, PeerDirection::Outbound, outgoing_filter)
+                    .await
+            }
+            Err(e) => {
+                tracing::warn!(addr = %addr, error = %e, "failed to connect to peer");
+                false
+            }
+        }
     }
 
     /// Checks whether an existing outgoing connection should be dropped for
@@ -1957,10 +2001,8 @@ impl WebsocketNetwork {
 
         // Mirrors go's `numOutgoingPending() > 0` guard — don't disconnect
         // while we're already trying to extend the outgoing set.
-        if let Ok(connecting) = self.connecting.try_lock() {
-            if !connecting.is_empty() {
-                return false;
-            }
+        if !self.connecting().is_empty() {
+            return false;
         }
 
         let idx = (rand::random::<u64>() % outgoing_peers.len() as u64) as usize;
@@ -2735,315 +2777,23 @@ impl GossipNode for WebsocketNetwork {
 // ConnectFn / PeerCounter adapters for MeshThread integration
 // ---------------------------------------------------------------------------
 
-/// Adapter that implements [`ConnectFn`] by delegating to
-/// [`WebsocketNetwork`]'s connection and peer-registration logic.
-struct NetworkConnectFn {
-    peers: Arc<RwLock<HashMap<String, PeerEntry>>>,
-    /// Shared with [`WebsocketNetwork::messages_of_interest`].
-    messages_of_interest: Arc<RwLock<Option<HashSet<Tag>>>>,
-    multiplexer: Arc<Multiplexer>,
-    cancel: CancellationToken,
-    tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
-    genesis_id: String,
-    broadcast_thread: Arc<std::sync::Mutex<Option<BroadcastThread>>>,
-    /// Issue #789: the network's constructed incoming `MessageFilter`,
-    /// threaded into every real outbound (mesh-dial) connection's
-    /// `WsPeerConfig` so dedup actually runs on the wire — previously
-    /// `try_dial` always built `WsPeerConfig::default()`, so this filter
-    /// (config-driven since #768) had zero live effect. This one is
-    /// legitimately shared network-wide, mirroring go's `wn.incomingMsgFilter`
-    /// (see [`WebsocketNetwork`]'s field doc).
-    incoming_message_filter: Option<Arc<MessageFilter>>,
-    /// Config needed to build a *fresh* outgoing-message filter for each
-    /// dial (issue #803): unlike the incoming filter above, go's
-    /// `outgoingMsgFilter` is a per-connection instance
-    /// (`network/wsPeer.go:213,469`), so this cannot be a single shared
-    /// `Arc` — every `try_dial` call must build its own via
-    /// [`build_outgoing_message_filter`].
-    outgoing_message_filter_enabled: bool,
-    outgoing_message_filter_bucket_count: usize,
-    outgoing_message_filter_bucket_size: usize,
-    /// Issue #1239: whether this node advertises/negotiates vote
-    /// compression at all — see
-    /// [`WebsocketNetworkConfig::enable_vote_compression`]'s doc comment.
-    enable_vote_compression: bool,
-    vote_compression_table_size: u32,
-    /// Issue #1320: `config.Local.NetworkProtocolVersion` override, threaded
-    /// into this dial path's `ConnectConfig` the same way
-    /// `enable_vote_compression` is above.
-    network_protocol_version: String,
-    /// Issue #1101: shared phonebook, threaded into the real dial so it can
-    /// go through [`try_connect_with_phonebook`]'s `rate_limited_call`
-    /// wrapping — mirroring go's `wn.dialer` (a `limitcaller.Dialer`
-    /// wrapping the phonebook's rate limiter) rather than dialing the
-    /// socket directly.
-    phonebook: Arc<Phonebook>,
-    /// Issue #1101: the network's outgoing-connection performance monitor,
-    /// fed every `AgreementVote` this dial's peer receives (mirroring go's
-    /// `connMonitor` field on outbound `wsPeer`s).
-    conn_perf_monitor: Arc<std::sync::Mutex<ConnectionPerformanceMonitor>>,
-    /// Issue #1105: the network's shared throttled-outgoing-connection slot
-    /// counter (mirrors go's `wn.throttledOutgoingConnections`) — every mesh
-    /// dial is an outgoing connection, so `try_dial` reserves a slot for it
-    /// on connect and releases it on every removal path below.
-    throttled_outgoing_connections: Arc<AtomicI32>,
-    /// Shared with [`WebsocketNetwork::peers_closed`].
-    peers_closed: Arc<AtomicBool>,
-    /// Issue #1425: the network's shared per-wire-tag traffic-counter
-    /// instance, threaded into every mesh-dialed peer's `WsPeerConfig` so
-    /// mesh-dial traffic is counted alongside directly-dialed and inbound
-    /// peers' — matching go's process-global counters.
-    network_metrics: Arc<crate::metrics::NetworkTagMetrics>,
-    /// Issue #1445: shared with [`WebsocketNetwork::identity_signing_key`] —
-    /// see that field's doc comment.
-    identity_signing_key: Arc<std::sync::Mutex<Option<SigningKey>>>,
-    /// Issue #1445: shared with [`WebsocketNetwork::identity_dedup_hook`].
-    identity_dedup_hook: Arc<std::sync::Mutex<Option<Arc<dyn IdentityDedupHook>>>>,
-    /// Shared with [`WebsocketNetwork::prio_tracker`].
-    prio_tracker: Arc<PrioTracker>,
+/// An address in [`WebsocketNetwork::connecting`] for as long as a mesh pass
+/// dials it, also if the pass is dropped meanwhile.
+struct Reserved<'a>(&'a WebsocketNetwork, &'a str);
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        self.0.connecting().remove(self.1);
+    }
 }
+
+/// The mesh thread's way to dial: [`WebsocketNetwork::dial`].
+struct NetworkConnectFn(Arc<WebsocketNetwork>);
 
 impl ConnectFn for NetworkConnectFn {
     fn try_dial(&self, addr: String) -> Pin<Box<dyn Future<Output = bool> + Send + 'static>> {
-        let peers = Arc::clone(&self.peers);
-        let messages_of_interest = Arc::clone(&self.messages_of_interest);
-        let multiplexer = Arc::clone(&self.multiplexer);
-        let cancel = self.cancel.clone();
-        let tasks = Arc::clone(&self.tasks);
-        let genesis_id = self.genesis_id.clone();
-        let broadcast_thread = Arc::clone(&self.broadcast_thread);
-        let incoming_message_filter = self.incoming_message_filter.clone();
-        let phonebook = Arc::clone(&self.phonebook);
-        let conn_perf_monitor = Arc::clone(&self.conn_perf_monitor);
-        let throttled_outgoing_connections = Arc::clone(&self.throttled_outgoing_connections);
-        let peers_closed = Arc::clone(&self.peers_closed);
-        let recv_identity_hook_slot = Arc::clone(&self.identity_dedup_hook);
-        let prio_tracker = Arc::clone(&self.prio_tracker);
-        let enable_vote_compression = self.enable_vote_compression;
-        let vote_compression_table_size = self.vote_compression_table_size;
-        let network_protocol_version = self.network_protocol_version.clone();
-        let network_metrics = Arc::clone(&self.network_metrics);
-        let our_identity_key = self
-            .identity_signing_key
-            .lock()
-            .expect("identity_signing_key mutex poisoned")
-            .clone();
-        let identity_dedup_hook = self
-            .identity_dedup_hook
-            .lock()
-            .expect("identity_dedup_hook mutex poisoned")
-            .clone();
-        // Issue #803: build a fresh outgoing filter for *this* connection —
-        // never reuse an instance across dials, or one peer's
-        // `MsgDigestSkip` would suppress sends to a different peer.
-        let outgoing_message_filter = build_outgoing_message_filter(
-            self.outgoing_message_filter_enabled,
-            self.outgoing_message_filter_bucket_count,
-            self.outgoing_message_filter_bucket_size,
-        );
-
-        Box::pin(async move {
-            use crate::ws_peer::WsPeerConfig;
-
-            let recv_outgoing_message_filter = outgoing_message_filter.clone();
-            let connect_config = ConnectConfig {
-                genesis_id,
-                our_features: crate::peer_features::advertise_vote_compression(
-                    enable_vote_compression,
-                    vote_compression_table_size,
-                ),
-                peer_config: Some(WsPeerConfig {
-                    request_timeout: Some(Duration::from_secs(5)),
-                    incoming_filter: incoming_message_filter,
-                    outgoing_filter: outgoing_message_filter.clone(),
-                    network_metrics: Some(network_metrics.clone()),
-                    ..WsPeerConfig::default()
-                }),
-                network_protocol_version: network_protocol_version.clone(),
-                our_identity_key,
-                identity_dedup_hook,
-                prio_scheme: prio_tracker.scheme(),
-                messages_of_interest: None,
-                ..ConnectConfig::default()
-            };
-
-            // Issue #1101: route the real dial through the phonebook's rate
-            // limiter, mirroring go's `wn.dialer` (`limitcaller.Dialer`).
-            match try_connect_with_phonebook(&addr, &connect_config, &phonebook).await {
-                Ok(mut handle) => {
-                    let peer_addr = handle.remote_addr().to_string();
-                    let incoming_rx = handle.take_incoming();
-                    let respond_to: Arc<dyn crate::gossip_node::UnicastPeer> =
-                        Arc::new(handle.unicast_ref());
-
-                    // Store the peer entry.
-                    {
-                        let mut guard = peers.write().await;
-                        // go v5.1.1 `addPeer`: nothing is registered once the
-                        // network stopped, and the slot is claimed with the
-                        // registration.
-                        if peers_closed.load(Ordering::SeqCst) {
-                            drop(guard);
-                            handle.close();
-                            release_identity_claim(&recv_identity_hook_slot, &peer_addr, &handle);
-                            return false;
-                        }
-                        // Issue #1105: this dial path is always outbound, so
-                        // it's always eligible to reserve a throttled slot.
-                        let throttled_outgoing_connection =
-                            reserve_throttled_slot(&throttled_outgoing_connections);
-                        guard.insert(
-                            peer_addr.clone(),
-                            PeerEntry {
-                                handle,
-                                direction: PeerDirection::Outbound,
-                                outgoing_filter: outgoing_message_filter,
-                                throttled_outgoing_connection,
-                                // a server is not challenged
-                                prio: prio_tracker.register(Arc::new(PeerPrio::new(String::new()))),
-                            },
-                        );
-                        if let (Some(tags), Some(entry)) = (
-                            messages_of_interest.read().await.as_ref(),
-                            guard.get(&peer_addr),
-                        ) {
-                            send_messages_of_interest(&entry.handle, tags);
-                        }
-                    }
-
-                    tracing::info!(addr = %peer_addr, "outbound connection established (mesh)");
-
-                    // Spawn receive/dispatch loop — must relay Broadcast
-                    // messages through the BroadcastThread so gossip from
-                    // outbound peers reaches inbound peers (e.g. go-relay →
-                    // rust-relay → go-nonrelay).
-                    if let Some(mut rx) = incoming_rx {
-                        let recv_multiplexer = Arc::clone(&multiplexer);
-                        let recv_cancel = cancel.clone();
-                        let recv_peers = Arc::clone(&peers);
-                        let recv_addr = peer_addr;
-                        let recv_throttled_outgoing_connections =
-                            Arc::clone(&throttled_outgoing_connections);
-                        let recv_identity_hook = Arc::clone(&recv_identity_hook_slot);
-                        let broadcast_handle: Option<BroadcastHandle> = {
-                            let guard = broadcast_thread
-                                .lock()
-                                .expect("broadcast_thread lock poisoned");
-                            guard.as_ref().map(|bt| bt.handle())
-                        };
-
-                        let recv_task = tokio::spawn(async move {
-                            loop {
-                                tokio::select! {
-                                _ = recv_cancel.cancelled() => {
-                                    tracing::debug!(addr = %recv_addr, "receive loop cancelled");
-                                    break;
-                                }
-                                msg = rx.recv() => {
-                                    match msg {
-                                        Some(incoming) => {
-                                            let incoming =
-                                                incoming.with_respond_to(respond_to.clone());
-                                            let tag = incoming.tag;
-                                            // Issue #1101: this dial path is always
-                                            // outbound, so feed every message to the
-                                            // performance monitor unconditionally
-                                            // (mirrors go's `connMonitor` on outbound
-                                            // `wsPeer`s).
-                                            conn_perf_monitor
-                                                .lock()
-                                                .expect("conn_perf_monitor lock poisoned")
-                                                .notify(&incoming);
-                                            let request_data = incoming.data.clone();
-                                            let relay_data = if broadcast_handle.is_some() {
-                                                Some((request_data.clone(), incoming.sender.clone()))
-                                            } else {
-                                                None
-                                            };
-                                            // Issue #798: broadcast a
-                                            // MsgDigestSkip to every other
-                                            // connected peer before
-                                            // dispatching — see the
-                                            // matching comment in
-                                            // `add_peer`'s recv task.
-                                            if recv_outgoing_message_filter.is_some()
-                                                && filter_message_on_arrival(&tag)
-                                                && request_data.len() >= MESSAGE_FILTER_SIZE
-                                            {
-                                                let digest = generate_message_digest(
-                                                    &tag,
-                                                    &request_data,
-                                                );
-                                                send_digest_skip_notification(
-                                                    &recv_peers,
-                                                    digest,
-                                                    &recv_addr,
-                                                )
-                                                .await;
-                                            }
-                                            let out = recv_multiplexer.handle(incoming).await;
-                                            match out.action {
-                                                ForwardingPolicy::Broadcast => {
-                                                    if let (Some(ref bh), Some((data, sender))) =
-                                                        (&broadcast_handle, relay_data)
-                                                    {
-                                                        if let Err(e) = bh.enqueue(tag, data, Some(sender)) {
-                                                            tracing::debug!(
-                                                                error = %e,
-                                                                "failed to enqueue relay message (mesh)"
-                                                            );
-                                                        }
-                                                    }
-                                                }
-                                                ForwardingPolicy::Disconnect => {
-                                                    tracing::info!(addr = %recv_addr, "handler requested disconnect (mesh)");
-                                                    let mut guard = recv_peers.write().await;
-                                                    if let Some(entry) = guard.remove(&recv_addr) {
-                                                        entry.handle.close();
-                                                        release_peer_claims(
-                                                            &recv_throttled_outgoing_connections,
-                                                            &recv_identity_hook,
-                                                            &recv_addr,
-                                                            &entry,
-                                                        );
-                                                    }
-                                                    break;
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                        None => {
-                                            tracing::info!(addr = %recv_addr, "peer incoming channel closed, removing");
-                                            let mut guard = recv_peers.write().await;
-                                            if let Some(entry) = guard.remove(&recv_addr) {
-                                                entry.handle.close();
-                                                release_peer_claims(
-                                                    &recv_throttled_outgoing_connections,
-                                                    &recv_identity_hook,
-                                                    &recv_addr,
-                                                    &entry,
-                                                );
-                                            }
-                                            break;
-                                        }
-                                    }
-                                }
-                                                           }
-                            }
-                        });
-
-                        let mut task_guard = tasks.lock().await;
-                        task_guard.push(recv_task);
-                    }
-
-                    true
-                }
-                Err(e) => {
-                    tracing::warn!(addr = %addr, error = %e, "failed to connect to peer (mesh)");
-                    false
-                }
-            }
-        })
+        let network = Arc::clone(&self.0);
+        Box::pin(async move { network.dial(&addr).await })
     }
 }
 
@@ -3053,23 +2803,16 @@ struct NetworkPeerCounter {
     peers: Arc<RwLock<HashMap<String, PeerEntry>>>,
 }
 
+#[async_trait]
 impl PeerCounter for NetworkPeerCounter {
-    fn outgoing_peer_info(&self) -> (usize, HashSet<String>) {
-        // Use try_read to avoid blocking the mesh thread.
-        match self.peers.try_read() {
-            Ok(peers) => {
-                let mut count = 0;
-                let mut addrs = HashSet::new();
-                for (addr, entry) in peers.iter() {
-                    if entry.direction == PeerDirection::Outbound && !entry.handle.is_closed() {
-                        count += 1;
-                        addrs.insert(addr.clone());
-                    }
-                }
-                (count, addrs)
-            }
-            Err(_) => (0, HashSet::new()),
-        }
+    async fn outgoing_peer_info(&self) -> (usize, HashSet<String>) {
+        let peers = self.peers.read().await;
+        let outgoing = peers
+            .values()
+            .filter(|e| e.direction == PeerDirection::Outbound && !e.handle.is_closed())
+            .count();
+        // go `isConnectedTo`: whoever dialed.
+        (outgoing, peers.keys().cloned().collect())
     }
 }
 
@@ -3131,64 +2874,6 @@ impl WebsocketNetwork {
             tasks.push(moi_task);
         }
 
-        // Build ConnectFn and PeerCounter adapters.
-        let connect_fn = NetworkConnectFn {
-            peers: Arc::clone(&self.peers),
-            messages_of_interest: Arc::clone(&self.messages_of_interest),
-            multiplexer: Arc::clone(&self.multiplexer),
-            cancel: self.cancel.clone(),
-            tasks: Arc::new(Mutex::new(Vec::new())),
-            genesis_id: self.config.genesis_id.clone(),
-            broadcast_thread: Arc::clone(&self.broadcast_thread),
-            incoming_message_filter: self.incoming_message_filter.clone(),
-            outgoing_message_filter_enabled: self.config.enable_outgoing_network_message_filtering,
-            outgoing_message_filter_bucket_count: self.config.outgoing_message_filter_bucket_count,
-            outgoing_message_filter_bucket_size: self.config.outgoing_message_filter_bucket_size,
-            enable_vote_compression: self.config.enable_vote_compression,
-            vote_compression_table_size: self.config.vote_compression_table_size,
-            network_protocol_version: self.config.network_protocol_version.clone(),
-            phonebook: Arc::clone(&self.phonebook),
-            conn_perf_monitor: Arc::clone(&self.conn_perf_monitor),
-            throttled_outgoing_connections: Arc::clone(&self.throttled_outgoing_connections),
-            peers_closed: Arc::clone(&self.peers_closed),
-            network_metrics: Arc::clone(&self.network_metrics),
-            // Issue #1445: share the live cells (not a snapshot) so a
-            // `set_identity` call after `start_arc()` still takes effect on
-            // this dial path.
-            identity_signing_key: Arc::clone(&self.identity_signing_key),
-            identity_dedup_hook: Arc::clone(&self.identity_dedup_hook),
-            prio_tracker: Arc::clone(&self.prio_tracker),
-        };
-
-        let peer_counter = NetworkPeerCounter {
-            peers: Arc::clone(&self.peers),
-        };
-
-        // Spawn the MeshThread.
-        let mesh_thread = MeshThread::new(
-            self.config.gossip_fanout,
-            self.config.mesh_interval,
-            self.cancel.clone(),
-            mesh_rx,
-            Arc::clone(&self.phonebook),
-            connect_fn,
-            peer_counter,
-        );
-        let mesh_task = tokio::spawn(mesh_thread.run());
-
-        // Spawn the monitor task.
-        let monitor_task = self.spawn_monitor_task();
-        let disconnect_check_task = self.spawn_disconnect_check_task();
-        let prio_refresh_task = self.spawn_prio_weight_refresh_task();
-
-        {
-            let mut tasks = self.tasks.lock().await;
-            tasks.push(mesh_task);
-            tasks.push(monitor_task);
-            tasks.push(disconnect_check_task);
-            tasks.push(prio_refresh_task);
-        }
-
         // Start the broadcast thread if relay mode is active.
         if self.effective_relay_messages() {
             let peers_ref = Arc::clone(&self.peers);
@@ -3222,6 +2907,35 @@ impl WebsocketNetwork {
 
         // Start the relay server if configured.
         self.start_relay_server().await?;
+
+        let peer_counter = NetworkPeerCounter {
+            peers: Arc::clone(&self.peers),
+        };
+        let mesh_thread = MeshThread::new(
+            self.config.gossip_fanout,
+            self.config.mesh_interval,
+            self.cancel.clone(),
+            mesh_rx,
+            Arc::clone(&self.phonebook),
+            NetworkConnectFn(Arc::clone(self)),
+            peer_counter,
+        )
+        .with_public_address(self.configured_public_address())
+        .with_in_progress(Arc::clone(&self.connecting));
+        let mesh_task = tokio::spawn(mesh_thread.run());
+
+        // Spawn the monitor task.
+        let monitor_task = self.spawn_monitor_task();
+        let disconnect_check_task = self.spawn_disconnect_check_task();
+        let prio_refresh_task = self.spawn_prio_weight_refresh_task();
+
+        {
+            let mut tasks = self.tasks.lock().await;
+            tasks.push(mesh_task);
+            tasks.push(monitor_task);
+            tasks.push(disconnect_check_task);
+            tasks.push(prio_refresh_task);
+        }
 
         // Perform initial mesh connect (immediate, before the first MeshThread
         // timer fires).
@@ -3477,32 +3191,31 @@ async fn gossip_upgrade_handler(
 
     // Resolve the effective peer address used as this peer's rootURL — see
     // `resolve_incoming_peer_address`'s doc comment (issue #1421).
-    let resolved_addr = resolve_incoming_peer_address(remote_addr, tracking_ip, &headers);
-
-    // Build response headers (matching Go's setHeaders for server responses).
-    let mut response_headers = HeaderMap::new();
-    response_headers.insert(
-        HeaderName::from_static("x-algorand-version"),
-        matched_version.parse().expect("valid header value"),
-    );
-    for v in effective_protocol_versions(&network.config.network_protocol_version) {
-        response_headers.append(
-            HeaderName::from_static("x-algorand-accept-version"),
-            v.parse().expect("valid header value"),
-        );
+    let mut resolved_addr = resolve_incoming_peer_address(remote_addr, tracking_ip, &headers);
+    if network.connecting().contains(&resolved_addr)
+        || network.peers.read().await.contains_key(&resolved_addr)
+    {
+        // Another peer, as in go, which lists peers and does not look at what
+        // they call themselves: this one goes by the address it has here. Two
+        // relays that dial each other keep both connections.
+        resolved_addr = remote_addr.to_string();
     }
-    response_headers.insert(
-        HeaderName::from_static("x-algorand-genesis"),
-        network
-            .config
-            .genesis_id
-            .parse()
-            .expect("valid header value"),
+
+    let our_features = crate::peer_features::advertise_vote_compression(
+        network.config.enable_vote_compression,
+        network.config.vote_compression_table_size,
     );
-    response_headers.insert(
-        HeaderName::from_static("x-algorand-noderandom"),
-        network.node_random.parse().expect("valid header value"),
-    );
+    let mut response_headers = set_headers(&OutgoingHeaderParams {
+        protocol_version: &matched_version,
+        genesis_id: &network.config.genesis_id,
+        node_random: &network.node_random,
+        location: answer_location(&network.public_address()),
+        instance_name: "",
+        telemetry_id: None,
+        identity_challenge: None,
+        peer_features: Some(&crate::peer_features::encode_peer_features(&our_features)),
+        network_protocol_version: &network.config.network_protocol_version,
+    });
 
     // go: the challenge is sent only by a node that has a priority scheme.
     let prio_challenge = match network.prio_tracker.scheme() {
@@ -3525,11 +3238,6 @@ async fn gossip_upgrade_handler(
     // back our own full advertised feature set on the response header
     // (`setHeaders(responseHeader, matchingVersion, wn)`), regardless of
     // what the client sent.
-    //
-    let our_features = crate::peer_features::advertise_vote_compression(
-        network.config.enable_vote_compression,
-        network.config.vote_compression_table_size,
-    );
     let client_features_header = headers
         .get(HeaderName::from_static("x-algorand-peer-features"))
         .and_then(|v| v.to_str().ok())
@@ -3544,13 +3252,6 @@ async fn gossip_upgrade_handler(
         features_negotiated = ?negotiated_features,
         "inbound: negotiated peer features"
     );
-    response_headers.insert(
-        HeaderName::from_static("x-algorand-peer-features"),
-        crate::peer_features::encode_peer_features(&our_features)
-            .parse()
-            .expect("valid header value"),
-    );
-
     // Identity challenge/response (issue #1445, message 1/2 of go's
     // netidentity exchange — `network/netidentity.go`). Only runs when this
     // node has a signing key configured (via `set_identity`, e.g. the
@@ -6273,64 +5974,75 @@ mod tests {
         server_net.stop().await;
     }
 
-    /// Go: `TestNumOutgoingPending` (`network/wsNetwork_test.go`) — the
-    /// `tryConnectAddrs` reservation map dedupes concurrent outbound dial
-    /// attempts to the same address: a second reservation for an address
-    /// already being dialed fails, and `numOutgoingPending()` only counts
-    /// distinct in-flight addresses.
-    ///
-    /// algod-rust's `mesh_connect` (`ws_network.rs`) uses the equivalent
-    /// `connecting: Mutex<HashSet<String>>` guard directly (see the "Skip
-    /// if already connected or connecting" check just above where
-    /// addresses are reserved for dialing) rather than exposing a separate
-    /// reserve/release API, so this test exercises the underlying
-    /// `HashSet` invariant it relies on: inserting the same address twice
-    /// is a no-op (the second `insert` call reports "already present"),
-    /// and removing it makes room for a fresh reservation again — the same
-    /// dedup guarantee go's paired map entries provide.
+    /// Go: `TestNumOutgoingPending` (`network/wsNetwork_test.go`): an address
+    /// being dialed is not dialed again, and can be once that dial has ended.
     #[tokio::test]
-    async fn connecting_set_dedupes_pending_outgoing_reservations() {
+    async fn an_address_being_dialed_is_not_dialed_again() {
+        let (relay, _captured) = start_capturing_relay("test").await;
+        let addr = relay.address().0;
         let net = WebsocketNetwork::with_defaults("test", "test");
+        net.phonebook()
+            .replace_peer_list(std::slice::from_ref(&addr), "test", RELAY_ROLE);
+        assert!(net.connecting().insert(addr.clone()));
+        assert_eq!(net.mesh_cycle(4).await, 0);
+        assert_eq!(net.connecting().len(), 1, "the reservation is not its own");
+        assert!(net.connecting().remove(&addr));
+        assert_eq!(net.mesh_cycle(4).await, 1);
+        assert!(net.connecting().is_empty());
+        net.stop().await;
+        relay.stop().await;
 
-        {
-            let mut connecting = net.connecting.lock().await;
-            assert!(connecting.is_empty());
-
-            assert!(
-                connecting.insert("127.0.0.1:4161".to_string()),
-                "first reservation for an address must succeed"
-            );
-            assert_eq!(connecting.len(), 1);
-
-            assert!(
-                connecting.insert("127.0.0.1:4162".to_string()),
-                "reservation for a distinct address must succeed independently"
-            );
-            assert_eq!(connecting.len(), 2);
-
-            // Re-reserving an address already being dialed must fail --
-            // `HashSet::insert` returns false without inserting a duplicate.
-            assert!(
-                !connecting.insert("127.0.0.1:4161".to_string()),
-                "re-reserving an address already being dialed must not succeed"
-            );
-            assert_eq!(
-                connecting.len(),
-                2,
-                "count must not change after a failed reservation"
-            );
+        // A pass that is dropped while it dials: nobody answers here.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let net = WebsocketNetwork::with_defaults("test", "test");
+        let addr = silent.local_addr().unwrap().to_string();
+        net.phonebook()
+            .replace_peer_list(&[addr], "test", RELAY_ROLE);
+        tokio::select! {
+            _ = net.mesh_cycle(4) => panic!("the dial ends"),
+            _ = silent.accept() => {}
         }
+        assert!(net.connecting().is_empty());
+    }
 
-        {
-            let mut connecting = net.connecting.lock().await;
-            assert!(connecting.remove("127.0.0.1:4161"));
-            assert_eq!(connecting.len(), 1);
-            assert!(connecting.remove("127.0.0.1:4162"));
-            assert!(
-                connecting.is_empty(),
-                "map must be empty after all releases"
-            );
+    /// Two relays that dial each other: the connection from the other one does
+    /// not take the address that is being dialed, and both are peers.
+    #[tokio::test]
+    async fn a_connection_does_not_take_an_address_that_is_being_dialed() {
+        let (there, _captured) = start_capturing_relay("test").await;
+        let (here, _captured) = start_capturing_relay("test").await;
+        let addr = there.address().0;
+        assert!(here.connecting().insert(addr.clone()));
+        let from_there = ConnectConfig {
+            genesis_id: "test".to_string(),
+            node_random: 7,
+            location: addr.clone(),
+            ..ConnectConfig::default()
+        };
+        let accepted = try_connect(&here.address().0, &from_there).await.unwrap();
+        while here.peer_count().await == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        assert!(here.dial(&addr).await);
+        assert_eq!(here.peer_count().await, 2);
+        accepted.close();
+        here.stop().await;
+        there.stop().await;
+    }
+
+    /// A pass counts the dials of the mesh thread as go does
+    /// (`numOutgoingPending`): one is wanted, and one is on its way.
+    #[tokio::test]
+    async fn a_pass_counts_the_dials_in_progress() {
+        let (relay, _captured) = start_capturing_relay("test").await;
+        let net = WebsocketNetwork::with_defaults("test", "test");
+        net.phonebook()
+            .replace_peer_list(&[relay.address().0], "test", RELAY_ROLE);
+        assert!(net.connecting().insert("127.0.0.1:1".to_string()));
+        assert_eq!(net.mesh_cycle(1).await, 0);
+        assert_eq!(net.mesh_cycle(2).await, 1);
+        net.stop().await;
+        relay.stop().await;
     }
 
     /// Go: `TestWebsocketNetworkStartZeroIncomingDoesNotListen`
