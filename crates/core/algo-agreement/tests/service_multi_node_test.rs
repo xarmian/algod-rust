@@ -2779,3 +2779,83 @@ fn restart_keeps_crash_state() {
         "the node signed soft votes for two different blocks in the same round and period"
     );
 }
+
+/// A node with a cadaver records each event its service handles, in go's
+/// format and order (issue #2907). `tools/cadaver-oracle` takes the file this
+/// leaves at `CADAVER_OUT` and lets go's own reader read it.
+#[test]
+fn service_writes_a_cadaver() {
+    use algo_agreement::trace::{event_name, Cadaver, CadaverReader, CadaverRecord};
+
+    let dir = std::env::temp_dir().join(format!("algo-service-cadaver-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let cadaver = Cadaver::open(1 << 30, &dir, "0123abc").unwrap().unwrap();
+    let cadaver = Some(Arc::new(std::sync::Mutex::new(cadaver)));
+    let tracer = algo_agreement::Tracer::default().with_cadaver(cadaver);
+    let cluster = setup_agreement_with_options(
+        3,
+        ClusterOptions {
+            tracers: [(0, tracer)].into(),
+            ..Default::default()
+        },
+    );
+    let start_round = cluster.start_round;
+    cluster.wait_for_quiet();
+    let mut round = start_round;
+    for _ in 0..3 {
+        round = pump_until_new_round(&cluster, round, TimeoutType::Deadline, 20);
+    }
+    cluster.shutdown();
+    sanity_check(&cluster, start_round, 3);
+
+    let file = std::fs::read(dir.join("agreement.cdv")).unwrap();
+    if let Ok(out) = std::env::var("CADAVER_OUT") {
+        std::fs::write(out, &file).unwrap();
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let mut records = CadaverReader::new(&file[..])
+        .read_all()
+        .unwrap()
+        .into_iter();
+    let Some(CadaverRecord::Meta(meta)) = records.next() else {
+        panic!("no metadata");
+    };
+    assert_eq!(
+        (meta.num_opened, &meta.version_commit_hash[..]),
+        (0, "0123abc")
+    );
+    // Then an event and what came of it, in turns; before an event the player
+    // of a new round or period, and a payload the event brought undecoded.
+    let mut rounds = Vec::new();
+    let mut events = std::collections::BTreeSet::new();
+    let mut payloads = Vec::new();
+    let mut after_event = false;
+    for r in records {
+        match r {
+            CadaverRecord::Action(_) => assert!(after_event),
+            _ => assert!(!after_event, "{r:?}"),
+        }
+        after_event = matches!(r, CadaverRecord::Event(_));
+        match r {
+            CadaverRecord::Player(p) => rounds.push(p.round),
+            CadaverRecord::Event(e) => {
+                events.insert(event_name(e.t));
+            }
+            CadaverRecord::EventPayload(p) => payloads.push(p.len()),
+            CadaverRecord::Meta(_) | CadaverRecord::EndOfSequence => panic!("{r:?}"),
+            _ => {}
+        }
+    }
+    let expected: Vec<_> = (start_round.0..=round.0).map(Round).collect();
+    assert_eq!(rounds, expected);
+    for e in ["timeout", "votePresent", "voteVerified", "payloadVerified"] {
+        assert!(events.contains(e), "{e} not in {events:?}");
+    }
+    // the payloads come behind their votes
+    assert!(
+        payloads.len() >= 3 && payloads.iter().all(|n| *n > 100),
+        "{payloads:?}"
+    );
+}

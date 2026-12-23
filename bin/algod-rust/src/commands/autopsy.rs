@@ -21,24 +21,17 @@
 //! `autopsy` subcommand — read cadaver binary trace logs produced by the
 //! agreement service and render a human-readable round-by-round timeline.
 //!
-//! Mirrors go-algorand v4.6.0-stable `agreement/autopsy.go` (which streams
-//! `.cdv.archive` first, then the active `.cdv`, into a per-run analyzer).
-//! This Rust version reuses `algo_agreement::trace::CadaverReader` so the
-//! reader/writer pair stays in sync — see TASK-63 for the writer.
-//!
-//! The acceptance criteria for TASK-64 are:
-//!
-//! 1. Reads a cadaver file produced by the cadaver writer.
-//! 2. Outputs round/period/step timeline in human-readable form, with an
-//!    optional `--json` flag for machine-readable output.
-//! 3. Smoke test: run autopsy against a fixture cadaver and verify the
-//!    rendered output. (See `mod tests` below.)
+//! The files are go's (`agreement/cadaver.go`), so go-algorand's
+//! `tools/debug/coroner` reads them too, and this command reads go's. Like go's
+//! `PrepareAutopsy` it streams `.cdv.archive` first, then the active `.cdv`.
 
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
-use algo_agreement::trace::{CadaverReader, CadaverRecord, PlayerSnapshot};
+use algo_agreement::trace::{
+    action_name, event_name, CadaverReader, CadaverRecord, PlayerSnapshot,
+};
 use anyhow::Context;
 use serde::Serialize;
 
@@ -178,18 +171,28 @@ fn write_text(records: &[CadaverRecord], out: &mut dyn Write) -> io::Result<()> 
                 )?;
                 current_scope = Some(*scope);
             }
-            CadaverRecord::Event(payload) => {
+            CadaverRecord::Event(event) => {
                 writeln!(
                     out,
-                    "{} event: {} bytes",
+                    "{} event {}: {} bytes",
                     fmt_scope(current_scope.as_ref()),
-                    payload.len(),
+                    event_name(event.t),
+                    event.encoded.len(),
                 )?;
             }
-            CadaverRecord::Action(payload) => {
+            CadaverRecord::Action(actions) => {
+                let names: Vec<_> = actions.iter().map(|a| action_name(a.t)).collect();
                 writeln!(
                     out,
-                    "{} action: {} bytes",
+                    "{} actions: {}",
+                    fmt_scope(current_scope.as_ref()),
+                    names.join(", "),
+                )?;
+            }
+            CadaverRecord::EventPayload(payload) | CadaverRecord::PendingPayload(_, payload) => {
+                writeln!(
+                    out,
+                    "{} payload: {} bytes",
                     fmt_scope(current_scope.as_ref()),
                     payload.len(),
                 )?;
@@ -223,7 +226,7 @@ fn fmt_scope(scope: Option<&PlayerSnapshot>) -> String {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum JsonRecord<'a> {
     Meta {
-        num_opened: u32,
+        num_opened: u64,
         version_commit_hash: &'a str,
     },
     Player {
@@ -232,18 +235,47 @@ enum JsonRecord<'a> {
         step: u64,
     },
     Event {
-        round: Option<u64>,
-        period: Option<u64>,
-        step: Option<u64>,
+        #[serde(flatten)]
+        scope: JsonScope,
+        event: String,
         payload_bytes: usize,
     },
     Action {
-        round: Option<u64>,
-        period: Option<u64>,
-        step: Option<u64>,
+        #[serde(flatten)]
+        scope: JsonScope,
+        actions: Vec<JsonAction>,
+    },
+    /// The bytes of a proposal that was not decoded yet; it belongs to the
+    /// next event or player.
+    Payload {
+        #[serde(flatten)]
+        scope: JsonScope,
         payload_bytes: usize,
     },
     EndOfSequence,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonScope {
+    round: Option<u64>,
+    period: Option<u64>,
+    step: Option<u64>,
+}
+
+impl From<Option<PlayerSnapshot>> for JsonScope {
+    fn from(scope: Option<PlayerSnapshot>) -> Self {
+        Self {
+            round: scope.map(|s| s.round.0),
+            period: scope.map(|s| s.period.0),
+            step: scope.map(|s| s.step),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct JsonAction {
+    action: String,
+    payload_bytes: usize,
 }
 
 fn write_json(records: &[CadaverRecord], out: &mut dyn Write) -> io::Result<()> {
@@ -267,18 +299,27 @@ fn write_json(records: &[CadaverRecord], out: &mut dyn Write) -> io::Result<()> 
                     step: scope.step,
                 }
             }
-            CadaverRecord::Event(payload) => JsonRecord::Event {
-                round: current_scope.map(|s| s.round.0),
-                period: current_scope.map(|s| s.period.0),
-                step: current_scope.map(|s| s.step),
-                payload_bytes: payload.len(),
+            CadaverRecord::Event(event) => JsonRecord::Event {
+                scope: current_scope.into(),
+                event: event_name(event.t),
+                payload_bytes: event.encoded.len(),
             },
-            CadaverRecord::Action(payload) => JsonRecord::Action {
-                round: current_scope.map(|s| s.round.0),
-                period: current_scope.map(|s| s.period.0),
-                step: current_scope.map(|s| s.step),
-                payload_bytes: payload.len(),
+            CadaverRecord::Action(actions) => JsonRecord::Action {
+                scope: current_scope.into(),
+                actions: actions
+                    .iter()
+                    .map(|a| JsonAction {
+                        action: action_name(a.t),
+                        payload_bytes: a.encoded.len(),
+                    })
+                    .collect(),
             },
+            CadaverRecord::EventPayload(payload) | CadaverRecord::PendingPayload(_, payload) => {
+                JsonRecord::Payload {
+                    scope: current_scope.into(),
+                    payload_bytes: payload.len(),
+                }
+            }
             CadaverRecord::EndOfSequence => {
                 current_scope = None;
                 JsonRecord::EndOfSequence
@@ -299,18 +340,13 @@ fn write_json(records: &[CadaverRecord], out: &mut dyn Write) -> io::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use algo_agreement::trace::{Cadaver, CadaverConfig, CADAVER_SIZE_MINIMUM};
-    use algo_agreement::Period;
+    use algo_agreement::trace::{Cadaver, CADAVER_SIZE_MINIMUM};
+    use algo_agreement::{
+        Action, Event, EventType, Period, Player, RezeroAction, Step, TimeoutEvent,
+    };
     use algo_types::Round;
-    use serde::{Deserialize, Serialize};
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
-
-    #[derive(Serialize, Deserialize)]
-    struct FixtureEvent {
-        kind: String,
-        value: i64,
-    }
 
     fn unique_dir(label: &str) -> PathBuf {
         let pid = std::process::id();
@@ -323,177 +359,139 @@ mod tests {
         dir
     }
 
-    /// Write a small fixture cadaver: Meta + two scopes, each with an
-    /// event and an action. Returns the path and the temp dir for cleanup.
-    fn write_fixture(label: &str) -> (PathBuf, PathBuf) {
-        let dir = unique_dir(label);
-        let cfg = CadaverConfig {
-            base_directory: dir.clone(),
-            base_filename: "node".into(),
-            file_size_target: CADAVER_SIZE_MINIMUM,
-            version_commit_hash: "fixture-commit".into(),
-        };
-        let active = cfg.active_path();
-        {
-            let mut cad = Cadaver::open(cfg).expect("open cadaver");
-            let scope1 = PlayerSnapshot {
-                round: Round(7),
-                period: Period(0),
-                step: 0,
-            };
-            let scope2 = PlayerSnapshot {
-                round: Round(7),
-                period: Period(1),
-                step: 3,
-            };
-            cad.trace_event(
-                scope1,
-                &FixtureEvent {
-                    kind: "vote".into(),
-                    value: 1,
-                },
-            )
-            .expect("write event 1");
-            cad.trace_actions(
-                scope1,
-                &[FixtureEvent {
-                    kind: "broadcast".into(),
-                    value: 0,
-                }],
-            )
-            .expect("write actions");
-            cad.trace_event(
-                scope2,
-                &FixtureEvent {
-                    kind: "cert".into(),
-                    value: 2,
-                },
-            )
-            .expect("write event 2");
-        }
-        (active, dir)
+    fn open(dir: &Path) -> Cadaver {
+        let cadaver = Cadaver::open(CADAVER_SIZE_MINIMUM, dir, "fixture-commit");
+        cadaver.expect("open cadaver").expect("it is on")
     }
 
-    /// Acceptance-criterion smoke test: render a fixture cadaver and
-    /// diff the plain-text output against a golden string. The exact
-    /// payload byte counts depend on rmp_serde's encoding of
-    /// `FixtureEvent` and the cadaver Meta (which include the version
-    /// hash), so we assert on the structural skeleton (run header,
-    /// player markers, expected entry count + types) rather than
-    /// byte-counted lines that would be brittle to codec changes.
+    /// A timeout at (`round`, `period`, `step`) and a rezero that comes of it.
+    fn trace(cadaver: &mut Cadaver, (round, period, step): (u64, u64, u64)) {
+        let player = Player {
+            round: Round(round),
+            period: Period(period),
+            step: Step(step),
+            ..Player::default()
+        };
+        let event = Event::Timeout(TimeoutEvent {
+            t: EventType::Timeout,
+            ..TimeoutEvent::default()
+        });
+        cadaver.trace_input(&player, &event).expect("write event");
+        let actions = [Action::Rezero(RezeroAction {
+            round: Round(round),
+        })];
+        cadaver.trace_output(&actions).expect("write actions");
+    }
+
+    /// Two scopes in one run, and one in a second.
+    fn write_fixture(label: &str) -> PathBuf {
+        let dir = unique_dir(label);
+        let mut cadaver = open(&dir);
+        trace(&mut cadaver, (7, 0, 1));
+        trace(&mut cadaver, (7, 1, 3));
+        drop(cadaver);
+        trace(&mut open(&dir), (8, 0, 1));
+        dir
+    }
+
+    fn render(dir: &Path, format: AutopsyFormat) -> String {
+        let mut sink: Vec<u8> = Vec::new();
+        render_to(&dir.join("agreement.cdv"), format, &mut sink).expect("render");
+        String::from_utf8(sink).expect("utf-8 output")
+    }
+
     #[test]
     fn render_text_against_fixture_cadaver() {
-        let (cdv_path, dir) = write_fixture("text");
+        let dir = write_fixture("text");
+        assert_eq!(
+            render(&dir, AutopsyFormat::Text),
+            "== run #0 (num_opened=0, version=fixture-commit) ==
+[ R7 P0 S1 ] player
+[ R7 P0 S1 ] event timeout: 47 bytes
+[ R7 P0 S1 ] actions: rezero
+[ R7 P1 S3 ] player
+[ R7 P1 S3 ] event timeout: 47 bytes
+[ R7 P1 S3 ] actions: rezero
+-- end of sequence --
 
-        let mut sink: Vec<u8> = Vec::new();
-        render_to(&cdv_path, AutopsyFormat::Text, &mut sink).expect("render text");
-        let output = String::from_utf8(sink).expect("utf-8 output");
-
-        // Run header is present with the fixture's commit hash.
-        assert!(
-            output.contains("== run #0"),
-            "missing run header in:\n{output}",
+== run #1 (num_opened=0, version=fixture-commit) ==
+[ R8 P0 S1 ] player
+[ R8 P0 S1 ] event timeout: 47 bytes
+[ R8 P0 S1 ] actions: rezero
+"
         );
-        assert!(
-            output.contains("version=fixture-commit"),
-            "missing commit hash in:\n{output}",
-        );
-
-        // Both scopes show up as Player lines in the right order.
-        let r7p0 = output.find("[ R7 P0 S0 ] player").expect("scope1 player");
-        let r7p1 = output.find("[ R7 P1 S3 ] player").expect("scope2 player");
-        assert!(r7p0 < r7p1, "scope1 must precede scope2 in:\n{output}");
-
-        // Event + action lines reference the correct scope. Two events,
-        // one action: that ordering matches the fixture write sequence.
-        let event_lines: Vec<&str> = output.lines().filter(|l| l.contains("event:")).collect();
-        assert_eq!(event_lines.len(), 2, "events: {event_lines:?}");
-        assert!(event_lines[0].starts_with("[ R7 P0 S0 ]"));
-        assert!(event_lines[1].starts_with("[ R7 P1 S3 ]"));
-
-        let action_lines: Vec<&str> = output.lines().filter(|l| l.contains("action:")).collect();
-        assert_eq!(action_lines.len(), 1, "actions: {action_lines:?}");
-        assert!(action_lines[0].starts_with("[ R7 P0 S0 ]"));
-
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// JSON output is parseable, structurally sound, and carries the
-    /// scope info on every event/action.
     #[test]
     fn render_json_against_fixture_cadaver() {
-        let (cdv_path, dir) = write_fixture("json");
-
-        let mut sink: Vec<u8> = Vec::new();
-        render_to(&cdv_path, AutopsyFormat::Json, &mut sink).expect("render json");
-
-        let value: serde_json::Value = serde_json::from_slice(&sink).expect("output is valid JSON");
-        let arr = value.as_array().expect("top-level array");
-
-        // Expect: Meta, Player(scope1), Event, Action, Player(scope2), Event.
-        assert_eq!(arr.len(), 6, "unexpected record count, got: {value:#?}");
-        assert_eq!(arr[0]["kind"], "meta");
-        assert_eq!(arr[0]["version_commit_hash"], "fixture-commit");
-        assert_eq!(arr[1]["kind"], "player");
-        assert_eq!(arr[1]["round"], 7);
-        assert_eq!(arr[1]["period"], 0);
-        assert_eq!(arr[2]["kind"], "event");
-        assert_eq!(arr[2]["round"], 7);
-        assert_eq!(arr[2]["period"], 0);
-        assert_eq!(arr[3]["kind"], "action");
-        assert_eq!(arr[3]["round"], 7);
-        assert_eq!(arr[4]["kind"], "player");
-        assert_eq!(arr[4]["period"], 1);
-        assert_eq!(arr[4]["step"], 3);
-        assert_eq!(arr[5]["kind"], "event");
-        assert_eq!(arr[5]["period"], 1);
-
+        let dir = write_fixture("json");
+        let json = render(&dir, AutopsyFormat::Json);
+        let value: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        let scope = |kind: &str, round: u64, period: u64, step: u64| serde_json::json!({"kind": kind, "round": round, "period": period, "step": step});
+        let mut event = scope("event", 7, 1, 3);
+        event["event"] = "timeout".into();
+        event["payload_bytes"] = 47.into();
+        let mut action = scope("action", 7, 1, 3);
+        action["actions"] = serde_json::json!([{"action": "rezero", "payload_bytes": 8}]);
+        assert_eq!(value[4], scope("player", 7, 1, 3));
+        assert_eq!(value[5], event);
+        assert_eq!(value[6], action);
+        assert_eq!(value[7]["kind"], "end_of_sequence");
+        assert_eq!(value[8]["version_commit_hash"], "fixture-commit");
+        assert_eq!(value.as_array().unwrap().len(), 12);
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// `EndOfSequence` is emitted in plain text when reopening a populated
-    /// cadaver file (cadaver writer behavior). Confirm the renderer
-    /// surfaces it as a delimiter line.
+    /// A rotation starts a file within the same run: the `Meta` there is not a
+    /// new run, and what follows it still belongs to the last player, of which
+    /// the new file says nothing.
     #[test]
-    fn render_text_marks_end_of_sequence_between_runs() {
-        let dir = unique_dir("eos");
-        let cfg = CadaverConfig {
-            base_directory: dir.clone(),
-            base_filename: "node".into(),
-            file_size_target: CADAVER_SIZE_MINIMUM,
-            version_commit_hash: "fixture-commit".into(),
-        };
-        let active = cfg.active_path();
-
-        // Two consecutive sessions on the same file → second open emits
-        // an EndOfSequence boundary plus a fresh Meta.
-        for run in 0..2 {
-            let mut cad = Cadaver::open(cfg.clone()).expect("open cadaver");
-            cad.trace_event(
-                PlayerSnapshot {
-                    round: Round(1 + run),
-                    period: Period(0),
-                    step: 0,
-                },
-                &FixtureEvent {
-                    kind: format!("run-{run}"),
-                    value: run as i64,
-                },
-            )
-            .expect("write event");
+    fn scope_is_kept_across_a_rotation() {
+        let dir = unique_dir("rotation");
+        let mut cadaver = open(&dir);
+        while !dir.join("agreement.cdv.archive").exists() {
+            trace(&mut cadaver, (42, 0, 1));
         }
+        for _ in 0..3 {
+            trace(&mut cadaver, (42, 0, 1));
+        }
+        let text = render(&dir, AutopsyFormat::Text);
+        assert_eq!(text.matches("== run #").count(), 1);
+        assert_eq!(text.matches("-- file rotated (num_opened=1").count(), 1);
+        assert!(!text.contains("-- end of sequence --"));
+        assert!(!text.contains("[      ]"));
 
-        let mut sink: Vec<u8> = Vec::new();
-        render_to(&active, AutopsyFormat::Text, &mut sink).expect("render text");
-        let output = String::from_utf8(sink).expect("utf-8 output");
+        let json: serde_json::Value =
+            serde_json::from_str(&render(&dir, AutopsyFormat::Json)).unwrap();
+        let entries = json.as_array().unwrap();
+        let of = |kind: &'static str| entries.iter().filter(move |e| e["kind"] == kind);
+        assert_eq!((of("meta").count(), of("player").count()), (2, 1));
+        assert!(of("event").chain(of("action")).all(|e| e["round"] == 42));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
-        assert!(
-            output.contains("-- end of sequence --"),
-            "EOS marker missing in:\n{output}",
+    /// The file of a service, with payloads that were not decoded yet, that
+    /// go's own reader has read (`tools/cadaver-oracle`).
+    #[test]
+    fn renders_a_service_cadaver() {
+        let dir = unique_dir("service");
+        let gz = include_bytes!(
+            "../../../../crates/core/algo-agreement/tests/fixtures/cadaver/service.cdv.gz"
         );
-        assert!(output.contains("== run #0"));
-        assert!(output.contains("== run #1"));
-
+        let mut file = File::create(dir.join("agreement.cdv")).unwrap();
+        io::copy(&mut flate2::read::GzDecoder::new(&gz[..]), &mut file).unwrap();
+        let text = render(&dir, AutopsyFormat::Text);
+        assert_eq!(text.matches(" payload: ").count(), 13);
+        assert_eq!(text.matches(" event votePresent: ").count(), 49);
+        assert!(
+            text.contains(" actions: relay, ensure, rezero, assemble"),
+            "{text}"
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&render(&dir, AutopsyFormat::Json)).unwrap();
+        let payloads = json.as_array().unwrap().iter();
+        assert_eq!(payloads.filter(|e| e["kind"] == "payload").count(), 13);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -524,207 +522,6 @@ mod tests {
 
         let inputs = resolve_inputs(&archive).expect("resolve");
         assert_eq!(inputs, vec![archive]);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Regression for the Codex P1 on PR #241: cadaver rotation writes a
-    /// fresh `Meta` mid-run without an `EndOfSequence`, and the writer
-    /// keeps its `prev_round` / `prev_period` across the rotation.
-    /// The renderer must therefore (a) treat the rotation `Meta` as a
-    /// file boundary within the same run (not a new run) and (b)
-    /// preserve `current_scope` across that boundary so post-rotation
-    /// events/actions are still scoped correctly.
-    #[test]
-    fn render_text_keeps_scope_across_mid_run_rotation() {
-        let dir = unique_dir("rotation-text");
-        let cfg = CadaverConfig {
-            base_directory: dir.clone(),
-            base_filename: "node".into(),
-            file_size_target: CADAVER_SIZE_MINIMUM,
-            version_commit_hash: "fixture-commit".into(),
-        };
-        let active = cfg.active_path();
-
-        // Drive the writer past the rotation threshold within a single
-        // open `Cadaver` instance. The fixture event payload is fat
-        // (200-byte string) so a few thousand iterations comfortably
-        // crosses 100KB.
-        let scope = PlayerSnapshot {
-            round: Round(42),
-            period: Period(0),
-            step: 0,
-        };
-        {
-            let mut cad = Cadaver::open(cfg.clone()).expect("open");
-            let big = "x".repeat(200);
-            for i in 0..2000u32 {
-                cad.trace_event(
-                    scope,
-                    &FixtureEvent {
-                        kind: big.clone(),
-                        value: i as i64,
-                    },
-                )
-                .expect("write event");
-                if cad.num_opened() > 1 {
-                    // Push at least a few more events past the rotation
-                    // so the post-rotation file has events without a
-                    // preceding Player (writer's prev_round/prev_period
-                    // weren't reset on rotation).
-                    for j in 0..3u32 {
-                        cad.trace_event(
-                            scope,
-                            &FixtureEvent {
-                                kind: "post".into(),
-                                value: j as i64,
-                            },
-                        )
-                        .expect("write post event");
-                    }
-                    break;
-                }
-            }
-        }
-
-        let mut sink: Vec<u8> = Vec::new();
-        render_to(&active, AutopsyFormat::Text, &mut sink).expect("render text");
-        let output = String::from_utf8(sink).expect("utf-8 output");
-
-        // Single logical run — only one `== run #` header.
-        assert_eq!(
-            output.matches("== run #").count(),
-            1,
-            "rotation must not introduce a second run header in:\n{output}",
-        );
-        // Rotation surfaces as a `-- file rotated --` marker.
-        assert!(
-            output.contains("-- file rotated"),
-            "rotation marker missing in:\n{output}",
-        );
-        // No `-- end of sequence --` marker — that would only fire if
-        // the file was reopened in a fresh process.
-        assert!(
-            !output.contains("-- end of sequence --"),
-            "EOS must not appear for a single-process rotation in:\n{output}",
-        );
-        // Every event line is scoped (no `[      ]` empty scope).
-        let unscoped = output
-            .lines()
-            .filter(|l| l.contains(" event:") || l.contains(" action:"))
-            .filter(|l| l.starts_with("[      ]"))
-            .count();
-        assert_eq!(
-            unscoped, 0,
-            "post-rotation events lost their scope in:\n{output}",
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Same regression for `--json`: JSON event/action records must
-    /// carry their scope across a mid-run rotation.
-    #[test]
-    fn render_json_keeps_scope_across_mid_run_rotation() {
-        let dir = unique_dir("rotation-json");
-        let cfg = CadaverConfig {
-            base_directory: dir.clone(),
-            base_filename: "node".into(),
-            file_size_target: CADAVER_SIZE_MINIMUM,
-            version_commit_hash: "fixture-commit".into(),
-        };
-        let active = cfg.active_path();
-
-        let scope = PlayerSnapshot {
-            round: Round(99),
-            period: Period(2),
-            step: 1,
-        };
-        {
-            let mut cad = Cadaver::open(cfg.clone()).expect("open");
-            let big = "x".repeat(200);
-            for i in 0..2000u32 {
-                cad.trace_event(
-                    scope,
-                    &FixtureEvent {
-                        kind: big.clone(),
-                        value: i as i64,
-                    },
-                )
-                .expect("write event");
-                if cad.num_opened() > 1 {
-                    for j in 0..3u32 {
-                        cad.trace_event(
-                            scope,
-                            &FixtureEvent {
-                                kind: "post".into(),
-                                value: j as i64,
-                            },
-                        )
-                        .expect("write post event");
-                    }
-                    break;
-                }
-            }
-        }
-
-        let mut sink: Vec<u8> = Vec::new();
-        render_to(&active, AutopsyFormat::Json, &mut sink).expect("render json");
-        let value: serde_json::Value = serde_json::from_slice(&sink).expect("output is valid JSON");
-        let arr = value.as_array().expect("top-level array");
-
-        // Find the index of the second `meta` record (the rotation).
-        let meta_indices: Vec<usize> = arr
-            .iter()
-            .enumerate()
-            .filter_map(|(i, v)| if v["kind"] == "meta" { Some(i) } else { None })
-            .collect();
-        assert!(
-            meta_indices.len() >= 2,
-            "expected at least one rotation meta in JSON output: {value:#?}",
-        );
-
-        // Every event/action record after the rotation meta must still
-        // carry the scope (round/period/step != null).
-        for record in &arr[meta_indices[1]..] {
-            let kind = record["kind"].as_str().unwrap_or("");
-            if kind == "event" || kind == "action" {
-                assert!(
-                    !record["round"].is_null(),
-                    "post-rotation {kind} lost round: {record:?}",
-                );
-                assert!(
-                    !record["period"].is_null(),
-                    "post-rotation {kind} lost period: {record:?}",
-                );
-                assert!(
-                    !record["step"].is_null(),
-                    "post-rotation {kind} lost step: {record:?}",
-                );
-                assert_eq!(record["round"], 99);
-                assert_eq!(record["period"], 2);
-                assert_eq!(record["step"], 1);
-            }
-        }
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// Missing file is reported as an error rather than silently
-    /// producing empty output.
-    #[test]
-    fn missing_cadaver_file_produces_error() {
-        let dir = unique_dir("missing");
-        let nonexistent = dir.join("does-not-exist.cdv");
-
-        let mut sink: Vec<u8> = Vec::new();
-        let err = render_to(&nonexistent, AutopsyFormat::Text, &mut sink)
-            .expect_err("missing file must surface an error");
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("no cadaver files found") || msg.contains("does-not-exist"),
-            "unhelpful error: {msg}",
-        );
 
         let _ = fs::remove_dir_all(&dir);
     }

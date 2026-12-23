@@ -36,12 +36,14 @@
 package agreement
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math/rand"
 	"os"
+	"slices"
 	"sort"
 	"testing"
 	"time"
@@ -94,6 +96,14 @@ type plStep struct {
 	// Fail is "err", "cancelled" or "proto".
 	Fail string `json:"fail,omitempty"`
 	Ver  string `json:"ver"`
+
+	// Def: the payload arrives undecoded, as from the network.
+	Def bool `json:"def,omitempty"`
+	// H is the message's handle: 0 of a peer, 1 the one go gives a payload it
+	// held back, 2 none, as of the node's own messages.
+	H int `json:"h,omitempty"`
+	// Cdv is a hash of what go wrote to the cadaver for the step.
+	Cdv string `json:"cdv"`
 
 	State   string   `json:"state"`
 	Actions []string `json:"acts,omitempty"`
@@ -182,8 +192,8 @@ func (g *plGen) message(m message, t actionType) string {
 func (g *plGen) action(a action) string {
 	switch a := a.(type) {
 	case cryptoAction:
-		return fmt.Sprintf("%v r%d p%d s%d pin=%v task=%d %s", a.T, a.Round, a.Period, a.Step, a.Pinned,
-			a.TaskIndex, g.message(a.M, a.T))
+		return fmt.Sprintf("%v r%d p%d s%d pin=%v task=%d h=%v %s", a.T, a.Round, a.Period, a.Step, a.Pinned,
+			a.TaskIndex, a.M.messageHandle != nil, g.message(a.M, a.T))
 	case networkAction:
 		s := fmt.Sprintf("%v %s h=%v", a.T, a.Tag, a.h != nil)
 		if a.Err != nil {
@@ -346,6 +356,7 @@ func (g *plGen) next(pl player, queue *[]plStep) plStep {
 		if v.St == uint64(propose) && g.rng.Intn(3) > 0 {
 			tail := v.Prop
 			s.Tail = &tail
+			s.Def = g.rng.Intn(3) == 0
 		}
 	case k < 50: // a vote whose verification was not asked for just now
 		v := g.newVote(pl)
@@ -355,7 +366,7 @@ func (g *plGen) next(pl player, queue *[]plStep) plStep {
 		}
 	case k < 62:
 		r, _ := g.near(pl.Round, 0)
-		s = plStep{Op: "payload", Prop: int(r-plBase)*plPerRound + g.rng.Intn(plPerRound)}
+		s = plStep{Op: "payload", Prop: int(r-plBase)*plPerRound + g.rng.Intn(plPerRound), Def: g.rng.Intn(3) == 0}
 	case k < 72:
 		s = g.newBundle(pl)
 	case k < 90:
@@ -389,13 +400,20 @@ func (g *plGen) event(s *plStep) event {
 		view.Err = makeSerErrStr("no version")
 	}
 	e := messageEvent{Proto: view}
-	e.Input.messageHandle = "h"
+	handle := []MessageHandle{"h", 0, nil}[s.H]
+	e.Input.messageHandle = handle
 	if s.Fail == "err" || s.Fail == "cancelled" {
 		e.Err = makeSerErrStr("it failed")
 		e.Cancelled = s.Fail == "cancelled"
 	}
 	payload := func(i int) message {
-		return message{messageHandle: "h", UnauthenticatedProposal: g.props[i].u()}
+		up := g.props[i].u()
+		if s.Def {
+			up = unauthenticatedProposal{OriginalPeriod: up.OriginalPeriod, OriginalProposer: up.OriginalProposer,
+				Block:           bookkeeping.Block{BlockHeader: bookkeeping.BlockHeader{Round: up.Round()}},
+				deferredPayload: protocol.Encode(&transmittedPayload{unauthenticatedProposal: up})}
+		}
+		return message{messageHandle: handle, UnauthenticatedProposal: up}
 	}
 	switch s.Op {
 	case "vote":
@@ -449,6 +467,25 @@ func (g *plGen) event(s *plStep) event {
 	return e
 }
 
+type plSink struct{ bytes.Buffer }
+
+func (*plSink) Close() error { return nil }
+
+// plSorted puts the votes go took from a map in order.
+func plSorted(acts []action) []action {
+	acts = slices.Clone(acts)
+	for i, a := range acts {
+		if n, ok := a.(networkAction); ok && n.T == broadcastVotes {
+			n.UnauthenticatedVotes = slices.Clone(n.UnauthenticatedVotes)
+			slices.SortFunc(n.UnauthenticatedVotes, func(a, b unauthenticatedVote) int {
+				return bytes.Compare(protocol.Encode(&a), protocol.Encode(&b))
+			})
+			acts[i] = n
+		}
+	}
+	return acts
+}
+
 func (g *plGen) run() plRun {
 	versions := []protocol.ConsensusVersion{protocol.ConsensusV37, protocol.ConsensusV39,
 		protocol.ConsensusCurrentVersion, protocol.ConsensusFuture}
@@ -467,26 +504,42 @@ func (g *plGen) run() plRun {
 	log := logging.NewLogger()
 	log.SetOutput(io.Discard)
 	tr := &tracer{log: serviceLogger{log}}
+	var cdv plSink
+	c := cadaver{overrideSetup: true, out: &cadaverHandle{WriteCloser: &cdv}}
 	for len(out.Steps) < plSteps && pl.Round < plBase+plRounds-1 && pl.Period <= plMaxPeriod {
 		s := g.next(pl, &queue)
 		e := g.event(&s)
 		var acts []action
 		panicked := func() (p bool) {
 			defer func() { p = recover() != nil }()
+			cdv.Reset()
+			c.traceInput(pl.Round, pl.Period, pl, e)
+			before := pl
 			pl, acts = router.submitTop(tr, pl, e)
+			c.traceOutput(before.Round, before.Period, before, plSorted(acts))
 			return
 		}()
 		if panicked { // an impossible history, such as two values over a threshold
 			break
 		}
 		s.State = plState(pl)
+		s.Cdv = plHash(cdv.Bytes())
 		for _, a := range acts {
 			s.Actions = append(s.Actions, g.action(a))
 			c, ok := a.(cryptoAction)
 			if !ok {
 				continue
 			}
-			follow := plStep{Task: c.TaskIndex}
+			follow := plStep{Task: c.TaskIndex, H: 2}
+			switch c.M.messageHandle {
+			case "h":
+				follow.H = 0
+			case 0:
+				follow.H = 1
+			}
+			if g.rng.Intn(12) == 0 {
+				follow.H = 2
+			}
 			switch c.T {
 			case verifyVote:
 				follow.Op, follow.Vote = "voted", s.Vote
@@ -494,7 +547,7 @@ func (g *plGen) run() plRun {
 				follow.Op = "payloaded"
 				follow.Prop = g.index[c.M.UnauthenticatedProposal.value()]
 			case verifyBundle:
-				follow = plStep{Op: "bundled", Vote: s.Vote, Votes: s.Votes, Equi: s.Equi}
+				follow.Op, follow.Vote, follow.Votes, follow.Equi = "bundled", s.Vote, s.Votes, s.Equi
 			}
 			queue = append(queue, follow)
 		}

@@ -1339,22 +1339,13 @@ static BASE_LOGGER_DEBUG_LEVEL: VersionedDefault<u32> =
 /// Go: `CadaverSizeTarget uint64` `version[0]:"1073741824" version[24]:"0"`
 /// (`localTemplate.go:82-83`). `0` disables cadaver tracing entirely (go's
 /// `agreement/trace.go:84-85` `makeTracer`'s `fileSizeTarget == 0` branch).
-/// [`crate::trace`] --- see `algo_agreement::trace::resolve_cadaver_config`
-/// for the real conversion into a [`CadaverConfig`]-shaped writer
-/// configuration (that function lives in `algo-agreement` since
-/// [`CadaverConfig`] is defined there, not in this crate).
-///
-/// [`CadaverConfig`]: https://docs.rs/algo-agreement (see
-/// `algo_agreement::trace::CadaverConfig`)
+/// Read by `algo_agreement::trace::Cadaver::open`.
 static CADAVER_SIZE_TARGET: VersionedDefault<u64> =
     VersionedDefault::new(&[(0, || 1_073_741_824), (24, || 0)]);
 
 /// Go: `CadaverDirectory string` `version[27]:""` (`localTemplate.go:86`).
-/// Empty string means "use the fallback directory" — go falls back to
-/// `ColdDataDir` (`agreement/service.go:111-114`), which algod-rust doesn't
-/// have (see [`CATCHPOINT_DIR`]'s doc comment for that architectural
-/// non-goal); the caller-supplied default directory in
-/// `resolve_cadaver_config` stands in for it instead.
+/// Empty means `ColdDataDir`, or the data directory when that is empty too
+/// (`agreement/service.go:111-114`, `agreement/cadaver.go` `filename`).
 static CADAVER_DIRECTORY: VersionedDefault<String> =
     VersionedDefault::new(&[(27, || String::new())]);
 
@@ -3130,8 +3121,7 @@ pub struct Local {
     pub base_logger_debug_level: u32,
 
     /// Go: `CadaverSizeTarget`. `0` disables cadaver tracing. See
-    /// [`CADAVER_SIZE_TARGET`]'s doc comment and
-    /// `algo_agreement::trace::resolve_cadaver_config`.
+    /// [`CADAVER_SIZE_TARGET`]'s doc comment.
     #[serde(rename = "CadaverSizeTarget", default = "default_cadaver_size_target")]
     pub cadaver_size_target: u64,
 

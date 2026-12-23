@@ -1,0 +1,197 @@
+// Copyright (C) 2019-2026 Algorand Foundation Ltd.
+// Modifications Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// algod-rust is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// algod-rust is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with algod-rust.  If not, see <https://www.gnu.org/licenses/>.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// This file is NOT part of any Go module here: tools/cadaver-oracle/run.sh
+// copies it into the pinned go-algorand checkout's agreement package, as
+// zz_cadaver_oracle_test.go, and runs it there. Issue #2907.
+//
+// TestCadaverFiles drives go's tracer over a file: it fills it until it is
+// rotated, opens it again as a restarted node does, and asks for sizes and a
+// directory go refuses. It writes the hash of each file, or go's error, to
+// CADAVER_OUT; crates/core/algo-agreement/tests/cadaver_oracle_test.rs repeats
+// the steps.
+//
+// TestCadaverRead reads the file CADAVER_IN, which algod-rust's service wrote,
+// with go's own reader (that of tools/debug/coroner), writes what it read with
+// go's writer, and requires the same bytes. It adds what the file holds to
+// CADAVER_OUT.
+//
+// The bytes of each kind of event, action and player are compared by
+// tools/player-oracle.
+
+package agreement
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/algorand/go-algorand/config"
+	"github.com/algorand/go-algorand/logging"
+	"github.com/algorand/go-algorand/protocol"
+)
+
+type cdRow struct {
+	Name string `json:"name"`
+	// Size is the size target.
+	Size  uint64            `json:"size,omitempty"`
+	Err   string            `json:"err,omitempty"`
+	Files map[string]string `json:"files,omitempty"`
+	Sizes map[string]int    `json:"sizes,omitempty"`
+	// Commit is the VersionCommitHash of this build of go.
+	Commit string         `json:"commit,omitempty"`
+	Counts map[string]int `json:"counts,omitempty"`
+}
+
+func cdRowOut(t *testing.T, r cdRow) {
+	f, err := os.OpenFile(os.Getenv("CADAVER_OUT"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	require.NoError(t, err)
+	defer f.Close()
+	b, err := json.Marshal(r)
+	require.NoError(t, err)
+	_, err = f.Write(append(b, '\n'))
+	require.NoError(t, err)
+}
+
+func cdOpen(size uint64, dir string) (*tracer, error) {
+	log := logging.NewLogger()
+	log.SetOutput(io.Discard)
+	return makeTracer(serviceLogger{log}, defaultCadaverName, size, dir, false, false)
+}
+
+func cdSteps(tr *tracer, from, to int) {
+	for i := from; i < to; i++ {
+		p := player{Round: round(100 + i/50), Period: period(i / 25 % 2), Step: soft}
+		e := timeoutEvent{T: timeout, RandomEntropy: uint64(i) << 40, Round: p.Round,
+			Proto: ConsensusVersionView{Version: protocol.ConsensusV41}}
+		tr.traceInput(p.Round, p.Period, p, e)
+		tr.traceOutput(p.Round, p.Period, p, []action{rezeroAction{Round: p.Round}})
+	}
+}
+
+func cdFiles(t *testing.T, dir string, r *cdRow) {
+	r.Files, r.Sizes = map[string]string{}, map[string]int{}
+	r.Commit = config.GetCurrentVersion().CommitHash
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	for _, e := range entries {
+		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		require.NoError(t, err)
+		sum := sha256.Sum256(b)
+		r.Files[e.Name()], r.Sizes[e.Name()] = hex.EncodeToString(sum[:]), len(b)
+	}
+}
+
+func TestCadaverFiles(t *testing.T) {
+	const size = cadaverSizeMinimum
+	dir := t.TempDir()
+	tr, err := cdOpen(size, dir)
+	require.NoError(t, err)
+	for _, s := range []struct {
+		name     string
+		from, to int
+	}{{"filling", 0, 400}, {"rotated", 400, 1000}, {"rotated twice", 1000, 1600}} {
+		cdSteps(tr, s.from, s.to)
+		r := cdRow{Name: s.name, Size: size}
+		cdFiles(t, dir, &r)
+		cdRowOut(t, r)
+	}
+	tr.out.Close()
+	tr, err = cdOpen(size, dir)
+	require.NoError(t, err)
+	cdSteps(tr, 1600, 1610)
+	r := cdRow{Name: "restarted", Size: size}
+	cdFiles(t, dir, &r)
+	cdRowOut(t, r)
+
+	for _, size := range []uint64{1, cadaverSizeMinimum - 1, math.MaxInt64 + 1, math.MaxUint64} {
+		_, err := cdOpen(size, dir)
+		require.Error(t, err)
+		cdRowOut(t, cdRow{Name: "refused", Size: size, Err: err.Error()})
+	}
+	_, err = cdOpen(cadaverSizeMinimum, filepath.Join(dir, "missing"))
+	require.Error(t, err)
+	cdRowOut(t, cdRow{Name: "missing", Size: size, Err: strings.ReplaceAll(err.Error(), dir, "DIR")})
+	off := t.TempDir()
+	tr, err = cdOpen(0, off)
+	require.NoError(t, err)
+	cdSteps(tr, 0, 3)
+	r = cdRow{Name: "off"}
+	cdFiles(t, off, &r)
+	cdRowOut(t, r)
+}
+
+type cdSink struct{ bytes.Buffer }
+
+func (*cdSink) Close() error { return nil }
+
+func TestCadaverRead(t *testing.T) {
+	name := os.Getenv("CADAVER_IN")
+	in, err := os.ReadFile(name)
+	require.NoError(t, err)
+	runs := -1
+	var readErr error
+	a, err := PrepareAutopsy(name, func(int, AutopsyBounds) {}, func(n int, err error) { runs, readErr = n, err })
+	require.NoError(t, err)
+
+	var out cdSink
+	r := cdRow{Name: "service", Counts: map[string]int{}}
+	c := cadaver{overrideSetup: true, out: &cadaverHandle{WriteCloser: &out}}
+	for cdv := range a.cdvs {
+		first := true
+		for tr := range cdv {
+			if first {
+				first = false
+				protocol.EncodeStream(c.out, cadaverMetaEntry)
+				protocol.EncodeStream(c.out, tr.m)
+				r.Commit = tr.m.VersionCommitHash
+			}
+			r.Counts["player"]++
+			for pair := range tr.p {
+				c.traceInput(tr.x.Round, tr.x.Period, tr.x, pair.e)
+				r.Counts[pair.e.t().String()]++
+				if me, ok := pair.e.(messageEvent); ok {
+					if up := me.receivedPayload(); up != nil && up.deferredPayload != nil {
+						r.Counts["payload"]++
+					}
+				}
+				if pair.aok {
+					c.traceOutput(tr.x.Round, tr.x.Period, tr.x, pair.a)
+				}
+				for _, a := range pair.a {
+					r.Counts[a.t().String()]++
+				}
+			}
+		}
+	}
+	require.NoError(t, readErr)
+	require.Equal(t, 1, runs)
+	require.True(t, bytes.Equal(in, out.Bytes()), "%d bytes read, %d written", len(in), out.Len())
+	cdRowOut(t, r)
+}

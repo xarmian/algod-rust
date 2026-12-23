@@ -23,12 +23,15 @@
 //! content, after each event. Issue #2875.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::sync::Arc;
 use std::time::Duration;
 
-use algo_agreement::codec::{decode_compound_message, encode_bundle, encode_vote};
+use algo_agreement::codec::{
+    decode_compound_message, encode_bundle, encode_unauthenticated_proposal, encode_vote,
+};
 use algo_agreement::test_support::setup_p;
+use algo_agreement::trace::Cadaver;
 use algo_agreement::*;
 use algo_types::{consensus_params_for_version, Address, Round};
 use flate2::read::GzDecoder;
@@ -61,6 +64,9 @@ struct GoStep {
     rand: u64,
     fail: String,
     ver: String,
+    def: bool,
+    h: u8,
+    cdv: String,
     state: String,
     acts: Vec<String>,
 }
@@ -75,6 +81,14 @@ struct GoRun {
 struct Proposals {
     all: Vec<UnauthenticatedProposal>,
     index: HashMap<ProposalValue, usize>,
+}
+
+fn handle(h: u8) -> MessageHandle {
+    match h {
+        0 => Some(Arc::new("h")),
+        1 => Some(Arc::new(0)),
+        _ => None,
+    }
 }
 
 fn hash(bytes: &[u8]) -> String {
@@ -115,10 +129,21 @@ impl Proposals {
         }
     }
 
-    fn payload(&self, i: usize) -> InternalMessage {
+    fn payload(&self, i: usize, s: &GoStep) -> InternalMessage {
+        let mut proposal = self.all[i].clone();
+        if s.def {
+            let mut stub = UnauthenticatedProposal {
+                original_period: proposal.original_period,
+                original_proposer: proposal.original_proposer,
+                deferred_payload: Some(encode_unauthenticated_proposal(&proposal).into()),
+                ..UnauthenticatedProposal::default()
+            };
+            stub.block.round = proposal.round();
+            proposal = stub;
+        }
         InternalMessage {
-            message_handle: Some(Arc::new("h")),
-            unauthenticated_proposal: self.all[i].clone(),
+            message_handle: handle(s.h),
+            unauthenticated_proposal: proposal,
             ..InternalMessage::default()
         }
     }
@@ -135,7 +160,7 @@ impl Proposals {
                 .then(|| SerializableError::new("it failed")),
             ..MessageEvent::default()
         };
-        e.input.message_handle = Some(Arc::new("h"));
+        e.input.message_handle = handle(s.h);
         let vote = s.vote.as_ref().map(|v| self.vote(v));
         let timeout = |t| {
             Event::Timeout(TimeoutEvent {
@@ -152,7 +177,7 @@ impl Proposals {
                 e.tail = s.tail.map(|i| {
                     Box::new(MessageEvent {
                         t: EventType::PayloadPresent,
-                        input: self.payload(i),
+                        input: self.payload(i, s),
                         proto,
                         ..MessageEvent::default()
                     })
@@ -168,7 +193,7 @@ impl Proposals {
             }
             "payload" | "payloaded" => {
                 e.t = EventType::PayloadPresent;
-                e.input = self.payload(s.prop);
+                e.input = self.payload(s.prop, s);
                 if s.op == "payloaded" {
                     e.t = EventType::PayloadVerified;
                     e.input.proposal = e.err.is_none().then(|| Proposal {
@@ -228,8 +253,14 @@ impl Proposals {
                     _ => hash(&encode_bundle(&c.m.unauthenticated_bundle)),
                 };
                 format!(
-                    "{} r{} p{} s{} pin={} task={} {m}",
-                    c.t, c.round.0, c.period.0, c.step.0, c.pinned, c.task_index
+                    "{} r{} p{} s{} pin={} task={} h={} {m}",
+                    c.t,
+                    c.round.0,
+                    c.period.0,
+                    c.step.0,
+                    c.pinned,
+                    c.task_index,
+                    c.m.message_handle.is_some()
                 )
             }
             Action::Network(n) => {
@@ -301,6 +332,54 @@ impl Proposals {
     }
 }
 
+/// The bytes the cadaver at `path` got since the last call.
+struct Cdv {
+    path: std::path::PathBuf,
+    cadaver: Cadaver,
+    file: std::fs::File,
+}
+
+impl Cdv {
+    fn new(run: usize) -> Self {
+        let dir = std::env::temp_dir().join(format!("algo-player-cdv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agreement.cdv");
+        let _ = std::fs::remove_file(&path);
+        let cadaver = Cadaver::open(1 << 40, &dir, "").unwrap().unwrap();
+        let mut cdv = Self {
+            file: std::fs::File::open(&path).unwrap(),
+            path,
+            cadaver,
+        };
+        assert!(!cdv.written().is_empty(), "run {run}: no metadata");
+        cdv
+    }
+
+    fn written(&mut self) -> Vec<u8> {
+        let mut b = Vec::new();
+        self.file.read_to_end(&mut b).unwrap();
+        b
+    }
+
+    /// go takes the votes of a `broadcastVotes` from a map; the oracle sorted
+    /// them.
+    fn output(&mut self, actions: &[Action]) {
+        let mut actions = actions.to_vec();
+        for a in &mut actions {
+            if let Action::Network(n) = a {
+                n.unauthenticated_votes.sort_by_key(encode_vote);
+            }
+        }
+        self.cadaver.trace_output(&actions).unwrap();
+    }
+}
+
+impl Drop for Cdv {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.path.parent().unwrap());
+    }
+}
+
 fn state(p: &Player) -> String {
     format!(
         "r{} p{} s{} last={} nap={} deadline={}/{} fast={} filter={}",
@@ -339,20 +418,27 @@ fn player_does_what_go_does() {
         let [round, period, step] = run.start;
         let (mut player, _, _) = setup_p(Round(round), Period(period), Step(step), &params);
         let mut router = RootRouter::new(&player);
+        let mut cdv = Cdv::new(n);
         for (i, s) in run.steps.iter().enumerate() {
             let params = consensus_params_for_version(&s.ver).unwrap();
-            let (p, actions) = router.submit_top(player, proposals.event(s), &params, None);
+            let event = proposals.event(s);
+            cdv.cadaver.trace_input(&player, &event).unwrap();
+            let (p, actions) = router.submit_top(player, event, &params, None);
+            cdv.output(&actions);
+            let written = cdv.written();
             player = p;
             steps += 1;
             let got: Vec<_> = actions.iter().map(|a| proposals.action(a)).collect();
-            if state(&player) != s.state || got != s.acts {
+            if state(&player) != s.state || got != s.acts || hash(&written) != s.cdv {
                 wrong.push(format!(
-                    "run {n} step {i} {} {}:\n  go   {}\n       {:?}\n  rust {}\n       {got:?}",
+                    "run {n} step {i} {} {}:\n  go   {}\n       {:?}\n  rust {}\n       {got:?}\n  cadaver same={} {}",
                     s.op,
                     s.fail,
                     s.state,
                     s.acts,
-                    state(&player)
+                    state(&player),
+                    hash(&written) == s.cdv,
+                    hex::encode(&written)
                 ));
                 break;
             }

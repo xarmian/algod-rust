@@ -565,6 +565,10 @@ pub fn verify_pipelined_payload_action(
     let msg = MessageEvent {
         t: crate::events::EventType::PayloadPresent,
         input: crate::events::InternalMessage {
+            // go's `messageHandle: 0`: no peer, but not the node's own
+            // proposal either, which has none and is relayed once verified.
+            message_handle: Some(std::sync::Arc::new(0u64)),
+            tag: PROPOSAL_PAYLOAD_TAG.to_string(),
             unauthenticated_proposal: e.unauthenticated_payload.clone(),
             ..crate::events::InternalMessage::default()
         },
