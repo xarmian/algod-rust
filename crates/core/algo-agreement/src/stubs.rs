@@ -350,14 +350,6 @@ impl LedgerReader for StubLedger {
         Ok(self.consensus_ver.clone())
     }
 
-    fn wait_for_round(&self, round: Round) -> Result<(), LedgerError> {
-        if round.0 < self.next_rnd.0 {
-            Ok(())
-        } else {
-            Err(LedgerError::RoundNotAvailable(round))
-        }
-    }
-
     fn round_notify(&self, round: Round) -> crossbeam_channel::Receiver<Round> {
         // If the round is already available, return an immediately-ready channel.
         if round.0 < self.next_rnd.0 {
@@ -875,17 +867,6 @@ mod tests {
         let ledger = StubLedger::new(v41_params(), Round(1));
         let ver = ledger.consensus_version(Round(1)).unwrap();
         assert_eq!(ver, algo_types::CONSENSUS_V41);
-    }
-
-    #[test]
-    fn stub_ledger_wait_for_round() {
-        let ledger = StubLedger::new(v41_params(), Round(10));
-        // Rounds before next_round should succeed
-        assert!(ledger.wait_for_round(Round(5)).is_ok());
-        assert!(ledger.wait_for_round(Round(9)).is_ok());
-        // Round at or after next_round should fail
-        assert!(ledger.wait_for_round(Round(10)).is_err());
-        assert!(ledger.wait_for_round(Round(100)).is_err());
     }
 
     #[test]

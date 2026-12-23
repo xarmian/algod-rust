@@ -386,14 +386,6 @@ impl LedgerReader for TestLedger {
         }
     }
 
-    fn wait_for_round(&self, round: Round) -> Result<(), LedgerError> {
-        if round.0 < self.state.lock().unwrap().next_rnd.0 {
-            Ok(())
-        } else {
-            Err(LedgerError::RoundNotAvailable(round))
-        }
-    }
-
     fn round_notify(&self, round: Round) -> crossbeam_channel::Receiver<Round> {
         let mut s = self.state.lock().unwrap();
         if round.0 < s.next_rnd.0 {

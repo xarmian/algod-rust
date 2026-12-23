@@ -257,8 +257,8 @@ impl AgreementLedgerBridge {
     ///
     /// This is suitable for the catchup service's own bridge: it shares the
     /// same `round_advanced` condvar as the agreement bridge so that blocks
-    /// committed by the catchup service wake any agreement threads blocked in
-    /// `wait_for_round` or `round_notify`.
+    /// committed by the catchup service wake any agreement threads that wait
+    /// for a round (`round_notify`).
     pub fn new_with_advancer_and_condvar(
         ledger: Arc<Mutex<SqliteLedger>>,
         network_advancer: Arc<dyn NetworkAdvancer>,
@@ -710,39 +710,6 @@ impl LedgerReader for AgreementLedgerBridge {
         }
     }
 
-    fn wait_for_round(&self, round: Round) -> Result<(), LedgerError> {
-        const TIMEOUT: Duration = Duration::from_secs(300); // 5 minutes max wait
-
-        let mut ledger = self
-            .ledger
-            .lock()
-            .map_err(|e| LedgerError::Other(format!("ledger lock poisoned: {e}")))?;
-
-        // Use condvar-based waiting instead of polling.
-        // The condvar is notified by ensure_block when a new block is committed.
-        let deadline = std::time::Instant::now() + TIMEOUT;
-        while ledger.current_round().0 < round.0 {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(LedgerError::Other(format!(
-                    "timed out waiting for round {round}"
-                )));
-            }
-            let (guard, result) = self
-                .round_advanced
-                .wait_timeout(ledger, remaining)
-                .map_err(|e| LedgerError::Other(format!("ledger lock poisoned: {e}")))?;
-            ledger = guard;
-            if result.timed_out() && ledger.current_round().0 < round.0 {
-                return Err(LedgerError::Other(format!(
-                    "timed out waiting for round {round}"
-                )));
-            }
-        }
-
-        Ok(())
-    }
-
     fn round_notify(&self, round: Round) -> crossbeam_channel::Receiver<Round> {
         // Check if the round is already available.
         {
@@ -982,7 +949,7 @@ impl LedgerWriter for AgreementLedgerBridge {
                         );
                     }
 
-                    // Notify any threads waiting in wait_for_round.
+                    // Notify the threads that wait for a round (`round_notify`).
                     self.round_advanced.notify_all();
 
                     // Let the network know that we've made some progress.
@@ -1645,7 +1612,7 @@ mod tests {
     /// passed in, not mint a fresh one — this is what lets a pause/resume
     /// cycle (issue #940) rebuild the agreement bridge without breaking
     /// sibling threads still waiting on the original condvar via
-    /// `wait_for_round`/`round_notify`.
+    /// `round_notify`.
     #[test]
     fn new_with_catchup_and_condvar_reuses_the_given_condvar() {
         let ledger = Arc::new(Mutex::new(SqliteLedger::open_in_memory().unwrap()));

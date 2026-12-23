@@ -502,6 +502,50 @@ fn assembled_block_drops_an_injected_unapplyable_group_and_carries_apply_data() 
     );
 }
 
+/// Groups that fail are dropped one by one; from the eighth pass on, the one
+/// that fails and all that follow it.
+#[test]
+fn assembly_drops_a_long_run_of_failing_groups() {
+    let a = key(1);
+    let b = key(2);
+    let c = key(6);
+    let accounts = [(a.0, funded(50_000_000)), (c.0, holder(5_000_000))];
+    // `c` holds an asset, so that it cannot be closed.
+    let unapplyable = |n: u64| {
+        let mut close = base_txn(c.0, TxnType::Pay);
+        close.close_remainder_to = a.0;
+        close.fee = 1_000 + n;
+        sign(close, &c.1)
+    };
+    let new_evaluator = || {
+        let (ledger, _pool) = fixture(&accounts, &[(c.0, 77)]);
+        PoolLedgerAdapter::new(ledger)
+            .start_simple_evaluator(genesis_header(), 0, 0)
+            .expect("start_evaluator")
+    };
+
+    for (failing, kept, passes) in [(7, 2, 8), (8, 1, 9), (9, 1, 9)] {
+        let mut eval = new_evaluator();
+        let payments = [200_000, 200_001].map(|amount| pay(&a, b.0, amount, None));
+        eval.transaction_group(&payments[..1]).expect("a payment");
+        for n in 0..failing {
+            eval.admit_group_apply_path_only_for_test(&[unapplyable(n)]);
+        }
+        eval.admit_group_apply_path_only_for_test(&payments[1..]);
+        let block = eval.generate_block(&[]).expect("generate_block");
+        let amounts: Vec<u64> = block.payset.iter().map(|s| s.txn.amount).collect();
+        assert_eq!(amounts, [200_000, 200_001][..kept], "{failing}");
+        assert_eq!(block.fees_collected, 1_000 * kept as u64, "{failing}");
+        assert_eq!(eval.exec.as_ref().unwrap().last_passes, passes, "{failing}");
+    }
+
+    let mut eval = new_evaluator();
+    eval.admit_group_apply_path_only_for_test(&[unapplyable(0)]);
+    let block = eval.generate_block(&[]).expect("generate_block");
+    assert!(block.payset.is_empty());
+    assert_eq!(block.fees_collected, 0);
+}
+
 /// go's `TransactionGroup` encodes a member after it applied it: a group that
 /// fails is reported for its failure when the block has no space for it
 /// either, unless a member before the failing one does not fit.

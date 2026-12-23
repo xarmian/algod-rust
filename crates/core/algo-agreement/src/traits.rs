@@ -296,8 +296,8 @@ pub trait BlockFactory {
 pub trait LedgerWriter {
     /// Adds a block along with its authenticating certificate to the ledger.
     ///
-    /// Does not wait until the block is written to disk; use
-    /// `LedgerReader::wait_for_round` for that.
+    /// Does not wait until the block is written to disk; see
+    /// `LedgerReader::round_notify`.
     fn ensure_block(&self, block: &Block, cert: &Certificate);
 
     /// Optimized version of `ensure_block` that works on a `ValidatedBlock`.
@@ -305,7 +305,7 @@ pub trait LedgerWriter {
 
     /// Signals the ledger to attempt to fetch a block matching the given
     /// certificate. Does not wait for the block to be written to disk;
-    /// use `LedgerReader::wait_for_round` for that.
+    /// see `LedgerReader::round_notify`.
     ///
     /// Mirrors Go's `EnsureDigest(Certificate, *AsyncVoteVerifier)`.
     fn ensure_digest(&self, cert: &Certificate, verifier: &AsyncVoteVerifier);

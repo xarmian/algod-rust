@@ -2033,10 +2033,6 @@ impl<L: LedgerReader + Send + Sync + 'static> LedgerReader for LedgerReaderRef<L
         self.0.consensus_version(round)
     }
 
-    fn wait_for_round(&self, round: Round) -> Result<(), crate::ledger_reader::LedgerError> {
-        self.0.wait_for_round(round)
-    }
-
     fn round_notify(&self, round: Round) -> crossbeam_channel::Receiver<Round> {
         self.0.round_notify(round)
     }

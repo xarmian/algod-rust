@@ -3621,31 +3621,8 @@ impl SimpleBlockEvaluator {
                     }
                 }
                 Err(ScratchFailure::Txn { index, error }) => {
-                    let pos = groups
-                        .iter()
-                        .position(|g| index >= g.start && index < g.start + g.len);
-                    let Some(pos) = pos else {
-                        warn!(index, error = %error, "block assembly: unattributable failure; bisecting");
-                        if !bisected {
-                            match self.bisect_prefix(
-                                &template,
-                                &mut pristine,
-                                &mut groups,
-                                &mut passes,
-                            )? {
-                                true => {
-                                    bisected = true;
-                                    continue;
-                                }
-                                false => {
-                                    algo_ledger::proposal_eval::count_scratch_failure();
-                                    break self.empty_payset_parts();
-                                }
-                            }
-                        }
-                        algo_ledger::proposal_eval::count_scratch_failure();
-                        break self.empty_payset_parts();
-                    };
+                    // The groups cover the payset.
+                    let pos = groups.partition_point(|g| g.start + g.len <= index);
                     warn!(index, error = %error, "block assembly: dropping group that fails evaluation");
                     if passes >= MAX_FAILURE_PASSES {
                         dropped += groups.len() - pos;
@@ -3678,13 +3655,10 @@ impl SimpleBlockEvaluator {
                         debug!(cause = %cause, "block assembly: transient evaluation failure; retrying once");
                         continue;
                     }
-                    if bisected {
-                        warn!(cause = %cause, "block assembly: evaluation failed again after bisecting; proposing an empty payset");
-                        algo_ledger::proposal_eval::count_scratch_failure();
-                        break self.empty_payset_parts();
-                    }
-                    warn!(cause = %cause, "block assembly: evaluation keeps failing; keeping the longest prefix that evaluates cleanly");
-                    if self.bisect_prefix(&template, &mut pristine, &mut groups, &mut passes)? {
+                    warn!(cause = %cause, bisected, "block assembly: evaluation keeps failing; keeping the longest prefix that evaluates cleanly, once");
+                    if !bisected
+                        && self.bisect_prefix(&template, &mut pristine, &mut groups, &mut passes)?
+                    {
                         bisected = true;
                         continue;
                     }
@@ -6109,7 +6083,55 @@ fn move_file(src: &Path, dst: &Path) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    std::fs::remove_file(src)
+    std::fs::remove_file(src).map_err(|e| {
+        std::io::Error::other(format!(
+            "failed to remove source file '{}' after moving it to '{}': {e}",
+            src.display(),
+            dst.display()
+        ))
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod move_file_tests {
+    use super::move_file;
+    use std::os::unix::fs::MetadataExt;
+
+    /// `rename` fails between two filesystems, and the file is copied.
+    #[test]
+    fn a_file_is_moved_to_another_filesystem() {
+        let here = tempfile::tempdir().expect("tempdir");
+        let there = tempfile::tempdir_in("/dev/shm").expect("tempdir in memory");
+        let device = |dir: &tempfile::TempDir| dir.path().metadata().expect("metadata").dev();
+        assert_ne!(device(&here), device(&there), "two filesystems");
+        let entries = || std::fs::read_dir(there.path()).expect("list").count();
+        let src = here.path().join("crash.sqlite");
+        let dst = there.path().join("crash.sqlite");
+
+        let missing = move_file(&src, &dst).expect_err("no source");
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+
+        std::fs::write(&src, b"votes").expect("write");
+        std::fs::write(&dst, b"older and longer").expect("write");
+        move_file(&src, &dst).expect("moved over the older file");
+        assert_eq!(std::fs::read(&dst).expect("read"), b"votes");
+        assert!(!src.exists());
+        assert_eq!(entries(), 1, "no temporary file is left");
+
+        let link = here.path().join("link");
+        std::os::unix::fs::symlink(&dst, &link).expect("symlink");
+        let error = move_file(&link, &dst).expect_err("a link").to_string();
+        assert!(error.ends_with("it is not a regular file"), "{error}");
+
+        std::fs::write(&src, b"votes").expect("write");
+        let error = move_file(&src, there.path())
+            .expect_err("a directory")
+            .to_string();
+        assert!(error.ends_with("destination is a directory"), "{error}");
+        move_file(&src, &there.path().join("none").join("x")).expect_err("no directory");
+        assert!(src.exists(), "the source stays when the copy fails");
+        assert_eq!(entries(), 1);
+    }
 }
 
 /// go `moveDirIfExists` (v5.1.1): move the `files` that exist in `srcdir` to
