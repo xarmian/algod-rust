@@ -548,11 +548,12 @@ func fullSimulation(txns int) (simulation.Result, error) {
 	res.TxnGroups[0] = simulation.TxnGroupResult{AppBudgetAdded: 700, AppBudgetConsumed: 20, GroupUsage: 3, GroupFeesPaid: basics.MicroAlgos{Raw: 1000},
 		UnnamedResourcesAccessed: resources(), Txns: []simulation.TxnResult{{Txn: transactions.SignedTxnWithAD{SignedTxn: fullCall, ApplyData: fullApply},
 			AppBudgetConsumed: 20, LogicSigBudgetConsumed: 30, FeesPaid: basics.MicroAlgos{Raw: 1000}, FixedSigner: basics.Address{21},
+			UnnamedResourcesAccessed: resources(),
 			Trace: &simulation.TransactionTrace{ApprovalProgramTrace: units, ApprovalProgramHash: crypto.Digest{1},
 				LogicSigTrace: units[:1], LogicSigHash: crypto.Digest{3}, InnerTraces: []simulation.TransactionTrace{inner, {}}}}}}
 	res.InitialStates = &simulation.ResourcesInitialStates{AllAppsInitialStates: simulation.AppsInitialStates{3: {
 		AppBoxes: simulation.AppKVPairs{"b\xff": bytes}, AppGlobals: simulation.AppKVPairs{"g": zero},
-		AppLocals: map[basics.Address]simulation.AppKVPairs{{2}: {"l": uint}}}}}
+		AppLocals: map[basics.Address]simulation.AppKVPairs{{2}: {"l": {}}}}}}
 	return res, nil
 }
 

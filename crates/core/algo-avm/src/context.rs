@@ -34,6 +34,7 @@ use algo_error::{AlgoError, AvmEvalStateDump};
 use algo_types::{Address, SignedTransaction, TealValue};
 
 use crate::machine::AvmValue;
+use crate::tracer::AppStateType;
 
 /// What a context without the state an opcode asks for returns. The mode gate
 /// refuses such an opcode before it runs.
@@ -162,6 +163,11 @@ pub trait AvmContext {
     }
 
     // ---- State writes ----
+
+    /// Whether `key` can be a key of application state that is written.
+    fn check_app_state_key(&self, key: &[u8]) -> Result<(), AlgoError> {
+        Ok(())
+    }
 
     /// Write a key/value to an app's local state for `account`.
     fn app_local_put(
@@ -357,6 +363,18 @@ pub trait AvmContext {
         array_index: Option<usize>,
     ) -> Result<TealValue, AlgoError> {
         unavailable("last_itxn_group_field")
+    }
+
+    /// The value that application state has, for a tracer: `None` if there is
+    /// none, for whatever reason.
+    fn app_state_value(
+        &self,
+        state: AppStateType,
+        app_id: u64,
+        account: Option<&[u8; 32]>,
+        key: &[u8],
+    ) -> Option<TealValue> {
+        None
     }
 
     // ---- Execution mode / identity ----

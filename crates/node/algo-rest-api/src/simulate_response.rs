@@ -97,6 +97,10 @@ fn txn_group(group: TxnGroupResult) -> SimulateTransactionGroupResult {
 
 fn txn_result(result: TxnResult) -> SimulateTransactionResult {
     SimulateTransactionResult {
+        unnamed_resources_accessed: result
+            .unnamed_resources_accessed
+            .clone()
+            .and_then(unnamed_resources),
         app_budget_consumed: omit_empty(result.app_budget_consumed),
         // A top-level trace without anything in it is left out, an inner one
         // is an empty object.
@@ -105,7 +109,6 @@ fn txn_result(result: TxnResult) -> SimulateTransactionResult {
         fixed_signer: result.fixed_signer.map(|a| a.to_string()),
         logic_sig_budget_consumed: omit_empty(result.logicsig_budget_consumed),
         txn_result: txn_info(result),
-        unnamed_resources_accessed: None,
     }
 }
 
@@ -228,6 +231,11 @@ fn avm_value(value: &AvmValueTrace) -> AvmValue {
             value_type: 1,
             uint: None,
         },
+        AvmValueTrace::Empty => AvmValue {
+            bytes: None,
+            value_type: 0,
+            uint: None,
+        },
     }
 }
 
@@ -246,12 +254,8 @@ fn app_initial_states((id, app): (u64, AppInitialState)) -> ApplicationInitialSt
     fn storage(kvs: Vec<AvmKeyValue>) -> ApplicationKVStorage {
         ApplicationKVStorage { account: None, kvs }
     }
-    let boxes = app
-        .boxes
-        .into_iter()
-        .map(|(name, value)| (name, AvmValueTrace::Bytes(value)));
     ApplicationInitialStates {
-        app_boxes: list(boxes, pair).map(storage),
+        app_boxes: list(app.boxes, pair).map(storage),
         app_globals: list(app.global_state, pair).map(storage),
         app_locals: list(app.local_states, |(account, kvs)| ApplicationKVStorage {
             account: Some(account.to_string()),

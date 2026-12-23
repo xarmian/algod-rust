@@ -25,21 +25,14 @@
 //! [`TransactionTrace`] structures for the simulation result.
 
 use algo_avm::machine::AvmValue;
+use algo_avm::Explained;
 
-/// The AVM's scratch space is always exactly this many slots
-/// (`algo_avm::machine::SCRATCH_SPACE_SIZE`, private to that crate), all
-/// zero-initialized. Mirrored here so the tracer can seed a matching
-/// all-zero "before" snapshot instead of an empty one — see
-/// `SimulationTracer::before_program`'s doc comment on `scratch_before`.
-const SCRATCH_SPACE_SIZE: usize = 256;
-use algo_avm::tracer::{
-    AppStateAccess, AppStateOp, AppStateType, EvalTracer, ProgramType, UnnamedResourceAccess,
-};
+use algo_avm::tracer::{AppStateOp, AppStateType, EvalTracer, ProgramType};
 use algo_types::{Address, TealValue};
 
 use super::trace::{
     AvmValueTrace, ExecTraceConfig, InitialStatesAccumulator, OpcodeTraceUnit, ProgramTrace,
-    StateChange, StateChangeKind, StateChangeOp, TransactionTrace, UnnamedResourcesAccessed,
+    StateChange, StateChangeKind, StateChangeOp, TransactionTrace,
 };
 
 /// Tracks the "transaction path" (go-algorand's `TxnPath`) pointing at the
@@ -167,17 +160,11 @@ struct ProgramTraceState {
     program_hash: [u8; 32],
     /// Accumulated opcode trace entries.
     trace: ProgramTrace,
-    /// Stack snapshot before the current opcode (for computing diffs).
-    stack_before: Vec<AvmValueTrace>,
-    /// Scratch snapshot before the current opcode (for computing diffs).
-    scratch_before: Vec<AvmValueTrace>,
-    /// Inner-transaction trace indices spawned by the currently-executing
-    /// opcode, buffered between `before_txn` and `after_opcode`. go-algorand
-    /// attaches `SpawnedInners` to the opcode unit as inners are created
-    /// (`tracer.go:228`); since this tracer flushes opcode units at
-    /// `after_opcode` (after inner execution finishes), the indices are
-    /// buffered here and drained when the spawning opcode's unit is built.
-    pending_spawned_inners: Vec<usize>,
+    /// How many values the current opcode leaves on the stack below those it
+    /// adds.
+    kept: usize,
+    /// The scratch slot that the current opcode stores to.
+    slot: Option<usize>,
 }
 
 /// A tracer that captures execution details for the simulation endpoint.
@@ -191,8 +178,7 @@ struct ProgramTraceState {
 /// - `stack`: capture stack additions and pop counts per opcode.
 /// - `scratch`: capture scratch space changes per opcode.
 /// - `state`: capture initial application state and per-opcode global/local/box
-///   state-changes (reported via `record_app_state_access` /
-///   `record_box_new_value`).
+///   state-changes.
 pub struct SimulationTracer {
     /// Configuration controlling what to capture.
     config: ExecTraceConfig,
@@ -212,18 +198,6 @@ pub struct SimulationTracer {
     /// when `config.state` is set). The simulation engine drains this after
     /// each transaction and merges it into the simulation-level snapshot.
     initial_states: InitialStatesAccumulator,
-    /// State changes (global/local writes/deletes) recorded during the current
-    /// opcode, flushed into the opcode's trace unit at `after_opcode`.
-    pending_state_changes: Vec<StateChange>,
-    /// Scratch slots reported via `record_scratch_write` for the opcode
-    /// currently being traced (`store`/`stores`, issue #1225), flushed into
-    /// the opcode's trace unit at `after_opcode`. Populated unconditionally
-    /// by the AVM machine whenever `store`/`stores` executes successfully,
-    /// regardless of whether the write changed the slot's value -- see
-    /// `EvalTracer::record_scratch_write`'s doc comment. Kept separate from
-    /// the before/after diff below so a same-value overwrite the diff can't
-    /// see is still recorded.
-    pending_scratch_writes: Vec<usize>,
     /// Total app opcode cost consumed by this transaction — the sum of every
     /// approval and clear-state program run under it, including inner app calls
     /// (which invoke `record_program_cost` on this same tracer). Mirrors
@@ -231,10 +205,6 @@ pub struct SimulationTracer {
     /// (`tracer.go:504`). Accumulated even when opcode tracing is disabled,
     /// since per-transaction budget is a standard simulate response field.
     app_cost_consumed: u64,
-    /// Unnamed resources reported by the AVM context when the request set
-    /// `allow_unnamed_resources`. The simulation engine drains this after
-    /// each transaction and merges it into the group-level set.
-    unnamed_resources: UnnamedResourcesAccessed,
     /// Number of inner transaction groups submitted under this transaction
     /// (i.e. `itxn_submit` calls, including from nested inner app calls).
     /// The production `before_txn_group` call site
@@ -268,20 +238,11 @@ impl SimulationTracer {
             trace_path: Vec::new(),
             program_state_stack: Vec::new(),
             initial_states: InitialStatesAccumulator::default(),
-            pending_state_changes: Vec::new(),
-            pending_scratch_writes: Vec::new(),
             app_cost_consumed: 0,
-            unnamed_resources: UnnamedResourcesAccessed::default(),
             inner_txn_group_count: 0,
             cursor: TxnCursor::new(),
             failed_at: None,
         }
-    }
-
-    /// Take the unnamed resources recorded during this transaction, leaving
-    /// an empty set behind.
-    pub fn take_unnamed_resources(&mut self) -> UnnamedResourcesAccessed {
-        std::mem::take(&mut self.unnamed_resources)
     }
 
     /// Total app opcode cost consumed by this transaction (approval +
@@ -316,13 +277,10 @@ impl SimulationTracer {
         std::mem::take(&mut self.initial_states)
     }
 
-    /// Seed the created-app exclusion set from apps created by earlier
-    /// transactions in the group, so a later transaction that executes as (or
-    /// reads the state of) a previously-created app excludes it correctly.
-    pub fn seed_created_apps(&mut self, app_ids: &[u64]) {
-        for &app_id in app_ids {
-            self.initial_states.mark_created_app(app_id);
-        }
+    /// Goes on from the initial states of the transactions before in the group.
+    pub fn with_initial_states(mut self, states: InitialStatesAccumulator) -> Self {
+        self.initial_states = states;
+        self
     }
 
     /// Consume the tracer and return the accumulated transaction trace.
@@ -376,18 +334,8 @@ impl EvalTracer for SimulationTracer {
             program_type,
             program_hash,
             trace: ProgramTrace::default(),
-            stack_before: Vec::new(),
-            // The AVM's scratch space is always 256 zero-initialized slots
-            // (`algo_avm::machine::SCRATCH_SPACE_SIZE`), never empty. Seeding
-            // `scratch_before` with a matching all-zero snapshot up front
-            // means the diff in `after_opcode` only ever flags slots whose
-            // value actually changed. Seeding it empty instead (as before)
-            // made the "new scratch is longer" extras branch fire on the
-            // very first traced opcode of every program, spuriously
-            // reporting all 256 still-zero slots as "changes" in the
-            // simulate response's exec trace.
-            scratch_before: vec![AvmValueTrace::Uint64(0); SCRATCH_SPACE_SIZE],
-            pending_spawned_inners: Vec::new(),
+            kept: 0,
+            slot: None,
         });
     }
 
@@ -442,12 +390,10 @@ impl EvalTracer for SimulationTracer {
             current.inner_traces.push(TransactionTrace::default());
             current.inner_traces.len() - 1
         };
-        // Attach this inner's index to the spawning opcode. The spawning
-        // opcode's trace unit is flushed at `after_opcode` (after the inner
-        // finishes executing), so buffer the index on the parent program state
-        // and drain it when that unit is built (go-algorand `tracer.go:224-228`).
-        if let Some(parent) = self.current_program.as_mut() {
-            parent.pending_spawned_inners.push(idx);
+        // The opcode that spawns it is the last of the program so far.
+        let spawning = self.current_program.as_mut();
+        if let Some(unit) = spawning.and_then(|p| p.trace.opcodes.last_mut()) {
+            unit.spawned_inners.push(idx);
         }
         // Save the current program state (the outer program is mid-execution)
         // and descend into the inner trace.
@@ -490,177 +436,76 @@ impl EvalTracer for SimulationTracer {
         self.cursor.after_txn_group();
     }
 
-    fn before_opcode(&mut self, _pc: usize, _opcode: u8) {
-        // Snapshot tracking is handled implicitly: stack_before and
-        // scratch_before are updated at the end of each after_opcode call,
-        // so they always reflect the state just before the next opcode.
+    fn before_opcode(&mut self, pc: usize, _opcode: u8, explained: Explained) {
+        let Some(program) = self.current_program.as_mut() else {
+            return;
+        };
+        let mut unit = OpcodeTraceUnit {
+            pc,
+            ..Default::default()
+        };
+        if self.config.stack {
+            unit.stack_pop_count = explained.pops;
+        }
+        if let Some(access) = explained.state {
+            self.initial_states.record(&access);
+            let op = match access.op {
+                AppStateOp::Read => None,
+                AppStateOp::Write => Some(StateChangeOp::Write),
+                AppStateOp::Delete => Some(StateChangeOp::Delete),
+            };
+            unit.state_changes.extend(op.map(|op| StateChange {
+                kind: match access.state {
+                    AppStateType::Global => StateChangeKind::GlobalState,
+                    AppStateType::Local => StateChangeKind::LocalState,
+                    AppStateType::Box => StateChangeKind::BoxState,
+                },
+                op,
+                app_id: access.app_id,
+                key: access.key,
+                new_value: None,
+                account: access.account.map(Address),
+            }));
+        }
+        program.kept = explained.kept;
+        program.slot = explained.slot;
+        program.trace.opcodes.push(unit);
+    }
+
+    fn wants_app_state(&self) -> bool {
+        self.config.state
+    }
+
+    fn app_state_written(&mut self, value: Option<TealValue>) {
+        let program = self.current_program.as_mut();
+        let unit = program.and_then(|p| p.trace.opcodes.last_mut());
+        if let Some(change) = unit.and_then(|u| u.state_changes.last_mut()) {
+            change.new_value = value.as_ref().map(teal_to_trace_value);
+        }
     }
 
     fn after_opcode(
         &mut self,
-        pc: usize,
+        _pc: usize,
         _opcode: u8,
         stack: &[AvmValue],
         scratch: &[AvmValue],
-        _error: Option<&str>,
+        error: Option<&str>,
     ) {
-        if !self.config.is_enabled() {
+        let Some(program) = self.current_program.as_mut() else {
             return;
-        }
-
-        // Drain state changes recorded during this opcode before borrowing the
-        // current program (avoids a double mutable borrow of `self`). Empty
-        // unless `config.state` and a write/delete occurred.
-        let state_changes = std::mem::take(&mut self.pending_state_changes);
-        // Drain scratch writes reported via `record_scratch_write` for this
-        // opcode (issue #1225). Empty unless `store`/`stores` just executed
-        // successfully.
-        let scratch_writes = std::mem::take(&mut self.pending_scratch_writes);
-
-        let state = match self.current_program.as_mut() {
-            Some(s) => s,
-            None => return,
         };
-
-        let mut unit = OpcodeTraceUnit {
-            pc,
-            state_changes,
-            // Drain any inner-transaction indices spawned by this opcode.
-            spawned_inners: std::mem::take(&mut state.pending_spawned_inners),
-            ..Default::default()
+        let (Some(unit), None) = (program.trace.opcodes.last_mut(), error) else {
+            return;
         };
-
-        // Compute stack diff if stack tracing is enabled.
         if self.config.stack {
-            let before_len = state.stack_before.len();
-
-            // Find the common prefix: values at the bottom of the stack that
-            // are unchanged between before and after.
-            let mut common = 0;
-            let check_len = before_len.min(stack.len());
-            for (i, stack_val) in stack.iter().enumerate().take(check_len) {
-                let matches = match (&state.stack_before[i], stack_val) {
-                    (AvmValueTrace::Uint64(a), AvmValue::Uint64(b)) => *a == *b,
-                    (AvmValueTrace::Bytes(a), AvmValue::Bytes(b)) => a == b,
-                    _ => false,
-                };
-                if matches {
-                    common = i + 1;
-                } else {
-                    break;
-                }
-            }
-
-            // Pops removed from position `common` onward in old stack;
-            // additions are from position `common` onward in new stack.
-            unit.stack_pop_count = before_len - common;
-            unit.stack_additions = stack[common..].iter().map(to_trace_value).collect();
-
-            // Update stack snapshot for next opcode.
-            state.stack_before = stack.iter().map(to_trace_value).collect();
+            let added = stack.iter().skip(program.kept);
+            unit.stack_additions = added.map(to_trace_value).collect();
         }
-
-        // Compute scratch diff if scratch tracing is enabled.
         if self.config.scratch {
-            let scratch_traced: Vec<AvmValueTrace> = scratch.iter().map(to_trace_value).collect();
-
-            for (i, (old, new)) in state
-                .scratch_before
-                .iter()
-                .zip(scratch_traced.iter())
-                .enumerate()
-            {
-                let changed = match (old, new) {
-                    (AvmValueTrace::Uint64(a), AvmValueTrace::Uint64(b)) => a != b,
-                    (AvmValueTrace::Bytes(a), AvmValueTrace::Bytes(b)) => a != b,
-                    _ => true,
-                };
-                // A slot the diff sees as changed, OR one `store`/`stores`
-                // reported writing to directly (issue #1225) -- matching
-                // go-algorand's unconditional-write semantics, since a
-                // same-value overwrite is invisible to the diff alone.
-                if changed || scratch_writes.contains(&i) {
-                    unit.scratch_changes.push((i, new.clone()));
-                }
-            }
-
-            // If new scratch is longer (shouldn't normally happen), capture extras.
-            for (i, item) in scratch_traced
-                .iter()
-                .enumerate()
-                .skip(state.scratch_before.len())
-            {
-                unit.scratch_changes.push((i, item.clone()));
-            }
-
-            state.scratch_before = scratch_traced;
-        }
-
-        state.trace.opcodes.push(unit);
-    }
-
-    fn record_scratch_write(&mut self, slot: usize) {
-        if !self.config.scratch {
-            return;
-        }
-        self.pending_scratch_writes.push(slot);
-    }
-
-    fn record_app_state_access(&mut self, access: &AppStateAccess<'_>) {
-        // Initial-state capture is gated on the state-change trace config,
-        // matching go-algorand's `newResourcesInitialStates` (nil unless
-        // `TraceConfig.State`).
-        if !self.config.state {
-            return;
-        }
-        self.initial_states.record(access);
-
-        // Per-opcode state-change capture (go-algorand `appendStateOperations`):
-        // record only write/delete operations, never reads.
-        let kind = match (access.op, access.state) {
-            (AppStateOp::Write | AppStateOp::Delete, AppStateType::Global) => {
-                StateChangeKind::GlobalState
-            }
-            (AppStateOp::Write | AppStateOp::Delete, AppStateType::Local) => {
-                StateChangeKind::LocalState
-            }
-            (AppStateOp::Write | AppStateOp::Delete, AppStateType::Box) => {
-                StateChangeKind::BoxState
-            }
-            _ => return,
-        };
-        let op = match access.op {
-            AppStateOp::Delete => StateChangeOp::Delete,
-            // Reads returned above; only writes reach here.
-            _ => StateChangeOp::Write,
-        };
-        self.pending_state_changes.push(StateChange {
-            kind,
-            op,
-            app_id: access.app_id,
-            key: access.key.to_vec(),
-            // Global/local writes carry their new value inline. Box writes
-            // record `None` here and have it filled by `record_box_new_value`
-            // once the write succeeds (the resulting box content is only known
-            // post-mutation). Deletes leave `new_value` None (serialized as
-            // omitted), matching go-algorand's empty TealValue.
-            new_value: access.new_value.as_ref().map(teal_to_trace_value),
-            account: access.account.map(Address),
-        });
-    }
-
-    fn record_box_new_value(&mut self, new_value: Option<TealValue>) {
-        if !self.config.state {
-            return;
-        }
-        // Attach the post-write box content to the box state-change just pushed
-        // by `record_app_state_access` (go-algorand `updateNewStateValues`).
-        // The most recent pending change is this opcode's box write; guard on
-        // the kind so a stray call can never corrupt a global/local change.
-        if let Some(last) = self.pending_state_changes.last_mut() {
-            if last.kind == StateChangeKind::BoxState {
-                last.new_value = new_value.as_ref().map(teal_to_trace_value);
-            }
+            let slot = program.slot;
+            unit.scratch_changes
+                .extend(slot.map(|slot| (slot, to_trace_value(&scratch[slot]))));
         }
     }
 
@@ -684,43 +529,6 @@ impl EvalTracer for SimulationTracer {
             ProgramType::LogicSig => {}
         }
     }
-
-    fn record_unnamed_resource(&mut self, access: &UnnamedResourceAccess) {
-        // Not gated on trace config: the AVM context only reports these when
-        // the request enabled `allow_unnamed_resources`, and the response
-        // field is independent of exec tracing.
-        match access {
-            UnnamedResourceAccess::Account(addr) => {
-                self.unnamed_resources.accounts.insert(Address(*addr));
-            }
-            UnnamedResourceAccess::Asset(id) => {
-                self.unnamed_resources.assets.insert(*id);
-            }
-            UnnamedResourceAccess::App(id) => {
-                self.unnamed_resources.apps.insert(*id);
-            }
-            UnnamedResourceAccess::Box(app_id, name) => {
-                self.unnamed_resources.boxes.insert((*app_id, name.clone()));
-            }
-            UnnamedResourceAccess::AssetHolding(addr, id) => {
-                self.unnamed_resources
-                    .asset_holdings
-                    .insert((Address(*addr), *id));
-            }
-            UnnamedResourceAccess::AppLocal(addr, id) => {
-                self.unnamed_resources
-                    .app_locals
-                    .insert((Address(*addr), *id));
-            }
-            UnnamedResourceAccess::EmptyBoxRef => {
-                self.unnamed_resources.num_empty_box_refs += 1;
-            }
-            UnnamedResourceAccess::DeficitEmptyBoxRefs(delta) => {
-                let current = self.unnamed_resources.num_empty_box_refs as i64;
-                self.unnamed_resources.num_empty_box_refs = (current + delta).max(0) as usize;
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -733,7 +541,7 @@ mod tests {
         let mut tracer = SimulationTracer::new(config);
 
         tracer.before_program(ProgramType::Approval, [0u8; 32]);
-        tracer.before_opcode(1, 0x81);
+        tracer.before_opcode(1, 0x81, Explained::default());
         tracer.after_opcode(1, 0x81, &[AvmValue::Uint64(1)], &[], None);
         tracer.after_program(ProgramType::Approval, true, None);
 
@@ -752,9 +560,9 @@ mod tests {
         let mut tracer = SimulationTracer::new(config);
 
         tracer.before_program(ProgramType::Approval, [0u8; 32]);
-        tracer.before_opcode(1, 0x81);
+        tracer.before_opcode(1, 0x81, Explained::default());
         tracer.after_opcode(1, 0x81, &[AvmValue::Uint64(1)], &[], None);
-        tracer.before_opcode(3, 0x43);
+        tracer.before_opcode(3, 0x43, Explained::default());
         tracer.after_opcode(3, 0x43, &[AvmValue::Uint64(1)], &[], None);
         tracer.after_program(ProgramType::Approval, true, None);
 
@@ -764,38 +572,6 @@ mod tests {
         // Byte offsets with the version header: `pushint 1` at 1, `return` at 3.
         assert_eq!(approval.opcodes[0].pc, 1);
         assert_eq!(approval.opcodes[1].pc, 3);
-    }
-
-    #[test]
-    fn test_seeded_created_app_is_excluded() {
-        use algo_avm::tracer::{AppStateAccess, AppStateOp, AppStateType};
-
-        let config = ExecTraceConfig {
-            enable: true,
-            stack: false,
-            scratch: false,
-            state: true,
-        };
-        let mut tracer = SimulationTracer::new(config);
-        // Seed an app created by an earlier transaction in the group.
-        tracer.seed_created_apps(&[1001]);
-
-        // A later transaction executing as app 1001 reads its own global state.
-        let access = AppStateAccess {
-            executing_app_id: 1001,
-            app_id: 1001,
-            state: AppStateType::Global,
-            op: AppStateOp::Read,
-            account: None,
-            key: b"k",
-            pre_value: Some(algo_types::TealValue::Uint(7)),
-            new_value: None,
-        };
-        tracer.record_app_state_access(&access);
-
-        // The seeded created app must be excluded from initial states.
-        let states = tracer.take_initial_states().into_resources_initial_states();
-        assert!(states.app_initial_states.is_empty());
     }
 
     #[test]
@@ -809,46 +585,13 @@ mod tests {
         let mut tracer = SimulationTracer::new(config);
 
         tracer.before_program(ProgramType::LogicSig, [0u8; 32]);
-        tracer.before_opcode(1, 0x81);
+        tracer.before_opcode(1, 0x81, Explained::default());
         tracer.after_opcode(1, 0x81, &[AvmValue::Uint64(1)], &[], None);
         tracer.after_program(ProgramType::LogicSig, true, None);
 
         let trace = tracer.into_transaction_trace().unwrap();
         assert!(trace.logicsig_trace.is_some());
         assert!(trace.approval_program_trace.is_none());
-    }
-
-    #[test]
-    fn test_simulation_tracer_stack_tracking() {
-        let config = ExecTraceConfig {
-            enable: true,
-            stack: true,
-            scratch: false,
-            state: false,
-        };
-        let mut tracer = SimulationTracer::new(config);
-
-        tracer.before_program(ProgramType::Approval, [0u8; 32]);
-
-        // First opcode pushes 1 value.
-        tracer.before_opcode(1, 0x81);
-        tracer.after_opcode(1, 0x81, &[AvmValue::Uint64(42)], &[], None);
-
-        let state = tracer.current_program.as_ref().unwrap();
-        let unit = &state.trace.opcodes[0];
-        assert_eq!(unit.stack_additions.len(), 1);
-        assert_eq!(unit.stack_pop_count, 0);
-
-        // Second opcode pops 1, pushes 0 (net decrease by 1).
-        tracer.before_opcode(3, 0x43);
-        tracer.after_opcode(3, 0x43, &[], &[], None);
-
-        let state = tracer.current_program.as_ref().unwrap();
-        let unit = &state.trace.opcodes[1];
-        assert_eq!(unit.stack_pop_count, 1);
-        assert_eq!(unit.stack_additions.len(), 0);
-
-        tracer.after_program(ProgramType::Approval, true, None);
     }
 
     #[test]
@@ -863,7 +606,7 @@ mod tests {
 
         // Top-level approval program begins
         tracer.before_program(ProgramType::Approval, [0u8; 32]);
-        tracer.before_opcode(1, 0x81);
+        tracer.before_opcode(1, 0x81, Explained::default());
         tracer.after_opcode(1, 0x81, &[AvmValue::Uint64(1)], &[], None);
 
         // Inner transaction group (simulating itxn_submit hook calls)
@@ -872,7 +615,7 @@ mod tests {
 
         // Inner program executes
         tracer.before_program(ProgramType::Approval, [0u8; 32]);
-        tracer.before_opcode(1, 0x81);
+        tracer.before_opcode(1, 0x81, Explained::default());
         tracer.after_opcode(1, 0x81, &[AvmValue::Uint64(1)], &[], None);
         tracer.after_program(ProgramType::Approval, true, None);
 
@@ -880,7 +623,7 @@ mod tests {
         tracer.after_txn_group(None);
 
         // Continue top-level program
-        tracer.before_opcode(3, 0x43);
+        tracer.before_opcode(3, 0x43, Explained::default());
         tracer.after_opcode(3, 0x43, &[AvmValue::Uint64(1)], &[], None);
         tracer.after_program(ProgramType::Approval, true, None);
 
@@ -909,7 +652,7 @@ mod tests {
 
         // Top-level program
         tracer.before_program(ProgramType::Approval, [0u8; 32]);
-        tracer.before_opcode(1, 0x81);
+        tracer.before_opcode(1, 0x81, Explained::default());
         tracer.after_opcode(1, 0x81, &[AvmValue::Uint64(1)], &[], None);
 
         // First inner txn
@@ -917,7 +660,7 @@ mod tests {
         tracer.before_txn(0);
 
         tracer.before_program(ProgramType::Approval, [0u8; 32]);
-        tracer.before_opcode(1, 0x81);
+        tracer.before_opcode(1, 0x81, Explained::default());
         tracer.after_opcode(1, 0x81, &[AvmValue::Uint64(1)], &[], None);
 
         // Nested inner txn (depth 2)
@@ -925,7 +668,7 @@ mod tests {
         tracer.before_txn(0);
 
         tracer.before_program(ProgramType::Approval, [0u8; 32]);
-        tracer.before_opcode(1, 0x81);
+        tracer.before_opcode(1, 0x81, Explained::default());
         tracer.after_opcode(1, 0x81, &[AvmValue::Uint64(1)], &[], None);
         tracer.after_program(ProgramType::Approval, true, None);
 
@@ -933,7 +676,7 @@ mod tests {
         tracer.after_txn_group(None);
 
         // Continue first inner program
-        tracer.before_opcode(3, 0x43);
+        tracer.before_opcode(3, 0x43, Explained::default());
         tracer.after_opcode(3, 0x43, &[AvmValue::Uint64(1)], &[], None);
         tracer.after_program(ProgramType::Approval, true, None);
 
@@ -941,7 +684,7 @@ mod tests {
         tracer.after_txn_group(None);
 
         // Continue top-level
-        tracer.before_opcode(3, 0x43);
+        tracer.before_opcode(3, 0x43, Explained::default());
         tracer.after_opcode(3, 0x43, &[AvmValue::Uint64(1)], &[], None);
         tracer.after_program(ProgramType::Approval, true, None);
 
@@ -987,7 +730,7 @@ mod tests {
         let mut tracer = SimulationTracer::new(config);
 
         tracer.before_program(ProgramType::Approval, [0u8; 32]);
-        tracer.before_opcode(1, 0x81);
+        tracer.before_opcode(1, 0x81, Explained::default());
         tracer.after_opcode(1, 0x81, &[AvmValue::Uint64(1)], &[], None);
 
         // Inner txn group with 2 siblings
@@ -996,7 +739,7 @@ mod tests {
         // Sibling 1
         tracer.before_txn(0);
         tracer.before_program(ProgramType::Approval, [0u8; 32]);
-        tracer.before_opcode(1, 0x81);
+        tracer.before_opcode(1, 0x81, Explained::default());
         tracer.after_opcode(1, 0x81, &[AvmValue::Uint64(1)], &[], None);
         tracer.after_program(ProgramType::Approval, true, None);
         tracer.after_txn(0, None);
@@ -1004,14 +747,14 @@ mod tests {
         // Sibling 2
         tracer.before_txn(1);
         tracer.before_program(ProgramType::Approval, [0u8; 32]);
-        tracer.before_opcode(1, 0x81);
+        tracer.before_opcode(1, 0x81, Explained::default());
         tracer.after_opcode(1, 0x81, &[AvmValue::Uint64(2)], &[], None);
         tracer.after_program(ProgramType::Approval, true, None);
         tracer.after_txn(1, None);
 
         tracer.after_txn_group(None);
 
-        tracer.before_opcode(3, 0x43);
+        tracer.before_opcode(3, 0x43, Explained::default());
         tracer.after_opcode(3, 0x43, &[AvmValue::Uint64(1)], &[], None);
         tracer.after_program(ProgramType::Approval, true, None);
 
@@ -1036,21 +779,21 @@ mod tests {
 
         tracer.before_program(ProgramType::Approval, [0u8; 32]);
         // Opcode 0: a plain push (no inners).
-        tracer.before_opcode(1, 0x81);
+        tracer.before_opcode(1, 0x81, Explained::default());
         tracer.after_opcode(1, 0x81, &[AvmValue::Uint64(1)], &[], None);
 
         // Opcode 1: itxn_submit. Two inners spawn during its execution.
-        tracer.before_opcode(1, 0xb6);
+        tracer.before_opcode(1, 0xb6, Explained::default());
         tracer.before_txn_group(2, 2);
         tracer.before_txn(0);
         tracer.before_program(ProgramType::Approval, [0u8; 32]);
-        tracer.before_opcode(1, 0x81);
+        tracer.before_opcode(1, 0x81, Explained::default());
         tracer.after_opcode(1, 0x81, &[AvmValue::Uint64(1)], &[], None);
         tracer.after_program(ProgramType::Approval, true, None);
         tracer.after_txn(0, None);
         tracer.before_txn(1);
         tracer.before_program(ProgramType::Approval, [0u8; 32]);
-        tracer.before_opcode(1, 0x81);
+        tracer.before_opcode(1, 0x81, Explained::default());
         tracer.after_opcode(1, 0x81, &[AvmValue::Uint64(2)], &[], None);
         tracer.after_program(ProgramType::Approval, true, None);
         tracer.after_txn(1, None);
@@ -1082,7 +825,7 @@ mod tests {
         let mut tracer = SimulationTracer::new(config);
 
         tracer.before_program(ProgramType::ClearState, [7u8; 32]);
-        tracer.before_opcode(1, 0x81);
+        tracer.before_opcode(1, 0x81, Explained::default());
         tracer.after_opcode(1, 0x81, &[AvmValue::Uint64(0)], &[], None);
         tracer.after_program(
             ProgramType::ClearState,
@@ -1110,7 +853,7 @@ mod tests {
         let mut tracer = SimulationTracer::new(config);
 
         tracer.before_program(ProgramType::ClearState, [7u8; 32]);
-        tracer.before_opcode(1, 0x81);
+        tracer.before_opcode(1, 0x81, Explained::default());
         tracer.after_opcode(1, 0x81, &[AvmValue::Uint64(0)], &[], None);
         tracer.after_program(ProgramType::ClearState, false, None);
 
@@ -1129,7 +872,7 @@ mod tests {
         let mut tracer = SimulationTracer::new(config);
 
         tracer.before_program(ProgramType::ClearState, [7u8; 32]);
-        tracer.before_opcode(1, 0x81);
+        tracer.before_opcode(1, 0x81, Explained::default());
         tracer.after_opcode(1, 0x81, &[AvmValue::Uint64(1)], &[], None);
         tracer.after_program(ProgramType::ClearState, true, None);
 

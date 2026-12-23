@@ -36,7 +36,7 @@ use std::collections::BTreeMap;
 
 use algo_codec::canonical_encode_transaction;
 use algo_ledger::simulation::{
-    ExecTraceConfig, SimulationRequest, SimulationResult, Simulator, SimulatorError,
+    AvmValueTrace, ExecTraceConfig, SimulationRequest, SimulationResult, Simulator, SimulatorError,
 };
 use algo_ledger::{apply_transaction, ApplyContext, ApplyMode, LedgerState, LedgerStore};
 use algo_types::{
@@ -789,13 +789,13 @@ end:
             .any(|u| u.scratch_changes.iter().any(|(slot, _)| *slot == 1)),
         "scratch slot 1 must be captured by scratch tracing"
     );
-    // `dupn 4` pushes four copies of the top of stack without popping.
+    // `dupn 4` takes the top of the stack and adds it five times.
     assert!(
         trace
             .opcodes
             .iter()
-            .any(|u| u.stack_pop_count == 0 && u.stack_additions.len() == 4),
-        "dupn 4 should push exactly four stack values with no pops"
+            .any(|u| u.stack_pop_count == 1 && u.stack_additions.len() == 5),
+        "dupn 4 takes one value and adds five"
     );
 }
 
@@ -1191,7 +1191,10 @@ fn app_initial_box_states() {
         .expect("app appears in initial states");
     assert_eq!(app_entry.1.boxes.len(), 1);
     assert_eq!(app_entry.1.boxes[0].0, b"A");
-    assert_eq!(app_entry.1.boxes[0].1, b"initial box A content");
+    assert_eq!(
+        app_entry.1.boxes[0].1,
+        AvmValueTrace::Bytes(b"initial box A content".to_vec())
+    );
 
     // ---- Second scenario: three boxes, only two touched. ----
     let mut state2 = base_state();
@@ -1261,13 +1264,17 @@ fn app_initial_box_states() {
         .iter()
         .find(|(id, _)| *id == app_id)
         .expect("app appears in initial states");
-    let mut boxes: Vec<(Vec<u8>, Vec<u8>)> = app_entry2.1.boxes.clone();
-    boxes.sort();
     assert_eq!(
-        boxes,
+        app_entry2.1.boxes,
         vec![
-            (b"A".to_vec(), b"initial box A content".to_vec()),
-            (b"C".to_vec(), b"initial box C content".to_vec()),
+            (
+                b"A".to_vec(),
+                AvmValueTrace::Bytes(b"initial box A content".to_vec())
+            ),
+            (
+                b"C".to_vec(),
+                AvmValueTrace::Bytes(b"initial box C content".to_vec())
+            ),
         ],
         "only the touched boxes (A read, C deleted) must be captured -- not the untouched B"
     );
@@ -1341,7 +1348,10 @@ fn app_initial_box_states_about_box_put() {
         .expect("app appears in initial states");
     assert_eq!(app_entry.1.boxes.len(), 1);
     assert_eq!(app_entry.1.boxes[0].0, b"A");
-    assert_eq!(app_entry.1.boxes[0].1, b"initial box A content");
+    assert_eq!(
+        app_entry.1.boxes[0].1,
+        AvmValueTrace::Bytes(b"initial box A content".to_vec())
+    );
 
     // Case 2: no prior box "A" -- box_put creates it fresh, so no initial
     // value is reported.
@@ -1771,7 +1781,10 @@ int 1
         .expect("owner appears in initial states");
     assert_eq!(owner_entry.1.boxes.len(), 1);
     assert_eq!(owner_entry.1.boxes[0].0, b"b");
-    assert_eq!(owner_entry.1.boxes[0].1, b"IIII");
+    assert_eq!(
+        owner_entry.1.boxes[0].1,
+        AvmValueTrace::Bytes(b"IIII".to_vec())
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -3539,7 +3552,7 @@ int 1
 /// This pins go-algorand's `ResourceTracker.addHolding`
 /// (`ledger/simulation/resources.go`, from `1088a2aad7e` /
 /// `v3.18.0-beta`), which records the cross-product unconditionally on
-/// first access -- unlike the pre-fix `note_holding_access`, which required
+/// first access -- unlike the code before, which required
 /// *both* halves to be independently named before recording the pair,
 /// silently dropping this exact scenario (a wholly unnamed account paired
 /// with an already-named asset).

@@ -26,13 +26,12 @@
 //! in `algo-avm`.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
-use std::sync::Arc;
 
 use algo_avm::context::AvmContext;
 use algo_avm::ops::bytes::{check_extract, check_replace};
-use algo_avm::tracer::{AppStateAccess, AppStateOp, AppStateType, UnnamedResourceAccess};
+use algo_avm::tracer::AppStateType;
 use algo_avm::txn_fields;
 use algo_error::{AlgoError, AvmDiagnosticValue, AvmEvalStateDump};
 use algo_types::consensus::ConsensusParams;
@@ -47,6 +46,7 @@ use crate::apply::{
     ON_COMPLETION_CLEAR_STATE, ON_COMPLETION_DELETE, ON_COMPLETION_OPT_IN,
 };
 use crate::params;
+use crate::simulation::resources::GroupResourceTracker;
 use crate::store_trait::LedgerStore;
 
 /// Box operation types for dirty-byte tracking in `available_box`.
@@ -1044,18 +1044,9 @@ pub struct LedgerAvmContext<'a, L: LedgerStore> {
     /// Running total of bytes logged so far (go-algorand's `cx.logSize`).
     log_size: u64,
 
-    /// When `Some`, unnamed-resource tracking is enabled (the simulation
-    /// request set `allow_unnamed_resources`): resource accesses outside the
-    /// group's named reference arrays are reported to the tracer instead of
-    /// being restricted, and unnamed box accesses are permitted. Holds the
-    /// resources named by the top-level transaction group.
-    unnamed_tracking: Option<Arc<NamedGroupResources>>,
-
-    /// Live capacity accounting for unnamed-resource reporting (see
-    /// [`UnnamedCapacityTracker`]), shared across every top-level
-    /// transaction and inner call in the simulated group. `Some` exactly
-    /// when [`Self::unnamed_tracking`] is `Some`.
-    unnamed_capacity: Option<Rc<RefCell<UnnamedCapacityTracker>>>,
+    /// The resources that programs may use though the group does not name
+    /// them, shared by every call of a simulation that allows such.
+    unnamed: Option<Rc<RefCell<GroupResourceTracker>>>,
 
     /// The AVM version of the program currently executing in this context.
     /// Used to gate group-wide resource sharing behind
@@ -1066,29 +1057,9 @@ pub struct LedgerAvmContext<'a, L: LedgerStore> {
     /// Resources (accounts/assets/apps) shared by sibling transactions in
     /// `group`, computed once at construction. See [`GroupResources`].
     pub(crate) group_resources: GroupResources,
-    /// Whether *unnamed*-resource accesses recorded from this point on may
-    /// be satisfied from the group-shared pool of [`UnnamedCapacityTracker`],
-    /// rather than only the local pool of the top-level transaction at
-    /// [`Self::txn_root_index`]. Mirrors go-algorand's `evalTracer.BeforeProgram`
-    /// (`ledger/simulation/tracer.go`, issue #1128), which computes
-    /// `globalSharing` by walking the current program's caller chain for any
-    /// frame with `ProgramVersion() >= sharedResourcesVersion`. For a
-    /// top-level context (no caller) this collapses to `program_version >=
-    /// SHARED_RESOURCES_VERSION` (set via [`Self::init_top_level_sharing`]);
-    /// an inner context ORs its own version-eligibility onto the caller's
-    /// already-computed value (set directly by `execute_inner_appl`), since
-    /// go's loop walks from the current frame up through every ancestor.
+    /// Whether this program or one that called it shares resources with the
+    /// group ([`SHARED_RESOURCES_VERSION`]).
     global_sharing: bool,
-    /// The top-level transaction's index within [`Self::group`] that owns
-    /// this call's *local* unnamed-resource pool -- fixed for the lifetime
-    /// of a top-level transaction and every inner call it makes. Mirrors
-    /// go-algorand's `resourcePolicy.txnRootIndex`, set once per top-level
-    /// transaction (`ep.GetCaller() == nil`) and left unchanged by inner
-    /// calls (`ledger/simulation/tracer.go`'s `BeforeTxn`). Defaults to
-    /// [`Self::group_index`] at construction, correct for every top-level
-    /// call site; inner contexts have it overwritten by `execute_inner_appl`
-    /// with the caller's own `txn_root_index` (not the inner sibling index).
-    txn_root_index: usize,
 }
 
 /// Base AVM limit on the number of `log` calls per program execution.
@@ -1098,783 +1069,6 @@ pub const MAX_LOG_CALLS: u64 = 32;
 /// Base AVM limit on the total bytes logged per program execution.
 /// Mirrors go-algorand's `logic.maxLogSize` (`bounds.MaxEvalDeltaTotalLogSize`).
 pub const MAX_LOG_SIZE: u64 = 1024;
-
-/// Live capacity accounting for unnamed-resource *reporting*, shared (via
-/// `Rc<RefCell<_>>`) across every top-level transaction -- and their inner
-/// calls -- in one simulated group.
-///
-/// Mirrors go-algorand's per-group `ResourceTracker` capacity fields and
-/// `add*` capacity checks (`ledger/simulation/resources.go`,
-/// `1088a2aad7e` / `v3.18.0-beta`) -- but, unlike go, exhausting capacity
-/// here does not fail the underlying AVM access (this engine still allows
-/// it once `allow_unnamed_resources` is set); it only stops adding to the
-/// *reported* access sets once the group could no longer actually accept
-/// the resource, so simulate's response never claims more room than the
-/// group truly has. See issue #970's tracking notes for the remaining
-/// full-enforcement gap (go rejects the opcode outright once a category's
-/// capacity is exhausted).
-#[derive(Debug, Default)]
-pub struct UnnamedCapacityTracker {
-    capacity: crate::simulation::trace::ResourceCapacity,
-    seen_accounts: HashSet<[u8; 32]>,
-    seen_assets: HashSet<u64>,
-    seen_apps: HashSet<u64>,
-    seen_boxes: HashSet<(u64, Vec<u8>)>,
-    seen_empty_box_refs: HashSet<(u64, Vec<u8>)>,
-    seen_holdings: HashSet<([u8; 32], u64)>,
-    seen_locals: HashSet<([u8; 32], u64)>,
-
-    // --- issue #1006: box read/write I/O-budget reconciliation ---
-    /// Read size recorded for each unnamed box observed (both concrete
-    /// [`Self::seen_boxes`] suggestions and [`Self::seen_empty_box_refs`]
-    /// new-app accesses), keyed identically to those sets. Mirrors go's
-    /// `BoxStat.ReadSize` in `ResourceTracker.Boxes`
-    /// (`ledger/simulation/resources.go`).
-    box_read_sizes: HashMap<(u64, Vec<u8>), u64>,
-    /// Empty box refs added purely to satisfy a read/write I/O-budget
-    /// deficit -- distinct from the flat one-per-box
-    /// [`Self::seen_empty_box_refs`] count. Can grow or shrink during
-    /// evaluation (a later named/unnamed box's own ref capacity can make an
-    /// earlier deficit ref redundant). Mirrors go's
-    /// `ResourceTracker.NumEmptyBoxRefs` increments/decrements from
-    /// `ioSurplus`/`reconcileReadBudget`/`addEmptyBoxRefsForWriteBudget`.
-    deficit_empty_box_refs: usize,
-    /// High-water mark of dirty box bytes ever observed this group. Mirrors
-    /// go's `ResourceTracker.maxWriteBudget`.
-    max_write_budget: u64,
-    /// Read-budget surplus (positive) or deficit (negative) baseline from
-    /// the group's named box refs vs. their on-chain sizes, computed once
-    /// per top-level call via [`Self::note_named_read_surplus`]. Mirrors
-    /// go's `ResourceTracker.initialReadSurplus`.
-    initial_read_surplus: i64,
-    /// Group-wide count of named box refs supplied by the submitted group
-    /// ("bumps"/"startingBoxes"), used as the write-budget baseline.
-    /// Mirrors go's `groupResourceTracker.startingBoxes`.
-    starting_box_refs: u64,
-
-    // --- issue #1020: oversized unnamed-foreign-app program read budget ---
-    /// Extra read-budget bytes charged for each *unnamed* foreign app whose
-    /// approval+clear-state program exceeds the basic size limit, keyed by
-    /// app ID -- charged the moment the app is first referenced, even
-    /// before any box on it is ever touched. Mirrors go's
-    /// `ResourceTracker.appReadBudget` (`ledger/simulation/resources.go`,
-    /// `1088a2aad7e` / `v3.18.0-beta`). Populated (at most once per app ID)
-    /// by [`Self::add_app_read_budget`] and summed into
-    /// [`Self::used_read_budget`] alongside box read sizes.
-    app_read_budget: HashMap<u64, u64>,
-
-    // --- issue #1128: per-transaction local-vs-group-shared split ---
-    /// Per-top-level-transaction local resource pools, mirroring go's
-    /// `groupResourceTracker.localTxnResources`. Index `i` holds the
-    /// accounts/assets/apps recorded under `global_sharing = false` for the
-    /// top-level transaction at group index `i` -- visible only to that
-    /// transaction and its inner calls, never to siblings, unless promoted
-    /// into the group-shared pool above (`seen_accounts`/`seen_assets`/
-    /// `seen_apps`) by a later `global_sharing = true` access.
-    ///
-    /// Sized to the submitted group's length by [`Self::new`] (the only
-    /// production constructor); empty when built via `..Default::default()`
-    /// (as this crate's own unit tests below do, to hand-construct a tracker
-    /// with a fixed [`crate::simulation::trace::ResourceCapacity`] rather
-    /// than deriving it from a real group). The `*_at` methods below treat
-    /// an empty `local_txn` as "no split" and fall back to the pre-#1128,
-    /// group-only behavior, so those existing tests are unaffected.
-    local_txn: Vec<LocalTxnResources>,
-}
-
-/// One top-level transaction's local (non-group-shared) unnamed-resource
-/// pool. See [`UnnamedCapacityTracker::local_txn`].
-#[derive(Debug, Default)]
-struct LocalTxnResources {
-    /// This transaction's own `Max*` capacity, from
-    /// [`crate::simulation::trace::compute_txn_resource_capacity`] (mirrors
-    /// go's `makeTxnResourceTracker`). Zero for a non-`appl` transaction.
-    capacity: crate::simulation::trace::TxnResourceCapacity,
-    seen_accounts: HashSet<[u8; 32]>,
-    seen_assets: HashSet<u64>,
-    seen_apps: HashSet<u64>,
-}
-
-impl LocalTxnResources {
-    fn new(capacity: crate::simulation::trace::TxnResourceCapacity) -> Self {
-        LocalTxnResources {
-            capacity,
-            ..Default::default()
-        }
-    }
-
-    /// go-algorand `ResourceTracker.refCount`, restricted to this local
-    /// tracker: boxes/cross-products never appear here (see
-    /// [`UnnamedCapacityTracker::local_txn`]'s doc comment), so this is
-    /// simply the flat account/asset/app count.
-    fn ref_count(&self) -> usize {
-        self.seen_accounts.len() + self.seen_assets.len() + self.seen_apps.len()
-    }
-}
-
-impl UnnamedCapacityTracker {
-    /// Build a tracker for the given group, precomputing its group-wide
-    /// `Max*` capacity via
-    /// [`crate::simulation::trace::compute_resource_capacity`] and each
-    /// member transaction's own local `Max*` capacity via
-    /// [`crate::simulation::trace::compute_txn_resource_capacity`] (issue
-    /// #1128).
-    pub fn new(txgroup: &[SignedTransaction], consensus: &ConsensusParams) -> Self {
-        let local_txn = crate::simulation::trace::compute_txn_resource_capacity(txgroup, consensus)
-            .into_iter()
-            .map(LocalTxnResources::new)
-            .collect();
-        UnnamedCapacityTracker {
-            capacity: crate::simulation::trace::compute_resource_capacity(txgroup, consensus),
-            local_txn,
-            ..Default::default()
-        }
-    }
-
-    /// go-algorand `ResourceTracker.refCount`: total references recorded so
-    /// far across every flat category (boxes include empty-ref placeholders).
-    fn ref_count(&self) -> usize {
-        self.seen_accounts.len() + self.seen_assets.len() + self.seen_apps.len() + self.box_count()
-    }
-
-    fn box_count(&self) -> usize {
-        self.seen_boxes.len() + self.seen_empty_box_refs.len() + self.deficit_empty_box_refs
-    }
-
-    fn remaining_boxes(&self) -> usize {
-        self.capacity.max_boxes.saturating_sub(self.box_count())
-    }
-
-    fn remaining_total_refs(&self) -> usize {
-        self.capacity
-            .max_total_refs
-            .saturating_sub(self.ref_count())
-    }
-
-    /// Sum of read sizes recorded for every unnamed box observed so far,
-    /// plus every oversized unnamed-foreign-app program's charged read
-    /// budget (issue #1020). Mirrors go's `ResourceTracker.usedReadBudget`.
-    fn used_read_budget(&self) -> u64 {
-        self.box_read_sizes
-            .values()
-            .chain(self.app_read_budget.values())
-            .fold(0u64, |acc, v| acc.saturating_add(*v))
-    }
-
-    /// The read-side I/O budget available from the boxes/empty-refs
-    /// observed so far, adjusted by [`Self::initial_read_surplus`]. Mirrors
-    /// go's `ResourceTracker.readBudget`.
-    fn read_io_budget(&self, bytes_per_box_ref: u64) -> u64 {
-        let base = (self.box_count() as u64).saturating_mul(bytes_per_box_ref);
-        if self.initial_read_surplus > 0 {
-            base.saturating_add(self.initial_read_surplus as u64)
-        } else {
-            base.saturating_sub(self.initial_read_surplus.unsigned_abs())
-        }
-    }
-
-    /// Mirrors go's `ResourceTracker.ioSurplus`: called once per top-level
-    /// call with the named-box read surplus (positive) or deficit
-    /// (negative) computed from the group's named box refs vs. their
-    /// on-chain sizes. Returns the net change to
-    /// [`Self::deficit_empty_box_refs`] (always `>= 0` here, since this is
-    /// only ever called once with a fresh baseline), or `None` if a deficit
-    /// can't be paid for even with all remaining capacity -- the caller
-    /// must then fail the read-budget check.
-    fn note_named_read_surplus(&mut self, surplus: i64, bytes_per_box_ref: u64) -> Option<i64> {
-        self.initial_read_surplus = surplus;
-        if surplus > 0 {
-            return Some(0);
-        }
-        let needed = surplus.unsigned_abs();
-        let empty_refs = needed.div_ceil(bytes_per_box_ref);
-        let empty_refs = usize::try_from(empty_refs).ok()?;
-        if empty_refs > self.remaining_boxes() || empty_refs > self.remaining_total_refs() {
-            return None;
-        }
-        self.deficit_empty_box_refs += empty_refs;
-        Some(empty_refs as i64)
-    }
-
-    /// Mirrors go's `ResourceTracker.reconcileReadBudget`. Called after
-    /// recording a newly-observed unnamed box's read size.
-    /// `can_remove_empty_ref` mirrors go's parameter of the same name: when
-    /// `true` (always, for a fresh box addition), a prior deficit ref may be
-    /// released if this box's own capacity contribution created read *and*
-    /// write surplus. Returns the net change to
-    /// [`Self::deficit_empty_box_refs`] (negative if a ref was released), or
-    /// `None` if the resulting box/ref count exceeds capacity -- the caller
-    /// must then roll back the box addition entirely (mirrors go's `addBox`
-    /// deleting the just-inserted entry and returning `false`).
-    fn reconcile_read_budget(
-        &mut self,
-        bytes_per_box_ref: u64,
-        can_remove_empty_ref: bool,
-    ) -> Option<i64> {
-        let used_read_budget = self.used_read_budget();
-        let mut io_budget = self.read_io_budget(bytes_per_box_ref);
-        let mut delta: i64 = 0;
-
-        if can_remove_empty_ref && self.deficit_empty_box_refs > 0 {
-            let surplus_read = io_budget.saturating_sub(used_read_budget);
-            let surplus_write = io_budget.saturating_sub(self.max_write_budget);
-            if surplus_read >= bytes_per_box_ref && surplus_write >= bytes_per_box_ref {
-                self.deficit_empty_box_refs -= 1;
-                delta -= 1;
-                io_budget = io_budget.saturating_sub(bytes_per_box_ref);
-            }
-        }
-
-        if self.box_count() > self.capacity.max_boxes
-            || self.ref_count() > self.capacity.max_total_refs
-        {
-            return None;
-        }
-
-        if used_read_budget > io_budget {
-            let needed = used_read_budget - io_budget;
-            let empty_refs = needed.div_ceil(bytes_per_box_ref);
-            let empty_refs = usize::try_from(empty_refs).ok()?;
-            if empty_refs > self.remaining_boxes() || empty_refs > self.remaining_total_refs() {
-                return None;
-            }
-            self.deficit_empty_box_refs += empty_refs;
-            delta += empty_refs as i64;
-        }
-        Some(delta)
-    }
-
-    /// Mirrors go's `groupResourceTracker.reconcileWriteBudget` /
-    /// `ResourceTracker.addEmptyBoxRefsForWriteBudget`. Called after every
-    /// change to the group's dirty box bytes, with the group-wide dirty
-    /// byte count. Returns the net change to
-    /// [`Self::deficit_empty_box_refs`] (always `>= 0`; write-budget refs
-    /// are never released, matching go's high-water-mark `maxWriteBudget`),
-    /// or `None` if satisfying the deficit would exceed capacity -- the
-    /// caller leaves its own real enforcement budget unchanged in that
-    /// case, so the existing dirty-bytes-vs-budget check reports go's exact
-    /// "write budget exceeded" text instead.
-    fn reconcile_write_budget(
-        &mut self,
-        used_write_budget: u64,
-        bytes_per_box_ref: u64,
-    ) -> Option<i64> {
-        let additional_write_budget = self.starting_box_refs.saturating_mul(bytes_per_box_ref);
-        let write_budget = additional_write_budget
-            .saturating_add((self.box_count() as u64).saturating_mul(bytes_per_box_ref));
-        let mut delta = 0i64;
-        if used_write_budget > write_budget {
-            let overspend = used_write_budget - write_budget;
-            let extra_refs = overspend.div_ceil(bytes_per_box_ref);
-            let extra_refs = usize::try_from(extra_refs).ok()?;
-            if extra_refs > self.remaining_boxes() || extra_refs > self.remaining_total_refs() {
-                return None;
-            }
-            self.deficit_empty_box_refs += extra_refs;
-            delta = extra_refs as i64;
-        }
-        if self.max_write_budget < used_write_budget {
-            self.max_write_budget = used_write_budget;
-        }
-        Some(delta)
-    }
-
-    /// Returns `true` if `addr` is already recorded or there is capacity for
-    /// one more account; records it in the latter case. Mirrors go's
-    /// `addAccount`.
-    fn try_add_account(&mut self, addr: [u8; 32]) -> bool {
-        if self.seen_accounts.contains(&addr) {
-            return true;
-        }
-        if self.seen_accounts.len() >= self.capacity.max_accounts
-            || self.ref_count() >= self.capacity.max_total_refs
-        {
-            return false;
-        }
-        self.seen_accounts.insert(addr);
-        true
-    }
-
-    /// Mirrors go's `addAsset`.
-    fn try_add_asset(&mut self, id: u64) -> bool {
-        if self.seen_assets.contains(&id) {
-            return true;
-        }
-        if self.seen_assets.len() >= self.capacity.max_assets
-            || self.ref_count() >= self.capacity.max_total_refs
-        {
-            return false;
-        }
-        self.seen_assets.insert(id);
-        true
-    }
-
-    /// Mirrors go's `addApp`.
-    fn try_add_app(&mut self, id: u64) -> bool {
-        if self.seen_apps.contains(&id) {
-            return true;
-        }
-        if self.seen_apps.len() >= self.capacity.max_apps
-            || self.ref_count() >= self.capacity.max_total_refs
-        {
-            return false;
-        }
-        self.seen_apps.insert(id);
-        true
-    }
-
-    // --- issue #1128: local-vs-group-shared dispatch ---
-    //
-    // The `*_at` methods below are the group-level entry points -- mirroring
-    // go's `groupResourceTracker.hasAccount`/`addAccount` (and the
-    // asset/app equivalents), each parameterized by `global_sharing` (is
-    // the *current* AVM program, and every caller in its call stack,
-    // running at `SHARED_RESOURCES_VERSION`+?) and `txn_index` (the owning
-    // top-level transaction's index in the group). When `global_sharing` is
-    // true (or `local_txn` is empty -- see its doc comment), these behave
-    // exactly like the pre-#1128 flat `try_add_*`/`seen_*` methods above,
-    // consulting/mutating the shared group pool. Otherwise they consult/
-    // mutate only `local_txn[txn_index]`, and a *new* local addition also
-    // shrinks the shared group pool by one slot (go's `removeAccountSlot`/
-    // `removeAssetSlot`/`removeAppSlot`) -- reflecting that a resource
-    // pinned locally can no longer also be satisfied from the group pool.
-
-    /// Mirrors go's `groupResourceTracker.hasAccount`.
-    fn has_account_at(&self, addr: [u8; 32], global_sharing: bool, txn_index: usize) -> bool {
-        if global_sharing || self.local_txn.is_empty() {
-            return self.seen_accounts.contains(&addr)
-                || self
-                    .local_txn
-                    .iter()
-                    .any(|l| l.seen_accounts.contains(&addr));
-        }
-        self.local_txn[txn_index].seen_accounts.contains(&addr)
-    }
-
-    /// Mirrors go's `groupResourceTracker.addAccount`.
-    fn try_add_account_at(
-        &mut self,
-        addr: [u8; 32],
-        global_sharing: bool,
-        txn_index: usize,
-    ) -> bool {
-        if self.has_account_at(addr, global_sharing, txn_index) {
-            return true;
-        }
-        if global_sharing || self.local_txn.is_empty() {
-            return self.try_add_account(addr);
-        }
-        let local = &self.local_txn[txn_index];
-        if local.seen_accounts.len() >= local.capacity.max_accounts
-            || local.ref_count() >= local.capacity.max_total_refs
-        {
-            return false;
-        }
-        self.local_txn[txn_index].seen_accounts.insert(addr);
-        // A resource already tracked globally is redundant once assigned
-        // locally: remove it and refund its slot (go's `addAccount`
-        // deleting from `globalResources.Accounts` before reverting
-        // `MaxAccounts`/`MaxTotalRefs`).
-        if self.seen_accounts.remove(&addr) {
-            self.capacity.max_accounts += 1;
-            self.capacity.max_total_refs += 1;
-        }
-        if self.remove_account_slot() {
-            return true;
-        }
-        self.local_txn[txn_index].seen_accounts.remove(&addr);
-        false
-    }
-
-    /// Mirrors go's `ResourceTracker.removeAccountSlot`.
-    fn remove_account_slot(&mut self) -> bool {
-        if self.seen_accounts.len() >= self.capacity.max_accounts
-            || self.ref_count() >= self.capacity.max_total_refs
-        {
-            return false;
-        }
-        self.capacity.max_accounts -= 1;
-        self.capacity.max_total_refs -= 1;
-        true
-    }
-
-    /// Mirrors go's `groupResourceTracker.hasAsset`.
-    fn has_asset_at(&self, id: u64, global_sharing: bool, txn_index: usize) -> bool {
-        if global_sharing || self.local_txn.is_empty() {
-            return self.seen_assets.contains(&id)
-                || self.local_txn.iter().any(|l| l.seen_assets.contains(&id));
-        }
-        self.local_txn[txn_index].seen_assets.contains(&id)
-    }
-
-    /// Mirrors go's `groupResourceTracker.addAsset`.
-    fn try_add_asset_at(&mut self, id: u64, global_sharing: bool, txn_index: usize) -> bool {
-        if self.has_asset_at(id, global_sharing, txn_index) {
-            return true;
-        }
-        if global_sharing || self.local_txn.is_empty() {
-            return self.try_add_asset(id);
-        }
-        let local = &self.local_txn[txn_index];
-        if local.seen_assets.len() >= local.capacity.max_assets
-            || local.ref_count() >= local.capacity.max_total_refs
-        {
-            return false;
-        }
-        self.local_txn[txn_index].seen_assets.insert(id);
-        if self.seen_assets.remove(&id) {
-            self.capacity.max_assets += 1;
-            self.capacity.max_total_refs += 1;
-        }
-        if self.remove_asset_slot() {
-            return true;
-        }
-        self.local_txn[txn_index].seen_assets.remove(&id);
-        false
-    }
-
-    /// Mirrors go's `ResourceTracker.removeAssetSlot`.
-    fn remove_asset_slot(&mut self) -> bool {
-        if self.seen_assets.len() >= self.capacity.max_assets
-            || self.ref_count() >= self.capacity.max_total_refs
-        {
-            return false;
-        }
-        self.capacity.max_assets -= 1;
-        self.capacity.max_total_refs -= 1;
-        true
-    }
-
-    /// Mirrors go's `groupResourceTracker.hasApp`.
-    fn has_app_at(&self, id: u64, global_sharing: bool, txn_index: usize) -> bool {
-        if global_sharing || self.local_txn.is_empty() {
-            return self.seen_apps.contains(&id)
-                || self.local_txn.iter().any(|l| l.seen_apps.contains(&id));
-        }
-        self.local_txn[txn_index].seen_apps.contains(&id)
-    }
-
-    /// Mirrors go's `groupResourceTracker.addApp`'s flat app-slot handling
-    /// (the read-budget charge is a separate, always-global step -- see
-    /// [`Self::try_add_app_with_read_budget_at`]).
-    fn try_add_app_at(&mut self, id: u64, global_sharing: bool, txn_index: usize) -> bool {
-        if self.has_app_at(id, global_sharing, txn_index) {
-            return true;
-        }
-        if global_sharing || self.local_txn.is_empty() {
-            return self.try_add_app(id);
-        }
-        let local = &self.local_txn[txn_index];
-        if local.seen_apps.len() >= local.capacity.max_apps
-            || local.ref_count() >= local.capacity.max_total_refs
-        {
-            return false;
-        }
-        self.local_txn[txn_index].seen_apps.insert(id);
-        if self.seen_apps.remove(&id) {
-            self.capacity.max_apps += 1;
-            self.capacity.max_total_refs += 1;
-        }
-        if self.remove_app_slot() {
-            return true;
-        }
-        self.local_txn[txn_index].seen_apps.remove(&id);
-        false
-    }
-
-    /// Mirrors go's `ResourceTracker.removeAppSlot` (also gives back an
-    /// account slot: an app reference makes its own account available too).
-    fn remove_app_slot(&mut self) -> bool {
-        if self.seen_apps.len() >= self.capacity.max_apps
-            || self.ref_count() >= self.capacity.max_total_refs
-        {
-            return false;
-        }
-        self.capacity.max_apps -= 1;
-        self.capacity.max_total_refs -= 1;
-        if self.capacity.max_accounts > 0 {
-            self.capacity.max_accounts -= 1;
-        }
-        true
-    }
-
-    /// Mirrors go's `groupResourceTracker.addApp`: charge this app's
-    /// read-budget first (see [`Self::add_app_read_budget`] -- always
-    /// global, regardless of `global_sharing`, since read/write I/O budget
-    /// is a group-wide resource), and only then add the flat app-reference
-    /// slot via [`Self::try_add_app_at`] -- rolling back the read-budget
-    /// charge if that subsequently fails, exactly as go's
-    /// `rollbackAppReadBudget()` closure does.
-    fn try_add_app_with_read_budget_at(
-        &mut self,
-        app_id: u64,
-        extra_read_bytes: u64,
-        bytes_per_box_ref: u64,
-        global_sharing: bool,
-        txn_index: usize,
-    ) -> bool {
-        if self.has_app_at(app_id, global_sharing, txn_index) {
-            return true;
-        }
-        let old_deficit_empty_box_refs = self.deficit_empty_box_refs;
-        if !self.add_app_read_budget(app_id, extra_read_bytes, bytes_per_box_ref) {
-            return false;
-        }
-        if self.try_add_app_at(app_id, global_sharing, txn_index) {
-            return true;
-        }
-        self.app_read_budget.remove(&app_id);
-        self.deficit_empty_box_refs = old_deficit_empty_box_refs;
-        false
-    }
-
-    /// Mirrors go's `groupResourceTracker.addAppReadBudget`: charge this
-    /// app's oversized approval+clear-state program size against the
-    /// group's read-budget pool, unless it was already charged for this
-    /// `app_id` (idempotent, matching go's `appReadBudget[aid]` guard) or
-    /// `extra_read_bytes` is 0 (no charge needed, matching go's early
-    /// `extraReadBytes == 0` return before ever touching the map).
-    /// `extra_read_bytes` is the caller-precomputed
-    /// `large_program_extra_bytes(consensus, approval_len + clear_len)` for
-    /// `app_id` (0 if the app has no on-chain params, mirroring go's
-    /// `err != nil` early-return). Returns `false` if the resulting read
-    /// deficit can't be absorbed within capacity, rolling back the charge
-    /// entirely -- mirrors go's `rollback` closure deleting the map entry
-    /// and restoring `NumEmptyBoxRefs` (here, `deficit_empty_box_refs`) to
-    /// its pre-call value.
-    fn add_app_read_budget(
-        &mut self,
-        app_id: u64,
-        extra_read_bytes: u64,
-        bytes_per_box_ref: u64,
-    ) -> bool {
-        if self.app_read_budget.contains_key(&app_id) {
-            return true;
-        }
-        if extra_read_bytes == 0 {
-            return true;
-        }
-        let old_deficit_empty_box_refs = self.deficit_empty_box_refs;
-        self.app_read_budget.insert(app_id, extra_read_bytes);
-        // `can_remove_empty_ref = false`: this call never itself releases a
-        // ref, mirroring go's `reconcileReadBudget(ep.Proto.BytesPerBoxReference, false)`.
-        if self
-            .reconcile_read_budget(bytes_per_box_ref, false)
-            .is_some()
-        {
-            true
-        } else {
-            self.app_read_budget.remove(&app_id);
-            self.deficit_empty_box_refs = old_deficit_empty_box_refs;
-            false
-        }
-    }
-
-    /// Returns `true` if `key` is already recorded (as either a concrete
-    /// suggestion or an empty ref) or there is capacity for one more box;
-    /// records it as a concrete suggestion in the latter case. Mirrors go's
-    /// `addBox`.
-    fn try_add_box(&mut self, key: (u64, Vec<u8>)) -> bool {
-        if self.seen_boxes.contains(&key) || self.seen_empty_box_refs.contains(&key) {
-            return true;
-        }
-        if self.box_count() >= self.capacity.max_boxes
-            || self.ref_count() >= self.capacity.max_total_refs
-        {
-            return false;
-        }
-        self.seen_boxes.insert(key);
-        true
-    }
-
-    /// Same capacity check and cross-dedup as [`Self::try_add_box`], but for
-    /// a box owned by an app created during this simulation -- recorded as
-    /// an anonymous empty-ref instead of a concrete suggestion (see
-    /// `UnnamedResourceAccess::EmptyBoxRef`). Tracked in a set distinct from
-    /// [`Self::seen_boxes`] (rather than reusing it) so a box counted here
-    /// isn't double-charged against `box_count`/`ref_count` if the same key
-    /// is later also considered by `try_add_box`.
-    fn try_add_empty_box_ref(&mut self, key: (u64, Vec<u8>)) -> bool {
-        if self.seen_boxes.contains(&key) || self.seen_empty_box_refs.contains(&key) {
-            return true;
-        }
-        if self.box_count() >= self.capacity.max_boxes
-            || self.ref_count() >= self.capacity.max_total_refs
-        {
-            return false;
-        }
-        self.seen_empty_box_refs.insert(key);
-        true
-    }
-
-    /// Mirrors go's `addHolding` (capacity shared with app-locals via
-    /// `MaxCrossProductReferences`).
-    fn try_add_holding(&mut self, key: ([u8; 32], u64)) -> bool {
-        if self.seen_holdings.contains(&key) {
-            return true;
-        }
-        if self.seen_holdings.len() + self.seen_locals.len()
-            >= self.capacity.max_cross_product_references
-        {
-            return false;
-        }
-        self.seen_holdings.insert(key);
-        true
-    }
-
-    /// Mirrors go's `addLocal` (capacity shared with asset-holdings via
-    /// `MaxCrossProductReferences`).
-    fn try_add_local(&mut self, key: ([u8; 32], u64)) -> bool {
-        if self.seen_locals.contains(&key) {
-            return true;
-        }
-        if self.seen_holdings.len() + self.seen_locals.len()
-            >= self.capacity.max_cross_product_references
-        {
-            return false;
-        }
-        self.seen_locals.insert(key);
-        true
-    }
-}
-
-/// Resources named by a top-level transaction group's reference arrays,
-/// precomputed for unnamed-resource tracking (`allow_unnamed_resources`).
-///
-/// Mirrors the "named" side of go-algorand's simulation `ResourceTracker`
-/// (`ledger/simulation/resources.go`): an access is *unnamed* when the
-/// resource does not appear here (and was not created during execution).
-/// Cross-products (asset holdings / app locals) are named only when both
-/// halves are named by the *same* transaction, matching go-algorand's
-/// per-transaction cross-product availability.
-#[derive(Debug, Default)]
-pub struct NamedGroupResources {
-    /// Union of all accounts named anywhere in the group.
-    accounts: HashSet<[u8; 32]>,
-    /// Union of all asset IDs named anywhere in the group.
-    assets: HashSet<u64>,
-    /// Union of all app IDs named anywhere in the group.
-    apps: HashSet<u64>,
-    /// Boxes named by box references: `(app_id, name)`.
-    boxes: HashSet<(u64, Vec<u8>)>,
-    /// Per-transaction named sets, for cross-product (holding/local) checks.
-    per_txn: Vec<TxnNamedResources>,
-}
-
-/// Resources named by a single transaction's fields and reference arrays.
-#[derive(Debug, Default)]
-struct TxnNamedResources {
-    accounts: HashSet<[u8; 32]>,
-    assets: HashSet<u64>,
-    apps: HashSet<u64>,
-}
-
-impl NamedGroupResources {
-    /// Compute the named resources for a top-level transaction group.
-    pub fn from_group(group: &[SignedTransaction]) -> Self {
-        let mut named = NamedGroupResources::default();
-
-        for stxn in group {
-            let txn = &stxn.txn;
-            let mut tn = TxnNamedResources::default();
-
-            // Accounts named by transaction fields.
-            tn.accounts.insert(txn.sender.0);
-            for addr in [
-                Some(txn.receiver),
-                Some(txn.close_remainder_to),
-                txn.asset_receiver,
-                txn.asset_sender,
-                txn.asset_close_to,
-                txn.freeze_account,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if !addr.is_zero() {
-                    tn.accounts.insert(addr.0);
-                }
-            }
-            if let Some(ref accounts) = txn.accounts {
-                for a in accounts {
-                    tn.accounts.insert(a.0);
-                }
-            }
-
-            // Assets named by transaction fields and the foreign-assets array.
-            for id in [txn.xaid, txn.config_asset, txn.freeze_asset] {
-                if id != 0 {
-                    tn.assets.insert(id);
-                }
-            }
-            if let Some(ref assets) = txn.foreign_assets {
-                tn.assets.extend(assets.iter().copied());
-            }
-
-            // Apps named by the called app and the foreign-apps array. Named
-            // apps also make their application accounts available
-            // (go-algorand `appAddressAvailableVersion`).
-            if txn.application_id != 0 {
-                tn.apps.insert(txn.application_id);
-                tn.accounts.insert(app_address(txn.application_id));
-            }
-            if let Some(ref apps) = txn.foreign_apps {
-                for &id in apps {
-                    tn.apps.insert(id);
-                    tn.accounts.insert(app_address(id));
-                }
-            }
-
-            // Boxes named by box references (same resolution as
-            // `ensure_boxes_initialized`: index 0 = the called app, index > 0
-            // is 1-based into foreign apps; empty refs name nothing).
-            if let Some(ref box_refs) = txn.boxes {
-                for br in box_refs {
-                    let name = match &br.name {
-                        Some(n) if !n.is_empty() => n.clone(),
-                        _ => continue,
-                    };
-                    let app_id = if br.index == 0 {
-                        txn.application_id
-                    } else {
-                        match txn
-                            .foreign_apps
-                            .as_ref()
-                            .and_then(|apps| apps.get((br.index - 1) as usize))
-                        {
-                            Some(&id) => id,
-                            None => continue,
-                        }
-                    };
-                    named.boxes.insert((app_id, name.to_vec()));
-                }
-            }
-
-            named.accounts.extend(tn.accounts.iter().copied());
-            named.assets.extend(tn.assets.iter().copied());
-            named.apps.extend(tn.apps.iter().copied());
-            named.per_txn.push(tn);
-        }
-
-        named
-    }
-
-    /// Whether some single transaction names both the account and the asset,
-    /// making the holding cross-product available.
-    fn has_holding(&self, account: &[u8; 32], asset_id: u64) -> bool {
-        self.per_txn
-            .iter()
-            .any(|t| t.accounts.contains(account) && t.assets.contains(&asset_id))
-    }
-
-    /// Whether some single transaction names both the account and the app,
-    /// making the local-state cross-product available.
-    fn has_local(&self, account: &[u8; 32], app_id: u64) -> bool {
-        self.per_txn
-            .iter()
-            .any(|t| t.accounts.contains(account) && t.apps.contains(&app_id))
-    }
-}
 
 // Helper to create a default scratch row (256 zero-uint slots).
 pub(crate) fn default_scratch_row() -> [TealValue; 256] {
@@ -2115,26 +1309,14 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
             max_log_calls: MAX_LOG_CALLS,
             max_log_size: MAX_LOG_SIZE,
             log_size: 0,
-            unnamed_tracking: None,
-            unnamed_capacity: None,
+            unnamed: None,
             // Defaults to 0 (sharing inactive) until the caller sets the
             // real executing program version via `set_program_version`.
             // The two production call sites (`apply.rs`) do so immediately
             // after construction, once the program bytes are parsed.
             program_version: 0,
             group_resources,
-            // Defaults to `false` (no group-shared unnamed-resource pool)
-            // until `init_top_level_sharing` (top level) or
-            // `execute_inner_appl` (inner calls) sets the real value once
-            // the executing program's version is known -- see the field's
-            // own doc comment.
             global_sharing: false,
-            // Correct as-is for every top-level call site (`group_index` is
-            // exactly go's `txnRootIndex` there); inner contexts have this
-            // overwritten by `execute_inner_appl` with the caller's own
-            // `txn_root_index`, not this constructor's `group_index` (which
-            // for an inner call is the *inner-group* sibling index).
-            txn_root_index: group_index,
         }
     }
 
@@ -2147,6 +1329,7 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
     /// call site.
     pub fn set_program_version(&mut self, version: u8) {
         self.program_version = version;
+        self.global_sharing = version >= SHARED_RESOURCES_VERSION;
     }
 
     /// Replace this context's top-level txid cache with the group's shared
@@ -2304,39 +1487,19 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
         id
     }
 
-    /// Activate group-wide *unnamed*-resource sharing for a **top-level**
-    /// transaction context once its program version is known (call after
-    /// [`Self::set_program_version`]). Mirrors go-algorand's `evalTracer.
-    /// BeforeProgram` computing `globalSharing` for a call with no caller
-    /// (`ep.GetCaller() == nil`): with no caller chain to walk, that's
-    /// simply `self.program_version >= SHARED_RESOURCES_VERSION`. Inner
-    /// calls set `global_sharing` directly instead (OR'd with their
-    /// caller's) -- see `execute_inner_appl`, which does not call this
-    /// method.
-    pub fn init_top_level_sharing(&mut self) {
-        self.global_sharing = self.program_version >= SHARED_RESOURCES_VERSION;
-    }
-
     /// Override the per-program log limits (simulation `allow_more_logging`).
     pub fn set_log_limits(&mut self, max_log_calls: u64, max_log_size: u64) {
         self.max_log_calls = max_log_calls;
         self.max_log_size = max_log_size;
     }
 
-    /// Enable unnamed-resource tracking (simulation `allow_unnamed_resources`)
-    /// with the given precomputed group-named resources.
-    pub fn enable_unnamed_resource_tracking(&mut self, named: Arc<NamedGroupResources>) {
-        self.unnamed_tracking = Some(named);
-    }
-
-    /// Enable capacity-aware unnamed-resource reporting, sharing `capacity`
-    /// (typically constructed once per simulated group) across every
-    /// top-level transaction and inner call. See [`UnnamedCapacityTracker`].
-    pub fn enable_unnamed_capacity_tracking(
-        &mut self,
-        capacity: Rc<RefCell<UnnamedCapacityTracker>>,
-    ) {
-        self.unnamed_capacity = Some(capacity);
+    /// Lets the program use the resources that `tracker` still allows. To be
+    /// called when the program is about to run: it is `tracker`'s caller then.
+    pub fn allow_unnamed_resources(&mut self, tracker: Rc<RefCell<GroupResourceTracker>>) {
+        tracker
+            .borrow_mut()
+            .begin_program(self.program_version, self.global_sharing);
+        self.unnamed = Some(tracker);
     }
 
     /// Set LogicSig arguments (for LogicSig mode).
@@ -2344,289 +1507,59 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
         self.lsig_args = args;
     }
 
-    /// Report an application-state access to the attached tracer for
-    /// initial-state capture during simulation. A no-op when no tracer is
-    /// attached (the consensus apply path), so this adds nothing but a pointer
-    /// check on the hot path.
-    ///
-    /// `pre_value` must be the on-chain value *before* the operation mutates
-    /// state; callers read it prior to any write.
-    #[allow(clippy::too_many_arguments)]
-    fn record_app_state_access(
-        &self,
-        app_id: u64,
-        state: AppStateType,
-        op: AppStateOp,
-        account: Option<[u8; 32]>,
-        key: &[u8],
-        pre_value: Option<TealValue>,
-        new_value: Option<TealValue>,
-    ) {
-        if let Some(p) = self.tracer_ptr {
-            let access = AppStateAccess {
-                executing_app_id: self.app_id,
-                app_id,
-                state,
-                op,
-                account,
-                key,
-                pre_value,
-                new_value,
-            };
-            // SAFETY: `tracer_ptr` is valid for the lifetime of this context and
-            // only one mutable borrow of the tracer is live at a time. The
-            // tracer is distinct memory from `self.store`, so this does not
-            // alias any other borrow held by the caller.
-            unsafe { &mut *p }.record_app_state_access(&access);
-        }
-    }
-
-    /// Report an unnamed-resource access to the attached tracer. A no-op when
-    /// unnamed-resource tracking is disabled, no tracer is attached, or the
-    /// access isn't reportable at the group level (see
-    /// [`Self::reportable_at_group_level`]).
-    fn record_unnamed(&self, access: UnnamedResourceAccess) {
-        if !self.reportable_at_group_level(&access) {
-            return;
-        }
-        if let Some(p) = self.tracer_ptr {
-            // SAFETY: identical aliasing invariants to `record_app_state_access`.
-            unsafe { &mut *p }.record_unnamed_resource(&access);
-        }
-    }
-
-    /// Whether `access` should be surfaced in the group-level
-    /// `unnamed_resources_accessed` report (the only unnamed-resource-access
-    /// field this engine's `TxnGroupResult` exposes -- see its doc comment).
-    ///
-    /// Mirrors go-algorand's `groupResourceTracker.addAccount`/`addAsset`/
-    /// `addApp` (`ledger/simulation/resources.go`): those three categories
-    /// are recorded into the group-shared `globalResources` map only when
-    /// `global_sharing` is true (`cx.version >= SHARED_RESOURCES_VERSION`
-    /// for every frame in the call chain); otherwise the access is recorded
-    /// purely into the accessing top-level transaction's own
-    /// `localTxnResources[gi]`, which go's own group-level
-    /// `TxnGroupResult.UnnamedResourcesAccessed` never includes (go instead
-    /// surfaces it only via the per-transaction
-    /// `SimulateTransactionResult.UnnamedResourcesAccessed`, a field this
-    /// engine doesn't yet expose -- see `TxnResult`'s doc comment). Boxes,
-    /// asset holdings, and app-local pairs have no such split: go's
-    /// `hasBox`/`addBox`/`hasHolding`/`addHolding`/`hasLocal`/`addLocal`
-    /// always consult `globalResources` regardless of version, so those
-    /// categories (and the box-budget bookkeeping variants) are always
-    /// reportable (issue #1240).
-    fn reportable_at_group_level(&self, access: &UnnamedResourceAccess) -> bool {
-        match access {
-            UnnamedResourceAccess::Account(_)
-            | UnnamedResourceAccess::Asset(_)
-            | UnnamedResourceAccess::App(_) => {
-                self.global_sharing
-                    || self
-                        .unnamed_capacity
-                        .as_ref()
-                        .is_none_or(|cap| cap.borrow().local_txn.is_empty())
+    /// The limits of a value that is written to application state. go checks
+    /// them after it has noted the write in the delta.
+    fn check_app_state_value(&self, key: &[u8], value: &TealValue) -> Result<(), AlgoError> {
+        if let TealValue::Bytes(b) = value {
+            if b.len() > self.consensus.max_app_bytes_value_len {
+                return Err(AlgoError::Avm {
+                    message: format!(
+                        "value too long for key {}: length was {}",
+                        box_name_hex(key),
+                        b.len()
+                    ),
+                });
             }
-            UnnamedResourceAccess::AssetHolding(..)
-            | UnnamedResourceAccess::AppLocal(..)
-            | UnnamedResourceAccess::Box(..)
-            | UnnamedResourceAccess::EmptyBoxRef
-            | UnnamedResourceAccess::DeficitEmptyBoxRefs(_) => true,
+            let sum = key.len() + b.len();
+            if sum > self.consensus.max_app_sum_key_value_lens {
+                return Err(AlgoError::Avm {
+                    message: format!(
+                        "key/value total too long for key {}: sum was {}",
+                        box_name_hex(key),
+                        sum
+                    ),
+                });
+            }
         }
+        Ok(())
     }
 
-    /// Whether `account` is named by the group, is an application account of a
-    /// named or created app, or belongs to the currently-executing app.
-    fn is_named_account(&self, named: &NamedGroupResources, account: &[u8; 32]) -> bool {
-        if named.accounts.contains(account) {
-            return true;
-        }
-        if *account == app_address(self.app_id) {
-            return true;
-        }
-        self.created_apps
-            .iter()
-            .any(|&id| app_address(id) == *account)
-    }
-
-    /// Whether `asset_id` is named by the group or was created during
-    /// execution.
-    fn is_named_asset(&self, named: &NamedGroupResources, asset_id: u64) -> bool {
-        named.assets.contains(&asset_id) || self.created_assets.contains(&asset_id)
-    }
-
-    /// Whether `app_id` is named by the group, is the currently-executing app,
-    /// or was created during execution.
-    fn is_named_app(&self, named: &NamedGroupResources, app_id: u64) -> bool {
-        app_id == self.app_id || named.apps.contains(&app_id) || self.created_apps.contains(&app_id)
-    }
-
-    /// Returns `true` if the shared capacity tracker (when unnamed-resource
-    /// tracking is enabled) has room for one more account; `true`
-    /// unconditionally when no tracker is attached, so callers built without
-    /// [`Self::enable_unnamed_capacity_tracking`] keep the pre-#970,
-    /// unbounded-reporting behavior. Mirrors go's `ResourceTracker.addAccount`
-    /// via `groupResourceTracker.addAccount`, dispatched by this call's
-    /// `global_sharing`/`txn_root_index` (issue #1128).
-    fn capacity_allows_account(&self, account: [u8; 32]) -> bool {
-        self.unnamed_capacity.as_ref().is_none_or(|cap| {
-            cap.borrow_mut()
-                .try_add_account_at(account, self.global_sharing, self.txn_root_index)
-        })
-    }
-
-    /// See [`Self::capacity_allows_account`]; mirrors go's `addAsset` via
-    /// `groupResourceTracker.addAsset`.
-    fn capacity_allows_asset(&self, asset_id: u64) -> bool {
-        self.unnamed_capacity.as_ref().is_none_or(|cap| {
-            cap.borrow_mut()
-                .try_add_asset_at(asset_id, self.global_sharing, self.txn_root_index)
-        })
-    }
-
-    /// See [`Self::capacity_allows_account`]; mirrors go's `addApp` plus its
-    /// `addAppReadBudget` (`ledger/simulation/resources.go`, `1088a2aad7e` /
-    /// `v3.18.0-beta`, issue #1020): before granting a genuinely new app
-    /// reference, charge that app's oversized approval+clear-state program
-    /// size against the same read-budget pool issue #1006 ported for boxes
-    /// -- even if no box on the app is ever touched. Only fetches the
-    /// app's on-chain program lengths when the app hasn't already been seen
-    /// in this call's local-vs-global scope, matching go's `hasApp` gate
-    /// short-circuiting before `addAppReadBudget`'s ledger lookup ever runs.
-    fn capacity_allows_app(&self, app_id: u64) -> bool {
-        let Some(cap) = self.unnamed_capacity.as_ref() else {
-            return true;
-        };
-        let already_seen =
-            cap.borrow()
-                .has_app_at(app_id, self.global_sharing, self.txn_root_index);
-        let extra_read_bytes = if already_seen {
-            0
-        } else {
-            self.store
-                .get_app_params(app_id)
-                .map(|p| {
-                    algo_validate::large_program_extra_bytes(
-                        &self.consensus,
-                        p.approval_program.len() + p.clear_state_program.len(),
-                    ) as u64
-                })
-                .unwrap_or(0)
-        };
-        cap.borrow_mut().try_add_app_with_read_budget_at(
-            app_id,
-            extra_read_bytes,
-            self.consensus.bytes_per_box_reference,
-            self.global_sharing,
-            self.txn_root_index,
-        )
-    }
-
-    /// See [`Self::capacity_allows_account`]; mirrors go's `addHolding`.
-    fn capacity_allows_holding(&self, account: [u8; 32], asset_id: u64) -> bool {
-        self.unnamed_capacity
-            .as_ref()
-            .is_none_or(|cap| cap.borrow_mut().try_add_holding((account, asset_id)))
-    }
-
-    /// See [`Self::capacity_allows_account`]; mirrors go's `addLocal`.
-    fn capacity_allows_local(&self, account: [u8; 32], app_id: u64) -> bool {
-        self.unnamed_capacity
-            .as_ref()
-            .is_none_or(|cap| cap.borrow_mut().try_add_local((account, app_id)))
-    }
-
-    // --- Opcode-failure enforcement (issue #1005) ---
-    //
-    // The five methods below are the actual availability *gate* for a
-    // resource that a caller has already established isn't available
-    // through any named path (own account/txn arrays/group sharing/etc.):
-    // they consume one unit of the shared group capacity (or reuse an
-    // already-tracked slot, at no cost) and report the access, exactly like
-    // go's `resourcePolicy.AvailableAccount`/`AvailableAsset`/`AvailableApp`/
-    // `AllowsHolding`/`AllowsLocal` (`ledger/simulation/resources.go`) --
-    // whose own return value is what fails `availableAccount`/
-    // `availableAsset`/`availableApp`/`allowsHolding`/`allowsLocals` in
-    // `data/transactions/logic/eval.go`, and from there the opcode itself.
-    // Unlike [`Self::note_account_access`] and its siblings (kept below,
-    // used only for secondary/redundant reporting at call sites where
-    // availability was already gated upstream), these do not re-check
-    // named-ness: callers must only reach them once every named path has
-    // already been tried and failed, matching go's call order exactly.
-
-    /// See the section doc comment above. Mirrors go's
-    /// `ResourceTracker.addAccount` via `resourcePolicy.AvailableAccount`.
+    /// go's `UnnamedResources.AvailableAccount`, and the others: whether the
+    /// simulation allows what no transaction names.
     fn unnamed_account_available(&self, account: [u8; 32]) -> bool {
-        if self.capacity_allows_account(account) {
-            self.record_unnamed(UnnamedResourceAccess::Account(account));
-            true
-        } else {
-            false
-        }
+        let unnamed = self.unnamed.as_ref();
+        unnamed.is_some_and(|t| t.borrow_mut().available_account(Address(account)))
     }
 
-    /// See [`Self::unnamed_account_available`]; mirrors go's `addAsset` via
-    /// `AvailableAsset`.
     fn unnamed_asset_available(&self, asset_id: u64) -> bool {
-        if self.capacity_allows_asset(asset_id) {
-            self.record_unnamed(UnnamedResourceAccess::Asset(asset_id));
-            true
-        } else {
-            false
-        }
+        let unnamed = self.unnamed.as_ref();
+        unnamed.is_some_and(|t| t.borrow_mut().available_asset(asset_id))
     }
 
-    /// See [`Self::unnamed_account_available`]; mirrors go's `addApp` via
-    /// `AvailableApp`.
     fn unnamed_app_available(&self, app_id: u64) -> bool {
-        if self.capacity_allows_app(app_id) {
-            self.record_unnamed(UnnamedResourceAccess::App(app_id));
-            true
-        } else {
-            false
-        }
-    }
-
-    /// See [`Self::unnamed_account_available`]; mirrors go's `addHolding`
-    /// via `AllowsHolding`.
-    fn unnamed_holding_available(&self, account: [u8; 32], asset_id: u64) -> bool {
-        if self.capacity_allows_holding(account, asset_id) {
-            self.record_unnamed(UnnamedResourceAccess::AssetHolding(account, asset_id));
-            true
-        } else {
-            false
-        }
-    }
-
-    /// See [`Self::unnamed_account_available`]; mirrors go's `addLocal` via
-    /// `AllowsLocal`.
-    fn unnamed_local_available(&self, account: [u8; 32], app_id: u64) -> bool {
-        if self.capacity_allows_local(account, app_id) {
-            self.record_unnamed(UnnamedResourceAccess::AppLocal(account, app_id));
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Track an account access when unnamed-resource tracking is enabled.
-    fn note_account_access(&self, account: &[u8; 32]) {
-        if let Some(named) = &self.unnamed_tracking {
-            if !self.is_named_account(named, account) && self.capacity_allows_account(*account) {
-                self.record_unnamed(UnnamedResourceAccess::Account(*account));
-            }
-        }
-    }
-
-    /// Track an asset access when unnamed-resource tracking is enabled.
-    fn note_asset_access(&self, asset_id: u64) {
-        if let Some(named) = &self.unnamed_tracking {
-            if asset_id != 0
-                && !self.is_named_asset(named, asset_id)
-                && self.capacity_allows_asset(asset_id)
-            {
-                self.record_unnamed(UnnamedResourceAccess::Asset(asset_id));
-            }
-        }
+        let large_program_bytes = || {
+            self.store.get_app_params(app_id).map_or(0, |p| {
+                algo_validate::large_program_extra_bytes(
+                    &self.consensus,
+                    p.approval_program.len() + p.clear_state_program.len(),
+                ) as u64
+            })
+        };
+        let bytes_per_ref = self.consensus.bytes_per_box_reference;
+        self.unnamed.as_ref().is_some_and(|t| {
+            t.borrow_mut()
+                .available_app(app_id, large_program_bytes, bytes_per_ref)
+        })
     }
 
     /// Whether `account` is that of an app created in this group: all its
@@ -2636,117 +1569,6 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
         self.created_apps
             .iter()
             .any(|id| app_address(*id) == *account)
-    }
-
-    /// Track an app access when unnamed-resource tracking is enabled.
-    fn note_app_access(&self, app_id: u64) {
-        if let Some(named) = &self.unnamed_tracking {
-            if app_id != 0 && !self.is_named_app(named, app_id) && self.capacity_allows_app(app_id)
-            {
-                self.record_unnamed(UnnamedResourceAccess::App(app_id));
-            }
-        }
-    }
-
-    /// Track an asset-holding access. Records the unnamed halves
-    /// (account/asset, whichever aren't independently named), and -- unless
-    /// the asset was created earlier in the group or a pair some single
-    /// transaction already names together -- the holding cross-product
-    /// itself.
-    ///
-    /// Matches go-algorand's `resourcePolicy.AllowsHolding` ->
-    /// `addHolding` (`ledger/simulation/resources.go`, from `1088a2aad7e` /
-    /// `v3.18.0-beta`): `ResourceTracker.addHolding` is called
-    /// unconditionally by `AllowsHolding` with **no** "both halves already
-    /// named" precondition -- unlike `note_local_access`'s sibling
-    /// app-own-account special case, `addHolding` doesn't even have that;
-    /// only the tracker's own dedup skips recording. Requiring both halves
-    /// to be independently named here (as this method previously did)
-    /// silently drops exactly the scenario issue #991 pins: a wholly
-    /// unnamed account paired with an already-named asset (see #974's
-    /// analogous `note_local_access` fix, PR #990).
-    fn note_holding_access(&self, account: &[u8; 32], asset_id: u64) {
-        if let Some(named) = &self.unnamed_tracking {
-            let acct_named = self.is_named_account(named, account);
-            let asset_named = asset_id == 0 || self.is_named_asset(named, asset_id);
-            if !acct_named && self.capacity_allows_account(*account) {
-                self.record_unnamed(UnnamedResourceAccess::Account(*account));
-            }
-            if !asset_named && self.capacity_allows_asset(asset_id) {
-                self.record_unnamed(UnnamedResourceAccess::Asset(asset_id));
-            }
-            if asset_id != 0
-                && !self.created_assets.contains(&asset_id)
-                && !self.is_created_app_account(account)
-                && !named.has_holding(account, asset_id)
-                && self.capacity_allows_holding(*account, asset_id)
-            {
-                self.record_unnamed(UnnamedResourceAccess::AssetHolding(*account, asset_id));
-            }
-        }
-    }
-
-    /// Track an app-local access. Records the unnamed halves (account/app,
-    /// whichever aren't independently named), and -- unless this is the
-    /// app's own account, a group-created app, or a pair some single
-    /// transaction already names together -- the local cross-product
-    /// itself.
-    ///
-    /// Matches go-algorand's `resourcePolicy.AllowsLocal` -> `addLocal`
-    /// (`ledger/simulation/resources.go`): go's `ResourceTracker.addLocal`
-    /// is called unconditionally by `AllowsLocal` with **no** "both halves
-    /// already named" precondition -- only its `hasLocal` sibling's
-    /// app's-own-account special case and the tracker's own dedup skip
-    /// recording. Requiring both halves to be independently named here
-    /// would silently drop exactly the scenario issue #974's
-    /// `TestUnnamedResourcesAccountLocalWrite` pins: a completely unnamed
-    /// account written via `app_local_put` to the (already-available,
-    /// hence trivially "named") current app. The sibling
-    /// `note_holding_access`'s asset-holding cross-product had the
-    /// identical bug (fixed by issue #991) -- see its own doc comment.
-    fn note_local_access(&self, account: &[u8; 32], app_id: u64) {
-        if let Some(named) = &self.unnamed_tracking {
-            let acct_named = self.is_named_account(named, account);
-            let app_named = app_id == 0 || self.is_named_app(named, app_id);
-            if !acct_named && self.capacity_allows_account(*account) {
-                self.record_unnamed(UnnamedResourceAccess::Account(*account));
-            }
-            if !app_named && self.capacity_allows_app(app_id) {
-                self.record_unnamed(UnnamedResourceAccess::App(app_id));
-            }
-            let is_own_account = app_id != 0 && app_address(app_id) == *account;
-            if app_id != 0
-                && !is_own_account
-                && !self.created_apps.contains(&app_id)
-                && !self.is_created_app_account(account)
-                && !named.has_local(account, app_id)
-                && self.capacity_allows_local(*account, app_id)
-            {
-                self.record_unnamed(UnnamedResourceAccess::AppLocal(*account, app_id));
-            }
-        }
-    }
-
-    /// Attach the *post-write* whole-box content to the box state-change just
-    /// recorded by a successful box write opcode, mirroring go-algorand's
-    /// `AfterOpcode` → `AppStateQuerying` GetBox read (`opcodeExplain.go:314`).
-    /// Read from the store *after* the mutation so partial writes
-    /// (`box_replace`/`box_resize`/`box_splice`) report the full resulting box,
-    /// and a no-longer-existing box yields an empty value. Called only on the
-    /// success path; a no-op when no tracer is attached (consensus apply).
-    fn record_box_new_value(&self, app_id: u64, name: &[u8]) {
-        if let Some(p) = self.tracer_ptr {
-            let new_value = self.box_pre_value(app_id, name);
-            // SAFETY: identical aliasing invariants to `record_app_state_access`.
-            unsafe { &mut *p }.record_box_new_value(new_value);
-        }
-    }
-
-    /// Read the current box contents as a [`TealValue`] for initial-state
-    /// capture, bypassing the I/O-budget accounting in `available_box` (which
-    /// the caller has already performed for the real operation).
-    fn box_pre_value(&self, app_id: u64, name: &[u8]) -> Option<TealValue> {
-        self.store.get_box(app_id, name).map(TealValue::Bytes)
     }
 
     /// Get the current transaction in the group.
@@ -2957,12 +1779,6 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
         }
 
         self.io_budget = num_box_refs.saturating_mul(self.consensus.bytes_per_box_reference);
-        if let Some(cap) = &self.unnamed_capacity {
-            // Group-wide "bumps"/"startingBoxes" baseline (issue #1006), set
-            // once alongside `io_budget` since both derive from the same
-            // one-time, group-wide box-ref count.
-            cap.borrow_mut().starting_box_refs = num_box_refs;
-        }
     }
 
     /// Perform the one-time read budget check for a top-level call. Sums the
@@ -2998,8 +1814,8 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
         // adds `transactions.LargeProgramExtraBytes(...)` to `bytesRead`
         // for each one, regardless of whether any box opcode ever executes
         // (`data/transactions/logic/eval.go:1289-1297`). This is distinct
-        // from `capacity_allows_app` (issue #1020, simulation/unnamed-
-        // resource tracking only) and `consider_budget_program_writes`
+        // from the budget of an unnamed app (issue #1020, simulations
+        // only) and `consider_budget_program_writes`
         // (issue #723, the CREATE/UPDATE-time WRITE-budget path) -- neither
         // of those charges this real-call READ-budget path.
         for &app_id in &self.group_resources.shared_apps {
@@ -3032,37 +1848,14 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
             }
         }
 
-        // Report the named-box read surplus/deficit to the unnamed-resource
-        // policy (issue #1006's `ResourceTracker.ioSurplus`), which may
-        // absorb a deficit here into empty box refs rather than failing
-        // outright -- matches go-algorand's `EvalContract`
-        // (`data/transactions/logic/eval.go:1322-1343`): a negative surplus
-        // only fails immediately when there is no unnamed-resource policy.
-        if let Some(cap) = self.unnamed_capacity.clone() {
+        if let Some(unnamed) = &self.unnamed {
+            // A deficit may be made up for with empty box references.
             let surplus = self.io_budget as i64 - used as i64;
-            let outcome = cap
-                .borrow_mut()
-                .note_named_read_surplus(surplus, self.consensus.bytes_per_box_reference);
-            match outcome {
-                Some(delta) => {
-                    if delta != 0 {
-                        self.record_unnamed(UnnamedResourceAccess::DeficitEmptyBoxRefs(delta));
-                        self.io_budget = self.io_budget.saturating_add(
-                            (delta as u64).saturating_mul(self.consensus.bytes_per_box_reference),
-                        );
-                    }
-                }
-                None => {
-                    // Matches go-algorand's exact text
-                    // (`data/transactions/logic/eval.go:1339`):
-                    // `fmt.Errorf("read budget exceeded despite policy (%d)", cx.ioBudget)`.
-                    return Err(AlgoError::Avm {
-                        message: format!(
-                            "read budget exceeded despite policy ({})",
-                            self.io_budget
-                        ),
-                    });
-                }
+            let bytes_per_ref = self.consensus.bytes_per_box_reference;
+            if !unnamed.borrow_mut().io_surplus(surplus, bytes_per_ref) {
+                return Err(AlgoError::Avm {
+                    message: format!("read budget exceeded despite policy ({})", self.io_budget),
+                });
             }
         } else if used > self.io_budget {
             // Matches go-algorand's `EvalContract` read-budget error exactly
@@ -3155,9 +1948,8 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
         self.dirty_bytes = self.dirty_bytes.saturating_add(new_size);
         self.update_bytes.insert(self.app_id, new_size);
 
-        self.reconcile_write_budget_and_grow_io();
-
-        if self.dirty_bytes > self.io_budget {
+        let io_budget = self.write_io_budget();
+        if self.dirty_bytes > io_budget {
             // go's verb selection (`eval.go:561-564`) literally only checks
             // for "updating"; a delete-only call (not creating, not
             // updating) still reports "creating" as its default. Mirrored
@@ -3166,50 +1958,32 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
             return Err(AlgoError::Avm {
                 message: format!(
                     "write budget exceeded ({} > {}) while {} app {}",
-                    self.dirty_bytes, self.io_budget, verb, self.app_id
+                    self.dirty_bytes, io_budget, verb, self.app_id
                 ),
             });
         }
+        self.reconcile_write_budget();
         Ok(())
     }
 
-    /// Reconcile the group's write-budget deficit (issue #1006's
-    /// `ResourceTracker.addEmptyBoxRefsForWriteBudget`) against the current
-    /// group-wide `dirty_bytes`, and grow this call's real enforcement
-    /// `io_budget` to match whenever the shared tracker agreed to cover a
-    /// deficit with additional empty box refs. A no-op when unnamed-resource
-    /// capacity tracking is disabled (the consensus apply path, and
-    /// simulation without `allow_unnamed_resources`).
-    ///
-    /// If the tracker instead reports that the deficit exceeds remaining
-    /// capacity, `io_budget` is left untouched -- go-algorand never actually
-    /// reaches that path (its real enforcement always runs against an
-    /// already-elevated `maxPossibleIOBudget` ceiling, so a genuine
-    /// reconciliation failure there is an invariant violation it panics
-    /// on), so here it simply falls through to the existing
-    /// dirty-bytes-vs-`io_budget` check below, which reports go's real
-    /// "write budget exceeded" text for the case that matters: even the
-    /// group's maximum achievable box-ref capacity can't cover the write.
-    fn reconcile_write_budget_and_grow_io(&mut self) {
-        let Some(cap) = self.unnamed_capacity.clone() else {
-            return;
-        };
-        let bytes_per_box_ref = self.consensus.bytes_per_box_reference;
-        let mut cap_ref = cap.borrow_mut();
-        let Some(delta) = cap_ref.reconcile_write_budget(self.dirty_bytes, bytes_per_box_ref)
-        else {
-            return;
-        };
-        let required = cap_ref
-            .starting_box_refs
-            .saturating_add(cap_ref.box_count() as u64)
-            .saturating_mul(bytes_per_box_ref);
-        drop(cap_ref);
-        if delta != 0 {
-            self.record_unnamed(UnnamedResourceAccess::DeficitEmptyBoxRefs(delta));
-        }
-        if required > self.io_budget {
-            self.io_budget = required;
+    /// The bytes of boxes and large programs that the group may write: what its
+    /// box references allow, or in a simulation of unnamed resources those it
+    /// could have.
+    fn write_io_budget(&self) -> u64 {
+        let bytes_per_ref = self.consensus.bytes_per_box_reference;
+        self.unnamed.as_ref().map_or(self.io_budget, |t| {
+            t.borrow().max_possible_io_budget(bytes_per_ref)
+        })
+    }
+
+    /// Adds the empty box references that the dirty bytes take. They fit, being
+    /// within [`Self::write_io_budget`].
+    fn reconcile_write_budget(&self) {
+        if let Some(unnamed) = &self.unnamed {
+            let bytes_per_ref = self.consensus.bytes_per_box_reference;
+            unnamed
+                .borrow_mut()
+                .reconcile_write_budget(self.dirty_bytes, bytes_per_ref);
         }
     }
 
@@ -3258,96 +2032,21 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
             // for creates/writes and added to available_boxes
         }
 
-        // Unnamed-resource relaxation (simulation `allow_unnamed_resources`):
-        // permit access to a box without a matching box ref, report it to
-        // the tracer, and reconcile the group's box read I/O budget
-        // (issue #1006's `ResourceTracker.ioSurplus`/`reconcileReadBudget`)
-        // against this box's real on-chain size -- a box larger than one
-        // `BytesPerBoxReference` may need more than one empty ref, while a
-        // small one may fit entirely within the ref its own presence grants
-        // (`reconcile_write_budget_and_grow_io`, called below, grows the
-        // real enforcement `io_budget` to match). Capacity-gated (issue
-        // #1005), matching go's `AvailableBox` -> `ResourceTracker.addBox`:
-        // once the group's box/total-ref capacity is exhausted -- whether by
-        // the box itself or by the empty refs its budget deficit would
-        // require -- `ok` stays `false` and the opcode itself fails below
-        // with go's exact "invalid Box reference" text.
-        if !ok && self.unnamed_tracking.is_some() {
-            // A box owned by an app created earlier in this same simulation
-            // can't be suggested back as a concrete `(app_id, name)` ref --
-            // that app has no stable ID until it's actually submitted.
-            // Matches go-algorand's `ResourceTracker.Simplify` (see
-            // `UnnamedResourceAccess::EmptyBoxRef`'s doc comment): report an
-            // anonymous empty-ref count instead of a named box suggestion.
-            let is_new_app = self.created_apps.contains(&app_id);
-            // A box owned by an app created in this simulation cannot exist
-            // yet, so its read size is 0 (matches go's `BoxStat{ReadSize: 0,
-            // NewApp: true}`). Otherwise, look up its real on-chain size --
-            // 0 if it doesn't exist -- for read-budget reconciliation.
-            let read_size: u64 = if is_new_app {
-                0
-            } else {
-                self.store
-                    .get_box(app_id, name)
-                    .map(|v| v.len() as u64)
-                    .unwrap_or(0)
-            };
-            let key = (app_id, name.to_vec());
-            let allowed = match self.unnamed_capacity.clone() {
-                Some(cap) => {
-                    let mut cap = cap.borrow_mut();
-                    let added = if is_new_app {
-                        cap.try_add_empty_box_ref(key.clone())
-                    } else {
-                        cap.try_add_box(key.clone())
-                    };
-                    if !added {
-                        false
-                    } else {
-                        cap.box_read_sizes.insert(key.clone(), read_size);
-                        match cap
-                            .reconcile_read_budget(self.consensus.bytes_per_box_reference, true)
-                        {
-                            Some(delta) => {
-                                drop(cap);
-                                if delta != 0 {
-                                    self.record_unnamed(
-                                        UnnamedResourceAccess::DeficitEmptyBoxRefs(delta),
-                                    );
-                                }
-                                true
-                            }
-                            None => {
-                                // Capacity can't cover the resulting read
-                                // deficit -- roll back this box's addition
-                                // entirely, mirroring go's `addBox` deleting
-                                // the just-inserted entry and returning
-                                // `false`.
-                                cap.box_read_sizes.remove(&key);
-                                if is_new_app {
-                                    cap.seen_empty_box_refs.remove(&key);
-                                } else {
-                                    cap.seen_boxes.remove(&key);
-                                }
-                                false
-                            }
-                        }
-                    }
+        if !ok {
+            if let Some(unnamed) = &self.unnamed {
+                let new_app = self.created_apps.contains(&app_id);
+                let read_size = self.store.get_box(app_id, name).map_or(0, |v| v.len()) as u64;
+                let bytes_per_ref = self.consensus.bytes_per_box_reference;
+                ok = unnamed.borrow_mut().available_box(
+                    app_id,
+                    name,
+                    new_app,
+                    read_size,
+                    bytes_per_ref,
+                );
+                if ok {
+                    self.available_boxes.insert(key.clone(), false);
                 }
-                None => true,
-            };
-            if allowed {
-                ok = true;
-                if is_new_app {
-                    self.record_unnamed(UnnamedResourceAccess::EmptyBoxRef);
-                } else {
-                    self.record_unnamed(UnnamedResourceAccess::Box(app_id, name.to_vec()));
-                }
-                self.available_boxes.entry(key.clone()).or_insert(false);
-                // Reflect this box's own capacity contribution (and any
-                // deficit-driven refs just added/released) in the real
-                // enforcement budget for the write-budget check below.
-                self.reconcile_write_budget_and_grow_io();
             }
         }
 
@@ -3446,11 +2145,8 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
 
         self.available_boxes.insert(key, new_dirty);
 
-        // Reconcile the write-budget deficit against this op's dirty-byte
-        // change (issue #1006) before the real enforcement check below.
-        self.reconcile_write_budget_and_grow_io();
-
-        if self.dirty_bytes > self.io_budget {
+        let io_budget = self.write_io_budget();
+        if self.dirty_bytes > io_budget {
             // Matches go-algorand's exact format
             // (`data/transactions/logic/box.go:261-262`):
             // `fmt.Errorf("write budget exceeded (%d > %d) while %s box %#x",
@@ -3459,7 +2155,7 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
                 message: format!(
                     "write budget exceeded ({} > {}) while {} box {}",
                     self.dirty_bytes,
-                    self.io_budget,
+                    io_budget,
                     verb,
                     box_name_hex(name),
                 ),
@@ -3626,16 +2322,6 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
 
     fn box_get_impl(&mut self, app_id: u64, name: &[u8]) -> Result<(Vec<u8>, bool), AlgoError> {
         self.box_length_checks(name, 0)?;
-        let pre = self.box_pre_value(app_id, name);
-        self.record_app_state_access(
-            app_id,
-            AppStateType::Box,
-            AppStateOp::Read,
-            None,
-            name,
-            pre,
-            None,
-        );
         let (contents, exists) = self.available_app_box(app_id, name, BoxOperation::Read, 0)?;
         if exists {
             Ok((contents, true))
@@ -3646,17 +2332,6 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
 
     fn box_put_impl(&mut self, app_id: u64, name: &[u8], value: &[u8]) -> Result<(), AlgoError> {
         self.box_length_checks(name, value.len() as u64)?;
-
-        let pre = self.box_pre_value(app_id, name);
-        self.record_app_state_access(
-            app_id,
-            AppStateType::Box,
-            AppStateOp::Write,
-            None,
-            name,
-            pre.clone(),
-            None,
-        );
 
         // BoxWriteOperation — pass value length as create_size because the
         // box may not exist yet.
@@ -3686,22 +2361,12 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
             self.store.set_account(&app_addr, acct);
             self.store.set_box(app_id, name, value.to_vec());
         }
-        self.record_box_new_value(app_id, name);
+        self.reconcile_write_budget();
         Ok(())
     }
 
     fn box_del_impl(&mut self, app_id: u64, name: &[u8]) -> Result<bool, AlgoError> {
         self.box_length_checks(name, 0)?;
-        let pre = self.box_pre_value(app_id, name);
-        self.record_app_state_access(
-            app_id,
-            AppStateType::Box,
-            AppStateOp::Delete,
-            None,
-            name,
-            pre.clone(),
-            None,
-        );
         let (_, exists) = self.available_app_box(app_id, name, BoxOperation::Delete, 0)?;
         if exists {
             // Update min-balance accounting before deleting.
@@ -3725,32 +2390,12 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
 
     fn box_len_impl(&mut self, app_id: u64, name: &[u8]) -> Result<(u64, bool), AlgoError> {
         self.box_length_checks(name, 0)?;
-        let pre = self.box_pre_value(app_id, name);
-        self.record_app_state_access(
-            app_id,
-            AppStateType::Box,
-            AppStateOp::Read,
-            None,
-            name,
-            pre,
-            None,
-        );
         let (contents, exists) = self.available_app_box(app_id, name, BoxOperation::Read, 0)?;
         Ok((contents.len() as u64, exists))
     }
 
     fn box_create_impl(&mut self, app_id: u64, name: &[u8], size: u64) -> Result<bool, AlgoError> {
         self.box_length_checks(name, size)?;
-        let pre = self.box_pre_value(app_id, name);
-        self.record_app_state_access(
-            app_id,
-            AppStateType::Box,
-            AppStateOp::Write,
-            None,
-            name,
-            pre.clone(),
-            None,
-        );
         let (_, exists) = self.available_app_box(app_id, name, BoxOperation::Create, size)?;
         if !exists {
             // Create the box (zero-filled) and update min-balance.
@@ -3765,7 +2410,7 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
         }
         // go-algorand records the write state-op even when the box already
         // existed (a no-op create); the new value is the box's current content.
-        self.record_box_new_value(app_id, name);
+        self.reconcile_write_budget();
         // Returns true if newly created.
         Ok(!exists)
     }
@@ -3778,16 +2423,6 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
         length: u64,
     ) -> Result<Vec<u8>, AlgoError> {
         self.box_length_checks(name, offset.saturating_add(length))?;
-        let pre = self.box_pre_value(app_id, name);
-        self.record_app_state_access(
-            app_id,
-            AppStateType::Box,
-            AppStateOp::Read,
-            None,
-            name,
-            pre,
-            None,
-        );
         let (contents, exists) = self.available_app_box(app_id, name, BoxOperation::Read, 0)?;
         if !exists {
             return Err(AlgoError::Avm {
@@ -3807,16 +2442,6 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
         value: &[u8],
     ) -> Result<(), AlgoError> {
         self.box_length_checks(name, offset.saturating_add(value.len() as u64))?;
-        let pre = self.box_pre_value(app_id, name);
-        self.record_app_state_access(
-            app_id,
-            AppStateType::Box,
-            AppStateOp::Write,
-            None,
-            name,
-            pre.clone(),
-            None,
-        );
         let (contents, exists) = self.available_app_box(app_id, name, BoxOperation::Write, 0)?;
         if !exists {
             return Err(AlgoError::Avm {
@@ -3828,7 +2453,7 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
         let mut new_contents = contents;
         new_contents[start..end].copy_from_slice(value);
         self.store.set_box(app_id, name, new_contents);
-        self.record_box_new_value(app_id, name);
+        self.reconcile_write_budget();
         Ok(())
     }
 
@@ -3839,16 +2464,6 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
         new_size: u64,
     ) -> Result<(), AlgoError> {
         self.box_length_checks(name, new_size)?;
-        let pre = self.box_pre_value(app_id, name);
-        self.record_app_state_access(
-            app_id,
-            AppStateType::Box,
-            AppStateOp::Write,
-            None,
-            name,
-            pre.clone(),
-            None,
-        );
         let (contents, exists) =
             self.available_app_box(app_id, name, BoxOperation::Resize, new_size)?;
         if !exists {
@@ -3883,7 +2498,7 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
         // store's set_box overwrites, which is equivalent since we already
         // updated the account totals).
         self.store.set_box(app_id, name, resized);
-        self.record_box_new_value(app_id, name);
+        self.reconcile_write_budget();
         Ok(())
     }
 
@@ -3896,16 +2511,6 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
         value: &[u8],
     ) -> Result<(), AlgoError> {
         self.box_length_checks(name, 0)?;
-        let pre = self.box_pre_value(app_id, name);
-        self.record_app_state_access(
-            app_id,
-            AppStateType::Box,
-            AppStateOp::Write,
-            None,
-            name,
-            pre.clone(),
-            None,
-        );
         let (contents, exists) = self.available_app_box(app_id, name, BoxOperation::Write, 0)?;
         if !exists {
             return Err(AlgoError::Avm {
@@ -3942,7 +2547,7 @@ impl<'a, L: LedgerStore> LedgerAvmContext<'a, L> {
         result.resize(contents.len(), 0);
 
         self.store.set_box(app_id, name, result);
-        self.record_box_new_value(app_id, name);
+        self.reconcile_write_budget();
         Ok(())
     }
 
@@ -4059,15 +2664,9 @@ fn execute_inner_appl<L: LedgerStore>(
     consensus: ConsensusParams,
     mut tracer: Option<&mut dyn algo_avm::tracer::EvalTracer>,
     log_limits: (u64, u64),
-    unnamed_tracking: Option<Arc<NamedGroupResources>>,
-    unnamed_capacity: Option<Rc<RefCell<UnnamedCapacityTracker>>>,
-    // Issue #1128: the calling context's own unnamed-resource sharing scope,
-    // propagated to the child so it can compute its own `global_sharing`
-    // (OR'd with its own program version) and keep the same
-    // `txn_root_index` -- mirrors go's caller-chain walk in `evalTracer.
-    // BeforeProgram` and `txnRootIndex` staying fixed across inner calls.
+    unnamed: Option<Rc<RefCell<GroupResourceTracker>>>,
+    // Whether the caller, or one before it, shares resources with the group.
     caller_global_sharing: bool,
-    caller_txn_root_index: usize,
     // ── Inner-group sibling context (issue #714) ──
     //
     // go-algorand's `EvalContract` treats an inner transaction group exactly
@@ -4227,16 +2826,7 @@ fn execute_inner_appl<L: LedgerStore>(
             .map(|p| p.version)
             .unwrap_or(0),
     );
-    // Issue #1128: `global_sharing` is the caller's own value OR'd with this
-    // program's own version-eligibility -- mirrors go's `evalTracer.
-    // BeforeProgram` walking from the current frame up through every caller
-    // for any `ProgramVersion() >= sharedResourcesVersion`, which is
-    // equivalent to this top-down OR-accumulation since the walk includes
-    // the current frame itself. `txn_root_index` is inherited unchanged
-    // (go's `txnRootIndex` is only ever set at a top-level call).
-    inner_ctx.global_sharing =
-        caller_global_sharing || inner_ctx.program_version >= SHARED_RESOURCES_VERSION;
-    inner_ctx.txn_root_index = caller_txn_root_index;
+    inner_ctx.global_sharing |= caller_global_sharing;
     inner_ctx.caller_app_id_val = caller_app_id;
     inner_ctx.caller_app_address_val = app_address(caller_app_id);
     inner_ctx.depth = caller_depth + 1;
@@ -4299,8 +2889,9 @@ fn execute_inner_appl<L: LedgerStore>(
     // tracking apply at every inner-call depth.
     inner_ctx.max_log_calls = log_limits.0;
     inner_ctx.max_log_size = log_limits.1;
-    inner_ctx.unnamed_tracking = unnamed_tracking;
-    inner_ctx.unnamed_capacity = unnamed_capacity;
+    if let Some(unnamed) = unnamed {
+        inner_ctx.allow_unnamed_resources(unnamed);
+    }
 
     // Propagate tracer to inner context for recursive inner tracing.
     // SAFETY: tracer_ptr derived from the mutable reference in `tracer`, which
@@ -5372,7 +3963,6 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
     // ---- State reads ----
 
     fn app_opted_in(&self, account: &[u8; 32], app_id: u64) -> Result<bool, AlgoError> {
-        self.note_local_access(account, app_id);
         let addr = Address(*account);
         Ok(self.store.has_app_local_state(&addr, app_id))
     }
@@ -5383,7 +3973,6 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         app_id: u64,
         key: &[u8],
     ) -> Result<Option<TealValue>, AlgoError> {
-        self.note_local_access(account, app_id);
         let addr = Address(*account);
         // Matches go-algorand's `roundCowState.getKey` (`ledger/eval/appcow.go`):
         // a local-state read first checks whether the account has ANY
@@ -5401,49 +3990,42 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                 message: format!("cannot fetch key, {addr} has not opted in to app {app_id}"),
             })?;
         let value = local.key_value.get(key).cloned();
-        self.record_app_state_access(
-            app_id,
-            AppStateType::Local,
-            AppStateOp::Read,
-            Some(*account),
-            key,
-            value.clone(),
-            None,
-        );
         Ok(value)
     }
 
     fn app_global_get(&self, app_id: u64, key: &[u8]) -> Result<Option<TealValue>, AlgoError> {
-        self.note_app_access(app_id);
         let params = self.store.get_app_params(app_id);
         let params = params.ok_or_else(|| AlgoError::Avm {
             message: format!("app {app_id} does not exist"),
         })?;
-        let value = params.global_state.get(key).cloned();
-        self.record_app_state_access(
-            app_id,
-            AppStateType::Global,
-            AppStateOp::Read,
-            None,
-            key,
-            value.clone(),
-            None,
-        );
-        Ok(value)
+        Ok(params.global_state.get(key).cloned())
+    }
+
+    fn app_state_value(
+        &self,
+        state: AppStateType,
+        app_id: u64,
+        account: Option<&[u8; 32]>,
+        key: &[u8],
+    ) -> Option<TealValue> {
+        match state {
+            AppStateType::Box => self.store.get_box(app_id, key).map(TealValue::Bytes),
+            AppStateType::Global => {
+                let params = self.store.get_app_params(app_id)?;
+                params.global_state.get(key).cloned()
+            }
+            AppStateType::Local => {
+                let local = self
+                    .store
+                    .get_app_local_state(&Address(*account?), app_id)?;
+                local.key_value.get(key).cloned()
+            }
+        }
     }
 
     // ---- State writes ----
 
-    fn app_local_put(
-        &mut self,
-        account: &[u8; 32],
-        app_id: u64,
-        key: &[u8],
-        value: TealValue,
-    ) -> Result<(), AlgoError> {
-        // Enforce key length first, matching go-algorand's opAppLocalPut
-        // (`data/transactions/logic/eval.go`), which checks this before
-        // even resolving the account reference.
+    fn check_app_state_key(&self, key: &[u8]) -> Result<(), AlgoError> {
         if key.len() > self.consensus.max_app_key_len {
             return Err(AlgoError::Avm {
                 message: format!(
@@ -5453,13 +4035,16 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                 ),
             });
         }
-        // Matches `app_local_get`/`app_opted_in`'s tracking call: a
-        // local-state *write* to an unnamed (account, app) pair must be
-        // recorded too, not just reads (issue #974's
-        // `TestUnnamedResourcesAccountLocalWrite`) -- `is_local_available`
-        // itself only decides availability; the note is the accessor's job,
-        // matching `is_holding_available`'s documented pattern.
-        self.note_local_access(account, app_id);
+        Ok(())
+    }
+
+    fn app_local_put(
+        &mut self,
+        account: &[u8; 32],
+        app_id: u64,
+        key: &[u8],
+        value: TealValue,
+    ) -> Result<(), AlgoError> {
         let addr = Address(*account);
         let mut local = self
             .store
@@ -5472,39 +4057,6 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                 message: format!("cannot fetch key, {addr} has not opted in to app {app_id}"),
             })?;
         let pre = local.key_value.get(key).cloned();
-        self.record_app_state_access(
-            app_id,
-            AppStateType::Local,
-            AppStateOp::Write,
-            Some(*account),
-            key,
-            pre.clone(),
-            Some(value.clone()),
-        );
-        // Enforce maximum value length and combined key+value length,
-        // matching go-algorand's opAppLocalPut -- checked before the write
-        // is applied (go checks these before calling `Ledger.SetLocal`).
-        if let TealValue::Bytes(b) = &value {
-            if b.len() > self.consensus.max_app_bytes_value_len {
-                return Err(AlgoError::Avm {
-                    message: format!(
-                        "value too long for key {}: length was {}",
-                        box_name_hex(key),
-                        b.len()
-                    ),
-                });
-            }
-            let sum = key.len() + b.len();
-            if sum > self.consensus.max_app_sum_key_value_lens {
-                return Err(AlgoError::Avm {
-                    message: format!(
-                        "key/value total too long for key {}: sum was {}",
-                        box_name_hex(key),
-                        sum
-                    ),
-                });
-            }
-        }
         // Track delta for EvalDelta comparison. Matches go-algorand's
         // `opAppLocalPut` (`data/transactions/logic/eval.go`): "if writing
         // the same value, don't record in EvalDelta" -- `pre` was read from
@@ -5522,6 +4074,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
             self.local_delta_tracker
                 .insert((addr, key.to_vec()), Some(value.clone()));
         }
+        self.check_app_state_value(key, &value)?;
         local.key_value.insert(key.to_vec(), value);
         check_state_schema_counts(&local.key_value, &local.schema)?;
         self.store.set_app_local_state(&addr, app_id, local);
@@ -5535,7 +4088,6 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         app_id: u64,
         key: &[u8],
     ) -> Result<(), AlgoError> {
-        self.note_local_access(account, app_id);
         let addr = Address(*account);
         // Matches go-algorand's `roundCowState.delKey` (`ledger/eval/appcow.go`):
         // deleting from local state requires the account to have opted in
@@ -5550,15 +4102,6 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
             })?;
         let pre = local.key_value.get(key).cloned();
         let key_existed = pre.is_some();
-        self.record_app_state_access(
-            app_id,
-            AppStateType::Local,
-            AppStateOp::Delete,
-            Some(*account),
-            key,
-            pre.clone(),
-            None,
-        );
         local.key_value.remove(key);
         self.store.set_app_local_state(&addr, app_id, local);
         self.store.wrote_app_key(&addr, app_id, false, key);
@@ -5581,57 +4124,14 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         key: &[u8],
         value: TealValue,
     ) -> Result<(), AlgoError> {
-        // Enforce key length first, matching go-algorand's opAppGlobalPut
-        // (`data/transactions/logic/eval.go`).
-        if key.len() > self.consensus.max_app_key_len {
-            return Err(AlgoError::Avm {
-                message: format!(
-                    "key too long: length was {}, maximum is {}",
-                    key.len(),
-                    self.consensus.max_app_key_len
-                ),
-            });
-        }
+        self.check_app_state_key(key)?;
         let mut p = self
             .store
             .get_app_params(app_id)
             .ok_or_else(|| AlgoError::Avm {
-                message: format!("app_global_put: app {app_id} not found"),
+                message: format!("app {app_id} does not exist"),
             })?;
         let pre = p.global_state.get(key).cloned();
-        self.record_app_state_access(
-            app_id,
-            AppStateType::Global,
-            AppStateOp::Write,
-            None,
-            key,
-            pre.clone(),
-            Some(value.clone()),
-        );
-        // Enforce maximum value length and combined key+value length,
-        // matching go-algorand's opAppGlobalPut -- checked before the write
-        // is applied (go checks these before calling `Ledger.SetGlobal`).
-        if let TealValue::Bytes(b) = &value {
-            if b.len() > self.consensus.max_app_bytes_value_len {
-                return Err(AlgoError::Avm {
-                    message: format!(
-                        "value too long for key {}: length was {}",
-                        box_name_hex(key),
-                        b.len()
-                    ),
-                });
-            }
-            let sum = key.len() + b.len();
-            if sum > self.consensus.max_app_sum_key_value_lens {
-                return Err(AlgoError::Avm {
-                    message: format!(
-                        "key/value total too long for key {}: sum was {}",
-                        box_name_hex(key),
-                        sum
-                    ),
-                });
-            }
-        }
         // Track delta for EvalDelta comparison. Matches go-algorand's
         // `opAppGlobalPut` (`data/transactions/logic/eval.go`): "if writing
         // the same value, don't record in EvalDelta" -- `pre` was read from
@@ -5648,6 +4148,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
             self.global_delta_tracker
                 .insert(key.to_vec(), Some(value.clone()));
         }
+        self.check_app_state_value(key, &value)?;
         p.global_state.insert(key.to_vec(), value);
         check_state_schema_counts(&p.global_state, &p.global_state_schema)?;
         let creator = p.creator;
@@ -5662,15 +4163,6 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
             .get_app_params(app_id)
             .and_then(|p| p.global_state.get(key).cloned());
         let key_existed = pre.is_some();
-        self.record_app_state_access(
-            app_id,
-            AppStateType::Global,
-            AppStateOp::Delete,
-            None,
-            key,
-            pre.clone(),
-            None,
-        );
         if let Some(mut p) = self.store.get_app_params(app_id) {
             p.global_state.remove(key);
             let creator = p.creator;
@@ -5692,7 +4184,6 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
     // ---- Account / asset / app parameter queries ----
 
     fn balance(&self, account: &[u8; 32]) -> Result<u64, AlgoError> {
-        self.note_account_access(account);
         let addr = Address(*account);
         match self.store.get_account(&addr) {
             Some(a) => self.micro_algos_with_rewards(&a),
@@ -5701,7 +4192,6 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
     }
 
     fn min_balance(&self, account: &[u8; 32]) -> Result<u64, AlgoError> {
-        self.note_account_access(account);
         let addr = Address(*account);
         let acct = self.store.get_or_default_account(&addr);
         Ok(self.store.min_balance_with_state(&addr, &acct))
@@ -5713,7 +4203,6 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         asset_id: u64,
         field: u8,
     ) -> Result<(TealValue, bool), AlgoError> {
-        self.note_holding_access(account, asset_id);
         let addr = Address(*account);
         match self.store.get_asset_holding(&addr, asset_id) {
             Some(holding) => {
@@ -5735,7 +4224,6 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
     }
 
     fn asset_params_get(&self, asset_id: u64, field: u8) -> Result<(TealValue, bool), AlgoError> {
-        self.note_asset_access(asset_id);
         match self.store.get_asset_params(asset_id) {
             Some(record) => {
                 let p = &record.params;
@@ -5797,7 +4285,6 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
     }
 
     fn app_params_get(&self, app_id: u64, field: u8) -> Result<(TealValue, bool), AlgoError> {
-        self.note_app_access(app_id);
         match self.store.get_app_params(app_id) {
             Some(p) => {
                 let val = match field {
@@ -5877,7 +4364,6 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         account: &[u8; 32],
         field: u8,
     ) -> Result<(TealValue, bool), AlgoError> {
-        self.note_account_access(account);
         let addr = Address(*account);
         // go `opAcctParamsGet` (`data/transactions/logic/eval.go`): every
         // field comes from `AccountData(addr)` (the zero value for an absent
@@ -6719,10 +5205,8 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
                     self.consensus.clone(),
                     tracer_ref,
                     (self.max_log_calls, self.max_log_size),
-                    self.unnamed_tracking.clone(),
-                    self.unnamed_capacity.clone(),
+                    self.unnamed.clone(),
                     self.global_sharing,
-                    self.txn_root_index,
                     siblings_snapshot,
                     i,
                     &inner_ran_program,
@@ -7125,10 +5609,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         // (issue #1413, the same gap as fixed for `is_app_available` in
         // issue #1410 / PR #1412). go: `aid > lastForbiddenResource &&
         // cx.UnnamedResources != nil && ...`.
-        if asset_id > LAST_FORBIDDEN_RESOURCE && self.unnamed_tracking.is_some() {
-            return self.unnamed_asset_available(asset_id);
-        }
-        false
+        asset_id > LAST_FORBIDDEN_RESOURCE && self.unnamed_asset_available(asset_id)
     }
 
     /// Matches go-algorand's `availableApp`
@@ -7177,10 +5658,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         // capacity or gets reported as unnamed. Mirrors
         // `is_account_available`'s equivalent fallback just below. go:
         // `aid > lastForbiddenResource && cx.UnnamedResources != nil && ...`.
-        if app_id > LAST_FORBIDDEN_RESOURCE && self.unnamed_tracking.is_some() {
-            return self.unnamed_app_available(app_id);
-        }
-        false
+        app_id > LAST_FORBIDDEN_RESOURCE && self.unnamed_app_available(app_id)
     }
 
     /// Matches go-algorand's `availableAccount`
@@ -7241,10 +5719,7 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         // `ledger/simulation/resources.go`) -- once the group's account/
         // total-ref capacity is exhausted the opcode itself fails (issue
         // #1005), not just the *reporting* (issue #970).
-        if self.unnamed_tracking.is_some() {
-            return self.unnamed_account_available(*addr);
-        }
-        false
+        self.unnamed_account_available(*addr)
     }
 
     /// Matches go-algorand's `IndexByAddress`-succeeds subset of
@@ -7298,15 +5773,13 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         if self.is_created_app_account(addr) {
             return self.is_asset_available(asset_id);
         }
-        // Simulation's `allow_unnamed_resources`: capacity-gated, matching
-        // go's `AllowsHolding` -> `ResourceTracker.addHolding` (issue
-        // #1005) -- once the group's shared cross-product capacity is
-        // exhausted the opcode itself fails, not just the *reporting*
-        // (issue #970).
-        if self.unnamed_tracking.is_some() {
-            return self.unnamed_holding_available(*addr, asset_id);
-        }
-        false
+        // Of a simulation of unnamed resources: the account and the asset have
+        // to be available by themselves.
+        self.unnamed.as_ref().is_some_and(|t| {
+            self.is_account_available(addr)
+                && self.is_asset_available(asset_id)
+                && t.borrow_mut().allows_holding(Address(*addr), asset_id)
+        })
     }
 
     /// Matches go-algorand's `allowsLocals`
@@ -7327,13 +5800,11 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         if self.is_created_app_account(addr) {
             return self.is_app_available(app_id);
         }
-        // See `is_holding_available`'s comment: capacity-gated under
-        // simulation's `allow_unnamed_resources` (issue #1005), matching
-        // go's `AllowsLocal` -> `ResourceTracker.addLocal`.
-        if self.unnamed_tracking.is_some() {
-            return self.unnamed_local_available(*addr, app_id);
-        }
-        false
+        self.unnamed.as_ref().is_some_and(|t| {
+            self.is_app_available(app_id)
+                && self.is_account_available(addr)
+                && t.borrow_mut().allows_local(Address(*addr), app_id)
+        })
     }
 
     // ---- Voter / stake queries (issue #1215) ----
@@ -7366,7 +5837,6 @@ impl<'a, L: LedgerStore> AvmContext for LedgerAvmContext<'a, L> {
         account: &[u8; 32],
         field: u8,
     ) -> Result<(TealValue, bool), AlgoError> {
-        self.note_account_access(account);
         let addr = Address(*account);
         let brnd = algo_agreement::balance_round(Round(self.round), &self.consensus);
         let data = self.store.voter_agreement_data_at_round(brnd.0, &addr)?;
@@ -8367,7 +6837,7 @@ mod tests {
     }
 
     #[test]
-    fn app_local_put_rejects_key_too_long() {
+    fn app_state_key_too_long_is_rejected() {
         let sender = [10u8; 32];
         let txn = make_pay_txn(sender, [20u8; 32], 5000);
         let mut store = LedgerState::new();
@@ -8387,9 +6857,7 @@ mod tests {
         .unwrap();
 
         let oversized_key = vec![b'v'; ctx.consensus.max_app_key_len + 1];
-        let err = ctx
-            .app_local_put(&sender, 42, &oversized_key, TealValue::Uint(1))
-            .unwrap_err();
+        let err = ctx.check_app_state_key(&oversized_key).unwrap_err();
         assert!(
             err.to_string().contains("key too long"),
             "unexpected error: {err}"
@@ -9139,7 +7607,7 @@ mod tests {
 
         // Unnamed fallback (simulate `allow_unnamed_resources`): not for 255.
         ctx.set_program_version(9);
-        ctx.enable_unnamed_resource_tracking(Arc::new(NamedGroupResources::default()));
+        attach_capacity(&mut ctx, generous_capacity());
         assert_eq!(
             ctx.resolve_asset(255).unwrap_err().to_string(),
             "AVM: unavailable Asset 255"
@@ -9929,7 +8397,7 @@ mod tests {
     /// Failed or no-op writes must not leave an order entry, and taking the
     /// order drains it (nothing stale carries to the next call).
     #[test]
-    fn local_delta_order_ignores_failed_and_noop_writes_and_drains() {
+    fn local_delta_order_ignores_noop_writes_and_drains() {
         let sender = [10u8; 32];
         let (a, b) = ([9u8; 32], [3u8; 32]);
         let txn = make_pay_txn(sender, [20u8; 32], 5000);
@@ -9940,11 +8408,6 @@ mod tests {
         )
         .unwrap();
 
-        // rejected write (key too long) for B
-        let too_long = vec![b'v'; ctx.consensus.max_app_key_len + 1];
-        assert!(ctx
-            .app_local_put(&b, 42, &too_long, TealValue::Uint(1))
-            .is_err());
         // write for an account that never opted in
         assert!(ctx
             .app_local_put(&[77u8; 32], 42, b"k", TealValue::Uint(1))
@@ -13344,15 +11807,13 @@ mod tests {
     }
 
     #[test]
-    fn is_holding_available_and_is_local_available_bypass_under_unnamed_tracking() {
-        // Simulation's `allow_unnamed_resources`: bypass + track, not
-        // reject, for both halves and the cross-product itself.
+    fn unnamed_holdings_and_locals_are_available_if_allowed() {
         let sender = [77u8; 32];
         let txn = make_appl_txn(sender, 900, vec![], vec![], vec![]);
         let mut store = LedgerState::new();
         let mut ctx = make_context(&mut store, vec![txn]);
         ctx.set_program_version(9);
-        ctx.enable_unnamed_resource_tracking(Arc::new(NamedGroupResources::default()));
+        attach_capacity(&mut ctx, generous_capacity());
 
         assert!(ctx.is_holding_available(&[88u8; 32], 12345));
         assert!(ctx.is_local_available(&[88u8; 32], 12345));
@@ -16870,7 +15331,7 @@ return";
     fn itxn_field_availability_unnamed_fallback_skips_low_ids() {
         let mut store = LedgerState::new();
         let mut ctx = itxn_avail_ctx(&mut store, appl_2669(vec![], vec![], vec![]), 10);
-        ctx.enable_unnamed_resource_tracking(Arc::new(NamedGroupResources::default()));
+        attach_capacity(&mut ctx, generous_capacity());
         assert_eq!(
             err_text(ctx.itxn_field(17, TealValue::Uint(255))),
             "AVM: unavailable Asset 255 during assignment"
@@ -19180,10 +17641,12 @@ return";
         );
     }
 
-    // --- UnnamedCapacityTracker (issue #970) ---
+    // --- Unnamed resources ---
 
-    fn tiny_capacity() -> crate::simulation::trace::ResourceCapacity {
-        crate::simulation::trace::ResourceCapacity {
+    use crate::simulation::resources::Limits;
+
+    fn tiny_capacity() -> Limits {
+        Limits {
             max_accounts: 2,
             max_assets: 2,
             max_apps: 2,
@@ -19191,311 +17654,6 @@ return";
             max_total_refs: 5,
             max_cross_product_references: 2,
         }
-    }
-
-    fn tracker_with(
-        capacity: crate::simulation::trace::ResourceCapacity,
-    ) -> UnnamedCapacityTracker {
-        UnnamedCapacityTracker {
-            capacity,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn unnamed_capacity_try_add_account_dedups_without_consuming_capacity() {
-        let mut t = tracker_with(tiny_capacity());
-        let a = [1u8; 32];
-        assert!(t.try_add_account(a));
-        assert!(t.try_add_account(a), "repeat access must still succeed");
-        assert_eq!(t.seen_accounts.len(), 1);
-    }
-
-    #[test]
-    fn unnamed_capacity_try_add_account_rejects_once_max_accounts_reached() {
-        let mut t = tracker_with(tiny_capacity()); // max_accounts = 2
-        assert!(t.try_add_account([1u8; 32]));
-        assert!(t.try_add_account([2u8; 32]));
-        assert!(
-            !t.try_add_account([3u8; 32]),
-            "a third distinct account exceeds max_accounts=2"
-        );
-        assert_eq!(t.seen_accounts.len(), 2);
-    }
-
-    #[test]
-    fn unnamed_capacity_try_add_rejects_once_max_total_refs_reached() {
-        // max_total_refs=3, but each individual category's own max is higher,
-        // so the total-ref ceiling is what actually bites.
-        let mut cap = tiny_capacity();
-        cap.max_accounts = 10;
-        cap.max_assets = 10;
-        cap.max_total_refs = 3;
-        let mut t = tracker_with(cap);
-        assert!(t.try_add_account([1u8; 32]));
-        assert!(t.try_add_asset(7));
-        assert!(t.try_add_asset(8));
-        assert!(
-            !t.try_add_account([2u8; 32]),
-            "ref_count is already 3 == max_total_refs"
-        );
-    }
-
-    #[test]
-    fn unnamed_capacity_holding_and_local_share_cross_product_cap() {
-        let mut t = tracker_with(tiny_capacity()); // max_cross_product_references = 2
-        assert!(t.try_add_holding(([1u8; 32], 10)));
-        assert!(t.try_add_local(([1u8; 32], 20)));
-        assert!(
-            !t.try_add_holding(([1u8; 32], 30)),
-            "holdings + locals combined already hit the shared cap of 2"
-        );
-        assert!(
-            !t.try_add_local(([1u8; 32], 40)),
-            "same shared cap blocks a third local too"
-        );
-        // A repeat of an already-recorded pair is unaffected by the cap.
-        assert!(t.try_add_holding(([1u8; 32], 10)));
-    }
-
-    #[test]
-    fn unnamed_capacity_try_add_empty_box_ref_dedups_against_try_add_box() {
-        let mut t = tracker_with(tiny_capacity()); // max_boxes = 2
-        let key = (100u64, b"bk".to_vec());
-        assert!(t.try_add_empty_box_ref(key.clone()));
-        assert_eq!(t.seen_empty_box_refs.len(), 1);
-        // The same key seen again as a concrete box suggestion must dedup
-        // against the empty-ref slot already spent, not double-count.
-        assert!(t.try_add_box(key));
-        assert_eq!(t.box_count(), 1);
-    }
-
-    #[test]
-    fn unnamed_capacity_box_and_empty_ref_share_max_boxes() {
-        let mut t = tracker_with(tiny_capacity()); // max_boxes = 2
-        assert!(t.try_add_box((1, b"a".to_vec())));
-        assert!(t.try_add_empty_box_ref((2, b"b".to_vec())));
-        assert!(
-            !t.try_add_box((3, b"c".to_vec())),
-            "box_count is already 2 == max_boxes"
-        );
-    }
-
-    // --- Local-vs-group-shared unnamed-resource split (issue #1128) ---
-    //
-    // Direct ports of go-algorand's `TestAppAccounts`/`TestGlobalVsLocalResources`
-    // (`ledger/simulation/resources_test.go`), exercised against
-    // `UnnamedCapacityTracker`'s `*_at` methods the way go's tests exercise
-    // `groupResourceTracker`'s `has*`/`add*` directly (not through the
-    // higher-level `resourcePolicy`/`AvmContext` layer).
-
-    /// Small, hand-computable consensus params so per-txn and group-wide
-    /// capacity numbers don't interfere with the specific handful of
-    /// accesses each test below makes. `max_tx_group_size` matches the
-    /// group sizes used (1 or 3), so `compute_resource_capacity`'s
-    /// "unused txn slots pad the group" term is zero and doesn't need to be
-    /// hand-verified too.
-    fn resource_split_consensus(max_tx_group_size: usize) -> ConsensusParams {
-        ConsensusParams {
-            max_tx_group_size,
-            max_app_txn_accounts: 4,
-            max_app_txn_foreign_apps: 4,
-            max_app_txn_foreign_assets: 4,
-            max_app_box_references: 4,
-            max_app_total_txn_references: 20,
-            ..ConsensusParams::default()
-        }
-    }
-
-    fn appl_stub() -> SignedTransaction {
-        make_appl_txn([9u8; 32], 0, vec![], vec![], vec![])
-    }
-
-    /// Ports go's `TestAppAccounts`: for both `global_sharing` cases,
-    /// against a single-transaction group, an account added at index 0
-    /// becomes visible via `has_account_at`, and an app added afterward is
-    /// independently visible via `has_app_at` -- exercised through both
-    /// `global_sharing = false` (local-only) and `global_sharing = true`
-    /// (group-shared) to confirm the split doesn't change same-scope
-    /// visibility.
-    #[test]
-    fn unnamed_capacity_app_accounts_visible_within_own_sharing_scope() {
-        let consensus = resource_split_consensus(1);
-        let app_id = 12345u64;
-        let app_account = app_address(app_id);
-
-        for &global_sharing in &[false, true] {
-            let group = vec![appl_stub()];
-            let mut t = UnnamedCapacityTracker::new(&group, &consensus);
-
-            assert!(!t.has_app_at(app_id, global_sharing, 0));
-            assert!(!t.has_account_at(app_account, global_sharing, 0));
-
-            assert!(t.try_add_account_at(app_account, global_sharing, 0));
-
-            assert!(!t.has_app_at(app_id, global_sharing, 0));
-            assert!(t.has_account_at(app_account, global_sharing, 0));
-
-            assert!(t.try_add_app_at(app_id, global_sharing, 0));
-
-            assert!(t.has_app_at(app_id, global_sharing, 0));
-            assert!(t.has_account_at(app_account, global_sharing, 0));
-        }
-    }
-
-    /// Ports go's `TestGlobalVsLocalResources` (accounts sub-case): a
-    /// resource added under `global_sharing = false` lands in that txn's own
-    /// local pool, invisible to a sibling also using `global_sharing =
-    /// false`; a resource added under `global_sharing = true` lands in the
-    /// group-shared pool, visible to any `global_sharing = true` access; and
-    /// re-adding an already-group-shared resource under `global_sharing =
-    /// false` moves it out of the shared pool into the requesting txn's
-    /// local one (go's `addAccount` redundant-in-global cleanup).
-    #[test]
-    fn unnamed_capacity_global_vs_local_accounts() {
-        let account1 = [1u8; 32];
-        let account2 = [2u8; 32];
-        let consensus = resource_split_consensus(3);
-        let group = vec![appl_stub(), appl_stub(), appl_stub()];
-        let mut t = UnnamedCapacityTracker::new(&group, &consensus);
-
-        assert!(t.seen_accounts.is_empty());
-        assert!(t.local_txn[0].seen_accounts.is_empty());
-        assert!(t.local_txn[1].seen_accounts.is_empty());
-        assert!(t.local_txn[2].seen_accounts.is_empty());
-
-        assert!(t.try_add_account_at(account1, false, 0));
-
-        // account1 lands in txn 0's local pool only.
-        assert!(t.seen_accounts.is_empty());
-        assert_eq!(t.local_txn[0].seen_accounts, HashSet::from([account1]));
-        assert!(t.local_txn[1].seen_accounts.is_empty());
-        assert!(t.local_txn[2].seen_accounts.is_empty());
-
-        // Txn 1, group-sharing-eligible, CAN see account1: go's `hasAccount`
-        // under `globalSharing=true` consults every local tracker too, not
-        // just the group-shared pool.
-        assert!(t.has_account_at(account1, true, 1));
-
-        assert!(t.try_add_account_at(account2, true, 1));
-
-        // account2 lands in the group-shared pool.
-        assert_eq!(t.seen_accounts, HashSet::from([account2]));
-        assert_eq!(t.local_txn[0].seen_accounts, HashSet::from([account1]));
-        assert!(t.local_txn[1].seen_accounts.is_empty());
-        assert!(t.local_txn[2].seen_accounts.is_empty());
-
-        // Txn 2, not group-sharing-eligible, cannot see either account.
-        assert!(!t.has_account_at(account1, false, 2));
-        assert!(!t.has_account_at(account2, false, 2));
-
-        assert!(t.try_add_account_at(account1, false, 2));
-
-        // account1 also lands in txn 2's own local pool (a separate slot
-        // from txn 0's).
-        assert_eq!(t.seen_accounts, HashSet::from([account2]));
-        assert_eq!(t.local_txn[0].seen_accounts, HashSet::from([account1]));
-        assert!(t.local_txn[1].seen_accounts.is_empty());
-        assert_eq!(t.local_txn[2].seen_accounts, HashSet::from([account1]));
-
-        assert!(t.try_add_account_at(account2, false, 2));
-
-        // account2 moves from the group-shared pool into txn 2's local pool.
-        assert!(t.seen_accounts.is_empty());
-        assert_eq!(t.local_txn[0].seen_accounts, HashSet::from([account1]));
-        assert!(t.local_txn[1].seen_accounts.is_empty());
-        assert_eq!(
-            t.local_txn[2].seen_accounts,
-            HashSet::from([account1, account2])
-        );
-    }
-
-    /// Ports go's `TestGlobalVsLocalResources` (assets sub-case). See
-    /// [`unnamed_capacity_global_vs_local_accounts`] for the narrative.
-    #[test]
-    fn unnamed_capacity_global_vs_local_assets() {
-        let asset1 = 100u64;
-        let asset2 = 200u64;
-        let consensus = resource_split_consensus(3);
-        let group = vec![appl_stub(), appl_stub(), appl_stub()];
-        let mut t = UnnamedCapacityTracker::new(&group, &consensus);
-
-        assert!(t.try_add_asset_at(asset1, false, 0));
-        assert_eq!(t.local_txn[0].seen_assets, HashSet::from([asset1]));
-        assert!(t.seen_assets.is_empty());
-
-        assert!(t.has_asset_at(asset1, true, 1));
-        assert!(t.try_add_asset_at(asset2, true, 1));
-        assert_eq!(t.seen_assets, HashSet::from([asset2]));
-
-        assert!(!t.has_asset_at(asset1, false, 2));
-        assert!(!t.has_asset_at(asset2, false, 2));
-        assert!(t.try_add_asset_at(asset1, false, 2));
-        assert_eq!(t.local_txn[2].seen_assets, HashSet::from([asset1]));
-        assert_eq!(t.seen_assets, HashSet::from([asset2]));
-
-        assert!(t.try_add_asset_at(asset2, false, 2));
-        assert!(t.seen_assets.is_empty());
-        assert_eq!(t.local_txn[2].seen_assets, HashSet::from([asset1, asset2]));
-    }
-
-    /// Ports go's `TestGlobalVsLocalResources` (apps sub-case). See
-    /// [`unnamed_capacity_global_vs_local_accounts`] for the narrative.
-    #[test]
-    fn unnamed_capacity_global_vs_local_apps() {
-        let app1 = 100u64;
-        let app2 = 200u64;
-        let consensus = resource_split_consensus(3);
-        let group = vec![appl_stub(), appl_stub(), appl_stub()];
-        let mut t = UnnamedCapacityTracker::new(&group, &consensus);
-
-        assert!(t.try_add_app_at(app1, false, 0));
-        assert_eq!(t.local_txn[0].seen_apps, HashSet::from([app1]));
-        assert!(t.seen_apps.is_empty());
-
-        assert!(t.has_app_at(app1, true, 1));
-        assert!(t.try_add_app_at(app2, true, 1));
-        assert_eq!(t.seen_apps, HashSet::from([app2]));
-
-        assert!(!t.has_app_at(app1, false, 2));
-        assert!(!t.has_app_at(app2, false, 2));
-        assert!(t.try_add_app_at(app1, false, 2));
-        assert_eq!(t.local_txn[2].seen_apps, HashSet::from([app1]));
-        assert_eq!(t.seen_apps, HashSet::from([app2]));
-
-        assert!(t.try_add_app_at(app2, false, 2));
-        assert!(t.seen_apps.is_empty());
-        assert_eq!(t.local_txn[2].seen_apps, HashSet::from([app1, app2]));
-    }
-
-    /// Regression guard for the actual bug in issue #1128: before the
-    /// local-vs-global split, a resource added by one top-level transaction
-    /// under non-group-sharing semantics was visible to *every* transaction
-    /// in the group, regardless of that transaction's own group-sharing
-    /// eligibility. Pins that a resource added locally by txn 0 stays
-    /// invisible to txn 1 when txn 1 is *not* group-sharing-eligible, even
-    /// though the old flat tracker would have shown it as available.
-    #[test]
-    fn unnamed_capacity_local_resource_not_visible_to_non_sharing_sibling() {
-        let consensus = resource_split_consensus(2);
-        let group = vec![appl_stub(), appl_stub()];
-        let mut t = UnnamedCapacityTracker::new(&group, &consensus);
-
-        let account = [7u8; 32];
-        assert!(t.try_add_account_at(account, false, 0));
-
-        // Txn 1 isn't group-sharing-eligible (e.g. its own program is below
-        // SHARED_RESOURCES_VERSION and no caller in its chain is either):
-        // it must not see txn 0's local-only account as already-available.
-        assert!(!t.has_account_at(account, false, 1));
-
-        // It can still separately name the same underlying address as its
-        // *own* local resource (consuming its own local capacity, not
-        // reusing/sharing txn 0's slot) -- confirming the two pools are
-        // genuinely independent, not merely "deduped away".
-        assert!(t.try_add_account_at(account, false, 1));
-        assert_eq!(t.local_txn[0].seen_accounts, HashSet::from([account]));
-        assert_eq!(t.local_txn[1].seen_accounts, HashSet::from([account]));
     }
 
     // --- Opcode-failure enforcement once unnamed-resource capacity is
@@ -19507,12 +17665,10 @@ return";
     // simulate, but exercised directly against the `AvmContext` trait methods
     // that gate each opcode, with go's exact error text.
 
-    fn attach_capacity<L: LedgerStore>(
-        ctx: &mut LedgerAvmContext<'_, L>,
-        capacity: crate::simulation::trace::ResourceCapacity,
-    ) {
-        ctx.enable_unnamed_resource_tracking(Arc::new(NamedGroupResources::default()));
-        ctx.enable_unnamed_capacity_tracking(Rc::new(RefCell::new(tracker_with(capacity))));
+    fn attach_capacity<L: LedgerStore>(ctx: &mut LedgerAvmContext<'_, L>, capacity: Limits) {
+        ctx.unnamed = Some(Rc::new(RefCell::new(GroupResourceTracker::with_limits(
+            capacity,
+        ))));
     }
 
     #[test]
@@ -19610,7 +17766,7 @@ return";
     // fallback is `if aid > lastForbiddenResource && cx.UnnamedResources !=
     // nil && cx.UnnamedResources.AvailableApp(aid) { return true }` -- an app
     // named nowhere else must still be available once simulation's
-    // `allow_unnamed_resources` (`unnamed_tracking`) is active, and stay
+    // `allow_unnamed_resources` is active, and stay
     // unavailable when it isn't.
     #[test]
     fn is_app_available_unnamed_fallback_matches_is_account_available() {
@@ -19627,11 +17783,11 @@ return";
              tracking isn't active"
         );
 
-        ctx.enable_unnamed_resource_tracking(Arc::new(NamedGroupResources::default()));
+        attach_capacity(&mut ctx, generous_capacity());
         assert!(
             ctx.is_app_available(12345),
             "the same never-named app must become available once \
-             allow_unnamed_resources/unnamed_tracking is active, mirroring \
+             allow_unnamed_resources is active, mirroring \
              go's availableApp final fallback to cx.UnnamedResources.AvailableApp"
         );
     }
@@ -19644,7 +17800,7 @@ return";
     // fix, an app resolvable ONLY via the unnamed-resource fallback (e.g.
     // already accepted by `resolve_app`) would still be wrongly rejected
     // here, because this second, independent check never consulted
-    // `unnamed_tracking` either.
+    // the unnamed resources either.
     #[test]
     fn is_local_available_created_app_address_falls_back_to_unnamed_app() {
         let sender = [87u8; 32];
@@ -19659,7 +17815,7 @@ return";
         // created app's address doesn't unlock it either.
         assert!(!ctx.is_local_available(&created_app_addr, 999));
 
-        ctx.enable_unnamed_resource_tracking(Arc::new(NamedGroupResources::default()));
+        attach_capacity(&mut ctx, generous_capacity());
         assert!(
             ctx.is_local_available(&created_app_addr, 999),
             "a never-named app must become available (and reported) via the \
@@ -19671,7 +17827,7 @@ return";
     // Confirms the fallback also feeds the same capacity-gated
     // opcode-failure enforcement (issue #1005) and reporting mechanism as
     // every other unnamed-resource category: `unnamed_app_available`
-    // consumes group capacity and records the access via `record_unnamed`
+    // consumes group capacity and records the access
     // (surfaced as `SimulateTransactionResult.UnnamedResourcesAccessed`) --
     // it was simply never reached from `is_app_available` before this fix.
     #[test]
@@ -19718,11 +17874,11 @@ return";
              tracking isn't active"
         );
 
-        ctx.enable_unnamed_resource_tracking(Arc::new(NamedGroupResources::default()));
+        attach_capacity(&mut ctx, generous_capacity());
         assert!(
             ctx.is_asset_available(54321),
             "the same never-named asset must become available once \
-             allow_unnamed_resources/unnamed_tracking is active, mirroring \
+             allow_unnamed_resources is active, mirroring \
              go's availableAsset final fallback to \
              cx.UnnamedResources.AvailableAsset"
         );
@@ -19903,11 +18059,11 @@ return";
     fn make_unnamed_box_io_context<'a>(
         store: &'a mut LedgerState,
         app_id: u64,
-        capacity: crate::simulation::trace::ResourceCapacity,
+        capacity: Limits,
         bytes_per_box_ref: u64,
     ) -> (
         LedgerAvmContext<'a, LedgerState>,
-        Rc<RefCell<UnnamedCapacityTracker>>,
+        Rc<RefCell<GroupResourceTracker>>,
     ) {
         if !store.has_app_params(app_id) {
             store.set_app_params(
@@ -19939,21 +18095,35 @@ return";
             0, // rewards_level (test default)
         );
         ctx.app_id = app_id;
-        let tracker = Rc::new(RefCell::new(tracker_with(capacity)));
-        ctx.enable_unnamed_resource_tracking(Arc::new(NamedGroupResources::default()));
-        ctx.enable_unnamed_capacity_tracking(tracker.clone());
+        let tracker = Rc::new(RefCell::new(GroupResourceTracker::with_limits(capacity)));
+        ctx.unnamed = Some(tracker.clone());
         (ctx, tracker)
     }
 
-    /// go's post-`Simplify` `ResourceTracker.NumEmptyBoxRefs`: the flat
-    /// one-per-new-app-box count plus the budget-deficit-driven count.
-    fn num_empty_box_refs(tracker: &Rc<RefCell<UnnamedCapacityTracker>>) -> usize {
-        let t = tracker.borrow();
-        t.seen_empty_box_refs.len() + t.deficit_empty_box_refs
+    fn num_empty_box_refs(tracker: &Rc<RefCell<GroupResourceTracker>>) -> usize {
+        let (group, _) = tracker.borrow().reports();
+        group.map_or(0, |r| r.num_empty_box_refs)
     }
 
-    fn generous_capacity() -> crate::simulation::trace::ResourceCapacity {
-        crate::simulation::trace::ResourceCapacity {
+    fn listed_apps(tracker: &Rc<RefCell<GroupResourceTracker>>) -> Vec<u64> {
+        let (group, _) = tracker.borrow().reports();
+        group.map_or(vec![], |r| r.apps.into_iter().collect())
+    }
+
+    /// The box part of an opcode, and what is noted once it has succeeded.
+    fn touch_box(
+        ctx: &mut LedgerAvmContext<'_, LedgerState>,
+        name: &[u8],
+        operation: BoxOperation,
+        size: u64,
+    ) -> Result<(), AlgoError> {
+        ctx.available_app_box(1, name, operation, size)?;
+        ctx.reconcile_write_budget();
+        Ok(())
+    }
+
+    fn generous_capacity() -> Limits {
+        Limits {
             max_accounts: 100,
             max_assets: 100,
             max_apps: 100,
@@ -19971,8 +18141,7 @@ return";
         store.set_box(1, b"A", vec![0u8; 100]);
         let (mut ctx, tracker) =
             make_unnamed_box_io_context(&mut store, 1, generous_capacity(), 100);
-        ctx.available_app_box(1, b"A", BoxOperation::Read, 0)
-            .unwrap();
+        touch_box(&mut ctx, b"A", BoxOperation::Read, 0).unwrap();
         assert_eq!(num_empty_box_refs(&tracker), 0);
     }
 
@@ -19984,8 +18153,7 @@ return";
         store.set_box(1, b"C", vec![0u8; 199]);
         let (mut ctx, tracker) =
             make_unnamed_box_io_context(&mut store, 1, generous_capacity(), 100);
-        ctx.available_app_box(1, b"C", BoxOperation::Read, 0)
-            .unwrap();
+        touch_box(&mut ctx, b"C", BoxOperation::Read, 0).unwrap();
         assert_eq!(num_empty_box_refs(&tracker), 1);
     }
 
@@ -19998,10 +18166,8 @@ return";
         store.set_box(1, b"C", vec![0u8; 199]);
         let (mut ctx, tracker) =
             make_unnamed_box_io_context(&mut store, 1, generous_capacity(), 100);
-        ctx.available_app_box(1, b"A", BoxOperation::Read, 0)
-            .unwrap();
-        ctx.available_app_box(1, b"C", BoxOperation::Read, 0)
-            .unwrap();
+        touch_box(&mut ctx, b"A", BoxOperation::Read, 0).unwrap();
+        touch_box(&mut ctx, b"C", BoxOperation::Read, 0).unwrap();
         assert_eq!(num_empty_box_refs(&tracker), 1);
     }
 
@@ -20015,12 +18181,9 @@ return";
         store.set_box(1, b"C", vec![0u8; 199]);
         let (mut ctx, tracker) =
             make_unnamed_box_io_context(&mut store, 1, generous_capacity(), 100);
-        ctx.available_app_box(1, b"A", BoxOperation::Read, 0)
-            .unwrap();
-        ctx.available_app_box(1, b"B", BoxOperation::Read, 0)
-            .unwrap();
-        ctx.available_app_box(1, b"C", BoxOperation::Read, 0)
-            .unwrap();
+        touch_box(&mut ctx, b"A", BoxOperation::Read, 0).unwrap();
+        touch_box(&mut ctx, b"B", BoxOperation::Read, 0).unwrap();
+        touch_box(&mut ctx, b"C", BoxOperation::Read, 0).unwrap();
         assert_eq!(num_empty_box_refs(&tracker), 0);
     }
 
@@ -20029,8 +18192,7 @@ return";
         let mut store = LedgerState::new();
         let (mut ctx, tracker) =
             make_unnamed_box_io_context(&mut store, 1, generous_capacity(), 100);
-        ctx.available_app_box(1, b"D", BoxOperation::Create, 101)
-            .unwrap();
+        touch_box(&mut ctx, b"D", BoxOperation::Create, 101).unwrap();
         assert_eq!(num_empty_box_refs(&tracker), 1);
     }
 
@@ -20041,8 +18203,7 @@ return";
         let mut store = LedgerState::new();
         let (mut ctx, tracker) =
             make_unnamed_box_io_context(&mut store, 1, generous_capacity(), 100);
-        ctx.available_app_box(1, b"D", BoxOperation::Create, 300)
-            .unwrap();
+        touch_box(&mut ctx, b"D", BoxOperation::Create, 300).unwrap();
         assert_eq!(num_empty_box_refs(&tracker), 2);
     }
 
@@ -20051,10 +18212,8 @@ return";
         let mut store = LedgerState::new();
         let (mut ctx, tracker) =
             make_unnamed_box_io_context(&mut store, 1, generous_capacity(), 100);
-        ctx.available_app_box(1, b"D", BoxOperation::Create, 1)
-            .unwrap();
-        ctx.available_app_box(1, b"E", BoxOperation::Create, 1)
-            .unwrap();
+        touch_box(&mut ctx, b"D", BoxOperation::Create, 1).unwrap();
+        touch_box(&mut ctx, b"E", BoxOperation::Create, 1).unwrap();
         assert_eq!(num_empty_box_refs(&tracker), 0);
     }
 
@@ -20067,20 +18226,16 @@ return";
         store.set_box(1, b"A", vec![0u8; 100]);
         let (mut ctx, tracker) =
             make_unnamed_box_io_context(&mut store, 1, generous_capacity(), 100);
-        ctx.available_app_box(1, b"D", BoxOperation::Create, 102)
-            .unwrap();
-        ctx.available_app_box(1, b"A", BoxOperation::Read, 0)
-            .unwrap();
+        touch_box(&mut ctx, b"D", BoxOperation::Create, 102).unwrap();
+        touch_box(&mut ctx, b"A", BoxOperation::Read, 0).unwrap();
         assert_eq!(num_empty_box_refs(&tracker), 0);
 
         let mut store2 = LedgerState::new();
         store2.set_box(1, b"A", vec![0u8; 100]);
         let (mut ctx2, tracker2) =
             make_unnamed_box_io_context(&mut store2, 1, generous_capacity(), 100);
-        ctx2.available_app_box(1, b"A", BoxOperation::Read, 0)
-            .unwrap();
-        ctx2.available_app_box(1, b"D", BoxOperation::Create, 102)
-            .unwrap();
+        touch_box(&mut ctx2, b"A", BoxOperation::Read, 0).unwrap();
+        touch_box(&mut ctx2, b"D", BoxOperation::Create, 102).unwrap();
         assert_eq!(num_empty_box_refs(&tracker2), 0);
     }
 
@@ -20094,10 +18249,8 @@ return";
         store.set_box(1, b"A", vec![0u8; 100]);
         let (mut ctx, tracker) =
             make_unnamed_box_io_context(&mut store, 1, generous_capacity(), 100);
-        ctx.available_app_box(1, b"D", BoxOperation::Create, 102)
-            .unwrap();
-        ctx.available_app_box(1, b"A", BoxOperation::Write, 0)
-            .unwrap();
+        touch_box(&mut ctx, b"D", BoxOperation::Create, 102).unwrap();
+        touch_box(&mut ctx, b"A", BoxOperation::Write, 0).unwrap();
         assert_eq!(num_empty_box_refs(&tracker), 1);
     }
 
@@ -20110,11 +18263,9 @@ return";
         let mut store = LedgerState::new();
         let (mut ctx, tracker) =
             make_unnamed_box_io_context(&mut store, 1, generous_capacity(), 100);
-        ctx.available_app_box(1, b"D", BoxOperation::Create, 400)
-            .unwrap();
+        touch_box(&mut ctx, b"D", BoxOperation::Create, 400).unwrap();
         assert_eq!(num_empty_box_refs(&tracker), 3);
-        ctx.available_app_box(1, b"D", BoxOperation::Delete, 0)
-            .unwrap();
+        touch_box(&mut ctx, b"D", BoxOperation::Delete, 0).unwrap();
         assert_eq!(
             num_empty_box_refs(&tracker),
             3,
@@ -20132,13 +18283,10 @@ return";
         store.set_box(1, b"C", vec![0u8; 199]);
         let (mut ctx, tracker) =
             make_unnamed_box_io_context(&mut store, 1, generous_capacity(), 100);
-        ctx.available_app_box(1, b"D", BoxOperation::Create, 400)
-            .unwrap();
-        ctx.available_app_box(1, b"D", BoxOperation::Delete, 0)
-            .unwrap();
+        touch_box(&mut ctx, b"D", BoxOperation::Create, 400).unwrap();
+        touch_box(&mut ctx, b"D", BoxOperation::Delete, 0).unwrap();
         assert_eq!(num_empty_box_refs(&tracker), 3);
-        ctx.available_app_box(1, b"C", BoxOperation::Read, 0)
-            .unwrap();
+        touch_box(&mut ctx, b"C", BoxOperation::Read, 0).unwrap();
         assert_eq!(num_empty_box_refs(&tracker), 2);
     }
 
@@ -20153,9 +18301,7 @@ return";
         let mut cap = generous_capacity();
         cap.max_boxes = 1;
         let (mut ctx, _tracker) = make_unnamed_box_io_context(&mut store, 1, cap, 100);
-        let err = ctx
-            .available_app_box(1, b"X", BoxOperation::Create, 101)
-            .unwrap_err();
+        let err = touch_box(&mut ctx, b"X", BoxOperation::Create, 101).unwrap_err();
         assert_eq!(
             format!("{err}"),
             "AVM: write budget exceeded (101 > 100) while creating box 0x58"
@@ -20174,19 +18320,14 @@ return";
         let mut cap = generous_capacity();
         cap.max_boxes = 1;
         let (mut ctx, tracker) = make_unnamed_box_io_context(&mut store, 1, cap, 100);
-        let err = ctx
-            .available_app_box(1, b"C", BoxOperation::Read, 0)
-            .unwrap_err();
+        let err = touch_box(&mut ctx, b"C", BoxOperation::Read, 0).unwrap_err();
         assert_eq!(format!("{err}"), "AVM: invalid Box reference 0x43");
         assert_eq!(
             num_empty_box_refs(&tracker),
             0,
             "the rejected box access must be rolled back entirely"
         );
-        assert!(
-            tracker.borrow().seen_boxes.is_empty(),
-            "C's concrete suggestion must also be rolled back"
-        );
+        assert_eq!(tracker.borrow().reports().0, None, "nor is C suggested");
     }
 
     #[test]
@@ -20201,16 +18342,14 @@ return";
             make_unnamed_box_io_context(&mut store, 1, generous_capacity(), 100);
         ctx.created_apps.push(1);
 
-        ctx.available_app_box(1, b"small", BoxOperation::Create, 100)
-            .unwrap();
+        touch_box(&mut ctx, b"small", BoxOperation::Create, 100).unwrap();
         assert_eq!(
             num_empty_box_refs(&tracker),
             1,
             "small fits within the one flat ref the new-app access itself grants"
         );
 
-        ctx.available_app_box(1, b"big", BoxOperation::Create, 101)
-            .unwrap();
+        touch_box(&mut ctx, b"big", BoxOperation::Create, 101).unwrap();
         assert_eq!(
             num_empty_box_refs(&tracker),
             3,
@@ -20233,9 +18372,10 @@ return";
         zero_free_program_tier(&mut ctx);
         ctx.boxes_initialized = false; // let `ensure_boxes_initialized` run for real (no named box refs)
         ctx.consensus.bytes_per_box_reference = 1024;
-        let tracker = Rc::new(RefCell::new(tracker_with(generous_capacity())));
-        ctx.enable_unnamed_resource_tracking(Arc::new(NamedGroupResources::default()));
-        ctx.enable_unnamed_capacity_tracking(tracker.clone());
+        let tracker = Rc::new(RefCell::new(GroupResourceTracker::with_limits(
+            generous_capacity(),
+        )));
+        ctx.unnamed = Some(tracker.clone());
 
         ctx.consider_budget_program_writes().unwrap();
         assert_eq!(num_empty_box_refs(&tracker), 2, "ceil(1224/1024) = 2");
@@ -20252,52 +18392,6 @@ return";
     // -- competing for the same read-budget pool issue #1006 ported for
     // boxes.
 
-    #[test]
-    fn unnamed_capacity_add_app_read_budget_no_charge_when_program_not_oversized() {
-        let mut t = tracker_with(generous_capacity());
-        assert!(t.add_app_read_budget(42, 0, 100));
-        assert_eq!(t.used_read_budget(), 0);
-        assert_eq!(t.deficit_empty_box_refs, 0);
-        assert!(t.app_read_budget.is_empty());
-    }
-
-    #[test]
-    fn unnamed_capacity_add_app_read_budget_charges_once_per_app() {
-        let mut t = tracker_with(generous_capacity());
-        // 150 extra bytes over the free tier, 100 bytes/ref: ceil(150/100)=2.
-        assert!(t.add_app_read_budget(42, 150, 100));
-        assert_eq!(t.used_read_budget(), 150);
-        assert_eq!(
-            t.deficit_empty_box_refs, 2,
-            "a fresh charge with zero starting box refs needs the whole 150 bytes covered"
-        );
-        // A repeat reference to the same app (matching go's
-        // `appReadBudget[aid]` idempotency guard) must not double-charge,
-        // even if called with a different `extra_read_bytes` value.
-        assert!(t.add_app_read_budget(42, 999, 100));
-        assert_eq!(t.used_read_budget(), 150);
-        assert_eq!(t.deficit_empty_box_refs, 2);
-    }
-
-    #[test]
-    fn unnamed_capacity_add_app_read_budget_rolls_back_when_capacity_exhausted() {
-        let mut cap = generous_capacity();
-        cap.max_boxes = 1;
-        cap.max_total_refs = 100;
-        let mut t = tracker_with(cap);
-        // 150 extra bytes needs 2 empty refs, but only 1 box slot remains.
-        assert!(
-            !t.add_app_read_budget(42, 150, 100),
-            "2 empty refs needed but max_boxes=1"
-        );
-        assert!(
-            t.app_read_budget.is_empty(),
-            "the charge must be rolled back entirely on capacity failure"
-        );
-        assert_eq!(t.deficit_empty_box_refs, 0);
-        assert_eq!(t.used_read_budget(), 0);
-    }
-
     /// Build a `LedgerAvmContext` executing `app_id` (a small, unremarkable
     /// program) with unnamed-resource capacity tracking enabled, and a
     /// second app `foreign_app_id` on the ledger with the given combined
@@ -20311,11 +18405,11 @@ return";
         app_id: u64,
         foreign_app_id: u64,
         foreign_program_len: usize,
-        capacity: crate::simulation::trace::ResourceCapacity,
+        capacity: Limits,
         bytes_per_box_ref: u64,
     ) -> (
         LedgerAvmContext<'a, LedgerState>,
-        Rc<RefCell<UnnamedCapacityTracker>>,
+        Rc<RefCell<GroupResourceTracker>>,
     ) {
         store.set_app_params(
             foreign_app_id,
@@ -20346,7 +18440,7 @@ return";
         assert_eq!(ctx.resolve_app(2000).unwrap(), 2000);
         assert_eq!(num_empty_box_refs(&tracker), 2);
         assert!(
-            tracker.borrow().seen_apps.contains(&2000),
+            listed_apps(&tracker).contains(&2000),
             "the app itself must also be recorded as an unnamed access"
         );
     }
@@ -20400,10 +18494,9 @@ return";
         let err = ctx.resolve_app(2000).unwrap_err();
         assert_eq!(format!("{err}"), "AVM: unavailable App 2000");
         assert!(
-            !tracker.borrow().seen_apps.contains(&2000),
+            listed_apps(&tracker).is_empty(),
             "the app reference itself must also be rolled back, not just the read budget"
         );
-        assert!(tracker.borrow().app_read_budget.is_empty());
         assert_eq!(num_empty_box_refs(&tracker), 0);
     }
 }

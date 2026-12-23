@@ -397,8 +397,7 @@ fn balance_opcode_fails_end_to_end_once_account_capacity_exhausted() {
 /// This is the negative-case sibling of `unnamed_resources_asset_holding_access`
 /// (`simulation_gaps_test.rs`, issue #991), which pins the *positive* case
 /// (an unnamed account crossed with an already-named, pre-existing asset
-/// IS reported) -- together they prove the exclusion in `note_holding_access`/
-/// `note_local_access` (`avm_context.rs`) is scoped to created resources
+/// IS reported) -- together they prove the exclusion is scoped to created resources
 /// specifically, not a blanket bug that silently drops every cross-product.
 ///
 /// Simplified from go's literal 3-top-level-txn group (a real `acfg`

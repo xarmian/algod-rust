@@ -28,55 +28,16 @@ use algo_error::AlgoError;
 
 use crate::bytecode::{Immediates, Instruction, Program};
 use crate::context::AvmContext;
+use crate::explain::{self, Explained};
 use crate::opcode::{self, CostKind};
 use crate::ops;
-use crate::tracer::EvalTracer;
-
-/// The `store i` opcode byte (`ops::stack::op_store`).
-const OPCODE_STORE: u8 = 0x35;
-/// The `stores` opcode byte (`ops::stack::op_stores`).
-const OPCODE_STORES: u8 = 0x3f;
-
-/// Determine which scratch slot (if any) `instr` is about to write, reading
-/// only pre-dispatch state (the instruction's own immediate, and the stack
-/// as it stands before dispatch mutates it) -- see `step_with_tracer`'s call
-/// site (issue #1225).
-///
-/// Returns `None` for any other opcode, or when the slot cannot be
-/// determined from the pre-dispatch state (e.g. `stores` with fewer than two
-/// values on the stack, or a non-uint64 index) -- in those cases dispatch
-/// itself will error and no write happens, so there is nothing to report.
-fn scratch_write_slot(instr: &Instruction, stack: &[AvmValue]) -> Option<usize> {
-    match instr.opcode {
-        OPCODE_STORE => match instr.immediates {
-            Immediates::Uint8(slot) => Some(slot as usize),
-            _ => None,
-        },
-        OPCODE_STORES => {
-            // `stores` pops the value first, then the index (see
-            // `op_stores`), so before dispatch the index sits directly
-            // beneath the value: `stack[len-2]`.
-            let idx_val = stack.len().checked_sub(2).map(|i| &stack[i])?;
-            match idx_val {
-                AvmValue::Uint64(n) => Some(*n as usize),
-                // Mirrors `AvmMachine::pop_uint`: any bytes value (empty or
-                // not) is not a valid slot index, so `op_stores`'s own
-                // `pop_uint()` call will reject it and dispatch will error --
-                // this speculative guess is only ever consulted on the `Ok`
-                // path (see the `step_with_tracer` call site below), so
-                // `None` here is simply discarded on that error path.
-                AvmValue::Bytes(_) => None,
-            }
-        }
-        _ => None,
-    }
-}
+use crate::tracer::{AppStateOp, EvalTracer};
 
 /// Maximum stack depth allowed by the AVM.
 const MAX_STACK_DEPTH: usize = 1000;
 
 /// Number of scratch space slots.
-const SCRATCH_SPACE_SIZE: usize = 256;
+pub const SCRATCH_SPACE_SIZE: usize = 256;
 
 /// A value on the AVM stack.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -401,14 +362,20 @@ impl AvmMachine {
         };
         self.opcode_hits[instr.opcode as usize] = true;
         self.begin_instruction(instr);
+        let mut written = None;
         if let Some(t) = tracer.as_deref_mut() {
-            t.before_opcode(self.byte_pc(), instr.opcode);
+            let mut explained = Explained::new(self, instr);
+            if t.wants_app_state() && self.mode == ExecMode::Application {
+                explained.state = explain::state_access(self, instr, ctx);
+                written = explained.state.clone();
+                written.take_if(|access| access.op == AppStateOp::Read);
+            }
+            t.before_opcode(self.byte_pc(), instr.opcode, explained);
         }
-        let result = self.execute(instr, ctx, tracer.is_some());
+        let result = self.execute(instr, ctx);
         if let Some(t) = tracer {
-            // Before `after_opcode`, which closes the opcode's trace unit.
-            if let Ok(Some(slot)) = result {
-                t.record_scratch_write(slot);
+            if let (Some(access), Ok(())) = (written, &result) {
+                t.app_state_written(explain::current_value(self.version, &access, ctx));
             }
             let error = result.as_ref().err().map(AlgoError::to_string);
             t.after_opcode(
@@ -424,32 +391,21 @@ impl AvmMachine {
         Ok(())
     }
 
-    /// Returns the scratch slot the instruction wrote, for a tracer.
     #[inline(always)]
-    fn execute(
-        &mut self,
-        instr: &Instruction,
-        ctx: &mut dyn AvmContext,
-        traced: bool,
-    ) -> Result<Option<usize>, AlgoError> {
+    fn execute(&mut self, instr: &Instruction, ctx: &mut dyn AvmContext) -> Result<(), AlgoError> {
         if !self.mode_permits(instr) {
             return Err(self.mode_error());
         }
         if !self.arg_gate_passes(instr) {
             return Err(self.arg_gate_error(instr));
         }
-        // `stores` takes the slot from the stack, so it is read before the opcode
-        // runs.
-        let slot = traced
-            .then(|| scratch_write_slot(instr, &self.stack))
-            .flatten();
         self.charge_cost(self.instruction_cost(instr)?)?;
         ops::dispatch(self, instr, ctx)?;
         self.check_produced_sizes(instr)?;
         if self.stack.len() > MAX_STACK_DEPTH {
             return Err(Self::stack_overflow_error());
         }
-        Ok(slot)
+        Ok(())
     }
 
     /// Run the program to completion. Returns `true` for pass, `false` for reject.

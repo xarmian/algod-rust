@@ -42,7 +42,10 @@
 // (damaged.go): the fixture `damaged_go.jsonl.gz`. With `rows` it prints
 // the rows of `resources` (rows.go): `resource_rows_go.jsonl.gz`. With
 // `deltas` it prints the state deltas of blocks and of their groups
-// (deltas.go): `deltas_go.jsonl.gz`.
+// (deltas.go): `deltas_go.jsonl.gz`. With `simulate` it prints what the
+// simulator says besides: the resources of each transaction and the initial
+// states (simulate.go): `simulate_go.jsonl.gz`. With `past` it prints what the
+// simulator finds on the state after each round (past.go): `past_go.jsonl.gz`.
 package main
 
 import (
@@ -149,6 +152,9 @@ type world struct {
 // onDisk is the prefix of the ledger's files, if it is not in memory.
 var onDisk string
 
+// pastRounds is how many rounds a ledger keeps the state of, if not the default.
+var pastRounds uint64
+
 const appSource = `
 txn ApplicationID; bz ok
 txn NumAppArgs; bz ok
@@ -238,6 +244,7 @@ func openWorld(proto protocol.ConsensusVersion, name string, accts map[basics.Ad
 	log.SetLevel(logging.Error)
 	cfg := config.GetDefaultLocal()
 	cfg.Archival = true
+	cfg.MaxAcctLookback = max(cfg.MaxAcctLookback, pastRounds)
 	path := onDisk
 	if path == "" {
 		path = fmt.Sprintf("apply-oracle-%s-%s", proto, name)
@@ -468,6 +475,23 @@ func main() {
 			w.programs()
 			w.l.Close()
 			moves(proto, 1_000_000_000_000)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "simulate" {
+		for _, proto := range []protocol.ConsensusVersion{protocol.ConsensusCurrentVersion, protocol.ConsensusFuture} {
+			w := newWorld(proto, false)
+			w.simulations()
+			w.l.Close()
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "past" {
+		pastRounds = 32
+		for _, proto := range []protocol.ConsensusVersion{protocol.ConsensusCurrentVersion, protocol.ConsensusFuture} {
+			w := newWorld(proto, true)
+			w.past()
+			w.l.Close()
 		}
 		return
 	}

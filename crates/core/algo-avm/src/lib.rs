@@ -35,6 +35,7 @@ pub mod context;
 pub mod cost;
 pub mod disassembler;
 pub mod eval;
+pub mod explain;
 pub mod fields;
 pub mod go_json {
     //! Go's `encoding/json` (go1.27) reading one value: its syntax errors and its
@@ -65,6 +66,7 @@ pub use eval::{
     run_logicsig_program, run_logicsig_program_with_tracer, AvmResult, APP_BUDGET_PER_CALL,
     LOGICSIG_BUDGET, MAX_APP_PROGRAM_COST,
 };
+pub use explain::Explained;
 pub use group::GroupBudget;
 pub use itxn::compute_inner_txn_id;
 pub use logicsig_context::LogicSigAvmContext;

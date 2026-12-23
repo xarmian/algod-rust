@@ -30,6 +30,7 @@
 
 use algo_types::TealValue;
 
+use crate::explain::Explained;
 use crate::machine::AvmValue;
 
 /// The type of AVM program being executed.
@@ -71,33 +72,21 @@ pub enum AppStateOp {
     Delete,
 }
 
-/// A single application-state access reported to an [`EvalTracer`] so that
-/// simulation can capture pre-execution ("initial") state.
-///
-/// Mirrors the inputs go-algorand derives from `OpSpec.AppStateExplain` +
-/// `AppStateQuerying` (see `ledger/simulation/initialStates.go`).
-pub struct AppStateAccess<'a> {
-    /// The currently-executing application (go-algorand's `cx.AppID()`).
-    /// Used for the created-app exclusion check.
+/// The application state that an opcode is about to use: go's
+/// `AppStateExplain`, and `AppStateQuerying` of it.
+#[derive(Debug, Clone)]
+pub struct AppStateAccess {
+    /// The application that runs.
     pub executing_app_id: u64,
-    /// The application whose state is being accessed. Equals
-    /// `executing_app_id` for non-`_ex` opcodes; may differ for foreign-app
-    /// reads (e.g. `app_global_get_ex`).
+    /// The application whose state it is.
     pub app_id: u64,
-    /// The category of state being accessed.
     pub state: AppStateType,
-    /// The operation kind.
     pub op: AppStateOp,
-    /// The account address for local-state accesses; `None` for global/box.
+    /// Of local state.
     pub account: Option<[u8; 32]>,
-    /// The state key (global/local key, or box name).
-    pub key: &'a [u8],
-    /// The on-chain value immediately before this operation, or `None` if the
-    /// key/box did not exist. Used for initial-state capture.
-    pub pre_value: Option<TealValue>,
-    /// The value written by this operation (for `Write`), or `None` for reads
-    /// and deletes. Used for per-opcode state-change capture.
-    pub new_value: Option<TealValue>,
+    pub key: Vec<u8>,
+    /// The value before the opcode, if there is one.
+    pub value: Option<TealValue>,
 }
 
 /// Trait for observing AVM program execution.
@@ -152,8 +141,18 @@ pub trait EvalTracer {
     ///
     /// `pc` is the program counter as go reports it: a byte offset into the
     /// program, the version header included (issue #2225; it was an
-    /// instruction index). `opcode` is the raw opcode byte.
-    fn before_opcode(&mut self, _pc: usize, _opcode: u8) {}
+    /// instruction index). `opcode` is the raw opcode byte, `explained` what it
+    /// is about to do.
+    fn before_opcode(&mut self, _pc: usize, _opcode: u8, _explained: Explained) {}
+
+    /// Whether [`Explained::state`] is wanted.
+    fn wants_app_state(&self) -> bool {
+        false
+    }
+
+    /// The opcode has written or deleted the application state it was explained
+    /// with, which now has `value`. Called before `after_opcode`.
+    fn app_state_written(&mut self, _value: Option<TealValue>) {}
 
     /// Called after each opcode completes (or errors).
     ///
@@ -169,45 +168,6 @@ pub trait EvalTracer {
     ) {
     }
 
-    /// Report that a `store`/`stores` opcode wrote to scratch slot `slot`.
-    ///
-    /// Called unconditionally whenever `store`/`stores` executes
-    /// successfully, regardless of whether the newly-written value equals
-    /// the slot's previous value -- mirroring go-algorand's tracer, which
-    /// hooks the `store`/`stores` opcode handling directly
-    /// (`ledger/simulation/tracer.go`'s `scratchSlots` field) rather than
-    /// diffing the scratch array before/after each opcode. A pure
-    /// before/after diff cannot distinguish "value unchanged because this
-    /// write reasserted the same value" from "value unchanged because
-    /// nothing wrote to this slot at all" -- both look identical in a
-    /// whole-array diff -- so a diff-only tracer misses a same-value
-    /// overwrite (go's own `TestSimulateScratchSlotChange` exploits exactly
-    /// this: it writes the same value to a slot via `store` then `stores`
-    /// and expects two separate recorded changes). The default is a no-op.
-    fn record_scratch_write(&mut self, _slot: usize) {}
-
-    /// Report an application-state access for initial-state capture.
-    ///
-    /// Called by the ledger AVM context before each application global/local/box
-    /// read, write, or delete during simulation. The default is a no-op, so the
-    /// consensus apply path (which attaches no tracer) is entirely unaffected.
-    fn record_app_state_access(&mut self, _access: &AppStateAccess<'_>) {}
-
-    /// Fill in the *post-write* whole-box content for the box state-change just
-    /// recorded via [`record_app_state_access`].
-    ///
-    /// Box writes (`box_put`/`box_create`/`box_replace`/`box_resize`/
-    /// `box_splice`) — unlike global/local writes — produce a new value that is
-    /// only known after the mutation (partial writes modify the full box). The
-    /// AVM context records the state-change *operation* before mutating (so it
-    /// is captured even if the opcode errors, like go-algorand's `BeforeOpcode`
-    /// `appendStateOperations`), then calls this once the write succeeds to
-    /// attach the box's resulting content — mirroring go-algorand's
-    /// `AfterOpcode` → `updateNewStateValues` → `AppStateQuerying` GetBox read
-    /// (`ledger/simulation/tracer.go:386`, `opcodeExplain.go:314`). `box_del`
-    /// never calls this, leaving the new value empty. The default is a no-op.
-    fn record_box_new_value(&mut self, _new_value: Option<TealValue>) {}
-
     /// Report that an application was created during simulation.
     ///
     /// The initial states of apps created mid-simulation are excluded from
@@ -215,57 +175,6 @@ pub trait EvalTracer {
     /// go-algorand's `ResourcesInitialStates.CreatedApp` population in
     /// `ledger/simulation/tracer.go`.
     fn record_created_app(&mut self, _app_id: u64) {}
-
-    /// Report an access to a resource that was not named in the transaction
-    /// group's reference arrays (accounts / foreign assets / foreign apps /
-    /// box refs).
-    ///
-    /// Called by the ledger AVM context only when the simulation request has
-    /// `allow_unnamed_resources` enabled; the consensus apply path never
-    /// reports these. Mirrors go-algorand's `resourcePolicy` recording into
-    /// the group `ResourceTracker` (`ledger/simulation/resources.go`). The
-    /// default is a no-op.
-    fn record_unnamed_resource(&mut self, _access: &UnnamedResourceAccess) {}
-}
-
-/// A single unnamed-resource access reported to an [`EvalTracer`].
-///
-/// Mirrors the resource categories tracked by go-algorand's simulation
-/// `ResourceTracker` (`ledger/simulation/resources.go`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UnnamedResourceAccess {
-    /// An account address accessed outside the group's named accounts.
-    Account([u8; 32]),
-    /// An asset ID accessed outside the group's foreign-asset arrays.
-    Asset(u64),
-    /// An app ID accessed outside the group's foreign-app arrays.
-    App(u64),
-    /// A box `(app_id, name)` accessed without a matching box reference.
-    Box(u64, Vec<u8>),
-    /// An asset holding `(account, asset)` where both the account and the
-    /// asset are named but the pairing is not.
-    AssetHolding([u8; 32], u64),
-    /// An app local state `(account, app)` where both the account and the
-    /// app are named but the pairing is not.
-    AppLocal([u8; 32], u64),
-    /// An unnamed box access whose owning app was created earlier in this
-    /// same simulation, so it cannot be suggested back to the caller as a
-    /// concrete `(app_id, name)` box ref (a not-yet-submitted app has no
-    /// stable, resubmittable ID). Reported as a plain count instead, mirroring
-    /// go-algorand's `ResourceTracker.Simplify` (`ledger/simulation/resources.go`,
-    /// from `1088a2aad7e` / `v3.18.0-beta`), which moves any `BoxStat.NewApp`
-    /// box out of `Boxes` and into an anonymous `NumEmptyBoxRefs` count.
-    EmptyBoxRef,
-    /// Net change to the number of empty box refs required purely to
-    /// satisfy a read/write I/O-budget deficit -- positive to add refs,
-    /// negative to release a previously-added one that a later box's own
-    /// ref capacity made redundant. Distinct from [`Self::EmptyBoxRef`],
-    /// which is a flat one-per-box count for boxes owned by an app created
-    /// during this simulation. Mirrors go-algorand's
-    /// `ResourceTracker.NumEmptyBoxRefs` mutations from `ioSurplus`/
-    /// `reconcileReadBudget`/`addEmptyBoxRefsForWriteBudget`
-    /// (`ledger/simulation/resources.go`, `1088a2aad7e` / `v3.18.0-beta`).
-    DeficitEmptyBoxRefs(i64),
 }
 
 /// A no-op tracer that discards all events.
@@ -285,7 +194,7 @@ mod tests {
     fn test_null_tracer_is_usable() {
         let mut tracer = NullTracer;
         tracer.before_program(ProgramType::Approval, [0u8; 32]);
-        tracer.before_opcode(0, 0x81);
+        tracer.before_opcode(0, 0x81, Explained::default());
         tracer.after_opcode(0, 0x81, &[], &[], None);
         tracer.after_program(ProgramType::Approval, true, None);
     }
@@ -297,14 +206,14 @@ mod tests {
             opcode_count: usize,
         }
         impl EvalTracer for CountingTracer {
-            fn before_opcode(&mut self, _pc: usize, _opcode: u8) {
+            fn before_opcode(&mut self, _pc: usize, _opcode: u8, _explained: Explained) {
                 self.opcode_count += 1;
             }
         }
 
         let mut tracer = CountingTracer { opcode_count: 0 };
-        tracer.before_opcode(0, 0x81);
-        tracer.before_opcode(1, 0x43);
+        tracer.before_opcode(0, 0x81, Explained::default());
+        tracer.before_opcode(1, 0x43, Explained::default());
         assert_eq!(tracer.opcode_count, 2);
     }
 }

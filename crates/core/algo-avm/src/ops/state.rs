@@ -147,7 +147,7 @@ fn holding_reference(
 /// go-algorand's `localsReference` group-sharing / cross-product gate for
 /// AVM `sharedResourcesVersion`+ (v9). See [`holding_reference`] for the
 /// shared structure.
-fn locals_reference(
+pub(crate) fn locals_reference(
     version: u8,
     ctx: &dyn AvmContext,
     acct_val: AvmValue,
@@ -276,7 +276,7 @@ fn resolve_account(value: AvmValue, ctx: &dyn AvmContext) -> Result<[u8; 32], Al
 /// index once `cx.version >= sharedResourcesVersion`). Before v9, a raw
 /// address that isn't the sender or in `Accounts` is rejected outright,
 /// even though it may be perfectly resolvable for reads.
-fn resolve_mutable_account(
+pub(crate) fn resolve_mutable_account(
     value: AvmValue,
     ctx: &dyn AvmContext,
     version: u8,
@@ -289,7 +289,12 @@ fn resolve_mutable_account(
             if ctx.is_named_account_for_mutation(&addr) {
                 return Ok(addr);
             }
-            if version >= SHARED_RESOURCES_VERSION && ctx.is_account_available(&addr) {
+            if !ctx.is_account_available(&addr) {
+                return Err(AlgoError::Avm {
+                    message: format!("unavailable Account {}", algo_types::Address(addr)),
+                });
+            }
+            if version >= SHARED_RESOURCES_VERSION {
                 return Ok(addr);
             }
             Err(AlgoError::Avm {
@@ -439,6 +444,7 @@ pub fn op_app_local_put(
 ) -> Result<(), AlgoError> {
     let value = machine.pop()?;
     let key = machine.pop_bytes()?;
+    ctx.check_app_state_key(&key)?;
     let acct_val = machine.pop()?;
     let addr = resolve_mutable_account(acct_val, ctx, machine.version)?;
     let app_id = ctx.current_app_id();
@@ -2143,8 +2149,7 @@ mod tests {
         let err =
             super::resolve_mutable_account(AvmValue::Bytes(addr.to_vec()), &ctx, 9).unwrap_err();
         assert!(
-            err.to_string()
-                .contains("invalid Account reference for mutation"),
+            err.to_string().contains("unavailable Account"),
             "unexpected error: {err}"
         );
     }

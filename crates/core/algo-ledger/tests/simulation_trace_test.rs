@@ -373,7 +373,7 @@ fn simulation_trace_captures_scratch_slot_changes() {
         .flat_map(|op| op.scratch_changes.iter())
         .map(|(slot, value)| match value {
             AvmValueTrace::Uint64(v) => (*slot, *v),
-            AvmValueTrace::Bytes(_) => panic!("expected a uint64 scratch value"),
+            _ => panic!("expected a uint64 scratch value"),
         })
         .collect();
 
@@ -482,7 +482,7 @@ fn simulation_trace_scratch_slot_change_unconditional_write() {
         .flat_map(|op| op.scratch_changes.iter())
         .map(|(slot, value)| match value {
             AvmValueTrace::Uint64(v) => (*slot, *v),
-            AvmValueTrace::Bytes(_) => panic!("expected a uint64 scratch value"),
+            _ => panic!("expected a uint64 scratch value"),
         })
         .collect();
     assert_eq!(
