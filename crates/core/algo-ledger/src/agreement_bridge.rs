@@ -1961,6 +1961,113 @@ mod tests {
         }
     }
 
+    /// go's `TestLedgerSeed` and `TestLedgerCirculation` (`data/ledger_test.go`):
+    /// what agreement reads of the latest round, of the one before it and of
+    /// one that has no block, while an online account pays one that does not
+    /// participate. Read without the ledger lock (a file) and with it.
+    #[test]
+    fn seeds_and_circulation_follow_the_blocks() {
+        use crate::genesis::{
+            make_genesis_block, parse_genesis_json, populate_store,
+            seed_account_totals_from_genesis,
+        };
+        use algo_types::{SignedTransaction, Transaction};
+        const ONLINE: u64 = 1 << 40;
+        const COST: u64 = 10_001;
+        let params = consensus_params_for_version(algo_types::consensus::CONSENSUS_V41).unwrap();
+        let vote_offset = 2 * params.seed_refresh_interval * params.seed_lookback;
+        let (source, dest) = (Address([1; 32]), Address([2; 32]));
+        let account = |byte: u8, money: u64, status: u8| {
+            let key = if status == 1 { [byte; 32] } else { [0; 32] };
+            let key = data_encoding::BASE64.encode(&key);
+            serde_json::json!({
+                "addr": Address([byte; 32]).to_algorand_string(), "comment": "",
+                "state": {"algo": money, "onl": status, "vote": key, "sel": key,
+                          "voteLst": 1 << 20, "voteKD": 100},
+            })
+        };
+        let genesis = serde_json::json!({
+            "network": "n", "id": "v", "proto": algo_types::consensus::CONSENSUS_V41,
+            "alloc": [account(1, ONLINE, 1), account(2, 1_000_000, 2), account(3, ONLINE, 1),
+                      account(4, 1_000_000, 0), account(5, 1_000_000, 0)],
+            "fees": Address([4; 32]).to_algorand_string(),
+            "rwd": Address([5; 32]).to_algorand_string(),
+        });
+        let genesis = parse_genesis_json(&genesis.to_string()).unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = SqliteLedger::open(&dir.path().join("ledger")).expect("open");
+        for mut ledger in [file, SqliteLedger::open_in_memory().unwrap()] {
+            ledger.begin_block().unwrap();
+            populate_store(&mut ledger, &genesis).unwrap();
+            seed_account_totals_from_genesis(&mut ledger, &genesis).unwrap();
+            let block = make_genesis_block(&genesis).unwrap();
+            ledger
+                .put_block(
+                    0,
+                    &block.current_protocol,
+                    &algo_codec::canonical_encode_block_header_from_block(&block),
+                    &algo_codec::canonical_encode_block(&block),
+                )
+                .unwrap();
+            ledger.commit_block().unwrap();
+            let bridge = AgreementLedgerBridge::new(Arc::new(Mutex::new(ledger)));
+            let seed_of = |round: u64| {
+                let mut seed = [0u8; 32];
+                seed[..8].copy_from_slice(&round.to_le_bytes());
+                seed
+            };
+            let check = |round: u64| {
+                let r = Round(round);
+                assert_eq!(bridge.seed(r).unwrap().0, seed_of(round), "{round}");
+                assert_eq!(
+                    bridge.circulation(r, Round(round + vote_offset)).unwrap(),
+                    2 * ONLINE - round * COST,
+                    "{round}"
+                );
+                let stake = bridge.lookup_agreement(r, &source).unwrap();
+                assert_eq!(stake.micro_algos, ONLINE - round * COST, "{round}");
+            };
+            for round in 1..=20u64 {
+                let pay = Transaction {
+                    txn_type: "pay".into(),
+                    sender: source,
+                    receiver: dest,
+                    amount: 1,
+                    fee: COST - 1,
+                    first_valid: Round(round),
+                    last_valid: Round(round + 999),
+                    ..Default::default()
+                };
+                let block = crate::block_header::with_valid_payout_header(algo_types::Block {
+                    round: Round(round),
+                    seed: seed_of(round),
+                    fee_sink: Address([4; 32]),
+                    rewards_pool: Address([5; 32]),
+                    current_protocol: algo_types::consensus::CONSENSUS_V41.to_string(),
+                    payset: vec![SignedTransaction {
+                        txn: pay,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
+                bridge.ensure_block(&block, &make_cert_with_proposal(round));
+                assert_eq!(bridge.next_round(), Round(round + 1));
+                check(round);
+                if round > 1 {
+                    check(round - 1);
+                }
+                let next = Round(round + 1);
+                let missing = LedgerError::RoundNotAvailable(next);
+                assert_eq!(bridge.seed(next), Err(missing.clone()));
+                assert_eq!(
+                    bridge.circulation(next, Round(round + 1 + vote_offset)),
+                    Err(missing.clone())
+                );
+                assert_eq!(bridge.lookup_agreement(next, &source).err(), Some(missing));
+            }
+        }
+    }
+
     /// Build a certificate with non-default fields so we can verify round-trip fidelity.
     fn make_cert_with_proposal(round: u64) -> Certificate {
         use algo_agreement::{Period, ProposalValue};

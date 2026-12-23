@@ -5418,3 +5418,89 @@ fn go_rejection_decides_framing_from_the_type_not_the_text() {
         "transaction TXID: account ADDR balance 50 below min 100000 (0 assets)"
     );
 }
+
+/// go's `TestPoolAssetBalanceClassification`, `TestPoolTealRejectClassification`
+/// and `TestPoolTealErrClassification`: what the evaluator of the pool refuses
+/// has the tag of its kind. Issue #2928.
+#[test]
+fn rejections_of_the_pool_have_the_tags_of_go() {
+    use algo_pool::error::{classify_pool_error, PoolErrorTag};
+    let sender = key(3);
+    let creator = key(4);
+    const ASSET: u64 = 1;
+    let (ledger, pool) = fixture(
+        &[
+            (sender.0, holder(5_000_000)),
+            (creator.0, holder(5_000_000)),
+        ],
+        &[(sender.0, ASSET), (creator.0, ASSET)],
+    );
+    let refusal = |body: &str| {
+        format!("#pragma version 2\ntxn ApplicationID\nbz accept\n{body}\naccept:\nint 1\n")
+    };
+    put_app(&ledger, 901, creator.0, &refusal("int 0\nreturn"));
+    put_app(&ledger, 902, creator.0, &refusal("err"));
+    let mut transfer = base_txn(sender.0, TxnType::Axfer);
+    transfer.xaid = ASSET;
+    transfer.asset_amount = 10;
+    transfer.asset_receiver = Some(creator.0);
+    for (txn, tag, text) in [
+        (
+            sign(transfer, &sender.1),
+            PoolErrorTag::AssetBalance,
+            "underflow on subtracting 10 from sender amount 0",
+        ),
+        (
+            app_call(&sender, 901, vec![], 1_000),
+            PoolErrorTag::TealReject,
+            "transaction rejected by ApprovalProgram",
+        ),
+        (
+            app_call(&sender, 902, vec![], 1_000),
+            PoolErrorTag::TealErr,
+            "logic eval error: err opcode executed. Details: app=902, pc=9",
+        ),
+    ] {
+        let id = txid(&txn);
+        let err = pool.remember_one(txn).expect_err(text);
+        assert_eq!(
+            err.to_string(),
+            format!("TransactionPool.Remember: transaction {id}: {text}")
+        );
+        assert_eq!(classify_pool_error(&err), tag, "{err}");
+    }
+}
+
+/// go's `TestPoolFeeClassification`: behind whole pending blocks the minimum fee
+/// does not pay for a big transaction any more. A protocol with blocks of 1 MB
+/// fills them sooner. Issue #2928.
+#[test]
+fn a_low_fee_behind_full_blocks_has_the_tag_of_go() {
+    use algo_pool::error::{classify_pool_error, PoolErrorTag};
+    let sender = key(3);
+    let header = BlockHeader {
+        current_protocol: algo_types::consensus::CONSENSUS_V30.to_string(),
+        ..genesis_header()
+    };
+    let (_ledger, pool) = fixture_at(&[(sender.0, funded(1 << 40))], &[], None, header);
+    let txn = |n: u64, fee: u64| {
+        let mut t = base_txn(sender.0, TxnType::Pay);
+        t.fee = fee;
+        t.note = vec![0u8; 1024].into();
+        t.receiver = sender.0;
+        t.amount = n;
+        t
+    };
+    let max = algo_types::consensus_params_for_version(algo_types::consensus::CONSENSUS_V30)
+        .unwrap()
+        .max_txn_bytes_per_block as u64;
+    for group in 0..=2 * max / 1024 / 16 {
+        let members = (0..16).map(|i| txn(group * 16 + i, 100_000)).collect();
+        pool.remember(signed_group(members, &sender))
+            .expect("a group");
+    }
+    let err = pool
+        .remember_one(sign(txn(1 << 30, 1_000), &sender.1))
+        .expect_err("a low fee");
+    assert_eq!(classify_pool_error(&err), PoolErrorTag::Fee, "{err}");
+}
