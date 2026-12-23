@@ -890,6 +890,43 @@ fn go_url_parse_no_frag(raw: &str) -> Result<GoUrl, String> {
 /// The keys and values of a query, unescaped.
 pub type QueryPairs = Vec<(Vec<u8>, Vec<u8>)>;
 
+/// go's default of the GODEBUG setting urlmaxqueryparams.
+const MAX_QUERY_PARAMS: usize = 10_000;
+
+/// go's `URL.Query()`: the pairs in the order written. A pair that go cannot
+/// read is left out, and so are all when there are too many.
+#[must_use]
+pub fn go_query_values(query: &str) -> QueryPairs {
+    if query.matches('&').count() + 1 > MAX_QUERY_PARAMS {
+        return Vec::new();
+    }
+    let pairs = query.split('&');
+    let pairs = pairs.filter(|p| !p.is_empty() && !p.contains(';'));
+    pairs
+        .filter_map(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            Some((go_query_unescape(key).ok()?, go_query_unescape(value).ok()?))
+        })
+        .collect()
+}
+
+/// The path of a request as go keeps it: `URL.Path`, and whether `URL.RawPath`
+/// is set because `raw` is not how go would write that path. `None` when an
+/// escape is malformed, which go's server refuses before any handler.
+#[must_use]
+pub fn go_request_path(raw: &str) -> Option<(Vec<u8>, bool)> {
+    let path = go_path_unescape(raw)?;
+    let raw_path = go_escape(&path, Enc::Path) != raw;
+    Some((path, raw_path))
+}
+
+/// go's `url.PathUnescape`.
+#[must_use]
+pub fn go_path_unescape(raw: &str) -> Option<Vec<u8>> {
+    // `encodePathSegment` and `encodePath` are read alike
+    go_unescape(raw.as_bytes(), Enc::Path).ok()
+}
+
 /// go's `url.ParseQuery`: the pairs in the order written, or the first error.
 ///
 /// # Errors
@@ -897,8 +934,7 @@ pub type QueryPairs = Vec<(Vec<u8>, Vec<u8>)>;
 /// go refuses the query (it also returns the pairs that were fine; no caller
 /// here uses them).
 pub fn go_parse_query(query: &str) -> Result<QueryPairs, String> {
-    // go's default of the GODEBUG setting urlmaxqueryparams
-    if query.matches('&').count() + 1 > 10_000 {
+    if query.matches('&').count() + 1 > MAX_QUERY_PARAMS {
         return Err("number of URL query parameters exceeded limit".to_string());
     }
     // go reports it even when an earlier pair has another error

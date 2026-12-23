@@ -33,12 +33,9 @@
 //!   404), and — critically — requires no authentication, matching go's
 //!   routing-before-middleware order: Echo determines there is no matching
 //!   route (and therefore no middleware chain to run) before any auth check.
-//! - **Extractor rejections.** A malformed path/query parameter (e.g.
-//!   `GET /v2/blocks/notanumber`) fails inside axum's `Path`/`Query`
-//!   extractors before the handler body runs, producing axum's default
-//!   `text/plain` rejection body. [`json_envelope_layer`] rewrites any
-//!   non-JSON 4xx/5xx response into the same envelope, using the rejection's
-//!   own message text.
+//! - **axum's own refusals**, such as a method without a route.
+//!   [`json_envelope_layer`] rewrites any non-JSON 4xx/5xx response into the
+//!   same envelope, using the refusal's own text.
 //!
 //! Verified live against go-algorand v4.6.0-stable — see issue #129.
 
@@ -73,7 +70,8 @@ pub async fn unmatched_route_fallback() -> Response {
 /// doesn't make them diverge from the real go-algorand response they
 /// deliberately match.
 pub fn plain_text_response(status: StatusCode, body: &'static str) -> Response {
-    let mut response = (status, body).into_response();
+    let headers = [(CONTENT_TYPE, "text/plain; charset=UTF-8")];
+    let mut response = (status, headers, body).into_response();
     response.extensions_mut().insert(SkipEnvelopeRewrite);
     response
 }
@@ -127,7 +125,7 @@ pub struct SkipEnvelopeRewrite;
 /// Every error path that already runs through a handler (including this
 /// crate's [`error`] helpers) already emits `application/json`, so this is a
 /// no-op for them; it only rewrites responses this router never intended to
-/// author itself — chiefly axum's default extractor-rejection bodies. A
+/// author itself, such as a 405. A
 /// handler can opt out entirely by inserting [`SkipEnvelopeRewrite`] into its
 /// response extensions.
 pub async fn json_envelope_layer(request: Request, next: Next) -> Response {
@@ -160,7 +158,7 @@ pub async fn json_envelope_layer(request: Request, next: Next) -> Response {
             .to_string(),
     };
 
-    let mut rewritten = error::error_response_for_status(parts.status, message);
+    let mut rewritten = error::error_response(parts.status, message);
     // Preserve any non-Content-Type headers the original response carried
     // (e.g. `Allow` on a 405), then force the envelope's own Content-Type.
     for (name, value) in parts.headers.iter() {

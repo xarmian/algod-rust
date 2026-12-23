@@ -25,6 +25,7 @@
 //! implementation we include `message` and `data` to match the wire format.
 
 use algo_error::{AvmDiagnosticValue, AvmErrorDetail, AvmEvalStateDump, AvmInnerError};
+use algo_types::raw_text::go_lossy;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -60,20 +61,6 @@ impl ErrorResponse {
     }
 }
 
-impl IntoResponse for ErrorResponse {
-    fn into_response(self) -> Response {
-        // Default to 500; callers should use the helper functions instead
-        // which attach the correct status code.
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            [("content-type", "application/json")],
-            serde_json::to_string(&self)
-                .unwrap_or_else(|_| r#"{"message":"internal error"}"#.to_string()),
-        )
-            .into_response()
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Helper functions that return axum Responses with the correct status code
 // ---------------------------------------------------------------------------
@@ -92,22 +79,7 @@ pub fn bad_request(msg: impl Into<String>) -> Response {
 /// valid U+FFFD (go v5.0.5's encoder wrote the six-character escape `\ufffd`
 /// for it). `tools/json-serializer-oracle` has go's bytes.
 pub fn bad_request_bytes(msg: &[u8]) -> Response {
-    let mut inner = String::with_capacity(msg.len() + 8);
-    for chunk in msg.utf8_chunks() {
-        let valid = serde_json::to_string(chunk.valid()).unwrap_or_else(|_| "\"\"".to_string());
-        // The surrounding quotes are not part of the string's content.
-        inner.push_str(&escape_json_like_go(&valid[1..valid.len() - 1]));
-        for _ in chunk.invalid() {
-            inner.push('\u{FFFD}');
-        }
-    }
-    let json = format!("{{\"message\":\"{inner}\"}}");
-    (
-        StatusCode::BAD_REQUEST,
-        [("content-type", "application/json")],
-        json,
-    )
-        .into_response()
+    bad_request(go_lossy(msg))
 }
 
 /// Return a 404 Not Found JSON error response.
@@ -135,23 +107,19 @@ pub fn service_unavailable(msg: impl Into<String>) -> Response {
     error_response(StatusCode::SERVICE_UNAVAILABLE, msg)
 }
 
-/// Build a JSON error response for an arbitrary status code and message.
-///
-/// Used by [`crate::error_envelope`] to rewrite non-JSON error responses
-/// (e.g. axum's default extractor-rejection bodies) into go-algorand's
-/// envelope while preserving the original status code.
-pub fn error_response_for_status(status: StatusCode, msg: impl Into<String>) -> Response {
-    error_response(status, msg)
-}
-
 pub use algo_codec::escape_json_like_go;
 
 /// Build a JSON error response with the given status code and message.
-fn error_response(status: StatusCode, msg: impl Into<String>) -> Response {
-    let body = ErrorResponse::new(msg);
-    let json = serde_json::to_string(&body)
+pub fn error_response(status: StatusCode, msg: impl Into<String>) -> Response {
+    error_body(status, &ErrorResponse::new(msg))
+}
+
+/// go's `ctx.JSON` of an error: escaped, and with a newline at the end.
+fn error_body<T: Serialize>(status: StatusCode, body: &T) -> Response {
+    let mut json = serde_json::to_string(body)
         .map(|j| escape_json_like_go(&j))
         .unwrap_or_else(|_| r#"{"message":"internal error"}"#.to_string());
+    json.push('\n');
     (status, [("content-type", "application/json")], json).into_response()
 }
 
@@ -174,15 +142,16 @@ pub fn bad_request_with_detail(msg: impl Into<String>, detail: &AvmErrorDetail) 
         data: AvmErrorData(detail),
         message: msg.into(),
     };
-    let json = serde_json::to_string(&body)
-        .map(|j| escape_json_like_go(&j))
-        .unwrap_or_else(|_| r#"{"message":"internal error"}"#.to_string());
-    (
-        StatusCode::BAD_REQUEST,
-        [("content-type", "application/json")],
-        json,
-    )
-        .into_response()
+    error_body(StatusCode::BAD_REQUEST, &body)
+}
+
+/// go's answer to a request for more resources than the node returns at once.
+pub fn result_limit_exceeded(data: serde_json::Map<String, serde_json::Value>) -> Response {
+    let body = ErrorResponse {
+        data: Some(data),
+        message: "Result limit exceeded".to_string(),
+    };
+    error_body(StatusCode::BAD_REQUEST, &body)
 }
 
 /// An [`AvmErrorDetail`] as go-algorand's `basics.SError.Attrs` prints in JSON:
@@ -497,11 +466,9 @@ mod tests {
             let message = hex::decode(case["message_hex"].as_str().unwrap()).unwrap();
             let resp = bad_request_bytes(&message);
             let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-            // go ends the value with a newline; the status line and header
-            // are the handler's
             assert_eq!(
                 hex::encode(&body),
-                case["v2_hex"].as_str().unwrap().strip_suffix("0a").unwrap(),
+                case["v2_hex"].as_str().unwrap(),
                 "{name}"
             );
             cases += 1;

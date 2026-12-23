@@ -2543,8 +2543,7 @@ fn dev_mode_evicts_a_rejected_group_and_the_chain_advances() {
     assert_eq!(status, reason.to_string());
     assert_eq!(pool.reeval_counter().count(lease_tag), reevals_before + 1);
 
-    let (block, _) =
-        crate::dev_producer::produce_dev_block(&pool, &ledger, None).expect("dev block");
+    let block = crate::dev_producer::produce_dev_block(&pool, &ledger, None).expect("dev block");
     assert_eq!(block.round, Round(1), "the chain advanced");
     assert_eq!(block.payset.len(), 1);
     assert_ne!(block.payset[0].txn.sender, rejected_sender);

@@ -338,7 +338,6 @@ impl CanonicalMap {
         self.add_address_always(key, addr);
     }
 
-    #[allow(dead_code)] // Part of the _always API; will be used when needed
     pub fn add_map_always(&mut self, key: &'static str, val: Vec<u8>) {
         self.push_encoded(key, &val);
     }

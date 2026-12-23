@@ -35,6 +35,7 @@
 //! (BSD 3-Clause, from the go standard library). That attribution is recorded
 //! here and in `docs/LICENSING.md` / `docs/LICENSING_AUDIT.md`.
 
+use crate::raw_text::go_lossy;
 use std::net::IpAddr;
 
 use crate::go_base64::{self, Base64};
@@ -243,7 +244,7 @@ fn read_value(value: Value, s: &str) -> Result<Vec<u8>, Fail> {
                 )
             })?;
             if bytes.len() < 386 {
-                let (text, len) = (lossy(&bytes), bytes.len());
+                let (text, len) = (go_lossy(&bytes), bytes.len());
                 return refuse(format!(
                     "failed to validate garlic addr: {text} not an i2p base64 address. len: {len}"
                 ));
@@ -261,7 +262,7 @@ fn read_value(value: Value, s: &str) -> Result<Vec<u8>, Fail> {
                     format!("failed to decode base32 garlic addr: {s}, err: {e} len: {len}")
                 })?;
             if bytes.len() < 35 && bytes.len() != 32 {
-                let (text, len) = (lossy(&bytes), bytes.len());
+                let (text, len) = (go_lossy(&bytes), bytes.len());
                 return refuse(format!(
                     "failed to validate garlic addr: {text} not an i2p base32 address. len: {len}"
                 ));
@@ -284,39 +285,13 @@ fn read_value(value: Value, s: &str) -> Result<Vec<u8>, Fail> {
     })
 }
 
-/// The text of `bytes` as `encoding/json` would write it.
-fn lossy(bytes: &[u8]) -> String {
-    let mut out = String::new();
-    for chunk in bytes.utf8_chunks() {
-        out.push_str(chunk.valid());
-        out.extend(chunk.invalid().iter().map(|_| '\u{fffd}'));
-    }
-    out
-}
-
 /// go's `net.ParseIP(s).To4()`, or the IPv6 address.
 fn parse_ip(s: &str) -> Option<IpAddr> {
     Some(s.parse::<IpAddr>().ok()?.to_canonical())
 }
 
-/// go's `strconv.ParseUint(s, 10, bits)`.
 fn parse_uint(s: &str, bits: u32) -> Result<u64, String> {
-    let fail = |why| format!("strconv.ParseUint: parsing {}: {why}", go_quote(s));
-    if s.is_empty() {
-        return Err(fail("invalid syntax"));
-    }
-    let mut n: Option<u64> = Some(0);
-    for c in s.bytes() {
-        if !c.is_ascii_digit() {
-            return Err(fail("invalid syntax"));
-        }
-        n = n.and_then(|n| n.checked_mul(10)?.checked_add(u64::from(c - b'0')));
-        // go stops at the digit that is too much
-        if n.is_none_or(|n| n > u64::MAX >> (64 - bits)) {
-            return Err(fail("value out of range"));
-        }
-    }
-    Ok(n.unwrap_or(0))
+    crate::go_strconv::parse_uint(s.as_bytes(), bits)
 }
 
 /// `onionStB` and `onion3StB`: the host in base32 and the port.
@@ -572,55 +547,8 @@ fn base16(s: &[u8]) -> Result<Vec<u8>, String> {
 /// go's `base32.Encoding.DecodeString` (`encoding/base32` and `go-base32`,
 /// whose alphabets may ignore the case).
 fn base32(s: &str, alphabet: &[u8; 32], ci: bool, padded: bool) -> Result<Vec<u8>, String> {
-    let corrupt = |at: usize| Err(format!("illegal base32 data at input byte {at}"));
-    let src: Vec<u8> = s.bytes().filter(|b| !matches!(b, b'\r' | b'\n')).collect();
-    let mut out = Vec::new();
-    let mut at = 0;
-    let mut end = false;
-    while at < src.len() && !end {
-        let mut group = [0u8; 8];
-        let mut n = 0;
-        while n < 8 {
-            let Some(&c) = src.get(at) else {
-                if padded {
-                    return corrupt(at - n);
-                }
-                break;
-            };
-            at += 1;
-            let left = src.len() - at;
-            if padded && c == b'=' && n >= 2 && left < 8 {
-                if left + n < 7 {
-                    return corrupt(src.len());
-                }
-                if let Some(k) = src[at..at + 7 - n].iter().position(|&c| c != b'=') {
-                    return corrupt(at + k - 1);
-                }
-                if matches!(n, 3 | 6) {
-                    return corrupt(at - 1);
-                }
-                end = true;
-                break;
-            }
-            let c = if ci { c.to_ascii_uppercase() } else { c };
-            let Some(digit) = alphabet.iter().position(|&d| d == c) else {
-                return corrupt(at - 1);
-            };
-            group[n] = digit as u8;
-            n += 1;
-        }
-        let bits = group.iter().fold(0u64, |bits, &d| bits << 5 | u64::from(d));
-        let bytes = match n {
-            8 => 5,
-            7 => 4,
-            5 => 3,
-            4 => 2,
-            2 => 1,
-            _ => 0,
-        };
-        out.extend_from_slice(&bits.to_be_bytes()[3..3 + bytes]);
-    }
-    Ok(out)
+    crate::go_base32::decode_with(s.as_bytes(), alphabet, ci, padded)
+        .map_err(|at| format!("illegal base32 data at input byte {at}"))
 }
 
 /// `go-base36`'s `DecodeString`.

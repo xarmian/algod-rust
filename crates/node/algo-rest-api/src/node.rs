@@ -29,7 +29,7 @@
 
 use std::collections::BTreeMap;
 
-use algo_ledger::participation::{ParticipationID, ParticipationRecord};
+use algo_ledger::participation::{ParticipationID, ParticipationRecord, StateProofKeys};
 use algo_ledger::{StateDelta, StateDeltaSubset};
 use algo_types::{
     AccountData, Address, AppLocalState, AppParams, AssetHolding, AssetParams, Block, BlockHeader,
@@ -416,12 +416,26 @@ pub struct TxnWithStatus {
     /// Eval delta (opaque, passed through for JSON/msgpack encoding).
     /// Contains global-state-delta, local-state-delta, inner-txns, logs.
     pub eval_delta: Option<rmpv::Value>,
+}
 
-    /// Logs from app execution.
-    pub logs: Option<Vec<Vec<u8>>>,
-
-    /// Inner transactions.
-    pub inner_txns: Option<Vec<TxnWithStatus>>,
+impl TxnWithStatus {
+    /// The status of `txn`, with the apply data that a block records for it.
+    pub fn new(mut txn: SignedTransaction, confirmed_round: u64, pool_error: String) -> Self {
+        let nonzero = |id: u64| (id != 0).then_some(id);
+        Self {
+            confirmed_round,
+            pool_error,
+            closing_amount: std::mem::take(&mut txn.closing_amount),
+            asset_closing_amount: std::mem::take(&mut txn.asset_closing_amount),
+            sender_rewards: std::mem::take(&mut txn.sender_rewards),
+            receiver_rewards: std::mem::take(&mut txn.receiver_rewards),
+            close_rewards: std::mem::take(&mut txn.close_rewards),
+            asset_index: nonzero(std::mem::take(&mut txn.apply_data_config_asset)),
+            application_index: nonzero(std::mem::take(&mut txn.apply_data_application_id)),
+            eval_delta: txn.eval_delta.take(),
+            txn,
+        }
+    }
 }
 
 /// Trait abstracting the node state needed by REST API handlers.
@@ -771,7 +785,17 @@ pub trait NodeInterface: Send + Sync + 'static {
         &self,
         round: u64,
     ) -> Result<SignedTransaction, NodeError> {
-        let hdr = self.get_block_header(round).await?;
+        let latest_round = self.latest_round();
+        // the text of go's `ledgercore.ErrNoEntry`
+        let no_entry = |e, round| match e {
+            NodeError::NotFound(_) => NodeError::Internal(format!(
+                "ledger does not have entry {round} \
+                 (latest {latest_round}, committed {latest_round})"
+            )),
+            e => e,
+        };
+        let hdr = self.get_block_header(round).await;
+        let hdr = hdr.map_err(|e| no_entry(e, round))?;
         let consensus = algo_types::consensus::consensus_params_for_version(&hdr.current_protocol)
             .ok_or_else(|| {
                 NodeError::Internal(format!(
@@ -785,24 +809,18 @@ pub trait NodeInterface: Send + Sync + 'static {
             ));
         }
 
-        let status = self.status().await?;
-        let latest_round = status.last_round;
         let scan_end = latest_round.min(round.saturating_add(STATE_PROOF_SCAN_ROUND_LIMIT));
 
         for r in (round + 1)..=scan_end {
             if let Some(token) = self.shutdown_signal() {
                 if token.is_cancelled() {
-                    return Err(NodeError::Timeout(
-                        "get_state_proof_transaction_for_round: node is shutting down".to_string(),
+                    return Err(NodeError::Internal(
+                        "operation aborted as server is shutting down".to_string(),
                     ));
                 }
             }
 
-            let block = match self.get_block(r).await {
-                Ok(b) => b,
-                Err(NodeError::NotFound(_)) => continue,
-                Err(e) => return Err(e),
-            };
+            let block = self.get_block(r).await.map_err(|e| no_entry(e, r))?;
             for stxn in &block.payset {
                 if stxn.txn.sender != Address::STATE_PROOF_SENDER {
                     continue;
@@ -1059,7 +1077,7 @@ pub trait NodeInterface: Send + Sync + 'static {
     async fn append_participation_keys(
         &self,
         _id: &ParticipationID,
-        _keys: Vec<u8>,
+        _keys: StateProofKeys,
     ) -> Result<(), NodeError> {
         Err(NodeError::NotImplemented("append_participation_keys"))
     }
@@ -1198,10 +1216,8 @@ pub trait NodeInterface: Send + Sync + 'static {
         Err(NodeError::NotImplemented("set_debug_settings_prof"))
     }
 
-    /// The latest round available for catchup min-rounds check.
-    fn latest_round_for_catchup(&self) -> u64 {
-        0
-    }
+    /// The latest round of the ledger (go: `ledger.Latest()`).
+    fn latest_round(&self) -> u64;
 
     /// Returns the node's currently connected peers, split into inbound
     /// (accepted) and outbound (dialed) lists.
@@ -1368,6 +1384,23 @@ mod tests {
         }
     }
 
+    impl MinimalNode {
+        /// Empty blocks and their headers up to `last`.
+        fn fill(&mut self, last: u64) {
+            for r in 0..=last {
+                self.block_headers.insert(r, header_at(r));
+                let round = algo_types::Round(r);
+                self.blocks.insert(
+                    r,
+                    Block {
+                        round,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    }
+
     fn header_at(round: u64) -> BlockHeader {
         BlockHeader {
             round: algo_types::Round(round),
@@ -1390,6 +1423,9 @@ mod tests {
         }
         async fn status(&self) -> Result<NodeStatus, NodeError> {
             Ok(base_status(self.last_round))
+        }
+        fn latest_round(&self) -> u64 {
+            self.last_round
         }
         async fn suggested_fee(&self) -> u64 {
             // Per-byte pool fee: 0 when idle (go's `FeePerByte`), not min-fee.
@@ -1466,9 +1502,7 @@ mod tests {
     #[tokio::test]
     async fn get_state_proof_transaction_for_round_finds_covering_state_proof() {
         let mut node = MinimalNode::new(100);
-        for r in 0..=100 {
-            node.block_headers.insert(r, header_at(r));
-        }
+        node.fill(100);
         // A state proof at round 20 attesting to rounds 1..=16.
         let block20 = Block {
             round: algo_types::Round(20),
@@ -1489,9 +1523,7 @@ mod tests {
     #[tokio::test]
     async fn get_state_proof_for_round_returns_the_covering_proof_and_message() {
         let mut node = MinimalNode::new(100);
-        for r in 0..=100 {
-            node.block_headers.insert(r, header_at(r));
-        }
+        node.fill(100);
         let mut stxn = state_proof_txn(Address::STATE_PROOF_SENDER, 1, 16);
         {
             let msg = stxn.txn.state_proof_message.as_mut().unwrap();
@@ -1532,16 +1564,7 @@ mod tests {
     #[tokio::test]
     async fn get_state_proof_for_round_not_found_when_no_covering_proof() {
         let mut node = MinimalNode::new(100);
-        for r in 0..=100 {
-            node.block_headers.insert(r, header_at(r));
-            node.blocks.insert(
-                r,
-                Block {
-                    round: algo_types::Round(r),
-                    ..Default::default()
-                },
-            );
-        }
+        node.fill(100);
         assert!(matches!(
             node.get_state_proof_for_round(10).await,
             Err(NodeError::NotFound(_))
@@ -1551,16 +1574,7 @@ mod tests {
     #[tokio::test]
     async fn get_state_proof_transaction_for_round_not_found_when_no_covering_proof() {
         let mut node = MinimalNode::new(100);
-        for r in 0..=100 {
-            node.block_headers.insert(r, header_at(r));
-            node.blocks.insert(
-                r,
-                Block {
-                    round: algo_types::Round(r),
-                    ..Default::default()
-                },
-            );
-        }
+        node.fill(100);
 
         let result = node.get_state_proof_transaction_for_round(10).await;
         assert!(matches!(result, Err(NodeError::NotFound(_))));
@@ -1586,9 +1600,7 @@ mod tests {
     #[tokio::test]
     async fn get_state_proof_transaction_for_round_ignores_non_matching_sender_and_range() {
         let mut node = MinimalNode::new(100);
-        for r in 0..=100 {
-            node.block_headers.insert(r, header_at(r));
-        }
+        node.fill(100);
         // A state-proof-shaped txn from the WRONG sender must be ignored.
         let block20 = Block {
             round: algo_types::Round(20),
@@ -1626,13 +1638,10 @@ mod tests {
         let result = node.get_state_proof_transaction_for_round(10).await;
 
         match result {
-            Err(NodeError::Timeout(msg)) => {
-                assert!(
-                    msg.contains("shutting down"),
-                    "expected a shutdown message, got {msg:?}"
-                );
+            Err(NodeError::Internal(msg)) => {
+                assert_eq!(msg, "operation aborted as server is shutting down");
             }
-            other => panic!("expected Timeout(shutting down), got {other:?}"),
+            other => panic!("expected a shutdown, got {other:?}"),
         }
         // The very first loop iteration must observe the cancellation
         // before ever fetching a block -- proving the scan was
@@ -1652,9 +1661,7 @@ mod tests {
     #[tokio::test]
     async fn get_state_proof_transaction_for_round_ignores_uncancelled_shutdown_signal() {
         let mut node = MinimalNode::new(100);
-        for r in 0..=100 {
-            node.block_headers.insert(r, header_at(r));
-        }
+        node.fill(100);
         let block20 = Block {
             round: algo_types::Round(20),
             payset: vec![state_proof_txn(Address::STATE_PROOF_SENDER, 1, 16)],

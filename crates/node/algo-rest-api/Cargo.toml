@@ -33,6 +33,7 @@ rand.workspace = true
 async-trait.workspace = true
 hex.workspace = true
 data-encoding.workspace = true
+rmp.workspace = true
 rmpv.workspace = true
 num-bigint.workspace = true
 serde_bytes.workspace = true

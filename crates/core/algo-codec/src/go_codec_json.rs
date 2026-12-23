@@ -1730,78 +1730,11 @@ fn round_up_size(size: usize) -> usize {
     }
 }
 
-/// go's `base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString`
-/// (`\r` and `\n` are dropped first): the bytes, or `None` on its
-/// `CorruptInputError`. A final group of 1, 3 or 6 characters yields no
-/// byte, and `0xff` (the "no padding" rune as a byte) still reads as padding.
-fn go_base32_nopad_decode(src: &[u8]) -> Option<Vec<u8>> {
-    const PAD: u8 = 0xff;
-    let val = |c: u8| match c {
-        b'A'..=b'Z' => Some(c - b'A'),
-        b'2'..=b'7' => Some(c - b'2' + 26),
-        _ => None,
-    };
-    let src: Vec<u8> = src
-        .iter()
-        .copied()
-        .filter(|&b| b != b'\r' && b != b'\n')
-        .collect();
-    let mut out = Vec::new();
-    let mut si = 0;
-    let mut end = false;
-    while si < src.len() && !end {
-        let mut dbuf = [0u8; 8];
-        let mut dlen = 8;
-        let mut j = 0;
-        while j < 8 {
-            if si == src.len() {
-                (dlen, end) = (j, true);
-                break;
-            }
-            let c = src[si];
-            si += 1;
-            let rest = src.len() - si;
-            if c == PAD && j >= 2 && rest < 8 {
-                if rest + j < 7 {
-                    return None;
-                }
-                if (0..7 - j).any(|k| rest > k && src[si + k] != PAD) {
-                    return None;
-                }
-                (dlen, end) = (j, true);
-                if matches!(dlen, 1 | 3 | 6) {
-                    return None;
-                }
-                break;
-            }
-            dbuf[j] = val(c)?;
-            j += 1;
-        }
-        let quantum = [
-            dbuf[0] << 3 | dbuf[1] >> 2,
-            dbuf[1] << 6 | dbuf[2] << 1 | dbuf[3] >> 4,
-            dbuf[3] << 4 | dbuf[4] >> 1,
-            dbuf[4] << 7 | dbuf[5] << 2 | dbuf[6] >> 3,
-            dbuf[6] << 5 | dbuf[7],
-        ];
-        let k = match dlen {
-            8 => 5,
-            7 => 4,
-            5 => 3,
-            4 => 2,
-            2 => 1,
-            _ => 0,
-        };
-        out.extend_from_slice(&quantum[..k]);
-    }
-    Some(out)
-}
-
 /// go's `basics.UnmarshalChecksumAddress(string(text))`: the address, or its
 /// error text.
 pub fn go_unmarshal_checksum_address(text: &[u8]) -> Result<[u8; 32], Vec<u8>> {
     use sha2::Digest as _;
-    let Some(decoded) = go_base32_nopad_decode(text) else {
+    let Ok(decoded) = algo_types::go_base32::decode(text, false) else {
         return Err(cat(&[b"failed to decode address ", text, b" from base 32"]));
     };
     if decoded.len() < 32 {
@@ -1930,11 +1863,6 @@ mod tests {
         // newlines are dropped before decoding, so only the canonical check fails
         let nl = format!("{}\n{}", &zero[..56], &zero[56..]);
         assert_eq!(text(&nl), format!("address {nl} is non-canonical"));
-        assert_eq!(go_base32_nopad_decode(b"AE"), Some(vec![1]));
-        // a final group of three characters decodes to nothing
-        assert_eq!(go_base32_nopad_decode(b"AEA"), Some(vec![]));
-        assert_eq!(go_base32_nopad_decode(b"AEAQ"), Some(vec![1, 1]));
-        assert_eq!(go_base32_nopad_decode(b"A1"), None);
     }
 
     #[test]

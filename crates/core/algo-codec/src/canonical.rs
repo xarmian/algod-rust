@@ -1357,8 +1357,8 @@ pub fn canonical_encode_ledgercore_account_data(ad: &AccountData) -> Vec<u8> {
     m.add_u64_always("Status", ad.status as u64);
     m.add_u64_always("TotalAppLocalStates", ad.total_apps_opted_in);
     m.add_u64_always("TotalAppParams", ad.total_created_apps);
-    // StateSchema has `_struct codec:",omitempty"` → use add_map (omits when empty)
-    m.add_map(
+    // go writes this struct by reflection: an empty schema is an empty map
+    m.add_map_always(
         "TotalAppSchema",
         canonical_encode_state_schema(&ad.total_app_schema),
     );
@@ -2374,19 +2374,13 @@ mod tests {
     }
 
     #[test]
-    fn ledgercore_encode_zero_account_has_21_keys() {
+    fn ledgercore_encode_zero_account_has_all_keys() {
         let ad = AccountData::default();
         let bytes = canonical_encode_ledgercore_account_data(&ad);
         let keys = extract_map_keys(&bytes);
 
-        // All 22 fields present, but TotalAppSchema is omitted (StateSchema has omitempty
-        // and all fields are zero), so we expect 21 keys.
-        assert_eq!(
-            keys.len(),
-            21,
-            "zero AccountData should encode 21 keys (22 minus TotalAppSchema which is omitempty); got: {:?}",
-            keys
-        );
+        assert_eq!(keys.len(), 22, "{keys:?}");
+        assert!(keys.contains(&"TotalAppSchema".to_string()));
     }
 
     #[test]
@@ -2434,18 +2428,6 @@ mod tests {
     }
 
     #[test]
-    fn ledgercore_encode_total_app_schema_omitted_when_zero() {
-        let ad = AccountData::default();
-        let bytes = canonical_encode_ledgercore_account_data(&ad);
-        let keys = extract_map_keys(&bytes);
-
-        assert!(
-            !keys.contains(&"TotalAppSchema".to_string()),
-            "TotalAppSchema should be omitted when zero (StateSchema has omitempty)"
-        );
-    }
-
-    #[test]
     fn ledgercore_encode_total_app_schema_present_when_nonzero() {
         let ad = AccountData {
             total_app_schema: StateSchema {
@@ -2462,7 +2444,6 @@ mod tests {
             "TotalAppSchema should be present when non-zero; got keys: {:?}",
             keys
         );
-        // Total keys: 22 (21 always + TotalAppSchema)
         assert_eq!(keys.len(), 22);
     }
 

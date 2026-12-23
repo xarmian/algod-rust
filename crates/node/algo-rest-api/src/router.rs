@@ -37,6 +37,7 @@ use crate::auth;
 use crate::error_envelope::{json_envelope_layer, unmatched_route_fallback};
 use crate::handlers;
 use crate::node::NodeInterface;
+use crate::params::echo_path_layer;
 use crate::source_header::source_header_layer;
 
 /// Token configuration for the API router.
@@ -281,11 +282,11 @@ pub fn build_router<N: NodeInterface>(node: Arc<N>, tokens: TokenConfig) -> Rout
             "/v2/catchup/{catchpoint}",
             post(handlers::start_catchup::<N>).delete(handlers::abort_catchup::<N>),
         )
-        .route("/v2/shutdown", post(handlers::shutdown_node::<N>))
+        .route("/v2/shutdown", post(handlers::shutdown_node))
         // Canonical route (go-algorand PR #6674); the deprecated
         // `/v2/shutdown` above delegates to the same stub handler, mirroring
         // go's `ShutdownNode` -> `ShutdownNode2` relationship.
-        .route("/v2/node/shutdown", post(handlers::shutdown_node::<N>))
+        .route("/v2/node/shutdown", post(handlers::shutdown_node))
         // go-algorand PR #6674 tags `GetPeers` `private` only (no
         // `nonparticipating`/`participating` split), so — like
         // `/v2/shutdown` and `/v2/catchup/*` above — it's registered with
@@ -394,24 +395,20 @@ pub fn build_router<N: NodeInterface>(node: Arc<N>, tokens: TokenConfig) -> Rout
     // go-algorand, where routing determines there is no match (and therefore
     // no middleware chain to run) before any auth check (issue #129).
     router = router.fallback(unmatched_route_fallback);
+    // echo refuses a method that the path does not have before any auth check
+    // too, so this replaces the 405 that is inside the auth layers.
+    router = router.method_not_allowed_fallback(|| async {
+        crate::error::error_response(
+            axum::http::StatusCode::METHOD_NOT_ALLOWED,
+            "Method Not Allowed",
+        )
+    });
 
     // Outermost layer: guarantees every error response — including axum's
     // default extractor-rejection bodies, which never reach a handler — is
     // go-algorand's JSON `{"message": "..."}"` envelope. See
     // `error_envelope` for the full rationale.
     router = router.layer(middleware::from_fn(json_envelope_layer));
-
-    // Every JSON response (success or error) must carry go's trailing `\n`
-    // byte (`encoding/json`'s `Encoder.Encode`, which Echo's `ctx.JSON` uses
-    // — unlike `json.Marshal`, it always appends a newline after the value).
-    // Verified live against go-algorand v4.6.0-stable: this is a systemic,
-    // one-byte gap present on effectively every JSON endpoint, not something
-    // specific to any one handler — see `format::json_trailing_newline_layer`.
-    // Applied after `json_envelope_layer` so a rewritten error body also
-    // gains the trailing newline.
-    router = router.layer(middleware::from_fn(
-        crate::format::json_trailing_newline_layer,
-    ));
 
     // CORS, applied outermost so it wraps every route (including `/health`
     // and friends) and, critically, intercepts `OPTIONS` preflight requests
@@ -461,6 +458,12 @@ pub fn build_router<N: NodeInterface>(node: Arc<N>, tokens: TokenConfig) -> Rout
         crate::format::normalize_vary_header_casing,
     ));
 
+    // The path is read as echo does before anything is routed, so this must
+    // wrap the finished router: a layer on it runs after the route is chosen.
+    let routed = Router::new()
+        .fallback_service(router.with_state(node))
+        .layer(middleware::from_fn(echo_path_layer));
+
     // Absolute outermost layer: AGPL section 13 source-availability pointer
     // (issue #742). Added last so it wraps every other layer above,
     // including `cors_layer`'s short-circuited `OPTIONS` preflight response
@@ -471,7 +474,5 @@ pub fn build_router<N: NodeInterface>(node: Arc<N>, tokens: TokenConfig) -> Rout
     // perturb any existing header value, order, or body (see
     // `source_header` module docs; `docs/LICENSING.md` records the
     // mechanism).
-    router = router.layer(middleware::from_fn(source_header_layer));
-
-    router.with_state(node)
+    routed.layer(middleware::from_fn(source_header_layer))
 }

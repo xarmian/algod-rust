@@ -37,24 +37,16 @@
 //! so the submission errors and nothing is confirmed — rather than confirming an
 //! invalid app call. (The pool's assembly evaluator only does stateless +
 //! balance/resource checks, so this commit-time execution is what enforces
-//! program correctness in dev mode.) [`produce_dev_block`] returns the
-//! per-transaction `ApplyData` from the Execute apply so the node can surface it
-//! on confirmation: created asset/app ids (TASK-278) and the eval delta — global
-//! and local state changes and logs (TASK-280). Dev blocks don't carry that
-//! ApplyData in their payset (the assembly evaluator doesn't run the AVM, so the
-//! txn commitment is over the apply-data-free payset), so it's reported from a
-//! node-side cache rather than from the stored block.
-//!
-//! Inner transactions are surfaced too, but an inner app call's *own* nested
-//! state delta can be incomplete (an AVM-layer gap tracked in TASK-281); the
-//! outer transaction's eval delta is complete.
+//! program correctness in dev mode.) The ApplyData (created ids,
+//! rewards, eval deltas, inner transactions) is part of the block's payset, as
+//! in every other block.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use algo_codec::{canonical_encode_block, canonical_encode_block_header_from_block};
 use algo_ledger::apply::{
-    apply_generated_block_capturing_apply_data_with_delta_or_failed_txn, ApplyData, ApplyMode,
+    apply_generated_block_capturing_apply_data_with_delta_or_failed_txn, ApplyMode,
 };
 use algo_ledger::store_trait::LedgerStore;
 use algo_ledger::SqliteLedger;
@@ -184,9 +176,7 @@ fn canonical_encode_dev_mode_certificate(round: u64) -> Vec<u8> {
 /// `offset < MaxInt64 - prev.TimeStamp` overflow guard (the override is skipped
 /// otherwise, leaving the assembled wall-clock timestamp in place).
 ///
-/// Returns the committed block plus the per-transaction [`ApplyData`] from the
-/// Execute apply (payset order), so the caller can surface created asset/app ids
-/// and eval deltas on confirmation (TASK-278).
+/// Returns the committed block.
 ///
 /// A group the commit rejects is dropped from the pool and the block is
 /// assembled again without it, as go's `AssembleDevModeBlock` drops a group
@@ -196,7 +186,7 @@ pub fn produce_dev_block(
     pool: &Arc<TransactionPool>,
     ledger: &Arc<Mutex<SqliteLedger>>,
     timestamp_offset: Option<i64>,
-) -> anyhow::Result<(Block, Vec<ApplyData>)> {
+) -> anyhow::Result<Block> {
     // Each retry follows an eviction of at least one group, so this ends.
     loop {
         if let Some(produced) = produce_dev_block_once(pool, ledger, timestamp_offset)? {
@@ -211,7 +201,7 @@ fn produce_dev_block_once(
     pool: &Arc<TransactionPool>,
     ledger: &Arc<Mutex<SqliteLedger>>,
     timestamp_offset: Option<i64>,
-) -> anyhow::Result<Option<(Block, Vec<ApplyData>)>> {
+) -> anyhow::Result<Option<Block>> {
     let mut block = pool
         .assemble_dev_mode_block()
         .map_err(|e| anyhow::anyhow!("assemble dev-mode block: {e}"))?;
@@ -252,7 +242,7 @@ fn produce_dev_block_once(
     let cert_data = canonical_encode_dev_mode_certificate(block.round.0);
     let committed_txids: HashSet<Digest> = block_txn_ids(&block);
 
-    let apply_data = {
+    {
         let mut l = ledger
             .lock()
             .map_err(|e| anyhow::anyhow!("ledger lock poisoned: {e}"))?;
@@ -262,39 +252,40 @@ fn produce_dev_block_once(
         // the evaluation rejected the block, at payset `index` when one
         // transaction owns the failure.
         type Failure = (algo_error::AlgoError, Option<Option<usize>>);
-        let result =
-            (|| -> Result<(Vec<ApplyData>, algo_ledger::state_delta::StateDelta), Failure> {
-                l.put_block(block.round.0, &proto, &hdr_data, &blk_data)
-                    .map_err(|e| (e, None))?;
-                l.put_block_cert(block.round.0, &cert_data)
-                    .map_err(|e| (e, None))?;
-                // Execute mode runs the AVM, rejecting transactions whose programs
-                // fail (rather than confirming an invalid app call as Replay would),
-                // and returns the per-transaction ApplyData plus a fully-populated
-                // StateDelta (Accts/Txids/Txleases/Hdr, plus KvMods from any box
-                // deltas -- issue #570) computed from the same apply pass (issue
-                // #581).
-                // It also runs go's `Alive` and `checkDup`: go's dev block comes
-                // from a Generate + Validate evaluator (issue #2127).
-                let applied = apply_generated_block_capturing_apply_data_with_delta_or_failed_txn(
-                    &mut *l,
-                    &block,
-                    ApplyMode::Execute,
-                );
-                #[cfg(test)]
-                let applied = applied.and_then(|ok| match test_hooks::marked_rejection(&block) {
-                    Some(index) => Err((
-                        algo_error::AlgoError::Ledger {
-                            message: test_hooks::INJECTED_REJECTION.into(),
-                        },
-                        Some(index),
-                    )),
-                    None => Ok(ok),
-                });
-                applied.map_err(|(e, index)| (e, Some(index)))
-            })();
+        let result = (|| -> Result<algo_ledger::state_delta::StateDelta, Failure> {
+            l.put_block(block.round.0, &proto, &hdr_data, &blk_data)
+                .map_err(|e| (e, None))?;
+            l.put_block_cert(block.round.0, &cert_data)
+                .map_err(|e| (e, None))?;
+            // Execute mode runs the AVM, rejecting transactions whose programs
+            // fail (rather than confirming an invalid app call as Replay would),
+            // and returns a fully-populated
+            // StateDelta (Accts/Txids/Txleases/Hdr, plus KvMods from any box
+            // deltas -- issue #570) computed from the same apply pass (issue
+            // #581).
+            // It also runs go's `Alive` and `checkDup`: go's dev block comes
+            // from a Generate + Validate evaluator (issue #2127).
+            let applied = apply_generated_block_capturing_apply_data_with_delta_or_failed_txn(
+                &mut *l,
+                &block,
+                ApplyMode::Execute,
+            );
+            #[cfg(test)]
+            let applied = applied.and_then(|ok| match test_hooks::marked_rejection(&block) {
+                Some(index) => Err((
+                    algo_error::AlgoError::Ledger {
+                        message: test_hooks::INJECTED_REJECTION.into(),
+                    },
+                    Some(index),
+                )),
+                None => Ok(ok),
+            });
+            applied
+                .map(|(_, delta)| delta)
+                .map_err(|(e, index)| (e, Some(index)))
+        })();
         match result {
-            Ok((apply_data, delta)) => {
+            Ok(delta) => {
                 // Cache the delta into the DeltaCache so `GET
                 // /v2/deltas/{round}` and `GET
                 // /v2/applications/{id}/boxes?round=N` can serve this round
@@ -314,7 +305,6 @@ fn produce_dev_block_once(
                 l.cache_state_delta(block.round.0, delta);
                 l.commit_block()
                     .map_err(|e| anyhow::anyhow!("commit_block: {e}"))?;
-                apply_data
             }
             Err((e, rejected)) => {
                 let _ = l.rollback_block();
@@ -338,12 +328,12 @@ fn produce_dev_block_once(
                 return Err(anyhow::anyhow!(message));
             }
         }
-    };
+    }
 
     // Advance the pool past the committed block: drops confirmed transactions
     // and rebuilds the evaluator for the next round.
     pool.on_new_block(&block, &committed_txids);
-    Ok(Some((block, apply_data)))
+    Ok(Some(block))
 }
 
 /// Evict from `pool` the group of `block.payset[index]` (payset form: the
