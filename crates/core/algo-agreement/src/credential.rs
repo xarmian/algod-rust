@@ -844,6 +844,26 @@ mod tests {
         assert_eq!(result, Err(CredentialError::MoneyAboveSelectF128Bound));
     }
 
+    /// go's `TestSortitionMoneyDomain`: the supply of mainnet and every
+    /// committee stay far inside the domain of `select_f128`.
+    #[test]
+    fn money_and_committees_stay_inside_the_sortition_domain() {
+        use crate::{DOWN, LATE, NEXT, REDO};
+        const MAINNET_SUPPLY: u64 = 10_000_000_000_000_000;
+        assert!(7 * MAINNET_SUPPLY <= std::hint::black_box(sortition::SELECT_F128_MAX_MONEY));
+        for version in [
+            algo_types::CONSENSUS_V42,
+            algo_types::CONSENSUS_V43,
+            algo_types::CONSENSUS_FUTURE,
+        ] {
+            let params = consensus_params_for_version(version).unwrap();
+            assert!(params.enable_select_f128, "{version}");
+            for step in [PROPOSE, SOFT, CERT, NEXT, LATE, REDO, DOWN] {
+                assert!(step.committee_size(&params) <= MAINNET_SUPPLY, "{version}");
+            }
+        }
+    }
+
     #[test]
     fn verify_v42_accepts_balance_just_below_select_f128_max_money_bound() {
         let params = v42_params();

@@ -462,21 +462,70 @@ mod tests {
 
     // -- Semicolon-separated array parsing --
 
+    /// go's `TestLocal_DNSBootstrapArray`.
     #[test]
-    fn parse_array_single_entry() {
-        let entries =
-            parse_dns_bootstrap_array("<network>.algorand.network", "mainnet", true).unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].primary_srv_bootstrap, "mainnet.algorand.network");
-    }
-
-    #[test]
-    fn parse_array_multiple_entries() {
-        let template = "<network>.algorand.network;<network>.algorand.net";
-        let entries = parse_dns_bootstrap_array(template, "mainnet", true).unwrap();
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].primary_srv_bootstrap, "mainnet.algorand.network");
-        assert_eq!(entries[1].primary_srv_bootstrap, "mainnet.algorand.net");
+    fn bootstrap_arrays_are_as_in_go() {
+        const FULL: &str = "<network>.algorand.network?backup=<network>.algorand.net\
+                            &dedup=<name>.algorand-<network>.(network|net)";
+        type Entry<'a> = (&'a str, &'a str, Option<&'a str>);
+        let two = format!("{FULL};<network>.cloudfront.com");
+        let cases: [(&str, &str, &[Entry]); 6] = [
+            (
+                "<network>.cloudflare.com",
+                "devnet",
+                &[("devnet.cloudflare.com", "", None)],
+            ),
+            (
+                "<network>.cloudflare.com;<network>.cloudfront.com",
+                "devnet",
+                &[
+                    ("devnet.cloudflare.com", "", None),
+                    ("devnet.cloudfront.com", "", None),
+                ],
+            ),
+            ("", "devnet", &[]),
+            (
+                FULL,
+                "testnet",
+                &[(
+                    "testnet.algorand.network",
+                    "testnet.algorand.net",
+                    Some("(algorand-testnet.(network|net))"),
+                )],
+            ),
+            (
+                "<network>.algorand.network",
+                "testnet",
+                &[("testnet.algorand.network", "", None)],
+            ),
+            (
+                &two,
+                "devnet",
+                &[
+                    (
+                        "devnet.algorand.network",
+                        "devnet.algorand.net",
+                        Some("(algorand-devnet.(network|net))"),
+                    ),
+                    ("devnet.cloudfront.com", "", None),
+                ],
+            ),
+        ];
+        for (template, network, want) in cases {
+            let got = parse_dns_bootstrap_array(template, network, true).unwrap();
+            let got: Vec<Entry> = got
+                .iter()
+                .map(|b| {
+                    let dedup = b.dedup_exp.as_ref().map(|r| r.as_str());
+                    (
+                        b.primary_srv_bootstrap.as_str(),
+                        b.backup_srv_bootstrap.as_str(),
+                        dedup,
+                    )
+                })
+                .collect();
+            assert_eq!(got, want, "{template}");
+        }
     }
 
     #[test]

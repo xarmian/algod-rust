@@ -442,43 +442,29 @@ mod tests {
 
     // ── muldiv tests ──────────────────────────────────────────────────
 
+    /// go's `TestNewMuldiv`: the quotient of the full product, or an overflow.
     #[test]
-    fn test_muldiv_basic() {
-        // 10 * 20 / 3 = 66 (integer division)
-        let (result, overflowed) = muldiv(10, 20, 3);
-        assert!(!overflowed);
-        assert_eq!(result, 66);
-    }
-
-    #[test]
-    fn test_muldiv_exact() {
-        // 6 * 7 / 42 = 1
-        let (result, overflowed) = muldiv(6, 7, 42);
-        assert!(!overflowed);
-        assert_eq!(result, 1);
-    }
-
-    #[test]
-    fn test_muldiv_zero_numerator() {
-        let (result, overflowed) = muldiv(0, 1_000_000, 500);
-        assert!(!overflowed);
-        assert_eq!(result, 0);
-    }
-
-    #[test]
-    fn test_muldiv_large_no_overflow() {
-        // u64::MAX * 2 / 3 fits in u64
-        let (result, overflowed) = muldiv(u64::MAX, 2, 3);
-        assert!(!overflowed);
-        assert_eq!(result, 12_297_829_382_473_034_410);
-    }
-
-    #[test]
-    fn test_muldiv_overflow() {
-        // u64::MAX * u64::MAX / 1 — hi word exceeds c
-        let (result, overflowed) = muldiv(u64::MAX, u64::MAX, 1);
-        assert!(overflowed);
-        assert_eq!(result, 0);
+    fn muldiv_is_the_full_width_quotient() {
+        const MAX: u64 = u64::MAX;
+        for (a, b, c) in [
+            (1, 2, 3),
+            (1_000_000_000, 2_000_000_000, 1),
+            (MAX, 3, 4),
+            (MAX, 4, 3),
+            (3, MAX, 4),
+            (4, MAX, 3),
+            (MAX, MAX, MAX),
+            (MAX, MAX, 5),
+            (6, 7, 42),
+            (0, 1_000_000, 500),
+            (MAX, MAX, 1),
+        ] {
+            let want = match u64::try_from(u128::from(a) * u128::from(b) / u128::from(c)) {
+                Ok(quotient) => (quotient, false),
+                Err(_) => (0, true),
+            };
+            assert_eq!(muldiv(a, b, c), want, "{a} * {b} / {c}");
+        }
     }
 
     #[test]

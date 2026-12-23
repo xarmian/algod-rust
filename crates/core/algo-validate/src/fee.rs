@@ -960,35 +960,58 @@ mod tests {
     }
 
     #[test]
-    fn txn_fee_factor_state_proof_is_zero() {
-        let p = v42();
-        let txn = base_txn("stpf");
-        assert_eq!(txn_fee_factor(&txn, &p), 0);
-    }
-
-    #[test]
     fn txn_fee_factor_ordinary_payment_is_one_unit() {
         let p = v42();
         let txn = base_txn("pay");
         assert_eq!(txn_fee_factor(&txn, &p), ONE_MICROS);
     }
 
+    /// go's `TestFeeFactor_BigNotes`.
     #[test]
-    fn txn_fee_factor_oversized_note_charges_surcharge() {
-        let p = v42();
-        let mut txn = base_txn("pay");
-        txn.note = serde_bytes::ByteBuf::from(vec![0u8; p.max_txn_note_bytes + 10]);
-        assert_eq!(txn_fee_factor(&txn, &p), ONE_MICROS + 1000);
+    fn fee_factor_of_big_notes_is_as_in_go() {
+        let v41 = consensus_params_for_version(CONSENSUS_V41).unwrap();
+        for (params, note, want) in [
+            (&v41, 1024, 1_000_000),
+            (&future(), 1024, 1_000_000),
+            (&future(), 1025, 1_000_100),
+            (&future(), 1124, 1_010_000),
+            (&future(), 2048, 1_102_400),
+            (&future(), 4096, 1_000_000 + (4096 - 1024) * 100),
+        ] {
+            let mut txn = base_txn("pay");
+            txn.note = serde_bytes::ByteBuf::from(vec![0u8; note]);
+            assert_eq!(txn_fee_factor(&txn, params), want, "a note of {note}");
+        }
     }
 
+    /// go's `TestFeeFactor_StateProofAndHeartbeat`: (note size, grouped,
+    /// challenge discount, factor).
     #[test]
-    fn txn_fee_factor_singleton_heartbeat_is_discounted_to_zero() {
-        // Pre-v42: any ungrouped (singleton) heartbeat is unconditionally
-        // discounted, regardless of an (unavailable) explicit flag.
-        let p = consensus_params_for_version(CONSENSUS_V41).unwrap();
-        let mut txn = base_txn("hb");
-        txn.group = [0u8; 32];
-        assert_eq!(txn_fee_factor(&txn, &p), 0);
+    fn fee_factor_of_state_proofs_and_heartbeats_is_as_in_go() {
+        let mut proof = base_txn("stpf");
+        proof.note = serde_bytes::ByteBuf::from(vec![0u8; 2048]);
+        assert_eq!(txn_fee_factor(&proof, &future()), 0);
+
+        let heartbeat = |note: usize, grouped: bool, discount: bool| {
+            let mut txn = heartbeat_txn(discount);
+            txn.note = serde_bytes::ByteBuf::from(vec![0u8; note]);
+            txn.group[0] = u8::from(grouped);
+            txn
+        };
+        for (note, grouped, discount, want) in [
+            (0, false, false, 1_000_000),
+            (0, false, true, 0),
+            (0, true, true, 0),
+            (1024, true, false, 1_000_000),
+            (1124, true, false, 1_010_000),
+        ] {
+            let txn = heartbeat(note, grouped, discount);
+            let got = txn_fee_factor(&txn, &future());
+            assert_eq!(got, want, "note {note}, {grouped}, {discount}");
+        }
+        // Before the explicit discount every singleton heartbeat is free.
+        let v41 = consensus_params_for_version(CONSENSUS_V41).unwrap();
+        assert_eq!(txn_fee_factor(&heartbeat(2048, false, false), &v41), 0);
     }
 
     #[test]
@@ -1008,37 +1031,6 @@ mod tests {
             ..Default::default()
         });
         txn
-    }
-
-    #[test]
-    fn txn_fee_factor_v42_singleton_heartbeat_without_flag_is_not_discounted() {
-        // Post-v42, grouping alone no longer implies a discount -- unlike
-        // pre-v42, an *ungrouped* heartbeat that does not set the explicit
-        // flag is NOT discounted. This is the core behavior this issue adds:
-        // before the fix, `txn_fee_factor` always used the pre-v42
-        // grouping-only inference regardless of protocol version.
-        let p = v42();
-        let mut txn = heartbeat_txn(false);
-        txn.group = [0u8; 32];
-        assert_eq!(txn_fee_factor(&txn, &p), ONE_MICROS);
-    }
-
-    #[test]
-    fn txn_fee_factor_v42_singleton_heartbeat_with_flag_is_discounted() {
-        let p = v42();
-        let mut txn = heartbeat_txn(true);
-        txn.group = [0u8; 32];
-        assert_eq!(txn_fee_factor(&txn, &p), 0);
-    }
-
-    #[test]
-    fn txn_fee_factor_v42_grouped_heartbeat_with_flag_is_discounted() {
-        // Post-v42, the explicit flag grants the discount even when grouped
-        // (unlike the pre-v42 inference, which required a singleton).
-        let p = v42();
-        let mut txn = heartbeat_txn(true);
-        txn.group = [0xAA; 32];
-        assert_eq!(txn_fee_factor(&txn, &p), 0);
     }
 
     #[test]
@@ -1242,7 +1234,7 @@ mod tests {
     // `summarize_fees` folds straight into `usage`, on top of the base
     // one-unit factor -- exercised here through the actual group-level
     // entry point rather than only through the lower-level
-    // `header_fee_contribution`/`txn_fee_factor_oversized_note_charges_surcharge`
+    // `header_fee_contribution`/`fee_factor_of_big_notes_is_as_in_go`
     // building blocks the `partial` row previously relied on.
     #[test]
     fn summarize_fees_big_note_surcharge() {
@@ -1261,7 +1253,7 @@ mod tests {
     // surcharge through `summarize_fees`'s group-level entry point (which
     // folds in `logic_sig_program_fee_contribution` on top of each member's
     // `txn_fee_factor`), not just via the lower-level
-    // `logic_sig_program_fee_contribution_over_pool_charges_surcharge` unit
+    // `logic_sig_program_fee_contribution_is_as_in_go` unit
     // test the `partial` row previously relied on.
     #[test]
     fn summarize_fees_big_logicsig_program_surcharge() {
@@ -1309,28 +1301,70 @@ mod tests {
         assert_eq!(paid, 10_000);
     }
 
-    #[test]
-    fn logic_sig_program_fee_contribution_within_free_pool_is_zero() {
-        let p = v42();
-        let mut a = make_stxn("pay", 1000);
-        a.lsig = Some(algo_types::LogicSig {
-            logic: serde_bytes::ByteBuf::from(vec![0x06; p.logic_sig_max_size as usize]),
+    fn stxn_with_program(fee: u64, program: usize, args: usize) -> SignedTransaction {
+        let mut stxn = make_stxn("pay", fee);
+        stxn.lsig = Some(algo_types::LogicSig {
+            logic: serde_bytes::ByteBuf::from(vec![0u8; program]),
+            args: Some(vec![Some(serde_bytes::ByteBuf::from(vec![0u8; args]))]),
             ..Default::default()
         });
-        let group = vec![&a];
-        assert_eq!(logic_sig_program_fee_contribution(&group, &p), 0);
+        stxn
     }
 
+    /// go's `TestLogicSigProgramFeeContribution`: (programs and argument sizes,
+    /// charged bytes).
     #[test]
-    fn logic_sig_program_fee_contribution_over_pool_charges_surcharge() {
-        let p = v42();
-        let mut a = make_stxn("pay", 1000);
-        a.lsig = Some(algo_types::LogicSig {
-            logic: serde_bytes::ByteBuf::from(vec![0x06; p.logic_sig_max_size as usize + 30]),
-            ..Default::default()
-        });
-        let group = vec![&a];
-        assert_eq!(logic_sig_program_fee_contribution(&group, &p), 100 * 30);
+    fn logic_sig_program_fee_contribution_is_as_in_go() {
+        let v41 = consensus_params_for_version(CONSENSUS_V41).unwrap();
+        let future = future();
+        let free = future.logic_sig_max_size as usize;
+        type Case<'a> = (&'a ConsensusParams, &'a [(usize, usize)], u64);
+        let cases: [Case; 8] = [
+            (&v41, &[(free + 500, 0)], 0),
+            (&future, &[(free, 0)], 0),
+            (&future, &[(free + 1, 0)], 1),
+            (&future, &[(free + 500, 0)], 500),
+            (&future, &[(free, 500)], 0),
+            (&future, &[(free + 100, 500)], 100),
+            (&future, &[(free + 500, 0), (0, 0)], 0),
+            (&future, &[(free + 250, 0), (free + 250, 0)], 500),
+        ];
+        for (params, sizes, bytes) in cases {
+            let group: Vec<_> = sizes
+                .iter()
+                .map(|&(program, args)| stxn_with_program(0, program, args))
+                .collect();
+            let group: Vec<_> = group.iter().collect();
+            assert_eq!(
+                logic_sig_program_fee_contribution(&group, params),
+                bytes * future.per_byte_txn_surcharge,
+                "{sizes:?}"
+            );
+        }
+    }
+
+    /// go's `TestCheckGroupFeesBigLogicSigProgram`: the bytes a group has over
+    /// its free ones are paid by any of its members.
+    #[test]
+    fn a_big_logic_sig_program_is_paid_by_the_group() {
+        let params = future();
+        let free = params.logic_sig_max_size as usize;
+        let min = params.min_txn_fee;
+        let cases: [(usize, &[u64], bool); 4] = [
+            (free + 1, &[min], false),
+            (free + 1, &[min + 1], true),
+            (2 * free + 1, &[min, min], false),
+            (2 * free + 1, &[min, min + 1], true),
+        ];
+        for (program, fees, paid) in cases {
+            let mut group = vec![stxn_with_program(fees[0], program, 0)];
+            group.extend(fees[1..].iter().map(|&fee| make_stxn("pay", fee)));
+            let group: Vec<_> = group.iter().collect();
+            match check_submitted_group_fees(&group, &params) {
+                Ok(()) => assert!(paid, "{program} {fees:?}"),
+                Err(e) => assert!(!paid && e.contains("fees is less than"), "{fees:?}: {e}"),
+            }
+        }
     }
 
     // ── required_fee_for_usage / required_fee_for_txn ────────────
