@@ -931,6 +931,16 @@ fn check_recorded_apply_data(
     })
 }
 
+/// go `applyTransaction`: a block records the ids of what was created from the
+/// protocol on that has inner transactions, which need them.
+fn clear_unrecorded_ids(ctx: &ApplyContext, ad: &mut ApplyData) {
+    if ctx.consensus.max_inner_transactions == 0 {
+        ad.application_id = 0;
+        ad.derived_application_id = 0;
+        ad.config_asset = 0;
+    }
+}
+
 /// Apply one atomic group; on failure everything in [`GroupCells`] is restored.
 #[allow(clippy::too_many_arguments)]
 fn apply_group_transactions<S: crate::store_trait::LedgerStore>(
@@ -1040,13 +1050,7 @@ fn apply_group_transactions_inner<S: crate::store_trait::LedgerStore>(
             .map_err(|e| frame_apply_error(e, ctx, genesis_rule, stx, idx))
             .inspect_err(|_| *failed_txn = Some(idx))?;
         group_effects.record(gi_idx, &ad);
-        // go `applyTransaction`: the ids of what was created are recorded from
-        // the protocol on that has inner transactions, which need them.
-        if ctx.consensus.max_inner_transactions == 0 {
-            ad.application_id = 0;
-            ad.derived_application_id = 0;
-            ad.config_asset = 0;
-        }
+        clear_unrecorded_ids(ctx, &mut ad);
         if check_apply_data {
             check_recorded_apply_data(ctx, genesis_rule, stx, idx, &ad)?;
         }
@@ -2053,8 +2057,9 @@ fn apply_block_probing<L: crate::store_trait::LedgerStore>(
                         break 'block Err(e);
                     }
                     match apply_transaction(store, stx, &ctx, 0) {
-                        Ok(ad) => {
+                        Ok(mut ad) => {
                             if let Some(out) = apply_data_out.as_deref_mut() {
+                                clear_unrecorded_ids(&ctx, &mut ad);
                                 out.push(ad);
                             }
                         }

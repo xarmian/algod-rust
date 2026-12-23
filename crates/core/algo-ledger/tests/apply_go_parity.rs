@@ -378,6 +378,12 @@ fn replay_differences(store: &mut SqliteLedger, last: &Block, go: &GoGroup) -> V
         payset: algo_codec::decode_signed_txn_stream(&hex::decode(&go.txns).unwrap()).unwrap(),
         ..last.clone()
     };
+    // The simulation shows created ids that a block does not record before v30
+    // (go `applyTransaction`).
+    let records_ids = algo_types::consensus::consensus_params_for_version(&block.current_protocol)
+        .unwrap()
+        .max_inner_transactions
+        > 0;
     for (stx, ad) in block.payset.iter_mut().zip(go.apply_data.iter().flatten()) {
         // Both are small maps, the transaction's has one key, and "txn" is the
         // last of all.
@@ -385,6 +391,10 @@ fn replay_differences(store: &mut SqliteLedger, last: &Block, go: &GoGroup) -> V
         both[0] += 1;
         both.extend_from_slice(&algo_codec::canonical_encode_signed_txn_with_ad(stx)[1..]);
         *stx = SignedTransaction::decode_from_reader(&mut &both[..]).unwrap();
+        if !records_ids {
+            stx.apply_data_config_asset = 0;
+            stx.apply_data_application_id = 0;
+        }
         stx.txn.genesis_hash = [0; 32];
     }
     store.begin_block().unwrap();
