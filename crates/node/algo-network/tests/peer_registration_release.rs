@@ -203,6 +203,37 @@ async fn identity_dedup_rejection_does_not_leak_a_throttle_slot() {
     relay.stop().await;
 }
 
+/// A connection to an address that has a peer is dropped, and its identity
+/// claim with it, unless it is the claim of the peer.
+#[tokio::test]
+async fn a_dropped_second_connection_gives_back_only_its_own_claim() {
+    let (relay, addr) = relay_with_identity().await;
+    for first_has_identity in [true, false] {
+        let hook = Arc::new(RecordingHook::default());
+        let dialer = node(false, 4);
+        dialer.set_identity(SigningKey::from_bytes(&[22u8; 32]), hook.clone());
+        let mut first = dial_config(hook.clone());
+        if !first_has_identity {
+            first.our_identity_key = None;
+        }
+        let first = try_connect(&addr, &first).await.expect("dial");
+        assert_eq!(first.identity_verified(), first_has_identity);
+        assert!(dialer.add_peer(first, PeerDirection::Outbound, None).await);
+        let second = try_connect(&addr, &dial_config(hook.clone()))
+            .await
+            .expect("dial");
+        assert!(!dialer.add_peer(second, PeerDirection::Outbound, None).await);
+        assert_eq!(dialer.peer_count().await, 1);
+        assert_eq!(dialer.available_throttle_slots(), 3);
+        assert_eq!(
+            hook.releases.lock().unwrap().len(),
+            usize::from(!first_has_identity)
+        );
+        dialer.stop().await;
+    }
+    relay.stop().await;
+}
+
 /// go `TestWebsocketPeerSweep` ("After innerStop, addPeer must reject a new
 /// peer without claiming anything for it"): a peer handed to a stopped
 /// network is closed, not registered, and takes no slot.

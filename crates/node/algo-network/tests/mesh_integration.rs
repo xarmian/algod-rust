@@ -108,8 +108,9 @@ impl MockCounter {
     }
 }
 
+#[async_trait::async_trait]
 impl PeerCounter for MockCounter {
-    fn outgoing_peer_info(&self) -> (usize, HashSet<String>) {
+    async fn outgoing_peer_info(&self) -> (usize, HashSet<String>) {
         let count = self.0.outgoing.load(Ordering::SeqCst);
         let addrs = self.0.connected.lock().unwrap().clone();
         (count, addrs)

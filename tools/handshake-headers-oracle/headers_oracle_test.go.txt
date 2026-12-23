@@ -1,0 +1,134 @@
+// Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// algod-rust is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Issue #2924: the headers with which go introduces itself to a peer that it
+// dials, and to one that dials it. Copy to go-algorand's network package as
+// zz_headers_oracle_test.go (`make libsodium` first), then
+//
+//	HEADERS_OUT=<algod-rust>/crates/node/algo-network/tests/fixtures/handshake_headers_go.jsonl \
+//	  go test -count=1 -run '^TestHeadersOracle$' ./network/
+
+package network
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/textproto"
+	"net/url"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestHeadersOracle(t *testing.T) {
+	f, err := os.Create(os.Getenv("HEADERS_OUT"))
+	require.NoError(t, err)
+	defer f.Close()
+	enc := json.NewEncoder(f)
+	type row struct {
+		PublicAddress   string              `json:"public_address"`
+		Listens         bool                `json:"listens"`
+		NoIncoming      bool                `json:"no_incoming"`
+		VoteCompression bool                `json:"vote_compression"`
+		TableSize       uint                `json:"table_size"`
+		ProtocolVersion string              `json:"protocol_version"`
+		Request         map[string][]string `json:"request"`
+		Answer          map[string][]string `json:"answer,omitempty"`
+	}
+	for _, c := range []row{
+		{Listens: true, VoteCompression: true, TableSize: 2048},
+		{VoteCompression: true, TableSize: 2048},
+		{PublicAddress: "relay.example.com:4160", Listens: true, VoteCompression: true, TableSize: 2048},
+		{PublicAddress: "relay.example.com:4160", VoteCompression: true, TableSize: 2048},
+		{PublicAddress: "https://relay.example.com/x", Listens: true, VoteCompression: true, TableSize: 2048},
+		{PublicAddress: "testing", Listens: true, VoteCompression: true, TableSize: 2048},
+		{PublicAddress: "testing", VoteCompression: true, TableSize: 2048},
+		{Listens: true, TableSize: 2048},
+		{Listens: true, VoteCompression: true, TableSize: 64},
+		{Listens: true, VoteCompression: true, TableSize: 2048, ProtocolVersion: "3.9"},
+		{Listens: true, NoIncoming: true, VoteCompression: true, TableSize: 2048},
+		{PublicAddress: "testing", Listens: true, NoIncoming: true, VoteCompression: true, TableSize: 2048},
+		{PublicAddress: "höst:4160", Listens: true, VoteCompression: true, TableSize: 2048},
+		{PublicAddress: "host:4160\r\n", Listens: true, VoteCompression: true, TableSize: 2048},
+		{PublicAddress: " \ta\nb\u00a0", Listens: true, VoteCompression: true, TableSize: 2048},
+		{PublicAddress: "a\x00\tb", Listens: true, VoteCompression: true, TableSize: 2048},
+		{PublicAddress: "\n", Listens: true, VoteCompression: true, TableSize: 2048},
+	} {
+		conf := defaultConfig
+		conf.PublicAddress, conf.NetAddress, conf.EnableVoteCompression = c.PublicAddress, "", c.VoteCompression
+		conf.StatefulVoteCompressionTableSize, conf.NetworkProtocolVersion = c.TableSize, c.ProtocolVersion
+		if c.Listens {
+			conf.NetAddress = "127.0.0.1:0"
+		}
+		if c.NoIncoming {
+			conf.IncomingConnectionsLimit = 0
+		}
+		wn := makeTestWebsocketNodeWithConfig(t, conf)
+		require.NoError(t, wn.Start())
+		listener := "no listener"
+		if at, listens := wn.Address(); listens {
+			u, err := url.Parse(at)
+			require.NoError(t, err)
+			listener = u.Host
+		}
+		// The Algorand headers of the message that conn starts with.
+		headers := func(conn net.Conn) map[string][]string {
+			defer conn.Close()
+			out, r := map[string][]string{}, bufio.NewReader(conn)
+			for {
+				line, err := r.ReadString('\n')
+				require.NoError(t, err)
+				if line == "\r\n" {
+					return out
+				}
+				name, value, _ := strings.Cut(line, ":")
+				name = strings.ToLower(name)
+				if !strings.HasPrefix(name, "x-algorand-") {
+					continue
+				}
+				value = textproto.TrimString(value)
+				if name == "x-algorand-identitychallenge" {
+					value = "CHALLENGE"
+				}
+				value = strings.ReplaceAll(strings.ReplaceAll(value, wn.RandomID(), "RANDOM"), listener, "LISTENER")
+				out[name] = append(out[name], value)
+			}
+		}
+		relay, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		addr := relay.Addr().String()
+		gossipAddr, ok := wn.tryConnectReserveAddr(addr)
+		require.True(t, ok)
+		wn.wg.Add(1)
+		go wn.tryConnect(addr, gossipAddr)
+		dialed, err := relay.Accept()
+		require.NoError(t, err)
+		c.Request = headers(dialed)
+		relay.Close()
+		if c.Listens && !c.NoIncoming {
+			conn, err := net.Dial("tcp", listener)
+			require.NoError(t, err)
+			_, err = io.WriteString(conn, fmt.Sprintf("GET /v1/%s/gossip HTTP/1.1\r\nHost: x\r\n"+
+				"Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"+
+				"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nX-Algorand-Accept-Version: %s\r\n"+
+				"X-Algorand-NodeRandom: other\r\n\r\n", wn.genesisInfo.GenesisID, wn.supportedProtocolVersions[0]))
+			require.NoError(t, err)
+			c.Answer = headers(conn)
+		}
+		require.NoError(t, enc.Encode(c))
+		wn.Stop()
+	}
+}

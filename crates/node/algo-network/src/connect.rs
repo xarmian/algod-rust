@@ -45,7 +45,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::errors::WsConnectError;
 use crate::handshake::{
-    check_server_response_variables, effective_protocol_versions, set_headers,
+    check_server_response_variables, effective_protocol_versions, request_location, set_headers,
     OutgoingHeaderParams, GOSSIP_NETWORK_PATH, TOO_MANY_REQUESTS_RETRY_AFTER_HEADER,
 };
 use crate::identity::{
@@ -290,13 +290,11 @@ async fn try_connect_inner(
     let node_random_str = config.node_random.to_string();
     let features_str = encode_peer_features(&config.our_features);
     let params = OutgoingHeaderParams {
+        protocol_version: crate::handshake::PROTOCOL_VERSION,
         genesis_id: &config.genesis_id,
         node_random: &node_random_str,
-        location: if config.location.is_empty() {
-            None
-        } else {
-            Some(config.location.as_str())
-        },
+        location: request_location(&config.location)
+            .map_err(|e| WsConnectError::UpgradeRejected(e.to_string()))?,
         instance_name: &config.instance_name,
         telemetry_id: Some(config.telemetry_id.as_str()),
         identity_challenge: challenge_header_str,
@@ -312,7 +310,7 @@ async fn try_connect_inner(
 
     // Copy all Algorand headers into the request
     for (name, value) in headers.iter() {
-        request.headers_mut().insert(name.clone(), value.clone());
+        request.headers_mut().append(name.clone(), value.clone());
     }
 
     // Set User-Agent header.

@@ -9291,7 +9291,7 @@ crates/node/algo-network	receiver_only_identity_key_yields_no_identity_exchange	
 crates/node/algo-network	incorrect_dedup_name_skips_identity_but_peering_continues	crates/node/algo-network/src/ws_network.rs	5635
 crates/node/algo-network	max_header_size_caps_outbound_dial_header_bytes	crates/node/algo-network/src/ws_network.rs	5699
 crates/node/algo-network	self_dial_is_rejected_and_never_appears_in_get_peers	crates/node/algo-network/src/ws_network.rs	5774
-crates/node/algo-network	connecting_set_dedupes_pending_outgoing_reservations	crates/node/algo-network/src/ws_network.rs	5824
+crates/node/algo-network	an_address_being_dialed_is_not_dialed_again	crates/node/algo-network/src/ws_network.rs	5824
 crates/node/algo-network	zero_incoming_connections_limit_does_not_bind_listener	crates/node/algo-network/src/ws_network.rs	5883
 crates/node/algo-network	zero_incoming_connections_limit_leaves_outbound_dialing_unaffected	crates/node/algo-network/src/ws_network.rs	5917
 crates/node/algo-network	force_fetch_transactions_always_receives_tx	crates/node/algo-network/src/ws_network.rs	6177
