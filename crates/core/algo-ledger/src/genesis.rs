@@ -136,6 +136,41 @@ fn effective_genesis_status(
     }
 }
 
+/// The addresses of a genesis file, parsed.
+struct GenesisAddresses {
+    /// One address for each entry of `alloc`, in order. No address repeats.
+    alloc: Vec<Address>,
+    fee_sink: Address,
+    rewards_pool: Address,
+}
+
+/// Parse the addresses of a genesis file as go's `Genesis.Balances`
+/// (`data/bookkeeping/genesis.go`) does: the allocations come first and each
+/// address may appear in them once, then the fee sink, then the rewards pool.
+fn genesis_addresses(genesis: &GenesisJson) -> Result<GenesisAddresses, AlgoError> {
+    let parse = |what: &str, addr: &str| {
+        Address::from_algorand_string(addr).map_err(|e| AlgoError::Ledger {
+            message: format!("cannot parse {what} addr {addr}: {e}"),
+        })
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut alloc = Vec::with_capacity(genesis.alloc.len());
+    for entry in &genesis.alloc {
+        let addr = parse("genesis", &entry.addr)?;
+        if !seen.insert(addr) {
+            return Err(AlgoError::Ledger {
+                message: format!("repeated allocation to {}", entry.addr),
+            });
+        }
+        alloc.push(addr);
+    }
+    Ok(GenesisAddresses {
+        alloc,
+        fee_sink: parse("fee sink", &genesis.fees)?,
+        rewards_pool: parse("rewards pool", &genesis.rwd)?,
+    })
+}
+
 /// Populate any `LedgerStore` backend from parsed genesis data.
 ///
 /// Sets fee_sink, rewards_pool, genesis_id, protocol, genesis_hash,
@@ -151,16 +186,10 @@ pub fn populate_store<L: crate::store_trait::LedgerStore>(
     store: &mut L,
     genesis: &GenesisJson,
 ) -> Result<(), AlgoError> {
-    let fee_sink = Address::from_algorand_string(&genesis.fees).map_err(|e| AlgoError::Ledger {
-        message: format!("invalid fee sink address '{}': {e}", genesis.fees),
-    })?;
-    let rewards_pool =
-        Address::from_algorand_string(&genesis.rwd).map_err(|e| AlgoError::Ledger {
-            message: format!("invalid rewards pool address '{}': {e}", genesis.rwd),
-        })?;
+    let addresses = genesis_addresses(genesis)?;
 
-    store.set_fee_sink(fee_sink);
-    store.set_rewards_pool(rewards_pool);
+    store.set_fee_sink(addresses.fee_sink);
+    store.set_rewards_pool(addresses.rewards_pool);
     store.set_genesis_id(format!("{}-{}", genesis.network, genesis.id));
     store.set_genesis_hash(genesis_hash(genesis));
     store.set_protocol(genesis.proto.clone());
@@ -175,11 +204,7 @@ pub fn populate_store<L: crate::store_trait::LedgerStore>(
         .unwrap_or(false);
 
     // Process allocations
-    for alloc in &genesis.alloc {
-        let addr = Address::from_algorand_string(&alloc.addr).map_err(|e| AlgoError::Ledger {
-            message: format!("invalid allocation address '{}': {e}", alloc.addr),
-        })?;
-
+    for (alloc, addr) in genesis.alloc.iter().zip(&addresses.alloc) {
         let status = effective_genesis_status(
             &alloc.addr,
             &alloc.state,
@@ -203,7 +228,7 @@ pub fn populate_store<L: crate::store_trait::LedgerStore>(
             ..Default::default()
         };
 
-        store.set_account(&addr, account);
+        store.set_account(addr, account);
     }
 
     Ok(())
@@ -337,6 +362,11 @@ pub fn genesis_hash(genesis: &GenesisJson) -> [u8; 32] {
 /// (see [`GENESIS_EMPTY_PAYSET_COMMITMENT`]), matching
 /// `bookkeeping.Payset{}.CommitGenesis()` in `../go-algorand`.
 pub fn make_genesis_block(genesis: &GenesisJson) -> Result<algo_types::Block, AlgoError> {
+    let GenesisAddresses {
+        fee_sink,
+        rewards_pool,
+        ..
+    } = genesis_addresses(genesis)?;
     let params =
         algo_types::consensus::consensus_params_for_version(&genesis.proto).ok_or_else(|| {
             AlgoError::Ledger {
@@ -344,8 +374,6 @@ pub fn make_genesis_block(genesis: &GenesisJson) -> Result<algo_types::Block, Al
             }
         })?;
     let gh = genesis_hash(genesis);
-    let fee_sink = Address::from_algorand_string(&genesis.fees)?;
-    let rewards_pool = Address::from_algorand_string(&genesis.rwd)?;
     let genesis_id = format!("{}-{}", genesis.network, genesis.id);
 
     // Rewards rate: go's MakeGenesisBlock divides the rewards-pool balance by
@@ -557,27 +585,11 @@ pub fn seed_account_totals_from_genesis(
     ledger: &mut crate::sqlite::SqliteLedger,
     genesis: &GenesisJson,
 ) -> Result<(), AlgoError> {
-    use std::collections::HashMap;
-
-    // Deduplicate by address — populate_store is last-write-wins per
-    // address, so a duplicate allocation would otherwise double-count
-    // here and diverge accounttotals from what actually lives in
-    // accountbase. Sample genesis files (e.g. fee sink + rewards pool
-    // sharing the reserve address) hit this in practice.
+    genesis_addresses(genesis)?;
     let force_fee_sink_not_participating = algo_types::consensus_params_for_version(&genesis.proto)
         .map(|p| p.force_non_participating_fee_sink)
         .unwrap_or(false);
 
-    let mut per_addr: HashMap<String, (AccountStatus, u64)> = HashMap::new();
-    for alloc in &genesis.alloc {
-        let status = effective_genesis_status(
-            &alloc.addr,
-            &alloc.state,
-            &genesis.fees,
-            force_fee_sink_not_participating,
-        );
-        per_addr.insert(alloc.addr.clone(), (status, alloc.state.algo));
-    }
     // Reward units per account are floor(microAlgos / RewardUnit), summed by
     // status — go's `AccountTotals` (`AlgoCount.RewardUnits`). The per-account
     // floor means the sum differs from total_money / RewardUnit, so it must be
@@ -596,7 +608,14 @@ pub fn seed_account_totals_from_genesis(
     let mut online_ru: u64 = 0;
     let mut offline_ru: u64 = 0;
     let mut not_participating_ru: u64 = 0;
-    for (_, (status, algo)) in per_addr {
+    for alloc in &genesis.alloc {
+        let status = effective_genesis_status(
+            &alloc.addr,
+            &alloc.state,
+            &genesis.fees,
+            force_fee_sink_not_participating,
+        );
+        let algo = alloc.state.algo;
         let ru = algo / reward_unit;
         match status {
             AccountStatus::Online => {
@@ -722,13 +741,13 @@ mod tests {
                 "state": { "algo": 100000 }
             },
             {
-                "addr": "7777777777777777777777777777777777777777777777777774MSJUVU",
+                "addr": "AUCQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUC7CN5SGQ",
                 "comment": "RewardsPool",
                 "state": { "algo": 5000000000 }
             }
         ],
         "fees": "7777777777777777777777777777777777777777777777777774MSJUVU",
-        "rwd": "7777777777777777777777777777777777777777777777777774MSJUVU"
+        "rwd": "AUCQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUC7CN5SGQ"
     }"#;
 
     #[test]
@@ -737,8 +756,7 @@ mod tests {
         assert_eq!(state.genesis_id, "testnet-v1.0"); // "testnet" + "-" + "v1.0"
         assert!(!state.fee_sink.is_zero());
         assert!(!state.rewards_pool.is_zero());
-        // Last allocation wins (same address written twice)
-        assert_eq!(state.accounts.len(), 1);
+        assert_eq!(state.accounts.len(), 2);
         // G7: populate_store now computes the genesis hash; it must
         // be non-zero and stable across two invocations with the
         // same input.
@@ -921,7 +939,7 @@ mod tests {
             "proto": "{}",
             "alloc": [
                 {{
-                    "addr": "GBMUQUM7E3QW75GCVLQFMCS2Y7V5XTOJUBRVBXWOLS3EENBZP4AIGPHM6A",
+                    "addr": "AIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBMXPWWNQ",
                     "comment": "dev account",
                     "state": {{ "algo": 1000, "onl": 0 }}
                 }},
@@ -966,16 +984,16 @@ mod tests {
             "id": "v1",
             "proto": "future",
             "alloc": [
-                {"addr": "A2UDRUOIEWEYDTE5DJLC4EH2HWFKQMZOPUKGNOWDOJOLJFPOPZ4EVXAAJY",
+                {"addr": "AEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEA5RCDXMI",
                  "comment": "online-1",
                  "state": {"algo": 33, "onl": 1}},
-                {"addr": "GBMUQUM7E3QW75GCVLQFMCS2Y7V5XTOJUBRVBXWOLS3EENBZP4AIGPHM6A",
+                {"addr": "AIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBMXPWWNQ",
                  "comment": "online-2",
                  "state": {"algo": 33, "onl": 1}},
-                {"addr": "ALGORANDSCOLLECTSFEES7777777777777777777777777777777746MSJUVU",
+                {"addr": "AMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMB5DBBASI",
                  "comment": "offline",
                  "state": {"algo": 33, "onl": 0}},
-                {"addr": "B2UDRUOIEWEYDTE5DJLC4EH2HWFKQMZOPUKGNOWDOJOLJFPOPZ4EVXAAJY",
+                {"addr": "AQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCABXO5EU",
                  "comment": "notpart",
                  "state": {"algo": 1, "onl": 2}}
             ],
@@ -1006,13 +1024,13 @@ mod tests {
             "id": "v1",
             "proto": "future",
             "alloc": [
-                {{"addr": "A2UDRUOIEWEYDTE5DJLC4EH2HWFKQMZOPUKGNOWDOJOLJFPOPZ4EVXAAJY",
+                {{"addr": "AEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEA5RCDXMI",
                  "comment": "online-5ru", "state": {{"algo": {}, "onl": 1}}}},
-                {{"addr": "GBMUQUM7E3QW75GCVLQFMCS2Y7V5XTOJUBRVBXWOLS3EENBZP4AIGPHM6A",
+                {{"addr": "AIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBMXPWWNQ",
                  "comment": "online-2ru", "state": {{"algo": {}, "onl": 1}}}},
-                {{"addr": "ALGORANDSCOLLECTSFEES7777777777777777777777777777777746MSJUVU",
+                {{"addr": "AMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMB5DBBASI",
                  "comment": "offline-3ru", "state": {{"algo": {}, "onl": 0}}}},
-                {{"addr": "B2UDRUOIEWEYDTE5DJLC4EH2HWFKQMZOPUKGNOWDOJOLJFPOPZ4EVXAAJY",
+                {{"addr": "AQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCABXO5EU",
                  "comment": "notpart-9ru", "state": {{"algo": {}, "onl": 2}}}}
             ],
             "fees": "7777777777777777777777777777777777777777777777777774MSJUVU",
@@ -1030,31 +1048,98 @@ mod tests {
         assert_eq!(ledger.total_reward_units().unwrap(), 10);
     }
 
+    /// go's `TestGenesis_Balances`: which addresses a genesis file may have.
     #[test]
-    fn seed_account_totals_dedupes_duplicate_addrs() {
-        // A genesis with the same address listed twice (e.g. fee sink
-        // and rewards pool sharing the reserve) should match
-        // populate_store's last-write-wins behavior — totals count
-        // that address ONCE using the final status + amount, not the
-        // sum of every row.
-        let json = r#"{
-            "network": "n", "id": "v", "proto": "p",
-            "alloc": [
-                {"addr": "7777777777777777777777777777777777777777777777777774MSJUVU",
-                 "comment": "first",
-                 "state": {"algo": 100, "onl": 1}},
-                {"addr": "7777777777777777777777777777777777777777777777777774MSJUVU",
-                 "comment": "second (wins)",
-                 "state": {"algo": 50, "onl": 0}}
-            ],
-            "fees": "7777777777777777777777777777777777777777777777777774MSJUVU",
-            "rwd":  "7777777777777777777777777777777777777777777777777774MSJUVU"
-        }"#;
-        let genesis = parse_genesis_json(json).unwrap();
-        let mut ledger = crate::sqlite::SqliteLedger::open_in_memory().unwrap();
-        seed_account_totals_from_genesis(&mut ledger, &genesis).unwrap();
-        // Second entry (offline, 50) wins — online total is 0, not 100.
-        assert_eq!(ledger.online_stake().unwrap(), 0);
+    fn genesis_balances_are_refused_as_in_go() {
+        let addr = |n: u8| {
+            let mut a = [0u8; 32];
+            a[0] = n;
+            Address(a).to_algorand_string()
+        };
+        let good = addr(100);
+        let one = (addr(1), 1000);
+        let two = (addr(2), 2000);
+        let bad = ("El Toro Loco".to_string(), 1234);
+        type Case<'a> = (
+            &'a str,
+            Vec<&'a (String, u64)>,
+            &'a str,
+            &'a str,
+            Option<&'a str>,
+        );
+        let cases: [Case; 6] = [
+            ("basic test", vec![&one], &good, &good, None),
+            ("two test", vec![&one, &two], &good, &good, None),
+            (
+                "bad fee sink",
+                vec![&one, &two],
+                "",
+                &good,
+                Some("cannot parse fee sink addr"),
+            ),
+            (
+                "bad rewards pool",
+                vec![&one, &two],
+                &good,
+                "",
+                Some("cannot parse rewards pool addr"),
+            ),
+            (
+                "bad genesis addr",
+                vec![&bad],
+                &good,
+                &good,
+                Some("cannot parse genesis addr"),
+            ),
+            (
+                "repeat address",
+                vec![&one, &one],
+                &good,
+                &good,
+                Some("repeated allocation to"),
+            ),
+        ];
+        for (name, alloc, fees, rwd, want_err) in cases {
+            let genesis = parse_genesis_json(
+                &serde_json::json!({
+                    "network": "n", "id": "v",
+                    "proto": algo_types::consensus::CONSENSUS_V41,
+                    "alloc": alloc.iter().map(|(addr, algo)| serde_json::json!({
+                        "addr": addr, "comment": "", "state": {"algo": algo},
+                    })).collect::<Vec<_>>(),
+                    "fees": fees, "rwd": rwd,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let mut state = LedgerState::new();
+            let mut sqlite = crate::sqlite::SqliteLedger::open_in_memory().unwrap();
+            let results = [
+                populate_store(&mut state, &genesis),
+                seed_account_totals_from_genesis(&mut sqlite, &genesis),
+                make_genesis_block(&genesis).map(|_| ()),
+            ];
+            let Some(want_err) = want_err else {
+                for r in results {
+                    r.unwrap_or_else(|e| panic!("{name}: {e}"));
+                }
+                assert_eq!(state.accounts.len(), alloc.len(), "{name}");
+                for (addr, algo) in alloc {
+                    let addr = Address::from_algorand_string(addr).unwrap();
+                    assert_eq!(state.accounts[&addr].micro_algos, *algo, "{name}");
+                }
+                let good = Address::from_algorand_string(&good).unwrap();
+                assert_eq!((state.fee_sink, state.rewards_pool), (good, good), "{name}");
+                continue;
+            };
+            for r in results {
+                let e = r.expect_err(name).to_string();
+                assert!(e.contains(want_err), "{name}: {e}");
+            }
+            // A refused file leaves nothing behind.
+            assert!(state.accounts.is_empty(), "{name}");
+            assert!(!sqlite.has_account_totals().unwrap(), "{name}");
+        }
     }
 
     #[test]
@@ -1091,8 +1176,8 @@ mod tests {
             r#"{"network":"n","id":"v","proto":"p","alloc":[
                 {"addr":"7777777777777777777777777777777777777777777777777774MSJUVU",
                  "state":{"algo":10,"onl":1}}
-            ],"fees":"GBMUQUM7E3QW75GCVLQFMCS2Y7V5XTOJUBRVBXWOLS3EENBZP4AIGPHM6A",
-              "rwd":"GBMUQUM7E3QW75GCVLQFMCS2Y7V5XTOJUBRVBXWOLS3EENBZP4AIGPHM6A"}"#,
+            ],"fees":"AIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBMXPWWNQ",
+              "rwd":"AIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBMXPWWNQ"}"#,
         )
         .unwrap();
         let mut ledger = crate::sqlite::SqliteLedger::open_in_memory().unwrap();
