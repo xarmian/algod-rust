@@ -27,6 +27,7 @@
 //! comes from there.
 
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, OnceLock};
@@ -580,6 +581,131 @@ fn a_tampered_block_fails_every_command() {
     .fails_with("block fetch pipeline failed");
 }
 
+/// `sync` into `<dir>/ledger` from `url`.
+fn sync(dir: &Path, url: &str, extra: &[&str]) -> Run {
+    let genesis = genesis_path();
+    let args = ["sync", "--algod-url", url, "--db", "ledger"];
+    algod_rust(dir, &[&args[..], &["--genesis", &genesis], extra].concat())
+}
+
+/// Leaves only the headers of the blocks after `keep` in `<dir>/ledger`, as a
+/// catchpoint import does.
+fn drop_blocks_after(dir: &Path, keep: i64) {
+    rusqlite::Connection::open(dir.join("ledger.block.sqlite"))
+        .expect("the block file")
+        .execute("UPDATE blocks SET blkdata = x'' WHERE rnd > ?1", [keep])
+        .expect("update");
+}
+
+#[test]
+fn sync_reports_a_block_that_does_not_apply() {
+    // Round 20 is answered with the block of round 21.
+    let url = node(22, &[(20, blocks()[&21].clone())]);
+    for (extra, failed) in [(&[][..], 3), (&["--fail-fast"], 1), (&["--avm-execute"], 3)] {
+        let dir = TempDir::new().expect("tempdir");
+        let run = sync(dir.path(), &url, extra);
+        assert!(!run.ok, "{}", run.text);
+        assert!(run.text.contains("(19 passed, "), "{}", run.text);
+        assert!(
+            run.text.contains(&format!(", {failed} failed)")),
+            "{}",
+            run.text
+        );
+        let ledger = SqliteLedger::open(&dir.path().join("ledger")).expect("open the ledger");
+        assert_eq!(ledger.current_round().0, 19);
+    }
+    let url = node(30, &[]);
+    let dir = TempDir::new().expect("tempdir");
+    let text = sync(
+        dir.path(),
+        &url,
+        &["--end", "20", "--trie", "--avm-execute"],
+    )
+    .succeeds();
+    assert!(text.contains("Trie enabled:     yes"), "{text}");
+    drop_blocks_after(dir.path(), 19);
+    sync(dir.path(), &url, &[]).fails_with("tracker at round 20 but blockdb.blocks max is 19");
+}
+
+/// Without a relay that serves blocks, `sync --gossip` takes them from REST. It
+/// asks the node for the genesis id of a network that it does not know.
+#[test]
+fn sync_over_gossip_falls_back_to_rest() {
+    let url = node(30, &[]);
+    for relay in [&["--relay-addr", "127.0.0.1:1"][..], &[]] {
+        let dir = TempDir::new().expect("tempdir");
+        let text = sync(dir.path(), &url, &[&["--gossip"], relay].concat()).succeeds();
+        assert!(
+            text.contains("fetched genesis ID from REST endpoint"),
+            "{text}"
+        );
+        assert!(text.contains("(30 passed, 0 failed)"), "{text}");
+    }
+}
+
+/// go's catchpoint file, imported without the blocks before it: `sync` takes
+/// the chain from there to the state of go. A changed file is not verified,
+/// and its accounts do not stay in the ledger.
+#[test]
+fn an_imported_catchpoint_is_synced_from_and_a_changed_one_is_refused() {
+    let url = node(LAST, &[]);
+    let go = std::fs::read(corpus_dir("small-catchpoint").join("catchpoint.tar")).expect("file");
+    let (label, ..) = go_catchpoint();
+    let import = |dir: &Path, file: &[u8], extra: &[&str]| {
+        std::fs::write(dir.join("go.tar"), file).expect("file");
+        let args = ["catchpoint", "import", "--file", "go.tar", "--db", "ledger"];
+        algod_rust(dir, &[&args[..], extra].concat())
+    };
+    let dir = TempDir::new().expect("tempdir");
+    let text = import(dir.path(), &go, &["--no-verify"]).succeeds();
+    assert!(!text.contains("Verification"), "{text}");
+    let text = sync(dir.path(), &url, &[]).succeeds();
+    assert!(
+        text.contains("the ledger has a catchpoint and no blocks"),
+        "{text}"
+    );
+    assert_final_state_of_go(dir.path(), "small-catchpoint");
+    assert!(stored_accounts(dir.path()) > 0);
+
+    let key = b"\xb1blockHeaderDigest\xc4\x20";
+    let mut tar = Vec::new();
+    flate2::read::GzDecoder::new(go.as_slice())
+        .read_to_end(&mut tar)
+        .expect("go's file is gzip");
+    let digest = tar
+        .windows(key.len())
+        .position(|w| w == key)
+        .expect("a digest");
+    tar[digest + key.len()] ^= 1;
+    let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    packed.write_all(&tar).expect("write");
+    let changed = packed.finish().expect("gzip");
+    let dir = TempDir::new().expect("tempdir");
+    let run = import(dir.path(), &changed, &[]);
+    assert!(
+        run.text.contains(&format!("Expected: {label}")),
+        "{}",
+        run.text
+    );
+    run.fails_with("catchpoint verification failed");
+    assert_eq!(stored_accounts(dir.path()), 0);
+}
+
+/// The accounts in a ledger's tracker file, 0 when it has no such table.
+fn stored_accounts(dir: &Path) -> i64 {
+    let tracker = rusqlite::Connection::open_with_flags(
+        dir.join("ledger.tracker.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("the tracker file");
+    if !tracker.table_exists(None, "accountbase").expect("tables") {
+        return 0;
+    }
+    tracker
+        .query_row("SELECT count(*) FROM accountbase", [], |row| row.get(0))
+        .expect("count")
+}
+
 /// The account answers of a node, by address; 404 for others.
 fn accounts_node(accounts: BTreeMap<String, serde_json::Value>) -> String {
     let account = move |UrlPath(address): UrlPath<String>| {
@@ -749,12 +875,7 @@ fn a_stateful_replay_reports_the_blocks_that_fail() {
             algod_rust(dir.path(), &[&args[..], &of].concat())
         };
         replay("20").succeeds();
-        let blocks = rusqlite::Connection::open(dir.path().join("ledger.block.sqlite"))
-            .expect("the block file");
-        blocks
-            .execute("UPDATE blocks SET blkdata = x'' WHERE rnd > ?1", [keep])
-            .expect("update");
-        drop(blocks);
+        drop_blocks_after(dir.path(), keep);
         replay("30").fails_with(want);
     }
 }

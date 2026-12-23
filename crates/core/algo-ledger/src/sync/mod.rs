@@ -2473,7 +2473,27 @@ impl SyncOrchestrator {
         let round = self.catchpoint_round.ok_or_else(|| AlgoError::Ledger {
             message: "catchpoint round not known — earlier phases did not complete".to_string(),
         })?;
+        let conn = self.open_db()?;
+        self.download_lookback(&conn, round)
+    }
 
+    /// Downloads the lookback blocks of a ledger that a catchpoint file was
+    /// imported into without them, and which is at `round`: all of them or
+    /// none.
+    pub fn download_lookback_after_import(&mut self, round: u64) -> Result<(), AlgoError> {
+        let conn = self.open_db()?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| AlgoError::Ledger {
+                message: format!("begin the lookback download: {e}"),
+            })?;
+        self.download_lookback(&tx, round)?;
+        tx.commit().map_err(|e| AlgoError::Ledger {
+            message: format!("commit the lookback blocks: {e}"),
+        })
+    }
+
+    fn download_lookback(&mut self, conn: &Connection, round: u64) -> Result<(), AlgoError> {
         tracing::info!(
             catchpoint_round = round,
             "downloading lookback blocks for lease reconstruction"
@@ -2542,8 +2562,6 @@ impl SyncOrchestrator {
         self.progress.catchpoint_total_blocks = round - lookback_start_round + 1;
         self.progress.catchpoint_acquired_blocks = 0;
         self.notify_progress();
-
-        let conn = self.open_db()?;
 
         // Ensure the blocks and txtail tables exist. On a fresh database created
         // by the catchpoint importer, only the catchpoint staging/account tables
@@ -2737,7 +2755,7 @@ impl SyncOrchestrator {
         tracing::info!(blocks_downloaded, "lookback blocks downloaded");
         // Complete the pre-V8 `onlineroundparamstail` row's protocol now that
         // the balances round's header is stored.
-        crate::catchpoint::importer::fill_pre_v8_tail_protocol(&conn).map_err(|e| {
+        crate::catchpoint::importer::fill_pre_v8_tail_protocol(conn).map_err(|e| {
             AlgoError::Ledger {
                 message: format!("fill online round params protocol: {e}"),
             }
@@ -2747,12 +2765,11 @@ impl SyncOrchestrator {
         self.progress.catchpoint_acquired_blocks = blocks_downloaded;
 
         // Reconstruct lease table from the downloaded txtail entries.
-        let lease_table =
-            crate::catchpoint::reconstruct_lease_table(&conn, round).map_err(|e| {
-                AlgoError::Ledger {
-                    message: format!("lease table reconstruction failed: {e}"),
-                }
-            })?;
+        let lease_table = crate::catchpoint::reconstruct_lease_table(conn, round).map_err(|e| {
+            AlgoError::Ledger {
+                message: format!("lease table reconstruction failed: {e}"),
+            }
+        })?;
 
         // Lease table reconstructed — the table itself is ephemeral here
         // since the SqliteLedger will rebuild it from the txtail table on
