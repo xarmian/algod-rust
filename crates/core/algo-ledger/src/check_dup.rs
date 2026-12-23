@@ -144,19 +144,12 @@ impl BlockDups {
 
     /// Record a transaction that was evaluated successfully (go `addTx`).
     pub fn record(&mut self, txn: &Transaction, txid: Digest) {
-        let undo = self.insert(txn, txid);
-        self.journal.push(undo);
-    }
-
-    /// [`Self::record`] without the undo log, for a caller that never rolls
-    /// back (the execution-free pre-pass, [`block_dups_prepass`]).
-    fn insert(&mut self, txn: &Transaction, txid: Digest) -> DupUndo {
         let txid = self.txids.insert(txid).then_some(txid);
         let lease = (txn.lease != [0u8; 32]).then(|| {
             let key = (txn.sender, txn.lease);
             (key, self.leases.insert(key, txn.last_valid.0))
         });
-        DupUndo { txid, lease }
+        self.journal.push(DupUndo { txid, lease });
     }
 
     /// The block half of go `roundCowState.checkDup` for `txn` evaluated in
@@ -439,15 +432,10 @@ impl BlockHalf {
 /// block's own txids and leases so far ([`BlockDups`]) and the ledger
 /// ([`LedgerDups`]), indexed by payset position. The authorizer check that
 /// follows them in go needs the store mutably and stays with the caller.
-///
-/// The first failure is kept in [`Self::violation`], so a caller that
-/// evaluates a block only for a verdict (the agreement proposal validator)
-/// can tell such a rejection apart from any other evaluation error.
 #[derive(Debug)]
 pub struct BlockCheckDup {
     block: BlockHalf,
     ledger: LedgerDups,
-    violation: Option<(usize, String)>,
 }
 
 impl BlockCheckDup {
@@ -458,30 +446,7 @@ impl BlockCheckDup {
         Self {
             block: BlockHalf::Owned(BlockDups::new()),
             ledger: LedgerDups::new(round, txids),
-            violation: None,
         }
-    }
-
-    /// A checker for a block whose ledger half is already known (hashed txids,
-    /// and the confirmed set when the execution that just ran loaded it): the
-    /// block half starts empty (issue #2134).
-    #[must_use]
-    pub fn from_ledger_dups(ledger: LedgerDups) -> Self {
-        Self {
-            block: BlockHalf::Owned(BlockDups::new()),
-            ledger,
-            violation: None,
-        }
-    }
-
-    /// Hand the ledger half (the payset's txids and whatever confirmed set it
-    /// loaded) to a caller that continues with the same payset (issue #2134).
-    /// The checker is spent afterwards: it keeps no txids, so a later
-    /// [`Self::check`] fails loudly (`checkDup: no txid for payset index`)
-    /// instead of passing.
-    pub fn take_ledger_dups(&mut self) -> LedgerDups {
-        let round = self.ledger.round;
-        std::mem::replace(&mut self.ledger, LedgerDups::new(round, Vec::new()))
     }
 
     /// [`Self::new`] seeded with the txids and leases the earlier groups of
@@ -493,15 +458,7 @@ impl BlockCheckDup {
         Self {
             block: BlockHalf::Shared(block),
             ledger: LedgerDups::new(round, txids),
-            violation: None,
         }
-    }
-
-    /// Record a rejection of payset transaction `index` that follows
-    /// `checkDup` in go's prologue (the authorizer), so the proposal check
-    /// renders it as a verdict too.
-    pub fn record_violation(&mut self, index: usize, message: &str) {
-        self.violation = Some((index, message.to_owned()));
     }
 
     /// A point [`Self::rollback_to`] can return to (taken before a group).
@@ -511,8 +468,7 @@ impl BlockCheckDup {
     }
 
     /// Forget the txids and leases recorded since `mark` (a failed group,
-    /// see [`BlockDups::rollback_to`]). The recorded violation stays: it is
-    /// the verdict of the evaluation that failed.
+    /// see [`BlockDups::rollback_to`]).
     pub fn rollback_to(&mut self, mark: DupMark) {
         self.block.rollback_to(mark);
     }
@@ -542,11 +498,8 @@ impl BlockCheckDup {
                 message: format!("checkDup: no txid for payset index {index}"),
             });
         };
-        if let Err(e) = alive(algo_types::Round(self.ledger.round), consensus, rule, stx) {
-            self.violation = Some((index, e.to_string()));
-            return Err(e);
-        }
-        let checked = match &mut self.block {
+        alive(algo_types::Round(self.ledger.round), consensus, rule, stx)?;
+        match &mut self.block {
             // Sync replay, validation and proposal checks: a plain owned set.
             BlockHalf::Owned(block) => {
                 check_dup(store, consensus, &stx.txn, txid, block, &mut self.ledger).map(|()| {
@@ -587,22 +540,7 @@ impl BlockCheckDup {
                         block.record(&stx.txn, txid);
                     })
             }
-        };
-        if let Err(e) = checked {
-            self.violation = Some((index, e.to_string()));
-            return Err(e);
         }
-        Ok(())
-    }
-
-    /// The latest prologue rejection (`Alive`, `checkDup`, or the authorizer
-    /// via [`Self::record_violation`]), if any: the payset index it rejected
-    /// and go's text. A caller turns it into a verdict only when the
-    /// evaluation failed on that same transaction (a rejection of a group
-    /// that was rolled back says nothing about a later failure).
-    #[must_use]
-    pub fn violation(&self) -> Option<(usize, &str)> {
-        self.violation.as_ref().map(|(i, m)| (*i, m.as_str()))
     }
 }
 
@@ -627,171 +565,6 @@ pub fn alive(
         txn_genesis_hash,
     )
     .map_err(|message| typed(message, RejectClass::Alive))
-}
-
-/// What a pre-pass over a proposal's payset found.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Prepass {
-    /// The first transaction go's prologue rejects, with go's text.
-    Violation(String),
-    /// Every transaction passed the checks the pre-pass runs.
-    Clean,
-    /// The pre-pass could not judge the block (the reason): unlike
-    /// [`Self::Clean`], this says nothing about the block.
-    CouldNotRun(String),
-}
-
-impl Prepass {
-    /// The rejection text, if the pre-pass found one.
-    #[must_use]
-    pub fn violation(self) -> Option<String> {
-        match self {
-            Self::Violation(message) => Some(message),
-            Self::Clean | Self::CouldNotRun(_) => None,
-        }
-    }
-}
-
-/// go's `Alive` then `checkDup` over the WHOLE payset of `block` (stripped
-/// form) against `store` at `block.round - 1`, without executing anything:
-/// the first failing transaction in payset order, with go's text.
-///
-/// Neither check depends on what an earlier transaction did to the state
-/// (only on the block's txids and leases and the ledger's txtail), so a
-/// failure here means go's `Ledger.Validate` rejects the block whatever the
-/// payset's execution would do. The proposal check falls back on it when the
-/// execution could not reach a verdict (a transaction not evaluable here,
-/// the ledger busy throughout the budget). [`Prepass::CouldNotRun`]: the
-/// block's protocol is unknown or its payset is not in valid stripped form
-/// (an evaluation error, not a `checkDup` verdict).
-pub fn prologue_prepass<L: LedgerStore + ?Sized>(store: &L, block: &algo_types::Block) -> Prepass {
-    prologue_prepass_reusing(store, block, None)
-}
-
-/// A cheap sanity check, not a proof, that the ledger half `ledger` handed to
-/// [`prologue_prepass_reusing`] is the one of `block`: its round and length,
-/// and (in every build) its first and last txid against a hash of the
-/// payset's first and last transaction. A caller that hands over the state of
-/// a payset that differs only in the middle passes it: the caller guarantees
-/// the state comes from the apply of this very `block` (`probe.out.ledger_dups`
-/// of the same evaluation), which is the only way the callers here get it.
-/// Debug builds compare every id.
-fn reuse_matches(
-    ledger: &LedgerDups,
-    block: &algo_types::Block,
-    rule: &GenesisRestoreRule<'_>,
-) -> bool {
-    let hash = |stx: &algo_types::SignedTransaction| {
-        let (gen, gh) = rule.restored_genesis(stx);
-        algo_codec::compute_txn_id_with_genesis(&stx.txn, gen, gh)
-    };
-    let ids = ledger.txids();
-    if ledger.round() != block.round.0 || ids.len() != block.payset.len() {
-        return false;
-    }
-    let ends_match = match (
-        ids.first().zip(block.payset.first()),
-        ids.last().zip(block.payset.last()),
-    ) {
-        (Some((first_id, first)), Some((last_id, last))) => {
-            *first_id == hash(first) && *last_id == hash(last)
-        }
-        _ => true,
-    };
-    // What the execution hashed is what a rehash gives (hashed one by one, so
-    // the whole-payset hash counter stays honest).
-    debug_assert!(
-        !ends_match || ids.iter().copied().eq(block.payset.iter().map(hash)),
-        "the reused txids differ from a rehash of the payset"
-    );
-    ends_match
-}
-
-/// [`prologue_prepass`] that starts from the ledger half of the execution
-/// that just failed to reach a verdict (`reuse`, issue #2134): its txids (so
-/// the payset is not hashed again) and the confirmed-txid set it loaded (so
-/// the txtail is not queried again).
-///
-/// Preconditions the CALLER guarantees: `reuse` comes from the apply of this
-/// very `block` (not another payset), run against `store`'s state, which did
-/// not move since (the callers' stale checks). Only the round and length (and
-/// the payset's first and last txid, see `reuse_matches`) are checked here; a
-/// `reuse` that fails them is ignored and the ledger half is rebuilt.
-pub fn prologue_prepass_reusing<L: LedgerStore + ?Sized>(
-    store: &L,
-    block: &algo_types::Block,
-    reuse: Option<LedgerDups>,
-) -> Prepass {
-    let Some(consensus) =
-        algo_types::consensus::consensus_params_for_version(&block.current_protocol)
-    else {
-        return Prepass::CouldNotRun(format!("unknown protocol {:?}", block.current_protocol));
-    };
-    let rule = GenesisRestoreRule::for_params(&consensus, block);
-    if let Err(e) = rule.check_payset(&block.payset) {
-        return Prepass::CouldNotRun(format!(
-            "payset not in stripped form (transaction {}): {:?}",
-            e.0, e.1
-        ));
-    }
-    let mut check = match reuse {
-        Some(ledger) if reuse_matches(&ledger, block, &rule) => {
-            BlockCheckDup::from_ledger_dups(ledger)
-        }
-        _ => BlockCheckDup::new(
-            block.round.0,
-            algo_codec::block_txids_with_rule(block, &rule),
-        ),
-    };
-    for (index, stx) in block.payset.iter().enumerate() {
-        if let Err(e) = check.check(store, &consensus, &rule, stx, index) {
-            return match check.violation() {
-                Some((_, message)) => Prepass::Violation(message.to_owned()),
-                None => Prepass::CouldNotRun(format!("checkDup failed to run: {e}")),
-            };
-        }
-    }
-    Prepass::Clean
-}
-
-/// The part of [`prologue_prepass`] that needs no ledger: go's `Alive`, then
-/// the block half of `checkDup` (a txid or a lease an earlier transaction of
-/// the SAME block holds, wherever its group is), over the whole payset, in
-/// payset order, with go's text. Issue #2129: the proposal check's last
-/// resort when the ledger-backed pre-pass could not run (the ledger busy
-/// throughout the budget, behind the proposal, or poisoned), so a block that
-/// repeats a (sender, lease) or a txid, inside a group or across groups, is
-/// still rejected before the vote. A conflict with the committed ledger
-/// needs the ledger and is not judged here ([`Prepass::Clean`] only means no
-/// in-block duplicate). [`Prepass::CouldNotRun`]: the block's protocol is
-/// unknown or its payset not in valid stripped form.
-pub fn block_dups_prepass(block: &algo_types::Block) -> Prepass {
-    let Some(consensus) =
-        algo_types::consensus::consensus_params_for_version(&block.current_protocol)
-    else {
-        return Prepass::CouldNotRun(format!("unknown protocol {:?}", block.current_protocol));
-    };
-    let rule = GenesisRestoreRule::for_params(&consensus, block);
-    if let Err(e) = rule.check_payset(&block.payset) {
-        return Prepass::CouldNotRun(format!(
-            "payset not in stripped form (transaction {}): {:?}",
-            e.0, e.1
-        ));
-    }
-    let txids = algo_codec::block_txids_with_rule(block, &rule);
-    if txids.len() != block.payset.len() {
-        return Prepass::CouldNotRun("payset txids do not match the payset".into());
-    }
-    let mut dups = BlockDups::new();
-    for (stx, &txid) in block.payset.iter().zip(&txids) {
-        let verdict = alive(block.round, &consensus, &rule, stx)
-            .and_then(|()| dups.check(&consensus, &stx.txn, txid, block.round.0));
-        if let Err(e) = verdict {
-            return Prepass::Violation(e.to_string());
-        }
-        dups.insert(&stx.txn, txid);
-    }
-    Prepass::Clean
 }
 
 #[cfg(test)]
@@ -903,54 +676,5 @@ mod tests {
         // v23 sees the lease either way.
         assert!(check(CONSENSUS_V23, &leased_txn(6, 20)).is_err());
         assert!(check(CONSENSUS_V23, &leased_txn(5, 20)).is_err());
-    }
-
-    /// A spent checker (its ledger half handed over) refuses further checks
-    /// instead of passing them (issue #2134).
-    #[test]
-    fn a_checker_whose_ledger_half_was_taken_refuses_to_check() {
-        let state = ledger_with_lease_in_round_5();
-        let consensus = consensus_params_for_version(CONSENSUS_V23).expect("known protocol");
-        let rule = algo_types::genesis_restore::GenesisRestoreRule::unstripped("", &[0; 32]);
-        let mut check = BlockCheckDup::new(11, vec![Digest([1; 32])]);
-        let taken = check.take_ledger_dups();
-        assert_eq!(taken.txids(), [Digest([1; 32])]);
-        let mut stx = algo_types::SignedTransaction::default();
-        stx.txn.first_valid = Round(1);
-        stx.txn.last_valid = Round(100);
-        let err = check
-            .check(&state, &consensus, &rule, &stx, 0)
-            .expect_err("a spent checker must not pass");
-        assert!(
-            err.to_string().contains("no txid for payset index"),
-            "{err}"
-        );
-    }
-
-    /// The reuse guard compares the payset's ends in every build: a ledger
-    /// half of another payset is not reused (issue #2134).
-    #[test]
-    fn a_reused_ledger_half_of_another_payset_is_rebuilt() {
-        let rule = algo_types::genesis_restore::GenesisRestoreRule::unstripped("", &[0; 32]);
-        let mut stx = algo_types::SignedTransaction::default();
-        stx.txn.first_valid = Round(1);
-        stx.txn.last_valid = Round(100);
-        let block = algo_types::Block {
-            round: Round(11),
-            payset: vec![stx],
-            ..Default::default()
-        };
-        let right = algo_codec::block_txids_with_rule(&block, &rule);
-        assert!(reuse_matches(&LedgerDups::new(11, right), &block, &rule));
-        assert!(!reuse_matches(
-            &LedgerDups::new(11, vec![Digest([9; 32])]),
-            &block,
-            &rule
-        ));
-        assert!(!reuse_matches(
-            &LedgerDups::new(12, Vec::new()),
-            &block,
-            &rule
-        ));
     }
 }

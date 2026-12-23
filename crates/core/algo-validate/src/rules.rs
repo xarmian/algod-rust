@@ -1486,30 +1486,6 @@ pub fn max_txn_bytes_per_block(version: &str) -> Result<usize, AlgoError> {
     Ok(params.max_txn_bytes_per_block as usize)
 }
 
-/// Returns `true` if the given protocol version uses Merkle tree payset
-/// commitment (v26+). Returns `false` for unknown versions.
-pub fn has_payset_commit_merkle(version: &str) -> bool {
-    consensus_params_for_version(version)
-        .map(|p| p.payset_commit == algo_types::consensus::PAYSET_COMMIT_MERKLE)
-        .unwrap_or(false)
-}
-
-/// Returns `true` if the given protocol version supports SHA-256 vector
-/// commitments (`txn256` field, v34+). Returns `false` for unknown versions.
-pub fn has_txn256(version: &str) -> bool {
-    consensus_params_for_version(version)
-        .map(|p| p.enable_sha256_txn_commitment_header)
-        .unwrap_or(false)
-}
-
-/// Returns `true` if the given protocol version supports SHA-512 vector
-/// commitments (`txn512` field, v41+). Returns `false` for unknown versions.
-pub fn has_txn512(version: &str) -> bool {
-    consensus_params_for_version(version)
-        .map(|p| p.enable_sha512_block_hash)
-        .unwrap_or(false)
-}
-
 /// Returns `true` if the given protocol version tracks on-chain congestion
 /// load in the block header's `Load` field (`LoadTracking`, v42+). Returns
 /// `false` for unknown versions.
@@ -1549,61 +1525,12 @@ pub fn compute_group_id(txns: &[Transaction]) -> Digest {
     algo_codec::compute_group_id(txns)
 }
 
-/// Collect transactions by group ID across the entire payset, then invoke the
-/// callback for each unique group. Unlike the previous contiguous-run approach,
-/// this correctly handles mainnet paysets where group members may be
-/// non-contiguous (interleaved with other transactions).
-fn for_each_group<F>(txns: &[SignedTransaction], mut f: F) -> Result<(), AlgoError>
-where
-    F: FnMut(&[&SignedTransaction]) -> Result<(), AlgoError>,
-{
-    use std::collections::HashMap;
-
-    // Collect indices by group ID, preserving insertion order via Vec.
-    let mut groups: HashMap<&[u8], Vec<&SignedTransaction>> = HashMap::new();
-    // Track insertion order so results are deterministic.
-    let mut order: Vec<&[u8]> = Vec::new();
-
-    for stx in txns {
-        if stx.txn.group == [0u8; 32] {
-            continue;
-        }
-        let grp: &[u8] = stx.txn.group.as_ref();
-        let entry = groups.entry(grp).or_insert_with(|| {
-            order.push(grp);
-            Vec::new()
-        });
-        entry.push(stx);
-    }
-
-    for grp_key in &order {
-        let members = &groups[grp_key];
-        f(members)?;
-    }
-    Ok(())
-}
-
-/// Validate transaction groups within a block payset.
-///
-/// Collects all transactions sharing the same non-empty `grp` field by group
-/// ID across the entire payset (using a HashMap). Each group must have
-/// 2..=MAX_GROUP_SIZE members and the stored group ID must match the computed
-/// one. Standalone (empty `grp`) transactions are skipped.
-///
-/// This is the **lenient** (block-replay) variant: a single-member "group"
-/// (i.e. a non-zero `Txn.Group` field whose only other members aren't present
-/// in `txns`) is treated as already-valid rather than rejected. That is
-/// correct only when `txns` is an already-agreed block's payset (or a
-/// restored subset of one) — by construction there is no way for an agreed
-/// block to contain a dangling incomplete group, and on mainnet a block may
-/// legitimately expose only a subset of group members due to field-level
-/// deserialization differences. See `validate_transaction_group_strict` for
-/// fresh-submission (pool-admission) validation, where this leniency is
-/// wrong: a genuine standalone transaction always has `Group == [0u8; 32]`,
-/// so a non-zero `Group` field on a lone submitted transaction can only mean
-/// the rest of its atomic group was never submitted.
+/// Validate the transaction groups of a block's payset: consecutive
+/// transactions with one group ID are a group (go's `Block.PaysetGroups`), and
+/// each has to be whole ([`validate_transaction_group_strict`]).
 pub fn validate_transaction_group(txns: &[SignedTransaction]) -> Result<(), AlgoError> {
-    validate_transaction_group_inner(txns, false)
+    txns.chunk_by(|a, b| a.txn.group == b.txn.group && a.txn.group != [0; 32])
+        .try_for_each(validate_transaction_group_strict)
 }
 
 /// Validate transaction groups for **pool admission of a fresh submission**
@@ -1732,43 +1659,6 @@ impl GroupIdChecker {
             listed.join(" ")
         ))
     }
-}
-
-fn validate_transaction_group_inner(
-    txns: &[SignedTransaction],
-    strict: bool,
-) -> Result<(), AlgoError> {
-    for_each_group(txns, |group_members| {
-        let size = group_members.len();
-
-        // On mainnet, a block may contain only a subset of group members
-        // visible to us (e.g., due to field-level deserialization differences).
-        // Skip validation for single-member groups in lenient (block-replay)
-        // mode — the group was already validated at submission time by the
-        // network. In strict (pool-admission) mode, a single member with a
-        // non-zero `Group` field IS the thing we must reject: fall through to
-        // the group-ID recomputation below.
-        if size < 2 && !strict {
-            return Ok(());
-        }
-
-        if size > MAX_GROUP_SIZE {
-            return Err(AlgoError::Validation {
-                message: format!("group size {size} exceeds maximum {MAX_GROUP_SIZE}"),
-            });
-        }
-
-        // Verify the group ID commits to exactly these members, with go's
-        // `checkTxnGroupID` text (every member here carries the same,
-        // non-zero group ID: the group was collected by it).
-        let mut ids = GroupIdChecker::new(&group_members[0].txn, size).rejecting_duplicates();
-        for (index, stx) in group_members.iter().enumerate() {
-            ids.check_member(index, &stx.txn)
-                .map_err(|message| AlgoError::Validation { message })?;
-        }
-        ids.finish()
-            .map_err(|message| AlgoError::Validation { message })
-    })
 }
 
 /// Version-aware group fee validation.
@@ -2834,37 +2724,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_single_txn_group_skipped() {
-        let mut txn = make_valid_txn();
-        // Set a non-empty group ID on a single txn.
-        // Single-member groups are skipped (not validated) because on mainnet
-        // blocks may contain partial group views.
-        txn.group = [0xAA; 32];
-        let signed = vec![wrap_signed(txn)];
-
-        assert!(validate_transaction_group(&signed).is_ok());
-    }
-
     /// Parity with go-algorand's `TestGroupTransactions`
     /// (`test/e2e-go/features/transactions/group_test.go`): a genuine
     /// standalone transaction always has `Group == [0u8; 32]`, so a lone
     /// submitted transaction with a *non-zero* `Group` field can only mean
-    /// the rest of its atomic group was never submitted. Unlike lenient
-    /// block-replay validation (`test_single_txn_group_skipped` above,
-    /// unchanged), strict pool-admission validation must reject this: the
-    /// group ID recomputed over the submitted slice `[stx]` alone will not
-    /// match the stamped multi-member hash. See issue #1034.
+    /// the rest of its atomic group was never submitted: the group ID
+    /// recomputed over the submitted slice `[stx]` alone will not match the
+    /// stamped multi-member hash. See issue #1034.
     #[test]
     fn test_strict_escaped_single_member_group_rejected() {
         let mut txn = make_valid_txn();
         txn.group = [0xAA; 32];
         let signed = vec![wrap_signed(txn)];
 
-        // Lenient (block-replay) mode still accepts it unchanged.
-        assert!(validate_transaction_group(&signed).is_ok());
+        // In a block too, and between other transactions.
+        assert!(validate_transaction_group(&signed).is_err());
+        let between = [wrap_signed(make_valid_txn()), signed[0].clone()];
+        assert!(validate_transaction_group(&between).is_err());
 
-        // Strict (pool-admission) mode must reject it, with go's text.
         let err = validate_transaction_group_strict(&signed).unwrap_err();
         let msg = err.to_string();
         assert!(
@@ -2926,8 +2803,7 @@ mod tests {
     }
 
     /// Strict mode must still accept a genuine standalone (ungrouped)
-    /// transaction — `Group == [0u8; 32]` is skipped by `for_each_group`
-    /// entirely, in both modes.
+    /// transaction, one with `Group == [0u8; 32]`.
     #[test]
     fn test_strict_standalone_txn_no_group_passes() {
         let txn = make_valid_txn();
@@ -3072,7 +2948,7 @@ mod tests {
         s2.group = *gid.as_bytes();
 
         // Submitting in the wrong order: the payload's *positional* order
-        // is what `for_each_group`/`compute_group_id` re-derives the hash
+        // is what `compute_group_id` re-derives the hash
         // from, so [s2, s1] recomputes a different digest than the stamped
         // `gid` -- a mismatch, matching go's rejection of
         // `BroadcastTransactionGroup([]SignedTxn{stx2, stx1})`.
@@ -3301,78 +3177,6 @@ mod tests {
     #[test]
     fn test_max_txn_bytes_unknown_version_fails() {
         assert!(max_txn_bytes_per_block("v99").is_err());
-    }
-
-    // ── Feature detection tests ───────────────────────────────────
-
-    #[test]
-    fn test_has_payset_commit_merkle_v25_false() {
-        // v25 is index 18, below V26_START_INDEX (19)
-        assert!(!has_payset_commit_merkle(
-            "https://github.com/algorandfoundation/specs/tree/bea19289bf41217d2c0af30522fa222ef1366466"
-        ));
-    }
-
-    #[test]
-    fn test_has_payset_commit_merkle_v26_true() {
-        assert!(has_payset_commit_merkle(
-            "https://github.com/algorandfoundation/specs/tree/ac2255d586c4474d4ebcf3809acccb59b7ef34ff"
-        ));
-    }
-
-    #[test]
-    fn test_has_payset_commit_merkle_future_true() {
-        assert!(has_payset_commit_merkle("future"));
-    }
-
-    #[test]
-    fn test_has_payset_commit_merkle_unknown_false() {
-        assert!(!has_payset_commit_merkle("v99"));
-    }
-
-    #[test]
-    fn test_has_txn256_v33_false() {
-        // v33 is index 26, below V34_START_INDEX (27)
-        assert!(!has_txn256(
-            "https://github.com/algorandfoundation/specs/tree/830a4e673148498cc7230a0d1ba1ed0a5471acc6"
-        ));
-    }
-
-    #[test]
-    fn test_has_txn256_v34_true() {
-        assert!(has_txn256(
-            "https://github.com/algorandfoundation/specs/tree/2dd5435993f6f6d65691140f592ebca5ef19ffbd"
-        ));
-    }
-
-    #[test]
-    fn test_has_txn256_future_true() {
-        assert!(has_txn256("future"));
-    }
-
-    #[test]
-    fn test_has_txn512_v40_false() {
-        // v40 is index 33, below V41_START_INDEX (34)
-        assert!(!has_txn512(
-            "https://github.com/algorandfoundation/specs/tree/236dcc18c9c507d794813ab768e467ea42d1b4d9"
-        ));
-    }
-
-    #[test]
-    fn test_has_txn512_v41_true() {
-        assert!(has_txn512(
-            "https://github.com/algorandfoundation/specs/tree/953304de35264fc3ef91bcd05c123242015eeaed"
-        ));
-    }
-
-    #[test]
-    fn test_has_txn512_future_true() {
-        assert!(has_txn512("future"));
-    }
-
-    #[test]
-    fn test_has_txn512_unknown_false() {
-        assert!(!has_txn512("v99"));
     }
 
     // ── Application-call well-formedness (issue #675) ────────────

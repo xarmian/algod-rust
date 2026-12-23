@@ -661,6 +661,37 @@ pub fn old_validate_transaction_wellformed(
     Ok(())
 }
 
+/// Calls `f` with the members of each group ID, wherever they stand.
+fn for_each_group<F>(txns: &[SignedTransaction], mut f: F) -> Result<(), AlgoError>
+where
+    F: FnMut(&[&SignedTransaction]) -> Result<(), AlgoError>,
+{
+    use std::collections::HashMap;
+
+    // Collect indices by group ID, preserving insertion order via Vec.
+    let mut groups: HashMap<&[u8], Vec<&SignedTransaction>> = HashMap::new();
+    // Track insertion order so results are deterministic.
+    let mut order: Vec<&[u8]> = Vec::new();
+
+    for stx in txns {
+        if stx.txn.group == [0u8; 32] {
+            continue;
+        }
+        let grp: &[u8] = stx.txn.group.as_ref();
+        let entry = groups.entry(grp).or_insert_with(|| {
+            order.push(grp);
+            Vec::new()
+        });
+        entry.push(stx);
+    }
+
+    for grp_key in &order {
+        let members = &groups[grp_key];
+        f(members)?;
+    }
+    Ok(())
+}
+
 pub fn old_validate_transaction_group_inner(
     txns: &[SignedTransaction],
     strict: bool,
@@ -1174,7 +1205,11 @@ fn is_duplicate_delta<T>(new: &Result<T, AlgoError>) -> bool {
 }
 
 fn group_verdicts_agree(group: &[SignedTransaction], what: &str) {
-    let old_len = old_validate_transaction_group_inner(group, false);
+    // go's `PaysetGroups`: a group is a run of one ID, so the old check, which
+    // gathered the members of an ID from everywhere, is asked run by run.
+    let old_len = group
+        .chunk_by(|a, b| a.txn.group == b.txn.group)
+        .try_for_each(|run| old_validate_transaction_group_inner(run, true));
     let new_len = validate_transaction_group(group);
     if is_duplicate_delta(&new_len) {
         assert!(new_len.is_err() && is_duplicate_delta(&validate_transaction_group_strict(group)));
@@ -1183,7 +1218,7 @@ fn group_verdicts_agree(group: &[SignedTransaction], what: &str) {
     assert_eq!(
         verdict(&old_len),
         verdict(&new_len),
-        "{what}: lenient verdict differs (old {:?}, new {:?}) for a group of {}",
+        "{what}: payset verdict differs (old {:?}, new {:?}) for a group of {}",
         old_len,
         new_len,
         group.len()
@@ -1324,7 +1359,7 @@ fn verdicts_match_the_old_validators_on_every_corpus_block() {
                     block.round.0
                 );
             }
-            let old = old_validate_transaction_group_inner(&block.payset, false);
+            let old = old_validate_transaction_group_inner(&block.payset, true);
             let new = validate_transaction_group(&block.payset);
             assert_eq!(
                 verdict(&old),

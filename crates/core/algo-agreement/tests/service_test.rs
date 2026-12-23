@@ -355,7 +355,7 @@ fn pool_unfinished_block_ineligible_clears_payout() {
 
 #[test]
 fn block_validator_bridge_accepts_valid_block() {
-    let block = Block {
+    let mut block = Block {
         round: Round(1),
         timestamp: 100,
         genesis_id: "test-v1".into(),
@@ -363,6 +363,9 @@ fn block_validator_bridge_accepts_valid_block() {
         current_protocol: "future".into(),
         ..Default::default()
     };
+    algo_validate::payset_commit(&block, None)
+        .unwrap()
+        .store(&mut block);
     let validator = BlockValidatorBridge::new("test-v1".into(), [0xAA; 32], Some(90));
     let result = validator.validate(&block);
     assert!(
@@ -415,7 +418,7 @@ fn block_validator_bridge_rejects_bad_protocol() {
 fn block_validator_bridge_set_prev_timestamp() {
     let validator = BlockValidatorBridge::new("test-v1".into(), [0xAA; 32], None);
     // Without a previous timestamp, a block with timestamp=100 should be accepted.
-    let block = Block {
+    let mut block = Block {
         round: Round(1),
         timestamp: 100,
         genesis_id: "test-v1".into(),
@@ -423,6 +426,9 @@ fn block_validator_bridge_set_prev_timestamp() {
         current_protocol: "future".into(),
         ..Default::default()
     };
+    algo_validate::payset_commit(&block, None)
+        .unwrap()
+        .store(&mut block);
     let r1 = validator.validate(&block);
     assert!(
         r1.is_ok(),

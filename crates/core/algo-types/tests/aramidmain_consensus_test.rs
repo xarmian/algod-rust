@@ -37,13 +37,9 @@ const BUNDLE: &str = include_str!("../../../../bin/algod-rust/consensus/aramidma
 const GO: &str = include_str!("fixtures/aramidmain/go_v5.1.2.json");
 
 /// Fields go-algorand's own struct no longer has (removed once permanently
-/// on, so go ignores them while decoding this file) or that algod-rust treats
-/// as unconditionally on (`ApplyData`, `TxnCounter` exist in go v5.0.4 but are
-/// on in every protocol this node targets). The aramidmain protocols must set
+/// on, so go ignores them while decoding this file). The aramidmain protocols must set
 /// each of them to `true`/zero so ignoring them is behaviour-preserving.
-const GO_REMOVED_OR_ALWAYS_ON: &[&str] = &[
-    "ApplyData",
-    "TxnCounter",
+const GO_REMOVED: &[&str] = &[
     "EnableAccountDataResourceSeparation",
     "EnableBatchVerification",
     "EnableExtraPagesOnAppUpdate",
@@ -70,7 +66,7 @@ fn every_aramidmain_field_is_modelled_or_permanently_on() {
             if known.contains(k) {
                 continue;
             }
-            if GO_REMOVED_OR_ALWAYS_ON.contains(&k.as_str()) {
+            if GO_REMOVED.contains(&k.as_str()) {
                 let ok = matches!(v, serde_json::Value::Bool(true)) || v.as_u64() == Some(0);
                 assert!(ok, "{proto}: {k}={v} is ignored but not on/zero");
             } else {

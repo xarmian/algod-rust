@@ -39,7 +39,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use algo_agreement::{AgreementError, BlockValidator, StubBlockValidator};
-use algo_ledger::proposal_validator::PayoutCheckingValidator;
+use algo_ledger::proposal_validator::LedgerValidator;
 use algo_ledger::sqlite::SqliteLedger;
 use algo_ledger::{LedgerState, LedgerStore};
 use algo_types::{AccountData, AccountStatus, Address, Block};
@@ -199,7 +199,7 @@ fn replay_apply_accepts_like_go_add_block() {
 fn proposal_validator_rejects_like_go_validate() {
     let o = load_oracle();
     let ledger = Arc::new(Mutex::new(sqlite(&o)));
-    let validator = PayoutCheckingValidator::new(StubBlockValidator::accepting(), ledger.clone());
+    let validator = LedgerValidator::new(StubBlockValidator::accepting(), ledger.clone());
     for sc in &o.scenarios {
         let err = validator
             .validate(&block(&sc.block))
@@ -216,7 +216,7 @@ fn proposal_validator_rejects_like_go_validate() {
 }
 
 /// The validator exactly as `participate.rs` wires it for agreement
-/// (`algo_ledger::agreement_block_validator_with_cache`, a `PayoutCheckingValidator`
+/// (`algo_ledger::agreement_block_validator_with_cache`, a `LedgerValidator`
 /// around the `BlockValidatorBridge`). It includes the in-group lease conflict
 /// (#2129), which no stateless check rejects. The go-signed blocks
 /// pass the stateless checks, then go's `checkDup` rejects them.
@@ -341,7 +341,7 @@ fn proposal_check_rejects_a_dead_transaction_with_go_alive_text() {
     assert!(expected.contains("dead"), "{expected}");
 
     let ledger = Arc::new(Mutex::new(sqlite(&o)));
-    let validator = PayoutCheckingValidator::new(StubBlockValidator::accepting(), ledger);
+    let validator = LedgerValidator::new(StubBlockValidator::accepting(), ledger);
     match validator.validate(&candidate).map(|_| ()) {
         Err(AgreementError::ValidationFailed(message)) => assert_eq!(message, expected),
         other => panic!("expected go's Alive verdict, got {other:?}"),
@@ -422,7 +422,7 @@ fn proposal_check_and_generation_run_the_authorizer_like_go() {
     l.set_account(&sender, acct);
     let ledger = Arc::new(Mutex::new(l));
 
-    let validator = PayoutCheckingValidator::new(StubBlockValidator::accepting(), ledger.clone());
+    let validator = LedgerValidator::new(StubBlockValidator::accepting(), ledger.clone());
     match validator.validate(&candidate).map(|_| ()) {
         Err(AgreementError::ValidationFailed(message)) => assert_eq!(message, expected),
         other => panic!("proposal check: expected go's authorizer verdict, got {other:?}"),
@@ -700,96 +700,6 @@ fn sqlite_span_behind_the_shared_cache_ignores_discarded_rounds() {
     l.rollback_block().expect("rollback span");
 }
 
-/// go's `Alive` / `checkDup` judge the whole payset whatever the execution
-/// does: a proposal whose first transaction cannot be evaluated here (an
-/// overspend, a no-verdict) and whose second replays a committed txid is
-/// still rejected with go's `checkDup` text, on the overlay check and on the
-/// locked scratch check; a ledger busy past the budget never stalls the
-/// validator (issue #2127).
-#[test]
-fn checkdup_verdict_survives_an_unevaluable_earlier_transaction() {
-    use algo_ledger::shadow_execute::{scratch_proposal_check, ProposalCheck, ViolationKind};
-    use std::time::Duration;
-
-    let o = load_oracle();
-    let sc = scenario(&o, "committed_txid");
-    let mut candidate = block(&sc.block);
-    let mut overspend = candidate.payset[0].clone();
-    overspend.txn.note = serde_bytes::ByteBuf::from(b"overspend".to_vec());
-    overspend.txn.amount = u64::MAX / 2;
-    candidate.payset.insert(0, overspend);
-
-    // The overspend alone is only a no-verdict: the payset cannot run here.
-    let mut alone = candidate.clone();
-    alone.payset.truncate(1);
-    let mut l = sqlite(&o);
-    assert!(
-        matches!(
-            scratch_proposal_check(&mut l, &alone),
-            ProposalCheck::NoVerdict { .. }
-        ),
-        "the overspend is not a prologue verdict"
-    );
-
-    // Locked scratch check.
-    assert_eq!(
-        scratch_proposal_check(&mut l, &candidate),
-        ProposalCheck::Violation {
-            kind: ViolationKind::Transaction,
-            message: sc.validate_error.clone(),
-        }
-    );
-    assert_eq!(l.current_round().0, 1);
-
-    // Overlay check, through the validator.
-    let ledger = Arc::new(Mutex::new(l));
-    let validator = PayoutCheckingValidator::new(StubBlockValidator::accepting(), ledger.clone());
-    match validator.validate(&candidate).map(|_| ()) {
-        Err(AgreementError::ValidationFailed(message)) => assert_eq!(message, sc.validate_error),
-        other => panic!("overlay check: expected go's checkDup verdict, got {other:?}"),
-    }
-
-    // A ledger busy for the whole budget: the fallback pre-pass never waits
-    // for the mutex (agreement must not stall), so the validator returns
-    // within the budget on the stateless verdict.
-    let budget = Duration::from_millis(30);
-    let validator = PayoutCheckingValidator::with_budget(
-        StubBlockValidator::accepting(),
-        ledger.clone(),
-        budget,
-    );
-    let hold = Duration::from_millis(1500);
-    let (held_tx, held_rx) = std::sync::mpsc::channel();
-    let holder = {
-        let ledger = ledger.clone();
-        std::thread::spawn(move || {
-            let _guard = ledger.lock().unwrap();
-            held_tx.send(()).unwrap();
-            std::thread::sleep(hold);
-        })
-    };
-    held_rx.recv().unwrap();
-    let started = std::time::Instant::now();
-    validator
-        .validate(&candidate)
-        .map(|_| ())
-        .expect("busy ledger: no verdict, the stateless verdict stands");
-    let took = started.elapsed();
-    assert!(
-        took < hold / 2,
-        "the validator waited for the busy ledger ({took:?})"
-    );
-    holder.join().unwrap();
-
-    // Free again: the proposal is judged and rejected.
-    let validator =
-        PayoutCheckingValidator::with_budget(StubBlockValidator::accepting(), ledger, budget);
-    match validator.validate(&candidate).map(|_| ()) {
-        Err(AgreementError::ValidationFailed(message)) => assert_eq!(message, sc.validate_error),
-        other => panic!("free ledger: expected go's checkDup verdict, got {other:?}"),
-    }
-}
-
 /// Issue #2129: go has no stateless group-lease rule. `validate_block` (the
 /// stateless validator behind the offline `replay`/`bench` commands, which
 /// stand in for go's `AddBlock` that never runs `checkDup`) accepts the block
@@ -894,214 +804,6 @@ fn group_evaluation_matches_go_pool_admission() {
     }
 }
 
-/// The scenarios whose conflict lies inside the block itself: in one group
-/// (issue #2129) and across two groups.
-const IN_BLOCK_CONFLICTS: [&str; 2] = ["in_group_lease_conflict", "in_block_lease_conflict"];
-
-fn expect_go_rejection<V: BlockValidator>(validator: &V, o: &Oracle, candidate: &Block, why: &str) {
-    for name in IN_BLOCK_CONFLICTS {
-        let sc = scenario(o, name);
-        let mut candidate = candidate.clone();
-        candidate.payset = block(&sc.block).payset;
-        match validator.validate(&candidate).map(|_| ()) {
-            Err(AgreementError::ValidationFailed(message)) => {
-                assert_eq!(message, sc.validate_error, "{why}: {name}")
-            }
-            other => panic!("{why}: {name}: expected go's checkDup verdict, got {other:?}"),
-        }
-    }
-}
-
-/// Issue #2129: with the stateless group-lease rule gone, an in-block
-/// lease conflict (in a group or across groups) must still be rejected before
-/// the vote in EVERY case where the stateful proposal check reaches no
-/// verdict. The block's own duplicates need no ledger, so the last-resort
-/// pre-pass judges them with go's text. Cases: the ledger busy for the whole
-/// budget, behind the proposal, poisoned, the scratch evaluation
-/// unavailable, and a payset member not evaluable here.
-#[test]
-fn in_block_lease_conflict_is_rejected_when_the_proposal_check_has_no_verdict() {
-    use algo_ledger::shadow_execute::test_hooks;
-    use std::time::Duration;
-
-    let o = load_oracle();
-    let base = block(&scenario(&o, "in_group_lease_conflict").block);
-    let budget = Duration::from_millis(30);
-    let make = |ledger: &Arc<Mutex<SqliteLedger>>| {
-        PayoutCheckingValidator::with_budget(
-            StubBlockValidator::accepting(),
-            ledger.clone(),
-            budget,
-        )
-    };
-
-    // Control: with a free ledger the full check judges it.
-    let ledger = Arc::new(Mutex::new(sqlite(&o)));
-    expect_go_rejection(&make(&ledger), &o, &base, "free ledger");
-
-    // Busy for the whole budget (and the pre-pass's try_lock): no ledger.
-    let hold = Duration::from_millis(1500);
-    let (held_tx, held_rx) = std::sync::mpsc::channel();
-    let holder = {
-        let ledger = ledger.clone();
-        std::thread::spawn(move || {
-            let _guard = ledger.lock().unwrap();
-            held_tx.send(()).unwrap();
-            std::thread::sleep(hold);
-        })
-    };
-    held_rx.recv().unwrap();
-    let started = std::time::Instant::now();
-    expect_go_rejection(&make(&ledger), &o, &base, "busy ledger");
-    assert!(
-        started.elapsed() < hold / 2,
-        "never waits for a busy ledger"
-    );
-    holder.join().unwrap();
-
-    // Behind the proposal: the ledger is at round 1, the proposal is for 5.
-    let mut stale = base.clone();
-    stale.round = algo_types::Round(5);
-    expect_go_rejection(&make(&ledger), &o, &stale, "stale ledger");
-
-    // Poisoned ledger lock.
-    let poisoned = Arc::new(Mutex::new(sqlite(&o)));
-    {
-        let l = poisoned.clone();
-        let _ = std::thread::spawn(move || {
-            let _guard = l.lock().unwrap();
-            panic!("poison the ledger lock");
-        })
-        .join();
-    }
-    assert!(poisoned.is_poisoned());
-    expect_go_rejection(&make(&poisoned), &o, &base, "poisoned ledger");
-
-    // Scratch evaluation unavailable (transient failure on every attempt).
-    test_hooks::inject_failure_over_payset_len(Some(0));
-    let ledger = Arc::new(Mutex::new(sqlite(&o)));
-    expect_go_rejection(&make(&ledger), &o, &base, "scratch unavailable");
-    test_hooks::inject_failure_over_payset_len(None);
-
-    // A payset member that cannot be evaluated here comes first.
-    let mut overspend = base.payset[0].clone();
-    overspend.txn.note = serde_bytes::ByteBuf::from(b"overspend".to_vec());
-    overspend.txn.amount = u64::MAX / 2;
-    overspend.txn.group = [0u8; 32];
-    overspend.txn.lease = [0u8; 32];
-    let mut unevaluable = base.clone();
-    unevaluable.payset.insert(0, overspend.clone());
-    let ledger = Arc::new(Mutex::new(sqlite(&o)));
-    for name in IN_BLOCK_CONFLICTS {
-        let sc = scenario(&o, name);
-        let mut c = unevaluable.clone();
-        c.payset.truncate(1);
-        c.payset.extend(block(&sc.block).payset);
-        match make(&ledger).validate(&c).map(|_| ()) {
-            Err(AgreementError::ValidationFailed(m)) => assert_eq!(m, sc.validate_error, "{name}"),
-            other => panic!("unevaluable member: {name}: {other:?}"),
-        }
-        // ...also with the ledger busy.
-        let (held_tx, held_rx) = std::sync::mpsc::channel();
-        let holder = {
-            let ledger = ledger.clone();
-            std::thread::spawn(move || {
-                let _guard = ledger.lock().unwrap();
-                held_tx.send(()).unwrap();
-                std::thread::sleep(Duration::from_millis(300));
-            })
-        };
-        held_rx.recv().unwrap();
-        match make(&ledger).validate(&c).map(|_| ()) {
-            Err(AgreementError::ValidationFailed(m)) => assert_eq!(m, sc.validate_error, "{name}"),
-            other => panic!("unevaluable member, busy ledger: {name}: {other:?}"),
-        }
-        holder.join().unwrap();
-    }
-}
-
-/// Residual window of the no-verdict fallback, as before #2129: a conflict
-/// with the COMMITTED ledger (a replayed txid, a live lease) needs the
-/// ledger, so with the ledger unavailable the proposal is accepted on the
-/// stateless verdict. The block's own duplicates do not (test above), and the
-/// distinct-lease control is not rejected by the block-only pre-pass.
-#[test]
-fn block_dups_prepass_judges_only_the_blocks_own_duplicates() {
-    use algo_ledger::check_dup::{block_dups_prepass, Prepass};
-
-    let o = load_oracle();
-    for name in IN_BLOCK_CONFLICTS {
-        let sc = scenario(&o, name);
-        assert_eq!(
-            block_dups_prepass(&block(&sc.block)),
-            Prepass::Violation(sc.validate_error.clone()),
-            "{name}"
-        );
-    }
-    for name in ["committed_txid", "cross_block_lease_conflict"] {
-        assert_eq!(
-            block_dups_prepass(&block(&scenario(&o, name).block)),
-            Prepass::Clean,
-            "{name}: needs the committed ledger"
-        );
-    }
-    assert_eq!(
-        block_dups_prepass(&block(&o.control_distinct_leases.block)),
-        Prepass::Clean
-    );
-}
-
-/// "Could not run" is told apart from "checked and clean" (issue #2129), for
-/// both pre-passes: an unknown protocol and a payset that is not in
-/// stripped form say nothing about the block.
-#[test]
-fn prepasses_report_could_not_run_instead_of_clean() {
-    use algo_ledger::check_dup::{block_dups_prepass, prologue_prepass, Prepass};
-
-    let o = load_oracle();
-    let ledger = sqlite(&o);
-    let good = block(&scenario(&o, "in_group_lease_conflict").block);
-
-    let mut unknown = good.clone();
-    unknown.current_protocol = "no-such-protocol".into();
-    for (name, verdict) in [
-        ("block-only", block_dups_prepass(&unknown)),
-        ("ledger-backed", prologue_prepass(&ledger, &unknown)),
-    ] {
-        match verdict {
-            Prepass::CouldNotRun(reason) => {
-                assert!(reason.contains("unknown protocol"), "{name}: {reason}")
-            }
-            other => panic!("{name}: {other:?}"),
-        }
-    }
-
-    // A payset member still carrying its genesis id/hash is not in the
-    // block's stripped form.
-    let mut unstripped = good.clone();
-    unstripped.payset[0].txn.genesis_id = o.genesis_id.clone();
-    unstripped.payset[0].txn.genesis_hash = b64(&o.genesis_hash).try_into().expect("hash");
-    for (name, verdict) in [
-        ("block-only", block_dups_prepass(&unstripped)),
-        ("ledger-backed", prologue_prepass(&ledger, &unstripped)),
-    ] {
-        assert!(
-            matches!(verdict, Prepass::CouldNotRun(_)),
-            "{name}: {verdict:?}"
-        );
-    }
-
-    // The ledger-backed pre-pass judges the same conflict, with the same text.
-    assert_eq!(
-        prologue_prepass(&ledger, &good),
-        Prepass::Violation(
-            scenario(&o, "in_group_lease_conflict")
-                .validate_error
-                .clone()
-        )
-    );
-}
-
 /// The block-generation scratch passes take the pool's txids
 /// (`evaluate_payset_with_txids`): `checkDup` uses the supplied ids instead of
 /// hashing the payset again (issue #2132). Observable through the txtail
@@ -1154,73 +856,4 @@ fn evaluate_payset_uses_the_supplied_txids_instead_of_rehashing() {
         Err(ScratchFailure::Other(e)) => assert!(e.to_string().contains("checkDup:"), "{e}"),
         other => panic!("a short txid list must be refused: {other:?}"),
     }
-}
-
-/// The proposal check's pre-pass starts from the failed execution's ledger
-/// half (issue #2134): the txids are not hashed again and the txtail's
-/// confirmed set is not loaded again. Verdicts are unchanged.
-#[test]
-fn the_prepass_reuses_the_executions_txids_and_confirmed_set() {
-    use algo_ledger::check_dup::{prologue_prepass_reusing, LedgerDups, Prepass};
-    use algo_ledger::shadow_execute::{scratch_proposal_check, ProposalCheck, ViolationKind};
-
-    let o = load_oracle();
-    let sc = scenario(&o, "committed_txid");
-    let mut candidate = block(&sc.block);
-    let mut overspend = candidate.payset[0].clone();
-    overspend.txn.note = serde_bytes::ByteBuf::from(b"overspend".to_vec());
-    overspend.txn.amount = u64::MAX / 2;
-    candidate.payset.insert(0, overspend);
-
-    let l = sqlite(&o);
-    // A reuse for another round is ignored: the ledger half is rebuilt.
-    let other_round = LedgerDups::new(candidate.round.0 + 1, Vec::new());
-    assert_eq!(
-        prologue_prepass_reusing(&l, &candidate, Some(other_round)),
-        Prepass::Violation(sc.validate_error.clone())
-    );
-
-    // Locked check: the execution hashes the payset and loads the confirmed
-    // set once; the pre-pass that follows its no-verdict reuses both (one
-    // hash run and one load, not two; the hash count is per thread).
-    let mut l = sqlite(&o);
-    let before = l.confirmed_txid_loads();
-    let hashes_before = algo_codec::payset_txid_hash_runs();
-    assert_eq!(
-        scratch_proposal_check(&mut l, &candidate),
-        ProposalCheck::Violation {
-            kind: ViolationKind::Transaction,
-            message: sc.validate_error.clone(),
-        }
-    );
-    assert_eq!(
-        l.confirmed_txid_loads() - before,
-        1,
-        "the pre-pass queried the txtail again"
-    );
-    assert_eq!(
-        algo_codec::payset_txid_hash_runs() - hashes_before,
-        1,
-        "the pre-pass hashed the payset again"
-    );
-
-    // Overlay check, through the validator.
-    let ledger = Arc::new(Mutex::new(l));
-    let before = ledger.lock().unwrap().confirmed_txid_loads();
-    let hashes_before = algo_codec::payset_txid_hash_runs();
-    let validator = PayoutCheckingValidator::new(StubBlockValidator::accepting(), ledger.clone());
-    match validator.validate(&candidate).map(|_| ()) {
-        Err(AgreementError::ValidationFailed(message)) => assert_eq!(message, sc.validate_error),
-        other => panic!("overlay check: expected go's checkDup verdict, got {other:?}"),
-    }
-    assert_eq!(
-        ledger.lock().unwrap().confirmed_txid_loads() - before,
-        1,
-        "the overlay pre-pass queried the txtail again"
-    );
-    assert_eq!(
-        algo_codec::payset_txid_hash_runs() - hashes_before,
-        1,
-        "the overlay pre-pass hashed the payset again"
-    );
 }
