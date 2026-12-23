@@ -7077,7 +7077,15 @@ macro_rules! archive_sql {
                 " (rnd, proto, hdrdata, blkdata) VALUES (?1, ?2, ?3, ?4)"
             ),
             cert: concat!("UPDATE ", $table, " SET certdata = ?2 WHERE rnd = ?1"),
-            prune: concat!("DELETE FROM ", $table, " WHERE rnd < ?1"),
+            // go's `maxDeletionBatchSize`: a node that was archival gets rid of
+            // its old blocks in steps.
+            prune: concat!(
+                "DELETE FROM ",
+                $table,
+                " WHERE rnd < min(?1, (SELECT min(rnd) + 10000 FROM ",
+                $table,
+                "))"
+            ),
             delete_row: concat!("DELETE FROM ", $table, " WHERE rnd = ?1"),
             exists: concat!("SELECT EXISTS(SELECT 1 FROM ", $table, " WHERE rnd = ?1)"),
         }
@@ -7320,9 +7328,18 @@ impl PendingArchive {
 
     /// Apply the buffered writes, in the order they were issued, with the
     /// statements `put_block`, `put_block_cert` and `forget_before` run
-    /// outside a span.
+    /// outside a span. A prune that a later one covers is left out: every one
+    /// is a step of at most 10,000 blocks, and go takes one step a commit.
     fn write_to(&self, conn: &Connection, sql: &ArchiveSql) -> rusqlite::Result<()> {
-        for op in &self.ops {
+        let mut prunes = Vec::new();
+        for (i, op) in self.ops.iter().enumerate().rev() {
+            if let ArchiveOp::Prune { below } = op {
+                if prunes.last().is_none_or(|&(_, covered)| *below > covered) {
+                    prunes.push((i, *below));
+                }
+            }
+        }
+        for (i, op) in self.ops.iter().enumerate() {
             match op {
                 ArchiveOp::Block {
                     round,
@@ -7344,7 +7361,10 @@ impl PendingArchive {
                         .execute(params![round, cert])?;
                 }
                 ArchiveOp::Prune { below } => {
-                    conn.prepare_cached(sql.prune)?.execute(params![below])?;
+                    if prunes.last().is_some_and(|&(next, _)| next == i) {
+                        prunes.pop();
+                        conn.prepare_cached(sql.prune)?.execute(params![below])?;
+                    }
                 }
             }
         }
@@ -9397,10 +9417,7 @@ impl LedgerStore for SqliteLedger {
             // DIVERGENCE DIV-011: staged writes go first, in order.
             self.drain_staged_archive()?;
             self.conn
-                .execute_cached(
-                    "DELETE FROM blockdb.blocks WHERE rnd < ?1",
-                    params![round as i64],
-                )
+                .execute_cached(ARCHIVE_SQL_MAIN.prune, params![round as i64])
                 .map_err(|e| AlgoError::Ledger {
                     message: format!("forget_before blocks error: {e}"),
                 })?;
@@ -14793,6 +14810,72 @@ mod tests {
         for rnd in 6..=10u64 {
             assert!(ledger.get_block_data(rnd).unwrap().is_some());
             assert!(ledger.get_txtail(rnd).unwrap().is_some());
+        }
+    }
+
+    /// go's `TestBlockQueueSyncerDeletion`: of 15,000 blocks that nothing needs
+    /// a commit deletes 10,000, whatever it finds to do in the span.
+    #[test]
+    fn old_blocks_are_deleted_in_steps_as_in_go() {
+        const LAST: u64 = 15_001;
+        for in_span in [false, true] {
+            // what is forgotten below, and the oldest block then
+            for steps in [
+                [(5_001, 5_001), (LAST, LAST)],
+                [(LAST, 10_001), (LAST, LAST)],
+            ] {
+                let mut ledger = SqliteLedger::open_in_memory().unwrap();
+                ledger.begin_block().unwrap();
+                for rnd in 1..=LAST {
+                    ledger.put_block(rnd, "v41", &[1], &[1]).unwrap();
+                }
+                ledger.set_current_round(Round(LAST));
+                ledger.commit_block().unwrap();
+                for (below, oldest) in steps {
+                    if in_span {
+                        // several blocks can end in one commit
+                        ledger.begin_block().unwrap();
+                        ledger.forget_before(below - 1).unwrap();
+                        ledger.forget_before(below).unwrap();
+                        ledger.commit_block().unwrap();
+                    } else {
+                        ledger.forget_before(below).unwrap();
+                    }
+                    let first = (1..=LAST).find(|r| ledger.get_block_data(*r).unwrap().is_some());
+                    assert_eq!(first, Some(oldest), "below {below}, in a span: {in_span}");
+                }
+            }
+        }
+    }
+
+    /// go's `TestLedgerTxTailCachedBlockHeaders`: a ledger that is not archival
+    /// has the header of every round that a transaction can still name.
+    #[test]
+    fn the_headers_of_the_last_thousand_rounds_are_there() {
+        let mut ledger = SqliteLedger::open_in_memory().unwrap();
+        let pool = Address([7; 32]);
+        ledger.set_rewards_pool(pool);
+        ledger.set_account(
+            &pool,
+            AccountData {
+                micro_algos: 1_000_000,
+                ..Default::default()
+            },
+        );
+        let mut block = algo_types::Block {
+            rewards_pool: pool,
+            current_protocol: algo_types::consensus::CONSENSUS_FUTURE.to_string(),
+            ..Default::default()
+        };
+        const LAST: u64 = 2000;
+        for r in 1..=LAST {
+            block.round = Round(r);
+            crate::apply_block(&mut ledger, &block).unwrap();
+        }
+        for r in 1..=LAST {
+            let header = ledger.get_block_header(r).unwrap();
+            let there = header.map(|h| h.round.0);
+            assert_eq!(there, (r >= LAST - 1000).then_some(r), "round {r}");
         }
     }
 
