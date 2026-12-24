@@ -33,7 +33,7 @@ pub use catchpoint_download::{CatchpointDownloadConfig, CatchpointDownloader, Do
 pub use client::{AlgodClient, ClientConfig};
 pub use gossip_block_source::{
     cannot_decode_block, decode_block_cert, CatchupFetchPass, GossipBlockSource,
-    GossipBlockSourceConfig, PassFetchError, PassPeers,
+    GossipBlockSourceConfig, PassFetchError, PassFetchOutcome, PassPeers,
 };
 pub use http_block_fetcher::{
     block_path, fetch_block_over_stream, HttpBlockFetchError, HttpBlockFetcher,

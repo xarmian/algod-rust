@@ -815,8 +815,9 @@ config switch were added: a byte bound would need the size of a block that is
 still being fetched (unknown until it arrives), and a new `config.json` field
 would be algod-rust-only configuration for a case `CatchupParallelBlocks`
 already controls (it scales the window; `1` is strictly serial). The work
-discarded when an invalid round stops the pass grows by the same number of
-blocks.
+discarded when a round stops the pass grows by the same number of blocks. (A
+block that fails its checks does not stop it: as in go, the peer is ranked down
+and the round is fetched again, up to `catchupRetryLimit` requests; #2947.)
 
 **Wire / consensus impact.** None: the same rounds are requested and every
 block is authenticated and applied in round order exactly as before.

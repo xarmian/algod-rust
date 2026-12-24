@@ -35,6 +35,7 @@
 //!    `blockData` + `certData` bytes.
 //! 4. Decode each payload from msgpack into `Block` and cert `Value`.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -50,8 +51,9 @@ use algo_network::block_fetcher::{
 };
 use algo_network::gossip_node::UnicastPeer;
 use algo_network::peer_ranker::{
-    create_peer_selector, ClassBasedPeerSelector, PeerClassKind, PeerSelector, PeersRetriever,
-    PEER_RANK_DOWNLOAD_FAILED, PEER_RANK_NO_BLOCK_FOR_ROUND,
+    create_peer_selector, ClassBasedPeerSelector, PeerClassKind, PeerSelector, PeerSelectorPeer,
+    PeersRetriever, PEER_RANK_DOWNLOAD_FAILED, PEER_RANK_INVALID_DOWNLOAD,
+    PEER_RANK_NO_BLOCK_FOR_ROUND,
 };
 use algo_network::tag::Tag;
 
@@ -520,6 +522,20 @@ pub enum PassFetchError {
     Failed(AlgoError),
 }
 
+/// What the answer of one attempt was worth, for [`CatchupFetchPass::report`]:
+/// go's ranks of `fetchAndWrite` (`catchup/service.go`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassFetchOutcome {
+    /// A good block: ranked by the duration of the download.
+    Valid,
+    /// `peerRankInvalidDownload`
+    Invalid,
+    /// `peerRankDownloadFailed`
+    Failed,
+    /// `peerRankNoBlockForRound`
+    NoBlock,
+}
+
 /// The peers one [`CatchupFetchPass`] attempt may pick from, by go's peer
 /// class: what `net.GetPeers(class)` returns on a WS node
 /// (`network/wsNetwork.go:531-575`), re-read on every attempt.
@@ -611,6 +627,9 @@ pub struct CatchupFetchPass {
     request_timeout: Duration,
     /// `None`: no HTTP fetch (the phonebook classes are never fed).
     http: Option<PassHttp>,
+    /// The peer of each round's last attempt and how long it took, until
+    /// [`Self::report`] ranks it.
+    asked: StdMutex<HashMap<Round, (PeerSelectorPeer, Duration)>>,
 }
 
 impl CatchupFetchPass {
@@ -625,6 +644,7 @@ impl CatchupFetchPass {
             selector,
             request_timeout,
             http: None,
+            asked: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -673,9 +693,33 @@ impl CatchupFetchPass {
             .await
     }
 
+    /// Rank the peer of the last attempt for `round`: go's
+    /// `peerSelector.rankPeer(psp, ..)`. go ranks a good download only once
+    /// the certificate has authenticated the block, which the caller knows
+    /// (issue #2947). Without an attempt to rank it does nothing.
+    pub fn report(&self, round: Round, outcome: PassFetchOutcome) {
+        let asked = self
+            .asked
+            .lock()
+            .expect("asked peers lock poisoned")
+            .remove(&round);
+        let Some((psp, elapsed)) = asked else {
+            return;
+        };
+        let mut selector = self.selector.lock().expect("peer selector lock poisoned");
+        let rank = match outcome {
+            // go: `peerDownloadDurationToRank` + `rankPeer` (`service.go:427-428`)
+            PassFetchOutcome::Valid => selector.peer_download_duration_to_rank(&psp, elapsed),
+            PassFetchOutcome::Invalid => PEER_RANK_INVALID_DOWNLOAD,
+            PassFetchOutcome::Failed => PEER_RANK_DOWNLOAD_FAILED,
+            PassFetchOutcome::NoBlock => PEER_RANK_NO_BLOCK_FOR_ROUND,
+        };
+        selector.rank_peer(&psp, rank);
+    }
+
     /// One attempt of go's `fetchAndWrite` loop for `round`: pick the
-    /// best-ranked peer of the first class that has one, ask it once and
-    /// rank it by the answer.
+    /// best-ranked peer of the first class that has one and ask it once.
+    /// [`Self::report`] ranks it.
     pub async fn fetch_block_from(
         &self,
         peers: PassPeers,
@@ -765,50 +809,22 @@ impl CatchupFetchPass {
                 fetch_over_http(http, &psp.peer_id, round).await
             }
         };
-        match result {
-            Ok(fetched) => {
-                // go: `peerDownloadDurationToRank` + `rankPeer` (`service.go:427-428`)
-                let mut selector = self.selector.lock().expect("peer selector lock poisoned");
-                let rank = selector.peer_download_duration_to_rank(&psp, started.elapsed());
-                selector.rank_peer(&psp, rank);
-                Ok(fetched)
+        self.asked
+            .lock()
+            .expect("asked peers lock poisoned")
+            .insert(round, (psp.clone(), started.elapsed()));
+        result.map_err(|PeerFetchFailure { error, .. }| {
+            if matches!(error, AlgoError::NotFound(_)) {
+                debug!("peer {} has no block for round {round}", psp.peer_id);
+                PassFetchError::NoBlockForRound(error)
+            } else {
+                warn!(
+                    "catchup block fetch for round {round} from peer {} failed: {error}",
+                    psp.peer_id
+                );
+                PassFetchError::Failed(error)
             }
-            Err(PeerFetchFailure { error, .. }) => {
-                // go: `failureRank := peerRankDownloadFailed`, or
-                // `peerRankNoBlockForRound` for a `noBlockForRoundError`
-                // (`service.go:356-359`); `rankPeer(psp, failureRank)` (`:376`).
-                // An undecodable or wrong-round block is a failed download.
-                let no_block = matches!(error, AlgoError::NotFound(_));
-                let rank = if no_block {
-                    PEER_RANK_NO_BLOCK_FOR_ROUND
-                } else {
-                    PEER_RANK_DOWNLOAD_FAILED
-                };
-                if no_block {
-                    debug!(
-                        round = %round,
-                        peer = %psp.peer_id,
-                        "peer has no block for the round"
-                    );
-                } else {
-                    warn!(
-                        round = %round,
-                        peer = %psp.peer_id,
-                        error = %error,
-                        "catchup block fetch failed, ranking peer down"
-                    );
-                }
-                self.selector
-                    .lock()
-                    .expect("peer selector lock poisoned")
-                    .rank_peer(&psp, rank);
-                Err(if no_block {
-                    PassFetchError::NoBlockForRound(error)
-                } else {
-                    PassFetchError::Failed(error)
-                })
-            }
-        }
+        })
     }
 }
 
@@ -1480,7 +1496,12 @@ mod tests {
         for _ in 0..500 {
             match pass.fetch_block(peers.to_vec(), Round(round)).await {
                 Err(PassFetchError::NoPeer) => return (attempts, true),
-                Err(PassFetchError::Failed(_)) | Err(PassFetchError::NoBlockForRound(_)) => {
+                Err(PassFetchError::Failed(_)) => {
+                    pass.report(Round(round), PassFetchOutcome::Failed);
+                    attempts += 1
+                }
+                Err(PassFetchError::NoBlockForRound(_)) => {
+                    pass.report(Round(round), PassFetchOutcome::NoBlock);
                     attempts += 1
                 }
                 Ok(_) => panic!("round {round} must not decode"),
@@ -1553,6 +1574,7 @@ mod tests {
             matches!(first, Err(PassFetchError::NoBlockForRound(_))),
             "one peer's not-available answer is go's noBlockForRoundError: {first:?}"
         );
+        pass.report(Round(9), PassFetchOutcome::NoBlock);
         let (attempts, no_peer) = drive_fetch_and_write(&pass, &peers, 9).await;
         assert!(no_peer);
         assert_eq!(attempts + 1, 4);
@@ -1660,6 +1682,7 @@ mod tests {
                 ),
                 "attempt {attempt} goes to the WS peer"
             );
+            pass.report(Round(round), PassFetchOutcome::Failed);
         }
         assert_eq!(ws.request_count(), 4);
         assert!(server.received_requests().await.unwrap().is_empty());
@@ -1705,6 +1728,7 @@ mod tests {
         };
         for _ in 0..4 {
             assert!(pass.fetch_block_from(peers(), Round(round)).await.is_err());
+            pass.report(Round(round), PassFetchOutcome::Failed);
         }
         assert_eq!(outgoing.request_count(), 4);
         assert_eq!(
@@ -1806,6 +1830,7 @@ mod tests {
         // three failures: the class is at its tolerance, still enabled
         for r in 11..=13u64 {
             assert!(failed(pass.fetch_block(peers.clone(), Round(r)).await));
+            pass.report(Round(r), PassFetchOutcome::Failed);
         }
         // a success takes one off: two more failures fit before the fourth
         let (resp, _) = pass
@@ -1813,10 +1838,40 @@ mod tests {
             .await
             .expect("served");
         assert_eq!(resp.block.round.0, 1);
-        assert!(failed(pass.fetch_block(peers.clone(), Round(14)).await));
-        assert!(failed(pass.fetch_block(peers.clone(), Round(15)).await));
+        pass.report(Round(1), PassFetchOutcome::Valid);
+        // reported twice: it is ranked once
+        pass.report(Round(1), PassFetchOutcome::Valid);
+        for r in 14..=15u64 {
+            assert!(failed(pass.fetch_block(peers.clone(), Round(r)).await));
+            pass.report(Round(r), PassFetchOutcome::Failed);
+        }
         assert!(matches!(
             pass.fetch_block(peers.clone(), Round(16)).await,
+            Err(PassFetchError::NoPeer)
+        ));
+        assert_eq!(peer.request_count(), 6);
+    }
+
+    /// Issue #2947: a block that decodes is no success yet. Refused by its
+    /// contents or its certificate it counts against the class like a failed
+    /// download (`peerRankInvalidDownload`).
+    #[tokio::test]
+    async fn invalid_blocks_end_the_pass_at_the_class_tolerance() {
+        let peer = Arc::new(
+            MockPeer::new("relay:4161")
+                .always_answering(make_block_msgpack(1), make_cert_msgpack_for_round(1)),
+        );
+        let peers = vec![peer.clone() as Arc<dyn UnicastPeer>];
+        let pass = CatchupFetchPass::new(Duration::from_secs(4));
+        use PassFetchOutcome::{Invalid, Valid};
+        for outcome in [Invalid, Invalid, Invalid, Valid, Invalid, Invalid] {
+            pass.fetch_block(peers.clone(), Round(1))
+                .await
+                .expect("the class is within its tolerance");
+            pass.report(Round(1), outcome);
+        }
+        assert!(matches!(
+            pass.fetch_block(peers.clone(), Round(1)).await,
             Err(PassFetchError::NoPeer)
         ));
         assert_eq!(peer.request_count(), 6);
