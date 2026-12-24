@@ -216,83 +216,6 @@ pub fn decode_logic_sig_args(encoded: &[u8]) -> Result<Vec<Option<Vec<u8>>>, Log
     Ok(args)
 }
 
-#[cfg(test)]
-mod logic_sig_args_tests {
-    use super::*;
-
-    fn some(v: &[u8]) -> Option<Vec<u8>> {
-        Some(v.to_vec())
-    }
-
-    /// go's `TestLogicSigArgsRoundTrip`.
-    #[test]
-    fn round_trips_and_no_arguments_are_no_bytes() {
-        for args in [
-            vec![some(&[])],
-            vec![some(&[1])],
-            vec![some(&[1, 2, 3]), some(&[]), some(&[4])],
-            vec![some(&[0u8; 4096])],
-            vec![some(&[]); 255],
-            vec![None, some(&[9])],
-        ] {
-            assert_eq!(
-                decode_logic_sig_args(&encode_logic_sig_args(&args)).unwrap(),
-                args
-            );
-        }
-        assert!(encode_logic_sig_args(&[]).is_empty());
-        assert!(decode_logic_sig_args(&[]).unwrap().is_empty());
-    }
-
-    /// go's `TestLogicSigArgsRejectsNonCanonical`.
-    #[test]
-    fn insists_on_the_exact_encoding() {
-        let canonical = encode_logic_sig_args(&[some(&[1, 2, 3])]);
-        assert_eq!(
-            decode_logic_sig_args(&canonical).unwrap(),
-            vec![some(&[1, 2, 3])]
-        );
-        // An empty array spells no arguments, which must be spelled as no bytes.
-        assert_eq!(
-            decode_logic_sig_args(&[0x90]),
-            Err(LogicSigArgsError::NotCanonical)
-        );
-        // Trailing bytes are not part of the arguments either.
-        let mut trailing = canonical.clone();
-        trailing.push(0);
-        assert_eq!(
-            decode_logic_sig_args(&trailing),
-            Err(LogicSigArgsError::NotCanonical)
-        );
-        // array16 spelling of a length that fits in a fixarray.
-        let mut wide = vec![0xdc, 0x00, 0x01];
-        wide.extend_from_slice(&canonical[1..]);
-        assert_eq!(
-            decode_logic_sig_args(&wide),
-            Err(LogicSigArgsError::NotCanonical)
-        );
-        assert!(matches!(
-            decode_logic_sig_args(&[0xc1]),
-            Err(LogicSigArgsError::Msgp(_))
-        ));
-    }
-
-    /// go's `TestLogicSigArgsDecodeBounds`.
-    #[test]
-    fn bounds_are_the_logicsig_arg_limits() {
-        let too_many = encode_logic_sig_args(&vec![some(&[]); 256]);
-        assert!(matches!(
-            decode_logic_sig_args(&too_many),
-            Err(LogicSigArgsError::Msgp(_))
-        ));
-        let too_big = encode_logic_sig_args(&[some(&[0u8; 4097])]);
-        assert!(matches!(
-            decode_logic_sig_args(&too_big),
-            Err(LogicSigArgsError::Msgp(_))
-        ));
-    }
-}
-
 /// Decode `bytes` as go's `protocol.Decode(bytes, &msig)` does for a
 /// `transactions.MultisigSig` (what `libgoal` runs on kmd's `multisig/sign` and
 /// `multisig/signprogram` responses): the same generated decoder
@@ -1091,5 +1014,82 @@ impl LsigState {
             pqsig: self.pqsig.finish(),
             args: self.args,
         }
+    }
+}
+
+#[cfg(test)]
+mod logic_sig_args_tests {
+    use super::*;
+
+    fn some(v: &[u8]) -> Option<Vec<u8>> {
+        Some(v.to_vec())
+    }
+
+    /// go's `TestLogicSigArgsRoundTrip`.
+    #[test]
+    fn round_trips_and_no_arguments_are_no_bytes() {
+        for args in [
+            vec![some(&[])],
+            vec![some(&[1])],
+            vec![some(&[1, 2, 3]), some(&[]), some(&[4])],
+            vec![some(&[0u8; 4096])],
+            vec![some(&[]); 255],
+            vec![None, some(&[9])],
+        ] {
+            assert_eq!(
+                decode_logic_sig_args(&encode_logic_sig_args(&args)).unwrap(),
+                args
+            );
+        }
+        assert!(encode_logic_sig_args(&[]).is_empty());
+        assert!(decode_logic_sig_args(&[]).unwrap().is_empty());
+    }
+
+    /// go's `TestLogicSigArgsRejectsNonCanonical`.
+    #[test]
+    fn insists_on_the_exact_encoding() {
+        let canonical = encode_logic_sig_args(&[some(&[1, 2, 3])]);
+        assert_eq!(
+            decode_logic_sig_args(&canonical).unwrap(),
+            vec![some(&[1, 2, 3])]
+        );
+        // An empty array spells no arguments, which must be spelled as no bytes.
+        assert_eq!(
+            decode_logic_sig_args(&[0x90]),
+            Err(LogicSigArgsError::NotCanonical)
+        );
+        // Trailing bytes are not part of the arguments either.
+        let mut trailing = canonical.clone();
+        trailing.push(0);
+        assert_eq!(
+            decode_logic_sig_args(&trailing),
+            Err(LogicSigArgsError::NotCanonical)
+        );
+        // array16 spelling of a length that fits in a fixarray.
+        let mut wide = vec![0xdc, 0x00, 0x01];
+        wide.extend_from_slice(&canonical[1..]);
+        assert_eq!(
+            decode_logic_sig_args(&wide),
+            Err(LogicSigArgsError::NotCanonical)
+        );
+        assert!(matches!(
+            decode_logic_sig_args(&[0xc1]),
+            Err(LogicSigArgsError::Msgp(_))
+        ));
+    }
+
+    /// go's `TestLogicSigArgsDecodeBounds`.
+    #[test]
+    fn bounds_are_the_logicsig_arg_limits() {
+        let too_many = encode_logic_sig_args(&vec![some(&[]); 256]);
+        assert!(matches!(
+            decode_logic_sig_args(&too_many),
+            Err(LogicSigArgsError::Msgp(_))
+        ));
+        let too_big = encode_logic_sig_args(&[some(&[0u8; 4097])]);
+        assert!(matches!(
+            decode_logic_sig_args(&too_big),
+            Err(LogicSigArgsError::Msgp(_))
+        ));
     }
 }
