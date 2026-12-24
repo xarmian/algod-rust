@@ -35,6 +35,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/algorand/go-algorand/config"
 	"github.com/algorand/go-algorand/data/basics"
 	"github.com/algorand/go-algorand/util/db"
 )
@@ -419,6 +420,31 @@ func readResult(t *testing.T, path string) (finalState map[string]any, config ma
 		t.Fatal(err)
 	}
 	return res.FinalState, res.Config, res.CorpusMatch
+}
+
+// The rounds at which an exporting replay waits for go's trackers (issue #2966),
+// with the numbers of the small corpus: catchpoints every 500 rounds, accounts
+// taken 320 rounds before, trackers 4 rounds behind.
+func TestCatchpointRounds(t *testing.T) {
+	cfg := config.Local{CatchpointInterval: 500, MaxAcctLookback: 4}
+	for _, c := range []struct{ r, first, second uint64 }{
+		{4, 0, 0}, {183, 0, 0}, {184, 180, 0}, {503, 180, 0}, {504, 180, 500},
+		{684, 680, 500}, {1003, 680, 500}, {1004, 680, 1000}, {1200, 1180, 1000},
+	} {
+		if first, second := catchpointRounds(cfg, 320, c.r); first != c.first || second != c.second {
+			t.Errorf("block %d: %d and %d, want %d and %d", c.r, first, second, c.first, c.second)
+		}
+	}
+	// Rounds 100 to 300 are no catchpoints: their accounts would be of a round
+	// before the first.
+	cfg.CatchpointInterval = 100
+	if first, second := catchpointRounds(cfg, 320, 330); first != 280 || second != 0 {
+		t.Errorf("block 330: %d and %d, want 280 and 0", first, second)
+	}
+	cfg.CatchpointInterval = 0
+	if first, second := catchpointRounds(cfg, 320, 1200); first != 0 || second != 0 {
+		t.Errorf("no catchpoints: %d and %d", first, second)
+	}
 }
 
 // A ledger started from a catchpoint go generated reaches the same final state

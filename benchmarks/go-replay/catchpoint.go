@@ -43,6 +43,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"time"
 
 	"github.com/algorand/go-algorand/config"
 	"github.com/algorand/go-algorand/data"
@@ -53,6 +54,68 @@ import (
 	"github.com/algorand/go-algorand/logging"
 	"github.com/algorand/go-algorand/stateproof"
 )
+
+// catchpointRounds are the last two rounds up to which go's trackers commit the
+// accounts for a catchpoint once block r is written (0: none yet): the first
+// stage, a lookback before the round of the catchpoint, and the second stage,
+// at that round. The trackers stay MaxAcctLookback rounds behind the blocks.
+func catchpointRounds(cfg config.Local, lookback, r uint64) (first, second uint64) {
+	interval := cfg.CatchpointInterval
+	if interval == 0 || r <= cfg.MaxAcctLookback {
+		return 0, 0
+	}
+	r -= cfg.MaxAcctLookback
+	if c := (r + lookback) / interval * interval; c > lookback {
+		first = c - lookback
+	}
+	if c := r / interval * interval; c > lookback {
+		second = c
+	}
+	return first, second
+}
+
+// accountsLookback is how many rounds before the round of a catchpoint go takes
+// the accounts, under the protocol of the ledger's latest block.
+func accountsLookback(l *data.Ledger) uint64 {
+	hdr, err := l.BlockHdr(l.Latest())
+	if err != nil {
+		die("header of round %d: %v", l.Latest(), err)
+	}
+	proto := config.Consensus[hdr.CurrentProtocol]
+	if proto.CatchpointLookback != 0 {
+		return proto.CatchpointLookback
+	}
+	return proto.MaxBalLookback
+}
+
+// waitForCatchpointCommit holds a replay that exports a catchpoint back until
+// the trackers have done the commit due for a catchpoint at block r (issue
+// #2966). go commits in the background and drops a commit its queue has no room
+// for (trackerRegistry.scheduleCommit); only the next block schedules it again.
+// So this wait is short, and the blocks that follow repeat it.
+func waitForCatchpointCommit(l *data.Ledger, cfg config.Local, r uint64) {
+	first, second := catchpointRounds(cfg, accountsLookback(l), r)
+	due := basics.Round(max(first, second))
+	for end := time.Now().Add(100 * time.Millisecond); l.LatestTrackerCommitted() < due && time.Now().Before(end); {
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// waitForNewestCatchpoint waits until go has made the catchpoint that is due
+// after block last: its file is written after the commit of its round.
+func waitForNewestCatchpoint(l *data.Ledger, cfg config.Local, last uint64) {
+	_, due := catchpointRounds(cfg, accountsLookback(l), last)
+	for end := time.Now().Add(time.Minute); ; time.Sleep(10 * time.Millisecond) {
+		round, _, err := ledgercore.ParseCatchpointLabel(l.GetLastCatchpointLabel())
+		if due == 0 || (err == nil && uint64(round) >= due) {
+			return
+		}
+		if time.Now().After(end) {
+			fmt.Fprintf(os.Stderr, "warning: go made no catchpoint for round %d\n", due)
+			return
+		}
+	}
+}
 
 // exportCatchpoint writes the newest catchpoint file go generated to path and
 // returns its label ("" when none was generated).

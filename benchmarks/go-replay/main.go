@@ -478,6 +478,9 @@ func main() {
 		if err := writeBlock(l, cfg, rec, basics.Round(r), meta.Network.DevMode, avv, validationPool); err != nil {
 			die("%v", err)
 		}
+		if *exportCP != "" {
+			waitForCatchpointCommit(l, cfg, r)
+		}
 	}
 	addDone := time.Now()
 	// The block queue and the account trackers write in the background:
@@ -490,6 +493,7 @@ func main() {
 	l.WaitForCommit(basics.Round(last))
 	exportedLabel := ""
 	if *exportCP != "" {
+		waitForNewestCatchpoint(l, cfg, last)
 		lbl, err := exportCatchpoint(l, *exportCP)
 		if err != nil {
 			die("export catchpoint: %v", err)
