@@ -792,8 +792,86 @@ fn lookup(st: &StructType, key: &str) -> Option<(&'static str, Kind)> {
         .map(|&(name, kind)| (name, kind))
 }
 
+/// go's `json.Unmarshal` of a document whose types the caller knows: the
+/// decoder at a value, which one of these methods passes.
+pub(crate) struct JsonDecoder<'a>(Decoder<'a>);
+
+impl<'a> JsonDecoder<'a> {
+    /// `None`: not one JSON value (`checkValid`).
+    pub(crate) fn of_document(data: &'a [u8]) -> Option<Self> {
+        let n = read_value(data).ok()?;
+        if !data[n..].iter().all(|&c| is_space(c)) {
+            return None;
+        }
+        let mut decoder = Decoder {
+            data: &data[..n],
+            off: 0,
+            saved: None,
+            stack: Vec::new(),
+        };
+        decoder.skip_space();
+        Some(Self(decoder))
+    }
+
+    /// Whether the value is `null`, passed then.
+    pub(crate) fn null(&mut self) -> bool {
+        let null = self.0.data[self.0.off] == b'n';
+        if null {
+            self.0.skip();
+        }
+        null
+    }
+
+    /// The value when it is a string.
+    pub(crate) fn text(&mut self) -> Option<String> {
+        if self.0.data[self.0.off] != b'"' {
+            self.0.skip();
+            return None;
+        }
+        Some(algo_types::raw_text::encode_str(&self.0.string()).into_owned())
+    }
+
+    /// A Go string field: a value of another type leaves it.
+    pub(crate) fn text_into(&mut self, field: &mut String) {
+        if let Some(text) = self.text() {
+            *field = text;
+        }
+    }
+
+    pub(crate) fn skip(&mut self) {
+        self.0.skip();
+    }
+
+    /// Every member of an object, `value` passing its value; `false`: the
+    /// value is something else.
+    pub(crate) fn members(&mut self, mut value: impl FnMut(&mut Self, String)) -> bool {
+        if self.0.data[self.0.off] != b'{' {
+            self.0.skip();
+            return false;
+        }
+        loop {
+            self.0.off += 1; // '{' or ','
+            self.0.skip_space();
+            if self.0.data[self.0.off] == b'}' {
+                break; // no members
+            }
+            let key = self.0.string();
+            self.0.skip_space();
+            self.0.off += 1; // ':'
+            self.0.skip_space();
+            value(self, key);
+            self.0.skip_space();
+            if self.0.data[self.0.off] == b'}' {
+                break;
+            }
+        }
+        self.0.off += 1;
+        true
+    }
+}
+
 /// go: `foldName` -- every rune as `unicode.ToUpper(unicode.ToLower(r))`.
-fn fold_name(s: &str) -> String {
+pub(crate) fn fold_name(s: &str) -> String {
     s.chars()
         .map(|c| {
             let lower = c.to_lowercase().next().unwrap_or(c);
@@ -850,7 +928,7 @@ fn unquote(raw: &[u8]) -> String {
         let mut buf = [0u8; 4];
         out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
     }
-    String::from_utf8_lossy(&out).into_owned()
+    algo_types::raw_text::go_lossy(&out)
 }
 
 static CONSENSUS_PARAMS: StructType = StructType {

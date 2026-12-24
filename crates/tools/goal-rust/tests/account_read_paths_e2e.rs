@@ -491,7 +491,7 @@ fn account_balance_bad_address_errors() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "bad address must fail");
     assert!(
-        stderr.contains("Could not parse address"),
-        "stderr must explain bad address; got {stderr:?}",
+        stderr.contains("/v2/accounts/BADADDRESS"),
+        "go leaves the address to algod; got {stderr:?}",
     );
 }

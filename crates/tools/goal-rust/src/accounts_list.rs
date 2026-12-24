@@ -18,336 +18,246 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Per-data-dir account-name + default-wallet persistence.
+//! The names of a data dir's accounts, its default account and its default
+//! wallet: go's `AccountsList` (`cmd/goal/accountsList.go`).
 //!
-//! Ports `../go-algorand/cmd/goal/accountsList.go` (257 LOC) at
-//! `v4.6.0-stable`. The on-disk JSON layout mirrors Go's
-//! `json.MarshalIndent` of `AccountsList{}` verbatim so a Rust-written
-//! `accountList.json` is byte-compatible with Go's `goal` (and
-//! vice-versa).
+//! The file is `<data dir>/<genesis ID>/accountList.json`, or
+//! `~/.algorand/<genesis ID>/accountList.json` when the data dir's
+//! `system.json` says it is shared. It is read as go's `json.Unmarshal` reads
+//! it (what a file of the wrong shape leaves is kept, a file that is no JSON
+//! gives an empty list) and written as `json.MarshalIndent` writes it.
 //!
-//! ## Path resolution
-//!
-//! Go's `accountListFileName` (accountsList.go:56-72) picks:
-//!
-//! - `<data_dir>/<genesis_id>/accountList.json` if the algod data dir
-//!   is "private" (no `system.json` or `shared_server: false`).
-//! - `<global_config_file_root>/<genesis_id>/accountList.json`
-//!   otherwise (multi-user / shared-server layout).
-//!
-//! We reuse `data_dir::is_algorand_data_private`,
-//! `data_dir::read_genesis_id`, and `data_dir::global_config_file_root`
-//! so the resolution stays consistent with kmd-dir resolution (TASK-221).
-//!
-//! ## Consumers
-//!
-//! Phase B Bs that follow consume this module:
-//! - B3 (`account rename` / `account new --default`): mutates Accounts.
-//! - B4 (`account list`): renders `*Default` marker via `is_default`.
-//! - B6 (`account import`): names the imported account.
-//! - This task (B2): `wallet new` sets `DefaultWalletID` when the new
-//!   wallet is the only one; `wallet list` appends `(default)` to the
-//!   wallet name line. Mirrors `wallet.go:268-273`.
+//! An `Err` of this module is a text goal prints before it exits 1. A file
+//! that cannot be read or written is none: goal logs it and goes on.
 
-use std::collections::HashMap;
-use std::fs;
-use std::io;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use algo_types::raw_text;
 
-use crate::data_dir;
+use crate::consensus_json::{fold_name, JsonDecoder};
+use crate::goal_client::{ensure_goal_client, libgoal_data_dir, ClientType};
+use crate::{data_dir, go_std};
 
-/// Account-name and default-account/default-wallet record for one
-/// (data-dir, genesis-id) pair.
-///
-/// Field names map 1:1 to Go's struct (`accountsList.go:33-38`) so
-/// the JSON wire format is byte-identical to what Go writes.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+/// go's `AccountsList`. Its texts are in the lossless form of [`raw_text`].
+#[derive(Debug, Clone)]
 pub struct AccountsList {
-    /// address → friendly name. Empty when no accounts have been
-    /// named yet.
-    /// Written with the addresses sorted, as go's `encoding/json` writes a
-    /// map (issue #2448).
-    #[serde(rename = "Accounts", default, serialize_with = "serialize_sorted")]
-    pub accounts: HashMap<String, String>,
-
-    /// Address of the default account, or empty if unset.
-    #[serde(rename = "DefaultAccount", default)]
+    /// Address to name; `None` is go's nil map (`"Accounts": null`).
+    accounts: Option<BTreeMap<String, String>>,
     pub default_account: String,
-
-    /// Wallet ID of the default wallet, or empty if unset. Go's field
-    /// is `DefaultWalletID` (note the capital `ID` suffix Go always
-    /// uses for golint compliance).
-    #[serde(rename = "DefaultWalletID", default)]
     pub default_wallet_id: String,
-
-    /// Resolved algod data dir. Persisted in the JSON for parity with
-    /// Go's `json.MarshalIndent` output (which includes every exported
-    /// struct field) — operators sometimes inspect the file and Go
-    /// surfaces this for context. Recomputed on load from the actual
-    /// `<data_dir>` that produced the file.
-    #[serde(rename = "DataDir", default)]
-    pub data_dir: PathBuf,
-}
-
-fn serialize_sorted<S: serde::Serializer>(
-    map: &HashMap<String, String>,
-    s: S,
-) -> Result<S::Ok, S::Error> {
-    map.iter()
-        .collect::<std::collections::BTreeMap<_, _>>()
-        .serialize(s)
+    /// The one of the file once that is read: it decides where the list is
+    /// written.
+    data_dir: String,
 }
 
 impl AccountsList {
-    /// Construct an empty list rooted at `data_dir`. Equivalent to
-    /// Go's struct literal in `makeAccountsList` (accountsList.go:41).
-    pub fn new_empty(data_dir: &Path) -> Self {
+    fn new_empty(data_dir: &Path) -> Self {
         Self {
-            accounts: HashMap::new(),
+            accounts: Some(BTreeMap::new()),
             default_account: String::new(),
             default_wallet_id: String::new(),
-            data_dir: data_dir.to_path_buf(),
+            data_dir: go_std::path_text(data_dir),
         }
     }
 
-    /// Go's `makeAccountsList` (accountsList.go:40-47): resolve the file
-    /// path, then load it, falling back to an in-memory empty list when
-    /// the file doesn't exist or is unreadable. Like Go's `loadList`
-    /// (accountsList.go:194-204), which `json.Unmarshal`s and ignores
-    /// the error, a corrupted file doesn't block `wallet new`.
-    ///
-    /// The path needs the data dir's genesis ID: when it cannot be read
-    /// go's `accountListFileName` exits 1 with `errorGenesisIDFail`
-    /// (issue #2436), so every command that builds the list in go must
-    /// stop on this error ([`AccountsListError::GenesisIdFail`]'s text
-    /// is go's).
-    ///
-    /// Before that go builds a client (`ensureGoalClient(dataDir,
-    /// DynamicClient)`), which creates `<dd>/goal.cache` (issue #2449).
-    pub fn load(data_dir: &Path) -> Result<Self, AccountsListError> {
-        crate::goal_client::ensure_goal_client(data_dir, crate::goal_client::ClientType::Dynamic)
-            .map_err(AccountsListError::Client)?;
-        Self::read(data_dir)
-    }
-
-    /// [`Self::load`] without go's client side effects.
-    fn read(data_dir: &Path) -> Result<Self, AccountsListError> {
+    /// go's `makeAccountsList`.
+    pub fn load(data_dir: &Path) -> Result<Self, String> {
         let mut list = Self::new_empty(data_dir);
-        let path = list.account_list_filename()?;
-        let Ok(raw) = fs::read(&path) else {
-            return Ok(list);
-        };
-        if let Ok(parsed) = serde_json::from_slice::<AccountsList>(&raw) {
-            list.accounts = parsed.accounts;
-            list.default_account = parsed.default_account;
-            list.default_wallet_id = parsed.default_wallet_id;
-            // Keep `data_dir` from the live argument — Go overwrites
-            // it after Unmarshal too (the struct literal in
-            // makeAccountsList sets DataDir first, then loadList is
-            // called; Go's `json.Unmarshal(raw, &accountList)` then
-            // overwrites DataDir with whatever the file says, but the
-            // value is round-tripped from a previous write that used
-            // the same dir). To keep this robust against a relocated
-            // data dir we re-pin from the live argument.
+        let path = list.file_name()?;
+        if path.metadata().is_ok() {
+            match go_std::read_os_file(&path) {
+                Ok(raw) => list.unmarshal(&raw),
+                Err(e) => go_std::log_error(&e),
+            }
         }
         Ok(list)
     }
 
-    /// [`Self::load`] for goal-rust's own name lookups on commands where
-    /// go never builds the list (e.g. `app` resolving `--from`): any
-    /// failure, the unreadable genesis ID included, gives an empty list,
-    /// so those commands go on as go does.
-    pub fn load_or_empty(data_dir: &Path) -> Self {
-        Self::read(data_dir).unwrap_or_else(|_| Self::new_empty(data_dir))
-    }
-
-    /// Resolve the on-disk path for this list. Equivalent to Go's
-    /// `accountListFileName` (accountsList.go:56-72) — private data
-    /// dirs land beside the data dir, shared/server layouts land
-    /// under `~/.algorand/<genesis_id>/`.
-    pub fn account_list_filename(&self) -> Result<PathBuf, AccountsListError> {
-        let genesis_id = data_dir::read_genesis_id(&self.data_dir).map_err(|e| {
-            AccountsListError::GenesisIdFail {
-                err: e.to_string(),
-                data_dir: self.data_dir.clone(),
-            }
+    /// go's `accountListFileName`, which builds a client for the data dir
+    /// (and so creates its cache directory).
+    fn file_name(&self) -> Result<PathBuf, String> {
+        let dir = go_std::raw_path(&self.data_dir);
+        ensure_goal_client(&dir, ClientType::Dynamic)?;
+        let genesis_id = data_dir::read_genesis_id(&libgoal_data_dir(&dir)?).map_err(|e| {
+            format!(
+                "Error determining kmd folder ({e}). Ensure the node is running in {}.",
+                self.data_dir
+            )
         })?;
-        let base = if data_dir::is_algorand_data_private(&self.data_dir) {
-            self.data_dir.clone()
+        let base = if data_dir::is_algorand_data_private(&dir) {
+            dir
         } else {
-            data_dir::global_config_file_root().ok_or(AccountsListError::NoConfigRoot)?
+            data_dir::global_config_file_root()
+                .ok_or("unable to find config root: HOME is not set")?
         };
         Ok(base
-            .join(crate::go_std::raw_path(&genesis_id))
+            .join(go_std::raw_path(&genesis_id))
             .join("accountList.json"))
     }
 
-    /// Write the current state to disk. Mirrors Go's `dumpList`
-    /// (accountsList.go:182-192) — JSON encoded with 2-space indent,
-    /// trailing newline, mode 0644. Creates parent directories on
-    /// demand (Go doesn't but the path is normally created by
-    /// `kmd-rust`/algod first; we add it for robustness so a brand-new
-    /// data dir with no prior writes works).
-    pub fn save(&self) -> Result<(), AccountsListError> {
-        let path = self.account_list_filename()?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(AccountsListError::Io)?;
+    /// go's `json.Unmarshal(raw, &accountList)`, its error ignored: nothing of
+    /// a text that is not JSON, all but the values of a wrong type otherwise.
+    fn unmarshal(&mut self, raw: &[u8]) {
+        let Some(mut json) = JsonDecoder::of_document(raw) else {
+            return;
+        };
+        json.members(|json, key| match fold_name(&key).as_str() {
+            "ACCOUNTS" if json.null() => self.accounts = None,
+            "ACCOUNTS" => {
+                let accounts = &mut self.accounts;
+                let is_object = json.members(|json, address| {
+                    let name = json.text().unwrap_or_default();
+                    accounts
+                        .get_or_insert_default()
+                        .insert(raw_text::encode_str(&address).into_owned(), name);
+                });
+                if is_object {
+                    accounts.get_or_insert_default();
+                }
+            }
+            "DEFAULTACCOUNT" => json.text_into(&mut self.default_account),
+            "DEFAULTWALLETID" => json.text_into(&mut self.default_wallet_id),
+            "DATADIR" => json.text_into(&mut self.data_dir),
+            _ => json.skip(),
+        });
+    }
+
+    /// go's `json.MarshalIndent(accountList, "", "  ")` and a newline.
+    fn marshal(&self) -> String {
+        let accounts = match &self.accounts {
+            None => "null".to_string(),
+            Some(map) if map.is_empty() => "{}".to_string(),
+            Some(map) => {
+                let entry = |(k, v): (&String, &String)| {
+                    format!("    {}: {}", json_string(k), json_string(v))
+                };
+                let entries: Vec<_> = map.iter().map(entry).collect();
+                format!("{{\n{}\n  }}", entries.join(",\n"))
+            }
+        };
+        format!(
+            "{{\n  \"Accounts\": {accounts},\n  \"DefaultAccount\": {},\n  \
+             \"DefaultWalletID\": {},\n  \"DataDir\": {}\n}}\n",
+            json_string(&self.default_account),
+            json_string(&self.default_wallet_id),
+            json_string(&self.data_dir),
+        )
+    }
+
+    /// go's `dumpList`.
+    fn save(&self) -> Result<(), String> {
+        let path = self.file_name()?;
+        if let Err(e) = go_std::write_file(&path, self.marshal().as_bytes(), 0o644) {
+            go_std::log_error(&e);
+            crate::formatting::print_raw(&e);
         }
-        // serde_json::to_vec_pretty uses 2-space indent and emits no
-        // trailing newline; Go's MarshalIndent + manual append('\n')
-        // produces exactly the same shape after we add the newline.
-        let mut buf = serde_json::to_vec_pretty(self).map_err(AccountsListError::Encode)?;
-        buf.push(b'\n');
-        fs::write(&path, &buf).map_err(AccountsListError::Io)?;
         Ok(())
     }
 
-    /// `isDefault(addr)` — true if `addr` is the recorded default
-    /// account. Mirrors Go's identically-named method.
+    fn entries(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.accounts.iter().flatten()
+    }
+
+    /// go's `isDefault`.
     pub fn is_default(&self, address: &str) -> bool {
         self.default_account == address
     }
 
-    /// `setDefaultWalletID(id)`. Mirrors Go: writes through to disk
-    /// (Go's `setDefaultWalletID` calls `dumpList` at the end).
-    pub fn set_default_wallet_id(&mut self, id: &str) -> Result<(), AccountsListError> {
+    /// go's `setDefaultWalletID`.
+    pub fn set_default_wallet_id(&mut self, id: &str) -> Result<(), String> {
         self.default_wallet_id = id.to_string();
         self.save()
     }
 
-    /// `setDefault(name)` — find the address with that friendly name
-    /// and mark it default. No-op if no match. Mirrors Go's behavior.
-    pub fn set_default(&mut self, account_name: &str) -> Result<(), AccountsListError> {
-        for (addr, name) in &self.accounts {
-            if name == account_name {
-                self.default_account = addr.clone();
-                break;
-            }
+    /// go's `setDefault`: the account of that name; none leaves the default.
+    pub fn set_default(&mut self, account_name: &str) -> Result<(), String> {
+        let named = self.entries().find(|(_, name)| *name == account_name);
+        if let Some(address) = named.map(|(address, _)| address.clone()) {
+            self.default_account = address;
         }
         self.save()
     }
 
-    /// `addAccount(name, addr)` — record the name, marking it default
-    /// if this is the first entry. Mirrors Go's `addAccount`
-    /// (accountsList.go:142-156). Validation: refuse names that parse
-    /// as a checksummed Algorand address.
-    pub fn add_account(
-        &mut self,
-        account_name: &str,
-        address: &str,
-    ) -> Result<(), AccountsListError> {
-        if algo_types::Address::from_algorand_string(account_name).is_ok() {
-            return Err(AccountsListError::AddressAsName);
-        }
-        if self.accounts.is_empty() {
+    /// go's `addAccount` of a name [`is_valid_name`] passed; the first account
+    /// is the default one.
+    pub fn add_account(&mut self, account_name: &str, address: &str) -> Result<(), String> {
+        let Some(accounts) = &mut self.accounts else {
+            eprintln!("panic: assignment to entry in nil map");
+            std::process::exit(2);
+        };
+        if accounts.is_empty() {
             self.default_account = address.to_string();
         }
-        self.accounts
-            .insert(address.to_string(), account_name.to_string());
+        accounts.insert(address.to_string(), account_name.to_string());
         self.save()
     }
 
-    /// `removeAccount(addr)`. Mirrors Go's identically-named method.
-    pub fn remove_account(&mut self, address: &str) -> Result<(), AccountsListError> {
-        self.accounts.remove(address);
+    /// go's `removeAccount`.
+    pub fn remove_account(&mut self, address: &str) -> Result<(), String> {
+        if let Some(accounts) = &mut self.accounts {
+            accounts.remove(address);
+        }
         self.save()
     }
 
-    /// `getNameByAddress(addr)`. Returns the friendly name if known,
-    /// otherwise the address itself. Mirrors Go.
+    /// go's `getNameByAddress`: the address itself when it has no name.
     pub fn name_for(&self, address: &str) -> String {
-        self.accounts
-            .get(address)
-            .cloned()
-            .unwrap_or_else(|| address.to_string())
+        let named = self.accounts.as_ref().and_then(|a| a.get(address));
+        named.map_or(address, String::as_str).to_string()
     }
 
-    /// `getAddressByName(name)`. Returns the matching address if
-    /// known, otherwise the name itself. Mirrors Go.
+    /// go's `getAddressByName`: the name itself when no account has it.
     pub fn address_for(&self, account_name: &str) -> String {
-        for (addr, name) in &self.accounts {
-            if name == account_name {
-                return addr.clone();
-            }
-        }
-        account_name.to_string()
+        let named = self.entries().find(|(_, name)| *name == account_name);
+        named
+            .map_or(account_name, |(address, _)| address)
+            .to_string()
     }
 
-    /// `isTaken(name)`. Mirrors Go.
+    /// go's `isTaken`.
     pub fn is_taken(&self, account_name: &str) -> bool {
-        self.accounts.values().any(|n| n == account_name)
+        self.entries().any(|(_, name)| name == account_name)
     }
 
-    /// `rename(old, new)`. Mirrors Go.
-    pub fn rename(&mut self, old_name: &str, new_name: &str) -> Result<(), AccountsListError> {
-        for name in self.accounts.values_mut() {
-            if name == old_name {
-                *name = new_name.to_string();
-                break;
-            }
+    /// go's `rename`.
+    pub fn rename(&mut self, old_name: &str, new_name: &str) -> Result<(), String> {
+        let mut names = self.accounts.iter_mut().flat_map(BTreeMap::values_mut);
+        if let Some(name) = names.find(|name| *name == old_name) {
+            *name = new_name.to_string();
         }
         self.save()
     }
 
-    /// `getUnnamed()`. Returns the smallest unused `Unnamed-N` slug
-    /// (counting from 0). Mirrors Go.
+    /// go's `getUnnamed`: the first free `Unnamed-<n>`.
     pub fn next_unnamed(&self) -> String {
-        let mut i = 0;
-        loop {
-            let candidate = format!("Unnamed-{i}");
-            if !self.is_taken(&candidate) {
-                return candidate;
-            }
-            i += 1;
-        }
+        (0..)
+            .map(|i: u64| format!("Unnamed-{i}"))
+            .find(|name| !self.is_taken(name))
+            .expect("a free name")
     }
 }
 
-/// Errors surfaced by [`AccountsList`].
-#[derive(Debug, thiserror::Error)]
-pub enum AccountsListError {
-    /// Couldn't read the genesis ID for the data dir (no
-    /// `genesis.json`, malformed, etc.). Go's `errorGenesisIDFail`
-    /// (`cmd/goal/messages.go`) with the `GenesisID()` error and the
-    /// data dir, as `accountListFileName` reports it (`reportErrorf`, so a
-    /// line with non-printable characters is go's, issue #2455).
-    #[error("{}", genesis_id_fail_text(.err, .data_dir))]
-    GenesisIdFail { err: String, data_dir: PathBuf },
-
-    /// go's `ensureGoalClient` failed before the genesis ID was read
-    /// (`could not make cachedir: ...`, ...); the text is go's.
-    #[error("{0}")]
-    Client(String),
-
-    /// Shared/server layout was selected but `$HOME` is unset so
-    /// `~/.algorand` couldn't be resolved.
-    #[error("unable to find config root: HOME is not set")]
-    NoConfigRoot,
-
-    /// Filesystem I/O failure (read, write, mkdir).
-    #[error("accountsList I/O error: {0}")]
-    Io(#[from] io::Error),
-
-    /// JSON encode failure (essentially infallible for our shape,
-    /// but propagated for completeness).
-    #[error("accountsList encode error: {0}")]
-    Encode(#[from] serde_json::Error),
-
-    /// `add_account` was passed a name that parses as a valid
-    /// Algorand address. Mirrors Go's `isValidName`
-    /// (accountsList.go:48-52).
-    #[error("An Algorand address cannot be used as an account name.")]
-    AddressAsName,
+/// go's `isValidName`.
+pub fn is_valid_name(name: &str) -> Result<(), String> {
+    if go_std::unmarshal_address(name).is_ok() {
+        return Err("An Algorand address cannot be used as an account name.".to_string());
+    }
+    Ok(())
 }
 
-/// go's `errorGenesisIDFail` as `reportErrorf` prints it.
-fn genesis_id_fail_text(err: &str, data_dir: &Path) -> String {
-    crate::formatting::report_error_text(&format!(
-        "Error determining kmd folder ({err}). Ensure the node is running in {}.",
-        data_dir.display()
-    ))
+/// go's `encoding/json` of a string: a byte that is not UTF-8 is `\ufffd`.
+fn json_string(text: &str) -> String {
+    let bytes = raw_text::decode(text);
+    let mut out = String::from("\"");
+    for chunk in bytes.utf8_chunks() {
+        let quoted = serde_json::to_string(chunk.valid()).expect("a string is JSON");
+        let escaped = algo_codec::json_escape::escape_json_like_go(&quoted);
+        out.push_str(&escaped[1..escaped.len() - 1]);
+        out.push_str(&"\\ufffd".repeat(chunk.invalid().len()));
+    }
+    out.push('"');
+    out
 }
 
 #[cfg(test)]
@@ -355,184 +265,80 @@ mod tests {
     use super::*;
     use std::fs;
 
-    /// Build a fake private algod data dir containing the bare
-    /// genesis.json needed by `read_genesis_id`. Returns the tempdir
-    /// guard + the data-dir path.
-    fn fake_private_data_dir(genesis_id: &str) -> (tempfile::TempDir, PathBuf) {
+    const GENESIS: &str = r#"{"id":"v1","network":"net","proto":"future","alloc":[],"rwd":"FEESINKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAANY3ZN3I","fees":"FEESINKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAANY3ZN3I"}"#;
+
+    /// A private data dir with a genesis file and the genesis directory.
+    fn data_dir() -> tempfile::TempDir {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let data_dir = tmp.path().to_path_buf();
-        let genesis = serde_json::json!({
-            "id": genesis_id.strip_prefix("network-").unwrap_or(genesis_id),
-            "network": "network",
-            "proto": "future",
-            "alloc": [],
-            "rwd": "FEESINKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAANY3ZN3I",
-            "fees": "FEESINKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAANY3ZN3I",
-        });
-        fs::write(
-            data_dir.join("genesis.json"),
-            serde_json::to_string_pretty(&genesis).unwrap(),
-        )
-        .unwrap();
-        (tmp, data_dir)
+        fs::write(tmp.path().join("genesis.json"), GENESIS).unwrap();
+        fs::create_dir(tmp.path().join("net-v1")).unwrap();
+        tmp
     }
 
     #[test]
-    fn round_trip_private_data_dir() {
-        let (_tmp, data_dir) = fake_private_data_dir("network-net");
+    fn a_saved_list_is_loaded() {
+        let tmp = data_dir();
+        let mut list = AccountsList::load(tmp.path()).expect("no file yet");
+        assert_eq!(list.next_unnamed(), "Unnamed-0");
+        list.add_account("Unnamed-0", "A").unwrap();
+        list.add_account("bob", "B").unwrap();
+        list.rename("bob", "eve").unwrap();
+        list.set_default_wallet_id("id").unwrap();
 
-        let mut list = AccountsList::new_empty(&data_dir);
-        list.add_account(
-            "alice",
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY",
-        )
-        .expect("add alice");
-        list.add_account(
-            "bob",
-            "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB7",
-        )
-        .expect("add bob");
-        list.set_default_wallet_id("wallet-id-xyz")
-            .expect("set wid");
-
-        // File landed under <data_dir>/<gid>/accountList.json.
-        let path = list.account_list_filename().expect("path");
-        assert!(
-            path.starts_with(&data_dir),
-            "private path under data dir: {path:?}"
-        );
-        assert!(path.ends_with("accountList.json"));
-
-        let reloaded = AccountsList::load(&data_dir).expect("load");
-        assert_eq!(reloaded.default_wallet_id, "wallet-id-xyz");
-        assert_eq!(reloaded.accounts.len(), 2);
+        let list = AccountsList::load(tmp.path()).unwrap();
+        assert_eq!(list.default_wallet_id, "id");
+        assert!(list.is_default("A"), "the first account");
+        assert_eq!(list.next_unnamed(), "Unnamed-1");
         assert_eq!(
-            reloaded.name_for("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY"),
-            "alice"
+            (list.name_for("B"), list.name_for("C")),
+            ("eve".into(), "C".into())
         );
-        // First-added address is the default.
-        assert!(reloaded.is_default("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY"));
-    }
-
-    #[test]
-    fn load_missing_file_returns_empty_in_memory() {
-        let (_tmp, data_dir) = fake_private_data_dir("net2");
-        let list = AccountsList::load(&data_dir).expect("load");
-        assert!(list.accounts.is_empty());
-        assert!(list.default_wallet_id.is_empty());
-        assert!(list.default_account.is_empty());
+        assert_eq!(
+            (list.address_for("eve"), list.address_for("bob")),
+            ("B".into(), "bob".into())
+        );
     }
 
     /// go's `accountListFileName` exits with `errorGenesisIDFail` when
-    /// `genesis.json` is missing (issue #2436); `load_or_empty` is the
-    /// lenient lookup for paths where go never builds the list.
+    /// `genesis.json` is missing (issue #2436).
     #[test]
     fn load_without_genesis_fails_with_gos_text() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dd = tmp.path();
-        let err = AccountsList::load(dd).unwrap_err();
-        let genesis = dd.join("genesis.json");
-        let os_err = fs::read(&genesis).unwrap_err();
-        let os_text = os_err.to_string();
-        let os_text = os_text.split(" (os error").next().unwrap();
-        let os_text = os_text[..1].to_lowercase() + &os_text[1..];
+        let os_error = go_std::read_os_file(dd.join("genesis.json")).unwrap_err();
         assert_eq!(
-            err.to_string(),
+            AccountsList::load(dd).unwrap_err(),
             format!(
-                "Error determining kmd folder (open {}: {os_text}). Ensure the node is running in {}.",
-                genesis.display(),
+                "Error determining kmd folder ({os_error}). Ensure the node is running in {}.",
                 dd.display()
             )
         );
-        assert!(AccountsList::load_or_empty(dd).accounts.is_empty());
     }
 
     #[test]
-    fn shared_data_dir_uses_global_config_root() {
-        // Mark the data dir as shared via system.json. We don't actually
-        // write into ~/.algorand from a test — just verify the resolved
-        // path is rooted there (or that the helper surfaces NoConfigRoot
-        // when HOME is unset).
-        let (_tmp, data_dir) = fake_private_data_dir("net3");
-        fs::write(data_dir.join("system.json"), br#"{"shared_server": true}"#).unwrap();
-        let list = AccountsList::new_empty(&data_dir);
-        match list.account_list_filename() {
-            Ok(p) => {
-                // Must NOT be under the data dir.
-                assert!(
-                    !p.starts_with(&data_dir),
-                    "shared layout must escape data dir; got {p:?}",
-                );
-                assert!(p.ends_with("accountList.json"));
-            }
-            Err(AccountsListError::NoConfigRoot) => {
-                // Acceptable if HOME is unset in the test env.
-            }
-            Err(e) => panic!("unexpected error resolving shared path: {e:?}"),
+    fn a_shared_data_dir_keeps_the_list_in_the_config_root() {
+        let tmp = data_dir();
+        fs::write(
+            tmp.path().join("system.json"),
+            br#"{"shared_server": true}"#,
+        )
+        .unwrap();
+        let list = AccountsList::new_empty(tmp.path());
+        // no HOME in the test's environment is fine too
+        if let Ok(path) = list.file_name() {
+            assert!(!path.starts_with(tmp.path()), "{path:?}");
+            assert!(path.ends_with("net-v1/accountList.json"), "{path:?}");
         }
     }
 
+    /// A name can hold any byte; go's `encoding/json` writes one that is not
+    /// UTF-8 as `\ufffd` and U+FFFD itself as it is.
     #[test]
-    fn add_account_with_address_as_name_is_rejected() {
-        let (_tmp, data_dir) = fake_private_data_dir("net4");
-        let mut list = AccountsList::new_empty(&data_dir);
-        // Build a real Algorand address with valid checksum to pass
-        // the name-validation guard, then try to use it as the name.
-        let addr_str = algo_types::Address([0xab; 32]).to_algorand_string();
-        let err = list.add_account(&addr_str, &addr_str).unwrap_err();
-        assert!(matches!(err, AccountsListError::AddressAsName));
-    }
-
-    #[test]
-    fn next_unnamed_skips_taken_slots() {
-        let (_tmp, data_dir) = fake_private_data_dir("net5");
-        let mut list = AccountsList::new_empty(&data_dir);
-        assert_eq!(list.next_unnamed(), "Unnamed-0");
-        list.add_account(
-            "Unnamed-0",
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY",
-        )
-        .expect("add");
-        assert_eq!(list.next_unnamed(), "Unnamed-1");
-    }
-
-    #[test]
-    fn rename_swaps_the_friendly_name() {
-        let (_tmp, data_dir) = fake_private_data_dir("net6");
-        let mut list = AccountsList::new_empty(&data_dir);
-        list.add_account(
-            "old",
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY",
-        )
-        .expect("add");
-        list.rename("old", "new").expect("rename");
-        let reloaded = AccountsList::load(&data_dir).expect("load");
+    fn names_are_written_as_go_writes_them() {
+        let name = raw_text::encode(b"a\xff\xe2\x82<\xef\xbf\xbd\x01").into_owned();
         assert_eq!(
-            reloaded.name_for("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY"),
-            "new"
+            json_string(&name),
+            "\"a\\ufffd\\ufffd\\ufffd\\u003c\u{fffd}\\u0001\""
         );
-        // Old name no longer resolves.
-        assert!(!reloaded.is_taken("old"));
-    }
-
-    #[test]
-    fn json_keys_match_go_struct_field_names() {
-        // Wire-format check: byte-for-byte Go's MarshalIndent shape.
-        let (_tmp, data_dir) = fake_private_data_dir("net7");
-        let mut list = AccountsList::new_empty(&data_dir);
-        list.default_wallet_id = "wid".to_string();
-        list.default_account = "addr".to_string();
-        let json = serde_json::to_string_pretty(&list).unwrap();
-        for key in [
-            "\"Accounts\"",
-            "\"DefaultAccount\"",
-            "\"DefaultWalletID\"",
-            "\"DataDir\"",
-        ] {
-            assert!(
-                json.contains(key),
-                "JSON must use Go's exact key {key}; got {json}",
-            );
-        }
     }
 }

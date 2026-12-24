@@ -100,7 +100,7 @@ impl Client {
     }
 
     pub fn accounts(&self) -> Result<AccountsList, String> {
-        AccountsList::load(&self.data_dir).map_err(|e| e.to_string())
+        AccountsList::load(&self.data_dir)
     }
 
     /// A GET of go's REST client.
@@ -171,11 +171,8 @@ impl Client {
     /// go's `ensureWalletHandleMaybePassword`: the kmd client, the wallet's
     /// handle and its password.
     fn wallet(&self, wallet: Option<&str>) -> Result<(KmdClient, String, String), String> {
-        let kmd = clerk::build_wallet_handle_kmd_client(&self.data_dir)?;
-        let mut accounts = self.accounts()?;
-        let (handle, _, password) =
-            clerk::resolve_wallet_and_init(&self.rt, &kmd, &mut accounts, wallet)?;
-        Ok((kmd, handle, password))
+        let w = crate::wallet_token::wallet_handle(&self.rt, &self.data_dir, wallet, true)?;
+        Ok((w.kmd, w.token, w.password))
     }
 
     /// go's `createSignedTransaction`: signed with the wallet or, unsigned,

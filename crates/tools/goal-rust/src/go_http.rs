@@ -936,7 +936,7 @@ fn eof() -> HeaderError {
 type Header = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// go's `%q` of a byte string: `strconv.Quote`, an invalid UTF-8 byte as `\xNN`.
-fn go_quote_bytes(b: &[u8]) -> String {
+pub(crate) fn go_quote_bytes(b: &[u8]) -> String {
     let mut out = String::from("\"");
     let mut rest = b;
     while !rest.is_empty() {

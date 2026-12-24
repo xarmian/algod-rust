@@ -410,6 +410,7 @@ fn setup_data_dir_with_genesis() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let data_dir = tmp.path().to_path_buf();
     let kmd = data_dir.join("kmd-v0.5");
     std::fs::create_dir_all(&kmd).unwrap();
+    std::fs::create_dir(data_dir.join("testnet-v1")).unwrap();
     write_kmd_config(&kmd);
     // Minimal genesis.json — `read_genesis_id` concatenates
     // `network-id` so we need both fields.

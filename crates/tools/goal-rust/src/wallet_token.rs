@@ -39,10 +39,16 @@ use std::path::{Path, PathBuf};
 
 use algo_kmd_client::{KmdClient, KmdError};
 
+use crate::accounts_list::AccountsList;
 use crate::data_dir;
 
 /// `defaultCacheDir` (`cmd/goal/commands.go`).
 const DEFAULT_CACHE_DIR: &str = "goal.cache";
+/// go: `errNoWallets` / `errNoDefaultWallet` (`cmd/goal/messages.go`).
+const ERROR_NO_WALLETS: &str =
+    "No wallets found. Create a new wallet with `goal wallet new [wallet name]`";
+const ERROR_NO_DEFAULT_WALLET: &str = "No default wallet found. Specify a wallet by name with -w, \
+     or set a default with `goal wallet -f [wallet name]";
 /// `walletHandlesJSONName` (`libgoal/walletHandles.go`).
 const WALLET_HANDLES_JSON_NAME: &str = "walletHandles.json";
 
@@ -232,7 +238,7 @@ fn get_wallet_handle_token(
 
 /// `GetWalletHandleTokenCached`: a valid cached token (renewed), else a new one
 /// (cached).
-fn get_wallet_handle_token_cached(
+pub(crate) fn get_wallet_handle_token_cached(
     rt: &tokio::runtime::Runtime,
     client: &KmdClient,
     cache_dir: &Path,
@@ -322,31 +328,108 @@ fn read_password_from_stdin() -> Result<String, String> {
     rpassword::read_password().map_err(|e| e.to_string())
 }
 
-/// The tail of `getWalletHandleMaybePassword(dataDir, walletName, true)` once
-/// the wallet is resolved: the (cached) handle token and the password;
-/// `get_password` is go's `getPassword` (false: the prompt only when no token
-/// could be had without it).
-pub(crate) fn wallet_handle_and_password(
+/// A wallet opened by [`wallet_handle`].
+pub(crate) struct WalletHandle {
+    pub kmd: KmdClient,
+    /// The (cached) handle token.
+    pub token: String,
+    /// Empty when it was neither asked for nor needed.
+    pub password: String,
+}
+
+/// go's `getWalletHandleMaybePassword(dataDir, walletName, getPassword)`
+/// (`cmd/goal/commands.go`): the wallet named by `-w`, else the default one.
+/// It reads the accounts list itself, so a default wallet it sets is not in a
+/// list the caller loaded before. Without `get_password` the prompt comes only
+/// when no token could be had without it.
+pub(crate) fn wallet_handle(
     rt: &tokio::runtime::Runtime,
-    client: &KmdClient,
     data_dir: &Path,
-    wallet_id: &str,
-    wallet_name: &str,
+    wallet_flag: Option<&str>,
     get_password: bool,
-) -> Result<(String, String), String> {
+) -> Result<WalletHandle, String> {
+    let mut accounts = AccountsList::load(data_dir)?;
+    let kmd = crate::goal_client::wallet_handle_kmd_client(data_dir)?;
+    let (id, name) = wallet_id_and_name(rt, &kmd, &mut accounts, wallet_flag)?;
     let cache_dir = ensure_cache_dir(data_dir)?;
     // A cached token, authing with a blank password if required.
-    if let Ok(token) = get_wallet_handle_token_cached(rt, client, &cache_dir, wallet_id, "") {
-        if get_password && !wallet_is_unencrypted(rt, client, wallet_id) {
-            return Ok((token, read_password_for(wallet_name)?));
-        }
-        return Ok((token, String::new()));
+    if let Ok(token) = get_wallet_handle_token_cached(rt, &kmd, &cache_dir, &id, "") {
+        let password = if get_password && !wallet_is_unencrypted(rt, &kmd, &id) {
+            read_password_for(&name)?
+        } else {
+            String::new()
+        };
+        return Ok(WalletHandle {
+            kmd,
+            token,
+            password,
+        });
     }
     // Assume any errors were "wrong password" errors.
-    let pw = read_password_for(wallet_name)?;
-    let token =
-        get_wallet_handle_token_cached(rt, client, &cache_dir, wallet_id, &pw).map_err(|e| {
-            format!("Couldn't get token for wallet '{wallet_name}' (ID: {wallet_id}): {e}")
-        })?;
-    Ok((token, pw))
+    let password = read_password_for(&name)?;
+    let token = get_wallet_handle_token_cached(rt, &kmd, &cache_dir, &id, &password)
+        .map_err(|e| format!("Couldn't get token for wallet '{name}' (ID: {id}): {e}"))?;
+    Ok(WalletHandle {
+        kmd,
+        token,
+        password,
+    })
+}
+
+/// The wallet ID and name for [`wallet_handle`]: the only wallet kmd has is
+/// made the default when there is none.
+fn wallet_id_and_name(
+    rt: &tokio::runtime::Runtime,
+    client: &KmdClient,
+    accounts: &mut AccountsList,
+    wallet_flag: Option<&str>,
+) -> Result<(String, String), String> {
+    let wallets = || {
+        rt.block_on(client.list_wallets())
+            .map(|l| l.wallets)
+            .map_err(|e| kmd_msg(&e))
+    };
+    if let Some(name) = wallet_flag.filter(|n| !n.is_empty()) {
+        // `FindWalletIDByName`
+        let listed = wallets().map_err(|e| format!("Couldn't find wallet: {e}"))?;
+        let matching: Vec<_> = listed.iter().filter(|w| w.name == name).collect();
+        if matching.len() > 1 {
+            return Err(format!(
+                "More than one wallet named '{name}' exists. Please remove any wallets with the \
+                 same name from the kmd wallet directory"
+            ));
+        }
+        return match matching.last() {
+            Some(w) if !w.id.is_empty() => Ok((w.id.clone(), name.to_string())),
+            _ => Err(format!("Wallet '{name}' not found")),
+        };
+    }
+    let mut wallet_id = accounts.default_wallet_id.clone();
+    if wallet_id.is_empty() {
+        let listed = wallets().map_err(|e| format!("Couldn't list wallets: {e}"))?;
+        match listed.as_slice() {
+            [] => return Err(ERROR_NO_WALLETS.to_string()),
+            [only] => {
+                wallet_id = only.id.clone();
+                accounts.set_default_wallet_id(&wallet_id)?;
+            }
+            _ => return Err(ERROR_NO_DEFAULT_WALLET.to_string()),
+        }
+    }
+    // `FindWalletNameByID`
+    let listed =
+        wallets().map_err(|e| format!("Couldn't get wallet name from ID '{wallet_id}': {e}"))?;
+    let matching: Vec<_> = listed.iter().filter(|w| w.id == wallet_id).collect();
+    if matching.len() > 1 {
+        return Err(format!(
+            "More than one wallet with ID '{wallet_id}' exists. Please remove any wallets with \
+             the samd ID from the kmd wallet directory"
+        ));
+    }
+    match matching.last() {
+        Some(w) if !w.name.is_empty() => Ok((wallet_id, w.name.clone())),
+        _ => Err(format!(
+            "Wallet with ID '{wallet_id}' not found. Was the default wallet deleted?"
+        )),
+    }
 }

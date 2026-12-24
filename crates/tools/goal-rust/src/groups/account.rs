@@ -566,26 +566,26 @@ pub fn run(cmd: AccountCmd) -> ExitCode {
         AccountCmd::Changeonlinestatus(args) => {
             h::run_changeonlinestatus(args, datadirs(), kmddir())
         }
-        AccountCmd::Delete(args) => h::run_delete(args, datadirs(), kmddir()),
+        AccountCmd::Delete(args) => h::run_delete(args, datadirs()),
         AccountCmd::Deletepartkey(args) => h::run_deletepartkey(args, datadirs()),
         AccountCmd::Dump(args) => h::run_dump(args, datadirs()),
-        AccountCmd::Export(args) => h::run_export(args, datadirs(), kmddir()),
-        AccountCmd::Import(args) => h::run_import(args, datadirs(), kmddir()),
-        AccountCmd::Importrootkey(args) => h::run_importrootkey(args, datadirs(), kmddir()),
+        AccountCmd::Export(args) => h::run_export(args, datadirs()),
+        AccountCmd::Import(args) => h::run_import(args, datadirs()),
+        AccountCmd::Importrootkey(args) => h::run_importrootkey(args, datadirs()),
         AccountCmd::Info(args) => h::run_info(args, datadirs()),
         AccountCmd::Installpartkey(args) => h::run_installpartkey(args, datadirs()),
-        AccountCmd::List(args) => h::run_list(args, datadirs(), kmddir()),
+        AccountCmd::List(args) => h::run_list(args, datadirs()),
         AccountCmd::Listpartkeys => h::run_listpartkeys(datadirs()),
         AccountCmd::Marknonparticipating(args) => {
             h::run_marknonparticipating(args, datadirs(), kmddir())
         }
         AccountCmd::Multisig { cmd } => match cmd {
             None => crate::print_group_help(&["account", "multisig"]),
-            Some(MultisigCmd::Delete(args)) => h::run_multisig_delete(args, datadirs(), kmddir()),
-            Some(MultisigCmd::Info(args)) => h::run_multisig_info(args, datadirs(), kmddir()),
-            Some(MultisigCmd::New(args)) => h::run_multisig_new(args, datadirs(), kmddir()),
+            Some(MultisigCmd::Delete(args)) => h::run_multisig_delete(args, datadirs()),
+            Some(MultisigCmd::Info(args)) => h::run_multisig_info(args, datadirs()),
+            Some(MultisigCmd::New(args)) => h::run_multisig_new(args, datadirs()),
         },
-        AccountCmd::New(args) => h::run_new(args, datadirs(), kmddir()),
+        AccountCmd::New(args) => h::run_new(args, datadirs()),
         AccountCmd::Partkeyinfo => h::run_partkeyinfo(datadirs()),
         AccountCmd::Rename(args) => h::run_rename(args, datadirs()),
         AccountCmd::Renewallpartkeys(args) => h::run_renewallpartkeys(args, datadirs()),

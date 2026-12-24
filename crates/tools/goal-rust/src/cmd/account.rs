@@ -32,21 +32,25 @@
 //! use accountList.json's `DefaultWalletID`; if no default, fall back
 //! to "single wallet auto-promotes to default"; else error.
 
-use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use algo_consensus_crypto::{key_to_mnemonic, mnemonic_to_key};
 use algo_kmd_client::{KmdClient, KmdError};
 
-use crate::accounts_list::AccountsList;
+use crate::accounts_list::{is_valid_name, AccountsList};
+use crate::cmd::clerk::{exit, report_info, report_warn, report_warn_raw, runtime};
+use crate::cmd::wallet::{read_response, INFO_RECOVERY_PROMPT};
 use crate::data_dir;
+use crate::go_std::{path_text, raw_path, unmarshal_address};
+use crate::goal_client::ensure_kmd_client;
 use crate::groups::account::{
     AddpartkeyArgs, AddressArgs, ApplicationdetailsArgs, AssetdetailsArgs, ChangeonlinestatusArgs,
     DeleteArgs, DeletepartkeyArgs, DumpArgs, ExportArgs, ImportArgs, ImportRootKeyArgs, InfoArgs,
     InstallpartkeyArgs, ListArgs, MarknonparticipatingArgs, MsigDeleteArgs, MsigInfoArgs,
     MsigNewArgs, NewArgs, RenameArgs, RenewallpartkeysArgs, RenewpartkeyArgs,
 };
+use crate::wallet_token::wallet_handle;
 
 /// Mirrors `messages.go:32` (`infoRenamedAccount`).
 const INFO_RENAMED_ACCOUNT: &str = "Renamed account '{}' to '{}'";
@@ -67,17 +71,24 @@ const ERROR_NAME_DOESNT_EXIST: &str = "An account named '{}' does not exist.";
 /// go: `errorRequestFail` (`cmd/goal/messages.go`).
 pub(crate) const ERROR_REQUEST_FAIL: &str = "Error processing command: {}";
 
-/// go: `errNoWallets` / `errNoDefaultWallet` (`cmd/goal/messages.go`).
-const ERROR_NO_WALLETS: &str =
-    "No wallets found. Create a new wallet with `goal wallet new [wallet name]`";
-const ERROR_NO_DEFAULT_WALLET: &str = "No default wallet found. Specify a wallet by name with -w, \
-     or set a default with `goal wallet -f [wallet name]";
+/// go: `warnMultisigDuplicatesDetected` (`cmd/goal/messages.go`).
+const WARN_MULTISIG_DUPLICATES: &str = "Warning: one or more duplicate addresses detected in \
+     multisig account creation. This will effectively give the duplicated address(es) extra \
+     signature weight. Continuing multisig account creation.";
 
-/// go's `makeAccountsList`: the data dir's accounts list, or go's
-/// `errorGenesisIDFail` on stderr when its genesis ID cannot be read
-/// (issue #2436); the caller exits 1.
-fn load_accounts(data_dir_path: &Path) -> Result<AccountsList, ()> {
-    AccountsList::load(data_dir_path).map_err(|e| eprintln!("{e}"))
+/// go's `datadir.EnsureSingleDataDir()`.
+fn single_data_dir(cli_d: &[PathBuf]) -> Result<PathBuf, String> {
+    data_dir::ensure_single_data_dir(cli_d).map_err(|e| e.to_string())
+}
+
+/// go's `fmt.Sprintf(errorRequestFail, err)`.
+fn request_fail(e: impl std::fmt::Display) -> String {
+    format!("Error processing command: {e}")
+}
+
+/// A kmd call's result, its failure as `errorRequestFail`.
+fn kmd_result<T>(result: Result<T, KmdError>) -> Result<T, String> {
+    result.map_err(|e| request_fail(kmd_msg(&e)))
 }
 
 /// Mirrors `messages.go:39` (`infoSetAccountToDefault`).
@@ -91,112 +102,53 @@ const INFO_SET_ACCOUNT_TO_DEFAULT: &str = "Set account '{}' to be the default ac
 /// that account the default one; without it (or with an empty name) the
 /// group's help is printed. kmd is not contacted.
 pub fn run_root(default_name: Option<String>, cli_d: Vec<PathBuf>) -> ExitCode {
-    let data_dir_path = match data_dir::ensure_single_data_dir(&cli_d) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(1);
-        }
-    };
-    let mut accounts = match load_accounts(&data_dir_path) {
-        Ok(a) => a,
-        Err(()) => return ExitCode::from(1),
-    };
+    exit(root(default_name, &cli_d))
+}
+
+fn root(default_name: Option<String>, cli_d: &[PathBuf]) -> Result<ExitCode, String> {
+    let mut accounts = AccountsList::load(&single_data_dir(cli_d)?)?;
     let Some(name) = default_name.filter(|n| !n.is_empty()) else {
-        return crate::print_group_help(&["account"]);
+        return Ok(crate::print_group_help(&["account"]));
     };
     if !accounts.is_taken(&name) {
-        eprintln!("{}", format_message(ERROR_NAME_DOESNT_EXIST, &[&name]));
-        return ExitCode::from(1);
+        return Err(format_message(ERROR_NAME_DOESNT_EXIST, &[&name]));
     }
-    if let Err(e) = accounts.set_default(&name) {
-        eprintln!("{e}");
-        return ExitCode::from(1);
-    }
-    println!("{}", format_message(INFO_SET_ACCOUNT_TO_DEFAULT, &[&name]));
-    ExitCode::SUCCESS
+    accounts.set_default(&name)?;
+    report_info(&format_message(INFO_SET_ACCOUNT_TO_DEFAULT, &[&name]));
+    Ok(ExitCode::SUCCESS)
 }
 
 // ---- account new ----------------------------------------------------------
 
-pub fn run_new(args: NewArgs, cli_d: Vec<PathBuf>, kmd_dir_flag: Option<PathBuf>) -> ExitCode {
-    let data_dir_path = match data_dir::ensure_single_data_dir(&cli_d) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(1);
-        }
-    };
-    // go builds the accounts list first (account.go:332).
-    let mut accounts = match load_accounts(&data_dir_path) {
-        Ok(a) => a,
-        Err(()) => return ExitCode::from(1),
-    };
-    let _ = kmd_dir_flag;
-    let client = match build_wallet_handle_kmd_client(&data_dir_path) {
-        Ok(c) => c,
-        Err(()) => return ExitCode::from(1),
-    };
+/// go's `newCmd`.
+pub fn run_new(args: NewArgs, cli_d: Vec<PathBuf>) -> ExitCode {
+    exit(new_account(args, &cli_d))
+}
 
-    let rt = match build_runtime() {
-        Ok(r) => r,
-        Err(()) => return ExitCode::from(1),
-    };
-
-    // Pick the account name (positional or auto-generated).
-    let account_name = match args.name {
-        Some(n) => n,
-        None => accounts.next_unnamed(),
-    };
-
-    // Mirror Go's isValidName guard (accountsList.go:48-52) — refuse
-    // a name that parses as an Algorand address.
-    if algo_types::Address::from_algorand_string(&account_name).is_ok() {
-        eprintln!("An Algorand address cannot be used as an account name.");
-        return ExitCode::from(1);
-    }
-    if accounts.is_taken(&account_name) {
-        eprintln!(
-            "{}",
-            format_message(ERROR_NAME_ALREADY_TAKEN, &[&account_name])
-        );
-        return ExitCode::from(1);
-    }
-
-    // Resolve wallet + open handle.
-    let (wallet_id, _wallet_name, _password) =
-        match resolve_wallet_no_password(&rt, &client, &mut accounts, args.wallet.as_deref()) {
-            Ok(v) => v,
-            Err(()) => return ExitCode::from(1),
-        };
-    let handle = wallet_id; // resolve_wallet_and_init returns (handle, name, pw)
-
-    // Generate the key.
-    let generated = match rt.block_on(client.generate_key(&handle)) {
-        Ok(g) => g.address,
-        Err(e) => {
-            eprintln!("{}", format_message(ERROR_REQUEST_FAIL, &[&kmd_msg(&e)]));
-            return ExitCode::from(1);
-        }
-    };
-
-    // Persist friendly name and (optionally) the new account as default.
-    if let Err(e) = accounts.add_account(&account_name, &generated) {
-        eprintln!("{e}");
-        // Non-fatal: the kmd key exists; surface but exit 0 as Go's
-        // dumpList silently logs.
-    }
+fn new_account(args: NewArgs, cli_d: &[PathBuf]) -> Result<ExitCode, String> {
+    let data_dir = single_data_dir(cli_d)?;
+    let mut accounts = AccountsList::load(&data_dir)?;
+    let name = free_name(&accounts, args.name)?;
+    let rt = runtime()?;
+    let wallet = wallet_handle(&rt, &data_dir, args.wallet.as_deref(), false)?;
+    let client = ensure_kmd_client(&data_dir)?;
+    let address = kmd_result(rt.block_on(client.generate_key(&wallet.token)))?.address;
+    accounts.add_account(&name, &address)?;
     if args.set_default {
-        if let Err(e) = accounts.set_default(&account_name) {
-            eprintln!("{e}");
-        }
+        accounts.set_default(&name)?;
     }
+    report_info(&format_message(INFO_CREATED_NEW_ACCOUNT, &[&address]));
+    Ok(ExitCode::SUCCESS)
+}
 
-    println!(
-        "{}",
-        format_message(INFO_CREATED_NEW_ACCOUNT, &[&generated])
-    );
-    ExitCode::SUCCESS
+/// The name for a new account, the next `Unnamed-<n>` without one given.
+fn free_name(accounts: &AccountsList, given: Option<String>) -> Result<String, String> {
+    let name = given.unwrap_or_else(|| accounts.next_unnamed());
+    is_valid_name(&name)?;
+    if accounts.is_taken(&name) {
+        return Err(format_message(ERROR_NAME_ALREADY_TAKEN, &[&name]));
+    }
+    Ok(name)
 }
 
 // ---- account list ---------------------------------------------------------
@@ -205,39 +157,16 @@ pub fn run_new(args: NewArgs, cli_d: Vec<PathBuf>, kmd_dir_flag: Option<PathBuf>
 /// `ensureWalletHandle` picks (`-w`, else the default wallet, else the
 /// only one), each with what algod knows of it (`outputAccount`), and
 /// with `--info` its assets and apps (`printAccountInfo`).
-pub fn run_list(args: ListArgs, cli_d: Vec<PathBuf>, kmd_dir_flag: Option<PathBuf>) -> ExitCode {
-    let data_dir_path = match data_dir::ensure_single_data_dir(&cli_d) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(1);
-        }
-    };
-    // go builds the accounts list first (account.go:508).
-    let mut accounts = match load_accounts(&data_dir_path) {
-        Ok(a) => a,
-        Err(()) => return ExitCode::from(1),
-    };
-    // go: `ensureWalletHandle(dataDir, walletName)`, whose own kmd client
-    // fails with `kmd client init error: ...` (issue #2454).
-    let wh_client = match build_wallet_handle_kmd_client(&data_dir_path) {
-        Ok(c) => c,
-        Err(()) => return ExitCode::from(1),
-    };
-    let rt = match build_runtime() {
-        Ok(r) => r,
-        Err(()) => return ExitCode::from(1),
-    };
-    let (handle, _wallet_name, _pw) =
-        match resolve_wallet_no_password(&rt, &wh_client, &mut accounts, args.wallet.as_deref()) {
-            Ok(v) => v,
-            Err(()) => return ExitCode::from(1),
-        };
-    // go: `client := ensureKmdClient(dataDir)`.
-    let client = match build_kmd_client(&data_dir_path, kmd_dir_flag.as_deref()) {
-        Ok(c) => c,
-        Err(()) => return ExitCode::from(1),
-    };
+pub fn run_list(args: ListArgs, cli_d: Vec<PathBuf>) -> ExitCode {
+    exit(list(args, &cli_d))
+}
+
+fn list(args: ListArgs, cli_d: &[PathBuf]) -> Result<ExitCode, String> {
+    let data_dir_path = single_data_dir(cli_d)?;
+    let accounts = AccountsList::load(&data_dir_path)?;
+    let rt = runtime()?;
+    let handle = wallet_handle(&rt, &data_dir_path, args.wallet.as_deref(), false)?.token;
+    let client = ensure_kmd_client(&data_dir_path)?;
 
     // go: `client.ListAddressesWithInfo(wh)` -- the keys, then the
     // multisig addresses.
@@ -246,16 +175,10 @@ pub fn run_list(args: ListArgs, cli_d: Vec<PathBuf>, kmd_dir_flag: Option<PathBu
         let msigs = client.list_multisig_addrs(&handle).await?.addresses;
         Ok::<_, KmdError>((keys, msigs))
     });
-    let (keys, msigs) = match listed {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("{}", format_message(ERROR_REQUEST_FAIL, &[&kmd_msg(&e)]));
-            return ExitCode::from(1);
-        }
-    };
+    let (keys, msigs) = kmd_result(listed)?;
     if keys.is_empty() && msigs.is_empty() {
         println!("{INFO_NO_ACCOUNTS}");
-        return ExitCode::SUCCESS;
+        return Ok(ExitCode::SUCCESS);
     }
 
     // `client.AccountInformation(addr, true)` builds the algod client on
@@ -276,8 +199,7 @@ pub fn run_list(args: ListArgs, cli_d: Vec<PathBuf>, kmd_dir_flag: Option<PathBu
                 Ok(m) => Some((m.threshold, m.pks.len())),
                 Err(e) => {
                     println!("multisig lookup err");
-                    eprintln!("{}", format_message(ERROR_REQUEST_FAIL, &[&kmd_msg(&e)]));
-                    return ExitCode::from(1);
+                    return Err(request_fail(kmd_msg(&e)));
                 }
             }
         } else {
@@ -288,7 +210,7 @@ pub fn run_list(args: ListArgs, cli_d: Vec<PathBuf>, kmd_dir_flag: Option<PathBu
             Err(status) => {
                 // go panics here (`outputAccount`)
                 eprintln!("panic: unexpected account status: {status}");
-                return ExitCode::from(2);
+                return Ok(ExitCode::from(2));
             }
         }
         if args.info {
@@ -299,11 +221,7 @@ pub fn run_list(args: ListArgs, cli_d: Vec<PathBuf>, kmd_dir_flag: Option<PathBu
             account_info_error |= has_error;
         }
     }
-    if account_info_error {
-        ExitCode::from(1)
-    } else {
-        ExitCode::SUCCESS
-    }
+    Ok(ExitCode::from(u8::from(account_info_error)))
 }
 
 /// go's `AccountsList.outputAccount`: one `account list` line (without the
@@ -456,98 +374,45 @@ fn get_account(
 
 // ---- account delete -------------------------------------------------------
 
-pub fn run_delete(
-    args: DeleteArgs,
-    cli_d: Vec<PathBuf>,
-    kmd_dir_flag: Option<PathBuf>,
-) -> ExitCode {
-    let data_dir_path = match data_dir::ensure_single_data_dir(&cli_d) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(1);
-        }
-    };
-    // go builds the accounts list first (account.go:399).
-    let mut accounts = match load_accounts(&data_dir_path) {
-        Ok(a) => a,
-        Err(()) => return ExitCode::from(1),
-    };
-    let client = match build_kmd_client(&data_dir_path, kmd_dir_flag.as_deref()) {
-        Ok(c) => c,
-        Err(()) => return ExitCode::from(1),
-    };
+/// go's `deleteCmd`.
+pub fn run_delete(args: DeleteArgs, cli_d: Vec<PathBuf>) -> ExitCode {
+    exit(delete(args, &cli_d))
+}
 
-    let rt = match build_runtime() {
-        Ok(r) => r,
-        Err(()) => return ExitCode::from(1),
-    };
-
-    let (handle, _wallet_name, password) =
-        match resolve_wallet_and_init(&rt, &client, &mut accounts, args.wallet.as_deref()) {
-            Ok(v) => v,
-            Err(()) => return ExitCode::from(1),
-        };
-
-    match rt.block_on(client.delete_key(&handle, &password, &args.address)) {
-        Ok(_) => {}
-        Err(e) => {
-            eprintln!("{}", format_message(ERROR_REQUEST_FAIL, &[&kmd_msg(&e)]));
-            return ExitCode::from(1);
-        }
-    }
-    if let Err(e) = accounts.remove_account(&args.address) {
-        eprintln!("{e}");
-        // Non-fatal: key was deleted server-side; the local-only
-        // accountList.json entry didn't update cleanly. Surface, exit
-        // success (Go's dumpList swallows write errors).
-    }
-    ExitCode::SUCCESS
+fn delete(args: DeleteArgs, cli_d: &[PathBuf]) -> Result<ExitCode, String> {
+    let data_dir = single_data_dir(cli_d)?;
+    let mut accounts = AccountsList::load(&data_dir)?;
+    let client = ensure_kmd_client(&data_dir)?;
+    let rt = runtime()?;
+    let wallet = wallet_handle(&rt, &data_dir, args.wallet.as_deref(), true)?;
+    kmd_result(rt.block_on(client.delete_key(&wallet.token, &wallet.password, &args.address)))?;
+    accounts.remove_account(&args.address)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 // ---- account rename -------------------------------------------------------
 
+/// go's `renameCmd`.
 pub fn run_rename(args: RenameArgs, cli_d: Vec<PathBuf>) -> ExitCode {
-    let data_dir_path = match data_dir::ensure_single_data_dir(&cli_d) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(1);
-        }
-    };
-    let mut accounts = match load_accounts(&data_dir_path) {
-        Ok(a) => a,
-        Err(()) => return ExitCode::from(1),
-    };
+    exit(rename(args, &cli_d))
+}
 
-    // isValidName(newName) — Go checks the *new* name only.
-    if algo_types::Address::from_algorand_string(&args.new_name).is_ok() {
-        eprintln!("An Algorand address cannot be used as an account name.");
-        return ExitCode::from(1);
+fn rename(args: RenameArgs, cli_d: &[PathBuf]) -> Result<ExitCode, String> {
+    let RenameArgs { old_name, new_name } = args;
+    let mut accounts = AccountsList::load(&single_data_dir(cli_d)?)?;
+    is_valid_name(&new_name)?;
+    if !accounts.is_taken(&old_name) {
+        return Err(format_message(ERROR_NAME_DOESNT_EXIST, &[&old_name]));
     }
-    if !accounts.is_taken(&args.old_name) {
-        eprintln!(
-            "{}",
-            format_message(ERROR_NAME_DOESNT_EXIST, &[&args.old_name])
-        );
-        return ExitCode::from(1);
+    if accounts.is_taken(&new_name) {
+        return Err(format_message(ERROR_NAME_ALREADY_TAKEN, &[&new_name]));
     }
-    if accounts.is_taken(&args.new_name) {
-        eprintln!(
-            "{}",
-            format_message(ERROR_NAME_ALREADY_TAKEN, &[&args.new_name])
-        );
-        return ExitCode::from(1);
-    }
-    if let Err(e) = accounts.rename(&args.old_name, &args.new_name) {
-        eprintln!("{e}");
-        return ExitCode::from(1);
-    }
-    println!(
-        "{}",
-        format_message(INFO_RENAMED_ACCOUNT, &[&args.old_name, &args.new_name])
-    );
-    ExitCode::SUCCESS
+    accounts.rename(&old_name, &new_name)?;
+    report_info(&format_message(
+        INFO_RENAMED_ACCOUNT,
+        &[&old_name, &new_name],
+    ));
+    Ok(ExitCode::SUCCESS)
 }
 
 // ---- account dump ---------------------------------------------------------
@@ -630,142 +495,6 @@ fn build_runtime() -> Result<tokio::runtime::Runtime, ()> {
         })
 }
 
-/// go's `ensureKmdClient(dataDir)`, which starts kmd when it is not running
-/// (the `-k` flag is the one `goal_client` resolves; issue #2454).
-fn build_kmd_client(data_dir_path: &Path, _kmd_dir_flag: Option<&Path>) -> Result<KmdClient, ()> {
-    crate::goal_client::ensure_kmd_client(data_dir_path).map_err(|e| {
-        eprintln!("{e}");
-    })
-}
-
-/// The kmd client of go's `ensureWalletHandle(dataDir, walletName)` when no
-/// `ensureKmdClient` comes before it (`account new`, `account list`): its
-/// failure is `kmd client init error: <err>` (issue #2454).
-fn build_wallet_handle_kmd_client(data_dir_path: &Path) -> Result<KmdClient, ()> {
-    crate::goal_client::wallet_handle_kmd_client(data_dir_path).map_err(|e| {
-        eprintln!("{e}");
-    })
-}
-
-/// Mirrors `getWalletHandleMaybePassword(true)` —
-/// `commands.go:342-410`. Returns (handle, wallet_name, password).
-fn resolve_wallet_and_init(
-    rt: &tokio::runtime::Runtime,
-    client: &KmdClient,
-    accounts: &mut AccountsList,
-    wallet_flag: Option<&str>,
-) -> Result<(String, String, String), ()> {
-    resolve_wallet(rt, client, accounts, wallet_flag, true)
-}
-
-/// `getWalletHandleMaybePassword(.., getPassword = false)`: callers that need
-/// no password (go's `ensureWalletHandle`).
-fn resolve_wallet_no_password(
-    rt: &tokio::runtime::Runtime,
-    client: &KmdClient,
-    accounts: &mut AccountsList,
-    wallet_flag: Option<&str>,
-) -> Result<(String, String, String), ()> {
-    resolve_wallet(rt, client, accounts, wallet_flag, false)
-}
-
-fn resolve_wallet(
-    rt: &tokio::runtime::Runtime,
-    client: &KmdClient,
-    accounts: &mut AccountsList,
-    wallet_flag: Option<&str>,
-    get_password: bool,
-) -> Result<(String, String, String), ()> {
-    // 1. Resolve wallet ID + name.
-    let (wallet_id, wallet_name) =
-        wallet_id_and_name(rt, client, accounts, wallet_flag).map_err(|e| eprintln!("{e}"))?;
-
-    // 2. The (cached) wallet handle token and the password.
-    let (handle, password) = crate::wallet_token::wallet_handle_and_password(
-        rt,
-        client,
-        &accounts.data_dir,
-        &wallet_id,
-        &wallet_name,
-        get_password,
-    )
-    .map_err(|e| {
-        eprintln!("{e}");
-    })?;
-    Ok((handle, wallet_name, password))
-}
-
-/// The wallet ID and name of go's `getWalletHandleMaybePassword`
-/// (`cmd/goal/commands.go`): the wallet named by `-w`, else the default
-/// wallet of the accounts list, else the only wallet kmd has (made the
-/// default). `Err` is go's error text.
-pub(crate) fn wallet_id_and_name(
-    rt: &tokio::runtime::Runtime,
-    client: &KmdClient,
-    accounts: &mut AccountsList,
-    wallet_flag: Option<&str>,
-) -> Result<(String, String), String> {
-    let wallets = || {
-        rt.block_on(client.list_wallets())
-            .map(|l| l.wallets)
-            .map_err(|e| kmd_msg(&e))
-    };
-    match wallet_flag.filter(|n| !n.is_empty()) {
-        Some(name) => {
-            // `FindWalletIDByName`
-            let listed = wallets().map_err(|e| format!("Couldn't find wallet: {e}"))?;
-            let matching: Vec<_> = listed.iter().filter(|w| w.name == name).collect();
-            if matching.len() > 1 {
-                return Err(format!(
-                    "More than one wallet named '{name}' exists. Please remove any wallets                      with the same name from the kmd wallet directory"
-                ));
-            }
-            match matching.last() {
-                Some(w) if !w.id.is_empty() => Ok((w.id.clone(), name.to_string())),
-                _ => Err(format!("Wallet '{name}' not found")),
-            }
-        }
-        None => {
-            let mut wallet_id = accounts.default_wallet_id.clone();
-            if wallet_id.is_empty() {
-                let listed = wallets().map_err(|e| format!("Couldn't list wallets: {e}"))?;
-                match listed.len() {
-                    0 => return Err(ERROR_NO_WALLETS.to_string()),
-                    1 => {
-                        wallet_id = listed[0].id.clone();
-                        let _ = accounts.set_default_wallet_id(&wallet_id);
-                    }
-                    _ => return Err(ERROR_NO_DEFAULT_WALLET.to_string()),
-                }
-            }
-            // `FindWalletNameByID`: a duplicate before an error
-            let listed = wallets();
-            let matching: Vec<_> = listed
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .filter(|w| w.id == wallet_id)
-                .collect();
-            if matching.len() > 1 {
-                return Err(format!(
-                    "More than one wallet with ID '{wallet_id}' exists. Please remove any                      wallets with the samd ID from the kmd wallet directory"
-                ));
-            }
-            if let Err(e) = listed {
-                return Err(format!(
-                    "Couldn't get wallet name from ID '{wallet_id}': {e}"
-                ));
-            }
-            match matching.last() {
-                Some(w) if !w.name.is_empty() => Ok((wallet_id, w.name.clone())),
-                _ => Err(format!(
-                    "Wallet with ID '{wallet_id}' not found. Was the default wallet deleted?"
-                )),
-            }
-        }
-    }
-}
-
 pub(crate) fn kmd_msg(e: &KmdError) -> String {
     match e {
         KmdError::Api { message, .. } => message.clone(),
@@ -791,176 +520,62 @@ fn format_message(template: &str, args: &[&str]) -> String {
 
 // ---- account import / export (TASK-238 / B6) ------------------------------
 
-/// `account import [name] [-w] [--mnemonic] [-f]` —
-/// recover a key from a 25-word mnemonic into the chosen wallet's kmd.
-/// Mirrors `importCmd` (account.go:1281-1338).
-pub fn run_import(
-    args: ImportArgs,
-    cli_d: Vec<PathBuf>,
-    kmd_dir_flag: Option<PathBuf>,
-) -> ExitCode {
-    let data_dir_path = match data_dir::ensure_single_data_dir(&cli_d) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(1);
-        }
-    };
-    // go builds the accounts list first (account.go:1389).
-    let mut accounts = match load_accounts(&data_dir_path) {
-        Ok(a) => a,
-        Err(()) => return ExitCode::from(1),
-    };
-    let client = match build_kmd_client(&data_dir_path, kmd_dir_flag.as_deref()) {
-        Ok(c) => c,
-        Err(()) => return ExitCode::from(1),
-    };
-    let rt = match build_runtime() {
-        Ok(r) => r,
-        Err(()) => return ExitCode::from(1),
-    };
-
-    // Account name selection (same isValidName / isTaken guards as
-    // run_new — account.go:1289-1303).
-    let account_name = match args.name {
-        Some(n) => n,
-        None => accounts.next_unnamed(),
-    };
-    if algo_types::Address::from_algorand_string(&account_name).is_ok() {
-        eprintln!("An Algorand address cannot be used as an account name.");
-        return ExitCode::from(1);
-    }
-    if accounts.is_taken(&account_name) {
-        eprintln!(
-            "{}",
-            format_message(ERROR_NAME_ALREADY_TAKEN, &[&account_name])
-        );
-        return ExitCode::from(1);
-    }
-
-    // Read the mnemonic (--mnemonic flag overrides stdin).
-    let mnemonic = match args.mnemonic {
-        Some(m) => m,
-        None => {
-            // Go prints `fmt.Println(infoRecoveryPrompt)` → prompt + \n.
-            println!(
-                "Please type your recovery mnemonic below, and hit return when you are done: "
-            );
-            let mut line = String::new();
-            if let Err(e) = std::io::stdin().lock().read_line(&mut line) {
-                eprintln!("Failed to read mnemonic: {e}");
-                return ExitCode::from(1);
-            }
-            line.trim().to_string()
-        }
-    };
-
-    // Decode mnemonic → 32-byte seed.
-    let seed = match mnemonic_to_key(&mnemonic) {
-        Ok(k) => k,
-        Err(e) => {
-            // messages.go:187: `errorBadMnemonic = "Problem with mnemonic: %s"`
-            eprintln!("Problem with mnemonic: {e}");
-            return ExitCode::from(1);
-        }
-    };
-
-    // kmd expects 64-byte expanded SK: seed[0..32] || pubkey[32..64].
-    let expanded = expand_seed_to_sk(&seed);
-
-    // Resolve wallet + open handle.
-    let (handle, _wallet_name, _password) =
-        match resolve_wallet_no_password(&rt, &client, &mut accounts, args.wallet.as_deref()) {
-            Ok(v) => v,
-            Err(()) => return ExitCode::from(1),
-        };
-
-    let imported = match rt.block_on(client.import_key(&handle, expanded)) {
-        Ok(r) => r.address,
-        Err(e) => {
-            eprintln!("{}", format_message(ERROR_REQUEST_FAIL, &[&kmd_msg(&e)]));
-            return ExitCode::from(1);
-        }
-    };
-
-    println!("Imported {imported}"); // messages.go:33
-
-    // Persist friendly name + optional default.
-    if let Err(e) = accounts.add_account(&account_name, &imported) {
-        eprintln!("{e}");
-    }
-    if args.set_default {
-        if let Err(e) = accounts.set_default(&account_name) {
-            eprintln!("{e}");
-        }
-    }
-
-    ExitCode::SUCCESS
+/// go's `importCmd`: the key of a mnemonic (`--mnemonic`, or a line of stdin
+/// without one) into the wallet.
+pub fn run_import(args: ImportArgs, cli_d: Vec<PathBuf>) -> ExitCode {
+    exit(import(args, &cli_d))
 }
 
-/// `account export -a <addr> [-w]` — export the account
-/// key as a 25-word mnemonic. Mirrors `exportCmd`
-/// (account.go:1339-1371).
-pub fn run_export(
-    args: ExportArgs,
-    cli_d: Vec<PathBuf>,
-    kmd_dir_flag: Option<PathBuf>,
-) -> ExitCode {
-    let data_dir_path = match data_dir::ensure_single_data_dir(&cli_d) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(1);
+fn import(args: ImportArgs, cli_d: &[PathBuf]) -> Result<ExitCode, String> {
+    let data_dir = single_data_dir(cli_d)?;
+    let mut accounts = AccountsList::load(&data_dir)?;
+    let name = free_name(&accounts, args.name)?;
+    let client = ensure_kmd_client(&data_dir)?;
+    let rt = runtime()?;
+    let wallet = wallet_handle(&rt, &data_dir, args.wallet.as_deref(), false)?;
+    let mnemonic = match args.mnemonic.filter(|m| !m.is_empty()) {
+        Some(mnemonic) => mnemonic,
+        None => {
+            println!("{INFO_RECOVERY_PROMPT}");
+            read_response()?
         }
     };
-    if let Err(e) = algo_types::Address::from_algorand_string(&args.address) {
-        eprintln!("Could not parse address: {e}");
-        return ExitCode::from(1);
+    let seed = mnemonic_to_key(&mnemonic).map_err(|e| format!("Problem with mnemonic: {e}"))?;
+    let imported = client.import_key(&wallet.token, expand_seed_to_sk(&seed));
+    let address = kmd_result(rt.block_on(imported))?.address;
+    report_info(&format!("Imported {address}"));
+    accounts.add_account(&name, &address)?;
+    if args.set_default {
+        accounts.set_default(&name)?;
     }
-    let client = match build_kmd_client(&data_dir_path, kmd_dir_flag.as_deref()) {
-        Ok(c) => c,
-        Err(()) => return ExitCode::from(1),
-    };
-    let rt = match build_runtime() {
-        Ok(r) => r,
-        Err(()) => return ExitCode::from(1),
-    };
+    Ok(ExitCode::SUCCESS)
+}
 
-    // go: `ensureWalletHandleMaybePassword` → `makeAccountsList`.
-    let mut accounts = match load_accounts(&data_dir_path) {
-        Ok(a) => a,
-        Err(()) => return ExitCode::from(1),
-    };
-    let (handle, _wallet_name, password) =
-        match resolve_wallet_and_init(&rt, &client, &mut accounts, args.wallet.as_deref()) {
-            Ok(v) => v,
-            Err(()) => return ExitCode::from(1),
-        };
+/// go's `exportCmd`: an account's key as a 25-word mnemonic.
+pub fn run_export(args: ExportArgs, cli_d: Vec<PathBuf>) -> ExitCode {
+    exit(export(args, &cli_d))
+}
 
-    let exported = match rt.block_on(client.export_key(&handle, &password, &args.address)) {
-        Ok(r) => r.private_key,
-        Err(e) => {
-            eprintln!("{}", format_message(ERROR_REQUEST_FAIL, &[&kmd_msg(&e)]));
-            return ExitCode::from(1);
-        }
-    };
-
-    // First 32 bytes of the expanded SK is the seed (kmd-rust's
-    // `keypair_from_expanded` at keys.rs:74-82 confirms the layout
-    // and validates pubkey consistency on the server side).
-    let mut seed = [0u8; 32];
-    seed.copy_from_slice(&exported[..32]);
-    let mnemonic = match key_to_mnemonic(&seed) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("Could not convert key to mnemonic: {e}");
-            return ExitCode::from(1);
-        }
-    };
-
-    // messages.go:34: `infoExportedKey = "Exported key for account %s: \"%s\""`
-    println!("Exported key for account {}: \"{mnemonic}\"", args.address);
-    ExitCode::SUCCESS
+fn export(args: ExportArgs, cli_d: &[PathBuf]) -> Result<ExitCode, String> {
+    let data_dir = single_data_dir(cli_d)?;
+    let client = ensure_kmd_client(&data_dir)?;
+    let rt = runtime()?;
+    let wallet = wallet_handle(&rt, &data_dir, args.wallet.as_deref(), true)?;
+    let exported = client.export_key(&wallet.token, &wallet.password, &args.address);
+    let secret_key = kmd_result(rt.block_on(exported))?.private_key;
+    // the seed, then the public key
+    let seed: [u8; 32] = secret_key[..32].try_into().expect("32 bytes");
+    let mnemonic = key_to_mnemonic(&seed).map_err(|e| {
+        format!(
+            "Got seed for account {}, but was unable to convert to mnemonic: {e}",
+            args.address
+        )
+    })?;
+    report_info(&format!(
+        "Exported key for account {}: \"{mnemonic}\"",
+        args.address
+    ));
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Build kmd's expanded 64-byte SK from a 32-byte seed by deriving the
@@ -1740,11 +1355,7 @@ fn finish_status_change(
 
     // Sign & broadcast (go: `ensureWalletHandleMaybePassword`, then
     // `SignTransactionWithWalletAndSigner`).
-    let kmd = build_wallet_handle_kmd_client(data_dir_path).map_err(|()| String::new())?;
-    let mut accounts = load_accounts(data_dir_path).map_err(|()| String::new())?;
-    let (handle, _wallet_name, password) =
-        resolve_wallet_and_init(rt, &kmd, &mut accounts, opts.wallet)
-            .map_err(|()| String::new())?;
+    let wallet = wallet_handle(rt, data_dir_path, opts.wallet, true)?;
     let signing_error = |e: String| {
         format!(
             "Couldn't sign tx with kmd: {e} (for multisig accounts, write tx to file and sign \
@@ -1760,7 +1371,11 @@ fn finish_status_change(
     };
     let encoded = algo_codec::canonical_encode_transaction(&txn);
     let signed = rt
-        .block_on(kmd.sign_transaction(&handle, &password, encoded, signer_pk))
+        .block_on(
+            wallet
+                .kmd
+                .sign_transaction(&wallet.token, &wallet.password, encoded, signer_pk),
+        )
         .map_err(|e| signing_error(crate::cmd::clerk::kmd_msg(&e)))?;
     let txid = crate::algod_txn::broadcast(rt, algod, &signed.signed_transaction)
         .map_err(|e| format!("Couldn't broadcast tx with algod: {e}"))?;
@@ -2206,24 +1821,18 @@ fn register_renewed_key(
             std::process::exit(1);
         }
     }
-    let Ok(kmd) = build_wallet_handle_kmd_client(dd) else {
+    // go: `ensureWalletHandleMaybePassword`, which exits itself
+    let wallet = wallet_handle(rt, dd, flags.wallet, true).unwrap_or_else(|e| {
+        eprintln!("{}", crate::formatting::report_error_text(&e));
         std::process::exit(1);
-    };
-    let Ok(mut accounts) = load_accounts(dd) else {
-        std::process::exit(1);
-    };
-    let Ok((handle, _wallet_name, password)) =
-        resolve_wallet_and_init(rt, &kmd, &mut accounts, flags.wallet)
-    else {
-        std::process::exit(1);
-    };
-    let pipeline = algo_txn_pipeline::TxnPipeline::new(algod, Some(kmd));
+    });
+    let pipeline = algo_txn_pipeline::TxnPipeline::new(algod, Some(wallet.kmd));
     sign_submit_confirm(
         rt,
         &pipeline,
         &txn,
-        &handle,
-        &password,
+        &wallet.token,
+        &wallet.password,
         flags.no_wait,
         "status change",
         "",
@@ -2416,368 +2025,152 @@ fn renew_part_keys_in_dir(
 
 // ---- account multisig new/delete/info (TASK-240 / B8) ---------------------
 
-/// `account multisig new -T <threshold> <addr1> <addr2> ...`. Mirrors
-/// `newMultisigCmd` (account.go:400-441).
-pub fn run_multisig_new(
-    args: MsigNewArgs,
-    cli_d: Vec<PathBuf>,
-    kmd_dir_flag: Option<PathBuf>,
-) -> ExitCode {
-    let data_dir_path = match data_dir::ensure_single_data_dir(&cli_d) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(1);
-        }
-    };
-    // go builds the accounts list first (account.go:420).
-    let mut accounts = match load_accounts(&data_dir_path) {
-        Ok(a) => a,
-        Err(()) => return ExitCode::from(1),
-    };
-    if args.addresses.is_empty() {
-        eprintln!("error: need at least one component address");
-        return ExitCode::from(1);
-    }
-    if args.threshold == 0 {
-        eprintln!("Threshold must be greater than zero.");
-        return ExitCode::from(1);
-    }
-    if (args.threshold as usize) > args.addresses.len() {
-        // Mirror Go's pre-kmd validation rejecting impossible thresholds.
-        // Go's CreateMultisigAccount surfaces this via kmd; we add a
-        // local guard so the error doesn't require a round-trip.
-        eprintln!(
-            "Threshold ({}) cannot exceed the number of component addresses ({}).",
-            args.threshold,
-            args.addresses.len()
-        );
-        return ExitCode::from(1);
-    }
-
-    // Parse each address to its 32-byte pubkey before any kmd call.
-    let mut pks: Vec<[u8; 32]> = Vec::with_capacity(args.addresses.len());
-    for addr in &args.addresses {
-        match algo_types::Address::from_algorand_string(addr) {
-            Ok(a) => pks.push(a.0),
-            Err(e) => {
-                eprintln!("Could not parse address '{addr}': {e}");
-                return ExitCode::from(1);
-            }
-        }
-    }
-
-    // Duplicate-PK warning (Go's warnMultisigDuplicatesDetected at
-    // account.go:425-432).
-    let mut seen: std::collections::HashMap<&String, usize> = std::collections::HashMap::new();
-    for a in &args.addresses {
-        *seen.entry(a).or_insert(0) += 1;
-    }
-    if seen.values().any(|c| *c > 1) {
-        eprintln!("Warning: multisig has duplicate component addresses.");
-    }
-
-    let client = match build_kmd_client(&data_dir_path, kmd_dir_flag.as_deref()) {
-        Ok(c) => c,
-        Err(()) => return ExitCode::from(1),
-    };
-    let rt = match build_runtime() {
-        Ok(r) => r,
-        Err(()) => return ExitCode::from(1),
-    };
-    let (handle, _wallet_name, _pw) =
-        match resolve_wallet_no_password(&rt, &client, &mut accounts, args.wallet.as_deref()) {
-            Ok(v) => v,
-            Err(()) => return ExitCode::from(1),
-        };
-
-    // Multisig version is fixed at 1 (Algorand's only ratified
-    // version — protocol/multisig.go).
-    let msig_addr = match rt.block_on(client.import_multisig(&handle, 1, args.threshold, pks)) {
-        Ok(r) => r.address,
-        Err(e) => {
-            eprintln!("{}", format_message(ERROR_REQUEST_FAIL, &[&kmd_msg(&e)]));
-            return ExitCode::from(1);
-        }
-    };
-
-    // Persist friendly name from accountList's next_unnamed (Go does
-    // the same at account.go:436).
-    let name = accounts.next_unnamed();
-    if let Err(e) = accounts.add_account(&name, &msig_addr) {
-        eprintln!("{e}");
-    }
-
-    // Go uses infoCreatedNewAccount (`Created new account with
-    // address %s`) — the same template used by `account new`.
-    println!(
-        "{}",
-        format_message(INFO_CREATED_NEW_ACCOUNT, &[&msig_addr])
-    );
-    ExitCode::SUCCESS
+/// go's `newMultisigCmd`.
+pub fn run_multisig_new(args: MsigNewArgs, cli_d: Vec<PathBuf>) -> ExitCode {
+    exit(multisig_new(args, &cli_d))
 }
 
-/// `account multisig delete -a <addr>`. Mirrors `deleteMultisigCmd`
-/// (account.go:443-462).
-pub fn run_multisig_delete(
-    args: MsigDeleteArgs,
-    cli_d: Vec<PathBuf>,
-    kmd_dir_flag: Option<PathBuf>,
-) -> ExitCode {
-    let data_dir_path = match data_dir::ensure_single_data_dir(&cli_d) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(1);
-        }
-    };
-    // go builds the accounts list first (account.go:463).
-    let mut accounts = match load_accounts(&data_dir_path) {
-        Ok(a) => a,
-        Err(()) => return ExitCode::from(1),
-    };
-    let client = match build_kmd_client(&data_dir_path, kmd_dir_flag.as_deref()) {
-        Ok(c) => c,
-        Err(()) => return ExitCode::from(1),
-    };
-    let rt = match build_runtime() {
-        Ok(r) => r,
-        Err(()) => return ExitCode::from(1),
-    };
-    let (handle, _wallet_name, password) =
-        match resolve_wallet_and_init(&rt, &client, &mut accounts, args.wallet.as_deref()) {
-            Ok(v) => v,
-            Err(()) => return ExitCode::from(1),
-        };
-    if let Err(e) = rt.block_on(client.delete_multisig(&handle, &password, &args.address)) {
-        eprintln!("{}", format_message(ERROR_REQUEST_FAIL, &[&kmd_msg(&e)]));
-        return ExitCode::from(1);
+fn multisig_new(args: MsigNewArgs, cli_d: &[PathBuf]) -> Result<ExitCode, String> {
+    let data_dir = single_data_dir(cli_d)?;
+    let mut accounts = AccountsList::load(&data_dir)?;
+    let client = ensure_kmd_client(&data_dir)?;
+    let rt = runtime()?;
+    let wallet = wallet_handle(&rt, &data_dir, args.wallet.as_deref(), false)?;
+    let distinct: std::collections::HashSet<_> = args.addresses.iter().collect();
+    if distinct.len() < args.addresses.len() {
+        report_warn_raw(WARN_MULTISIG_DUPLICATES);
     }
-    if let Err(e) = accounts.remove_account(&args.address) {
-        eprintln!("{e}");
-    }
-    ExitCode::SUCCESS
+    // go's `client.CreateMultisigAccount`: a multisig of version 1
+    let pks = args.addresses.iter().map(|a| Ok(unmarshal_address(a)?.0));
+    let pks = pks.collect::<Result<Vec<_>, String>>();
+    let pks = pks.map_err(request_fail)?;
+    let created = client.import_multisig(&wallet.token, 1, args.threshold, pks);
+    let address = kmd_result(rt.block_on(created))?.address;
+    accounts.add_account(&accounts.next_unnamed(), &address)?;
+    report_info(&format_message(INFO_CREATED_NEW_ACCOUNT, &[&address]));
+    Ok(ExitCode::SUCCESS)
 }
 
-/// `account multisig info -a <addr>`. Mirrors `infoMultisigCmd`
-/// (account.go:464-487).
-pub fn run_multisig_info(
-    args: MsigInfoArgs,
-    cli_d: Vec<PathBuf>,
-    kmd_dir_flag: Option<PathBuf>,
-) -> ExitCode {
-    let data_dir_path = match data_dir::ensure_single_data_dir(&cli_d) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(1);
-        }
-    };
-    let client = match build_kmd_client(&data_dir_path, kmd_dir_flag.as_deref()) {
-        Ok(c) => c,
-        Err(()) => return ExitCode::from(1),
-    };
-    let rt = match build_runtime() {
-        Ok(r) => r,
-        Err(()) => return ExitCode::from(1),
-    };
-    // go: `ensureWalletHandleMaybePassword` → `makeAccountsList`.
-    let mut accounts = match load_accounts(&data_dir_path) {
-        Ok(a) => a,
-        Err(()) => return ExitCode::from(1),
-    };
-    // go: `ensureWalletHandle` (the password prompt only when no handle
-    // token can be had without one).
-    let (handle, _wallet_name, _pw) =
-        match resolve_wallet_no_password(&rt, &client, &mut accounts, args.wallet.as_deref()) {
-            Ok(v) => v,
-            Err(()) => return ExitCode::from(1),
-        };
+/// go's `deleteMultisigCmd`.
+pub fn run_multisig_delete(args: MsigDeleteArgs, cli_d: Vec<PathBuf>) -> ExitCode {
+    exit(multisig_delete(args, &cli_d))
+}
 
-    let exp = match rt.block_on(client.export_multisig(&handle, &args.address)) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("{}", format_message(ERROR_REQUEST_FAIL, &[&kmd_msg(&e)]));
-            return ExitCode::from(1);
-        }
-    };
+fn multisig_delete(args: MsigDeleteArgs, cli_d: &[PathBuf]) -> Result<ExitCode, String> {
+    let data_dir = single_data_dir(cli_d)?;
+    let mut accounts = AccountsList::load(&data_dir)?;
+    let client = ensure_kmd_client(&data_dir)?;
+    let rt = runtime()?;
+    let wallet = wallet_handle(&rt, &data_dir, args.wallet.as_deref(), true)?;
+    let deleted = client.delete_multisig(&wallet.token, &wallet.password, &args.address);
+    kmd_result(rt.block_on(deleted))?;
+    accounts.remove_account(&args.address)?;
+    Ok(ExitCode::SUCCESS)
+}
 
-    println!("Version: {}", exp.version);
-    println!("Threshold: {}", exp.threshold);
+/// go's `infoMultisigCmd`.
+pub fn run_multisig_info(args: MsigInfoArgs, cli_d: Vec<PathBuf>) -> ExitCode {
+    exit(multisig_info(args, &cli_d))
+}
+
+fn multisig_info(args: MsigInfoArgs, cli_d: &[PathBuf]) -> Result<ExitCode, String> {
+    let data_dir = single_data_dir(cli_d)?;
+    let client = ensure_kmd_client(&data_dir)?;
+    let rt = runtime()?;
+    let wallet = wallet_handle(&rt, &data_dir, args.wallet.as_deref(), false)?;
+    let exported = client.export_multisig(&wallet.token, &args.address);
+    let multisig = kmd_result(rt.block_on(exported))?;
+    println!("Version: {}", multisig.version);
+    println!("Threshold: {}", multisig.threshold);
     println!("Public keys:");
-    for pk in &exp.pks {
-        // Render each pubkey as a base32-checksummed address — Go
-        // returns these in PKs as already-formatted strings; we
-        // format them ourselves from the raw [u8; 32].
-        println!("  {}", algo_types::Address(*pk).to_algorand_string());
+    for pk in multisig.pks {
+        println!("  {}", algo_types::Address(pk).to_algorand_string());
     }
-    ExitCode::SUCCESS
+    Ok(ExitCode::SUCCESS)
 }
 
 // ---- account importrootkey (TASK-239 / B7) --------------------------------
 
-/// `account importrootkey [-u] [-w <wallet>]` — iterate
-/// `<data_dir>/<gid>/*.rootkey` SQLite files, decode the
-/// msgpack-encoded SignatureSecrets, and import each into the named
-/// wallet's kmd. Mirrors `importRootKeysCmd` (account.go:1372-1463).
-pub fn run_importrootkey(
-    args: ImportRootKeyArgs,
-    cli_d: Vec<PathBuf>,
-    kmd_dir_flag: Option<PathBuf>,
-) -> ExitCode {
-    let data_dir_path = match data_dir::ensure_single_data_dir(&cli_d) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(1);
-        }
-    };
-    let client = match build_kmd_client(&data_dir_path, kmd_dir_flag.as_deref()) {
-        Ok(c) => c,
-        Err(()) => return ExitCode::from(1),
-    };
-    let rt = match build_runtime() {
-        Ok(r) => r,
-        Err(()) => return ExitCode::from(1),
-    };
-    // go builds no accounts list here: an unreadable genesis ID makes the
-    // command return silently just below, and `ensureWalletHandle` (which
-    // does build one) only runs once a key file is read.
-    let mut accounts = AccountsList::load_or_empty(&data_dir_path);
-
-    // Go's `client.GenesisID()` returns the genesis id from algod's
-    // GenesisJSON; we read it directly from disk via the data_dir
-    // helper. Failure → exit silently (matches Go's `return` at
-    // account.go:1386).
-    let genesis_id = match data_dir::read_genesis_id(&data_dir_path) {
-        Ok(g) => g,
-        Err(_) => return ExitCode::SUCCESS,
-    };
-    let key_dir = data_dir_path.join(&genesis_id);
-    let entries = match std::fs::read_dir(&key_dir) {
-        Ok(e) => e,
-        Err(_) => return ExitCode::SUCCESS,
-    };
-
-    // Wallet-handle resolution is deferred until we've actually
-    // opened + restored a `.rootkey` (Go opens a fresh handle inside
-    // the per-file loop AFTER the restore succeeds — account.go:1422).
-    // That means an empty or all-corrupt key dir must NOT prompt for a
-    // password, NOT auto-create unencrypted-default-wallet, and must
-    // just print `Imported 0 keys`. We cache the handle after the
-    // first successful restore so subsequent imports reuse it (avoids
-    // N password prompts within one call). Codex round-3 finding.
-    let mut handle: Option<String> = None;
-
-    let mut imported = 0u64;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let filename = entry.file_name().to_string_lossy().into_owned();
-        if !is_root_key_filename(&filename) {
-            continue;
-        }
-        let secrets = match read_rootkey_secrets(&path) {
-            Ok(s) => s,
-            Err(_) => continue, // matches Go's "couldn't read it, skip it"
-        };
-        // Lazily resolve the wallet handle now that we have at least
-        // one valid rootkey to import.
-        if handle.is_none() {
-            let h = if args.unencrypted {
-                // Mirrors `client.GetUnencryptedWalletHandle()`
-                // (libgoal/unencryptedWallet.go:45-61).
-                match resolve_unencrypted_wallet_handle(&rt, &client) {
-                    Ok(h) => h,
-                    Err(()) => return ExitCode::from(1),
-                }
-            } else {
-                let (h, _wallet_name, _pw) = match resolve_wallet_no_password(
-                    &rt,
-                    &client,
-                    &mut accounts,
-                    args.wallet.as_deref(),
-                ) {
-                    Ok(v) => v,
-                    Err(()) => return ExitCode::from(1),
-                };
-                h
-            };
-            handle = Some(h);
-        }
-        let handle_ref = handle.as_deref().expect("handle resolved");
-        let address_for_log = match rt.block_on(client.import_key(handle_ref, secrets.sk)) {
-            Ok(r) => r.address,
-            Err(e) => {
-                let msg = kmd_msg(&e);
-                if msg.contains("key already exists") {
-                    // Go warns + continues for duplicates
-                    // (account.go:1442-1444).
-                    eprintln!("Warning: {msg}\n > Key File: {filename}");
-                    continue;
-                }
-                // Go's reportErrorf hard-exits on every non-duplicate
-                // import failure (account.go:1445-1447) — anything
-                // else is a real wallet/session/server error and
-                // letting the loop silently roll past would mask
-                // failures. Codex round-2 finding.
-                eprintln!("{}", format_message(ERROR_REQUEST_FAIL, &[&msg]));
-                return ExitCode::from(1);
-            }
-        };
-        imported += 1;
-        println!("Imported {address_for_log}"); // messages.go:33 infoImportedKey
-    }
-
-    // messages.go:35 `infoImportedNKeys = "Imported %d key%s"`
-    let plural = if imported == 1 { "" } else { "s" };
-    println!("Imported {imported} key{plural}");
-    ExitCode::SUCCESS
+/// go's `importRootKeysCmd`: the keys of the data dir's `*.rootkey` files into
+/// the wallet, or with `-u` into the unencrypted default one. A data dir
+/// without a genesis ID or its directory ends it silently, a file that cannot
+/// be read is passed over.
+pub fn run_importrootkey(args: ImportRootKeyArgs, cli_d: Vec<PathBuf>) -> ExitCode {
+    exit(import_root_keys(args, &cli_d))
 }
 
-/// Mirrors Go's `client.GetUnencryptedWalletHandle()`
-/// (libgoal/unencryptedWallet.go:45-61): look up the kmd wallet
-/// named `unencrypted-default-wallet`, auto-create it with empty
-/// password if missing, then `init_wallet` (also with empty
-/// password) and return the handle.
-fn resolve_unencrypted_wallet_handle(
+fn import_root_keys(args: ImportRootKeyArgs, cli_d: &[PathBuf]) -> Result<ExitCode, String> {
+    let data_dir = single_data_dir(cli_d)?;
+    let client = ensure_kmd_client(&data_dir)?;
+    let rt = runtime()?;
+    let Ok(genesis_id) = data_dir::read_genesis_id(&data_dir) else {
+        return Ok(ExitCode::SUCCESS);
+    };
+    let Ok(entries) = std::fs::read_dir(data_dir.join(raw_path(&genesis_id))) else {
+        return Ok(ExitCode::SUCCESS);
+    };
+    // go's `os.ReadDir` sorts by name
+    let mut files: Vec<_> = entries
+        .flatten()
+        .map(|e| (e.file_name(), e.path()))
+        .collect();
+    files.sort();
+
+    let mut imported = 0u64;
+    for (name, path) in files {
+        let name = path_text(name);
+        if !is_root_key_filename(&name) {
+            continue;
+        }
+        let Ok(secrets) = read_rootkey_secrets(&path) else {
+            continue;
+        };
+        let token = if args.unencrypted {
+            unencrypted_wallet_handle(&rt, &client, &data_dir).map_err(request_fail)?
+        } else {
+            wallet_handle(&rt, &data_dir, args.wallet.as_deref(), false)?.token
+        };
+        match rt.block_on(client.import_key(&token, secrets.sk)) {
+            Ok(key) => {
+                imported += 1;
+                report_info(&format!("Imported {}", key.address));
+            }
+            Err(e) => {
+                let failed = request_fail(kmd_msg(&e));
+                if !failed.contains("key already exists") {
+                    return Err(failed);
+                }
+                report_warn(&format!("{failed}\n > Key File: {name}"));
+            }
+        }
+    }
+    let plural = if imported == 1 { "" } else { "s" };
+    report_info(&format!("Imported {imported} key{plural}"));
+    Ok(ExitCode::SUCCESS)
+}
+
+/// go's `client.GetUnencryptedWalletHandle()`: the (cached) handle of the
+/// wallet `unencrypted-default-wallet`, created when kmd has none.
+fn unencrypted_wallet_handle(
     rt: &tokio::runtime::Runtime,
     client: &KmdClient,
-) -> Result<String, ()> {
-    const UNENCRYPTED_WALLET_NAME: &str = "unencrypted-default-wallet";
-    let listed = rt.block_on(client.list_wallets()).map_err(|e| {
-        eprintln!("{}", format_message(ERROR_REQUEST_FAIL, &[&kmd_msg(&e)]));
-    })?;
-    let mut wallet_id: Option<String> = None;
-    let mut duplicates = 0usize;
-    for w in listed.wallets {
-        if w.name == UNENCRYPTED_WALLET_NAME {
-            duplicates += 1;
-            wallet_id.get_or_insert(w.id);
+    data_dir: &Path,
+) -> Result<String, String> {
+    const NAME: &str = "unencrypted-default-wallet";
+    let listed = rt
+        .block_on(client.list_wallets())
+        .map_err(|e| kmd_msg(&e))?;
+    let named: Vec<_> = listed.wallets.iter().filter(|w| w.name == NAME).collect();
+    let id = match named.as_slice() {
+        [] => {
+            let created = rt.block_on(client.create_wallet(NAME, "sqlite", "", [0u8; 32]));
+            created.map_err(|e| kmd_msg(&e))?.wallet.id
         }
-    }
-    if duplicates > 1 {
-        eprintln!("multiple default unencrypted wallets exist");
-        return Err(());
-    }
-    let wallet_id = match wallet_id {
-        Some(id) => id,
-        None => {
-            // Create with empty password + zero MDK (mirrors Go's
-            // `kmd.CreateWallet(UnencryptedWalletName, "sqlite", nil, crypto.MasterDerivationKey{})`).
-            let created = rt
-                .block_on(client.create_wallet(UNENCRYPTED_WALLET_NAME, "sqlite", "", [0u8; 32]))
-                .map_err(|e| {
-                    eprintln!("{}", format_message(ERROR_REQUEST_FAIL, &[&kmd_msg(&e)]));
-                })?;
-            created.wallet.id
-        }
+        [only] => only.id.clone(),
+        _ => return Err("multiple default unencrypted wallets exist".to_string()),
     };
-    let init = rt
-        .block_on(client.init_wallet(&wallet_id, ""))
-        .map_err(|e| {
-            eprintln!("{}", format_message(ERROR_REQUEST_FAIL, &[&kmd_msg(&e)]));
-        })?;
-    Ok(init.wallet_handle_token)
+    let cache_dir = crate::wallet_token::ensure_cache_dir(data_dir)?;
+    crate::wallet_token::get_wallet_handle_token_cached(rt, client, &cache_dir, &id, "")
 }
 
 /// Mirrors Go's `IsRootKeyFilename` (config/keyfile.go:81): the file
@@ -3270,10 +2663,6 @@ fn fetch_account_json(
     };
     // go: `ensureAlgodClient(dataDir)` first (issue #2454).
     let endpoint = ensure_algod_endpoint(&dd)?;
-    if let Err(e) = algo_types::Address::from_algorand_string(address) {
-        eprintln!("Could not parse address: {e}");
-        return Err(());
-    }
     let rt = build_runtime()?;
     get_account(&rt, &endpoint, address, include_creatables).map_err(|e| {
         eprintln!(
