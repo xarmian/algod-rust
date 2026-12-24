@@ -195,9 +195,10 @@ pub trait Pseudonode {
     ///
     /// Returns a vector of `MessageEvent`s containing verified vote events.
     ///
-    /// When `persist_state_done` is `Some`, the pseudonode waits for the
-    /// persistence confirmation before returning votes, matching Go's pattern
-    /// where persistence completes before votes are broadcast.
+    /// `save_state` saves the agreement state, and says whether it is saved. It
+    /// is called before any vote is made, and only when a participation key
+    /// covers the round (issue #2951); without the state saved there are no
+    /// votes, so that a restarted node does not vote twice.
     ///
     /// Mirrors Go's `MakeVotes(ctx, round, period, step, proposalValue, persistStateDone)
     ///     (chan externalEvent, error)`.
@@ -207,7 +208,7 @@ pub trait Pseudonode {
         period: Period,
         step: Step,
         proposal: ProposalValue,
-        persist_state_done: Option<crossbeam_channel::Receiver<Result<(), String>>>,
+        save_state: Option<&mut dyn FnMut() -> bool>,
     ) -> Result<Vec<MessageEvent>, PseudonodeError>;
 
     /// Direct the pseudonode to exit and clean up resources.
@@ -583,7 +584,7 @@ where
         period: Period,
         step: Step,
         proposal: ProposalValue,
-        persist_state_done: Option<crossbeam_channel::Receiver<Result<(), String>>>,
+        save_state: Option<&mut dyn FnMut() -> bool>,
     ) -> Result<Vec<MessageEvent>, PseudonodeError> {
         if self.quit.load(Ordering::SeqCst) {
             return Err(PseudonodeError::Shutdown);
@@ -597,26 +598,9 @@ where
             return Err(PseudonodeError::NoVotes);
         }
 
-        // Wait for persistence to complete before generating votes, matching
-        // Go's pattern where persistence must finish before votes are broadcast.
-        // If persistence fails, drop votes to prevent double-voting after crash
-        // (matches Go behavior in asyncPseudonode.makeVotes).
-        if let Some(rx) = persist_state_done {
-            match rx.recv() {
-                Ok(Ok(())) => {
-                    // Persistence succeeded — proceed with vote generation.
-                }
-                Ok(Err(e)) => {
-                    // Persistence failed — drop votes to prevent double-voting.
-                    tracing::warn!("persistence failed, dropping votes: {}", e);
-                    return Ok(vec![]);
-                }
-                Err(_) => {
-                    // Channel disconnected — persistence loop crashed.
-                    tracing::warn!("persistence channel disconnected, dropping votes");
-                    return Ok(vec![]);
-                }
-            }
+        // go saves the state only when there is a key for the round.
+        if !save_state.is_none_or(|save| save()) {
+            return Ok(Vec::new());
         }
 
         // Create the unauthenticated votes.

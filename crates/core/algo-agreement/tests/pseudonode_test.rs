@@ -119,9 +119,8 @@ fn every_selected_account_proposes_and_votes() {
     }
 
     // the state could not be persisted: no votes, and nothing is recorded
-    let (done, wait) = crossbeam_channel::bounded(1);
-    done.send(Err("disk full".to_string())).unwrap();
-    let events = node.make_votes(ROUND, Period(0), SOFT, value, Some(wait));
+    let mut fails = || false;
+    let events = node.make_votes(ROUND, Period(0), SOFT, value, Some(&mut fails));
     assert!(events.unwrap().is_empty());
     assert!(logged(ParticipationAction::Voted).is_empty());
 }

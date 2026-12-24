@@ -802,41 +802,33 @@ static CATCHUP_PARALLEL_BLOCKS: VersionedDefault<u64> =
     VersionedDefault::new(&[(3, || 50), (5, || 16)]);
 
 /// Go: `CatchupFailurePeerRefreshRate int` `version[0]:"10"`
-/// (`localTemplate.go:207-208`). Config-field-only: algod-rust's periodic
-/// catchup path does not track consecutive-failure counts per peer set to
-/// replace yet (a pass counts its attempts per round). Round-trips through
-/// `config.json` for forward compatibility.
+/// (`localTemplate.go:207-208`). Used by
+/// `CatchupService`: after this many passes in a row that end at the same round it
+/// asks for new peers.
 static CATCHUP_FAILURE_PEER_REFRESH_RATE: VersionedDefault<i64> =
     VersionedDefault::new(&[(0, || 10)]);
 
 /// Go: `CatchupHTTPBlockFetchTimeoutSec int` `version[9]:"4"`
-/// (`localTemplate.go:421-422`). Config-field-only: algod-rust's HTTP block
-/// fetcher (`HttpBlockFetcher`, `algo-rest-client`) uses a fixed 30-second
-/// client timeout rather than a per-relay-then-try-another-relay budget.
-/// Round-trips through `config.json` for forward compatibility.
+/// (`localTemplate.go:421-422`). The limit of
+/// one block request over HTTP, in catchup passes and in catchpoint catchup.
 static CATCHUP_HTTP_BLOCK_FETCH_TIMEOUT_SEC: VersionedDefault<i64> =
     VersionedDefault::new(&[(9, || 4)]);
 
 /// Go: `CatchupGossipBlockFetchTimeoutSec int` `version[9]:"4"`
-/// (`localTemplate.go:424-425`). Config-field-only, same scope note as
-/// `catchup_http_block_fetch_timeout_sec` (algod-rust's `GossipBlockFetcher`
-/// already inherits a fixed 4-second per-peer timeout from
-/// `GossipBlockSource`, matching this default's value but not yet
-/// configurable).
+/// (`localTemplate.go:424-425`). The limit of
+/// one block request to a connected peer.
 static CATCHUP_GOSSIP_BLOCK_FETCH_TIMEOUT_SEC: VersionedDefault<i64> =
     VersionedDefault::new(&[(9, || 4)]);
 
 /// Go: `CatchupLedgerDownloadRetryAttempts int` `version[9]:"50"`
-/// (`localTemplate.go:427-428`). Config-field-only: algod-rust's
-/// catchpoint-sync ledger download does not yet cap retries by an explicit
-/// attempt count. Round-trips through `config.json` for forward
-/// compatibility.
+/// (`localTemplate.go:427-428`). How often
+/// catchpoint catchup tries to download the ledger.
 static CATCHUP_LEDGER_DOWNLOAD_RETRY_ATTEMPTS: VersionedDefault<i64> =
     VersionedDefault::new(&[(9, || 50)]);
 
 /// Go: `CatchupBlockDownloadRetryAttempts int` `version[9]:"1000"`
-/// (`localTemplate.go:430-431`). Config-field-only, same scope note as
-/// `catchup_ledger_download_retry_attempts`.
+/// (`localTemplate.go:430-431`). How often
+/// catchpoint catchup tries to download a block.
 static CATCHUP_BLOCK_DOWNLOAD_RETRY_ATTEMPTS: VersionedDefault<i64> =
     VersionedDefault::new(&[(9, || 1_000)]);
 
@@ -2700,40 +2692,35 @@ pub struct Local {
     )]
     pub catchup_parallel_blocks: u64,
 
-    /// Go: `CatchupFailurePeerRefreshRate`. Config-field-only (issue #753)
-    /// — see [`CATCHUP_FAILURE_PEER_REFRESH_RATE`]'s doc comment.
+    /// Go: `CatchupFailurePeerRefreshRate`. See [`CATCHUP_FAILURE_PEER_REFRESH_RATE`].
     #[serde(
         rename = "CatchupFailurePeerRefreshRate",
         default = "default_catchup_failure_peer_refresh_rate"
     )]
     pub catchup_failure_peer_refresh_rate: i64,
 
-    /// Go: `CatchupHTTPBlockFetchTimeoutSec`. Config-field-only (issue
-    /// #753) — see [`CATCHUP_HTTP_BLOCK_FETCH_TIMEOUT_SEC`]'s doc comment.
+    /// Go: `CatchupHTTPBlockFetchTimeoutSec`. See [`CATCHUP_HTTP_BLOCK_FETCH_TIMEOUT_SEC`].
     #[serde(
         rename = "CatchupHTTPBlockFetchTimeoutSec",
         default = "default_catchup_http_block_fetch_timeout_sec"
     )]
     pub catchup_http_block_fetch_timeout_sec: i64,
 
-    /// Go: `CatchupGossipBlockFetchTimeoutSec`. Config-field-only (issue
-    /// #753) — see [`CATCHUP_GOSSIP_BLOCK_FETCH_TIMEOUT_SEC`]'s doc comment.
+    /// Go: `CatchupGossipBlockFetchTimeoutSec`. See [`CATCHUP_GOSSIP_BLOCK_FETCH_TIMEOUT_SEC`].
     #[serde(
         rename = "CatchupGossipBlockFetchTimeoutSec",
         default = "default_catchup_gossip_block_fetch_timeout_sec"
     )]
     pub catchup_gossip_block_fetch_timeout_sec: i64,
 
-    /// Go: `CatchupLedgerDownloadRetryAttempts`. Config-field-only (issue
-    /// #753) — see [`CATCHUP_LEDGER_DOWNLOAD_RETRY_ATTEMPTS`]'s doc comment.
+    /// Go: `CatchupLedgerDownloadRetryAttempts`. See [`CATCHUP_LEDGER_DOWNLOAD_RETRY_ATTEMPTS`].
     #[serde(
         rename = "CatchupLedgerDownloadRetryAttempts",
         default = "default_catchup_ledger_download_retry_attempts"
     )]
     pub catchup_ledger_download_retry_attempts: i64,
 
-    /// Go: `CatchupBlockDownloadRetryAttempts`. Config-field-only (issue
-    /// #753) — see [`CATCHUP_BLOCK_DOWNLOAD_RETRY_ATTEMPTS`]'s doc comment.
+    /// Go: `CatchupBlockDownloadRetryAttempts`. See [`CATCHUP_BLOCK_DOWNLOAD_RETRY_ATTEMPTS`].
     #[serde(
         rename = "CatchupBlockDownloadRetryAttempts",
         default = "default_catchup_block_download_retry_attempts"
