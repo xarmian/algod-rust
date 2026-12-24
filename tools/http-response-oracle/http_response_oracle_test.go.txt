@@ -1,0 +1,187 @@
+// Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// algod-rust is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Issue #2953: HTTP responses as go's p2pHTTPRoundTripper reads them from a
+// stream (http.ReadResponse), and what go's LedgerService sends. Run by run.sh
+// in go-algorand's rpcs package.
+
+package rpcs
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"math/rand"
+	"net"
+	"net/http"
+	"os"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/algorand/go-algorand/config"
+	"github.com/algorand/go-algorand/data/basics"
+	"github.com/algorand/go-algorand/ledger"
+)
+
+type responseRow struct {
+	Name string `json:"name,omitempty"`
+	Raw  []byte `json:"raw"`
+	// 0: go does not read the head
+	Status       int      `json:"status"`
+	ContentTypes []string `json:"content_types,omitempty"`
+	Body         []byte   `json:"body"`
+	// the body ends with an error, after Body
+	Cut bool `json:"cut,omitempty"`
+}
+
+type fileLedger struct{ file []byte }
+
+func (l fileLedger) GetCatchpointStream(basics.Round) (ledger.ReadCloseSizer, error) {
+	return mockSizedStream{bytes.NewBuffer(bytes.Clone(l.file))}, nil
+}
+
+func readRaw(name string, raw []byte) responseRow {
+	row := responseRow{Name: name, Raw: raw, Body: []byte{}}
+	lr := &io.LimitedReader{R: bytes.NewReader(raw), N: 64 * 1024}
+	req, _ := http.NewRequest("GET", "/", nil)
+	resp, err := http.ReadResponse(bufio.NewReader(lr), req)
+	if err != nil {
+		return row
+	}
+	lr.N = math.MaxInt64
+	row.Status = resp.StatusCode
+	row.ContentTypes = resp.Header["Content-Type"]
+	row.Body, err = io.ReadAll(resp.Body)
+	row.Cut = err != nil
+	return row
+}
+
+func TestHTTPResponseOracle(t *testing.T) {
+	f, err := os.Create(os.Getenv("HTTP_RESPONSE_OUT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	enc := json.NewEncoder(f)
+	emit := func(name string, raw []byte) {
+		if err := enc.Encode(readRaw(name, raw)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	r := rand.New(rand.NewSource(2953))
+	date := regexp.MustCompile("Date: [^\r]*")
+	for _, size := range []int{0, 300, 2047, 2048, 2049, 9000} {
+		file := make([]byte, size)
+		r.Read(file)
+		cfg := config.GetDefaultLocal()
+		cfg.EnableLedgerService = true
+		mux := http.NewServeMux()
+		service := MakeLedgerService(cfg, fileLedger{file}, handlerNet{mux}, "g")
+		service.Start()
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		server := &http.Server{Handler: mux}
+		go server.Serve(listener)
+		conn, err := net.Dial("tcp", listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(conn, "GET /v1/g/ledger/7 HTTP/1.1\r\nHost: p\r\nConnection: close\r\nAccept-Encoding: gzip\r\n\r\n")
+		raw, err := io.ReadAll(conn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		server.Close()
+		service.Stop()
+		raw = date.ReplaceAll(raw, []byte("Date: Thu, 24 Dec 2026 00:00:00 GMT"))
+		row := readRaw("ledger service", raw)
+		if !bytes.Equal(row.Body, file) {
+			t.Fatal("go does not read its own file")
+		}
+		if err := enc.Encode(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	h := "HTTP/1.1 200 OK\r\n"
+	c := h + "Transfer-Encoding: chunked\r\n\r\n"
+	seeds := []string{
+		h + "\r\nto the end",
+		h + "Content-Length: 5\r\n\r\nhello",
+		h + "Content-Length: 5\r\n\r\nhello and more",
+		c + "5\r\nhello\r\n6; ext=1\r\n world\r\n0\r\n\r\nrest",
+		c + "a \t\r\n0123456789\r\n0\r\nX-T: 1\r\nY: 2\r\n\r\n",
+	}
+	rows := append([]string{
+		"", "\r\n", "HTTP/1.1\r\n\r\n", "HTTP/1.1 20 OK\r\n\r\n", "HTTP/1.1 2000 OK\r\n\r\n", "HTTP/1.1  200\r\n\r\nx",
+		"HTTP/1.1 +20 OK\r\n\r\nx", "HTTP/1.1 -20 OK\r\n\r\nx", "HTTP/1.1 200\r\n\r\nx", "HTTP/1.1 2x0 OK\r\n\r\n",
+		"HTTP/2.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+		"HTTP/0.9 200 OK\r\n\r\nx", "HTTP/1.10 200 OK\r\n\r\nx", "http/1.1 200 OK\r\n\r\nx", "HTTP/1.x 200 OK\r\n\r\nx",
+		"HTTP/1.1 200 OK\nContent-Length: 2\n\nabc", "HTTP/1.1 200 OK\nA: 1\r\n\nabc", "HTTP/1.1 200 OK\n\r\nabc",
+		h + "Content-Length: 5\r\nContent-Length: 5\r\n\r\nhello", h + "Content-Length: 5\r\nContent-Length: 6\r\n\r\nhello",
+		h + "Content-Length: \r\n\r\nhello", h + "Content-Length: +5\r\n\r\nhello", h + "Content-Length: -5\r\n\r\nhello",
+		h + "Content-Length: 0x5\r\n\r\nhello", h + "Content-Length: 9223372036854775807\r\n\r\nhello",
+		h + "Content-Length: 9223372036854775808\r\n\r\nhello", h + "Content-Length: 0\r\n\r\nhello", h + "Content-Length:5\r\n\r\nhello",
+		h + "Content-Length : 2\r\n\r\nhello", h + "content-length: 2\r\n\r\nhello", h + "Content-Length: 2,2\r\n\r\nhello",
+		h + "Content-Length: 1\r\n 2\r\n\r\nhello", h + "Content-Length:\r\n\t2\r\n\r\nhello",
+		h + "Transfer-Encoding: Chunked\r\nContent-Length: 3\r\n\r\n1\r\nx\r\n0\r\n\r\n", h + "Transfer-Encoding: chunked\r\nContent-Length: x\r\n\r\n1\r\nx\r\n0\r\n\r\n",
+		h + "Transfer-Encoding: identity\r\n\r\nhello", h + "Transfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+		h + "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", h + "Transfer-Encoding:\r\n\r\n0\r\n\r\n",
+		h + "Transfer-Encoding: chunked\r\nTrailer: X, Y\r\n\r\n0\r\nX: 1\r\n\r\n", h + "Transfer-Encoding: chunked\r\nTrailer: X, content-length\r\n\r\n0\r\n\r\n",
+		h + "Trailer: Content-Length\r\n\r\nhello",
+		"HTTP/1.1 204 No\r\nContent-Length: 3\r\n\r\nabc", "HTTP/1.1 304 No\r\n\r\nabc", "HTTP/1.1 100 Go\r\n\r\nabc", "HTTP/1.1 204 No\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n",
+		h + " A: 1\r\n\r\nx", h + "A\r\n\r\nx", h + ": 1\r\n\r\nx", h + "A B: 1\r\n\r\nx", h + "A(: 1\r\n\r\nx", h + "A: \x01\r\n\r\nx", h + "A: \x80\r\n\r\nx",
+		h + "A: 1\r\n B\r\n\r\nx", h + "A: 1\r\n \r\n\r\nx", h + "A: 1\r2\r\n\r\nx", h + "\xc3\xa9: 1\r\n\r\nx", h + "A: 1\r\r\n\r\nx",
+		h + "Content-Type: a\r\nCONTENT-TYPE: b\r\n\r\nx", h + "Content-Type: a\r\n\tb\r\n\r\nx", h + "Content-Type:   a  \r\n\r\nx",
+		c, c + "0\r\n", c + "0\r\n\r", c + "0\r\nX\r\n\r\n", c + "0\r\nX: 1\r\n", c + "0\n\r\n", c + "\r\n", c + "g\r\n", c + "-1\r\n", c + " 1\r\nx\r\n0\r\n\r\n", c + "0x1\r\nx\r\n0\r\n\r\n",
+		c + "0000000000000001\r\nx\r\n0\r\n\r\n", c + "00000000000000001\r\nx\r\n0\r\n\r\n", c + "ffffffffffffffff\r\nx\r\n0\r\n\r\n",
+		c + "1\r\nxy\r\n0\r\n\r\n", c + "1\r\nx\n0\r\n\r\n", c + "1\r2\r\nx\r\n0\r\n\r\n", c + "1;a\rb\r\nx\r\n0\r\n\r\n", c + "1\r\nx\r\n00\r\n\r\n", c + ";a\r\n\r\n",
+		c + "1;" + strings.Repeat("e", 4091) + "\r\nx\r\n0\r\n\r\n", c + "1;" + strings.Repeat("e", 4092) + "\r\nx\r\n0\r\n\r\n", c + "1;" + strings.Repeat("e", 4093) + "\r\nx\r\n0\r\n\r\n",
+		c + strings.Repeat("1;"+strings.Repeat("e", 2000)+"\r\nx\r\n", 8) + "0\r\n\r\n", c + strings.Repeat("1;"+strings.Repeat("e", 2000)+"\r\nx\r\n", 9) + "0\r\n\r\n",
+		c + "0\r\nX: " + strings.Repeat("t", 4087) + "\r\n\r\n", c + "0\r\nX: " + strings.Repeat("t", 4089) + "\r\n\r\n", c + "0\r\nX: " + strings.Repeat("t", 4090) + "\r\n\r\n",
+		c + "0\r\n A: 1\r\n\r\n",
+	}, seeds...)
+	for _, raw := range rows {
+		emit("", []byte(raw))
+	}
+	for _, seed := range seeds[1:] {
+		for i := range len(seed) {
+			emit("", []byte(seed[:i]))
+		}
+	}
+	for range 1500 {
+		raw := []byte(seeds[r.Intn(len(seeds))])
+		for range 1 + r.Intn(2) {
+			i := r.Intn(len(raw))
+			b := "\r\n :;0123af\x00x\t"[r.Intn(14)]
+			switch r.Intn(3) {
+			case 0:
+				raw[i] = b
+			case 1:
+				raw = append(raw[:i], raw[i+1:]...)
+			default:
+				raw = append(raw[:i], append([]byte{b}, raw[i:]...)...)
+			}
+		}
+		emit("", raw)
+	}
+}
+
+type handlerNet struct{ mux *http.ServeMux }
+
+func (n handlerNet) RegisterHTTPHandler(path string, handler http.Handler) { n.mux.Handle(path, handler) }

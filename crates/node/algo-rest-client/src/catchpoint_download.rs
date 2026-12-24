@@ -25,13 +25,12 @@ use std::time::Duration;
 use algo_error::{AlgoError, Result};
 use algo_network::LEDGER_RESPONSE_CONTENT_TYPE;
 use bytes::Bytes;
-use tokio::io::AsyncReadExt;
 use tracing::{debug, info, warn};
 
 use crate::download_writer::{DownloadWriter, WriterTracker};
 use crate::http_over_stream::{
     build_get_request, build_head_request, read_http_response_head, write_request,
-    BoxedDuplexStream, HttpPeerTransport,
+    BoxedDuplexStream, HttpPeerTransport, ResponseBody,
 };
 
 /// Default chunk size for streaming reads (64 KiB).
@@ -819,12 +818,11 @@ impl CatchpointDownloader {
             });
         }
 
-        validate_p2p_ledger_content_type(&head.headers, path, &self.base_url)?;
+        validate_p2p_ledger_content_type(head.header_values("content-type"), path, &self.base_url)?;
 
         let total_bytes = head.content_length();
         self.p2p_stream_body_to_file(
-            stream,
-            head.prefetched_body,
+            head.into_body(stream),
             total_bytes,
             writer,
             tmp_path,
@@ -833,16 +831,11 @@ impl CatchpointDownloader {
         .await
     }
 
-    /// Copy a P2P response body to `tmp_path`, starting with any
-    /// `prefetched_body` bytes already read off the stream while parsing
-    /// the head, then reading further chunks (applying the same stall
-    /// window and quantized progress reporting the `reqwest` path uses)
-    /// until `total_bytes` have been written (when `Content-Length` was
-    /// present) or the stream reaches EOF (when it was not).
+    /// Copy a P2P response body to `tmp_path`, with the stall window and the
+    /// quantized progress reports of the `reqwest` path.
     async fn p2p_stream_body_to_file<F>(
         &self,
-        mut stream: BoxedDuplexStream,
-        prefetched_body: Vec<u8>,
+        mut body: ResponseBody,
         total_bytes: Option<u64>,
         writer: &DownloadWriter,
         tmp_path: &Path,
@@ -863,22 +856,9 @@ impl CatchpointDownloader {
         let stall_window = self.config.stall_window();
         let report_every = self.config.chunk_size.max(1);
 
-        if !prefetched_body.is_empty() {
-            let prefetched_len = prefetched_body.len();
-            write_download_chunk(writer, Bytes::from(prefetched_body), tmp_path).await?;
-            bytes_downloaded += prefetched_len as u64;
-            bytes_since_progress += prefetched_len;
-        }
-
         let mut buf = vec![0u8; report_every.clamp(1, 64 * 1024)];
         loop {
-            if let Some(total) = total_bytes {
-                if bytes_downloaded >= total {
-                    break;
-                }
-            }
-
-            let read_fut = stream.read(&mut buf);
+            let read_fut = body.read(&mut buf);
             let n = match stall_window {
                 Some(window) => match tokio::time::timeout(window, read_fut).await {
                     Ok(r) => r.map_err(|e| p2p_stream_io_error("reading response body", e))?,
@@ -910,20 +890,6 @@ impl CatchpointDownloader {
             };
 
             if n == 0 {
-                if let Some(total) = total_bytes {
-                    if bytes_downloaded < total {
-                        return Err(AlgoError::RestClient {
-                            source: Box::new(std::io::Error::new(
-                                std::io::ErrorKind::UnexpectedEof,
-                                format!(
-                                    "connection closed after {bytes_downloaded} of {total} \
-                                     expected bytes"
-                                ),
-                            )),
-                            context: "streaming P2P catchpoint response body".into(),
-                        });
-                    }
-                }
                 break;
             }
 
@@ -1149,28 +1115,24 @@ fn validate_ledger_content_type(headers: &reqwest::header::HeaderMap, path: &str
 /// repeated header lines into a single map entry, so the "duplicate
 /// Content-Type header" case go's count check also catches isn't
 /// representable via this transport — only "missing" and "wrong value" are.
-fn validate_p2p_ledger_content_type(
-    headers: &std::collections::HashMap<String, String>,
-    path: &str,
-    peer: &str,
-) -> Result<()> {
-    match headers.get("content-type") {
-        Some(value) if value == LEDGER_RESPONSE_CONTENT_TYPE => Ok(()),
-        Some(value) => Err(AlgoError::RestClient {
-            source: Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("http ledger fetcher response has an invalid content type : {value}"),
-            )),
-            context: format!("catchpoint GET {path} (P2P peer {peer})"),
-        }),
-        None => Err(AlgoError::RestClient {
-            source: Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "http ledger fetcher invalid content type count 0",
-            )),
-            context: format!("catchpoint GET {path} (P2P peer {peer})"),
-        }),
-    }
+fn validate_p2p_ledger_content_type(values: &[String], path: &str, peer: &str) -> Result<()> {
+    let problem = match values {
+        [value] if value == LEDGER_RESPONSE_CONTENT_TYPE => return Ok(()),
+        [value] => {
+            format!("http ledger fetcher response has an invalid content type : {value}")
+        }
+        _ => format!(
+            "http ledger fetcher invalid content type count {}",
+            values.len()
+        ),
+    };
+    Err(AlgoError::RestClient {
+        source: Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            problem,
+        )),
+        context: format!("catchpoint GET {path} (P2P peer {peer})"),
+    })
 }
 
 /// Write one chunk to the in-progress download's temp file, wrapping any
@@ -2544,6 +2506,43 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), body);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// Issue #2953: what go's `LedgerService` answers, without a length and so
+    /// chunked from 2 KiB on, becomes the file it serves; a cut answer does not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_catchpoint_from_a_go_peer_is_the_file_it_serves() {
+        let dir = std::env::temp_dir().join(format!("algo-go-ledger-{}", std::process::id()));
+        let dest = dir.join("catchpoint.tar.gz");
+        let mut chunked = 0;
+        for row in crate::http_over_stream::tests::response_rows() {
+            if row.name != "ledger service" {
+                continue;
+            }
+            let raw = row.raw();
+            for cut in [0, 1] {
+                let respond_with = raw[..raw.len() - cut].to_vec();
+                let mock = Arc::new(MockP2pTransport::new(respond_with));
+                let config = CatchpointDownloadConfig {
+                    max_retries: 1,
+                    retry_delay: Duration::from_millis(1),
+                    ..CatchpointDownloadConfig::default()
+                };
+                let dl = CatchpointDownloader::with_p2p_transport("p", mock.clone(), config);
+                let result = dl.download::<fn(DownloadProgress)>("g", 7, &dest, None);
+                let result = result.await;
+                if cut == 0 {
+                    result.unwrap();
+                    assert_eq!(std::fs::read(&dest).unwrap(), row.body());
+                } else {
+                    assert!(result.is_err(), "{} bytes, cut", row.body().len());
+                    assert_eq!(mock.streams_opened(), 2, "retried once");
+                }
+            }
+            chunked += usize::from(raw.ends_with(b"0\r\n\r\n") && row.body().len() > 2000);
+        }
+        assert!(chunked >= 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]

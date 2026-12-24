@@ -378,19 +378,17 @@ async fn fetch_block_over_stream_inner(
         .await
         .map_err(stream_err)?;
 
-    let mut body = head.prefetched_body.clone();
-
     match head.status {
         200 => {}
         404 => {
             let latest_round = head
-                .headers
-                .get("x-latest-round")
+                .header("x-latest-round")
                 .and_then(|v| v.trim().parse::<u64>().ok());
             return Err(HttpBlockFetchError::BlockNotAvailable { latest_round });
         }
         status => {
-            let _ = read_rest(&mut stream, &mut body, 512).await;
+            let mut body = Vec::new();
+            let _ = read_rest(&mut head.into_body(stream), &mut body, 512).await;
             let text = String::from_utf8_lossy(&body)
                 .chars()
                 .take(512)
@@ -403,11 +401,11 @@ async fn fetch_block_over_stream_inner(
         }
     }
 
-    let content_type = head
-        .headers
-        .get("content-type")
-        .map(String::as_str)
-        .unwrap_or("");
+    // go wants exactly one.
+    let content_type = match head.header_values("content-type") {
+        [one] => one.as_str(),
+        _ => "",
+    };
     if content_type != BLOCK_RESPONSE_CONTENT_TYPE
         && content_type != BLOCK_RESPONSE_CONTENT_TYPE_OLD
     {
@@ -420,27 +418,24 @@ async fn fetch_block_over_stream_inner(
             return Err(HttpBlockFetchError::ResponseTooLarge);
         }
     }
-    read_rest(&mut stream, &mut body, MAX_BLOCK_BYTES).await?;
-    if let Some(len) = head.content_length() {
-        body.truncate(usize::try_from(len).unwrap_or(usize::MAX));
-    }
+    let mut body = Vec::new();
+    read_rest(&mut head.into_body(stream), &mut body, MAX_BLOCK_BYTES).await?;
     Ok(body)
 }
 
-/// Read `stream` to its end into `body`, failing once more than `cap` bytes
+/// Read `from` to its end into `body`, failing once more than `cap` bytes
 /// are held (go `rpcs.ResponseBytes`' limit).
 async fn read_rest(
-    stream: &mut crate::http_over_stream::BoxedDuplexStream,
+    from: &mut crate::http_over_stream::ResponseBody,
     body: &mut Vec<u8>,
     cap: usize,
 ) -> Result<(), HttpBlockFetchError> {
-    use tokio::io::AsyncReadExt;
     let mut chunk = [0u8; 16 * 1024];
     loop {
         if body.len() > cap {
             return Err(HttpBlockFetchError::ResponseTooLarge);
         }
-        let n = stream
+        let n = from
             .read(&mut chunk)
             .await
             .map_err(|e| HttpBlockFetchError::Stream(e.to_string()))?;
