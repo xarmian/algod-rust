@@ -8050,9 +8050,6 @@ pub async fn run(
     // frames that arrive during the startup window fall through to
     // `Multiplexer::handle`'s Ignore fallback and are silently dropped
     // (PLAN-33 / TASK-69, gap G1 in DOC-23).
-    //
-    // The `SeenTxCache` is created here so it can be shared with the
-    // TxSyncer when TASK-70 lands.
     // -------------------------------------------------------------------
     let pool_ledger_adapter = Arc::new(PoolLedgerAdapter::with_verified_txn_cache_size(
         ledger.clone(),
@@ -8110,11 +8107,7 @@ pub async fn run(
     ));
     // Issue #753: `TxSyncTimeoutSeconds`/`TxSyncIntervalSeconds`/
     // `TxSyncServeResponseSize` are threaded from `node_config` here rather
-    // than left at `TxSyncerConfig::default()`. Note this doesn't yet drive
-    // a running sync loop: `algo_network::TxSyncer::start` is never invoked
-    // anywhere in this binary today — a separate, real gap tracked by
-    // issue #774 — only `seen_cache_size` is read below, for an unrelated
-    // seen-tx dedup cache.
+    // than left at `TxSyncerConfig::default()`.
     let tx_syncer_config = algo_network::TxSyncerConfig {
         sync_timeout: std::time::Duration::from_secs(
             node_config.tx_sync_timeout_seconds.max(0) as u64
@@ -8123,11 +8116,7 @@ pub async fn run(
             node_config.tx_sync_interval_seconds.max(0) as u64
         ),
         server_response_size: node_config.tx_sync_serve_response_size.max(0) as usize,
-        ..algo_network::TxSyncerConfig::default()
     };
-    let tx_seen_cache = Arc::new(algo_network::SeenTxCache::new(
-        tx_syncer_config.seen_cache_size,
-    ));
     // Application-call excessive-rate-limiter (ARL) (issue #821): protects
     // pool-admission resources from any single application generating
     // excessive gossip-pushed transaction volume or eval failures (go
@@ -8248,7 +8237,16 @@ pub async fn run(
     // `TxHandler.net.Relay(...)`; `TestLineNetwork` row in
     // `docs/phase17/parity_network.md`). The P2P transport does not exist yet, so
     // with it active the relay target is set below, before its first message.
-    let mut tx_tag_handler = algo_network::TxTagHandler::new(pool.clone(), tx_seen_cache.clone())
+    let tx_dup_caches = algo_network::TxDupCaches::from_flags(
+        node_config.tx_filter_raw_msg_enabled(),
+        node_config.tx_filter_canonical_enabled(),
+        node_config.tx_incoming_filter_max_size,
+    );
+    if let Some(cache) = &tx_dup_caches.raw {
+        cache.rotate_every(algo_network::SALTED_CACHE_ROTATION);
+    }
+    let mut tx_tag_handler = algo_network::TxTagHandler::new(pool.clone())
+        .with_dup_caches(tx_dup_caches)
         .with_batch_verifier(batch_verifier.clone())
         .with_remember_counter(tx_pool_remember_counter.clone())
         .with_check_counter(tx_pool_check_counter.clone());
@@ -8395,7 +8393,7 @@ pub async fn run(
     // `P2pTransport` implements `GossipNode` directly (#559), so inbound
     // transactions received over the P2P TX gossipsub topic are fed into
     // the very same `TxTagHandler` pipeline WS-received transactions use
-    // (sharing `pool` and `tx_seen_cache`) by registering that handler on
+    // (sharing `pool`) by registering that handler on
     // `transport.multiplexer()`, exactly as it's registered on
     // `gossip_node.multiplexer()` above. Outbound local-tx broadcast and
     // agreement (proposal/vote/bundle) traffic are routed over whichever
@@ -8526,7 +8524,7 @@ pub async fn run(
             "P2P transport started"
         );
 
-        // Inbound TX routing: register the same pool/seen-cache-backed
+        // Inbound TX routing: register the same
         // handler WS-gossip uses, before any P2P traffic can be dispatched.
         //
         // Also register the same `UniEnsBlockReq` handler WS-gossip uses
@@ -8693,9 +8691,7 @@ pub async fn run(
     // -----------------------------------------------------------------------
     // 3b. Construct the local tx broadcaster.
     //
-    // Shares `tx_seen_cache` with the inbound TX handler so peer echoes
-    // of our local submissions are deduplicated before reaching the
-    // pool. Needed by the `AlgodNodeInterface::broadcast_signed_tx_group`
+    // Needed by the `AlgodNodeInterface::broadcast_signed_tx_group`
     // path (PLAN-74 TASK-77) — cheap to construct even when the REST
     // server is disabled so the adapter's shape stays stable. Broadcasts
     // over whichever transport(s) `network_mode` has active (#559).
@@ -8703,7 +8699,6 @@ pub async fn run(
     let broadcaster = Arc::new(LocalTxBroadcaster::new(
         Arc::new(PoolIngestAdapter::new(pool.clone())),
         p2p_active_gossip_node.clone(),
-        tx_seen_cache.clone(),
     ));
 
     // -----------------------------------------------------------------------
@@ -8747,10 +8742,9 @@ pub async fn run(
             reqwest::Client::new(),
             node_config.tx_sync_serve_response_size.max(0) as usize,
         )),
-        Arc::new(algo_network::PoolSolicitedTxHandler::new(
-            Arc::new(PoolIngestAdapter::new(pool.clone())),
-            tx_seen_cache.clone(),
-        )),
+        Arc::new(algo_network::PoolSolicitedTxHandler::new(Arc::new(
+            PoolIngestAdapter::new(pool.clone()),
+        ))),
     ));
 
     // -----------------------------------------------------------------------

@@ -654,8 +654,7 @@ mod tests {
             let part_store = ParticipationStore::open_in_memory().expect("part store");
             let ingest: Arc<dyn PoolIngest> = Arc::new(NoopPoolIngest);
             let gossip: Arc<dyn GossipNode> = Arc::new(NoopGossipNode);
-            let seen = Arc::new(algo_network::tx_syncer::SeenTxCache::new(16));
-            let broadcaster = Arc::new(LocalTxBroadcaster::new(ingest, gossip, seen));
+            let broadcaster = Arc::new(LocalTxBroadcaster::new(ingest, gossip));
             let round_advanced = Arc::new(Condvar::new());
 
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");

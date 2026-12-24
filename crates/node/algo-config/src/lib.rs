@@ -627,11 +627,7 @@ static MAX_API_BOX_PER_APPLICATION: VersionedDefault<u64> =
     VersionedDefault::new(&[(25, || 100_000)]);
 
 /// Go: `TxIncomingFilteringFlags uint32` `version[26]:"1"`
-/// (`localTemplate.go:584`). **Documented no-op**: algod-rust's gossip
-/// transaction-message ingestion has no per-message-hash dedup filtering
-/// stage to gate (only pool-level duplicate-transaction rejection exists
-/// today). Round-trips through `config.json`; wiring is deferred to
-/// whichever follow-up issue adds that filtering layer.
+/// (`localTemplate.go:584`).
 static TX_INCOMING_FILTERING_FLAGS: VersionedDefault<u32> = VersionedDefault::new(&[(26, || 1)]);
 
 /// Go: `txFilterRawMsg = 0x01` (`config/localTemplate.go`, unexported
@@ -688,9 +684,7 @@ static ENABLE_FOLLOW_MODE: VersionedDefault<bool> = VersionedDefault::new(&[(27,
 static ENABLE_TXN_EVAL_TRACER: VersionedDefault<bool> = VersionedDefault::new(&[(27, || false)]);
 
 /// Go: `TxIncomingFilterMaxSize uint64` `version[28]:"500000"`
-/// (`localTemplate.go:612`). Same documented-no-op scope as
-/// `tx_incoming_filtering_flags` (only relevant once that filtering layer
-/// exists).
+/// (`localTemplate.go:612`).
 static TX_INCOMING_FILTER_MAX_SIZE: VersionedDefault<u64> =
     VersionedDefault::new(&[(28, || 500_000)]);
 
@@ -720,12 +714,7 @@ static ENABLE_DEVELOPER_API: VersionedDefault<bool> = VersionedDefault::new(&[(9
 //   field supplies the live value.
 // - `TxSyncTimeoutSeconds`/`TxSyncIntervalSeconds`/`TxSyncServeResponseSize`
 //   have a matching `algo_network::TxSyncerConfig` with the same defaults
-//   already. `TxSyncer::start` itself is never invoked anywhere in the live
-//   node binary today (only `TxSyncerConfig::default().seen_cache_size` is
-//   read, to size an unrelated seen-tx cache) — a real, separate gap tracked
-//   by its own follow-up issue rather than absorbed here. These fields still
-//   round-trip through `config.json` and are threaded into the
-//   `TxSyncerConfig` `participate` constructs at startup.
+//   already, which `participate` fills from them.
 // - Issue #1191 (split from #1149) triaged the remaining 4
 //   `ForceFetchTransactions`/`TransactionSync*` fields:
 //   - `ForceFetchTransactions` has a real, live wiring point after all —
@@ -2634,8 +2623,8 @@ pub struct Local {
     )]
     pub max_api_box_per_application: u64,
 
-    /// Go: `TxIncomingFilteringFlags`. **Documented no-op** — see
-    /// [`TX_INCOMING_FILTERING_FLAGS`]'s doc comment.
+    /// Go: `TxIncomingFilteringFlags`: which copies of transaction messages
+    /// the node drops (`algo_network::TxDupCaches`, issue #2955).
     #[serde(
         rename = "TxIncomingFilteringFlags",
         default = "default_tx_incoming_filtering_flags"
@@ -4505,22 +4494,14 @@ impl Local {
 
     /// Go: `Local.TxFilterRawMsgEnabled` (`config/localTemplate.go:769`) --
     /// `cfg.TxIncomingFilteringFlags & txFilterRawMsg != 0` where
-    /// `txFilterRawMsg = 0x01`. Pure bitflag decode of
-    /// [`tx_incoming_filtering_flags`](Self::tx_incoming_filtering_flags);
-    /// like that field itself, this has no runtime consumer yet (algod-rust
-    /// has no per-message-hash dedup filtering stage to gate — see
-    /// [`TX_INCOMING_FILTERING_FLAGS`]'s doc comment), but the decode
-    /// function itself is a pure, gate-free computation worth matching
-    /// exactly so a future filtering layer can call it directly.
+    /// `txFilterRawMsg = 0x01`.
     pub fn tx_filter_raw_msg_enabled(&self) -> bool {
         self.tx_incoming_filtering_flags & TX_FILTER_RAW_MSG != 0
     }
 
     /// Go: `Local.TxFilterCanonicalEnabled` (`config/localTemplate.go:774`) --
     /// `cfg.TxIncomingFilteringFlags & txFilterCanonical != 0` where
-    /// `txFilterCanonical = 0x02`. See
-    /// [`tx_filter_raw_msg_enabled`](Self::tx_filter_raw_msg_enabled)'s doc
-    /// comment for the same no-consumer-yet caveat.
+    /// `txFilterCanonical = 0x02`.
     pub fn tx_filter_canonical_enabled(&self) -> bool {
         self.tx_incoming_filtering_flags & TX_FILTER_CANONICAL != 0
     }
@@ -5694,9 +5675,7 @@ mod tests {
     /// `0` disables both, `1` is raw-only, `2` is canonical-only, `3` is
     /// both. Exercises the derived
     /// [`Local::tx_filter_raw_msg_enabled`]/[`Local::tx_filter_canonical_enabled`]
-    /// bitflag-decode helpers directly, matching go's assertions exactly
-    /// (both helpers are pure decodes of `tx_incoming_filtering_flags` with
-    /// no runtime consumer yet -- see that field's doc comment).
+    /// bitflag-decode helpers directly, matching go's assertions exactly.
     #[test]
     fn tx_filter_enabled_helpers_decode_flags_like_go() {
         let mut cfg = Local::default();

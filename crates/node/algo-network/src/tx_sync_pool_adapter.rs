@@ -28,11 +28,7 @@
 //! - [`PoolPendingTxAggregate`]: `PendingTxAggregate` backed by
 //!   `TransactionPool::pending_tx_ids`.
 //! - [`PoolSolicitedTxHandler`]: `SolicitedTxHandler` that submits groups
-//!   pulled from a peer into the pool via [`PoolIngest`], deduping against
-//!   the shared [`SeenTxCache`] exactly like the inbound gossip path
-//!   ([`TxTagHandler`]) does — so a transaction that arrives via pull
-//!   after already arriving via gossip (or vice versa) is a cheap cache
-//!   hit rather than a second pool round-trip.
+//!   pulled from a peer into the pool via [`PoolIngest`].
 //!
 //! The third collaborator, [`PeerSource`], is transport-specific (it needs
 //! to sample a live peer and hand back something that can make a network
@@ -41,20 +37,18 @@
 //!
 //! [`TxSyncer`]: crate::tx_syncer::TxSyncer
 //! [`PeerSource`]: crate::tx_syncer::PeerSource
-//! [`TxTagHandler`]: crate::tx_tag_handler::TxTagHandler
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use tracing::{debug, warn};
 
-use algo_codec::compute_txn_id;
 use algo_pool::TransactionPool;
 use algo_types::{Digest, SignedTransaction};
 
 use crate::local_tx_broadcast::{PoolIngest, PoolIngestError};
 use crate::tx_sync_service::PendingTxGroupsSource;
-use crate::tx_syncer::{PendingTxAggregate, SeenTxCache, SolicitedTxHandler, TxSyncError};
+use crate::tx_syncer::{PendingTxAggregate, SolicitedTxHandler, TxSyncError};
 
 /// [`PendingTxAggregate`] backed by a real `TransactionPool`.
 pub struct PoolPendingTxAggregate {
@@ -84,29 +78,17 @@ impl PendingTxGroupsSource for PoolPendingTxAggregate {
 /// [`SolicitedTxHandler`] that submits pulled transaction groups into the
 /// pool.
 ///
-/// Mirrors [`TxTagHandler`]'s dedupe-then-ingest logic exactly (see that
-/// module's doc comment for the rationale): a group is skipped entirely
-/// if every txid in it is already in `seen` (cheap dedup against the
-/// gossip path's own recent activity), otherwise it's submitted to the
-/// pool and, on success, every txid is recorded in `seen` so a gossip
-/// echo of the same transaction short-circuits instead of re-hitting the
-/// pool.
-///
-/// [`TxTagHandler`]: crate::tx_tag_handler::TxTagHandler
+/// As go's `processDecoded`, it leaves it to the pool to refuse a group that is
+/// pending or committed.
 pub struct PoolSolicitedTxHandler {
     ingest: Arc<dyn PoolIngest>,
-    seen: Arc<SeenTxCache>,
 }
 
 impl PoolSolicitedTxHandler {
-    /// Build a new handler. `seen` should be the same cache shared with
-    /// the inbound [`TxTagHandler`] and the local-broadcast path so all
-    /// three agree on "what we've already processed".
-    ///
-    /// [`TxTagHandler`]: crate::tx_tag_handler::TxTagHandler
+    /// Build a new handler.
     #[must_use]
-    pub fn new(ingest: Arc<dyn PoolIngest>, seen: Arc<SeenTxCache>) -> Self {
-        Self { ingest, seen }
+    pub fn new(ingest: Arc<dyn PoolIngest>) -> Self {
+        Self { ingest }
     }
 }
 
@@ -117,26 +99,11 @@ impl SolicitedTxHandler for PoolSolicitedTxHandler {
             return Ok(());
         }
 
-        let txids: Vec<Digest> = txgroup.iter().map(|tx| compute_txn_id(&tx.txn)).collect();
-        if txids.iter().all(|id| self.seen.contains(id)) {
-            debug!(
-                group_len = txgroup.len(),
-                "PoolSolicitedTxHandler: all txns in group already seen, dropping",
-            );
-            return Ok(());
-        }
-
         match self.ingest.ingest(txgroup).await {
-            Ok(()) => {
-                for id in &txids {
-                    self.seen.insert(*id);
-                }
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             // Issue #1683: the pool is paused for a live catchpoint catchup.
             // That says nothing about the group or the peer that sent it:
-            // drop it quietly (it is not marked seen, so a later sync can
-            // pull it again) rather than warn and score the peer.
+            // drop it quietly rather than warn and score the peer.
             Err(PoolIngestError::CatchingUp(e)) => {
                 debug!(error = %e, "PoolSolicitedTxHandler: node is catching up; pulled TX group dropped");
                 Ok(())
@@ -192,10 +159,9 @@ mod tests {
     }
 
     /// Issue #1683: a pool paused for a live catchup drops a pulled group
-    /// quietly -- no handler error (so no peer scoring) and no seen mark, so a
-    /// later sync can pull it again.
+    /// quietly: no handler error, so no peer scoring.
     #[tokio::test]
-    async fn catching_up_drops_quietly_without_marking_seen() {
+    async fn catching_up_drops_quietly() {
         struct CatchingUp;
         #[async_trait]
         impl PoolIngest for CatchingUp {
@@ -203,56 +169,42 @@ mod tests {
                 Err(PoolIngestError::CatchingUp("node is catching up".into()))
             }
         }
-        let seen = Arc::new(SeenTxCache::new(100));
-        let handler = PoolSolicitedTxHandler::new(Arc::new(CatchingUp), seen.clone());
+        let handler = PoolSolicitedTxHandler::new(Arc::new(CatchingUp));
         let tx = make_txn(9);
-        let id = compute_txn_id(&tx.txn);
         handler
             .handle(vec![tx])
             .await
             .expect("a catching-up drop is not a handler error");
-        assert!(!seen.contains(&id), "not marked seen");
     }
 
     #[tokio::test]
-    async fn new_group_is_ingested_and_marked_seen() {
+    async fn new_group_is_ingested() {
         let ingest = Arc::new(FakeIngest {
             calls: Mutex::new(Vec::new()),
             result: Ok(()),
         });
-        let seen = Arc::new(SeenTxCache::new(100));
-        let handler = PoolSolicitedTxHandler::new(ingest.clone(), seen.clone());
+        let handler = PoolSolicitedTxHandler::new(ingest.clone());
 
         let tx = make_txn(7);
-        let id = compute_txn_id(&tx.txn);
         handler.handle(vec![tx]).await.expect("ingest ok");
 
         assert_eq!(ingest.calls.lock().unwrap().len(), 1);
-        assert!(seen.contains(&id));
     }
 
+    /// A group that comes again is offered to the pool again (issue #2955): it may
+    /// have left the pool without being committed. go's `processDecoded` asks
+    /// the pool too, and has no cache.
     #[tokio::test]
-    async fn already_seen_group_is_not_reingested() {
+    async fn a_group_that_comes_again_is_offered_to_the_pool_again() {
         let ingest = Arc::new(FakeIngest {
             calls: Mutex::new(Vec::new()),
             result: Ok(()),
         });
-        let seen = Arc::new(SeenTxCache::new(100));
-        let handler = PoolSolicitedTxHandler::new(ingest.clone(), seen.clone());
-
-        let tx = make_txn(9);
-        let id = compute_txn_id(&tx.txn);
-        seen.insert(id);
-
-        handler
-            .handle(vec![tx])
-            .await
-            .expect("dedup short-circuit ok");
-        assert_eq!(
-            ingest.calls.lock().unwrap().len(),
-            0,
-            "pool should not be called for an already-seen group"
-        );
+        let handler = PoolSolicitedTxHandler::new(ingest.clone());
+        for _ in 0..2 {
+            handler.handle(vec![make_txn(9)]).await.expect("ingest ok");
+        }
+        assert_eq!(ingest.calls.lock().unwrap().len(), 2);
     }
 
     /// go (`data/txHandler.go` `solicitedTxHandler.Handle`): only a
@@ -260,26 +212,19 @@ mod tests {
     /// bad group id, oversize) is an error; a `Remember` failure (duplicate,
     /// expired, authorizer / balance / teal state, full pool) is `Ignore` -
     /// logged at debug, counted, and the sync round carries on (issue #1920).
-    /// Not marked seen either way, so a later valid retry still goes through.
     #[tokio::test]
-    async fn ordinary_pool_rejection_is_ignored_and_not_marked_seen() {
+    async fn ordinary_pool_rejection_is_ignored() {
         let ingest = Arc::new(FakeIngest {
             calls: Mutex::new(Vec::new()),
             result: Err("transaction already in the pool".to_string()),
         });
-        let seen = Arc::new(SeenTxCache::new(100));
-        let handler = PoolSolicitedTxHandler::new(ingest.clone(), seen.clone());
+        let handler = PoolSolicitedTxHandler::new(ingest.clone());
 
         let tx = make_txn(11);
-        let id = compute_txn_id(&tx.txn);
         handler
             .handle(vec![tx])
             .await
             .expect("an ordinary Remember failure must not fail the sync round");
-        assert!(
-            !seen.contains(&id),
-            "a rejected group must not suppress a future valid retry"
-        );
     }
 
     #[tokio::test]
@@ -291,13 +236,10 @@ mod tests {
                 Err(PoolIngestError::Invalid("group id mismatch".into()))
             }
         }
-        let seen = Arc::new(SeenTxCache::new(100));
-        let handler = PoolSolicitedTxHandler::new(Arc::new(Invalid), seen.clone());
+        let handler = PoolSolicitedTxHandler::new(Arc::new(Invalid));
         let tx = make_txn(12);
-        let id = compute_txn_id(&tx.txn);
         let err = handler.handle(vec![tx]).await.unwrap_err();
         assert!(matches!(err, TxSyncError::Handler(_)));
-        assert!(!seen.contains(&id));
     }
 
     #[tokio::test]
@@ -306,8 +248,7 @@ mod tests {
             calls: Mutex::new(Vec::new()),
             result: Ok(()),
         });
-        let seen = Arc::new(SeenTxCache::new(100));
-        let handler = PoolSolicitedTxHandler::new(ingest, seen);
+        let handler = PoolSolicitedTxHandler::new(ingest);
         handler.handle(vec![]).await.expect("empty group ok");
     }
 }

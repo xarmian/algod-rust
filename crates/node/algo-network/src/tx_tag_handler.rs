@@ -32,18 +32,21 @@
 //! values. Mirrors `go-algorand/data/txHandler.go::decodeMsg` at
 //! v4.6.0-stable.
 //!
-//! ## Dedup
+//! ## Copies of a message
 //!
-//! Incoming txids are tested against the [`SeenTxCache`] shared with
-//! [`TxSyncer`]. A cache hit means we've processed this txid recently
-//! (either via another gossip message or via a sync response), so we
-//! drop it without another round-trip to the pool. Cache misses are
-//! inserted before the pool call.
+//! [`TxDupCaches`] drop a message that has come before, as go's `msgCache` and
+//! `txCanonicalCache` do. A message from a gossip connection is looked up in the
+//! first before anything else is done with it, a message from pubsub is not. The
+//! second has the canonical encoding of the group, signatures included, so that
+//! a copy with another signature does not keep the genuine one out (go
+//! `dedupCanonical`). A message stays in the caches whatever becomes of it,
+//! unless this node had no room in its backlog for it or its pool was paused for
+//! a catchup.
 //!
 //! ## Signature verification (issue #1043)
 //!
 //! When [`TxTagHandler::with_batch_verifier`] has been used to attach a
-//! shared [`BatchVerifier`], each decoded (and not-already-seen) group is
+//! shared [`BatchVerifier`], each decoded group is
 //! submitted to it *before* [`TransactionPool::remember`] is called,
 //! mirroring go-algorand's `data/txHandler.go` routing every incoming
 //! gossip group through its `StreamToBatch` async worker pool
@@ -211,63 +214,6 @@
 //! The size estimate is proven against go's by
 //! `tests/signed_txn_size_go_parity.rs`.
 //!
-//! ## Canonical-form dedup / anti-censoring cache and cache rotation (issue #1084)
-//!
-//! go-algorand's `TxHandler.processIncomingTxn` runs every decoded group
-//! through `incomingTxGroupCanonicalDedup` (`data/txHandler.go`), which
-//! re-encodes the group deterministically (`SignedTxn.MarshalMsg`,
-//! concatenated for a multi-txn group) and drops the message if that
-//! canonical digest has already been seen — *before* the group ever
-//! reaches rate limiting or verification. The function's own comment
-//! (`dedupCanonical`) explains why: without this, an adversary could
-//! resubmit a semantically-identical group under a different *raw* byte
-//! encoding (non-canonical field ordering, or simply a different wire
-//! framing) and force the node to redundantly re-verify/re-relay it —
-//! `TestTxHandlerProcessIncomingCensoring` pins that a re-signed variant
-//! (a genuinely different signed group) is admitted, while a
-//! non-canonically-*re-encoded* copy of the exact same signed group is
-//! not.
-//!
-//! [`TxTagHandler::with_canonical_cache`] attaches this behavior, keyed
-//! on `SHA512/256` over the concatenated
-//! [`canonical_encode_signed_transaction`] bytes of every txn in the
-//! group (mirrors `MarshalMsg`'s deterministic struct-field encoding —
-//! re-derived from the *decoded* values, so it is insensitive to
-//! whatever raw wire encoding the sender actually used). This check runs
-//! right after the encoding check (a refused encoding must not be recorded,
-//! or it would keep the genuine message out), before the existing txid-based
-//! [`SeenTxCache`] fast path, mirroring go's ordering
-//! (`incomingTxGroupCanonicalDedup` before `incomingTxGroupAppRateLimit`).
-//! Unlike the txid-based `SeenTxCache` (which only records a group once
-//! [`TransactionPool::remember`] *succeeds*), the canonical cache records
-//! eagerly at decode time — so it catches a second copy of the exact
-//! same signed bytes arriving while the first copy's `remember` call is
-//! still in flight (or has failed), which the existing seen-cache cannot.
-//! A different signature over the same txn body — go's "forged
-//! signature, ensure accepted" case — hashes to a different canonical
-//! digest and is therefore never suppressed by this cache; it is still
-//! free to be rejected later by signature verification, exactly as go's
-//! test expects.
-//!
-//! The canonical cache reuses [`SeenTxCache`] itself (issue #1083's
-//! `cur`/`prev` two-generation rotation with a `capacity`-triggered
-//! rotate and an explicit manual [`SeenTxCache::rotate`]) rather than
-//! introducing a second cache type — the eviction/rotation semantics
-//! [`TestTxHandlerProcessIncomingCacheRotation`] pins (drop survives one
-//! rotation via `prev`, is gone after two) are identical to what
-//! `SeenTxCache` already implements and has dedicated tests for in
-//! `tx_syncer.rs`. When a canonical cache is attached with the *same*
-//! `Arc` a [`TxSyncer`] is also periodically rotating (via
-//! `TxSyncerConfig::seen_cache_rotate_interval`), the canonical cache
-//! gets the same scheduled-rotation behavior
-//! (`TestTxHandlerProcessIncomingCacheRotation`'s "scheduled" case) for
-//! free; [`SeenTxCache::rotate`] remains available for a manual/ad-hoc
-//! rotation policy instead.
-//!
-//! Without a canonical cache attached (the default from
-//! [`TxTagHandler::new`]), behavior is unchanged: no canonical-form dedup
-//! runs, exactly as before issue #1084.
-//!
 //! ## Backlog admission queue and drop-on-full (issue #1096)
 //!
 //! go-algorand's `TxHandler.processIncomingTxn`/`validateIncomingTxMessage`
@@ -285,22 +231,12 @@
 //! `tokio::sync::mpsc` channel sits between "decoded, cache-admitted,
 //! rate-limit/verification-gated" and "submitted to the pool", with a
 //! background consumer task pulling from it and running the same
-//! `pool.remember`/seen-cache-insert/`penalize_eval_error` sequence the
+//! `pool.remember`/`penalize_eval_error` sequence the
 //! inline path below already runs when no queue is attached. A
 //! non-blocking `try_send` mirrors go's `select`/`default`: on success
 //! the group is now the consumer task's responsibility; on failure (the
 //! queue is full) the group is dropped, [`Self::backlog_dropped_count`]
-//! is incremented, and the canonical-cache entry this group was just
-//! admitted under (if a [`Self::with_canonical_cache`] cache is attached)
-//! is rolled back via [`SeenTxCache::remove`].
-//!
-//! Unlike go's `msgCache` (populated eagerly at raw-message-dedup time,
-//! before the canonical check even runs), algod-rust's txid-based `seen`
-//! cache (passed to [`Self::new`]) only records a group once
-//! `pool.remember` actually *succeeds* — see the "Pool call" section
-//! below — so it never holds an entry for a group that was dropped here
-//! and has nothing to roll back at this point in the pipeline. Only the
-//! canonical cache needs the rollback.
+//! is incremented, and the group is removed from the [`TxDupCaches`].
 //!
 //! Without a backlog queue attached (the default from [`TxTagHandler::new`]),
 //! behavior is unchanged from before issue #1096: every admitted group is
@@ -310,8 +246,6 @@
 //! [`Multiplexer`]: crate::handler::Multiplexer
 //! [`TransactionPool`]: algo_pool::TransactionPool
 //! [`DOC-23`]: #
-//! [`TxSyncer`]: crate::tx_syncer::TxSyncer
-//! [`canonical_encode_signed_transaction`]: algo_codec::canonical_encode_signed_transaction
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -323,7 +257,9 @@ use sha2::{Digest as Sha2DigestTrait, Sha512_256};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 
-use algo_codec::{canonical_encode_signed_transaction, compute_txn_id};
+use algo_codec::canonical_encode_signed_transaction;
+#[cfg(test)]
+use algo_codec::compute_txn_id;
 use algo_pool::{
     classify_pool_error, AppRateLimiter, CapacityGuard, ElasticRateLimiter,
     ElasticRateLimiterError, P2pBridgeLimiter, P2pBridgeResult, PoolErrorTag, TransactionPool,
@@ -337,7 +273,9 @@ use crate::gossip_node::{GossipNode, Peer, UnicastPeer};
 use crate::handler::{MessageHandler, MessageValidatorHandler, ValidatedMessage};
 use crate::message::{IncomingMessage, OutgoingMessage};
 use crate::tag::Tag;
-use crate::tx_syncer::SeenTxCache;
+#[cfg(test)]
+use crate::tx_dup_cache::DigestCache;
+use crate::tx_dup_cache::{TxDupCaches, TxDupKeys};
 
 // ---------------------------------------------------------------------------
 // TxPoolRememberCounter — per-tag inbound-gossip `pool.remember()` failure
@@ -810,7 +748,6 @@ pub struct TxTagHandler {
     /// go `appLimiterCountERLDrops`.
     app_limiter_counts_peer_drops: bool,
     batch_verifier: Option<Arc<BatchVerifier>>,
-    canonical_cache: Option<Arc<SeenTxCache>>,
     backlog_tx: Option<mpsc::Sender<BacklogItem>>,
     backlog_dropped: Arc<AtomicU64>,
     /// Estimated memory held by the groups in the backlog queue (go's
@@ -849,11 +786,10 @@ impl Peer for AddrPeer {
 impl std::fmt::Debug for TxTagHandler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TxTagHandler")
-            .field("seen_cache", &*self.ingest.seen)
+            .field("dup_caches", &self.ingest.dup_caches)
             .field("app_limiter_enabled", &self.ingest.app_limiter.is_some())
             .field("app_limiter_thresholds", &self.app_limiter_thresholds)
             .field("batch_verifier_enabled", &self.batch_verifier.is_some())
-            .field("canonical_cache_enabled", &self.canonical_cache.is_some())
             .field("backlog_queue_enabled", &self.backlog_tx.is_some())
             .field(
                 "backlog_dropped",
@@ -888,20 +824,15 @@ struct BacklogItem {
 impl TxTagHandler {
     /// Create a new handler.
     ///
-    /// `seen` should be shared with the [`TxSyncer`] so outbound and
-    /// inbound paths agree on "what we've already processed".
-    ///
     /// No [`AppRateLimiter`] is attached by default — see
     /// [`Self::with_app_rate_limiter`] to enable the per-app rate-limiting
     /// gate (issue #821).
-    ///
-    /// [`TxSyncer`]: crate::tx_syncer::TxSyncer
     #[must_use]
-    pub fn new(pool: Arc<TransactionPool>, seen: Arc<SeenTxCache>) -> Self {
+    pub fn new(pool: Arc<TransactionPool>) -> Self {
         Self {
             ingest: Ingest {
                 pool,
-                seen,
+                dup_caches: TxDupCaches::default(),
                 app_limiter: None,
                 remember_counter: Arc::new(TxPoolRememberCounter::new()),
                 relay: Arc::default(),
@@ -909,7 +840,6 @@ impl TxTagHandler {
             app_limiter_thresholds: AppLimiterThresholds::default(),
             app_limiter_counts_peer_drops: false,
             batch_verifier: None,
-            canonical_cache: None,
             backlog_tx: None,
             backlog_dropped: Arc::new(AtomicU64::new(0)),
             backlog_bytes: Arc::new(AtomicI64::new(0)),
@@ -1019,22 +949,13 @@ impl TxTagHandler {
         self
     }
 
-    /// Attach a canonical-form dedup cache (issue #1084), mirroring
-    /// go-algorand's `TxHandler.txCanonicalCache`. See the module doc's
-    /// "Canonical-form dedup / anti-censoring cache" section for the full
-    /// behavioral contract.
+    /// Drop the messages that `caches` have (none without this).
     ///
-    /// `cache` reuses [`SeenTxCache`] itself — it is a *separate* instance
-    /// from the txid-keyed `seen` cache passed to [`Self::new`] (the two
-    /// serve different purposes and are keyed differently), but nothing
-    /// stops sharing the same `Arc` with a [`TxSyncer`]'s own periodic
-    /// rotation if a caller wants scheduled rotation for free; see the
-    /// module doc.
-    ///
-    /// [`TxSyncer`]: crate::tx_syncer::TxSyncer
+    /// Must be called *before* [`Self::with_backlog_queue`], whose worker gets
+    /// the caches too.
     #[must_use]
-    pub fn with_canonical_cache(mut self, cache: Arc<SeenTxCache>) -> Self {
-        self.canonical_cache = Some(cache);
+    pub fn with_dup_caches(mut self, caches: TxDupCaches) -> Self {
+        self.ingest.dup_caches = caches;
         self
     }
 
@@ -1136,12 +1057,6 @@ impl TxTagHandler {
         &self.check_counter
     }
 
-    /// Returns a reference to the shared seen-tx cache.
-    #[must_use]
-    pub fn seen_cache(&self) -> Arc<SeenTxCache> {
-        self.ingest.seen.clone()
-    }
-
     /// Bound the estimated memory held by the backlog queue (go's
     /// `TxHandler.backlogMaxBytes`, `txBacklogMaxBytes` = 1 GiB by default);
     /// `0` disables the bound.
@@ -1179,21 +1094,6 @@ impl TxTagHandler {
     pub fn backlog_dropped_count(&self) -> u64 {
         self.backlog_dropped.load(Ordering::Relaxed)
     }
-}
-
-/// Compute the canonical-form dedup digest for a decoded TX group (issue
-/// #1084), mirroring go-algorand's `dedupCanonical`: `SHA512/256` over the
-/// concatenation of each txn's canonical (`MarshalMsg`-equivalent)
-/// encoding, re-derived from the *decoded* values rather than the
-/// original wire bytes. Two groups with byte-identical decoded values
-/// (including signatures) always hash to the same digest, regardless of
-/// what raw encoding either sender used.
-fn canonical_group_digest(group: &[SignedTransaction]) -> Digest {
-    let mut hasher = Sha512_256::new();
-    for tx in group {
-        hasher.update(canonical_encode_signed_transaction(tx));
-    }
-    Digest(hasher.finalize().into())
 }
 
 /// Compute the canonical raw-byte re-encoding of a decoded TX group
@@ -1297,7 +1197,23 @@ impl TxTagHandler {
             .clone()
             .unwrap_or_else(|| origin_bytes(&msg.sender));
 
-        // The per-address limiter comes first, so that what it refuses costs
+        // go `incomingMsgDupCheck`, which `validateIncomingTxMessage` does not
+        // call.
+        let caches = &self.ingest.dup_caches;
+        let mut dup_keys = TxDupKeys::default();
+        if let Some(cache) = caches.raw.as_ref().filter(|_| !pubsub) {
+            dup_keys.raw = cache.check_and_put(&msg.data);
+            if dup_keys.raw.is_none() {
+                return OutgoingMessage {
+                    action: ForwardingPolicy::Ignore,
+                    tag: Tag::Transaction,
+                    payload: Vec::new(),
+                    topics: None,
+                };
+            }
+        }
+
+        // The per-address limiter comes next, so that what it refuses costs
         // nothing more (go `processIncomingTxn`; `validateIncomingTxMessage` does
         // not consult it).
         let mut unit = None;
@@ -1367,23 +1283,9 @@ impl TxTagHandler {
             }
         };
 
-        // Non-canonical raw-encoding gate (issue #1491), mirroring go's
-        // `validateIncomingTxMessage` comparing the message's raw bytes
-        // against a fresh canonical re-encoding of the decoded group
-        // (`data/txHandler.go:824-834`: `if reencoded == nil { reencoded
-        // = reencode(unverifiedTxGroup) }; if !bytes.Equal(rawmsg.Data,
-        // reencoded) { return Disconnect }`). This is a *distinct* check
-        // from the canonical-cache dedup block just below, which must not
-        // record a group whose encoding is refused here (a copy with another
-        // encoding would keep the genuine message out): dedup only
-        // fires for a digest this cache has already recorded (a second
-        // copy of a group we've legitimately seen before, dropped as
-        // `Ignore` — not misbehavior), whereas this check fires the
-        // *first* time a group's raw wire bytes fail to match their own
-        // canonical form at all, regardless of whether a canonical cache
-        // is even attached — exactly mirroring go computing `reencoded`
-        // unconditionally (falling back to a fresh `reencode()` call)
-        // rather than only when `txCanonicalCache != nil`.
+        // Encodings other than the canonical one are refused before the canonical
+        // cache is asked, which must not keep the genuine message out because of
+        // them (issue #1491).
         //
         // go v5.1.1 `checkCanonicalEncoding`, run by both entry points.
         let backlog_size: i64 = {
@@ -1406,20 +1308,11 @@ impl TxTagHandler {
             msg.data.len() as i64 + group.iter().map(signed_txn_size).sum::<i64>()
         };
 
-        // Canonical-form dedup / anti-censoring gate (issue #1084),
-        // mirroring go's `incomingTxGroupCanonicalDedup` — runs
-        // after the encoding check, before the txid-based fast path
-        // below, and keys on the full signed encoding (signature
-        // included) so a re-signed variant of the same txn body is never
-        // suppressed here. See the module doc for the full contract.
-        // Recorded (only when a canonical cache is attached and this
-        // group was actually admitted by it, i.e. not an early-return
-        // dup above) so a later full-backlog-queue drop can roll this
-        // entry back — see the backlog-submission block below.
-        let mut canonical_digest: Option<Digest> = None;
-        if let Some(cache) = &self.canonical_cache {
-            let digest = canonical_group_digest(&group);
-            if !cache.insert(digest) {
+        // go `incomingTxGroupCanonicalDedup`. The bytes are canonical, as was just
+        // checked.
+        if let Some(cache) = &caches.canonical {
+            let digest = Digest(Sha512_256::digest(&msg.data).into());
+            if cache.check_and_put(digest) {
                 debug!(
                     sender = %msg.sender,
                     group_len = group.len(),
@@ -1432,33 +1325,7 @@ impl TxTagHandler {
                     topics: None,
                 };
             }
-            canonical_digest = Some(digest);
-        }
-
-        // Compute txids once up front — `compute_txn_id` hashes the
-        // Transaction body (not the signature), so we can dedup
-        // consistently across different signed variants of the same
-        // txn.
-        let txids: Vec<algo_types::Digest> =
-            group.iter().map(|tx| compute_txn_id(&tx.txn)).collect();
-
-        // Dedup fast-path: if every txid in the group has already been
-        // *successfully ingested* (see below — we only insert on
-        // Ok(())), the pool would just return duplicates. Skip the
-        // round-trip.
-        let any_new = txids.iter().any(|id| !self.ingest.seen.contains(id));
-        if !any_new {
-            debug!(
-                sender = %msg.sender,
-                group_len = group.len(),
-                "TxTagHandler: all txns in group already seen, dropping",
-            );
-            return OutgoingMessage {
-                action: ForwardingPolicy::Ignore,
-                tag: Tag::Transaction,
-                payload: Vec::new(),
-                topics: None,
-            };
+            dup_keys.canonical = Some(digest);
         }
 
         // Application-call excessive-rate-limiter (ARL) admission gate
@@ -1496,27 +1363,20 @@ impl TxTagHandler {
         // duplicate / eviction-fee checks `remember()`'s evaluator step
         // does, against the pool's live pending-block-evaluator state, but
         // without storing anything and without any cryptographic signature
-        // verification. The `seen`/canonical-form dedup caches above only
-        // catch a group this node has personally, successfully remembered
-        // before via this exact gossip path -- they miss a group that's
-        // already committed to the ledger, conflicts with a currently
-        // pending group, or would be rejected on fee/eviction-priority
-        // grounds under pool congestion. Without this check, such a group
-        // falls through to full batch signature verification below only to
-        // be rejected by `pool.remember()` afterward anyway -- exactly the
-        // wasted crypto work `pool.Test()` exists to short-circuit.
+        // verification. Without this check, a group that is already committed or
+        // pending, or that the pool would refuse for its fee, would go through
+        // full batch signature verification below only to be rejected by
+        // `pool.remember()` afterward.
         //
-        // A rejection here mirrors go's `continue` right after
-        // `checkAlreadyCommitted` returns `true`: the group never reaches
-        // batch verification or `pool.remember()`, and the canonical-cache
-        // entry it was tentatively admitted under above is rolled back
-        // (mirroring the other early-drop paths in this handler) since the
-        // group never earns a legitimate `seen`/canonical slot.
+        // The group stays in the caches of copies, as in go, unless the pool did
+        // not examine it.
         if let Err(e) = self.ingest.pool.test(&group) {
             // `transactionMessageTxPoolCheckCounter.Add(ClassifyTxPoolError(err), 1)`
             // (issue #1251). Not for a pool paused for a live catchup (issue
             // #1683): that is no verdict on the group.
-            if !e.is_catching_up() {
+            if e.is_catching_up() {
+                caches.delete(&dup_keys);
+            } else {
                 self.check_counter.record(classify_pool_error(&e));
             }
             debug!(
@@ -1525,9 +1385,6 @@ impl TxTagHandler {
                 error = %e,
                 "TxTagHandler: dropped by pool pre-check (already committed/duplicate/rejected)",
             );
-            if let (Some(digest), Some(cache)) = (canonical_digest, &self.canonical_cache) {
-                cache.remove(&digest);
-            }
             return OutgoingMessage {
                 action: ForwardingPolicy::Ignore,
                 tag: Tag::Transaction,
@@ -1581,12 +1438,11 @@ impl TxTagHandler {
         let mut action = ForwardingPolicy::Ignore;
         let checked = CheckedGroup {
             group,
-            txids,
             data: msg.data,
             sender: msg.sender.clone(),
             routing_addr,
             outgoing: msg.outgoing,
-            canonical_rollback: canonical_digest.zip(self.canonical_cache.clone()),
+            dup_keys,
             pre_verified,
             pubsub,
         };
@@ -1622,16 +1478,8 @@ impl TxTagHandler {
                 self.backlog_bytes
                     .fetch_sub(backlog_size, Ordering::Relaxed);
                 self.backlog_dropped.fetch_add(1, Ordering::Relaxed);
-                // Roll back the canonical-cache entry this group was
-                // just admitted under so it isn't permanently poisoned
-                // as "seen" -- mirrors go's `deleteFromCaches`. The
-                // txid-based `seen` cache needs no rollback here: it
-                // only records on a successful `remember()`, which
-                // never happened for a group dropped before reaching
-                // the pool. See the module doc for the full rationale.
-                if let (Some(digest), Some(cache)) = (canonical_digest, &self.canonical_cache) {
-                    cache.remove(&digest);
-                }
+                // It is no copy when it comes again.
+                caches.delete(&dup_keys);
                 // Its unit goes back to the limiter (go `processIncomingTxn`'s
                 // `defer`).
                 if let Some(unit) = &mut unit {
@@ -1838,7 +1686,7 @@ impl TxRelay {
 #[derive(Clone)]
 struct Ingest {
     pool: Arc<TransactionPool>,
-    seen: Arc<SeenTxCache>,
+    dup_caches: TxDupCaches,
     app_limiter: Option<Arc<AppRateLimiter>>,
     remember_counter: Arc<TxPoolRememberCounter>,
     relay: Arc<OnceLock<TxRelay>>,
@@ -1848,7 +1696,6 @@ struct Ingest {
 /// is needed of the message that carried it.
 struct CheckedGroup {
     group: Vec<SignedTransaction>,
-    txids: Vec<Digest>,
     /// The canonical encoding of the group.
     data: Vec<u8>,
     sender: String,
@@ -1856,11 +1703,9 @@ struct CheckedGroup {
     routing_addr: Vec<u8>,
     /// See [`IncomingMessage::outgoing`].
     outgoing: bool,
-    /// Canonical-form dedup entry this group was admitted under (if a cache
-    /// is attached), rolled back if the pool turns out to be paused for a
-    /// live catchup (issue #1683) so the peer's re-gossip is not dropped as a
-    /// duplicate.
-    canonical_rollback: Option<(Digest, Arc<SeenTxCache>)>,
+    /// Deleted from the caches of copies if the pool turns out to be paused for a
+    /// live catchup (issue #1683), so that the group is taken when it comes again.
+    dup_keys: TxDupKeys,
     /// Verified against the latest committed block (see
     /// [`TxTagHandler::process`]).
     pre_verified: bool,
@@ -1874,12 +1719,11 @@ impl CheckedGroup {
     /// A group that came from an incoming gossip connection.
     fn for_test(group: Vec<SignedTransaction>, sender: &str) -> Self {
         Self {
-            txids: group.iter().map(|tx| compute_txn_id(&tx.txn)).collect(),
             data: canonical_group_bytes(&group),
             sender: sender.to_string(),
             routing_addr: origin_bytes(sender),
             outgoing: false,
-            canonical_rollback: None,
+            dup_keys: TxDupKeys::default(),
             pre_verified: false,
             pubsub: false,
             group,
@@ -1888,8 +1732,7 @@ impl CheckedGroup {
 }
 
 /// Submit a group to the pool on the blocking executor and apply go's
-/// `postProcessCheckedTxn` after it: on success record its transaction IDs in
-/// `seen` and relay it, on failure penalize its applications in `app_limiter`
+/// `postProcessCheckedTxn` after it: on success relay it, on failure penalize its applications in `app_limiter`
 /// (if attached). Shared by the inline (no backlog queue) path of
 /// [`TxTagHandler::process`] and [`backlog_worker`]'s consumer loop. The result
 /// is what pubsub does with the message.
@@ -1900,21 +1743,16 @@ impl CheckedGroup {
 /// progress -- we offload to `spawn_blocking` so the caller's async task
 /// can proceed immediately once this completes.
 ///
-/// On `Ok(())` the txids are recorded in the seen cache so subsequent
-/// duplicates short-circuit. On failure, the txids are NOT recorded — a
-/// bad-signed or otherwise rejected variant must not suppress a valid
-/// retransmission of the same Transaction body (txids are body-derived).
 /// Errors are logged and dropped; unsolicited inbound txns must never
 /// panic or propagate back to the dispatcher.
 async fn ingest_group(ingest: &Ingest, checked: CheckedGroup) -> ForwardingPolicy {
     let CheckedGroup {
         group,
-        txids,
         data,
         sender,
         routing_addr,
         outgoing,
-        canonical_rollback,
+        dup_keys,
         pre_verified,
         pubsub,
     } = checked;
@@ -1932,12 +1770,9 @@ async fn ingest_group(ingest: &Ingest, checked: CheckedGroup) -> ForwardingPolic
     .await;
     match result {
         Ok(Ok(())) => {
-            for id in &txids {
-                ingest.seen.insert(*id);
-            }
             debug!(
                 sender = %sender,
-                ingested = txids.len(),
+                ingested = group.len(),
                 "TxTagHandler: group accepted",
             );
             let Some(relay) = ingest.relay.get() else {
@@ -1975,12 +1810,8 @@ async fn ingest_group(ingest: &Ingest, checked: CheckedGroup) -> ForwardingPolic
         // warning, no eval-error counter, and above all no app-rate-limiter
         // penalty (the peer did nothing wrong).
         Ok(Err(e)) if e.is_catching_up() => {
-            // Roll back the canonical-form dedup entry like the other
-            // early-drop paths, or the peer's re-gossip after the catchup
-            // would be dropped as a duplicate of a group never ingested.
-            if let Some((digest, cache)) = &canonical_rollback {
-                cache.remove(digest);
-            }
+            // It is no copy when it comes again after the catchup.
+            ingest.dup_caches.delete(&dup_keys);
             debug!(
                 sender = %sender,
                 "TxTagHandler: dropped inbound TX group while the node is catching up",
@@ -2612,7 +2443,6 @@ mod app_rate_limiter_wiring_tests {
     use algo_types::{Address, Block, BlockHeader, ConsensusParams, Round, TxnType};
 
     use super::*;
-    use crate::tx_syncer::SeenTxCache;
 
     /// Minimal stub ledger, replicated from the pattern already used by
     /// `tests/tx_propagation_inproc.rs` — see that file's doc comment.
@@ -2756,12 +2586,11 @@ mod app_rate_limiter_wiring_tests {
     #[tokio::test]
     async fn admits_when_pool_is_not_congested_even_if_limiter_would_drop() {
         let (pool, _fail) = make_pool();
-        let seen = Arc::new(SeenTxCache::new(1024));
         // A limiter with rate 0/window: the very first attempt would be
         // dropped once congested. Congestion threshold is high (100), so
         // with an empty pool this must NOT engage.
         let limiter = Arc::new(AppRateLimiter::new(1024, 0, Duration::from_secs(10)));
-        let handler = TxTagHandler::new(pool.clone(), seen).with_app_rate_limiter(
+        let handler = TxTagHandler::new(pool.clone()).with_app_rate_limiter(
             limiter,
             AppLimiterThresholds {
                 gossip: 100,
@@ -2791,11 +2620,10 @@ mod app_rate_limiter_wiring_tests {
     #[tokio::test]
     async fn drops_over_rate_app_group_once_congested() {
         let (pool, _fail) = make_pool();
-        let seen = Arc::new(SeenTxCache::new(1024));
         // Rate 0/window, congestion threshold 0: any queued group counts
         // as "congested", and any repeat attempt is instantly over rate.
         let limiter = Arc::new(AppRateLimiter::new(1024, 0, Duration::from_secs(10)));
-        let mut handler = TxTagHandler::new(pool.clone(), seen)
+        let mut handler = TxTagHandler::new(pool.clone())
             .with_app_rate_limiter(limiter, AppLimiterThresholds::default());
 
         handler.backlog_len_in_test = 1;
@@ -2831,7 +2659,6 @@ mod app_rate_limiter_wiring_tests {
     #[tokio::test]
     async fn penalizes_app_on_remember_failure() {
         let (pool, fail) = make_pool();
-        let seen = Arc::new(SeenTxCache::new(1024));
         // Rate 0/window: the penalty (`max(1, service_rate_per_window /
         // 4)` = `max(1, 0)` = 1) plus the next attempt's own `+1` already
         // exceeds the window's admitted rate of 0, so a *second* attempt
@@ -2839,7 +2666,7 @@ mod app_rate_limiter_wiring_tests {
         // path — must be dropped. Congestion threshold 0 so the gate
         // always runs once anything is pending.
         let limiter = Arc::new(AppRateLimiter::new(1024, 0, Duration::from_secs(10)));
-        let mut handler = TxTagHandler::new(pool.clone(), seen)
+        let mut handler = TxTagHandler::new(pool.clone())
             .with_app_rate_limiter(limiter, AppLimiterThresholds::default());
 
         // First: force `remember` to fail and penalize app 9.
@@ -2889,9 +2716,8 @@ mod app_rate_limiter_wiring_tests {
     async fn verify_for_pending_block_failure_does_not_penalize_the_app() {
         for (pre_verified, admitted_after) in [(true, true), (false, false)] {
             let (pool, fail, verify_failure) = make_pool_with_verify_flag();
-            let seen = Arc::new(SeenTxCache::new(1024));
             let limiter = Arc::new(AppRateLimiter::new(1024, 0, Duration::from_secs(10)));
-            let mut handler = TxTagHandler::new(pool.clone(), seen.clone())
+            let mut handler = TxTagHandler::new(pool.clone())
                 .with_app_rate_limiter(limiter.clone(), AppLimiterThresholds::default());
 
             fail.store(true, Ordering::SeqCst);
@@ -2930,10 +2756,9 @@ mod app_rate_limiter_wiring_tests {
     #[tokio::test]
     async fn catching_up_pool_drops_without_penalising_peer_or_app() {
         let (pool, _fail) = make_pool();
-        let seen = Arc::new(SeenTxCache::new(1024));
         // Rate 0/window: any recorded penalty would block the retry below.
         let limiter = Arc::new(AppRateLimiter::new(1024, 0, Duration::from_secs(10)));
-        let mut handler = TxTagHandler::new(pool.clone(), seen.clone())
+        let mut handler = TxTagHandler::new(pool.clone())
             .with_app_rate_limiter(limiter.clone(), AppLimiterThresholds::default());
 
         pool.pause_evaluator();
@@ -2979,9 +2804,8 @@ mod app_rate_limiter_wiring_tests {
     #[tokio::test]
     async fn non_app_call_group_is_never_gated() {
         let (pool, _fail) = make_pool();
-        let seen = Arc::new(SeenTxCache::new(1024));
         let limiter = Arc::new(AppRateLimiter::new(1024, 0, Duration::from_secs(10)));
-        let mut handler = TxTagHandler::new(pool.clone(), seen)
+        let mut handler = TxTagHandler::new(pool.clone())
             .with_app_rate_limiter(limiter, AppLimiterThresholds::default());
 
         // Congested, so the gate actually runs — this test must prove the
@@ -3027,7 +2851,6 @@ mod batch_verifier_wiring_tests {
     };
 
     use super::*;
-    use crate::tx_syncer::SeenTxCache;
 
     /// Test-only alias for a `BatchVerifier::spawn_with_verifier` closure
     /// (the real crate uses an equivalent private alias internally).
@@ -3203,7 +3026,6 @@ mod batch_verifier_wiring_tests {
     #[tokio::test]
     async fn successful_verification_routes_through_batch_verifier_then_admits_to_pool() {
         let pool = make_pool();
-        let seen = Arc::new(SeenTxCache::new(1024));
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_for_closure = calls.clone();
         let cache = Arc::new(VerifiedTransactionCache::new(100));
@@ -3216,7 +3038,7 @@ mod batch_verifier_wiring_tests {
             cache,
             verify_fn,
         ));
-        let handler = TxTagHandler::new(pool.clone(), seen).with_batch_verifier(verifier.clone());
+        let handler = TxTagHandler::new(pool.clone()).with_batch_verifier(verifier.clone());
 
         let tx = make_payment_txn(1, 1);
         let txid = compute_txn_id(&tx.txn);
@@ -3251,7 +3073,6 @@ mod batch_verifier_wiring_tests {
     #[tokio::test]
     async fn failed_verification_disconnects_peer_and_never_reaches_the_pool() {
         let pool = make_pool();
-        let seen = Arc::new(SeenTxCache::new(1024));
         let cache = Arc::new(VerifiedTransactionCache::new(100));
         let verify_fn: Arc<TestVerifyFn> = Arc::new(|_request, _cache| {
             Err(AlgoError::Validation {
@@ -3263,7 +3084,7 @@ mod batch_verifier_wiring_tests {
             cache,
             verify_fn,
         ));
-        let handler = TxTagHandler::new(pool.clone(), seen).with_batch_verifier(verifier.clone());
+        let handler = TxTagHandler::new(pool.clone()).with_batch_verifier(verifier.clone());
 
         let tx = make_payment_txn(2, 2);
         let txid = compute_txn_id(&tx.txn);
@@ -3304,7 +3125,6 @@ mod batch_verifier_wiring_tests {
     #[tokio::test]
     async fn pool_test_rejection_never_reaches_batch_verifier_or_pool() {
         let pool = make_pool_rejecting_test();
-        let seen = Arc::new(SeenTxCache::new(1024));
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_for_closure = calls.clone();
         let cache = Arc::new(VerifiedTransactionCache::new(100));
@@ -3317,7 +3137,7 @@ mod batch_verifier_wiring_tests {
             cache,
             verify_fn,
         ));
-        let handler = TxTagHandler::new(pool.clone(), seen).with_batch_verifier(verifier.clone());
+        let handler = TxTagHandler::new(pool.clone()).with_batch_verifier(verifier.clone());
 
         let tx = make_payment_txn(3, 3);
         let txid = compute_txn_id(&tx.txn);
@@ -3349,10 +3169,8 @@ mod batch_verifier_wiring_tests {
     #[tokio::test]
     async fn pool_test_rejection_increments_check_counter() {
         let pool = make_pool_rejecting_test();
-        let seen = Arc::new(SeenTxCache::new(1024));
         let check_counter = Arc::new(TxPoolCheckCounter::new());
-        let handler =
-            TxTagHandler::new(pool.clone(), seen).with_check_counter(check_counter.clone());
+        let handler = TxTagHandler::new(pool.clone()).with_check_counter(check_counter.clone());
 
         let tx = make_payment_txn(4, 4);
         let msg = incoming(std::slice::from_ref(&tx), "1.1.1.1:4160");
@@ -3376,7 +3194,6 @@ mod batch_verifier_wiring_tests {
     #[tokio::test]
     async fn concurrent_submissions_share_one_batch_verifier() {
         let pool = make_pool();
-        let seen = Arc::new(SeenTxCache::new(1024));
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_for_closure = calls.clone();
         let cache = Arc::new(VerifiedTransactionCache::new(100));
@@ -3395,7 +3212,7 @@ mod batch_verifier_wiring_tests {
             verify_fn,
         ));
         let handler =
-            Arc::new(TxTagHandler::new(pool.clone(), seen).with_batch_verifier(verifier.clone()));
+            Arc::new(TxTagHandler::new(pool.clone()).with_batch_verifier(verifier.clone()));
 
         let tx1 = make_payment_txn(3, 1);
         let tx2 = make_payment_txn(4, 2);
@@ -3443,7 +3260,6 @@ mod canonical_cache_wiring_tests {
     use algo_types::{Address, Block, BlockHeader, ConsensusParams, Round, TxnType};
 
     use super::*;
-    use crate::tx_syncer::SeenTxCache;
 
     /// Stub ledger/evaluator, replicated from
     /// `app_rate_limiter_wiring_tests::StubLedger` — `fail` lets a test
@@ -3561,16 +3377,15 @@ mod canonical_cache_wiring_tests {
     }
 
     /// The canonical cache must drop an exact resend of the same signed
-    /// bytes even when the first attempt's `remember` failed — proving
-    /// this is a genuinely independent gate from the txid-based
-    /// `SeenTxCache` (which only records a group once `remember`
-    /// succeeds, so it alone would let this resend straight through).
+    /// bytes even when the first attempt's `remember` failed.
     #[tokio::test]
     async fn drops_exact_resend_even_after_remember_failed() {
         let (pool, fail, calls) = make_pool();
-        let seen = Arc::new(SeenTxCache::new(1024));
-        let canonical = Arc::new(SeenTxCache::new(1024));
-        let handler = TxTagHandler::new(pool.clone(), seen).with_canonical_cache(canonical);
+        let canonical = Arc::new(DigestCache::new(1024));
+        let handler = TxTagHandler::new(pool.clone()).with_dup_caches(TxDupCaches {
+            canonical: Some(canonical),
+            raw: None,
+        });
 
         fail.store(true, Ordering::SeqCst);
         let tx = make_payment_txn(1, 1, 1_000_000);
@@ -3596,49 +3411,44 @@ mod canonical_cache_wiring_tests {
     }
 
     /// Issue #1683: a group dropped because the pool is paused for a live
-    /// catchup never earned its canonical-form dedup slot, so the peer's
-    /// re-gossip after the catchup is admitted, not dropped as a duplicate.
-    /// Covers the pre-check path (via `handle`) and `ingest_group`'s
-    /// `remember` failure arm (called directly).
+    /// catchup was not examined, so it is no copy when the peer sends it again
+    /// after the catchup. Covers the pre-check path (via `handle`) and
+    /// `ingest_group`'s `remember` failure arm (called directly).
     #[tokio::test]
-    async fn catching_up_drop_rolls_back_the_canonical_cache_entry() {
+    async fn catching_up_drop_leaves_no_entry_in_the_caches() {
         let (pool, _fail, _calls) = make_pool();
-        let seen = Arc::new(SeenTxCache::new(1024));
-        let canonical = Arc::new(SeenTxCache::new(1024));
-        let handler =
-            TxTagHandler::new(pool.clone(), seen.clone()).with_canonical_cache(canonical.clone());
+        let caches = TxDupCaches::from_flags(true, true, 1024);
+        let (raw, canonical) = (
+            caches.raw.clone().unwrap(),
+            caches.canonical.clone().unwrap(),
+        );
+        let handler = TxTagHandler::new(pool.clone()).with_dup_caches(caches);
 
         // Pre-check path.
         pool.pause_evaluator();
         let tx = make_payment_txn(1, 1, 1_000_000);
-        let txid = compute_txn_id(&tx.txn);
-        let out = handler
-            .handle(incoming(std::slice::from_ref(&tx), "1.2.3.4:4160"))
-            .await;
+        let msg = || incoming(std::slice::from_ref(&tx), "1.2.3.4:4160");
+        let out = handler.handle(msg()).await;
         assert_eq!(out.action, ForwardingPolicy::Ignore);
-        assert!(pool.pending_tx_ids().is_empty());
+        assert_eq!((raw.len(), canonical.len()), (0, 0));
 
-        // `ingest_group` failure arm: the digest was admitted by the cache.
-        let digest = canonical_group_digest(std::slice::from_ref(&tx));
-        assert!(canonical.insert(digest));
+        // `ingest_group` failure arm.
+        let digest = Digest(Sha512_256::digest(&msg().data).into());
+        assert!(!canonical.check_and_put(digest));
         let mut group = CheckedGroup::for_test(vec![tx.clone()], "1.2.3.4:4160");
-        group.canonical_rollback = Some((digest, canonical.clone()));
+        group.dup_keys = TxDupKeys {
+            raw: raw.check_and_put(&msg().data),
+            canonical: Some(digest),
+        };
+        assert_eq!((raw.len(), canonical.len()), (1, 1));
         ingest_group(&handler.ingest, group).await;
-        assert!(
-            !canonical.contains(&digest),
-            "the catching-up drop must roll back the canonical entry"
-        );
+        assert_eq!((raw.len(), canonical.len()), (0, 0));
 
         // After the catchup the same bytes are admitted.
         pool.resume_evaluator(true);
-        let out = handler
-            .handle(incoming(std::slice::from_ref(&tx), "1.2.3.4:4160"))
-            .await;
+        let out = handler.handle(msg()).await;
         assert_eq!(out.action, ForwardingPolicy::Ignore);
-        assert!(
-            pool.pending_tx_ids().contains(&txid),
-            "re-gossip after resume must be admitted, not deduped"
-        );
+        assert_eq!(pool.pending_tx_ids(), [compute_txn_id(&tx.txn)]);
     }
 
     /// A different signature over the *same* txn body must not be
@@ -3647,9 +3457,11 @@ mod canonical_cache_wiring_tests {
     #[tokio::test]
     async fn admits_forged_signature_variant_of_a_cached_group() {
         let (pool, fail, calls) = make_pool();
-        let seen = Arc::new(SeenTxCache::new(1024));
-        let canonical = Arc::new(SeenTxCache::new(1024));
-        let handler = TxTagHandler::new(pool.clone(), seen).with_canonical_cache(canonical);
+        let canonical = Arc::new(DigestCache::new(1024));
+        let handler = TxTagHandler::new(pool.clone()).with_dup_caches(TxDupCaches {
+            canonical: Some(canonical),
+            raw: None,
+        });
 
         fail.store(true, Ordering::SeqCst);
         let mut tx = make_payment_txn(2, 1, 1_000_000);
@@ -3679,14 +3491,12 @@ mod canonical_cache_wiring_tests {
     #[tokio::test]
     async fn two_rotations_let_an_exact_resend_through_again() {
         let (pool, fail, calls) = make_pool();
-        let seen = Arc::new(SeenTxCache::new(1024));
-        let canonical = Arc::new(SeenTxCache::new(1024));
-        let handler = TxTagHandler::new(pool.clone(), seen).with_canonical_cache(canonical.clone());
+        let canonical = Arc::new(DigestCache::new(1024));
+        let handler = TxTagHandler::new(pool.clone()).with_dup_caches(TxDupCaches {
+            canonical: Some(canonical.clone()),
+            raw: None,
+        });
 
-        // `remember` must fail throughout, so the txid-based `seen` cache
-        // (which only records on success) never itself starts
-        // suppressing the resends — this test isolates the *canonical*
-        // cache's rotation behavior specifically.
         fail.store(true, Ordering::SeqCst);
         let tx = make_payment_txn(3, 1, 1_000_000);
 
@@ -3696,7 +3506,7 @@ mod canonical_cache_wiring_tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // One rotation: entry moved from `cur` into `prev`, still live.
-        canonical.rotate();
+        canonical.swap();
         let msg2 = incoming(std::slice::from_ref(&tx), "9.9.9.9:4160");
         let out2 = handler.handle(msg2).await;
         assert_eq!(out2.action, ForwardingPolicy::Ignore);
@@ -3708,7 +3518,7 @@ mod canonical_cache_wiring_tests {
 
         // Second rotation: the old `prev` (holding the entry) is
         // discarded outright.
-        canonical.rotate();
+        canonical.swap();
         let msg3 = incoming(std::slice::from_ref(&tx), "9.9.9.9:4160");
         let out3 = handler.handle(msg3).await;
         assert_eq!(out3.action, ForwardingPolicy::Ignore);
@@ -3719,15 +3529,12 @@ mod canonical_cache_wiring_tests {
         );
     }
 
-    /// Without a canonical cache attached, behavior is unchanged: repeat
-    /// resends of the same bytes still reach the evaluator every time
-    /// (only the txid-based `SeenTxCache`, keyed on success, applies —
-    /// and it never records a `remember` failure).
+    /// Without the caches (`TxIncomingFilteringFlags` 0) every copy reaches the
+    /// evaluator.
     #[tokio::test]
     async fn no_canonical_cache_attached_does_not_dedup_on_resend() {
         let (pool, fail, calls) = make_pool();
-        let seen = Arc::new(SeenTxCache::new(1024));
-        let handler = TxTagHandler::new(pool.clone(), seen);
+        let handler = TxTagHandler::new(pool.clone());
 
         fail.store(true, Ordering::SeqCst);
         let tx = make_payment_txn(4, 1, 1_000_000);
@@ -3755,8 +3562,7 @@ mod canonical_cache_wiring_tests {
     #[tokio::test]
     async fn malformed_msgpack_disconnects_peer() {
         let (pool, _fail, calls) = make_pool();
-        let seen = Arc::new(SeenTxCache::new(1024));
-        let handler = TxTagHandler::new(pool.clone(), seen);
+        let handler = TxTagHandler::new(pool.clone());
 
         // Not valid msgpack at all (an unterminated map header byte).
         let garbage = vec![0x81u8];
@@ -3788,8 +3594,7 @@ mod canonical_cache_wiring_tests {
     #[tokio::test]
     async fn non_canonical_raw_encoding_disconnects_peer() {
         let (pool, _fail, calls) = make_pool();
-        let seen = Arc::new(SeenTxCache::new(1024));
-        let handler = TxTagHandler::new(pool.clone(), seen);
+        let handler = TxTagHandler::new(pool.clone());
 
         let tx = make_payment_txn(9, 1, 1_000_000);
         let non_canonical = rmp_serde::to_vec_named(&tx).expect("encode stxn (non-canonical)");
@@ -3825,8 +3630,7 @@ mod canonical_cache_wiring_tests {
     #[tokio::test]
     async fn non_canonical_raw_encoding_disconnects_peer_by_default() {
         let (pool, _fail, calls) = make_pool();
-        let seen = Arc::new(SeenTxCache::new(1024));
-        let handler = TxTagHandler::new(pool.clone(), seen);
+        let handler = TxTagHandler::new(pool.clone());
 
         let tx = make_payment_txn(9, 1, 1_000_000);
         let non_canonical = rmp_serde::to_vec_named(&tx).expect("encode stxn (non-canonical)");
@@ -3863,8 +3667,7 @@ mod canonical_cache_wiring_tests {
     #[tokio::test]
     async fn canonically_encoded_message_is_not_disconnected() {
         let (pool, _fail, calls) = make_pool();
-        let seen = Arc::new(SeenTxCache::new(1024));
-        let handler = TxTagHandler::new(pool.clone(), seen);
+        let handler = TxTagHandler::new(pool.clone());
 
         let tx = make_payment_txn(10, 1, 1_000_000);
         let msg = incoming(std::slice::from_ref(&tx), "8.8.8.8:4160");
@@ -3892,7 +3695,7 @@ mod canonical_cache_wiring_tests {
     async fn canonical_encoding_gate_accepts_groups_and_rejects_one_bad_member() {
         for n in [1usize, 2, 16] {
             let (pool, _fail, calls) = make_pool();
-            let handler = TxTagHandler::new(pool, Arc::new(SeenTxCache::new(1024)));
+            let handler = TxTagHandler::new(pool);
             let group: Vec<SignedTransaction> = (0..n)
                 .map(|i| make_payment_txn(30 + i as u8, i as u8, 1_000_000))
                 .collect();
@@ -3910,7 +3713,7 @@ mod canonical_cache_wiring_tests {
             .collect();
         for bad in [0usize, 7, 15] {
             let (pool, _fail, calls) = make_pool();
-            let handler = TxTagHandler::new(pool, Arc::new(SeenTxCache::new(1024)));
+            let handler = TxTagHandler::new(pool);
             let mut data = Vec::new();
             for (j, t) in group.iter().enumerate() {
                 if j == bad {
@@ -3978,7 +3781,7 @@ mod canonical_cache_wiring_tests {
         ] {
             assert_ne!(data, canonical_encode_signed_transaction(&tx), "{name}");
             let (pool, _fail, calls) = make_pool();
-            let handler = TxTagHandler::new(pool, Arc::new(SeenTxCache::new(1024)));
+            let handler = TxTagHandler::new(pool);
             let msg = IncomingMessage::new(Tag::Transaction, data, "9.9.9.9:4160".to_string(), 0);
             let out = handler.handle(msg).await;
             assert_eq!(out.action, ForwardingPolicy::Disconnect, "{name}");
@@ -4005,7 +3808,6 @@ mod backlog_queue_tests {
     use super::*;
     use crate::errors::PeerError;
     use crate::topics::Topics;
-    use crate::tx_syncer::SeenTxCache;
 
     /// Stub ledger/evaluator, replicated from
     /// `canonical_cache_wiring_tests::StubLedger` -- `calls` counts every
@@ -4129,11 +3931,13 @@ mod backlog_queue_tests {
     /// the second `handle()` call observes the queue as full.
     fn make_orphaned_handler(
         pool: Arc<TransactionPool>,
-        canonical: Arc<SeenTxCache>,
+        canonical: Arc<DigestCache>,
     ) -> (TxTagHandler, mpsc::Receiver<BacklogItem>) {
-        let seen = Arc::new(SeenTxCache::new(1024));
         let (tx, rx) = mpsc::channel(1);
-        let mut handler = TxTagHandler::new(pool, seen).with_canonical_cache(canonical);
+        let mut handler = TxTagHandler::new(pool).with_dup_caches(TxDupCaches {
+            canonical: Some(canonical),
+            raw: None,
+        });
         handler.backlog_tx = Some(tx);
         (handler, rx)
     }
@@ -4148,7 +3952,7 @@ mod backlog_queue_tests {
     #[tokio::test]
     async fn drop_on_full_backlog_rolls_back_canonical_cache() {
         let (pool, _calls) = make_pool();
-        let canonical = Arc::new(SeenTxCache::new(1024));
+        let canonical = Arc::new(DigestCache::new(1024));
         let (handler, _rx) = make_orphaned_handler(pool, canonical.clone());
 
         let tx1 = make_payment_txn(1, 1);
@@ -4190,10 +3994,12 @@ mod backlog_queue_tests {
     #[tokio::test]
     async fn backlog_byte_bound_drops_group_that_would_exceed_it() {
         let (pool, _calls) = make_pool();
-        let canonical = Arc::new(SeenTxCache::new(1024));
-        let seen = Arc::new(SeenTxCache::new(1024));
+        let canonical = Arc::new(DigestCache::new(1024));
         let (tx, mut rx) = mpsc::channel(100);
-        let mut handler = TxTagHandler::new(pool, seen).with_canonical_cache(canonical.clone());
+        let mut handler = TxTagHandler::new(pool).with_dup_caches(TxDupCaches {
+            canonical: Some(canonical.clone()),
+            raw: None,
+        });
         handler.backlog_tx = Some(tx);
 
         let tx1 = make_payment_txn(1, 1);
@@ -4251,9 +4057,8 @@ mod backlog_queue_tests {
     #[tokio::test]
     async fn backlog_drops_account_for_every_group_and_release_bytes() {
         let (pool, calls) = make_pool();
-        let seen = Arc::new(SeenTxCache::new(4096));
         let one = backlog_size_of(&[make_payment_txn(1, 1)]);
-        let handler = TxTagHandler::new(pool, seen)
+        let handler = TxTagHandler::new(pool)
             .with_backlog_queue(1000)
             .with_backlog_max_bytes(3 * one);
         let total = 300u64;
@@ -4282,12 +4087,12 @@ mod backlog_queue_tests {
     /// entry (rather than merely leaving the count unchanged by
     /// coincidence): after a group is dropped for a full backlog queue,
     /// resubmitting the *exact same bytes* once the queue has room again
-    /// must reach the evaluator, not be suppressed as an already-seen
+    /// must reach the evaluator, not be suppressed as an already seen
     /// canonical duplicate.
     #[tokio::test]
     async fn dropped_group_can_be_resubmitted_after_rollback() {
         let (pool, calls) = make_pool();
-        let canonical = Arc::new(SeenTxCache::new(1024));
+        let canonical = Arc::new(DigestCache::new(1024));
         let (handler, mut rx) = make_orphaned_handler(pool, canonical.clone());
 
         // Fill the capacity-1 queue with an unrelated filler group.
@@ -4334,8 +4139,7 @@ mod backlog_queue_tests {
     #[tokio::test]
     async fn no_backlog_queue_attached_admits_inline() {
         let (pool, calls) = make_pool();
-        let seen = Arc::new(SeenTxCache::new(1024));
-        let handler = TxTagHandler::new(pool.clone(), seen);
+        let handler = TxTagHandler::new(pool.clone());
 
         let tx = make_payment_txn(1, 1);
         let txid = compute_txn_id(&tx.txn);
@@ -4355,8 +4159,7 @@ mod backlog_queue_tests {
     #[tokio::test]
     async fn backlog_queue_consumer_admits_to_pool() {
         let (pool, calls) = make_pool();
-        let seen = Arc::new(SeenTxCache::new(1024));
-        let handler = TxTagHandler::new(pool.clone(), seen).with_backlog_queue(8);
+        let handler = TxTagHandler::new(pool.clone()).with_backlog_queue(8);
 
         let tx1 = make_payment_txn(1, 1);
         let tx2 = make_payment_txn(2, 2);
@@ -4460,9 +4263,8 @@ mod backlog_queue_tests {
         pool: Arc<TransactionPool>,
         limiter: Arc<TxBacklogPeerLimiter>,
     ) -> (TxTagHandler, mpsc::Receiver<BacklogItem>) {
-        let seen = Arc::new(SeenTxCache::new(1024));
         let (tx, rx) = mpsc::channel(100);
-        let mut handler = TxTagHandler::new(pool, seen).with_backlog_peer_limiter(limiter);
+        let mut handler = TxTagHandler::new(pool).with_backlog_peer_limiter(limiter);
         handler.backlog_tx = Some(tx);
         (handler, rx)
     }
@@ -4559,14 +4361,13 @@ mod backlog_queue_tests {
             std::time::Duration::from_secs(10),
         ));
         let conn1 = Conn::new(1);
-        let seen = Arc::new(SeenTxCache::new(1024));
         // A capacity-1 `mpsc` channel, orphaned (nothing drains it), so
         // the *second* message from the same peer is ERL-admitted (it has
         // no reservation yet on the first call, so the first call opens
         // one and drains it into the channel) but then rejected by the
         // full `mpsc` channel.
         let (tx, mut rx) = mpsc::channel(1);
-        let mut handler = TxTagHandler::new(pool, seen).with_backlog_peer_limiter(limiter.clone());
+        let mut handler = TxTagHandler::new(pool).with_backlog_peer_limiter(limiter.clone());
         handler.backlog_tx = Some(tx);
 
         let tx1 = make_payment_txn(1, 1);
@@ -4725,6 +4526,23 @@ mod backlog_queue_tests {
         assert_eq!(state.erl.shared_capacity_len(), 4);
     }
 
+    /// go `processIncomingTxn` looks for copies before it asks the limiter, and a
+    /// message that the limiter refused stays in the cache (issue #2955).
+    #[tokio::test]
+    async fn copies_are_not_charged_to_the_peer_limiter() {
+        let (pool, _calls) = make_pool();
+        let limiter = Arc::new(TxBacklogPeerLimiter::new(1, 1, Duration::from_secs(10)));
+        let (handler, rx) = make_peer_limited_handler(pool, limiter);
+        let handler = handler.with_dup_caches(TxDupCaches::from_flags(true, false, 10));
+        let conn = Conn::new(1);
+        for (note, dropped) in [(1, 0), (1, 0), (2, 1), (2, 1)] {
+            handler
+                .handle(conn.message(&make_payment_txn(1, note)))
+                .await;
+            assert_eq!((rx.len(), handler.backlog_dropped_count()), (1, dropped));
+        }
+    }
+
     /// go's `TestTxHandlerAppRateLimiterERLEnabled`: both limiters are on, and
     /// the application limiter counts only once the backlog is congested.
     #[tokio::test]
@@ -4800,10 +4618,7 @@ mod p2p_relay_tests {
 
     fn hybrid(build: impl FnOnce(TxTagHandler) -> TxTagHandler) -> Hybrid {
         let (pool, fail) = make_pool();
-        let handler = build(TxTagHandler::new(
-            pool.clone(),
-            Arc::new(SeenTxCache::new(1024)),
-        ));
+        let handler = build(TxTagHandler::new(pool.clone()));
         let net = Arc::new(MockHybrid::default());
         let counters = Arc::new(P2pRelayCounters::default());
         let target = handler.relay_target();
@@ -4970,7 +4785,12 @@ mod p2p_relay_tests {
     /// `validateIncomingTxMessage`).
     #[tokio::test]
     async fn refused_pubsub_messages_are_not_forwarded() {
-        let h = hybrid(|h| h.with_canonical_cache(Arc::new(SeenTxCache::new(1024))));
+        let h = hybrid(|h| {
+            h.with_dup_caches(TxDupCaches {
+                canonical: Some(Arc::new(DigestCache::new(1024))),
+                raw: None,
+            })
+        });
         let tx = make_app_call_txn(7, 1);
 
         // not decodable
@@ -4998,17 +4818,20 @@ mod p2p_relay_tests {
     /// it can be sent again.
     #[tokio::test]
     async fn pubsub_message_over_the_backlog_bound_is_ignored() {
-        let cache = Arc::new(SeenTxCache::new(1024));
+        let cache = Arc::new(DigestCache::new(1024));
         let h = hybrid(|h| {
-            h.with_canonical_cache(cache.clone())
-                .with_backlog_max_bytes(1)
-                .with_backlog_queue(8)
+            h.with_dup_caches(TxDupCaches {
+                canonical: Some(cache.clone()),
+                raw: None,
+            })
+            .with_backlog_max_bytes(1)
+            .with_backlog_queue(8)
         });
         let tx = make_app_call_txn(7, 1);
         let got = h.publish(std::slice::from_ref(&tx), LISTED).await;
         assert_eq!(got, ForwardingPolicy::Ignore);
         assert_eq!(h.handler.backlog_dropped_count(), 1);
-        assert!(!cache.contains(&canonical_group_digest(&[tx])));
+        assert_eq!(cache.len(), 0);
     }
 
     /// Pubsub messages are compared with their own threshold.
@@ -5065,7 +4888,12 @@ mod p2p_relay_tests {
     /// recorded, so it cannot keep the genuine message out.
     #[tokio::test]
     async fn non_canonical_copy_does_not_block_the_canonical_message() {
-        let h = hybrid(|h| h.with_canonical_cache(Arc::new(SeenTxCache::new(1024))));
+        let h = hybrid(|h| {
+            h.with_dup_caches(TxDupCaches {
+                canonical: Some(Arc::new(DigestCache::new(1024))),
+                raw: None,
+            })
+        });
         let tx = make_app_call_txn(7, 1);
         let mut copy = incoming(std::slice::from_ref(&tx), LISTED);
         copy.data = rmp_serde::to_vec_named(&tx).unwrap();
@@ -5074,5 +4902,253 @@ mod p2p_relay_tests {
         assert_eq!(got, ForwardingPolicy::Disconnect);
         let got = h.publish(std::slice::from_ref(&tx), LISTED).await;
         assert_eq!(got, ForwardingPolicy::Accept);
+    }
+}
+
+/// Messages that come more than once, compared with go's `TxHandler`
+/// (`tools/tx-dup-oracle`, issue #2955).
+#[cfg(test)]
+mod dup_go_parity_tests {
+    use super::*;
+    use algo_error::AlgoError;
+    use algo_pool::traits::{BlockEvaluator, PoolLedger};
+    use algo_pool::PoolConfig;
+    use algo_types::{Address, Block, BlockHeader, ConsensusParams, Round};
+    use algo_validate::{BatchVerifierConfig, VerifiedTransactionCache};
+    use base64::Engine as _;
+    use serde::Deserialize;
+    use std::io::{BufRead, BufReader};
+
+    #[derive(Deserialize)]
+    struct Row {
+        kind: String,
+        flags: u8,
+        backlog: usize,
+        size: u64,
+        messages: Vec<String>,
+        steps: Vec<Step>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct Step {
+        op: String,
+        msg: usize,
+        #[serde(default)]
+        pubsub: bool,
+        #[serde(default)]
+        disconnect: bool,
+        backlog: usize,
+        raw: usize,
+        canonical: usize,
+        pending: usize,
+    }
+
+    fn rows(sequences: bool) -> Vec<Row> {
+        let gz = &include_bytes!("../tests/fixtures/tx_dup_go.jsonl.gz")[..];
+        let rows: Vec<Row> = BufReader::new(flate2::read::GzDecoder::new(gz))
+            .lines()
+            .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
+            .filter(|r: &Row| (r.kind == "sequence") == sequences)
+            .collect();
+        assert_eq!(rows.len(), if sequences { 400 } else { 16 });
+        rows
+    }
+
+    /// A ledger whose evaluator refuses every group at the stage `refuse`.
+    #[derive(Clone)]
+    struct Stub {
+        refuse: String,
+    }
+
+    impl Stub {
+        fn stage(&self, stage: &str) -> Result<(), AlgoError> {
+            if self.refuse == stage {
+                return Err(AlgoError::Validation {
+                    message: format!("refused at {stage}"),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    impl PoolLedger for Stub {
+        fn latest(&self) -> Round {
+            Round(1)
+        }
+        fn block_hdr(&self, _round: Round) -> Result<BlockHeader, AlgoError> {
+            Ok(BlockHeader::default())
+        }
+        fn consensus_params(&self, _round: Round) -> Result<ConsensusParams, AlgoError> {
+            Ok(ConsensusParams::default())
+        }
+        fn start_evaluator(
+            &self,
+            _hdr: BlockHeader,
+            _payset_hint: usize,
+            _max_txn_bytes_per_block: usize,
+        ) -> Result<Box<dyn BlockEvaluator>, AlgoError> {
+            Ok(Box::new(self.clone()))
+        }
+    }
+
+    impl BlockEvaluator for Stub {
+        fn round(&self) -> Round {
+            Round(2)
+        }
+        fn pay_set_size(&self) -> usize {
+            0
+        }
+        fn test_transaction_group(&self, _txgroup: &[SignedTransaction]) -> Result<(), AlgoError> {
+            self.stage("test")
+        }
+        fn transaction_group(&mut self, _txgroup: &[SignedTransaction]) -> Result<(), AlgoError> {
+            self.stage("remember")
+        }
+        fn generate_block(&mut self, _voting_accounts: &[Address]) -> Result<Block, AlgoError> {
+            Ok(Block::default())
+        }
+        fn reset_txn_bytes(&mut self) -> usize {
+            0
+        }
+        fn restore_txn_bytes(&mut self, _txn_bytes: usize) {}
+    }
+
+    struct Node {
+        handler: TxTagHandler,
+        pool: Arc<TransactionPool>,
+        caches: TxDupCaches,
+        messages: Vec<Vec<u8>>,
+    }
+
+    impl Node {
+        fn new(row: &Row, max_size: u64) -> Self {
+            let pool = Arc::new(TransactionPool::new(
+                PoolConfig::default(),
+                Arc::new(Stub {
+                    refuse: row.kind.clone(),
+                }),
+            ));
+            pool.on_new_block(&Block::default(), &HashSet::new());
+            let caches = TxDupCaches::from_flags(row.flags & 1 != 0, row.flags & 2 != 0, max_size);
+            let b64 = &base64::engine::general_purpose::STANDARD;
+            Self {
+                handler: TxTagHandler::new(pool.clone()).with_dup_caches(caches.clone()),
+                pool,
+                caches,
+                messages: row
+                    .messages
+                    .iter()
+                    .map(|m| b64.decode(m).unwrap())
+                    .collect(),
+            }
+        }
+
+        fn message(&self, msg: usize) -> IncomingMessage {
+            let data = self.messages[msg].clone();
+            IncomingMessage::new(Tag::Transaction, data, "1.2.3.4:4160".into(), 0)
+        }
+
+        fn remix(&self) {
+            if let Some(cache) = &self.caches.raw {
+                cache.remix();
+            }
+        }
+
+        fn lens(&self) -> (usize, usize) {
+            (
+                self.caches.raw.as_ref().map_or(0, |c| c.len()),
+                self.caches.canonical.as_ref().map_or(0, |c| c.len()),
+            )
+        }
+    }
+
+    /// Random sequences of messages for a handler whose backlog nobody reads.
+    #[tokio::test]
+    async fn sequences_of_messages_are_dropped_as_in_go() {
+        for (n, row) in rows(true).iter().enumerate() {
+            let mut node = Node::new(row, row.size);
+            let (tx, mut rx) = mpsc::channel(row.backlog);
+            node.handler.backlog_tx = Some(tx);
+            for (i, step) in row.steps.iter().enumerate() {
+                let mut action = ForwardingPolicy::Ignore;
+                match step.op.as_str() {
+                    "drain" => while rx.try_recv().is_ok() {},
+                    "remix" => node.remix(),
+                    _ => {
+                        let before = rx.len();
+                        let process = node.handler.process(node.message(step.msg), step.pubsub);
+                        tokio::pin!(process);
+                        action = loop {
+                            tokio::select! {
+                                biased;
+                                out = &mut process => break out.action,
+                                // The worker, which refuses the group.
+                                () = tokio::task::yield_now() => {
+                                    while rx.len() > before {
+                                        for item in std::iter::from_fn(|| rx.try_recv().ok()) {
+                                            if let Some(done) = item.done {
+                                                let _ = done.send(ForwardingPolicy::Ignore);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                    }
+                }
+                let got = (
+                    action == ForwardingPolicy::Disconnect,
+                    rx.len(),
+                    node.lens(),
+                );
+                let want = (step.disconnect, step.backlog, (step.raw, step.canonical));
+                assert_eq!(got, want, "row {n} flags {} step {i} {step:?}", row.flags);
+            }
+        }
+    }
+
+    /// A message that comes several times, for each way its group can end. The
+    /// pool forgets the group in between.
+    #[tokio::test]
+    async fn a_message_that_comes_again_ends_as_in_go() {
+        for row in rows(false) {
+            let bad_signature = row.kind == "verify";
+            let verifier = Arc::new(BatchVerifier::spawn_with_verifier(
+                BatchVerifierConfig::default(),
+                Arc::new(VerifiedTransactionCache::new(100)),
+                Arc::new(move |_request: &_, _cache: &_| {
+                    if bad_signature {
+                        return Err(AlgoError::Validation {
+                            message: "bad signature".into(),
+                        });
+                    }
+                    Ok(())
+                }),
+            ));
+            let mut node = Node::new(&row, 100);
+            node.handler = node.handler.with_batch_verifier(verifier);
+            for (i, step) in row.steps.iter().enumerate() {
+                let mut action = ForwardingPolicy::Ignore;
+                match step.op.as_str() {
+                    "reset" => {
+                        node.pool.reset();
+                        node.pool.on_new_block(&Block::default(), &HashSet::new());
+                    }
+                    "remix" => node.remix(),
+                    _ => action = node.handler.handle(node.message(0)).await.action,
+                }
+                let got = (
+                    action == ForwardingPolicy::Disconnect,
+                    node.lens(),
+                    node.pool.pending_count(),
+                );
+                let want = (step.disconnect, (step.raw, step.canonical), step.pending);
+                assert_eq!(
+                    got, want,
+                    "{} flags {} step {i} {step:?}",
+                    row.kind, row.flags
+                );
+            }
+        }
     }
 }

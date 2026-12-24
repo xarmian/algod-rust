@@ -770,8 +770,7 @@ impl AlgodNodeInterface {
     pub fn with_async_backlog_capacity(mut self, capacity: usize) -> Self {
         // `Semaphore::new(0)` is legal (immediately refuses everything)
         // but a zero capacity is almost certainly a misconfiguration, so
-        // floor at 1 to keep at least one slot open. Matches the
-        // `SeenTxCache::new` behavior.
+        // floor at 1 to keep at least one slot open.
         self.async_backlog_permits = Arc::new(Semaphore::new(capacity.max(1)));
         self
     }
@@ -2277,7 +2276,7 @@ impl NodeInterface for AlgodNodeInterface {
         }
 
         let broadcaster = self.broadcaster("broadcast_signed_tx_group")?;
-        // `submit_group` runs ingest → seen-cache → gossip broadcast and
+        // `submit_group` runs ingest → gossip broadcast and
         // returns the first txid on success. The NodeInterface contract
         // for this method returns `()`, so we discard the txid; handlers
         // that need it (e.g. `POST /v2/transactions`) re-derive it from
@@ -4848,11 +4847,7 @@ mod tests {
             WebsocketNetworkConfig::default(),
             Arc::new(Phonebook::new(0, std::time::Duration::from_secs(60))),
         ));
-        let broadcaster = Arc::new(LocalTxBroadcaster::new(
-            Arc::new(CatchingUp),
-            gossip,
-            Arc::new(algo_network::tx_syncer::SeenTxCache::new(16)),
-        ));
+        let broadcaster = Arc::new(LocalTxBroadcaster::new(Arc::new(CatchingUp), gossip));
         let adapter = make_adapter().with_broadcaster(broadcaster);
 
         match adapter
