@@ -59,7 +59,7 @@ pub(crate) mod read_cache;
 pub mod read_pool;
 pub(crate) mod recording_store;
 pub mod rewards;
-pub(crate) mod round_delta;
+pub mod round_delta;
 pub mod shadow_execute;
 pub mod simulation;
 pub mod sqlite;

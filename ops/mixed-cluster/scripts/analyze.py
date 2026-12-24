@@ -654,6 +654,9 @@ def rich_workload_check(workload_records, bc_records, require_types=("pay", "axf
                 failures.append("round {}: no block hash from {}".format(m["round"], ",".join(m["missing"])))
         else:
             failures.append("block hash differs at round {}: {}".format(m["round"], m["hashes"]))
+    for m in bc["delta_mismatches"][:5]:
+        failures.append("state delta differs at round {} on {}: {}".format(
+            m["round"], ",".join(m["nodes"]), "; ".join(m["diff"][:3]) or "no diff"))
     if bc["missing_rounds"] and not allow_missing:
         failures.append("{} round(s) could not be fetched from all nodes ({} degraded, {} incomplete); "
                         "per-node misses: {}".format(bc["missing_rounds"], bc["degraded_rounds"],
@@ -711,7 +714,7 @@ def rich_workload_check(workload_records, bc_records, require_types=("pay", "axf
         "blockcompare": {k: bc[k] for k in (
             "rounds_compared", "rounds_with_txns", "rounds_non_payment", "total_txns", "txn_types",
             "inner_txn_txns", "box_ref_txns", "close_txns", "degraded_rounds", "incomplete_rounds",
-            "nodes_missing")},
+            "nodes_missing", "delta_rounds", "delta_mismatches")},
         "mismatch_rounds": [m["round"] for m in bc["mismatches"]],
         "workload": {
             "steps": len(steps),
@@ -1188,6 +1191,7 @@ def print_report(summary, source_paths):  # noqa: C901 — one linear report
               f"{b['total_txns']} txns, {b['degraded_rounds']} degraded)")
         print(f"  txn types on chain: {b['txn_types']}  inner-txn txns={b['inner_txn_txns']} "
               f"box-ref txns={b['box_ref_txns']}")
+        print(f"  state deltas compared: {b['delta_rounds']}, different: {len(b['delta_mismatches'])}")
         print(f"  workload steps={wk['steps']} confirmed={wk['confirmed']} rejected={wk['rejected']} "
               f"unexpected={wk['unexpected']} go/rust admission divergences={wk['divergences']} "
               f"aborts={wk['aborts']}")

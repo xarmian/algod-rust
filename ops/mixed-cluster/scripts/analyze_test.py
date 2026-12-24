@@ -675,6 +675,11 @@ class RichWorkloadTest(unittest.TestCase):
         self.assertEqual(res["mismatch_rounds"], [5])
 
     def test_block_hash_mismatch_fails(self):
+        bc = rich_blockcompare() + [bc_rec(5, delta_match=True), bc_rec(
+            6, delta_match=False, delta_mismatch_nodes=["rust-node-4"], delta_diff=["$.Hdr: missing"])]
+        res = self.check(bc=bc)
+        self.assertEqual(res["blockcompare"]["delta_rounds"], 2)
+        self.assertEqual(res["failures"], ["state delta differs at round 6 on rust-node-4: $.Hdr: missing"])
         bc = rich_blockcompare() + [bc_rec(6, hash_match=False, hashes={"go-node-1": "a", "rust-node-4": "b"})]
         res = self.check(bc=bc)
         self.assertFalse(res["ok"])

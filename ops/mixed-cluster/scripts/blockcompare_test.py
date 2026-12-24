@@ -173,6 +173,34 @@ class CompareRoundTest(unittest.TestCase):
         self.assertEqual(rec["mismatch_nodes"], ["rust-node-4"])
         self.assertTrue(any("dt" in d for d in rec["diff"]))
 
+    def deltas(self, of):
+        def fetch(port, rnd):
+            delta = of.get(port)
+            if isinstance(delta, Exception):
+                raise delta
+            return delta
+        rec = bc.compare_deltas(7, fetch, self.NODES)
+        summary = bc.summarize_records([{"kind": "block_compare", "round": 7, **rec}])
+        return rec, summary
+
+    def test_equal_state_deltas_match_where_go_still_has_them(self):
+        rec, s = self.deltas({1: None, 2: pack({"a": 1}), 3: None, 4: pack({"a": 1})})
+        self.assertTrue(rec["delta_match"])
+        self.assertEqual((s["delta_rounds"], s["delta_mismatches"]), (1, []))
+
+    def test_a_different_or_missing_state_delta_fails_the_run(self):
+        for rust in (pack({"a": 2}), None):
+            rec, s = self.deltas({1: pack({"a": 1}), 2: None, 3: None, 4: rust})
+            self.assertEqual(rec["delta_mismatch_nodes"], ["rust-node-4"])
+            self.assertTrue(rec["delta_diff"])
+            self.assertEqual(bc.exit_code(s), 2)
+
+    def test_no_state_delta_of_go_proves_nothing(self):
+        for of in ({4: pack({})}, {1: OSError("down"), 4: pack({})}, {1: pack({}), 4: OSError("down")}):
+            rec, s = self.deltas(of)
+            self.assertNotIn("delta_match", rec)
+            self.assertEqual(s["delta_rounds"], 0)
+
     def test_hash_mismatch(self):
         rec = self.run_round(self.same(block_with([PAY])), hashes={"rust-node-4": "blk-other"})
         self.assertFalse(rec["hash_match"])

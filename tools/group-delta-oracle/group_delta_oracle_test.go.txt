@@ -50,6 +50,8 @@ type step struct {
 	Rounds map[basics.Round][]int `json:"rounds"`
 	// The delta that each id finds.
 	Ids map[string][]byte `json:"ids"`
+	// The delta of the latest round.
+	Delta []byte `json:"delta,omitempty"`
 }
 
 type node struct {
@@ -82,6 +84,9 @@ func (n *node) did(s step) {
 		if of, err := n.l.GroupDeltaTracer().GetDeltaForID(d); err == nil {
 			s.Ids[id] = protocol.EncodeReflect(&of)
 		}
+	}
+	if of, err := n.l.GetStateDeltaForRound(n.l.Latest()); err == nil {
+		s.Delta = protocol.EncodeReflect(&of)
 	}
 	require.NoError(n.t, n.out.Encode(s))
 }

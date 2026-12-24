@@ -1898,15 +1898,10 @@ impl NodeInterface for AlgodNodeInterface {
 
     /// Look up the ledger state delta for `round`.
     ///
-    /// PLAN-36 / TASK-116 removed the Rust-only `state_deltas` SQLite table
-    /// that previously backed this lookup; PLAN-36 TASK-128 wires the
-    /// in-memory [`algo_ledger::DeltaCache`] (rolling 320-round window,
-    /// populated by `SqliteLedger::apply_block_caching_delta` from the live
-    /// sync driver) into this handler. Rounds inside the window return their
-    /// captured delta; rounds outside the window (older than the cache's
-    /// retention, or never applied through the caching path — e.g. a node
-    /// serving REST while still in catchpoint-replay mode) return
-    /// `NotFound`. Mirrors go-algorand's
+    /// Every block the ledger applies, from agreement, catchup or a followed
+    /// node, leaves its delta in the in-memory [`algo_ledger::DeltaCache`].
+    /// A round that is older than what the cache keeps, or that was applied
+    /// before the node started, is `NotFound`. Mirrors go-algorand's
     /// `daemon/algod/api/server/v2/handlers.go::GetLedgerStateDelta`, which
     /// also bounds its lookup window in-memory.
     async fn get_state_delta_for_round(&self, round: u64) -> Result<StateDelta, NodeError> {

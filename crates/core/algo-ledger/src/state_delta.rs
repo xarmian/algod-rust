@@ -467,6 +467,47 @@ pub struct StateDelta {
     pub totals: AccountTotals,
 }
 
+impl StateDelta {
+    /// About how many bytes it takes in memory.
+    pub(crate) fn memory(&self) -> usize {
+        fn table<K, V>(map: &HashMap<K, V>) -> usize {
+            map.capacity() * size_of::<(K, V)>()
+        }
+        fn teal(map: &HashMap<Vec<u8>, TealValueRecord>) -> usize {
+            let data = map.iter().map(|(key, value)| key.len() + value.bytes.len());
+            table(map) + data.sum::<usize>()
+        }
+        let AccountDeltas {
+            accts,
+            app_resources,
+            asset_resources,
+        } = &self.accts;
+        let apps = app_resources.iter().map(|app| {
+            let params = app.params.params.as_ref().map_or(0, |params| {
+                params.approval_program.len()
+                    + params.clear_state_program.len()
+                    + teal(&params.global_state)
+            });
+            let state = app.state.local_state.as_ref();
+            params + state.map_or(0, |state| teal(&state.key_value))
+        });
+        let boxes = self.kv_mods.iter().map(|(key, value)| {
+            let len = |data: &Option<Vec<u8>>| data.as_ref().map_or(0, Vec::len);
+            key.len() + len(&value.data) + len(&value.old_data)
+        });
+        size_of::<Self>()
+            + accts.capacity() * size_of::<BalanceRecord>()
+            + app_resources.capacity() * size_of::<AppResourceRecord>()
+            + asset_resources.capacity() * size_of::<AssetResourceRecord>()
+            + apps.sum::<usize>()
+            + table(&self.kv_mods)
+            + boxes.sum::<usize>()
+            + table(&self.txids)
+            + table(&self.txleases)
+            + table(&self.creatables)
+    }
+}
+
 /// Everything a transaction group changed: go's `eval.StateDeltaSubset`
 /// (`ledger/eval/txntracer.go`), which unlike [`StateDelta`] leaves out what is
 /// empty.

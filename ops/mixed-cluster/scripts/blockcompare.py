@@ -14,7 +14,8 @@ comparing whole responses.  Because the block bytes include every
 transaction's ApplyData (`dt`), byte equality proves both implementations
 agree on block hash, per-round transaction count and ApplyData.
 
-It also fetches GET /v2/blocks/{round}/hash from every node and compares.
+It also fetches GET /v2/blocks/{round}/hash from every node and compares, and
+the state delta (GET /v2/deltas/{round}) of the nodes that still have it.
 
 Two modes share one engine:
   batch   (default)  compare --from-round..--to-round and exit
@@ -48,6 +49,7 @@ TOKEN = os.environ.get("ALGOD_TOKEN", "a" * 64)
 # host ports from PHASE6_HOST_PORT_BASE (issue #1956), default 4001..4004
 NODES = ports.table(("go-node-1", "go-node-2", "go-node-3", "rust-node-4"))
 REFERENCE = "go-node-1"
+RUST = "rust-node-4"
 
 
 # ── minimal msgpack (decode + structural skip) ─────────────────────────
@@ -276,10 +278,17 @@ def summarize_records(records) -> dict:
         "box_ref_txns": 0,
         "total_txns": 0,
         "nodes_missing": {},
+        "delta_rounds": 0,
+        "delta_mismatches": [],
     }
     for r in records:
         if r.get("kind") != "block_compare":
             continue
+        if "delta_match" in r:
+            s["delta_rounds"] += 1
+            if not r["delta_match"]:
+                s["delta_mismatches"].append({"round": r["round"], "nodes": r["delta_mismatch_nodes"],
+                                              "diff": r.get("delta_diff", [])})
         if r.get("degraded"):
             s["degraded_rounds"] += 1
             s["missing_rounds"] += 1
@@ -344,6 +353,47 @@ def fetch_hash(port, rnd):
     return json.loads(http_get(port, "/v2/blocks/{}/hash".format(rnd))).get("blockHash")
 
 
+def fetch_delta(port, rnd):
+    """The state delta of a round, or None if the node no longer has it."""
+    try:
+        return http_get(port, f"/v2/deltas/{rnd}?format=msgpack")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+
+
+def compare_deltas(rnd, fetch, nodes=NODES):
+    """Compare GET /v2/deltas/{round} byte by byte (issue #2961).
+
+    A go node keeps the deltas of at least `MaxAcctLookback` rounds and drops
+    them when it writes them to disk, so one that has none proves nothing.  The
+    Rust node has to have the delta of every round."""
+    raw, errors = {}, {}
+    for name, port in nodes:
+        try:
+            raw[name] = fetch(port, rnd)
+        except Exception as e:  # noqa: BLE001 - recorded, not swallowed
+            errors[name] = str(e)[:120]
+    go = sorted(n for n, d in raw.items() if d is not None and n != RUST)
+    rec = {"delta_go_nodes": len(go)}
+    if errors:
+        rec["delta_errors"] = errors
+    if RUST not in raw or not go:
+        return rec
+    ref = raw[go[0]]
+    bad = sorted(n for n in go + [RUST] if raw[n] != ref)
+    rec["delta_match"] = not bad
+    if bad:
+        rec["delta_mismatch_nodes"] = bad
+        try:
+            rec["delta_diff"] = (["$: missing"] if raw[bad[0]] is None
+                                 else diff_paths(decode(ref)[0], decode(raw[bad[0]])[0]))
+        except (MsgpackError, TypeError) as e:
+            rec["delta_diff"] = [f"$: {e}"]
+    return rec
+
+
 def common_tip(rounds):
     """Highest round every REACHABLE node has; None when none is reachable."""
     known = [r for r in rounds if r is not None]
@@ -351,7 +401,7 @@ def common_tip(rounds):
 
 
 def compare_round(rnd, fetch=fetch_block, fetch_h=fetch_hash, nodes=NODES, reference=REFERENCE,
-                  retries=3, sleep=time.sleep):
+                  retries=3, sleep=time.sleep, fetch_d=None):
     """Compare one round across nodes; returns a block_compare record.
 
     `identical` is True only when EVERY node was fetched and all `block`
@@ -403,6 +453,8 @@ def compare_round(rnd, fetch=fetch_block, fetch_h=fetch_hash, nodes=NODES, refer
     rec["hash_missing"] = sorted(n for n, h in hashes.items() if not h)
     # Every node must report a hash and they must all agree.
     rec["hash_match"] = not rec["hash_missing"] and len(known) == 1
+    if fetch_d:
+        rec.update(compare_deltas(rnd, fetch_d, nodes))
     return rec
 
 
@@ -437,7 +489,7 @@ def run(args, out, now=time.time):
         if upper is not None and nxt <= upper:
             idle_since = now()
             while nxt <= upper and not stop["flag"]:
-                rec = compare_round(nxt, retries=getattr(args, "retries", 3))
+                rec = compare_round(nxt, retries=getattr(args, "retries", 3), fetch_d=fetch_delta)
                 records.append(rec)
                 out.write(json.dumps(rec, sort_keys=True) + "\n")
                 out.flush()
@@ -492,7 +544,8 @@ def main():
             s = run(args, out)
     print(json.dumps({k: s[k] for k in ("rounds_compared", "rounds_non_payment", "mismatch_count",
                                          "hash_mismatch_count", "degraded_rounds", "incomplete_rounds",
-                                         "nodes_missing", "last_round")}))
+                                         "nodes_missing", "last_round", "delta_rounds")}
+                     | {"delta_mismatch_count": len(s["delta_mismatches"])}))
     return exit_code(s, args.allow_missing)
 
 
@@ -500,7 +553,7 @@ def exit_code(s, allow_missing=False):
     """2 = a node disagreed; 3 = incomplete coverage (a node or hash was
     missing, or nothing compared); 0 = every compared round complete+equal."""
     real_hash = [h for h in s["hash_mismatches"] if not h.get("missing")]
-    if s["mismatches"] or real_hash:
+    if s["mismatches"] or real_hash or s.get("delta_mismatches"):
         return 2
     if s["rounds_compared"] == 0:
         return 3

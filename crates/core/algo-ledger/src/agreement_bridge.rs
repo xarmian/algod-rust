@@ -418,16 +418,7 @@ impl AgreementLedgerBridge {
             // AVM programs in its own context (issue #1815); the scope only
             // collects what the apply publishes and the store timers.
             let scope = crate::follow_timing::FollowScope::begin();
-            // go does not evaluate a validated block again, so that its tracer
-            // of group deltas keeps what the validations left it.
-            let applied = if validated {
-                // A go devmode chain's blocks have no proposer, so no payout
-                // check (see `apply_block_executing_app_calls_for`, issue #2105).
-                let check_payouts = !ledger.is_devmode_chain();
-                crate::apply::apply_block_executing_app_calls_for(ledger, block, check_payouts)
-            } else {
-                ledger.apply_added_block(block)
-            };
+            let applied = ledger.apply_added_block(block, validated);
             let timing = crate::follow_timing::follow_timing();
             let (avm, stages) = scope.finish();
             if let Some(avm) = avm {
