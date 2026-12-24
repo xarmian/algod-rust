@@ -44,7 +44,6 @@ use algo_network::handler::TaggedMessageHandler;
 use algo_network::local_tx_broadcast::{LocalTxBroadcaster, PoolIngestAdapter};
 use algo_network::phonebook::Phonebook;
 use algo_network::tag::Tag;
-use algo_network::tx_syncer::SeenTxCache;
 use algo_network::tx_tag_handler::TxTagHandler;
 use algo_network::ws_network::{WebsocketNetwork, WebsocketNetworkConfig};
 use algo_network::GossipNode;
@@ -159,12 +158,9 @@ struct InProcNode {
     pool: Arc<TransactionPool>,
     ledger: Arc<StubLedger>,
     broadcaster: Arc<LocalTxBroadcaster>,
-    /// Retained for the lifetime of the test — dropping the shared seen
-    /// cache would break the TxTagHandler's dedup.
-    _seen: Arc<SeenTxCache>,
 }
 
-/// Build one in-process node: network, pool, shared seen cache,
+/// Build one in-process node: network, pool,
 /// registered TX-tag handler, and LocalTxBroadcaster.
 fn build_node(genesis: &str, relay: bool) -> Arc<WebsocketNetwork> {
     let phonebook = Arc::new(Phonebook::new(10, Duration::from_secs(60)));
@@ -190,28 +186,24 @@ fn build_node(genesis: &str, relay: bool) -> Arc<WebsocketNetwork> {
 /// has already been constructed (but not started).
 fn wire_node(net: &Arc<WebsocketNetwork>) -> InProcNode {
     let (pool, ledger) = make_pool();
-    let seen = Arc::new(SeenTxCache::new(1024));
 
     net.multiplexer()
         .register_handlers(vec![TaggedMessageHandler {
             tag: Tag::Transaction,
             handler: Arc::new(
-                TxTagHandler::new(pool.clone(), seen.clone())
-                    .with_relay(net.clone() as Arc<dyn GossipNode>),
+                TxTagHandler::new(pool.clone()).with_relay(net.clone() as Arc<dyn GossipNode>),
             ),
         }]);
 
     let broadcaster = Arc::new(LocalTxBroadcaster::new(
         Arc::new(PoolIngestAdapter::new(pool.clone())),
         net.clone() as Arc<dyn GossipNode>,
-        seen.clone(),
     ));
 
     InProcNode {
         pool,
         ledger,
         broadcaster,
-        _seen: seen,
     }
 }
 
@@ -521,10 +513,9 @@ async fn txsyncer_pulls_txn_that_gossip_never_delivered() {
             reqwest::Client::new(),
             1_000_000,
         )),
-        Arc::new(algo_network::PoolSolicitedTxHandler::new(
-            Arc::new(PoolIngestAdapter::new(node_b.pool.clone())),
-            node_b._seen.clone(),
-        )),
+        Arc::new(algo_network::PoolSolicitedTxHandler::new(Arc::new(
+            PoolIngestAdapter::new(node_b.pool.clone()),
+        ))),
     );
     tx_syncer.start();
 

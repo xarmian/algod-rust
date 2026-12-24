@@ -69,6 +69,7 @@ pub mod phonebook_file;
 pub mod request_response;
 pub mod request_tracker;
 pub mod srv_resolver;
+pub mod tx_dup_cache;
 pub mod tx_sync_client;
 pub mod tx_sync_pool_adapter;
 pub mod tx_sync_service;
@@ -313,9 +314,10 @@ pub use metrics::{NetworkTagMetrics, TagCounter, TrafficMetrics};
 // ---------------------------------------------------------------------------
 
 // TxSyncer state machine, peer / pool / handler abstractions, seen-hash LRU
+pub use tx_dup_cache::{DigestCache, SaltedCache, TxDupCaches, SALTED_CACHE_ROTATION};
 pub use tx_syncer::{
-    sync_round, NoOpSolicitedTxHandler, PeerSource, PendingTxAggregate, SeenTxCache,
-    SolicitedTxHandler, TxSyncError, TxSyncPeerClient, TxSyncer, TxSyncerConfig,
+    sync_round, NoOpSolicitedTxHandler, PeerSource, PendingTxAggregate, SolicitedTxHandler,
+    TxSyncError, TxSyncPeerClient, TxSyncer, TxSyncerConfig,
 };
 
 // ---------------------------------------------------------------------------

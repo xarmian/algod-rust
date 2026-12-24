@@ -33,13 +33,7 @@
 //! 2. Compute txids (body-derived via [`compute_txn_id`]).
 //! 3. Submit the group to the pool via
 //!    [`PoolIngest`]. On failure, return the error without broadcasting.
-//! 4. Record each txid in the shared [`SeenTxCache`] **before**
-//!    broadcasting — otherwise a peer relaying the message back to us
-//!    could hit [`TxTagHandler`] before the seen entry exists, causing
-//!    the pool to see the echo as a genuine inbound and reject it as a
-//!    duplicate. Populating the cache first means the echo short-
-//!    circuits cleanly in the inbound handler.
-//! 5. Broadcast via [`GossipNode::broadcast`] with `except = None` — we
+//! 4. Broadcast via [`GossipNode::broadcast`] with `except = None` — we
 //!    originated this group, there's no sender to exclude.
 //!
 //! ## Relay path
@@ -65,7 +59,6 @@ use algo_types::{Digest, SignedTransaction};
 
 use crate::gossip_node::GossipNode;
 use crate::tag::Tag;
-use crate::tx_syncer::SeenTxCache;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -244,14 +237,11 @@ pub fn encode_tx_group(group: &[SignedTransaction]) -> Result<Vec<u8>, LocalTxEr
 pub struct LocalTxBroadcaster {
     ingest: Arc<dyn PoolIngest>,
     gossip: Arc<dyn GossipNode>,
-    seen: Arc<SeenTxCache>,
 }
 
 impl std::fmt::Debug for LocalTxBroadcaster {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LocalTxBroadcaster")
-            .field("seen_cache", &*self.seen)
-            .finish()
+        f.debug_struct("LocalTxBroadcaster").finish()
     }
 }
 
@@ -264,23 +254,9 @@ impl LocalTxBroadcaster {
     }
 
     /// Build a new broadcaster.
-    ///
-    /// `seen` should be the same cache shared with the inbound
-    /// [`TxTagHandler`] so that echoes from peers (relaying our
-    /// broadcast back) are dedupedcleanly.
-    ///
-    /// [`TxTagHandler`]: crate::tx_tag_handler::TxTagHandler
     #[must_use]
-    pub fn new(
-        ingest: Arc<dyn PoolIngest>,
-        gossip: Arc<dyn GossipNode>,
-        seen: Arc<SeenTxCache>,
-    ) -> Self {
-        Self {
-            ingest,
-            gossip,
-            seen,
-        }
+    pub fn new(ingest: Arc<dyn PoolIngest>, gossip: Arc<dyn GossipNode>) -> Self {
+        Self { ingest, gossip }
     }
 
     /// Submit a local transaction group.
@@ -305,10 +281,7 @@ impl LocalTxBroadcaster {
         //    group by value to `ingest` without needing a clone.
         let payload = encode_tx_group(&group)?;
 
-        // 3. Submit to pool. On failure, do not broadcast and do not
-        //    touch the seen cache — a rejected local txn might be
-        //    resubmitted after the user fixes the issue, and we don't
-        //    want the cache to suppress the retry.
+        // 3. Submit to pool. On failure, do not broadcast.
         //
         // `self.ingest` (backed by `PoolIngestAdapter` -> `TransactionPool::remember`)
         // rejects both *pending*-pool duplicates and already-*confirmed*
@@ -332,13 +305,7 @@ impl LocalTxBroadcaster {
             }
         }
 
-        // 4. Record txids in the seen cache *before* broadcasting, so
-        //    peer echoes are dropped by the inbound handler.
-        for id in &txids {
-            self.seen.insert(*id);
-        }
-
-        // 5. Broadcast to all peers. `except = None` — we're the origin,
+        // 4. Broadcast to all peers. `except = None` — we're the origin,
         //    no sender to exclude. `wait = false` — matches Go's
         //    `LocalTransaction` which does not block on per-peer queues.
         if let Err(e) = self
@@ -520,8 +487,7 @@ mod tests {
     async fn submit_group_ingests_then_broadcasts() {
         let ingestor = Arc::new(RecordingIngestor::accepting());
         let gossip = Arc::new(MockGossipNode::new());
-        let seen = Arc::new(SeenTxCache::new(16));
-        let bx = LocalTxBroadcaster::new(ingestor.clone(), gossip.clone(), seen.clone());
+        let bx = LocalTxBroadcaster::new(ingestor.clone(), gossip.clone());
 
         let group = vec![make_signed_txn(11), make_signed_txn(22)];
         let expected_first_txid = compute_txn_id(&group[0].txn);
@@ -549,19 +515,13 @@ mod tests {
         assert_eq!(decoded.len(), 2);
         assert_eq!(decoded[0].txn.fee, 11);
         assert_eq!(decoded[1].txn.fee, 22);
-
-        // Seen cache was populated — peer echoes will be dropped.
-        for tx in &group {
-            assert!(seen.contains(&compute_txn_id(&tx.txn)));
-        }
     }
 
     #[tokio::test]
     async fn submit_group_skips_broadcast_when_pool_rejects() {
         let ingestor = Arc::new(RecordingIngestor::rejecting("bad fee"));
         let gossip = Arc::new(MockGossipNode::new());
-        let seen = Arc::new(SeenTxCache::new(16));
-        let bx = LocalTxBroadcaster::new(ingestor.clone(), gossip.clone(), seen.clone());
+        let bx = LocalTxBroadcaster::new(ingestor.clone(), gossip.clone());
 
         let group = vec![make_signed_txn(7)];
         let err = bx.submit_group(group.clone()).await.unwrap_err();
@@ -572,17 +532,13 @@ mod tests {
 
         // Broadcast was NOT called.
         assert!(gossip.recorded().is_empty());
-        // Seen cache was NOT updated — a retry after fix must not be
-        // suppressed.
-        assert!(!seen.contains(&compute_txn_id(&group[0].txn)));
         // Ingest was called exactly once.
         assert_eq!(ingestor.recorded().len(), 1);
     }
 
     /// Issue #1683: a rejection because the pool is paused for a live
     /// catchpoint catchup is `CatchingUp` (REST answers 503), not `Pool`
-    /// (a permanent-looking 400), and still neither broadcasts nor marks the
-    /// group seen.
+    /// (a permanent-looking 400), and still does not broadcast.
     #[tokio::test]
     async fn submit_group_reports_unavailable_when_pool_is_catching_up() {
         struct CatchingUp;
@@ -593,8 +549,7 @@ mod tests {
             }
         }
         let gossip = Arc::new(MockGossipNode::new());
-        let seen = Arc::new(SeenTxCache::new(16));
-        let bx = LocalTxBroadcaster::new(Arc::new(CatchingUp), gossip.clone(), seen.clone());
+        let bx = LocalTxBroadcaster::new(Arc::new(CatchingUp), gossip.clone());
 
         let group = vec![make_signed_txn(7)];
         let err = bx.submit_group(group.clone()).await.unwrap_err();
@@ -603,7 +558,6 @@ mod tests {
             "expected CatchingUp, got {err:?}",
         );
         assert!(gossip.recorded().is_empty());
-        assert!(!seen.contains(&compute_txn_id(&group[0].txn)));
     }
 
     /// Issue #1683: a node-side pool fault (its evaluator cannot be rebuilt)
@@ -618,8 +572,7 @@ mod tests {
             }
         }
         let gossip = Arc::new(MockGossipNode::new());
-        let seen = Arc::new(SeenTxCache::new(16));
-        let bx = LocalTxBroadcaster::new(Arc::new(Broken), gossip.clone(), seen);
+        let bx = LocalTxBroadcaster::new(Arc::new(Broken), gossip.clone());
         let err = bx.submit_group(vec![make_signed_txn(7)]).await.unwrap_err();
         assert!(matches!(err, LocalTxError::Internal(_)), "got {err:?}");
         assert!(gossip.recorded().is_empty());
@@ -629,39 +582,12 @@ mod tests {
     async fn submit_empty_group_is_error() {
         let ingestor = Arc::new(RecordingIngestor::accepting());
         let gossip = Arc::new(MockGossipNode::new());
-        let seen = Arc::new(SeenTxCache::new(16));
-        let bx = LocalTxBroadcaster::new(ingestor.clone(), gossip.clone(), seen);
+        let bx = LocalTxBroadcaster::new(ingestor.clone(), gossip.clone());
 
         let err = bx.submit_group(Vec::new()).await.unwrap_err();
         assert!(matches!(err, LocalTxError::Empty));
         assert!(ingestor.recorded().is_empty());
         assert!(gossip.recorded().is_empty());
-    }
-
-    #[tokio::test]
-    async fn seen_cache_is_populated_before_broadcast() {
-        // Regression guard: the order is (ingest → seen.insert →
-        // broadcast). If seen.insert happened *after* broadcast, a
-        // peer echo returning before the insert would hit the
-        // TxTagHandler's seen check with a miss, potentially letting
-        // the pool see a duplicate.
-        //
-        // We can't easily observe interleaving in a unit test, but we
-        // CAN assert the post-submit state: at the moment broadcast
-        // returns, the seen cache contains the txid.
-        let ingestor = Arc::new(RecordingIngestor::accepting());
-        let gossip = Arc::new(MockGossipNode::new());
-        let seen = Arc::new(SeenTxCache::new(16));
-        let bx = LocalTxBroadcaster::new(ingestor.clone(), gossip.clone(), seen.clone());
-
-        let group = vec![make_signed_txn(42)];
-        let txid = compute_txn_id(&group[0].txn);
-        bx.submit_group(group).await.expect("submit");
-
-        // Post-condition: seen is populated AND broadcast recorded —
-        // both must be true at the caller's observation point.
-        assert!(seen.contains(&txid));
-        assert_eq!(gossip.recorded().len(), 1);
     }
 
     #[test]

@@ -3855,7 +3855,6 @@ mod tests {
     #[tokio::test]
     async fn local_tx_broadcaster_propagates_over_p2p_when_wired_to_a_p2p_gossip_node() {
         use algo_network::local_tx_broadcast::{LocalTxBroadcaster, PoolIngest};
-        use algo_network::tx_syncer::SeenTxCache;
 
         struct AcceptingIngest;
         #[async_trait]
@@ -3883,7 +3882,6 @@ mod tests {
         let broadcaster = LocalTxBroadcaster::new(
             Arc::new(AcceptingIngest),
             dialer.clone() as Arc<dyn GossipNode>,
-            Arc::new(SeenTxCache::new(16)),
         );
 
         let group = vec![algo_types::SignedTransaction::default()];

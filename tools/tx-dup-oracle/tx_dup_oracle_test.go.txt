@@ -1,0 +1,269 @@
+// Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// algod-rust is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package data
+
+// What go's TxHandler does with transaction messages that come more than once.
+//
+// The first kind of row is a random sequence of messages for a handler whose
+// backlog nobody reads (as `makeTestTxHandlerOrphanedWithContext`); the second is
+// a message that comes several times to a running handler with a ledger and a
+// pool, for each way a group can end.
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"math/rand"
+	"os"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/algorand/go-algorand/config"
+	"github.com/algorand/go-algorand/crypto"
+	"github.com/algorand/go-algorand/data/basics"
+	"github.com/algorand/go-algorand/data/bookkeeping"
+	"github.com/algorand/go-algorand/data/pools"
+	"github.com/algorand/go-algorand/data/transactions"
+	"github.com/algorand/go-algorand/logging"
+	"github.com/algorand/go-algorand/network"
+	"github.com/algorand/go-algorand/protocol"
+	"github.com/algorand/go-algorand/util/execpool"
+
+	"github.com/algorand/go-algorand/components/mocks"
+)
+
+type txDupStep struct {
+	Op         string `json:"op"`
+	Msg        int    `json:"msg"`
+	Pubsub     bool   `json:"pubsub,omitempty"`
+	Disconnect bool   `json:"disconnect,omitempty"`
+	Backlog    int    `json:"backlog"`
+	Raw        int    `json:"raw"`
+	Canonical  int    `json:"canonical"`
+	Pending    int    `json:"pending"`
+}
+
+type txDupRow struct {
+	Kind     string      `json:"kind"`
+	Flags    int         `json:"flags"`
+	Backlog  int         `json:"backlog"`
+	Size     int         `json:"size"`
+	Messages []string    `json:"messages"`
+	Steps    []txDupStep `json:"steps"`
+}
+
+type countingNetwork struct {
+	mocks.MockNetwork
+	disconnects atomic.Int64
+}
+
+func (n *countingNetwork) Disconnect(badnode network.DisconnectablePeer) { n.disconnects.Add(1) }
+
+func dupTxn(secret *crypto.SignatureSecrets, note byte) transactions.Transaction {
+	return transactions.Transaction{
+		Type: protocol.PaymentTx,
+		Header: transactions.Header{
+			Sender:      basics.Address(secret.SignatureVerifier),
+			Fee:         basics.MicroAlgos{Raw: 2000},
+			FirstValid:  0,
+			LastValid:   1000,
+			Note:        []byte{note},
+			GenesisHash: genesisHash,
+		},
+		PaymentTxnFields: transactions.PaymentTxnFields{
+			Receiver: basics.Address(secret.SignatureVerifier),
+			Amount:   basics.MicroAlgos{Raw: 1},
+		},
+	}
+}
+
+func dupLens(h *TxHandler, s *txDupStep) {
+	if h.msgCache != nil {
+		s.Raw = h.msgCache.Len()
+	}
+	if h.txCanonicalCache != nil {
+		s.Canonical = h.txCanonicalCache.Len()
+	}
+}
+
+func dupMessages(secret *crypto.SignatureSecrets) [][]byte {
+	single := func(note byte) []byte {
+		tx := dupTxn(secret, note).Sign(secret)
+		return protocol.Encode(&tx)
+	}
+	group := func(notes ...byte) []transactions.SignedTxn {
+		var g transactions.TxGroup
+		var txns []transactions.Transaction
+		for _, n := range notes {
+			tx := dupTxn(secret, n)
+			txns = append(txns, tx)
+			g.TxGroupHashes = append(g.TxGroupHashes, crypto.HashObj(tx))
+		}
+		var out []transactions.SignedTxn
+		for _, tx := range txns {
+			tx.Group = crypto.HashObj(g)
+			out = append(out, tx.Sign(secret))
+		}
+		return out
+	}
+	encode := func(g []transactions.SignedTxn) []byte {
+		var out []byte
+		for i := range g {
+			out = append(out, protocol.Encode(&g[i])...)
+		}
+		return out
+	}
+	pair := group(3, 4)
+	forged := dupTxn(secret, 1).Sign(secret)
+	forged.Sig[5]++
+	odd := transactions.SignedTxn{Txn: dupTxn(secret, 6), Sig: forged.Sig}
+	// a map with a 16 bit length: it decodes, but is not canonical
+	canonical := protocol.Encode(&odd)
+	loose := append([]byte{0xde, 0, canonical[0] & 0xf}, canonical[1:]...)
+	return [][]byte{
+		single(1), single(2), single(5),
+		encode(pair),
+		encode([]transactions.SignedTxn{pair[1], pair[0]}),
+		protocol.Encode(&forged),
+		loose,
+		{0x81, 0xa3, 'b', 'a', 'd', 1},
+		canonical,
+		{},
+	}
+}
+
+func TestTxDupOracle(t *testing.T) {
+	out, err := os.Create(os.Getenv("ORACLE_OUT"))
+	require.NoError(t, err)
+	defer out.Close()
+	enc := json.NewEncoder(out)
+
+	var seed crypto.Seed
+	seed[0] = 9
+	secret := crypto.GenerateSignatureSecrets(seed)
+	messages := dupMessages(secret)
+	var texts []string
+	for _, m := range messages {
+		texts = append(texts, base64.StdEncoding.EncodeToString(m))
+	}
+
+	rnd := rand.New(rand.NewSource(1))
+	for n := 0; n < 400; n++ {
+		row := txDupRow{Kind: "sequence", Flags: n % 4, Backlog: 1 + rnd.Intn(3), Size: 1 + rnd.Intn(5), Messages: texts}
+		h := makeTestTxHandlerOrphanedWithContext(context.Background(), row.Backlog, row.Size,
+			txHandlerConfig{row.Flags&1 != 0, row.Flags&2 != 0}, 0)
+		for i := 0; i < 40; i++ {
+			s := txDupStep{Op: "send", Msg: rnd.Intn(len(messages))}
+			switch k := rnd.Intn(20); {
+			case k < 4:
+				s.Op, s.Msg = "drain", 0
+				for len(h.backlogQueue) > 0 {
+					<-h.backlogQueue
+				}
+			case k < 6:
+				s.Op, s.Msg = "remix", 0
+				if h.msgCache != nil {
+					h.msgCache.Remix()
+				}
+			case k < 9:
+				// pubsub waits for the worker, which is this test: it refuses the group
+				s.Pubsub = true
+				before := len(h.backlogQueue)
+				done := make(chan network.OutgoingMessage, 1)
+				go func() { done <- h.validateIncomingTxMessage(network.IncomingMessage{Data: messages[s.Msg]}) }()
+			wait:
+				for {
+					select {
+					case a := <-done:
+						s.Disconnect = a.Action == network.Disconnect
+						break wait
+					case <-time.After(time.Millisecond):
+						if len(h.backlogQueue) > before {
+							for len(h.backlogQueue) > 0 {
+								if wi := <-h.backlogQueue; wi.syncCh != nil {
+									wi.syncCh <- network.Ignore
+								}
+							}
+							before = 1 << 30
+						}
+					}
+				}
+			default:
+				a := h.processIncomingTxn(network.IncomingMessage{Data: messages[s.Msg]})
+				s.Disconnect = a.Action == network.Disconnect
+			}
+			s.Backlog = len(h.backlogQueue)
+			dupLens(h, &s)
+			row.Steps = append(row.Steps, s)
+		}
+		require.NoError(t, enc.Encode(row))
+	}
+
+	log := logging.TestingLog(t)
+	log.SetLevel(logging.Panic)
+	addresses, secrets, genesis := makeTestGenesisAccounts(t, 5)
+	genBal := bookkeeping.MakeGenesisBalances(genesis, sinkAddr, poolAddr)
+	for _, kind := range []string{"accepted", "test", "verify", "remember"} {
+		for flags := 0; flags < 4; flags++ {
+			cfg := config.GetDefaultLocal()
+			cfg.TxIncomingFilteringFlags = uint32(flags)
+			cfg.EnableTxBacklogRateLimiting = false
+			cfg.EnableTxBacklogAppRateLimiting = false
+			l, err := LoadLedger(log, t.Name()+kind+string(rune('0'+flags)), true, protocol.ConsensusCurrentVersion, genBal, genesisID, genesisHash, cfg)
+			require.NoError(t, err)
+			tp := pools.MakeTransactionPool(l.Ledger, cfg, logging.Base(), nil)
+			net := &countingNetwork{}
+			h, err := MakeTxHandler(TxHandlerOpts{tp, execpool.MakeBacklog(nil, 0, execpool.LowPriority, nil), l, net, cfg})
+			require.NoError(t, err)
+			h.Start()
+
+			tx := dupTxn(secrets[1], 1)
+			tx.Receiver = addresses[2]
+			switch kind {
+			case "test":
+				tx.FirstValid = 500
+			case "remember":
+				tx.Amount.Raw = 1 << 60
+			}
+			stx := tx.Sign(secrets[1])
+			if kind == "verify" {
+				stx.Sig[5]++
+			}
+			blob := protocol.Encode(&stx)
+			row := txDupRow{Kind: kind, Flags: flags, Messages: []string{base64.StdEncoding.EncodeToString(blob)}}
+			for _, op := range []string{"send", "send", "reset", "send", "remix", "send", "remix", "send", "send"} {
+				before := net.disconnects.Load()
+				switch op {
+				case "send":
+					a := h.processIncomingTxn(network.IncomingMessage{Data: blob})
+					require.Equal(t, network.Ignore, a.Action)
+				case "reset":
+					tp.Reset()
+				case "remix":
+					if h.msgCache != nil {
+						h.msgCache.Remix()
+					}
+				}
+				time.Sleep(60 * time.Millisecond)
+				s := txDupStep{Op: op, Disconnect: net.disconnects.Load() > before, Pending: tp.PendingCount()}
+				dupLens(h, &s)
+				row.Steps = append(row.Steps, s)
+			}
+			require.NoError(t, enc.Encode(row))
+			h.Stop()
+			l.Close()
+		}
+	}
+}
