@@ -41,7 +41,7 @@ pub use http_block_fetcher::{
 };
 pub use http_over_stream::{
     build_get_request, build_head_request, read_http_response_head, write_request,
-    AsyncDuplexStream, BoxedDuplexStream, HttpPeerTransport, RawHttpResponseHead,
+    AsyncDuplexStream, BoxedDuplexStream, HttpPeerTransport,
 };
 pub use parallel_fetch::{
     FirstFetchError, ParallelBlockFetcher, DEFAULT_CONCURRENCY, DEFAULT_DRAIN_TIMEOUT,

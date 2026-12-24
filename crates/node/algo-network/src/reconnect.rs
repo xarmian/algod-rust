@@ -139,7 +139,7 @@ pub enum ConnectionFailure {
 pub fn classify_connect_error(err: &WsConnectError) -> ConnectionFailure {
     match err {
         // Permanent: wrong network or self-connection — retrying won't help.
-        WsConnectError::GenesisMismatch => ConnectionFailure::Terminal,
+        WsConnectError::GenesisMismatch(_) => ConnectionFailure::Terminal,
         WsConnectError::SelfLoop => ConnectionFailure::Terminal,
         // Identity verification failures are permanent — the peer's identity
         // configuration (keys, signatures) won't change on retry.
@@ -684,7 +684,7 @@ mod tests {
     #[test]
     fn connect_errors_terminal_cases() {
         let terminal_cases = vec![
-            WsConnectError::GenesisMismatch,
+            WsConnectError::GenesisMismatch("mismatching genesis ID".into()),
             WsConnectError::SelfLoop,
             WsConnectError::Handshake(Box::new(HandshakeError::SelfLoop)),
             WsConnectError::Handshake(Box::new(HandshakeError::GenesisMismatch {

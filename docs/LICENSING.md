@@ -245,6 +245,15 @@ pattern as `sumhash.rs` and the poseidon2 opcode.
 under the BSD 3-Clause License (https://go.dev/LICENSE). The file's
 header carries the attribution.
 
+### Go standard library `net/http`, `net/textproto` (BSD 3-Clause)
+
+`crates/node/algo-network/src/http_response.rs` ports how Go reads an HTTP
+response (`net/http` and `net/textproto`), Copyright 2009, 2010 The Go
+Authors, licensed under the BSD 3-Clause License (https://go.dev/LICENSE).
+The file's header carries the attribution. `connect.rs` next to it checks the
+answer to a websocket upgrade as `client.go` of `github.com/algorand/websocket`
+does, Copyright 2013 The Gorilla WebSocket Authors, BSD 2-Clause.
+
 ### go-multiaddr and the decoders it calls (MIT, Apache-2.0/MIT, BSD-3-Clause)
 
 `crates/core/algo-types/src/go_multiaddr.rs` reimplements the text parser of

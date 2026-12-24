@@ -32,10 +32,13 @@
 //! - `network/wsNetwork.go` — header constants, `setHeaders`, protocol version
 //!   checking, server response validation, `GossipNetworkPath`
 
+use std::borrow::Cow;
+
 use http::header::{HeaderName, HeaderValue, InvalidHeaderValue};
 use http::HeaderMap;
 
 use super::errors::HandshakeError;
+use crate::http_response::header_text;
 
 // ---------------------------------------------------------------------------
 // Header name constants (must match go-algorand exactly)
@@ -323,30 +326,26 @@ pub fn check_protocol_version_match(
     // First: check accept-version headers (there can be multiple)
     let accept_key = HeaderName::from_static("x-algorand-accept-version");
     for value in other_headers.get_all(&accept_key) {
-        if let Ok(v) = value.to_str() {
-            if our_supported_versions.contains(&v) {
-                return VersionMatch::Matched(v.to_string());
-            }
+        let v = header_text(value);
+        if our_supported_versions.contains(&&*v) {
+            return VersionMatch::Matched(v.into_owned());
         }
     }
 
     // Fallback: check the single protocol version header
-    let version_key = HeaderName::from_static("x-algorand-version");
-    if let Some(value) = other_headers.get(&version_key) {
-        if let Ok(v) = value.to_str() {
-            if our_supported_versions.contains(&v) {
-                return VersionMatch::Matched(v.to_string());
-            } else {
-                return VersionMatch::NoMatch {
-                    other_version: v.to_string(),
-                };
-            }
-        }
+    let other_version = first_value(other_headers, "x-algorand-version").into_owned();
+    if our_supported_versions.contains(&other_version.as_str()) {
+        VersionMatch::Matched(other_version)
+    } else {
+        VersionMatch::NoMatch { other_version }
     }
+}
 
-    VersionMatch::NoMatch {
-        other_version: String::new(),
-    }
+/// The first value of a header, empty without one (go `Header.Get`), in the
+/// lossless form of [`algo_types::raw_text`].
+pub(crate) fn first_value<'a>(headers: &'a HeaderMap, name: &'static str) -> Cow<'a, str> {
+    let value = headers.get(HeaderName::from_static(name));
+    value.map_or(Cow::Borrowed(""), header_text)
 }
 
 // ---------------------------------------------------------------------------
@@ -364,12 +363,6 @@ pub struct ServerResponseInfo {
     pub node_random: String,
     /// The server's genesis ID.
     pub genesis_id: String,
-    /// The server's telemetry GUID (may be empty).
-    pub telemetry_id: String,
-    /// The server's instance name (may be empty).
-    pub instance_name: String,
-    /// The server's public address (may be empty).
-    pub public_address: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -411,10 +404,7 @@ pub fn check_server_response_variables(
         };
 
     // 2 & 3. NodeRandom: must be present, non-empty, and different from ours
-    let other_random = response_headers
-        .get(HeaderName::from_static("x-algorand-noderandom"))
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    let other_random = first_value(response_headers, "x-algorand-noderandom");
 
     if other_random.is_empty() {
         return Err(HandshakeError::MissingHeader(
@@ -426,10 +416,7 @@ pub fn check_server_response_variables(
     }
 
     // 4. Genesis ID
-    let other_genesis = response_headers
-        .get(HeaderName::from_static("x-algorand-genesis"))
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    let other_genesis = first_value(response_headers, "x-algorand-genesis");
 
     if other_genesis != expected_genesis_id {
         return Err(HandshakeError::GenesisMismatch {
@@ -438,32 +425,10 @@ pub fn check_server_response_variables(
         });
     }
 
-    // Extract optional common headers
-    let telemetry_id = response_headers
-        .get(HeaderName::from_static("x-algorand-telid"))
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-
-    let instance_name = response_headers
-        .get(HeaderName::from_static("x-algorand-instancename"))
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-
-    let public_address = response_headers
-        .get(HeaderName::from_static("x-algorand-location"))
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-
     Ok(ServerResponseInfo {
         protocol_version,
         node_random: other_random.to_string(),
         genesis_id: other_genesis.to_string(),
-        telemetry_id,
-        instance_name,
-        public_address,
     })
 }
 
@@ -877,9 +842,6 @@ mod tests {
         assert_eq!(info.protocol_version, "2.2");
         assert_eq!(info.node_random, "server-random-42");
         assert_eq!(info.genesis_id, "testnet-v1.0");
-        assert_eq!(info.telemetry_id, "tel-abc");
-        assert_eq!(info.instance_name, "test-node");
-        assert_eq!(info.public_address, "1.2.3.4:4160");
     }
 
     #[test]
@@ -1073,9 +1035,6 @@ mod tests {
         assert_eq!(info.protocol_version, "2.2");
         assert_eq!(info.node_random, "server-rand");
         assert_eq!(info.genesis_id, "testnet-v1.0");
-        assert!(info.telemetry_id.is_empty());
-        assert!(info.instance_name.is_empty());
-        assert!(info.public_address.is_empty());
     }
 
     // =====================================================================

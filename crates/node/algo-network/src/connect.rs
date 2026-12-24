@@ -17,6 +17,10 @@
 // along with algod-rust.  If not, see <https://www.gnu.org/licenses/>.
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// Third-party attribution: the checks of `dial` are those of
+// `github.com/algorand/websocket` (`client.go`), Copyright 2013 The Gorilla
+// WebSocket Authors, BSD-2-Clause licensed.
 
 //! Outbound WebSocket connection establishment.
 //!
@@ -37,17 +41,19 @@ use std::time::{Duration, Instant};
 use algo_types::go_url::{go_to_lower, parse_host_or_url, AddrParseError};
 use ed25519_dalek::SigningKey;
 use http::header::HeaderName;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::MaybeTlsStream;
 use tokio_util::sync::CancellationToken;
 
-use crate::errors::WsConnectError;
+use crate::errors::{HandshakeError, WsConnectError};
 use crate::handshake::{
-    check_server_response_variables, effective_protocol_versions, request_location, set_headers,
-    OutgoingHeaderParams, GOSSIP_NETWORK_PATH, TOO_MANY_REQUESTS_RETRY_AFTER_HEADER,
+    check_server_response_variables, effective_protocol_versions, first_value, request_location,
+    set_headers, OutgoingHeaderParams, GOSSIP_NETWORK_PATH, TOO_MANY_REQUESTS_RETRY_AFTER_HEADER,
 };
+use crate::http_response::{read_response_head, Headers};
 use crate::identity::{
     attach_challenge_header, build_identity_verification, generate_challenge,
     verify_challenge_response, IdentityChallengeValue, IdentityDedupHook,
@@ -143,22 +149,10 @@ pub struct ConnectConfig {
     pub peer_config: Option<WsPeerConfig>,
 
     /// Cap, in bytes, on the outbound dial's HTTP upgrade response headers
-    /// (status line + headers, up to and including the `\r\n\r\n`
-    /// terminator) — Go's `wsMaxHeaderBytes`/`websocket.Dialer.MaxHeaderSize`
+    /// (status line + headers, up to and including the empty line) — Go's
+    /// `wsMaxHeaderBytes`/`websocket.Dialer.MaxHeaderSize`
     /// (`network/wsNetwork.go`). `0` disables the check. Defaults to
     /// [`DEFAULT_MAX_HEADER_BYTES`] (4096, matching Go).
-    ///
-    /// Only enforced for plain (`ws://`) connections. Neither
-    /// `tokio-tungstenite` nor `tungstenite` expose a way to bound just the
-    /// handshake-response-reading phase of their own dial helpers without
-    /// changing the resulting stream's type, so this cap is enforced by a
-    /// small reimplementation of the wire exchange directly against the raw
-    /// `TcpStream` (see `dial_with_header_cap`). A `wss://` response's
-    /// header bytes are TLS ciphertext at the TCP layer, and capping those
-    /// would require driving the TLS handshake through that same manual
-    /// path too — out of scope here — so `wss://` connections fall back to
-    /// the previous (uncapped beyond `tungstenite`'s own internal 64 KiB
-    /// `AttackCheck`) behavior.
     pub max_header_bytes: usize,
 
     /// `config.Local.NetworkProtocolVersion` override (issue #1320). Empty
@@ -335,12 +329,6 @@ async fn try_connect_inner(
     let ws_config = WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE_LENGTH))
         .max_frame_size(Some(MAX_MESSAGE_LENGTH));
-    // Written as an explicit match (rather than `.map_err().and_then()`)
-    // because clippy's `result_large_err` lint fires on a closure whose
-    // `Result::Err` is `WsConnectError` (it carries a `tokio_tungstenite`
-    // error variant) when constructed via combinators inside the closure
-    // body; an explicit match avoids that false-positive-shaped closure
-    // signature without boxing the error type just for this call site.
     let max_header_bytes = config.max_header_bytes;
     let max_message_read_duration = config
         .peer_config
@@ -348,21 +336,15 @@ async fn try_connect_inner(
         .and_then(|c| c.max_message_read_duration)
         .unwrap_or(crate::read_progress::MAX_MESSAGE_READ_DURATION);
     let dial = move || async move {
-        match tokio::time::timeout(
-            handshake_timeout,
-            dial_with_header_cap(
-                request,
-                ws_config,
-                max_header_bytes,
-                max_message_read_duration,
-            ),
+        dial(
+            request,
+            ws_config,
+            max_header_bytes,
+            max_message_read_duration,
+            tokio::time::Instant::now() + handshake_timeout,
+            None,
         )
         .await
-        {
-            Ok(Ok(pair)) => Ok(pair),
-            Ok(Err(e)) => Err(e),
-            Err(_elapsed) => Err(WsConnectError::Timeout),
-        }
     };
 
     let connect_result = match phonebook {
@@ -375,31 +357,25 @@ async fn try_connect_inner(
         None => dial().await,
     };
 
-    let (ws_stream, response) = match connect_result {
-        Ok((stream, resp)) => (stream, resp),
-        Err(WsConnectError::Timeout) => {
-            tracing::warn!(addr = %addr, "connection timed out");
-            return Err(WsConnectError::Timeout);
-        }
-        Err(e) => return Err(e),
-    };
+    let (ws_stream, response_headers) = connect_result?;
+    let response_headers = &response_headers;
 
-    tracing::debug!(
-        addr = %addr,
-        status = %response.status(),
-        "WebSocket connection established"
-    );
+    tracing::debug!(addr = %addr, "WebSocket connection established");
 
     // Step 7: Validate server response headers
-    let response_headers = response.headers();
     let our_versions = effective_protocol_versions(&config.network_protocol_version);
-    let server_info = check_server_response_variables(
+    let server_info = match check_server_response_variables(
         response_headers,
         &our_versions,
         &node_random_str,
         &config.genesis_id,
-    )
-    .map_err(|e| WsConnectError::Handshake(Box::new(e)))?;
+    ) {
+        Ok(info) => info,
+        Err(e) => {
+            close_early(ws_stream, "Unsupported headers").await;
+            return Err(WsConnectError::Handshake(Box::new(e)));
+        }
+    };
 
     tracing::debug!(
         addr = %addr,
@@ -409,11 +385,9 @@ async fn try_connect_inner(
     );
 
     // Step 8: Extract peer features
-    let peer_features_header = response_headers
-        .get(HeaderName::from_static("x-algorand-peer-features"))
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let remote_features = decode_peer_features(&server_info.protocol_version, peer_features_header);
+    let peer_features_header = first_value(response_headers, "x-algorand-peer-features");
+    let remote_features =
+        decode_peer_features(&server_info.protocol_version, &peer_features_header);
     let peer_features = config.our_features.negotiate(remote_features);
     tracing::debug!(
         addr = %addr,
@@ -424,11 +398,7 @@ async fn try_connect_inner(
     );
 
     // Step 9: The server's priority challenge, answered in step 14
-    let prio_challenge = response_headers
-        .get(HeaderName::from_static(PRIORITY_CHALLENGE_HEADER))
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
+    let prio_challenge = first_value(response_headers, PRIORITY_CHALLENGE_HEADER).into_owned();
 
     // Step 10: Verify identity response (if present and we have a key)
     let network_metrics = config
@@ -461,11 +431,7 @@ async fn try_connect_inner(
                 if let Some(m) = network_metrics {
                     m.record_identity_error();
                 }
-                tracing::warn!(
-                    addr = %addr,
-                    error = %e,
-                    "identity verification failed, abandoning peering"
-                );
+                close_early(ws_stream, "Invalid identity response").await;
                 return Err(WsConnectError::Identity(e));
             }
         }
@@ -493,12 +459,7 @@ async fn try_connect_inner(
                 if let Some(m) = network_metrics {
                     m.record_identity_duplicate();
                 }
-                tracing::info!(
-                    addr = %addr,
-                    peer_key = ?peer_key,
-                    "duplicate identity detected on outbound connection; abandoning \
-                     (already connected to this peer via another connection)"
-                );
+                close_early(ws_stream, "Duplicate connection").await;
                 return Err(WsConnectError::DuplicateIdentity);
             }
         }
@@ -509,7 +470,7 @@ async fn try_connect_inner(
     let mut peer_cfg = config.peer_config.clone().unwrap_or_default();
     peer_cfg.identity_exchange = config.our_identity_key.is_some();
     // Issue #2612: the frame follower under this connection's websocket
-    peer_cfg.read_progress = ws_stream.get_ref().progress();
+    peer_cfg.read_progress = Some(ws_stream.get_ref().progress());
     // Issue #2705: the connection's IP is the peer's routing address (go
     // `wsPeer.ipAddr()`), whatever name it was dialed by.
     peer_cfg.socket_ip = socket_ip_of(ws_stream.get_ref().get_ref());
@@ -586,285 +547,140 @@ async fn try_connect_inner(
 }
 
 // ---------------------------------------------------------------------------
-// Header-size-capped dial
+// The dial
 // ---------------------------------------------------------------------------
 
-/// Dial `request`'s target, applying [`ConnectConfig::max_header_bytes`] to
-/// the HTTP upgrade response when the connection is plain (`ws://`).
-///
-/// This is the Rust equivalent of Go's outbound dial going through a
-/// `websocket.Dialer` configured with `MaxHeaderSize: wn.wsMaxHeaderBytes`
-/// (`network/wsNetwork.go`'s `tryConnect`). Neither `tokio-tungstenite` nor
-/// `tungstenite` expose an equivalent knob (their handshake reader is capped
-/// only by a hardcoded, much larger 64 KiB `AttackCheck`), and there is no
-/// way to layer a byte-counting wrapper around just the handshake phase of
-/// their own dial helpers: the returned stream type would no longer be the
-/// bare `MaybeTlsStream<TcpStream>` that [`crate::ws_peer::WsPeer`] is built
-/// against, and `tokio`'s `TcpStream` offers no supported way to peel such a
-/// wrapper back off afterward.
-///
-/// So for the plain (`ws://`) case, this reimplements the handshake's wire
-/// exchange directly against the raw `TcpStream` — using tungstenite's own
-/// public building blocks ([`generate_request`], [`derive_accept_key`],
-/// [`Response::try_parse`]) rather than reimplementing HTTP/WebSocket
-/// framing — so the size cap can be enforced while accumulating the
-/// response, and the same untouched `TcpStream` still ends up wrapped in a
-/// plain `WebSocketStream<MaybeTlsStream<TcpStream>>` via
-/// [`tokio_tungstenite::WebSocketStream::from_partially_read`] once the
-/// header is known to fit.
-///
-/// Only plain (`ws://`) connections are covered: a `wss://` response's
-/// header bytes are TLS ciphertext at the TCP layer, and correctly capping
-/// them would require driving the TLS handshake through this same manual
-/// path too — out of scope here (see [`ConnectConfig::max_header_bytes`]'s
-/// doc comment) — so `wss://` falls back to the previous (uncapped beyond
-/// `tungstenite`'s own internal 64 KiB bound) behavior.
-///
-/// [`generate_request`]: tokio_tungstenite::tungstenite::handshake::client::generate_request
-/// [`derive_accept_key`]: tokio_tungstenite::tungstenite::handshake::derive_accept_key
-/// [`Response::try_parse`]: tokio_tungstenite::tungstenite::handshake::machine::TryParse::try_parse
-async fn dial_with_header_cap(
-    request: tokio_tungstenite::tungstenite::handshake::client::Request,
-    ws_config: WebSocketConfig,
-    max_header_bytes: usize,
-    max_message_read_duration: Duration,
-) -> Result<
-    (
-        tokio_tungstenite::WebSocketStream<crate::ws_peer::WsTransport>,
-        tokio_tungstenite::tungstenite::handshake::client::Response,
-    ),
-    WsConnectError,
-> {
-    dial_with_connector(
-        request,
-        ws_config,
-        max_header_bytes,
-        max_message_read_duration,
-        None,
-    )
-    .await
-}
+/// How long go waits for a close frame to be written
+/// (`peerDisconnectionAckDuration`).
+const CLOSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// [`dial_with_header_cap`] with the TLS connector of a `wss://` dial given
-/// (`None`: the platform default, as tokio-tungstenite uses); a test gives one
-/// that trusts its self-signed server.
+/// How much of a refusal's body is read (algorand/websocket `client.go`).
+const REFUSAL_BODY_BYTES: usize = 1024;
+
+/// A dialed websocket.
+type DialedStream = tokio_tungstenite::WebSocketStream<crate::ws_peer::WsTransport>;
+
+/// Connect to `request`'s target and upgrade the connection, as go's
+/// `websocket.Dialer.DialContext` (algorand/websocket `client.go`). The answer
+/// is read by [`read_response_head`], from no more than `max_header_bytes`
+/// bytes (`0`: any number), a refusal's body included.
 ///
-/// A `wss://` dial does its TLS handshake here, and the handshake response is
-/// read through the TLS stream like a `ws://` one, so the header cap covers it
-/// and the frame follower sits above the TLS layer (issue #2651).
-async fn dial_with_connector(
+/// `tls` is the connector of a `wss://` dial (`None`: the platform's); a test
+/// gives one that trusts its self-signed server. The answer is read above the
+/// TLS layer, and so are the frames that are followed (issue #2651).
+async fn dial(
     request: tokio_tungstenite::tungstenite::handshake::client::Request,
     ws_config: WebSocketConfig,
     max_header_bytes: usize,
     max_message_read_duration: Duration,
+    deadline: tokio::time::Instant,
     tls: Option<tokio_native_tls::TlsConnector>,
-) -> Result<
-    (
-        tokio_tungstenite::WebSocketStream<crate::ws_peer::WsTransport>,
-        tokio_tungstenite::tungstenite::handshake::client::Response,
-    ),
-    WsConnectError,
-> {
-    use tokio_tungstenite::tungstenite::{error::TlsError, Error as TungError};
+) -> Result<(DialedStream, http::HeaderMap), WsConnectError> {
+    use tokio_tungstenite::tungstenite::handshake::{client::generate_request, derive_accept_key};
 
-    let scheme = request.uri().scheme_str().unwrap_or("ws").to_string();
-    let host = request
-        .uri()
-        .host()
-        .ok_or_else(|| WsConnectError::TcpFailure("request URL has no host".to_string()))?
-        .to_string();
-    let port = request
-        .uri()
-        .port_u16()
-        .unwrap_or(if scheme == "wss" { 443 } else { 80 });
-    // a URL's IPv6 literal is bracketed, `connect` takes it bare
-    let bare_host = host.trim_start_matches('[').trim_end_matches(']');
-
-    let tcp = TcpStream::connect((bare_host, port)).await.map_err(|e| {
-        // the capped dial has always reported a connect failure as `Io`
-        if max_header_bytes > 0 {
-            WsConnectError::Io(e)
-        } else {
-            map_tungstenite_error(TungError::Io(e))
-        }
-    })?;
-    let mut stream = if scheme == "wss" {
-        let connector = match tls {
-            Some(c) => c,
-            None => tokio_native_tls::TlsConnector::from(native_tls::TlsConnector::new().map_err(
-                |e| map_tungstenite_error(TungError::Tls(TlsError::Native(Box::new(e)))),
-            )?),
-        };
-        let tls_stream = connector
-            .connect(bare_host, tcp)
-            .await
-            .map_err(|e| map_tungstenite_error(TungError::Tls(TlsError::Native(Box::new(e)))))?;
-        MaybeTlsStream::NativeTls(tls_stream)
-    } else {
-        MaybeTlsStream::Plain(tcp)
-    };
-
-    if max_header_bytes == 0 {
-        // No header cap (a test setting): tungstenite reads its own handshake
-        // through the stream, so the bytes it may read ahead of the frames are
-        // not available to the follower and the connection is not followed.
-        return tokio_tungstenite::client_async_with_config(
-            request,
-            crate::read_progress::ProgressIo::untracked(stream),
-            Some(ws_config),
-        )
+    let in_time = |_| WsConnectError::Timeout;
+    let connect = connect_stream(request.uri(), tls);
+    let mut stream = tokio::time::timeout_at(deadline, connect)
         .await
-        .map_err(map_tungstenite_error);
+        .map_err(in_time)??;
+
+    let (request, key) = generate_request(request).map_err(WsConnectError::Tungstenite)?;
+    let limit = match max_header_bytes {
+        0 => u64::MAX,
+        max => max as u64,
+    };
+    let ask = async {
+        stream.write_all(&request).await?;
+        // a TLS stream may hold the request back until it is flushed
+        stream.flush().await
+    };
+    tokio::time::timeout_at(deadline, ask)
+        .await
+        .map_err(in_time)??;
+    let mut answer = (&mut stream).take(limit);
+    let head = tokio::time::timeout_at(deadline, read_response_head(&mut answer))
+        .await
+        .map_err(in_time)??;
+
+    let accepted = head.status == 101
+        && equal_fold(head.headers.get("Upgrade"), "websocket")
+        && equal_fold(head.headers.get("Connection"), "upgrade")
+        && head.headers.get("Sec-WebSocket-Accept") == derive_accept_key(key.as_bytes());
+    if !accepted {
+        let (status, headers) = (head.status, head.headers.clone());
+        let mut body = head.into_body(answer);
+        let mut text = [0u8; REFUSAL_BODY_BYTES];
+        let mut len = 0;
+        while len < text.len() {
+            match tokio::time::timeout_at(deadline, body.read(&mut text[len..])).await {
+                Ok(Ok(n)) if n > 0 => len += n,
+                _ => break,
+            }
+        }
+        return Err(refusal(status, &headers, &text[..len]));
     }
 
-    // `generate_request` validates the mandatory WS headers are present
-    // (`into_client_request()` already set them — see `build_gossip_url`'s
-    // caller in `try_connect_inner`) and serializes every remaining header
-    // (including this crate's own X-Algorand-* ones) unchanged.
-    let (raw_request, key) =
-        tokio_tungstenite::tungstenite::handshake::client::generate_request(request)
-            .map_err(WsConnectError::Tungstenite)?;
-    let accept_key = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
-
-    tokio::io::AsyncWriteExt::write_all(&mut stream, &raw_request)
-        .await
-        .map_err(WsConnectError::Io)?;
-    // a TLS stream may hold the request back until it is flushed
-    tokio::io::AsyncWriteExt::flush(&mut stream)
-        .await
-        .map_err(WsConnectError::Io)?;
-
-    let (response, leftover) = read_capped_response(&mut stream, max_header_bytes).await?;
-    verify_handshake_response(&response, &accept_key)?;
-
+    let headers = head.headers.to_header_map();
+    let read_ahead = head.read_ahead;
     let ws_stream = tokio_tungstenite::WebSocketStream::from_partially_read(
-        crate::read_progress::ProgressIo::new_after(stream, max_message_read_duration, &leftover),
-        leftover,
+        crate::read_progress::ProgressIo::new_after(stream, max_message_read_duration, &read_ahead),
+        read_ahead,
         tokio_tungstenite::tungstenite::protocol::Role::Client,
         Some(ws_config),
     )
     .await;
-
-    Ok((ws_stream, response))
+    Ok((ws_stream, headers))
 }
 
-/// Read from `tcp` until a complete HTTP response head has been parsed,
-/// enforcing `max_header_bytes` as a hard cap on how many bytes may arrive
-/// before that happens — the actual behavior being ported from go's
-/// `wsMaxHeaderBytes`/`websocket.Dialer.MaxHeaderSize`
-/// (`network/wsNetwork.go`), which bounds the `bufio.Reader` used to parse
-/// the HTTP response during `tryConnect`'s dial.
-///
-/// Returns the parsed response and any bytes already read past the header
-/// terminator (the start of the WebSocket frame stream, when the peer's
-/// first TCP segment happens to carry both) — the `part` argument
-/// [`tokio_tungstenite::WebSocketStream::from_partially_read`] needs so
-/// those bytes aren't lost.
-async fn read_capped_response<S: tokio::io::AsyncRead + Unpin>(
-    tcp: &mut S,
-    max_header_bytes: usize,
-) -> Result<
-    (
-        tokio_tungstenite::tungstenite::handshake::client::Response,
-        Vec<u8>,
-    ),
-    WsConnectError,
-> {
-    use tokio_tungstenite::tungstenite::handshake::client::Response;
-    use tokio_tungstenite::tungstenite::handshake::machine::TryParse;
+/// The TCP connection to `uri`'s host, with TLS on it for `wss://`.
+async fn connect_stream(
+    uri: &http::Uri,
+    tls: Option<tokio_native_tls::TlsConnector>,
+) -> Result<MaybeTlsStream<TcpStream>, WsConnectError> {
+    let secure = uri.scheme_str() == Some("wss");
+    let host = uri
+        .host()
+        .ok_or_else(|| WsConnectError::TcpFailure("request URL has no host".to_string()))?;
+    // a URL's IPv6 literal is bracketed, `connect` takes it bare
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
 
-    let mut buf = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 4096];
-    loop {
-        let n = tokio::io::AsyncReadExt::read(tcp, &mut chunk)
-            .await
-            .map_err(WsConnectError::Io)?;
-        if n == 0 {
-            return Err(WsConnectError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "peer closed the connection during the WebSocket handshake",
-            )));
-        }
-        buf.extend_from_slice(&chunk[..n]);
-
-        match Response::try_parse(&buf) {
-            Ok(Some((consumed, response))) => {
-                // `consumed` is exactly the header bytes (status line +
-                // headers + terminator) tungstenite parsed off the front of
-                // `buf` — checked here (rather than only in the `Ok(None)`
-                // branch below) because a fast peer can deliver the entire
-                // response in the very first `read()`, skipping the
-                // incremental "still incomplete" path entirely. `buf.len()`
-                // itself isn't the right thing to cap at this point: it may
-                // already include leftover bytes read past the terminator
-                // (the start of the first WS frame), which aren't header
-                // bytes and shouldn't count against the cap.
-                if consumed > max_header_bytes {
-                    return Err(WsConnectError::HeaderTooLarge {
-                        max: max_header_bytes,
-                    });
-                }
-                let leftover = buf.split_off(consumed);
-                return Ok((response, leftover));
-            }
-            Ok(None) => {
-                if buf.len() > max_header_bytes {
-                    return Err(WsConnectError::HeaderTooLarge {
-                        max: max_header_bytes,
-                    });
-                }
-            }
-            Err(e) => return Err(WsConnectError::Tungstenite(e)),
-        }
+    let tcp = TcpStream::connect((host, port)).await?;
+    if !secure {
+        return Ok(MaybeTlsStream::Plain(tcp));
     }
+    let failed = |e: native_tls::Error| WsConnectError::TlsFailure(e.to_string());
+    let connector = match tls {
+        Some(connector) => connector,
+        None => native_tls::TlsConnector::new().map_err(failed)?.into(),
+    };
+    let stream = connector.connect(host, tcp).await.map_err(failed)?;
+    Ok(MaybeTlsStream::NativeTls(stream))
 }
 
-/// Validate a raw-parsed handshake response the way
-/// `tungstenite::handshake::client::VerifyData::verify_response` would
-/// (that type is private to the `tungstenite` crate, so this reimplements
-/// just the checks relevant here: RFC 6455 section 4.1's status/`Upgrade`/
-/// `Connection`/`Sec-WebSocket-Accept` requirements). A non-101 status is
-/// mapped through [`map_tungstenite_error`] so 412/429/508 responses are
-/// still translated to [`WsConnectError::GenesisMismatch`]/
-/// [`WsConnectError::TooManyRequests`]/[`WsConnectError::SelfLoop`] exactly
-/// as they are on the `wss://`/uncapped path.
-// `WsConnectError`'s `Tungstenite` variant carries a full tungstenite
-// `Error`, which trips clippy's `result_large_err` — same false-positive
-// shape as `try_connect_inner`'s `dial` closure (see its comment); this
-// return type isn't performance-sensitive enough to warrant boxing the
-// error just for this call site.
-#[allow(clippy::result_large_err)]
-fn verify_handshake_response(
-    response: &tokio_tungstenite::tungstenite::handshake::client::Response,
-    expected_accept_key: &str,
-) -> Result<(), WsConnectError> {
-    if response.status() != http::StatusCode::SWITCHING_PROTOCOLS {
-        return Err(map_tungstenite_error(
-            tokio_tungstenite::tungstenite::Error::Http(Box::new(response.clone())),
-        ));
-    }
+/// go's `strings.EqualFold` with a word of small ASCII letters: two letters
+/// outside ASCII fold to one of them.
+fn equal_fold(text: &str, word: &str) -> bool {
+    let fold = |c| match c {
+        '\u{212a}' => 'k',
+        '\u{17f}' => 's',
+        c => c.to_ascii_lowercase(),
+    };
+    text.chars().map(fold).eq(word.chars())
+}
 
-    let headers = response.headers();
-    let upgrade_ok = headers
-        .get("Upgrade")
-        .and_then(|h| h.to_str().ok())
-        .is_some_and(|h| h.eq_ignore_ascii_case("websocket"));
-    let connection_ok = headers
-        .get("Connection")
-        .and_then(|h| h.to_str().ok())
-        .is_some_and(|h| h.eq_ignore_ascii_case("Upgrade"));
-    let accept_ok = headers
-        .get("Sec-WebSocket-Accept")
-        .and_then(|h| h.to_str().ok())
-        == Some(expected_accept_key);
+/// End a connection whose upgrade was accepted before a peer is made of it, as
+/// the `closeEarly` of go's `tryConnect`.
+async fn close_early(mut ws_stream: DialedStream, reason: &'static str) {
+    use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
 
-    if !upgrade_ok || !connection_ok || !accept_ok {
-        return Err(WsConnectError::UpgradeRejected(
-            "response missing or mismatching Upgrade/Connection/Sec-WebSocket-Accept headers"
-                .to_string(),
-        ));
+    let close = ws_stream.close(Some(CloseFrame {
+        code: CloseCode::Protocol,
+        reason: reason.into(),
+    }));
+    if let Ok(Err(error)) = tokio::time::timeout(CLOSE_WRITE_TIMEOUT, close).await {
+        tracing::info!(%error, "failed to write CloseMessage to connection");
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -912,42 +728,85 @@ fn is_identity_exchange_skipped(err: &crate::errors::IdentityError) -> bool {
     matches!(err, crate::errors::IdentityError::HeaderMissing)
 }
 
-/// Map a tungstenite error to our `WsConnectError`, handling HTTP status
-/// codes from failed WebSocket upgrades.
-fn map_tungstenite_error(err: tokio_tungstenite::tungstenite::Error) -> WsConnectError {
-    use tokio_tungstenite::tungstenite::Error as TungError;
-
-    match err {
-        TungError::Http(response) => {
-            let status = response.status().as_u16();
-            let body = response
-                .body()
-                .as_ref()
-                .map(|b| filter_ascii(b))
-                .unwrap_or_default();
-
-            match status {
-                412 => WsConnectError::GenesisMismatch,
-                429 => {
-                    let retry_after = response
-                        .headers()
-                        .get(TOO_MANY_REQUESTS_RETRY_AFTER_HEADER)
-                        .and_then(|v| v.to_str().ok())
-                        // go: `strconv.ParseUint(retryAfterHeader, 10, 32)`,
-                        // which takes no sign
-                        .filter(|s| !s.starts_with('+'))
-                        .and_then(|s| s.parse::<u32>().ok())
-                        .map(u64::from);
-                    WsConnectError::TooManyRequests {
-                        retry_after_secs: retry_after,
-                    }
-                }
-                508 => WsConnectError::SelfLoop,
-                _ => WsConnectError::HttpStatus { status, body },
+/// What go's `tryConnect` makes of an answer that is no upgrade.
+fn refusal(status: u16, headers: &Headers, body: &[u8]) -> WsConnectError {
+    match status {
+        412 => WsConnectError::GenesisMismatch(filter_ascii(body)),
+        429 => {
+            // go: `strconv.ParseUint(retryAfterHeader, 10, 32)`, which takes
+            // no sign
+            let after = headers.get(TOO_MANY_REQUESTS_RETRY_AFTER_HEADER);
+            let after = after
+                .parse::<u32>()
+                .ok()
+                .filter(|_| !after.starts_with('+'));
+            WsConnectError::TooManyRequests {
+                retry_after_secs: after.map(u64::from),
             }
         }
-        other => WsConnectError::Tungstenite(other),
+        508 => WsConnectError::SelfLoop,
+        _ => WsConnectError::HttpStatus {
+            status,
+            headers: headers.go_syntax(),
+            body: filter_ascii(body),
+        },
     }
+}
+
+/// go's log line for a failed dial of `url`.
+pub(crate) fn log_failed_dial(url: &str, error: &WsConnectError) {
+    let (level, line) = failed_dial_line(url, error);
+    match level {
+        tracing::Level::DEBUG => tracing::debug!("{line}"),
+        tracing::Level::INFO => tracing::info!("{line}"),
+        _ => tracing::warn!("{line}"),
+    }
+}
+
+fn failed_dial_line(url: &str, error: &WsConnectError) -> (tracing::Level, String) {
+    use tracing::Level;
+
+    let (level, what) = match error {
+        WsConnectError::GenesisMismatch(body) => (
+            Level::WARN,
+            format!("fail - bad handshake, precondition failed : '{body}'"),
+        ),
+        WsConnectError::HttpStatus {
+            status,
+            headers,
+            body,
+        } => (
+            Level::WARN,
+            format!(
+                "fail - bad handshake, Status code = {status}, Headers = {headers}, Body = {body}"
+            ),
+        ),
+        WsConnectError::SelfLoop => (Level::INFO, "aborted due to connecting to self".into()),
+        WsConnectError::TooManyRequests { .. } => (
+            Level::INFO,
+            "aborted due to connecting too frequently".into(),
+        ),
+        WsConnectError::Io(e) => (Level::WARN, format!("fail: {e}")),
+        // These come after the upgrade. go adds the headers of the answer.
+        WsConnectError::Handshake(e) => {
+            let level = match **e {
+                HandshakeError::VersionMismatch { .. } => Level::INFO,
+                HandshakeError::SelfLoop => Level::DEBUG,
+                _ => Level::WARN,
+            };
+            return (level, format!("new peer {url}: {e}"));
+        }
+        WsConnectError::Identity(e) => {
+            let line = "supplied an invalid identity response, abandoning peering";
+            return (Level::WARN, format!("peer {url} {line}: {e}"));
+        }
+        WsConnectError::DuplicateIdentity => {
+            let line = "deduplicated before adding because the identity is already known";
+            return (Level::WARN, format!("peer {url} {line}"));
+        }
+        e => (Level::WARN, format!("fail: {e}")),
+    };
+    (level, format!("ws connect({url}) {what}"))
 }
 
 /// The start of an answer for a log: the first 128 bytes with a glyph for
@@ -980,7 +839,6 @@ fn socket_ip_of(stream: &MaybeTlsStream<TcpStream>) -> Option<std::net::IpAddr> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // -----------------------------------------------------------------------
     // URL building tests
@@ -1004,101 +862,195 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Error mapping tests
+    // Answers to a dial (issue #2969)
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn map_http_412_to_genesis_mismatch() {
-        use tokio_tungstenite::tungstenite::Error as TungError;
-
-        let response = http::Response::builder()
-            .status(412)
-            .body(Some(b"genesis mismatch".to_vec()))
-            .unwrap();
-        let err = map_tungstenite_error(TungError::Http(Box::new(response)));
-        assert!(matches!(err, WsConnectError::GenesisMismatch));
+    /// What go's `tryConnect` makes of the answers a server can give
+    /// (`tools/dial-response-oracle`): the peer, the log line, whether the
+    /// address is held back, and the close frame the server gets.
+    #[tokio::test]
+    async fn answers_to_a_dial_as_in_go() {
+        let rows = &include_bytes!("../tests/fixtures/dial_response_go.jsonl.gz")[..];
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(rows), &mut text).unwrap();
+        let rows = text.lines().map(|l| serde_json::from_str(l).unwrap());
+        let checked = futures_util::future::join_all(rows.map(check_dial)).await;
+        assert!(checked.len() > 100);
+        let wrong: Vec<_> = checked.iter().flatten().map(String::as_str).collect();
+        assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
     }
 
-    #[test]
-    fn map_http_429_with_retry_after() {
-        use tokio_tungstenite::tungstenite::Error as TungError;
+    /// Dial a server that gives the answer of `row`; says what differs from go.
+    async fn check_dial(row: serde_json::Value) -> Option<String> {
+        const GENESIS: &str = "go-test-network-genesis";
+        let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+        let closes = row["close"] == true;
 
-        let response = http::Response::builder()
-            .status(429)
-            .header("Retry-After", "60")
-            .body(Some(b"too many requests".to_vec()))
-            .unwrap();
-        let err = map_tungstenite_error(TungError::Http(Box::new(response)));
-        match err {
-            WsConnectError::TooManyRequests { retry_after_secs } => {
-                assert_eq!(retry_after_secs, Some(60));
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = relay.local_addr().unwrap().to_string();
+        let phonebook = Phonebook::new(1, Duration::ZERO);
+        let role = crate::peer_role::RELAY_ROLE;
+        phonebook.replace_peer_list(std::slice::from_ref(&addr), "net", role);
+        let config = ConnectConfig {
+            genesis_id: GENESIS.to_string(),
+            node_random: 7,
+            our_identity_key: Some(SigningKey::from_bytes(&[7; 32])),
+            our_address: Some("testing".to_string()),
+            our_features: PeerFeatureFlags::COMPRESSED_PROPOSAL
+                .union(PeerFeatureFlags::COMPRESSED_VOTE_VPACK),
+            messages_of_interest: None,
+            ..ConnectConfig::default()
+        };
+
+        let answer = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            text(&row["answer"]),
+        )
+        .unwrap();
+        let head = row["head"].as_u64().unwrap_or(0) as usize;
+        let serve = async {
+            let (mut conn, _) = relay.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                conn.read_buf(&mut request).await.unwrap();
             }
-            other => panic!("expected TooManyRequests, got: {other:?}"),
+            let request = String::from_utf8(request).unwrap();
+            let mut lines = request.lines().filter_map(|l| l.split_once(": "));
+            let key = lines.find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"));
+            let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(
+                key.unwrap().1.as_bytes(),
+            );
+            let mut answer = replace(&answer, "{ACCEPT}", accept.as_bytes());
+            answer = replace(&answer, "{RANDOM}", b"7");
+            if head != 0 {
+                let end = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                answer = replace(&answer, "{PAD}", &vec![b'a'; head - end + "{PAD}".len()]);
+            }
+            conn.write_all(&answer).await.unwrap();
+            // Dropped, the connection is closed.
+            (accept, (!closes).then_some(conn))
+        };
+        let dial = try_connect_with_phonebook(&addr, &config, &phonebook);
+        let dial = tokio::time::timeout(Duration::from_secs(20), dial);
+        let ((accept, conn), dialed) = tokio::join!(serve, dial);
+        let Ok(dialed) = dialed else {
+            return Some(format!("{}: the dial hangs", row["name"]));
+        };
+
+        let mut wrong = Vec::new();
+        let mut same = |what: &str, got: String, want: String| {
+            if got != want {
+                wrong.push(format!("{} {what}: {got}, go: {want}", row["name"]));
+            }
+        };
+        let held_back = phonebook.get_addresses(1, role).is_empty();
+        let go_held_back = row["held_back"] == true;
+        same("held back", held_back.to_string(), go_held_back.to_string());
+        let go_peer = &row["peer"];
+        match dialed {
+            Ok(mut handle) => {
+                same(
+                    "peer",
+                    "yes".into(),
+                    if go_peer.is_null() { "no" } else { "yes" }.into(),
+                );
+                same(
+                    "version",
+                    handle.version().into(),
+                    text(&go_peer["version"]),
+                );
+                // The others only count with a table size of our own.
+                let features = go_peer["features"].as_u64().unwrap_or(0) & 3;
+                same(
+                    "features",
+                    handle.features().bits().to_string(),
+                    features.to_string(),
+                );
+                let first = text(&go_peer["first"]);
+                if !first.is_empty() {
+                    let got = tokio::time::timeout(Duration::from_secs(5), handle.recv()).await;
+                    let got = got.ok().flatten().map(|m| m.data).unwrap_or_default();
+                    same("message", String::from_utf8_lossy(&got).into(), first);
+                }
+                handle.close();
+            }
+            Err(e) => {
+                same(
+                    "peer",
+                    "no".into(),
+                    if go_peer.is_null() { "no" } else { "yes" }.into(),
+                );
+                let url = build_gossip_url(&addr, GENESIS).unwrap();
+                let (level, line) = failed_dial_line(&url, &e);
+                let line = line.replace(&addr, "ADDR").replace(&accept, "{ACCEPT}");
+                // go logs from the info level up here
+                let go = text(&row["log"][0]);
+                let (go_level, go_line) = go.split_once(": ").unwrap_or(("debug", ""));
+                let level = match level.as_str() {
+                    "WARN" => "warning".to_string(),
+                    level => level.to_ascii_lowercase(),
+                };
+                same("level", level, go_level.to_string());
+                if go_line.starts_with("ws connect(") {
+                    same("log", line, go_line.to_string());
+                }
+                if let Some(mut conn) = conn {
+                    let mut sent = Vec::new();
+                    // What the dialer left unread makes this a reset.
+                    let _ = conn.read_to_end(&mut sent).await;
+                    same("close frame", close_frame(&sent), text(&row["closed"]));
+                }
+            }
+        }
+        (!wrong.is_empty()).then(|| wrong.join("\n"))
+    }
+
+    fn replace(text: &[u8], what: &str, with: &[u8]) -> Vec<u8> {
+        match text.windows(what.len()).position(|w| w == what.as_bytes()) {
+            Some(at) => [&text[..at], with, &text[at + what.len()..]].concat(),
+            None => text.to_vec(),
         }
     }
 
-    #[test]
-    fn map_http_429_without_retry_after() {
-        use tokio_tungstenite::tungstenite::Error as TungError;
-
-        let response = http::Response::builder()
-            .status(429)
-            .body(Some(b"too many requests".to_vec()))
-            .unwrap();
-        let err = map_tungstenite_error(TungError::Http(Box::new(response)));
-        match err {
-            WsConnectError::TooManyRequests { retry_after_secs } => {
-                assert_eq!(retry_after_secs, None);
-            }
-            other => panic!("expected TooManyRequests, got: {other:?}"),
+    /// The code and text of a masked close frame.
+    fn close_frame(sent: &[u8]) -> String {
+        if sent.len() < 8 || sent[0] != 0x88 {
+            return String::new();
         }
+        let mask = sent[2..6].iter().cycle();
+        let text: Vec<u8> = sent[6..].iter().zip(mask).map(|(b, m)| b ^ m).collect();
+        let code = u16::from_be_bytes([text[0], text[1]]);
+        format!("{code} {}", String::from_utf8_lossy(&text[2..]))
     }
 
-    #[test]
-    fn map_http_508_to_self_loop() {
-        use tokio_tungstenite::tungstenite::Error as TungError;
-
-        let response = http::Response::builder()
-            .status(508)
-            .body(Some(b"loop detected".to_vec()))
-            .unwrap();
-        let err = map_tungstenite_error(TungError::Http(Box::new(response)));
-        assert!(matches!(err, WsConnectError::SelfLoop));
-    }
-
-    #[test]
-    fn map_http_500_to_http_status() {
-        use tokio_tungstenite::tungstenite::Error as TungError;
-
-        let response = http::Response::builder()
-            .status(500)
-            .body(Some(b"internal error".to_vec()))
-            .unwrap();
-        let err = map_tungstenite_error(TungError::Http(Box::new(response)));
-        match err {
-            WsConnectError::HttpStatus { status, body } => {
-                assert_eq!(status, 500);
-                assert!(body.contains("internal error"));
-            }
-            other => panic!("expected HttpStatus, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn map_http_empty_body() {
-        use tokio_tungstenite::tungstenite::Error as TungError;
-
-        let response = http::Response::builder()
-            .status(403)
-            .body(None::<Vec<u8>>)
-            .unwrap();
-        let err = map_tungstenite_error(TungError::Http(Box::new(response)));
-        match err {
-            WsConnectError::HttpStatus { status, body } => {
-                assert_eq!(status, 403);
-                assert!(body.is_empty());
-            }
-            other => panic!("expected HttpStatus, got: {other:?}"),
+    /// go's 45 seconds are for all of the dial: a server that says nothing, and
+    /// one whose refusal has a body that never ends.
+    #[tokio::test]
+    async fn a_dial_ends_at_its_deadline() {
+        for (answer, want) in [
+            (
+                "HTTP/1.1 101 Switching Protocols\r\n",
+                "connection timed out",
+            ),
+            (
+                "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 50\r\n\r\nmismatch",
+                "genesis mismatch (HTTP 412): mismatch",
+            ),
+        ] {
+            let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = relay.local_addr().unwrap().to_string();
+            let config = ConnectConfig {
+                genesis_id: "test".to_string(),
+                handshake_timeout: Duration::from_millis(300),
+                ..ConnectConfig::default()
+            };
+            let serve = async {
+                let (mut conn, _) = relay.accept().await.unwrap();
+                conn.write_all(answer.as_bytes()).await.unwrap();
+                conn
+            };
+            let (_conn, dialed) = tokio::join!(serve, try_connect(&addr, &config));
+            assert_eq!(dialed.err().unwrap().to_string(), want);
         }
     }
 
@@ -1174,234 +1126,6 @@ mod tests {
         let config = ConnectConfig::default();
         assert_eq!(config.max_header_bytes, 4096);
         assert_eq!(config.max_header_bytes, DEFAULT_MAX_HEADER_BYTES);
-    }
-
-    // -----------------------------------------------------------------------
-    // read_capped_response tests (ported from go's `TestMaxHeaderSize`,
-    // network/wsNetwork_test.go:4077 — adapted to exercise the raw-response
-    // reader `dial_with_header_cap` uses directly, rather than an inner
-    // `websocket.Dialer`'s own config knob, since neither
-    // `tokio-tungstenite` nor `tungstenite` expose one)
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn read_capped_response_passes_when_response_fits_under_default_cap() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        tokio::spawn(async move {
-            let (mut server, _) = listener.accept().await.unwrap();
-            server
-                .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n")
-                .await
-                .unwrap();
-        });
-
-        let mut client = TcpStream::connect(addr).await.unwrap();
-        let result = read_capped_response(&mut client, DEFAULT_MAX_HEADER_BYTES).await;
-        match result {
-            Ok((response, leftover)) => {
-                assert_eq!(response.status(), http::StatusCode::SWITCHING_PROTOCOLS);
-                assert!(leftover.is_empty());
-            }
-            Err(e) => panic!("expected cap check to pass: {e}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn read_capped_response_fails_when_response_exceeds_a_small_cap() {
-        // Mirrors go's `netA.wsMaxHeaderBytes = 128` case: a normal
-        // handshake response is well over 128 bytes and has no header
-        // terminator within that budget.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        tokio::spawn(async move {
-            let (mut server, _) = listener.accept().await.unwrap();
-            let mut body = String::from("HTTP/1.1 101 Switching Protocols\r\n");
-            for i in 0..20 {
-                body.push_str(&format!("X-Padding-{i}: 0123456789abcdef\r\n"));
-            }
-            body.push_str("\r\n");
-            server.write_all(body.as_bytes()).await.unwrap();
-        });
-
-        let mut client = TcpStream::connect(addr).await.unwrap();
-        let result = read_capped_response(&mut client, 128).await;
-        match result {
-            Err(WsConnectError::HeaderTooLarge { max }) => assert_eq!(max, 128),
-            other => panic!("expected HeaderTooLarge, got: {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn read_capped_response_preserves_bytes_read_past_the_terminator() {
-        // A single TCP segment commonly carries the handshake response
-        // *and* the start of the first WS frame together; those extra
-        // bytes must come back as `leftover`, not be silently dropped,
-        // since `dial_with_header_cap` feeds them to
-        // `WebSocketStream::from_partially_read` as the frame decoder's
-        // initial buffer.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        tokio::spawn(async move {
-            let (mut server, _) = listener.accept().await.unwrap();
-            let mut body =
-                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n".to_vec();
-            body.extend_from_slice(b"EXTRA-FRAME-BYTES");
-            server.write_all(&body).await.unwrap();
-        });
-
-        let mut client = TcpStream::connect(addr).await.unwrap();
-        let (_, leftover) = read_capped_response(&mut client, DEFAULT_MAX_HEADER_BYTES)
-            .await
-            .unwrap();
-        assert_eq!(leftover, b"EXTRA-FRAME-BYTES");
-    }
-
-    /// Go: `TestTryConnectEarlyWrite` (`network/wsNetwork_test.go:4125`) —
-    /// the exact off-by-one boundary go's test pins down: it computes the
-    /// real handshake response's precise byte count (`minValidHeaderSize`),
-    /// then asserts a cap one byte under that size rejects the connection
-    /// while a cap of exactly that size accepts it and a subsequent message
-    /// still flows. `read_capped_response`'s cap check
-    /// (`consumed > max_header_bytes`) is exercised here against a
-    /// byte-for-byte known response so the boundary is provable exactly,
-    /// rather than only against a cap known to be "small" or "large" as the
-    /// other tests in this group do — closing what the
-    /// `TestTryConnectEarlyWrite` parity row was `partial` on.
-    #[tokio::test]
-    async fn read_capped_response_boundary_matches_go_off_by_one() {
-        let response_head = b"HTTP/1.1 101 Switching Protocols\r\n\
-Upgrade: websocket\r\n\
-Connection: Upgrade\r\n\
-Sec-WebSocket-Accept: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-\r\n"
-            .to_vec();
-        let exact_size = response_head.len();
-        let trailing = b"POST-HANDSHAKE-MESSAGE-BYTES".to_vec();
-
-        // One byte under the exact response size: must fail with
-        // `HeaderTooLarge` reporting the configured cap, mirroring go's
-        // `netA.wsMaxHeaderBytes = minValidHeaderSize - 1` case.
-        {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let head = response_head.clone();
-            let tail = trailing.clone();
-            tokio::spawn(async move {
-                let (mut server, _) = listener.accept().await.unwrap();
-                let mut body = head;
-                body.extend_from_slice(&tail);
-                server.write_all(&body).await.unwrap();
-            });
-
-            let mut client = TcpStream::connect(addr).await.unwrap();
-            let result = read_capped_response(&mut client, exact_size - 1).await;
-            match result {
-                Err(WsConnectError::HeaderTooLarge { max }) => assert_eq!(max, exact_size - 1),
-                other => panic!(
-                    "expected HeaderTooLarge at cap {} (one byte under the real response size), got: {other:?}",
-                    exact_size - 1
-                ),
-            }
-        }
-
-        // Exactly the response size: must succeed, and the bytes that
-        // immediately follow the header terminator (standing in for the
-        // next real message, go's post-connect message-of-interest-count
-        // assertion) must come back intact as `leftover`, proving the
-        // connection is fully usable at the exact threshold rather than
-        // merely "not rejected".
-        {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let head = response_head.clone();
-            let tail = trailing.clone();
-            tokio::spawn(async move {
-                let (mut server, _) = listener.accept().await.unwrap();
-                let mut body = head;
-                body.extend_from_slice(&tail);
-                server.write_all(&body).await.unwrap();
-            });
-
-            let mut client = TcpStream::connect(addr).await.unwrap();
-            let (response, leftover) = read_capped_response(&mut client, exact_size)
-                .await
-                .unwrap_or_else(|e| {
-                    panic!("expected cap check to pass at exact size {exact_size}: {e}")
-                });
-            assert_eq!(response.status(), http::StatusCode::SWITCHING_PROTOCOLS);
-            assert_eq!(
-                leftover, trailing,
-                "post-header bytes must flow through unmolested at the exact-size boundary"
-            );
-        }
-    }
-
-    /// A non-upgrade response, padded well past any small header cap. Used
-    /// to distinguish "the size cap rejected this" (`HeaderTooLarge`) from
-    /// "tungstenite rejected the handshake for an unrelated reason" (e.g.
-    /// non-101 status) without needing to compute a valid
-    /// `Sec-WebSocket-Accept` (which would need a `sha1` dependency this
-    /// crate doesn't otherwise carry) for a genuinely successful handshake.
-    fn oversized_non_upgrade_response() -> String {
-        let mut resp = String::from("HTTP/1.1 400 Bad Request\r\n");
-        for i in 0..20 {
-            resp.push_str(&format!("X-Padding-{i}: 0123456789abcdef\r\n"));
-        }
-        resp.push_str("\r\n");
-        resp
-    }
-
-    #[tokio::test]
-    async fn header_size_cap_disabled_when_zero_lets_oversized_headers_through() {
-        // Mirrors go's `netA.wsMaxHeaderBytes = 0` case: setting the cap to
-        // 0 disables the check entirely, so a response whose headers would
-        // otherwise blow a small budget must reach tungstenite's own
-        // handshake parsing unmolested — driven through
-        // `dial_with_header_cap` end-to-end (not just
-        // `enforce_header_size_cap` in isolation) so the `max_header_bytes
-        // == 0` short-circuit in `dial_with_header_cap` itself is what's
-        // under test. The response is deliberately not a valid upgrade (a
-        // real one needs a `Sec-WebSocket-Accept` this test has no way to
-        // compute without a new dependency), so the dial still fails — the
-        // assertion is that it fails for a *different* reason than
-        // `HeaderTooLarge`, proving the cap itself was bypassed.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let server = tokio::spawn(async move {
-            let (mut server, _) = listener.accept().await.unwrap();
-            let mut req_buf = [0u8; 4096];
-            let _ = server.read(&mut req_buf).await.unwrap();
-            server
-                .write_all(oversized_non_upgrade_response().as_bytes())
-                .await
-                .unwrap();
-        });
-
-        let request = format!("ws://{addr}/v1/test-v1.0/gossip")
-            .into_client_request()
-            .unwrap();
-        let ws_config = WebSocketConfig::default();
-        let result = dial_with_header_cap(
-            request,
-            ws_config,
-            0,
-            crate::read_progress::MAX_MESSAGE_READ_DURATION,
-        )
-        .await;
-        assert!(
-            !matches!(result, Err(WsConnectError::HeaderTooLarge { .. })),
-            "max_header_bytes = 0 must disable the size cap, got: {result:?}"
-        );
-        assert!(
-            result.is_err(),
-            "a non-upgrade 400 response should still fail the handshake for another reason"
-        );
-        server.await.unwrap();
     }
 
     /// Issue #2651: a `wss://` dial follows the websocket frames above the TLS
@@ -1485,18 +1209,19 @@ Sec-WebSocket-Accept: dGhlIHNhbXBsZSBub25jZQ==\r\n\
         let max = Duration::from_millis(600);
         let (ws, _) = tokio::time::timeout(
             Duration::from_secs(10),
-            dial_with_connector(
+            dial(
                 request,
                 WebSocketConfig::default(),
                 4096,
                 max,
+                tokio::time::Instant::now() + DEFAULT_HANDSHAKE_TIMEOUT,
                 Some(connector),
             ),
         )
         .await
         .expect("wss dial timed out")
         .expect("wss dial");
-        let mut progress = ws.get_ref().progress().expect("a wss dial is followed");
+        let mut progress = ws.get_ref().progress();
         // the read loop: it consumes the first frame header and then waits for
         // the rest of the message, which never comes
         let (_sink, mut stream) = futures_util::StreamExt::split(ws);

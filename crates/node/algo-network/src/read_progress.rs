@@ -323,15 +323,12 @@ impl ProgressTap {
 /// module docs). Writes and everything else pass through untouched.
 pub struct ProgressIo<S> {
     io: S,
-    /// `None` when the stream is not followed.
-    tap: Option<ProgressTap>,
+    tap: ProgressTap,
 }
 
 impl<S> std::fmt::Debug for ProgressIo<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProgressIo")
-            .field("tracked", &self.tap.is_some())
-            .finish_non_exhaustive()
+        f.debug_struct("ProgressIo").finish_non_exhaustive()
     }
 }
 
@@ -344,7 +341,7 @@ impl<S> ProgressIo<S> {
 
     /// Attach `tap` to `io`.
     pub fn with_tap(io: S, tap: ProgressTap) -> Self {
-        Self { io, tap: Some(tap) }
+        Self { io, tap }
     }
 
     /// [`Self::new`] for a stream that has already delivered `read_ahead` (the
@@ -355,25 +352,19 @@ impl<S> ProgressIo<S> {
         Self::with_tap(io, tap)
     }
 
-    /// Pass `io` through without following it (a TLS stream's bytes are not
-    /// websocket frames).
-    pub fn untracked(io: S) -> Self {
-        Self { io, tap: None }
-    }
-
     /// The wrapped stream (e.g. to read the connection's peer address).
     pub fn get_ref(&self) -> &S {
         &self.io
     }
 
-    /// The handle the read loops wait on, or `None` for an untracked stream.
-    pub fn progress(&self) -> Option<ReadProgress> {
-        self.tap.as_ref().map(|tap| ReadProgress {
-            rx: tap.tx.subscribe(),
-            armed: tap.armed.clone(),
-            max_duration: tap.max_duration,
+    /// The handle the read loops wait on.
+    pub fn progress(&self) -> ReadProgress {
+        ReadProgress {
+            rx: self.tap.tx.subscribe(),
+            armed: self.tap.armed.clone(),
+            max_duration: self.tap.max_duration,
             resume_at: Instant::now(),
-        })
+        }
     }
 }
 
@@ -386,8 +377,8 @@ impl<S: AsyncRead + Unpin> AsyncRead for ProgressIo<S> {
         let this = self.get_mut();
         let before = buf.filled().len();
         let polled = Pin::new(&mut this.io).poll_read(cx, buf);
-        if let (Poll::Ready(Ok(())), Some(tap)) = (&polled, this.tap.as_mut()) {
-            tap.on_read(&buf.filled()[before..]);
+        if let Poll::Ready(Ok(())) = &polled {
+            this.tap.on_read(&buf.filled()[before..]);
         }
         polled
     }
@@ -539,7 +530,7 @@ mod tests {
     async fn deadline_passed_fires_only_for_a_stalled_message() {
         let (mut client, server) = tokio::io::duplex(1 << 16);
         let mut io = ProgressIo::new(server, MAX);
-        let mut progress = io.progress().unwrap();
+        let mut progress = io.progress();
         let bytes = frame(2, true, &[1u8; 100], false);
         let mut sink = vec![0u8; 1024];
 
@@ -600,7 +591,7 @@ mod tests {
     async fn time_the_loop_is_busy_does_not_count() {
         let (mut client, server) = tokio::io::duplex(1 << 16);
         let mut io = ProgressIo::new(server, MAX);
-        let mut progress = io.progress().unwrap();
+        let mut progress = io.progress();
         let bytes = frame(2, true, &[1u8; 100], false);
         let mut sink = vec![0u8; 1024];
 
@@ -623,7 +614,7 @@ mod tests {
     async fn control_frames_do_not_restart_the_clock() {
         let (mut client, server) = tokio::io::duplex(1 << 16);
         let mut io = ProgressIo::new(server, MAX);
-        let mut progress = io.progress().unwrap();
+        let mut progress = io.progress();
         let bytes = frame(2, false, &[1u8; 100], false);
         let mut sink = vec![0u8; 1024];
         let started = Instant::now();
