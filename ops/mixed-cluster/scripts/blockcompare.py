@@ -279,11 +279,13 @@ def summarize_records(records) -> dict:
         "total_txns": 0,
         "nodes_missing": {},
         "delta_rounds": 0,
+        "delta_errors": 0,
         "delta_mismatches": [],
     }
     for r in records:
         if r.get("kind") != "block_compare":
             continue
+        s["delta_errors"] += bool(r.get("delta_errors"))
         if "delta_match" in r:
             s["delta_rounds"] += 1
             if not r["delta_match"]:
@@ -375,6 +377,8 @@ def compare_deltas(rnd, fetch, nodes=NODES):
             raw[name] = fetch(port, rnd)
         except Exception as e:  # noqa: BLE001 - recorded, not swallowed
             errors[name] = str(e)[:120]
+            if name == RUST and isinstance(e, urllib.error.HTTPError):
+                raw[name] = None  # it answered, but not with a delta
     go = sorted(n for n, d in raw.items() if d is not None and n != RUST)
     rec = {"delta_go_nodes": len(go)}
     if errors:

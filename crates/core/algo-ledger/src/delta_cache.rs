@@ -43,7 +43,7 @@ use crate::state_delta::StateDelta;
 /// `/v2/deltas/{round}` several rounds behind the tip against a real
 /// go-algorand node with zero special configuration and gets a 200.
 /// algod-rust's `DeltaCache` has no equivalent lazy-commit-lag mechanism:
-/// it is a hard, fixed-size ceiling. Setting it to go's literal minimum
+/// it keeps no more rounds than this. Setting it to go's literal minimum
 /// (4) therefore evicts recent, still-relevant deltas that go's own
 /// reference behavior keeps -- a real functional regression on
 /// `/v2/deltas` and the historical-round box/kv lookup path, not a
@@ -54,8 +54,8 @@ use crate::state_delta::StateDelta;
 /// `set_delta_cache_window`'s doc comment.
 pub const DEFAULT_WINDOW_SIZE: usize = 320;
 
-/// The memory the deltas may take, about: the deltas of 320 rounds of full
-/// blocks would be several gigabytes.
+/// The memory the deltas may take, about. An account takes some 370 bytes, and
+/// a full block may change tens of thousands.
 pub const MAX_BYTES: usize = 256 << 20;
 
 /// go's default `MaxAcctLookback`.
@@ -111,10 +111,11 @@ impl DeltaCache {
         self.evict_before((round + 1).saturating_sub(self.window_size as u64));
         let keep = (round + 1).saturating_sub(self.min_rounds as u64);
         while self.bytes > self.max_bytes {
-            match self.cache.first_key_value() {
-                Some((&oldest, _)) if oldest < keep => self.evict_before(oldest + 1),
-                _ => break,
-            }
+            let Some(oldest) = self.cache.first_entry().filter(|e| *e.key() < keep) else {
+                break;
+            };
+            self.min_round = self.min_round.max(oldest.key() + 1);
+            self.bytes -= oldest.remove().1;
         }
     }
 
@@ -299,5 +300,13 @@ mod tests {
         assert_eq!(kept(&cache), [10, 11]);
         cache.advance(12);
         assert_eq!(kept(&cache), [11]);
+
+        // A round from before the window goes first.
+        assert_eq!(cache.min_round(), 11);
+        cache.insert(3, delta_with_box(50_000));
+        assert_eq!(kept(&cache), [3, 11]);
+        cache.insert(12, delta_with_box(10));
+        assert_eq!(kept(&cache), [11, 12]);
+        assert_eq!(cache.min_round(), 11);
     }
 }

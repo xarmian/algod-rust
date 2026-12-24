@@ -195,6 +195,12 @@ class CompareRoundTest(unittest.TestCase):
             self.assertTrue(rec["delta_diff"])
             self.assertEqual(bc.exit_code(s), 2)
 
+    def test_an_error_of_the_rust_node_is_a_missing_delta(self):
+        error = bc.urllib.error.HTTPError("u", 500, "failed", None, None)
+        rec, s = self.deltas({1: pack({"a": 1}), 2: None, 3: None, 4: error})
+        self.assertEqual(rec["delta_mismatch_nodes"], ["rust-node-4"])
+        self.assertEqual((s["delta_errors"], bc.exit_code(s)), (1, 2))
+
     def test_no_state_delta_of_go_proves_nothing(self):
         for of in ({4: pack({})}, {1: OSError("down"), 4: pack({})}, {1: pack({}), 4: OSError("down")}):
             rec, s = self.deltas(of)

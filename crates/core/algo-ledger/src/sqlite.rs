@@ -2321,9 +2321,10 @@ pub struct SqliteLedger {
     /// [`Self::online_history_forget_before`] (issue #2697).
     max_acct_lookback: u64,
     /// In-memory rolling window of recent [`crate::state_delta::StateDelta`]s,
-    /// keyed by round. Populated by [`Self::apply_block_caching_delta`] (used
-    /// by the live sync driver in `bin/algod-rust`) and served by the REST API
-    /// adapter's `get_state_delta_for_round`. Window size defaults to
+    /// keyed by round. Every applied block leaves its delta here
+    /// ([`Self::apply_added_block`], [`Self::apply_block_caching_delta`]); the
+    /// REST API adapter's `get_state_delta_for_round` serves them, and boxes of
+    /// a past round are found with them. Window size defaults to
     /// [`crate::delta_cache::DEFAULT_WINDOW_SIZE`] (320 rounds -- issue
     /// #755 investigated go-algorand's `config.Local.MaxAcctLookback`
     /// default of 4 as a replacement and found it unsafe: go's field is a

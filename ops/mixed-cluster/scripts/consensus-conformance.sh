@@ -476,8 +476,8 @@ if rw:
                      ','.join(str(r) for r in rw['mismatch_rounds'][:10]))))
     bad = [d['round'] for d in b['delta_mismatches']]
     rows.append(('state_deltas_identical', 'pass' if b['delta_rounds'] and not bad else 'fail',
-                 '{} rounds compared with a go node{}'.format(
-                     b['delta_rounds'], ', different at {}'.format(bad[:10]) if bad else '')))
+                 '{} rounds compared with a go node, {} with a failed request{}'.format(
+                     b['delta_rounds'], b['delta_errors'], ', different at {}'.format(bad[:10]) if bad else '')))
     rows.append(('rich_workload', 'pass' if rw['ok'] else 'fail',
                  'steps={} confirmed={} rejected={} divergences={} types={} inner={} box_refs={}'.format(
                      wk['steps'], wk['confirmed'], wk['rejected'], wk['divergences'],

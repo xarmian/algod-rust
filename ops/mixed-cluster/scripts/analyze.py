@@ -714,7 +714,7 @@ def rich_workload_check(workload_records, bc_records, require_types=("pay", "axf
         "blockcompare": {k: bc[k] for k in (
             "rounds_compared", "rounds_with_txns", "rounds_non_payment", "total_txns", "txn_types",
             "inner_txn_txns", "box_ref_txns", "close_txns", "degraded_rounds", "incomplete_rounds",
-            "nodes_missing", "delta_rounds", "delta_mismatches")},
+            "nodes_missing", "delta_rounds", "delta_errors", "delta_mismatches")},
         "mismatch_rounds": [m["round"] for m in bc["mismatches"]],
         "workload": {
             "steps": len(steps),
