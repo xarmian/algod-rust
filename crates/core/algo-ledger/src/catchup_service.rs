@@ -569,7 +569,7 @@ struct FetchPolicy {
 impl Default for FetchPolicy {
     fn default() -> Self {
         Self {
-            no_block_threshold: 5,
+            no_block_threshold: CatchupService::NO_BLOCK_THRESHOLD,
             no_block_backoff: Duration::from_millis(100),
             spawner: WorkerSpawner(Arc::new(|builder, body| builder.spawn(body))),
             follow_latest: false,
@@ -2579,29 +2579,26 @@ impl CatchupService {
         exit_reason
     }
 
-    /// Base delay between retry attempts (doubles with each attempt,
-    /// capped at [`Self::MAX_RETRY_DELAY`]).
-    const RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
+    /// go's `catchupRetryLimit` (`catchup/service.go:47`): how many requests a
+    /// pass makes for one round.
+    const CATCHUP_RETRY_LIMIT: u32 = 500;
 
-    /// Maximum delay between retry attempts (cap for exponential backoff).
-    const MAX_RETRY_DELAY: Duration = Duration::from_secs(10);
+    /// go's `errNoBlockForRoundThreshold` (`catchup/service.go:280`), and the
+    /// pause of `fetchRound` after a peer's "no block" answers above it.
+    const NO_BLOCK_THRESHOLD: u32 = 5;
+    const CERT_NO_BLOCK_PAUSE: Duration = Duration::from_millis(50);
 
-    /// Process a single pending unmatched certificate.
+    /// Fetch the block of a certificate that agreement holds: go's `syncCert` /
+    /// `fetchRound` (`catchup/service.go`, issue #2948).
     ///
-    /// Mirrors Go's `syncCert` / `fetchRound`:
-    /// 1. Check if the ledger already has the block for this round.
-    /// 2. If not, fetch it from the network (with retries).
-    /// 3. Validate the fetched block's digest against the certificate.
-    /// 4. Commit it to the ledger via `ensure_block`.
-    ///
-    /// Unlike an unconditionally-bounded retry loop, this mirrors Go's
-    /// `fetchRound` (`for s.ledger.LastRound() < cert.Round`): it keeps
-    /// retrying until the block is committed (by any path), shutdown is
-    /// signaled, *or* [`Self::CATCHUP_RETRY_LIMIT`] attempts have been made
-    /// — go's `catchupRetryLimit` (`catchup/service.go:47`), which exists
-    /// specifically so a round that genuinely has no block available
-    /// anywhere eventually gives up (with one log line) instead of
-    /// retrying, and logging, forever.
+    /// Asks the peers, one request at a time through one peer selector, until
+    /// the ledger has the round by any path or the service stops: "there is no
+    /// exit condition on too many retries as per the function contract". The
+    /// block's hash must be the certificate's, and its contents match its
+    /// header; anything else ranks the peer down and the next one is asked, at
+    /// once. Without a peer the network is asked for new connections. A peer
+    /// that keeps answering "no block" slows the requests down, and in the end
+    /// gets a fresh selector, so that the peers are ranked anew.
     fn sync_cert(
         pending: &PendingUnmatchedCertificate,
         ledger: &Arc<dyn CatchupLedger>,
@@ -2609,356 +2606,115 @@ impl CatchupService {
         shutdown_rx: &Receiver<()>,
         fork_count: &Arc<AtomicU64>,
     ) -> SyncExitReason {
-        Self::sync_cert_with_retry_limit(
-            pending,
-            ledger,
-            fetcher,
-            shutdown_rx,
-            fork_count,
-            Self::CATCHUP_RETRY_LIMIT,
-        )
-    }
-
-    /// Go's `catchupRetryLimit` (`catchup/service.go:47`): "this should be
-    /// at least the number of relays". Bounds [`Self::sync_cert`]'s retry
-    /// loop so a round with no block available anywhere eventually gives up
-    /// with a single log line instead of retrying (and logging) forever.
-    const CATCHUP_RETRY_LIMIT: u32 = 500;
-
-    /// [`Self::sync_cert`]'s actual implementation, parameterized on the
-    /// retry-attempt cap so tests can pin exhaustion behavior without
-    /// waiting through 500 real backoff delays.
-    fn sync_cert_with_retry_limit(
-        pending: &PendingUnmatchedCertificate,
-        ledger: &Arc<dyn CatchupLedger>,
-        fetcher: &Arc<dyn BlockFetcher>,
-        shutdown_rx: &Receiver<()>,
-        fork_count: &Arc<AtomicU64>,
-        retry_limit: u32,
-    ) -> SyncExitReason {
         let cert = &pending.cert;
-        let target_round = cert.round;
-
-        debug!(
-            round = %target_round,
-            "catchup service: processing certificate for round"
-        );
-
-        // Guard: bail out if the round requires a protocol version that
-        // this node does not support. Mirrors Go's
-        // `if s.roundIsNotSupported(cert.Round) { return }` check at the
-        // top of `fetchRound` in `catchup/service.go`.
-        if ledger.round_is_not_supported(target_round) {
-            info!(
-                round = %target_round,
-                "catchup service: round requires unsupported protocol version, skipping"
-            );
+        let round = cert.round;
+        // go: `if s.roundIsNotSupported(cert.Round) { return }`
+        if ledger.round_is_not_supported(round) {
+            info!("catchup service: round {round} requires an unsupported protocol, skipping");
             return SyncExitReason::Unsupported;
         }
 
-        // Retry loop: mirrors Go's `for s.ledger.LastRound() < cert.Round`.
-        // Continues until the ledger has the block, shutdown is signaled,
-        // the retry limit is exceeded, or the block is successfully
-        // fetched and committed.
-        let mut attempt: u32 = 0;
+        // go: `ps := createPeerSelector(s.net)`, `peerErrors := map[network.Peer]int{}`
+        let selector = || {
+            fetcher
+                .pass_fetcher()
+                .unwrap_or_else(|| Arc::clone(fetcher))
+        };
+        let mut peers = selector();
+        let mut no_block: HashMap<Option<String>, u32> = HashMap::new();
+        // go: `for s.ledger.LastRound() < cert.Round`
         loop {
-            // Check if the ledger already has this block (committed by
-            // agreement or a previous iteration of this loop).
-            // next_round = last_committed + 1, so if next_round > target
-            // the block is already committed.
-            let next_now = ledger.next_round();
-            if next_now.0 > target_round.0 {
-                debug!(
-                    round = %target_round,
-                    next_round = %next_now,
-                    "catchup service: ledger already has block, skipping"
-                );
+            let next_round = ledger.next_round();
+            if next_round > round {
+                debug!("catchup service: the ledger has block {round}");
                 return SyncExitReason::Done;
             }
-
-            // Check for shutdown before attempting a fetch.
             if shutdown_rx.try_recv().is_ok() {
-                debug!(
-                    round = %target_round,
-                    "catchup service: shutdown received during sync_cert"
-                );
                 return SyncExitReason::Stopping;
             }
-
             // Issue #1677: a certificate for the round the ledger is stalled
             // on (it deterministically fails to apply) must not re-fetch and
             // re-apply it on every gossip of that certificate; wait out the
             // same exponential backoff as the periodic path.
             if Self::cert_sync_gated(
-                ledger.apply_stall_retry_in(next_now),
+                ledger.apply_stall_retry_in(next_round),
                 ledger.apply_stall_failed_digest(),
                 cert.proposal.block_digest,
             ) {
-                debug!(
-                    round = %target_round,
-                    "catchup service: stalled on an invalid block, skipping certificate-driven fetch"
-                );
+                debug!("catchup service: stalled on an invalid block {round}, not fetching it");
                 return SyncExitReason::Done;
             }
 
-            attempt = attempt.saturating_add(1);
-
-            // Stop retrying after a while. Mirrors go's
-            // `if i > catchupRetryLimit { ... return errFetchRetryLimit }`
-            // (`catchup/service.go`'s `fetchAndWrite`) — this is the
-            // certificate-driven path's analog, since a certificate that
-            // agreement already committed to means the round must
-            // eventually be applied, so this only fires for a genuinely
-            // unfetchable round (or a test exercising the bound directly).
-            if attempt > retry_limit {
-                warn!(
-                    round = %target_round,
-                    attempts = attempt - 1,
-                    retry_limit = retry_limit,
-                    "catchup service: certificate-driven fetch exceeded retry limit, giving up"
-                );
-                return SyncExitReason::NoBlock;
-            }
-
-            match fetcher.fetch_block(target_round) {
-                Ok(fetched) => {
-                    let raw_payset_blobs = fetched.raw_payset_blobs;
-                    let block = fetched.block;
-
-                    // Validate round match.
-                    if block.round != target_round {
-                        warn!(
-                            expected_round = %target_round,
-                            fetched_round = %block.round,
-                            attempt = attempt,
-                            "catchup service: fetched block round mismatch, retrying"
-                        );
-                        let delay = Self::backoff_with_jitter(attempt);
-                        if shutdown_rx.recv_timeout(delay).is_ok() {
-                            debug!(
-                                round = %target_round,
-                                "catchup service: shutdown received during backoff"
-                            );
-                            return SyncExitReason::Stopping;
-                        }
-                        continue;
-                    }
-
-                    // Validate that the fetched block's digest matches the
-                    // certificate's proposal digest.
-                    //
-                    // Mirrors Go's `block.Hash() == blockHash` check in
-                    // fetchRound (catchup/service.go). The block hash is
-                    // SHA512/256("BH" || canonical_encode(block_header)),
-                    // matching Go's `bookkeeping.BlockHash`.
-                    let block_digest = algo_codec::compute_block_digest(&block);
-                    let cert_digest = cert.proposal.block_digest;
-                    if block_digest != cert_digest {
-                        warn!(
-                            round = %target_round,
-                            attempt = attempt,
-                            block_digest = ?block_digest,
-                            cert_digest = ?cert_digest,
-                            "catchup service: fetched block digest does not match certificate, retrying"
-                        );
-
-                        // Fork detection: mirrors Go's fetchRound failsafe
-                        // (catchup/service.go lines 819-839).
-                        //
-                        // If the fetched response included a certificate, and
-                        // that certificate is for the same round but claims to
-                        // authenticate a *different* block (i.e. the fetched
-                        // block), this indicates a network fork — two valid
-                        // certificates exist for different blocks in the same
-                        // round.
-                        //
-                        // We perform a lightweight "claims to authenticate"
-                        // check (round + digest match) rather than full quorum
-                        // verification, since full authentication requires a
-                        // LedgerReader which is not available through the
-                        // CatchupLedger trait.
-                        //
-                        // TODO(fork-auth): Go's implementation (catchup/service.go ~line 822)
-                        // calls `fetchedCert.Authenticate(*block, s.ledger, verifier)` which
-                        // performs full quorum verification before raising a fork alarm. Our
-                        // current lightweight digest comparison could produce false positives
-                        // if a malicious peer sends a fabricated certificate. We should
-                        // eventually perform full certificate authentication (signature +
-                        // quorum check) here to prevent false fork alarms from untrusted peers.
-                        if let Some(ref fetched_cert) = fetched.cert {
-                            let fetched_cert_digest = fetched_cert.proposal.block_digest;
-                            if fetched_cert.round == cert.round
-                                && fetched_cert_digest != cert_digest
-                                && fetched_cert_digest == block_digest
-                            {
-                                // Increment the fork detection counter so callers
-                                // can observe fork events programmatically.
-                                fork_count.fetch_add(1, Ordering::SeqCst);
-
-                                error!(
-                                    round = %target_round,
-                                    agreement_digest = ?cert_digest,
-                                    fetched_digest = ?fetched_cert_digest,
-                                    fork_count = fork_count.load(Ordering::SeqCst),
-                                    "FORK DETECTED: two certificates authenticate \
-                                     different blocks for the same round. \
-                                     Agreement cert digest={:?}, \
-                                     fetched cert digest={:?}, \
-                                     round={}",
-                                    cert_digest, fetched_cert_digest, target_round,
-                                );
-
-                                // TODO(fork-response): Future work for fork detection response:
-                                // - Expose a metrics counter (e.g. Prometheus gauge) for fork events
-                                // - Integrate with an alerting system (e.g. webhook, PagerDuty)
-                                // - Add an optional configurable halt mechanism that stops the node
-                                //   on fork detection, similar to Go's `logging.Base().EventWithDetails()`
-                                //   which can trigger external monitoring
-                            }
-                        }
-
-                        // A malicious or wrong peer returned a bad block.
-                        // Retry with a different peer (the fetcher may rotate).
-                        let delay = Self::backoff_with_jitter(attempt);
-                        // Use recv_timeout so shutdown can interrupt the wait.
-                        if shutdown_rx.recv_timeout(delay).is_ok() {
-                            debug!(
-                                round = %target_round,
-                                "catchup service: shutdown received during backoff"
-                            );
-                            return SyncExitReason::Stopping;
-                        }
-                        continue;
-                    }
-
-                    // Validate that the block body matches header commitments.
-                    // Mirrors Go's `block.ContentsMatchHeader()` check in
-                    // fetchRound (catchup/service.go). The block hash only
-                    // authenticates the header; this ensures the transactions
-                    // are consistent with it.
-                    match algo_validate::contents_match_header(&block, raw_payset_blobs.as_deref())
-                    {
-                        Ok(true) => { /* commitments match, proceed */ }
-                        Ok(false) => {
-                            warn!(
-                                round = %target_round,
-                                attempt = attempt,
-                                "catchup service: block contents do not match header commitments, retrying"
-                            );
-                            let delay = Self::backoff_with_jitter(attempt);
-                            if shutdown_rx.recv_timeout(delay).is_ok() {
-                                debug!(
-                                    round = %target_round,
-                                    "catchup service: shutdown received during backoff"
-                                );
-                                return SyncExitReason::Stopping;
-                            }
-                            continue;
-                        }
-                        Err(reason) => {
-                            // An Err means the protocol version is empty or
-                            // unsupported — a deterministic failure that won't
-                            // resolve on retry. Abort instead of looping forever.
-                            warn!(
-                                round = %target_round,
-                                attempt = attempt,
-                                error = %reason,
-                                "catchup service: cannot verify block contents (fatal), aborting"
-                            );
-                            return SyncExitReason::NoBlock;
-                        }
-                    }
-
-                    // Commit the block to the ledger.
-                    // EnsureBlock is idempotent — if the block was already
-                    // committed by normal agreement between fetch and now,
-                    // this is a harmless no-op.
-                    debug!(
-                        round = %target_round,
-                        "catchup service: committing fetched block to ledger"
-                    );
-                    ledger.ensure_block(&block, cert);
-
-                    info!(
-                        round = %target_round,
-                        "catchup service: successfully fetched and committed block"
-                    );
-                    return SyncExitReason::Done;
-                }
+            let (result, peer) = peers.fetch_block_attempt(round);
+            let fetched = match result.and_then(|b| Self::check_rounds(b, round)) {
+                Ok(fetched) => fetched,
                 Err(FetchError::NoPeersAvailable) => {
-                    // go `fetchRound` (`catchup/service.go:804-816`): no peer
-                    // to ask, so ask the network for new ones and try again,
-                    // with no pause (issue #2729).
-                    debug!(
-                        round = %target_round,
-                        "catchup service: no peer for the certificate's block, requesting connections"
-                    );
+                    // go `fetchRound` (`catchup/service.go:804-816`): with no
+                    // pause (issue #2729).
+                    debug!("catchup service: no peer for block {round}, requesting connections");
                     fetcher.request_connect_outgoing(true);
+                    continue;
                 }
                 Err(e) => {
-                    // Mirror Go's pattern: NoBlockForRound is a normal
-                    // condition during catchup (the peer simply doesn't
-                    // have it yet), so log at trace/debug level and use a
-                    // shorter backoff.  Other errors are unexpected and
-                    // warrant warning-level logging.
-                    let delay = match &e {
-                        FetchError::NoBlockForRound { .. } => {
-                            trace!(
-                                round = %target_round,
-                                attempt = attempt,
-                                "catchup service: block not yet available, will retry"
-                            );
-                            // Use base delay without exponential backoff —
-                            // the block may appear momentarily.
-                            Self::RETRY_BASE_DELAY
+                    let mut verdict = FetchVerdict::Failed;
+                    if matches!(e, FetchError::NoBlockForRound { .. }) {
+                        verdict = FetchVerdict::NoBlock;
+                        // The peer may not have written the block yet.
+                        let count = no_block.entry(peer).or_insert(0);
+                        if *count > Self::NO_BLOCK_THRESHOLD
+                            && shutdown_rx.recv_timeout(Self::CERT_NO_BLOCK_PAUSE).is_ok()
+                        {
+                            return SyncExitReason::Stopping;
                         }
-                        FetchError::NetworkError(_)
-                        | FetchError::Timeout
-                        | FetchError::NoPeersAvailable => {
-                            warn!(
-                                round = %target_round,
-                                attempt = attempt,
-                                error = %e,
-                                "catchup service: failed to fetch block, will retry"
-                            );
-                            Self::backoff_with_jitter(attempt)
+                        if *count > Self::NO_BLOCK_THRESHOLD * 10 {
+                            // One of a few peers may be ranked so low that the
+                            // others, without the block, are always asked.
+                            peers = selector();
                         }
-                    };
-                    // Use recv_timeout so shutdown can interrupt the wait.
-                    if shutdown_rx.recv_timeout(delay).is_ok() {
-                        debug!(
-                            round = %target_round,
-                            "catchup service: shutdown received during backoff"
-                        );
-                        return SyncExitReason::Stopping;
+                        *count += 1;
                     }
+                    warn!("catchup service: could not fetch block {round}: {e}");
+                    peers.report_fetched(round, verdict);
+                    continue;
+                }
+            };
+
+            let digest = algo_codec::compute_block_digest(&fetched.block);
+            let wanted = cert.proposal.block_digest;
+            if digest == wanted
+                && matches!(
+                    algo_validate::contents_match_header(
+                        &fetched.block,
+                        fetched.raw_payset_blobs.as_deref()
+                    ),
+                    Ok(true)
+                )
+            {
+                ledger.ensure_block(&fetched.block, cert);
+                info!("catchup service: fetched block {round} of a certificate");
+                return SyncExitReason::Done;
+            }
+            warn!(
+                "catchup service: a peer gave us a bad or wrong block for round {round}: \
+                 fetched hash {digest}, want hash {wanted}"
+            );
+            peers.report_fetched(round, FetchVerdict::Invalid);
+
+            // go's failsafe: a valid certificate for another block is a fork.
+            if let Some(other) = &fetched.cert {
+                if other.proposal.block_digest != wanted
+                    && ledger.authenticate_block(&fetched.block, other).is_ok()
+                {
+                    fork_count.fetch_add(1, Ordering::SeqCst);
+                    error!(
+                        "!!!!!!!!!! FORK DETECTED !!!!!!!!!!! round {round}: agreement has a \
+                         certificate for block {wanted}, and a peer gave us a valid certificate \
+                         for a different block, {digest}. Certificate from agreement: {cert:?}. \
+                         Certificate from the peer: {other:?}"
+                    );
                 }
             }
         }
-    }
-
-    /// Compute an exponential backoff delay with jitter, capped at
-    /// [`Self::MAX_RETRY_DELAY`].
-    ///
-    /// The jitter is derived from the current timestamp to avoid adding a
-    /// `rand` dependency to this crate. It adds ±50% variation to the base
-    /// exponential delay, preventing thundering-herd effects when multiple
-    /// nodes retry simultaneously.
-    fn backoff_with_jitter(attempt: u32) -> Duration {
-        let base = Self::RETRY_BASE_DELAY * 2u32.saturating_pow(attempt.saturating_sub(1));
-        let base = std::cmp::min(base, Self::MAX_RETRY_DELAY);
-
-        // Lightweight jitter: use the low bits of the current timestamp
-        // (nanoseconds) to add ±50% variation.
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .subsec_nanos();
-        // Map nanos to [0.5, 1.5) multiplier: 0.5 + (nanos % 1000) / 1000.0
-        let jitter_frac = 0.5 + (nanos % 1000) as f64 / 1000.0;
-        let jittered_millis = (base.as_millis() as f64 * jitter_frac) as u64;
-
-        Duration::from_millis(jittered_millis)
     }
 }
 
@@ -4038,9 +3794,11 @@ mod tests {
         assert_eq!(fetcher.count(), 2);
     }
 
-    /// Records certificate-path fetches (`P`) and mesh requests (`R`).
+    /// Records certificate-path fetches (`P`) and mesh requests (`R`); stops
+    /// the service at the third request.
     struct NoPeerMeshFetcher {
         events: std::sync::Mutex<String>,
+        stop: crossbeam_channel::Sender<()>,
     }
 
     impl BlockFetcher for NoPeerMeshFetcher {
@@ -4051,7 +3809,11 @@ mod tests {
 
         fn request_connect_outgoing(&self, replace: bool) {
             assert!(replace, "go asks with replace = true (service.go:814)");
-            self.events.lock().unwrap().push('R');
+            let mut events = self.events.lock().unwrap();
+            events.push('R');
+            if events.len() == 6 {
+                self.stop.send(()).unwrap();
+            }
         }
     }
 
@@ -4059,21 +3821,21 @@ mod tests {
     /// has none, then tries again (`catchup/service.go:804-816`).
     #[test]
     fn a_certificate_fetch_with_no_peer_asks_for_a_mesh_pass() {
+        let (stop, shutdown_rx) = crossbeam_channel::bounded(1);
         let fetcher = Arc::new(NoPeerMeshFetcher {
             events: std::sync::Mutex::new(String::new()),
+            stop,
         });
         let fetcher_dyn: Arc<dyn BlockFetcher> = fetcher.clone();
         let ledger: Arc<dyn CatchupLedger> = Arc::new(MockCatchupLedger::new(Round(0)));
-        let fork_count = Arc::new(AtomicU64::new(0));
-        let shutdown_rx = never_shutdown();
-        let _ = CatchupService::sync_cert_with_retry_limit(
+        let exit = CatchupService::sync_cert(
             &make_pending_cert(5),
             &ledger,
             &fetcher_dyn,
             &shutdown_rx,
-            &fork_count,
-            3,
+            &Arc::new(AtomicU64::new(0)),
         );
+        assert_eq!(exit, SyncExitReason::Stopping);
         assert_eq!(fetcher.events.lock().unwrap().as_str(), "PRPRPR");
     }
 
@@ -4283,7 +4045,7 @@ mod tests {
             if round == self.cert_round {
                 return Ok(FetchedBlockCert {
                     block: self.cert_block.clone(),
-                    cert: None,
+                    cert: Some(own_cert(&self.cert_block)),
                     raw_payset_blobs: None,
                 });
             }
@@ -4670,10 +4432,15 @@ mod tests {
             self.fetch_count.fetch_add(1, Ordering::SeqCst);
             Ok(FetchedBlockCert {
                 block: self.block.clone(),
-                cert: None,
+                cert: Some(own_cert(&self.block)),
                 raw_payset_blobs: None,
             })
         }
+    }
+
+    /// A certificate that names `block`, as peers send it along.
+    fn own_cert(block: &Block) -> Certificate {
+        make_cert_with_digest(block.round.0, algo_codec::compute_block_digest(block))
     }
 
     /// Helper to make a certificate with a specific block digest.
@@ -4819,7 +4586,7 @@ mod tests {
             } else {
                 Ok(FetchedBlockCert {
                     block: self.block.clone(),
-                    cert: None,
+                    cert: Some(own_cert(&self.block)),
                     raw_payset_blobs: None,
                 })
             }
@@ -4926,145 +4693,48 @@ mod tests {
         }
     }
 
+    /// go's failsafe in `fetchRound`: a fork is reported for a certificate that
+    /// authenticates another block of the round, and only for that (issue
+    /// #2948): any peer can send a certificate that merely names its block.
     #[test]
-    fn fork_detection_fires_on_digest_mismatch_with_cert() {
-        // Simulate a fork: the agreement cert expects digest A, but the
-        // fetcher returns a block with digest B and a fetched cert that
-        // also claims digest B. The fork detection code should execute
-        // without panicking, log the alarm, and continue retrying.
-        let block = Block {
-            round: Round(1),
-            ..Default::default()
-        };
-        let block_digest = algo_codec::compute_block_digest(&block);
-
-        // The agreement cert has a *different* digest (not matching the block).
-        let agreement_digest = algo_types::Digest([0xff; 32]);
-        assert_ne!(
-            block_digest, agreement_digest,
-            "test setup: digests must differ to trigger fork detection"
-        );
-
-        // The fetched cert claims to authenticate the fetched block.
-        let fetched_cert = make_cert_with_digest(1, block_digest);
-
-        let (tx, rx) = crossbeam_channel::bounded::<PendingUnmatchedCertificate>(1);
-        let ledger: Arc<dyn CatchupLedger> = Arc::new(MockCatchupLedger::new(Round(0)));
-
-        let fetcher = Arc::new(ForkDetectionBlockFetcher::new(block, fetched_cert));
-        let fetcher_ref: Arc<dyn BlockFetcher> = Arc::clone(&fetcher) as Arc<dyn BlockFetcher>;
-
-        let mut svc = CatchupService::start(rx, ledger, fetcher_ref);
-
-        // Send a cert with the "wrong" (agreement) digest.
-        tx.send(make_pending_cert_with_digest(1, agreement_digest))
-            .unwrap();
-
-        // Poll until the fork counter itself has been incremented, rather
-        // than polling on `fetch_count` (incremented at the *start* of
-        // `fetch_block`, well before the digest comparison and fork_count
-        // increment later in the service's retry loop) and then
-        // immediately asserting on `fork_count`. Polling on fetch_count
-        // races the very increment the assertion below depends on: under
-        // scheduling contention (e.g. full-workspace parallel test runs)
-        // poll_until can observe fetch_count >= 1 and return before the
-        // service has gotten around to incrementing fork_count, causing
-        // the assertion to fail spuriously (see issue #905).
-        poll_until(
-            || svc.fork_count() >= 1,
-            Duration::from_millis(50),
-            Duration::from_secs(5),
-            "fork_count should have been incremented after digest mismatch with cert",
-        );
-
-        // Verify that the fork counter was incremented.
-        assert!(
-            svc.fork_count() >= 1,
-            "fork_count should be >= 1 after fork detection, got {}",
+    fn a_fork_is_reported_only_for_a_certificate_that_authenticates_the_block() {
+        let block = make_valid_empty_block(1);
+        let agreement = algo_types::Digest([0xaa; 32]);
+        let forks = |fetched_cert: Certificate, authenticates: bool| {
+            let inner = MockCatchupLedger::new(Round(0));
+            let ledger: Arc<dyn CatchupLedger> = if authenticates {
+                Arc::new(PermissiveCatchupLedger { inner })
+            } else {
+                Arc::new(inner)
+            };
+            let fetcher = Arc::new(ForkDetectionBlockFetcher::new(block.clone(), fetched_cert));
+            let fetcher_dyn: Arc<dyn BlockFetcher> = fetcher.clone();
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            // Certificates are fetched for with the periodic sync off, too.
+            let config = CatchupConfig {
+                parallel_blocks: 0,
+                ..CatchupConfig::default()
+            };
+            let mut svc = CatchupService::start_with_config(rx, ledger, fetcher_dyn, config);
+            tx.send(make_pending_cert_with_digest(1, agreement))
+                .unwrap();
+            poll_until(
+                || fetcher.fetch_count() >= 3,
+                Duration::from_millis(5),
+                Duration::from_secs(10),
+                "a wrong block is fetched again",
+            );
+            svc.stop();
             svc.fork_count()
-        );
-
-        // The service should still be alive (fork detection logs but
-        // does not panic or halt, matching Go's behavior).
-        svc.stop();
-    }
-
-    #[test]
-    fn no_fork_detection_without_fetched_cert() {
-        // When the fetcher returns a block with wrong digest but no
-        // certificate, the fork detection path should NOT fire (no cert
-        // to compare). The service should retry normally.
-        let block = Block {
-            round: Round(1),
-            ..Default::default()
         };
-
-        let wrong_digest = algo_types::Digest([0xff; 32]);
-
-        let (tx, rx) = crossbeam_channel::bounded::<PendingUnmatchedCertificate>(1);
-        let ledger: Arc<dyn CatchupLedger> = Arc::new(MockCatchupLedger::new(Round(0)));
-
-        // DigestMatchingBlockFetcher returns cert: None.
-        let fetcher = Arc::new(DigestMatchingBlockFetcher::new(block));
-        let fetcher_ref: Arc<dyn BlockFetcher> = Arc::clone(&fetcher) as Arc<dyn BlockFetcher>;
-
-        let mut svc = CatchupService::start(rx, ledger, fetcher_ref);
-
-        tx.send(make_pending_cert_with_digest(1, wrong_digest))
-            .unwrap();
-
-        // Poll until the fetcher has retried at least twice (digest
-        // mismatch), rather than using a fixed sleep.
-        let fetcher_poll = Arc::clone(&fetcher);
-        poll_until(
-            move || fetcher_poll.fetch_count() >= 2,
-            Duration::from_millis(50),
-            Duration::from_secs(5),
-            "fetcher should retry on digest mismatch",
+        let own = make_cert_with_digest(1, algo_codec::compute_block_digest(&block));
+        assert!(forks(own.clone(), true) >= 2, "two valid certificates");
+        assert_eq!(forks(own, false), 0, "the peer's certificate is no proof");
+        assert_eq!(
+            forks(make_cert_with_digest(1, agreement), true),
+            0,
+            "agreement's own certificate next to a wrong block"
         );
-
-        svc.stop();
-    }
-
-    #[test]
-    fn no_fork_when_fetched_cert_matches_agreement() {
-        // When the fetched cert has the SAME digest as the agreement
-        // cert (but the block has a different digest), this is NOT a
-        // fork — just a bad block from a peer. Fork detection should
-        // not fire.
-        let block = Block {
-            round: Round(1),
-            ..Default::default()
-        };
-
-        let agreement_digest = algo_types::Digest([0xaa; 32]);
-
-        // The fetched cert has the SAME digest as agreement (not the block's).
-        let fetched_cert = make_cert_with_digest(1, agreement_digest);
-
-        let (tx, rx) = crossbeam_channel::bounded::<PendingUnmatchedCertificate>(1);
-        let ledger: Arc<dyn CatchupLedger> = Arc::new(MockCatchupLedger::new(Round(0)));
-
-        let fetcher = Arc::new(ForkDetectionBlockFetcher::new(block, fetched_cert));
-        let fetcher_ref: Arc<dyn BlockFetcher> = Arc::clone(&fetcher) as Arc<dyn BlockFetcher>;
-
-        let mut svc = CatchupService::start(rx, ledger, fetcher_ref);
-
-        tx.send(make_pending_cert_with_digest(1, agreement_digest))
-            .unwrap();
-
-        // Poll until the fetcher has been called at least once. It will
-        // retry because the block digest won't match agreement_digest,
-        // but no fork alarm should fire.
-        let fetcher_poll = Arc::clone(&fetcher);
-        poll_until(
-            move || fetcher_poll.fetch_count() >= 1,
-            Duration::from_millis(50),
-            Duration::from_secs(5),
-            "fetcher should have been called at least once",
-        );
-
-        svc.stop();
     }
 
     // -- ConcurrencyTrackingFetcher: records how many fetches overlap --
@@ -7258,42 +6928,91 @@ mod tests {
         );
     }
 
-    /// Row 3: port of go's `TestServiceNoBlockForRound`
-    /// (`catchup/service_test.go`). Go bounds `fetchAndWrite`'s retry loop
-    /// at `catchupRetryLimit = 500` specifically so a round that genuinely
-    /// has no block available anywhere eventually gives up (one log line)
-    /// instead of retrying forever. This exercises
-    /// `sync_cert_with_retry_limit` with a small limit so the exhaustion
-    /// path itself — not just the existence of a cap — is proven, without
-    /// waiting through hundreds of real backoff delays.
+    /// Counts the "no block" answers it gives; new selectors too.
+    struct NeverHasIt {
+        calls: AtomicU64,
+        selectors: AtomicU64,
+    }
+
+    impl BlockFetcher for Arc<NeverHasIt> {
+        fn fetch_block(&self, round: Round) -> Result<FetchedBlockCert, FetchError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(FetchError::NoBlockForRound { round })
+        }
+        fn pass_fetcher(&self) -> Option<Arc<dyn BlockFetcher>> {
+            self.selectors.fetch_add(1, Ordering::SeqCst);
+            Some(Arc::new(Arc::clone(self)))
+        }
+    }
+
+    fn never_has_it() -> (Arc<NeverHasIt>, Arc<dyn BlockFetcher>) {
+        let f = Arc::new(NeverHasIt {
+            calls: AtomicU64::new(0),
+            selectors: AtomicU64::new(0),
+        });
+        (Arc::clone(&f), Arc::new(f))
+    }
+
+    /// Port of go's `TestServiceNoBlockForRound`: a `sync()` against one peer
+    /// that has blocks 1 to 11 asks it for the missing round a few times, far
+    /// below `catchupRetryLimit`.
     #[test]
-    fn sync_cert_gives_up_after_retry_limit_exceeded() {
-        // Always fails — this round genuinely has no block anywhere.
-        let unused_block = make_valid_empty_block(0);
-        let fetcher = Arc::new(CountingFailFetcher::new(unused_block, u64::MAX));
+    fn a_pass_gives_up_soon_on_a_round_no_peer_has() {
+        let ledger: Arc<dyn CatchupLedger> = Arc::new(PermissiveCatchupLedger {
+            inner: MockCatchupLedger::new(Round(0)),
+        });
+        let fetcher = Arc::new(BoundedBlockFetcher {
+            up_to: 11,
+            calls: AtomicU64::new(0),
+        });
         let fetcher_dyn: Arc<dyn BlockFetcher> = fetcher.clone();
+        let exit = CatchupService::sync_range(&ledger, &fetcher_dyn, &never_shutdown(), 8);
+        assert_eq!(exit, SyncExitReason::NoBlock);
+        assert_eq!(ledger.next_round(), Round(12));
+        let calls = fetcher.calls.load(Ordering::SeqCst);
+        assert!(
+            calls < u64::from(CatchupService::CATCHUP_RETRY_LIMIT) / 4,
+            "{calls} requests"
+        );
+    }
+
+    /// A certificate's block is asked for until the service stops (go: "there
+    /// is no exit condition on too many retries as per the function
+    /// contract"): without a pause for a peer's first six "no block" answers,
+    /// then every 50 ms, and with a new selector after each one past the 51st
+    /// (issue #2948).
+    #[test]
+    fn a_certificate_fetch_slows_down_but_never_gives_up() {
+        let (fetcher, fetcher_dyn) = never_has_it();
         let ledger: Arc<dyn CatchupLedger> = Arc::new(MockCatchupLedger::new(Round(0)));
-        let fork_count = Arc::new(AtomicU64::new(0));
-        let shutdown_rx = never_shutdown();
-
-        let exit = CatchupService::sync_cert_with_retry_limit(
-            &make_pending_cert(5),
-            &ledger,
-            &fetcher_dyn,
-            &shutdown_rx,
-            &fork_count,
-            3,
+        let (stop, shutdown_rx) = crossbeam_channel::bounded(1);
+        let started = std::time::Instant::now();
+        let service = thread::spawn(move || {
+            CatchupService::sync_cert(
+                &make_pending_cert(1),
+                &ledger,
+                &fetcher_dyn,
+                &shutdown_rx,
+                &Arc::new(AtomicU64::new(0)),
+            )
+        });
+        let calls = || fetcher.calls.load(Ordering::SeqCst);
+        poll_until(
+            || calls() >= 60,
+            Duration::from_millis(5),
+            Duration::from_secs(60),
+            "60 requests",
         );
-
-        assert_eq!(
-            exit,
-            SyncExitReason::NoBlock,
-            "must give up with a typed exit reason once the retry limit is exceeded"
-        );
-        assert_eq!(
-            fetcher.total_calls(),
-            3,
-            "should attempt exactly retry_limit fetches before giving up, not fewer or more"
+        // The 7th to the 59th answer were followed by a pause.
+        assert!(started.elapsed() >= Duration::from_millis(53 * 50));
+        stop.send(()).unwrap();
+        let exit = finishes_within(Duration::from_secs(5), move || service.join().unwrap());
+        assert_eq!(exit, SyncExitReason::Stopping);
+        // One to begin with, one more after each answer from the 52nd on.
+        let (calls, selectors) = (calls(), fetcher.selectors.load(Ordering::SeqCst));
+        assert!(
+            (calls - 51..=calls - 50).contains(&selectors),
+            "{selectors} selectors for {calls} requests"
         );
     }
 
