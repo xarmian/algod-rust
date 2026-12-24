@@ -163,6 +163,7 @@ fn open_resource_ledger(
         // Issue #2148: undo data of the last rounds, so simulate serves a
         // past `Request.Round` as go does back to its `dbRound`.
         ledger.set_undo_window(algo_ledger::undo_journal::NODE_UNDO_WINDOW_ROUNDS);
+        crate::commands::participate::trace_group_deltas(&mut ledger, cfg);
         ledger
     })
     .map_err(|e| anyhow::anyhow!("{e}"))
@@ -637,11 +638,11 @@ async fn run_start(
     if dev_mode {
         let pool = Arc::new(TransactionPool::new(
             crate::commands::participate::pool_config_from_local(&file_config),
-            Arc::new(PoolLedgerAdapter::with_verified_txn_cache_size(
-                ledger.clone(),
-                file_config.verified_transcations_cache_size.max(0) as usize,
-            )) as Arc<dyn algo_pool::traits::PoolLedger>,
+            Arc::new(PoolLedgerAdapter::for_node(ledger.clone(), &file_config))
+                as Arc<dyn algo_pool::traits::PoolLedger>,
         ));
+        // go's pool has its evaluator from the start.
+        pool.ensure_evaluator_primed();
         node_interface = node_interface.with_pool(pool).with_dev_mode();
         info!("dev mode enabled — each submitted transaction group produces a block");
     }

@@ -43,6 +43,7 @@ use crate::catchpoint::verify::{encode_mixed_map, encode_msgpack_uint};
 use crate::lease::LeaseTable;
 use crate::rewards::{normalized_online_balance, REWARD_UNITS};
 use crate::store_trait::{LedgerStore, VoterAgreementData};
+use crate::txn_group_delta_tracer::{GroupDeltaTracer, TracedEval};
 
 /// Compute the normalized online balance for an account and convert to i64
 /// for SQLite storage. Panics if the result does not fit in i64.
@@ -2333,7 +2334,8 @@ pub struct SqliteLedger {
     /// [`Self::set_delta_cache_window`], which applies
     /// `config.Local.MaxAcctLookback` as a *floor* on top of this default,
     /// matching go's own "minimum" framing -- never below it. The cache is
-    /// in-memory only -- it does not survive a restart, matching Go.
+    /// in-memory only. go evaluates the last blocks again when it starts, so
+    /// it has their deltas after a restart (issue #2959).
     /// PLAN-36 TASK-128.
     delta_cache: crate::delta_cache::DeltaCache,
 
@@ -2341,7 +2343,7 @@ pub struct SqliteLedger {
     /// `GET /v2/deltas/txn/group/...` endpoints (TASK-257). `None` by default,
     /// matching go-algorand's opt-in `TxnGroupDeltaTracer`; when absent the
     /// endpoints report 501. Enabled via [`Self::enable_group_delta_tracer`].
-    group_delta_tracer: Option<crate::txn_group_delta_tracer::TxnGroupDeltaTracer>,
+    group_delta_tracer: Option<GroupDeltaTracer>,
 
     /// The chain is a go `devmode` chain: its blocks are assembled without
     /// agreement (`AssembleDevModeBlock`), so they never carry a proposer and
@@ -4322,13 +4324,16 @@ impl SqliteLedger {
         Some((results, more_data))
     }
 
-    /// Enable per-transaction-group delta tracking with the given lookback
-    /// window, so the `GET /v2/deltas/txn/group/...` endpoints serve data
-    /// instead of 501. Opt-in, matching go-algorand's configured tracer.
+    /// Keep the deltas of each transaction group for `lookback` rounds, for the
+    /// `GET /v2/deltas/txn/group/...` endpoints: go's `EnableTxnEvalTracer`.
     pub fn enable_group_delta_tracer(&mut self, lookback: u64) {
-        self.group_delta_tracer = Some(crate::txn_group_delta_tracer::TxnGroupDeltaTracer::new(
-            lookback,
-        ));
+        self.group_delta_tracer = Some(GroupDeltaTracer::new(lookback));
+    }
+
+    /// The tracer of [`Self::enable_group_delta_tracer`], for what evaluates
+    /// blocks on top of this ledger.
+    pub fn group_delta_tracer(&self) -> Option<&GroupDeltaTracer> {
+        self.group_delta_tracer.as_ref()
     }
 
     /// Mark this ledger as following a go `devmode` chain, whose blocks carry
@@ -4355,7 +4360,7 @@ impl SqliteLedger {
     ) -> Option<crate::state_delta::StateDeltaSubset> {
         self.group_delta_tracer
             .as_ref()
-            .and_then(|t| t.get_delta_for_id(id).cloned())
+            .and_then(|t| t.lock().get_delta_for_id(id).cloned())
     }
 
     /// All per-group deltas (with their IDs) for a round, if the round is
@@ -4367,7 +4372,25 @@ impl SqliteLedger {
     ) -> Option<Vec<crate::txn_group_delta_tracer::TxnGroupDelta>> {
         self.group_delta_tracer
             .as_ref()
-            .and_then(|t| t.get_deltas_for_round(round).map(|g| g.to_vec()))
+            .and_then(|t| t.lock().get_deltas_for_round(round).map(|g| g.to_vec()))
+    }
+
+    fn traced_eval(&self, block: &algo_types::Block) -> Option<TracedEval> {
+        let tracer = self.group_delta_tracer.clone()?;
+        Some(TracedEval::of_block(tracer, block))
+    }
+
+    /// go's `AddBlock` as far as the state goes: `block` is applied
+    /// ([`crate::apply::apply_block_executing_app_calls_for`]) and traced.
+    pub(crate) fn apply_added_block(&mut self, block: &algo_types::Block) -> Result<(), AlgoError> {
+        // No payout check on a go devmode chain (issues #1803, #2105).
+        let check_payouts = !self.devmode_chain;
+        match self.traced_eval(block) {
+            Some(mut eval) => {
+                crate::apply::apply_block_traced(self, block, check_payouts, &mut eval)
+            }
+            None => crate::apply::apply_block_executing_app_calls_for(self, block, check_payouts),
+        }
     }
 
     /// Apply `block`, keeping its state delta, and that of each of its groups if
@@ -4376,7 +4399,7 @@ impl SqliteLedger {
         &mut self,
         block: &algo_types::Block,
     ) -> Result<(), AlgoError> {
-        let mut groups = self.group_delta_tracer.take();
+        let mut groups = self.traced_eval(block);
         // What a block of no application calls writes, its apply data says.
         let mode = match groups.is_some() || block_has_app_call(block) {
             true => crate::apply::ApplyMode::Execute,
@@ -4391,7 +4414,6 @@ impl SqliteLedger {
             check_payouts,
             groups.as_mut(),
         );
-        self.group_delta_tracer = groups;
         self.cache_state_delta(block.round.0, delta?);
         Ok(())
     }
@@ -5391,7 +5413,7 @@ impl SqliteLedger {
         }
     }
 
-    /// Drop the delta-cache / group-tracer entries of rounds above
+    /// Drop the delta-cache entries of rounds above
     /// `committed_round`: they belong to a block that never committed and must
     /// not be served (nor shadow a different block retried at the same round).
     /// `committed_round` is the ledger's committed round, so a cached round
@@ -5404,9 +5426,6 @@ impl SqliteLedger {
     /// same ones, so no entry is ever served that would otherwise have been.
     fn discard_uncommitted_deltas(&mut self, committed_round: u64) {
         self.delta_cache.remove_after(committed_round);
-        if let Some(t) = self.group_delta_tracer.as_mut() {
-            t.remove_after(committed_round);
-        }
     }
 
     /// Run the SQL ROLLBACK (test builds can inject a failure that leaves the
@@ -17950,7 +17969,7 @@ mod tests {
     }
 
     #[test]
-    fn rollback_discards_group_deltas_of_the_uncommitted_round() {
+    fn a_rollback_keeps_the_group_deltas_of_the_round_as_in_go() {
         let mut l = crate::apply::pool_fixtures::funded_sqlite_ledger();
         l.enable_group_delta_tracer(8);
         l.begin_block().unwrap();
@@ -17958,7 +17977,7 @@ mod tests {
         assert!(l.delta_cache.get(1).is_some());
         l.rollback_block().unwrap();
         assert!(l.delta_cache.get(1).is_none());
-        assert!(!l.group_delta_tracer.as_ref().unwrap().has_round(1));
+        assert!(l.group_delta_tracer().unwrap().lock().has_round(1));
     }
 
     #[test]

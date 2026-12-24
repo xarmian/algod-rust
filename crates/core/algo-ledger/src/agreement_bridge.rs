@@ -337,6 +337,7 @@ impl AgreementLedgerBridge {
         hdr_data: &[u8],
         blk_data: &[u8],
         cert_bytes: &[u8],
+        validated: bool,
     ) -> Result<(), CommitFailure> {
         // Begin a transaction so that block storage and state application
         // are atomic. If begin_block fails (e.g., already in a transaction),
@@ -417,11 +418,16 @@ impl AgreementLedgerBridge {
             // AVM programs in its own context (issue #1815); the scope only
             // collects what the apply publishes and the store timers.
             let scope = crate::follow_timing::FollowScope::begin();
-            // A go devmode chain's blocks have no proposer, so no payout
-            // check (see `apply_block_executing_app_calls_for`, issue #2105).
-            let check_payouts = !ledger.is_devmode_chain();
-            let applied =
-                crate::apply::apply_block_executing_app_calls_for(ledger, block, check_payouts);
+            // go does not evaluate a validated block again, so that its tracer
+            // of group deltas keeps what the validations left it.
+            let applied = if validated {
+                // A go devmode chain's blocks have no proposer, so no payout
+                // check (see `apply_block_executing_app_calls_for`, issue #2105).
+                let check_payouts = !ledger.is_devmode_chain();
+                crate::apply::apply_block_executing_app_calls_for(ledger, block, check_payouts)
+            } else {
+                ledger.apply_added_block(block)
+            };
             let timing = crate::follow_timing::follow_timing();
             let (avm, stages) = scope.finish();
             if let Some(avm) = avm {
@@ -808,8 +814,10 @@ impl LedgerReader for AgreementLedgerBridge {
     }
 }
 
-impl LedgerWriter for AgreementLedgerBridge {
-    fn ensure_block(&self, block: &algo_types::Block, cert: &Certificate) {
+impl AgreementLedgerBridge {
+    /// Writes the block unless the ledger has it, `validated` as go's
+    /// `EnsureValidatedBlock` does.
+    fn write_block(&self, block: &algo_types::Block, cert: &Certificate, validated: bool) {
         // Retry loop mirrors Go's `EnsureBlock` in `data/ledger.go`:
         //
         //   for l.LastRound() < round {
@@ -916,6 +924,7 @@ impl LedgerWriter for AgreementLedgerBridge {
                 &hdr_data,
                 &blk_data,
                 &cert_bytes,
+                validated,
             ) {
                 Ok(()) => {
                     if commit_started.elapsed() > Duration::from_secs(1) {
@@ -1038,9 +1047,15 @@ impl LedgerWriter for AgreementLedgerBridge {
             }
         }
     }
+}
+
+impl LedgerWriter for AgreementLedgerBridge {
+    fn ensure_block(&self, block: &algo_types::Block, cert: &Certificate) {
+        self.write_block(block, cert, false);
+    }
 
     fn ensure_validated_block(&self, vb: &dyn algo_agreement::ValidatedBlock, cert: &Certificate) {
-        self.ensure_block(vb.block(), cert);
+        self.write_block(vb.block(), cert, true);
     }
 
     fn ensure_digest(&self, cert: &Certificate, verifier: &AsyncVoteVerifier) {

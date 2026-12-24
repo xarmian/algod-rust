@@ -34,6 +34,8 @@ use algo_types::{
     Round,
 };
 
+use crate::round_delta::{of_group, RoundSoFar};
+use crate::state_delta::StateDelta;
 use crate::store_trait::{BoxPage, LedgerStore};
 
 /// First-touch (pre-mutation) values recorded during one wrapped block
@@ -89,6 +91,16 @@ pub(crate) enum ResourceHalf {
     AppLocalState,
 }
 
+impl ResourceHalf {
+    /// The halves of what this is one of.
+    pub fn both(self) -> [Self; 2] {
+        match self {
+            Self::AssetParams | Self::AssetHolding => [Self::AssetParams, Self::AssetHolding],
+            Self::AppParams | Self::AppLocalState => [Self::AppParams, Self::AppLocalState],
+        }
+    }
+}
+
 impl ResourceTouches {
     /// The resources written.
     pub fn resources(&self) -> impl Iterator<Item = Resource> + '_ {
@@ -120,6 +132,17 @@ pub(crate) struct RecordingStore<'a, L: LedgerStore> {
     /// Set by [`Self::with_cross_type_base`]: the simulator's generate-only
     /// cross-type check (go `roundCowBase.noteMiss`, issue #2606).
     cross: Option<CrossTypeWatch>,
+    /// Set by [`Self::of_group`].
+    undone: Option<Undone<'a>>,
+}
+
+/// The delta of what the last restored snapshot undid, and of all before it.
+struct Undone<'a> {
+    round: &'a RoundSoFar,
+    /// While a program runs, the delta before it.
+    before_program: Option<StateDelta>,
+    /// With the number of writes that were left.
+    delta: Option<(StateDelta, usize)>,
 }
 
 /// State of go's `roundCowBase.watchCrossType` / `crossTypeHit` for a store
@@ -140,7 +163,30 @@ impl<'a, L: LedgerStore> RecordingStore<'a, L> {
             inner,
             touches: ResourceTouches::default(),
             cross: None,
+            undone: None,
         }
+    }
+
+    /// For the next group of `round`, which may be refused
+    /// ([`Self::into_touches_and_undone`]).
+    pub fn of_group(inner: &'a mut L, round: &'a RoundSoFar) -> Self {
+        Self {
+            undone: Some(Undone {
+                round,
+                before_program: None,
+                delta: None,
+            }),
+            ..Self::new(inner)
+        }
+    }
+
+    /// The writes recorded, and the delta of the group as it was when the
+    /// transaction that failed was undone: go drops the group then as it is.
+    pub fn into_touches_and_undone(self) -> (ResourceTouches, Option<StateDelta>) {
+        let undone = self.undone.and_then(|undone| undone.delta);
+        // An earlier transaction undid a program, and what failed is after that.
+        let last = undone.filter(|(_, writes)| *writes == self.touches.writes.len());
+        (self.touches, last.map(|(delta, _)| delta))
     }
 
     /// Wrap `inner` for one simulated transaction: `touches` carries what the
@@ -160,12 +206,19 @@ impl<'a, L: LedgerStore> RecordingStore<'a, L> {
                 watching: std::cell::Cell::new(false),
                 hit: std::cell::RefCell::new(None),
             }),
+            undone: None,
         }
     }
 
     /// The writes recorded so far, to carry into the next transaction's store.
     pub fn into_touches(self) -> ResourceTouches {
         self.touches
+    }
+
+    /// The delta as it is, if a refused group is to be recorded.
+    fn delta_of_group(&self) -> Option<StateDelta> {
+        let mut round = self.undone.as_ref()?.round.of(&self.touches);
+        Some(of_group(&*self.inner, &self.touches, &mut round))
     }
 
     /// go `noteMiss`: a read of `addr`'s `id` as one type found nothing and
@@ -674,7 +727,27 @@ impl<L: LedgerStore> LedgerStore for RecordingStore<'_, L> {
         (inner, self.touches.writes.len())
     }
 
+    fn program_starts(&mut self) {
+        let now = self.delta_of_group();
+        if let Some(undone) = &mut self.undone {
+            undone.before_program = now;
+        }
+    }
+
+    fn program_passed(&mut self) {
+        if let Some(undone) = &mut self.undone {
+            undone.before_program = None;
+            // Of a clear state program inside it.
+            undone.delta = None;
+        }
+    }
+
     fn restore_snapshot(&mut self, (snapshot, writes): Self::Snapshot) {
+        let now = self.delta_of_group();
+        if let Some(undone) = &mut self.undone {
+            // go drops what the program did before it drops the group.
+            undone.delta = undone.before_program.clone().or(now).map(|d| (d, writes));
+        }
         self.inner.restore_snapshot(snapshot);
         self.touches.writes.truncate(writes);
     }

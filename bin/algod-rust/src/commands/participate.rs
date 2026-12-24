@@ -37,6 +37,7 @@ use algo_ledger::catchpoint::{get_catchpoint_stream, CatchpointError};
 use algo_ledger::participation::{restore_participation, ParticipationStore, RestoreError};
 use algo_ledger::store_trait::LedgerStore;
 use algo_ledger::LedgerValidator;
+use algo_ledger::TracedEval;
 use algo_ledger::{
     make_genesis_block, parse_genesis_json, populate_store, seed_account_totals_from_genesis,
     AgreementKeyManagerBridge, AgreementLedgerBridge, BlockFetcher, CatchupService, FetchError,
@@ -2018,6 +2019,8 @@ struct SimpleBlockEvaluator {
     /// per-group results the proposed block is assembled from. `None` =
     /// stateless/overlay checks only (unit tests with a fake snapshot).
     exec: Option<ExecState>,
+    /// Records the deltas of the groups, if the node keeps them.
+    traced: Option<TracedEval>,
 }
 
 /// The text go reports for a failed apply, without algod-rust category
@@ -4011,6 +4014,7 @@ impl SimpleBlockEvaluator {
             &exec.template,
             stibs,
             Some(txids),
+            None,
         );
         let st = base.stats();
         let poisoned = base.is_poisoned();
@@ -4091,6 +4095,7 @@ impl SimpleBlockEvaluator {
             &exec.template,
             stibs,
             Some(txids.to_vec()),
+            self.traced.as_mut(),
         );
         let st = base.stats();
         let poisoned = base.is_poisoned();
@@ -4323,6 +4328,47 @@ impl SimpleBlockEvaluator {
 }
 
 impl SimpleBlockEvaluator {
+    /// [`Self::admit_group`], where a node that keeps the deltas of groups also
+    /// gets that of a group a check refused before the evaluation: go has no
+    /// such checks.
+    fn admit_traced(
+        &mut self,
+        txgroup: &[algo_types::SignedTransaction],
+        verified: bool,
+    ) -> Result<(), algo_error::AlgoError> {
+        let before = self.traced.as_ref().map(TracedEval::groups);
+        let admitted = self.admit_group(txgroup, verified);
+        if admitted.is_err() && self.traced.as_ref().map(TracedEval::groups) == before {
+            self.trace_refused(txgroup);
+        }
+        admitted
+    }
+
+    fn trace_refused(&mut self, txgroup: &[algo_types::SignedTransaction]) {
+        let rule = self.genesis_rule();
+        let mut stibs = txgroup.to_vec();
+        stibs.iter_mut().for_each(|stib| rule.strip(stib));
+        let (Some(exec), Some(traced)) = (self.exec.as_mut(), self.traced.as_mut()) else {
+            return;
+        };
+        // go does not evaluate those that are of no group or too large.
+        let max = self.consensus_params.max_tx_group_size;
+        if txgroup.is_empty() || txgroup.len() > max || exec.incomplete {
+            return;
+        }
+        let round = exec.overlay.base_round();
+        let base = algo_ledger::locked_base::LockedBase::new(&self.ledger, round);
+        // The verdict is there already.
+        let _ = algo_ledger::proposal_eval::evaluate_group_discarding(
+            &base,
+            &mut exec.overlay,
+            &exec.template,
+            &stibs,
+            None,
+            Some(traced),
+        );
+    }
+
     /// Both forms of `transaction_group`: a `verified` group is not verified
     /// again (see [`Self::validate_group_stateless_inner`]).
     fn admit_group(
@@ -4972,14 +5018,14 @@ impl algo_pool::traits::BlockEvaluator for SimpleBlockEvaluator {
         &mut self,
         txgroup: &[algo_types::SignedTransaction],
     ) -> Result<(), algo_error::AlgoError> {
-        self.admit_group(txgroup, false)
+        self.admit_traced(txgroup, false)
     }
 
     fn transaction_group_verified(
         &mut self,
         txgroup: &[algo_types::SignedTransaction],
     ) -> Result<(), algo_error::AlgoError> {
-        self.admit_group(txgroup, true)
+        self.admit_traced(txgroup, true)
     }
 
     fn verification_header(&self) -> algo_pool::traits::VerificationHeader {
@@ -5209,6 +5255,9 @@ impl algo_pool::traits::BlockEvaluator for SimpleBlockEvaluator {
         algo_validate::payset_commit(&block, None)
             .map_err(|message| algo_error::AlgoError::Eval { message })?
             .store(&mut block);
+        if let Some(traced) = self.traced.as_mut() {
+            traced.generated(&block);
+        }
         Ok(block)
     }
 
@@ -5371,6 +5420,9 @@ pub(crate) struct PoolLedgerAdapter {
     /// `VerifiedTransactionCache` shared between the tx handler and the
     /// block evaluator (`node/node.go`'s `MakeFull`).
     verified_txn_cache: Arc<algo_validate::VerifiedTransactionCache>,
+    /// `EnableDeveloperAPI`: go's pool then has a tracer of its own, and the
+    /// ledger's does not see the pending block.
+    developer_api: bool,
 }
 
 /// Cache sizing mirrors go's default (`config.go`'s
@@ -5501,6 +5553,16 @@ impl PoolLedgerAdapter {
             hdr_cache: Mutex::new(None),
             max_txn_life_cache: Mutex::new(None),
             verified_txn_cache: Arc::new(algo_validate::VerifiedTransactionCache::new(cache_size)),
+            developer_api: false,
+        }
+    }
+
+    /// The adapter of a node with this configuration.
+    pub(crate) fn for_node(ledger: Arc<Mutex<SqliteLedger>>, cfg: &algo_config::Local) -> Self {
+        let cache_size = cfg.verified_transcations_cache_size.max(0) as usize;
+        Self {
+            developer_api: cfg.enable_developer_api,
+            ..Self::with_verified_txn_cache_size(ledger, cache_size)
         }
     }
 }
@@ -5623,7 +5685,21 @@ impl algo_pool::traits::PoolLedger for PoolLedgerAdapter {
         max_txn_bytes_per_block: usize,
     ) -> Result<Box<dyn algo_pool::traits::BlockEvaluator>, algo_error::AlgoError> {
         self.start_simple_evaluator(hdr, payset_hint, max_txn_bytes_per_block)
-            .map(|e| Box::new(e) as Box<dyn algo_pool::traits::BlockEvaluator>)
+            .map(|mut e| {
+                if !self.developer_api {
+                    self.trace(&mut e);
+                }
+                Box::new(e) as Box<dyn algo_pool::traits::BlockEvaluator>
+            })
+    }
+
+    fn start_empty_evaluator(
+        &self,
+        hdr: algo_types::BlockHeader,
+    ) -> Result<Box<dyn algo_pool::traits::BlockEvaluator>, algo_error::AlgoError> {
+        let mut evaluator = self.start_simple_evaluator(hdr, 0, 0)?;
+        self.trace(&mut evaluator);
+        Ok(Box::new(evaluator))
     }
 
     fn state_proof_verification_context(
@@ -5635,6 +5711,24 @@ impl algo_pool::traits::PoolLedger for PoolLedgerAdapter {
 }
 
 impl PoolLedgerAdapter {
+    /// Lets the ledger's tracer of group deltas, if any, follow `evaluator`.
+    fn trace(&self, evaluator: &mut SimpleBlockEvaluator) {
+        let tracer = self.ledger.lock().ok();
+        let Some(tracer) = tracer.and_then(|l| l.group_delta_tracer().cloned()) else {
+            return;
+        };
+        // go's `MakeBlock`: the others are there once a block is made.
+        let mut block = algo_types::Block {
+            txn_counter: 0,
+            state_proof_tracking: None,
+            ..header_block(&evaluator.hdr)
+        };
+        if let Ok(commitments) = algo_validate::payset_commit(&block, None) {
+            commitments.store(&mut block);
+        }
+        evaluator.traced = Some(TracedEval::of_pending(tracer, &block));
+    }
+
     /// The concrete evaluator behind `PoolLedger::start_evaluator`.
     fn start_simple_evaluator(
         &self,
@@ -5766,6 +5860,7 @@ impl PoolLedgerAdapter {
             fees_collected: 0,
             verified_txn_cache: Some(self.verified_txn_cache.clone()),
             exec: Some(exec),
+            traced: None,
         })
     }
 
@@ -6283,6 +6378,14 @@ pub(crate) fn migrate_cold_data_files(
     Ok(())
 }
 
+/// go's `OpenLedger`: with `EnableTxnEvalTracer` the ledger has a tracer that
+/// keeps the deltas of transaction groups for `MaxAcctLookback` rounds.
+pub(crate) fn trace_group_deltas(ledger: &mut SqliteLedger, cfg: &algo_config::Local) {
+    if cfg.enable_txn_eval_tracer {
+        ledger.enable_group_delta_tracer(cfg.max_acct_lookback);
+    }
+}
+
 /// Open the participate node's ledger and apply every `config.json`-driven
 /// storage setting, exactly the way `run` does at startup. Factored out
 /// (issue #1616) so [`ParticipateAgreementControl::reload_ledger`] can
@@ -6355,6 +6458,7 @@ pub(crate) fn open_and_configure_participate_ledger(
     // base `committedRound - MaxAcctLookback`, so it answers the balance
     // round of a slightly late proposal vote; keep the same horizon.
     sqlite_ledger.set_max_acct_lookback(node_config.max_acct_lookback);
+    trace_group_deltas(&mut sqlite_ledger, node_config);
 
     // `OptimizeAccountsDatabaseOnStartup` (issue #749): run SQLite `VACUUM`
     // on the accounts DB once, mirroring go's
@@ -8051,10 +8155,7 @@ pub async fn run(
     // `Multiplexer::handle`'s Ignore fallback and are silently dropped
     // (PLAN-33 / TASK-69, gap G1 in DOC-23).
     // -------------------------------------------------------------------
-    let pool_ledger_adapter = Arc::new(PoolLedgerAdapter::with_verified_txn_cache_size(
-        ledger.clone(),
-        node_config.verified_transcations_cache_size.max(0) as usize,
-    ));
+    let pool_ledger_adapter = Arc::new(PoolLedgerAdapter::for_node(ledger.clone(), &node_config));
     // Issue #1043: the `BatchVerifier` verifies against the *same*
     // `VerifiedTransactionCache` instance `PoolLedgerAdapter::start_evaluator`
     // hands each `SimpleBlockEvaluator` -- cloning the concrete adapter's
@@ -12632,6 +12733,7 @@ mod tests {
             fees_collected: 0,
             verified_txn_cache: None,
             exec: None,
+            traced: None,
         }
     }
 
@@ -14674,6 +14776,7 @@ mod tests {
         let (receiver, _) = test_keypair(105);
 
         let mut eval = SimpleBlockEvaluator {
+            traced: None,
             hdr: BlockHeader {
                 round: Round(100),
                 genesis_id: "test-v1".to_string(),
@@ -15185,6 +15288,7 @@ mod tests {
         );
 
         let mut eval = SimpleBlockEvaluator {
+            traced: None,
             hdr: BlockHeader {
                 round: Round(500),
                 genesis_id: "test-v1".to_string(),
@@ -15420,6 +15524,7 @@ mod tests {
         );
 
         let mut eval = SimpleBlockEvaluator {
+            traced: None,
             hdr: BlockHeader {
                 round: Round(100),
                 genesis_id: "test-v1".to_string(),
@@ -15485,6 +15590,7 @@ mod tests {
         );
 
         let mut eval = SimpleBlockEvaluator {
+            traced: None,
             hdr: BlockHeader {
                 round: Round(100),
                 genesis_id: "test-v1".to_string(),
@@ -15572,6 +15678,7 @@ mod tests {
         );
 
         let mut eval = SimpleBlockEvaluator {
+            traced: None,
             hdr: BlockHeader {
                 round: Round(100),
                 genesis_id: "test-v1".to_string(),
@@ -15634,6 +15741,7 @@ mod tests {
         );
 
         let mut eval = SimpleBlockEvaluator {
+            traced: None,
             hdr: BlockHeader {
                 round: Round(100),
                 genesis_id: "test-v1".to_string(),
@@ -15777,6 +15885,7 @@ mod tests {
         );
 
         let mut eval = SimpleBlockEvaluator {
+            traced: None,
             hdr: BlockHeader {
                 round: Round(100),
                 genesis_id: "test-v1".to_string(),
@@ -16310,6 +16419,7 @@ mod tests {
             snapshot.accounts.insert(*addr, Some(acct.clone()));
         }
         SimpleBlockEvaluator {
+            traced: None,
             hdr: BlockHeader {
                 round: Round(round),
                 genesis_id: "test-v1".to_string(),
@@ -17420,6 +17530,7 @@ mod tests {
         );
 
         let mut eval = SimpleBlockEvaluator {
+            traced: None,
             hdr: BlockHeader {
                 round: Round(100),
                 genesis_id: "test-v1".to_string(),
@@ -18216,6 +18327,10 @@ mod tests {
 #[cfg(test)]
 #[path = "participate_go_ledger_tests.rs"]
 mod go_ledger_tests;
+
+#[cfg(test)]
+#[path = "participate_group_delta_tests.rs"]
+mod group_delta_tests;
 
 #[cfg(test)]
 #[path = "participate_exec_tests.rs"]

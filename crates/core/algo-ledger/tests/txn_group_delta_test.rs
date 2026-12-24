@@ -25,7 +25,7 @@ use std::collections::HashSet;
 use algo_ledger::apply::apply_block_with_delta_mode_for;
 use algo_ledger::state_delta::StateDelta;
 use algo_ledger::{
-    apply_block_with_delta, ApplyMode, LedgerState, LedgerStore, TxnGroupDeltaTracer,
+    apply_block_with_delta, ApplyMode, GroupDeltaTracer, LedgerState, LedgerStore, TracedEval,
 };
 use algo_types::genesis_restore::GenesisRestoreRule;
 use algo_types::{AccountData, Address, Block, Digest, Round, SignedTransaction};
@@ -107,9 +107,11 @@ fn delta_addrs(accts: &algo_ledger::state_delta::AccountDeltas) -> HashSet<Addre
 fn apply_capturing(
     state: &mut LedgerState,
     block: &Block,
-    tracer: &mut TxnGroupDeltaTracer,
+    tracer: &GroupDeltaTracer,
 ) -> StateDelta {
-    apply_block_with_delta_mode_for(state, block, ApplyMode::Execute, false, Some(tracer)).unwrap()
+    let mut eval = TracedEval::of_block(tracer.clone(), block);
+    apply_block_with_delta_mode_for(state, block, ApplyMode::Execute, false, Some(&mut eval))
+        .unwrap()
 }
 
 #[test]
@@ -132,10 +134,11 @@ fn captures_per_group_deltas_indexed_by_txn_and_group_id() {
     let mut state = make_state(&balances, fee_sink);
     let block = minimal_block(fee_sink, 1, payset);
 
-    let mut tracer = TxnGroupDeltaTracer::new(8);
-    apply_capturing(&mut state, &block, &mut tracer);
+    let tracer = GroupDeltaTracer::new(8);
+    apply_capturing(&mut state, &block, &tracer);
 
     // Two groups captured for round 1.
+    let tracer = tracer.lock();
     let groups = tracer.get_deltas_for_round(1).expect("round 1 retained");
     assert_eq!(
         groups.len(),
@@ -210,11 +213,11 @@ fn a_state_proof_moves_its_next_round() {
 
     let block = minimal_block(fee_sink, 1, vec![stpf]);
 
-    let mut tracer = TxnGroupDeltaTracer::new(8);
-    let delta = apply_capturing(&mut state, &block, &mut tracer);
+    let tracer = GroupDeltaTracer::new(8);
+    let delta = apply_capturing(&mut state, &block, &tracer);
     assert_eq!(delta.state_proof_next, Round(last_attested_round + 256));
     assert_eq!(delta.prev_timestamp, 77);
-    assert_eq!(tracer.get_deltas_for_round(1).unwrap().len(), 1);
+    assert_eq!(tracer.lock().get_deltas_for_round(1).unwrap().len(), 1);
 }
 
 #[test]
@@ -235,11 +238,11 @@ fn per_group_deltas_aggregate_to_round_delta() {
     // Per-group capture.
     let mut s1 = make_state(&balances, fee_sink);
     let block = minimal_block(fee_sink, 1, payset.clone());
-    let mut tracer = TxnGroupDeltaTracer::new(8);
-    apply_capturing(&mut s1, &block, &mut tracer);
+    let tracer = GroupDeltaTracer::new(8);
+    apply_capturing(&mut s1, &block, &tracer);
 
     let mut union: HashSet<Address> = HashSet::new();
-    for g in tracer.get_deltas_for_round(1).unwrap() {
+    for g in tracer.lock().get_deltas_for_round(1).unwrap() {
         union.extend(delta_addrs(&g.delta.accts));
     }
 

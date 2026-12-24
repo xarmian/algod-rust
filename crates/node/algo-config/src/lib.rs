@@ -669,18 +669,11 @@ static ENABLE_EXPERIMENTAL_API: VersionedDefault<bool> = VersionedDefault::new(&
 /// `Follow` subcommand remains the one way to run in follower mode.
 static ENABLE_FOLLOW_MODE: VersionedDefault<bool> = VersionedDefault::new(&[(27, || false)]);
 
-/// Go: `EnableTxnEvalTracer bool` `version[27]:"false"` (`localTemplate.go:602`,
-/// gates `ledger.go:125`'s attachment of a `logic.EvalTracer` to the
-/// *live* `BlockEvaluator`, exposing per-transaction trace data via algod
-/// APIs for already-applied blocks). **Documented no-op**: algod-rust's
-/// `EvalTracer` machinery (`algo_avm::tracer::EvalTracer`) exists and is
-/// already wired for *simulate* (`Simulator::new_with_developer_api`,
-/// gated by `EnableDeveloperAPI`), but there is no live block-apply trace
-/// capture/API-exposure path to gate — `apply_transaction`'s
-/// `Option<&mut dyn EvalTracer>` parameter is always `None` on the real
-/// apply path today. Adding that capture/exposure machinery is new
-/// functionality, out of scope for a config-knob issue; this field
-/// round-trips through `config.json` for forward compatibility.
+/// Go: `EnableTxnEvalTracer bool` `version[27]:"false"` (`localTemplate.go:602`).
+/// The ledger keeps the state delta of every transaction group it evaluates for
+/// `MaxAcctLookback` rounds, which `GET /v2/deltas/txn/group/{id}` and
+/// `GET /v2/deltas/{round}/txn/group` answer with (`ledger.go:124-126`,
+/// `ledger/eval/txntracer.go`); without it they answer 501.
 static ENABLE_TXN_EVAL_TRACER: VersionedDefault<bool> = VersionedDefault::new(&[(27, || false)]);
 
 /// Go: `TxIncomingFilterMaxSize uint64` `version[28]:"500000"`
@@ -2644,16 +2637,15 @@ pub struct Local {
     #[serde(rename = "EnableFollowMode", default = "default_enable_follow_mode")]
     pub enable_follow_mode: bool,
 
-    /// Go: `EnableTxnEvalTracer`. **Documented no-op** — see
-    /// [`ENABLE_TXN_EVAL_TRACER`]'s doc comment.
+    /// Go: `EnableTxnEvalTracer`. See [`ENABLE_TXN_EVAL_TRACER`]'s doc comment.
     #[serde(
         rename = "EnableTxnEvalTracer",
         default = "default_enable_txn_eval_tracer"
     )]
     pub enable_txn_eval_tracer: bool,
 
-    /// Go: `TxIncomingFilterMaxSize`. **Documented no-op** — see
-    /// [`TX_INCOMING_FILTER_MAX_SIZE`]'s doc comment.
+    /// Go: `TxIncomingFilterMaxSize`. See [`TX_INCOMING_FILTER_MAX_SIZE`]'s doc
+    /// comment.
     #[serde(
         rename = "TxIncomingFilterMaxSize",
         default = "default_tx_incoming_filter_max_size"

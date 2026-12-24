@@ -158,6 +158,15 @@ pub trait PoolLedger: Send + Sync {
         max_txn_bytes_per_block: usize,
     ) -> Result<Box<dyn BlockEvaluator>, AlgoError>;
 
+    /// The evaluator of an empty block on top of `hdr`: go starts it without
+    /// the tracer that the pool may have for its pending block.
+    fn start_empty_evaluator(
+        &self,
+        hdr: BlockHeader,
+    ) -> Result<Box<dyn BlockEvaluator>, AlgoError> {
+        self.start_evaluator(hdr, 0, 0)
+    }
+
     /// Keep the verification of a group the pool has just taken: go's callers of
     /// `Remember` pin it in the ledger's `VerifiedTransactionCache`.
     fn pin_verified(&self, _tx_group: &[SignedTransaction]) {}

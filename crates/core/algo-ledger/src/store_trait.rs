@@ -190,6 +190,15 @@ pub trait LedgerStore {
         }
     }
 
+    // ---- Programs ----
+
+    /// The approval program of a transaction, not one inside another, starts.
+    /// go gives it a state of its own (`StatefulEval`).
+    fn program_starts(&mut self) {}
+
+    /// It approved, and go keeps what it wrote.
+    fn program_passed(&mut self) {}
+
     // ---- Generate-only cross-type lookups (go v5.1.1, issue #2545) ----
 
     /// go `roundCowBase.watchCrossTypes`: start recording, for the

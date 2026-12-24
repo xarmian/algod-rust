@@ -27,14 +27,20 @@
 //! `lookback`-round window. This backs the `GET /v2/deltas/txn/group/{id}` and
 //! `GET /v2/deltas/{round}/txn/group` REST endpoints.
 //!
-//! `apply_block_impl` records the writes of each group, from which
-//! [`crate::round_delta`] makes the delta.
+//! As in go one tracer follows every evaluation of a node: of the blocks it
+//! adds, of the proposals it validates and of the block its pool prepares. Each
+//! is a [`TracedEval`]: `apply_block_impl` gives it what a group wrote, from
+//! which [`crate::round_delta`] makes the delta.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use algo_types::Digest;
+use algo_types::{Block, BlockHeader, Digest, SignedTransaction};
 
+use crate::recording_store::{RecordingStore, ResourceTouches};
+use crate::round_delta::RoundSoFar;
 use crate::state_delta::{StateDelta, StateDeltaSubset};
+use crate::store_trait::LedgerStore;
 
 /// A single group's state delta and an ID of the group. Mirrors go's
 /// `TxnGroupDeltaWithIds`.
@@ -79,13 +85,6 @@ impl TxnGroupDeltaTracer {
         }
     }
 
-    /// Drop the captured deltas of rounds after `round` (a block that never
-    /// committed) and rewind the latest round to at most `round`.
-    pub fn remove_after(&mut self, round: u64) {
-        self.rounds.retain(|&r, _| r <= round);
-        self.latest_round = self.latest_round.min(round);
-    }
-
     /// Begin capturing deltas for `round`, evicting the round that has aged out
     /// of the `lookback` window. Mirrors go's `BeforeBlock`.
     pub fn before_block(&mut self, round: u64) {
@@ -127,6 +126,115 @@ impl TxnGroupDeltaTracer {
     /// Whether `round` is currently retained.
     pub fn has_round(&self, round: u64) -> bool {
         self.rounds.contains_key(&round)
+    }
+}
+
+/// The [`TxnGroupDeltaTracer`] of a node, shared by all that evaluates.
+#[derive(Debug, Clone)]
+pub struct GroupDeltaTracer(Arc<Mutex<TxnGroupDeltaTracer>>);
+
+impl GroupDeltaTracer {
+    pub fn new(lookback: u64) -> Self {
+        Self(Arc::new(Mutex::new(TxnGroupDeltaTracer::new(lookback))))
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, TxnGroupDeltaTracer> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The evaluation of one block that a tracer follows: go's `BlockEvaluator`
+/// with a `Tracer`.
+pub struct TracedEval {
+    tracer: GroupDeltaTracer,
+    /// What the delta of a group shows as the header of its block.
+    header: BlockHeader,
+    so_far: RoundSoFar,
+    started: bool,
+    groups: usize,
+}
+
+impl TracedEval {
+    /// Of `block`, once its header is found to be right.
+    pub fn of_block(tracer: GroupDeltaTracer, block: &Block) -> Self {
+        Self::new(tracer, crate::round_delta::header(block))
+    }
+
+    /// Of the block that a pool prepares.
+    pub fn of_pending(tracer: GroupDeltaTracer, block: &Block) -> Self {
+        let mut eval = Self::of_block(tracer, block);
+        eval.start();
+        eval
+    }
+
+    fn new(tracer: GroupDeltaTracer, header: BlockHeader) -> Self {
+        Self {
+            tracer,
+            header,
+            so_far: RoundSoFar::default(),
+            started: false,
+            groups: 0,
+        }
+    }
+
+    /// go's `BeforeBlock`, once.
+    pub(crate) fn start(&mut self) {
+        if !std::mem::replace(&mut self.started, true) {
+            self.tracer.lock().before_block(self.header.round.0);
+        }
+    }
+
+    /// The pool made `block` of what it had: the groups that follow show its
+    /// header, as go starts the state of the evaluator over from there.
+    pub fn generated(&mut self, block: &Block) {
+        self.header = crate::round_delta::header(block);
+        self.so_far = RoundSoFar::default();
+    }
+
+    /// How many groups this evaluation had so far, refused ones too.
+    pub fn groups(&self) -> usize {
+        self.groups
+    }
+
+    /// The store for the next group.
+    pub(crate) fn group_store<'a, L: LedgerStore>(
+        &'a self,
+        store: &'a mut L,
+    ) -> RecordingStore<'a, L> {
+        RecordingStore::of_group(store, &self.so_far)
+    }
+
+    /// go's `AfterTxnGroup`: `group` left `store` as it is and wrote what
+    /// `touches` says. Of a group that is refused go shows what the evaluator
+    /// did until then: `refused` has how many transactions were applied, and
+    /// the delta with the one that failed.
+    pub(crate) fn after_group<L: LedgerStore>(
+        &mut self,
+        store: &L,
+        touches: &ResourceTouches,
+        group: &[&SignedTransaction],
+        txids: &[Digest],
+        refused: Option<(usize, Option<StateDelta>)>,
+    ) {
+        use crate::round_delta::{add_transactions, of_group};
+        let (applied, mut delta) = match refused {
+            None => (group.len(), of_group(store, touches, &mut self.so_far)),
+            Some((applied, Some(undone))) => (applied, undone),
+            // It failed before it did anything.
+            Some((applied, None)) => {
+                let mut round = self.so_far.of(touches);
+                (applied, of_group(store, touches, &mut round))
+            }
+        };
+        let header = self.header.clone();
+        let done = group.iter().copied().take(applied);
+        add_transactions(&mut delta, header, done, txids);
+        let mut ids = txids.to_vec();
+        if group[0].txn.group != [0u8; 32] {
+            ids.push(Digest(group[0].txn.group));
+        }
+        self.tracer.lock().record_group(&ids, delta);
+        self.groups += 1;
     }
 }
 

@@ -44,6 +44,7 @@ use crate::proposal_eval::evaluate_proposal_check_cancellable;
 use crate::shadow_execute::ProposalCheck;
 use crate::sqlite::SqliteLedger;
 use crate::store_trait::LedgerStore;
+use crate::txn_group_delta_tracer::TracedEval;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -83,6 +84,11 @@ impl<V: BlockValidator> LedgerValidator<V> {
         Self { inner, ledger }
     }
 
+    fn keeps_group_deltas(&self) -> bool {
+        let ledger = self.ledger.lock();
+        ledger.is_ok_and(|ledger| ledger.group_delta_tracer().is_some())
+    }
+
     /// The round before `round` once the ledger is there, `None` while it is
     /// busy or behind.
     fn previous(&self, round: u64) -> Option<Result<Round, String>> {
@@ -108,7 +114,9 @@ impl<V: BlockValidator> LedgerValidator<V> {
             Err(e) => return Some(Err(e)),
         };
         let base = LockedBase::new(&self.ledger, previous);
-        let check = evaluate_proposal_check_cancellable(&base, block, cancelled);
+        let tracer = self.ledger.try_lock().ok()?.group_delta_tracer().cloned();
+        let mut traced = tracer.map(|tracer| TracedEval::of_block(tracer, block));
+        let check = evaluate_proposal_check_cancellable(&base, block, cancelled, traced.as_mut());
         if base.is_poisoned() {
             return Some(Err("ledger lock poisoned".into()));
         }
@@ -153,7 +161,13 @@ impl<V: BlockValidator> BlockValidator for LedgerValidator<V> {
     ) -> Result<Box<dyn ValidatedBlock>, AgreementError> {
         // LogicSigs may read the previous block, so it has to be there first.
         wait_for(cancelled, || self.previous(block.round.0))?;
-        let validated = self.inner.validate_cancellable(block, cancelled)?;
+        let validated = self.inner.validate_cancellable(block, cancelled);
+        if validated.is_err() && self.keeps_group_deltas() {
+            // go finds most of that once it has evaluated the groups, whose
+            // deltas it keeps then.
+            let _ = wait_for(cancelled, || self.attempt(block, cancelled));
+        }
+        let validated = validated?;
         wait_for(cancelled, || self.attempt(block, cancelled))?;
         Ok(validated)
     }

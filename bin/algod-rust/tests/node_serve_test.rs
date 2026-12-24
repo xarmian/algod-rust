@@ -217,6 +217,93 @@ fn loadgen(args: &[&str]) -> std::process::Output {
         .expect("run loadgen")
 }
 
+/// Eight accounts, in the file `keys`.
+fn make_accounts(keys: &str) -> Vec<String> {
+    let args = [
+        "gen-accounts",
+        "--count",
+        "8",
+        "--deterministic",
+        "-o",
+        keys,
+    ];
+    let made = loadgen(&args);
+    assert!(made.status.success(), "{made:?}");
+    let file: serde_json::Value = serde_json::from_slice(&std::fs::read(keys).unwrap()).unwrap();
+    let accounts = file["accounts"].as_array().unwrap().iter();
+    let addresses: Vec<_> = accounts
+        .map(|a| a["address"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(addresses.len(), 8);
+    addresses
+}
+
+fn write_dev_genesis(dir: &Path, addresses: &[String]) {
+    write_genesis(dir, &addresses[0]);
+    let file = dir.join("genesis.json");
+    let mut genesis: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    genesis["devmode"] = true.into();
+    let alloc = genesis["alloc"].as_array_mut().unwrap();
+    alloc.truncate(1);
+    for address in addresses {
+        alloc.push(serde_json::json!({
+            "addr": address, "comment": "load", "state": {"algo": 1_000_000_000, "onl": 0},
+        }));
+    }
+    std::fs::write(file, genesis.to_string()).unwrap();
+}
+
+/// go `TestTxnGroupDeltasDevMode`: a dev node with `EnableTxnEvalTracer` has
+/// the delta of a transaction, by its id and by its round. One without the
+/// setting answers 501.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dev_node_with_the_tracer_answers_the_group_delta_endpoints() {
+    for tracer in [true, false] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = |name: &str| tmp.path().join(name).to_str().unwrap().to_string();
+        let (keys, txids) = (path("keys.json"), path("txids"));
+        let dir = tmp.path().join("node");
+        std::fs::create_dir(&dir).unwrap();
+        write_dev_genesis(&dir, &make_accounts(&keys));
+        if tracer {
+            std::fs::write(dir.join("config.json"), r#"{"EnableTxnEvalTracer": true}"#).unwrap();
+        }
+        let _node = spawn_node(&dir, &[]);
+        let (url, token, _) = wait_ready(&dir);
+        let args = [
+            ["run", "--algod-urls", &url, "--token"],
+            [&token, "--keys", &keys, "--output"],
+            [&path("report.json"), "--fixed-count", "1", "--group-size"],
+            ["1", "--duration-secs", "30", "--txids-out"],
+        ];
+        let sent = loadgen(&[&args.concat()[..], &[&txids]].concat());
+        assert!(sent.status.success(), "{sent:?}");
+        let txid = std::fs::read_to_string(&txids).unwrap().trim().to_string();
+
+        let client = reqwest::Client::new();
+        let by_id = format!("{url}/v2/deltas/txn/group/{txid}");
+        let by_round = format!("{url}/v2/deltas/1/txn/group");
+        let by_id = get(&client, &by_id, &token).await;
+        let by_round = get(&client, &by_round, &token).await;
+        if !tracer {
+            assert_eq!([&by_id, &by_round].map(|r| r.status().as_u16()), [501; 2]);
+            continue;
+        }
+        assert_eq!([&by_id, &by_round].map(|r| r.status().as_u16()), [200; 2]);
+        let by_id: serde_json::Value = by_id.json().await.unwrap();
+        let by_round: serde_json::Value = by_round.json().await.unwrap();
+        let groups = by_round["Deltas"].as_array().unwrap();
+        assert_eq!(groups.len(), 1, "{by_round}");
+        assert_eq!(groups[0]["Ids"], serde_json::json!([txid]));
+        assert_eq!(by_id["Txids"].as_object().unwrap().len(), 1, "{by_id}");
+        assert!(by_id["Txleases"].is_null());
+        // Of the pool: go does not trace the commit of the block.
+        assert!(by_id["Hdr"].get("seed").is_none(), "{by_id}");
+        assert_eq!(groups[0]["Delta"], by_id);
+    }
+}
+
 /// `loadgen` against a dev node: every transaction it counts is in a block, and
 /// a second node that follows the first ends with the same accounts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -224,40 +311,12 @@ async fn loadgen_drives_a_dev_node_and_a_follower_reaches_its_state() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let path = |name: &str| tmp.path().join(name).to_str().unwrap().to_string();
     let keys = path("keys.json");
-    let made = loadgen(&[
-        "gen-accounts",
-        "--count",
-        "8",
-        "--deterministic",
-        "-o",
-        &keys,
-    ]);
-    assert!(made.status.success(), "{made:?}");
-    let file: serde_json::Value = serde_json::from_slice(&std::fs::read(&keys).unwrap()).unwrap();
-    let addresses: Vec<&str> = file["accounts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|a| a["address"].as_str().unwrap())
-        .collect();
-    assert_eq!(addresses.len(), 8);
+    let addresses = make_accounts(&keys);
 
     let (leader, follower) = (tmp.path().join("leader"), tmp.path().join("follower"));
     for dir in [&leader, &follower] {
         std::fs::create_dir(dir).unwrap();
-        write_genesis(dir, addresses[0]);
-        let file = dir.join("genesis.json");
-        let mut genesis: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        genesis["devmode"] = true.into();
-        let alloc = genesis["alloc"].as_array_mut().unwrap();
-        alloc.truncate(1);
-        for address in &addresses {
-            alloc.push(serde_json::json!({
-                "addr": address, "comment": "load", "state": {"algo": 1_000_000_000, "onl": 0},
-            }));
-        }
-        std::fs::write(file, genesis.to_string()).unwrap();
+        write_dev_genesis(dir, &addresses);
     }
     let _leader = spawn_node(&leader, &[]);
     let (url, token, _) = wait_ready(&leader);
@@ -329,6 +388,8 @@ async fn loadgen_drives_a_dev_node_and_a_follower_reaches_its_state() {
     // A dev node makes one block for each group.
     assert_eq!(status["last-round"], 12 + accepted);
 
+    let config = r#"{"EnableTxnEvalTracer": true}"#;
+    std::fs::write(follower.join("config.json"), config).unwrap();
     let _follower = spawn_node(&follower, &["--follow", &url, "--follow-token", &token]);
     let (own_url, own_token, _) = wait_ready(&follower);
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -349,6 +410,15 @@ async fn loadgen_drives_a_dev_node_and_a_follower_reaches_its_state() {
             account(&own_url, &own_token).await
         );
     }
+
+    // The follower keeps the delta of the group in the last block.
+    let last = &status["last-round"];
+    let ids = json(format!("{url}/v2/blocks/{last}/txids"), token.clone()).await;
+    let deltas = format!("{own_url}/v2/deltas/{last}/txn/group");
+    let deltas = json(deltas, own_token.clone()).await;
+    assert_eq!(deltas["Deltas"].as_array().unwrap().len(), 1, "{deltas}");
+    assert_eq!(deltas["Deltas"][0]["Ids"], ids["blockTxids"]);
+    assert!(deltas["Deltas"][0]["Delta"]["Hdr"]["seed"].is_string());
 }
 
 #[test]

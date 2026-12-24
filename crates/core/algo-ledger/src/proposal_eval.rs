@@ -39,6 +39,7 @@ use crate::apply::{
 };
 use crate::pending_overlay::{OverlayBase, OverlayStore, PendingOverlay};
 use crate::shadow_execute::{ProposalCheck, ScratchFailure, ScratchPayset};
+use crate::txn_group_delta_tracer::TracedEval;
 
 /// Successful evaluation of one group.
 #[derive(Debug)]
@@ -84,7 +85,7 @@ pub fn evaluate_group<B: OverlayBase + ?Sized>(
     template: &Block,
     group: &[SignedTransaction],
 ) -> Result<GroupEval, GroupEvalError> {
-    evaluate_group_with_txids(base, overlay, template, group, None)
+    evaluate_group_with_txids(base, overlay, template, group, None, None)
 }
 
 /// [`evaluate_group`] for pool admission, with the group's txids (as the
@@ -98,8 +99,9 @@ pub fn evaluate_group_with_txids<B: OverlayBase + ?Sized>(
     template: &Block,
     group: &[SignedTransaction],
     txids: Option<Vec<algo_types::Digest>>,
+    traced: Option<&mut TracedEval>,
 ) -> Result<GroupEval, GroupEvalError> {
-    evaluate_group_impl(base, overlay, template, group, txids, true)
+    evaluate_group_impl(base, overlay, template, group, txids, true, traced)
 }
 
 /// [`evaluate_group_with_txids`] that never keeps the group's effects: the
@@ -113,8 +115,9 @@ pub fn evaluate_group_discarding<B: OverlayBase + ?Sized>(
     template: &Block,
     group: &[SignedTransaction],
     txids: Option<Vec<algo_types::Digest>>,
+    traced: Option<&mut TracedEval>,
 ) -> Result<GroupEval, GroupEvalError> {
-    evaluate_group_impl(base, overlay, template, group, txids, false)
+    evaluate_group_impl(base, overlay, template, group, txids, false, traced)
 }
 
 /// Rolls the pending block's `checkDup` record back to where it was when the
@@ -159,6 +162,7 @@ fn evaluate_group_impl<B: OverlayBase + ?Sized>(
     group: &[SignedTransaction],
     txids: Option<Vec<algo_types::Digest>>,
     keep: bool,
+    traced: Option<&mut TracedEval>,
 ) -> Result<GroupEval, GroupEvalError> {
     let tip = base.base_current_round();
     if base.base_is_stale() || overlay.base_round() != tip || template.round.0 != tip.0 + 1 {
@@ -198,7 +202,7 @@ fn evaluate_group_impl<B: OverlayBase + ?Sized>(
                 ApplyMode::Execute,
                 false,
                 None,
-                None,
+                traced,
                 Some(&mut ad),
                 true,
                 Some(&mut probe),
@@ -293,7 +297,7 @@ pub fn evaluate_payset_with_txids<B: OverlayBase + ?Sized>(
         },
         ..Default::default()
     };
-    let ad = evaluate_block_on_overlay(base, block, &mut probe)?;
+    let ad = evaluate_block_on_overlay(base, block, &mut probe, None)?;
     Ok(ScratchPayset {
         apply_data: ad,
         final_txn_counter: probe.out.final_txn_counter,
@@ -313,7 +317,7 @@ pub fn evaluate_payset_with_txids<B: OverlayBase + ?Sized>(
 /// block, as in go. Only a `base` that is not at `block.round - 1`, or that
 /// advanced while evaluating, gives a [`ProposalCheck::NoVerdict`].
 pub fn evaluate_proposal_check<B: OverlayBase + ?Sized>(base: &B, block: &Block) -> ProposalCheck {
-    evaluate_proposal_check_cancellable(base, block, &Arc::default())
+    evaluate_proposal_check_cancellable(base, block, &Arc::default(), None)
 }
 
 /// [`evaluate_proposal_check`], which stops before the next transaction group
@@ -322,6 +326,7 @@ pub fn evaluate_proposal_check_cancellable<B: OverlayBase + ?Sized>(
     base: &B,
     block: &Block,
     cancelled: &Arc<AtomicBool>,
+    traced: Option<&mut TracedEval>,
 ) -> ProposalCheck {
     let mut probe = ExecProbe {
         request: ProbeRequest {
@@ -331,7 +336,7 @@ pub fn evaluate_proposal_check_cancellable<B: OverlayBase + ?Sized>(
         },
         ..Default::default()
     };
-    match evaluate_block_on_overlay(base, block, &mut probe) {
+    match evaluate_block_on_overlay(base, block, &mut probe, traced) {
         Ok(_) => ProposalCheck::Valid,
         Err(ScratchFailure::Stale) => {
             ProposalCheck::NoVerdict("the ledger is at another round".into())
@@ -355,6 +360,7 @@ fn evaluate_block_on_overlay<B: OverlayBase + ?Sized>(
     base: &B,
     block: &Block,
     probe: &mut ExecProbe,
+    traced: Option<&mut TracedEval>,
 ) -> Result<Vec<ApplyData>, ScratchFailure> {
     let mut overlay = PendingOverlay::new(base);
     if base.base_is_stale() || block.round.0 != overlay.base_round().0 + 1 {
@@ -371,7 +377,7 @@ fn evaluate_block_on_overlay<B: OverlayBase + ?Sized>(
                 ApplyMode::Execute,
                 false,
                 None,
-                None,
+                traced,
                 Some(&mut ad),
                 true,
                 Some(&mut *probe),
@@ -884,7 +890,8 @@ mod tests {
         let t = template(&l);
         let mut ov = PendingOverlay::new(&l);
         let group = [pay(a, addr(2), 1_000, None)];
-        evaluate_group_discarding(&l, &mut ov, &t, &group, None).expect("asked, not admitted");
+        evaluate_group_discarding(&l, &mut ov, &t, &group, None, None)
+            .expect("asked, not admitted");
         evaluate_group(&l, &mut ov, &t, &group).expect("then admitted");
     }
 
