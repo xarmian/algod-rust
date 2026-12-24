@@ -109,7 +109,7 @@ crypto_secretbox = "0.1"
 hkdf = "0.13"
 
 # Storage
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 # System (Unix rlimit/FD accounting — see `algo_network::fd_limits`)
 libc = "0.2"
