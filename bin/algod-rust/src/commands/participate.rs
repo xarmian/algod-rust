@@ -1033,7 +1033,7 @@ impl ParticipateAgreementControl {
         // wiring needed.
         let key_manager_ledger: Arc<dyn LedgerReader + Send + Sync> =
             Arc::new(AgreementLedgerBridge::new(self.ledger.clone()));
-        let key_manager = AgreementKeyManagerBridge::with_ledger(part_store, key_manager_ledger);
+        let key_manager = AgreementKeyManagerBridge::new(part_store, key_manager_ledger);
         let block_factory = BlockFactoryBridge::new(self.pool.clone());
 
         let prev_timestamp: Option<i64> = {

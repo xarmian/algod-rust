@@ -134,38 +134,15 @@ fn to_ledger_action(action: AgreementAction) -> LedgerAction {
 /// passed to the agreement service.
 pub struct AgreementKeyManagerBridge {
     store: ParticipationStore,
-    /// On-chain account-data lookup used to detect participation keys that
-    /// no longer match the account's registered `VoteID`/`SelectionID` (go's
-    /// `node.ledger.LookupAgreement`). `None` disables the mismatch
-    /// diagnostics entirely (used by tests / callers with no ledger handle
-    /// available) -- `voting_keys` still returns the same key selection
-    /// either way, since this is log-output-only and never changes which
-    /// keys are used for voting.
-    ledger: Option<Arc<dyn LedgerReader + Send + Sync>>,
+    /// The accounts on chain (go's `node.ledger.LookupAgreement`): a key votes
+    /// only while it is the one its account registered.
+    ledger: Arc<dyn LedgerReader + Send + Sync>,
 }
 
 impl AgreementKeyManagerBridge {
-    /// Create a new bridge wrapping the given participation store, with no
-    /// on-chain lookup (mismatch diagnostics disabled).
-    pub fn new(store: ParticipationStore) -> Self {
-        Self {
-            store,
-            ledger: None,
-        }
-    }
-
-    /// Create a new bridge wrapping the given participation store, with an
-    /// on-chain account-data lookup wired in so `voting_keys` can detect and
-    /// log participation-key/on-chain-account mismatches (go's
-    /// `AlgorandFullNode.VotingKeys`).
-    pub fn with_ledger(
-        store: ParticipationStore,
-        ledger: Arc<dyn LedgerReader + Send + Sync>,
-    ) -> Self {
-        Self {
-            store,
-            ledger: Some(ledger),
-        }
+    /// A bridge for the given participation store and ledger.
+    pub fn new(store: ParticipationStore, ledger: Arc<dyn LedgerReader + Send + Sync>) -> Self {
+        Self { store, ledger }
     }
 }
 
@@ -208,15 +185,6 @@ impl AgreementKeyManager for AgreementKeyManagerBridge {
             })
             .collect();
 
-        let Some(ledger) = &self.ledger else {
-            // No on-chain lookup wired in -- return the candidate keys as-is
-            // (the pre-#1238 behavior), skipping go's mismatch diagnostics.
-            return candidates
-                .into_iter()
-                .map(AgreementParticipationRecord::from)
-                .collect();
-        };
-
         // Port of go's `AlgorandFullNode.VotingKeys` (`node/node.go`):
         // for each candidate key, look up the account's real on-chain
         // `OnlineAccountData` (go's `LookupAgreement`, cached per account
@@ -224,8 +192,7 @@ impl AgreementKeyManager for AgreementKeyManagerBridge {
         // `VoteID`/`SelectionID` against the local key. A key is used for
         // voting only when it matches; when no key for an account matches,
         // emit one diagnostic (closed -> info, offline -> warn,
-        // mismatched-but-online -> warn with a regeneration hint). This is
-        // log output only -- it never changes which keys are selected.
+        // mismatched-but-online -> warn with a regeneration hint).
         let mut accounts_data: HashMap<Address, OnlineAccountData> = HashMap::new();
         let mut matching_accounts: std::collections::HashSet<Address> =
             std::collections::HashSet::new();
@@ -236,7 +203,7 @@ impl AgreementKeyManager for AgreementKeyManagerBridge {
             let acct_data = if let Some(d) = accounts_data.get(&rec.account) {
                 d.clone()
             } else {
-                match ledger.lookup_agreement(keys_round, &rec.account) {
+                match self.ledger.lookup_agreement(keys_round, &rec.account) {
                     Ok(d) => {
                         accounts_data.insert(rec.account, d.clone());
                         d
@@ -244,7 +211,7 @@ impl AgreementKeyManager for AgreementKeyManagerBridge {
                     Err(e) => {
                         tracing::warn!(
                             "node.VotingKeys: Account {} not participating: cannot locate \
-                             account for round {}: {}",
+                             account for round {} : {}",
                             rec.account,
                             keys_round,
                             e
@@ -412,7 +379,7 @@ mod tests {
         for round in [180, 181, 480] {
             ledger.set_account(Round(round), account, data.clone());
         }
-        let bridge = AgreementKeyManagerBridge::with_ledger(store, std::sync::Arc::new(ledger));
+        let bridge = AgreementKeyManagerBridge::new(store, std::sync::Arc::new(ledger));
         (bridge, account, ids)
     }
 
@@ -581,7 +548,7 @@ mod tests {
         let mut ledger = StubLedger::new(params, Round(51));
         ledger.set_account(keys_round, account, on_chain);
 
-        let bridge = AgreementKeyManagerBridge::with_ledger(store, std::sync::Arc::new(ledger));
+        let bridge = AgreementKeyManagerBridge::new(store, std::sync::Arc::new(ledger));
         (bridge, voting_round, keys_round)
     }
 
@@ -614,6 +581,104 @@ mod tests {
         assert!(
             hit.is_some(),
             "expected a WARN with the regeneration hint, got: {events:?}"
+        );
+    }
+
+    /// go checks the selection key after the voting key; one that differs
+    /// alone is a mismatch as well.
+    #[test]
+    fn voting_keys_other_selection_key_warns_with_regeneration_hint() {
+        let account = Address([13u8; 32]);
+        let store = ParticipationStore::open_in_memory().unwrap();
+        let key = Participation::generate(account, Round(0), Round(2000), 10_000, 0).unwrap();
+        store.insert(&key).unwrap();
+        let params = consensus_params_for_version(CONSENSUS_V41).unwrap();
+        let mut ledger = StubLedger::new(params, Round(51));
+        let on_chain = OnlineAccountData {
+            micro_algos: 1_000_000,
+            vote_id: key.voting.verifier(),
+            selection_id: [7u8; 32],
+            vote_first_valid: Round(1),
+            vote_last_valid: Round(2000),
+            ..OnlineAccountData::default()
+        };
+        ledger.set_account(Round(50), account, on_chain);
+        let bridge = AgreementKeyManagerBridge::new(store, std::sync::Arc::new(ledger));
+
+        let events = capture_events(|| {
+            assert!(bridge.voting_keys(Round(50), Round(50)).is_empty());
+        });
+        let warned = |e: &CapturedEvent| {
+            e.level == tracing::Level::WARN && e.message.contains("Consider regenerating")
+        };
+        assert!(events.iter().any(warned), "{events:?}");
+    }
+
+    /// Of an account's two keys one is registered: it votes, and the other is
+    /// not reported.
+    #[test]
+    fn voting_keys_of_a_renewed_key_are_the_registered_one() {
+        let account = Address([14u8; 32]);
+        let store = ParticipationStore::open_in_memory().unwrap();
+        let old = Participation::generate(account, Round(0), Round(2000), 10_000, 0).unwrap();
+        let renewed = Participation::generate(account, Round(0), Round(3000), 10_000, 0).unwrap();
+        store.insert(&old).unwrap();
+        store.insert(&renewed).unwrap();
+        let params = consensus_params_for_version(CONSENSUS_V41).unwrap();
+        let mut ledger = StubLedger::new(params, Round(51));
+        let on_chain = OnlineAccountData {
+            micro_algos: 1_000_000,
+            vote_id: renewed.voting.verifier(),
+            selection_id: renewed.vrf_pubkey().0,
+            vote_first_valid: Round(0),
+            vote_last_valid: Round(3000),
+            ..OnlineAccountData::default()
+        };
+        ledger.set_account(Round(50), account, on_chain);
+        let bridge = AgreementKeyManagerBridge::new(store, std::sync::Arc::new(ledger));
+
+        let events = capture_events(|| {
+            let keys = bridge.voting_keys(Round(50), Round(50));
+            assert_eq!(keys.len(), 1);
+            assert_eq!(keys[0].vote_id, renewed.voting.verifier());
+        });
+        let reported = |e: &CapturedEvent| e.message.contains("node.VotingKeys");
+        assert!(!events.iter().any(reported), "{events:?}");
+    }
+
+    /// An account the ledger cannot look up does not vote; the others do.
+    #[test]
+    fn voting_keys_skip_an_account_that_cannot_be_looked_up() {
+        let (lost, found) = (Address([15u8; 32]), Address([16u8; 32]));
+        let store = ParticipationStore::open_in_memory().unwrap();
+        let params = consensus_params_for_version(CONSENSUS_V41).unwrap();
+        let mut ledger = StubLedger::new(params, Round(51));
+        for account in [lost, found] {
+            let key = Participation::generate(account, Round(0), Round(2000), 10_000, 0).unwrap();
+            store.insert(&key).unwrap();
+            if account == found {
+                let on_chain = OnlineAccountData {
+                    vote_id: key.voting.verifier(),
+                    selection_id: key.vrf_pubkey().0,
+                    vote_last_valid: Round(2000),
+                    ..OnlineAccountData::default()
+                };
+                ledger.set_account(Round(50), account, on_chain);
+            }
+        }
+        let bridge = AgreementKeyManagerBridge::new(store, std::sync::Arc::new(ledger));
+
+        let events = capture_events(|| {
+            let keys = bridge.voting_keys(Round(50), Round(50));
+            assert_eq!(keys.len(), 1);
+            assert_eq!(keys[0].address, found);
+        });
+        let want = format!(
+            "node.VotingKeys: Account {lost} not participating: cannot locate account for round 50 : "
+        );
+        assert!(
+            events.iter().any(|e| e.message.starts_with(&want)),
+            "{events:?}"
         );
     }
 
@@ -706,7 +771,7 @@ mod tests {
         let params = consensus_params_for_version(CONSENSUS_V41).unwrap();
         let mut ledger = StubLedger::new(params, Round(51));
         ledger.set_account(keys_round, account, on_chain);
-        let bridge = AgreementKeyManagerBridge::with_ledger(store, std::sync::Arc::new(ledger));
+        let bridge = AgreementKeyManagerBridge::new(store, std::sync::Arc::new(ledger));
 
         let events = capture_events(|| {
             let keys = bridge.voting_keys(voting_round, keys_round);
