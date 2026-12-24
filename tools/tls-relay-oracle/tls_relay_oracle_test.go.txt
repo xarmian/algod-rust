@@ -1,0 +1,211 @@
+// Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand). Licensed AGPL-3.0-or-later.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package network
+
+import (
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"io"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/algorand/go-algorand/config"
+	"github.com/algorand/go-algorand/logging"
+)
+
+type tlsProbe struct {
+	TLS  bool   `json:"tls"`
+	Send []byte `json:"send"`
+	// what came back: the first line for a TLS probe, else all of it
+	Reply string `json:"reply"`
+	// "eof", "timeout" (nothing more within 500 ms) or "handshake"
+	End string `json:"end"`
+}
+
+type tlsRow struct {
+	Name   string     `json:"name"`
+	Cert   *string    `json:"cert"` // nil: TLSCertFile is not set; "missing": no such file
+	Key    *string    `json:"key"`
+	Start  string     `json:"start"`
+	Listen bool       `json:"listen"`
+	Scheme string     `json:"scheme"`
+	Probes []tlsProbe `json:"probes"`
+}
+
+func pemOf(kind string, der []byte) string {
+	return string(pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: der}))
+}
+
+func certOf(t *testing.T, key crypto.Signer) string {
+	tmpl := x509.Certificate{
+		SerialNumber: big.NewInt(7),
+		Subject:      pkix.Name{CommonName: "localhost"},
+		DNSNames:     []string{"localhost"},
+		NotBefore:    time.Unix(1700000000, 0),
+		NotAfter:     time.Unix(4000000000, 0),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, key.Public(), key)
+	require.NoError(t, err)
+	return pemOf("CERTIFICATE", der)
+}
+
+func pkcs8(t *testing.T, key crypto.Signer) string {
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	require.NoError(t, err)
+	return pemOf("PRIVATE KEY", der)
+}
+
+func probe(address string, useTLS bool, send string) (p tlsProbe) {
+	p = tlsProbe{TLS: useTLS, Send: []byte(send), End: "timeout"}
+	conn, err := net.Dial("tcp", address)
+	if err != nil {
+		p.End = "refused"
+		return
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
+	if useTLS {
+		c := tls.Client(conn, &tls.Config{InsecureSkipVerify: true})
+		if err := c.Handshake(); err != nil {
+			p.End = "handshake"
+			return
+		}
+		conn = c
+	}
+	_, _ = conn.Write([]byte(send))
+	got, err := io.ReadAll(conn)
+	p.Reply = string(got)
+	if useTLS {
+		p.Reply, _, _ = strings.Cut(p.Reply, "\r\n")
+	}
+	var ne net.Error
+	if err == nil || !errors.As(err, &ne) || !ne.Timeout() {
+		p.End = "eof"
+	}
+	return
+}
+
+func TestRecordTLSRelay(t *testing.T) {
+	out, err := os.Create(os.Getenv("TLS_RELAY_OUT"))
+	require.NoError(t, err)
+	defer out.Close()
+	text := func(s string) *string { return &s }
+	missing := text("missing")
+
+	p256, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	other, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	require.NoError(t, err)
+	p521, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+	require.NoError(t, err)
+	_, ed, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	rsa2048, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	sec1, err := x509.MarshalECPrivateKey(p256)
+	require.NoError(t, err)
+	cert, key := certOf(t, p256), pkcs8(t, p256)
+	v1Cert, err := os.ReadFile(os.Getenv("TLS_RELAY_V1") + ".crt")
+	require.NoError(t, err)
+	v1Key, err := os.ReadFile(os.Getenv("TLS_RELAY_V1") + ".key")
+	require.NoError(t, err)
+
+	rows := []tlsRow{
+		{Name: "no files"},
+		{Name: "certificate only", Cert: text(cert)},
+		{Name: "key only", Key: text(key)},
+		{Name: "p256 pkcs8", Cert: text(cert), Key: text(key)},
+		{Name: "p256 sec1", Cert: text(cert), Key: text(pemOf("EC PRIVATE KEY", sec1))},
+		{Name: "p256 sec1 after its parameters", Cert: text(cert),
+			Key: text(pemOf("EC PARAMETERS", []byte{6, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7}) + pemOf("EC PRIVATE KEY", sec1))},
+		{Name: "p256 sec1 with the label of pkcs8", Cert: text(cert), Key: text(pemOf("PRIVATE KEY", sec1))},
+		{Name: "p384", Cert: text(certOf(t, p384)), Key: text(pkcs8(t, p384))},
+		{Name: "p521", Cert: text(certOf(t, p521)), Key: text(pkcs8(t, p521))},
+		{Name: "ed25519", Cert: text(certOf(t, ed)), Key: text(pkcs8(t, ed))},
+		{Name: "rsa pkcs1", Cert: text(certOf(t, rsa2048)), Key: text(pemOf("RSA PRIVATE KEY", x509.MarshalPKCS1PrivateKey(rsa2048)))},
+		{Name: "rsa pkcs8", Cert: text(certOf(t, rsa2048)), Key: text(pkcs8(t, rsa2048))},
+		{Name: "key and certificate in one file", Cert: text(key + cert), Key: text(key + cert)},
+		{Name: "x509 v1", Cert: text(string(v1Cert)), Key: text(string(v1Key))},
+		{Name: "missing certificate", Cert: missing, Key: text(key)},
+		{Name: "missing key", Cert: text(cert), Key: missing},
+		{Name: "empty certificate", Cert: text(""), Key: text(key)},
+		{Name: "empty key", Cert: text(cert), Key: text("")},
+		{Name: "text for a certificate", Cert: text("not a certificate\n"), Key: text(key)},
+		{Name: "damaged certificate", Cert: text(pemOf("CERTIFICATE", []byte{1, 2, 3})), Key: text(key)},
+		{Name: "damaged key", Cert: text(cert), Key: text(pemOf("PRIVATE KEY", []byte{1, 2, 3}))},
+		{Name: "key of another certificate", Cert: text(cert), Key: text(pkcs8(t, other))},
+		{Name: "swapped files", Cert: text(key), Key: text(cert)},
+	}
+	enc := json.NewEncoder(out)
+	enc.SetEscapeHTML(false)
+	for i, row := range rows {
+		dir := t.TempDir()
+		cfg := config.GetDefaultLocal()
+		cfg.NetAddress = "127.0.0.1:0"
+		cfg.GossipFanout = 0
+		cfg.DNSBootstrapID = ""
+		file := func(name string, content *string) string {
+			if content == nil {
+				return ""
+			}
+			path := filepath.Join(dir, name)
+			if content != missing {
+				require.NoError(t, os.WriteFile(path, []byte(*content), 0600))
+			}
+			return path
+		}
+		cfg.TLSCertFile = file("cert.pem", row.Cert)
+		cfg.TLSKeyFile = file("key.pem", row.Key)
+		log := logging.TestingLog(t)
+		wn, err := NewWebsocketNetwork(log, cfg, nil, GenesisInfo{"test-v1.0", "test"}, nil, nil, nil)
+		require.NoError(t, err)
+		if err := wn.Start(); err != nil {
+			row.Start = err.Error()
+		}
+		address, listening := wn.Address()
+		row.Listen = listening
+		row.Scheme, _, _ = strings.Cut(address, "://")
+		host := strings.TrimPrefix(address, row.Scheme+"://")
+		time.Sleep(50 * time.Millisecond)
+		request := " / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+		sends := []string{"GET" + request}
+		if i == 3 {
+			for _, s := range []string{"HEAD", "POST", "PUT", "OPTIONS", "DELETE", "PATCH", "get"} {
+				sends = append(sends, s+request)
+			}
+			sends = append(sends, "PUT /x HTTP/1.1\r\n\r\n", "PUT x HTTP/1.1\r\n\r\n", "GET x HTTP/1.1\r\n\r\n", "GET /",
+				"GET", "HEAD ", "OPTIO", "\x16\x10\x00\x00\x01", "\x15\x10\x00\x00\x01", "\x17\x03\x01\x00\x01", "\x80\x03\x01\x00\x01")
+		}
+		for _, s := range sends {
+			row.Probes = append(row.Probes, probe(host, false, s))
+		}
+		row.Probes = append(row.Probes, probe(host, true, "GET"+request))
+		wn.Stop()
+		if row.Cert == missing {
+			row.Cert = text("missing")
+		}
+		require.NoError(t, enc.Encode(row))
+	}
+}

@@ -1017,7 +1017,7 @@ impl WebsocketNetwork {
     /// What other nodes are told to connect to: go
     /// `WebsocketNetwork.PublicAddress`, the configured address or else that of
     /// the listener with its scheme.
-    fn public_address(&self) -> String {
+    pub(crate) fn public_address(&self) -> String {
         let configured = self.configured_public_address();
         if !configured.is_empty() {
             return configured;
@@ -1028,11 +1028,7 @@ impl WebsocketNetwork {
             (None, Some(addr)) if !addr.is_empty() => addr.clone(),
             _ => return String::new(),
         };
-        let tls = [&self.config.tls_cert_file, &self.config.tls_key_file];
-        match tls
-            .iter()
-            .all(|f| f.as_ref().is_some_and(|f| !f.is_empty()))
-        {
+        match self.tls_files().is_some() {
             true => format!("https://{host}"),
             false => format!("http://{host}"),
         }
@@ -2097,36 +2093,12 @@ impl WebsocketNetwork {
         app
     }
 
-    /// Build a [`tokio_rustls::TlsAcceptor`] from the configured cert and
-    /// key files, if both are present.
-    ///
-    /// Returns `None` when TLS is not configured.
-    fn build_tls_acceptor(
-        &self,
-    ) -> Result<Option<tokio_rustls::TlsAcceptor>, Box<dyn std::error::Error + Send + Sync>> {
-        let (cert_path, key_path) = match (&self.config.tls_cert_file, &self.config.tls_key_file) {
-            (Some(c), Some(k)) => (c.clone(), k.clone()),
-            _ => return Ok(None),
-        };
-
-        let cert_file = &mut std::io::BufReader::new(std::fs::File::open(&cert_path)?);
-        let key_file = &mut std::io::BufReader::new(std::fs::File::open(&key_path)?);
-
-        // `rustls-pemfile` is unmaintained (RUSTSEC-2025-0134); rustls-pki-types'
-        // `PemObject` is its upstream replacement.
-        use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
-        let certs: Vec<CertificateDer<'static>> =
-            CertificateDer::pem_reader_iter(cert_file).collect::<Result<_, _>>()?;
-        let key = PrivateKeyDer::from_pem_reader(key_file)
-            .map_err(|e| format!("no usable private key found in TLS key file: {e}"))?;
-
-        let server_config = tokio_rustls::rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)?;
-
-        Ok(Some(tokio_rustls::TlsAcceptor::from(Arc::new(
-            server_config,
-        ))))
+    /// The certificate and key file, if both are set: go serves TLS then.
+    fn tls_files(&self) -> Option<(&str, &str)> {
+        let set = |file: &&str| !file.is_empty();
+        let cert = self.config.tls_cert_file.as_deref().filter(set)?;
+        let key = self.config.tls_key_file.as_deref().filter(set)?;
+        Some((cert, key))
     }
 
     /// Start the relay HTTP server (listener + axum).
@@ -2188,13 +2160,10 @@ impl WebsocketNetwork {
             return Ok(());
         }
 
-        // Build optional TLS acceptor from config.
-        let tls_acceptor = self.build_tls_acceptor()?;
-
         let tcp_listener = tokio::net::TcpListener::bind(&bind_addr).await?;
         let local_addr = tcp_listener.local_addr()?;
 
-        if tls_acceptor.is_some() {
+        if self.tls_files().is_some() {
             tracing::info!(
                 addr = %local_addr,
                 limit = self.config.incoming_connections_limit,
@@ -2213,6 +2182,25 @@ impl WebsocketNetwork {
             let mut guard = self.listen_addr.lock().expect("listen_addr lock poisoned");
             *guard = Some(local_addr);
         }
+
+        // go loads the files in `httpdThread`: when it cannot, the node runs on
+        // and its port stays bound, but nothing accepts there.
+        let tls_acceptor = match self
+            .tls_files()
+            .map(|(cert, key)| crate::tls_relay::load_acceptor(cert, key))
+        {
+            None => None,
+            Some(Ok(acceptor)) => Some(acceptor),
+            Some(Err(e)) => {
+                tracing::info!("ws net http server exited {e}");
+                let cancel = self.cancel.clone();
+                self.tasks.lock().await.push(tokio::spawn(async move {
+                    cancel.cancelled().await;
+                    drop(tcp_listener);
+                }));
+                return Ok(());
+            }
+        };
 
         // Wrap the TCP listener with a connection limiter.
         let limit_listener =
@@ -2291,7 +2279,7 @@ impl WebsocketNetwork {
                                         // of the request headers
                                         let handshake = tokio::time::timeout(
                                             READ_HEADER_TIMEOUT,
-                                            acceptor.accept(stream),
+                                            crate::tls_relay::accept(&acceptor, stream),
                                         );
                                         match handshake.await.unwrap_or_else(|e| Err(e.into())) {
                                             Ok(stream) => {
@@ -2321,7 +2309,9 @@ impl WebsocketNetwork {
                                 });
                             }
                             Err(e) => {
-                                tracing::error!(error = %e, "accept error");
+                                // go's `Serve` returns here too: the limit listener's
+                                // error does not tell it that one is temporary
+                                tracing::info!("ws net http server exited {e}");
                                 break;
                             }
                         }
@@ -4759,6 +4749,58 @@ mod tests {
 
         net.start_relay_server().await.expect("relay server starts");
         (net, rx)
+    }
+
+    /// A handler's `Disconnect` closes the peer that sent the message, and no
+    /// other (go `messageHandlerThread`).
+    #[tokio::test]
+    async fn a_handler_disconnects_the_sender() {
+        struct Refuse;
+        #[async_trait]
+        impl MessageHandler for Refuse {
+            async fn handle(&self, message: IncomingMessage) -> OutgoingMessage {
+                OutgoingMessage {
+                    action: ForwardingPolicy::Disconnect,
+                    ..OutgoingMessage::new(message.tag, Vec::new())
+                }
+            }
+        }
+        let (relay, _received) = start_capturing_relay("testnet-v1.0").await;
+        relay.register_handlers(vec![TaggedMessageHandler {
+            tag: Tag::ProposalPayload,
+            handler: Arc::new(Refuse),
+        }]);
+        let addr = relay.address().0;
+        let config = ConnectConfig {
+            genesis_id: "testnet-v1.0".to_string(),
+            ..ConnectConfig::default()
+        };
+        let peers_are = |want: usize| {
+            let relay = Arc::clone(&relay);
+            async move {
+                for _ in 0..500 {
+                    if relay.peer_count().await == want {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                false
+            }
+        };
+        let bad = try_connect(&addr, &config).await.expect("connected");
+        let good = try_connect(&addr, &config).await.expect("connected");
+        assert!(peers_are(2).await);
+        bad.send(Tag::ProposalPayload, b"payload").unwrap();
+        assert!(peers_are(1).await, "the sender is gone");
+        for _ in 0..500 {
+            if bad.is_closed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(bad.is_closed());
+        assert!(!good.is_closed());
+        relay.stop().await;
     }
 
     /// Ports go `TestSlowPeerDisconnection`: a peer that stops reading is gone
