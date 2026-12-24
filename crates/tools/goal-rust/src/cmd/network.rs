@@ -164,6 +164,7 @@ pub fn run_create(rootdir: Option<PathBuf>, args: CreateArgs) -> ExitCode {
 /// `unencrypted-default-wallet` (what `goal account importrootkey -u` does),
 /// and stop kmd again.
 fn import_root_keys(network: &algo_netdeploy::create::Network) -> Result<(), String> {
+    use crate::cli_state;
     use crate::groups::account::ImportRootKeyArgs;
     use crate::kmdcontrol::KmdController;
 
@@ -179,14 +180,17 @@ fn import_root_keys(network: &algo_netdeploy::create::Network) -> Result<(), Str
         let we_started = !controller
             .start(crate::kmdcontrol::DEFAULT_KMD_TIMEOUT_SECS)
             .map_err(|e| format!("failed to start kmd for node {name}: {e}"))?;
+        // go runs a goal of its own here, which gets no `-k` of this one.
+        let (datadirs, kmddir) = (cli_state::datadirs(), cli_state::kmddir());
+        cli_state::install(datadirs.clone(), Some(kmd_dir));
         let code = crate::cmd::account::run_importrootkey(
             ImportRootKeyArgs {
                 unencrypted: true,
                 wallet: None,
             },
             vec![node_dir],
-            Some(kmd_dir),
         );
+        cli_state::install(datadirs, kmddir);
         let stopped = if we_started {
             controller.stop().map(|_| ())
         } else {

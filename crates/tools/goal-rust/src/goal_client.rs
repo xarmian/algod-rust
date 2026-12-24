@@ -107,6 +107,23 @@ impl ClientError {
     }
 }
 
+/// libgoal's `getDataDir`: the data dir, `$ALGORAND_DATA` for an empty one.
+/// Without either the error is printed on stdout too.
+pub fn libgoal_data_dir(data_dir: &Path) -> Result<PathBuf, String> {
+    const NO_DATA_DIRECTORY: &str = "Data directory not specified.  Please make sure to pass \
+         dir path or an empty string  if $ALGORAND_DATA in your environment is set.";
+    if !data_dir.as_os_str().is_empty() {
+        return Ok(data_dir.to_path_buf());
+    }
+    match std::env::var_os("ALGORAND_DATA").filter(|dir| !dir.is_empty()) {
+        Some(dir) => Ok(dir.into()),
+        None => {
+            println!("{NO_DATA_DIRECTORY}");
+            Err(NO_DATA_DIRECTORY.to_string())
+        }
+    }
+}
+
 /// go's `getGoalClient(dataDir, clientType)`: [`prepare`], then
 /// `libgoal` `Client.init` -- start kmd for a `KmdClient` / `FullClient`
 /// (`getKMDClient`: `StartKMD`, then `KMDClient` reads the kmd token and
@@ -115,6 +132,7 @@ impl ClientError {
 /// Returns the kmd data dir.
 pub fn get_goal_client(data_dir: &Path, client_type: ClientType) -> Result<PathBuf, ClientError> {
     let kmd_dir = prepare(data_dir).map_err(ClientError::Fatal)?;
+    let data_dir = &libgoal_data_dir(data_dir).map_err(ClientError::Init)?;
     if matches!(client_type, ClientType::Kmd | ClientType::Full) {
         KmdController::new(&kmd_dir)
             .start(DEFAULT_KMD_TIMEOUT_SECS)

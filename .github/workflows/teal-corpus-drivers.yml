@@ -296,6 +296,11 @@ jobs:
           # (go1.27.4, as released): a newer `stable` go changes
           # encoding/json's error texts.
           GOTOOLCHAIN=go1.27.4 MIXED_CLUSTER=1 cargo test -p goal-rust --test goal_client_e2e -- --nocapture
+          # #2965: the wallet and account commands as sessions against a kmd each
+          # (accountList.json, order of the checks, files left behind);
+          # fixtures/goal_wallets.jsonl.gz is go's output (a stale one fails
+          # goal_wallets_fixture_matches_go_goal).
+          GOTOOLCHAIN=go1.27.4 MIXED_CLUSTER=1 cargo test -p goal-rust --test goal_wallets_e2e -- --nocapture
           # #2460: `ledger block` (go's msgpack-to-JSON transcode), `version`,
           # `account list` (the one wallet ensureWalletHandle picks) and
           # errorRequestFail against a mock algod; fixtures/goal_algod_reads.jsonl

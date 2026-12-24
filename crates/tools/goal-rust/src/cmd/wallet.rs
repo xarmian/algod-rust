@@ -43,6 +43,7 @@ use algo_consensus_crypto::{key_to_mnemonic, mnemonic_to_key};
 use algo_kmd_client::{KmdClient, KmdError};
 
 use crate::accounts_list::AccountsList;
+use crate::cmd::clerk::report_info;
 use crate::data_dir;
 use crate::groups::wallet::{NewArgs, RenameArgs};
 
@@ -81,7 +82,7 @@ const ERROR_COULDNT_RENAME: &str = "Couldn't rename wallet: {}";
 /// Mirrors `messages.go:169` (`infoRecoveryPrompt`). Go's
 /// `fmt.Println(infoRecoveryPrompt)` appends a trailing newline after
 /// the prompt's trailing space; we preserve that exactly.
-const INFO_RECOVERY_PROMPT: &str =
+pub(crate) const INFO_RECOVERY_PROMPT: &str =
     "Please type your recovery mnemonic below, and hit return when you are done: ";
 
 /// Mirrors `messages.go:174` (`infoUnencrypted`).
@@ -155,10 +156,7 @@ pub fn run_new(args: NewArgs, cli_d: Vec<PathBuf>, kmd_dir_flag: Option<PathBuf>
     // whose genesis ID cannot be read stops here (issue #2436).
     let mut accounts = match AccountsList::load(&data_dir_path) {
         Ok(a) => a,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(1);
-        }
+        Err(e) => return failed(&e),
     };
     let client = match ensure_kmd_client_for_dir(
         &data_dir_path,
@@ -225,7 +223,7 @@ pub fn run_new(args: NewArgs, cli_d: Vec<PathBuf>, kmd_dir_flag: Option<PathBuf>
             return ExitCode::from(1);
         }
     };
-    println!("{}", format_message(INFO_CREATED, &[&args.name]));
+    report_info(&format_message(INFO_CREATED, &[&args.name]));
 
     // Post-create backup-phrase prompt. Suppressed when we just
     // recovered (the user already has the mnemonic) or when
@@ -244,11 +242,7 @@ pub fn run_new(args: NewArgs, cli_d: Vec<PathBuf>, kmd_dir_flag: Option<PathBuf>
         Ok(list) => {
             if list.wallets.len() == 1 {
                 if let Err(e) = accounts.set_default_wallet_id(&create_resp.wallet.id) {
-                    // Persisting the default is non-fatal — Go's
-                    // dumpList swallows write errors via log.Error +
-                    // fmt.Print. We mirror that by printing the error
-                    // but still returning success.
-                    eprintln!("{e}");
+                    return failed(&e);
                 }
             }
         }
@@ -268,7 +262,7 @@ pub fn run_new(args: NewArgs, cli_d: Vec<PathBuf>, kmd_dir_flag: Option<PathBuf>
 
 /// go's `reader.ReadString('\n')` on stdin, trimmed: the line, or go's
 /// `errorFailedToReadResponse` text (a line without its newline is `EOF`).
-fn read_response() -> Result<String, String> {
+pub(crate) fn read_response() -> Result<String, String> {
     let mut line = String::new();
     let fail = |e: &dyn std::fmt::Display| {
         format_message(ERROR_FAILED_TO_READ_RESPONSE, &[&e.to_string()])
@@ -428,10 +422,7 @@ pub fn run_list(cli_d: Vec<PathBuf>, kmd_dir_flag: Option<PathBuf>) -> ExitCode 
                 // (wallet.go:261-262), which exits on an unreadable genesis ID.
                 let accounts = match AccountsList::load(d) {
                     Ok(a) => a,
-                    Err(e) => {
-                        eprintln!("{e}");
-                        return ExitCode::from(1);
-                    }
+                    Err(e) => return failed(&e),
                 };
                 print_wallets(&resp.wallets, &accounts.default_wallet_id);
             }
@@ -527,10 +518,7 @@ pub fn run_root(
     };
     let mut accounts = match AccountsList::load(&data_dir_path) {
         Ok(a) => a,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(1);
-        }
+        Err(e) => return failed(&e),
     };
     let client = match ensure_kmd_client_for_dir(
         &data_dir_path,
@@ -546,8 +534,7 @@ pub fn run_root(
     {
         Ok(r) => r,
         Err(_) => {
-            eprintln!("{}", format_message(ERROR_COULDNT_FIND, &[&name]));
-            return ExitCode::from(1);
+            return failed(&format_message(ERROR_COULDNT_FIND, &[&name]));
         }
     };
     // go's `FindWalletIDByName`: any kmd failure is `errFindingWallet` (the
@@ -557,8 +544,7 @@ pub fn run_root(
     let wallets = match rt.block_on(client.list_wallets()) {
         Ok(r) => r.wallets,
         Err(_) => {
-            eprintln!("{}", format_message(ERROR_COULDNT_FIND, &[&name]));
-            return ExitCode::from(1);
+            return failed(&format_message(ERROR_COULDNT_FIND, &[&name]));
         }
     };
     let mut wid: Option<String> = None;
@@ -568,18 +554,15 @@ pub fn run_root(
         wid = Some(w.id.clone());
     }
     if duplicate {
-        eprintln!("{}", format_message(ERR_WALLET_NAME_AMBIGUOUS, &[&name]));
-        return ExitCode::from(1);
+        return failed(&format_message(ERR_WALLET_NAME_AMBIGUOUS, &[&name]));
     }
     let Some(wid) = wid.filter(|id| !id.is_empty()) else {
-        eprintln!("{}", format_message(ERR_WALLET_NOT_FOUND, &[&name]));
-        return ExitCode::from(1);
+        return failed(&format_message(ERR_WALLET_NOT_FOUND, &[&name]));
     };
     if let Err(e) = accounts.set_default_wallet_id(&wid) {
-        eprintln!("{e}");
-        return ExitCode::from(1);
+        return failed(&e);
     }
-    println!("{}", format_message(INFO_SET_WALLET_TO_DEFAULT, &[&name]));
+    report_info(&format_message(INFO_SET_WALLET_TO_DEFAULT, &[&name]));
     ExitCode::SUCCESS
 }
 
@@ -645,8 +628,7 @@ pub fn run_rename(
         }
     }
     let Some(wallet_id) = matched_id else {
-        eprintln!("{}", format_message(ERROR_COULDNT_FIND, &[&args.old_name]));
-        return ExitCode::from(1);
+        return failed(&format_message(ERROR_COULDNT_FIND, &[&args.old_name]));
     };
     if duplicate {
         eprintln!(
@@ -676,10 +658,10 @@ pub fn run_rename(
 
     match rt.block_on(client.rename_wallet(&wallet_id, &args.new_name, &password)) {
         Ok(_) => {
-            println!(
-                "{}",
-                format_message(INFO_RENAMED, &[&args.old_name, &args.new_name]),
-            );
+            report_info(&format_message(
+                INFO_RENAMED,
+                &[&args.old_name, &args.new_name],
+            ));
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -708,6 +690,11 @@ fn resolve_password(name: &str) -> Result<String, ()> {
         return Err(());
     }
     Ok(p1)
+}
+
+/// go's `reportErrorln`, and the exit code.
+fn failed(msg: &str) -> ExitCode {
+    crate::cmd::clerk::exit(Err(msg.to_string()))
 }
 
 /// Trivial template formatter (same shape as `cmd/node.rs`): replaces

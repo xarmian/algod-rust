@@ -106,6 +106,7 @@ fn setup_data_dir() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let dd = tmp.path().to_path_buf();
     let kmd = dd.join("kmd-v0.5");
     std::fs::create_dir_all(&kmd).unwrap();
+    std::fs::create_dir(dd.join("testnet-v1")).unwrap();
     write_kmd_config(&kmd);
     std::fs::write(
         dd.join("genesis.json"),
@@ -252,7 +253,7 @@ fn multisig_new_delete_info_round_trip() {
 }
 
 #[test]
-fn multisig_new_threshold_zero_is_rejected_before_kmd() {
+fn multisig_new_threshold_zero_is_rejected() {
     let (_t, dd, kmd_dir) = setup_data_dir();
     let _g = spawn_kmd(&kmd_dir);
     create_default_wallet(&dd);
@@ -268,7 +269,7 @@ fn multisig_new_threshold_zero_is_rejected_before_kmd() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "threshold=0 must fail");
     assert!(
-        stderr.contains("Threshold must be greater than zero"),
+        stderr.contains("Invalid threshold"),
         "stderr must explain zero-threshold; got {stderr:?}",
     );
 }
@@ -291,13 +292,13 @@ fn multisig_new_threshold_exceeds_addresses_is_rejected() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     assert!(
-        stderr.contains("Threshold (5) cannot exceed"),
+        stderr.contains("Invalid threshold"),
         "stderr must explain threshold > N; got {stderr:?}",
     );
 }
 
 #[test]
-fn multisig_new_bad_component_address_is_rejected_before_kmd() {
+fn multisig_new_bad_component_address_is_rejected() {
     let (_t, dd, kmd_dir) = setup_data_dir();
     let _g = spawn_kmd(&kmd_dir);
     create_default_wallet(&dd);
@@ -313,7 +314,7 @@ fn multisig_new_bad_component_address_is_rejected_before_kmd() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "bad component address must fail");
     assert!(
-        stderr.contains("Could not parse address 'BADADDRESS'"),
+        stderr.contains("Error processing command: decoded bad addr: BADADDRESS"),
         "stderr must explain bad address; got {stderr:?}",
     );
 }

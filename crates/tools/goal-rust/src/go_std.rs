@@ -68,6 +68,27 @@ pub fn read_os_file(path: impl AsRef<Path>) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
+/// go's `log.Error`: the line goal's logger writes to stderr, without the
+/// goroutine stack go logs before it and the source position at its end.
+pub fn log_error(msg: &str) {
+    use crate::x509_leaf::{local_offset, rfc3339};
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = now.as_secs() as i64;
+    let offset = local_offset(secs);
+    let minutes = offset.abs() / 60;
+    eprintln!(
+        "time=\"{}.{:06} {}{:02}{:02}\" level=error msg={}",
+        &rfc3339(secs, offset)[..19],
+        now.subsec_micros(),
+        if offset < 0 { '-' } else { '+' },
+        minutes / 60,
+        minutes % 60,
+        crate::go_http::go_quote_bytes(&raw_text::decode(msg)),
+    );
+}
+
 /// goal's `readFile` (`cmd/goal/commands.go`): `-` is stdin.
 pub fn read_file(path: impl AsRef<Path>) -> Result<Vec<u8>, String> {
     if path.as_ref().as_os_str() != STDIN_STDOUT {

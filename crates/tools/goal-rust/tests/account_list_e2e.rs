@@ -113,6 +113,7 @@ fn setup_data_dir() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let dd = tmp.path().to_path_buf();
     let kmd = dd.join("kmd-v0.5");
     std::fs::create_dir_all(&kmd).unwrap();
+    std::fs::create_dir(dd.join("testnet-v1")).unwrap();
     write_kmd_config(&kmd);
     std::fs::write(
         dd.join("genesis.json"),

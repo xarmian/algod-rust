@@ -23,7 +23,7 @@ mod digest;
 pub mod go_codec_json;
 pub mod go_codec_msgpack;
 pub mod hash;
-mod json_escape;
+pub mod json_escape;
 mod logicsig_go;
 mod sp_prover;
 pub use json_escape::escape_json_like_go;

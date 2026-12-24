@@ -47,6 +47,7 @@ use crate::groups::clerk::{
 };
 use crate::println_raw;
 use crate::transcode::{encode_protocol_json, Json};
+use crate::wallet_token::wallet_handle;
 
 // ---- messages, files, transactions ----------------------------------------
 
@@ -105,7 +106,7 @@ pub(crate) fn report_warn(msg: &str) {
 }
 
 /// go's `reportWarnRawln`.
-fn report_warn_raw(msg: &str) {
+pub(crate) fn report_warn_raw(msg: &str) {
     eprint!("{}", report_info_text(msg));
 }
 
@@ -263,7 +264,7 @@ fn send(args: SendArgs, wallet: Option<&str>, cli_d: &[PathBuf]) -> Result<ExitC
     check_tx_validity_period_flags(args.valid_rounds, args.last_valid)?;
 
     let data_dir_path = data_dir::ensure_single_data_dir(cli_d).map_err(|e| e.to_string())?;
-    let mut accounts = AccountsList::load(&data_dir_path).map_err(|e| e.to_string())?;
+    let accounts = AccountsList::load(&data_dir_path)?;
 
     let program = send_program(&args)?;
     let from = match (set(args.from.as_deref()), &program) {
@@ -352,10 +353,9 @@ fn send(args: SendArgs, wallet: Option<&str>, cli_d: &[PathBuf]) -> Result<ExitC
                 })?;
         }
         None if args.sign || out.is_none() => {
-            let kmd = build_wallet_handle_kmd_client(&data_dir_path)?;
-            let (handle, _, password) = resolve_wallet_and_init(&rt, &kmd, &mut accounts, wallet)?;
+            let w = wallet_handle(&rt, &data_dir_path, wallet, true)?;
             let signer = auth_addr.map_or([0; 32], |a| a.0);
-            stx = sign_with_wallet(&rt, &kmd, &handle, &password, signer, &stx.txn)
+            stx = sign_with_wallet(&rt, &w.kmd, &w.token, &w.password, signer, &stx.txn)
                 .map_err(error_signing_tx)?;
         }
         None => {
@@ -481,10 +481,8 @@ pub(crate) fn blank_multisig_of(
     wallet: Option<&str>,
     sender: &Address,
 ) -> Option<algo_types::MultisigSig> {
-    let kmd = build_wallet_handle_kmd_client(data_dir).ok()?;
-    let mut accounts = AccountsList::load(data_dir).ok()?;
-    let (handle, _, _) = wallet_handle(rt, &kmd, &mut accounts, wallet, false).ok()?;
-    lookup_multisig(rt, &kmd, &handle, &sender.to_algorand_string()).ok()
+    let w = wallet_handle(rt, data_dir, wallet, false).ok()?;
+    lookup_multisig(rt, &w.kmd, &w.token, &sender.to_algorand_string()).ok()
 }
 
 /// go's `client.LookupMultisigAccount` and `msigInfoToMsig`.
@@ -727,9 +725,8 @@ fn wallet_session(
 ) -> Result<(tokio::runtime::Runtime, KmdClient, String, String), String> {
     let kmd = build_kmd_client(data_dir)?;
     let rt = runtime()?;
-    let mut accounts = AccountsList::load(data_dir).map_err(|e| e.to_string())?;
-    let (handle, _, password) = resolve_wallet_and_init(&rt, &kmd, &mut accounts, wallet)?;
-    Ok((rt, kmd, handle, password))
+    let w = wallet_handle(&rt, data_dir, wallet, true)?;
+    Ok((rt, kmd, w.token, w.password))
 }
 
 // ---- clerk tealsign -------------------------------------------------------
@@ -1094,7 +1091,7 @@ fn sign_program_to_lsig(
     cli_d: &[PathBuf],
 ) -> Result<Vec<u8>, String> {
     let data_dir_path = data_dir::ensure_single_data_dir(cli_d).map_err(|e| e.to_string())?;
-    let accounts = AccountsList::load(&data_dir_path).map_err(|e| e.to_string())?;
+    let accounts = AccountsList::load(&data_dir_path)?;
     let (rt, kmd, handle, password) = wallet_session(&data_dir_path, wallet)?;
 
     // Check if the account was specified, else use the default.
@@ -1857,44 +1854,6 @@ pub(crate) fn build_full_algod_client_for_dir(
 /// (issue #2454).
 fn build_kmd_client(data_dir_path: &Path) -> Result<KmdClient, String> {
     crate::goal_client::ensure_kmd_client(data_dir_path)
-}
-
-/// The kmd client of go's `ensureWalletHandleMaybePassword` when no
-/// `ensureKmdClient` comes before it (`createSignedTransaction`):
-/// `kmd client init error: <err>` (issue #2454).
-pub(crate) fn build_wallet_handle_kmd_client(data_dir_path: &Path) -> Result<KmdClient, String> {
-    crate::goal_client::wallet_handle_kmd_client(data_dir_path)
-}
-
-/// go's `getWalletHandleMaybePassword(dataDir, walletName, true)`: the handle
-/// token, the wallet's name and its password.
-pub(crate) fn resolve_wallet_and_init(
-    rt: &tokio::runtime::Runtime,
-    client: &KmdClient,
-    accounts: &mut AccountsList,
-    wallet_flag: Option<&str>,
-) -> Result<(String, String, String), String> {
-    wallet_handle(rt, client, accounts, wallet_flag, true)
-}
-
-fn wallet_handle(
-    rt: &tokio::runtime::Runtime,
-    client: &KmdClient,
-    accounts: &mut AccountsList,
-    wallet_flag: Option<&str>,
-    get_password: bool,
-) -> Result<(String, String, String), String> {
-    let (wallet_id, wallet_name) =
-        crate::cmd::account::wallet_id_and_name(rt, client, accounts, wallet_flag)?;
-    let (handle, password) = crate::wallet_token::wallet_handle_and_password(
-        rt,
-        client,
-        &accounts.data_dir,
-        &wallet_id,
-        &wallet_name,
-        get_password,
-    )?;
-    Ok((handle, wallet_name, password))
 }
 
 pub(crate) fn kmd_msg(e: &KmdError) -> String {

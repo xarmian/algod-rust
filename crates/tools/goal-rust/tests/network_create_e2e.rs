@@ -348,6 +348,8 @@ fn create_imports_the_root_keys_into_the_unencrypted_default_wallet() {
     let tmp = tempfile::tempdir().unwrap();
     let template = write_template(tmp.path(), TEMPLATE);
     let root = tmp.path().join("net");
+    // `-k` is not the kmd of the network's nodes, in go neither.
+    let other_kmd = tmp.path().join("other-kmd");
     let out = goal_raw(&[
         "network",
         "create",
@@ -355,12 +357,15 @@ fn create_imports_the_root_keys_into_the_unencrypted_default_wallet() {
         &root.display().to_string(),
         "-t",
         &template,
+        "-k",
+        &other_kmd.display().to_string(),
     ]);
     assert!(out.status.success(), "{} {}", stdout(&out), stderr(&out));
     let o = stdout(&out);
     assert!(o.contains("Imported 2 keys"), "{o}");
     let kmd_dir = root.join("Primary").join("kmd-v0.5");
     assert!(kmd_dir.is_dir(), "kmd data dir created");
+    assert!(!other_kmd.exists(), "{}", other_kmd.display());
     // kmd was stopped again
     assert!(
         !kmd_dir.join("kmd.pid").exists(),
