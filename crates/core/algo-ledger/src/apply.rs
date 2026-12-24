@@ -376,7 +376,7 @@ pub fn apply_block_with_delta_mode_for<L: crate::store_trait::LedgerStore>(
     block: &Block,
     mode: ApplyMode,
     check_payouts: bool,
-    group_deltas: Option<&mut crate::txn_group_delta_tracer::TxnGroupDeltaTracer>,
+    group_deltas: Option<&mut crate::txn_group_delta_tracer::TracedEval>,
 ) -> Result<crate::state_delta::StateDelta, AlgoError> {
     let (delta, _apply_data) = apply_block_with_delta_mode_and_apply_data(
         store,
@@ -418,6 +418,34 @@ pub fn apply_block_checking_payouts<L: crate::store_trait::LedgerStore>(
         false,
         None,
         None,
+        None,
+        false,
+        Some(&mut probe),
+    )
+}
+
+/// [`apply_block_executing_app_calls_for`] of a block whose groups `eval`
+/// records: all of them are executed.
+pub(crate) fn apply_block_traced<L: crate::store_trait::LedgerStore>(
+    store: &mut L,
+    block: &Block,
+    check_payouts: bool,
+    eval: &mut crate::txn_group_delta_tracer::TracedEval,
+) -> Result<(), AlgoError> {
+    let mut probe = ExecProbe {
+        request: ProbeRequest {
+            validate_payouts: check_payouts,
+            ..ProbeRequest::default()
+        },
+        ..ExecProbe::default()
+    };
+    apply_block_impl_probe(
+        store,
+        block,
+        ApplyMode::Execute,
+        false,
+        None,
+        Some(eval),
         None,
         false,
         Some(&mut probe),
@@ -606,7 +634,7 @@ struct DeltaApplyOptions<'a> {
     /// Receives the payset index of the failing transaction, if any.
     failed_txn_out: Option<&'a mut Option<usize>>,
     /// Also receives the delta of each group ([`ApplyMode::Execute`] only).
-    group_deltas: Option<&'a mut crate::txn_group_delta_tracer::TxnGroupDeltaTracer>,
+    group_deltas: Option<&'a mut crate::txn_group_delta_tracer::TracedEval>,
 }
 
 fn apply_block_with_delta_mode_and_apply_data<L: crate::store_trait::LedgerStore>(
@@ -1052,7 +1080,8 @@ fn apply_group_transactions_inner<S: crate::store_trait::LedgerStore>(
         group_effects.record(gi_idx, &ad);
         clear_unrecorded_ids(ctx, &mut ad);
         if check_apply_data {
-            check_recorded_apply_data(ctx, genesis_rule, stx, idx, &ad)?;
+            check_recorded_apply_data(ctx, genesis_rule, stx, idx, &ad)
+                .inspect_err(|_| *failed_txn = Some(idx))?;
         }
         if let Some(out) = apply_data_out.as_deref_mut() {
             out.push(ad);
@@ -1108,7 +1137,7 @@ fn apply_block_impl<L: crate::store_trait::LedgerStore>(
     mode: ApplyMode,
     validate: bool,
     tracer: Option<&mut dyn EvalTracer>,
-    group_deltas: Option<&mut crate::txn_group_delta_tracer::TxnGroupDeltaTracer>,
+    group_deltas: Option<&mut crate::txn_group_delta_tracer::TracedEval>,
     apply_data_out: Option<&mut Vec<ApplyData>>,
 ) -> Result<(), AlgoError> {
     apply_block_impl_ex(
@@ -1136,7 +1165,7 @@ pub(crate) fn apply_block_impl_ex<L: crate::store_trait::LedgerStore>(
     mode: ApplyMode,
     validate: bool,
     tracer: Option<&mut dyn EvalTracer>,
-    group_deltas: Option<&mut crate::txn_group_delta_tracer::TxnGroupDeltaTracer>,
+    group_deltas: Option<&mut crate::txn_group_delta_tracer::TracedEval>,
     apply_data_out: Option<&mut Vec<ApplyData>>,
     scratch: bool,
 ) -> Result<(), AlgoError> {
@@ -1760,7 +1789,7 @@ pub(crate) fn apply_block_impl_probe<L: crate::store_trait::LedgerStore>(
     mode: ApplyMode,
     validate: bool,
     tracer: Option<&mut dyn EvalTracer>,
-    group_deltas: Option<&mut crate::txn_group_delta_tracer::TxnGroupDeltaTracer>,
+    group_deltas: Option<&mut crate::txn_group_delta_tracer::TracedEval>,
     apply_data_out: Option<&mut Vec<ApplyData>>,
     scratch: bool,
     probe: Option<&mut ExecProbe>,
@@ -1792,7 +1821,7 @@ fn apply_block_probing<L: crate::store_trait::LedgerStore>(
     mode: ApplyMode,
     validate: bool,
     mut tracer: Option<&mut dyn EvalTracer>,
-    mut group_deltas: Option<&mut crate::txn_group_delta_tracer::TxnGroupDeltaTracer>,
+    mut group_deltas: Option<&mut crate::txn_group_delta_tracer::TracedEval>,
     mut apply_data_out: Option<&mut Vec<ApplyData>>,
     scratch: bool,
     mut probe: Option<&mut ExecProbe>,
@@ -2076,11 +2105,9 @@ fn apply_block_probing<L: crate::store_trait::LedgerStore>(
                 let groups = detect_transaction_groups(&block.payset);
                 let mut global_txn_idx: usize = 0;
 
-                // Of the round so far, for `group_deltas`.
-                let mut so_far = crate::round_delta::RoundSoFar::default();
                 let mut txids = Vec::new();
                 if let Some(deltas) = group_deltas.as_deref_mut() {
-                    deltas.before_block(block.round.0);
+                    deltas.start();
                     txids = algo_codec::block_txids_with_rule(stored_block, &genesis_rule);
                 }
 
@@ -2133,9 +2160,8 @@ fn apply_block_probing<L: crate::store_trait::LedgerStore>(
                         None => None,
                     };
                     if let Some(deltas) = group_deltas.as_deref_mut() {
-                        let mut recording_store =
-                            crate::recording_store::RecordingStore::new(store);
-                        if let Err(e) = apply_group_transactions(
+                        let mut recording_store = deltas.group_store(store);
+                        let applied = apply_group_transactions(
                             &mut recording_store,
                             group,
                             &ctx,
@@ -2147,24 +2173,20 @@ fn apply_block_probing<L: crate::store_trait::LedgerStore>(
                             &mut global_txn_idx,
                             &mut failed_txn,
                             validate_block,
-                        ) {
+                        );
+                        let (touches, undone) = recording_store.into_touches_and_undone();
+                        let done = match applied {
+                            Ok(()) => None,
+                            Err(_) => Some((
+                                failed_txn.map_or(0, |failed| failed - group_start_idx),
+                                undone,
+                            )),
+                        };
+                        let txids = &txids[group_start_idx..][..group.len()];
+                        deltas.after_group(store, &touches, group, txids, done);
+                        if let Err(e) = applied {
                             break 'block Err(e);
                         }
-                        let touches = recording_store.into_touches();
-                        let mut delta = crate::round_delta::of_group(store, &touches, &mut so_far);
-                        let txids = &txids[group_start_idx..global_txn_idx];
-                        let header = crate::round_delta::header(block);
-                        crate::round_delta::add_transactions(
-                            &mut delta,
-                            header,
-                            group.iter().copied(),
-                            txids,
-                        );
-                        let mut ids = txids.to_vec();
-                        if group[0].txn.group != [0u8; 32] {
-                            ids.push(algo_types::Digest(group[0].txn.group));
-                        }
-                        deltas.record_group(&ids, delta);
                     } else if let Err(e) = apply_group_transactions(
                         store,
                         group,
@@ -6084,6 +6106,9 @@ fn apply_appl<L: crate::store_trait::LedgerStore>(
                 // makes every call after this one a no-op.
                 avm_ctx.ensure_boxes_initialized();
                 avm_ctx.check_read_budget()?;
+                if depth == 0 {
+                    avm_ctx.store.program_starts();
+                }
                 let _avm_timer = crate::follow_timing::AvmTimer::start(&ctx.avm_timing);
                 let mut result = if let Some(ref mut t) = tracer {
                     run_approval_program_with_tracer(&approval_program, &mut avm_ctx, budget, *t)?
@@ -6134,6 +6159,9 @@ fn apply_appl<L: crate::store_trait::LedgerStore>(
                         .saturating_add(avm_ctx.fees_collected),
                 );
 
+                if result.approved && depth == 0 {
+                    avm_ctx.store.program_passed();
+                }
                 if !result.approved {
                     record_eval_delta_comparison(stx, None, &result.coverage, true, ctx, app_id);
                     // Surface whatever global/local state, logs, and inner

@@ -40,7 +40,8 @@ impl Row {
         algo_codec::decode_block(&bytes(&self.block)).unwrap()
     }
 
-    fn start(&self) -> SqliteLedger {
+    /// The ledger at its genesis.
+    pub fn start(&self) -> SqliteLedger {
         let genesis = parse_genesis_json(&self.genesis).unwrap();
         let block = self.block();
         let mut l = SqliteLedger::open_in_memory().unwrap();

@@ -2123,7 +2123,7 @@ impl TransactionPool {
             ))
         })?;
 
-        let mut evaluator = self.ledger.start_evaluator(prev_hdr, 0, 0).map_err(|e| {
+        let mut evaluator = self.ledger.start_empty_evaluator(prev_hdr).map_err(|e| {
             PoolError::Evaluator(format!(
                 "TransactionPool.assembleEmptyBlock: cannot start evaluator for {}: {}",
                 round, e

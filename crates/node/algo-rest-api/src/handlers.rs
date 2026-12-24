@@ -49,8 +49,8 @@
 //! - `GET /v2/stateproofs/:round` -- state proof for a given round
 //! - `POST /v2/transactions/simulate` -- simulate transaction groups
 //! - `GET /v2/deltas/:round` -- ledger state delta for a round
-//! - `GET /v2/deltas/txn/group/:id` -- state delta for a transaction group (501)
-//! - `GET /v2/deltas/:round/txn/group` -- transaction group deltas for a round (501)
+//! - `GET /v2/deltas/txn/group/:id` -- state delta for a transaction group
+//! - `GET /v2/deltas/:round/txn/group` -- transaction group deltas for a round
 //! - `GET /v2/participation/status` -- consensus-participation counters (issue #473)
 //! - `GET /metrics` -- the same counters in Prometheus text format (unauthenticated)
 
@@ -3232,8 +3232,7 @@ pub async fn get_state_delta<N: NodeInterface>(
 /// Handler for `GET /v2/deltas/txn/group/{id}`.
 ///
 /// Returns the state delta for a specific transaction group identified by its
-/// group ID. Currently returns 501 Not Implemented since no tracer is
-/// available, matching go-algorand's behavior.
+/// group ID, or 501 on a node without `EnableTxnEvalTracer`.
 ///
 /// Mirrors go-algorand's `GetLedgerStateDeltaForTransactionGroup` handler.
 pub async fn get_txn_group_delta<N: NodeInterface>(
@@ -3268,9 +3267,8 @@ pub async fn get_txn_group_delta<N: NodeInterface>(
 
 /// Handler for `GET /v2/deltas/{round}/txn/group`.
 ///
-/// Returns all transaction group deltas for the given round. Currently
-/// returns 501 Not Implemented since no tracer is available, matching
-/// go-algorand's behavior.
+/// Returns all transaction group deltas for the given round, or 501 on a node
+/// without `EnableTxnEvalTracer`.
 ///
 /// Mirrors go-algorand's `GetTransactionGroupLedgerStateDeltasForRound` handler.
 pub async fn get_txn_group_deltas_for_round<N: NodeInterface>(

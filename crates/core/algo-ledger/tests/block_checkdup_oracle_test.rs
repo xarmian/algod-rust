@@ -503,6 +503,7 @@ fn pool_supplied_txids_are_still_checked_against_the_txtail() {
         &template,
         &candidate.payset,
         Some(txids),
+        None,
     ) {
         Err(GroupEvalError::Txn { index: 0, error }) => {
             assert_eq!(error.to_string(), sc.validate_error)

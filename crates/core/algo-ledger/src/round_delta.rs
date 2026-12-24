@@ -54,6 +54,23 @@ pub(crate) struct RoundSoFar {
 }
 
 impl RoundSoFar {
+    /// A copy of what matters to the delta of `touches`.
+    pub(crate) fn of(&self, touches: &ResourceTouches) -> Self {
+        let mut part = Self::default();
+        for resource in touches.resources() {
+            for half in resource.half.both() {
+                let resource = Resource { half, ..resource };
+                part.written.extend(self.written.get(&resource));
+                if let Some(keys) = self.without_keys.get(&resource) {
+                    part.without_keys
+                        .entry(resource)
+                        .or_insert_with(|| keys.clone());
+                }
+            }
+        }
+        part
+    }
+
     fn add_group(&mut self, touches: &ResourceTouches) {
         self.written.extend(touches.resources());
         for write in &touches.writes {

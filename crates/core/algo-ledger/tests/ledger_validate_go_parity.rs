@@ -255,7 +255,7 @@ fn a_committed_round_and_a_poisoned_ledger_are_rejections() {
 fn an_interrupted_evaluation_has_no_verdict() {
     let (ledger, _, [one, _]) = two_blocks();
     let base = LockedBase::new(&ledger, Round(0));
-    let check = evaluate_proposal_check_cancellable(&base, &one, &Arc::new(true.into()));
+    let check = evaluate_proposal_check_cancellable(&base, &one, &Arc::new(true.into()), None);
     assert!(matches!(check, ProposalCheck::NoVerdict(_)), "{check:?}");
 
     let base = LockedBase::new(&ledger, Round(0));

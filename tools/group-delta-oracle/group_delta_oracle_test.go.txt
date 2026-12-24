@@ -1,0 +1,361 @@
+// Copyright (C) 2019-2026 Algorand Foundation Ltd.
+// Modifications Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package pools
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"slices"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/algorand/go-algorand/agreement"
+	"github.com/algorand/go-algorand/config"
+	"github.com/algorand/go-algorand/crypto"
+	"github.com/algorand/go-algorand/data/basics"
+	"github.com/algorand/go-algorand/data/bookkeeping"
+	"github.com/algorand/go-algorand/data/committee"
+	"github.com/algorand/go-algorand/data/transactions"
+	"github.com/algorand/go-algorand/data/transactions/logic"
+	"github.com/algorand/go-algorand/ledger"
+	"github.com/algorand/go-algorand/ledger/eval"
+	"github.com/algorand/go-algorand/ledger/ledgercore"
+	"github.com/algorand/go-algorand/logging"
+	"github.com/algorand/go-algorand/protocol"
+	"github.com/algorand/go-algorand/util/execpool"
+)
+
+// step is one thing done to the node, and what its tracer holds afterwards.
+type step struct {
+	Op string `json:"op"`
+	// Of "open".
+	Genesis   string `json:"genesis,omitempty"`
+	Developer bool   `json:"developer,omitempty"`
+	Lookback  uint64 `json:"lookback,omitempty"`
+	// Of "remember".
+	Group [][]byte `json:"group,omitempty"`
+	// Of "open" (the genesis block), "validate" and the ones that add.
+	Block []byte `json:"block,omitempty"`
+	Error string `json:"error,omitempty"`
+	// The number of the group of each id so far.
+	Groups map[string]int `json:"groups"`
+	// The numbers of the groups that each round has, sorted.
+	Rounds map[basics.Round][]int `json:"rounds"`
+	// The delta that each id finds.
+	Ids map[string][]byte `json:"ids"`
+}
+
+type node struct {
+	t    *testing.T
+	out  *json.Encoder
+	l    *ledger.Ledger
+	pool *TransactionPool
+	// The number of the group of each id.
+	groups map[string]int
+	n      int
+}
+
+func (n *node) did(s step) {
+	s.Groups, s.Rounds, s.Ids = n.groups, map[basics.Round][]int{}, map[string][]byte{}
+	for r := range n.l.Latest() + 5 {
+		of, err := n.l.GroupDeltaTracer().GetDeltasForRound(r)
+		if err != nil {
+			continue
+		}
+		s.Rounds[r] = []int{}
+		for _, d := range of {
+			require.Len(n.t, d.Ids, 1)
+			s.Rounds[r] = append(s.Rounds[r], n.groups[d.Ids[0]])
+		}
+		slices.Sort(s.Rounds[r])
+	}
+	for id := range n.groups {
+		d, err := crypto.DigestFromString(id)
+		require.NoError(n.t, err)
+		if of, err := n.l.GroupDeltaTracer().GetDeltaForID(d); err == nil {
+			s.Ids[id] = protocol.EncodeReflect(&of)
+		}
+	}
+	require.NoError(n.t, n.out.Encode(s))
+}
+
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func (n *node) known(group []transactions.SignedTxn) {
+	n.n++
+	for _, tx := range group {
+		n.groups[crypto.Digest(tx.ID()).String()] = n.n
+		if !tx.Txn.Group.IsZero() {
+			n.groups[tx.Txn.Group.String()] = n.n
+		}
+	}
+}
+
+func (n *node) remember(group ...transactions.SignedTxn) {
+	n.known(group)
+	s := step{Op: "remember"}
+	for _, tx := range group {
+		s.Group = append(s.Group, protocol.Encode(&tx))
+	}
+	s.Error = errText(n.pool.Remember(group))
+	n.did(s)
+}
+
+// block makes the next block without the tracer seeing it.
+func (n *node) block(groups ...[]transactions.SignedTxn) *ledgercore.UnfinishedBlock {
+	prev, err := n.l.BlockHdr(n.l.Latest())
+	require.NoError(n.t, err)
+	next := bookkeeping.MakeBlock(prev).BlockHeader
+	next.TimeStamp = prev.TimeStamp + 5
+	ev, err := n.l.StartEvaluator(next, 0, 0, logic.NullEvalTracer{})
+	require.NoError(n.t, err)
+	for _, g := range groups {
+		n.known(g)
+		require.NoError(n.t, ev.TransactionGroup(transactions.WrapSignedTxnsWithAD(g)...))
+	}
+	b, err := ev.GenerateBlock(nil)
+	require.NoError(n.t, err)
+	return b
+}
+
+func TestRecordGroupDeltas(t *testing.T) {
+	out, err := os.Create(os.Getenv("GROUP_DELTAS_OUT"))
+	require.NoError(t, err)
+	defer out.Close()
+	for _, developer := range []bool{false, true} {
+		for _, lookback := range []uint64{4, 2, 0} {
+			record(t, json.NewEncoder(out), developer, lookback)
+		}
+	}
+}
+
+func record(t *testing.T, out *json.Encoder, developer bool, lookback uint64) {
+	proto := config.Consensus[protocol.ConsensusCurrentVersion]
+	var keys []*crypto.SignatureSecrets
+	var addrs []basics.Address
+	for i := range 4 {
+		keys = append(keys, crypto.GenerateSignatureSecrets(crypto.Seed{1, byte(i)}))
+		addrs = append(addrs, basics.Address(keys[i].SignatureVerifier))
+	}
+	sink, rewards := basics.Address{7}, basics.Address{8}
+	genesis := bookkeeping.Genesis{
+		SchemaID: "v1", Network: "groupdeltas", Proto: protocol.ConsensusCurrentVersion,
+		FeeSink: sink.String(), RewardsPool: rewards.String(), Timestamp: 1700000000,
+	}
+	for _, a := range append(slices.Clone(addrs), sink, rewards) {
+		status := basics.Offline
+		if a == sink || a == rewards {
+			status = basics.NotParticipating
+		}
+		genesis.Allocation = append(genesis.Allocation, bookkeeping.GenesisAllocation{
+			Address: a.String(), State: bookkeeping.GenesisAccountData{MicroAlgos: basics.MicroAlgos{Raw: 10_000_000}, Status: status},
+		})
+	}
+	balances, err := genesis.Balances()
+	require.NoError(t, err)
+	first, err := genesis.Block()
+	require.NoError(t, err)
+
+	cfg := config.GetDefaultLocal()
+	cfg.Archival = true
+	cfg.EnableTxnEvalTracer = true
+	cfg.EnableDeveloperAPI = developer
+	cfg.MaxAcctLookback = lookback
+	name := t.TempDir() + "/ledger"
+	n := &node{t: t, out: out, groups: map[string]int{}}
+	open := func() {
+		state := ledgercore.InitState{Block: first, Accounts: balances.Balances, GenesisHash: genesis.Hash()}
+		n.l, err = ledger.OpenLedger(logging.Base(), name, false, state, cfg)
+		require.NoError(t, err)
+		n.pool = MakeTransactionPool(n.l, cfg, logging.Base(), nil)
+	}
+	open()
+	n.did(step{Op: "open", Genesis: string(protocol.EncodeJSON(genesis)), Block: protocol.Encode(&first), Developer: developer, Lookback: lookback})
+
+	note := 0
+	pay := func(from, to int, amount uint64) transactions.SignedTxn {
+		note++
+		return transactions.Transaction{
+			Type: protocol.PaymentTx,
+			Header: transactions.Header{
+				Sender: addrs[from], Fee: basics.MicroAlgos{Raw: proto.MinTxnFee}, FirstValid: 0, LastValid: 100,
+				Note: []byte{byte(note)}, GenesisHash: genesis.Hash(),
+			},
+			PaymentTxnFields: transactions.PaymentTxnFields{Receiver: addrs[to], Amount: basics.MicroAlgos{Raw: amount}},
+		}.Sign(keys[from])
+	}
+	leased := func(tx transactions.SignedTxn, from int) transactions.SignedTxn {
+		tx.Txn.Lease = [32]byte{byte(note)}
+		return tx.Txn.Sign(keys[from])
+	}
+	together := func(from []int, txs ...transactions.SignedTxn) []transactions.SignedTxn {
+		var g transactions.TxGroup
+		for _, tx := range txs {
+			g.TxGroupHashes = append(g.TxGroupHashes, crypto.Digest(tx.ID()))
+		}
+		for i := range txs {
+			txs[i].Txn.Group = crypto.HashObj(g)
+			txs[i] = txs[i].Txn.Sign(keys[from[i]])
+		}
+		return txs
+	}
+	add := func(op string, vb ledgercore.ValidatedBlock) {
+		blk := vb.Block()
+		cert := agreement.Certificate{Round: blk.Round()}
+		if op == "add_validated" {
+			err = n.l.AddValidatedBlock(vb, cert)
+		} else {
+			err = n.l.AddBlock(blk, cert)
+		}
+		n.did(step{Op: op, Block: protocol.Encode(&blk), Error: errText(err)})
+	}
+	onNewBlock := func(vb ledgercore.ValidatedBlock) {
+		n.pool.OnNewBlock(vb.Block(), vb.Delta())
+		blk := vb.Block()
+		n.did(step{Op: "on_new_block", Block: protocol.Encode(&blk)})
+	}
+
+	// The dev mode of a node: what the pool has becomes a block.
+	n.remember(pay(0, 1, 1000))
+	n.remember(together([]int{0, 1}, pay(0, 2, 2000), leased(pay(1, 2, 3000), 1))...)
+	n.remember(pay(0, 1, 100_000_000)) // Overspends.
+	n.remember(together([]int{2, 2}, pay(2, 1, 1000), pay(2, 1, 100_000_000))...)
+	n.remember(pay(1, 2, 9_950_000)) // Below the minimum balance.
+	old := pay(1, 2, 1)
+	old.Txn.LastValid = 0
+	n.remember(old.Txn.Sign(keys[1])) // Expired.
+	other := func(tx transactions.Transaction, from int) transactions.SignedTxn {
+		tx.Header = pay(from, from, 0).Txn.Header
+		return tx.Sign(keys[from])
+	}
+	approval, err := logic.AssembleString(`#pragma version 8
+txn ApplicationID
+bz end
+byte "k"
+int 1
+app_global_put
+itxn_begin
+int pay
+itxn_field TypeEnum
+itxn_submit
+int 0
+return
+end:
+int 1`)
+	require.NoError(t, err)
+	clear, err := logic.AssembleString("#pragma version 8\nint 1")
+	require.NoError(t, err)
+	n.remember(other(transactions.Transaction{Type: protocol.ApplicationCallTx, ApplicationCallTxnFields: transactions.ApplicationCallTxnFields{
+		ApprovalProgram: approval.Program, ClearStateProgram: clear.Program,
+		GlobalStateSchema: basics.StateSchema{NumUint: 1}, LocalStateSchema: basics.StateSchema{NumUint: 1},
+	}}, 2))
+	n.remember(other(transactions.Transaction{Type: protocol.AssetConfigTx, AssetConfigTxnFields: transactions.AssetConfigTxnFields{
+		AssetParams: basics.AssetParams{Total: 100, Manager: addrs[2]},
+	}}, 2))
+	const app, asset = 1004, 1005
+	call := transactions.Transaction{Type: protocol.ApplicationCallTx, ApplicationCallTxnFields: transactions.ApplicationCallTxnFields{ApplicationID: app}}
+	n.remember(other(call, 0)) // The program rejects it.
+	call.OnCompletion = transactions.OptInOC
+	n.remember(other(call, 1)) // So it does the one that opts in.
+	n.remember(other(transactions.Transaction{Type: protocol.AssetTransferTx, AssetTransferTxnFields: transactions.AssetTransferTxnFields{
+		XferAsset: asset, AssetAmount: 1, AssetReceiver: addrs[1],
+	}}, 2)) // Who gets it has not opted in.
+	assembled, err := n.pool.AssembleDevModeBlock()
+	require.NoError(t, err)
+	n.did(step{Op: "assemble"})
+	prev, err := n.l.BlockHdr(0)
+	require.NoError(t, err)
+	blk := assembled.UnfinishedBlock()
+	blk.BlockHeader.Seed = committee.Seed(prev.Hash())
+	blk.BlockHeader.ProposerPayout = basics.MicroAlgos{}
+	vb := ledgercore.MakeValidatedBlock(blk, assembled.UnfinishedDeltas())
+	add("add_validated", vb)
+	onNewBlock(vb)
+
+	// Blocks of others, with something else in the pool.
+	finish := func(b *ledgercore.UnfinishedBlock) bookkeeping.Block {
+		return bookkeeping.Block(b.FinishBlock(committee.Seed{3}, addrs[3], false))
+	}
+	workers := execpool.MakeBacklog(nil, 0, execpool.LowPriority, nil)
+	defer workers.Shutdown()
+	validate := func(blk bookkeeping.Block) *ledgercore.ValidatedBlock {
+		vb, err := n.l.Validate(context.Background(), blk, workers)
+		n.did(step{Op: "validate", Block: protocol.Encode(&blk), Error: errText(err)})
+		return vb
+	}
+	n.remember(pay(3, 0, 5))
+	good := finish(n.block(together([]int{0, 1}, pay(0, 3, 7), pay(1, 3, 8)), []transactions.SignedTxn{pay(2, 3, 9)}))
+	bad := good
+	bad.Payset = slices.Clone(good.Payset)
+	bad.Payset[2].Txn.Amount.Raw = 50_000_000
+	full := bad.Payset[2].Txn
+	full.GenesisHash = genesis.Hash()
+	bad.Payset[2].Sig = full.Sign(keys[2]).Sig
+	size := 0
+	for _, tx := range bad.Payset {
+		size += len(protocol.Encode(&tx))
+	}
+	bad.Load = eval.ComputeLoad(size, proto.MaxTxnBytesPerBlock)
+	bad.TxnCommitments, err = bad.PaysetCommit()
+	require.NoError(t, err)
+	groups, err := bad.DecodePaysetGroups()
+	require.NoError(t, err)
+	n.known([]transactions.SignedTxn{groups[1][0].SignedTxn})
+	validated := validate(good)
+	require.NotNil(t, validated)
+	n.remember(pay(3, 0, 6)) // Between a validation and the block.
+	// What go only finds at the end, alone and with what it finds before, and
+	// what it finds at the start.
+	wrong := good
+	wrong.Load++
+	require.Nil(t, validate(wrong))
+	wrong = bad
+	wrong.Load++
+	require.Nil(t, validate(wrong))
+	wrong = good
+	wrong.TxnCommitments.NativeSha512_256Commitment[0]++
+	require.Nil(t, validate(wrong))
+	wrong = good
+	wrong.TxnCounter++
+	require.Nil(t, validate(wrong))
+	wrong = good
+	wrong.TimeStamp += 1000
+	require.Nil(t, validate(wrong))
+	require.Nil(t, validate(bad))
+	add("add_validated", *validated)
+	onNewBlock(*validated)
+	for i := range 5 {
+		b := n.block([]transactions.SignedTxn{pay(i%3, 3, uint64(i))})
+		vb := ledgercore.MakeValidatedBlock(finish(b), b.UnfinishedDeltas())
+		add("add", vb)
+		if i%2 == 0 {
+			onNewBlock(vb)
+		}
+	}
+	// A block that is refused.
+	next := finish(n.block([]transactions.SignedTxn{pay(0, 3, 77)}))
+	next.Payset[0].Txn.Amount.Raw = 50_000_000
+	groups, err = next.DecodePaysetGroups()
+	require.NoError(t, err)
+	n.known([]transactions.SignedTxn{groups[0][0].SignedTxn})
+	add("add", ledgercore.MakeValidatedBlock(next, ledgercore.StateDelta{}))
+
+	n.l.WaitForCommit(n.l.Latest())
+	n.pool.Shutdown()
+	n.l.Close()
+	open()
+	n.did(step{Op: "reopen"})
+	n.l.Close()
+}

@@ -9,7 +9,7 @@
 //! (`tools/ledger-tests-oracle`), against the evaluator of the pool.
 
 #[path = "../../../../crates/core/algo-ledger/tests/common/go_ledger_tests.rs"]
-mod recorded;
+pub(super) mod recorded;
 
 use super::*;
 use algo_pool::traits::{BlockEvaluator, PoolLedger};

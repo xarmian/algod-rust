@@ -168,10 +168,11 @@ pub struct ModifiedCreatable {
 /// A lease: a transaction with the same pair can't be confirmed before it ends.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct Txlease {
-    #[serde(rename = "Sender")]
-    pub sender: Address,
+    // In the order go's codec writes them.
     #[serde(rename = "Lease", with = "serde_bytes_32")]
     pub lease: [u8; 32],
+    #[serde(rename = "Sender")]
+    pub sender: Address,
 }
 
 /// The voting keys of an account.

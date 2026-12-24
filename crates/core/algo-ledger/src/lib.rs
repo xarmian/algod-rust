@@ -126,7 +126,9 @@ pub use stateproof_worker::{
     StateProofSigningKey, PROVERS_CACHE_LENGTH,
 };
 pub use store_trait::LedgerStore;
-pub use txn_group_delta_tracer::{TxnGroupDelta, TxnGroupDeltaTracer};
+pub use txn_group_delta_tracer::{
+    GroupDeltaTracer, TracedEval, TxnGroupDelta, TxnGroupDeltaTracer,
+};
 pub use voters_tracker::{
     expected_voters_tracking, prune_voters_snapshots, record_voters_snapshot,
 };
