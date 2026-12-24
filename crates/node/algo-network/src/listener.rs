@@ -108,13 +108,16 @@ impl RejectingLimitListener {
     /// `accept()` so the OS backlog is drained, but immediately closes the
     /// socket and loops back to try again.
     ///
-    /// Returns `Err` only if the underlying TCP accept fails (e.g. the
-    /// listener has been closed).
+    /// Returns `Err` only if the underlying TCP accept fails, not for an error
+    /// of the connection that was being accepted.
     pub async fn accept(&self) -> std::io::Result<(TcpStream, SocketAddr, ConnectionGuard)> {
         loop {
             // Accept at the OS level first so we drain the backlog even when
             // the semaphore is full (matching Go's behaviour).
-            let (stream, addr) = self.inner.accept().await?;
+            let (stream, addr) = match self.inner.accept().await {
+                Err(e) if is_of_one_connection(&e) => continue,
+                accepted => accepted?,
+            };
 
             // Try to acquire a permit *without* blocking.  If the semaphore is
             // exhausted we close the connection immediately.
@@ -153,6 +156,25 @@ impl RejectingLimitListener {
     }
 }
 
+/// Whether an accept error is about the connection, not the listener: go's
+/// `internal/poll` (`FD.Accept`) then accepts the next one.
+#[cfg(unix)]
+fn is_of_one_connection(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::EINTR | libc::ECONNABORTED))
+}
+
+/// Whether an accept error is about the connection, not the listener: go's
+/// `internal/poll` (`FD.Accept`) then accepts the next one.
+#[cfg(not(unix))]
+fn is_of_one_connection(e: &std::io::Error) -> bool {
+    const ERROR_NETNAME_DELETED: i32 = 64;
+    const WSAECONNRESET: i32 = 10054;
+    matches!(
+        e.raw_os_error(),
+        Some(ERROR_NETNAME_DELETED | WSAECONNRESET)
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -166,6 +188,30 @@ mod tests {
     /// Helper: bind a listener on a random OS-assigned port on localhost.
     async fn bind_listener() -> TcpListener {
         TcpListener::bind("127.0.0.1:0").await.unwrap()
+    }
+
+    /// The errors go's `internal/poll` accepts again after; all others end the
+    /// server, as `net/http` does not see a temporary one through
+    /// `rejectingLimitListener`.
+    #[cfg(unix)]
+    #[test]
+    fn only_errors_of_one_connection_are_passed_over() {
+        let retried = |code| is_of_one_connection(&std::io::Error::from_raw_os_error(code));
+        assert!(retried(libc::ECONNABORTED));
+        assert!(retried(libc::EINTR));
+        for code in [
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::EBADF,
+            libc::EINVAL,
+            libc::ENOBUFS,
+            libc::ENOMEM,
+            libc::EPERM,
+            libc::ECONNRESET,
+        ] {
+            assert!(!retried(code), "{code}");
+        }
+        assert!(!is_of_one_connection(&std::io::Error::other("closed")));
     }
 
     #[tokio::test]

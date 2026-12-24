@@ -69,6 +69,7 @@ pub mod phonebook_file;
 pub mod request_response;
 pub mod request_tracker;
 pub mod srv_resolver;
+mod tls_relay;
 pub mod tx_dup_cache;
 pub mod tx_sync_client;
 pub mod tx_sync_pool_adapter;

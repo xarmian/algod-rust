@@ -81,3 +81,4 @@ tracing-subscriber.workspace = true
 time.workspace = true
 # self-signed wss test server certificate (issue #2651); already in the tree via libp2p-tls
 rcgen.workspace = true
+tempfile = "3"
