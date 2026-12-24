@@ -257,6 +257,17 @@ impl<'a, L: LedgerStore> RecordingStore<'a, L> {
         }
     }
 
+    // What was there before is only of interest at the first write, and reading
+    // it again after a write goes to the database.
+
+    fn wrote_account(&mut self, addr: &Address) {
+        if !self.touches.accounts.contains_key(addr) {
+            let pre = self.inner.get_account(addr);
+            self.touches.accounts.insert(*addr, pre);
+        }
+        self.touches.writes.push(Write::Account(*addr));
+    }
+
     fn wrote_box(&mut self, app_id: u64, name: &[u8], set: bool) {
         let key = (app_id, name.to_vec());
         let before = match self.touches.boxes.contains_key(&key) {
@@ -314,16 +325,12 @@ impl<L: LedgerStore> LedgerStore for RecordingStore<'_, L> {
     }
 
     fn set_account(&mut self, addr: &Address, account: AccountData) {
-        let pre = self.inner.get_account(addr);
-        self.touches.accounts.entry(*addr).or_insert(pre);
-        self.touches.writes.push(Write::Account(*addr));
+        self.wrote_account(addr);
         self.inner.set_account(addr, account);
     }
 
     fn remove_account(&mut self, addr: &Address) {
-        let pre = self.inner.get_account(addr);
-        self.touches.accounts.entry(*addr).or_insert(pre);
-        self.touches.writes.push(Write::Account(*addr));
+        self.wrote_account(addr);
         self.inner.remove_account(addr);
     }
 
@@ -437,14 +444,18 @@ impl<L: LedgerStore> LedgerStore for RecordingStore<'_, L> {
     }
 
     fn set_app_params(&mut self, app_id: u64, params: AppParams) {
-        let pre = self.inner.get_app_params(app_id);
-        self.touches.wrote(
-            &params.creator,
-            app_id,
-            ResourceHalf::AppParams,
-            pre.is_none(),
-        );
-        if pre.is_none() {
+        let fresh = match self.touches.app_params.contains_key(&app_id) {
+            true => !self.inner.has_app_params(app_id),
+            false => {
+                let pre = self.inner.get_app_params(app_id);
+                let fresh = pre.is_none();
+                self.touches.app_params.insert(app_id, pre);
+                fresh
+            }
+        };
+        self.touches
+            .wrote(&params.creator, app_id, ResourceHalf::AppParams, fresh);
+        if fresh {
             self.touches.writes.push(Write::Creatable {
                 id: app_id,
                 app: true,
@@ -452,7 +463,6 @@ impl<L: LedgerStore> LedgerStore for RecordingStore<'_, L> {
                 created: true,
             });
         }
-        self.touches.app_params.entry(app_id).or_insert(pre);
         self.inner.set_app_params(app_id, params);
     }
 

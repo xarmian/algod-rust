@@ -23,7 +23,7 @@
 //! Keeps the most recent `window_size` rounds' `StateDelta` values in memory
 //! for fast lookups. Falls back to SQLite for older rounds.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use crate::state_delta::StateDelta;
 
@@ -43,7 +43,7 @@ use crate::state_delta::StateDelta;
 /// `/v2/deltas/{round}` several rounds behind the tip against a real
 /// go-algorand node with zero special configuration and gets a 200.
 /// algod-rust's `DeltaCache` has no equivalent lazy-commit-lag mechanism:
-/// it is a hard, fixed-size ceiling. Setting it to go's literal minimum
+/// it keeps no more rounds than this. Setting it to go's literal minimum
 /// (4) therefore evicts recent, still-relevant deltas that go's own
 /// reference behavior keeps -- a real functional regression on
 /// `/v2/deltas` and the historical-round box/kv lookup path, not a
@@ -54,10 +54,26 @@ use crate::state_delta::StateDelta;
 /// `set_delta_cache_window`'s doc comment.
 pub const DEFAULT_WINDOW_SIZE: usize = 320;
 
+/// The memory the deltas may take, about. An account takes some 370 bytes, and
+/// a full block may change tens of thousands.
+pub const MAX_BYTES: usize = 256 << 20;
+
+/// go's default `MaxAcctLookback`.
+const DEFAULT_MIN_ROUNDS: usize = 4;
+
 /// In-memory rolling window cache for recent round deltas.
+///
+/// It has the deltas of the last `window_size` rounds, or of fewer when they
+/// take more than `max_bytes`, but always of the last `min_rounds`: go too
+/// writes its deltas to disk early when they have many accounts
+/// (`pendingDeltasFlushThreshold`), and keeps those of `MaxAcctLookback` rounds.
 pub struct DeltaCache {
-    cache: HashMap<u64, StateDelta>,
+    /// The deltas by round, with the memory each takes.
+    cache: BTreeMap<u64, (StateDelta, usize)>,
+    bytes: usize,
     window_size: usize,
+    min_rounds: usize,
+    max_bytes: usize,
     min_round: u64,
 }
 
@@ -65,8 +81,11 @@ impl DeltaCache {
     /// Create a new cache with the given window size.
     pub fn new(window_size: usize) -> Self {
         Self {
-            cache: HashMap::new(),
+            cache: BTreeMap::new(),
+            bytes: 0,
             window_size,
+            min_rounds: DEFAULT_MIN_ROUNDS,
+            max_bytes: MAX_BYTES,
             min_round: 0,
         }
     }
@@ -78,50 +97,55 @@ impl DeltaCache {
 
     /// Insert a delta for the given round and evict old entries.
     pub fn insert(&mut self, round: u64, delta: StateDelta) {
-        self.cache.insert(round, delta);
-        self.advance_window(round);
+        let bytes = delta.memory();
+        self.bytes += bytes;
+        if let Some((_, replaced)) = self.cache.insert(round, (delta, bytes)) {
+            self.bytes -= replaced;
+        }
+        self.advance(round);
     }
 
-    /// Advance the rolling-window cursor to `round` without inserting a
-    /// delta, evicting any entries that fall outside the window.
-    ///
-    /// Used by callers that successfully applied a block but intentionally
-    /// did not cache its delta (e.g. blocks whose payset contains
-    /// transaction types the current `StateDelta` builder doesn't fully
-    /// cover — see `SqliteLedger::apply_block_caching_delta`). Without this,
-    /// the only eviction path is [`Self::insert`], so a single cached delta
-    /// can remain served indefinitely while the chain advances past it.
-    /// PLAN-36 TASK-128.
+    /// Evict what the window of the latest round `round` no longer has. For a
+    /// block without a delta; [`Self::insert`] does it too.
     pub fn advance(&mut self, round: u64) {
-        self.advance_window(round);
-    }
-
-    /// Compute the new minimum-retained round given `latest` and evict
-    /// anything older. Centralized so `insert` and `advance` cannot drift.
-    fn advance_window(&mut self, latest: u64) {
-        if latest >= self.window_size as u64 {
-            let new_min = latest - self.window_size as u64 + 1;
-            if new_min > self.min_round {
-                self.evict_before(new_min);
-            }
+        self.evict_before((round + 1).saturating_sub(self.window_size as u64));
+        let keep = (round + 1).saturating_sub(self.min_rounds as u64);
+        while self.bytes > self.max_bytes {
+            let Some(oldest) = self.cache.first_entry().filter(|e| *e.key() < keep) else {
+                break;
+            };
+            self.min_round = self.min_round.max(oldest.key() + 1);
+            self.bytes -= oldest.remove().1;
         }
     }
 
     /// Look up a delta by round.
     pub fn get(&self, round: u64) -> Option<&StateDelta> {
-        self.cache.get(&round)
+        self.cache.get(&round).map(|(delta, _)| delta)
     }
 
     /// Remove all entries for rounds before `min_round`.
     pub fn evict_before(&mut self, min_round: u64) {
-        self.cache.retain(|&r, _| r >= min_round);
-        self.min_round = min_round;
+        if min_round > self.min_round {
+            self.min_round = min_round;
+            self.retain(|round| round >= min_round);
+        }
     }
 
     /// Remove all entries for rounds after `round` (a block that never
     /// committed). Does not move the window cursor.
     pub fn remove_after(&mut self, round: u64) {
-        self.cache.retain(|&r, _| r <= round);
+        self.retain(|r| r <= round);
+    }
+
+    fn retain(&mut self, keep: impl Fn(u64) -> bool) {
+        let bytes = &mut self.bytes;
+        self.cache.retain(|&round, (_, size)| {
+            if !keep(round) {
+                *bytes -= *size;
+            }
+            keep(round)
+        });
     }
 
     /// The current minimum round kept in the cache.
@@ -139,14 +163,12 @@ impl DeltaCache {
         self.cache.is_empty()
     }
 
-    /// Change the retained window size (`config.Local.MaxAcctLookback`,
-    /// issue #755). Takes effect on the next [`insert`](Self::insert) /
-    /// [`advance`](Self::advance) call -- existing cached entries older
-    /// than the new, possibly smaller window are evicted then, not
-    /// immediately, matching how `set_lru_cache_disabled`
-    /// applies lazily elsewhere in `SqliteLedger`.
-    pub fn set_window_size(&mut self, window_size: usize) {
+    /// Change how many rounds are kept: at most `window_size`, and at least
+    /// `min_rounds` whatever memory they take. Takes effect at the next
+    /// [`insert`](Self::insert) or [`advance`](Self::advance).
+    pub fn set_window_size(&mut self, window_size: usize, min_rounds: usize) {
         self.window_size = window_size;
+        self.min_rounds = min_rounds;
     }
 
     /// The currently configured window size.
@@ -228,11 +250,63 @@ mod tests {
 
         // Shrinking the window doesn't retroactively evict until the next
         // insert/advance.
-        cache.set_window_size(1);
+        cache.set_window_size(1, 1);
         assert!(cache.get(0).is_some());
 
         // The next advance applies the new, smaller window.
         cache.advance(1);
         assert!(cache.get(0).is_none());
+    }
+
+    fn delta_with_box(len: usize) -> StateDelta {
+        let mut delta = StateDelta::default();
+        let value = crate::state_delta::KvValueDelta {
+            data: Some(vec![0; len]),
+            old_data: None,
+        };
+        delta.kv_mods.insert(b"bx:".to_vec(), value);
+        delta
+    }
+
+    #[test]
+    fn rounds_that_take_too_much_memory_leave_before_the_window_ends() {
+        let mut cache = DeltaCache::with_default_window();
+        cache.set_window_size(320, 2);
+        cache.max_bytes = 3 * delta_with_box(3_000).memory();
+        for round in 1..=9 {
+            cache.insert(round, delta_with_box(3_000));
+        }
+        let kept = |cache: &DeltaCache| cache.cache.keys().copied().collect::<Vec<_>>();
+        assert_eq!(kept(&cache), [7, 8, 9]);
+        assert_eq!(cache.min_round(), 7);
+
+        // A round that replaces another counts once, and one that is removed
+        // not at all.
+        for _ in 0..5 {
+            cache.insert(9, delta_with_box(3_000));
+        }
+        assert_eq!(cache.len(), 3);
+        cache.remove_after(8);
+        cache.insert(9, delta_with_box(3_000));
+        assert_eq!(kept(&cache), [7, 8, 9]);
+        assert_eq!(
+            cache.bytes,
+            cache.cache.values().map(|(d, _)| d.memory()).sum::<usize>()
+        );
+
+        // go keeps the deltas of MaxAcctLookback rounds.
+        cache.insert(10, delta_with_box(50_000));
+        cache.insert(11, delta_with_box(50_000));
+        assert_eq!(kept(&cache), [10, 11]);
+        cache.advance(12);
+        assert_eq!(kept(&cache), [11]);
+
+        // A round from before the window goes first.
+        assert_eq!(cache.min_round(), 11);
+        cache.insert(3, delta_with_box(50_000));
+        assert_eq!(kept(&cache), [3, 11]);
+        cache.insert(12, delta_with_box(10));
+        assert_eq!(kept(&cache), [11, 12]);
+        assert_eq!(cache.min_round(), 11);
     }
 }

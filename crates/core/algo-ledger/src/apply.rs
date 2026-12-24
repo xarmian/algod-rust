@@ -424,34 +424,6 @@ pub fn apply_block_checking_payouts<L: crate::store_trait::LedgerStore>(
     )
 }
 
-/// [`apply_block_executing_app_calls_for`] of a block whose groups `eval`
-/// records: all of them are executed.
-pub(crate) fn apply_block_traced<L: crate::store_trait::LedgerStore>(
-    store: &mut L,
-    block: &Block,
-    check_payouts: bool,
-    eval: &mut crate::txn_group_delta_tracer::TracedEval,
-) -> Result<(), AlgoError> {
-    let mut probe = ExecProbe {
-        request: ProbeRequest {
-            validate_payouts: check_payouts,
-            ..ProbeRequest::default()
-        },
-        ..ExecProbe::default()
-    };
-    apply_block_impl_probe(
-        store,
-        block,
-        ApplyMode::Execute,
-        false,
-        None,
-        Some(eval),
-        None,
-        false,
-        Some(&mut probe),
-    )
-}
-
 /// Apply a full block to the ledger state with the specified mode.
 ///
 /// Convenience wrapper with `validate=false` (replay/catchup behavior).

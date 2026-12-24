@@ -2321,9 +2321,10 @@ pub struct SqliteLedger {
     /// [`Self::online_history_forget_before`] (issue #2697).
     max_acct_lookback: u64,
     /// In-memory rolling window of recent [`crate::state_delta::StateDelta`]s,
-    /// keyed by round. Populated by [`Self::apply_block_caching_delta`] (used
-    /// by the live sync driver in `bin/algod-rust`) and served by the REST API
-    /// adapter's `get_state_delta_for_round`. Window size defaults to
+    /// keyed by round. Every applied block leaves its delta here
+    /// ([`Self::apply_added_block`], [`Self::apply_block_caching_delta`]); the
+    /// REST API adapter's `get_state_delta_for_round` serves them, and boxes of
+    /// a past round are found with them. Window size defaults to
     /// [`crate::delta_cache::DEFAULT_WINDOW_SIZE`] (320 rounds -- issue
     /// #755 investigated go-algorand's `config.Local.MaxAcctLookback`
     /// default of 4 as a replacement and found it unsafe: go's field is a
@@ -3914,12 +3915,16 @@ impl SqliteLedger {
     /// tracker commits lazily/in batches, so it retains far more than 4
     /// rounds in practice, while algod-rust's `DeltaCache` is a hard
     /// ceiling with no equivalent lazy-commit-lag mechanism (see
-    /// `DEFAULT_WINDOW_SIZE`'s doc comment). Applies lazily on the next
+    /// `DEFAULT_WINDOW_SIZE`'s doc comment). The deltas of `window_size` rounds
+    /// are kept even when they take more than
+    /// [`crate::delta_cache::MAX_BYTES`]. Applies lazily on the next
     /// cache insert/advance, same as [`Self::set_lru_cache_disabled`]'s
     /// trie-cache application.
     pub fn set_delta_cache_window(&mut self, window_size: usize) {
-        self.delta_cache
-            .set_window_size(window_size.max(crate::delta_cache::DEFAULT_WINDOW_SIZE));
+        self.delta_cache.set_window_size(
+            window_size.max(crate::delta_cache::DEFAULT_WINDOW_SIZE),
+            window_size,
+        );
     }
 
     /// Set go's `config.Local.MaxAcctLookback` for the online-history
@@ -4218,10 +4223,9 @@ impl SqliteLedger {
     ///
     /// Returns `None` when `round` is not reconstructable: at or beyond
     /// latest (the caller should use the normal, non-historical lookup
-    /// instead), or older than [`Self::delta_cache_min_round`] -- the
-    /// `DeltaCache`'s rolling window, analogous to go-algorand's own
-    /// `RoundOffsetError` for a round outside `accountUpdates.deltas`'
-    /// lookback (`ledger/acctupdates.go`).
+    /// instead), or when the delta of a later round is not there -- analogous
+    /// to go-algorand's own `RoundOffsetError` for a round outside
+    /// `accountUpdates.deltas`' lookback (`ledger/acctupdates.go`).
     ///
     /// Walking backward and taking the *last-applied* (i.e. smallest-round)
     /// touch's `old_data` for each key is what recovers the value at the
@@ -4240,9 +4244,6 @@ impl SqliteLedger {
         if round >= latest {
             return None;
         }
-        if round < self.delta_cache_min_round() {
-            return None;
-        }
 
         // Start from the current committed box state for this app.
         let mut state: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
@@ -4254,9 +4255,7 @@ impl SqliteLedger {
 
         let app_prefix = make_box_key(app_id, b"");
         for r in (round + 1..=latest).rev() {
-            let Some(delta) = self.delta_cache.get(r) else {
-                continue;
-            };
+            let delta = self.delta_cache.get(r)?;
             for (key, kv_delta) in &delta.kv_mods {
                 let Some(name) = key.strip_prefix(app_prefix.as_slice()) else {
                     continue;
@@ -4380,26 +4379,42 @@ impl SqliteLedger {
         Some(TracedEval::of_block(tracer, block))
     }
 
-    /// go's `AddBlock` as far as the state goes: `block` is applied
-    /// ([`crate::apply::apply_block_executing_app_calls_for`]) and traced.
-    pub(crate) fn apply_added_block(&mut self, block: &algo_types::Block) -> Result<(), AlgoError> {
-        // No payout check on a go devmode chain (issues #1803, #2105).
-        let check_payouts = !self.devmode_chain;
-        match self.traced_eval(block) {
-            Some(mut eval) => {
-                crate::apply::apply_block_traced(self, block, check_payouts, &mut eval)
-            }
-            None => crate::apply::apply_block_executing_app_calls_for(self, block, check_payouts),
+    /// go's `AddBlock` as far as the state goes, or `AddValidatedBlock` if the
+    /// node `validated` the block: that one is not evaluated again, so the
+    /// tracer of group deltas keeps what the validations left it.
+    ///
+    /// [`Self::apply_block_caching_delta`], except that shadow execution
+    /// (`ALGOD_SHADOW_EXECUTE`) keeps no delta.
+    pub(crate) fn apply_added_block(
+        &mut self,
+        block: &algo_types::Block,
+        validated: bool,
+    ) -> Result<(), AlgoError> {
+        if crate::shadow_execute::shadow_execute_enabled() {
+            return crate::apply::apply_block_executing_app_calls_for(self, block, true);
         }
+        let groups = match validated {
+            true => None,
+            false => self.traced_eval(block),
+        };
+        self.apply_block_with_deltas(block, groups)
     }
 
     /// Apply `block`, keeping its state delta, and that of each of its groups if
-    /// asked to ([`Self::enable_group_delta_tracer`]).
+    /// [`Self::enable_group_delta_tracer`] was called.
     pub fn apply_block_caching_delta(
         &mut self,
         block: &algo_types::Block,
     ) -> Result<(), AlgoError> {
-        let mut groups = self.traced_eval(block);
+        let groups = self.traced_eval(block);
+        self.apply_block_with_deltas(block, groups)
+    }
+
+    fn apply_block_with_deltas(
+        &mut self,
+        block: &algo_types::Block,
+        mut groups: Option<TracedEval>,
+    ) -> Result<(), AlgoError> {
         // What a block of no application calls writes, its apply data says.
         let mode = match groups.is_some() || block_has_app_call(block) {
             true => crate::apply::ApplyMode::Execute,
@@ -14528,6 +14543,18 @@ mod tests {
             page,
             vec![(b"mybox".to_vec(), Some(first.as_bytes().to_vec()))]
         );
+    }
+
+    /// After a restart the deltas of the rounds before it are not there: their
+    /// boxes are unknown, not those of the latest round.
+    #[test]
+    fn boxes_of_a_round_need_the_deltas_of_all_later_rounds() {
+        let mut ledger = SqliteLedger::open_in_memory().unwrap();
+        ledger.set_current_round(Round(3));
+        assert!(ledger.reconstruct_box_state_at_round(1, 2).is_none());
+        ledger.cache_state_delta(3, crate::state_delta::StateDelta::default());
+        assert!(ledger.reconstruct_box_state_at_round(1, 2).is_some());
+        assert!(ledger.reconstruct_box_state_at_round(1, 1).is_none());
     }
 
     /// A round older than the `DeltaCache`'s retained window must fail to

@@ -295,7 +295,8 @@ pub(crate) fn add_transactions<'a>(
     }
 }
 
-pub(crate) fn header(block: &Block) -> BlockHeader {
+/// The header of `block`.
+pub fn header(block: &Block) -> BlockHeader {
     BlockHeader {
         round: block.round,
         branch: block.branch,

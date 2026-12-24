@@ -293,6 +293,10 @@ async fn a_dev_node_with_the_tracer_answers_the_group_delta_endpoints() {
         assert_eq!([&by_id, &by_round].map(|r| r.status().as_u16()), [200; 2]);
         let by_id: serde_json::Value = by_id.json().await.unwrap();
         let by_round: serde_json::Value = by_round.json().await.unwrap();
+        let round = get(&client, &format!("{url}/v2/deltas/1"), &token).await;
+        let round: serde_json::Value = round.json().await.unwrap();
+        assert_eq!(round["Txids"], by_id["Txids"]);
+        assert!(round["Hdr"].get("seed").is_none(), "{round}");
         let groups = by_round["Deltas"].as_array().unwrap();
         assert_eq!(groups.len(), 1, "{by_round}");
         assert_eq!(groups[0]["Ids"], serde_json::json!([txid]));

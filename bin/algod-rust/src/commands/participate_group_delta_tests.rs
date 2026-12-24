@@ -41,6 +41,9 @@ struct Step {
     groups: BTreeMap<String, u32>,
     rounds: BTreeMap<u64, Vec<u32>>,
     ids: BTreeMap<String, String>,
+    /// That of the latest round.
+    #[serde(default)]
+    delta: String,
 }
 
 fn bytes(base64: &str) -> Vec<u8> {
@@ -158,16 +161,7 @@ impl Node {
             match (rust, step.ids.get(id)) {
                 (None, None) => {}
                 (Some(rust), Some(go)) => {
-                    let rust = algo_codec::to_vec_named_str_preserving(&rust).unwrap();
-                    let rust = algo_rest_api::block_json::sorted_msgpack(&rust).unwrap();
-                    let go = bytes(go);
-                    let tree = |b: &[u8]| rmpv::decode::read_value(&mut &b[..]).unwrap();
-                    let at = format!("group {group}");
-                    let known = out.len();
-                    differences(&at, &tree(&rust), &tree(&go), &mut out);
-                    if out.len() == known && rust != go {
-                        out.push(format!("{at}: the same in another order"));
-                    }
+                    same_bytes(&format!("group {group}"), &rust, go, &mut out);
                 }
                 (rust, go) => out.push(format!(
                     "group {group}: rust {} go {}",
@@ -176,7 +170,35 @@ impl Node {
                 )),
             }
         }
+        if !step.delta.is_empty() {
+            let round = ledger.current_round().0;
+            match ledger.get_cached_state_delta(round) {
+                Some(mut rust) => {
+                    // Here go's pool made the block, in dev mode.
+                    if round == 1 {
+                        let block = ledger.get_block_data(round).unwrap().unwrap();
+                        let block = algo_codec::decode_block(&block).unwrap();
+                        rust.hdr = Some(crate::dev_producer::delta_header(&block, block.timestamp));
+                    }
+                    same_bytes("round", &rust, &step.delta, &mut out);
+                }
+                None => out.push("no delta of the latest round".into()),
+            }
+        }
         out
+    }
+}
+
+/// As the endpoints encode it.
+fn same_bytes(at: &str, rust: &impl serde::Serialize, go: &str, out: &mut Vec<String>) {
+    let rust = algo_codec::to_vec_named_str_preserving(rust).unwrap();
+    let rust = algo_rest_api::block_json::sorted_msgpack(&rust).unwrap();
+    let go = bytes(go);
+    let tree = |b: &[u8]| rmpv::decode::read_value(&mut &b[..]).unwrap();
+    let known = out.len();
+    differences(at, &tree(&rust), &tree(&go), out);
+    if out.len() == known && rust != go {
+        out.push(format!("{at}: the same in another order"));
     }
 }
 
@@ -210,7 +232,7 @@ fn a_node_keeps_the_group_deltas_that_go_keeps() {
     let rows = std::io::BufReader::new(flate2::read::GzDecoder::new(fixture)).lines();
     let mut node: Option<Node> = None;
     let mut wrong = BTreeSet::new();
-    let mut steps = 0;
+    let (mut steps, mut deltas) = (0, 0);
     let mut about = String::new();
     for (i, row) in rows.enumerate() {
         let step: Step = serde_json::from_str(&row.unwrap()).unwrap();
@@ -219,6 +241,7 @@ fn a_node_keeps_the_group_deltas_that_go_keeps() {
             continue;
         }
         steps += 1;
+        deltas += usize::from(!step.delta.is_empty());
         let did = if step.op == "open" {
             about = format!("developer {} lookback {}", step.developer, step.lookback);
             node = Some(Node::open(&step));
@@ -235,6 +258,7 @@ fn a_node_keeps_the_group_deltas_that_go_keeps() {
         }
     }
     assert_eq!(steps, 210);
+    assert!(deltas > 100, "{deltas}");
     let first: Vec<_> = wrong.iter().take(60).cloned().collect();
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), first.join("\n"));
 }

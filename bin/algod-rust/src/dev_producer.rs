@@ -51,7 +51,7 @@ use algo_ledger::apply::{
 use algo_ledger::store_trait::LedgerStore;
 use algo_ledger::SqliteLedger;
 use algo_pool::TransactionPool;
-use algo_types::{Block, Digest, SignedTransaction};
+use algo_types::{Block, BlockHeader, Digest, SignedTransaction};
 
 /// Restore the genesis fields a block's STIB encoding strips, returning the
 /// transaction in the canonical form the submitter signed and hashed.
@@ -195,6 +195,28 @@ pub fn produce_dev_block(
     }
 }
 
+/// The header in the state delta of a dev block. go adds the block with the
+/// delta of the pool's evaluator, which has the header as the evaluator started
+/// with it.
+pub(crate) fn delta_header(block: &Block, timestamp: i64) -> BlockHeader {
+    let mut started = Block {
+        payset: Vec::new(),
+        timestamp,
+        seed: [0; 32],
+        fees_collected: 0,
+        load: 0,
+        txn_counter: 0,
+        state_proof_tracking: None,
+        expired_participation_accounts: None,
+        absent_participation_accounts: None,
+        ..block.clone()
+    };
+    if let Ok(commitments) = algo_validate::payset_commit(&started, None) {
+        commitments.store(&mut started);
+    }
+    algo_ledger::round_delta::header(&started)
+}
+
 /// One assemble-and-commit attempt of [`produce_dev_block`]: `Ok(None)` when
 /// the commit rejected a group and that group was dropped from the pool.
 fn produce_dev_block_once(
@@ -206,6 +228,7 @@ fn produce_dev_block_once(
         .assemble_dev_mode_block()
         .map_err(|e| anyhow::anyhow!("assemble dev-mode block: {e}"))?;
 
+    let started_at = block.timestamp;
     // Dev-mode timestamp control: when an offset is configured, set the block
     // timestamp to `prev.timestamp + offset` rather than the proposer wall clock,
     // mirroring go's `writeDevmodeBlock`. Skipped (keeping the assembled
@@ -285,7 +308,8 @@ fn produce_dev_block_once(
                 .map_err(|(e, index)| (e, Some(index)))
         })();
         match result {
-            Ok(delta) => {
+            Ok(mut delta) => {
+                delta.hdr = Some(delta_header(&block, started_at));
                 // Cache the delta into the DeltaCache so `GET
                 // /v2/deltas/{round}` and `GET
                 // /v2/applications/{id}/boxes?round=N` can serve this round
