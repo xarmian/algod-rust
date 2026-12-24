@@ -784,15 +784,11 @@ mod tests {
         // the pool holds the minimum balance (RewardsPoolBalance 0) and the sink too
         let params = consensus_params_for_version(CONSENSUS_CURRENT_VERSION).unwrap();
         assert_eq!(total, TOTAL_MONEY + 2 * params.min_balance);
-        let online: Vec<_> = parsed
-            .alloc
-            .iter()
-            .filter(|a| a.state.onl == Some(1))
-            .collect();
+        let online: Vec<_> = parsed.alloc.iter().filter(|a| a.state.onl == 1).collect();
         assert_eq!(online.len(), 2);
         for a in online {
-            assert!(a.state.vote.is_some() && a.state.sel.is_some());
-            assert_eq!(a.state.vote_lst, Some(50));
+            assert!(a.state.vote != [0; 32] && a.state.sel != [0; 32]);
+            assert_eq!(a.state.vote_lst, 50);
         }
         assert_eq!(gen.addresses["Wallet1"].len(), 32);
         assert!(String::from_utf8_lossy(&log).contains("Created new rootkey"));

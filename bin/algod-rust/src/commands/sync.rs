@@ -620,7 +620,7 @@ pub(crate) fn load_genesis_into_store(
 ) -> anyhow::Result<()> {
     let path = genesis_path
         .ok_or_else(|| anyhow::anyhow!("--genesis is required when there is no existing DB"))?;
-    let genesis_json = std::fs::read_to_string(path)?;
+    let genesis_json = algo_ledger::read_genesis_text(path)?;
     let source = path.display().to_string();
     super::participate::seed_ledger_from_genesis_str(store, &genesis_json, &source, 0)
 }
@@ -632,7 +632,7 @@ pub(crate) fn set_devmode_from_genesis(
     genesis_path: Option<&Path>,
 ) -> anyhow::Result<()> {
     if let Some(path) = genesis_path {
-        let genesis = algo_ledger::parse_genesis_json(&std::fs::read_to_string(path)?)?;
+        let genesis = algo_ledger::parse_genesis_json(&algo_ledger::read_genesis_text(path)?)?;
         store.set_devmode_chain(genesis.devmode);
     }
     Ok(())

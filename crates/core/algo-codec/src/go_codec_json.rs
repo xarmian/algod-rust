@@ -156,6 +156,8 @@ impl std::fmt::Display for Error {
     }
 }
 
+impl std::error::Error for Error {}
+
 fn cat(parts: &[&[u8]]) -> Vec<u8> {
     parts.concat()
 }

@@ -6812,7 +6812,7 @@ fn load_genesis_json(
     }
 
     for (path, origin) in &candidates {
-        match std::fs::read_to_string(path) {
+        match algo_ledger::read_genesis_text(path) {
             Ok(contents) => {
                 info!(
                     path = %path.display(),
@@ -7357,7 +7357,7 @@ pub(crate) fn seed_ledger_from_genesis(
     let source = genesis_path.display().to_string();
     // The file is read lazily: an already-seeded ledger never touches it.
     seed_ledger_from_genesis_with(ledger, &source, latest, || {
-        std::fs::read_to_string(genesis_path).map_err(|e| {
+        algo_ledger::read_genesis_text(genesis_path).map_err(|e| {
             anyhow::anyhow!(
                 "failed to read genesis.json at {}: {}",
                 genesis_path.display(),
