@@ -1,0 +1,205 @@
+// Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// algod-rust is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Issue #2948: what go's fetchRound does with each answer of a peer while it
+// looks for the block of a certificate: which requests it makes, with go's own
+// peer selector, when it asks for new connections, and whether it reports a
+// fork. Run by run.sh in go-algorand's catchup package.
+
+package catchup
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"math/rand"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/algorand/go-algorand/agreement"
+	"github.com/algorand/go-algorand/config"
+	"github.com/algorand/go-algorand/data/basics"
+	"github.com/algorand/go-algorand/data/bookkeeping"
+	"github.com/algorand/go-algorand/data/transactions"
+	"github.com/algorand/go-algorand/logging"
+	"github.com/algorand/go-algorand/network"
+	"github.com/algorand/go-algorand/protocol"
+	"github.com/algorand/go-algorand/rpcs"
+)
+
+// One letter per answer of the only peer, the last one repeats:
+//
+//	g the block of the certificate, w another block with a certificate that
+//	names it but has no votes, c the right header with other contents, u a
+//	block of an unsupported protocol, D block does not decode, d certificate
+//	does not decode, r block of another round, t certificate of another round,
+//	m no certificate, n no such block, e the request fails
+type roundRow struct {
+	Script string `json:"script"`
+	// The peer is there after this many requests for connections.
+	After int `json:"after,omitempty"`
+	// The answers asked for, and C for each RequestConnectOutgoing(true).
+	Events string `json:"events"`
+	Fork   bool   `json:"fork,omitempty"`
+}
+
+type roundNet struct {
+	httpTestPeerSource
+	script string
+	after  int
+	at     int
+	events strings.Builder
+	// One object, as a real network has: fetchRound counts by it.
+	peer *roundPeer
+}
+
+func (n *roundNet) GetPeers(options ...network.PeerOption) []network.Peer {
+	if n.after > 0 || len(options) != 1 || options[0] != network.PeersConnectedOut {
+		return nil
+	}
+	return []network.Peer{n.peer}
+}
+
+func (n *roundNet) RequestConnectOutgoing(replace bool, quit <-chan struct{}) {
+	if !replace {
+		panic("fetchRound asks for new peers")
+	}
+	n.events.WriteByte('C')
+	n.after--
+}
+
+type roundPeer struct{ net *roundNet }
+
+func (p *roundPeer) GetAddress() string { return "A" }
+func (p *roundPeer) Respond(context.Context, network.IncomingMessage, network.OutgoingMessage) error {
+	return nil
+}
+
+func roundBlock() bookkeeping.Block {
+	blk := bookkeeping.Block{BlockHeader: bookkeeping.BlockHeader{Round: 1}}
+	blk.CurrentProtocol = protocol.ConsensusCurrentVersion
+	commit, err := blk.PaysetCommit()
+	if err != nil {
+		panic(err)
+	}
+	blk.TxnCommitments = commit
+	return blk
+}
+
+func (p *roundPeer) Request(ctx context.Context, tag protocol.Tag, topics network.Topics) (*network.Response, error) {
+	i := min(p.net.at, len(p.net.script)-1)
+	p.net.at++
+	kind := p.net.script[i]
+	p.net.events.WriteByte(kind)
+	switch kind {
+	case 'e':
+		return nil, errors.New("request failed")
+	case 'n':
+		latest := make([]byte, 8)
+		binary.BigEndian.PutUint64(latest, 0)
+		return &network.Response{Topics: network.Topics{
+			network.MakeTopic(network.ErrorKey, []byte("requested block is not available")),
+			network.MakeTopic(rpcs.LatestRoundKey, latest),
+		}}, nil
+	}
+	blk := roundBlock()
+	cert := agreement.Certificate{Round: 1}
+	switch kind {
+	case 'w':
+		blk.TimeStamp = 5
+	case 'c':
+		blk.Payset = append(blk.Payset, transactions.SignedTxnInBlock{HasGenesisID: true})
+	case 'u':
+		blk.CurrentProtocol = "unsupported"
+	case 'r':
+		blk.BlockHeader.Round = 2
+	case 't':
+		cert.Round = 2
+	}
+	cert.Proposal.BlockDigest = blk.Digest()
+	blkBytes, certBytes := protocol.Encode(&blk), protocol.Encode(&cert)
+	switch kind {
+	case 'D':
+		blkBytes = []byte{0x91, 0xc0}
+	case 'd':
+		certBytes = []byte{0x82, 0xa3, 'r', 'n', 'd', 1, 0xa4, 's', 't', 'e', 'p', 0xa1, 'x'}
+	}
+	resp := network.Topics{network.MakeTopic(rpcs.BlockDataKey, blkBytes)}
+	if kind != 'm' {
+		resp = append(resp, network.MakeTopic(rpcs.CertDataKey, certBytes))
+	}
+	return &network.Response{Topics: resp}, nil
+}
+
+func runRound(script string, after int) roundRow {
+	net := &roundNet{script: script, after: after}
+	net.peer = &roundPeer{net}
+	local := new(mockedLedger)
+	local.blocks = append(local.blocks, bookkeeping.Block{BlockHeader: bookkeeping.BlockHeader{
+		UpgradeState: bookkeeping.UpgradeState{CurrentProtocol: protocol.ConsensusCurrentVersion}}})
+	log := logging.NewLogger()
+	log.SetLevel(logging.Panic)
+	var base bytes.Buffer
+	logging.Base().SetOutput(&base)
+	s := MakeService(log, config.GetDefaultLocal(), net, local, &mockedAuthenticator{errorRound: -1}, nil, nil)
+	s.testStart()
+	defer s.Stop()
+	good := roundBlock()
+	cert := agreement.Certificate{Round: 1}
+	cert.Proposal.BlockDigest = good.Digest()
+	verifier := agreement.MakeAsyncVoteVerifier(nil)
+	defer verifier.Quit()
+	s.fetchRound(cert, verifier)
+	if local.LastRound() != basics.Round(1) {
+		panic("the round was not added")
+	}
+	return roundRow{Script: script, After: after, Events: net.events.String(),
+		Fork: strings.Contains(base.String(), "FORK DETECTED")}
+}
+
+func TestFetchRoundOracle(t *testing.T) {
+	f, err := os.Create(os.Getenv("CATCHUP_ROUND_OUT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	w := bufio.NewWriter(f)
+	defer w.Flush()
+	enc := json.NewEncoder(w)
+	emit := func(script string, after int) {
+		if err := enc.Encode(runRound(script, after)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, k := range "gwcuDdrtmne" {
+		emit(string(k)+"g", 0)
+		emit(strings.Repeat(string(k), 9)+"g", 0)
+	}
+	emit("g", 1)
+	emit("wg", 30)
+	emit(strings.Repeat("e", 700)+"g", 0)
+	emit(strings.Repeat("n", 49)+"g", 0)
+	emit(strings.Repeat("n", 62)+"g", 0)
+	emit(strings.Repeat("n", 55)+"eewweeg", 0)
+	r := rand.New(rand.NewSource(2948))
+	for i := 0; i < 120; i++ {
+		n := 1 + r.Intn(24)
+		script := make([]byte, 0, n+1)
+		for len(script) < n {
+			script = append(script, "wwccuDdrtmnnee"[r.Intn(14)])
+		}
+		emit(string(script)+"g", r.Intn(4)*(i%2))
+	}
+}

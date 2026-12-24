@@ -26,16 +26,13 @@
 //! source's constants and algorithms so that scoring is bit-for-bit
 //! equivalent for the same inputs.
 //!
-//! # Scope (deliberately standalone)
+//! # Scope
 //!
 //! This module implements only the *algorithm*: given a peer's identity,
 //! class, and a stream of past download outcomes (durations or failure
-//! codes), produce a ranked ordering of peers to try next. It is a pure,
-//! self-contained module with no dependency on algod-rust's actual network
-//! stack, and it is **not wired into** any live catchup/sync/fetch code
-//! path (`block_fetcher.rs`, `block_service.rs`, or algo-ledger's
-//! catchpoint sync). Wiring this into the real peer-fetch loop needs live
-//! multi-node testing and is left as documented follow-up on issue #819.
+//! codes), produce a ranked ordering of peers to try next. It does not
+//! depend on the network stack; `algo-rest-client`'s `gossip_block_source`
+//! and `ranked_catchpoint_source` use it for the live downloads.
 //!
 //! # go-algorand correspondence
 //!
@@ -154,8 +151,22 @@ fn upper_bound(class: PeerClass) -> i32 {
     }
 }
 
-fn bound_rank_by_class(rank: i32, class: PeerClass) -> i32 {
-    rank.clamp(lower_bound(class), upper_bound(class))
+fn bound_rank_by_class(rank: i64, class: PeerClass) -> i32 {
+    rank.clamp(lower_bound(class).into(), upper_bound(class).into()) as i32
+}
+
+/// The sample go stores for a failed download: the class's upper bound times
+/// two to the power of the failures so far. go's `int` has 64 bits: the
+/// product wraps, and a power that does not fit converts to the smallest
+/// `int` (amd64), so a peer that fails for long gets odd ranks there too.
+fn failed_download_sample(class: PeerClass, failures: f64) -> i64 {
+    let power = failures.exp2();
+    let power = if power < 2f64.powi(63) {
+        power as i64
+    } else {
+        i64::MIN
+    };
+    i64::from(upper_bound(class)).wrapping_mul(power)
 }
 
 /// Maps the range `[min_download_duration..max_download_duration]` onto the
@@ -190,12 +201,12 @@ pub fn download_duration_to_rank(
 #[derive(Debug, Clone)]
 struct HistoricStats {
     window_size: usize,
-    rank_samples: VecDeque<i32>,
+    rank_samples: VecDeque<i64>,
     rank_sum: u64,
     request_gaps: VecDeque<u64>,
     gap_sum: f64,
     counter: u64,
-    download_failures: i32,
+    download_failures: u32,
 }
 
 impl HistoricStats {
@@ -206,7 +217,7 @@ impl HistoricStats {
     fn new(window_size: usize, class: PeerClass) -> Self {
         Self {
             window_size,
-            rank_samples: std::iter::repeat_n(class.initial_rank, window_size).collect(),
+            rank_samples: std::iter::repeat_n(i64::from(class.initial_rank), window_size).collect(),
             rank_sum: class.initial_rank as u64 * window_size as u64,
             request_gaps: VecDeque::with_capacity(window_size),
             gap_sum: 0.0,
@@ -260,7 +271,7 @@ impl HistoricStats {
         }
         bound_rank_by_class(
             (self.compute_penalty() * (self.rank_sum as f64 / self.rank_samples.len() as f64))
-                as i32,
+                as i64,
             class,
         )
     }
@@ -275,35 +286,34 @@ impl HistoricStats {
         }
 
         let initial_rank = value;
-        let mut value = value;
-
-        match value {
+        let sample = match value {
             PEER_RANK_NO_BLOCK_FOR_ROUND => {
                 // For "no block" errors apply a smoother rank increase.
                 self.download_failures += 1;
-                value =
-                    upper_bound(class) * (2f64.powf(self.download_failures as f64 * 0.1)) as i32;
+                failed_download_sample(class, f64::from(self.download_failures) * 0.1)
             }
             PEER_RANK_DOWNLOAD_FAILED => {
                 self.download_failures += 1;
-                value = upper_bound(class) * (2f64.powf(self.download_failures as f64)) as i32;
+                failed_download_sample(class, f64::from(self.download_failures))
             }
             _ => {
-                if self.download_failures > 0 {
-                    self.download_failures -= 1;
-                }
+                self.download_failures = self.download_failures.saturating_sub(1);
+                i64::from(value)
             }
-        }
+        };
 
         // Moving window: drop the oldest sample, add the new one.
         let old_rank = *self.rank_samples.front().expect("window is never empty");
-        self.rank_sum = self.rank_sum - old_rank as u64 + value as u64;
+        self.rank_sum = self
+            .rank_sum
+            .wrapping_sub(old_rank as u64)
+            .wrapping_add(sample as u64);
         self.rank_samples.pop_front();
-        self.rank_samples.push_back(value);
+        self.rank_samples.push_back(sample);
 
         let average = self.rank_sum as f64 / self.rank_samples.len() as f64;
 
-        if average as i32 > upper_bound(class)
+        if average as i64 > i64::from(upper_bound(class))
             && (initial_rank == PEER_RANK_DOWNLOAD_FAILED
                 || initial_rank == PEER_RANK_NO_BLOCK_FOR_ROUND)
         {
@@ -314,7 +324,7 @@ impl HistoricStats {
         }
 
         let penalty = self.update_request_penalty(counter);
-        let avg_with_penalty = (penalty * average) as i32;
+        let avg_with_penalty = (penalty * average) as i64;
         bound_rank_by_class(avg_with_penalty, class)
     }
 }
@@ -1944,5 +1954,42 @@ mod tests {
         assert_eq!(cps.selectors()[1].tolerance_factor, 3);
         assert_eq!(cps.selectors()[2].tolerance_factor, 10);
         assert_eq!(cps.selectors()[3].tolerance_factor, 3);
+    }
+
+    /// Issue #2948: go's ranks for sequences of answers, among them runs of
+    /// failures long enough for its 64-bit integers to wrap
+    /// (`tools/catchup-fetch-oracle`).
+    #[test]
+    fn a_history_gives_the_ranks_of_go() {
+        #[derive(serde::Deserialize)]
+        struct Row {
+            initial_rank: i32,
+            pushes: Vec<i32>,
+            gaps: Vec<u64>,
+            ranks: Vec<i32>,
+        }
+        let rows = include_str!("../tests/fixtures/peer_history_go.jsonl");
+        let mut compared = 0;
+        for line in rows.lines() {
+            let row: Row = serde_json::from_str(line).unwrap();
+            let class = PeerClass {
+                initial_rank: row.initial_rank,
+                class: PeerClassKind::ConnectedOut,
+            };
+            let mut history = HistoricStats::new(PEER_HISTORY_WINDOW_SIZE, class);
+            let (mut counter, mut rank) = (0, row.initial_rank);
+            assert_eq!(row.pushes.len(), row.ranks.len());
+            for (i, (push, gap)) in row.pushes.iter().zip(&row.gaps).enumerate() {
+                counter += gap;
+                rank = if *push < 0 {
+                    history.reset_request_penalty((-push - 1) as usize, rank, class)
+                } else {
+                    history.push(*push, counter, class)
+                };
+                assert_eq!(rank, row.ranks[i], "class {} answer {i}", row.initial_rank);
+                compared += 1;
+            }
+        }
+        assert!(compared > 15_000, "only {compared} ranks compared");
     }
 }

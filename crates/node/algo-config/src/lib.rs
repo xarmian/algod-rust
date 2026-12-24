@@ -804,8 +804,7 @@ static CATCHUP_PARALLEL_BLOCKS: VersionedDefault<u64> =
 /// Go: `CatchupFailurePeerRefreshRate int` `version[0]:"10"`
 /// (`localTemplate.go:207-208`). Config-field-only: algod-rust's periodic
 /// catchup path does not track consecutive-failure counts per peer set to
-/// replace yet (its retry/backoff is per-round, not peer-set-wide — see
-/// `CatchupService::backoff_with_jitter`). Round-trips through
+/// replace yet (a pass counts its attempts per round). Round-trips through
 /// `config.json` for forward compatibility.
 static CATCHUP_FAILURE_PEER_REFRESH_RATE: VersionedDefault<i64> =
     VersionedDefault::new(&[(0, || 10)]);

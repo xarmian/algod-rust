@@ -1,0 +1,94 @@
+// Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// algod-rust is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Issue #2948: the ranks go's historicStats gives a peer for sequences of
+// answers, long runs of failures included, where its 64-bit integers wrap.
+// Run by run.sh in go-algorand's catchup package.
+
+package catchup
+
+import (
+	"bufio"
+	"encoding/json"
+	"math/rand"
+	"os"
+	"testing"
+
+	"github.com/algorand/go-algorand/network"
+)
+
+type historyRow struct {
+	InitialRank int `json:"initial_rank"`
+	// Pushed ranks; a negative one, -n, is resetRequestPenalty(n-1).
+	Pushes []int `json:"pushes"`
+	Gaps   []int `json:"gaps"`
+	Ranks  []int `json:"ranks"`
+}
+
+func TestFetchHistoryOracle(t *testing.T) {
+	f, err := os.Create(os.Getenv("CATCHUP_HISTORY_OUT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	w := bufio.NewWriter(f)
+	defer w.Flush()
+	enc := json.NewEncoder(w)
+	r := rand.New(rand.NewSource(2948))
+	run := func(initial int, pushes []int) {
+		class := peerClass{initialRank: initial, peerClass: network.PeersConnectedOut}
+		h := makeHistoricStatus(peerHistoryWindowSize, class)
+		row := historyRow{InitialRank: initial, Pushes: pushes, Gaps: []int{}, Ranks: []int{}}
+		counter, rank := uint64(0), initial
+		for _, p := range pushes {
+			gap := 1 + r.Intn(3)
+			counter += uint64(gap)
+			if p < 0 {
+				rank = h.resetRequestPenalty(-p-1, rank, class)
+			} else {
+				rank = h.push(p, counter, class)
+			}
+			row.Gaps = append(row.Gaps, gap)
+			row.Ranks = append(row.Ranks, rank)
+		}
+		if err := enc.Encode(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	repeat := func(v, n int) []int {
+		s := make([]int, n)
+		for i := range s {
+			s[i] = v
+		}
+		return s
+	}
+	for _, initial := range []int{0, 200, 400, 600, 800} {
+		run(initial, repeat(peerRankDownloadFailed, 260))
+		run(initial, repeat(peerRankNoBlockForRound, 900))
+		run(initial, append(repeat(peerRankDownloadFailed, 70), repeat(initial+5, 230)...))
+		for i := 0; i < 6; i++ {
+			pushes := make([]int, 400)
+			for j := range pushes {
+				switch k := r.Intn(10); {
+				case k < 2+i:
+					pushes[j] = peerRankDownloadFailed
+				case k == 8:
+					pushes[j] = []int{peerRankNoBlockForRound, peerRankInvalidDownload}[r.Intn(2)]
+				case k == 9:
+					pushes[j] = -2 - r.Intn(5)
+				default:
+					pushes[j] = initial + 1 + r.Intn(199)
+				}
+			}
+			run(initial, pushes)
+		}
+	}
+}

@@ -547,6 +547,41 @@ impl UnicastPassFetcher {
     }
 }
 
+/// One answer of a [`algo_rest_client::CatchupFetchPass`] for the catchup
+/// service.
+#[allow(clippy::type_complexity)] // the two calls' own types
+fn pass_answer(
+    round: Round,
+    (result, peer): (
+        Result<(algo_types::BlockResponse, Vec<u8>), algo_rest_client::PassFetchError>,
+        Option<String>,
+    ),
+) -> (Result<FetchedBlockCert, FetchError>, Option<String>) {
+    use algo_rest_client::PassFetchError;
+    let result = match result {
+        Ok((response, raw)) => Ok(fetched_block_cert(round, response, raw)),
+        Err(PassFetchError::NoPeer) => Err(FetchError::NoPeersAvailable),
+        // go: `noBlockForRoundError` (`universalFetcher.go:179-182`)
+        Err(PassFetchError::NoBlockForRound(_)) => Err(FetchError::NoBlockForRound { round }),
+        Err(PassFetchError::Failed(e)) => Err(FetchError::NetworkError(format!(
+            "block fetch failed for round {round}: {e}"
+        ))),
+    };
+    (result, peer)
+}
+
+/// Rank the peer of the last request for `round` by what its answer was worth.
+fn report_to_pass(pass: &algo_rest_client::CatchupFetchPass, round: Round, verdict: FetchVerdict) {
+    use algo_rest_client::PassFetchOutcome;
+    let outcome = match verdict {
+        FetchVerdict::Valid => PassFetchOutcome::Valid,
+        FetchVerdict::Invalid => PassFetchOutcome::Invalid,
+        FetchVerdict::Failed => PassFetchOutcome::Failed,
+        FetchVerdict::NoBlock => PassFetchOutcome::NoBlock,
+    };
+    pass.report(round, outcome);
+}
+
 impl BlockFetcher for UnicastPassFetcher {
     fn fetch_block(&self, round: Round) -> Result<FetchedBlockCert, FetchError> {
         self.fetch_block_attempt(round).0
@@ -564,32 +599,12 @@ impl BlockFetcher for UnicastPassFetcher {
         self.rt_handle.block_on(async {
             let peers = self.source.peers().await;
             let (result, peer) = self.pass.fetch_block_from_peer(peers, round).await;
-            let result = match result {
-                Ok((response, raw)) => Ok(fetched_block_cert(round, response, raw)),
-                Err(algo_rest_client::PassFetchError::NoPeer) => Err(FetchError::NoPeersAvailable),
-                // go: `noBlockForRoundError` (`universalFetcher.go:179-182`)
-                Err(algo_rest_client::PassFetchError::NoBlockForRound(_)) => {
-                    Err(FetchError::NoBlockForRound { round })
-                }
-                Err(algo_rest_client::PassFetchError::Failed(e)) => Err(FetchError::NetworkError(
-                    format!("block fetch failed for round {round}: {e}"),
-                )),
-            };
-            (result, peer)
+            pass_answer(round, (result, peer))
         })
     }
 
     fn report_fetched(&self, round: Round, verdict: FetchVerdict) {
-        use algo_rest_client::PassFetchOutcome;
-        self.pass.report(
-            round,
-            match verdict {
-                FetchVerdict::Valid => PassFetchOutcome::Valid,
-                FetchVerdict::Invalid => PassFetchOutcome::Invalid,
-                FetchVerdict::Failed => PassFetchOutcome::Failed,
-                FetchVerdict::NoBlock => PassFetchOutcome::NoBlock,
-            },
-        );
+        report_to_pass(&self.pass, round, verdict);
     }
 }
 
@@ -9464,6 +9479,233 @@ mod tests {
             "the bootstrap peer, then the DHT relay; never the node itself"
         );
         assert_eq!(peers.archival, vec![archival.to_string()]);
+    }
+
+    /// go's `fetchRound`, recorded with its own peer selector for 148 scripts
+    /// of answers of one peer: which requests are made for the block of a
+    /// certificate, and when new connections are asked for (issue #2948). Run
+    /// through the catchup service and the selector the node uses.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_block_of_a_certificate_is_fetched_as_in_go() {
+        use algo_ledger::{CatchupConfig, CatchupLedger};
+        use algo_network::topics::{Topic, Topics};
+        use std::sync::Mutex;
+
+        #[derive(Clone, serde::Deserialize)]
+        struct Row {
+            script: String,
+            #[serde(default)]
+            after: usize,
+            events: String,
+            #[serde(default)]
+            fork: bool,
+        }
+
+        fn block() -> algo_types::Block {
+            let mut block = algo_types::Block {
+                round: Round(1),
+                current_protocol: algo_types::consensus::CONSENSUS_CURRENT_VERSION.to_string(),
+                ..Default::default()
+            };
+            use algo_validate::merkle::{compute_vector_commitment, HashAlgo};
+            let vc256 = compute_vector_commitment(&block, HashAlgo::Sha256);
+            let vc512 = compute_vector_commitment(&block, HashAlgo::Sha512);
+            block.txn256.copy_from_slice(&vc256);
+            block.txn512.copy_from_slice(&vc512);
+            block
+        }
+
+        struct Peer {
+            script: Vec<char>,
+            at: Mutex<usize>,
+            events: Arc<Mutex<String>>,
+        }
+        impl algo_network::gossip_node::Peer for Peer {
+            fn get_address(&self) -> &str {
+                "A"
+            }
+            fn get_connection_latency(&self) -> Duration {
+                Duration::ZERO
+            }
+            fn routing_addr(&self) -> &[u8] {
+                &[]
+            }
+        }
+        #[async_trait::async_trait]
+        impl algo_network::gossip_node::UnicastPeer for Peer {
+            async fn request(
+                &self,
+                _tag: algo_network::Tag,
+                _topics: Topics,
+            ) -> Result<Topics, algo_network::errors::PeerError> {
+                let kind = {
+                    let mut at = self.at.lock().unwrap();
+                    let kind = self.script[(*at).min(self.script.len() - 1)];
+                    *at += 1;
+                    kind
+                };
+                self.events.lock().unwrap().push(kind);
+                let mut block = block();
+                let mut cert_round = 1u8;
+                match kind {
+                    'e' => return Err(algo_network::errors::PeerError::ConnectionClosed),
+                    'n' => {
+                        return Ok(Topics::from_vec(vec![
+                            Topic::new("Error", b"requested block is not available".to_vec()),
+                            Topic::new("latest", 0u64.to_be_bytes().to_vec()),
+                        ]))
+                    }
+                    'w' => block.timestamp = 5,
+                    'u' => block.current_protocol = "unsupported".to_string(),
+                    'r' => block.round = Round(2),
+                    't' => cert_round = 2,
+                    'c' => block.payset.push(Default::default()),
+                    _ => {}
+                }
+                let digest = algo_codec::compute_block_digest(&block);
+                let mut block_bytes = algo_codec::canonical_encode_block(&block);
+                // {"prop": {"dig": ..}, "rnd": ..}
+                let mut cert = vec![0x82, 0xa4];
+                cert.extend(b"prop\x81\xa3dig\xc4\x20");
+                cert.extend(digest.0);
+                cert.extend([0xa3, b'r', b'n', b'd', cert_round]);
+                match kind {
+                    'D' => block_bytes = vec![0x91, 0xc0],
+                    'd' => cert = b"\x82\xa3rnd\x01\xa4step\xa1x".to_vec(),
+                    _ => {}
+                }
+                let mut answer = vec![Topic::new("blockData", block_bytes)];
+                if kind != 'm' {
+                    answer.push(Topic::new("certData", cert));
+                }
+                Ok(Topics::from_vec(answer))
+            }
+            async fn respond(
+                &self,
+                _request_hash: u64,
+                _topics: Topics,
+            ) -> Result<(), algo_network::errors::PeerError> {
+                Ok(())
+            }
+        }
+
+        /// The node's fetcher, with `peer` in place of a network.
+        struct OnePeer {
+            peer: Arc<Peer>,
+            after: Arc<Mutex<usize>>,
+            pass: algo_rest_client::CatchupFetchPass,
+            rt: tokio::runtime::Handle,
+        }
+        impl OnePeer {
+            fn again(&self) -> Self {
+                Self {
+                    peer: Arc::clone(&self.peer),
+                    after: Arc::clone(&self.after),
+                    pass: algo_rest_client::CatchupFetchPass::new(Duration::from_secs(4)),
+                    rt: self.rt.clone(),
+                }
+            }
+        }
+        impl BlockFetcher for OnePeer {
+            fn fetch_block(&self, round: Round) -> Result<FetchedBlockCert, FetchError> {
+                self.fetch_block_attempt(round).0
+            }
+            fn fetch_block_attempt(
+                &self,
+                round: Round,
+            ) -> (Result<FetchedBlockCert, FetchError>, Option<String>) {
+                let mut peers = algo_rest_client::PassPeers::default();
+                if *self.after.lock().unwrap() == 0 {
+                    peers.outgoing.push(self.peer.clone());
+                }
+                let answer = self.pass.fetch_block_from_peer(peers, round);
+                pass_answer(round, self.rt.block_on(answer))
+            }
+            fn report_fetched(&self, round: Round, verdict: FetchVerdict) {
+                report_to_pass(&self.pass, round, verdict);
+            }
+            fn pass_fetcher(&self) -> Option<Arc<dyn BlockFetcher>> {
+                Some(Arc::new(self.again()))
+            }
+            fn request_connect_outgoing(&self, replace: bool) {
+                assert!(replace);
+                self.peer.events.lock().unwrap().push('C');
+                let mut after = self.after.lock().unwrap();
+                *after = after.saturating_sub(1);
+            }
+        }
+
+        struct OneRound(Mutex<Round>);
+        impl CatchupLedger for OneRound {
+            fn next_round(&self) -> Round {
+                *self.0.lock().unwrap()
+            }
+            fn ensure_block(&self, block: &algo_types::Block, _: &algo_agreement::Certificate) {
+                *self.0.lock().unwrap() = Round(block.round.0 + 1);
+            }
+            // `authenticate_block` refuses, as go does without votes.
+        }
+
+        let rows: Vec<Row> = include_str!("../../tests/fixtures/catchup_round_go.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 148);
+        let run = |row: Row, rt: tokio::runtime::Handle| {
+            let events = Arc::new(Mutex::new(String::new()));
+            let fetcher = OnePeer {
+                peer: Arc::new(Peer {
+                    script: row.script.chars().collect(),
+                    at: Mutex::new(0),
+                    events: Arc::clone(&events),
+                }),
+                after: Arc::new(Mutex::new(row.after)),
+                pass: algo_rest_client::CatchupFetchPass::new(Duration::from_secs(4)),
+                rt,
+            };
+            let ledger = Arc::new(OneRound(Mutex::new(Round(1))));
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let config = CatchupConfig {
+                parallel_blocks: 0,
+                ..CatchupConfig::default()
+            };
+            let mut service =
+                CatchupService::start_with_config(rx, ledger.clone(), Arc::new(fetcher), config);
+            let mut cert = algo_agreement::Certificate::for_test(Round(1));
+            cert.proposal.block_digest = algo_codec::compute_block_digest(&block());
+            tx.send(algo_agreement::PendingUnmatchedCertificate {
+                cert,
+                vote_verifier: algo_agreement::AsyncVoteVerifier::new(),
+            })
+            .unwrap();
+            let started = std::time::Instant::now();
+            while ledger.next_round() == Round(1) && started.elapsed() < Duration::from_secs(60) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            service.stop();
+            let got = events.lock().unwrap().clone();
+            let fork = service.fork_count() > 0;
+            (got != row.events || fork != row.fork).then(|| {
+                format!(
+                    "{} after {}:\n   {got}\ngo {}",
+                    row.script, row.after, row.events
+                )
+            })
+        };
+        let differ: Vec<String> = tokio::task::spawn_blocking(move || {
+            let rt = tokio::runtime::Handle::current();
+            rows.into_iter()
+                .filter_map(|row| run(row, rt.clone()))
+                .collect()
+        })
+        .await
+        .unwrap();
+        assert!(
+            differ.is_empty(),
+            "{} rows: {}",
+            differ.len(),
+            differ.join("\n")
+        );
     }
 
     /// Hybrid mode asks P2P first and WS-gossip after a failure. The failed

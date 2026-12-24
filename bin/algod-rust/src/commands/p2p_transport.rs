@@ -4201,6 +4201,15 @@ mod tests {
                 write_frame(&mut from, &body).await.unwrap();
                 received.recv().await.unwrap();
             }
+            let digest = |tag| [b"MS", &generate_message_digest(&tag, &large)[..]].concat();
+            let limit = Duration::from_secs(10);
+            // Read before anything else is sent: a handler has run before its
+            // message is sent on.
+            if filter.is_some() {
+                let told = read_frame(&mut other, limit).await.unwrap();
+                assert_eq!(told, digest(Tag::VoteBundle));
+            }
+            assert_eq!(read_frame(&mut other, limit).await.unwrap(), b"VBpass on");
             for data in [&small[..], &large] {
                 let except: Arc<dyn Peer> = Arc::new(algo_network::AddrPeer(except[0].to_string()));
                 listener
@@ -4210,17 +4219,11 @@ mod tests {
             }
             listener.stream_broadcast(Tag::VoteBundle, b"last", None);
 
-            let digest = |tag| [b"MS", &generate_message_digest(&tag, &large)[..]].concat();
-            let mut want = vec![b"VBpass on".to_vec(), b"VBlast".to_vec()];
             if filter.is_some() {
-                want.insert(0, digest(Tag::VoteBundle));
-                want.insert(2, digest(Tag::ProposalPayload));
+                let told = read_frame(&mut other, limit).await.unwrap();
+                assert_eq!(told, digest(Tag::ProposalPayload));
             }
-            for want in want {
-                let limit = Duration::from_secs(10);
-                assert_eq!(read_frame(&mut other, limit).await.unwrap(), want);
-            }
-            let limit = Duration::from_secs(10);
+            assert_eq!(read_frame(&mut other, limit).await.unwrap(), b"VBlast");
             assert_eq!(read_frame(&mut from, limit).await.unwrap(), b"VBlast");
         }
     }
