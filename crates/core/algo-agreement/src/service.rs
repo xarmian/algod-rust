@@ -819,10 +819,9 @@ fn warn_persist_once(cause: PersistFailure, msg: &str) {
 /// `ExternalEvent`s for prioritization in the demux.
 ///
 /// For `Attest` actions, if a persistence loop is available and we have saved
-/// state, the state is persisted to SQLite before votes are generated. The
-/// persistence-done channel is passed to `make_votes` so the pseudonode waits
-/// for the write to complete before returning votes (matching Go's pattern of
-/// persist-before-broadcast).
+/// state, `make_votes` persists the state to SQLite before votes are generated
+/// (go's persist-before-broadcast), unless no participation key covers the
+/// round (issue #2951).
 #[allow(clippy::too_many_arguments)]
 fn execute_pseudonode_action(
     pa: &PseudonodeAction,
@@ -957,37 +956,33 @@ fn execute_pseudonode_action(
             // before making votes (matching Go's persist-before-broadcast).
             // Persistence failure aborts the attest entirely — votes must not
             // be broadcast without a crash-recovery record.
-            let persistence_ok = if let (
-                Some(ref pl),
-                Some(ref p_router),
-                Some(ref p_player),
-                Some(ref p_actions),
-            ) = (
-                persistence_loop,
-                persist_router,
-                persist_player,
-                persist_actions,
-            ) {
-                // Snapshot the wall-clock at checkpoint time. On a later
-                // restore, `resume_from_clock_zero` measures elapsed since
-                // this stamp — i.e. the crash downtime — and clamps the
-                // restored player's outstanding deadlines by that interval.
-                //
-                // Using `SystemTime::now()` per-checkpoint (rather than a
-                // fixed service-startup zero) ensures the elapsed math
-                // reflects only downtime, not uptime, so a node that has
-                // been up for hours still recovers correctly from a crash.
-                // Mirrors go-algorand's encode-fresh-each-checkpoint
-                // pattern in `agreement/service.go:282`.
-                let clock_state = ClockState::with_zero(SystemTime::now());
-                let persist_started = std::time::Instant::now();
-                match persistence::encode(p_router, p_player, &clock_state, p_actions) {
-                    Ok(raw) if raw.len() > MAX_PERSIST_BYTES => {
-                        // Far above anything Go persists (a few blocks at
-                        // most); SQLite would reject it past 1 GB. Skip this
-                        // attest without touching the stored snapshot so the
-                        // previous, valid crash-recovery record survives.
-                        warn_persist_once(
+            let mut save_state = || {
+                if let (Some(ref pl), Some(ref p_router), Some(ref p_player), Some(ref p_actions)) = (
+                    persistence_loop,
+                    persist_router,
+                    persist_player,
+                    persist_actions,
+                ) {
+                    // Snapshot the wall-clock at checkpoint time. On a later
+                    // restore, `resume_from_clock_zero` measures elapsed since
+                    // this stamp — i.e. the crash downtime — and clamps the
+                    // restored player's outstanding deadlines by that interval.
+                    //
+                    // Using `SystemTime::now()` per-checkpoint (rather than a
+                    // fixed service-startup zero) ensures the elapsed math
+                    // reflects only downtime, not uptime, so a node that has
+                    // been up for hours still recovers correctly from a crash.
+                    // Mirrors go-algorand's encode-fresh-each-checkpoint
+                    // pattern in `agreement/service.go:282`.
+                    let clock_state = ClockState::with_zero(SystemTime::now());
+                    let persist_started = std::time::Instant::now();
+                    match persistence::encode(p_router, p_player, &clock_state, p_actions) {
+                        Ok(raw) if raw.len() > MAX_PERSIST_BYTES => {
+                            // Far above anything Go persists (a few blocks at
+                            // most); SQLite would reject it past 1 GB. Skip this
+                            // attest without touching the stored snapshot so the
+                            // previous, valid crash-recovery record survives.
+                            warn_persist_once(
                             PersistFailure::TooLarge,
                             &format!(
                                 "persistence snapshot of {} bytes exceeds the {} byte cap, skipping attest",
@@ -995,124 +990,129 @@ fn execute_pseudonode_action(
                                 MAX_PERSIST_BYTES
                             ),
                         );
-                        false
-                    }
-                    Ok(raw) if !raw.is_empty() => {
-                        let raw_len = raw.len();
-                        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
-                        let (events_tx, _events_rx) = crossbeam_channel::bounded(1);
+                            false
+                        }
+                        Ok(raw) if !raw.is_empty() => {
+                            let raw_len = raw.len();
+                            let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+                            let (events_tx, _events_rx) = crossbeam_channel::bounded(1);
 
-                        let request = PersistentRequest {
-                            round: pa.round,
-                            period: pa.period,
-                            step: pa.step,
-                            raw,
-                            done: done_tx,
-                            clock: clock_state,
-                            events: events_tx,
-                        };
+                            let request = PersistentRequest {
+                                round: pa.round,
+                                period: pa.period,
+                                step: pa.step,
+                                raw,
+                                done: done_tx,
+                                clock: clock_state,
+                                events: events_tx,
+                            };
 
-                        pl.enqueue(request);
+                            pl.enqueue(request);
 
-                        // Wait synchronously for persistence to complete.
-                        // The persistence loop runs in its own thread, so we
-                        // just block here until it signals completion.
-                        const PERSIST_TIMEOUT: Duration = Duration::from_secs(5);
-                        match done_rx.recv_timeout(PERSIST_TIMEOUT) {
-                            Ok(Ok(())) => {
-                                PERSIST_LAST_FAILURE.store(0, Ordering::Relaxed);
-                                tracing::debug!(
-                                    event = "agreement_persist",
-                                    bytes = raw_len,
-                                    elapsed_ms = persist_started.elapsed().as_millis() as u64,
-                                    round = pa.round.0,
-                                    "persisted agreement state"
-                                );
-                                true
-                            }
-                            Ok(Err(e)) => {
-                                warn_persist_once(
+                            // Wait synchronously for persistence to complete.
+                            // The persistence loop runs in its own thread, so we
+                            // just block here until it signals completion.
+                            const PERSIST_TIMEOUT: Duration = Duration::from_secs(5);
+                            match done_rx.recv_timeout(PERSIST_TIMEOUT) {
+                                Ok(Ok(())) => {
+                                    PERSIST_LAST_FAILURE.store(0, Ordering::Relaxed);
+                                    tracing::debug!(
+                                        event = "agreement_persist",
+                                        bytes = raw_len,
+                                        elapsed_ms = persist_started.elapsed().as_millis() as u64,
+                                        round = pa.round.0,
+                                        "persisted agreement state"
+                                    );
+                                    true
+                                }
+                                Ok(Err(e)) => {
+                                    warn_persist_once(
                                     PersistFailure::WriteFailed,
                                     &format!(
                                         "persistence write failed ({raw_len} bytes), skipping attest: {e}"
                                     ),
                                 );
-                                false
-                            }
-                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                                warn_persist_once(
+                                    false
+                                }
+                                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                                    warn_persist_once(
                                     PersistFailure::TimedOut,
                                     &format!(
                                         "persistence write ({raw_len} bytes) timed out after {PERSIST_TIMEOUT:?}, skipping attest"
                                     ),
                                 );
-                                false
-                            }
-                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                                warn!("persistence loop disconnected, skipping attest");
-                                false
+                                    false
+                                }
+                                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                                    warn!("persistence loop disconnected, skipping attest");
+                                    false
+                                }
                             }
                         }
+                        Ok(_) => {
+                            // Empty raw — encode produced nothing; skip attest.
+                            warn!("persistence encode produced empty output, skipping attest");
+                            false
+                        }
+                        Err(e) => {
+                            // Encode failure — skip attest to preserve
+                            // persist-before-broadcast guarantee.
+                            warn!("persistence encode failed, skipping attest: {}", e);
+                            false
+                        }
                     }
-                    Ok(_) => {
-                        // Empty raw — encode produced nothing; skip attest.
-                        warn!("persistence encode produced empty output, skipping attest");
-                        false
-                    }
-                    Err(e) => {
-                        // Encode failure — skip attest to preserve
-                        // persist-before-broadcast guarantee.
-                        warn!("persistence encode failed, skipping attest: {}", e);
-                        false
-                    }
+                } else {
+                    // No persistence configured — proceed without it.
+                    true
                 }
-            } else {
-                // No persistence configured — proceed without it.
-                true
             };
 
-            if persistence_ok {
-                match pseudonode.make_votes(pa.round, pa.period, pa.step, pa.proposal, None) {
-                    Ok(message_events) => {
-                        // One message event per vote actually produced — i.e.
-                        // per local account that won sortition at this step.
-                        // Counting here (rather than at the log line above)
-                        // means the counter reflects votes that exist, not
-                        // attest actions that were attempted.
-                        if !message_events.is_empty() {
-                            info!(
-                                event = "vote_cast",
-                                round = pa.round.0,
-                                period = pa.period.0,
-                                step = %pa.step,
-                                count = message_events.len(),
-                                "cast {} vote(s) at ({}, {}, {})",
-                                message_events.len(),
-                                pa.round,
-                                pa.period,
-                                pa.step
-                            );
-                        }
-                        metrics.record_votes_cast(
+            match pseudonode.make_votes(
+                pa.round,
+                pa.period,
+                pa.step,
+                pa.proposal,
+                Some(&mut save_state),
+            ) {
+                Ok(message_events) => {
+                    // One message event per vote actually produced — i.e.
+                    // per local account that won sortition at this step.
+                    // Counting here (rather than at the log line above)
+                    // means the counter reflects votes that exist, not
+                    // attest actions that were attempted.
+                    if !message_events.is_empty() {
+                        info!(
+                            event = "vote_cast",
+                            round = pa.round.0,
+                            period = pa.period.0,
+                            step = %pa.step,
+                            count = message_events.len(),
+                            "cast {} vote(s) at ({}, {}, {})",
+                            message_events.len(),
                             pa.round,
                             pa.period,
-                            pa.step,
-                            message_events.len() as u64,
+                            pa.step
                         );
-                        let ext_events: Vec<ExternalEvent> = message_events
-                            .into_iter()
-                            .map(|me| ExternalEvent {
-                                event: crate::events::Event::Message(me),
-                            })
-                            .collect();
-                        events_out.extend(ext_events);
                     }
-                    Err(crate::pseudonode::PseudonodeError::NoVotes) => {
-                        // No participation keys — do nothing.
-                    }
-                    Err(e) => {
-                        warn!("pseudonode.make_votes failed({}): {}", pa.t, e);
-                    }
+                    metrics.record_votes_cast(
+                        pa.round,
+                        pa.period,
+                        pa.step,
+                        message_events.len() as u64,
+                    );
+                    let ext_events: Vec<ExternalEvent> = message_events
+                        .into_iter()
+                        .map(|me| ExternalEvent {
+                            event: crate::events::Event::Message(me),
+                        })
+                        .collect();
+                    events_out.extend(ext_events);
+                }
+                Err(crate::pseudonode::PseudonodeError::NoVotes) => {
+                    // No participation keys — do nothing.
+                }
+                Err(e) => {
+                    warn!("pseudonode.make_votes failed({}): {}", pa.t, e);
                 }
             }
         }
@@ -2083,6 +2083,24 @@ mod tests {
     }
 
     struct TestKeyManager;
+
+    /// One key for every round, without its secrets: it never votes.
+    struct OneKeyManager;
+
+    impl AgreementKeyManager for OneKeyManager {
+        fn voting_keys(&self, _: Round, _: Round) -> Vec<crate::traits::ParticipationRecord> {
+            vec![crate::traits::ParticipationRecord {
+                address: Address([1; 32]),
+                vote_id: [0; 32],
+                selection_id: [0; 32],
+                vote_first_valid: Round(0),
+                vote_last_valid: Round(1_000_000),
+                vote_key_dilution: 100,
+            }]
+        }
+
+        fn record(&self, _: &Address, _: Round, _: crate::traits::ParticipationAction) {}
+    }
 
     impl AgreementKeyManager for TestKeyManager {
         fn voting_keys(
@@ -3516,9 +3534,13 @@ mod tests {
             _: Period,
             _: Step,
             _: ProposalValue,
-            _: Option<crossbeam_channel::Receiver<Result<(), String>>>,
+            save_state: Option<&mut dyn FnMut() -> bool>,
         ) -> Result<Vec<MessageEvent>, crate::pseudonode::PseudonodeError> {
-            Ok(vec![MessageEvent::default()])
+            if save_state.is_none_or(|save| save()) {
+                Ok(vec![MessageEvent::default()])
+            } else {
+                Ok(Vec::new())
+            }
         }
         fn quit(&mut self) {}
     }
@@ -3594,6 +3616,7 @@ mod tests {
     fn run_restored_main_loop(
         name: &str,
         next_round: Round,
+        keys: impl AgreementKeyManager + Send + 'static,
         restored: RestoredState,
     ) -> (Vec<Action>, Option<RestoredState>) {
         let file = CrashFile::new(name);
@@ -3614,7 +3637,7 @@ mod tests {
         });
         main_loop(
             Arc::new(StubLedger::new(v41_params(), next_round)),
-            TestKeyManager,
+            keys,
             StubBlockFactory::new(),
             StubRandomSource::constant(0),
             Arc::new(AtomicBool::new(false)),
@@ -3649,6 +3672,7 @@ mod tests {
         let (first, stored) = run_restored_main_loop(
             "seed-persisted",
             round,
+            OneKeyManager,
             (router, player.clone(), clock, actions.clone()),
         );
 
@@ -3676,6 +3700,32 @@ mod tests {
         assert_eq!(payload_requests(&s_actions), want, "persisted requests");
     }
 
+    /// go's `pseudonodeAction.do`: `MakeVotes` without a key for the round
+    /// answers `errPseudonodeNoVotes`, and the state is not persisted (issue
+    /// #2951).
+    #[test]
+    fn an_attest_without_participation_keys_saves_no_state() {
+        let round = Round(300);
+        let saved = |name, keys: bool| {
+            let (router, player, actions) =
+                checkpoint_before_vote(round, Period(1), NEXT, proposal(0x33));
+            let state = (
+                router,
+                player,
+                ClockState::with_zero(SystemTime::now()),
+                actions,
+            );
+            let (_, stored) = if keys {
+                run_restored_main_loop(name, round, OneKeyManager, state)
+            } else {
+                run_restored_main_loop(name, round, TestKeyManager, state)
+            };
+            stored.is_some()
+        };
+        assert!(saved("one-key", true));
+        assert!(!saved("no-key", false));
+    }
+
     /// A state the ledger has moved past is not carried on from, so no
     /// payload of it is requested and nothing is persisted.
     #[test]
@@ -3687,8 +3737,12 @@ mod tests {
         *router.proposal_manager.store_for_round(round) =
             store_of(&[(Period(1), pv)], BOTTOM, &[(pv, unvalidated(&up))]);
         let clock = ClockState::with_zero(SystemTime::now());
-        let (first, stored) =
-            run_restored_main_loop("stale", Round(301), (router, player, clock, actions));
+        let (first, stored) = run_restored_main_loop(
+            "stale",
+            Round(301),
+            OneKeyManager,
+            (router, player, clock, actions),
+        );
         assert!(payload_requests(&first).is_empty());
         assert!(stored.is_none());
     }
