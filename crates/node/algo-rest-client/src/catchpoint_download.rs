@@ -626,10 +626,7 @@ impl CatchpointDownloader {
         transport: &dyn HttpPeerTransport,
         path: &str,
         request: &[u8],
-    ) -> Result<(
-        BoxedDuplexStream,
-        crate::http_over_stream::RawHttpResponseHead,
-    )> {
+    ) -> Result<(BoxedDuplexStream, algo_network::http_response::ResponseHead)> {
         let base_url = self.base_url.clone();
         let connect = async {
             let mut stream = transport
@@ -818,7 +815,11 @@ impl CatchpointDownloader {
             });
         }
 
-        validate_p2p_ledger_content_type(head.header_values("content-type"), path, &self.base_url)?;
+        validate_p2p_ledger_content_type(
+            head.headers.values("Content-Type"),
+            path,
+            &self.base_url,
+        )?;
 
         let total_bytes = head.content_length();
         self.p2p_stream_body_to_file(
@@ -1109,12 +1110,8 @@ fn validate_ledger_content_type(headers: &reqwest::header::HeaderMap, path: &str
 }
 
 /// [`validate_ledger_content_type`]'s P2P-transport equivalent: same
-/// presence/value check, applied to the raw-stream head parser's
-/// `HashMap<String, String>` headers. Unlike `reqwest`'s `HeaderMap` (which
-/// preserves every header instance), `http_over_stream::parse_head` folds
-/// repeated header lines into a single map entry, so the "duplicate
-/// Content-Type header" case go's count check also catches isn't
-/// representable via this transport — only "missing" and "wrong value" are.
+/// count and value check, applied to the headers of a response head read off a
+/// stream.
 fn validate_p2p_ledger_content_type(values: &[String], path: &str, peer: &str) -> Result<()> {
     let problem = match values {
         [value] if value == LEDGER_RESPONSE_CONTENT_TYPE => return Ok(()),
@@ -1742,12 +1739,7 @@ mod tests {
 
     /// The P2P-transport path (`p2p_download_attempt`) gets the same
     /// value/presence check — proven here with a `MockP2pTransport`
-    /// response that lacks `Content-Type` entirely. Unlike the `reqwest`
-    /// path above, the raw-stream header parser (`http_over_stream::parse_head`)
-    /// folds duplicate header lines into a single `HashMap` entry (last
-    /// value wins), so a byte-for-byte "duplicate header" case isn't
-    /// representable through this transport — the missing/wrong-value cases
-    /// are.
+    /// response that lacks `Content-Type` entirely.
     #[tokio::test(flavor = "multi_thread")]
     async fn download_rejects_missing_content_type_over_p2p_transport() {
         let response = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndata".to_vec();

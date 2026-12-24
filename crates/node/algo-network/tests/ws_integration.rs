@@ -273,7 +273,7 @@ async fn test_genesis_id_mismatch_rejected() {
     // The Go relay should respond with HTTP 412 for genesis mismatch.
     // Our code maps this to WsConnectError::GenesisMismatch.
     match &err {
-        WsConnectError::GenesisMismatch => {
+        WsConnectError::GenesisMismatch(_) => {
             // Expected path.
         }
         WsConnectError::HttpStatus { status, .. } => {

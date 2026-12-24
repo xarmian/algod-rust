@@ -382,8 +382,11 @@ async fn fetch_block_over_stream_inner(
         200 => {}
         404 => {
             let latest_round = head
-                .header("x-latest-round")
-                .and_then(|v| v.trim().parse::<u64>().ok());
+                .headers
+                .get("X-Latest-Round")
+                .trim()
+                .parse::<u64>()
+                .ok();
             return Err(HttpBlockFetchError::BlockNotAvailable { latest_round });
         }
         status => {
@@ -402,7 +405,7 @@ async fn fetch_block_over_stream_inner(
     }
 
     // go wants exactly one.
-    let content_type = match head.header_values("content-type") {
+    let content_type = match head.headers.values("Content-Type") {
         [one] => one.as_str(),
         _ => "",
     };

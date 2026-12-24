@@ -71,14 +71,16 @@ use crate::broadcast::{
     BroadcastHandle, BroadcastPeer, BroadcastRequest, BroadcastThread, Broadcaster,
 };
 use crate::conn_perf_monitor::{ConnectionPerformanceMonitor, NetworkAdvanceMonitor};
-use crate::connect::{try_connect_with_phonebook, ConnectConfig};
+use crate::connect::{
+    build_gossip_url, log_failed_dial, try_connect_with_phonebook, ConnectConfig,
+};
 use crate::errors::IdentityError;
 use crate::forwarding_policy::ForwardingPolicy;
 use crate::gossip_node::{GossipNode, Peer, PeerOption};
 use crate::handler::{Multiplexer, TaggedMessageHandler, TaggedMessageValidatorHandler};
 use crate::handshake::{
-    answer_location, check_protocol_version_match, effective_protocol_versions, set_headers,
-    OutgoingHeaderParams, VersionMatch,
+    answer_location, check_protocol_version_match, effective_protocol_versions, first_value,
+    set_headers, OutgoingHeaderParams, VersionMatch,
 };
 use crate::health_service::health_router;
 use crate::identity::{attach_response_header, verify_challenge_and_respond, IdentityDedupHook};
@@ -1866,7 +1868,9 @@ impl WebsocketNetwork {
                     .await
             }
             Err(e) => {
-                tracing::warn!(addr = %addr, error = %e, "failed to connect to peer");
+                // An address that makes no URL is named as it is.
+                let url = build_gossip_url(addr, &config.genesis_id);
+                log_failed_dial(url.as_deref().unwrap_or(addr), &e);
                 false
             }
         }
@@ -3088,10 +3092,7 @@ async fn validate_incoming_connection(
         );
     }
 
-    let other_random = headers
-        .get(HeaderName::from_static("x-algorand-noderandom"))
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    let other_random = first_value(headers, "x-algorand-noderandom");
     if other_random.is_empty() {
         tracing::warn!("incoming connection: missing NodeRandom header");
         return reject(
@@ -3115,6 +3116,10 @@ async fn validate_incoming_connection(
     }
 }
 
+/// How much of an announced address counts (go `getCommonHeaders`:
+/// `logging.SanitizeTelemetryString` with one part).
+const MAX_LOCATION_BYTES: usize = 255;
+
 /// Resolves the effective peer address used as an accepted inbound peer's
 /// `rootURL` (the key it is stored/re-dialed under), mirroring go's
 /// `TrackerRequest.remoteAddress()` (`network/requestTracker.go:94-115`):
@@ -3130,11 +3135,14 @@ fn resolve_incoming_peer_address(
 ) -> String {
     let other_public_addr = headers
         .get(HeaderName::from_static("x-algorand-location"))
-        .and_then(|v| v.to_str().ok());
+        .map(|value| {
+            let value = value.as_bytes();
+            algo_types::raw_text::encode(&value[..value.len().min(MAX_LOCATION_BYTES)])
+        });
     crate::request_tracker::remote_address(
         &remote_addr.to_string(),
         &tracking_ip.to_string(),
-        other_public_addr,
+        other_public_addr.as_deref(),
     )
 }
 
@@ -3223,12 +3231,9 @@ async fn gossip_upgrade_handler(
     // back our own full advertised feature set on the response header
     // (`setHeaders(responseHeader, matchingVersion, wn)`), regardless of
     // what the client sent.
-    let client_features_header = headers
-        .get(HeaderName::from_static("x-algorand-peer-features"))
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    let client_features_header = first_value(&headers, "x-algorand-peer-features");
     let client_features =
-        crate::peer_features::decode_peer_features(&matched_version, client_features_header);
+        crate::peer_features::decode_peer_features(&matched_version, &client_features_header);
     let negotiated_features = our_features.negotiate(client_features);
     tracing::debug!(
         addr = %remote_addr,
@@ -4751,6 +4756,73 @@ mod tests {
         (net, rx)
     }
 
+    /// What a relay makes of the headers of a request for a gossip connection
+    /// (issue #2969, recorded by `tools/dial-response-oracle`): its answer, and
+    /// what it calls the peer.
+    #[tokio::test]
+    async fn headers_of_a_request_as_in_go() {
+        use tokio::io::AsyncWriteExt;
+
+        let mut wrong = Vec::new();
+        for row in include_str!("../tests/fixtures/accept_headers_go.jsonl").lines() {
+            let row: serde_json::Value = serde_json::from_str(row).unwrap();
+            let bytes = |name: &str| {
+                let text = row[name].as_str().unwrap_or_default();
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, text).unwrap()
+            };
+            let (net, _received) = start_capturing_relay("go-test-network-genesis").await;
+            let relay = net.address().0;
+            let relay = relay.trim_start_matches("http://");
+            let mut conn = tokio::net::TcpStream::connect(relay).await.unwrap();
+            let headers = algo_types::raw_text::encode(&bytes("headers"))
+                .replace("{RANDOM}", net.node_random());
+            let mut request = b"GET /v1/go-test-network-genesis/gossip HTTP/1.1\r\nHost: relay\r\n\
+                Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                .to_vec();
+            request.extend(algo_types::raw_text::decode(&headers).iter());
+            request.extend(b"\r\n");
+            conn.write_all(&request).await.unwrap();
+
+            let head = crate::http_response::read_response_head(&mut conn)
+                .await
+                .unwrap();
+            let mut got = vec![head.status.to_string()];
+            let mut want = vec![row["status"].to_string()];
+            if head.status == 101 {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while net.peers.read().await.is_empty() && tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let peers = net.peers.read().await;
+                let peer = &peers.values().next().expect("a peer").handle;
+                let local = conn.local_addr().unwrap().to_string();
+                got.push(peer.remote_addr().replace(&local, "ADDR"));
+                want.push(algo_types::raw_text::encode(&bytes("address")).into_owned());
+                got.push(peer.version().to_string());
+                want.push(row["version"].as_str().unwrap_or_default().to_string());
+                // The others only count with a table size of our own.
+                got.push(peer.features().bits().to_string());
+                want.push((row["features"].as_u64().unwrap_or(0) & 3).to_string());
+            } else {
+                let mut body = Vec::new();
+                let mut stream = head.into_body(&mut conn);
+                let mut chunk = [0u8; 256];
+                while let n @ 1.. = stream.read(&mut chunk).await.unwrap() {
+                    body.extend_from_slice(&chunk[..n]);
+                }
+                let body = String::from_utf8(body).unwrap();
+                got.push(body.replace(net.node_random(), "{RANDOM}"));
+                want.push(row["body"].as_str().unwrap_or_default().to_string());
+            }
+            if got != want {
+                wrong.push(format!("{}: {got:?}, go: {want:?}", row["name"]));
+            }
+            net.stop().await;
+        }
+        assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+    }
+
     /// A handler's `Disconnect` closes the peer that sent the message, and no
     /// other (go `messageHandlerThread`).
     #[tokio::test]
@@ -6107,8 +6179,8 @@ mod tests {
         };
         let result = try_connect(&addr, &tiny_cap_config).await;
         match result {
-            Err(crate::errors::WsConnectError::HeaderTooLarge { max: 16 }) => {}
-            Err(e) => panic!("expected HeaderTooLarge {{ max: 16 }}, got a different error: {e}"),
+            // no more than the status line and its end
+            Err(e) => assert_eq!(e.to_string(), "I/O error: unexpected EOF"),
             Ok(handle) => {
                 handle.close();
                 panic!(

@@ -1,0 +1,416 @@
+// Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// algod-rust is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// What go's WebsocketNetwork.tryConnect makes of the bytes a server answers
+// its upgrade request with, and what a relay makes of such a request's headers.
+// Run by run.sh in go-algorand's network package.
+
+package network
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/algorand/go-algorand/logging"
+	"github.com/algorand/go-algorand/network/phonebook"
+	"github.com/stretchr/testify/require"
+)
+
+type dialRow struct {
+	Name string `json:"name"`
+	// {ACCEPT}, {RANDOM} stand for the key's answer and the dialer's own
+	// random; {PAD} for as many 'a' as make the head Head bytes long.
+	Answer []byte `json:"answer"`
+	Head   int    `json:"head,omitempty"`
+	// Whether the server closes after its answer.
+	Close bool `json:"close,omitempty"`
+
+	Peer *dialPeer `json:"peer,omitempty"`
+	// level and message of what go logs, the address as ADDR
+	Log []string `json:"log,omitempty"`
+	// Whether go does not pick that address for now (Retry-After).
+	HeldBack bool `json:"held_back,omitempty"`
+	// The close frame go ends the connection with: its code and text.
+	Closed string `json:"closed,omitempty"`
+}
+
+type dialPeer struct {
+	Version   string `json:"version"`
+	Features  int    `json:"features"`
+	Telemetry string `json:"telemetry"`
+	Instance  string `json:"instance"`
+	// the first message the peer sent after its answer
+	First string `json:"first,omitempty"`
+}
+
+func TestDialOracle(t *testing.T) {
+	const upgrade = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {ACCEPT}\r\n"
+	const algorand = "X-Algorand-Version: 2.2\r\nX-Algorand-NodeRandom: other\r\nX-Algorand-Genesis: go-test-network-genesis\r\n"
+	const good = upgrade + algorand + "\r\n"
+	with := func(old, new string) string {
+		require.Contains(t, good, old)
+		return strings.Replace(good, old, new, 1)
+	}
+	extra := func(headers string) string { return upgrade + algorand + headers + "\r\n" }
+	status := func(line, headers, body string) string {
+		return "HTTP/1.1 " + line + "\r\n" + headers + "\r\n" + body
+	}
+	sized := func(body string) string { return fmt.Sprintf("Content-Length: %d\r\n", len(body)) }
+	// one text frame of a server
+	frame := func(s string) string { return "\x82" + string(rune(len(s))) + s }
+
+	rows := []dialRow{
+		{Name: "accepted", Answer: []byte(good)},
+		{Name: "a message right behind the head", Answer: []byte(good + frame("AVhello"))},
+		// the upgrade headers
+		{Name: "values in other case", Answer: []byte(strings.Replace(with("Connection: Upgrade", "connection: uPGRADE"), "websocket", "WebSocket", 1))},
+		{Name: "Kelvin sign in websocket", Answer: []byte(with("websocket", "websoc\u212Aet"))},
+		{Name: "long s in websocket", Answer: []byte(with("websocket", "web\u017Focket"))},
+		{Name: "connection token list", Answer: []byte(with("Connection: Upgrade", "Connection: keep-alive, Upgrade"))},
+		{Name: "two connection headers, upgrade first", Answer: []byte(extra("Connection: keep-alive\r\n"))},
+		{Name: "two connection headers, upgrade last", Answer: []byte(with("Connection: Upgrade", "Connection: keep-alive\r\nConnection: Upgrade"))},
+		{Name: "connection close", Answer: []byte(with("Connection: Upgrade", "Connection: close"))},
+		{Name: "no connection header", Answer: []byte(with("Connection: Upgrade\r\n", ""))},
+		{Name: "no upgrade header", Answer: []byte(with("Upgrade: websocket\r\n", ""))},
+		{Name: "upgrade to h2c", Answer: []byte(with("websocket", "h2c"))},
+		{Name: "no accept header", Answer: []byte(with("Sec-WebSocket-Accept: {ACCEPT}\r\n", ""))},
+		{Name: "another accept", Answer: []byte(with("{ACCEPT}", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))},
+		{Name: "accept with a tail", Answer: []byte(with("{ACCEPT}", "{ACCEPT}x"))},
+		{Name: "accept in blanks", Answer: []byte(with("{ACCEPT}", " \t {ACCEPT} \t "))},
+		{Name: "extension not asked for", Answer: []byte(extra("Sec-WebSocket-Extensions: permessage-deflate\r\n"))},
+		{Name: "extension not asked for, as go offers it", Answer: []byte(extra("Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover\r\n"))},
+		{Name: "protocol not asked for", Answer: []byte(extra("Sec-WebSocket-Protocol: chat\r\n"))},
+		// the status line
+		{Name: "no reason", Answer: []byte(with("101 Switching Protocols", "101"))},
+		{Name: "empty reason", Answer: []byte(with("101 Switching Protocols", "101 "))},
+		{Name: "reason with a high byte", Answer: []byte(with("Switching", "\xff\x01"))},
+		{Name: "HTTP/1.0", Answer: []byte(with("HTTP/1.1", "HTTP/1.0"))},
+		{Name: "HTTP/2.0", Answer: []byte(with("HTTP/1.1", "HTTP/2.0"))},
+		{Name: "HTTP/3.7", Answer: []byte(with("HTTP/1.1", "HTTP/3.7"))},
+		{Name: "http/1.1", Answer: []byte(with("HTTP/1.1", "http/1.1"))},
+		{Name: "HTTP/1.10", Answer: []byte(with("HTTP/1.1", "HTTP/1.10"))},
+		{Name: "status of two digits", Answer: []byte(with("101", "10"))},
+		{Name: "status of four digits", Answer: []byte(with("101", "0101"))},
+		{Name: "signed status", Answer: []byte(with("101", "+99")), Close: true},
+		{Name: "status that is no number", Answer: []byte(with("101", "abc"))},
+		{Name: "two blanks before the status", Answer: []byte(with("1.1 101", "1.1  101"))},
+		// refused as soon as the line is there
+		{Name: "bad status line alone", Answer: []byte("HTTP/1.1 abc\r\n")},
+		{Name: "bad version alone", Answer: []byte("HTTP/x 101 Switching Protocols\r\n\r\n")},
+		{Name: "bad header line alone", Answer: []byte(upgrade + "X-Other\r\n")},
+		{Name: "blank in front of the first header alone", Answer: []byte("HTTP/1.1 101 x\r\n Upgrade: websocket\r\n")},
+		{Name: "tab before the status", Answer: []byte(with("1.1 101", "1.1\t101"))},
+		{Name: "empty line first", Answer: []byte("\r\n" + good)},
+		{Name: "100 first", Answer: []byte("HTTP/1.1 100 Continue\r\n\r\n" + good)},
+		{Name: "103 first", Answer: []byte("HTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\n" + good)},
+		{Name: "not HTTP", Answer: []byte("SSH-2.0-OpenSSH_9.6\r\n"), Close: true},
+		{Name: "a TLS alert", Answer: []byte("\x15\x03\x01\x00\x02\x02\x46"), Close: true},
+		// lines and headers
+		{Name: "LF line ends", Answer: []byte(strings.ReplaceAll(good, "\r\n", "\n"))},
+		{Name: "LF line ends and a message", Answer: []byte(strings.ReplaceAll(good, "\r\n", "\n") + frame("AVhello"))},
+		{Name: "mixed line ends", Answer: []byte(strings.Replace(good, "\r\n", "\n", 2))},
+		{Name: "LF ends the head", Answer: []byte(strings.TrimSuffix(good, "\r\n") + "\n" + frame("AVhello"))},
+		{Name: "CR alone in a value", Answer: []byte(extra("X-Other: a\rb\r\n"))},
+		{Name: "two CR before the LF", Answer: []byte(extra("X-Other: a\r\r\n"))},
+		{Name: "blank before the colon", Answer: []byte(extra("X-Other : a\r\n"))},
+		{Name: "blank in a name", Answer: []byte(extra("X Other: a\r\n"))},
+		{Name: "no colon", Answer: []byte(extra("X-Other\r\n"))},
+		{Name: "empty name", Answer: []byte(extra(": a\r\n"))},
+		{Name: "name that is no token", Answer: []byte(extra("X(Other): a\r\n"))},
+		{Name: "name with a high byte", Answer: []byte(extra("X-\xff: a\r\n"))},
+		{Name: "folded header", Answer: []byte(extra("X-Other: a\r\n b\r\n"))},
+		{Name: "folded genesis", Answer: []byte(with("go-test-network-genesis", "\r\n go-test-network-genesis"))},
+		{Name: "first header folded", Answer: []byte(with("Upgrade: websocket", " Upgrade: websocket"))},
+		{Name: "NUL in a value", Answer: []byte(extra("X-Other: a\x00b\r\n"))},
+		{Name: "control byte in a value", Answer: []byte(extra("X-Other: a\x01b\x7f\r\n"))},
+		{Name: "high bytes in a value", Answer: []byte(extra("X-Other: \xff\xfe h\u00f6\r\n"))},
+		{Name: "150 headers", Answer: []byte(extra(strings.Repeat("X-O: a\r\n", 150)))},
+		{Name: "content length", Answer: []byte(extra("Content-Length: 7\r\n") + frame("AVhello"))},
+		{Name: "bad content length", Answer: []byte(extra("Content-Length: x\r\n"))},
+		{Name: "two content lengths", Answer: []byte(extra("Content-Length: 1\r\nContent-Length: 2\r\n"))},
+		{Name: "chunked", Answer: []byte(extra("Transfer-Encoding: chunked\r\n") + frame("AVhello"))},
+		{Name: "unknown transfer encoding", Answer: []byte(extra("Transfer-Encoding: gzip\r\n"))},
+		// the size of the head
+		{Name: "head of 4095 bytes", Head: 4095, Answer: []byte(extra("X-Pad: {PAD}\r\n") + frame("AVhello"))},
+		{Name: "head of 4096 bytes", Head: 4096, Answer: []byte(extra("X-Pad: {PAD}\r\n") + frame("AVhello"))},
+		{Name: "head of 4097 bytes", Head: 4097, Answer: []byte(extra("X-Pad: {PAD}\r\n") + frame("AVhello"))},
+		{Name: "head of 9000 bytes", Head: 9000, Answer: []byte(extra("X-Pad: {PAD}\r\n"))},
+		// the end of the connection
+		{Name: "nothing", Close: true},
+		{Name: "end in the status line", Answer: []byte("HTTP/1.1 101 Swi"), Close: true},
+		{Name: "end after the status line", Answer: []byte("HTTP/1.1 101 Switching Protocols\r\n"), Close: true},
+		{Name: "end in a header", Answer: []byte(good[:60]), Close: true},
+		{Name: "end before the empty line", Answer: []byte(good[:len(good)-2]), Close: true},
+		// other statuses
+		{Name: "200", Answer: []byte(status("200 OK", sized("hello"), "hello"))},
+		{Name: "200 without a body", Answer: []byte(status("200 OK", "Content-Length: 0\r\n", ""))},
+		{Name: "200 until the end", Answer: []byte(status("200 OK", "", "hello")), Close: true},
+		{Name: "200 that switches", Answer: []byte(with("101", "200")), Close: true},
+		{Name: "204", Answer: []byte(status("204 No Content", "", ""))},
+		{Name: "302", Answer: []byte(status("302 Found", "Location: http://127.0.0.1:1/\r\nContent-Length: 0\r\n", ""))},
+		{Name: "400 with a long body", Answer: []byte(status("400 Bad Request", sized(strings.Repeat("0123456789", 30)), strings.Repeat("0123456789", 30)))},
+		{Name: "404 chunked", Answer: []byte(status("404 Not Found", "Transfer-Encoding: chunked\r\n", "5\r\nhello\r\n0\r\n\r\n"))},
+		{Name: "404 with two values", Answer: []byte(status("404 Not Found", "b: 2\r\nA: 1\r\na: \"3\"\r\nContent-Length: 0\r\n", ""))},
+		{Name: "404 with pragma", Answer: []byte(status("404 Not Found", "Pragma: no-cache\r\nContent-Length: 0\r\n", ""))},
+		{Name: "404 with pragma and cache control", Answer: []byte(status("404 Not Found", "Pragma: no-cache\r\nCache-Control: x\r\nContent-Length: 0\r\n", ""))},
+		{Name: "404 with another pragma first", Answer: []byte(status("404 Not Found", "Pragma: x\r\nPragma: no-cache\r\nContent-Length: 0\r\n", ""))},
+		{Name: "404 that closes", Answer: []byte(status("404 Not Found", "Connection: x, Close\r\nContent-Length: 0\r\n", ""))},
+		{Name: "404 of HTTP/1.0 that closes", Answer: []byte("HTTP/1.0 404 Not Found\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\nhello"), Close: true},
+		{Name: "404 of HTTP/0.0 that closes", Answer: []byte("HTTP/0.0 404 Not Found\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")},
+		{Name: "404 of HTTP/0.9 that closes", Answer: []byte("HTTP/0.9 404 Not Found\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\nhello"), Close: true},
+		{Name: "404 of HTTP/2.0 that closes", Answer: []byte("HTTP/2.0 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")},
+		{Name: "412", Answer: []byte(status("412 Precondition Failed", sized("mismatching genesis ID"), "mismatching genesis ID"))},
+		{Name: "412 with odd bytes", Answer: []byte(status("412 Precondition Failed", sized("a\nb\x00\xffc\u00e9"), "a\nb\x00\xffc\u00e9"))},
+		{Name: "412 with a cut body", Answer: []byte(status("412 Precondition Failed", "Content-Length: 50\r\n", "mismatch")), Close: true},
+		{Name: "429", Answer: []byte(status("429 Too Many Requests", "Retry-After: 30\r\nContent-Length: 0\r\n", ""))},
+		{Name: "429 without a time", Answer: []byte(status("429 Too Many Requests", "Content-Length: 0\r\n", ""))},
+		{Name: "429 with a sign", Answer: []byte(status("429 Too Many Requests", "Retry-After: +30\r\nContent-Length: 0\r\n", ""))},
+		{Name: "429 with a date", Answer: []byte(status("429 Too Many Requests", "Retry-After: Wed, 21 Oct 2026 07:28:00 GMT\r\nContent-Length: 0\r\n", ""))},
+		{Name: "429 with two times", Answer: []byte(status("429 Too Many Requests", "Retry-After: 30\r\nRetry-After: 90\r\nContent-Length: 0\r\n", ""))},
+		{Name: "429 with LF line ends", Answer: []byte("HTTP/1.1 429 x\nRetry-After: 30\nContent-Length: 0\n\n")},
+		{Name: "508", Answer: []byte(status("508 Loop Detected", "Content-Length: 0\r\n", ""))},
+		{Name: "508 of HTTP/1.0", Answer: []byte("HTTP/1.0 508 Loop Detected\r\n\r\n"), Close: true},
+		// the Algorand headers
+		{Name: "no version", Answer: []byte(with("X-Algorand-Version: 2.2\r\n", ""))},
+		{Name: "another version", Answer: []byte(with("Version: 2.2", "Version: 9.9"))},
+		{Name: "version with quotes", Answer: []byte(with("Version: 2.2", "Version: \"9\"\t\xff"))},
+		{Name: "accepted version", Answer: []byte(with("X-Algorand-Version: 2.2", "X-Algorand-Accept-Version: 2.2"))},
+		{Name: "two versions, ours last", Answer: []byte(with("X-Algorand-Version: 2.2", "X-Algorand-Version: 9.9\r\nX-Algorand-Version: 2.2"))},
+		{Name: "no random", Answer: []byte(with("X-Algorand-NodeRandom: other\r\n", ""))},
+		{Name: "our own random", Answer: []byte(with(": other", ": {RANDOM}"))},
+		{Name: "random with a high byte", Answer: []byte(with(": other", ": oth\xffer"))},
+		{Name: "no genesis", Answer: []byte(with("X-Algorand-Genesis: go-test-network-genesis\r\n", ""))},
+		{Name: "another genesis", Answer: []byte(with("go-test-network-genesis", "mainnet-v1.0"))},
+		{Name: "genesis with odd bytes", Answer: []byte(with("go-test-network-genesis", "m\xff\u00e9\x01"))},
+		{Name: "two genesis headers", Answer: []byte(extra("X-Algorand-Genesis: mainnet-v1.0\r\n"))},
+		{Name: "telemetry and instance", Answer: []byte(extra("X-Algorand-TelId: tel\r\nX-Algorand-InstanceName: inst\r\n"))},
+		{Name: "telemetry and instance with high bytes", Answer: []byte(extra("X-Algorand-TelId: t\xffl\r\nX-Algorand-InstanceName: h\u00f6st\r\n"))},
+		{Name: "features", Answer: []byte(extra("X-Algorand-Peer-Features: ppzstd,avvpack\r\n"))},
+		{Name: "features with blanks and unknown ones", Answer: []byte(extra("X-Algorand-Peer-Features:  x , ppzstd\t,\xff, avvpack1024\r\n"))},
+		{Name: "bad identity answer", Answer: []byte(extra("X-Algorand-IdentityChallenge: AAAA\r\n"))},
+		{Name: "identity answer that is no base64", Answer: []byte(extra("X-Algorand-IdentityChallenge: *\r\n"))},
+		{Name: "empty identity answer", Answer: []byte(extra("X-Algorand-IdentityChallenge:\r\n"))},
+	}
+
+	f, err := os.Create(os.Getenv("DIAL_OUT"))
+	require.NoError(t, err)
+	defer f.Close()
+	enc := json.NewEncoder(f)
+	enc.SetEscapeHTML(false)
+	for _, row := range rows {
+		require.NoError(t, enc.Encode(dialOracle(t, row)))
+	}
+}
+
+func dialOracle(t *testing.T, row dialRow) dialRow {
+	conf := defaultConfig
+	conf.NetAddress, conf.PublicAddress = "", "testing"
+	wn := makeTestWebsocketNodeWithConfig(t, conf)
+	var out bytes.Buffer
+	log := logging.NewLogger()
+	log.SetOutput(&out)
+	log.SetJSONFormatter()
+	log.SetLevel(logging.Info)
+	require.NoError(t, wn.Start())
+	defer wn.Stop()
+	first := make(chan string, 4)
+	wn.RegisterHandlers([]TaggedMessageHandler{{Tag: "AV", MessageHandler: HandlerFunc(func(m IncomingMessage) OutgoingMessage {
+		first <- string(m.Data)
+		return OutgoingMessage{}
+	})}})
+	wn.log = log
+
+	relay, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer relay.Close()
+	addr := relay.Addr().String()
+	gossipAddr, ok := wn.tryConnectReserveAddr(addr)
+	require.True(t, ok)
+	// Known only now: the mesh thread does not dial a reserved address.
+	wn.phonebook.ReplacePeerList([]string{addr}, "net", phonebook.RelayRole)
+	wn.wg.Add(1)
+	done := make(chan struct{})
+	go func() { wn.tryConnect(addr, gossipAddr); close(done) }()
+	conn, err := relay.Accept()
+	require.NoError(t, err)
+	defer conn.Close()
+	req, err := http.ReadRequest(bufio.NewReader(conn))
+	require.NoError(t, err)
+	accept := sha1.Sum([]byte(req.Header.Get("Sec-Websocket-Key") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	key := base64.StdEncoding.EncodeToString(accept[:])
+	answer := strings.ReplaceAll(string(row.Answer), "{ACCEPT}", key)
+	answer = strings.ReplaceAll(answer, "{RANDOM}", wn.RandomID())
+	if row.Head != 0 {
+		end := strings.Index(answer, "\r\n\r\n") + 4
+		answer = strings.Replace(answer, "{PAD}", strings.Repeat("a", row.Head-end+len("{PAD}")), 1)
+	}
+	_, err = io.WriteString(conn, answer)
+	require.NoError(t, err)
+	if row.Close {
+		conn.Close()
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		row.Log = append(row.Log, "HANGS")
+		conn.Close()
+		<-done
+		return row
+	}
+	peers, _ := wn.peerSnapshot(nil)
+	if len(peers) > 0 {
+		p := peers[0]
+		row.Peer = &dialPeer{Version: p.version, Features: int(p.features), Telemetry: p.TelemetryGUID, Instance: p.InstanceName}
+		if strings.HasSuffix(answer, "AVhello") {
+			select {
+			case row.Peer.First = <-first:
+			case <-time.After(300 * time.Millisecond):
+			}
+		}
+	}
+	row.HeldBack = len(wn.phonebook.GetAddresses(1, phonebook.RelayRole)) == 0
+	if row.Peer == nil && !row.Close {
+		row.Closed = closeFrame(conn)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		var l struct{ Level, Msg string }
+		var err struct{ Err json.RawMessage }
+		if json.Unmarshal([]byte(line), &l) != nil {
+			continue
+		}
+		_ = json.Unmarshal([]byte(line), &err)
+		msg := l.Level + ": " + strings.ReplaceAll(l.Msg, addr, "ADDR")
+		if len(err.Err) > 0 {
+			msg += " err=" + string(err.Err)
+		}
+		msg = strings.ReplaceAll(msg, wn.RandomID(), "{RANDOM}")
+		row.Log = append(row.Log, strings.ReplaceAll(msg, key, "{ACCEPT}"))
+	}
+	return row
+}
+
+// closeFrame reads what the dialer sent after its request: nothing, or one
+// masked close frame.
+func closeFrame(conn net.Conn) string {
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	sent, _ := io.ReadAll(conn)
+	if len(sent) < 8 || sent[0] != 0x88 {
+		return ""
+	}
+	mask, text := sent[2:6], sent[6:]
+	for i := range text {
+		text[i] ^= mask[i%4]
+	}
+	return fmt.Sprintf("%d %s", binary.BigEndian.Uint16(text), text[2:])
+}
+
+type acceptRow struct {
+	Name string `json:"name"`
+	// The headers after those of the upgrade; {RANDOM} is the relay's own.
+	Headers []byte `json:"headers"`
+
+	Status int    `json:"status"`
+	Body   string `json:"body,omitempty"`
+	// What go calls the peer, with ADDR for the address of the connection.
+	Address  []byte `json:"address,omitempty"`
+	Version  string `json:"version,omitempty"`
+	Features int    `json:"features,omitempty"`
+}
+
+// What a relay makes of the headers of a request for a gossip connection.
+func TestAcceptOracle(t *testing.T) {
+	const random = "X-Algorand-NodeRandom: other\r\n"
+	const version = "X-Algorand-Version: 2.2\r\n"
+	const good = version + random
+	at := func(location string) string { return good + "X-Algorand-Location: " + location + "\r\n" }
+	long := "http://127.0.0.1:99/" + strings.Repeat("a", 255-len("http://127.0.0.1:99/"))
+	rows := []acceptRow{
+		{Name: "accepted", Headers: []byte(good)},
+		{Name: "no random", Headers: []byte(version)},
+		{Name: "empty random", Headers: []byte(version + "X-Algorand-NodeRandom:\r\n")},
+		{Name: "random with a high byte", Headers: []byte(version + "X-Algorand-NodeRandom: \xff\r\n")},
+		{Name: "our random", Headers: []byte(version + "X-Algorand-NodeRandom: {RANDOM}\r\n")},
+		{Name: "our random second", Headers: []byte(good + "X-Algorand-NodeRandom: {RANDOM}\r\n")},
+		{Name: "no version", Headers: []byte(random)},
+		{Name: "version with a high byte", Headers: []byte("X-Algorand-Version: 2.2\xff\r\n" + random)},
+		{Name: "another version first", Headers: []byte("X-Algorand-Version: 1.0\r\n" + good)},
+		{Name: "accepted version second", Headers: []byte("X-Algorand-Accept-Version: \xff\r\nX-Algorand-Accept-Version: 2.2\r\n" + random)},
+		{Name: "features", Headers: []byte(good + "X-Algorand-Peer-Features: ppzstd,avvpack\r\n")},
+		{Name: "features with a high byte", Headers: []byte(good + "X-Algorand-Peer-Features: \xff, ppzstd\r\n")},
+		{Name: "features in two headers", Headers: []byte(good + "X-Algorand-Peer-Features: avvpack\r\nX-Algorand-Peer-Features: ppzstd\r\n")},
+		{Name: "location", Headers: []byte(at("127.0.0.1:99"))},
+		{Name: "location of another host", Headers: []byte(at("127.0.0.2:99"))},
+		{Name: "location that is a URL", Headers: []byte(at("http://127.0.0.1:99/x"))},
+		{Name: "location with a high byte", Headers: []byte(at("http://127.0.0.1:99/\xff"))},
+		{Name: "location outside ASCII", Headers: []byte(at("http://127.0.0.1:99/h\u00f6st"))},
+		{Name: "host with a high byte", Headers: []byte(at("127.0.0.1\xff:99"))},
+		{Name: "empty location", Headers: []byte(at(""))},
+		{Name: "two locations", Headers: []byte(at("127.0.0.1:99") + "X-Algorand-Location: 127.0.0.1:98\r\n")},
+		{Name: "empty location first", Headers: []byte(at("") + "X-Algorand-Location: 127.0.0.1:98\r\n")},
+		{Name: "location of 255 bytes", Headers: []byte(at(long))},
+		{Name: "location of 256 bytes", Headers: []byte(at(long + "b"))},
+		{Name: "location cut in a character", Headers: []byte(at(long[:254] + "\u00f6"))},
+		{Name: "location that is no address when cut", Headers: []byte(at("http://127.0.0.1:99/" + strings.Repeat("a", 254-len("http://127.0.0.1:99/")) + "%41"))},
+		{Name: "location that is an address when cut", Headers: []byte(at(long + "%zz"))},
+	}
+	f, err := os.Create(os.Getenv("ACCEPT_OUT"))
+	require.NoError(t, err)
+	defer f.Close()
+	enc := json.NewEncoder(f)
+	enc.SetEscapeHTML(false)
+	for _, row := range rows {
+		require.NoError(t, enc.Encode(acceptOracle(t, row)))
+	}
+}
+
+func acceptOracle(t *testing.T, row acceptRow) acceptRow {
+	conf := defaultConfig
+	conf.NetAddress = "127.0.0.1:0"
+	wn := makeTestWebsocketNodeWithConfig(t, conf)
+	require.NoError(t, wn.Start())
+	defer wn.Stop()
+	relay, ok := wn.Address()
+	require.True(t, ok)
+	conn, err := net.Dial("tcp", strings.TrimPrefix(relay, "http://"))
+	require.NoError(t, err)
+	defer conn.Close()
+	headers := strings.ReplaceAll(string(row.Headers), "{RANDOM}", wn.RandomID())
+	_, err = io.WriteString(conn, "GET /v1/"+genesisID+"/gossip HTTP/1.1\r\nHost: relay\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"+
+		"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"+headers+"\r\n")
+	require.NoError(t, err)
+	answer, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	require.NoError(t, err)
+	row.Status = answer.StatusCode
+	if row.Status != http.StatusSwitchingProtocols {
+		body, err := io.ReadAll(answer.Body)
+		require.NoError(t, err)
+		row.Body = strings.ReplaceAll(string(body), wn.RandomID(), "{RANDOM}")
+		return row
+	}
+	require.Eventually(t, func() bool { return wn.NumPeers() == 1 }, 5*time.Second, 5*time.Millisecond)
+	peers, _ := wn.peerSnapshot(nil)
+	p := peers[0]
+	row.Address = []byte(strings.ReplaceAll(p.GetAddress(), conn.LocalAddr().String(), "ADDR"))
+	row.Version, row.Features = p.version, int(p.features)
+	return row
+}
