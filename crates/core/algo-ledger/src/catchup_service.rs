@@ -216,6 +216,23 @@ pub enum FetchError {
     NoPeersAvailable,
 }
 
+/// What became of one answer to a block request: which rank go's catchup
+/// gives the peer for it (`catchup/service.go`, `fetchAndWrite`; issue #2947).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchVerdict {
+    /// The block matches its header and the certificate authenticates it:
+    /// ranked by how long the download took.
+    Valid,
+    /// The contents do not match the header, or the certificate does not
+    /// authenticate the block (`peerRankInvalidDownload`).
+    Invalid,
+    /// No usable answer: the request failed, or it does not decode as the
+    /// block and the certificate of the round (`peerRankDownloadFailed`).
+    Failed,
+    /// The peer does not have the block (`peerRankNoBlockForRound`).
+    NoBlock,
+}
+
 // ---------------------------------------------------------------------------
 // BlockFetcher trait
 // ---------------------------------------------------------------------------
@@ -254,6 +271,12 @@ pub trait BlockFetcher: Send + Sync {
     ) -> (Result<FetchedBlockCert, FetchError>, Option<String>) {
         (self.fetch_block(round), None)
     }
+
+    /// Rank the peer of the last [`Self::fetch_block_attempt`] for `round`:
+    /// go's `peerSelector.rankPeer(psp, ..)`. The catchup pass says what the
+    /// answer was worth, since only it checks the block and its certificate.
+    /// At most once per attempt; a fetcher without peers does nothing.
+    fn report_fetched(&self, _round: Round, _verdict: FetchVerdict) {}
 
     /// The fetcher one periodic catchup pass uses for all its rounds, or
     /// `None` to use `self`.
@@ -607,6 +630,19 @@ struct PassCtx {
     /// Workers waiting for their lookback round: the apply loop wakes them
     /// as it moves.
     lookback_waiters: AtomicU64,
+    /// What each fetched round has used of its retries, for the case that its
+    /// certificate turns out not to authenticate the block and the round is
+    /// fetched again (go's loop variables of `fetchAndWrite`; issue #2947).
+    attempts: std::sync::Mutex<HashMap<u64, RoundAttempts>>,
+}
+
+/// go's `i` and `peerErrors` of one `fetchAndWrite` (`catchup/service.go:301-306`).
+#[derive(Default)]
+struct RoundAttempts {
+    /// Requests made so far (go's `i`).
+    count: u32,
+    /// "No block" answers per peer (go: `map[network.Peer]int{}`).
+    no_block: HashMap<Option<String>, u32>,
 }
 
 impl PassCtx {
@@ -625,6 +661,7 @@ impl PassCtx {
             progress: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
             seed_lookback: AtomicU64::new(2),
             lookback_waiters: AtomicU64::new(0),
+            attempts: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -1730,10 +1767,18 @@ impl CatchupService {
     ///   `errNoBlockForRoundThreshold` (`:365-369`); in follow mode it is not
     ///   counted and the worker pauses `followLatestBackoff` instead
     ///   (`:362-364`);
-    /// - after any failure the worker waits until the ledger has round
+    /// - after a failed request the worker waits until the ledger has round
     ///   `round - seedLookback` (go's `lookbackComplete`, `:378-386`), then
     ///   retries at once. A round within `seedLookback` of the ledger retries
-    ///   straight away; one further ahead makes one request and waits.
+    ///   straight away; one further ahead makes one request and waits;
+    /// - a block whose contents do not match its header is fetched again at
+    ///   once (`:396-409`), one of an unsupported protocol is not;
+    /// - every answer is ranked ([`BlockFetcher::report_fetched`]), except the
+    ///   "no block" one that ends the round. A good block is ranked by the
+    ///   caller, once its certificate is checked (issue #2947).
+    ///
+    /// Called again for a round whose certificate did not authenticate the
+    /// block, it goes on with the attempts the round has left.
     fn fetch_round_with_retries(
         fetcher: &dyn BlockFetcher,
         ledger: &dyn CatchupLedger,
@@ -1742,39 +1787,159 @@ impl CatchupService {
         ctx: &PassCtx,
     ) -> Result<FetchedBlockCert, FetchError> {
         let policy = &ctx.policy;
-        // go: `peerErrors := map[network.Peer]int{}` (`:301`)
-        let mut peer_errors: HashMap<Option<String>, u32> = HashMap::new();
-        let mut last = FetchError::Timeout;
-        for _ in 0..policy.retry_limit {
+        let mut attempts = ctx
+            .attempts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&round.0)
+            .unwrap_or_default();
+        let mut last = FetchError::NetworkError("block retrieval exceeded retry limit".into());
+        while attempts.count < policy.retry_limit {
+            attempts.count += 1;
             // Stopped, or past an unsupported round the apply loop will stop at.
             if stop.load(Ordering::SeqCst) || round.0 > ctx.window_limit.load(Ordering::SeqCst) {
                 return Err(FetchError::NetworkError("catchup pass stopping".into()));
             }
             let (result, peer) = fetcher.fetch_block_attempt(round);
-            match result {
-                Ok(b) => return Ok(b),
-                Err(FetchError::NoPeersAvailable) => return Err(FetchError::NoPeersAvailable),
-                Err(e) => {
-                    if matches!(e, FetchError::NoBlockForRound { .. }) {
-                        ctx.tip_seen.store(true, Ordering::SeqCst);
-                        if policy.follow_latest {
-                            thread::sleep(policy.no_block_backoff);
-                        } else {
-                            let count = peer_errors.entry(peer).or_insert(0);
-                            if *count > policy.no_block_threshold {
-                                return Err(e);
-                            }
-                            *count += 1;
+            let error = match result.and_then(|b| Self::check_rounds(b, round)) {
+                Ok(fetched) => {
+                    match algo_validate::contents_match_header(
+                        &fetched.block,
+                        fetched.raw_payset_blobs.as_deref(),
+                    ) {
+                        Ok(true) => {
+                            ctx.attempts
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(round.0, attempts);
+                            return Ok(fetched);
+                        }
+                        Ok(false) => {
+                            fetcher.report_fetched(round, FetchVerdict::Invalid);
+                            let e = format!("block {round} contents do not match its header");
+                            warn!("catchup service: {e} (attempt {})", attempts.count);
+                            last = FetchError::NetworkError(e);
+                            continue;
+                        }
+                        Err(reason) => {
+                            // go: `unsupported protocol version` ends the round.
+                            fetcher.report_fetched(round, FetchVerdict::Invalid);
+                            error!("catchup service: cannot check block {round}: {reason}");
+                            return Err(FetchError::NetworkError(reason.to_string()));
                         }
                     }
-                    last = e;
-                    if !ctx.wait_for_lookback(ledger, round, stop) {
-                        return Err(FetchError::NetworkError("catchup pass stopping".into()));
-                    }
                 }
+                Err(e) => e,
+            };
+            match &error {
+                FetchError::NoPeersAvailable => return Err(error),
+                FetchError::NoBlockForRound { .. } => {
+                    ctx.tip_seen.store(true, Ordering::SeqCst);
+                    if policy.follow_latest {
+                        thread::sleep(policy.no_block_backoff);
+                    } else {
+                        let count = attempts.no_block.entry(peer).or_insert(0);
+                        if *count > policy.no_block_threshold {
+                            return Err(error);
+                        }
+                        *count += 1;
+                    }
+                    fetcher.report_fetched(round, FetchVerdict::NoBlock);
+                }
+                FetchError::NetworkError(_) | FetchError::Timeout => {
+                    fetcher.report_fetched(round, FetchVerdict::Failed);
+                }
+            }
+            last = error;
+            if !ctx.wait_for_lookback(ledger, round, stop) {
+                return Err(FetchError::NetworkError("catchup pass stopping".into()));
             }
         }
         Err(last)
+    }
+
+    /// The rounds of a fetched block and certificate, as go's
+    /// `processBlockBytes` (`catchup/universalFetcher.go:100-118`) checks
+    /// them. A certificate that did not decode is `None` here.
+    fn check_rounds(
+        fetched: FetchedBlockCert,
+        round: Round,
+    ) -> Result<FetchedBlockCert, FetchError> {
+        if fetched.block.round != round {
+            return Err(FetchError::NetworkError(format!(
+                "got wrong block from peer: wanted {round}, got {}",
+                fetched.block.round
+            )));
+        }
+        match &fetched.cert {
+            Some(cert) if cert.round == round => Ok(fetched),
+            Some(cert) => Err(FetchError::NetworkError(format!(
+                "got wrong cert from peer: wanted {round}, got {}",
+                cert.round
+            ))),
+            None => Err(FetchError::NetworkError(format!(
+                "got no usable cert for round {round} from peer"
+            ))),
+        }
+    }
+
+    /// The exit reason of a pass that stops at a round it could not fetch.
+    fn exit_reason_of(e: &FetchError) -> SyncExitReason {
+        match e {
+            FetchError::NoPeersAvailable => SyncExitReason::NoPeer,
+            FetchError::NoBlockForRound { .. }
+            | FetchError::NetworkError(_)
+            | FetchError::Timeout => SyncExitReason::NoBlock,
+        }
+    }
+
+    /// [`Self::fetch_round_with_retries`] for the apply loop, which must see
+    /// a stop request while the peers are asked: the requests run on a helper
+    /// thread meanwhile.
+    fn fetch_again(
+        fetcher: &dyn BlockFetcher,
+        ledger: &dyn CatchupLedger,
+        round: Round,
+        stop: &AtomicBool,
+        ctx: &PassCtx,
+        shutdown_rx: &Receiver<()>,
+    ) -> Result<FetchedBlockCert, SyncExitReason> {
+        thread::scope(|scope| {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let spawned = thread::Builder::new()
+                .name("catchup-fetch".to_string())
+                .spawn_scoped(scope, move || {
+                    // A panic of the fetcher must not reach the scope.
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        Self::fetch_round_with_retries(fetcher, ledger, round, stop, ctx)
+                    }));
+                    if let Ok(result) = result {
+                        let _ = tx.send(result);
+                    }
+                });
+            if spawned.is_err() {
+                return Err(SyncExitReason::NoBlock);
+            }
+            loop {
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(Ok(fetched)) => return Ok(fetched),
+                    Ok(Err(e)) => {
+                        debug!("catchup service: block {round} was not fetched again: {e}");
+                        return Err(Self::exit_reason_of(&e));
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                        if shutdown_rx.try_recv().is_ok() {
+                            Self::raise_stop(stop, ctx);
+                            return Err(SyncExitReason::Stopping);
+                        }
+                    }
+                    // The fetcher panicked.
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                        return Err(SyncExitReason::NoBlock)
+                    }
+                }
+            }
+        })
     }
 
     /// Whether the "no fetch worker could be started" warning is due: at most
@@ -2081,7 +2246,6 @@ impl CatchupService {
         // Issue #2204: where the apply thread spends a pass (diagnostic).
         let mut t_wait = Duration::ZERO;
         let mut t_auth = Duration::ZERO;
-        let mut t_contents = Duration::ZERO;
         let mut t_ensure = Duration::ZERO;
         let mut last_timing_log = std::time::Instant::now();
         let mut timing_blocks = 0u64;
@@ -2161,43 +2325,14 @@ impl CatchupService {
                             error = %e,
                             "catchup service: periodic sync stopping"
                         );
-                        exit_reason = match &e {
-                            FetchError::NoPeersAvailable => SyncExitReason::NoPeer,
-                            FetchError::NoBlockForRound { .. }
-                            | FetchError::NetworkError(_)
-                            | FetchError::Timeout => SyncExitReason::NoBlock,
-                        };
+                        exit_reason = Self::exit_reason_of(&e);
                         Self::raise_stop(&stop, &ctx);
                         stopped = true;
                         break 'apply;
                     }
                     FetchOutcome::Fetch(boxed) => {
-                        let fetched_block = boxed.expect("checked Ok above via is_err guard");
+                        let mut fetched_block = boxed.expect("checked Ok above via is_err guard");
                         let expected_round = Round(next_apply);
-                        let block = &fetched_block.block;
-                        if block.round != expected_round {
-                            warn!(
-                                expected_round = %expected_round,
-                                fetched_round = %block.round,
-                                "catchup service: periodic sync got wrong round, stopping"
-                            );
-                            exit_reason = SyncExitReason::NoBlock;
-                            Self::raise_stop(&stop, &ctx);
-                            stopped = true;
-                            break 'apply;
-                        }
-
-                        let Some(cert) = fetched_block.cert.as_ref() else {
-                            warn!(
-                                round = %expected_round,
-                                "catchup service: periodic sync got a block with no \
-                                 certificate, refusing to commit it"
-                            );
-                            exit_reason = SyncExitReason::NoBlock;
-                            Self::raise_stop(&stop, &ctx);
-                            stopped = true;
-                            break 'apply;
-                        };
 
                         // Issue #1654 diagnostics: a freshly caught-up node was
                         // unresponsive for minutes on its first sync pass;
@@ -2224,74 +2359,72 @@ impl CatchupService {
                             next_apply + 1,
                             &mut auth_lookahead,
                         );
-                        let step_started = std::time::Instant::now();
-                        let auth_result = match auth_lookahead
+                        let mut prefetched_verdict = auth_lookahead
                             .remove(&next_apply)
-                            .and_then(|(rx, _handle)| rx.recv().ok().flatten())
-                        {
-                            Some(verdict) => verdict,
-                            None => ledger.authenticate_block(block, cert),
-                        };
-                        t_auth += step_started.elapsed();
-                        if step_started.elapsed() > Duration::from_secs(1) {
-                            warn!(
-                                round = %expected_round,
-                                elapsed_ms = step_started.elapsed().as_millis() as u64,
-                                "catchup service: slow authenticate_block"
-                            );
-                        }
-                        if let Err(reason) = auth_result {
-                            warn!(
-                                round = %expected_round,
-                                reason = %reason,
-                                "catchup service: periodic sync could not authenticate \
-                                 the fetched block, stopping"
-                            );
-                            exit_reason = SyncExitReason::NoBlock;
-                            Self::raise_stop(&stop, &ctx);
-                            stopped = true;
-                            break 'apply;
-                        }
-
-                        let step_started = std::time::Instant::now();
-                        let contents_result = algo_validate::contents_match_header(
-                            block,
-                            fetched_block.raw_payset_blobs.as_deref(),
-                        );
-                        t_contents += step_started.elapsed();
-                        if step_started.elapsed() > Duration::from_secs(1) {
-                            warn!(
-                                round = %expected_round,
-                                elapsed_ms = step_started.elapsed().as_millis() as u64,
-                                "catchup service: slow contents_match_header"
-                            );
-                        }
-                        match contents_result {
-                            Ok(true) => {}
-                            Ok(false) => {
+                            .and_then(|(rx, _handle)| rx.recv().ok().flatten());
+                        // go `fetchAndWrite`: a block that its certificate
+                        // does not authenticate is fetched again, from the
+                        // peer the selector picks then (issue #2947).
+                        loop {
+                            let step_started = std::time::Instant::now();
+                            let auth_result = match (prefetched_verdict.take(), &fetched_block.cert)
+                            {
+                                (Some(verdict), _) => verdict,
+                                (None, Some(cert)) => {
+                                    ledger.authenticate_block(&fetched_block.block, cert)
+                                }
+                                (None, None) => Err("no certificate".to_string()),
+                            };
+                            t_auth += step_started.elapsed();
+                            if step_started.elapsed() > Duration::from_secs(1) {
                                 warn!(
                                     round = %expected_round,
-                                    "catchup service: periodic sync block contents do not \
-                                     match header commitments, stopping"
+                                    elapsed_ms = step_started.elapsed().as_millis() as u64,
+                                    "catchup service: slow authenticate_block"
                                 );
-                                exit_reason = SyncExitReason::NoBlock;
-                                Self::raise_stop(&stop, &ctx);
-                                stopped = true;
-                                break 'apply;
                             }
-                            Err(reason) => {
-                                warn!(
-                                    round = %expected_round,
-                                    error = %reason,
-                                    "catchup service: periodic sync cannot verify block \
-                                     contents, stopping"
-                                );
-                                exit_reason = SyncExitReason::NoBlock;
-                                Self::raise_stop(&stop, &ctx);
-                                stopped = true;
-                                break 'apply;
+                            let Err(reason) = auth_result else {
+                                fetcher.report_fetched(expected_round, FetchVerdict::Valid);
+                                break;
+                            };
+                            warn!(
+                                "catchup service: the certificate does not authenticate block \
+                                 {expected_round}, fetching it again: {reason}"
+                            );
+                            fetcher.report_fetched(expected_round, FetchVerdict::Invalid);
+                            // Agreement has added the round meanwhile (go:
+                            // `errLedgerAlreadyHasBlock`): the pass is over.
+                            let again = if ledger.next_round() > expected_round {
+                                Err(SyncExitReason::Done)
+                            } else {
+                                Self::fetch_again(
+                                    fetcher.as_ref(),
+                                    ledger.as_ref(),
+                                    expected_round,
+                                    &stop,
+                                    &ctx,
+                                    shutdown_rx,
+                                )
+                            };
+                            match again {
+                                Ok(fetched) => fetched_block = Arc::new(fetched),
+                                Err(reason) => {
+                                    exit_reason = reason;
+                                    Self::raise_stop(&stop, &ctx);
+                                    stopped = true;
+                                    break 'apply;
+                                }
                             }
                         }
+                        ctx.attempts
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&next_apply);
+                        let block = &fetched_block.block;
+                        let cert = fetched_block
+                            .cert
+                            .as_ref()
+                            .expect("only a block with a certificate is authenticated");
 
                         // A worker has been told "no such block": the pass is at
                         // the tip, where each block commits at the configured
@@ -2320,13 +2453,11 @@ impl CatchupService {
                                 elapsed_ms = last_timing_log.elapsed().as_millis() as u64,
                                 wait_ms = t_wait.as_millis() as u64,
                                 authenticate_ms = t_auth.as_millis() as u64,
-                                contents_ms = t_contents.as_millis() as u64,
                                 ensure_block_ms = t_ensure.as_millis() as u64,
                                 "catchup service: apply thread time split (waiting for a fetch vs authenticate vs apply)"
                             );
                             t_wait = Duration::ZERO;
                             t_auth = Duration::ZERO;
-                            t_contents = Duration::ZERO;
                             t_ensure = Duration::ZERO;
                             timing_blocks = 0;
                             last_timing_log = std::time::Instant::now();
@@ -4377,15 +4508,16 @@ mod tests {
         let fetcher = Arc::new(DigestMatchingBlockFetcher::new(sentinel_block));
         let fetcher_ref: Arc<dyn BlockFetcher> = Arc::clone(&fetcher) as Arc<dyn BlockFetcher>;
 
-        // Parallelism pinned to 1: this test asserts a tight fetch-count
-        // bound to prove no wasteful re-fetching of an already-committed
-        // round, which is only a meaningful guarantee in strictly serial
-        // mode — `DigestMatchingBlockFetcher` ignores the requested round
-        // and always returns the same block, so a concurrent worker pool
-        // would race ahead fetching many rounds before the mismatch is
-        // detected (that speculative-fetch cost is expected and covered by
-        // `periodic_sync_fetches_blocks_in_parallel` instead).
-        let mut svc = CatchupService::start_with_parallelism(rx, ledger, fetcher_ref, 1);
+        // No periodic sync: only the certificates' fetches are counted.
+        let mut svc = CatchupService::start_with_config(
+            rx,
+            ledger,
+            fetcher_ref,
+            CatchupConfig {
+                parallel_blocks: 0,
+                ..CatchupConfig::default()
+            },
+        );
 
         // Send a cert for round 5 — already committed, should be skipped.
         tx.send(make_pending_cert(5)).unwrap();
@@ -4402,25 +4534,8 @@ mod tests {
             "sentinel cert for round 11 should have been fetched",
         );
 
-        // Roughly two fetches: the one startup periodic probe the service
-        // makes for `next_round()` (Go's `periodicSync` does the same,
-        // catchup/service.go:611-619) plus exactly one certificate-driven
-        // fetch for the sentinel. Crucially, the already-committed round 5
-        // must not add one. `start_with_parallelism(.., 1)`'s single
-        // periodic-sync worker can race one extra (wasted, discarded)
-        // speculative fetch ahead of the main thread noticing the startup
-        // probe should stop (a worker claims its next round of the
-        // fetch window before the main thread notices), so this allows a
-        // small, explicitly-bounded slack rather than an exact count.
-        assert!(
-            fetcher.fetch_count() <= 4,
-            "fetcher should be called only for the startup probe (plus at most one \
-             speculative pipeline fetch) and the sentinel, not for the skipped round \
-             (got {})",
-            fetcher.fetch_count()
-        );
-
         svc.stop();
+        assert_eq!(fetcher.fetch_count(), 1, "nothing is fetched for round 5");
     }
 
     /// A fetcher that serves rounds `1..=up_to`, each with a correctly
@@ -4598,34 +4713,19 @@ mod tests {
         let fetcher = Arc::new(DigestMatchingBlockFetcher::new(block));
         let fetcher_ref: Arc<dyn BlockFetcher> = Arc::clone(&fetcher) as Arc<dyn BlockFetcher>;
 
-        // Parallelism pinned to 1 — see `skips_already_committed_round`'s
-        // comment for why this test's tight fetch-count bound only holds
-        // in strictly serial mode against `DigestMatchingBlockFetcher`.
-        let mut svc = CatchupService::start_with_parallelism(rx, ledger, fetcher_ref, 1);
+        // No periodic sync: only the certificate's fetches are counted.
+        let mut svc = CatchupService::start_with_config(
+            rx,
+            ledger,
+            fetcher_ref,
+            CatchupConfig {
+                parallel_blocks: 0,
+                ..CatchupConfig::default()
+            },
+        );
 
         // Send a cert for round 1 with the correct digest.
         tx.send(make_pending_cert_with_digest(1, digest)).unwrap();
-
-        // Poll until the fetcher has been called, rather than a fixed sleep.
-        let fetcher_poll = Arc::clone(&fetcher);
-        poll_until(
-            move || fetcher_poll.fetch_count() >= 1,
-            Duration::from_millis(50),
-            Duration::from_secs(5),
-            "fetcher should be called for a valid block",
-        );
-
-        // Roughly two fetches: the startup periodic probe plus one
-        // certificate-driven fetch, no retries for a valid block — plus a
-        // small bounded slack for the periodic pass of
-        // `start_with_parallelism(.., 1)`, whose single fetch-window slot
-        // may hold one more in-flight fetch (see
-        // `skips_already_committed_round`'s comment on the same bound).
-        assert!(
-            fetcher.fetch_count() <= 4,
-            "a valid block should need no retries (got {} fetches)",
-            fetcher.fetch_count()
-        );
 
         // The block should have been committed to the ledger.
         // Poll until the ledger has advanced (ensure_block was called).
@@ -4644,6 +4744,7 @@ mod tests {
         );
 
         svc.stop();
+        assert_eq!(fetcher.fetch_count(), 1, "a valid block needs no retry");
     }
 
     #[test]
@@ -6913,7 +7014,7 @@ mod tests {
         );
     }
 
-    /// A certificate that fails to authenticate stops the pass at exactly
+    /// A round of which no certificate authenticates stops the pass at exactly
     /// that round, however far ahead its authentication ran.
     #[test]
     fn a_failed_prefetched_authentication_stops_the_pass_at_its_round() {
@@ -7313,5 +7414,308 @@ mod tests {
             assert_eq!(exit, SyncExitReason::BehindDeltas);
             assert_eq!(ledger.next_round(), Round(4));
         }
+    }
+
+    /// Serves rounds up to `up_to`; the first answers for `bad` carry a
+    /// certificate that does not authenticate the block (timestamp 666).
+    struct BadFirstFetcher {
+        up_to: u64,
+        bad: u64,
+        answers_for_bad: AtomicU64,
+        bad_answers: u64,
+        verdicts: Mutex<Vec<(u64, FetchVerdict)>>,
+    }
+
+    impl BlockFetcher for BadFirstFetcher {
+        fn fetch_block(&self, round: Round) -> Result<FetchedBlockCert, FetchError> {
+            if round.0 > self.up_to {
+                return Err(FetchError::NoBlockForRound { round });
+            }
+            let mut block = make_valid_empty_block(round.0);
+            if round.0 == self.bad
+                && self.answers_for_bad.fetch_add(1, Ordering::SeqCst) < self.bad_answers
+            {
+                block.timestamp = 666;
+            }
+            Ok(FetchedBlockCert {
+                block,
+                cert: Some(make_cert(round.0)),
+                raw_payset_blobs: None,
+            })
+        }
+
+        fn report_fetched(&self, round: Round, verdict: FetchVerdict) {
+            self.verdicts.lock().unwrap().push((round.0, verdict));
+        }
+    }
+
+    fn bad_first(bad_answers: u64) -> (Arc<BadFirstFetcher>, Arc<dyn CatchupLedger>) {
+        (
+            Arc::new(BadFirstFetcher {
+                up_to: 30,
+                bad: 9,
+                answers_for_bad: AtomicU64::new(0),
+                bad_answers,
+                verdicts: Mutex::new(Vec::new()),
+            }),
+            Arc::new(ScriptLedger {
+                round: Mutex::new(Round(1)),
+                events: Arc::new(Mutex::new(Vec::new())),
+            }),
+        )
+    }
+
+    /// A round whose certificate does not authenticate the block is fetched
+    /// again and the pass goes on to its end, with the later rounds that were
+    /// fetched meanwhile (issue #2947).
+    #[test]
+    fn a_pass_goes_on_after_a_block_with_a_bad_certificate() {
+        let (fetcher, ledger) = bad_first(3);
+        let (f, l) = (Arc::clone(&fetcher), Arc::clone(&ledger));
+        let exit = finishes_within(Duration::from_secs(30), move || {
+            let f: Arc<dyn BlockFetcher> = f;
+            CatchupService::sync_range_to(&l, &f, &never_shutdown(), 8, Round(30))
+        });
+        assert_eq!(exit, SyncExitReason::Done);
+        assert_eq!(ledger.next_round(), Round(31));
+        let verdicts = fetcher.verdicts.lock().unwrap();
+        let of_bad: Vec<_> = verdicts.iter().filter(|v| v.0 == 9).map(|v| v.1).collect();
+        assert_eq!(
+            of_bad,
+            [
+                FetchVerdict::Invalid,
+                FetchVerdict::Invalid,
+                FetchVerdict::Invalid,
+                FetchVerdict::Valid
+            ]
+        );
+        let valid = verdicts.iter().filter(|v| v.1 == FetchVerdict::Valid);
+        assert_eq!(valid.count(), 30, "every block is ranked once");
+    }
+
+    /// A stop request ends the pass while a round is being fetched again.
+    #[test]
+    fn a_pass_stops_while_it_fetches_a_bad_block_again() {
+        struct SlowAgain(BadFirstFetcher);
+        impl BlockFetcher for SlowAgain {
+            fn fetch_block(&self, round: Round) -> Result<FetchedBlockCert, FetchError> {
+                if round.0 == 9 && self.0.answers_for_bad.load(Ordering::SeqCst) > 0 {
+                    thread::sleep(Duration::from_millis(20));
+                    return Err(FetchError::Timeout);
+                }
+                self.0.fetch_block(round)
+            }
+        }
+        let (fetcher, ledger) = bad_first(1);
+        let fetcher = SlowAgain(Arc::into_inner(fetcher).unwrap());
+        let l = Arc::clone(&ledger);
+        let (stop_tx, stop_rx) = crossbeam_channel::bounded(1);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            stop_tx.send(()).unwrap();
+            // Keep the sender: a closed channel is no stop request.
+            thread::sleep(Duration::from_secs(30));
+        });
+        // 500 attempts of 20 ms each would take 10 s.
+        let exit = finishes_within(Duration::from_secs(5), move || {
+            let f: Arc<dyn BlockFetcher> = Arc::new(fetcher);
+            CatchupService::sync_range_to(&l, &f, &stop_rx, 8, Round(30))
+        });
+        assert_eq!(exit, SyncExitReason::Stopping);
+        assert_eq!(ledger.next_round(), Round(9));
+    }
+
+    /// Agreement adds the round while its fetched block turns out bad: the
+    /// pass is over, as go's `errLedgerAlreadyHasBlock`; and a fetcher that
+    /// panics on the second try ends it as a failure.
+    #[test]
+    fn a_bad_block_ends_the_pass_when_the_round_is_there_or_the_fetcher_panics() {
+        struct AddedMeanwhile(Mutex<Round>);
+        impl CatchupLedger for AddedMeanwhile {
+            fn next_round(&self) -> Round {
+                *self.0.lock().unwrap()
+            }
+            fn ensure_block(&self, _block: &Block, _cert: &Certificate) {
+                panic!("the refused block must not be committed");
+            }
+            fn authenticate_block(&self, _b: &Block, _c: &Certificate) -> Result<(), String> {
+                *self.0.lock().unwrap() = Round(10);
+                Err("no quorum".to_string())
+            }
+        }
+        let (fetcher, _) = bad_first(u64::MAX);
+        let ledger: Arc<dyn CatchupLedger> = Arc::new(AddedMeanwhile(Mutex::new(Round(9))));
+        let f: Arc<dyn BlockFetcher> = fetcher.clone();
+        let exit = CatchupService::sync_range_to(&ledger, &f, &never_shutdown(), 1, Round(9));
+        assert_eq!(exit, SyncExitReason::Done);
+        assert_eq!(fetcher.answers_for_bad.load(Ordering::SeqCst), 1);
+
+        struct PanicsAgain(BadFirstFetcher);
+        impl BlockFetcher for PanicsAgain {
+            fn fetch_block(&self, round: Round) -> Result<FetchedBlockCert, FetchError> {
+                assert_eq!(self.0.answers_for_bad.load(Ordering::SeqCst), 0);
+                self.0.fetch_block(round)
+            }
+        }
+        let (fetcher, _) = bad_first(1);
+        let f: Arc<dyn BlockFetcher> = Arc::new(PanicsAgain(Arc::into_inner(fetcher).unwrap()));
+        let ledger: Arc<dyn CatchupLedger> = Arc::new(ScriptLedger {
+            round: Mutex::new(Round(9)),
+            events: Arc::new(Mutex::new(Vec::new())),
+        });
+        let exit = CatchupService::sync_range_to(&ledger, &f, &never_shutdown(), 1, Round(9));
+        assert_eq!(exit, SyncExitReason::NoBlock);
+        assert_eq!(ledger.next_round(), Round(9));
+    }
+
+    /// The script of `tools/catchup-fetch-oracle`: one letter per answer.
+    struct ScriptFetcher {
+        script: Vec<char>,
+        peers: usize,
+        state: Mutex<(usize, usize)>,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl BlockFetcher for ScriptFetcher {
+        fn fetch_block(&self, round: Round) -> Result<FetchedBlockCert, FetchError> {
+            self.fetch_block_attempt(round).0
+        }
+
+        fn fetch_block_attempt(
+            &self,
+            round: Round,
+        ) -> (Result<FetchedBlockCert, FetchError>, Option<String>) {
+            let mut state = self.state.lock().unwrap();
+            let kind = self.script[state.0.min(self.script.len() - 1)];
+            if kind == 'z' {
+                return (Err(FetchError::NoPeersAvailable), None);
+            }
+            state.0 += 1;
+            let peer = ["A", "B", "C"][state.1 % self.peers].to_string();
+            state.1 += 1;
+            let mut block = make_valid_empty_block(round.0);
+            let mut cert = Some(make_cert(round.0));
+            match kind {
+                'c' => block.txn_commitment = [1; 32],
+                'a' => block.timestamp = 666,
+                'x' => {
+                    block.timestamp = 666;
+                    block.txn_commitment = [1; 32];
+                }
+                'u' => block.current_protocol = "unsupported".to_string(),
+                'r' => block.round = Round(round.0 + 1),
+                't' => cert = Some(make_cert(round.0 + 1)),
+                'd' => cert = None,
+                'D' | 'm' | 'e' => {
+                    return (Err(FetchError::NetworkError("failed".into())), Some(peer))
+                }
+                'n' => return (Err(FetchError::NoBlockForRound { round }), Some(peer)),
+                _ => assert_eq!(kind, 'g'),
+            }
+            let fetched = FetchedBlockCert {
+                block,
+                cert,
+                raw_payset_blobs: None,
+            };
+            (Ok(fetched), Some(peer))
+        }
+
+        fn report_fetched(&self, _round: Round, verdict: FetchVerdict) {
+            let rank = match verdict {
+                FetchVerdict::Valid => 1,
+                FetchVerdict::Invalid => 12000,
+                FetchVerdict::Failed => 10000,
+                FetchVerdict::NoBlock => 2000,
+            };
+            let last = self.state.lock().unwrap().1 - 1;
+            let peer = ["A", "B", "C"][last % self.peers];
+            self.events.lock().unwrap().push(format!("{peer}:{rank}"));
+        }
+    }
+
+    /// Commits what it is given; a block with the timestamp 666 has no quorum.
+    struct ScriptLedger {
+        round: Mutex<Round>,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl CatchupLedger for ScriptLedger {
+        fn next_round(&self) -> Round {
+            *self.round.lock().unwrap()
+        }
+        fn ensure_block(&self, block: &Block, _cert: &Certificate) {
+            *self.round.lock().unwrap() = Round(block.round.0 + 1);
+        }
+        fn authenticate_block(&self, block: &Block, _cert: &Certificate) -> Result<(), String> {
+            self.events.lock().unwrap().push("auth".to_string());
+            if block.timestamp == 666 {
+                return Err("no quorum".to_string());
+            }
+            Ok(())
+        }
+    }
+
+    /// go's `fetchAndWrite`, recorded for 440 scripts of answers: which peer
+    /// gets which rank, when the certificate is checked and how the round ends
+    /// (issue #2947).
+    #[test]
+    fn a_round_is_fetched_checked_and_ranked_as_in_go() {
+        #[derive(serde::Deserialize)]
+        struct Row {
+            script: String,
+            peers: usize,
+            #[serde(default)]
+            follow: bool,
+            events: String,
+            end: String,
+        }
+        let rows = include_str!("../tests/fixtures/catchup_fetch_go.jsonl");
+        let mut differ = Vec::new();
+        for line in rows.lines() {
+            let row: Row = serde_json::from_str(line).unwrap();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let ledger: Arc<dyn CatchupLedger> = Arc::new(ScriptLedger {
+                round: Mutex::new(Round(1)),
+                events: Arc::clone(&events),
+            });
+            let fetcher: Arc<dyn BlockFetcher> = Arc::new(ScriptFetcher {
+                script: row.script.chars().collect(),
+                peers: row.peers,
+                state: Mutex::new((0, 0)),
+                events: Arc::clone(&events),
+            });
+            let (_stop, shutdown_rx) = crossbeam_channel::bounded(1);
+            let exit = CatchupService::sync_pass_core(
+                &ledger,
+                &fetcher,
+                &shutdown_rx,
+                1,
+                None,
+                &mut Vec::new(),
+                FetchPolicy {
+                    follow_latest: row.follow,
+                    no_block_backoff: Duration::from_millis(1),
+                    ..Default::default()
+                },
+                Some(1),
+                &Mutex::new(None),
+            );
+            let want = match row.end.as_str() {
+                "added" => SyncExitReason::Done,
+                "no peer" => SyncExitReason::NoPeer,
+                "no block" | "retry limit" | "unsupported" => SyncExitReason::NoBlock,
+                other => panic!("unknown end {other}"),
+            };
+            let added = ledger.next_round() == Round(2);
+            let got = events.lock().unwrap().join(" ");
+            if exit != want || added != (row.end == "added") || got != row.events {
+                differ.push(format!(
+                    "{} x{}: {exit:?} {got:.200}, go: {} {:.200}",
+                    row.script, row.peers, row.end, row.events
+                ));
+            }
+        }
+        assert_eq!(rows.lines().count(), 440);
+        assert!(differ.is_empty(), "{} rows: {differ:#?}", differ.len());
     }
 }

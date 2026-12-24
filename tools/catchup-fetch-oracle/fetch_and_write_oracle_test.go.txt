@@ -1,0 +1,241 @@
+// Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// algod-rust is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Issue #2947: what go's fetchAndWrite does with each answer of a peer: which
+// peer is ranked how, when the certificate is checked, and how the round ends.
+// Run by run.sh in go-algorand's catchup package.
+
+package catchup
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/algorand/go-algorand/agreement"
+	"github.com/algorand/go-algorand/config"
+	"github.com/algorand/go-algorand/crypto"
+	"github.com/algorand/go-algorand/data/basics"
+	"github.com/algorand/go-algorand/data/bookkeeping"
+	"github.com/algorand/go-algorand/logging"
+	"github.com/algorand/go-algorand/network"
+	"github.com/algorand/go-algorand/protocol"
+	"github.com/algorand/go-algorand/rpcs"
+)
+
+// One letter per answer, the last one repeats:
+//
+//	g good, c contents do not match the header, a certificate does not
+//	authenticate the block, x both, u unsupported protocol, D block does not
+//	decode, d certificate does not decode, r block of another round, t
+//	certificate of another round, m no certificate, n no such block, e the
+//	request fails, z no peer to ask
+type fetchRow struct {
+	Script string `json:"script"`
+	Peers  int    `json:"peers"`
+	Follow bool   `json:"follow,omitempty"`
+	Events string `json:"events"`
+	End    string `json:"end"`
+}
+
+type scriptRun struct {
+	script string
+	at     int
+	peers  int
+	picks  int
+	events []string
+}
+
+func (s *scriptRun) answer() byte {
+	i := s.at
+	if i >= len(s.script) {
+		i = len(s.script) - 1
+	}
+	return s.script[i]
+}
+
+type scriptPeer struct {
+	name string
+	run  *scriptRun
+}
+
+func (p *scriptPeer) GetAddress() string { return p.name }
+func (p *scriptPeer) Respond(context.Context, network.IncomingMessage, network.OutgoingMessage) error {
+	return nil
+}
+
+func (p *scriptPeer) Request(ctx context.Context, tag protocol.Tag, topics network.Topics) (*network.Response, error) {
+	kind := p.run.answer()
+	p.run.at++
+	switch kind {
+	case 'e':
+		return nil, errors.New("request failed")
+	case 'n':
+		latest := make([]byte, 8)
+		binary.BigEndian.PutUint64(latest, 0)
+		return &network.Response{Topics: network.Topics{
+			network.MakeTopic(network.ErrorKey, []byte("requested block is not available")),
+			network.MakeTopic(rpcs.LatestRoundKey, latest),
+		}}, nil
+	}
+	blk := bookkeeping.Block{BlockHeader: bookkeeping.BlockHeader{Round: 1}}
+	blk.CurrentProtocol = protocol.ConsensusCurrentVersion
+	commit, err := blk.PaysetCommit()
+	if err != nil {
+		panic(err)
+	}
+	blk.TxnCommitments = commit
+	cert := agreement.Certificate{Round: 1}
+	switch kind {
+	case 'c':
+		blk.TxnCommitments.NativeSha512_256Commitment = crypto.Digest{1}
+	case 'a':
+		blk.TimeStamp = 666
+	case 'x':
+		blk.TimeStamp = 666
+		blk.TxnCommitments.NativeSha512_256Commitment = crypto.Digest{1}
+	case 'u':
+		blk.CurrentProtocol = "unsupported"
+	case 'r':
+		blk.BlockHeader.Round = 2
+	case 't':
+		cert.Round = 2
+	}
+	blkBytes, certBytes := protocol.Encode(&blk), protocol.Encode(&cert)
+	switch kind {
+	case 'D':
+		blkBytes = []byte{0x91, 0xc0}
+	case 'd':
+		// {"rnd": 1, "step": "x"}
+		certBytes = []byte{0x82, 0xa3, 'r', 'n', 'd', 1, 0xa4, 's', 't', 'e', 'p', 0xa1, 'x'}
+	}
+	resp := network.Topics{network.MakeTopic(rpcs.BlockDataKey, blkBytes)}
+	if kind != 'm' {
+		resp = append(resp, network.MakeTopic(rpcs.CertDataKey, certBytes))
+	}
+	return &network.Response{Topics: resp}, nil
+}
+
+type scriptSelector struct {
+	run   *scriptRun
+	peers []*scriptPeer
+}
+
+func (s *scriptSelector) getNextPeer() (*peerSelectorPeer, error) {
+	if s.run.answer() == 'z' {
+		return nil, errPeerSelectorNoPeerPoolsAvailable
+	}
+	p := s.peers[s.run.picks%s.run.peers]
+	s.run.picks++
+	return &peerSelectorPeer{Peer: p, peerClass: network.PeersConnectedOut}, nil
+}
+
+func (s *scriptSelector) peerDownloadDurationToRank(*peerSelectorPeer, time.Duration) int { return 1 }
+
+func (s *scriptSelector) rankPeer(psp *peerSelectorPeer, rank int) (int, int) {
+	s.run.events = append(s.run.events, fmt.Sprintf("%s:%d", psp.Peer.(*scriptPeer).name, rank))
+	return 0, 0
+}
+
+type scriptAuth struct{ run *scriptRun }
+
+func (a *scriptAuth) Authenticate(blk *bookkeeping.Block, cert *agreement.Certificate) error {
+	a.run.events = append(a.run.events, "auth")
+	if blk.TimeStamp == 666 {
+		return errors.New("no quorum")
+	}
+	return nil
+}
+func (a *scriptAuth) Quit() {}
+
+func runScript(script string, peers int, follow bool) fetchRow {
+	run := &scriptRun{script: script, peers: peers}
+	local := new(mockedLedger)
+	local.blocks = append(local.blocks, bookkeeping.Block{BlockHeader: bookkeeping.BlockHeader{
+		UpgradeState: bookkeeping.UpgradeState{CurrentProtocol: protocol.ConsensusCurrentVersion}}})
+	log := logging.NewLogger()
+	log.SetLevel(logging.Panic)
+	s := MakeService(log, config.GetDefaultLocal(), &httpTestPeerSource{}, local, &scriptAuth{run}, nil, nil)
+	s.followLatest = follow
+	s.testStart()
+	defer s.Stop()
+	sel := &scriptSelector{run: run}
+	for _, name := range []string{"A", "B", "C"} {
+		sel.peers = append(sel.peers, &scriptPeer{name: name, run: run})
+	}
+	done := make(chan struct{})
+	close(done)
+	err := s.fetchAndWrite(s.ctx, 1, done, done, sel)
+	end := "added"
+	switch {
+	case err == nil:
+		if local.LastRound() != 1 {
+			end = "not added"
+		}
+	case errors.Is(err, errFetchNoBlock):
+		end = "no block"
+	case errors.Is(err, errCatchupNoPeer):
+		end = "no peer"
+	case errors.Is(err, errFetchRetryLimit):
+		end = "retry limit"
+	case strings.Contains(err.Error(), "unsupported protocol version"):
+		end = "unsupported"
+	default:
+		end = err.Error()
+	}
+	if follow != s.followLatest || basics.Round(1) < local.LastRound() {
+		panic("unexpected")
+	}
+	return fetchRow{Script: script, Peers: peers, Follow: follow, Events: strings.Join(run.events, " "), End: end}
+}
+
+func TestFetchAndWriteOracle(t *testing.T) {
+	f, err := os.Create(os.Getenv("CATCHUP_FETCH_OUT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	w := bufio.NewWriter(f)
+	defer w.Flush()
+	enc := json.NewEncoder(w)
+	emit := func(script string, peers int, follow bool) {
+		if err := enc.Encode(runScript(script, peers, follow)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, k := range "gcaxuDdrtmnez" {
+		emit(string(k)+"g", 1, false) // one bad answer, then a good one
+		if k != 'g' {
+			emit(string(k), 1, false) // always the same answer
+			emit(string(k), 2, false)
+		}
+	}
+	emit("nnnnnncnag", 1, false)
+	emit("nng", 1, true)
+	emit("nnnnnnnncag", 1, true)
+	r := rand.New(rand.NewSource(2947))
+	for i := 0; i < 400; i++ {
+		n := 1 + r.Intn(14)
+		script := make([]byte, 0, n+1)
+		for len(script) < n {
+			script = append(script, "ccaaxxDdrtmnnnnnneuz"[r.Intn(20-2*(i%2))])
+		}
+		emit(string(script)+"g", 1+r.Intn(3), false)
+	}
+}

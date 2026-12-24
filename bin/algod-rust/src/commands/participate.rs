@@ -40,7 +40,7 @@ use algo_ledger::LedgerValidator;
 use algo_ledger::{
     make_genesis_block, parse_genesis_json, populate_store, seed_account_totals_from_genesis,
     AgreementKeyManagerBridge, AgreementLedgerBridge, BlockFetcher, CatchupService, FetchError,
-    FetchedBlockCert, SqliteLedger,
+    FetchVerdict, FetchedBlockCert, SqliteLedger,
 };
 use algo_network::local_tx_broadcast::{LocalTxBroadcaster, PoolIngestAdapter};
 use algo_network::ws_network::NodeInfo;
@@ -578,6 +578,19 @@ impl BlockFetcher for UnicastPassFetcher {
             (result, peer)
         })
     }
+
+    fn report_fetched(&self, round: Round, verdict: FetchVerdict) {
+        use algo_rest_client::PassFetchOutcome;
+        self.pass.report(
+            round,
+            match verdict {
+                FetchVerdict::Valid => PassFetchOutcome::Valid,
+                FetchVerdict::Invalid => PassFetchOutcome::Invalid,
+                FetchVerdict::Failed => PassFetchOutcome::Failed,
+                FetchVerdict::NoBlock => PassFetchOutcome::NoBlock,
+            },
+        );
+    }
 }
 
 /// Turn a fetched response's certificate (`rmpv::Value`, go codec tags)
@@ -742,9 +755,24 @@ impl BlockFetcher for FallbackBlockFetcher {
                     error = %primary_err,
                     "P2P block fetch failed, falling back to WS-gossip"
                 );
+                // This answer goes no further, so it is ranked here.
+                self.primary.report_fetched(
+                    round,
+                    match primary_err {
+                        FetchError::NoBlockForRound { .. } => FetchVerdict::NoBlock,
+                        _ => FetchVerdict::Failed,
+                    },
+                );
                 self.secondary.fetch_block_attempt(round)
             }
         }
+    }
+
+    /// The leg whose answer was returned is the only one with a peer left to
+    /// rank for the round.
+    fn report_fetched(&self, round: Round, verdict: FetchVerdict) {
+        self.primary.report_fetched(round, verdict);
+        self.secondary.report_fetched(round, verdict);
     }
 
     /// Each transport's pass fetcher, so both keep their peer ranking for the
@@ -9436,6 +9464,66 @@ mod tests {
             "the bootstrap peer, then the DHT relay; never the node itself"
         );
         assert_eq!(peers.archival, vec![archival.to_string()]);
+    }
+
+    /// Hybrid mode asks P2P first and WS-gossip after a failure. The failed
+    /// answer is ranked on its own leg, the verdict on the returned one goes
+    /// to the leg that gave it (issue #2947).
+    #[test]
+    fn the_fallback_fetcher_ranks_each_answer_on_its_own_leg() {
+        /// Answers with `error`, or a block; ranks like a pass: only an answer
+        /// that is not ranked yet.
+        struct Leg {
+            error: Option<fn(Round) -> FetchError>,
+            asked: std::sync::Mutex<bool>,
+            verdicts: std::sync::Mutex<Vec<FetchVerdict>>,
+        }
+        impl BlockFetcher for Leg {
+            fn fetch_block(&self, round: Round) -> Result<FetchedBlockCert, FetchError> {
+                *self.asked.lock().unwrap() = true;
+                match self.error {
+                    Some(error) => Err(error(round)),
+                    None => Ok(FetchedBlockCert {
+                        block: Default::default(),
+                        cert: None,
+                        raw_payset_blobs: None,
+                    }),
+                }
+            }
+            fn report_fetched(&self, _round: Round, verdict: FetchVerdict) {
+                if std::mem::take(&mut *self.asked.lock().unwrap()) {
+                    self.verdicts.lock().unwrap().push(verdict);
+                }
+            }
+        }
+        let run = |error: Option<fn(Round) -> FetchError>| {
+            let leg = |error| {
+                Arc::new(Leg {
+                    error,
+                    asked: Default::default(),
+                    verdicts: Default::default(),
+                })
+            };
+            let (primary, secondary) = (leg(error), leg(None));
+            let both = FallbackBlockFetcher {
+                primary: primary.clone(),
+                secondary: secondary.clone(),
+            };
+            both.fetch_block(Round(3)).expect("a leg has the block");
+            both.report_fetched(Round(3), FetchVerdict::Invalid);
+            let verdicts = |leg: &Leg| leg.verdicts.lock().unwrap().clone();
+            (verdicts(&primary), verdicts(&secondary))
+        };
+        use FetchVerdict::{Failed, Invalid, NoBlock};
+        assert_eq!(run(None), (vec![Invalid], vec![]));
+        assert_eq!(
+            run(Some(|_| FetchError::Timeout)),
+            (vec![Failed], vec![Invalid])
+        );
+        assert_eq!(
+            run(Some(|round| FetchError::NoBlockForRound { round })),
+            (vec![NoBlock], vec![Invalid])
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
