@@ -3225,7 +3225,13 @@ fn go_base32_decode(s: &[u8], pad: Option<u8>) -> Result<Vec<u8>, DecodeError> {
 /// `StdEncoding.WithPadding(NoPadding).DecodeString`, with go's error text
 /// (`illegal base32 data at input byte N`).
 pub fn go_base32_decode_string(s: &str, padded: bool) -> Result<Vec<u8>, String> {
-    go_base32_decode(s.as_bytes(), padded.then_some(b'=')).map_err(|e| e.to_string())
+    go_base32_decode_bytes(s.as_bytes(), padded)
+}
+
+/// [`go_base32_decode_string`] of a string that need not be UTF-8 (the error
+/// offset counts its bytes).
+pub fn go_base32_decode_bytes(s: &[u8], padded: bool) -> Result<Vec<u8>, String> {
+    go_base32_decode(s, padded.then_some(b'=')).map_err(|e| e.to_string())
 }
 
 /// go's `base32DecodeAnyPadding` (assembler.go:664): unpadded first, then
