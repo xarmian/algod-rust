@@ -26,6 +26,7 @@
 //! catchpoint-catchup, consensus-upgrade voting).
 
 use algo_types::go_url::parse_host_or_url_or_multiaddr;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -36,6 +37,7 @@ use crate::algod_rest;
 use crate::data_dir::{read_algod_admin_token, read_algod_net, read_algod_token};
 use crate::formatting::report_error_text;
 use crate::go_codec_json;
+use crate::go_http;
 use crate::groups::node::StatusArgs;
 
 /// Mirrors `messages.go:64` (`infoNodeStatus`).
@@ -391,10 +393,11 @@ pub fn format_pending_txns(doc: &serde_json::Value, max: u64) -> String {
     out
 }
 
-/// go: `strings.ReplaceAll(text, "\n", "") == "yes"`; a Windows console also
-/// delivers the `\r`.
-fn consent_given(line: &str) -> bool {
-    line.trim_end_matches(['\n', '\r']) == "yes"
+/// go: one `ReadString('\n')` (its error ignored) without the `\n` is `yes`.
+fn consent_given(input: &mut impl BufRead) -> bool {
+    let mut line = Vec::new();
+    let _ = input.read_until(b'\n', &mut line);
+    line.strip_suffix(b"\n").unwrap_or(&line) == b"yes"
 }
 
 fn indent4(v: &serde_json::Value) -> String {
@@ -416,13 +419,6 @@ fn runtime() -> Result<tokio::runtime::Runtime, ExitCode> {
             eprintln!("tokio runtime: {e}");
             ExitCode::from(1)
         })
-}
-
-fn http() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .unwrap_or_default()
 }
 
 /// go: `HTTPError.Error()` is `HTTP <status>: <message>` (`extractError`):
@@ -507,29 +503,20 @@ pub fn run_catchup(args: crate::groups::node::CatchupArgs, cli_d: Vec<PathBuf>) 
                 }
             };
             let lookup = catchpoint_lookup_url(&versions.genesis_id);
-            let label = match rt.block_on(get_missing_catchpoint_label(&lookup)) {
-                Ok(l) => l,
+            catchpoint = match implicit_catchpoint(
+                &lookup,
+                args.force,
+                &mut std::io::stdin().lock(),
+                &mut std::io::stdout(),
+            ) {
+                Ok(c) => c,
                 Err(e) => {
-                    eprintln!(
-                        "{ERROR_CATCHPOINT_LABEL_MISSING}{ERROR_UNABLE_TO_LOOKUP_CATCHPOINT_LABEL}: {e}"
-                    );
+                    let mut text = algo_types::raw_text::decode(&e).into_owned();
+                    text.push(b'\n');
+                    let _ = std::io::stderr().write_all(&text);
                     return ExitCode::from(1);
                 }
             };
-            catchpoint = label;
-            if !args.force {
-                print!(
-                    "{}",
-                    format_message(NODE_CONFIRM_IMPLICIT_CATCHPOINT, &[&catchpoint])
-                );
-                let _ = std::io::Write::flush(&mut std::io::stdout());
-                let mut line = String::new();
-                let _ = std::io::stdin().read_line(&mut line);
-                if !consent_given(&line) {
-                    eprintln!("{ERROR_ABORTED_PER_USER_REQUEST}");
-                    return ExitCode::from(1);
-                }
-            }
         }
 
         // go: `catchupParams{Min}`, `url:"min"` (sent even when 0)
@@ -941,52 +928,45 @@ fn write_token(path: &Path, token: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Fetch and validate a catchpoint label from a plain-text URL, mirroring
-/// Go's `getMissingCatchpointLabel` (`cmd/goal/node.go:131-153`). Used by
-/// `goal node catchup` when no catchpoint argument is given: it looks up
-/// the latest catchpoint label for the network from a well-known URL
-/// (e.g. `https://algorand-catchpoints.s3.us-east-2.amazonaws.com/...`).
-///
-/// Returns the label (trailing newline trimmed, matching Go's
-/// `strings.TrimSuffix(label, "\n")`) on a `200 OK` response whose body
-/// parses as a valid catchpoint label (`{round}#{base32_hash}`, matching
-/// `ledgercore.ParseCatchpointLabel` — see
-/// `algo_ledger::catchpoint::parse_catchpoint_label`, which we mirror
-/// locally here rather than pulling the (sqlite/ledger-heavy) `algo-ledger`
-/// crate into `goal-rust` for one small validation helper). Any non-200
-/// status is reported as Go's `resp.Status` string (`"404 Not Found"`), and
-/// a well-formed-but-invalid body is reported as a parse error.
-///
-/// `#[allow(dead_code)]`: `goal node catchup` itself is still an
-/// `unimplemented` stub (`crate::groups::node::NodeCmd::Catchup`) — a full
-/// port needs the catchpoint-download progress loop too, which is out of
-/// scope here. Ported ahead of that work so `TestGetMissingCatchpointLabel`
-/// parity is pinned now; the future `catchup` port should call this
-/// directly rather than re-deriving it.
-pub(crate) async fn get_missing_catchpoint_label(url: &str) -> Result<String, String> {
-    let resp = http().get(url).send().await.map_err(|e| e.to_string())?;
-    let status = resp.status();
-    if status.as_u16() != 200 {
-        // Mirrors Go's `resp.Status` format: "404 Not Found".
-        let reason = status.canonical_reason().unwrap_or("");
-        return Err(format!("{} {reason}", status.as_u16())
-            .trim_end()
-            .to_string());
+/// go: `getMissingCatchpointLabel` (`cmd/goal/node.go`): `http.Get`, a 200's
+/// body without one trailing `\n`, parsed as a catchpoint label. The error
+/// is go's text in the lossless form of [`algo_types::raw_text`] (the status
+/// is the server's own).
+pub(crate) fn get_missing_catchpoint_label(url: &str) -> Result<String, String> {
+    let resp = go_http::request("GET", &go_http::GoUrl::parse(url), &[], None)?;
+    if resp.status_code != 200 {
+        return Err(resp.status);
     }
-    let body = resp.text().await.map_err(|e| e.to_string())?;
-    let label = body.strip_suffix('\n').unwrap_or(&body).to_string();
-    if !is_valid_catchpoint_label(&label) {
-        return Err(format!("'{label}' is not a valid catchpoint label"));
+    if let Some(e) = resp.body_err {
+        return Err(e);
     }
-    Ok(label)
+    let body = resp.body.strip_suffix(b"\n").unwrap_or(&resp.body);
+    parse_catchpoint_label_bytes(body).map_err(|e| e.text())?;
+    // a label that parses is ASCII but for nothing
+    Ok(String::from_utf8_lossy(body).into_owned())
 }
 
-/// Mirrors go-algorand's `ledgercore.ParseCatchpointLabel` validation
-/// (round `#` base32-hash, hash decoding to at most 32 bytes) — just the
-/// well-formedness check `get_missing_catchpoint_label` needs, without
-/// pulling in `algo-ledger`.
-fn is_valid_catchpoint_label(label: &str) -> bool {
-    parse_catchpoint_label(label).is_ok()
+/// The catchpoint `goal node catchup` without one uses: the one looked up at
+/// `url` and, unless `force`, consented to on `input`. The error is the whole
+/// message go reports.
+fn implicit_catchpoint(
+    url: &str,
+    force: bool,
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+) -> Result<String, String> {
+    let catchpoint = get_missing_catchpoint_label(url).map_err(|e| {
+        format!("{ERROR_CATCHPOINT_LABEL_MISSING}{ERROR_UNABLE_TO_LOOKUP_CATCHPOINT_LABEL}: {e}")
+    })?;
+    if !force {
+        let prompt = format_message(NODE_CONFIRM_IMPLICIT_CATCHPOINT, &[&catchpoint]);
+        let _ = out.write_all(prompt.as_bytes());
+        let _ = out.flush();
+        if !consent_given(input) {
+            return Err(ERROR_ABORTED_PER_USER_REQUEST.to_string());
+        }
+    }
+    Ok(catchpoint)
 }
 
 /// `ledgercore.ParseCatchpointLabel` with go's error texts: the sentinel
@@ -994,15 +974,21 @@ fn is_valid_catchpoint_label(label: &str) -> bool {
 /// `strconv` / `base32` error for a bad round or bad hash characters (go's
 /// `catchpointCmdArgument` only maps the sentinel to a friendlier message).
 pub fn parse_catchpoint_label(label: &str) -> Result<(), CatchpointLabelError> {
-    let mut parts = label.split('#');
+    parse_catchpoint_label_bytes(label.as_bytes())
+}
+
+/// [`parse_catchpoint_label`] of a string that need not be UTF-8.
+fn parse_catchpoint_label_bytes(label: &[u8]) -> Result<(), CatchpointLabelError> {
+    let mut parts = label.split(|&b| b == b'#');
     let (Some(round), Some(hash), None) = (parts.next(), parts.next(), parts.next()) else {
         return Err(CatchpointLabelError::ParsingFailed);
     };
-    let parsed = if round.starts_with('+') {
+    let digits = std::str::from_utf8(round).unwrap_or("x");
+    let parsed = if digits.starts_with('+') {
         // Go's strconv.ParseUint accepts no sign at all; Rust's parse takes '+'
         "x".parse::<u64>()
     } else {
-        round.parse::<u64>()
+        digits.parse::<u64>()
     };
     if let Err(e) = parsed {
         use std::num::IntErrorKind;
@@ -1011,10 +997,11 @@ pub fn parse_catchpoint_label(label: &str) -> Result<(), CatchpointLabelError> {
             _ => "invalid syntax",
         };
         return Err(CatchpointLabelError::Other(format!(
-            "strconv.ParseUint: parsing \"{round}\": {why}"
+            "strconv.ParseUint: parsing {}: {why}",
+            algo_types::go_url::go_quote_bytes(round)
         )));
     }
-    match algo_avm::assembler::go_base32_decode_string(hash, false) {
+    match algo_avm::assembler::go_base32_decode_bytes(hash, false) {
         Ok(bytes) if bytes.len() > 32 => Err(CatchpointLabelError::ParsingFailed),
         Ok(_) => Ok(()),
         Err(e) => Err(CatchpointLabelError::Other(e)),
@@ -1028,6 +1015,16 @@ pub enum CatchpointLabelError {
     ParsingFailed,
     /// go: the underlying `strconv` / `base32` error text.
     Other(String),
+}
+
+impl CatchpointLabelError {
+    /// go: the error's `Error()`.
+    fn text(self) -> String {
+        match self {
+            Self::ParsingFailed => "catchpoint parsing failed".to_string(),
+            Self::Other(text) => text,
+        }
+    }
 }
 
 /// go: `ensureAlgodClient` -- the REST base URL from `algod.net` and the
@@ -1480,17 +1477,18 @@ mod tests {
 
     #[test]
     fn is_valid_catchpoint_label_accepts_well_formed_labels() {
-        assert!(is_valid_catchpoint_label(
+        assert!(parse_catchpoint_label(
             "6500000#JZOMXYAWFXKZ6X3TVIF5NIHXP3JQU5FUMKY7BOULCMT7BQV6QGVQ"
-        ));
+        )
+        .is_ok());
     }
 
     #[test]
     fn is_valid_catchpoint_label_rejects_malformed_labels() {
-        assert!(!is_valid_catchpoint_label("no-hash-separator"));
-        assert!(!is_valid_catchpoint_label("6500000#abc#def"));
-        assert!(!is_valid_catchpoint_label("not-a-round#JZOMXYAW"));
-        assert!(!is_valid_catchpoint_label("6500000#not!valid!base32"));
+        assert!(!parse_catchpoint_label("no-hash-separator").is_ok());
+        assert!(!parse_catchpoint_label("6500000#abc#def").is_ok());
+        assert!(!parse_catchpoint_label("not-a-round#JZOMXYAW").is_ok());
+        assert!(!parse_catchpoint_label("6500000#not!valid!base32").is_ok());
     }
 
     /// The labels go's own `AbortCatchup` handler was given
@@ -1512,81 +1510,115 @@ mod tests {
     }
 
     // ---- get_missing_catchpoint_label -----------------------------------
-    // Ports go's `TestGetMissingCatchpointLabel` HTTP-status branches
-    // (`cmd/goal/node_test.go:35-...`) against a hand-rolled TCP mock (this
-    // crate's established pattern — see `tests/node_status_e2e.rs`) instead
-    // of hitting the real S3 URLs the go test also covers.
+    // go's `TestGetMissingCatchpointLabel` and more answers, each with what
+    // go's code made of it (`tools/goal-catchpoint-label-oracle`).
 
-    /// Spawn a single-response mock HTTP server on `127.0.0.1` returning
-    /// the given status line and body, and return its base URL.
-    fn spawn_mock_http(status_line: &'static str, body: &'static str) -> String {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
+    fn go_rows() -> Vec<serde_json::Value> {
+        include_str!("../../tests/fixtures/catchpoint_label_go.jsonl")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("row"))
+            .collect()
+    }
 
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().unwrap().port();
+    fn unb64(v: &serde_json::Value) -> Vec<u8> {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(v.as_str().expect("string"))
+            .expect("base64")
+    }
+
+    /// Serve the raw `answers`, one per connection; the base URL.
+    fn serve(answers: Vec<Vec<u8>>) -> String {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
         std::thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
-            let mut buf = [0u8; 1024];
-            let _ = stream.read(&mut buf);
-            let resp = format!(
-                "{status_line}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body,
-            );
-            let _ = stream.write_all(resp.as_bytes());
-            let _ = stream.flush();
+            for answer in answers {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut r = BufReader::new(&stream);
+                let mut line = String::new();
+                while r.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
+                    line.clear();
+                }
+                let _ = (&stream).write_all(&answer);
+            }
         });
-        format!("http://127.0.0.1:{port}/")
+        url
     }
 
-    #[tokio::test]
-    async fn get_missing_catchpoint_label_valid_label_ok() {
-        let label = "6500000#JZOMXYAWFXKZ6X3TVIF5NIHXP3JQU5FUMKY7BOULCMT7BQV6QGVQ";
-        let url = spawn_mock_http("HTTP/1.1 200 OK", label);
-        let got = get_missing_catchpoint_label(&url).await.unwrap();
-        assert_eq!(got, label);
+    #[test]
+    fn answers_to_the_label_lookup_as_in_go() {
+        let mut lookups = 0;
+        let mut wrong = Vec::new();
+        for row in go_rows() {
+            let name = row["name"].as_str().expect("name");
+            let Some(answers) = row["answers"].as_array() else {
+                continue;
+            };
+            lookups += 1;
+            let url = serve(answers.iter().map(unb64).collect());
+            let got = get_missing_catchpoint_label(&format!("{url}/latest.catchpoint"))
+                .map(|l| l.into_bytes())
+                .map_err(|e| algo_types::raw_text::decode(&e.replace(&url, "URL")).into_owned());
+            let want = match row.get("label") {
+                Some(label) => Ok(unb64(label)),
+                None => Err(unb64(&row["err"])),
+            };
+            if got != want {
+                let show = |r: &Result<Vec<u8>, Vec<u8>>| match r {
+                    Ok(v) => format!("label {}", String::from_utf8_lossy(v)),
+                    Err(v) => format!("error {}", String::from_utf8_lossy(v)),
+                };
+                wrong.push(format!("{name}: {} != go's {}", show(&got), show(&want)));
+            }
+        }
+        assert_eq!(wrong, Vec::<String>::new());
+        assert_eq!(lookups, 30);
     }
 
-    #[tokio::test]
-    async fn get_missing_catchpoint_label_trims_trailing_newline() {
-        let label = "6500000#JZOMXYAWFXKZ6X3TVIF5NIHXP3JQU5FUMKY7BOULCMT7BQV6QGVQ";
-        let url = spawn_mock_http(
-            "HTTP/1.1 200 OK",
-            "6500000#JZOMXYAWFXKZ6X3TVIF5NIHXP3JQU5FUMKY7BOULCMT7BQV6QGVQ\n",
+    #[test]
+    fn the_consent_prompt_is_answered_as_in_go() {
+        let mut answers = 0;
+        for row in go_rows() {
+            let Some(input) = row["input"].as_str() else {
+                continue;
+            };
+            answers += 1;
+            assert_eq!(
+                consent_given(&mut input.as_bytes()),
+                row["consent"].as_bool().expect("consent"),
+                "{input:?}"
+            );
+        }
+        assert_eq!(answers, 12);
+    }
+
+    #[test]
+    fn an_implicit_catchpoint_needs_consent_unless_forced() {
+        let label = "1#AAAA";
+        let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n{label}");
+        let run = |force: bool, input: &str| {
+            let url = serve(vec![answer.clone().into_bytes()]);
+            let mut out = Vec::new();
+            let got = implicit_catchpoint(&url, force, &mut input.as_bytes(), &mut out);
+            (got, String::from_utf8(out).expect("utf-8"))
+        };
+        let prompt = format_message(NODE_CONFIRM_IMPLICIT_CATCHPOINT, &[label]);
+        assert_eq!(run(true, ""), (Ok(label.to_string()), String::new()));
+        assert_eq!(run(false, "yes\n"), (Ok(label.to_string()), prompt.clone()));
+        assert_eq!(run(false, "no\n"), (Err("Aborted".to_string()), prompt));
+        let url = serve(vec![
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec()
+        ]);
+        assert_eq!(
+            implicit_catchpoint(&url, false, &mut "".as_bytes(), &mut Vec::new()),
+            Err(
+                "A catchpoint argument is needed: Unable to fetch catchpoint label: 404 Not Found"
+                    .to_string()
+            )
         );
-        let got = get_missing_catchpoint_label(&url).await.unwrap();
-        assert_eq!(got, label);
-    }
-
-    #[tokio::test]
-    async fn get_missing_catchpoint_label_bad_request_errors() {
-        let url = spawn_mock_http("HTTP/1.1 400 Bad Request", "");
-        let err = get_missing_catchpoint_label(&url).await.unwrap_err();
-        assert_eq!(err, "400 Bad Request");
-    }
-
-    #[tokio::test]
-    async fn get_missing_catchpoint_label_forbidden_errors() {
-        let url = spawn_mock_http("HTTP/1.1 403 Forbidden", "");
-        let err = get_missing_catchpoint_label(&url).await.unwrap_err();
-        assert_eq!(err, "403 Forbidden");
-    }
-
-    #[tokio::test]
-    async fn get_missing_catchpoint_label_not_found_errors() {
-        let url = spawn_mock_http("HTTP/1.1 404 Not Found", "");
-        let err = get_missing_catchpoint_label(&url).await.unwrap_err();
-        assert_eq!(err, "404 Not Found");
-    }
-
-    #[tokio::test]
-    async fn get_missing_catchpoint_label_malformed_body_errors() {
-        let url = spawn_mock_http("HTTP/1.1 200 OK", "not a catchpoint label");
-        let err = get_missing_catchpoint_label(&url).await.unwrap_err();
-        assert!(err.contains("not a valid catchpoint label"), "got: {err}");
     }
 
     #[test]
@@ -1721,13 +1753,7 @@ mod tests {
     }
 
     #[test]
-    fn the_consent_prompt_accepts_exactly_yes_even_with_crlf() {
-        assert!(consent_given("yes\n"));
-        assert!(consent_given("yes\r\n"));
-        assert!(consent_given("yes"));
-        assert!(!consent_given("y\n"));
-        assert!(!consent_given("Yes\n"));
-        assert!(!consent_given("\n"));
+    fn the_consent_prompt_text_is_gos() {
         assert_eq!(
             format_message(NODE_CONFIRM_IMPLICIT_CATCHPOINT, &["1#AB"]),
             "Fast catchup to 1#AB is about to start.\nUsing external catchpoints is not a secure practice and should not be done for consensus participating nodes.\nType 'yes' to accept the risk and continue: "

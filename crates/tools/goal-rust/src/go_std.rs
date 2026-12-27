@@ -85,7 +85,7 @@ pub fn log_error(msg: &str) {
         if offset < 0 { '-' } else { '+' },
         minutes / 60,
         minutes % 60,
-        crate::go_http::go_quote_bytes(&raw_text::decode(msg)),
+        algo_types::go_url::go_quote_bytes(&raw_text::decode(msg)),
     );
 }
 
