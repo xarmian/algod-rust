@@ -942,7 +942,7 @@ pub(crate) fn get_missing_catchpoint_label(url: &str) -> Result<String, String> 
     }
     let body = resp.body.strip_suffix(b"\n").unwrap_or(&resp.body);
     parse_catchpoint_label_bytes(body).map_err(|e| e.text())?;
-    // a label that parses is ASCII but for nothing
+    // a label that parses is ASCII, so nothing is lost here
     Ok(String::from_utf8_lossy(body).into_owned())
 }
 
