@@ -245,6 +245,13 @@ pattern as `sumhash.rs` and the poseidon2 opcode.
 under the BSD 3-Clause License (https://go.dev/LICENSE). The file's
 header carries the attribution.
 
+### Go standard library `compress/gzip`, `compress/flate` (BSD 3-Clause)
+
+`crates/tools/goal-rust/src/go_gzip.rs` ports the decompression side of Go's
+`compress/gzip` and `compress/flate`, Copyright 2009 The Go Authors, licensed
+under the BSD 3-Clause License (https://go.dev/LICENSE). The file's header
+carries the attribution.
+
 ### Go standard library `net/http`, `net/textproto` (BSD 3-Clause)
 
 `crates/node/algo-network/src/http_response.rs` ports how Go reads an HTTP

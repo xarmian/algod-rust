@@ -73,11 +73,12 @@ fn spawn_mock_algod(
                 if reader.read_line(&mut buf).is_err() || buf == "\r\n" || buf.is_empty() {
                     break;
                 }
-                if let Some(rest) = buf
-                    .strip_prefix("X-Algo-API-Token: ")
-                    .or_else(|| buf.strip_prefix("x-algo-api-token: "))
-                {
-                    token = rest.trim_end_matches(['\r', '\n']).to_string();
+                // header names have no case (go's client writes
+                // `X-Algo-Api-Token`)
+                if let Some((name, rest)) = buf.split_once(": ") {
+                    if name.eq_ignore_ascii_case("X-Algo-API-Token") {
+                        token = rest.trim_end_matches(['\r', '\n']).to_string();
+                    }
                 }
             }
             log.lock().unwrap().push(token);

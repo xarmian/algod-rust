@@ -42,6 +42,7 @@ pub mod consensus_json;
 pub mod data_dir;
 pub mod formatting;
 pub mod go_codec_json;
+mod go_gzip;
 pub mod go_http;
 pub mod go_std;
 pub mod go_values;

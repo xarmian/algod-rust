@@ -68,10 +68,14 @@
 //! `rustls-platform-verifier` and `rustls-native-certs`); their error texts
 //! cannot be compared on the Linux rows, a documented limit.
 //!
+//! The request asks for gzip and a gzip answer is unpacked, as go's transport
+//! does it ([`crate::go_gzip`], issue #2974).
+//!
 //! Every error is `<Op> "<url>": <err>` (`*url.Error`). Texts are in the
 //! lossless form of [`algo_types::raw_text`]: a reason phrase that is not
 //! UTF-8 keeps its bytes.
 
+use crate::go_gzip;
 use algo_types::go_url::go_quote_bytes;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
@@ -328,6 +332,25 @@ pub fn request(
     }
 }
 
+/// go: `textproto.CanonicalMIMEHeaderKey`.
+fn canonical_header_key(key: &str) -> String {
+    if !key.bytes().all(token_byte) {
+        return key.to_string();
+    }
+    let mut upper = true;
+    key.chars()
+        .map(|c| {
+            let c = if upper {
+                c.to_ascii_uppercase()
+            } else {
+                c.to_ascii_lowercase()
+            };
+            upper = c == '-';
+            c
+        })
+        .collect()
+}
+
 /// go: `urlErrorOp`: the method with only its first letter upper case.
 fn url_error_op(method: &str) -> String {
     let mut chars = method.chars();
@@ -382,8 +405,23 @@ fn round_trip(
         None if matches!(method, "POST" | "PUT" | "PATCH") => req.push_str("Content-Length: 0\r\n"),
         None => {}
     }
-    for (k, v) in headers {
+    // go writes the caller's headers under their canonical names, sorted,
+    // then the transport's: it asks for gzip when the caller neither names
+    // an encoding nor a range (and unpacks what comes back)
+    let mut own: Vec<(String, &str)> = headers
+        .iter()
+        .map(|&(k, v)| (canonical_header_key(k), v))
+        .collect();
+    own.sort();
+    let gzip = method != "HEAD"
+        && !own
+            .iter()
+            .any(|(k, v)| (k == "Accept-Encoding" || k == "Range") && !v.is_empty());
+    for (k, v) in &own {
         req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if gzip {
+        req.push_str("Accept-Encoding: gzip\r\n");
     }
     req.push_str("\r\n");
     let mut bytes = req.into_bytes();
@@ -396,12 +434,12 @@ fn round_trip(
         let mut tls = tls_connect(stream, &host)?;
         let _ = tls.write_all(&bytes);
         let _ = tls.flush();
-        return read_response(tls, local, peer, method, url);
+        return read_response(tls, local, peer, method, url, gzip);
     }
     // A failed write shows as the read error below, as in go's transport.
     let _ = stream.write_all(&bytes);
     let _ = stream.flush();
-    read_response(stream, local, peer, method, url)
+    read_response(stream, local, peer, method, url, gzip)
 }
 
 /// go's `CONNECT` through a proxy (`Transport.dialConn`): the request, then
@@ -783,6 +821,7 @@ fn read_response(
     peer: Option<SocketAddr>,
     method: &str,
     url: &GoUrl,
+    gzip: bool,
 ) -> Result<RoundTrip, String> {
     let read_err = |e: &std::io::Error| match (local, peer) {
         (Some(l), Some(p)) => format!("read tcp {l}->{p}: read: {}", errno_text(e)),
@@ -833,10 +872,13 @@ fn read_response(
             continue;
         }
         let chunked = transfer_chunked(&header, (major, minor)).map_err(broken)?;
-        let content_length = fix_length(status_code, method, &header, chunked).map_err(broken)?;
+        let mut content_length =
+            fix_length(status_code, method, &header, chunked).map_err(broken)?;
         let mut body = Vec::new();
         let mut body_err = None;
-        if chunked {
+        if method == "HEAD" {
+            // nothing follows the header
+        } else if chunked {
             if let Err(e) = read_chunked(&mut r, &mut body) {
                 body_err = Some(match e {
                     HeaderError::Io(e) => read_err(&e),
@@ -853,6 +895,24 @@ fn read_response(
         } else if content_length < 0 {
             if let Err(e) = r.read_to_end(&mut body) {
                 body_err = Some(read_err(&e));
+            }
+        }
+        let encoding = header
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(b"content-encoding"));
+        if gzip
+            && content_length != 0
+            && encoding.is_some_and(|(_, v)| v.eq_ignore_ascii_case(b"gzip"))
+        {
+            content_length = -1;
+            match go_gzip::decode(&body) {
+                Ok(data) => body = data,
+                // a transfer that failed is what the reader runs into
+                Err(go_gzip::GzipError::UnexpectedEof) if body_err.is_some() => body.clear(),
+                Err(e) => {
+                    body.clear();
+                    body_err = Some(e.text());
+                }
             }
         }
         let location = header
@@ -1078,7 +1138,11 @@ fn fix_length(
             .map(|v| v as i64)
             .ok_or_else(|| bad_string("bad Content-Length", cl))?;
     }
-    if method == "HEAD" || status / 100 == 1 || status == 204 || status == 304 {
+    // a `HEAD` answer has the length it names and no body
+    if method == "HEAD" {
+        return Ok(n);
+    }
+    if status / 100 == 1 || status == 204 || status == 304 {
         return Ok(0);
     }
     if chunked {
@@ -1433,6 +1497,118 @@ fn percent_decode(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The rows of `tools/go-http-gzip-oracle`.
+    fn gzip_rows() -> Vec<serde_json::Value> {
+        use std::io::BufRead as _;
+        let gz = &include_bytes!("../tests/fixtures/http_gzip_go.jsonl.gz")[..];
+        std::io::BufReader::new(flate2::read::GzDecoder::new(gz))
+            .lines()
+            .map(|l| serde_json::from_str(&l.expect("line")).expect("row"))
+            .collect()
+    }
+
+    fn unb64(v: &serde_json::Value) -> Vec<u8> {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(v.as_str().expect("string"))
+            .expect("base64")
+    }
+
+    /// What go read, as the rows hold it: the data, a long one by its length
+    /// and CRC-32, or the error.
+    fn gos_read(row: &serde_json::Value) -> String {
+        if let Some(e) = row["err"].as_str() {
+            format!("error {e}")
+        } else if let Some(n) = row["len"].as_u64() {
+            format!("{n} bytes, crc {}", row["crc"])
+        } else {
+            format!("{:?}", unb64(&row["out"]))
+        }
+    }
+
+    fn read_as_row(data: Result<Vec<u8>, String>) -> String {
+        match data {
+            Err(e) => format!("error {e}"),
+            Ok(d) if d.len() > 1024 => {
+                let mut crc = flate2::Crc::new();
+                crc.update(&d);
+                format!("{} bytes, crc {}", d.len(), crc.sum())
+            }
+            Ok(d) => format!("{d:?}"),
+        }
+    }
+
+    #[test]
+    fn gzip_streams_read_as_in_go() {
+        let mut streams = 0;
+        let mut wrong = Vec::new();
+        for row in gzip_rows().iter().filter(|r| r["kind"] == "stream") {
+            streams += 1;
+            let got = read_as_row(go_gzip::decode(&unb64(&row["in"])).map_err(|e| e.text()));
+            if got != gos_read(row) {
+                wrong.push(format!("{}: {got} != go's {}", row["name"], gos_read(row)));
+            }
+        }
+        wrong.truncate(12);
+        assert_eq!(wrong, Vec::<String>::new());
+        assert_eq!(streams, 2920);
+    }
+
+    /// The request sent and what is read of the answer.
+    #[test]
+    fn gzip_is_asked_for_and_unpacked_as_in_go() {
+        use std::io::{BufRead as _, Read as _, Write as _};
+        let mut exchanges = 0;
+        for row in gzip_rows().iter().filter(|r| r["kind"] == "exchange") {
+            exchanges += 1;
+            let name = row["name"].as_str().expect("name");
+            let answer = unb64(&row["in"]);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let host = listener.local_addr().expect("addr").to_string();
+            let server = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().expect("accept");
+                let mut r = std::io::BufReader::new(&stream);
+                let (mut request, mut length) = (String::new(), 0);
+                loop {
+                    let mut line = String::new();
+                    r.read_line(&mut line).expect("request");
+                    request.push_str(&line);
+                    if let Some(n) = line.strip_prefix("Content-Length: ") {
+                        length = n.trim().parse().expect("length");
+                    }
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                let mut body = vec![0; length];
+                r.read_exact(&mut body).expect("body");
+                (&stream).write_all(&answer).expect("answer");
+                request + &String::from_utf8(body).expect("utf-8")
+            });
+            let headers: Vec<(&str, &str)> = row["header"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|h| h.as_str().and_then(|h| h.split_once(": ")).expect("header"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let url = GoUrl::parse(&format!("http://{host}/p?q=1"));
+            let method = row["method"].as_str().expect("method");
+            let body = row["body"].as_str().map(str::as_bytes);
+            let got = request(method, &url, &headers, body).expect(name);
+            let sent = server.join().expect("server").replace(&host, "HOST");
+            assert_eq!(sent.as_bytes(), unb64(&row["request"]), "{name}: {sent:?}");
+            assert_eq!(got.content_length, row["contentLength"], "{name}");
+            let read = match got.body_err {
+                Some(e) => Err(e),
+                None => Ok(got.body),
+            };
+            assert_eq!(read_as_row(read), gos_read(row), "{name}");
+        }
+        assert_eq!(exchanges, 25);
+    }
+
     use super::*;
 
     #[test]
