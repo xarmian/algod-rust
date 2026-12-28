@@ -18,7 +18,6 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//
 //! `algokey sign`, `multisig` and `multisig append-auth-addr` against what
 //! go's `algokey` did with the same files (`tools/algokey-keyreg-oracle/
 //! sign_gen.py`, #2984).
