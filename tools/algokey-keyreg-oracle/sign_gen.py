@@ -16,6 +16,9 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with algod-rust.  If not, see <https://www.gnu.org/licenses/>.
 #
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+#
 """Records what go-algorand's `algokey sign`, `multisig` and
 `multisig append-auth-addr` do (issue #2984). From a go-algorand
 v5.1.2-stable checkout:
