@@ -397,6 +397,47 @@ mod tests {
         }
     }
 
+    /// A go registry can hold a key stored without secrets, listed with zero
+    /// keys. go's `VotingKeys` compares it like any other, and an offline
+    /// account matches it; it has nothing to sign with, and the other keys
+    /// still do.
+    #[test]
+    fn a_key_stored_without_secrets_does_not_stop_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partregistry.sqlite");
+        let fixture = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/partregistry/go_current.sqlite"
+        );
+        std::fs::copy(fixture, &path).unwrap();
+        let store = ParticipationStore::open(&path).unwrap();
+        let (keyless, signer) = (Address([6u8; 32]), Address([4u8; 32]));
+        let record = store.get_all().unwrap();
+        let id = &record.iter().find(|r| r.account == signer).unwrap();
+        let part = store
+            .get_for_round(&id.participation_id, Round(500))
+            .unwrap()
+            .unwrap();
+        let data = OnlineAccountData {
+            micro_algos: 1_000_000,
+            vote_id: part.voting.verifier(),
+            selection_id: part.vrf.pk.0,
+            vote_first_valid: Round(1),
+            vote_last_valid: Round(800),
+            ..OnlineAccountData::default()
+        };
+        let params = consensus_params_for_version(CONSENSUS_V41).unwrap();
+        let mut ledger = StubLedger::new(params, Round(1000));
+        ledger.set_account(Round(180), signer, data);
+        ledger.set_account(Round(180), keyless, OnlineAccountData::default());
+        let bridge = AgreementKeyManagerBridge::new(store, std::sync::Arc::new(ledger));
+
+        let records = bridge.voting_keys(Round(500), Round(180));
+        let of = |a: Address| records.iter().find(|r| r.address == a).unwrap();
+        assert!(bridge.signing_keys_for(of(keyless), Round(500)).is_none());
+        assert!(bridge.signing_keys_for(of(signer), Round(500)).is_some());
+    }
+
     /// go `AlgorandFullNode.VotingKeys` registers each key it returns at the
     /// voting round, which is what makes `Record` find it.
     #[test]

@@ -30,25 +30,61 @@
 //! permissions (e.g., mode 0600) and ideally stored on an encrypted volume.
 //! This matches go-algorand's storage model.
 //!
-//! # Blob serialization
+//! # Layout
 //!
-//! - **VRF**: stored as the raw 32-byte seed. Reconstructed via
-//!   `VrfKeypair::from_seed`.
-//! - **Voting secrets**: serialized via `OneTimeSignatureSecrets::to_msgpack()`
-//!   and deserialized via `OneTimeSignatureSecrets::from_msgpack()`. This allows
-//!   full round-trip persistence including forward-secure key deletion state.
-//! - **State proof**: stored as raw bytes (opaque blob).
+//! The file is go's (issue #2909): see [`super::schema`]. `Keysets.vrf` and
+//! `stateProof` hold go's msgpack, and the voting secrets are one row per
+//! subkey ([`super::voting_rows`]), so deleting the key of a used round deletes
+//! a row. The file is in WAL mode, and every write is followed by go's erasure
+//! of the log ([`ErasableDb::erase_wal`]).
 
-use std::path::Path;
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use algo_consensus_crypto::merklesig::{self, index_to_round, FalconSigner};
+use algo_consensus_crypto::onetimesig::VotingHeader;
+use algo_consensus_crypto::VrfPubkey;
 use algo_consensus_crypto::{OneTimeSignatureSecrets, VrfKeypair};
 use algo_types::{Address, Round};
 use rusqlite::{params, Connection, OptionalExtension};
 use thiserror::Error;
 
+use crate::erasable_db::ErasableDb;
+
+use super::persist::encode_vrf_blob;
+use super::{schema, voting_rows};
 use super::{Participation, ParticipationAction, ParticipationID, ParticipationRecord};
+
+/// A failure of the registry itself, with go's text where go has one.
+pub(super) fn registry_error(message: String) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(message)))
+}
+
+/// One lock per registry file: [`ErasableDb::erase_wal`] needs to be the only
+/// writer, and a process opens several handles on one file.
+fn write_lock(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut locks = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    Arc::clone(locks.entry(key).or_default())
+}
+
+fn decode_vrf(blob: Option<&[u8]>) -> Result<Option<VrfKeypair>, rusqlite::Error> {
+    match blob {
+        Some(blob) if !blob.is_empty() => VrfKeypair::from_msgpack(blob)
+            .map(Some)
+            .map_err(|e| registry_error(format!("unable to decode VRF: {e}"))),
+        _ => Ok(None),
+    }
+}
+
+fn state_proof_error(e: impl std::fmt::Display) -> rusqlite::Error {
+    registry_error(format!("unable to decode stateproof: {e}"))
+}
 
 /// Errors from [`ParticipationStore::get_state_proof_secrets_for_round`].
 ///
@@ -78,41 +114,6 @@ pub enum GetStateProofSecretsError {
 }
 
 // ---------------------------------------------------------------------------
-// Schema DDL
-// ---------------------------------------------------------------------------
-
-const CREATE_KEYSETS: &str = "
-CREATE TABLE IF NOT EXISTS Keysets (
-    pk              INTEGER PRIMARY KEY NOT NULL,
-    participationID BLOB NOT NULL UNIQUE,
-    account         BLOB NOT NULL,
-    firstValidRound INTEGER NOT NULL,
-    lastValidRound  INTEGER NOT NULL,
-    keyDilution     INTEGER NOT NULL,
-    vrf             BLOB,
-    stateProof      BLOB
-)";
-
-const CREATE_ROLLING: &str = "
-CREATE TABLE IF NOT EXISTS Rolling (
-    pk                        INTEGER PRIMARY KEY NOT NULL,
-    lastVoteRound             INTEGER,
-    lastBlockProposalRound    INTEGER,
-    lastStateProofRound       INTEGER,
-    effectiveFirstRound       INTEGER,
-    effectiveLastRound        INTEGER,
-    voting                    BLOB
-)";
-
-const CREATE_STATE_PROOF_KEYS: &str = "
-CREATE TABLE IF NOT EXISTS StateProofKeys (
-    pk    INTEGER NOT NULL,
-    round INTEGER NOT NULL,
-    key   BLOB    NOT NULL,
-    PRIMARY KEY (pk, round)
-)";
-
-// ---------------------------------------------------------------------------
 // SQL statements
 // ---------------------------------------------------------------------------
 
@@ -120,14 +121,14 @@ const INSERT_KEYSET: &str = "
 INSERT INTO Keysets (participationID, account, firstValidRound, lastValidRound, keyDilution, vrf, stateProof)
 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
 
-const INSERT_ROLLING: &str = "INSERT INTO Rolling (pk, voting) VALUES (?1, ?2)";
+const INSERT_ROLLING: &str = "INSERT INTO Rolling (pk, votingHeader) VALUES (?1, ?2)";
 
 const SELECT_RECORDS: &str = "
 SELECT
     k.participationID, k.account, k.firstValidRound, k.lastValidRound, k.keyDilution,
     k.vrf, k.stateProof,
     r.lastVoteRound, r.lastBlockProposalRound, r.lastStateProofRound,
-    r.effectiveFirstRound, r.effectiveLastRound, r.voting
+    r.effectiveFirstRound, r.effectiveLastRound, r.votingHeader, k.pk
 FROM Keysets k
 INNER JOIN Rolling r ON k.pk = r.pk";
 
@@ -151,12 +152,40 @@ const DELETE_STATE_PROOF_KEYS_BEFORE: &str =
 /// A single key-updated event subscriber callback.
 type KeyUpdatedCallback = Box<dyn Fn(ParticipationID) + Send>;
 
+/// The registry's connection: go's erasable accessor on a file.
+enum Db {
+    File(ErasableDb),
+    Memory(Connection),
+}
+
+impl std::ops::Deref for Db {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        match self {
+            Db::File(db) => db.conn(),
+            Db::Memory(conn) => conn,
+        }
+    }
+}
+
+impl Db {
+    fn erase_log(&self, all: bool) {
+        if let Db::File(db) = self {
+            if let Err(e) = db.erase_wal(all) {
+                tracing::warn!("participationDB: unable to erase the write-ahead log: {e}");
+            }
+        }
+    }
+}
+
 /// SQLite-backed participation key registry.
 ///
 /// Mirrors go-algorand's `participationDB` with synchronous operations
 /// (no background write thread).
 pub struct ParticipationStore {
-    conn: Connection,
+    conn: Db,
+    write_lock: Arc<Mutex<()>>,
 
     /// Callbacks fired whenever a participation key's persisted state
     /// changes (insert / register / record / delete / voting-secret
@@ -185,27 +214,53 @@ pub struct ParticipationStore {
 }
 
 impl ParticipationStore {
-    /// Create a new store wrapping an existing connection.
-    ///
-    /// Creates the `Keysets` and `Rolling` tables if they do not exist.
-    pub fn new(conn: Connection) -> Result<Self, rusqlite::Error> {
-        // The registry holds raw private key material (VRF seeds, ed25519
-        // voting keys, Falcon state-proof keys). Enable `secure_delete` so that
-        // when a key is removed (`delete` / `delete_expired` /
-        // `delete_state_proof_keys_before`) SQLite zeroes the freed pages
-        // instead of leaving the secrets recoverable in the file's free list.
-        // Mirrors go-algorand's erasable participation accessor
-        // (`secure_delete=ON`, `../go-algorand/util/db/dbutil.go` /
-        // `node.go:868`).
-        conn.execute_batch("PRAGMA secure_delete = ON;")?;
-        conn.execute_batch(CREATE_KEYSETS)?;
-        conn.execute_batch(CREATE_ROLLING)?;
-        conn.execute_batch(CREATE_STATE_PROOF_KEYS)?;
-        Ok(Self {
+    /// Creates the schema, or brings an older one up to date, and reads every
+    /// record: one that cannot be read fails the open, as go's
+    /// `initializeCache` does.
+    fn with_db(conn: Db, lock: Arc<Mutex<()>>) -> Result<Self, rusqlite::Error> {
+        let store = Self {
             conn,
+            write_lock: lock,
             key_updated_subscribers: Mutex::new(Vec::new()),
             last_error: Mutex::new(None),
-        })
+        };
+        {
+            let _writer = store.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            schema::initialize(&store.conn)?;
+            store.check_records()?;
+            // An upgrade writes wholesale: erase its images from the log.
+            store.conn.erase_log(true);
+        }
+        Ok(store)
+    }
+
+    fn check_records(&self) -> Result<(), rusqlite::Error> {
+        let sql = format!("{SELECT_RECORDS} ORDER BY k.pk");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            Self::scan_record(row)?;
+            let header: Option<Vec<u8>> = row.get(12)?;
+            voting_rows::load(&self.conn, row.get(13)?, header.as_deref())?;
+        }
+        Ok(())
+    }
+
+    /// One write transaction followed by the erasure of the log. `f` returns
+    /// its result and whether it wrote secrets wholesale.
+    fn write<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<(T, bool), rusqlite::Error>,
+    ) -> Result<T, rusqlite::Error> {
+        let _writer = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let (value, bulk) = f(&tx)?;
+        tx.commit()?;
+        self.conn.erase_log(bulk);
+        Ok(value)
     }
 
     /// Open (or create) a store backed by the given file path.
@@ -218,33 +273,32 @@ impl ParticipationStore {
     /// idempotent: it runs on every open, tightening a file created under a
     /// looser umask on a prior run.
     pub fn open(path: &Path) -> Result<Self, rusqlite::Error> {
-        let conn = Connection::open(path)?;
+        let lock = write_lock(path);
+        let db = {
+            let _writer = lock.lock().unwrap_or_else(|e| e.into_inner());
+            ErasableDb::open(path).map_err(|e| registry_error(e.to_string()))?
+        };
+        // Restrict the file before anything is written to it; SQLite gives
+        // the `-wal` and `-shm` files the same mode.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            // Only attempt the chmod for a real on-disk file. Failures here are
-            // non-fatal to opening the store but indicate the key DB may be
-            // more permissive than intended, so surface them.
-            if path.exists() {
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
-                    |e| {
-                        rusqlite::Error::SqliteFailure(
-                            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
-                            Some(format!(
-                                "restricting participation registry permissions to 0600: {e}"
-                            )),
-                        )
-                    },
-                )?;
-            }
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
+                |e| {
+                    registry_error(format!(
+                        "restricting participation registry permissions to 0600: {e}"
+                    ))
+                },
+            )?;
         }
-        Self::new(conn)
+        Self::with_db(Db::File(db), lock)
     }
 
     /// Open an in-memory store (useful for tests).
     pub fn open_in_memory() -> Result<Self, rusqlite::Error> {
         let conn = Connection::open_in_memory()?;
-        Self::new(conn)
+        conn.execute_batch("PRAGMA secure_delete = ON;")?;
+        Self::with_db(Db::Memory(conn), Arc::default())
     }
 
     // -- Key-updated event subscription --------------------------------------
@@ -334,46 +388,49 @@ impl ParticipationStore {
         id: ParticipationID,
         participation: &Participation,
     ) -> Result<ParticipationID, rusqlite::Error> {
-        // VRF: store the 32-byte seed so we can reconstruct later.
-        let vrf_seed = participation.vrf.sk.seed().to_vec();
+        let vrf = encode_vrf_blob(&participation.vrf);
+        let header = participation.voting.header().to_msgpack();
 
-        // Voting: serialize via canonical msgpack encoding.
-        let voting_blob: Vec<u8> = participation.voting.to_msgpack();
-
-        // State proof: serialize the SignerContext (without ephemeral keys)
-        // to store in the Keysets table.
+        // State proof: the SignerContext (without ephemeral keys) goes to the
+        // Keysets table.
         let state_proof_blob: Option<Vec<u8>> = participation
             .state_proof_secrets
             .as_ref()
             .map(|s| s.to_msgpack());
 
-        let tx = self.conn.unchecked_transaction()?;
+        self.write(|tx| {
+            let known: Option<i64> = tx
+                .query_row(SELECT_PK, params![id.0.as_slice()], |row| row.get(0))
+                .optional()?;
+            if known.is_some() {
+                // go's `ErrAlreadyInserted`; go's table has no constraint.
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
+                    Some("these participation keys are already inserted".to_string()),
+                ));
+            }
+            tx.execute(
+                INSERT_KEYSET,
+                params![
+                    id.0.as_slice(),
+                    participation.parent.0.as_slice(),
+                    participation.first_valid.0 as i64,
+                    participation.last_valid.0 as i64,
+                    participation.key_dilution as i64,
+                    vrf,
+                    state_proof_blob,
+                ],
+            )?;
+            let pk = tx.last_insert_rowid();
+            tx.execute(INSERT_ROLLING, params![pk, header])?;
+            voting_rows::insert(tx, pk, &participation.voting)?;
 
-        tx.execute(
-            INSERT_KEYSET,
-            params![
-                id.0.as_slice(),
-                participation.parent.0.as_slice(),
-                participation.first_valid.0 as i64,
-                participation.last_valid.0 as i64,
-                participation.key_dilution as i64,
-                vrf_seed,
-                state_proof_blob,
-            ],
-        )?;
-
-        let pk = tx.last_insert_rowid();
-
-        tx.execute(INSERT_ROLLING, params![pk, voting_blob])?;
-
-        // Persist individual state proof keys to the StateProofKeys table.
-        if let Some(ref secrets) = participation.state_proof_secrets {
-            Self::persist_state_proof_keys_in_tx(&tx, pk, secrets)?;
-        }
-
-        tx.commit()?;
-
-        Ok(id)
+            // Persist individual state proof keys to the StateProofKeys table.
+            if let Some(ref secrets) = participation.state_proof_secrets {
+                Self::persist_state_proof_keys_in_tx(tx, pk, secrets)?;
+            }
+            Ok((id, true))
+        })
     }
 
     /// Get a participation record by ID (metadata only, no secrets).
@@ -402,12 +459,13 @@ impl ParticipationStore {
     /// specific round.
     ///
     /// Queries both Keysets and Rolling tables by participation ID, filters by
-    /// round range (`first_valid <= round <= last_valid`), deserializes the
-    /// voting blob via `OneTimeSignatureSecrets::from_msgpack()`, and
-    /// reconstructs the VRF keypair from the stored seed.
+    /// round range (`first_valid <= round <= last_valid`), assembles the
+    /// voting secrets from the header and subkey rows, and decodes the
+    /// msgpack VRF keys.
     ///
     /// Returns `None` if the key is not found, the round is outside the valid
-    /// range, or the voting blob is empty/missing (legacy records).
+    /// range, or the record was stored without VRF or voting secrets (go
+    /// returns zero ones, which cannot sign either).
     pub fn get_for_round(
         &self,
         id: &ParticipationID,
@@ -425,7 +483,8 @@ impl ParticipationStore {
                 let key_dilution: i64 = row.get(4)?;
                 let raw_vrf: Option<Vec<u8>> = row.get(5)?;
                 let raw_state_proof: Option<Vec<u8>> = row.get(6)?;
-                let voting_blob: Option<Vec<u8>> = row.get(12)?;
+                let header: Option<Vec<u8>> = row.get(12)?;
+                let pk: i64 = row.get(13)?;
 
                 Ok((
                     raw_account,
@@ -434,7 +493,8 @@ impl ParticipationStore {
                     key_dilution,
                     raw_vrf,
                     raw_state_proof,
-                    voting_blob,
+                    header,
+                    pk,
                 ))
             })
             .optional()?;
@@ -446,35 +506,19 @@ impl ParticipationStore {
             key_dilution,
             raw_vrf,
             raw_state_proof,
-            voting_blob,
+            header,
+            pk,
         ) = match result {
             Some(r) => r,
             None => return Ok(None),
         };
 
-        // Voting blob must be present and non-empty.
-        let voting_data = match voting_blob {
-            Some(ref blob) if !blob.is_empty() => blob,
-            _ => return Ok(None),
+        let voting = match voting_rows::load(&self.conn, pk, header.as_deref())? {
+            Some(voting) => voting,
+            None => return Ok(None),
         };
-
-        // Deserialize voting secrets.
-        let voting = OneTimeSignatureSecrets::from_msgpack(voting_data).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(
-                12,
-                rusqlite::types::Type::Blob,
-                Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
-            )
-        })?;
-
-        // Reconstruct VRF keypair from seed.
-        let vrf = match raw_vrf {
-            Some(ref blob) if blob.len() == 32 => {
-                let mut seed = [0u8; 32];
-                seed.copy_from_slice(blob);
-                VrfKeypair::from_seed(seed)
-            }
-            _ => return Ok(None),
+        let Some(vrf) = decode_vrf(raw_vrf.as_deref())? else {
+            return Ok(None);
         };
 
         // Reconstruct account address.
@@ -495,36 +539,21 @@ impl ParticipationStore {
         parent.0.copy_from_slice(&raw_account);
 
         // Reconstruct state proof secrets from the SignerContext + StateProofKeys.
-        let state_proof_secrets = if let Some(ref sp_blob) = raw_state_proof {
-            if !sp_blob.is_empty() {
-                match merklesig::Secrets::from_msgpack(sp_blob) {
-                    Ok((mut secrets, _)) => {
-                        // Look up the pk for this participation ID to load
-                        // the ephemeral keys from StateProofKeys table.
-                        let part_id_blob = id.0.as_slice();
-                        let pk_opt: Option<i64> = self
-                            .conn
-                            .query_row(SELECT_PK, params![part_id_blob], |row| row.get(0))
-                            .optional()?;
-                        if let Some(pk) = pk_opt {
-                            let (offset, keys) = Self::restore_state_proof_keys(
-                                &self.conn,
-                                pk,
-                                secrets.signer_context.first_valid,
-                                secrets.signer_context.key_lifetime,
-                            )?;
-                            secrets.ephemeral_keys = keys;
-                            secrets.first_key_offset = offset;
-                        }
-                        Some(secrets)
-                    }
-                    Err(_) => None,
-                }
-            } else {
-                None
+        let state_proof_secrets = match raw_state_proof {
+            Some(ref blob) if !blob.is_empty() => {
+                let (mut secrets, _) =
+                    merklesig::Secrets::from_msgpack(blob).map_err(state_proof_error)?;
+                let (offset, keys) = Self::restore_state_proof_keys(
+                    &self.conn,
+                    pk,
+                    secrets.signer_context.first_valid,
+                    secrets.signer_context.key_lifetime,
+                )?;
+                secrets.ephemeral_keys = keys;
+                secrets.first_key_offset = offset;
+                Some(secrets)
             }
-        } else {
-            None
+            _ => None,
         };
 
         Ok(Some(Participation {
@@ -570,15 +599,12 @@ impl ParticipationStore {
         Ok(participation)
     }
 
-    /// Update the serialized voting secrets for a participation key.
+    /// Bring the stored voting secrets of a participation key to the state of
+    /// `secrets`, deleting the rows of the subkeys used since (go's
+    /// `updateRollingFields`).
     ///
-    /// Serializes `secrets` via `OneTimeSignatureSecrets::to_msgpack()` and
-    /// writes the result to the `voting` BLOB in the Rolling table.
-    ///
-    /// This is used for forward-secure deletion persistence: after calling
-    /// `OneTimeSignatureSecrets::delete_before()`, the mutated secrets are
-    /// persisted back to SQLite so that old ephemeral keys are irrecoverably
-    /// deleted from storage.
+    /// Secrets behind the stored ones are refused: writing them would bring
+    /// deleted keys back.
     pub fn update_voting_secrets(
         &self,
         id: &ParticipationID,
@@ -597,23 +623,29 @@ impl ParticipationStore {
         id: &ParticipationID,
         secrets: &OneTimeSignatureSecrets,
     ) -> Result<(), rusqlite::Error> {
-        let pk: Option<i64> = self
-            .conn
-            .query_row(SELECT_PK, params![id.0.as_slice()], |row| row.get(0))
-            .optional()?;
-
-        let pk = match pk {
-            Some(pk) => pk,
-            None => return Err(rusqlite::Error::QueryReturnedNoRows),
-        };
-
-        let voting_blob = secrets.to_msgpack();
-        self.conn.execute(
-            "UPDATE Rolling SET voting = ?1 WHERE pk = ?2",
-            params![voting_blob, pk],
-        )?;
-
-        Ok(())
+        self.write(|tx| {
+            let pk: i64 = tx.query_row(SELECT_PK, params![id.0.as_slice()], |row| row.get(0))?;
+            let raw = voting_rows::stored_header(tx, pk)?;
+            // A record stored without voting secrets has nothing to keep up.
+            if raw.as_ref().is_none_or(Vec::is_empty) && secrets.header() == VotingHeader::default()
+            {
+                return Ok(((), false));
+            }
+            let stored = voting_rows::decode_header(raw.as_deref()).map_err(|e| {
+                registry_error(format!(
+                    "stored voting header for key {id} is undecodable; refusing to rewrite \
+                     voting rows from memory: {e}"
+                ))
+            })?;
+            let synced = voting_rows::sync(tx, pk, &stored, secrets)?;
+            if let Some(header) = synced.header {
+                tx.execute(
+                    "UPDATE Rolling SET votingHeader = ?1 WHERE pk = ?2",
+                    params![header.to_msgpack(), pk],
+                )?;
+            }
+            Ok(((), synced.bulk))
+        })
     }
 
     /// Delete a participation key by ID. Returns `true` if a row was deleted.
@@ -627,22 +659,23 @@ impl ParticipationStore {
     }
 
     fn delete_impl(&self, id: &ParticipationID) -> Result<bool, rusqlite::Error> {
-        let pk: Option<i64> = self
-            .conn
-            .query_row(SELECT_PK, params![id.0.as_slice()], |row| row.get(0))
-            .optional()?;
-
-        match pk {
-            None => Ok(false),
-            Some(pk) => {
-                let tx = self.conn.unchecked_transaction()?;
-                tx.execute(DELETE_STATE_PROOF_KEYS, params![pk])?;
-                tx.execute(DELETE_ROLLING, params![pk])?;
-                let deleted = tx.execute(DELETE_KEYSET, params![pk])?;
-                tx.commit()?;
-                Ok(deleted > 0)
+        self.write(|tx| {
+            let pk: Option<i64> = tx
+                .query_row(SELECT_PK, params![id.0.as_slice()], |row| row.get(0))
+                .optional()?;
+            match pk {
+                None => Ok((false, false)),
+                Some(pk) => Ok((Self::delete_rows(tx, pk)? > 0, false)),
             }
-        }
+        })
+    }
+
+    /// Every row of the record `pk`, returning the `Keysets` rows deleted.
+    fn delete_rows(tx: &Connection, pk: i64) -> Result<usize, rusqlite::Error> {
+        tx.execute(DELETE_STATE_PROOF_KEYS, params![pk])?;
+        voting_rows::delete(tx, pk)?;
+        tx.execute(DELETE_ROLLING, params![pk])?;
+        tx.execute(DELETE_KEYSET, params![pk])
     }
 
     // -- Lifecycle operations -----------------------------------------------
@@ -651,25 +684,16 @@ impl ParticipationStore {
     ///
     /// Returns the number of records deleted.
     pub fn delete_expired(&self, latest_round: Round) -> Result<usize, rusqlite::Error> {
-        // Find all expired PKs.
-        let mut stmt = self
-            .conn
-            .prepare("SELECT k.pk FROM Keysets k WHERE k.lastValidRound < ?1")?;
-        let pks: Vec<i64> = stmt
-            .query_map(params![latest_round.0 as i64], |row| row.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let count = pks.len();
-        if count > 0 {
-            let tx = self.conn.unchecked_transaction()?;
-            for pk in pks {
-                tx.execute(DELETE_STATE_PROOF_KEYS, params![pk])?;
-                tx.execute(DELETE_ROLLING, params![pk])?;
-                tx.execute(DELETE_KEYSET, params![pk])?;
+        self.write(|tx| {
+            let mut stmt = tx.prepare("SELECT k.pk FROM Keysets k WHERE k.lastValidRound < ?1")?;
+            let pks: Vec<i64> = stmt
+                .query_map(params![latest_round.0 as i64], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for &pk in &pks {
+                Self::delete_rows(tx, pk)?;
             }
-            tx.commit()?;
-        }
-        Ok(count)
+            Ok((pks.len(), false))
+        })
     }
 
     /// Returns `true` if any key has a validity window overlapping `[from, to]`.
@@ -719,8 +743,29 @@ impl ParticipationStore {
         id: &ParticipationID,
         on_round: Round,
     ) -> Result<Option<Vec<ParticipationID>>, rusqlite::Error> {
-        let pk: Option<i64> = self
-            .conn
+        // go's `Register` looks at its cache first: a key that is already
+        // active must not wait for a writer.
+        let active: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM Keysets k INNER JOIN Rolling r ON k.pk = r.pk
+               WHERE k.participationID = ?1
+                 AND r.effectiveLastRound != 0
+                 AND r.effectiveFirstRound <= ?2
+                 AND ?2 <= r.effectiveLastRound)",
+            params![id.0.as_slice(), on_round.0 as i64],
+            |row| row.get(0),
+        )?;
+        if active {
+            return Ok(None);
+        }
+        self.write(|tx| Ok((Self::register_in_tx(tx, id, on_round)?, false)))
+    }
+
+    fn register_in_tx(
+        tx: &Connection,
+        id: &ParticipationID,
+        on_round: Round,
+    ) -> Result<Option<Vec<ParticipationID>>, rusqlite::Error> {
+        let pk: Option<i64> = tx
             .query_row(SELECT_PK, params![id.0.as_slice()], |row| row.get(0))
             .optional()?;
 
@@ -732,7 +777,7 @@ impl ParticipationStore {
         };
 
         // Look up first/last valid and account for range check.
-        let (first_valid, last_valid, account_blob): (i64, i64, Vec<u8>) = self.conn.query_row(
+        let (first_valid, last_valid, account_blob): (i64, i64, Vec<u8>) = tx.query_row(
             "SELECT firstValidRound, lastValidRound, account FROM Keysets WHERE pk = ?1",
             params![pk],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -740,7 +785,7 @@ impl ParticipationStore {
 
         let on = on_round.0 as i64;
         // go's `recordActive`
-        let active: bool = self.conn.query_row(
+        let active: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM Rolling WHERE pk = ?1
                AND effectiveLastRound != 0
                AND effectiveFirstRound <= ?2
@@ -758,13 +803,6 @@ impl ParticipationStore {
                 on, first_valid, last_valid,
             )));
         }
-
-        // It reads before it writes: a deferred transaction would fail at
-        // once, without waiting, when another connection writes in between.
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
 
         // Find other currently-active keys for the same account that this
         // registration will deactivate, so we can report their IDs.
@@ -814,8 +852,6 @@ impl ParticipationStore {
             params![on, last_valid, pk],
         )?;
 
-        tx.commit()?;
-
         Ok(Some(deactivated))
     }
 
@@ -863,8 +899,10 @@ impl ParticipationStore {
             }
         };
 
-        self.conn.execute(sql, params![round_val, pk])?;
-        Ok(())
+        self.write(|tx| {
+            tx.execute(sql, params![round_val, pk])?;
+            Ok(((), false))
+        })
     }
 
     // -- Filtered queries ---------------------------------------------------
@@ -960,7 +998,10 @@ impl ParticipationStore {
             }
         };
 
-        self.conn.execute(update_sql, params![round_val, pk])?;
+        self.write(|tx| {
+            tx.execute(update_sql, params![round_val, pk])?;
+            Ok(((), false))
+        })?;
 
         let mut id_buf = [0u8; 32];
         if id.len() == 32 {
@@ -977,7 +1018,7 @@ impl ParticipationStore {
     /// Each key is stored as its msgpack-encoded `FalconSigner` blob.
     /// Matches Go's `Secrets.Persist()` in `persistentMerkleSignatureScheme.go`.
     fn persist_state_proof_keys_in_tx(
-        tx: &rusqlite::Transaction<'_>,
+        tx: &Connection,
         pk: i64,
         secrets: &merklesig::Secrets,
     ) -> Result<(), rusqlite::Error> {
@@ -1070,12 +1111,11 @@ impl ParticipationStore {
 
         match pk {
             None => Ok(0),
-            Some(pk) => {
-                let deleted = self
-                    .conn
-                    .execute(DELETE_STATE_PROOF_KEYS_BEFORE, params![pk, round.0 as i64])?;
-                Ok(deleted)
-            }
+            Some(pk) => self.write(|tx| {
+                let deleted =
+                    tx.execute(DELETE_STATE_PROOF_KEYS_BEFORE, params![pk, round.0 as i64])?;
+                Ok((deleted, false))
+            }),
         }
     }
 
@@ -1110,13 +1150,13 @@ impl ParticipationStore {
             None => return Ok(false),
         };
 
-        let tx = self.conn.unchecked_transaction()?;
-        for (round, key) in keys {
-            let key_blob = key.to_msgpack();
-            tx.execute(INSERT_STATE_PROOF_KEY, params![pk, *round as i64, key_blob])?;
-        }
-        tx.commit()?;
-        Ok(true)
+        self.write(|tx| {
+            for (round, key) in keys {
+                let key_blob = key.to_msgpack();
+                tx.execute(INSERT_STATE_PROOF_KEY, params![pk, *round as i64, key_blob])?;
+            }
+            Ok((true, true))
+        })
     }
 
     // -- Internal helpers ---------------------------------------------------
@@ -1128,7 +1168,7 @@ impl ParticipationStore {
         //  0: participationID  1: account  2: firstValidRound  3: lastValidRound
         //  4: keyDilution  5: vrf  6: stateProof
         //  7: lastVoteRound  8: lastBlockProposalRound  9: lastStateProofRound
-        // 10: effectiveFirstRound  11: effectiveLastRound  12: voting
+        // 10: effectiveFirstRound  11: effectiveLastRound  12: votingHeader
 
         let raw_id: Vec<u8> = row.get(0)?;
         let raw_account: Vec<u8> = row.get(1)?;
@@ -1142,7 +1182,7 @@ impl ParticipationStore {
         let last_state_proof: Option<i64> = row.get(9)?;
         let effective_first: Option<i64> = row.get(10)?;
         let effective_last: Option<i64> = row.get(11)?;
-        let raw_voting: Option<Vec<u8>> = row.get(12)?;
+        let raw_header: Option<Vec<u8>> = row.get(12)?;
 
         let mut participation_id = [0u8; 32];
         if raw_id.len() == 32 {
@@ -1154,41 +1194,27 @@ impl ParticipationStore {
             account.0.copy_from_slice(&raw_account);
         }
 
-        // Reconstruct VRF public key from stored seed.
-        let vrf_public_key = raw_vrf.and_then(|blob| {
-            if blob.len() == 32 {
-                let mut seed = [0u8; 32];
-                seed.copy_from_slice(&blob);
-                let kp = VrfKeypair::from_seed(seed);
-                Some(kp.pk)
-            } else {
-                None
-            }
-        });
+        // go lists a record stored without secrets with zero keys: its
+        // cache hands out `Duplicate()` copies, which are never nil.
+        let vrf_public_key =
+            Some(decode_vrf(raw_vrf.as_deref())?.map_or(VrfPubkey([0; 32]), |vrf| vrf.pk));
 
-        // Decode state proof verifier from the SignerContext msgpack blob.
-        let state_proof_verifier = raw_state_proof.and_then(|blob| {
-            if blob.is_empty() {
-                return None;
+        let state_proof_verifier = match raw_state_proof {
+            Some(ref blob) if !blob.is_empty() => {
+                let (ctx, _) =
+                    merklesig::SignerContext::from_msgpack(blob).map_err(state_proof_error)?;
+                Some(ctx.get_verifier())
             }
-            match merklesig::SignerContext::from_msgpack(&blob) {
-                Ok((ctx, _)) => Some(ctx.get_verifier()),
-                Err(_) => None,
-            }
-        });
+            _ => None,
+        };
 
-        // Extract the OTS verifier (vote_id) from the voting blob.
-        // The voting blob is a msgpack-encoded OneTimeSignatureSecrets;
-        // we decode it and extract the 32-byte master public key.
-        let vote_id = raw_voting.and_then(|blob| {
-            if blob.is_empty() {
-                return None;
+        // The OTS verifier (vote id) is in the voting header.
+        let vote_id = match raw_header {
+            Some(ref blob) if !blob.is_empty() => {
+                Some(voting_rows::decode_header(Some(blob))?.verifier)
             }
-            match OneTimeSignatureSecrets::from_msgpack(&blob) {
-                Ok(secrets) => Some(secrets.verifier()),
-                Err(_) => None,
-            }
-        });
+            _ => Some([0; 32]),
+        };
 
         Ok(ParticipationRecord {
             participation_id: ParticipationID(participation_id),
@@ -1427,6 +1453,12 @@ mod tests {
             store.insert(&part).unwrap();
         }
 
+        let rows = |table: &str| -> i64 {
+            let sql = format!("SELECT count(*) FROM {table}");
+            store.conn.query_row(&sql, [], |row| row.get(0)).unwrap()
+        };
+        assert!(rows("VotingBatches") > 0);
+
         let latest_round = 10 + merklesig::KEY_LIFETIME_DEFAULT * 20;
         let deleted = store.delete_expired(Round(latest_round)).unwrap();
         assert_eq!(deleted, 10);
@@ -1448,6 +1480,7 @@ mod tests {
             .query_row("SELECT count(*) FROM StateProofKeys", [], |row| row.get(0))
             .unwrap();
         assert_eq!(state_proof_count, 0);
+        assert_eq!((rows("VotingBatches"), rows("VotingOffsets")), (0, 0));
     }
 
     #[test]
