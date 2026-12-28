@@ -232,6 +232,18 @@ func (o *asmOracle) asmRows() {
 	block := "#define X pushbytes 0x" + strings.Repeat("00", 100) + "; " + many("X; pop", 320)
 	o.source("b end; "+block+"; end:; int 1", 4, latest)
 	o.source("back:; "+block+"; b back", 4, latest)
+	// either side of the branch offset limit, both ways
+	for n := 321; n <= 323; n++ {
+		far := "#define X pushbytes 0x" + strings.Repeat("00", 100) + "; " + many("X; pop", n)
+		o.source("b end; "+far+"; end:; int 1", 4, latest)
+		o.source("back:; "+far+"; b back", 4, latest)
+		o.source("int 1; switch end; "+far+"; end:; int 1", latest)
+		o.source("int 1; callsub end; "+far+"; end:; retsub", 4, latest)
+	}
+	// either side of bufio.Scanner's 64 KiB line limit
+	for _, n := range []int{65534, 65535, 65536, 65537} {
+		o.source("int 1; //"+strings.Repeat("x", n-2), latest)
+	}
 
 }
 
