@@ -427,12 +427,15 @@ pub fn generate_genesis_files(
     log: &mut (dyn Write + Send),
 ) -> Result<Generated, GenError> {
     let (proto, params, mut allocation) = setup_allocations(genesis)?;
-    std::fs::create_dir_all(out_dir).map_err(|e| {
-        GenError::Msg(format!(
-            "couldn't make output directory '{}': {e}",
-            out_dir.display()
-        ))
-    })?;
+    // go: `os.Mkdir`, of whose errors only a missing parent is reported
+    if let Err(e) = std::fs::create_dir(out_dir) {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            let dir = out_dir.display();
+            return err(format!(
+                "couldn't make output directory '{dir}': mkdir {dir}: no such file or directory"
+            ));
+        }
+    }
 
     let fee_sink = parse_address(&genesis.fee_sink, DEFAULT_SINK_ADDR)?;
     let rewards_pool = parse_address(&genesis.rewards_pool, DEFAULT_POOL_ADDR)?;
@@ -820,5 +823,26 @@ mod tests {
         keys.sort_unstable();
         // as written by `goal network create` in algorand/algod:5.0.5-stable
         assert_eq!(keys, ["alloc", "fees", "id", "network", "proto", "rwd"]);
+    }
+
+    /// go: `os.Mkdir`, which does not make parents.
+    #[test]
+    fn a_missing_parent_of_the_output_directory_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("no").join("out");
+        let genesis = GenesisData::default();
+        let mut log = Vec::new();
+
+        let e = generate_genesis_files(&genesis, &out, &mut log)
+            .err()
+            .unwrap();
+
+        let out = out.display();
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "couldn't make output directory '{out}': mkdir {out}: no such file or directory"
+            )
+        );
     }
 }
