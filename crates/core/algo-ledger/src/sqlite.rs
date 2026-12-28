@@ -3930,6 +3930,8 @@ impl SqliteLedger {
             self.undo.drop_through(target);
             self.delta_cache.evict_before(target + 1);
             history.db_round = target;
+            // go `commitRound` notes the time of this write too.
+            history.last_flush = Some(Instant::now());
         }
         self.history = Some(history);
         Ok(())
@@ -4033,11 +4035,16 @@ impl SqliteLedger {
         if target <= history.db_round {
             return Ok(None);
         }
+        // go `deltasAccum`: the accounts in the state delta of each round (a
+        // round applied without one counts the accounts it wrote).
         let pending = self
             .undo
             .after(history.db_round)
             .take_while(|u| u.round.0 <= target)
-            .map(crate::history::changed_accounts)
+            .map(|u| match self.delta_cache.get(u.round.0) {
+                Some(delta) => delta.accts.accts.len(),
+                None => crate::history::changed_accounts(u),
+            })
             .sum();
         if !history.flush_due(pending) {
             return Ok(None);

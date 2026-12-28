@@ -13,6 +13,7 @@ import (
 	"os"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -196,6 +197,7 @@ func record(t *testing.T, out *json.Encoder, developer bool, lookback uint64) {
 	cfg.MaxAcctLookback = lookback
 	name := t.TempDir() + "/ledger"
 	n := &node{t: t, out: out, groups: map[string]int{}}
+	started := time.Now()
 	open := func() {
 		state := ledgercore.InitState{Block: first, Accounts: balances.Balances, GenesisHash: genesis.Hash()}
 		n.l, err = ledger.OpenLedger(logging.Base(), name, false, state, cfg)
@@ -374,10 +376,40 @@ int 1`)
 	n.known([]transactions.SignedTxn{groups[0][0].SignedTxn})
 	add("add", ledgercore.MakeValidatedBlock(next, ledgercore.StateDelta{}))
 
+	// go writes its accounts at most every five seconds: a slower run would
+	// record another `dbRound`.
+	require.Less(t, time.Since(started), 4*time.Second)
 	n.l.WaitForCommit(n.l.Latest())
 	n.pool.Shutdown()
 	n.l.Close()
+	started = time.Now()
 	open()
 	n.did(step{Op: "reopen"})
+	// What a node that was started again does with the next blocks.
+	add = func(op string, vb ledgercore.ValidatedBlock) {
+		blk := vb.Block()
+		err = n.l.AddBlock(blk, agreement.Certificate{Round: blk.Round()})
+		n.l.WaitAccounts()
+		n.did(step{Op: op, Block: protocol.Encode(&blk), Error: errText(err)})
+	}
+	for i := range 3 {
+		b := n.block([]transactions.SignedTxn{pay(3, i, uint64(100+i))})
+		add("add", ledgercore.MakeValidatedBlock(finish(b), b.UnfinishedDeltas()))
+	}
+	// More accounts than go keeps in memory without writing them.
+	if lookback == 2 && !developer {
+		for i := range 7 {
+			var groups [][]transactions.SignedTxn
+			for j := range 30 {
+				tx := pay(i%3, 3, 100_000)
+				tx.Txn.Receiver = basics.Address{9, byte(i), byte(j)}
+				groups = append(groups, []transactions.SignedTxn{tx.Txn.Sign(keys[i%3])})
+			}
+			b := n.block(groups...)
+			add("add", ledgercore.MakeValidatedBlock(finish(b), b.UnfinishedDeltas()))
+		}
+	}
+	require.Less(t, time.Since(started), 4*time.Second)
+	n.pool.Shutdown()
 	n.l.Close()
 }

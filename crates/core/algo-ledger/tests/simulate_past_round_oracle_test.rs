@@ -267,6 +267,27 @@ fn a_ledger_that_is_opened_again_serves_the_same_past_rounds() {
     }
 }
 
+/// A database that was written without undo data, by an older build or with
+/// the table gone, starts with the latest round only.
+#[test]
+fn a_ledger_without_undo_data_starts_with_the_latest_round() {
+    let o = load_oracle();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("ledger");
+    let latest = Round(o.blocks.len() as u64);
+    drop(seeded(&o, 100, SqliteLedger::open(&path).expect("ledger")));
+    for sql in ["DELETE FROM undorounds", "DROP TABLE undorounds"] {
+        rusqlite::Connection::open(dir.path().join("ledger.tracker.sqlite"))
+            .expect("tracker")
+            .execute_batch(sql)
+            .expect(sql);
+        let mut l = SqliteLedger::open(&path).expect("reopen");
+        keep_rounds(&mut l, 100);
+        assert_eq!(l.earliest_simulate_round(), latest, "{sql}");
+        assert!(l.get_cached_state_delta(latest.0).is_none(), "{sql}");
+    }
+}
+
 /// Without the undo journal only the latest round is served, with go's text.
 #[test]
 fn without_undo_data_only_the_latest_round_is_served() {

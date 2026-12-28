@@ -135,11 +135,18 @@ pub(crate) fn load(conn: &Connection, latest: Round) -> Result<Vec<RoundUndo>, A
         let (round, data) = row.map_err(|e| err("load", e))?;
         // The bytes are this process's own: an asset name that is not UTF-8
         // was written as `serde_raw_str`'s placeholder.
-        let undo: RoundUndo =
+        let decoded: Result<RoundUndo, _> =
             algo_types::serde_bytes_array::serde_raw_str::with_ext_accepted(|| {
                 rmp_serde::from_slice(&data)
-            })
-            .map_err(|e| err("decode", e))?;
+            });
+        // Saved by a build that wrote them otherwise: no undo data.
+        let undo = match decoded {
+            Ok(undo) => undo,
+            Err(e) => {
+                tracing::warn!(round, "undo rounds: cannot read the saved round: {e}");
+                return Ok(Vec::new());
+            }
+        };
         if undo.round.0 != round as u64 || out.last().is_some_and(|l| l.round.0 + 1 != undo.round.0)
         {
             return Ok(Vec::new());
@@ -303,5 +310,9 @@ mod tests {
         assert!(load(&conn, Round(6)).unwrap().is_empty());
         delete_through(&conn, 4).unwrap();
         assert_eq!(load(&conn, Round(6)).unwrap().len(), 1);
+        // A row that this build cannot read does not stop the node.
+        conn.execute("UPDATE undorounds SET data = x'c1' WHERE rnd = 6", [])
+            .unwrap();
+        assert!(load(&conn, Round(6)).unwrap().is_empty());
     }
 }

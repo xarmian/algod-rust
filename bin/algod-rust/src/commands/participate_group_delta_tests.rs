@@ -92,6 +92,8 @@ impl Node {
         ledger.set_devmode_chain(true);
         trace_group_deltas(&mut ledger, &cfg);
         ledger.open_history(cfg.max_acct_lookback).unwrap();
+        // go's rows are of runs that were done before its next write was due.
+        ledger.set_history_flush_interval(std::time::Duration::from_secs(3600));
         let ledger = Arc::new(Mutex::new(ledger));
         let adapter = PoolLedgerAdapter::for_node(ledger.clone(), &cfg);
         let pool = TransactionPool::new(pool_config_from_local(&cfg), Arc::new(adapter));
@@ -295,7 +297,7 @@ fn a_node_keeps_the_group_deltas_that_go_keeps() {
             wrong.insert(format!("{at}: {e}"));
         }
     }
-    assert_eq!(steps, 216);
+    assert_eq!(steps, 241);
     assert!(deltas > 100, "{deltas}");
     let first: Vec<_> = wrong.iter().take(60).cloned().collect();
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), first.join("\n"));

@@ -1551,6 +1551,14 @@ async fn state_delta_app_resources_matches_go_for_optin_closeout_clearstate_dest
         )
         .await;
 
+        // Each delta is asked for within `MaxAcctLookback` (4) rounds of its
+        // own: an older one may be written to the account database already.
+        let optin_b_body =
+            fetch_delta_expect_200(&c, &base, label, optin_b_round, "issue #608 opt-in").await;
+        let closeout_b_body =
+            fetch_delta_expect_200(&c, &base, label, closeout_b_round, "issue #608 close-out")
+                .await;
+
         // 3. Fund and opt in `acct_c`, then clear-state it.
         let c_sk = fresh_account(&format!("app608-c-{label}"));
         let c_addr = algo_types::Address(c_sk.verifying_key().to_bytes());
@@ -1586,6 +1594,17 @@ async fn state_delta_app_resources_matches_go_for_optin_closeout_clearstate_dest
         )
         .await;
 
+        let optin_c_body =
+            fetch_delta_expect_200(&c, &base, label, optin_c_round, "issue #608 opt-in").await;
+        let clearstate_c_body = fetch_delta_expect_200(
+            &c,
+            &base,
+            label,
+            clearstate_c_round,
+            "issue #608 clear-state",
+        )
+        .await;
+
         // 4. Destroy the app (creator).
         let actor_dev = ApplActor {
             sk: &sk,
@@ -1602,21 +1621,6 @@ async fn state_delta_app_resources_matches_go_for_optin_closeout_clearstate_dest
         )
         .await;
 
-        let optin_b_body =
-            fetch_delta_expect_200(&c, &base, label, optin_b_round, "issue #608 opt-in").await;
-        let closeout_b_body =
-            fetch_delta_expect_200(&c, &base, label, closeout_b_round, "issue #608 close-out")
-                .await;
-        let optin_c_body =
-            fetch_delta_expect_200(&c, &base, label, optin_c_round, "issue #608 opt-in").await;
-        let clearstate_c_body = fetch_delta_expect_200(
-            &c,
-            &base,
-            label,
-            clearstate_c_round,
-            "issue #608 clear-state",
-        )
-        .await;
         let destroy_body =
             fetch_delta_expect_200(&c, &base, label, destroy_round, "issue #608 destroy").await;
 
