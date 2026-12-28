@@ -11209,6 +11209,37 @@ async fn account_applications_information_creator_only_row_survives_without_incl
     );
 }
 
+/// go lists every record it was given, one with nothing but an id included.
+#[tokio::test]
+async fn account_applications_information_lists_a_record_with_only_an_id() {
+    let addr = Address([0x05; 32]);
+    let mut node = MockNode::synced();
+    node.app_resources_by_addr.insert(
+        addr.0,
+        vec![AppResourceWithIDs {
+            app_id: 9,
+            app_local_state: None,
+            creator: Address([0u8; 32]),
+            app_params: None,
+        }],
+    );
+    let server = TestServer::start(node).await;
+
+    let resp = server
+        .client
+        .get(server.url(&format!("/v2/accounts/{}/applications", addr)))
+        .header("X-Algo-API-Token", &server.api_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["application-resources"],
+        serde_json::json!([{ "id": 9, "deleted": true }])
+    );
+}
+
 #[tokio::test]
 async fn account_applications_information_marks_deleted_app() {
     // A record whose creator resolves to the zero address (app no longer
