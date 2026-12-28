@@ -27,6 +27,7 @@ async-trait.workspace = true
 algo-build-info.workspace = true
 
 [dev-dependencies]
+tempfile = "3"
 flate2 = { workspace = true }
 base64 = { workspace = true }
 wiremock = "0.6"
