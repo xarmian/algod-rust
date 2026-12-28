@@ -746,21 +746,18 @@ pub trait NodeInterface: Send + Sync + 'static {
     /// (`daemon/algod/api/server/v2/handlers.go`): scans blocks from
     /// `round + 1` up to the node's latest round, looking for a
     /// `StateProofSender`-authored state-proof transaction whose attested
-    /// range covers `round`. Returns `NodeError::NotImplemented` immediately
-    /// if state proofs aren't enabled for `round`'s consensus version
-    /// (matching go's `ErrNoStateProofForRound` short-circuit), and
-    /// `NodeError::NotFound` if the scan completes without finding one
-    /// (matching go's final `ErrNoStateProofForRound`).
+    /// range covers `round`. Returns `NodeError::NotFound` (go's
+    /// `ErrNoStateProofForRound`) immediately if state proofs aren't enabled
+    /// for `round`'s consensus version, or if the scan finds none.
     ///
-    /// Bounded by [`STATE_PROOF_SCAN_ROUND_LIMIT`] rounds to guarantee
-    /// termination on a request for a very old round with no state proof
-    /// ever covering it, mirroring go's caller-supplied `ctx` deadline.
+    /// Returns `NodeError::Timeout` after [`STATE_PROOF_SCAN_TIMEOUT`], as
+    /// go's caller-supplied `ctx` deadline.
     /// The scan also checks [`NodeInterface::shutdown_signal`] once per
     /// round, mirroring go's `stop <-chan struct{}` check inside
     /// `GetStateProofTransactionForRound`'s loop
     /// (`daemon/algod/api/server/v2/handlers.go`) so a node shutdown
     /// interrupts an in-progress scan promptly instead of running it to
-    /// the bound (see issue #1079 /
+    /// the end (see issue #1079 /
     /// `TestStateproofTransactionForRoundShutsDown`). Implementors that
     /// don't override `shutdown_signal` get the pre-existing
     /// scan-bound-only behavior unchanged.
@@ -1675,8 +1672,7 @@ mod tests {
     /// (`daemon/algod/api/server/v2/test/handlers_test.go`): an
     /// already-fired shutdown signal must interrupt the scan on its very
     /// first iteration -- returning promptly with a shutdown error --
-    /// rather than scanning up to `latest_round` /
-    /// [`STATE_PROOF_SCAN_ROUND_LIMIT`] regardless.
+    /// rather than scanning up to `latest_round` regardless.
     #[tokio::test]
     async fn get_state_proof_transaction_for_round_stops_promptly_when_shutdown_signal_cancelled() {
         let mut node = MinimalNode::new(1_000_000);

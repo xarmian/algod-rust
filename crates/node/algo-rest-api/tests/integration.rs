@@ -6158,6 +6158,31 @@ async fn get_light_block_header_proof_returns_408_on_timeout() {
     assert_eq!(resp.status(), 408);
 }
 
+/// go's `FetchLightHeaders` answers 404 with `ledgercore.ErrNoEntry` when a
+/// header of the attested interval is gone.
+#[tokio::test]
+async fn get_light_block_header_proof_missing_header() {
+    let mut node = MockNode::synced();
+    node.state_proof_txns.insert(1, (1, 4));
+    let latest = node.latest_round();
+    let server = TestServer::start(node).await;
+
+    let resp = server
+        .client
+        .get(server.url("/v2/blocks/1/lightheader/proof"))
+        .header("X-Algo-API-Token", &server.api_token)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 404);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["message"],
+        format!("ledger does not have entry 1 (latest {latest}, committed {latest})")
+    );
+}
+
 #[tokio::test]
 async fn get_light_block_header_proof_requires_auth() {
     let node = MockNode::synced();
