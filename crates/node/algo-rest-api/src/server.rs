@@ -43,6 +43,24 @@ use crate::auth;
 use crate::node::NodeInterface;
 use crate::router::{self, TokenConfig};
 
+/// go's `minimumAPITokenLength` and `maximumAPITokenLength`
+/// (`util/tokens`), as `ValidateAPIToken`.
+fn validate_token(token: &[u8]) -> std::io::Result<()> {
+    let error = |msg: &str| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("provided APIToken {msg} characters"),
+        ))
+    };
+    if token.len() < 64 {
+        return error("too short. Must be >= 64");
+    }
+    if token.len() > 256 {
+        return error("too long. Must be <= 256");
+    }
+    Ok(())
+}
+
 /// Write a token to a file with restrictive permissions (0o600 on Unix).
 ///
 /// On Unix systems, the file is created with mode `0o600` (owner read/write
@@ -185,58 +203,65 @@ impl ApiServer {
         self
     }
 
-    /// Resolve the public API token.
+    /// Resolve an API token, as go's `tokens.ValidateOrGenerateAPIToken`: the
+    /// token is the first line of the file, untrimmed; an empty first line or
+    /// an unreadable file is replaced by a generated token, and a failed write
+    /// is an error. Either way the token must pass [`validate_token`].
     ///
-    /// Priority: config override > file on disk > generate new token.
+    /// The config override (algod-rust only) replaces the file and must pass
+    /// the same check.
     fn resolve_token(
         data_dir: Option<&Path>,
         override_token: Option<&str>,
         filename: &str,
-    ) -> std::io::Result<String> {
-        // 1. Use override if provided
+    ) -> std::io::Result<Vec<u8>> {
         if let Some(token) = override_token {
-            return Ok(token.to_string());
+            validate_token(token.as_bytes())?;
+            return Ok(token.as_bytes().to_vec());
         }
 
-        // 2. Try to read from file
-        if let Some(dir) = data_dir {
-            let path = dir.join(filename);
-            match std::fs::read_to_string(&path) {
-                Ok(contents) => {
-                    let token = contents.trim().to_string();
-                    if !token.is_empty() {
-                        tracing::info!(file = %path.display(), "loaded API token from file");
-                        return Ok(token);
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    // File doesn't exist, will generate below
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        file = %path.display(),
-                        err = %e,
-                        "failed to read token file, generating new token"
-                    );
-                }
-            }
+        let Some(dir) = data_dir else {
+            // No data dir and no override -- an ephemeral token.
+            return Ok(auth::generate_token().into_bytes());
+        };
 
-            // 3. Generate new token and write to file
-            let token = auth::generate_token();
-            if let Err(e) = write_token_file(&path, &token) {
-                tracing::warn!(
-                    file = %path.display(),
-                    err = %e,
-                    "failed to write generated token file"
-                );
-            } else {
-                tracing::info!(file = %path.display(), "generated new API token file");
-            }
-            return Ok(token);
+        let path = dir.join(filename);
+        // go ignores the read error here: no token, so one is generated.
+        let contents = std::fs::read(&path).unwrap_or_default();
+        let line = contents.split(|&b| b == b'\n').next().unwrap_or_default();
+        if !line.is_empty() {
+            validate_token(line)?;
+            tracing::info!(file = %path.display(), "loaded API token from file");
+            return Ok(line.to_vec());
         }
 
-        // No data dir and no override -- generate an ephemeral token
-        Ok(auth::generate_token())
+        let token = auth::generate_token();
+        write_token_file(&path, &token)
+            .map_err(|e| std::io::Error::new(e.kind(), format!("open {}: {e}", path.display())))?;
+        tracing::info!(file = %path.display(), "generated new API token file");
+        Ok(token.into_bytes())
+    }
+
+    /// The public and the admin token. As go, `algod.token` is neither read
+    /// nor generated when `DisableAPIAuth` is set.
+    fn resolve_tokens(&self) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+        let data_dir = self.config.data_dir.as_deref();
+        let prefixed = |prefix: &'static str| {
+            move |e: std::io::Error| std::io::Error::new(e.kind(), format!("{prefix}: {e}"))
+        };
+        let api_token = if self.config.disable_api_auth {
+            Vec::new()
+        } else {
+            Self::resolve_token(data_dir, self.config.api_token.as_deref(), TOKEN_FILE)
+                .map_err(prefixed("API token error"))?
+        };
+        let admin_token = Self::resolve_token(
+            data_dir,
+            self.config.admin_token.as_deref(),
+            ADMIN_TOKEN_FILE,
+        )
+        .map_err(prefixed("Admin API token error"))?;
+        Ok((api_token, admin_token))
     }
 
     /// Write the `algod.net` file containing the bound address.
@@ -290,17 +315,7 @@ impl ApiServer {
         node: Arc<N>,
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> Result<(SocketAddr, JoinHandle<()>), std::io::Error> {
-        // Resolve tokens
-        let api_token = Self::resolve_token(
-            self.config.data_dir.as_deref(),
-            self.config.api_token.as_deref(),
-            TOKEN_FILE,
-        )?;
-        let admin_token = Self::resolve_token(
-            self.config.data_dir.as_deref(),
-            self.config.admin_token.as_deref(),
-            ADMIN_TOKEN_FILE,
-        )?;
+        let (api_token, admin_token) = self.resolve_tokens()?;
 
         let tokens = TokenConfig {
             api_token,
@@ -461,6 +476,99 @@ async fn connection_hard_limit_guard(
 
 #[cfg(test)]
 mod tests {
+    /// `tests/fixtures/api_token/cases.jsonl` is what go's
+    /// `ValidateOrGenerateAPIToken` does (`tools/api-token-oracle`).
+    #[cfg(unix)]
+    #[test]
+    fn token_files_are_loaded_as_go_does() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let cases = include_str!("../tests/fixtures/api_token/cases.jsonl");
+        for line in cases.lines() {
+            let case: serde_json::Value = serde_json::from_str(line).unwrap();
+            let name = case["name"].as_str().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(TOKEN_FILE);
+            if let Some(file) = case["file"].as_str() {
+                std::fs::write(&path, hex::decode(file).unwrap()).unwrap();
+            }
+            if case["path_is_dir"].as_bool().unwrap() {
+                std::fs::create_dir(&path).unwrap();
+            }
+            let mode = |m| std::fs::Permissions::from_mode(m);
+            if case["read_only_dir"].as_bool().unwrap() {
+                std::fs::set_permissions(dir.path(), mode(0o500)).unwrap();
+            }
+
+            let got = ApiServer::resolve_token(Some(dir.path()), None, TOKEN_FILE);
+            std::fs::set_permissions(dir.path(), mode(0o700)).unwrap();
+
+            let want = case["error"].as_str().unwrap();
+            if !want.is_empty() {
+                let got = got.expect_err(name).to_string().to_lowercase();
+                // go and Rust word an OS error alike after the last colon.
+                let tail = want.rsplit(": ").next().unwrap().to_lowercase();
+                assert!(got.contains(&tail), "{name}: {got} / {want}");
+                continue;
+            }
+            let got = got.unwrap_or_else(|e| panic!("{name}: {e}"));
+            if case["generated"].as_bool().unwrap() {
+                assert_eq!(got.len(), 64, "{name}");
+                assert_eq!(std::fs::read(&path).unwrap(), got, "{name}");
+            } else {
+                assert_eq!(hex::encode(got), case["token"].as_str().unwrap(), "{name}");
+            }
+        }
+    }
+
+    fn config(data_dir: Option<std::path::PathBuf>, disable_api_auth: bool) -> ApiServerConfig {
+        ApiServerConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir,
+            api_token: None,
+            admin_token: None,
+            disable_api_auth,
+            enable_private_network_access_header: false,
+            rest_read_timeout_seconds: 1,
+            rest_write_timeout_seconds: 1,
+            rest_connections_soft_limit: 1,
+            rest_connections_hard_limit: 1,
+        }
+    }
+
+    #[test]
+    fn disabled_auth_leaves_the_public_token_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(TOKEN_FILE), "short").unwrap();
+        let disabled = config(Some(dir.path().to_path_buf()), true);
+        let (api, admin) = ApiServer::new(disabled).resolve_tokens().unwrap();
+        assert!(api.is_empty());
+        assert_eq!(admin.len(), 64);
+
+        let enabled = config(Some(dir.path().to_path_buf()), false);
+        let e = ApiServer::new(enabled)
+            .resolve_tokens()
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            e,
+            "API token error: provided APIToken too short. Must be >= 64 characters"
+        );
+    }
+
+    #[test]
+    fn a_token_override_has_the_same_length_limits() {
+        for bad in ["", "short"] {
+            let mut config = config(None, true);
+            config.admin_token = Some(bad.to_string());
+            let e = ApiServer::new(config)
+                .resolve_tokens()
+                .unwrap_err()
+                .to_string();
+            assert!(e.starts_with("Admin API token error: "), "{bad:?}: {e}");
+        }
+    }
+
     use super::*;
     use std::io;
     use std::sync::{Arc, Mutex};

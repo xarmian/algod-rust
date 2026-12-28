@@ -48,11 +48,11 @@ use crate::source_header::source_header_layer;
 pub struct TokenConfig {
     /// The public API token (from `algod.token`).
     /// Required for standard v2 endpoints.
-    pub api_token: String,
+    pub api_token: Vec<u8>,
 
     /// The admin API token (from `algod.admin.token`).
     /// Required for admin-only endpoints (shutdown, catchup management, etc.).
-    pub admin_token: String,
+    pub admin_token: Vec<u8>,
 
     /// Whether the Experimental API is enabled.
     ///

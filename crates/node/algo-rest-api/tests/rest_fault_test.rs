@@ -1203,8 +1203,8 @@ async fn every_route_answers_as_go_does_when_the_node_fails() {
                 },
             };
             let tokens = TokenConfig {
-                api_token: api_token.clone(),
-                admin_token: admin_token.clone(),
+                api_token: api_token.clone().into_bytes(),
+                admin_token: admin_token.clone().into_bytes(),
                 enable_experimental_api: node.enable_experimental_api(),
                 disable_api_auth: false,
                 enable_private_network_access_header: false,

@@ -1323,8 +1323,8 @@ impl TestServer {
         let disable_api_auth = node.disable_api_auth;
 
         let tokens = TokenConfig {
-            api_token: api_token.clone(),
-            admin_token: admin_token.clone(),
+            api_token: api_token.clone().into_bytes(),
+            admin_token: admin_token.clone().into_bytes(),
             enable_experimental_api,
             disable_api_auth,
             enable_private_network_access_header: false,
@@ -11711,8 +11711,8 @@ async fn oneshot_request(
     use tower::ServiceExt;
 
     let tokens = TokenConfig {
-        api_token: generate_token(),
-        admin_token: generate_token(),
+        api_token: generate_token().into_bytes(),
+        admin_token: generate_token().into_bytes(),
         enable_experimental_api: node.enable_experimental_api,
         disable_api_auth: node.disable_api_auth,
         enable_private_network_access_header: false,
@@ -12000,8 +12000,8 @@ async fn raw_submit_responses_match_go() {
     let router = build_router(
         Arc::new(node),
         TokenConfig {
-            api_token: generate_token(),
-            admin_token: generate_token(),
+            api_token: generate_token().into_bytes(),
+            admin_token: generate_token().into_bytes(),
             enable_experimental_api: true,
             disable_api_auth: true,
             enable_private_network_access_header: false,

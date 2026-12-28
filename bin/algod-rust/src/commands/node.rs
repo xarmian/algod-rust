@@ -682,7 +682,7 @@ async fn run_start(
     let (bound_addr, join_handle) = ApiServer::new(api_config)
         .serve(node, shutdown_future)
         .await
-        .map_err(|e| anyhow::anyhow!("binding REST API listener: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("starting the REST API: {e}"))?;
     info!(
         address = %bound_addr,
         data_dir = %data_dir.display(),

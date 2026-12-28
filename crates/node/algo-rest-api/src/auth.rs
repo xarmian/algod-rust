@@ -71,7 +71,7 @@ const INVALID_TOKEN_MESSAGE: &str = "Invalid API Token";
 /// routes with `[adminToken]` only
 /// (`daemon/algod/api/server/router.go:83,96`).
 pub async fn require_token(
-    axum::extract::State(accepted_tokens): axum::extract::State<Vec<String>>,
+    axum::extract::State(accepted_tokens): axum::extract::State<Vec<Vec<u8>>>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -88,7 +88,7 @@ pub async fn require_token(
 }
 
 /// Whether the request carries one of `accepted`.
-fn has_token(headers: &HeaderMap, accepted: &[String]) -> bool {
+fn has_token(headers: &HeaderMap, accepted: &[Vec<u8>]) -> bool {
     // Only an absent or an empty header makes the next one count, as in go.
     let header = |name| headers.get(name).map_or(&b""[..], |v| v.as_bytes());
     let mut provided = header(API_TOKEN_HEADER);
@@ -107,7 +107,7 @@ fn has_token(headers: &HeaderMap, accepted: &[String]) -> bool {
     // already handles unequal lengths in constant time.
     let mut matched = subtle::Choice::from(0u8);
     for token in accepted {
-        matched |= provided.ct_eq(token.as_bytes());
+        matched |= provided.ct_eq(token);
     }
     matched.into()
 }
@@ -150,7 +150,7 @@ mod tests {
         use axum::body::{to_bytes, Body};
         use tower::ServiceExt;
 
-        let tokens = vec!["token1".to_string(), "token2".to_string()];
+        let tokens = vec![b"token1".to_vec(), b"token2".to_vec()];
         let app = axum::Router::new()
             .route("/", axum::routing::any(|| async { "in" }))
             .layer(axum::middleware::from_fn_with_state(tokens, require_token));
