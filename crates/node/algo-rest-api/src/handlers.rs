@@ -1932,8 +1932,8 @@ pub async fn get_light_block_header_proof<N: NodeInterface>(
     // handlers.go`'s `GetLightBlockHeaderProof`) -- see issue #1079 /
     // `TestStateproofTransactionForRoundTimeouts`. A node shutdown is
     // handled inside the scan itself via `NodeInterface::shutdown_signal`
-    // (also surfaced as `NodeError::Timeout`), matching go's `ErrShutdown`/
-    // `ErrTimeout` both being distinct from the 404 "no state proof found"
+    // (a `NodeError::Internal`), as go's `ErrShutdown`; `ErrTimeout` is
+    // `NodeError::Timeout`. Both are distinct from the 404 "no state proof found"
     // case.
     let (first_attested_round, last_attested_round) = match tokio::time::timeout(
         Duration::from_secs(60),
@@ -1943,22 +1943,9 @@ pub async fn get_light_block_header_proof<N: NodeInterface>(
     {
         Ok(Ok(range)) => range,
         Ok(Err(NodeError::NotFound(msg))) => return error::not_found(msg),
-        // State proof tracking isn't implemented yet (issue #462), so
-        // the default `NodeInterface::get_state_proof_transaction_for_round`
-        // always returns `NotImplemented`. From this endpoint's
-        // perspective that's indistinguishable from go's own "no state
-        // proof covers this round" 404 (the only case currently
-        // verifiable — no state proofs exist yet on a fresh localnet
-        // either way) -- surfacing a 500 here would be a real,
-        // avoidable conformance mismatch. Once state proof tracking is
-        // implemented, `NotImplemented` will simply stop being
-        // returned and this arm becomes unreachable in practice.
-        Ok(Err(NodeError::NotImplemented(_))) => {
-            return error::not_found("no state proof covers the given round")
-        }
         Ok(Err(NodeError::Timeout(msg))) => return error::timeout(msg),
         Ok(Err(e)) => return error::internal_error(e.to_string()),
-        Err(_elapsed) => return error::timeout("operation timed out"),
+        Err(_elapsed) => return error::timeout("timed out on request"),
     };
 
     let state_proof_interval = last_attested_round
@@ -2306,7 +2293,7 @@ pub async fn get_state_proof<N: NodeInterface>(
             NodeError::NotImplemented(_) => error::not_found("no state proof for that round"),
             e => error::internal_error(e.to_string()),
         },
-        Err(_elapsed) => error::timeout("operation timed out"),
+        Err(_elapsed) => error::timeout("timed out on request"),
     }
 }
 
