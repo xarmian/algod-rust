@@ -211,6 +211,16 @@ func (o *asmOracle) asmRows() {
 	for _, s := range extraSources {
 		o.source(s, 1, 2, 3, 13, latest)
 	}
+	// The pseudo ops, which take their form from the number of immediates.
+	for _, n := range []string{"txn", "gtxn", "gtxns", "itxn", "gitxn", "extract", "replace"} {
+		for _, args := range []string{"", "0", "Sender", "Fee 0", "0 Sender", "ApplicationArgs", "0 ApplicationArgs", "Sender 1 2", "0 Sender 1 2", "0 0 Sender 1", "Sender Sender", "0 1 2 3 4", "ApplicationArgs x", "x ApplicationArgs 0"} {
+			o.source(strings.TrimSpace(n+" "+args), all...)
+		}
+	}
+	for _, name := range []string{"AppProgramBytes", "AppGlobalNumUint", "AppSizeSponsor", "AppVersion", "AppForeignBoxReads", "AppFamilyBoxAccess", "AppUpdatable", "nope"} {
+		o.source("int 1; app_params_set "+name, all...)
+	}
+
 	many := func(line string, n int) string { return strings.TrimSuffix(strings.Repeat(line+"; ", n), "; ") }
 	var ints, blobs []string
 	for i := range 300 {
