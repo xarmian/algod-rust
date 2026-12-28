@@ -101,6 +101,46 @@ fn write_with_mode(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
     }
 }
 
+/// The text go's `os.ReadFile` / `os.WriteFile` gives the same failure:
+/// `<op> <path>: <errno, in lower case>`.
+pub fn go_fs_error(path: &Path, error: &std::io::Error) -> String {
+    // go opens a directory and fails on the read; a write fails on the open.
+    let op = match (error.kind(), error.raw_os_error()) {
+        (std::io::ErrorKind::IsADirectory, _) => "read",
+        _ => "open",
+    };
+    go_file_error(op, path, error)
+}
+
+/// [`go_fs_error`] for a write, which fails on the open.
+pub fn go_write_error(path: &Path, error: &std::io::Error) -> String {
+    go_file_error("open", path, error)
+}
+
+fn go_file_error(op: &str, path: &Path, error: &std::io::Error) -> String {
+    let text = error.to_string();
+    let errno = text.split(" (os error").next().unwrap_or(&text);
+    format!("{op} {}: {}", path.display(), errno.to_lowercase())
+}
+
+/// go's `loadKeyfile` (`common.go`): the file is exactly the seed.
+pub fn load_keyfile(path: &Path) -> Result<Seed, String> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        format!(
+            "Cannot read key seed from {}: {}",
+            path.display(),
+            go_fs_error(path, &e)
+        )
+    })?;
+    Seed::try_from(bytes.as_slice()).map_err(|_| {
+        format!(
+            "Key file {} is {} bytes, expected a 32-byte Ed25519 seed",
+            path.display(),
+            bytes.len()
+        )
+    })
+}
+
 /// go's `basics.UnmarshalChecksumAddress`, with its error texts.
 pub fn parse_address(text: &str) -> Result<algo_types::Address, String> {
     let bytes = algo_avm::assembler::unmarshal_checksum_address(text)?;
