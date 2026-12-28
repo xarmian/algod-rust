@@ -132,7 +132,7 @@ pub fn persist_new_parent(db: &mut ErasableDb, new_parent: Address) -> Result<()
 }
 
 /// The canonical encoding of a `crypto.VRFSecrets`: `{PK: bin32, SK: bin64}`.
-fn encode_vrf_blob(vrf: &VrfKeypair) -> Vec<u8> {
+pub(super) fn encode_vrf_blob(vrf: &VrfKeypair) -> Vec<u8> {
     let mut buf = Vec::with_capacity(107);
     buf.push(0x82);
     buf.extend_from_slice(&[0xa2, b'P', b'K', 0xc4, 0x20]);

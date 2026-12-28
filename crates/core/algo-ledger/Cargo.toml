@@ -33,6 +33,7 @@ tracing = { workspace = true }
 crossbeam-channel = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
+zeroize = { workspace = true }
 thiserror = { workspace = true }
 snap = { workspace = true }
 tar = { workspace = true }

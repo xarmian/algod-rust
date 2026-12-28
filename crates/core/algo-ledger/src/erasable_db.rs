@@ -68,7 +68,7 @@ pub struct ErasableDb {
     /// go's `eraseWALAfterOverwrite` (tests only): runs inside
     /// [`ErasableDb::erase_wal`] once the log has been overwritten and before
     /// it is truncated.
-    erase_wal_after_overwrite: Option<Box<dyn FnMut() + Send>>,
+    erase_wal_after_overwrite: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
 /// Errors from opening or operating an [`ErasableDb`].
@@ -191,7 +191,7 @@ impl ErasableDb {
             conn,
             path,
             read_only: flags.contains(OpenFlags::SQLITE_OPEN_READ_ONLY),
-            erase_wal_after_overwrite: None,
+            erase_wal_after_overwrite: Default::default(),
         })
     }
 
@@ -216,7 +216,10 @@ impl ErasableDb {
     /// tell overwriting from). `None` removes it.
     #[doc(hidden)]
     pub fn set_erase_wal_hook(&mut self, hook: Option<Box<dyn FnMut() + Send>>) {
-        self.erase_wal_after_overwrite = hook;
+        *self
+            .erase_wal_after_overwrite
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
     }
 
     /// go's `walCheckpoint`: `PRAGMA wal_checkpoint(<mode>)` and its result,
@@ -266,7 +269,7 @@ impl ErasableDb {
     /// other process, from its last write transaction until this returns;
     /// before truncating, it checks that the log holds exactly the zero pages
     /// it wrote and refuses to truncate otherwise.
-    pub fn erase_wal(&mut self, all: bool) -> Result<(), Error> {
+    pub fn erase_wal(&self, all: bool) -> Result<(), Error> {
         if self.read_only {
             return Ok(());
         }
@@ -295,7 +298,12 @@ impl ErasableDb {
         let chunks = self
             .overwrite_wal(&info)
             .map_err(|e| Error::EraseWal(format!("EraseWAL: writing zero pages: {e}")))?;
-        if let Some(hook) = self.erase_wal_after_overwrite.as_mut() {
+        if let Some(hook) = self
+            .erase_wal_after_overwrite
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
             hook(); // tests: inspect the log before it is truncated
         }
 
@@ -685,7 +693,7 @@ mod wal_erase_tests {
         fn new() -> Fixture {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("erase.sqlite");
-            let mut db = ErasableDb::open(&path).unwrap();
+            let db = ErasableDb::open(&path).unwrap();
             db.conn()
                 .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB)")
                 .unwrap();
@@ -751,7 +759,7 @@ mod wal_erase_tests {
     /// go `TestEraseWAL`.
     #[test]
     fn erase_wal() {
-        let mut f = Fixture::new();
+        let f = Fixture::new();
 
         // one transaction in the log: its frames are the current page images,
         // so a routine erase leaves them alone
@@ -822,7 +830,7 @@ mod wal_erase_tests {
     /// database grows by at most a chunk of free pages.
     #[test]
     fn erase_wal_large_log() {
-        let mut f = Fixture::new();
+        let f = Fixture::new();
 
         // ~3 MB in one transaction, about three chunks of log
         let mut blobs = Vec::new();
@@ -860,7 +868,7 @@ mod wal_erase_tests {
     /// a routine erase has anything to do.
     #[test]
     fn erase_wal_log_accounting() {
-        let mut f = Fixture::new();
+        let f = Fixture::new();
         let wal_path = wal_path_of(&f.path);
 
         // two transactions since the log was last restarted
@@ -981,7 +989,7 @@ mod wal_erase_tests {
     /// transaction deleted afterwards.
     #[test]
     fn erase_wal_spilled_frames() {
-        let mut f = Fixture::new();
+        let f = Fixture::new();
         let first = f.insert(200); // ~15 leaf pages
         f.db.erase_wal(true).unwrap();
 
@@ -1018,7 +1026,7 @@ mod wal_erase_tests {
     /// rather than fail.
     #[test]
     fn erase_wal_deferred_under_reader() {
-        let mut f = Fixture::new();
+        let f = Fixture::new();
         let first = f.insert(40);
         f.exec("DELETE FROM t WHERE id=?1", Some(1));
 

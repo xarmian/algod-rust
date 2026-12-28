@@ -36,9 +36,11 @@ pub mod install;
 pub mod persist;
 pub mod registration_txn;
 pub mod restore;
+mod schema;
 mod state_proof_keys;
 pub mod stateproof_persist;
 pub mod store;
+mod voting_rows;
 
 pub use equivocation::AntiEquivocationTracker;
 pub use fill::{
@@ -378,7 +380,7 @@ pub struct ParticipationRecord {
     pub vrf_public_key: Option<VrfPubkey>,
     /// OTS master public key (the `OneTimeSignatureVerifier`, 32 bytes).
     ///
-    /// Extracted from the voting blob (column 12) when available.
+    /// Taken from the stored voting header; zero for a record stored without one.
     /// This is the ed25519 verifier used for one-time signature verification.
     pub vote_id: Option<[u8; 32]>,
     /// State proof verifier (commitment + key lifetime).
@@ -488,19 +490,19 @@ pub fn delete_old_key_material(
         let key_dilution =
             algo_agreement::effective_key_dilution(record.key_dilution, default_key_dilution);
 
-        // Snapshot state before trimming.
-        let old_first_batch = participation.voting.first_batch();
-        let old_first_offset = participation.voting.first_offset();
+        // The whole header: using up the last batch moves neither cursor,
+        // only the counts.
+        let before = participation.voting.header();
 
         // Trim old key material from the voting secrets.
+        // go's `DeleteExpired`: agreement needs a key for round r+1, so the
+        // one of the latest round goes too.
         participation
             .voting
-            .delete_before(current_round.0, key_dilution);
+            .delete_before(current_round.0.saturating_add(1), key_dilution);
 
         // Only persist if something actually changed.
-        if participation.voting.first_batch() != old_first_batch
-            || participation.voting.first_offset() != old_first_offset
-        {
+        if participation.voting.header() != before {
             store.update_voting_secrets(&record.participation_id, &participation.voting)?;
             trimmed += 1;
         }

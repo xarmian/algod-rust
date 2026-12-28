@@ -1,0 +1,66 @@
+# Copyright (C) 2026 Algod DAO
+# SPDX-License-Identifier: MIT
+#
+# The participation registry is go's (issue #2909): go writes fresh
+# registries that the Rust tests read, and reads the ones Rust wrote,
+# converted and upgraded.
+name: Participation Registry Parity
+
+on:
+  pull_request:
+    paths:
+      - "tools/partregistry-oracle/**"
+      - "crates/core/algo-ledger/src/participation/**"
+      - "crates/core/algo-ledger/src/erasable_db.rs"
+      - "crates/core/algo-ledger/tests/partregistry_go_parity_test.rs"
+      - "crates/core/algo-consensus-crypto/src/onetimesig*"
+      - "crates/core/algo-consensus-crypto/src/onetimesig/**"
+      - ".github/workflows/partregistry-parity.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: partregistry-parity-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GO_ALGORAND_REV: "v5.1.2-stable"
+
+jobs:
+  go-oracle:
+    name: go-vs-Rust participation registry
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Go toolchain
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build go-algorand's libsodium fork and the oracle
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake libtool build-essential
+          go_dir="$(dirname "$GITHUB_WORKSPACE")/go-algorand"
+          git clone --depth 1 --branch "$GO_ALGORAND_REV" \
+            https://github.com/algorand/go-algorand.git "$go_dir"
+          cd "$go_dir"
+          make libsodium
+          mkdir -p cmd/partregistry-oracle
+          cp "$GITHUB_WORKSPACE/tools/partregistry-oracle/main.go" cmd/partregistry-oracle/
+          go build -o "$RUNNER_TEMP/partregistry-oracle" ./cmd/partregistry-oracle
+
+      - name: go and Rust read each other's registries
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/partregistry-oracle" gen "$RUNNER_TEMP/fixtures"
+          PARTREGISTRY_ORACLE="$RUNNER_TEMP/partregistry-oracle" \
+            PARTREGISTRY_FIXTURES="$RUNNER_TEMP/fixtures" \
+            cargo test -p algo-ledger --test partregistry_go_parity_test -- --nocapture

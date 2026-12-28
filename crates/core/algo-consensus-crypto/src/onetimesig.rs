@@ -48,6 +48,9 @@ use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
 use rand::{Rng, RngExt};
 use zeroize::Zeroize;
 
+mod persist;
+pub use persist::{KeyedSubkey, VotingHeader};
+
 // ── Domain separation prefixes ─────────────────────────────────────────────
 
 /// Generate a random ed25519 signing key using the thread-local RNG.
