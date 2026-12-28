@@ -9106,7 +9106,7 @@ pub async fn run(
         let (bound_addr, join_handle) = api_server
             .serve(node, shutdown_future)
             .await
-            .map_err(|e| anyhow::anyhow!("failed to bind REST API listener: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("failed to start the REST API: {e}"))?;
         info!(address = %bound_addr, "REST API server bound");
         Some(join_handle)
     } else {
