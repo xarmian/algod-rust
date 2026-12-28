@@ -3454,21 +3454,13 @@ fn convert_participation_record(record: &ParticipationRecord) -> models::Partici
         vote_first_valid: record.first_valid.0,
         vote_last_valid: record.last_valid.0,
         vote_key_dilution: record.key_dilution,
-        selection_participation_key: Vec::new(),
-        vote_participation_key: Vec::new(),
+        selection_participation_key: record.vrf_public_key.0.to_vec(),
+        vote_participation_key: record.vote_id.to_vec(),
         state_proof_key: None,
     };
 
     if let Some(ref verifier) = record.state_proof_verifier {
         key.state_proof_key = Some(verifier.commitment.to_vec());
-    }
-
-    if let Some(ref vote_id) = record.vote_id {
-        key.vote_participation_key = vote_id.to_vec();
-    }
-
-    if let Some(ref vrf) = record.vrf_public_key {
-        key.selection_participation_key = vrf.0.to_vec();
     }
 
     // Effective first/last logic matches Go exactly:

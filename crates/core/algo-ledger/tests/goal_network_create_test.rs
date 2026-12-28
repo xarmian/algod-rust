@@ -257,12 +257,12 @@ fn goal_partkey_installs_into_the_registry() {
     assert_eq!(rec.last_valid.0, GOAL_LAST_VALID);
     assert_eq!(rec.key_dilution, GOAL_KEY_DILUTION);
     assert_eq!(
-        rec.vote_id.expect("vote_id").to_vec(),
+        rec.vote_id.to_vec(),
         b64(WALLET1_VOTE_B64),
         "registry lost the OTS verifier — the key would be filtered out of consensus"
     );
     assert_eq!(
-        rec.vrf_public_key.expect("vrf key").0.to_vec(),
+        rec.vrf_public_key.0.to_vec(),
         b64(WALLET1_SEL_B64),
         "registry lost the VRF key — sortition would be impossible"
     );

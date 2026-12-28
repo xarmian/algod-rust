@@ -101,8 +101,8 @@ impl From<&LedgerParticipationRecord> for AgreementParticipationRecord {
     fn from(rec: &LedgerParticipationRecord) -> Self {
         AgreementParticipationRecord {
             address: rec.account,
-            vote_id: rec.vote_id.unwrap_or([0u8; 32]),
-            selection_id: rec.vrf_public_key.map(|pk| pk.0).unwrap_or([0u8; 32]),
+            vote_id: rec.vote_id,
+            selection_id: rec.vrf_public_key.0,
             vote_first_valid: rec.first_valid,
             vote_last_valid: rec.last_valid,
             vote_key_dilution: rec.key_dilution,
@@ -160,31 +160,6 @@ impl AgreementKeyManager for AgreementKeyManagerBridge {
             }
         };
 
-        // Drop records with no usable key material up front -- these would
-        // produce invalid votes and have nothing to compare against on-chain
-        // data anyway. Not part of go's `VotingKeys` (whose `Participation`
-        // records always carry both keys locally); this is algod-rust's own
-        // defensive filter.
-        let candidates: Vec<&LedgerParticipationRecord> = records
-            .iter()
-            .filter(|rec| {
-                if rec.vote_id.is_none() || rec.vrf_public_key.is_none() {
-                    tracing::warn!(
-                        account = %rec.account,
-                        participation_id = %rec.participation_id,
-                        vote_id_present = rec.vote_id.is_some(),
-                        vrf_key_present = rec.vrf_public_key.is_some(),
-                        round = %voting_round,
-                        "filtering out participation record with missing vote_id or VRF key — \
-                         it would produce invalid votes"
-                    );
-                    false
-                } else {
-                    true
-                }
-            })
-            .collect();
-
         // Port of go's `AlgorandFullNode.VotingKeys` (`node/node.go`):
         // for each candidate key, look up the account's real on-chain
         // `OnlineAccountData` (go's `LookupAgreement`, cached per account
@@ -199,7 +174,7 @@ impl AgreementKeyManager for AgreementKeyManagerBridge {
         let mut mismatching_accounts: HashMap<Address, u32> = HashMap::new();
         let mut participations = Vec::new();
 
-        for rec in candidates {
+        for rec in &records {
             let acct_data = if let Some(d) = accounts_data.get(&rec.account) {
                 d.clone()
             } else {
@@ -228,18 +203,11 @@ impl AgreementKeyManager for AgreementKeyManagerBridge {
                 acct_data.micro_algos,
             );
 
-            // Presence already verified by the candidate filter above.
-            let vote_id = rec.vote_id.expect("candidate filter guarantees vote_id");
-            let selection_id = rec
-                .vrf_public_key
-                .expect("candidate filter guarantees vrf_public_key")
-                .0;
-
-            if acct_data.vote_id != vote_id {
+            if acct_data.vote_id != rec.vote_id {
                 mismatching_accounts.insert(rec.account, flags | BIT_MISMATCHING_VOTING_KEY);
                 continue;
             }
-            if acct_data.selection_id != selection_id {
+            if acct_data.selection_id != rec.vrf_public_key.0 {
                 mismatching_accounts.insert(rec.account, flags | BIT_MISMATCHING_SELECTION_KEY);
                 continue;
             }
@@ -321,8 +289,8 @@ impl AgreementKeyManager for AgreementKeyManagerBridge {
             .ok()?;
         let record = records.iter().find(|r| {
             r.account == record.address
-                && r.vote_id == Some(record.vote_id)
-                && r.vrf_public_key.map(|pk| pk.0) == Some(record.selection_id)
+                && r.vote_id == record.vote_id
+                && r.vrf_public_key.0 == record.selection_id
         })?;
         match self
             .store
@@ -841,8 +809,8 @@ mod tests {
             last_state_proof: Round(0),
             effective_first: Round(0),
             effective_last: Round(0),
-            vrf_public_key: Some(VrfPubkey([3u8; 32])),
-            vote_id: Some([4u8; 32]),
+            vrf_public_key: VrfPubkey([3u8; 32]),
+            vote_id: [4u8; 32],
             state_proof_verifier: None,
         };
 
@@ -869,8 +837,8 @@ mod tests {
             last_state_proof: Round(0),
             effective_first: Round(0),
             effective_last: Round(0),
-            vrf_public_key: None,
-            vote_id: None,
+            vrf_public_key: VrfPubkey([0; 32]),
+            vote_id: [0; 32],
             state_proof_verifier: None,
         };
 

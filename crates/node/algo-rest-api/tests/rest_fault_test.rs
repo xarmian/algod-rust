@@ -520,8 +520,8 @@ impl NodeInterface for FaultNode {
             last_state_proof: Round(0),
             effective_first: Round(0),
             effective_last: Round(0),
-            vrf_public_key: None,
-            vote_id: None,
+            vrf_public_key: algo_consensus_crypto::VrfPubkey([0; 32]),
+            vote_id: [0; 32],
             state_proof_verifier: None,
         })
     }

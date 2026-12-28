@@ -1148,8 +1148,8 @@ impl NodeInterface for MockNode {
             last_state_proof: Round(0),
             effective_first: Round(0),
             effective_last: Round(0),
-            vrf_public_key: None,
-            vote_id: None,
+            vrf_public_key: algo_consensus_crypto::VrfPubkey([0; 32]),
+            vote_id: [0; 32],
             state_proof_verifier: None,
         })
     }
@@ -9722,8 +9722,8 @@ fn mock_participation_record() -> ParticipationRecord {
         last_state_proof: Round(30),
         effective_first: Round(100),
         effective_last: Round(200),
-        vrf_public_key: None,
-        vote_id: Some([0xBB; 32]),
+        vrf_public_key: algo_consensus_crypto::VrfPubkey([0; 32]),
+        vote_id: [0xBB; 32],
         state_proof_verifier: None,
     }
 }

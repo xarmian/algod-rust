@@ -376,13 +376,13 @@ pub struct ParticipationRecord {
     pub effective_first: Round,
     /// Effective last valid round.
     pub effective_last: Round,
-    /// VRF public key (if available).
-    pub vrf_public_key: Option<VrfPubkey>,
+    /// VRF public key; zero for a record stored without one, as in go.
+    pub vrf_public_key: VrfPubkey,
     /// OTS master public key (the `OneTimeSignatureVerifier`, 32 bytes).
     ///
     /// Taken from the stored voting header; zero for a record stored without one.
     /// This is the ed25519 verifier used for one-time signature verification.
-    pub vote_id: Option<[u8; 32]>,
+    pub vote_id: [u8; 32],
     /// State proof verifier (commitment + key lifetime).
     ///
     /// Decoded from the `SignerContext` stored in the Keysets table.
@@ -402,8 +402,8 @@ impl ParticipationRecord {
             && self.last_state_proof.0 == 0
             && self.effective_first.0 == 0
             && self.effective_last.0 == 0
-            && self.vrf_public_key.is_none()
-            && self.vote_id.is_none()
+            && self.vrf_public_key.0 == [0; 32]
+            && self.vote_id == [0; 32]
             && self.state_proof_verifier.is_none()
     }
 
@@ -744,8 +744,8 @@ mod tests {
             last_state_proof: Round(0),
             effective_first: Round(0),
             effective_last: Round(0),
-            vrf_public_key: None,
-            vote_id: None,
+            vrf_public_key: VrfPubkey([0; 32]),
+            vote_id: [0; 32],
             state_proof_verifier: None,
         };
         assert!(record.is_zero());
@@ -764,8 +764,8 @@ mod tests {
             last_state_proof: Round(0),
             effective_first: Round(0),
             effective_last: Round(0),
-            vrf_public_key: None,
-            vote_id: None,
+            vrf_public_key: VrfPubkey([0; 32]),
+            vote_id: [0; 32],
             state_proof_verifier: None,
         };
         assert!(!record.is_zero());

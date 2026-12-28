@@ -7832,25 +7832,6 @@ pub async fn run(
 
     if key_count == 0 {
         warn!("No participation keys found — node will not produce valid proposals or votes");
-    } else {
-        // Check whether loaded keys have the required VRF/vote secrets.
-        // Records missing vote_id or vrf_public_key will be filtered out by
-        // the key manager and won't contribute to consensus.
-        if let Ok(records) = part_store.get_all() {
-            let missing: Vec<_> = records
-                .iter()
-                .filter(|r| r.vote_id.is_none() || r.vrf_public_key.is_none())
-                .collect();
-            for rec in &missing {
-                warn!(
-                    account = %rec.account,
-                    participation_id = %rec.participation_id,
-                    vote_id_present = rec.vote_id.is_some(),
-                    vrf_key_present = rec.vrf_public_key.is_some(),
-                    "participation key is missing vote_id or VRF key — it will not produce valid consensus messages"
-                );
-            }
-        }
     }
 
     // A second connection to the same participation-key database, for the
@@ -12554,7 +12535,7 @@ mod tests {
         assert_eq!(rec.last_valid.0, 1500);
         assert_eq!(rec.key_dilution, 10_000);
         assert!(
-            rec.vote_id.is_some() && rec.vrf_public_key.is_some(),
+            rec.vote_id != [0; 32] && rec.vrf_public_key.0 != [0; 32],
             "a key missing vote_id or the VRF key is filtered out of consensus"
         );
 
