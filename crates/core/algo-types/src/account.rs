@@ -23,7 +23,9 @@ use std::fmt;
 
 use crate::{Address, AssetParams, StateSchema};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[repr(u8)]
 pub enum AccountStatus {
@@ -58,55 +60,91 @@ impl From<u8> for AccountStatus {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
+// The names and the omitted zero fields keep the pre-images that a node saves
+// with each block small (issue #2959).
+#[serde(default)]
 pub struct AccountData {
+    #[serde(rename = "a", skip_serializing_if = "is_default")]
     pub micro_algos: u64,
+    #[serde(rename = "b", skip_serializing_if = "is_default")]
     pub rewards_base: u64,
+    #[serde(rename = "c", skip_serializing_if = "is_default")]
     pub rewarded_micro_algos: u64,
+    #[serde(rename = "d", skip_serializing_if = "is_default")]
     pub status: AccountStatus,
+    #[serde(rename = "e", skip_serializing_if = "is_default")]
     pub vote_id: Option<[u8; 32]>,
+    #[serde(rename = "f", skip_serializing_if = "is_default")]
     pub selection_id: Option<[u8; 32]>,
+    #[serde(with = "crate::serde_bytes_array::serde_bytes_64_opt")]
+    #[serde(rename = "g", skip_serializing_if = "is_default")]
     pub state_proof_id: Option<[u8; 64]>,
+    #[serde(rename = "h", skip_serializing_if = "is_default")]
     pub vote_first_valid: u64,
+    #[serde(rename = "i", skip_serializing_if = "is_default")]
     pub vote_last_valid: u64,
+    #[serde(rename = "j", skip_serializing_if = "is_default")]
     pub vote_key_dilution: u64,
+    #[serde(rename = "k", skip_serializing_if = "is_default")]
     pub auth_addr: Option<Address>,
+    #[serde(rename = "l", skip_serializing_if = "is_default")]
     pub total_assets_opted_in: u64,
+    #[serde(rename = "m", skip_serializing_if = "is_default")]
     pub total_created_assets: u64,
+    #[serde(rename = "n", skip_serializing_if = "is_default")]
     pub total_apps_opted_in: u64,
+    #[serde(rename = "o", skip_serializing_if = "is_default")]
     pub total_created_apps: u64,
+    #[serde(rename = "p", skip_serializing_if = "is_default")]
     pub total_extra_app_pages: u32,
+    #[serde(rename = "q", skip_serializing_if = "is_default")]
     pub total_box_bytes: u64,
+    #[serde(rename = "r", skip_serializing_if = "is_default")]
     pub total_boxes: u64,
     /// Aggregate of all app schemas (global for created apps, local for opted-in apps).
     /// Used for min-balance computation without iterating per-app schemas.
+    #[serde(rename = "s", skip_serializing_if = "is_default")]
     pub total_app_schema: StateSchema,
     /// V40+ block payouts eligibility.
+    #[serde(rename = "t", skip_serializing_if = "is_default")]
     pub incentive_eligible: bool,
     /// Last round this account proposed a block.
+    #[serde(rename = "u", skip_serializing_if = "is_default")]
     pub last_proposed: u64,
     /// Last heartbeat round.
+    #[serde(rename = "v", skip_serializing_if = "is_default")]
     pub last_heartbeat: u64,
     /// Round at which this account was last modified (Go codec key "z").
+    #[serde(rename = "w", skip_serializing_if = "is_default")]
     pub update_round: u64,
 
     // --- Full resource maps (matching go-algorand basics.AccountData) ---
     /// Created asset parameters, keyed by asset index.
     /// Go codec tag: `"apar"`.
+    #[serde(rename = "x", skip_serializing_if = "is_default")]
     pub asset_params: BTreeMap<u64, AssetParams>,
 
     /// Asset holdings (opted-in assets), keyed by asset index.
     /// Go codec tag: `"asset"`.
+    #[serde(rename = "y", skip_serializing_if = "is_default")]
     pub assets: BTreeMap<u64, AssetHolding>,
 
     /// App local states (opted-in apps), keyed by app index.
     /// Go codec tag: `"appl"`.
+    #[serde(rename = "z", skip_serializing_if = "is_default")]
     pub app_local_states: BTreeMap<u64, AppLocalState>,
 
     /// Created application parameters, keyed by app index.
     /// Go codec tag: `"appp"`.
+    #[serde(rename = "A", skip_serializing_if = "is_default")]
     pub app_params: BTreeMap<u64, AppParams>,
+}
+
+/// Whether a field has its zero value, and can be left out.
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 impl AccountData {
@@ -135,32 +173,32 @@ impl AccountData {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 pub struct AssetHolding {
     pub amount: u64,
     pub frozen: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AssetParamsRecord {
     pub params: AssetParams,
     pub creator: Address,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum TealValue {
     Uint(u64),
     Bytes(Vec<u8>),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AppLocalState {
     pub schema: StateSchema,
     pub key_value: BTreeMap<Vec<u8>, TealValue>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AppParams {
     pub creator: Address,
     pub approval_program: Vec<u8>,

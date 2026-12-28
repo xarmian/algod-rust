@@ -435,6 +435,18 @@ impl<'a> CatchpointImporter<'a> {
             }
         };
 
+        // The saved pre-images are of the state that is replaced.
+        let has_undo_rounds = tx
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='undorounds'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()?;
+        if has_undo_rounds.is_some() {
+            tx.execute("DELETE FROM undorounds", [])?;
+        }
+
         for &live in LIVE_TABLE_NAMES.iter() {
             let exists: bool = tx
                 .query_row(

@@ -52,6 +52,11 @@ type step struct {
 	Ids map[string][]byte `json:"ids"`
 	// The delta of the latest round.
 	Delta []byte `json:"delta,omitempty"`
+	// The rounds that have a state delta.
+	Deltas []basics.Round `json:"deltas"`
+	// The first round whose accounts the ledger answers for, which simulate
+	// can start from.
+	Past basics.Round `json:"past"`
 }
 
 type node struct {
@@ -77,6 +82,17 @@ func (n *node) did(s step) {
 			s.Rounds[r] = append(s.Rounds[r], n.groups[d.Ids[0]])
 		}
 		slices.Sort(s.Rounds[r])
+	}
+	s.Deltas = []basics.Round{}
+	for r := range n.l.Latest() + 5 {
+		if _, err := n.l.GetStateDeltaForRound(r); err == nil {
+			s.Deltas = append(s.Deltas, r)
+		}
+	}
+	for s.Past = 0; s.Past < n.l.Latest(); s.Past++ {
+		if _, _, err := n.l.LookupWithoutRewards(s.Past, basics.Address{7}); err == nil {
+			break
+		}
 	}
 	for id := range n.groups {
 		d, err := crypto.DigestFromString(id)
@@ -224,6 +240,7 @@ func record(t *testing.T, out *json.Encoder, developer bool, lookback uint64) {
 		} else {
 			err = n.l.AddBlock(blk, cert)
 		}
+		n.l.WaitAccounts()
 		n.did(step{Op: op, Block: protocol.Encode(&blk), Error: errText(err)})
 	}
 	onNewBlock := func(vb ledgercore.ValidatedBlock) {

@@ -41,6 +41,7 @@ pub mod genesis;
 mod go_scan;
 pub mod heartbeat;
 pub mod heartbeat_builder;
+mod history;
 pub mod knock_index;
 pub mod lease;
 pub mod locked_base;

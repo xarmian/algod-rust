@@ -546,12 +546,20 @@ fn simulations_are_as_in_go() {
 fn past_rounds_are_simulated_as_in_go() {
     let rows = GzDecoder::new(&include_bytes!("fixtures/past_go.jsonl.gz")[..]);
     let mut ledgers: Vec<(SqliteLedger, Vec<GoGroup>)> = Vec::new();
+    let mut files = Vec::new();
     for row in BufReader::new(rows).lines().map(Result::unwrap) {
         if row.starts_with(r#"{"ledger""#) {
-            let mut empty = SqliteLedger::open_in_memory().unwrap();
-            empty.set_undo_window(32);
+            files.push(tempfile::tempdir().unwrap());
+            let path = files.last().unwrap().path().join("ledger");
+            let mut empty = SqliteLedger::open(&path).unwrap();
+            empty.open_history(32).unwrap();
+            empty.set_history_flush_interval(std::time::Duration::ZERO);
             let go = serde_json::from_str(&row).unwrap();
-            ledgers.push((seed_in(&go, empty).0, Vec::new()));
+            drop(seed_in(&go, empty));
+            // As after a restart of the node (issue #2959).
+            let mut again = SqliteLedger::open(&path).unwrap();
+            again.open_history(32).unwrap();
+            ledgers.push((again, Vec::new()));
         } else {
             let of = &mut ledgers.last_mut().unwrap().1;
             of.push(serde_json::from_str(&row).unwrap());

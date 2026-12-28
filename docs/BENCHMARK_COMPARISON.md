@@ -901,7 +901,8 @@ ran with. These differences remain, and they are part of what is measured:
   algod-rust's catchup checks it on non-devmode chains (#1803); the corpus is
   devmode, so it is skipped here too.
 - **`MaxAcctLookback`.** go keeps 4 rounds of deltas. algod-rust's delta
-  cache never goes below 320 rounds (`set_delta_cache_window`).
+  cache never goes below 320 rounds (`set_delta_cache_window`). (Since #2959 a node
+  keeps the deltas after go's `dbRound` instead.)
 - **Catchpoints.** Neither side writes catchpoint files: algod-rust needs a
   `CatchpointDir`, which the config leaves empty. go maintains its catchpoint
   trie on archival nodes, and algod-rust maintains its account trie.

@@ -42,9 +42,18 @@ impl Row {
 
     /// The ledger at its genesis.
     pub fn start(&self) -> SqliteLedger {
+        self.genesis_into(SqliteLedger::open_in_memory().unwrap())
+    }
+
+    /// The same ledger in files, for a node that is started again.
+    #[allow(dead_code)]
+    pub fn start_at(&self, path: &std::path::Path) -> SqliteLedger {
+        self.genesis_into(SqliteLedger::open(path).unwrap())
+    }
+
+    fn genesis_into(&self, mut l: SqliteLedger) -> SqliteLedger {
         let genesis = parse_genesis_json(&self.genesis).unwrap();
         let block = self.block();
-        let mut l = SqliteLedger::open_in_memory().unwrap();
         l.begin_block().unwrap();
         populate_store(&mut l, &genesis).unwrap();
         for addr in &self.eligible {
