@@ -144,9 +144,7 @@ pub fn find_and_build_heartbeats<L: LedgerStore>(
         // a stale/rotated-out local key must not heartbeat under someone
         // else's registration. Mirrors Go:
         // `acct.VoteID != pr.Voting.OneTimeSignatureVerifier`.
-        let Some(record_vote_id) = record.vote_id else {
-            continue;
-        };
+        let record_vote_id = record.vote_id;
 
         let account = store.get_account(&record.account).unwrap_or_default();
         let needed = needs_heartbeat(

@@ -1197,7 +1197,7 @@ impl ParticipationStore {
         // go lists a record stored without secrets with zero keys: its
         // cache hands out `Duplicate()` copies, which are never nil.
         let vrf_public_key =
-            Some(decode_vrf(raw_vrf.as_deref())?.map_or(VrfPubkey([0; 32]), |vrf| vrf.pk));
+            decode_vrf(raw_vrf.as_deref())?.map_or(VrfPubkey([0; 32]), |vrf| vrf.pk);
 
         let state_proof_verifier = match raw_state_proof {
             Some(ref blob) if !blob.is_empty() => {
@@ -1210,10 +1210,8 @@ impl ParticipationStore {
 
         // The OTS verifier (vote id) is in the voting header.
         let vote_id = match raw_header {
-            Some(ref blob) if !blob.is_empty() => {
-                Some(voting_rows::decode_header(Some(blob))?.verifier)
-            }
-            _ => Some([0; 32]),
+            Some(ref blob) if !blob.is_empty() => voting_rows::decode_header(Some(blob))?.verifier,
+            _ => [0; 32],
         };
 
         Ok(ParticipationRecord {
@@ -1372,7 +1370,7 @@ mod tests {
 
         // VRF public key should be reconstructed from seed.
         let expected_pk = VrfKeypair::from_seed([1u8; 32]).pk;
-        assert_eq!(record.vrf_public_key, Some(expected_pk));
+        assert_eq!(record.vrf_public_key, expected_pk);
     }
 
     #[test]

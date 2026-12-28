@@ -129,8 +129,8 @@ fn assert_records(store: &ParticipationStore, want: &Value) {
 
         // Stored without VRF and voting secrets: go lists zero keys.
         if go["voting"] == "gA==" {
-            assert_eq!(r.vote_id, Some([0; 32]), "{id}");
-            assert_eq!(r.vrf_public_key.unwrap().0, [0; 32], "{id}");
+            assert_eq!(r.vote_id, [0; 32], "{id}");
+            assert_eq!(r.vrf_public_key.0, [0; 32], "{id}");
             let part = store.get_for_round(&r.participation_id, r.first_valid);
             assert!(part.unwrap().is_none(), "{id}: nothing to sign with");
             continue;
@@ -141,7 +141,7 @@ fn assert_records(store: &ParticipationStore, want: &Value) {
             .unwrap()
             .unwrap_or_else(|| panic!("no secrets for {id}"));
         assert_eq!(b64(&part.voting.to_msgpack()), go["voting"], "{id} voting");
-        assert_eq!(r.vote_id, Some(part.voting.verifier()), "{id} vote id");
+        assert_eq!(r.vote_id, part.voting.verifier(), "{id} vote id");
         let vrf = [
             &[0x82, 0xa2, b'P', b'K', 0xc4, 32][..],
             &part.vrf.pk.0,
@@ -150,7 +150,7 @@ fn assert_records(store: &ParticipationStore, want: &Value) {
         ]
         .concat();
         assert_eq!(b64(&vrf), go["vrf"], "{id} vrf");
-        assert_eq!(r.vrf_public_key, Some(part.vrf.pk), "{id} vrf pk");
+        assert_eq!(r.vrf_public_key, part.vrf.pk, "{id} vrf pk");
 
         let verifier = r
             .state_proof_verifier
