@@ -73,8 +73,9 @@ pub fn run_with_io<O: Write, E: Write>(
         Err(e) => {
             let _ = writeln!(
                 stderr,
-                "Cannot read transactions from {}: {e}",
-                txfile.display()
+                "Cannot read transactions from {}: {}",
+                txfile.display(),
+                crate::common::go_fs_error(txfile, &e)
             );
             return ExitCode::from(1);
         }
@@ -95,14 +96,10 @@ pub fn run_with_io<O: Write, E: Write>(
 
         // Mirrors multisig.go:87-98: extract the existing msig preimage
         // (version, threshold, pks) and derive the msig address. If the
-        // input lacks an Msig field, fail with Go's wording.
-        let Some(existing_msig) = stxn.msig.as_ref() else {
-            let _ = writeln!(
-                stderr,
-                "Cannot generate multisig addr: input txn has no Msig preimage"
-            );
-            return ExitCode::from(1);
-        };
+        // input lacks an Msig field, the address check below fails.
+        // A transaction without one has go's zero preimage, which
+        // `MultisigAddrGen` refuses.
+        let existing_msig = stxn.msig.clone().unwrap_or_default();
         let version = existing_msig.version;
         let threshold = existing_msig.threshold;
         let pks: Vec<[u8; 32]> = existing_msig.subsigs.iter().map(|s| s.public_key).collect();
@@ -141,8 +138,9 @@ pub fn run_with_io<O: Write, E: Write>(
     if let Err(e) = write_with_mode_0600(outfile, &out_bytes) {
         let _ = writeln!(
             stderr,
-            "Cannot write signed transactions to {}: {e}",
-            outfile.display()
+            "Cannot write signed transactions to {}: {}",
+            outfile.display(),
+            crate::common::go_write_error(outfile, &e)
         );
         return ExitCode::from(1);
     }
