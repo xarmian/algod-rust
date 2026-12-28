@@ -33,11 +33,9 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::str::FromStr;
 
 use algo_codec::canonical_encode_signed_transaction;
 use algo_consensus_crypto::multisig::{multisig_addr_gen, multisig_preimage_from_pks};
-use algo_types::Address;
 
 use crate::cli::AppendAuthAddrArgs;
 use crate::commands::sign::decode_one_signed_txn;
@@ -138,7 +136,7 @@ pub fn run_with_io<O: Write, E: Write>(
 
     let mut pks: Vec<[u8; 32]> = Vec::with_capacity(params.len() - 1);
     for addr_str in &params[1..] {
-        let addr = match Address::from_str(addr_str) {
+        let addr = match crate::common::parse_address(addr_str) {
             Ok(a) => a,
             Err(e) => {
                 let _ = writeln!(stderr, "Cannot decode address: {e}");
@@ -202,6 +200,7 @@ pub fn run_with_io<O: Write, E: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use algo_types::Address;
     use algo_types::{Round, SignedTransaction, Transaction, TxnType};
     use ed25519_dalek::SigningKey;
     use tempfile::tempdir;

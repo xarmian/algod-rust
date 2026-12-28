@@ -101,6 +101,14 @@ fn write_with_mode(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
     }
 }
 
+/// go's `basics.UnmarshalChecksumAddress`, with its error texts.
+pub fn parse_address(text: &str) -> Result<algo_types::Address, String> {
+    let bytes = algo_avm::assembler::unmarshal_checksum_address(text)?;
+    let mut address = algo_types::Address([0u8; 32]);
+    address.0.copy_from_slice(&bytes);
+    Ok(address)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
