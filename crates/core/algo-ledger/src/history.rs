@@ -99,7 +99,7 @@ fn err(what: &str, e: impl std::fmt::Display) -> AlgoError {
 }
 
 pub(crate) fn save(conn: &Connection, undo: &RoundUndo) -> Result<(), AlgoError> {
-    let data = rmp_serde::to_vec_named(undo).map_err(|e| err("encode", e))?;
+    let data = algo_codec::to_vec_named_str_preserving(undo).map_err(|e| err("encode", e))?;
     conn.prepare_cached("INSERT OR REPLACE INTO undorounds(rnd, data) VALUES(?1, ?2)")
         .and_then(|mut s| s.execute(params![undo.round.0 as i64, data]))
         .map_err(|e| err("save", e))?;
