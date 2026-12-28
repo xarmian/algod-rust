@@ -484,6 +484,37 @@ func decodeEdgeBodies() []simulateRequestTextCase {
 		add(fmt.Sprintf("msgpack_c1_%02d", i), b)
 	}
 
+	// every msgpack width and type as the round, then as an unknown key's value
+	// (the walk for a nested 0xc1 must step over it to reach the next one)
+	z := func(n int, head ...byte) []byte { return cat(head, make([]byte, n)) }
+	widths := [][]byte{
+		{0x07}, {0xe0}, {0xc0}, {0xc2}, {0xc3},
+		{0xcc, 7}, {0xcd, 0, 7}, {0xce, 0, 0, 0, 7}, {0xcf, 0, 0, 0, 0, 0, 0, 0, 7},
+		{0xd0, 7}, {0xd1, 0, 7}, {0xd2, 0, 0, 0, 7}, {0xd3, 0, 0, 0, 0, 0, 0, 0, 7},
+		{0xd0, 0xff}, z(4, 0xca), z(8, 0xcb),
+		{0xa1, 'x'}, {0xd9, 1, 'x'}, {0xda, 0, 1, 'x'}, {0xdb, 0, 0, 0, 1, 'x'},
+		{0xc4, 1, 0xc1}, {0xc5, 0, 1, 0xc1}, {0xc6, 0, 0, 0, 1, 0xc1},
+		z(2, 0xd4), z(3, 0xd5), z(5, 0xd6), z(9, 0xd7), z(17, 0xd8),
+		z(2, 0xc7, 1), z(2, 0xc8, 0, 1), z(2, 0xc9, 0, 0, 0, 1),
+		{0x91, 0x01}, {0xdc, 0, 1, 0x01}, {0xdd, 0, 0, 0, 1, 0x01},
+		{0x81, 0xa1, 'k', 0x01}, {0xde, 0, 1, 0xa1, 'k', 0x01}, {0xdf, 0, 0, 0, 1, 0xa1, 'k', 0x01},
+	}
+	for i, w := range widths {
+		add(fmt.Sprintf("msgpack_width_round_%02d", i), topWith(str("round"), w))
+		add(fmt.Sprintf("msgpack_width_then_c1_%02d", i), arr(arr(grp(stx), grp(stx2)), w, c1))
+	}
+	// the same two groups under every width of the request's own containers
+	for i, b := range [][]byte{
+		cat([]byte{0xde, 0, 1}, str("txn-groups"), arr(grp(stx), grp(stx2))),
+		cat([]byte{0xdf, 0, 0, 0, 1}, str("txn-groups"), arr(grp(stx), grp(stx2))),
+		cat(mapN(1), []byte{0xd9, 10}, []byte("txn-groups"), arr(grp(stx), grp(stx2))),
+		cat(mapN(1), []byte{0xc4, 10}, []byte("txn-groups"), arr(grp(stx), grp(stx2))),
+		cat(mapN(1), str("txn-groups"), []byte{0xdc, 0, 2}, grp(stx), grp(stx2)),
+		cat(mapN(1), str("txn-groups"), []byte{0xdd, 0, 0, 0, 2}, grp(stx), grp(stx2)),
+	} {
+		add(fmt.Sprintf("msgpack_width_container_%02d", i), b)
+	}
+
 	// string fields holding bytes that are not UTF-8
 	bad := string([]byte{0xff, 0xfe, 'a', 0xc3})
 	badStr := func(s string) []byte { return cat([]byte{0xa0 | byte(len(s))}, []byte(s)) }
