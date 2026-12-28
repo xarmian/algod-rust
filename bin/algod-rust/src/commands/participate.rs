@@ -6447,18 +6447,15 @@ pub(crate) fn open_and_configure_participate_ledger(
         .set_synchronous_mode(node_config.ledger_synchronous_mode)
         .map_err(|e| anyhow::anyhow!("set ledger synchronous mode: {e}"))?;
     sqlite_ledger.set_lru_cache_disabled(node_config.disable_ledger_lru_cache);
-    // `MaxAcctLookback` (issue #755): applied as a *floor* on top of
-    // `algo_ledger::delta_cache::DEFAULT_WINDOW_SIZE` (320 rounds), never
-    // below it -- go's own default (4) would be an unsafe ceiling for
-    // algod-rust's hard-window `DeltaCache` (see `set_delta_cache_window`'s
-    // doc comment), so this is a no-op at go's default and only extends
-    // the window when the operator explicitly asks for more than 320.
-    sqlite_ledger.set_delta_cache_window(node_config.max_acct_lookback as usize);
     // Issue #2697: go prunes the online-account history from its tracker
     // base `committedRound - MaxAcctLookback`, so it answers the balance
     // round of a slightly late proposal vote; keep the same horizon.
     sqlite_ledger.set_max_acct_lookback(node_config.max_acct_lookback);
     trace_group_deltas(&mut sqlite_ledger, node_config);
+    // go `OpenLedger`: the last rounds are at hand again (issues #2148, #2959).
+    sqlite_ledger
+        .open_history(node_config.max_acct_lookback)
+        .map_err(|e| anyhow::anyhow!("trackers replay failed: {e}"))?;
 
     // `OptimizeAccountsDatabaseOnStartup` (issue #749): run SQLite `VACUUM`
     // on the accounts DB once, mirroring go's
@@ -6506,9 +6503,6 @@ pub(crate) fn open_and_configure_participate_ledger(
     // (`algo_ledger::apply`). A no-op (identical to pre-#1354 behavior)
     // when `config.json` leaves all three at their stock defaults.
     sqlite_ledger.configure_retention(resolve_retention_config(node_config));
-    // Issue #2148: undo data of the last rounds, so simulate serves a past
-    // `Request.Round` as go does back to its `dbRound`.
-    sqlite_ledger.set_undo_window(algo_ledger::undo_journal::NODE_UNDO_WINDOW_ROUNDS);
 
     // Reject anything but a fully populated block archive before
     // booting agreement. Participating with a missing tail block — or

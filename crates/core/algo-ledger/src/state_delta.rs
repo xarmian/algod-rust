@@ -98,7 +98,8 @@ fn txid_map<S: Serializer>(
 }
 
 /// A count of Algos, and of the units they earn rewards for.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct AlgoCount {
     #[serde(rename = "mon", skip_serializing_if = "is_zero")]
     pub money: u64,
@@ -107,7 +108,8 @@ pub struct AlgoCount {
 }
 
 /// The totals of all accounts by status.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct AccountTotals {
     #[serde(rename = "online", skip_serializing_if = "is_zero")]
     pub online: AlgoCount,

@@ -44,6 +44,10 @@ struct Step {
     /// That of the latest round.
     #[serde(default)]
     delta: String,
+    /// The rounds that have a state delta.
+    deltas: Vec<u64>,
+    /// The first round whose accounts go answers for.
+    past: u64,
 }
 
 fn bytes(base64: &str) -> Vec<u8> {
@@ -59,13 +63,16 @@ impl algo_agreement::ValidatedBlock for Validated {
 }
 
 struct Node {
+    /// The data directory of a node that is started again.
+    disk: std::path::PathBuf,
+    cfg: algo_config::Local,
     ledger: Arc<Mutex<SqliteLedger>>,
     pool: TransactionPool,
     bridge: AgreementLedgerBridge,
 }
 
 impl Node {
-    fn open(step: &Step) -> Self {
+    fn open(step: &Step, disk: &std::path::Path) -> Self {
         let cfg = algo_config::Local {
             enable_txn_eval_tracer: true,
             enable_developer_api: step.developer,
@@ -73,16 +80,28 @@ impl Node {
             ..Default::default()
         };
         let row = serde_json::json!({"genesis": step.genesis, "block": step.block});
-        let mut ledger = serde_json::from_value::<Row>(row).unwrap().start();
+        let disk = disk.join("ledger");
+        serde_json::from_value::<Row>(row).unwrap().start_at(&disk);
+        Self::start(disk, cfg)
+    }
+
+    /// Open the ledger on disk, as a node that starts does.
+    fn start(disk: std::path::PathBuf, cfg: algo_config::Local) -> Self {
+        let mut ledger = SqliteLedger::open(&disk).unwrap();
         // The first block is one that go's dev mode makes, without a proposer.
         ledger.set_devmode_chain(true);
         trace_group_deltas(&mut ledger, &cfg);
+        ledger.open_history(cfg.max_acct_lookback).unwrap();
+        // go's rows are of runs that were done before its next write was due.
+        ledger.set_history_flush_interval(std::time::Duration::from_secs(3600));
         let ledger = Arc::new(Mutex::new(ledger));
         let adapter = PoolLedgerAdapter::for_node(ledger.clone(), &cfg);
         let pool = TransactionPool::new(pool_config_from_local(&cfg), Arc::new(adapter));
         pool.ensure_evaluator_primed();
         let bridge = AgreementLedgerBridge::new(ledger.clone());
         Self {
+            disk,
+            cfg,
             ledger,
             pool,
             bridge,
@@ -138,6 +157,8 @@ impl Node {
     }
 
     fn wrong(&self, step: &Step) -> Vec<String> {
+        // A replayed delta has the header of the block, not of the pool.
+        let reopened = step.op == "reopen";
         let ledger = self.ledger.lock().unwrap();
         let mut out = Vec::new();
         let last = ledger.current_round().0 + 5;
@@ -170,12 +191,27 @@ impl Node {
                 )),
             }
         }
+        let deltas: Vec<u64> = (0..last)
+            .filter(|r| ledger.get_cached_state_delta(*r).is_some())
+            .collect();
+        if deltas != step.deltas {
+            out.push(format!("deltas: rust {deltas:?} go {:?}", step.deltas));
+        }
+        let past = {
+            use algo_ledger::store_trait::LedgerStore;
+            drop(ledger);
+            self.ledger.lock().unwrap().earliest_simulate_round().0
+        };
+        if past != step.past {
+            out.push(format!("past: rust {past} go {}", step.past));
+        }
+        let ledger = self.ledger.lock().unwrap();
         if !step.delta.is_empty() {
             let round = ledger.current_round().0;
             match ledger.get_cached_state_delta(round) {
                 Some(mut rust) => {
                     // Here go's pool made the block, in dev mode.
-                    if round == 1 {
+                    if round == 1 && !reopened {
                         let block = ledger.get_block_data(round).unwrap().unwrap();
                         let block = algo_codec::decode_block(&block).unwrap();
                         rust.hdr = Some(crate::dev_producer::delta_header(&block, block.timestamp));
@@ -234,17 +270,21 @@ fn a_node_keeps_the_group_deltas_that_go_keeps() {
     let mut wrong = BTreeSet::new();
     let (mut steps, mut deltas) = (0, 0);
     let mut about = String::new();
+    let mut dirs: Vec<tempfile::TempDir> = Vec::new();
     for (i, row) in rows.enumerate() {
         let step: Step = serde_json::from_str(&row.unwrap()).unwrap();
-        // go evaluates the last blocks again when it starts (issue #2959).
-        if step.op == "reopen" {
-            continue;
-        }
         steps += 1;
         deltas += usize::from(!step.delta.is_empty());
         let did = if step.op == "open" {
             about = format!("developer {} lookback {}", step.developer, step.lookback);
-            node = Some(Node::open(&step));
+            drop(node.take());
+            dirs.push(tempfile::tempdir().unwrap());
+            node = Some(Node::open(&step, dirs.last().unwrap().path()));
+            None
+        } else if step.op == "reopen" {
+            // go evaluates the last blocks again when it starts (issue #2959).
+            let Node { disk, cfg, .. } = node.take().unwrap();
+            node = Some(Node::start(disk, cfg));
             None
         } else {
             node.as_mut().unwrap().does(&step)
@@ -257,7 +297,7 @@ fn a_node_keeps_the_group_deltas_that_go_keeps() {
             wrong.insert(format!("{at}: {e}"));
         }
     }
-    assert_eq!(steps, 210);
+    assert_eq!(steps, 241);
     assert!(deltas > 100, "{deltas}");
     let first: Vec<_> = wrong.iter().take(60).cloned().collect();
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), first.join("\n"));

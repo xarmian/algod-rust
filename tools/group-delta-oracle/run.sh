@@ -27,7 +27,21 @@ sed 's/\r$//' "$HERE/group_delta_oracle_test.go.txt" > "$TEST"
 cat > "$ACCESS" <<'EOF'
 package ledger
 
-import "github.com/algorand/go-algorand/ledger/eval"
+import (
+	"time"
+
+	"github.com/algorand/go-algorand/ledger/eval"
+)
+
+// WaitAccounts waits for the write of the accounts that the last block asks
+// for, which go does in the background (with a lookback of 0 the latest round
+// loses its state delta to it).
+func (l *Ledger) WaitAccounts() {
+	l.WaitForCommit(l.Latest())
+	// The block queue asks for the write after it has told of the commit.
+	time.Sleep(200 * time.Millisecond)
+	l.trackers.waitAccountsWriting()
+}
 
 // GroupDeltaTracer returns the tracer of the ledger.
 func (l *Ledger) GroupDeltaTracer() *eval.TxnGroupDeltaTracer {

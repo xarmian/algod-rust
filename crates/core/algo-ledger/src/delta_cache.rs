@@ -27,31 +27,9 @@ use std::collections::BTreeMap;
 
 use crate::state_delta::StateDelta;
 
-/// Default number of rounds to keep in the in-memory cache.
-///
-/// Issue #755 investigated go-algorand's `config.Local.MaxAcctLookback`
-/// (default 4 rounds, `config/localTemplate.go:563-565`) as a candidate
-/// replacement for this constant, and initially shrank it to 4 to match.
-/// **CI's live dual-node parity suite caught a real regression from that
-/// change and it was reverted** -- go's `MaxAcctLookback` is documented as
-/// "the *minimum* deltas size to keep in memory"
-/// (`ledger/acctupdates.go:224`), not a hard ceiling: go's tracker commits
-/// balances lazily/in batches (`accountUpdates.produceCommittingTask`,
-/// `committedUpTo`), so in practice go retains many more than 4 rounds of
-/// in-memory deltas between flushes -- confirmed empirically by this
-/// project's own `live_state_delta_parity` test, which queries
-/// `/v2/deltas/{round}` several rounds behind the tip against a real
-/// go-algorand node with zero special configuration and gets a 200.
-/// algod-rust's `DeltaCache` has no equivalent lazy-commit-lag mechanism:
-/// it keeps no more rounds than this. Setting it to go's literal minimum
-/// (4) therefore evicts recent, still-relevant deltas that go's own
-/// reference behavior keeps -- a real functional regression on
-/// `/v2/deltas` and the historical-round box/kv lookup path, not a
-/// parity improvement. Kept at 320 (algod-rust's original, live-tested
-/// value) for this reason; `MaxAcctLookback`/`SqliteLedger::
-/// set_delta_cache_window` is wired as a *floor* on top of this default
-/// (matching go's own "minimum" framing), never below it -- see
-/// `set_delta_cache_window`'s doc comment.
+/// How many rounds a ledger keeps that has no
+/// `SqliteLedger::open_history` (tools and tests). A node keeps the rounds
+/// after go's `dbRound`.
 pub const DEFAULT_WINDOW_SIZE: usize = 320;
 
 /// The memory the deltas may take, about. An account takes some 370 bytes, and
@@ -169,6 +147,14 @@ impl DeltaCache {
     pub fn set_window_size(&mut self, window_size: usize, min_rounds: usize) {
         self.window_size = window_size;
         self.min_rounds = min_rounds;
+    }
+
+    /// Keep every delta until [`Self::evict_before`]: what a node keeps is
+    /// up to its `dbRound`.
+    pub(crate) fn unbounded(&mut self) {
+        self.window_size = usize::MAX;
+        self.min_rounds = usize::MAX;
+        self.max_bytes = usize::MAX;
     }
 
     /// The currently configured window size.

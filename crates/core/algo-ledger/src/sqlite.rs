@@ -225,6 +225,11 @@ CREATE INDEX IF NOT EXISTS onlineaccountnorm
 CREATE INDEX IF NOT EXISTS onlineaccounts_votelastvalid_idx
     ON onlineaccounts (votelastvalid);
 
+CREATE TABLE IF NOT EXISTS undorounds (
+    rnd INTEGER NOT NULL PRIMARY KEY,
+    data BLOB NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS onlineroundparamstail (
     rnd INTEGER NOT NULL PRIMARY KEY,
     data BLOB NOT NULL
@@ -2286,6 +2291,8 @@ pub struct SqliteLedger {
     undo: crate::undo_journal::UndoJournal,
     /// The round being applied, not yet complete (see `undo`).
     undo_capture: Option<crate::undo_journal::RoundUndo>,
+    /// go's `dbRound` and what goes with it, once [`Self::open_history`] ran.
+    history: Option<crate::history::History>,
     rewards_level: u64,
     rewards_rate: u64,
     rewards_residue: u64,
@@ -2320,24 +2327,12 @@ pub struct SqliteLedger {
     /// (`onlineroundparamstail`) are pruned from that lagging base, see
     /// [`Self::online_history_forget_before`] (issue #2697).
     max_acct_lookback: u64,
-    /// In-memory rolling window of recent [`crate::state_delta::StateDelta`]s,
-    /// keyed by round. Every applied block leaves its delta here
+    /// The [`crate::state_delta::StateDelta`]s of recent rounds, keyed by
+    /// round. Every applied block leaves its delta here
     /// ([`Self::apply_added_block`], [`Self::apply_block_caching_delta`]); the
     /// REST API adapter's `get_state_delta_for_round` serves them, and boxes of
-    /// a past round are found with them. Window size defaults to
-    /// [`crate::delta_cache::DEFAULT_WINDOW_SIZE`] (320 rounds -- issue
-    /// #755 investigated go-algorand's `config.Local.MaxAcctLookback`
-    /// default of 4 as a replacement and found it unsafe: go's field is a
-    /// *minimum* beneath a lazily-batched commit process, not a hard
-    /// ceiling, so go's real retained depth is usually much larger than 4
-    /// -- see `DEFAULT_WINDOW_SIZE`'s doc comment for the full writeup and
-    /// the CI regression that proved it). Extendable via
-    /// [`Self::set_delta_cache_window`], which applies
-    /// `config.Local.MaxAcctLookback` as a *floor* on top of this default,
-    /// matching go's own "minimum" framing -- never below it. The cache is
-    /// in-memory only. go evaluates the last blocks again when it starts, so
-    /// it has their deltas after a restart (issue #2959).
-    /// PLAN-36 TASK-128.
+    /// a past round are found with them. A node keeps those after go's
+    /// `dbRound` and rebuilds them at start ([`Self::open_history`]).
     delta_cache: crate::delta_cache::DeltaCache,
 
     /// Optional per-transaction-group state-delta tracer backing the
@@ -3207,6 +3202,7 @@ impl SqliteLedger {
             earliest_round: Round(0),
             undo: crate::undo_journal::UndoJournal::default(),
             undo_capture: None,
+            history: None,
             rewards_level,
             rewards_rate,
             rewards_residue,
@@ -3903,28 +3899,172 @@ impl SqliteLedger {
         self.apply_trie_cache_target();
     }
 
-    /// Extend the in-memory delta-cache retention window — go's
-    /// `MaxAcctLookback` (`config.Local`, issue #755). Applied as a
-    /// **floor** on top of [`crate::delta_cache::DEFAULT_WINDOW_SIZE`]
-    /// (320 rounds), never below it: `window_size` only takes effect when
-    /// it is *larger* than the compiled-in default. This mirrors go's own
-    /// doc comment for `MaxAcctLookback` -- "sets the **minimum** deltas
-    /// size to keep in memory" (`ledger/acctupdates.go:224`) -- and avoids
-    /// the real regression an earlier version of this change caused by
-    /// treating go's literal default (4) as a ceiling instead: go's
-    /// tracker commits lazily/in batches, so it retains far more than 4
-    /// rounds in practice, while algod-rust's `DeltaCache` is a hard
-    /// ceiling with no equivalent lazy-commit-lag mechanism (see
-    /// `DEFAULT_WINDOW_SIZE`'s doc comment). The deltas of `window_size` rounds
-    /// are kept even when they take more than
-    /// [`crate::delta_cache::MAX_BYTES`]. Applies lazily on the next
-    /// cache insert/advance, same as [`Self::set_lru_cache_disabled`]'s
-    /// trie-cache application.
-    pub fn set_delta_cache_window(&mut self, window_size: usize) {
-        self.delta_cache.set_window_size(
-            window_size.max(crate::delta_cache::DEFAULT_WINDOW_SIZE),
-            window_size,
-        );
+    /// Keep what go keeps of the last rounds, and have it at once: go's
+    /// trackers as of `OpenLedger`, with `lookback` for `MaxAcctLookback`.
+    ///
+    /// Call it after [`Self::enable_group_delta_tracer`], whose tracer the
+    /// replay of the rounds after `dbRound` fills as go's does.
+    pub fn open_history(&mut self, lookback: u64) -> Result<(), AlgoError> {
+        self.undo.set_window(u64::MAX);
+        self.undo.clear();
+        self.undo_capture = None;
+        self.delta_cache.unbounded();
+        let latest = self.current_round;
+        let rounds = crate::history::load(&self.conn, latest)?;
+        let mut history = crate::history::History::new(lookback, latest.0);
+        let Some(first) = rounds.first().map(|u| u.round.0) else {
+            crate::history::delete_all(&self.conn)?;
+            self.history = Some(history);
+            return Ok(());
+        };
+        history.db_round = first - 1;
+        for undo in rounds {
+            self.undo.push(undo);
+        }
+        self.replay_after(history.db_round)?;
+        // go writes its accounts at the end of a replay of more rounds.
+        let target = latest.0.saturating_sub(lookback);
+        if target > history.db_round {
+            let target = self.same_protocol_through(history.db_round, target)?;
+            crate::history::delete_through(&self.conn, target)?;
+            self.undo.drop_through(target);
+            self.delta_cache.evict_before(target + 1);
+            history.db_round = target;
+            // go `commitRound` notes the time of this write too.
+            history.last_flush = Some(Instant::now());
+        }
+        self.history = Some(history);
+        Ok(())
+    }
+
+    /// How long go waits between two writes of its accounts, for tests.
+    pub fn set_history_flush_interval(&mut self, interval: Duration) {
+        if let Some(history) = &mut self.history {
+            history.flush_interval = interval;
+        }
+    }
+
+    /// Evaluate the blocks after `db_round` again, in memory, for their state
+    /// and group deltas (go `trackerRegistry.replay`).
+    fn replay_after(&mut self, db_round: u64) -> Result<(), AlgoError> {
+        let latest = self.current_round;
+        if db_round >= latest.0 {
+            return Ok(());
+        }
+        let missing = |what: &str, round: u64| AlgoError::Ledger {
+            message: format!("trackers replay: no {what} of round {round}"),
+        };
+        let before = self
+            .undo
+            .rewind_to(Round(db_round), latest)
+            .ok_or_else(|| missing("undo data", db_round))?;
+        let totals: Vec<_> = self
+            .undo
+            .after(db_round)
+            .map(|u| u.totals_before.clone())
+            .collect();
+        let header = self
+            .get_block_header(db_round)?
+            .ok_or_else(|| missing("header", db_round))?;
+        let mut overlay =
+            crate::pending_overlay::PendingOverlay::at_past_round(&*self, &header, before);
+        let mut deltas = Vec::new();
+        for (at, round) in (db_round + 1..=latest.0).enumerate() {
+            let data = self
+                .get_block_data(round)?
+                .ok_or_else(|| missing("block", round))?;
+            let block = algo_codec::decode_block(&data)?;
+            let after = match totals.get(at + 1) {
+                Some(totals) => totals.clone(),
+                None => self.account_totals(),
+            };
+            overlay.set_totals(totals[at].clone());
+            let mut groups = self.traced_eval(&block);
+            let mode = match groups.is_some() || block_has_app_call(&block) {
+                true => crate::apply::ApplyMode::Execute,
+                false => crate::apply::ApplyMode::Replay,
+            };
+            let mut store = crate::pending_overlay::OverlayStore::new(&*self, &mut overlay);
+            let mut delta = crate::apply::apply_block_with_delta_mode_for(
+                &mut store,
+                &block,
+                mode,
+                false,
+                groups.as_mut(),
+            )?;
+            delta.totals = after;
+            deltas.push((round, delta));
+        }
+        for (round, delta) in deltas {
+            self.cache_state_delta(round, delta);
+        }
+        Ok(())
+    }
+
+    /// go `consecutiveVersion`: one write of the accounts does not cross a
+    /// change of the consensus version.
+    fn same_protocol_through(&self, db_round: u64, target: u64) -> Result<u64, AlgoError> {
+        let protocol = |round| -> Result<Option<String>, AlgoError> {
+            Ok(self.get_block_header(round)?.map(|h| h.current_protocol))
+        };
+        let first = protocol(db_round + 1)?;
+        if protocol(target)? == first {
+            return Ok(target);
+        }
+        let mut last = db_round + 1;
+        while last < target && protocol(last + 1)? == first {
+            last += 1;
+        }
+        Ok(last)
+    }
+
+    /// In the block's transaction: save the pre-images of its round, and drop
+    /// those that go's `dbRound` passes (`scheduleCommit`). Returns that round.
+    fn save_history(&mut self) -> Result<Option<u64>, AlgoError> {
+        if self.history.is_none() {
+            return Ok(None);
+        }
+        self.undo_flush_complete_round();
+        let Some(history) = &self.history else {
+            return Ok(None);
+        };
+        for undo in self.undo.after(history.saved) {
+            crate::history::save(&self.conn, undo)?;
+        }
+        let target = self.current_round.0.saturating_sub(history.lookback);
+        if target <= history.db_round {
+            return Ok(None);
+        }
+        // go `deltasAccum`: the accounts in the state delta of each round (a
+        // round applied without one counts the accounts it wrote).
+        let pending = self
+            .undo
+            .after(history.db_round)
+            .take_while(|u| u.round.0 <= target)
+            .map(|u| match self.delta_cache.get(u.round.0) {
+                Some(delta) => delta.accts.accts.len(),
+                None => crate::history::changed_accounts(u),
+            })
+            .sum();
+        if !history.flush_due(pending) {
+            return Ok(None);
+        }
+        let target = self.same_protocol_through(history.db_round, target)?;
+        crate::history::delete_through(&self.conn, target)?;
+        Ok(Some(target))
+    }
+
+    fn history_committed(&mut self, db_round: Option<u64>) {
+        let Some(history) = &mut self.history else {
+            return;
+        };
+        history.saved = self.current_round.0;
+        if let Some(db_round) = db_round {
+            history.db_round = db_round;
+            history.last_flush = Some(Instant::now());
+            self.undo.drop_through(db_round);
+            self.delta_cache.evict_before(db_round + 1);
+        }
     }
 
     /// Set go's `config.Local.MaxAcctLookback` for the online-history
@@ -4857,9 +4997,20 @@ impl SqliteLedger {
                 message: "commit block error: injected tracker commit failure".into(),
             });
         }
+        // A span that advanced no round (the genesis accounts) wrote the state
+        // of the latest round: nothing of it is a pre-image of the next one.
+        if self
+            .undo_capture
+            .as_ref()
+            .is_some_and(|c| c.round > self.current_round)
+        {
+            self.undo_capture = None;
+        }
+        let history_step = self.save_history()?;
         exec_cached(&self.conn, "COMMIT").map_err(|e| AlgoError::Ledger {
             message: format!("commit block error: {e}"),
         })?;
+        self.history_committed(history_step);
         // The block is committed in both files: nothing is in flight any more.
         self.archive_created.clear();
         if staged {
@@ -5379,6 +5530,9 @@ impl SqliteLedger {
     pub fn rollback_block(&mut self) -> Result<(), AlgoError> {
         let sql_rollback = self.exec_rollback();
         let tx_gone = self.abort_block_state(&sql_rollback);
+        // What was captured of the block is of a block that is not there.
+        self.undo_capture = None;
+        self.undo.drop_after(self.current_round.0);
         if let Err(e) = sql_rollback {
             // Transaction still open: state retained for a retry. Transaction
             // gone despite the error: state was restored above.
@@ -8549,26 +8703,6 @@ impl SqliteLedger {
         self.trie = Some(trie);
         Some(root)
     }
-
-    /// The estimated bytes and the number of rounds of undo data retained.
-    pub fn undo_retained(&self) -> (usize, usize) {
-        self.undo.retained()
-    }
-
-    /// Set the memory budget of the undo data (oldest rounds are evicted
-    /// beyond it). A store without a journal ignores it.
-    pub fn set_undo_budget_bytes(&mut self, budget: usize) {
-        self.undo.set_budget_bytes(budget);
-    }
-
-    /// Set how many recent rounds of undo data are retained; `0` turns the
-    /// journal off. A store without a journal ignores it.
-    pub fn set_undo_window(&mut self, window: u64) {
-        self.undo.set_window(window);
-        if window == 0 {
-            self.undo_capture = None;
-        }
-    }
 }
 
 impl LedgerStore for SqliteLedger {
@@ -8994,6 +9128,11 @@ impl LedgerStore for SqliteLedger {
     }
 
     fn set_rewards_level(&mut self, level: u64) {
+        // `Totals` of the block before apply the level it had: take them for
+        // the undo data before the block's level replaces it.
+        if self.undo.window() != 0 && self.in_block {
+            self.undo_capture_for_next_round();
+        }
         self.rewards_level = level;
     }
 
@@ -10457,33 +10596,6 @@ mod tests {
 
         ledger.set_lru_cache_disabled(false);
         assert!(!ledger.trie.as_ref().unwrap().lru_disabled());
-    }
-
-    /// Issue #755: `set_delta_cache_window` applies go's `MaxAcctLookback`
-    /// as a floor, never below `DEFAULT_WINDOW_SIZE` (320) -- go's own
-    /// literal default (4) would be an unsafe ceiling for algod-rust's
-    /// hard-window `DeltaCache` (see `DEFAULT_WINDOW_SIZE`'s doc comment;
-    /// CI's live dual-node parity suite caught the regression from
-    /// treating it as a ceiling in an earlier version of this change).
-    #[test]
-    fn set_delta_cache_window_is_a_floor_not_a_ceiling() {
-        let mut ledger = SqliteLedger::open_in_memory().unwrap();
-        assert_eq!(
-            ledger.delta_cache.window_size(),
-            crate::delta_cache::DEFAULT_WINDOW_SIZE
-        );
-
-        // go's own default (4) must not shrink the window below the safe
-        // compiled-in default.
-        ledger.set_delta_cache_window(4);
-        assert_eq!(
-            ledger.delta_cache.window_size(),
-            crate::delta_cache::DEFAULT_WINDOW_SIZE
-        );
-
-        // An operator explicitly asking for a *larger* window is honored.
-        ledger.set_delta_cache_window(1000);
-        assert_eq!(ledger.delta_cache.window_size(), 1000);
     }
 
     #[test]
@@ -18062,6 +18174,7 @@ mod tests {
             current_round: _,               // ChainSnapshot
             earliest_round: _,              // not block-scoped (see above)
             undo: _,            // memory-only journal, validated lazily against current_round
+            history: _,         // go's `dbRound`: moves only once a block is committed
             undo_capture: _,    // idem
             rewards_level: _,   // ChainSnapshot
             rewards_rate: _,    // ChainSnapshot

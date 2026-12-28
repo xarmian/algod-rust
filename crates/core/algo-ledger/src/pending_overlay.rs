@@ -81,6 +81,8 @@ struct Chain {
     txn_counter: u64,
     /// `SqliteLedger`'s `UpdateRound` stamp (issue #2748).
     update_round_stamp: u64,
+    /// `Totals` of a past round; `None` asks the base.
+    totals: Option<crate::state_delta::AccountTotals>,
 }
 
 /// Everything the pending groups changed relative to the committed ledger.
@@ -109,6 +111,9 @@ pub struct PendingOverlay {
     /// earlier group of the block (issue #2131). A new overlay (the
     /// evaluator's recompute) starts empty.
     block_dups: crate::check_dup::SharedBlockDups,
+    /// The blocks evaluated on it were added before: their leases are in the
+    /// base's table already, and go does not check them again.
+    replay: bool,
 }
 
 impl PendingOverlay {
@@ -127,6 +132,7 @@ impl PendingOverlay {
             protocol: base.base_protocol(),
             txn_counter: base.base_txn_counter(),
             update_round_stamp: 0,
+            totals: None,
         };
         Self {
             accounts: HashMap::new(),
@@ -141,7 +147,41 @@ impl PendingOverlay {
             journal: Vec::new(),
             pool_withdrawn: false,
             block_dups: Default::default(),
+            replay: false,
         }
+    }
+
+    /// The ledger as it was at the end of round `header.round`, to evaluate the
+    /// blocks after it again (go `trackerRegistry.replay`): `undo` has what
+    /// was there before them.
+    pub(crate) fn at_past_round<B: OverlayBase + ?Sized>(
+        base: &B,
+        header: &BlockHeader,
+        undo: crate::undo_journal::Rewind,
+    ) -> Self {
+        let mut overlay = Self::new(base);
+        overlay.accounts = undo.accounts;
+        overlay.holdings = undo.asset_holdings;
+        overlay.asset_params = undo.asset_params;
+        overlay.app_params = undo.app_params;
+        overlay.locals = undo.app_local_states;
+        overlay.boxes = undo.boxes;
+        overlay.replay = true;
+        let chain = &mut overlay.chain;
+        chain.round = header.round;
+        chain.rewards_level = header.rewards_level;
+        chain.rewards_rate = header.rewards_rate;
+        chain.rewards_residue = header.rewards_residue;
+        chain.rewards_recalculation_round = header.rewards_recalculation_round.0;
+        chain.protocol = header.current_protocol.clone();
+        chain.txn_counter = header.txn_counter;
+        overlay.chain_base = overlay.chain.clone();
+        overlay
+    }
+
+    /// `Totals` before the block that is replayed next.
+    pub(crate) fn set_totals(&mut self, totals: crate::state_delta::AccountTotals) {
+        self.chain.totals = Some(totals);
     }
 
     /// Whether a committed group already holds the block-start rewards-pool
@@ -768,6 +808,9 @@ impl<B: OverlayBase + ?Sized> LedgerStore for OverlayStore<'_, B> {
         lease: &[u8; 32],
         current_round: u64,
     ) -> Result<(), AlgoError> {
+        if self.st.replay {
+            return Ok(());
+        }
         self.st.leases.check(sender, lease, current_round)?;
         self.base.base_check_lease(sender, lease, current_round)
     }
@@ -822,7 +865,10 @@ impl<B: OverlayBase + ?Sized> LedgerStore for OverlayStore<'_, B> {
         self.st.chain.txn_counter
     }
     fn account_totals(&self) -> crate::state_delta::AccountTotals {
-        self.base.base_account_totals()
+        match &self.st.chain.totals {
+            Some(totals) => totals.clone(),
+            None => self.base.base_account_totals(),
+        }
     }
 
     fn set_current_round(&mut self, round: Round) {

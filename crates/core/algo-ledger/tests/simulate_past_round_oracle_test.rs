@@ -68,6 +68,13 @@ struct Oracle {
     scenarios: Vec<Scenario>,
 }
 
+/// Keep the last `window` rounds, as a node with that `MaxAcctLookback` does
+/// once it has written its accounts.
+fn keep_rounds(l: &mut SqliteLedger, window: u64) {
+    l.open_history(window).expect("open history");
+    l.set_history_flush_interval(std::time::Duration::ZERO);
+}
+
 fn b64(s: &str) -> Vec<u8> {
     base64::engine::general_purpose::STANDARD
         .decode(s)
@@ -88,7 +95,14 @@ fn load_oracle() -> Oracle {
 /// go's genesis and its blocks, each applied in its own commit span with the
 /// undo journal on.
 fn seeded_ledger(o: &Oracle, window: u64) -> SqliteLedger {
-    let mut l = SqliteLedger::open_in_memory().expect("in-memory ledger");
+    seeded(
+        o,
+        window,
+        SqliteLedger::open_in_memory().expect("in-memory ledger"),
+    )
+}
+
+fn seeded(o: &Oracle, window: u64, mut l: SqliteLedger) -> SqliteLedger {
     l.set_protocol(o.protocol.clone());
     l.set_genesis_id(o.genesis_id.clone());
     l.set_genesis_hash(b64(&o.genesis_hash).try_into().expect("genesis hash"));
@@ -130,12 +144,24 @@ fn seeded_ledger(o: &Oracle, window: u64) -> SqliteLedger {
         notpart_units,
     )
     .expect("seed totals");
-    l.set_undo_window(window);
+    // The blocks of go's dev mode have no proposer.
+    l.set_devmode_chain(true);
+    // Round 0, which every ledger has a header of.
+    let genesis = algo_types::BlockHeader {
+        current_protocol: o.protocol.clone(),
+        rewards_level: l.rewards_level(),
+        rewards_rate: l.rewards_rate(),
+        rewards_residue: l.rewards_residue(),
+        ..Default::default()
+    };
+    let bytes = algo_codec::canonical_encode_block_header(&genesis);
+    l.put_block(0, &o.protocol, &bytes, &[]).expect("genesis");
+    keep_rounds(&mut l, window);
     for (i, b) in o.blocks.iter().enumerate() {
         let block = algo_codec::decode_block(&b64(b)).expect("decode go block");
         assert_eq!(block.round.0, i as u64 + 1);
         l.begin_block().expect("begin_block");
-        algo_ledger::apply::apply_block(&mut l, &block).expect("apply go block");
+        l.apply_block_caching_delta(&block).expect("apply go block");
         l.commit_block().expect("commit_block");
     }
     l
@@ -210,6 +236,56 @@ fn simulate_at_a_past_round_matches_go() {
         ),
         "the ledger is restored after the rewound simulations"
     );
+}
+
+/// A ledger that is opened again evaluates the rounds after go's `dbRound`
+/// again (issue #2959): the same state deltas, and past rounds as before.
+#[test]
+fn a_ledger_that_is_opened_again_serves_the_same_past_rounds() {
+    let o = load_oracle();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("ledger");
+    let latest = o.blocks.len() as u64;
+    let deltas = |l: &SqliteLedger| -> Vec<_> {
+        (1..=latest).map(|r| l.get_cached_state_delta(r)).collect()
+    };
+    let mut l = seeded(&o, 100, SqliteLedger::open(&path).expect("ledger"));
+    let before = deltas(&l);
+    assert!(before.iter().all(Option::is_some));
+    drop(l);
+    l = SqliteLedger::open(&path).expect("reopen");
+    keep_rounds(&mut l, 100);
+    assert_eq!(deltas(&l), before);
+    for sc in &o.scenarios {
+        let want = (
+            sc.failure_message.clone(),
+            sc.sender_rewards,
+            sc.receiver_rewards,
+            sc.last_round,
+        );
+        assert_eq!(run(&mut l, sc), want, "{} (round {})", sc.name, sc.round);
+    }
+}
+
+/// A database that was written without undo data, by an older build or with
+/// the table gone, starts with the latest round only.
+#[test]
+fn a_ledger_without_undo_data_starts_with_the_latest_round() {
+    let o = load_oracle();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("ledger");
+    let latest = Round(o.blocks.len() as u64);
+    drop(seeded(&o, 100, SqliteLedger::open(&path).expect("ledger")));
+    for sql in ["DELETE FROM undorounds", "DROP TABLE undorounds"] {
+        rusqlite::Connection::open(dir.path().join("ledger.tracker.sqlite"))
+            .expect("tracker")
+            .execute_batch(sql)
+            .expect(sql);
+        let mut l = SqliteLedger::open(&path).expect("reopen");
+        keep_rounds(&mut l, 100);
+        assert_eq!(l.earliest_simulate_round(), latest, "{sql}");
+        assert!(l.get_cached_state_delta(latest.0).is_none(), "{sql}");
+    }
 }
 
 /// Without the undo journal only the latest round is served, with go's text.

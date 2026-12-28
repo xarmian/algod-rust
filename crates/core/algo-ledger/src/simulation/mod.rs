@@ -734,9 +734,8 @@ impl<'a, L: LedgerStore> Simulator<'a, L> {
         // headers (`forget_before` isn't wired into the normal apply path),
         // so the header would otherwise still resolve.
         if let Some(requested_round) = request.round {
-            // DIVERGENCE DIV-007: go serves back to its `dbRound`; here that is the oldest round
-            // whose undo data is retained (issue #2148), the latest round
-            // when none is.
+            // go serves back to its `dbRound`, which the store keeps (issues
+            // #2148, #2959); the latest round without it.
             let floor = if past_rounds_allowed() {
                 self.store.earliest_round()
             } else {
