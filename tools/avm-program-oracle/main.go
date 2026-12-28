@@ -490,6 +490,19 @@ func (o *oracle) sources() {
 	for _, move := range []string{"dig 0", "dig 1", "cover 0", "cover 1", "uncover 0", "uncover 1", "swap", "dup", "dup2", "dupn 1", "bury 1", "popn 1", "int 1; select", "store 0; load 0"} {
 		o.emit(caseIn{program: cat(big, asm(move+"; len; return")), proto: protocol.ConsensusV41}, 8, 12)
 	}
+	// A constant list whose last entry is empty and ends the program, and
+	// entries over the size of a stack value: refused by the version.
+	for _, program := range [][]byte{
+		{0x26, 1, 0}, {0x26, 2, 1, 0x61, 0}, {0x26, 1, 0, 0x28}, {0x26, 2, 0, 1, 0x61},
+		{0x82, 1, 0}, {0x82, 2, 1, 0x61, 0}, {0x81, 1, 0x82, 1, 0},
+	} {
+		o.emit(caseIn{program: program}, 1, 8, 12, latest)
+	}
+	for _, size := range []int{4096, 4097} {
+		entry := cat([]byte{1}, binary.AppendUvarint(nil, uint64(size)), make([]byte, size), []byte{0x81, 1})
+		o.emit(caseIn{program: cat([]byte{0x26}, entry)}, 1, 12, latest)
+		o.emit(caseIn{program: cat([]byte{0x82}, entry)}, 8, 12, latest)
+	}
 	// LogicSig arguments
 	o.emit(caseIn{program: asm("arg 0; len; arg_1; len; +; int 2; args; len; +"), args: [][]byte{fill(5, 1), {}, fill(64, 1)}}, 5, latest)
 	o.emit(caseIn{program: asm("arg 3"), args: [][]byte{fill(5, 1)}}, 1, latest)
