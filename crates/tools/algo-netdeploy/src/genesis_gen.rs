@@ -830,7 +830,7 @@ mod tests {
     fn a_missing_parent_of_the_output_directory_is_an_error() {
         let tmp = tempfile::tempdir().unwrap();
         let out = tmp.path().join("no").join("out");
-        let genesis = GenesisData::default();
+        let genesis = genesis_with(&[("A", 100.0, false)]);
         let mut log = Vec::new();
 
         let e = generate_genesis_files(&genesis, &out, &mut log)
