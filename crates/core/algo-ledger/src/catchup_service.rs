@@ -5713,12 +5713,13 @@ mod tests {
     }
 
     /// Fetcher for the tip-gate bound: nothing exists. The first attempt of
-    /// round 1 is held until all `want` workers have started a fetch, so every
-    /// worker has made its first (ungated) claim before round 1 reports the
-    /// tip; the other rounds report it at once.
+    /// round 1 is held until rounds 1..=`want` have each been asked for, so
+    /// every worker has made its first claim before round 1 reports the tip;
+    /// the other rounds report it at once. Calls are not counted: retries of a
+    /// few early workers would pass for the ones not yet started (#2979).
     struct TipHoldFetcher {
-        calls: std::sync::Mutex<u64>,
-        calls_cv: std::sync::Condvar,
+        asked: std::sync::Mutex<std::collections::HashSet<u64>>,
+        asked_cv: std::sync::Condvar,
         want: u64,
         max_round: AtomicU64,
         round1_held: AtomicBool,
@@ -5727,19 +5728,16 @@ mod tests {
     impl BlockFetcher for TipHoldFetcher {
         fn fetch_block(&self, round: Round) -> Result<FetchedBlockCert, FetchError> {
             self.max_round.fetch_max(round.0, Ordering::SeqCst);
-            {
-                let mut calls = self.calls.lock().unwrap();
-                *calls += 1;
-                self.calls_cv.notify_all();
-            }
+            self.asked.lock().unwrap().insert(round.0);
+            self.asked_cv.notify_all();
             if round.0 == 1 && !self.round1_held.swap(true, Ordering::SeqCst) {
-                let mut calls = self.calls.lock().unwrap();
-                while *calls < self.want {
+                let mut asked = self.asked.lock().unwrap();
+                while (1..=self.want).any(|r| !asked.contains(&r)) {
                     let (g, t) = self
-                        .calls_cv
-                        .wait_timeout(calls, Duration::from_secs(30))
+                        .asked_cv
+                        .wait_timeout(asked, Duration::from_secs(30))
                         .unwrap();
-                    calls = g;
+                    asked = g;
                     assert!(!t.timed_out(), "the other workers never started");
                 }
             }
@@ -5757,8 +5755,8 @@ mod tests {
     fn past_the_tip_no_round_beyond_the_cursor_plus_the_workers_is_requested() {
         let (ledger, ledger_dyn) = permissive_ledger();
         let fetcher = Arc::new(TipHoldFetcher {
-            calls: std::sync::Mutex::new(0),
-            calls_cv: std::sync::Condvar::new(),
+            asked: Default::default(),
+            asked_cv: std::sync::Condvar::new(),
             want: 8,
             max_round: AtomicU64::new(0),
             round1_held: AtomicBool::new(false),
