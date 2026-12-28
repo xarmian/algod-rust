@@ -2571,4 +2571,181 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    fn p2p_downloader(
+        transport: Arc<dyn crate::http_over_stream::HttpPeerTransport>,
+        config: CatchpointDownloadConfig,
+    ) -> CatchpointDownloader {
+        CatchpointDownloader::with_p2p_transport("12D3KooWtestpeer", transport, config)
+    }
+
+    /// Nothing is left behind by a failed download.
+    fn assert_no_file(dest: &std::path::Path) {
+        assert!(!dest.exists());
+        assert!(!dest.with_extension("tmp").exists());
+    }
+
+    /// go `headLedger` / `getPeerLedger`: any status but 200 and 404 is an
+    /// error with the status, and the download is tried again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn p2p_other_statuses_are_errors_and_retried() {
+        let response = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+        let mock = Arc::new(MockP2pTransport::new(response.to_vec()));
+        let dl = p2p_downloader(
+            mock.clone(),
+            CatchpointDownloadConfig {
+                max_retries: 1,
+                retry_delay: Duration::from_millis(1),
+                ..CatchpointDownloadConfig::default()
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("catchpoint.tar.gz");
+
+        let head = dl.probe_availability("g", 7).await.unwrap_err();
+        assert!(matches!(head, AlgoError::RestClient { .. }), "{head:?}");
+        let error = format!("{:?}", head);
+        assert!(error.contains("HTTP 503"), "{error}");
+
+        let opened = mock.streams_opened();
+        let get = dl
+            .download::<fn(DownloadProgress)>("g", 7, &dest, None)
+            .await
+            .unwrap_err();
+        assert!(format!("{get:?}").contains("HTTP 503"), "{get:?}");
+        assert_eq!(mock.streams_opened() - opened, 2, "retried once");
+        assert_no_file(&dest);
+    }
+
+    /// go `getPeerLedger`: one `Content-Type`, of the ledger.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn p2p_download_refuses_what_is_not_a_ledger() {
+        for (headers, want) in [
+            ("", "invalid content type count 0"),
+            (
+                "Content-Type: text/html\r\n",
+                "invalid content type : text/html",
+            ),
+            (
+                "Content-Type: application/x-algorand-ledger-v2.1\r\n\
+                 Content-Type: application/x-algorand-ledger-v2.1\r\n",
+                "invalid content type count 2",
+            ),
+        ] {
+            let response = format!("HTTP/1.1 200 OK\r\n{headers}Content-Length: 4\r\n\r\nabcd");
+            let dl = p2p_downloader(
+                Arc::new(MockP2pTransport::new(response.into_bytes())),
+                CatchpointDownloadConfig {
+                    max_retries: 0,
+                    ..CatchpointDownloadConfig::default()
+                },
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("catchpoint.tar.gz");
+            let error = dl
+                .download::<fn(DownloadProgress)>("g", 7, &dest, None)
+                .await
+                .unwrap_err();
+            assert!(format!("{error:?}").contains(want), "{want}: {error:?}");
+            assert_no_file(&dest);
+        }
+    }
+
+    /// A peer that sends part of the body and then nothing.
+    struct StallingP2pTransport(std::sync::Mutex<Vec<tokio::io::DuplexStream>>);
+
+    #[async_trait::async_trait]
+    impl crate::http_over_stream::HttpPeerTransport for StallingP2pTransport {
+        async fn open_stream(
+            &self,
+            _peer: &str,
+        ) -> Result<crate::http_over_stream::BoxedDuplexStream> {
+            let (client, mut server) = tokio::io::duplex(4096);
+            server
+                .write_all(&ok_get_response(&[7; 100])[..120])
+                .await
+                .unwrap();
+            // Kept open: no end of stream.
+            self.0.lock().unwrap().push(server);
+            Ok(Box::new(client))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn p2p_download_gives_up_on_a_stalled_body() {
+        let dl = p2p_downloader(
+            Arc::new(StallingP2pTransport(Default::default())),
+            CatchpointDownloadConfig {
+                max_retries: 0,
+                ..CatchpointDownloadConfig::default()
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("catchpoint.tar.gz");
+        let error = dl
+            .download::<fn(DownloadProgress)>("g", 7, &dest, None)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:?}").contains("min download speed not met"),
+            "{error:?}"
+        );
+        assert_no_file(&dest);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn p2p_download_reports_progress_up_to_the_length() {
+        let body = vec![3u8; 10_000];
+        let dl = p2p_downloader(
+            Arc::new(MockP2pTransport::new(ok_get_response(&body))),
+            CatchpointDownloadConfig {
+                chunk_size: 4096,
+                ..CatchpointDownloadConfig::default()
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("new").join("catchpoint.tar.gz");
+        let seen = std::sync::Mutex::new(Vec::new());
+        dl.download(
+            "g",
+            7,
+            &dest,
+            Some(|p: DownloadProgress| {
+                let report = (p.bytes_downloaded, p.total_bytes);
+                seen.lock().unwrap().push(report);
+            }),
+        )
+        .await
+        .unwrap();
+        let seen = seen.into_inner().unwrap();
+        assert!(seen.len() >= 2, "{seen:?}");
+        assert!(seen.windows(2).all(|w| w[0].0 <= w[1].0), "{seen:?}");
+        assert_eq!(seen.last(), Some(&(10_000, Some(10_000))));
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+    }
+
+    /// A peer whose stream cannot be opened.
+    struct UnreachableP2pTransport;
+
+    #[async_trait::async_trait]
+    impl crate::http_over_stream::HttpPeerTransport for UnreachableP2pTransport {
+        async fn open_stream(
+            &self,
+            _peer: &str,
+        ) -> Result<crate::http_over_stream::BoxedDuplexStream> {
+            Err(AlgoError::NotFound("no route".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn p2p_a_peer_that_cannot_be_reached_is_not_a_missing_ledger() {
+        let dl = p2p_downloader(
+            Arc::new(UnreachableP2pTransport),
+            CatchpointDownloadConfig::default(),
+        );
+        let error = dl.probe_availability("g", 7).await.unwrap_err();
+        assert!(matches!(error, AlgoError::RestClient { .. }), "{error:?}");
+        let text = format!("{error:?}");
+        assert!(text.contains("opening P2P HTTP stream"), "{text}");
+    }
 }
