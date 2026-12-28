@@ -23,7 +23,7 @@
 //! Mirrors `../go-algorand/cmd/algokey/part.go::partReparentCmd.Run`
 //! (lines 130-164, v4.6.0-stable):
 //!
-//! 1. Parse `--parent` via `Address::from_str` (Go: `UnmarshalChecksumAddress`).
+//! 1. Parse `--parent` as go's `UnmarshalChecksumAddress`.
 //! 2. Open the partkey DB via `ErasableDb::open` (matches Go's
 //!    `db.MakeErasableAccessor` — read-write).
 //! 3. Restore the `Participation`.
@@ -31,11 +31,9 @@
 //! 5. Print the updated partkey via the shared `print_partkey` formatter.
 
 use std::process::ExitCode;
-use std::str::FromStr;
 
 use algo_ledger::erasable_db::ErasableDb;
 use algo_ledger::participation::{persist_new_parent, restore_participation};
-use algo_types::Address;
 
 use crate::cli::PartReparentArgs;
 use crate::commands::part::print_partkey::print_partkey;
@@ -45,7 +43,7 @@ pub fn run(args: PartReparentArgs) -> ExitCode {
     let keyfile_display = keyfile.display().to_string();
 
     // 1. Parse parent.
-    let new_parent = match Address::from_str(&parent) {
+    let new_parent = match crate::common::parse_address(&parent) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("Cannot parse parent address {parent}: {e}");
