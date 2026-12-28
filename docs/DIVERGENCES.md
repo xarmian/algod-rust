@@ -442,6 +442,12 @@ sooner when 128 accounts have changed. State deltas are served for rounds after
 `dbRound`, past state from `dbRound` on, and a start evaluates the blocks after
 `dbRound` again, so both are there at once.
 
+**Cost (measured 2026-12-28, one WSL2 desktop with other load, indicative).**
+`bench replay-corpus` on `benchmarks/corpus/small` (2000 rounds, 12,332
+transactions), median of 7 alternating release runs before and after #2959: wall
+time 1.627 s and 1.454 s, bytes written 160.4 MB and 175.2 MB (+9.2 %, about
+7 KB a round), same final state.
+
 **What parity rests on.** The rows go records after each step of
 `tools/group-delta-oracle` (which rounds have a state delta, the first round
 whose accounts are answered, the group deltas, and the same after a reopen),
