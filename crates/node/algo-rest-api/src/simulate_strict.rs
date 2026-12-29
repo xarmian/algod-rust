@@ -41,8 +41,6 @@
 use algo_types::{without_msgp_checks, SignedTransaction};
 use rmpv::Value;
 
-use crate::json_scan::Node;
-
 /// go's response for a msgpack simulate body that its strict msgpack decode rejects.
 pub const GO_MSGPACK_REJECTION: &str = "failed to decode object: json decode error [pos 1]: only encoded map or array can be decoded into a struct";
 
@@ -326,80 +324,12 @@ fn parse_request_pairs(pairs: Vec<(Value, Value)>) -> Option<DecodedMsgpackReque
     aligned.then_some(DecodedMsgpackRequest { request, raw_txns })
 }
 
-/// JSON string leaves that are text in go's structs (`string`, not `[]byte`).
-const TEXT_KEYS: &[&str] = &["type", "gen", "an", "un", "au"];
-
 /// Decode a checksummed 58-character Algorand address to its 32 bytes, with
 /// the canonical parser (checksum included).
 fn address_from_base32(text: &str) -> Option<[u8; 32]> {
     algo_types::Address::from_algorand_string(text)
         .ok()
         .map(|a| a.0)
-}
-
-/// A JSON scalar as the msgpack value go's structs hold: text for
-/// [`TEXT_KEYS`], a 32-byte address for the address keys, base64 bytes for any
-/// other string, integers as integers. `None` for anything that is not go's
-/// JSON form (a string that is not valid base64 or a checksummed address where
-/// bytes are expected, a non-integral number).
-fn scalar_to_value(node: &Node, key: &str, parent: &str) -> Option<Value> {
-    use base64::Engine;
-    Some(match node {
-        Node::Null => Value::Nil,
-        Node::Bool(b) => Value::Boolean(*b),
-        Node::Number(n) => match n.as_u64() {
-            Some(u) => Value::from(u),
-            None => Value::from(n.as_i64()?),
-        },
-        Node::Str(text) => {
-            if TEXT_KEYS.contains(&key) {
-                Value::String(text.as_str().into())
-            } else if crate::block_json::ADDRESS_KEYS.contains(&key)
-                || (crate::block_json::APAR_ADDRESS_KEYS.contains(&key) && parent == "apar")
-            {
-                Value::Binary(address_from_base32(text)?.to_vec())
-            } else {
-                Value::Binary(
-                    base64::engine::general_purpose::STANDARD
-                        .decode(text.as_bytes())
-                        .ok()?,
-                )
-            }
-        }
-        Node::Array(_) | Node::Object(_) => return None,
-    })
-}
-
-/// Convert go's JSON encoding of a request (`protocol.JSONStrictHandle`:
-/// addresses as checksummed base32, other `[]byte` as base64, text as text,
-/// the same short keys as msgpack) into the msgpack value tree the strict
-/// parser works on. The inverse of `block_json`'s key-driven rendering, so the
-/// same key tables decide which strings are addresses; a key the tables do not
-/// know is treated as base64 bytes, and a string that is not valid base64 makes
-/// the whole conversion `None` (the caller then falls back to older handling)
-/// instead of being misread. `address_keys_round_trip_through_block_json_rendering`
-/// pins the two directions together.
-pub fn json_to_msgpack(node: &Node, key: &str, parent: &str) -> Option<Value> {
-    match node {
-        Node::Array(items) => Some(Value::Array(
-            items
-                .iter()
-                .map(|i| json_to_msgpack(i, key, parent))
-                .collect::<Option<Vec<_>>>()?,
-        )),
-        Node::Object(members) => Some(Value::Map(
-            members
-                .iter()
-                .map(|m| {
-                    Some((
-                        Value::String(m.key.as_str().into()),
-                        json_to_msgpack(&m.value, &m.key, key)?,
-                    ))
-                })
-                .collect::<Option<Vec<_>>>()?,
-        )),
-        scalar => scalar_to_value(scalar, key, parent),
-    }
 }
 
 /// go's `decodeSimulateRequest` for a JSON body (issues #2477, #2608):
@@ -1034,66 +964,6 @@ mod tests {
         assert_eq!(a.txn.txn_type, "pay");
         assert_eq!(from_json.request.round, Some(9));
         assert_eq!(from_json.request.allow_empty_signatures, Some(true));
-    }
-
-    fn convert(text: &str, key: &str, parent: &str) -> Option<Value> {
-        json_to_msgpack(&crate::json_scan::parse_ordered(text).unwrap(), key, parent)
-    }
-
-    #[test]
-    fn json_text_keys_stay_text_and_other_strings_are_bytes() {
-        assert_eq!(
-            convert(r#""pay""#, "type", ""),
-            Some(Value::String("pay".into()))
-        );
-        assert_eq!(
-            convert(r#""My Asset""#, "an", ""),
-            Some(Value::String("My Asset".into()))
-        );
-        assert_eq!(
-            convert(r#""AQID""#, "note", ""),
-            Some(Value::Binary(vec![1, 2, 3]))
-        );
-        // asset-params letters are addresses only under `apar`
-        let addr = format!("\"{}\"", crate::block_json::address_to_base32(&[9u8; 32]));
-        assert_eq!(
-            convert(&addr, "m", "apar"),
-            Some(Value::Binary(vec![9u8; 32]))
-        );
-        assert_eq!(
-            convert(r#""AQID""#, "m", ""),
-            Some(Value::Binary(vec![1, 2, 3]))
-        );
-    }
-
-    /// The decoder shares `block_json`'s key tables with the encoder: every
-    /// address key renders (via `address_to_base32`) to a string that converts
-    /// back to the same 32 bytes, the asset-params letters only under `apar`.
-    #[test]
-    fn address_keys_round_trip_through_block_json_rendering() {
-        let bytes = [0x5Au8; 32];
-        let text = format!("\"{}\"", crate::block_json::address_to_base32(&bytes));
-        for key in crate::block_json::ADDRESS_KEYS {
-            assert_eq!(
-                convert(&text, key, ""),
-                Some(Value::Binary(bytes.to_vec())),
-                "{key}"
-            );
-        }
-        for key in crate::block_json::APAR_ADDRESS_KEYS {
-            assert_eq!(
-                convert(&text, key, "apar"),
-                Some(Value::Binary(bytes.to_vec())),
-                "{key} under apar"
-            );
-            // elsewhere the same letter is plain base64 bytes: a base32
-            // address string is not base64 of the same bytes
-            assert_ne!(
-                convert(&text, key, ""),
-                Some(Value::Binary(bytes.to_vec())),
-                "{key} outside apar"
-            );
-        }
     }
 
     #[test]

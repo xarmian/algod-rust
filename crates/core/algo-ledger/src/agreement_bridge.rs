@@ -950,7 +950,7 @@ impl AgreementLedgerBridge {
             if block.round.0 > next_round {
                 warn!(
                     "ensure_block: block round {} is ahead of next expected round {}, \
-                     skipping (needs catchup)",
+                     needs catchup",
                     block.round.0, next_round
                 );
                 // Routine: the catchup service fetches the gap. Counted, but not
