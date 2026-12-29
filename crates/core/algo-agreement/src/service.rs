@@ -3637,7 +3637,7 @@ mod tests {
     /// channel to block on.)
     #[test]
     fn votes_are_dropped_after_a_failed_checkpoint() {
-        let count_votes = |writable: bool| {
+        let count_votes = |writable: bool, running: bool| {
             let conn = crash_db();
             persist(&conn, b"earlier state").unwrap();
             if !writable {
@@ -3648,7 +3648,9 @@ mod tests {
                 .unwrap();
             }
             let mut pl = AsyncPersistenceLoop::new(conn);
-            pl.start();
+            if running {
+                pl.start();
+            }
             let (router, player, actions) =
                 checkpoint_before_vote(Round(1), Period(0), SOFT, proposal(1));
             let Action::Pseudonode(attest) = actions[0].clone() else {
@@ -3667,11 +3669,21 @@ mod tests {
             );
             events.len()
         };
-        assert_eq!(count_votes(true), 1, "votes follow a successful write");
         assert_eq!(
-            count_votes(false),
+            count_votes(true, true),
+            1,
+            "votes follow a successful write"
+        );
+        assert_eq!(
+            count_votes(false, true),
             0,
             "votes were sent after a failed write"
+        );
+        // nothing answers the request, so the wait for it times out
+        assert_eq!(
+            count_votes(true, false),
+            0,
+            "votes were sent before the state was written"
         );
     }
 

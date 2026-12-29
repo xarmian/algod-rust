@@ -6022,6 +6022,28 @@ async fn get_light_block_header_proof_happy_path() {
     assert_eq!(body["index"].as_u64().unwrap(), 1); // round 2 - first_attested 1 = 1
 }
 
+/// go walks the attested rounds and reports the first header it does not have,
+/// however long the interval says the range is.
+#[tokio::test]
+async fn get_light_block_header_proof_reports_a_missing_header_of_a_long_interval() {
+    let mut node = MockNode::synced();
+    node.state_proof_txns.insert(2, (1, 2_000_000));
+    for r in 1..=4 {
+        node.block_headers.insert(r, make_test_block_header(r));
+    }
+
+    let server = TestServer::start(node).await;
+
+    let resp = server
+        .client
+        .get(server.url("/v2/blocks/2/lightheader/proof"))
+        .header("X-Algo-API-Token", &server.api_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+}
+
 /// go: `TestGenerateBlockProofOnSmallArray`
 /// (`stateproof/stateproofMessageGenerator_test.go#L244`) exercises the
 /// same `GenerateProofOfLightBlockHeaders`/`VerifyVectorCommitment` proof

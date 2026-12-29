@@ -982,7 +982,8 @@ impl Player {
         );
         let bundle_response = match res {
             Event::FreshestBundle(fb) => fb,
-            _ => return actions,
+            // go: `res.(freshestBundleEvent)`, "panic if violate postcondition"
+            other => panic!("partitionPolicy: expected freshestBundleEvent, got {other:?}"),
         };
 
         if bundle_response.ok {
@@ -1686,38 +1687,27 @@ impl Player {
         } else {
             // VoteVerified
             if let Some(ref v) = e.input.vote {
-                let ep = match &ef {
-                    Event::ProposalAccepted(pae) => Some(pae),
-                    _ => None,
+                // go: `ep := ef.(proposalAcceptedEvent)`
+                let Event::ProposalAccepted(pae) = &ef else {
+                    panic!("handleMessageEvent: expected proposalAcceptedEvent, got {ef:?}");
                 };
-
-                if let Some(pae) = ep {
-                    if pae.payload_ok {
-                        if let Some(ref payload) = pae.payload {
-                            let transmit = CompoundMessage {
-                                proposal: payload.unauthenticated_proposal.clone(),
-                                vote: v.to_unauthenticated(),
-                            };
-                            // Broadcast (not Relay): the player synthesizes a
-                            // compound message it has already authenticated, so
-                            // the originating peer no longer matters and the
-                            // handle is intentionally not propagated. Mirrors
-                            // Go's `broadcastAction` (no `h`).
-                            actions.push(Action::Network(Box::new(NetworkAction {
-                                t: ActionType::Broadcast,
-                                tag: crate::traits::PROPOSAL_PAYLOAD_TAG.to_string(),
-                                compound_message: transmit,
-                                ..NetworkAction::default()
-                            })));
-                        } else {
-                            actions.push(Action::Network(Box::new(NetworkAction {
-                                t: ActionType::Relay,
-                                tag: crate::traits::AGREEMENT_VOTE_TAG.to_string(),
-                                unauthenticated_vote: v.to_unauthenticated(),
-                                message_handle: crate::actions::handle_of(&e),
-                                ..NetworkAction::default()
-                            })));
-                        }
+                if pae.payload_ok {
+                    if let Some(ref payload) = pae.payload {
+                        let transmit = CompoundMessage {
+                            proposal: payload.unauthenticated_proposal.clone(),
+                            vote: v.to_unauthenticated(),
+                        };
+                        // Broadcast (not Relay): the player synthesizes a
+                        // compound message it has already authenticated, so
+                        // the originating peer no longer matters and the
+                        // handle is intentionally not propagated. Mirrors
+                        // Go's `broadcastAction` (no `h`).
+                        actions.push(Action::Network(Box::new(NetworkAction {
+                            t: ActionType::Broadcast,
+                            tag: crate::traits::PROPOSAL_PAYLOAD_TAG.to_string(),
+                            compound_message: transmit,
+                            ..NetworkAction::default()
+                        })));
                     } else {
                         actions.push(Action::Network(Box::new(NetworkAction {
                             t: ActionType::Relay,

@@ -5063,6 +5063,44 @@ mod tests {
             ),
             "{err}"
         );
+
+        // a tracker round past the last stored block
+        let path = dir.path().join("behind");
+        drop(crate::SqliteLedger::open(&path).unwrap());
+        let conn = SyncOrchestrator::new(test_config(path.clone(), 1))
+            .open_db()
+            .unwrap();
+        let header = algo_types::BlockHeader {
+            round: algo_types::Round(5),
+            current_protocol: "vSynth".to_string(),
+            ..Default::default()
+        };
+        conn.execute(
+            "INSERT INTO blockdb.blocks (rnd, proto, hdrdata, blkdata) VALUES (5, 'vSynth', ?1, x'80')",
+            [rmp_serde::to_vec_named(&header).unwrap()],
+        )
+        .unwrap();
+        // the tracker's own round has a header and no block
+        conn.execute(
+            "INSERT INTO blockdb.blocks (rnd, proto, hdrdata, blkdata) VALUES (7, 'vSynth', ?1, x'')",
+            [rmp_serde::to_vec_named(&algo_types::BlockHeader {
+                round: algo_types::Round(7),
+                ..header.clone()
+            })
+            .unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO acctrounds (id, rnd) VALUES ('acctbase', 7)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let err = follow(path).await;
+        assert!(
+            err.contains("tracker at round 7 but blockdb.blocks max is 5"),
+            "{err}"
+        );
     }
 
     fn query_synchronous(conn: &Connection) -> i64 {

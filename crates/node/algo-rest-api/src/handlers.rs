@@ -1948,16 +1948,8 @@ pub async fn get_light_block_header_proof<N: NodeInterface>(
         Err(_elapsed) => return error::timeout("timed out on request"),
     };
 
-    let state_proof_interval = last_attested_round
-        .saturating_sub(first_attested_round)
-        .saturating_add(1);
-
-    if state_proof_interval > 1_000_000 {
-        return error::internal_error("state proof interval exceeds reasonable bounds");
-    }
-
     // Fetch all block headers in the attested range and convert to light headers.
-    let mut light_headers = Vec::with_capacity(state_proof_interval as usize);
+    let mut light_headers = Vec::new();
     for r in first_attested_round..=last_attested_round {
         match node.get_block_header(r).await {
             Ok(hdr) => {
