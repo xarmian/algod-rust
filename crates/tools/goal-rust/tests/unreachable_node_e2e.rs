@@ -1,0 +1,123 @@
+// Copyright (C) 2019-2026 Algorand Foundation Ltd.
+// Modifications Copyright (C) 2026 Algod DAO
+// This file is part of algod-rust, a modified work based on go-algorand
+// (https://github.com/algorand/go-algorand).
+//
+// algod-rust is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// algod-rust is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with algod-rust.  If not, see <https://www.gnu.org/licenses/>.
+//
+
+//! What the node and participation-key commands say when algod is not there
+//! (issue #2984). Every expected text is what go v5.1.2 `goal` printed for the
+//! same command against the same data directory.
+
+use std::process::Command;
+
+/// Exit status, stdout and stderr of `goal-rust args -d dir`.
+fn goal(args: &[&str], dir: &std::path::Path) -> (i32, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_goal-rust"))
+        .args(args)
+        .arg("-d")
+        .arg(dir)
+        .env_remove("ALGORAND_DATA")
+        .output()
+        .expect("run goal-rust");
+    let text = |bytes: Vec<u8>| String::from_utf8(bytes).expect("utf-8");
+    (
+        out.status.code().expect("exit code"),
+        text(out.stdout),
+        text(out.stderr),
+    )
+}
+
+#[test]
+fn an_unreachable_algod_is_reported_as_goal_reports_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    // nothing listens on port 1
+    std::fs::write(dir.join("algod.net"), "127.0.0.1:1\n").unwrap();
+    std::fs::write(dir.join("algod.token"), "0".repeat(64)).unwrap();
+    let part = dir.join("part.bin");
+    std::fs::write(&part, "x").unwrap();
+    let absent = dir.join("absent");
+    let refused =
+        |request: &str| format!("{request}: dial tcp 127.0.0.1:1: connect: connection refused\n");
+    let node = |request: &str| format!("Cannot contact Algorand node: {}", refused(request));
+    let command = |request: &str| format!("Error processing command: {}", refused(request));
+    let versions = r#"Get "http://127.0.0.1:1/versions""#;
+    let address = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAY5HFKQ";
+
+    let fails = |args: &[&str], stderr: String| {
+        assert_eq!(goal(args, dir), (1, String::new(), stderr), "{args:?}");
+    };
+    fails(&["node", "catchup"], node(versions));
+    fails(&["node", "catchup", "--force"], node(versions));
+    fails(
+        &["node", "catchup", "1#AAAA"],
+        node(r#"Post "http://127.0.0.1:1/v2/catchup/1%23AAAA?min=0""#),
+    );
+    let install = |file: &std::path::Path, stderr: String| {
+        let file = file.to_str().expect("utf-8 path");
+        fails(
+            &[
+                "account",
+                "installpartkey",
+                "--partkey",
+                file,
+                "--delete-input",
+            ],
+            stderr,
+        );
+    };
+    install(
+        &absent,
+        format!(
+            "Error processing command: open {}: no such file or directory\n",
+            absent.display()
+        ),
+    );
+    install(
+        &part,
+        command(r#"Post "http://127.0.0.1:1/v2/participation""#),
+    );
+    assert!(
+        part.exists(),
+        "the key file is kept when it was not installed"
+    );
+    fails(
+        &[
+            "account",
+            "renewpartkey",
+            "-a",
+            address,
+            "--roundLastValid",
+            "1000",
+        ],
+        command(r#"Get "http://127.0.0.1:1/v2/status""#),
+    );
+    // renewing everything reports the failure per directory and exits 0
+    assert_eq!(
+        goal(
+            &["account", "renewallpartkeys", "--roundLastValid", "1000"],
+            dir
+        ),
+        (
+            0,
+            format!("Renewing participation keys in {}...\n", dir.display()),
+            format!(
+                "  Error: {}",
+                command(r#"Get "http://127.0.0.1:1/v2/participation""#)
+            ),
+        )
+    );
+}
