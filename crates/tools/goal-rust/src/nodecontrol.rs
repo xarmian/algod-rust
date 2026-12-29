@@ -175,9 +175,10 @@ impl NodeController {
         }
         cmd.stdout(out.map_or_else(Stdio::null, Stdio::from));
         cmd.stderr(err.map_or_else(Stdio::null, Stdio::from));
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("{}: {e}", self.program.display()))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            let reason = crate::data_dir::go_os_error(&e);
+            format!("fork/exec {}: {reason}", self.program.display())
+        })?;
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -281,31 +282,18 @@ fn open_log(path: &Path) -> Option<File> {
     }
 }
 
-/// Locate the daemon the way go does (next to `goal`), preferring a real
-/// `algod`, then the multi-command `algod-rust algod`, then `PATH`.
+/// Locate the daemon where go does, next to `goal` (never on `PATH`): a real
+/// `algod`, else the multi-command `algod-rust algod`. With neither, go's own
+/// choice `binDir/algod`, so starting it fails as go's does.
 pub fn resolve_algod(exe_dir: Option<&Path>) -> (PathBuf, Vec<String>) {
     let ext = if cfg!(windows) { ".exe" } else { "" };
-    if let Some(dir) = exe_dir {
-        let algod = dir.join(format!("algod{ext}"));
-        if algod.is_file() {
-            return (algod, Vec::new());
-        }
-        let rust = dir.join(format!("algod-rust{ext}"));
-        if rust.is_file() {
-            return (rust, vec!["algod".into()]);
-        }
+    let dir = exe_dir.unwrap_or(Path::new("."));
+    let algod = dir.join(format!("algod{ext}"));
+    let rust = dir.join(format!("algod-rust{ext}"));
+    if !algod.is_file() && rust.is_file() {
+        return (rust, vec!["algod".into()]);
     }
-    if find_on_path(&format!("algod{ext}")).is_some() {
-        return (PathBuf::from("algod"), Vec::new());
-    }
-    (PathBuf::from("algod-rust"), vec!["algod".into()])
-}
-
-pub(crate) fn find_on_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|d| d.join(name))
-        .find(|p| p.is_file())
+    (algod, Vec::new())
 }
 
 /// The address to probe for the `algod.net` value: a node listening on all
@@ -737,7 +725,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_prefers_algod_then_algod_rust_then_path() {
+    fn resolve_prefers_algod_then_algod_rust_beside_goal() {
         let tmp = tempfile::tempdir().unwrap();
         let ext = if cfg!(windows) { ".exe" } else { "" };
         // only algod-rust beside goal -> run its `algod` subcommand
@@ -749,6 +737,11 @@ mod tests {
         fs::write(tmp.path().join(format!("algod{ext}")), "").unwrap();
         let (p, args) = resolve_algod(Some(tmp.path()));
         assert!(p.ends_with(format!("algod{ext}")));
+        assert!(args.is_empty());
+        // nothing beside goal: go's path, whatever PATH holds
+        let empty = tempfile::tempdir().unwrap();
+        let (p, args) = resolve_algod(Some(empty.path()));
+        assert_eq!(p, empty.path().join(format!("algod{ext}")));
         assert!(args.is_empty());
     }
 

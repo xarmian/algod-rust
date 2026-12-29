@@ -122,3 +122,59 @@ fn an_unreachable_algod_is_reported_as_goal_reports_it() {
         )
     );
 }
+
+/// `goal` looks for the daemons beside itself only (go `util.ExeDir`): with
+/// none there, `node start` and `kmd start` fail however `PATH` is set.
+#[cfg(unix)]
+#[test]
+fn a_daemon_missing_beside_goal_is_not_looked_for_on_path() {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    let tmp = tempfile::tempdir().unwrap();
+    let (bin, on_path) = (tmp.path().join("bin"), tmp.path().join("path"));
+    let (data, kmd) = (tmp.path().join("data"), tmp.path().join("kmd"));
+    for dir in [&bin, &on_path, &data, &kmd] {
+        std::fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+    }
+    // daemons that PATH would find
+    for name in ["algod", "algod-rust", "kmd", "kmd-rust"] {
+        let file = on_path.join(name);
+        std::fs::write(&file, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(data.join("genesis.json"), "{}").unwrap();
+    let goal = bin.join("goal");
+    std::fs::copy(env!("CARGO_BIN_EXE_goal-rust"), &goal).unwrap();
+
+    let run = |args: &[&str]| {
+        let out = Command::new(&goal)
+            .args(args)
+            .arg("-d")
+            .arg(&data)
+            .env("PATH", &on_path)
+            .env_remove("ALGORAND_DATA")
+            .output()
+            .expect("run goal");
+        (
+            out.status.code(),
+            String::from_utf8(out.stderr).expect("utf-8"),
+        )
+    };
+    let missing = |what: &str, daemon: &str| {
+        let path = bin.canonicalize().unwrap().join(daemon);
+        (
+            Some(1),
+            format!(
+                "{what}: fork/exec {}: no such file or directory\n",
+                path.display()
+            ),
+        )
+    };
+    assert_eq!(
+        run(&["node", "start"]),
+        missing("Algorand node failed to start", "algod")
+    );
+    assert_eq!(
+        run(&["kmd", "start", "-k", kmd.to_str().expect("utf-8")]),
+        missing("Failed to start kmd", "kmd")
+    );
+}

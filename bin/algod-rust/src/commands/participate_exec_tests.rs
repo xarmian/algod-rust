@@ -5599,4 +5599,10 @@ fn a_minimum_balance_over_the_maximum_is_refused_with_go_text() {
         a.0
     );
     assert!(error.to_string().ends_with(&want), "{error}");
+    // and by the precheck alone, once no real apply is run
+    eval.exec.as_mut().unwrap().spent = EXEC_ADMISSION_BUDGET;
+    let error = eval
+        .transaction_group(std::slice::from_ref(&create))
+        .expect_err("refused without evaluation too");
+    assert!(error.to_string().ends_with(&want), "{error}");
 }
