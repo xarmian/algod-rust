@@ -1168,6 +1168,79 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_corpus_that_contradicts_its_manifest_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut case = 0;
+        // the testnet prefix with one file changed, replayed up to `rounds`
+        let mut refused = |file: &str, change: &dyn Fn(Vec<u8>) -> Vec<u8>, rounds| {
+            case += 1;
+            let corpus = tmp.path().join(format!("corpus{case}"));
+            copy_corpus(&testnet_prefix(), &corpus);
+            let path = corpus.join(file);
+            std::fs::write(&path, change(std::fs::read(&path).unwrap())).unwrap();
+            replay_corpus(&ReplayCorpusArgs {
+                corpus,
+                data_dir: tmp.path().join(format!("node{case}")),
+                config: None,
+                rounds,
+                dump_state: None,
+                from_catchpoint: None,
+            })
+            .expect_err("must be refused")
+            .to_string()
+        };
+        let manifest = |from: &'static str, to: &'static str| {
+            move |bytes: Vec<u8>| {
+                let text = String::from_utf8(bytes).unwrap();
+                assert!(text.contains(from), "{from}");
+                text.replacen(from, to, 1).into_bytes()
+            }
+        };
+        let same = |bytes: Vec<u8>| bytes;
+
+        let err = refused("corpus.json", &manifest("algod-corpus/v1", "v0"), None);
+        assert_eq!(err, "corpus.json: schema \"v0\", want algod-corpus/v1");
+        let err = refused("corpus.json", &manifest("\"genesis\":", "\"other\":"), None);
+        assert_eq!(err, "corpus.json: files.genesis missing");
+        let err = refused("corpus.json", &manifest("SGO1GKSz", "AAAAAAAA"), None);
+        assert!(err.ends_with("does not match corpus.json"), "{err}");
+        let err = refused("corpus.json", &same, Some(51));
+        assert_eq!(err, "--rounds 51 beyond the corpus's last round 50");
+        let err = refused("corpus.json", &same, Some(0));
+        assert_eq!(err, "--rounds must be >= 1");
+        let err = refused(
+            "blocks.bin",
+            &|mut b| {
+                b[0] ^= 1;
+                b
+            },
+            None,
+        );
+        assert!(err.ends_with("blocks.bin: bad magic"), "{err}");
+        // the first record's round number follows the 8-byte magic
+        let err = refused(
+            "blocks.bin",
+            &|mut b| {
+                b[15] ^= 1;
+                b
+            },
+            None,
+        );
+        assert_eq!(err, "blocks.bin: the record of round 0 holds round 1");
+        let err = refused(
+            "blocks.bin",
+            &|mut b| {
+                b.pop();
+                b
+            },
+            None,
+        );
+        assert_eq!(err, "blocks.bin: record for round 50 truncated");
+        let err = refused("blocks.bin", &|b| b[..8].to_vec(), None);
+        assert_eq!(err, "blocks.bin ends before round 0");
+    }
+
     /// The one-time signatures (`cert.vote[*].sig.s`) of a record's
     /// certificate, from the production block-response decoder.
     fn vote_signatures(payload: &[u8]) -> Vec<Vec<u8>> {

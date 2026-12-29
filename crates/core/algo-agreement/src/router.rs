@@ -307,13 +307,9 @@ impl RootRouter {
                 .vote_aggregator
                 .round_tracker(r)
                 .dispatch_step(p, s, &e, params),
-            // Delegate to the round router
-            _ => {
-                if let Some(round_router) = self.children.get_mut(&r) {
-                    round_router.dispatch(state, e, dest, r, p, s, params)
-                } else {
-                    panic!("rootRouter.dispatch: no round router for round {:?}", r);
-                }
+            // nothing sends an event to these two
+            StateMachineTag::Demultiplexer | StateMachineTag::PlayerMachine => {
+                panic!("rootRouter.dispatch: bad destination {:?}", dest)
             }
         }
     }
@@ -356,34 +352,6 @@ impl RoundRouter {
             self.children.retain(|&per, _| survives(per));
         }
     }
-
-    /// Dispatch an event to the appropriate state machine at this level.
-    ///
-    /// Mirrors Go's `roundRouter.dispatch`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn dispatch(
-        &mut self,
-        state: &Player,
-        e: Event,
-        dest: StateMachineTag,
-        r: Round,
-        p: Period,
-        s: Step,
-        params: &ConsensusParams,
-    ) -> Event {
-        self.update(state, p, true);
-
-        match dest {
-            StateMachineTag::ProposalMachineRound => self.proposal_store.handle(p, e),
-            _ => {
-                if let Some(period_router) = self.children.get_mut(&p) {
-                    period_router.dispatch(state, e, dest, r, p, s, params)
-                } else {
-                    panic!("roundRouter.dispatch: no period router for period {:?}", p);
-                }
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -412,34 +380,6 @@ impl PeriodRouter {
     pub fn update(&mut self, s: Step) {
         self.children.entry(s).or_default();
     }
-
-    /// Dispatch an event to the appropriate state machine at this level.
-    ///
-    /// Mirrors Go's `periodRouter.dispatch`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn dispatch(
-        &mut self,
-        state: &Player,
-        e: Event,
-        dest: StateMachineTag,
-        r: Round,
-        p: Period,
-        s: Step,
-        params: &ConsensusParams,
-    ) -> Event {
-        self.update(s);
-
-        match dest {
-            StateMachineTag::ProposalMachinePeriod => self.proposal_tracker.handle(e),
-            _ => {
-                if let Some(step_router) = self.children.get_mut(&s) {
-                    step_router.dispatch(state, e, dest, r, p, s, params)
-                } else {
-                    panic!("periodRouter.dispatch: no step router for step {:?}", s);
-                }
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -455,27 +395,6 @@ impl PeriodRouter {
 /// (issue #500).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StepRouter {}
-
-impl StepRouter {
-    /// Dispatch an event to this level. No `StateMachineTag` is ever
-    /// legitimately routed this far down (VoteMachineStep is intercepted by
-    /// `RootRouter`), so any dispatch reaching here is a bug upstream.
-    ///
-    /// Mirrors Go's `stepRouter.dispatch`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn dispatch(
-        &mut self,
-        _state: &Player,
-        _e: Event,
-        dest: StateMachineTag,
-        _r: Round,
-        _p: Period,
-        _s: Step,
-        _params: &ConsensusParams,
-    ) -> Event {
-        panic!("stepRouter.dispatch: bad destination {:?}", dest);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Helper functions
@@ -932,33 +851,6 @@ mod tests {
         assert!(
             tracer.seq > 0,
             "submit_top must drive the supplied tracer's log_event_in"
-        );
-    }
-
-    #[test]
-    fn period_router_dispatch_proposal_tracker() {
-        let mut router = PeriodRouter::default();
-        let player = Player {
-            round: Round(10),
-            period: Period(0),
-            ..Player::default()
-        };
-        let params = test_params();
-
-        // Dispatch a proposal frozen event to the period-level proposal tracker
-        let e = crate::events::Event::ProposalFrozen(crate::events::ProposalFrozenEvent::default());
-        let result = router.dispatch(
-            &player,
-            e,
-            StateMachineTag::ProposalMachinePeriod,
-            Round(10),
-            Period(0),
-            Step(0),
-            &params,
-        );
-        assert_eq!(
-            result.event_type(),
-            crate::events::EventType::ProposalFrozen
         );
     }
 
