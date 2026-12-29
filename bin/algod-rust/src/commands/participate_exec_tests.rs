@@ -5504,3 +5504,104 @@ fn a_low_fee_behind_full_blocks_has_the_tag_of_go() {
         .expect_err("a low fee");
     assert_eq!(classify_pool_error(&err), PoolErrorTag::Fee, "{err}");
 }
+
+// ---- issue #2984: resource counts and the maximum minimum balance ----
+
+#[test]
+fn closing_and_destroying_give_back_what_creating_and_opting_in_took() {
+    let (a, b) = (key(1), key(2));
+    let (ledger, mut eval) = evaluator(&[(a.0, funded(50_000_000)), (b.0, funded(50_000_000))]);
+    put_app(
+        &ledger,
+        77,
+        a.0,
+        "#pragma version 8\nint 1\n",
+    );
+    let counts = |eval: &mut SimpleBlockEvaluator, who: &Address| {
+        let acct = eval.get_account_data(who).expect("account");
+        (
+            acct.total_created_assets,
+            acct.total_assets_opted_in,
+            acct.total_apps_opted_in,
+        )
+    };
+
+    let mut create = base_txn(a.0, TxnType::Acfg);
+    create.asset_params = Some(algo_types::AssetParams {
+        total: 10,
+        manager: Some(a.0),
+        ..Default::default()
+    });
+    eval.transaction_group(&[sign(create, &a.1)])
+        .expect("create");
+    assert_eq!(counts(&mut eval, &a.0), (1, 1, 0));
+
+    let mut opt_in = base_txn(b.0, TxnType::Axfer);
+    opt_in.xaid = 1;
+    opt_in.asset_receiver = Some(b.0);
+    eval.transaction_group(&[sign(opt_in, &b.1)])
+        .expect("asset opt-in");
+    let mut join = base_txn(b.0, TxnType::Appl);
+    join.application_id = 77;
+    join.on_completion = 1;
+    eval.transaction_group(&[sign(join, &b.1)])
+        .expect("app opt-in");
+    assert_eq!(counts(&mut eval, &b.0), (0, 1, 1));
+
+    let mut close = base_txn(b.0, TxnType::Axfer);
+    close.xaid = 1;
+    close.asset_receiver = Some(a.0);
+    close.asset_close_to = Some(a.0);
+    eval.transaction_group(&[sign(close, &b.1)])
+        .expect("asset close-out");
+    let mut leave = base_txn(b.0, TxnType::Appl);
+    leave.application_id = 77;
+    leave.on_completion = 2;
+    eval.transaction_group(&[sign(leave, &b.1)])
+        .expect("app close-out");
+    assert_eq!(counts(&mut eval, &b.0), (0, 0, 0));
+
+    let mut destroy = base_txn(a.0, TxnType::Acfg);
+    destroy.config_asset = 1;
+    eval.transaction_group(&[sign(destroy, &a.1)])
+        .expect("destroy");
+    assert_eq!(counts(&mut eval, &a.0), (0, 0, 0));
+}
+
+/// go `checkMinBalance` under `MaximumMinimumBalance` (v24 to v31).
+#[test]
+fn a_minimum_balance_over_the_maximum_is_refused_with_go_text() {
+    let a = key(1);
+    let full = AccountData {
+        total_assets_opted_in: 999,
+        total_app_schema: algo_types::StateSchema {
+            num_uint: 1,
+            ..Default::default()
+        },
+        ..funded(200_000_000)
+    };
+    let header = BlockHeader {
+        current_protocol: algo_types::consensus::CONSENSUS_V31.to_string(),
+        ..genesis_header()
+    };
+    let (ledger, _pool) = fixture_at(&[(a.0, full)], &[], None, header.clone());
+    let mut eval = PoolLedgerAdapter::new(ledger)
+        .start_simple_evaluator(header, 0, 0)
+        .expect("start_evaluator");
+    let mut create = base_txn(a.0, TxnType::Acfg);
+    create.asset_params = Some(algo_types::AssetParams {
+        total: 10,
+        ..Default::default()
+    });
+    let create = sign(create, &a.1);
+    let error = eval
+        .transaction_group(std::slice::from_ref(&create))
+        .expect_err("over the maximum");
+    let want = format!(
+        "transaction {}: account {} would use too much space after this transaction. \
+         Minimum balance requirements would be 100128500 (greater than max 100100000)",
+        txid(&create),
+        a.0
+    );
+    assert!(error.to_string().ends_with(&want), "{error}");
+}
