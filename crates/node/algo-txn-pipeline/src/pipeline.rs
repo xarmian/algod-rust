@@ -184,4 +184,58 @@ mod tests {
 
         assert_eq!(estimate_fee(&txn, 1, 0), 200);
     }
+
+    /// An algod that answers every pending-transaction lookup with `pending`
+    /// and every status call with round 10.
+    fn stub_algod(pending: &'static str) -> TxnPipeline {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut request = [0u8; 4096];
+                let n = stream.read(&mut request).unwrap_or(0);
+                let body = if String::from_utf8_lossy(&request[..n]).contains("/pending/") {
+                    pending
+                } else {
+                    r#"{"last-round":10}"#
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        TxnPipeline::new(AlgodClient::new(&url, ""), None)
+    }
+
+    async fn wait(pending: &'static str, last_valid: u64) -> Result<PendingTxnInfo> {
+        let txid = TxId("ABC".to_string());
+        stub_algod(pending)
+            .wait_for_confirmation(&txid, last_valid)
+            .await
+    }
+
+    #[tokio::test]
+    async fn waiting_ends_on_commit_rejection_or_the_last_valid_round() {
+        let info = wait(r#"{"confirmed-round":9,"pool-error":""}"#, 20)
+            .await
+            .expect("committed");
+        assert!(info.is_committed());
+
+        let err = wait(r#"{"pool-error":"overspend"}"#, 20).await.unwrap_err();
+        assert!(
+            matches!(&err, PipelineError::PoolRejected { pool_error, .. } if pool_error == "overspend"),
+            "{err}"
+        );
+
+        let err = wait(r#"{"pool-error":""}"#, 10).await.unwrap_err();
+        assert!(
+            matches!(&err, PipelineError::NotConfirmed { last_valid: 10, .. }),
+            "{err}"
+        );
+    }
 }

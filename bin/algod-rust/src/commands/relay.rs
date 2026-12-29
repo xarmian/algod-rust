@@ -1141,4 +1141,31 @@ mod tests {
         assert!(ledger.get_block_data(1).unwrap().is_none());
         assert_eq!(ledger.current_round(), Round(0));
     }
+
+    /// Bytes that are not a block are archived as they are for round 0 only
+    /// (the genesis block), and refused for any later round.
+    #[test]
+    fn store_block_and_cert_keeps_undecodable_bytes_for_round_zero_only() {
+        use crate::commands::test_support as fx;
+        let raw = b"\xc1 not a block";
+        let svc = relay_service(SqliteLedger::open_in_memory().expect("ledger"));
+        svc.store_block_and_cert(0, raw, b"cert").expect("genesis");
+        assert_eq!(
+            svc.ledger.lock().unwrap().get_block_data(0).unwrap(),
+            Some(raw.to_vec())
+        );
+
+        let svc = relay_service(fx::ledger());
+        let err = svc
+            .store_block_and_cert(1, raw, b"cert")
+            .expect_err("a later round must decode");
+        assert!(err.starts_with("block decode failed at round 1: "), "{err}");
+        assert!(svc
+            .ledger
+            .lock()
+            .unwrap()
+            .get_block_data(1)
+            .unwrap()
+            .is_none());
+    }
 }

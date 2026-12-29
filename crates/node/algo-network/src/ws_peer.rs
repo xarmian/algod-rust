@@ -315,35 +315,10 @@ impl WsPeer {
     ///
     /// The `ws_stream` should be the result of a successful WebSocket upgrade
     /// and Algorand handshake.  The remaining parameters come from the
-    /// handshake result.
+    /// handshake result; [`WsPeerConfig`] wires the message handling.
     ///
     /// Call [`start`](WsPeer::start) to spawn the background tasks and get a
     /// [`PeerHandle`].
-    pub fn new(
-        ws_stream: WebSocketStream<WsTransport>,
-        remote_addr: String,
-        version: String,
-        features: PeerFeatureFlags,
-        identity_key: Option<ed25519_dalek::VerifyingKey>,
-        identity_verified: bool,
-        closing: CancellationToken,
-    ) -> Self {
-        Self::with_config(
-            ws_stream,
-            remote_addr,
-            version,
-            features,
-            identity_key,
-            identity_verified,
-            closing,
-            WsPeerConfig::default(),
-        )
-    }
-
-    /// Create a new `WsPeer` with optional message-handling components.
-    ///
-    /// Like [`new`](Self::new) but accepts a [`WsPeerConfig`] that can wire
-    /// up message filters and a request tracker.
     #[allow(clippy::too_many_arguments)]
     pub fn with_config(
         ws_stream: WebSocketStream<WsTransport>,
