@@ -1023,23 +1023,24 @@ fn read_mime_header(r: &mut impl BufRead) -> Result<Header, HeaderError> {
             )));
         }
         // continuation lines, folded with one space
-        let mut kv = trim(&line).to_vec();
+        let mut kv = trim_ows(&line).to_vec();
         while matches!(r.fill_buf()?.first(), Some(b' ' | b'\t')) {
             let Some(next) = read_line(r)? else {
                 return Err(eof());
             };
             kv.push(b' ');
-            kv.extend_from_slice(trim(&next));
+            kv.extend_from_slice(trim_ows(&next));
         }
         let malformed = || {
             HeaderError::Text(format!(
                 "malformed MIME header line: {}",
-                algo_types::raw_text::encode(&kv)
+                algo_avm::assembler::go_quote_bytes(&kv)
             ))
         };
         let colon = kv.iter().position(|&b| b == b':').ok_or_else(malformed)?;
         let (k, v) = (&kv[..colon], &kv[colon + 1..]);
-        if k.is_empty() || !k.iter().all(|&b| token_byte(b)) {
+        // go keeps a key with a space in it, as sent (go.dev/issue/34540).
+        if k.is_empty() || !k.iter().all(|&b| token_byte(b) || b == b' ') {
             return Err(malformed());
         }
         if !v
@@ -1065,6 +1066,17 @@ fn trim(s: &[u8]) -> &[u8] {
         .rposition(|b| !is_space(b))
         .map_or(start, |i| i + 1);
     &s[start..end]
+}
+
+/// go: `textproto`'s own `trim`: spaces and tabs only.
+fn trim_ows(mut s: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = s {
+        s = rest;
+    }
+    while let [rest @ .., b' ' | b'\t'] = s {
+        s = rest;
+    }
+    s
 }
 
 /// go: `validHeaderFieldByte` (an RFC 7230 token character).
@@ -1153,13 +1165,18 @@ fn fix_length(
 
 /// go: `internal.chunkedReader`, into `out`.
 fn read_chunked(r: &mut impl BufRead, out: &mut Vec<u8>) -> Result<(), HeaderError> {
+    // go: `chunkedReader.excess`, the framing not paid for by data.
+    let mut excess = 0i64;
     loop {
-        let line = read_line(r)?.ok_or_else(eof)?;
-        let line = trim(&line);
-        let size_text = match line.iter().position(|&b| b == b';') {
-            Some(i) => trim(&line[..i]),
-            None => line,
-        };
+        let line = read_chunk_line(r)?;
+        excess = excess.wrapping_add(line.len() as i64 + 2);
+        let mut size_text = line.as_slice();
+        while let [rest @ .., b' ' | b'\t'] = size_text {
+            size_text = rest;
+        }
+        if let Some(i) = size_text.iter().position(|&b| b == b';') {
+            size_text = &size_text[..i];
+        }
         if size_text.is_empty() {
             return Err(HeaderError::Text(
                 "empty hex number for chunk length".to_string(),
@@ -1183,13 +1200,14 @@ fn read_chunked(r: &mut impl BufRead, out: &mut Vec<u8>) -> Result<(), HeaderErr
             size = size << 4 | u64::from(d);
         }
         if size == 0 {
-            // the trailer, up to the empty line
-            while let Some(l) = read_line(r)? {
-                if l.is_empty() {
-                    break;
-                }
-            }
-            return Ok(());
+            return read_trailer(r);
+        }
+        let paid = (size as i64).wrapping_mul(2).wrapping_add(16);
+        excess = excess.wrapping_sub(paid).max(0);
+        if excess > 16 * 1024 {
+            return Err(HeaderError::Text(
+                "chunked encoding contains too much non-data".to_string(),
+            ));
         }
         let got = r.take(size).read_to_end(out)?;
         if (got as u64) < size {
@@ -1205,6 +1223,58 @@ fn read_chunked(r: &mut impl BufRead, out: &mut Vec<u8>) -> Result<(), HeaderErr
             Err(e) => return Err(HeaderError::Io(e)),
         }
     }
+}
+
+/// go: the transport's read buffer, which bounds chunk lines and trailers.
+const READ_BUFFER: u64 = 4096;
+
+/// go: `internal.readChunkLine`, without the CRLF.
+fn read_chunk_line(r: &mut impl BufRead) -> Result<Vec<u8>, HeaderError> {
+    let mut line = Vec::new();
+    r.take(READ_BUFFER).read_until(b'\n', &mut line)?;
+    if !line.ends_with(b"\n") {
+        return Err(if line.len() as u64 == READ_BUFFER {
+            HeaderError::Text("header line too long".to_string())
+        } else {
+            eof()
+        });
+    }
+    match line.iter().position(|&b| b == b'\r') {
+        None => Err(HeaderError::Text(
+            "chunked line ends with bare LF".to_string(),
+        )),
+        Some(i) if i + 2 != line.len() => {
+            Err(HeaderError::Text("invalid CR in chunked line".to_string()))
+        }
+        Some(i) => {
+            line.truncate(i);
+            Ok(line)
+        }
+    }
+}
+
+/// go: `body.readTrailer`, after the last chunk.
+fn read_trailer(r: &mut impl BufRead) -> Result<(), HeaderError> {
+    let cut_short = || HeaderError::Text("http: unexpected EOF reading trailer".to_string());
+    let mut trailer = Vec::new();
+    r.take(2).read_to_end(&mut trailer)?;
+    if trailer == b"\r\n" {
+        return Ok(());
+    }
+    if trailer.len() < 2 {
+        return Err(cut_short());
+    }
+    // the empty line has to be within the read buffer
+    while !trailer.ends_with(b"\r\n\r\n") {
+        let room = READ_BUFFER - trailer.len() as u64;
+        if r.take(room).read_until(b'\n', &mut trailer)? == 0 {
+            return Err(HeaderError::Text(
+                "http: suspiciously long trailer after chunked body".to_string(),
+            ));
+        }
+    }
+    read_mime_header(&mut trailer.as_slice())?;
+    Ok(())
 }
 
 // ---- the dialer ---------------------------------------------------------------
@@ -1552,6 +1622,57 @@ mod tests {
         wrong.truncate(12);
         assert_eq!(wrong, Vec::<String>::new());
         assert_eq!(streams, 2920);
+    }
+
+    /// Header and chunked-body answers (tools/go-http-parse-oracle).
+    #[test]
+    fn headers_and_chunks_read_as_in_go() {
+        use std::io::{Read as _, Write as _};
+        let rows = include_str!("../tests/fixtures/http_parse_go.jsonl");
+        let mut wrong = Vec::new();
+        let mut count = 0;
+        for line in rows.lines() {
+            count += 1;
+            let row: serde_json::Value = serde_json::from_str(line).expect("row");
+            let answer = unb64(&row["in"]);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let host = listener.local_addr().expect("addr").to_string();
+            std::thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let _ = s.read(&mut [0; 4096]);
+                    let _ = s.write_all(&answer);
+                }
+            });
+            let url = GoUrl::parse(&format!("http://{host}/x"));
+            let want = match row["err"].as_str() {
+                Some(e) => format!("error {e}"),
+                None => format!(
+                    "{} {} {:?} {:?}",
+                    row["status"],
+                    row["contentLength"],
+                    row.get("body").map(unb64).unwrap_or_default(),
+                    row["bodyErr"].as_str(),
+                ),
+            };
+            let got = match request("GET", &url, &[], None) {
+                Err(e) => format!(
+                    "error {}",
+                    e.replacen(&format!("Get \"http://{host}/x\": "), "", 1)
+                ),
+                Ok(r) => format!(
+                    "{} {} {:?} {:?}",
+                    r.status_code,
+                    r.content_length,
+                    r.body,
+                    r.body_err.as_deref(),
+                ),
+            };
+            if got != want {
+                wrong.push(format!("{}: {got} != go's {want}", row["name"]));
+            }
+        }
+        assert_eq!(wrong, Vec::<String>::new());
+        assert_eq!(count, 66);
     }
 
     /// The request sent and what is read of the answer.
