@@ -16,6 +16,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with algod-rust.  If not, see <https://www.gnu.org/licenses/>.
 //
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! What the node and participation-key commands say when algod is not there
 //! (issue #2984). Every expected text is what go v5.1.2 `goal` printed for the
