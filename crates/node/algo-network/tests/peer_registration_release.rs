@@ -33,8 +33,9 @@ use std::time::{Duration, Instant};
 use algo_network::connect::{try_connect, ConnectConfig};
 use algo_network::identity::IdentityDedupHook;
 use algo_network::ws_network::{PeerDirection, WebsocketNetwork, WebsocketNetworkConfig};
+use algo_network::ws_peer::WsPeerConfig;
 use algo_network::WsConnectError;
-use algo_network::{GossipNode, Phonebook};
+use algo_network::{GossipNode, NetworkTagMetrics, Phonebook};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 
 const GENESIS: &str = "test-v1.0";
@@ -190,12 +191,21 @@ async fn identity_dedup_rejection_does_not_leak_a_throttle_slot() {
         refuse: true,
         ..Default::default()
     });
-    match try_connect(&addr, &dial_config(refusing.clone())).await {
+    let metrics = Arc::new(NetworkTagMetrics::default());
+    let counting = ConnectConfig {
+        peer_config: Some(WsPeerConfig {
+            network_metrics: Some(metrics.clone()),
+            ..WsPeerConfig::default()
+        }),
+        ..dial_config(refusing.clone())
+    };
+    match try_connect(&addr, &counting).await {
         Err(WsConnectError::DuplicateIdentity) => {}
         other => panic!("want DuplicateIdentity, got {:?}", other.map(|_| ())),
     }
     assert_eq!(dialer.peer_count().await, 0);
     assert_eq!(dialer.available_throttle_slots(), slots);
+    assert_eq!(metrics.identity_duplicates(), 1);
 
     let (dialer2, hook) = dialed(&addr).await;
     dialer2.remove_peer(&addr).await;
