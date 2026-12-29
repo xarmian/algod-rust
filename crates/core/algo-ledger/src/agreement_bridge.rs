@@ -1995,7 +1995,32 @@ mod tests {
             let _ = l.rollback_block();
         }
         bridge.ensure_block(&make_round1_block(), &make_cert_with_proposal(1));
-        assert_eq!(ledger.lock().unwrap().current_round().0, 1);
+        // The round alone says nothing: the half-applied block moved it.
+        let ledger = ledger.lock().unwrap();
+        assert!(!ledger.has_pending_abort());
+        assert!(ledger.get_block_data(1).unwrap().is_some());
+    }
+
+    /// A block of a protocol this node does not know is waited on too, with
+    /// go's long pause, which the stop flag cuts short.
+    #[test]
+    fn an_unknown_protocol_block_is_waited_on_until_the_node_stops() {
+        let ledger = Arc::new(Mutex::new(
+            crate::apply::pool_fixtures::funded_sqlite_ledger(),
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let bridge = AgreementLedgerBridge::new(ledger).with_write_stop(Arc::clone(&stop));
+        let mut block = make_round1_block();
+        block.round = Round(5);
+        block.current_protocol = "unknown".to_string();
+        let started = std::time::Instant::now();
+        let waiting =
+            std::thread::spawn(move || bridge.ensure_block(&block, &make_cert_with_proposal(5)));
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(!waiting.is_finished());
+        stop.store(true, Ordering::SeqCst);
+        waiting.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(60));
     }
 
     /// A block the ledger cannot take is waited on until the node stops; the
