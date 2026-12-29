@@ -5511,12 +5511,7 @@ fn a_low_fee_behind_full_blocks_has_the_tag_of_go() {
 fn closing_and_destroying_give_back_what_creating_and_opting_in_took() {
     let (a, b) = (key(1), key(2));
     let (ledger, mut eval) = evaluator(&[(a.0, funded(50_000_000)), (b.0, funded(50_000_000))]);
-    put_app(
-        &ledger,
-        77,
-        a.0,
-        "#pragma version 8\nint 1\n",
-    );
+    put_app(&ledger, 77, a.0, "#pragma version 8\nint 1\n");
     let counts = |eval: &mut SimpleBlockEvaluator, who: &Address| {
         let acct = eval.get_account_data(who).expect("account");
         (

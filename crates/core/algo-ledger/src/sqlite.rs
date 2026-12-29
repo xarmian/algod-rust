@@ -16447,6 +16447,61 @@ mod tests {
     }
 
     #[test]
+    fn algod_rust_meta_retire_moves_the_sync_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("ledger");
+        {
+            let ledger = SqliteLedger::open_with_prefix(&prefix).expect("open");
+            ledger
+                .conn
+                .execute_batch(
+                    "CREATE TABLE algod_rust_meta (key TEXT PRIMARY KEY, value BLOB);
+                     INSERT OR REPLACE INTO acctrounds (id, rnd) VALUES ('acctbase', 0);",
+                )
+                .unwrap();
+            for (key, value) in [
+                // zero: nothing committed for the drop to lose
+                ("current_round", 0u64.to_le_bytes().to_vec()),
+                ("sync_state", b"downloading".to_vec()),
+                ("sync_catchpoint_label", b"100#ABC".to_vec()),
+                ("sync_catchpoint_file", b"/tmp/c.tar".to_vec()),
+                ("sync_catchpoint_round", b"100".to_vec()),
+            ] {
+                ledger
+                    .conn
+                    .execute_cached(
+                        "INSERT INTO algod_rust_meta (key, value) VALUES (?1, ?2)",
+                        params![key, value],
+                    )
+                    .unwrap();
+            }
+        }
+        let _ = SqliteLedger::open_with_prefix(&prefix).expect("reopen");
+        let conn = Connection::open(tracker_path_for_prefix(&prefix)).unwrap();
+        let text = |id: &str| -> String {
+            conn.query_row(
+                "SELECT strval FROM catchpointstate WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(text("algod_rust_sync_state"), "downloading");
+        assert_eq!(text("algod_rust_sync_catchpoint_label"), "100#ABC");
+        assert_eq!(text("algod_rust_sync_catchpoint_file"), "/tmp/c.tar");
+        let int = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+        assert_eq!(
+            int("SELECT intval FROM catchpointstate WHERE id = 'algod_rust_sync_catchpoint_round'"),
+            100
+        );
+        assert_eq!(int("SELECT rnd FROM acctrounds WHERE id = 'acctbase'"), 0);
+        assert_eq!(
+            int("SELECT COUNT(*) FROM sqlite_master WHERE name = 'algod_rust_meta'"),
+            0
+        );
+    }
+
+    #[test]
     fn reconcile_cross_file_treats_synthesized_catchpoint_row_as_catchpoint_only() {
         // G6 part 3 regression — `initialize_meta_from_catchpoint`
         // seeds `blockdb.blocks` with a header-only row (empty
