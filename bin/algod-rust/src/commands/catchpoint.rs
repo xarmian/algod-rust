@@ -697,4 +697,67 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A tar file with one entry.
+    fn tar_with(dir: &Path, name: &str, data: &[u8]) -> PathBuf {
+        let path = dir.join(format!("{}.tar", data.len()));
+        let mut builder = tar::Builder::new(std::fs::File::create(&path).unwrap());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, name, data).unwrap();
+        builder.finish().unwrap();
+        path
+    }
+
+    /// The error `run_import` ends with for a file it must not import.
+    async fn refused(file: &Path, label: Option<&str>) -> String {
+        let db = tempfile::tempdir().unwrap();
+        run_import(
+            file,
+            &db.path().join("ledger"),
+            label,
+            1_000_000,
+            true,
+            None,
+        )
+        .await
+        .expect_err("must be refused")
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn import_refuses_a_missing_or_malformed_catchpoint_file() {
+        use algo_ledger::catchpoint::types::CatchpointFileHeader;
+        let dir = tempfile::tempdir().unwrap();
+
+        let err = refused(&dir.path().join("absent"), None).await;
+        assert!(err.starts_with("open catchpoint file: "), "{err}");
+
+        let headerless = tar_with(dir.path(), "something.else", b"x");
+        let err = refused(&headerless, None).await;
+        assert!(err.starts_with("read catchpoint header: "), "{err}");
+
+        let header = |label: &str| {
+            let header = CatchpointFileHeader {
+                version: 0o202,
+                catchpoint: label.to_string(),
+                block_header_digest: serde_bytes::ByteBuf::from(vec![7; 32]),
+                ..Default::default()
+            };
+            tar_with(
+                dir.path(),
+                "content.msgpack",
+                &rmp_serde::to_vec_named(&header).unwrap(),
+            )
+        };
+        let err = refused(&header("5#AAAA"), Some("6#BBBB")).await;
+        assert_eq!(
+            err,
+            "provided label '6#BBBB' does not match file header label '5#AAAA'"
+        );
+        let err = refused(&header("label"), Some("label")).await;
+        assert!(err.starts_with("invalid label: "), "{err}");
+    }
 }
