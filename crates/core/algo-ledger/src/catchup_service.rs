@@ -88,6 +88,12 @@ pub trait CatchupLedger: Send + Sync {
     /// Semantically identical to [`algo_agreement::LedgerWriter::ensure_block`].
     fn ensure_block(&self, block: &Block, cert: &Certificate);
 
+    /// Try once to commit a block (go `AddBlock`), as the catch-up pass does.
+    /// A wrapper of a ledger whose `ensure_block` waits must override this.
+    fn add_block(&self, block: &Block, cert: &Certificate) {
+        self.ensure_block(block, cert)
+    }
+
     /// Check whether `round` requires a protocol version this node does not
     /// support.
     ///
@@ -2433,7 +2439,7 @@ impl CatchupService {
                             bulk.disable();
                         }
                         let step_started = std::time::Instant::now();
-                        ledger.ensure_block(block, cert);
+                        ledger.add_block(block, cert);
                         t_ensure += step_started.elapsed();
                         if step_started.elapsed() > Duration::from_secs(1) {
                             warn!(

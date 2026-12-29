@@ -13,6 +13,7 @@ use std::io::BufRead;
 
 use algo_agreement::{BlockValidator, LedgerWriter};
 use algo_ledger::proposal_validator::agreement_block_validator_with_cache;
+use algo_ledger::CatchupLedger;
 use algo_types::Block;
 use base64::prelude::*;
 use rmpv::Value;
@@ -134,7 +135,7 @@ impl Node {
                 return Some(self.validator().validate(&block()).is_ok());
             }
             "add" => {
-                self.bridge.ensure_block(&block(), &cert());
+                CatchupLedger::add_block(&self.bridge, &block(), &cert());
                 return Some(round() == block().round);
             }
             "add_validated" => {
