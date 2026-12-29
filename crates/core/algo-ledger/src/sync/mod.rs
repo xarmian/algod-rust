@@ -8345,6 +8345,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Shutdown during a fetch that comes back empty, with no error: replay
+    /// ends as cancelled, not as a peer that could not serve.
+    #[test]
+    fn replay_cancelled_during_an_empty_fetch_is_a_cancellation() {
+        let token = CancellationToken::new();
+        let (mut o, dir) = window_orchestrator(
+            "cancel-empty",
+            BatchMode::Empty,
+            10,
+            Some(token.clone()),
+            |_| {},
+        );
+        o.set_cancel(token);
+        let err = o.run_replay_blocks().expect_err("cancelled");
+        assert!(is_cancelled_error(&err), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A peer that answers with nothing, and no error, near the target is
     /// not a hand-off: replay fails and says how much was served.
     #[test]
