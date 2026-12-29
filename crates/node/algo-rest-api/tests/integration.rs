@@ -1323,8 +1323,8 @@ impl TestServer {
         let disable_api_auth = node.disable_api_auth;
 
         let tokens = TokenConfig {
-            api_token: api_token.clone(),
-            admin_token: admin_token.clone(),
+            api_token: api_token.clone().into_bytes(),
+            admin_token: admin_token.clone().into_bytes(),
             enable_experimental_api,
             disable_api_auth,
             enable_private_network_access_header: false,
@@ -6156,6 +6156,31 @@ async fn get_light_block_header_proof_returns_408_on_timeout() {
 
     let resp = handle.await.unwrap();
     assert_eq!(resp.status(), 408);
+}
+
+/// go's `FetchLightHeaders` answers 404 with `ledgercore.ErrNoEntry` when a
+/// header of the attested interval is gone.
+#[tokio::test]
+async fn get_light_block_header_proof_missing_header() {
+    let mut node = MockNode::synced();
+    node.state_proof_txns.insert(1, (1, 4));
+    let latest = node.latest_round();
+    let server = TestServer::start(node).await;
+
+    let resp = server
+        .client
+        .get(server.url("/v2/blocks/1/lightheader/proof"))
+        .header("X-Algo-API-Token", &server.api_token)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 404);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["message"],
+        format!("ledger does not have entry 1 (latest {latest}, committed {latest})")
+    );
 }
 
 #[tokio::test]
@@ -11184,6 +11209,37 @@ async fn account_applications_information_creator_only_row_survives_without_incl
     );
 }
 
+/// go lists every record it was given, one with nothing but an id included.
+#[tokio::test]
+async fn account_applications_information_lists_a_record_with_only_an_id() {
+    let addr = Address([0x05; 32]);
+    let mut node = MockNode::synced();
+    node.app_resources_by_addr.insert(
+        addr.0,
+        vec![AppResourceWithIDs {
+            app_id: 9,
+            app_local_state: None,
+            creator: Address([0u8; 32]),
+            app_params: None,
+        }],
+    );
+    let server = TestServer::start(node).await;
+
+    let resp = server
+        .client
+        .get(server.url(&format!("/v2/accounts/{}/applications", addr)))
+        .header("X-Algo-API-Token", &server.api_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["application-resources"],
+        serde_json::json!([{ "id": 9, "deleted": true }])
+    );
+}
+
 #[tokio::test]
 async fn account_applications_information_marks_deleted_app() {
     // A record whose creator resolves to the zero address (app no longer
@@ -11711,8 +11767,8 @@ async fn oneshot_request(
     use tower::ServiceExt;
 
     let tokens = TokenConfig {
-        api_token: generate_token(),
-        admin_token: generate_token(),
+        api_token: generate_token().into_bytes(),
+        admin_token: generate_token().into_bytes(),
         enable_experimental_api: node.enable_experimental_api,
         disable_api_auth: node.disable_api_auth,
         enable_private_network_access_header: false,
@@ -12000,8 +12056,8 @@ async fn raw_submit_responses_match_go() {
     let router = build_router(
         Arc::new(node),
         TokenConfig {
-            api_token: generate_token(),
-            admin_token: generate_token(),
+            api_token: generate_token().into_bytes(),
+            admin_token: generate_token().into_bytes(),
             enable_experimental_api: true,
             disable_api_auth: true,
             enable_private_network_access_header: false,

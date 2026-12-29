@@ -40,11 +40,8 @@ use serde::Serialize;
 
 use crate::models;
 
-/// Maximum number of rounds [`NodeInterface::get_state_proof_transaction_for_round`]'s
-/// default implementation will scan forward before giving up. See that
-/// method's doc comment for why this bound exists instead of a threaded
-/// cancellation token.
-const STATE_PROOF_SCAN_ROUND_LIMIT: u64 = 1_000_000;
+/// The one minute go gives a state proof scan (`context.WithTimeout`).
+const STATE_PROOF_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Typed error enum for `NodeInterface` methods.
 ///
@@ -749,21 +746,18 @@ pub trait NodeInterface: Send + Sync + 'static {
     /// (`daemon/algod/api/server/v2/handlers.go`): scans blocks from
     /// `round + 1` up to the node's latest round, looking for a
     /// `StateProofSender`-authored state-proof transaction whose attested
-    /// range covers `round`. Returns `NodeError::NotImplemented` immediately
-    /// if state proofs aren't enabled for `round`'s consensus version
-    /// (matching go's `ErrNoStateProofForRound` short-circuit), and
-    /// `NodeError::NotFound` if the scan completes without finding one
-    /// (matching go's final `ErrNoStateProofForRound`).
+    /// range covers `round`. Returns `NodeError::NotFound` (go's
+    /// `ErrNoStateProofForRound`) immediately if state proofs aren't enabled
+    /// for `round`'s consensus version, or if the scan finds none.
     ///
-    /// Bounded by [`STATE_PROOF_SCAN_ROUND_LIMIT`] rounds to guarantee
-    /// termination on a request for a very old round with no state proof
-    /// ever covering it, mirroring go's caller-supplied `ctx` deadline.
+    /// Returns `NodeError::Timeout` after [`STATE_PROOF_SCAN_TIMEOUT`], as
+    /// go's caller-supplied `ctx` deadline.
     /// The scan also checks [`NodeInterface::shutdown_signal`] once per
     /// round, mirroring go's `stop <-chan struct{}` check inside
     /// `GetStateProofTransactionForRound`'s loop
     /// (`daemon/algod/api/server/v2/handlers.go`) so a node shutdown
     /// interrupts an in-progress scan promptly instead of running it to
-    /// the bound (see issue #1079 /
+    /// the end (see issue #1079 /
     /// `TestStateproofTransactionForRoundShutsDown`). Implementors that
     /// don't override `shutdown_signal` get the pre-existing
     /// scan-bound-only behavior unchanged.
@@ -809,15 +803,20 @@ pub trait NodeInterface: Send + Sync + 'static {
             ));
         }
 
-        let scan_end = latest_round.min(round.saturating_add(STATE_PROOF_SCAN_ROUND_LIMIT));
+        // Checked in the loop: an outer timeout only fires when the scan yields.
+        let deadline = tokio::time::Instant::now() + STATE_PROOF_SCAN_TIMEOUT;
 
-        for r in (round + 1)..=scan_end {
+        for r in (round + 1)..=latest_round {
             if let Some(token) = self.shutdown_signal() {
                 if token.is_cancelled() {
                     return Err(NodeError::Internal(
                         "operation aborted as server is shutting down".to_string(),
                     ));
                 }
+            }
+
+            if tokio::time::Instant::now() >= deadline {
+                return Err(NodeError::Timeout("timed out on request".to_string()));
             }
 
             let block = self.get_block(r).await.map_err(|e| no_entry(e, r))?;
@@ -1343,6 +1342,8 @@ mod tests {
         /// immediately on a cancelled signal instead of merely returning
         /// the right error after scanning anyway.
         get_block_calls: std::sync::atomic::AtomicU64,
+        /// How long each `get_block` takes.
+        block_delay: std::time::Duration,
     }
 
     impl MinimalNode {
@@ -1353,6 +1354,7 @@ mod tests {
                 block_headers: BTreeMap::new(),
                 shutdown: None,
                 get_block_calls: std::sync::atomic::AtomicU64::new(0),
+                block_delay: std::time::Duration::ZERO,
             }
         }
     }
@@ -1464,6 +1466,9 @@ mod tests {
         async fn get_block(&self, round: u64) -> Result<Block, NodeError> {
             self.get_block_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if !self.block_delay.is_zero() {
+                tokio::time::sleep(self.block_delay).await;
+            }
             self.blocks
                 .get(&round)
                 .cloned()
@@ -1580,6 +1585,48 @@ mod tests {
         assert!(matches!(result, Err(NodeError::NotFound(_))));
     }
 
+    /// go scans up to the latest round, however far the proof is.
+    #[tokio::test]
+    async fn get_state_proof_transaction_for_round_has_no_round_limit() {
+        let proof_round = 1_000_011;
+        let mut node = MinimalNode::new(proof_round);
+        node.block_headers.insert(10, header_at(10));
+        for r in 11..=proof_round {
+            node.blocks.insert(r, Block::default());
+        }
+        node.blocks.get_mut(&proof_round).unwrap().payset =
+            vec![state_proof_txn(Address::STATE_PROOF_SENDER, 1, 16)];
+
+        let range = node.get_state_proof_transaction_for_round(10).await;
+        assert_eq!(range.unwrap(), (1, 16));
+    }
+
+    /// go's `ErrTimeout`, checked before each round of the scan.
+    #[tokio::test(start_paused = true)]
+    async fn get_state_proof_transaction_for_round_gives_up_after_a_minute() {
+        let mut node = MinimalNode::new(100);
+        node.fill(100);
+        node.block_delay = std::time::Duration::from_secs(31);
+
+        match node.get_state_proof_transaction_for_round(10).await {
+            Err(NodeError::Timeout(msg)) => assert_eq!(msg, "timed out on request"),
+            other => panic!("expected a timeout, got {other:?}"),
+        }
+        let calls = node
+            .get_block_calls
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(calls, 2);
+    }
+
+    #[tokio::test]
+    async fn get_state_proof_transaction_for_round_without_a_proof_to_find() {
+        let mut node = MinimalNode::new(100);
+        node.fill(100);
+
+        let result = node.get_state_proof_transaction_for_round(10).await;
+        assert!(matches!(result, Err(NodeError::NotFound(_))));
+    }
+
     #[tokio::test]
     async fn get_state_proof_transaction_for_round_short_circuits_when_state_proofs_disabled() {
         let mut node = MinimalNode::new(100);
@@ -1625,8 +1672,7 @@ mod tests {
     /// (`daemon/algod/api/server/v2/test/handlers_test.go`): an
     /// already-fired shutdown signal must interrupt the scan on its very
     /// first iteration -- returning promptly with a shutdown error --
-    /// rather than scanning up to `latest_round` /
-    /// [`STATE_PROOF_SCAN_ROUND_LIMIT`] regardless.
+    /// rather than scanning up to `latest_round` regardless.
     #[tokio::test]
     async fn get_state_proof_transaction_for_round_stops_promptly_when_shutdown_signal_cancelled() {
         let mut node = MinimalNode::new(1_000_000);

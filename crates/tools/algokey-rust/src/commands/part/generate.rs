@@ -24,7 +24,6 @@
 //! (lines 49-105, v4.6.0-stable).
 
 use std::process::ExitCode;
-use std::str::FromStr;
 
 use algo_ledger::erasable_db::ErasableDb;
 use algo_ledger::participation::{
@@ -61,7 +60,7 @@ pub fn run(args: PartGenerateArgs) -> ExitCode {
     // 3. Parse parent (defaults to all-zero address when absent).
     let parent_addr = match parent.as_deref() {
         None | Some("") => Address([0u8; 32]),
-        Some(s) => match Address::from_str(s) {
+        Some(s) => match crate::common::parse_address(s) {
             Ok(a) => a,
             Err(e) => {
                 eprintln!("Cannot parse parent address {s}: {e}");

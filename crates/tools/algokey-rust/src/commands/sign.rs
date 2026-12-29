@@ -76,8 +76,9 @@ pub fn run_with_io<O: Write, E: Write>(
         Err(e) => {
             let _ = writeln!(
                 stderr,
-                "Cannot read transactions from {}: {e}",
-                args.txfile.display()
+                "Cannot read transactions from {}: {}",
+                args.txfile.display(),
+                crate::common::go_fs_error(&args.txfile, &e)
             );
             return ExitCode::from(1);
         }
@@ -108,8 +109,9 @@ pub fn run_with_io<O: Write, E: Write>(
     if let Err(e) = write_with_mode_0600(&args.outfile, &out_bytes) {
         let _ = writeln!(
             stderr,
-            "Cannot write signed transactions to {}: {e}",
-            args.outfile.display()
+            "Cannot write signed transactions to {}: {}",
+            args.outfile.display(),
+            crate::common::go_write_error(&args.outfile, &e)
         );
         return ExitCode::from(1);
     }
@@ -137,17 +139,10 @@ fn sign_one(
     stxn
 }
 
-/// Decode one SignedTransaction from the front of `buf`, returning the
-/// decoded value plus how many input bytes it consumed. Uses a Cursor
-/// so we can observe the post-decode position (rmp_serde's bare
-/// `Deserializer<&[u8]>` doesn't expose one).
+/// One `SignedTxn` from the front of `buf`, as go's msgp decoder reads it,
+/// and the number of bytes it took.
 pub(crate) fn decode_one_signed_txn(buf: &[u8]) -> Result<(SignedTransaction, usize), String> {
-    let cursor = std::io::Cursor::new(buf);
-    let mut de = rmp_serde::Deserializer::new(cursor);
-    let stxn: SignedTransaction =
-        serde::Deserialize::deserialize(&mut de).map_err(|e| e.to_string())?;
-    let pos = de.get_ref().position() as usize;
-    Ok((stxn, pos))
+    algo_codec::read_signed_txn_go(buf).map_err(|e| e.to_string())
 }
 
 /// Mirrors `loadKeyfileOrMnemonic` (common.go:33-51): exactly one of
@@ -155,22 +150,14 @@ pub(crate) fn decode_one_signed_txn(buf: &[u8]) -> Result<(SignedTransaction, us
 pub(crate) fn load_keyfile_or_mnemonic(
     keyfile: Option<&Path>,
     mnemonic: Option<&str>,
-) -> Result<Seed, &'static str> {
+) -> Result<Seed, String> {
     match (keyfile, mnemonic) {
-        (Some(_), Some(_)) => Err("Cannot specify both keyfile and mnemonic"),
-        (Some(path), None) => {
-            // Mirror Go's loadKeyfile (common.go:65-75): read whatever
-            // bytes exist, then `copy(seed[:], bytes)` — which zero-
-            // pads short reads and truncates long ones. Matches
-            // existing `algokey export` loader behavior in this repo.
-            let bytes = std::fs::read(path).map_err(|_| "Cannot read key seed from keyfile")?;
-            let mut seed = [0u8; 32];
-            let n = bytes.len().min(32);
-            seed[..n].copy_from_slice(&bytes[..n]);
-            Ok(seed)
+        (Some(_), Some(_)) => Err("Cannot specify both keyfile and mnemonic".to_string()),
+        (Some(path), None) => crate::common::load_keyfile(path),
+        (None, Some(m)) => {
+            mnemonic_to_key(m).map_err(|e| format!("Cannot recover key seed from mnemonic: {e}"))
         }
-        (None, Some(m)) => mnemonic_to_key(m).map_err(|_| "Cannot recover key seed from mnemonic"),
-        (None, None) => Err("Must specify one of keyfile or mnemonic"),
+        (None, None) => Err("Must specify one of keyfile or mnemonic".to_string()),
     }
 }
 

@@ -1932,8 +1932,8 @@ pub async fn get_light_block_header_proof<N: NodeInterface>(
     // handlers.go`'s `GetLightBlockHeaderProof`) -- see issue #1079 /
     // `TestStateproofTransactionForRoundTimeouts`. A node shutdown is
     // handled inside the scan itself via `NodeInterface::shutdown_signal`
-    // (also surfaced as `NodeError::Timeout`), matching go's `ErrShutdown`/
-    // `ErrTimeout` both being distinct from the 404 "no state proof found"
+    // (a `NodeError::Internal`), as go's `ErrShutdown`; `ErrTimeout` is
+    // `NodeError::Timeout`. Both are distinct from the 404 "no state proof found"
     // case.
     let (first_attested_round, last_attested_round) = match tokio::time::timeout(
         Duration::from_secs(60),
@@ -1943,22 +1943,9 @@ pub async fn get_light_block_header_proof<N: NodeInterface>(
     {
         Ok(Ok(range)) => range,
         Ok(Err(NodeError::NotFound(msg))) => return error::not_found(msg),
-        // State proof tracking isn't implemented yet (issue #462), so
-        // the default `NodeInterface::get_state_proof_transaction_for_round`
-        // always returns `NotImplemented`. From this endpoint's
-        // perspective that's indistinguishable from go's own "no state
-        // proof covers this round" 404 (the only case currently
-        // verifiable — no state proofs exist yet on a fresh localnet
-        // either way) -- surfacing a 500 here would be a real,
-        // avoidable conformance mismatch. Once state proof tracking is
-        // implemented, `NotImplemented` will simply stop being
-        // returned and this arm becomes unreachable in practice.
-        Ok(Err(NodeError::NotImplemented(_))) => {
-            return error::not_found("no state proof covers the given round")
-        }
         Ok(Err(NodeError::Timeout(msg))) => return error::timeout(msg),
         Ok(Err(e)) => return error::internal_error(e.to_string()),
-        Err(_elapsed) => return error::timeout("operation timed out"),
+        Err(_elapsed) => return error::timeout("timed out on request"),
     };
 
     let state_proof_interval = last_attested_round
@@ -2306,7 +2293,7 @@ pub async fn get_state_proof<N: NodeInterface>(
             NodeError::NotImplemented(_) => error::not_found("no state proof for that round"),
             e => error::internal_error(e.to_string()),
         },
-        Err(_elapsed) => error::timeout("operation timed out"),
+        Err(_elapsed) => error::timeout("timed out on request"),
     }
 }
 
@@ -4361,38 +4348,6 @@ pub async fn account_applications_information<N: NodeInterface>(
     // Build application resources
     let mut application_resources = Vec::with_capacity(records.len());
     for record in &records {
-        if record.app_local_state.is_none()
-            && record.creator.is_zero()
-            && record.app_params.is_none()
-        {
-            // Neither local state nor a live creator/params — should not be
-            // possible (mirrors go's own defensive warning + skip).
-            //
-            // Issue #535 (go-algorand v4.7.0-beta / PR #6588 "API: Deal
-            // with params that are in deltas"): go's handlers.go dropped
-            // its analogous check entirely because the *old* version only
-            // tested `AppLocalState == nil && AppParams == nil`, which
-            // wrongly matched (and silently dropped) a legitimate
-            // creator-only row whenever `include=params` was not
-            // requested — `AppParams` is intentionally nil in that case
-            // even though the row is real. This check adds the
-            // `record.creator.is_zero()` condition go's old code lacked,
-            // so a live creator-only row (non-zero creator) never matches
-            // here regardless of `include_params`; only a record with
-            // truly nothing (no local state AND no resolvable creator)
-            // does, which is the actual "should not happen" case. See
-            // `account_applications_information_creator_only_row_survives_without_include`
-            // (algo-rest-api/tests/integration.rs) and
-            // `lookup_applications_respects_include_params_false`
-            // (bin/algod-rust/src/node_interface_impl.rs) for the
-            // regression coverage.
-            tracing::warn!(
-                app_id = record.app_id,
-                "AccountApplicationsInformation: application has neither local state nor params - should not be possible"
-            );
-            continue;
-        }
-
         let mut resource = models::AccountApplicationResource {
             id: record.app_id,
             app_local_state: None,

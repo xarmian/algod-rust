@@ -26,15 +26,11 @@
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
-use std::str::FromStr;
 
 use algo_codec::canonical_encode_signed_transaction;
 use algo_ledger::erasable_db::ErasableDb;
 use algo_ledger::participation::{generate_registration_transaction, restore_participation};
-use algo_types::{
-    resolve_genesis_hash, Address, ResolveGenesisError, Round, SignedTransaction, Transaction,
-    TxnType,
-};
+use algo_types::{resolve_genesis_hash, Address, Round, SignedTransaction, Transaction, TxnType};
 
 use crate::cli::KeyregArgs;
 use crate::common::write_with_mode_0600;
@@ -52,76 +48,57 @@ pub fn run(args: KeyregArgs) -> ExitCode {
 }
 
 pub fn run_with_io<O: Write, E: Write>(
-    mut args: KeyregArgs,
+    args: KeyregArgs,
     stdout: &mut O,
     stderr: &mut E,
 ) -> ExitCode {
-    // Implicit last_valid = first_valid + txnLife (matches keyreg.go:137).
-    // Use checked_add so a pathologically-large firstvalid surfaces a
-    // clean error instead of a debug-build overflow panic.
-    if args.lastvalid == 0 {
-        match args.firstvalid.checked_add(TXN_LIFE) {
-            Some(lv) => args.lastvalid = lv,
-            None => {
-                let _ = writeln!(
-                    stderr,
-                    "firstvalid ({}) is too large; firstvalid + {} overflows",
-                    args.firstvalid, TXN_LIFE
-                );
-                return ExitCode::from(1);
-            }
+    match keyreg(args, stdout) {
+        Ok(()) => ExitCode::SUCCESS,
+        // go: `fmt.Fprintf(os.Stderr, "%s\n\n", err.Error())`
+        Err(e) => {
+            let _ = write!(stderr, "{e}\n\n");
+            ExitCode::from(1)
         }
+    }
+}
+
+fn keyreg<O: Write>(mut args: KeyregArgs, stdout: &mut O) -> Result<(), String> {
+    // Implicit last_valid; go's unsigned arithmetic wraps, here and in the
+    // range check below.
+    if args.lastvalid == 0 {
+        args.lastvalid = args.firstvalid.wrapping_add(TXN_LIFE);
     }
 
     if args.fee < MIN_FEE {
-        let _ = writeln!(
-            stderr,
+        return Err(format!(
             "the provided transaction fee ({}) is too low, the minimum fee is {}",
             args.fee, MIN_FEE
-        );
-        return ExitCode::from(1);
+        ));
     }
 
     // Mutual-exclusion checks (keyreg.go:144-158).
     if args.offline {
         if args.account.is_none() {
-            let _ = writeln!(
-                stderr,
-                "must provide --account when bringing an account offline"
-            );
-            return ExitCode::from(1);
+            return Err("must provide --account when bringing an account offline".to_string());
         }
         if args.keyfile.is_some() {
-            let _ = writeln!(
-                stderr,
-                "do not provide --keyfile when bringing an account offline"
-            );
-            return ExitCode::from(1);
+            return Err("do not provide --keyfile when bringing an account offline".to_string());
         }
     } else {
         if args.keyfile.is_none() {
-            let _ = writeln!(
-                stderr,
-                "must provide --keyfile when registering participation keys"
-            );
-            return ExitCode::from(1);
+            return Err("must provide --keyfile when registering participation keys".to_string());
         }
         if args.account.is_some() {
-            let _ = writeln!(
-                stderr,
-                "do not provide --account when registering participation keys"
-            );
-            return ExitCode::from(1);
+            return Err("do not provide --account when registering participation keys".to_string());
         }
     }
 
     // Account address (offline mode only). keyreg.go:160-167.
     let account_address: Option<Address> = match args.account.as_deref() {
-        Some(s) => match Address::from_str(s) {
+        Some(s) => match crate::common::parse_address(s) {
             Ok(a) => Some(a),
             Err(e) => {
-                let _ = writeln!(stderr, "unable to parse --account: {e}");
-                return ExitCode::from(1);
+                return Err(format!("unable to parse --account: {e}"));
             }
         },
         None => None,
@@ -130,8 +107,7 @@ pub fn run_with_io<O: Write, E: Write>(
     // Keyfile existence check. keyreg.go:169-171.
     if let Some(p) = args.keyfile.as_ref() {
         if !p.exists() {
-            let _ = writeln!(stderr, "cannot access keyfile '{}'", p.display());
-            return ExitCode::from(1);
+            return Err(format!("cannot access keyfile '{}'", p.display()));
         }
     }
 
@@ -154,8 +130,7 @@ pub fn run_with_io<O: Write, E: Write>(
     // File-exists guard (keyreg.go:177-179) — but only when writing to
     // a real file, not stdout.
     if !write_to_stdout && Path::new(&output_file).exists() {
-        let _ = writeln!(stderr, "outputFile '{output_file}' already exists");
-        return ExitCode::from(1);
+        return Err(format!("outputFile '{output_file}' already exists"));
     }
 
     // Build the inner Transaction depending on offline/online mode.
@@ -177,27 +152,28 @@ pub fn run_with_io<O: Write, E: Write>(
         let db = match ErasableDb::open(keyfile) {
             Ok(db) => db,
             Err(e) => {
-                let _ = writeln!(stderr, "cannot open keyfile {}: {e}", keyfile.display());
-                return ExitCode::from(1);
+                // go prints sqlite's own message.
+                let e = match e {
+                    algo_ledger::erasable_db::Error::Sqlite { source, .. } => source.to_string(),
+                    other => other.to_string(),
+                };
+                return Err(format!("cannot open keyfile {}: {e}", keyfile.display()));
             }
         };
         let part = match restore_participation(&db) {
             Ok(p) => p,
             Err(e) => {
-                let _ = writeln!(stderr, "cannot load keyfile {}: {e}", keyfile.display());
-                return ExitCode::from(1);
+                return Err(format!("cannot load keyfile {}: {e}", keyfile.display()));
             }
         };
         if args.firstvalid < part.first_valid.0 {
-            let _ = writeln!(
-                stderr,
+            return Err(format!(
                 "the transaction's firstvalid round ({}) field should be set greater than or \
                  equal to the participation key's first valid round ({}). The network will \
                  reject key registration transactions that are set to take effect before the \
                  participation key's first valid round",
                 args.firstvalid, part.first_valid.0
-            );
-            return ExitCode::from(1);
+            ));
         }
         let include_state_proof = part.state_proof_secrets.is_some();
         generate_registration_transaction(
@@ -210,50 +186,21 @@ pub fn run_with_io<O: Write, E: Write>(
         )
     };
 
-    // Explicit `lv >= fv` check. Go relies on uint64 underflow wrapping
-    // here (keyreg.go:202: `validRange := params.lastValid - params.
-    // firstValid`) so a lastvalid < firstvalid produces a giant number
-    // that fails the txnLife check anyway. We surface that as an
-    // explicit error so operators see a clear message instead of the
-    // confusing "validity range > 1000" wording.
-    if args.lastvalid < args.firstvalid {
-        let _ = writeln!(
-            stderr,
-            "the transaction's lastvalid round ({}) must be \
-             greater than or equal to firstvalid ({})",
-            args.lastvalid, args.firstvalid
-        );
-        return ExitCode::from(1);
-    }
-    // Validity-range check (keyreg.go:202-205). Safe to subtract now.
-    let valid_range = args.lastvalid - args.firstvalid;
+    let valid_range = args.lastvalid.wrapping_sub(args.firstvalid);
     if valid_range > TXN_LIFE {
-        let _ = writeln!(
-            stderr,
+        return Err(format!(
             "the transaction's specified validity range must be less than or equal to {} rounds \
              due to security constraints. Please enter a first valid round ({}) and last valid \
              round ({}) whose difference is no more than {} rounds",
             TXN_LIFE, args.firstvalid, args.lastvalid, TXN_LIFE
-        );
-        return ExitCode::from(1);
+        ));
     }
 
     // Resolve and inject genesis hash.
     let mut txn = txn;
-    txn.genesis_hash = match resolve_genesis_hash(&args.network) {
-        Ok(d) => d.0,
-        // `mustConvertB64ToDigest` leaves an empty line after its message
-        Err(
-            e @ (ResolveGenesisError::NotBase64 { .. } | ResolveGenesisError::WrongLength { .. }),
-        ) => {
-            let _ = write!(stderr, "{e}\n\n");
-            return ExitCode::from(1);
-        }
-        Err(e) => {
-            let _ = writeln!(stderr, "{e}");
-            return ExitCode::from(1);
-        }
-    };
+    txn.genesis_hash = resolve_genesis_hash(&args.network)
+        .map_err(|e| e.to_string())?
+        .0;
 
     // Wrap in a SignedTxn with empty Sig/Msig — matches Go's
     // `AssembleSignedTxn(txn, empty_sig, empty_msig)` at keyreg.go:236.
@@ -266,34 +213,22 @@ pub fn run_with_io<O: Write, E: Write>(
     // Output.
     if write_to_stdout {
         if let Err(e) = stdout.write_all(&data) {
-            let _ = writeln!(stderr, "failed to write transaction to stdout: {e}");
-            return ExitCode::from(1);
+            return Err(format!("failed to write transaction to stdout: {e}"));
         }
     } else if let Err(e) = write_with_mode_0600(Path::new(&output_file), &data) {
-        let _ = writeln!(
-            stderr,
+        return Err(format!(
             "failed to write transaction to '{output_file}': {e}"
-        );
-        return ExitCode::from(1);
+        ));
     }
 
-    // Summary line. When the txn bytes were piped to stdout (`-o -`)
-    // we route the summary to stderr to avoid corrupting the binary
-    // payload — Go has the same code path write to stdout too, which
-    // is a Go-side footgun for any pipe consumer. We diverge here on
-    // operational grounds; the consensus-critical byte stream (the
-    // signed txn) is unchanged.
     let summary = if args.offline {
         format!("Account key go offline transaction written to '{output_file}'.")
     } else {
         format!("Key registration transaction written to '{output_file}'.")
     };
-    if write_to_stdout {
-        let _ = writeln!(stderr, "{summary}");
-    } else {
-        let _ = writeln!(stdout, "{summary}");
-    }
-    ExitCode::SUCCESS
+    // go prints the summary to stdout even after a transaction sent there.
+    let _ = writeln!(stdout, "{summary}");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -560,8 +495,7 @@ mod tests {
         }
     }
 
-    /// lv < fv → explicit reject (no underflow path through validity-
-    /// range check). Codex round 1.
+    /// lv < fv is refused by the validity range check, as in go.
     #[test]
     fn lastvalid_below_firstvalid_rejected() {
         let mut args = base_args();
@@ -573,6 +507,10 @@ mod tests {
         let code = run_with_io(args, &mut Vec::new(), &mut err);
         assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::from(1)));
         let stderr = String::from_utf8(err).unwrap();
-        assert!(stderr.contains("lastvalid round (50)"), "stderr: {stderr}");
+        // go: the unsigned range wraps to a huge one
+        assert!(
+            stderr.contains("validity range must be"),
+            "stderr: {stderr}"
+        );
     }
 }

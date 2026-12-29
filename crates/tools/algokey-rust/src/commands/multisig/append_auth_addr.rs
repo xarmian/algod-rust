@@ -31,13 +31,10 @@
 //! Go's `writeFile` stdin/out filename handling at `common.go:107-114`).
 
 use std::io::Write;
-use std::path::PathBuf;
 use std::process::ExitCode;
-use std::str::FromStr;
 
 use algo_codec::canonical_encode_signed_transaction;
 use algo_consensus_crypto::multisig::{multisig_addr_gen, multisig_preimage_from_pks};
-use algo_types::Address;
 
 use crate::cli::AppendAuthAddrArgs;
 use crate::commands::sign::decode_one_signed_txn;
@@ -94,8 +91,9 @@ pub fn run_with_io<O: Write, E: Write>(
             Err(e) => {
                 let _ = writeln!(
                     stderr,
-                    "Cannot read transactions from {}: {e}",
-                    args.txfile.display()
+                    "Cannot read transactions from {}: {}",
+                    args.txfile.display(),
+                    crate::common::go_fs_error(&args.txfile, &e)
                 );
                 return ExitCode::from(1);
             }
@@ -112,7 +110,7 @@ pub fn run_with_io<O: Write, E: Write>(
 
     // Parse --params: "<threshold> <addr1> <addr2> ...". Mirrors
     // multisig.go:135-156.
-    let params: Vec<&str> = args.params.split(' ').filter(|s| !s.is_empty()).collect();
+    let params: Vec<&str> = args.params.split(' ').collect();
     if params.len() < 3 {
         let _ = writeln!(
             stderr,
@@ -122,15 +120,13 @@ pub fn run_with_io<O: Write, E: Write>(
         return ExitCode::from(1);
     }
 
-    let threshold: u8 = match params[0].parse() {
-        Ok(n) if (1u8..=255).contains(&n) => n,
-        Ok(_) | Err(_) => {
-            // Go uses `strconv.ParseUint(params[0], 10, 8)` which
-            // implicitly enforces 0..=255 (matches multisig.go:141-145).
+    let threshold = match algo_types::go_strconv::parse_uint(params[0].as_bytes(), 8) {
+        // 8 bits: it fits
+        Ok(n) => n as u8,
+        Err(e) => {
             let _ = writeln!(
                 stderr,
-                "Failed to parse the threshold. Make sure it's a number between 1 and 255: {}",
-                params[0]
+                "Failed to parse the threshold. Make sure it's a number between 1 and 255: {e}"
             );
             return ExitCode::from(1);
         }
@@ -138,7 +134,7 @@ pub fn run_with_io<O: Write, E: Write>(
 
     let mut pks: Vec<[u8; 32]> = Vec::with_capacity(params.len() - 1);
     for addr_str in &params[1..] {
-        let addr = match Address::from_str(addr_str) {
+        let addr = match crate::common::parse_address(addr_str) {
             Ok(a) => a,
             Err(e) => {
                 let _ = writeln!(stderr, "Cannot decode address: {e}");
@@ -158,13 +154,11 @@ pub fn run_with_io<O: Write, E: Write>(
     };
 
     // Reject if msig addr equals sender (matches multisig.go:168-171).
-    // Go's wording includes a literal "err" reference that is always
-    // nil at this point; we mirror the surface message but skip the
-    // dangling `err`.
     if msig_addr == stxn.txn.sender {
+        // go formats its nil `err` into the message
         let _ = writeln!(
             stderr,
-            "The sender at the msig address should not be the same"
+            "The sender at the msig address should not be the same: <nil>"
         );
         return ExitCode::from(1);
     }
@@ -187,12 +181,12 @@ pub fn run_with_io<O: Write, E: Write>(
         }
         return ExitCode::SUCCESS;
     }
-    let _ = PathBuf::new; // keep PathBuf import in scope for clippy.
     if let Err(e) = write_with_mode_0600(&target, &encoded) {
         let _ = writeln!(
             stderr,
-            "Cannot write transactions to {}: {e}",
-            target.display()
+            "Cannot write transactions to {}: {}",
+            target.display(),
+            crate::common::go_write_error(&target, &e)
         );
         return ExitCode::from(1);
     }
@@ -202,8 +196,10 @@ pub fn run_with_io<O: Write, E: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use algo_types::Address;
     use algo_types::{Round, SignedTransaction, Transaction, TxnType};
     use ed25519_dalek::SigningKey;
+    use std::path::PathBuf;
     use tempfile::tempdir;
 
     fn pk_for_seed(seed: u8) -> [u8; 32] {

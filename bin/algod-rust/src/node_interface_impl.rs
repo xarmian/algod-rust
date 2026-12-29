@@ -5527,8 +5527,8 @@ err
         let router = algo_rest_api::router::build_router(
             Arc::new(make_adapter()),
             algo_rest_api::router::TokenConfig {
-                api_token: "t".repeat(64),
-                admin_token: "a".repeat(64),
+                api_token: vec![b't'; 64],
+                admin_token: vec![b'a'; 64],
                 enable_experimental_api: false,
                 disable_api_auth: true,
                 enable_private_network_access_header: false,

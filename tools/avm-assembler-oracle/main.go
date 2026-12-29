@@ -211,6 +211,16 @@ func (o *asmOracle) asmRows() {
 	for _, s := range extraSources {
 		o.source(s, 1, 2, 3, 13, latest)
 	}
+	// The pseudo ops, which take their form from the number of immediates.
+	for _, n := range []string{"txn", "gtxn", "gtxns", "itxn", "gitxn", "extract", "replace"} {
+		for _, args := range []string{"", "0", "Sender", "Fee 0", "0 Sender", "ApplicationArgs", "0 ApplicationArgs", "Sender 1 2", "0 Sender 1 2", "0 0 Sender 1", "Sender Sender", "0 1 2 3 4", "ApplicationArgs x", "x ApplicationArgs 0"} {
+			o.source(strings.TrimSpace(n+" "+args), all...)
+		}
+	}
+	for _, name := range []string{"AppProgramBytes", "AppGlobalNumUint", "AppSizeSponsor", "AppVersion", "AppForeignBoxReads", "AppFamilyBoxAccess", "AppUpdatable", "nope"} {
+		o.source("int 1; app_params_set "+name, all...)
+	}
+
 	many := func(line string, n int) string { return strings.TrimSuffix(strings.Repeat(line+"; ", n), "; ") }
 	var ints, blobs []string
 	for i := range 300 {
@@ -222,6 +232,18 @@ func (o *asmOracle) asmRows() {
 	block := "#define X pushbytes 0x" + strings.Repeat("00", 100) + "; " + many("X; pop", 320)
 	o.source("b end; "+block+"; end:; int 1", 4, latest)
 	o.source("back:; "+block+"; b back", 4, latest)
+	// either side of the branch offset limit, both ways
+	for n := 321; n <= 323; n++ {
+		far := "#define X pushbytes 0x" + strings.Repeat("00", 100) + "; " + many("X; pop", n)
+		o.source("b end; "+far+"; end:; int 1", 4, latest)
+		o.source("back:; "+far+"; b back", 4, latest)
+		o.source("int 1; switch end; "+far+"; end:; int 1", latest)
+		o.source("int 1; callsub end; "+far+"; end:; retsub", 4, latest)
+	}
+	// either side of bufio.Scanner's 64 KiB line limit
+	for _, n := range []int{65534, 65535, 65536, 65537} {
+		o.source("int 1; //"+strings.Repeat("x", n-2), latest)
+	}
 
 }
 

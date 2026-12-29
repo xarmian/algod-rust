@@ -28,13 +28,12 @@
 //! `"Cannot read key seed from <path>: <err>"`.
 
 use std::io::Write;
-use std::path::Path;
 use std::process::ExitCode;
 
 use algo_consensus_crypto::key_to_mnemonic;
 
 use crate::cli::ExportArgs;
-use crate::common::{address_for_seed, write_public_key, Seed};
+use crate::common::{address_for_seed, load_keyfile, write_public_key};
 
 /// Run `algokey export`.
 pub fn run(args: ExportArgs) -> ExitCode {
@@ -49,12 +48,8 @@ pub fn run_with_io<O: Write, E: Write>(
 ) -> ExitCode {
     let seed = match load_keyfile(&args.keyfile) {
         Ok(s) => s,
-        Err(e) => {
-            let _ = writeln!(
-                stderr,
-                "Cannot read key seed from {}: {e}",
-                args.keyfile.display()
-            );
+        Err(msg) => {
+            let _ = writeln!(stderr, "{msg}");
             return ExitCode::from(1);
         }
     };
@@ -80,30 +75,17 @@ pub fn run_with_io<O: Write, E: Write>(
 
     if let Some(path) = &args.pubkeyfile {
         if let Err(e) = write_public_key(path, &address) {
-            let _ = writeln!(stderr, "Cannot write public key to {}: {e}", path.display());
+            let _ = writeln!(
+                stderr,
+                "Cannot write public key to {}: {}",
+                path.display(),
+                crate::common::go_write_error(path, &e)
+            );
             return ExitCode::from(1);
         }
     }
 
     ExitCode::SUCCESS
-}
-
-/// Read a 32-byte seed from a file. Mirrors Go's `loadKeyfile`
-/// (`common.go:65-75`): `os.ReadFile` then `copy(seed[:], bytes)`. Go
-/// silently truncates a longer-than-32-byte file because of `copy(dst,
-/// src)` semantics; the task description calls out that "longer files
-/// trigger an error matching Go's wording" — but the Go source does NOT
-/// error on length mismatch (only on read failure). To stay byte-identical
-/// to Go we replicate the `copy(dst, src)` behaviour: take the first 32
-/// bytes when the file is at least 32 bytes long, and zero-pad shorter
-/// reads (Go's `copy` does the same — uninitialised `seed` is already
-/// zeroed). Files exactly 32 bytes round-trip cleanly with TASK-157.
-fn load_keyfile(path: &Path) -> std::io::Result<Seed> {
-    let bytes = std::fs::read(path)?;
-    let mut seed = [0u8; 32];
-    let n = bytes.len().min(32);
-    seed[..n].copy_from_slice(&bytes[..n]);
-    Ok(seed)
 }
 
 #[cfg(test)]
