@@ -1138,7 +1138,8 @@ mod tests {
 
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let server_config = tokio_rustls::rustls::ServerConfig::builder()
+        let server_config = crate::tls_relay::server_config_builder()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert.der().clone()],

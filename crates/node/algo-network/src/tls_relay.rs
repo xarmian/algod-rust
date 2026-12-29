@@ -27,11 +27,18 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use tokio_rustls::rustls::sign::{CertifiedKey, SingleCertAndKey};
-use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::{self, ConfigBuilder, ServerConfig, WantsVerifier};
 use tokio_rustls::TlsAcceptor;
 
 /// The size of a TLS record header (go `recordHeaderLen`).
 const RECORD_HEADER_LEN: usize = 5;
+
+/// A server config on aws-lc-rs with rustls' default protocol versions.
+pub(crate) fn server_config_builder(
+) -> Result<ConfigBuilder<ServerConfig, WantsVerifier>, rustls::Error> {
+    ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+}
 
 /// Build the acceptor from the PEM files, as go's `tls.LoadX509KeyPair`.
 pub(crate) fn load_acceptor(
@@ -48,7 +55,7 @@ pub(crate) fn load_acceptor(
     // go goes by the content of the key, not by its label
     let key = PrivateKeyDer::try_from(key.secret_der().to_vec())?;
 
-    let builder = ServerConfig::builder().with_no_client_auth();
+    let builder = server_config_builder()?.with_no_client_auth();
     let key = builder
         .crypto_provider()
         .key_provider
