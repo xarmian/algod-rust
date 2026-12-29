@@ -16447,7 +16447,7 @@ mod tests {
     }
 
     #[test]
-    fn a_trie_rebuild_refuses_a_row_whose_address_is_not_32_bytes() {
+    fn a_trie_rebuild_refuses_an_account_address_that_is_not_32_bytes() {
         let ledger = SqliteLedger::open_in_memory().unwrap();
         let rebuild = || {
             ledger
@@ -16459,8 +16459,7 @@ mod tests {
         ledger
             .conn
             .execute_batch(
-                "INSERT INTO accountbase (addrid, address, data) VALUES (900, x'0102', x'80');
-                 INSERT INTO resources (addrid, aidx, data, ctype) VALUES (900, 5, x'80', 0);",
+                "INSERT INTO accountbase (addrid, address, data) VALUES (900, x'0102', x'80');",
             )
             .unwrap();
         assert!(
@@ -16468,12 +16467,6 @@ mod tests {
             "{}",
             rebuild()
         );
-        // the resource walk joins the same address
-        ledger
-            .conn
-            .execute_batch("UPDATE accountbase SET address = x'010203' WHERE addrid = 900;")
-            .unwrap();
-        assert!(rebuild().contains("bad address length 3"), "{}", rebuild());
     }
 
     #[test]

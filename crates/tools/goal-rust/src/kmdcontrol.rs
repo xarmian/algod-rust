@@ -34,9 +34,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::nodecontrol::{
-    find_on_path, http_get_ok, looks_like, process_alive, send_signal, Signal,
-};
+use crate::nodecontrol::{http_get_ok, looks_like, process_alive, send_signal, Signal};
 
 /// go: `DefaultKMDDataDir`.
 pub const DEFAULT_KMD_DATA_DIR: &str = "kmd-v0.5";
@@ -73,16 +71,8 @@ pub fn resolve_kmd(exe_dir: Option<&Path>) -> (PathBuf, Vec<String>) {
             return (rust, vec!["serve".into()]);
         }
     }
-    if find_on_path(&format!("kmd{ext}")).is_some() {
-        return (PathBuf::from("kmd"), Vec::new());
-    }
-    if find_on_path(&format!("kmd-rust{ext}")).is_some() {
-        return (PathBuf::from("kmd-rust"), vec!["serve".into()]);
-    }
-    match exe_dir {
-        Some(dir) => (dir.join(format!("kmd{ext}")), Vec::new()),
-        None => (PathBuf::from("kmd-rust"), vec!["serve".into()]),
-    }
+    let dir = exe_dir.unwrap_or(Path::new("."));
+    (dir.join(format!("kmd{ext}")), Vec::new())
 }
 
 /// go: `GetKMDPID` -- the first line of `kmd.pid`, a positive pid.
