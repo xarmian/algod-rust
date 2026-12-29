@@ -1415,3 +1415,43 @@ fn run_does_not_starve_concurrent_tasks_during_blocking_phase_issue_1625() {
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
+
+/// Each kind of inconsistency is reported under its own name.
+#[test]
+fn test_validate_invariants_names_each_inconsistency() {
+    let conn = create_invariant_test_db();
+    conn.execute(
+        "INSERT INTO acctrounds (id, rnd) VALUES ('acctbase', -1)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO accounttotals (id, online, onlinerewardunits, offline, offlinerewardunits, \
+         notparticipating, notparticipatingrewardunits, rewardslevel) \
+         VALUES ('', 0, 0, 7, 0, 9, 0, 0)",
+        [],
+    )
+    .unwrap();
+
+    let names: Vec<String> = validate_invariants(&conn)
+        .into_iter()
+        .map(|w| w.name)
+        .collect();
+    for name in [
+        "acctrounds_negative",
+        "accounttotals_offline",
+        "accounttotals_notparticipating",
+    ] {
+        assert!(names.iter().any(|n| n == name), "{name}: {names:?}");
+    }
+
+    // A ledger without the account table: neither sum can be read.
+    conn.execute("DROP TABLE accountbase", []).unwrap();
+    let names: Vec<String> = validate_invariants(&conn)
+        .into_iter()
+        .map(|w| w.name)
+        .collect();
+    for name in ["accounttotals_scan", "normalizedonlinebalance_query"] {
+        assert!(names.iter().any(|n| n == name), "{name}: {names:?}");
+    }
+}

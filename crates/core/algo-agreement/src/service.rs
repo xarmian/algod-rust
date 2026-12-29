@@ -2836,6 +2836,71 @@ mod tests {
         assert!(sent[0].is_relay);
     }
 
+    /// go `networkAction.do`: a vote the network cannot queue drops the votes
+    /// after it; a failed broadcast or relay is only logged.
+    #[test]
+    fn do_network_action_stops_at_the_first_vote_it_cannot_queue() {
+        /// Takes `accepts` messages and refuses the rest.
+        struct FullNetwork {
+            calls: std::sync::atomic::AtomicUsize,
+            accepts: usize,
+        }
+        impl FullNetwork {
+            fn send(&self) -> Result<(), AgreementError> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) < self.accepts {
+                    Ok(())
+                } else {
+                    Err(AgreementError::Other("queue full".into()))
+                }
+            }
+        }
+        impl AgreementNetwork for FullNetwork {
+            fn messages(&self, _tag: &Tag) -> crossbeam_channel::Receiver<Message> {
+                crossbeam_channel::unbounded().1
+            }
+            fn broadcast(&self, _tag: &Tag, _data: &[u8]) -> Result<(), AgreementError> {
+                self.send()
+            }
+            fn relay(
+                &self,
+                _handle: &MessageHandle,
+                _tag: &Tag,
+                _data: &[u8],
+            ) -> Result<(), AgreementError> {
+                self.send()
+            }
+            fn disconnect(&self, _handle: &MessageHandle) {}
+            fn start(&self) {}
+        }
+
+        for (t, accepts, attempts, failures) in [
+            (ActionType::BroadcastVotes, 1, 2, 1),
+            (ActionType::Broadcast, 0, 1, 0),
+            (ActionType::Relay, 0, 1, 0),
+        ] {
+            let network = FullNetwork {
+                calls: Default::default(),
+                accepts,
+            };
+            let metrics = ParticipationMetrics::new();
+            let na = NetworkAction {
+                t,
+                tag: AGREEMENT_VOTE_TAG.to_string(),
+                unauthenticated_votes: vec![crate::UnauthenticatedVote::default(); 3],
+                ..NetworkAction::default()
+            };
+
+            do_network_action(&na, &network, &metrics, None);
+
+            assert_eq!(network.calls.load(Ordering::SeqCst), attempts, "{t:?}");
+            assert_eq!(
+                metrics.snapshot().vote_broadcast_failures,
+                failures,
+                "{t:?}"
+            );
+        }
+    }
+
     #[test]
     fn do_network_action_disconnect() {
         let network = StubNetwork::new();

@@ -902,3 +902,58 @@ fn compare_txn_type_fields(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use algo_types::Transaction;
+
+    fn paths(orig: &Transaction, round_tripped: &Transaction) -> Vec<String> {
+        let mut mismatches = Vec::new();
+        compare_txn_type_fields(&mut mismatches, 0, orig, round_tripped);
+        mismatches
+            .into_iter()
+            .map(|m| match m {
+                Mismatch::FieldMismatch { path, .. } => path.replace("round-trip txns[0].", ""),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// A field a round trip drops, adds or changes is reported by its path.
+    #[test]
+    fn a_round_trip_that_loses_a_field_is_reported() {
+        let of = |kind: &str| Transaction {
+            txn_type: kind.into(),
+            ..Transaction::default()
+        };
+
+        let mut orig = of("acfg");
+        orig.asset_params = Some(Default::default());
+        assert_eq!(paths(&orig, &of("acfg")), ["asset_params"]);
+
+        let mut orig = of("appl");
+        orig.global_state_schema = Some(Default::default());
+        orig.local_state_schema = Some(Default::default());
+        orig.accounts = Some(vec![Default::default()]);
+        orig.foreign_apps = Some(vec![1]);
+        orig.foreign_assets = Some(vec![1]);
+        let mut back = of("appl");
+        back.accounts = Some(vec![Default::default(); 2]);
+        back.foreign_assets = Some(vec![2]);
+        let got = paths(&orig, &back);
+        for path in [
+            "accounts.len",
+            "foreign_apps.len",
+            "foreign_assets[0]",
+            "global_state_schema",
+            "local_state_schema",
+        ] {
+            assert!(got.iter().any(|p| p == path), "{path}: {got:?}");
+        }
+
+        let mut orig = of("stpf");
+        orig.state_proof = Some(Default::default());
+        assert_eq!(paths(&orig, &of("stpf")), ["state_proof"]);
+    }
+}
