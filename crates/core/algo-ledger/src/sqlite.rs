@@ -16447,6 +16447,36 @@ mod tests {
     }
 
     #[test]
+    fn a_trie_rebuild_refuses_a_row_whose_address_is_not_32_bytes() {
+        let ledger = SqliteLedger::open_in_memory().unwrap();
+        let rebuild = || {
+            ledger
+                .rebuild_trie_from_db()
+                .map(|_| ())
+                .unwrap_err()
+                .to_string()
+        };
+        ledger
+            .conn
+            .execute_batch(
+                "INSERT INTO accountbase (addrid, address, data) VALUES (900, x'0102', x'80');
+                 INSERT INTO resources (addrid, aidx, data, ctype) VALUES (900, 5, x'80', 0);",
+            )
+            .unwrap();
+        assert!(
+            rebuild().contains("bad address length 2 (expected 32) in accountbase"),
+            "{}",
+            rebuild()
+        );
+        // the resource walk joins the same address
+        ledger
+            .conn
+            .execute_batch("UPDATE accountbase SET address = x'010203' WHERE addrid = 900;")
+            .unwrap();
+        assert!(rebuild().contains("bad address length 3"), "{}", rebuild());
+    }
+
+    #[test]
     fn algod_rust_meta_retire_moves_the_sync_rows() {
         let dir = tempfile::tempdir().unwrap();
         let prefix = dir.path().join("ledger");

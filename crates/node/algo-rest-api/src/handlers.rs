@@ -3112,16 +3112,6 @@ pub async fn simulate_transaction<N: NodeInterface>(
     if !(1..=1).contains(&n_groups) {
         return error::bad_request(format!("expected 1 transaction group, got {n_groups}"));
     }
-    // go's JSON decode bounds each group by `bounds.MaxTxGroupSize` the same way
-    for group in &request.txn_groups {
-        if group.txns.len() > 16 {
-            return error::bad_request(format!(
-                "transaction group size {} exceeds limit 16",
-                group.txns.len()
-            ));
-        }
-    }
-
     // Decode each transaction to SignedTransaction from the msgpack bytes
     // carried in `raw_txns` (a `serde_json::Value` cannot hold a msgpack
     // binary).
