@@ -866,3 +866,33 @@ fn simulate_request(b: &mut &[u8]) -> R<()> {
         Ok(true)
     })
 }
+
+#[cfg(test)]
+mod group_bound_tests {
+    use super::decode_simulate_request_go;
+
+    /// go bounds a group at `bounds.MaxTxGroupSize` while decoding, so the
+    /// REST handler never sees a longer one.
+    #[test]
+    fn a_msgpack_group_of_seventeen_is_refused_by_the_decoder() {
+        let request = |n: u8| {
+            let mut bytes = b"\x81\xaatxn-groups\x91\x81\xa4txns\xdc\x00".to_vec();
+            bytes.push(n);
+            for _ in 0..n {
+                bytes.extend_from_slice(b"\x81\xa3txn\x81\xa4type\xa3pay");
+            }
+            decode_simulate_request_go(&bytes)
+        };
+        let text = |n| {
+            let error = request(n).expect_err("no member is a whole transaction");
+            String::from_utf8_lossy(&error.text()).into_owned()
+        };
+        // sixteen are read member by member; seventeen are refused outright
+        assert!(
+            text(16).starts_with("missing required field"),
+            "{}",
+            text(16)
+        );
+        assert!(text(17).contains("17 > 16"), "{}", text(17));
+    }
+}

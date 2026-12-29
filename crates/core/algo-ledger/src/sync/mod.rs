@@ -5016,6 +5016,55 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn follow_mode_refuses_a_ledger_without_blocks_to_follow_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let follow = |path: PathBuf| async move {
+            SyncOrchestrator::new(test_config(path, 1))
+                .run_follow_mode()
+                .await
+                .unwrap_err()
+                .to_string()
+        };
+
+        let err = follow(dir.path().join("fresh")).await;
+        assert!(
+            err.contains("follow mode: no committed round in ledger"),
+            "{err}"
+        );
+
+        // the shape a catchpoint import leaves: a tracker round whose block
+        // row is only the header
+        let path = dir.path().join("imported");
+        drop(crate::SqliteLedger::open(&path).unwrap());
+        let conn = SyncOrchestrator::new(test_config(path.clone(), 1))
+            .open_db()
+            .unwrap();
+        let header = algo_types::BlockHeader {
+            round: algo_types::Round(1000),
+            current_protocol: "vSynth".to_string(),
+            ..Default::default()
+        };
+        conn.execute(
+            "INSERT INTO blockdb.blocks (rnd, proto, hdrdata, blkdata) VALUES (1000, 'vSynth', ?1, x'')",
+            [rmp_serde::to_vec_named(&header).unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO acctrounds (id, rnd) VALUES ('acctbase', 1000)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let err = follow(path).await;
+        assert!(
+            err.contains(
+                "follow mode requires blocks on disk; the ledger is catchpoint-only at round 1000"
+            ),
+            "{err}"
+        );
+    }
+
     fn query_synchronous(conn: &Connection) -> i64 {
         conn.query_row("PRAGMA synchronous", [], |row| row.get(0))
             .unwrap()
