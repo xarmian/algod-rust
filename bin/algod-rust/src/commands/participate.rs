@@ -21,6 +21,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -825,6 +826,8 @@ impl BlockFetcher for FallbackBlockFetcher {
 /// this pair (and no other service) is what makes a live catchpoint catchup
 /// safe against the ledger.
 struct RunningAgreementCycle {
+    /// Set before the threads are joined, to end a waiting `ensure_block`.
+    write_stop: Arc<AtomicBool>,
     handle: algo_agreement::service::ServiceHandle,
     catchup_service: CatchupService,
     /// `true` once `catchup_service`'s first sync has returned.
@@ -997,8 +1000,11 @@ impl ParticipateAgreementControl {
             network_advancer.clone(),
             self.round_advanced.clone(),
         );
-        let agreement_ledger =
-            agreement_ledger.with_apply_stall_tracker(self.apply_stall_tracker.clone());
+        // Ends a waiting `ensure_block` of this cycle's two threads.
+        let write_stop = Arc::new(AtomicBool::new(false));
+        let agreement_ledger = agreement_ledger
+            .with_apply_stall_tracker(self.apply_stall_tracker.clone())
+            .with_write_stop(write_stop.clone());
 
         let latest = {
             let l = self.ledger.lock().expect("ledger lock poisoned");
@@ -1076,7 +1082,8 @@ impl ParticipateAgreementControl {
                 network_advancer,
                 agreement_ledger.round_advanced_condvar(),
             )
-            .with_apply_stall_tracker(self.apply_stall_tracker.clone()),
+            .with_apply_stall_tracker(self.apply_stall_tracker.clone())
+            .with_write_stop(write_stop.clone()),
         );
 
         // go: `CatchupHTTPBlockFetchTimeoutSec` is an `int` of seconds; a
@@ -1170,6 +1177,7 @@ impl ParticipateAgreementControl {
         );
 
         Ok(RunningAgreementCycle {
+            write_stop,
             handle,
             catchup_service,
             initial_sync_rx,
@@ -1205,7 +1213,9 @@ impl crate::live_catchup::NormalSyncControl for ParticipateAgreementControl {
                     handle,
                     mut catchup_service,
                     initial_sync_rx: _,
+                    write_stop,
                 } = cycle;
+                write_stop.store(true, Ordering::SeqCst);
                 // Mirrors `run`'s original shutdown order: agreement service
                 // before catchup service, so no new certificates are handed
                 // to catchup after it stops.

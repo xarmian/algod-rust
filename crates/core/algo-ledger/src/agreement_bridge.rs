@@ -105,6 +105,8 @@ pub struct AgreementLedgerBridge {
     /// [`Self::with_apply_stall_tracker`] across bridge rebuilds and with the
     /// REST/metrics adapter.
     apply_stall: Arc<crate::ApplyStallTracker>,
+    /// Set when the node stops or pauses, to end a waiting `ensure_block`.
+    write_stop: Arc<AtomicBool>,
     /// Lock-free committed-state reads (issue #1764): `seed`,
     /// `lookup_digest`, `lookup_agreement` and the per-round protocol
     /// lookups are served from read-only connections so they do not wait
@@ -143,6 +145,12 @@ fn is_local_store_fault_message(msg: &str) -> bool {
         .iter()
         .chain(LOCAL_STORE_FAULT_MARKERS.iter())
         .any(|k| m.contains(k))
+}
+
+/// What one attempt to write a block came to.
+enum WriteOutcome {
+    InLedger,
+    Failed { unrecoverable: bool },
 }
 
 /// Where in `try_commit_block` a commit failed.
@@ -230,6 +238,13 @@ impl AgreementLedgerBridge {
         self
     }
 
+    /// Share the flag that ends a waiting `ensure_block`: set it before the
+    /// agreement and catch-up threads are joined.
+    pub fn with_write_stop(mut self, stop: Arc<AtomicBool>) -> Self {
+        self.write_stop = stop;
+        self
+    }
+
     /// The block-apply failure tracker (issue #1677).
     pub fn apply_stall_tracker(&self) -> &Arc<crate::ApplyStallTracker> {
         &self.apply_stall
@@ -250,6 +265,7 @@ impl AgreementLedgerBridge {
             notify_threads_spawned: AtomicU64::new(0),
             notify_cache: Mutex::new(None),
             apply_stall: Arc::new(crate::ApplyStallTracker::new()),
+            write_stop: Arc::default(),
         }
     }
 
@@ -274,6 +290,7 @@ impl AgreementLedgerBridge {
             notify_threads_spawned: AtomicU64::new(0),
             notify_cache: Mutex::new(None),
             apply_stall: Arc::new(crate::ApplyStallTracker::new()),
+            write_stop: Arc::default(),
         }
     }
 
@@ -323,6 +340,7 @@ impl AgreementLedgerBridge {
             notify_threads_spawned: AtomicU64::new(0),
             notify_cache: Mutex::new(None),
             apply_stall: Arc::new(crate::ApplyStallTracker::new()),
+            write_stop: Arc::default(),
         };
         (bridge, rx)
     }
@@ -806,18 +824,50 @@ impl LedgerReader for AgreementLedgerBridge {
 }
 
 impl AgreementLedgerBridge {
-    /// Writes the block unless the ledger has it, `validated` as go's
-    /// `EnsureValidatedBlock` does.
-    fn write_block(&self, block: &algo_types::Block, cert: &Certificate, validated: bool) {
-        // Retry loop mirrors Go's `EnsureBlock` in `data/ledger.go`:
-        //
-        //   for l.LastRound() < round {
-        //       err := l.AddBlock(*block, c)
-        //       if err == nil { break }
-        //       ...
-        //       time.Sleep(100 * time.Millisecond)
-        //   }
-        //
+    /// go `EnsureBlock` / `EnsureValidatedBlock` (`data/ledger.go`): write the
+    /// block, again and again, until the ledger has its round. 100 ms between
+    /// attempts, 120 s after a failure that no retry can mend (go
+    /// `protocol.Error` and `EvalPanicError`). Only the stop flag
+    /// ([`Self::with_write_stop`]) ends it otherwise.
+    fn ensure_written(&self, block: &algo_types::Block, cert: &Certificate, validated: bool) {
+        let mut logged = false;
+        while let WriteOutcome::Failed { unrecoverable } =
+            self.add_block_once(block, cert, validated)
+        {
+            let mut delay = Duration::from_millis(100);
+            if unrecoverable && !validated {
+                if !logged {
+                    error!(
+                        round = %block.round,
+                        "ensure_block: unrecoverable error writing block {}; the node cannot advance past this round",
+                        block.round
+                    );
+                    logged = true;
+                }
+                delay = Duration::from_secs(120);
+            }
+            let until = std::time::Instant::now() + delay;
+            loop {
+                if self.write_stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                std::thread::sleep(left.min(Duration::from_millis(100)));
+            }
+        }
+    }
+
+    /// Writes the block unless the ledger has it, once (go `AddBlock` /
+    /// `AddValidatedBlock`); a busy store is retried for a while.
+    fn add_block_once(
+        &self,
+        block: &algo_types::Block,
+        cert: &Certificate,
+        validated: bool,
+    ) -> WriteOutcome {
         // Transient errors (SQLite busy, lock contention) are retried up to a
         // maximum count. Permanent errors (encoding failures) return immediately.
         const MAX_RETRIES: u32 = 100;
@@ -844,7 +894,9 @@ impl AgreementLedgerBridge {
                     crate::follow_timing::follow_timing()
                         .ensure_block_failed
                         .observe(ensure_started.elapsed());
-                    return;
+                    return WriteOutcome::Failed {
+                        unrecoverable: true,
+                    };
                 }
             };
             // Issue #1654 diagnostics: separate waiting for the ledger lock
@@ -873,7 +925,9 @@ impl AgreementLedgerBridge {
                     round = %block.round,
                     "ensure_block: cannot start a block: {e}"
                 );
-                return;
+                return WriteOutcome::Failed {
+                    unrecoverable: consensus_params_for_version(proto).is_none(),
+                };
             }
 
             // Check if this block's round has already been committed.
@@ -890,7 +944,7 @@ impl AgreementLedgerBridge {
                 );
                 // Any stall on this round or an earlier one is obsolete.
                 self.apply_stall.observe_ledger_round(next_round - 1);
-                return;
+                return WriteOutcome::InLedger;
             }
 
             if block.round.0 > next_round {
@@ -904,7 +958,9 @@ impl AgreementLedgerBridge {
                 crate::follow_timing::follow_timing()
                     .ensure_block_skipped_ahead
                     .inc();
-                return;
+                return WriteOutcome::Failed {
+                    unrecoverable: consensus_params_for_version(proto).is_none(),
+                };
             }
 
             // Attempt to commit the block.
@@ -951,7 +1007,7 @@ impl AgreementLedgerBridge {
                     // Let the network know that we've made some progress.
                     // Mirrors Go's `l.n.OnNetworkAdvance()`.
                     self.network_advancer.on_network_advance();
-                    return;
+                    return WriteOutcome::InLedger;
                 }
                 Err(e) => e,
             };
@@ -984,7 +1040,9 @@ impl AgreementLedgerBridge {
                         "ensure_block: permanent error writing block {} to ledger: {err}",
                         block.round
                     );
-                    return;
+                    return WriteOutcome::Failed {
+                        unrecoverable: consensus_params_for_version(proto).is_none(),
+                    };
                 }
                 let failed_digest = algo_codec::compute_block_digest(block);
                 match self.apply_stall.record_failure_at_with_digest(
@@ -1010,7 +1068,9 @@ impl AgreementLedgerBridge {
                         block.round
                     ),
                 }
-                return;
+                return WriteOutcome::Failed {
+                    unrecoverable: consensus_params_for_version(proto).is_none(),
+                };
             }
 
             // Transient error — release the lock, sleep, and retry.
@@ -1037,16 +1097,19 @@ impl AgreementLedgerBridge {
                 );
             }
         }
+        WriteOutcome::Failed {
+            unrecoverable: false,
+        }
     }
 }
 
 impl LedgerWriter for AgreementLedgerBridge {
     fn ensure_block(&self, block: &algo_types::Block, cert: &Certificate) {
-        self.write_block(block, cert, false);
+        self.ensure_written(block, cert, false);
     }
 
     fn ensure_validated_block(&self, vb: &dyn algo_agreement::ValidatedBlock, cert: &Certificate) {
-        self.write_block(vb.block(), cert, true);
+        self.ensure_written(vb.block(), cert, true);
     }
 
     fn ensure_digest(&self, cert: &Certificate, verifier: &AsyncVoteVerifier) {
@@ -1136,6 +1199,10 @@ impl crate::catchup_service::CatchupLedger for AgreementLedgerBridge {
     fn seed_lookback(&self) -> u64 {
         let last = Round(<Self as LedgerReader>::next_round(self).0.saturating_sub(1));
         <Self as LedgerReader>::consensus_params(self, last).map_or(2, |p| p.seed_lookback)
+    }
+
+    fn add_block(&self, block: &algo_types::Block, cert: &Certificate) {
+        self.add_block_once(block, cert, false);
     }
 
     fn ensure_block(&self, block: &algo_types::Block, cert: &Certificate) {
@@ -1678,14 +1745,14 @@ mod tests {
         let block = make_unapplyable_round1_block();
         let cert = make_cert_with_proposal(1);
 
-        bridge.ensure_block(&block, &cert);
+        bridge.add_block_once(&block, &cert, false);
         assert!(bridge.apply_stall_tracker().stall().is_none());
         assert!(
             crate::catchup_service::CatchupLedger::apply_stall_retry_in(&bridge, Round(1))
                 .is_none()
         );
 
-        bridge.ensure_block(&block, &cert);
+        bridge.add_block_once(&block, &cert, false);
         let stall = bridge.apply_stall_tracker().stall().expect("stalled");
         assert_eq!(stall.round, 1);
         assert_eq!(stall.consecutive_failures, 2);
@@ -1706,8 +1773,8 @@ mod tests {
         let bridge = AgreementLedgerBridge::new(Arc::clone(&ledger));
         let bad = make_unapplyable_round1_block();
         let cert = make_cert_with_proposal(1);
-        bridge.ensure_block(&bad, &cert);
-        bridge.ensure_block(&bad, &cert);
+        bridge.add_block_once(&bad, &cert, false);
+        bridge.add_block_once(&bad, &cert, false);
         assert!(bridge.apply_stall_tracker().stall().is_some());
 
         bridge.ensure_block(&make_round1_block(), &cert);
@@ -1832,8 +1899,8 @@ mod tests {
         let bridge = AgreementLedgerBridge::new(Arc::clone(&ledger));
         let bad = make_unapplyable_round1_block();
         let cert = make_cert_with_proposal(1);
-        bridge.ensure_block(&bad, &cert);
-        bridge.ensure_block(&bad, &cert);
+        bridge.add_block_once(&bad, &cert, false);
+        bridge.add_block_once(&bad, &cert, false);
         assert!(
             crate::catchup_service::CatchupLedger::apply_stall_retry_in(&bridge, Round(1))
                 .is_some()
@@ -1858,8 +1925,8 @@ mod tests {
             .with_apply_stall_tracker(Arc::clone(&tracker));
         let bad = make_unapplyable_round1_block();
         let cert = make_cert_with_proposal(1);
-        a.ensure_block(&bad, &cert);
-        a.ensure_block(&bad, &cert);
+        a.add_block_once(&bad, &cert, false);
+        a.add_block_once(&bad, &cert, false);
         assert!(tracker.stall().is_some());
     }
 
@@ -1873,9 +1940,10 @@ mod tests {
         ));
         let bridge = AgreementLedgerBridge::new(Arc::clone(&ledger));
         let (apply_failed, failed) = (t.apply_failed.count(), t.ensure_block_failed.count());
-        bridge.ensure_block(
+        bridge.add_block_once(
             &make_unapplyable_round1_block(),
             &make_cert_with_proposal(1),
+            false,
         );
         assert!(
             t.apply_failed.count() > apply_failed,
@@ -1904,11 +1972,81 @@ mod tests {
         let skipped = t.ensure_block_skipped_ahead.get();
         let mut ahead = make_round1_block();
         ahead.round = Round(5);
-        bridge.ensure_block(&ahead, &make_cert_with_proposal(5));
+        bridge.add_block_once(&ahead, &make_cert_with_proposal(5), false);
         assert!(
             t.ensure_block_skipped_ahead.get() > skipped,
             "ahead-of-ledger skip counted"
         );
+    }
+
+    /// Issue #2999: go's `EnsureBlock` tries until the round is in the ledger.
+    #[test]
+    fn ensure_block_tries_again_after_a_failed_attempt() {
+        let ledger = Arc::new(Mutex::new(
+            crate::apply::pool_fixtures::funded_sqlite_ledger(),
+        ));
+        let bridge = AgreementLedgerBridge::new(Arc::clone(&ledger));
+        {
+            // A half-applied block whose ROLLBACK fails a few more times.
+            let mut l = ledger.lock().unwrap();
+            l.begin_block().unwrap();
+            l.set_current_round(Round(1));
+            l.fail_rollback_count = 3;
+            let _ = l.rollback_block();
+        }
+        bridge.ensure_block(&make_round1_block(), &make_cert_with_proposal(1));
+        // The round alone says nothing: the half-applied block moved it.
+        let ledger = ledger.lock().unwrap();
+        assert!(!ledger.has_pending_abort());
+        assert!(ledger.get_block_data(1).unwrap().is_some());
+    }
+
+    /// A block of a protocol this node does not know is waited on too, with
+    /// go's long pause, which the stop flag cuts short.
+    #[test]
+    fn an_unknown_protocol_block_is_waited_on_until_the_node_stops() {
+        let ledger = Arc::new(Mutex::new(
+            crate::apply::pool_fixtures::funded_sqlite_ledger(),
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let bridge = AgreementLedgerBridge::new(ledger).with_write_stop(Arc::clone(&stop));
+        let mut block = make_round1_block();
+        block.round = Round(5);
+        block.current_protocol = "unknown".to_string();
+        let started = std::time::Instant::now();
+        let waiting =
+            std::thread::spawn(move || bridge.ensure_block(&block, &make_cert_with_proposal(5)));
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(!waiting.is_finished());
+        stop.store(true, Ordering::SeqCst);
+        waiting.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(60));
+    }
+
+    /// A block the ledger cannot take is waited on until the node stops; the
+    /// catch-up pass (go `AddBlock`) tries once.
+    #[test]
+    fn a_waiting_ensure_block_ends_when_the_node_stops() {
+        let ledger = Arc::new(Mutex::new(
+            crate::apply::pool_fixtures::funded_sqlite_ledger(),
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let bridge = Arc::new(
+            AgreementLedgerBridge::new(Arc::clone(&ledger)).with_write_stop(Arc::clone(&stop)),
+        );
+        let bad = make_unapplyable_round1_block();
+        let cert = make_cert_with_proposal(1);
+        crate::catchup_service::CatchupLedger::add_block(&*bridge, &bad, &cert);
+
+        let waiting = {
+            let bridge = Arc::clone(&bridge);
+            std::thread::spawn(move || bridge.ensure_block(&bad, &cert))
+        };
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(!waiting.is_finished());
+        stop.store(true, Ordering::SeqCst);
+        waiting.join().unwrap();
+        assert_eq!(ledger.lock().unwrap().current_round().0, 0);
     }
 
     // -- Certificate storage tests --
@@ -2161,7 +2299,7 @@ mod tests {
         let ledger = Arc::new(Mutex::new(
             crate::apply::pool_fixtures::funded_sqlite_ledger(),
         ));
-        AgreementLedgerBridge::new(Arc::clone(&ledger)).ensure_block(&no_proposer, &cert);
+        AgreementLedgerBridge::new(Arc::clone(&ledger)).add_block_once(&no_proposer, &cert, false);
         assert_eq!(
             ledger.lock().unwrap().current_round(),
             Round(0),
@@ -2616,7 +2754,7 @@ mod tests {
         }
         // First attempt: the heal inside begin_block fails -> failed attempt,
         // nothing applied or stored.
-        bridge.ensure_block(&make_round1_block(), &make_cert_with_proposal(1));
+        bridge.add_block_once(&make_round1_block(), &make_cert_with_proposal(1), false);
         {
             let l = ledger.lock().unwrap();
             assert!(

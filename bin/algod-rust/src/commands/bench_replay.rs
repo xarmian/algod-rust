@@ -413,6 +413,9 @@ impl CatchupLedger for CorpusCatchupLedger {
     fn ensure_block(&self, block: &Block, cert: &Certificate) {
         CatchupLedger::ensure_block(&*self.inner, block, cert)
     }
+    fn add_block(&self, block: &Block, cert: &Certificate) {
+        CatchupLedger::add_block(&*self.inner, block, cert)
+    }
     fn round_is_not_supported(&self, round: Round) -> bool {
         self.inner.round_is_not_supported(round)
     }
