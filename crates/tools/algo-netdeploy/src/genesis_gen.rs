@@ -845,4 +845,32 @@ mod tests {
             )
         );
     }
+
+    /// go writes `voteFst` only for a non-zero first round, and the comment
+    /// only when one is set.
+    #[test]
+    fn a_later_first_round_and_a_comment_reach_the_genesis() {
+        let mut genesis = genesis_with(&[("A", 100.0, true)]);
+        genesis.first_part_key_round = 5;
+        genesis.last_part_key_round = 30;
+        genesis.part_key_dilution = 7;
+        genesis.comment = "a note".to_string();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut log: Vec<u8> = Vec::new();
+        let out = generate_genesis_files(&genesis, tmp.path(), &mut log).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(out.genesis_path).unwrap()).unwrap();
+        assert_eq!(v["comment"], "a note");
+        let state = v["alloc"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["comment"] == "A")
+            .map(|a| &a["state"])
+            .expect("wallet A");
+        assert_eq!(
+            (&state["voteFst"], &state["voteLst"], &state["voteKD"]),
+            (&5.into(), &30.into(), &7.into())
+        );
+    }
 }
