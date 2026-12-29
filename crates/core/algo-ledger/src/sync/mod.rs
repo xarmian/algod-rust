@@ -7755,6 +7755,8 @@ mod tests {
     #[derive(Clone, Copy)]
     enum BatchMode {
         Serve,
+        /// Every batch comes back empty, with no error.
+        Empty,
         /// Every batch fails with the error this builds (arg: blocks asked).
         Fail(fn(u64) -> AlgoError),
         /// Batches starting at or below this round are served, later ones
@@ -7889,6 +7891,7 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             match self.batch_mode {
+                BatchMode::Empty => BatchFetch::complete(Vec::new()),
                 BatchMode::Fail(make) => BatchFetch::failed(Vec::new(), make(asked)),
                 BatchMode::ServeUpTo(last) | BatchMode::ServePrefix(last) if start > last => {
                     BatchFetch::failed(Vec::new(), not_served(asked))
@@ -8301,6 +8304,20 @@ mod tests {
             .run_replay_blocks()
             .expect_err("end_round must still fail");
         assert!(matches!(err, AlgoError::NotFound(_)), "{err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A peer that answers with nothing, and no error, near the target is
+    /// not a hand-off: replay fails and says how much was served.
+    #[test]
+    fn replay_fails_when_a_near_target_peer_serves_nothing() {
+        let (mut o, dir) = window_orchestrator("empty-answer", BatchMode::Empty, 10, None, |_| {});
+        let err = o.run_replay_blocks().expect_err("nothing was served");
+        assert!(
+            err.to_string().contains("peer served only 0 of the"),
+            "{err}"
+        );
+        assert!(o.replay_stopped_early.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

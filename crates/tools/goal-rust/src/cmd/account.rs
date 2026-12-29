@@ -1927,16 +1927,9 @@ pub fn run_renewallpartkeys(args: RenewallpartkeysArgs, cli_d: Vec<PathBuf>) -> 
     let Ok(rt) = build_runtime() else {
         return ExitCode::from(1);
     };
-    let flags = RenewFlags {
-        fee: args.fee,
-        dilution: args.key_dilution.unwrap_or(0),
-        wallet: args.wallet.as_deref(),
-        no_wait: args.no_wait,
-        rekey_to: args.rekey_to.as_deref().unwrap_or(""),
-    };
     let ran = data_dir::on_data_dirs(&cli_d, |dd| {
         println!("Renewing participation keys in {}...", dd.display());
-        if let Err(e) = renew_part_keys_in_dir(&rt, dd, args.round_last_valid, &flags) {
+        if let Err(e) = renew_part_keys_in_dir(&rt, dd, args.round_last_valid) {
             eprintln!("  Error: {e}");
         }
     });
@@ -1954,7 +1947,6 @@ fn renew_part_keys_in_dir(
     rt: &tokio::runtime::Runtime,
     dd: &Path,
     last_valid_round: u64,
-    flags: &RenewFlags<'_>,
 ) -> Result<(), String> {
     let Ok(endpoint) = ensure_algod_endpoint(dd) else {
         std::process::exit(1);
@@ -1982,7 +1974,8 @@ fn renew_part_keys_in_dir(
             &[&rounds.current_round.to_string()],
         ));
     }
-    let mut any_errors = false;
+    // go goes on to renew an account that neither test below skips, but the
+    // two are exhaustive (go v5.1.2 `renewPartKeysInDir`), so there is none.
     for renew_part in &renew_accounts {
         let vote_last_valid = renew_part.key.vote_last_valid;
         if vote_last_valid >= last_valid_round {
@@ -1990,35 +1983,12 @@ fn renew_part_keys_in_dir(
                 "  Skipping account {}: Already has a part key valid beyond {last_valid_round} (currently {vote_last_valid})",
                 renew_part.address
             );
-            continue;
-        }
-        // go: an account whose latest key ends before roundLastValid is left
-        // to an explicit `renewpartkey`, so no account reaches the renewal
-        // below (as in go v5.0.5-stable).
-        if vote_last_valid < last_valid_round {
+        } else {
             println!(
                 "  Skipping account {}: This account has part keys that have expired.  Please renew this account explicitly using 'renewpartkey'",
                 renew_part.address
             );
-            continue;
         }
-        let address = &renew_part.address;
-        if let Err(e) = generate_and_register_part_key(
-            rt,
-            &endpoint,
-            dd,
-            address,
-            rounds.current_round,
-            last_valid_round,
-            earliest,
-            flags,
-        ) {
-            eprintln!("  Error renewing part key for account {address}: {e}");
-            any_errors = true;
-        }
-    }
-    if any_errors {
-        return Err("one or more renewal attempts had errors".to_string());
     }
     Ok(())
 }
