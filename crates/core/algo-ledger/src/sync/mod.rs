@@ -5063,6 +5063,44 @@ mod tests {
             ),
             "{err}"
         );
+
+        // a tracker round past the last stored block
+        let path = dir.path().join("behind");
+        drop(crate::SqliteLedger::open(&path).unwrap());
+        let conn = SyncOrchestrator::new(test_config(path.clone(), 1))
+            .open_db()
+            .unwrap();
+        let header = algo_types::BlockHeader {
+            round: algo_types::Round(5),
+            current_protocol: "vSynth".to_string(),
+            ..Default::default()
+        };
+        conn.execute(
+            "INSERT INTO blockdb.blocks (rnd, proto, hdrdata, blkdata) VALUES (5, 'vSynth', ?1, x'80')",
+            [rmp_serde::to_vec_named(&header).unwrap()],
+        )
+        .unwrap();
+        // the tracker's own round has a header and no block
+        conn.execute(
+            "INSERT INTO blockdb.blocks (rnd, proto, hdrdata, blkdata) VALUES (7, 'vSynth', ?1, x'')",
+            [rmp_serde::to_vec_named(&algo_types::BlockHeader {
+                round: algo_types::Round(7),
+                ..header.clone()
+            })
+            .unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO acctrounds (id, rnd) VALUES ('acctbase', 7)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let err = follow(path).await;
+        assert!(
+            err.contains("tracker at round 7 but blockdb.blocks max is 5"),
+            "{err}"
+        );
     }
 
     fn query_synchronous(conn: &Connection) -> i64 {
@@ -8304,6 +8342,24 @@ mod tests {
             .run_replay_blocks()
             .expect_err("end_round must still fail");
         assert!(matches!(err, AlgoError::NotFound(_)), "{err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Shutdown during a fetch that comes back empty, with no error: replay
+    /// ends as cancelled, not as a peer that could not serve.
+    #[test]
+    fn replay_cancelled_during_an_empty_fetch_is_a_cancellation() {
+        let token = CancellationToken::new();
+        let (mut o, dir) = window_orchestrator(
+            "cancel-empty",
+            BatchMode::Empty,
+            10,
+            Some(token.clone()),
+            |_| {},
+        );
+        o.set_cancel(token);
+        let err = o.run_replay_blocks().expect_err("cancelled");
+        assert!(is_cancelled_error(&err), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

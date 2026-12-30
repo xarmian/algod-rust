@@ -170,6 +170,7 @@ struct MockNode {
     asset_resources_by_addr: BTreeMap<[u8; 32], Vec<AssetResourceWithIDs>>,
     /// App resource records for lookup_applications, keyed by address bytes.
     app_resources_by_addr: BTreeMap<[u8; 32], Vec<AppResourceWithIDs>>,
+    applications_lookup_fails: bool,
     /// Participation records to return from list/get.
     participation_records: Vec<ParticipationRecord>,
     /// Install result: None = return new ID, Some(msg) = error.
@@ -260,6 +261,7 @@ impl Clone for MockNode {
             disable_api_auth: self.disable_api_auth,
             asset_resources_by_addr: self.asset_resources_by_addr.clone(),
             app_resources_by_addr: self.app_resources_by_addr.clone(),
+            applications_lookup_fails: self.applications_lookup_fails,
             participation_records: self.participation_records.clone(),
             install_result: self.install_result.clone(),
             remove_result: self.remove_result.clone(),
@@ -377,6 +379,7 @@ impl MockNode {
             disable_api_auth: false,
             asset_resources_by_addr: BTreeMap::new(),
             app_resources_by_addr: BTreeMap::new(),
+            applications_lookup_fails: false,
             participation_records: Vec::new(),
             install_result: None,
             remove_result: None,
@@ -1105,6 +1108,9 @@ impl NodeInterface for MockNode {
         limit: u64,
         include_params: bool,
     ) -> Result<(Vec<AppResourceWithIDs>, u64), NodeError> {
+        if self.applications_lookup_fails {
+            return Err(NodeError::Internal("disk error".to_string()));
+        }
         let records = match self.app_resources_by_addr.get(&addr.0) {
             Some(r) => r
                 .iter()
@@ -6020,6 +6026,28 @@ async fn get_light_block_header_proof_happy_path() {
     );
     // index should be relative to first_attested_round
     assert_eq!(body["index"].as_u64().unwrap(), 1); // round 2 - first_attested 1 = 1
+}
+
+/// go walks the attested rounds and reports the first header it does not have,
+/// however long the interval says the range is.
+#[tokio::test]
+async fn get_light_block_header_proof_reports_a_missing_header_of_a_long_interval() {
+    let mut node = MockNode::synced();
+    node.state_proof_txns.insert(2, (1, 2_000_000));
+    for r in 1..=4 {
+        node.block_headers.insert(r, make_test_block_header(r));
+    }
+
+    let server = TestServer::start(node).await;
+
+    let resp = server
+        .client
+        .get(server.url("/v2/blocks/2/lightheader/proof"))
+        .header("X-Algo-API-Token", &server.api_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
 }
 
 /// go: `TestGenerateBlockProofOnSmallArray`
@@ -11369,6 +11397,29 @@ async fn account_applications_information_limit_exceeds_max_without_params() {
     assert!(
         body.contains("exceeds max"),
         "error should mention exceeds max"
+    );
+}
+
+/// go: `errFailedLookingUpLedger`, without the ledger's own message.
+#[tokio::test]
+async fn account_applications_information_ledger_failure() {
+    let mut node = MockNode::synced();
+    node.applications_lookup_fails = true;
+    let server = TestServer::start(node).await;
+
+    let address = Address([1u8; 32]);
+    let resp = server
+        .client
+        .get(server.url(&format!("/v2/accounts/{address}/applications")))
+        .header("X-Algo-API-Token", &server.api_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 500);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["message"],
+        "failed to retrieve information from the ledger"
     );
 }
 

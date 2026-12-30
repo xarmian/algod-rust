@@ -1239,6 +1239,81 @@ mod tests {
         assert_eq!(err, "blocks.bin: record for round 50 truncated");
         let err = refused("blocks.bin", &|b| b[..8].to_vec(), None);
         assert_eq!(err, "blocks.bin ends before round 0");
+
+        // the manifest edited as JSON
+        let edited = |edit: fn(&mut serde_json::Value)| {
+            move |bytes: Vec<u8>| {
+                let mut meta = serde_json::from_slice(&bytes).unwrap();
+                edit(&mut meta);
+                serde_json::to_vec(&meta).unwrap()
+            }
+        };
+        let err = refused(
+            "corpus.json",
+            &edited(|m| m["rounds"]["last"] = serde_json::Value::Null),
+            None,
+        );
+        assert_eq!(err, "corpus.json: rounds.last missing");
+        let err = refused(
+            "corpus.json",
+            &edited(|m| m["rounds"]["first"] = 1.into()),
+            None,
+        );
+        assert_eq!(err, "corpus.json: rounds.first 1 needs a catchpoint start");
+        let err = refused(
+            "corpus.json",
+            &edited(|m| m["start"] = serde_json::json!({})),
+            None,
+        );
+        assert_eq!(err, "corpus.json: start.file missing");
+        let err = refused(
+            "corpus.json",
+            &edited(|m| m["start"] = serde_json::json!({"file": "x"})),
+            None,
+        );
+        assert_eq!(err, "corpus.json: start.catchpoint missing");
+        let err = refused(
+            "corpus.json",
+            &edited(|m| m["start"] = serde_json::json!({"file": "x", "catchpoint": "x"})),
+            None,
+        );
+        assert!(err.starts_with("--catchpoint-label x: "), "{err}");
+        let err = refused(
+            "corpus.json",
+            &edited(|m| {
+                let label = format!("50#{}", "A".repeat(52));
+                m["start"] = serde_json::json!({"file": "x", "catchpoint": label})
+            }),
+            None,
+        );
+        assert_eq!(
+            err,
+            "the catchpoint is for round 50, nothing to replay up to round 50"
+        );
+        let err = refused(
+            "corpus.json",
+            &edited(|m| m["files"]["node_config"] = "absent".into()),
+            None,
+        );
+        assert!(err.starts_with("copying "), "{err}");
+        let err = refused("node-config.json", &|_| b"{".to_vec(), None);
+        assert!(err.starts_with("config.json: "), "{err}");
+
+        // a data directory that already holds something
+        let err = replay_corpus(&ReplayCorpusArgs {
+            corpus: testnet_prefix(),
+            data_dir: tmp.path().to_path_buf(),
+            config: None,
+            rounds: None,
+            dump_state: None,
+            from_catchpoint: None,
+        })
+        .expect_err("must be refused")
+        .to_string();
+        assert!(
+            err.ends_with("is not empty: the replay needs a fresh ledger"),
+            "{err}"
+        );
     }
 
     /// The one-time signatures (`cert.vote[*].sig.s`) of a record's
